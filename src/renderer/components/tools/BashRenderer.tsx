@@ -7,6 +7,7 @@ import { PREVIEW_SCROLL_MD } from "../../lib/preview";
 import { PathLink } from "./PathLink";
 import { ResultImages } from "./ResultImages";
 import { resultDetails } from "./result";
+import { ShellTracePreview } from "./ShellTracePreview";
 import type { ToolRendererProps } from "./ToolCard";
 
 /**
@@ -229,6 +230,7 @@ export function BashRenderer({ args, result, isError, isPartial, partialResult }
 				</div>
 			)}
 			<ResultImages images={images} />
+			<ShellTracePreview trace={resultDetails(effective)?.trace} />
 			{parsed.stats.length > 0 && (
 				<div className="font-mono text-omp-xs text-[var(--omp-dim)]">[{parsed.stats.join(" | ")}]</div>
 			)}

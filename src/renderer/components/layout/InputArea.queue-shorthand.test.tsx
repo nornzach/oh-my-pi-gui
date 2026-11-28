@@ -721,7 +721,7 @@ describe("InputArea composer prediction (omp 19)", () => {
 		(window.omp.rpc as unknown as { command: typeof command }).command = command;
 		await act(async () => {
 			useSessionStore.setState({ isStreaming: false });
-			useComposerStore.getState().setPredictions(["run the tests"]);
+			useComposerStore.getState().setPredictions(["run the tests", "review the diff"]);
 		});
 		await flush();
 
@@ -748,6 +748,14 @@ describe("InputArea composer prediction (omp 19)", () => {
 		expect(setSelectionRange).toHaveBeenCalledWith("run the tests".length, "run the tests".length);
 		expect(useComposerStore.getState().draft).toBe("run the tests");
 		expect(command).toHaveBeenCalledWith({ type: "composer_prediction_feedback", action: "accepted", rank: 0 });
+		const nextProps = (textarea as unknown as Record<string, { onKeyDown?: (event: object) => void }>)[
+			propsKey ?? ""
+		];
+		await act(async () =>
+			nextProps.onKeyDown?.({ key: "Tab", nativeEvent: { isComposing: false }, preventDefault: () => {} }),
+		);
+		expect(useComposerStore.getState().draft).toBe("review the diff");
+		expect(command).toHaveBeenCalledWith({ type: "composer_prediction_feedback", action: "accepted", rank: 1 });
 		expect(prompt).not.toHaveBeenCalled();
 	});
 });

@@ -68,6 +68,7 @@ export function activeTabCommand(command: RpcCommand, timeoutMs?: number): Promi
 }
 
 export interface SessionRuntime {
+	dispose?: () => void;
 	tabId: string;
 	command: TabCommand;
 	stores: Map<RuntimeStoreKey, StoreApi<unknown>>;
@@ -87,6 +88,7 @@ function notifyRuntimeListChanged(): void {
 }
 
 export function registerSessionRuntime(runtime: SessionRuntime): SessionRuntime {
+	runtimes.get(runtime.tabId)?.dispose?.();
 	runtimes.set(runtime.tabId, runtime);
 	notifyRuntimeListChanged();
 	return runtime;
@@ -101,6 +103,7 @@ export function sessionRuntimeStore<T>(tabId: string | null, key: RuntimeStoreKe
 }
 
 export function deleteSessionRuntime(tabId: string): void {
+	runtimes.get(tabId)?.dispose?.();
 	runtimes.delete(tabId);
 	notifyRuntimeListChanged();
 	if (focusedTabId === tabId) setFocusedSessionRuntime(null);
@@ -148,7 +151,7 @@ export function allSessionRuntimes(): SessionRuntime[] {
 	return [...runtimes.values()];
 }
 
-export function SessionRuntimeProvider({ runtime, children }: { runtime: SessionRuntime; children: ReactNode }) {
+export function SessionRuntimeProvider({ runtime, children }: { runtime: SessionRuntime | null; children: ReactNode }) {
 	return <SessionRuntimeContext.Provider value={runtime}>{children}</SessionRuntimeContext.Provider>;
 }
 

@@ -46,7 +46,7 @@ import type {
 	UsageResult,
 } from "../src/shared/rpc-types";
 
-export const showcaseTimestamp = Date.UTC(2026, 8, 21, 10, 30);
+export const showcaseTimestamp = Date.UTC(2026, 10, 28, 10, 30);
 const dayMs = 86_400_000;
 const preferencesPath = "src/components/Preferences.tsx";
 const testsPath = "tests/Preferences.test.tsx";
@@ -130,7 +130,7 @@ export const projectDiffs: Record<string, RpcGitDiff> = Object.fromEntries(
 export function createShowcaseData(
 	locale: "en" | "zh",
 	cwd: string,
-): { replies: Record<string, unknown>; stats: Record<string, unknown> } {
+): { replies: Record<string, unknown>; frames: Record<string, unknown[]>; stats: Record<string, unknown> } {
 	const text = (en: string, zh: string): string => (locale === "zh" ? zh : en);
 	const demo = text("Demo", "演示");
 	const notice = text("Synthetic demo data · no external requests", "合成演示数据 · 无外部请求");
@@ -215,17 +215,20 @@ export function createShowcaseData(
 			{ id: "google", name: `Google · ${demo}` },
 		].map(provider => ({
 			...provider,
-			authenticated: false,
+			authenticated: provider.id !== "google",
 			loginAvailable: false,
 			disabled: false,
 			modelCount: 2,
-			account: text("Example catalog · no account connected", "示例目录 · 未连接任何账号"),
+			account:
+				provider.id === "google"
+					? notice
+					: text("Aurora design studio · simulated account", "极光设计组 · 模拟账号"),
 		})),
 	};
 
 	const summary = text(
-		"## Accessible settings, ready\n\n- Added a named settings region and visible labels.\n- Kept native checkboxes for keyboard navigation.\n- Added coverage for labels and heading associations.\n\n**Demo test result:** 3/3 passed. Synthetic data; no external requests.",
-		"## 无障碍设置页已就绪\n\n- 为设置区域添加名称与可见标签。\n- 保留原生复选框，支持键盘操作。\n- 补充标签关联与标题语义的测试。\n\n**演示测试结果：** 3/3 通过。数据均为合成，无外部请求。",
+		"## Preferences · review handoff\n\nThe settings region now announces its heading. Both controls keep their native keyboard behavior.\n\n| Check | Evidence | Result |\n| --- | --- | --- |\n| Screen reader | Region named by its visible heading | Passed |\n| Keyboard | Tab to each checkbox; Space toggles it | Passed |\n| Labels | Clicking either label toggles its control | Passed |\n\n**Next:** the layout agent is checking the same controls at 320 px before sign-off.",
+		"## 偏好设置 · 交付审查\n\n设置区域现在会读出标题，两个控件均保留原生键盘操作。\n\n| 检查项 | 验证方式 | 结果 |\n| --- | --- | --- |\n| 屏幕阅读器 | 通过可见标题识别设置区域 | 通过 |\n| 键盘 | Tab 切换焦点，空格切换选项 | 通过 |\n| 标签 | 点击标签切换对应控件 | 通过 |\n\n**下一步：** 布局代理正在 320 px 宽度下检查同一组控件，完成后即可签收。",
 	);
 	const editIntent = text("Add accessible labels and regression coverage", "补充无障碍标签与回归测试");
 	const messages: AgentMessage[] = [
@@ -327,7 +330,16 @@ export function createShowcaseData(
 		autoRetryEnabled: true,
 		messageCount: messages.length,
 		queuedMessageCount: 0,
-		todoPhases: [],
+		todoPhases: [
+			{
+				name: text("Release review", "交付审查"),
+				tasks: [
+					{ content: text("Verify labels and keyboard order", "验证标签及键盘顺序"), status: "completed" },
+					{ content: text("Check the 320 px layout", "检查 320 px 布局"), status: "in_progress" },
+					{ content: text("Record visual sign-off", "记录视觉验收结果"), status: "pending" },
+				],
+			},
+		],
 		systemPrompt: [],
 		dumpTools: [],
 		contextUsage,
@@ -944,7 +956,7 @@ export function createShowcaseData(
 	}));
 	const dailyRequests = [48, 62, 57, 84, 73, 96, 88];
 	const dailyErrors = [0, 1, 0, 1, 0, 0, 1];
-	const firstDay = Date.UTC(2026, 8, 15);
+	const firstDay = Math.floor(showcaseTimestamp / dayMs) * dayMs - (dailyRequests.length - 1) * dayMs;
 	const timeSeries: TimeSeriesPoint[] = dailyRequests.map((requests, index) => ({
 		timestamp: firstDay + index * dayMs,
 		requests,

@@ -423,7 +423,6 @@ export const MessageBubble = memo(function MessageBubble({
 	const [copied, setCopied] = useState(false);
 	const [branching, setBranching] = useState(false);
 	const switchPending = useSessionStore(state => state.switchPending !== null);
-	const isStreaming = useSessionStore(state => state.isStreaming);
 	// A subagent page: copy stays, edit and branch would act on the main session.
 	const readOnly = useReadOnlyTranscript();
 	if (message.role === "bashExecution" || message.role === "pythonExecution") {
@@ -597,9 +596,9 @@ export const MessageBubble = memo(function MessageBubble({
 						<button
 							type="button"
 							onClick={() => void handleEdit()}
-							disabled={branching || switchPending || isStreaming}
+							disabled={branching || switchPending}
 							aria-label={t("chat.editFromHere")}
-							title={t(isStreaming ? "chat.editFromHereBusy" : "chat.editFromHere")}
+							title={t("chat.editFromHere")}
 							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							<Pencil size={13} />

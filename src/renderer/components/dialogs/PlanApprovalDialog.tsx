@@ -19,6 +19,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 
 import { ClipboardList, History, ListCollapse, Play, Save, Send } from "lucide-react";
 import type { ReactNode } from "react";
+import { useRef, useState } from "react";
 import { usePlanApproval } from "../../hooks/use-plan-approval";
 import { basename } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -89,6 +90,24 @@ export function PlanApprovalDialog() {
 	const setSubmitting = usePlanApprovalStore(state => state.setSubmitting);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 	const maintenance = useSessionStore(state => state.manualMaintenance);
+	const planBody = useRef<HTMLDivElement>(null);
+	const [selection, setSelection] = useState<{ proposal: typeof pending; quote: string } | null>(null);
+	const captureSelection = () => {
+		const selected = window.getSelection();
+		const quote =
+			selected && planBody.current?.contains(selected.anchorNode) && planBody.current.contains(selected.focusNode)
+				? selected.toString().trim()
+				: "";
+		if (!quote || !selected?.rangeCount || !planBody.current) {
+			setSelection(null);
+			return;
+		}
+		const start = selected.getRangeAt(0).startContainer;
+		const block = (start instanceof Element ? start : start.parentElement)?.closest("p,li,pre,h1,h2,h3,h4,h5,h6,td");
+		const blocks = Array.from(planBody.current.querySelectorAll("p,li,pre,h1,h2,h3,h4,h5,h6,td"));
+		const location = block ? blocks.indexOf(block) + 1 : 0;
+		setSelection({ proposal: pending, quote: `${location ? `§${location} ` : ""}${quote.replaceAll("\n", "\n> ")}` });
+	};
 
 	if (!pending) return null;
 
@@ -200,13 +219,32 @@ export function PlanApprovalDialog() {
 						{basename(pending.planFilePath)}
 					</span>
 				</div>
-				<div className="max-h-[52vh] overflow-y-auto rounded-md border border-(--omp-border-muted) px-4 py-3">
+				<div
+					ref={planBody}
+					onPointerUp={captureSelection}
+					onKeyUp={captureSelection}
+					className="max-h-[52vh] overflow-y-auto rounded-md border border-(--omp-border-muted) px-4 py-3"
+				>
 					{pending.planContent.trim().length > 0 ? (
 						<MarkdownRenderer content={pending.planContent} />
 					) : (
 						<p className="text-omp-xs text-(--omp-dim)">{t("planApproval.emptyPlan")}</p>
 					)}
 				</div>
+				{showRefine && selection?.proposal === pending && (
+					<button
+						type="button"
+						className="self-start text-omp-sm text-(--omp-link)"
+						disabled={busy || feedback.length + selection.quote.length + 6 > 8000}
+						onClick={() => {
+							setFeedback([feedback, `> ${selection.quote}\n`].filter(Boolean).join("\n\n"));
+							setSelection(null);
+							planBody.current?.parentElement?.querySelector("textarea")?.focus();
+						}}
+					>
+						{t("parity.comment")}
+					</button>
+				)}
 				{notice !== null && (
 					<div className="rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_35%,transparent)] bg-transparent px-3 py-2 text-omp-sm text-(--omp-warning)">
 						{notice}

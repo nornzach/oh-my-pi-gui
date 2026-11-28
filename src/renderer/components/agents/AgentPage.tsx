@@ -1,6 +1,6 @@
 /**
  * A subagent's page (plan/24 §5.4): the conversation's own column and
- * components over the agent's transcript, with a read-only agent bar where
+ * components over the agent's transcript, with a targeted agent bar where
  * the composer sits.
  *
  * The transcript renders under the page runtime, so its tool cards read a
@@ -11,7 +11,12 @@
 
 import { Bot, Check, CornerDownRight, MoreHorizontal, RefreshCw, Square, X } from "lucide-react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentMessage, SubagentSnapshot } from "../../../shared/rpc-types";
+import {
+	type AgentMessage,
+	type RpcAgentDefinitionsResult,
+	type SubagentSnapshot,
+	THINKING_LEVEL_VALUES,
+} from "../../../shared/rpc-types";
 import { copyText, cx, formatCost, formatTokens, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
@@ -188,6 +193,7 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 					)}
 					{!gone && activity === "working" && <AgentLiveTail agent={agent} />}
 					<AgentBar
+						key={`${tabId}:${agent.id}`}
 						agent={agent}
 						beside={beside}
 						disabled={gone}
@@ -284,11 +290,17 @@ function AgentBar({
 	const t = useT();
 	const rpc = useTabRpc();
 	const ready = useSessionStore(state => state.status === "ready");
+	const readOnly = useSessionStore(state => state.collab?.readOnly === true);
+	const guest = useSessionStore(state => state.collab?.role === "guest");
 	const refresh = useSubagentsStore(state => state.refresh);
 	const pages = useAgentPagesStore(state => state.pages[tabId]);
 	const splitWindow = useTabsStore(state => state.split !== null);
 	const [confirming, setConfirming] = useState(false);
+	const [message, setMessage] = useState("");
 	const [working, setWorking] = useState(false);
+	const [selection, setSelection] = useState<{ model: string; effort?: string }>();
+	const [modelKinds, setModelKinds] = useState<RpcAgentDefinitionsResult["agents"]>([]);
+	const [changingModel, setChangingModel] = useState(false);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const activity = subagentActivity(agent);
 	const ended = activity === "done" || activity === "failed" || activity === "stopped";
@@ -299,7 +311,23 @@ function AgentBar({
 	const revivable = agent.status === "parked" && !advisor && !disabled;
 	const pinned = pages?.some(page => page.agentId === agent.id && page.pinned) ?? false;
 	const progress = agent.progress;
-	const model = progress?.resolvedModel;
+	const model = selection?.model ?? progress?.resolvedModel;
+	const canChangeSelection = live && ready && !advisor && !disabled && !readOnly && !guest && !agent.parentSubagentId;
+
+	const changeSelection = async (field: "model" | "effort", value: string) => {
+		if (!canChangeSelection || !value || working) return;
+		setWorking(true);
+		try {
+			const response = await rpc.command({ type: "set_subagent_selection", subagentId: agent.id, field, value });
+			if (!response.success) throw new Error(response.error);
+			setSelection(response.data as { model: string; effort?: string });
+			await refresh();
+		} catch (cause) {
+			toast({ variant: "error", message: String(cause) });
+		} finally {
+			setWorking(false);
+		}
+	};
 
 	useEffect(() => {
 		if (!abortable) setConfirming(false);
@@ -376,7 +404,47 @@ function AgentBar({
 		<div aria-label={instruction} className="omp-composer-box omp-agent-bar overflow-hidden" role="group">
 			<div className="flex min-w-0 items-center gap-1.5 px-4 pb-1 pt-3 text-omp-md text-[var(--omp-dim)]">
 				<CornerDownRight aria-hidden className="shrink-0" size={14} />
-				<span className="min-w-0 truncate">{instruction}</span>
+				{(live || revivable) && !advisor && !disabled && !readOnly ? (
+					<form
+						className="flex min-w-0 flex-1 gap-2"
+						onSubmit={async event => {
+							event.preventDefault();
+							if (!message.trim() || working || !ready) return;
+							setWorking(true);
+							try {
+								const response = await rpc.command({
+									type: "steer_subagent",
+									subagentId: agent.id,
+									message: message.trim(),
+								});
+								if (!response.success) throw new Error(response.error);
+								setMessage("");
+							} catch (cause) {
+								toast({ variant: "error", message: String(cause) });
+							} finally {
+								setWorking(false);
+							}
+						}}
+					>
+						<input
+							className="min-w-0 flex-1 bg-transparent text-(--omp-text)"
+							disabled={working || !ready}
+							value={message}
+							onChange={event => setMessage(event.target.value)}
+							aria-label={t("parity.steer", { agent: agent.agent })}
+							placeholder={t("parity.steer", { agent: agent.agent })}
+						/>
+						<button
+							disabled={working || !ready || !message.trim()}
+							type="submit"
+							aria-label={t("input.send", { sendKey: "Enter" })}
+						>
+							↵
+						</button>
+					</form>
+				) : (
+					<span className="min-w-0 truncate">{instruction}</span>
+				)}
 			</div>
 			<div className="omp-composer-toolbar flex h-11 min-w-0 items-center gap-1 px-2 pb-2 pt-1">
 				<span className="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium text-[var(--omp-muted)]">
@@ -395,6 +463,30 @@ function AgentBar({
 					</span>
 				)}
 				<div className="ml-auto flex shrink-0 items-center gap-1">
+					{canChangeSelection && (
+						<button
+							type="button"
+							className="omp-pressable rounded-full border border-(--omp-border) px-2 py-1 text-omp-xs"
+							aria-expanded={changingModel}
+							onClick={async () => {
+								setChangingModel(!changingModel);
+								if (changingModel) return;
+								try {
+									const response = await rpc.getAgentDefinitions();
+									if (!response.success) throw new Error(response.error);
+									setModelKinds(
+										(response.data as RpcAgentDefinitionsResult).agents.filter(
+											kind => kind.effectiveResolved,
+										),
+									);
+								} catch (cause) {
+									toast({ variant: "error", message: String(cause) });
+								}
+							}}
+						>
+							{t("agents.page.modelControls")}
+						</button>
+					)}
 					{abortable && !confirming && (
 						<button
 							className="omp-pressable flex h-8 items-center gap-1.5 rounded-full border border-[var(--omp-border)] px-3 text-omp-sm font-medium text-[var(--omp-text)] hover:border-[color-mix(in_srgb,var(--omp-error)_40%,transparent)] hover:text-[var(--omp-error)] disabled:opacity-50"
@@ -452,6 +544,42 @@ function AgentBar({
 					</button>
 				</div>
 			</div>
+			{canChangeSelection && changingModel && (
+				<div className="flex flex-wrap gap-2 border-t border-(--omp-border-muted) px-4 py-2 text-omp-xs">
+					<select
+						aria-label={t("agents.page.modelKind")}
+						className="min-w-0 max-w-full rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
+						disabled={working || !modelKinds.length}
+						onChange={event => void changeSelection("model", event.target.value)}
+						value=""
+					>
+						<option value="" disabled>
+							{t("agents.page.modelKind")}
+						</option>
+						{modelKinds.map(kind => (
+							<option key={kind.name} value={kind.name}>
+								{kind.name} · {kind.effectiveResolved}
+							</option>
+						))}
+					</select>
+					<select
+						aria-label={t("input.thinking.failed")}
+						className="rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
+						disabled={working}
+						onChange={event => void changeSelection("effort", event.target.value)}
+						value={selection?.effort ?? ""}
+					>
+						<option value="" disabled>
+							{t("input.thinking.failed")}
+						</option>
+						{[...THINKING_LEVEL_VALUES.filter(level => level !== "inherit"), "auto"].map(level => (
+							<option key={level} value={level}>
+								{t(`input.thinking.name.${level}`)}
+							</option>
+						))}
+					</select>
+				</div>
+			)}
 			{menu && (
 				<ContextMenu items={menuItems} onClose={() => setMenu(null)} placement="above" x={menu.x} y={menu.y} />
 			)}

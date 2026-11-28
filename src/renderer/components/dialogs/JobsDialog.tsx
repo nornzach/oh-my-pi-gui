@@ -1,9 +1,9 @@
 import { CornerDownRight } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { RpcAsyncJobItem, RpcJobsResult, RpcJobTreeRow } from "../../../shared/rpc-types";
+import type { RpcAsyncJobItem, RpcJobOutput, RpcJobsResult, RpcJobTreeRow } from "../../../shared/rpc-types";
 import { AnsiText } from "../../lib/ansi";
 import { describeError } from "../../lib/errors";
-import { cx, formatClock, formatDuration } from "../../lib/format";
+import { cx, formatClock, formatDuration, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -19,6 +19,85 @@ const STATUS_VARIANT: Record<RpcAsyncJobItem["status"], JobStatusVariant> = {
 	failed: "error",
 	cancelled: "warning",
 };
+
+function JobOutput({ job }: { job: RpcAsyncJobItem }) {
+	const t = useT();
+	const rpc = useTabRpc();
+	const [open, setOpen] = useState(false);
+	const [streamId, setStreamId] = useState("");
+	const [output, setOutput] = useState<RpcJobOutput>();
+	const [error, setError] = useState<string>();
+	useEffect(() => {
+		if (!open) return;
+		let disposed = false;
+		let pending = false;
+		const refresh = async () => {
+			if (pending || document.visibilityState === "hidden") return;
+			pending = true;
+			try {
+				const response = await rpc.command({
+					type: "inspect_job_output",
+					jobId: job.id,
+					streamId: streamId || undefined,
+				});
+				if (!response.success) throw new Error(response.error);
+				if (!disposed) {
+					const data = response.data as RpcJobOutput;
+					if (streamId && !data.streams.some(stream => stream.id === streamId)) setStreamId("");
+					setOutput(data);
+					setError(undefined);
+				}
+			} catch (cause) {
+				if (!disposed) setError(describeError(cause));
+			} finally {
+				pending = false;
+			}
+		};
+		void refresh();
+		const poll = job.status === "running" ? window.setInterval(refresh, 2000) : undefined;
+		document.addEventListener("visibilitychange", refresh);
+		return () => {
+			disposed = true;
+			window.clearInterval(poll);
+			document.removeEventListener("visibilitychange", refresh);
+		};
+	}, [job.id, job.status, open, rpc, streamId]);
+	const text = output ? output.text : (job.errorPreview ?? job.resultPreview);
+	return (
+		<details className="mt-2 text-omp-sm" onToggle={event => setOpen(event.currentTarget.open)}>
+			<summary className="cursor-pointer">{t("jobs.output")}</summary>
+			{open && (
+				<>
+					{Boolean(output?.streams.length) && (
+						<select
+							className="max-w-full rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1 text-omp-xs"
+							value={streamId}
+							aria-label={t("jobs.output")}
+							onChange={event => {
+								setStreamId(event.target.value);
+								setOutput(current => current && { ...current, text: "", truncated: false });
+							}}
+						>
+							<option value="">{t("jobs.commandOutput")}</option>
+							{output?.streams.map(stream => (
+								<option key={stream.id} value={stream.id}>
+									{sanitizeToolText(
+										stream.kind === "file" ? stream.consumer : `${stream.producer} → ${stream.consumer}`,
+									)}
+								</option>
+							))}
+						</select>
+					)}
+					{error && <p role="alert">{error}</p>}
+					<pre className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`}>
+						<AnsiText text={(text ?? (output ? t("jobs.outputUnavailable") : "")).replace(/\t/g, "    ")} />
+					</pre>
+					{(output?.truncated ?? job.previewTruncated) && <p>{t("diffPanel.previewLimited")}</p>}
+				</>
+			)}
+		</details>
+	);
+}
 
 /**
  * Native /jobs: async background jobs owned by the session — running first,
@@ -127,14 +206,18 @@ export function JobsDialog() {
 				{job.label}
 			</div>
 			{job.widget ? <JobWidgetCard widget={job.widget} /> : null}
-			{(job.resultPreview || job.errorPreview) && (
-				<details className="mt-2 text-omp-sm">
-					<summary className="cursor-pointer">{t("jobs.result")}</summary>
-					<pre className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`}>
-						<AnsiText text={job.errorPreview ?? job.resultPreview ?? ""} />
-					</pre>
-					{job.previewTruncated && <p>{t("diffPanel.previewLimited")}</p>}
-				</details>
+			{job.type === "bash" ? (
+				<JobOutput job={job} />
+			) : (
+				(job.resultPreview || job.errorPreview) && (
+					<details className="mt-2 text-omp-sm">
+						<summary className="cursor-pointer">{t("jobs.result")}</summary>
+						<pre className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`}>
+							<AnsiText text={job.errorPreview ?? job.resultPreview ?? ""} />
+						</pre>
+						{job.previewTruncated && <p>{t("diffPanel.previewLimited")}</p>}
+					</details>
+				)
 			)}
 		</div>
 	);

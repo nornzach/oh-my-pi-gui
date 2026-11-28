@@ -57,6 +57,7 @@ function failure(error: string): RpcResponse {
 }
 
 interface MockRpc {
+	command?: Mock<() => Promise<RpcResponse>>;
 	getBranchMessages: Mock<() => Promise<RpcResponse>>;
 	branch: Mock<(entryId: string) => Promise<RpcResponse>>;
 	getState: Mock<() => Promise<RpcResponse>>;
@@ -300,6 +301,45 @@ describe("SessionTreeDialog", () => {
 		).toHaveLength(1);
 		const offBranch = nodeCards().find(card => card.getAttribute("data-tree-node") === "d");
 		expect(offBranch?.className).toContain("opacity-75");
+	});
+
+	it("can stop the selected branch summary while leaving the tree open", async () => {
+		const pending = Promise.withResolvers<RpcResponse>();
+		const rpc = installMockOmp({
+			getSessionTree: vi.fn(async () =>
+				success({
+					activeLeafId: "head",
+					tree: [
+						{ entryId: "earlier", parentId: null, role: "assistant", textPreview: "First reply" },
+						{
+							entryId: "head",
+							parentId: "earlier",
+							role: "assistant",
+							textPreview: "Current reply",
+							isLeaf: true,
+						},
+					],
+				}),
+			),
+			switchLeaf: vi.fn(() => pending.promise),
+			command: vi.fn(async () => {
+				pending.resolve(success({ cancelled: true, aborted: true }));
+				return success(undefined);
+			}),
+		});
+		seedSession("tree-summary-stop");
+		await mount(<SessionTreeDialog />);
+		const node = nodeCards().find(card => card.getAttribute("data-tree-node") === "earlier")!;
+		await pointer(node, "pointerdown", 100, 100);
+		await pointer(canvas(), "pointerup", 100, 100);
+		const form = queryAll("form")[0]!;
+		await dispatch(form, new Event("submit", { bubbles: true, cancelable: true }));
+		expect(rpc.switchLeaf).toHaveBeenCalledWith("earlier", { summarize: true, customInstructions: undefined });
+		const stop = queryAll("button").find(button => button.textContent?.trim() === "Stop")!;
+		await click(stop);
+		expect(rpc.command).toHaveBeenCalledWith({ type: "abort_branch_summary" });
+		expect(rpc.getState).not.toHaveBeenCalled();
+		expect(useUiStore.getState().sessionTreeOpen).toBe(true);
 	});
 
 	it("drags a node to a cosmetic offset that survives re-render", async () => {

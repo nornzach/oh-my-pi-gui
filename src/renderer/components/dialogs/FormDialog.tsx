@@ -1,7 +1,7 @@
 /**
  * The agent's `ask` form as one dialog. The sidecar parses the model's HTML and
  * sends structured sections, so nothing model-written is injected as markup.
- * Text rules (type, pattern, min/max) use the browser's own form validation.
+ * Text rules (type, pattern, min/max) provide advisory validation.
  */
 
 import { Check } from "lucide-react";
@@ -266,27 +266,31 @@ function TextFieldInput({
 	field: ExtensionFormTextField;
 	value: string;
 	error: string | undefined;
-	onChange: (value: string) => void;
+	onChange: (value: string, invalid: boolean) => void;
 }) {
 	const shared = {
 		autoComplete: "off",
 		error,
 		label: plainText(field.label),
-		maxLength: field.maxLength,
-		minLength: field.minLength,
 		placeholder: field.placeholder,
 		required: field.required,
 		value,
 	};
 	if (field.multiline) {
-		return <TextArea {...shared} onChange={event => onChange(event.target.value)} rows={field.rows} />;
+		return (
+			<TextArea
+				{...shared}
+				onChange={event => onChange(event.target.value, event.target.validity?.valid === false)}
+				rows={field.rows}
+			/>
+		);
 	}
 	return (
 		<Input
 			{...shared}
 			max={field.max}
 			min={field.min}
-			onChange={event => onChange(event.target.value)}
+			onChange={event => onChange(event.target.value, event.target.validity?.valid === false)}
 			pattern={field.pattern}
 			step={field.type === "number" || field.type === "range" ? "any" : undefined}
 			type={field.type === "range" ? "number" : field.type}
@@ -435,17 +439,12 @@ export function AskFormBody({
 		[safeSections],
 	);
 	const [drafts, setDrafts] = useState<FormFieldDraft[]>(() => readFormDraft(draftKey) ?? fields.map(initialDraft));
-	const [missing, setMissing] = useState<ReadonlySet<number>>(new Set());
+	const [warnings, setWarnings] = useState<Record<number, boolean>>({});
 
 	const update = (index: number, draft: FormFieldDraft) => {
 		const next = drafts.map((item, position) => (position === index ? draft : item));
 		setDrafts(next);
 		if (draftKey) writeFormDraft(draftKey, next);
-		setMissing(previous => {
-			const nextMissing = new Set(previous);
-			nextMissing.delete(index);
-			return nextMissing;
-		});
 	};
 
 	const cancel = () => {
@@ -455,11 +454,6 @@ export function AskFormBody({
 
 	const submit = () => {
 		if (!safeSections) return;
-		const blank = fields.flatMap((field, index) => (field.required && isBlank(field, drafts[index]) ? [index] : []));
-		if (blank.length > 0) {
-			setMissing(new Set(blank));
-			return;
-		}
 		if (draftKey) forgetFormDraft(draftKey);
 		onSubmit(formDataOf(fields, drafts));
 	};
@@ -468,13 +462,27 @@ export function AskFormBody({
 		const index = fields.indexOf(field);
 		const draft = drafts[index];
 		if (index < 0 || draft === undefined) return null;
-		const error = missing.has(index) ? t("extDialog.form.required") : undefined;
+		const wrongLength =
+			field.kind === "text" &&
+			typeof draft === "string" &&
+			draft !== "" &&
+			((field.minLength !== undefined && draft.length < field.minLength) ||
+				(field.maxLength !== undefined && draft.length > field.maxLength));
+		const error =
+			field.required && isBlank(field, draft)
+				? t("extDialog.form.required")
+				: warnings[index] || wrongLength
+					? t("extDialog.form.constraint")
+					: undefined;
 		if (field.kind === "text") {
 			return (
 				<TextFieldInput
 					error={error}
 					field={field}
-					onChange={value => update(index, value)}
+					onChange={(value, warning) => {
+						update(index, value);
+						setWarnings(current => ({ ...current, [index]: warning }));
+					}}
 					value={typeof draft === "string" ? draft : ""}
 				/>
 			);
@@ -492,6 +500,7 @@ export function AskFormBody({
 	return (
 		<form
 			className="space-y-5"
+			noValidate
 			onSubmit={event => {
 				event.preventDefault();
 				submit();

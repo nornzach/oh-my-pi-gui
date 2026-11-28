@@ -196,7 +196,7 @@ export async function editFromMessage(
 	}
 	// The bubble may sit in a split pane that is not the focused tab, so the
 	// branch, the composer fill, and the reload all address its own tab.
-	const response = await rpc.branch(await resolveMessageEntryId(message, rpc));
+	const response = await rpc.branch(await resolveMessageEntryId(message, rpc), true);
 	if (!response.success) throw new Error(response.error);
 	const data = response.data as { cancelled?: boolean; text?: string } | undefined;
 	if (data?.cancelled) return "cancelled";

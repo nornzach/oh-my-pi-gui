@@ -109,7 +109,7 @@ function FileLinkHarness({ content = "[report](docs/report.md)" }: { content?: s
 }
 
 describe("PanelContainer chat tab filter", () => {
-	it("renders the side questions and files tabs in a chat tab", async () => {
+	it("renders activity, side questions and files in a chat tab", async () => {
 		seedActiveTab("chat");
 		useUiStore.setState({ panelTab: "files", panelVisible: true });
 		await mount(<PanelContainer />);
@@ -117,8 +117,8 @@ describe("PanelContainer chat tab filter", () => {
 		const labels = drawerTabLabels();
 		expect(labels).toContain("Files");
 		expect(labels).toContain("Side questions");
-		// Agents, diff, shells, and browsing need tools; todo/plan/queue live in the center dock.
-		for (const agentOnly of ["Task activity", "Agents", "Changes", "Terminal", "Browser"]) {
+		expect(labels).toContain("Task activity");
+		for (const agentOnly of ["Agents", "Changes", "Terminal", "Browser"]) {
 			expect(labels).not.toContain(agentOnly);
 		}
 	});

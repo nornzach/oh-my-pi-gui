@@ -14,6 +14,9 @@ export interface ExtensionUiSnapshot {
 	pendingRequests: ExtensionUIRequest[];
 	statusWidgets: Record<string, string>;
 	widgetPanels: Record<string, string[]>;
+	widgetPlacement: Record<string, string>;
+	workingMessage?: string;
+	panels?: Partial<Record<"header" | "footer", string[]>>;
 	/** Typed answers of a pending form, kept with its request so switching between
 	 *  the modal and the inline card (or across tabs) never retypes them. */
 	formDrafts: Record<string, FormFieldDraft[]>;
@@ -33,6 +36,16 @@ export function applyExtensionUiRequest(
 	snapshot: ExtensionUiSnapshot,
 	request: ExtensionUIRequest,
 ): ExtensionUiSnapshot {
+	if (request.method === "setWorkingMessage") return { ...snapshot, workingMessage: request.message };
+	if (request.method === "customView" && snapshot.pendingRequests.some(item => item.id === request.id)) {
+		return {
+			...snapshot,
+			pendingRequests: snapshot.pendingRequests.map(item => (item.id === request.id ? request : item)),
+		};
+	}
+	if (request.method === "setPanel") {
+		return { ...snapshot, panels: { ...snapshot.panels, [request.position]: request.lines } };
+	}
 	if (request.method === "setStatus") {
 		const statusWidgets = { ...snapshot.statusWidgets };
 		if (request.statusText) statusWidgets[request.statusKey] = request.statusText;
@@ -43,7 +56,11 @@ export function applyExtensionUiRequest(
 		const widgetPanels = { ...snapshot.widgetPanels };
 		if (request.widgetLines && request.widgetLines.length > 0) widgetPanels[request.widgetKey] = request.widgetLines;
 		else delete widgetPanels[request.widgetKey];
-		return { ...snapshot, widgetPanels };
+		const widgetPlacement = { ...snapshot.widgetPlacement };
+		if (widgetPanels[request.widgetKey] && request.widgetPlacement)
+			widgetPlacement[request.widgetKey] = request.widgetPlacement;
+		else delete widgetPlacement[request.widgetKey];
+		return { ...snapshot, widgetPanels, widgetPlacement };
 	}
 	if (request.method === "cancel") {
 		const formDrafts = { ...snapshot.formDrafts };
@@ -62,6 +79,7 @@ export const createExtensionUiStore = () =>
 		pendingRequests: [],
 		statusWidgets: {},
 		widgetPanels: {},
+		widgetPlacement: {},
 		formDrafts: {},
 		pushRequest: request => set(state => applyExtensionUiRequest(state, request)),
 		removeRequest: id =>
@@ -95,7 +113,16 @@ export const createExtensionUiStore = () =>
 			}
 			set({ widgetPanels: next });
 		},
-		clearAll: () => set({ pendingRequests: [], statusWidgets: {}, widgetPanels: {}, formDrafts: {} }),
+		clearAll: () =>
+			set({
+				pendingRequests: [],
+				statusWidgets: {},
+				widgetPanels: {},
+				widgetPlacement: {},
+				formDrafts: {},
+				workingMessage: undefined,
+				panels: undefined,
+			}),
 	}));
 
 const defaultExtensionUiStore = createExtensionUiStore();

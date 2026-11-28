@@ -1,5 +1,5 @@
 import { FolderOpen } from "lucide-react";
-import { cx, resultDetails, resultText } from "../../lib/format";
+import { cx, resultDetails, resultText, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { GLOB_PREVIEW_PATHS, PREVIEW_SCROLL_MD } from "../../lib/preview";
 import { PathLink } from "./PathLink";
@@ -8,6 +8,7 @@ import type { ToolRendererProps } from "./ToolCard";
 const MAX_PATHS = GLOB_PREVIEW_PATHS;
 
 interface GlobToolDetails {
+	timedOut?: boolean;
 	fileCount?: number;
 	files?: string[];
 	truncated?: boolean;
@@ -16,9 +17,15 @@ interface GlobToolDetails {
 /** Glob: matched-path count + the path list. Prefers the structured
  * `details.files` — parsing text lines miscounts appended notices (timeouts,
  * truncation notes) as paths and offers them as file links. */
+export function globSummary(args: Record<string, unknown>): string {
+	return [args.path, args.pattern]
+		.flatMap(value => (typeof value === "string" && value ? [sanitizeToolText(value.split("\n", 1)[0])] : []))
+		.join(" · ");
+}
+
 export function GlobRenderer({ args, result, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
-	const pattern = typeof args.path === "string" ? args.path : typeof args.pattern === "string" ? args.pattern : "";
+	const pattern = globSummary(args);
 	const effective = isPartial ? partialResult : result;
 	const details = resultDetails(effective) as GlobToolDetails | undefined;
 	const listedPaths = Array.isArray(details?.files) ? details.files.map(String) : null;
@@ -43,6 +50,7 @@ export function GlobRenderer({ args, result, isPartial, partialResult }: ToolRen
 							? t("tools.glob.paths", { count: totalCount, plural: totalCount === 1 ? "" : "s" })
 							: t("tools.glob.paths", { count: paths.length, plural: paths.length === 1 ? "" : "s" })}
 					{details?.truncated === true ? " +" : ""}
+					{details?.timedOut && ` · ${t("tools.hub.timedOut")}`}
 				</span>
 			</div>
 			{paths.length > 0 && (

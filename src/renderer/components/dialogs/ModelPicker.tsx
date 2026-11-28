@@ -50,6 +50,7 @@ export function ModelPicker() {
 	// Live session usage: models whose window is smaller render with an
 	// over-context warning and compact-first on pick (TUI markOverContext parity).
 	const contextUsage = useSessionStore(state => state.contextUsage);
+	const collabGuest = useSessionStore(state => state.collab?.role === "guest");
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 
 	const [query, setQuery] = useState("");
@@ -265,7 +266,7 @@ export function ModelPicker() {
 			// live session usage compacts with the CURRENT model first, then
 			// switches. The row carries the over-context warning before the pick.
 			const target = availableModels.find(m => m.provider === provider && m.id === modelId);
-			const overContext = target !== undefined && isOverContext(target);
+			const overContext = !collabGuest && target !== undefined && isOverContext(target);
 			if (overContext) {
 				const compactRes = await tabRpc.compact();
 				if (!compactRes.success) {

@@ -15,6 +15,7 @@ import {
 import { createTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
+import { ExtensionActivity } from "../chat/dock/ExtensionActivity";
 import { InlineAskCard } from "../chat/InlineAskCard";
 import { ExtensionDialog } from "./ExtensionDialog";
 
@@ -78,6 +79,7 @@ async function mount(): Promise<void> {
 		root.render(
 			<I18nProvider>
 				<ExtensionDialog />
+				<ExtensionActivity />
 			</I18nProvider>,
 		);
 	});
@@ -341,12 +343,16 @@ describe("ExtensionDialog form", () => {
 		});
 	});
 
-	it("keeps the form open until a required choice is made", async () => {
+	it("warns about an unanswered required choice while still submitting the other answers", async () => {
 		await mount();
 		await showForm();
-		await submitForm();
-		expect(respondExtensionUi).not.toHaveBeenCalled();
 		expect(document.body.textContent).toContain("Required");
+		await submitForm();
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "form-1",
+			formData: { api_key: "prefilled" },
+		});
 	});
 });
 
@@ -414,7 +420,7 @@ describe("ExtensionDialog askDialog", () => {
 });
 
 describe("ExtensionDialog non-dialog mutations", () => {
-	it("hides transient extension status and renders widget ANSI without control codes", async () => {
+	it("shows status in the activity surface and renders widget ANSI without control codes", async () => {
 		await mount();
 		await act(async () => {
 			useExtensionUiStore.getState().pushRequest({
@@ -433,7 +439,7 @@ describe("ExtensionDialog non-dialog mutations", () => {
 			});
 		});
 
-		expect(document.body.textContent).not.toContain("ponytail");
+		expect(document.body.textContent).toContain("ponytail");
 		expect(document.body.textContent).toContain("PASS");
 		expect(document.body.textContent).not.toContain("[32m");
 	});

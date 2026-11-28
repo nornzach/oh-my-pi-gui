@@ -9,6 +9,7 @@
 import type { AgentMessage } from "../../shared/rpc-types";
 import type { ComposerStore } from "../stores/composer";
 import { sessionRuntime, sessionRuntimeStore } from "../stores/session-runtime-context";
+import type { SettingsStore } from "../stores/settings";
 import type { TabRpc } from "./tab-rpc";
 
 export type PredictionFeedback = "shown" | "accepted" | "dismissed";
@@ -25,6 +26,7 @@ export function runFinishedWithReply(messages: readonly AgentMessage[] | undefin
 
 /** Ask tab `tabId`'s sidecar for a prediction while its composer is empty. */
 export function requestComposerPrediction(tabId: string): void {
+	if (sessionRuntimeStore<SettingsStore>(tabId, "settings")?.getState().composerPredictions === false) return;
 	const composer = sessionRuntimeStore<ComposerStore>(tabId, "composer")?.getState();
 	// No runtime, or a draft (text or images) already under way: nothing to guess for.
 	if (composer?.draft.trim() !== "" || composer.images.length > 0) return;

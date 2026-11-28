@@ -40,6 +40,22 @@ function bashResult(text: string, details: Record<string, unknown> = {}) {
 }
 
 describe("BashRenderer", () => {
+	it.each([true, false])("shows the bounded execution journal only on demand (live=%s)", async live => {
+		const result = bashResult("", {
+			trace: { v: 1, history: [{ seq: 3, t_ns: 2e9, kind: "CmdExpanded", argv: ["printf", "trace-only-token"] }] },
+		});
+		await mount(
+			<BashRenderer
+				args={{ command: "demo" }}
+				result={live ? null : result}
+				isPartial={live}
+				partialResult={live ? result : undefined}
+			/>,
+		);
+		expect(container.textContent).not.toContain("trace-only-token");
+		await act(async () => container.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+		expect(container.textContent).toContain("printf trace-only-token");
+	});
 	it("renders SGR-colored output as styled spans instead of raw escapes", async () => {
 		await mount(
 			<BashRenderer

@@ -24,6 +24,17 @@ export type RpcCommand =
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort" }
+	| {
+			id?: string;
+			type:
+				| "abort_and_restore_queue"
+				| "abort_and_deliver_queue"
+				| "abort_branch_summary"
+				| "ensure_local_directory";
+	  }
+	| { id?: string; type: "sync_editor_draft"; sessionId: string; text: string }
+	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
+	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	| { id?: string; type: "abort_compaction" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "new_session"; parentSession?: string }
@@ -76,7 +87,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
-	| { id?: string; type: "branch"; entryId: string }
+	| { id?: string; type: "branch"; entryId: string; interrupt?: boolean }
 	| { id?: string; type: "fork" }
 	| { id?: string; type: "get_branch_messages" }
 	| { id?: string; type: "get_config_warnings" }
@@ -138,6 +149,7 @@ export type RpcCommand =
 	| { id?: string; type: "preview_share_session" }
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
+	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
 	| { id?: string; type: "set_session_pinned"; sessionId: string; pinned: boolean }
 	| { id?: string; type: "get_chat_config" }
 	| { id?: string; type: "set_chat_config"; config: Partial<RpcChatConfig> }
@@ -286,7 +298,13 @@ export type RpcCommand =
 	| { id?: string; type: "terminal_close"; terminalId: string }
 	| { id?: string; type: "terminal_list" }
 	| { id?: string; type: "terminal_snapshot"; terminalId: string }
-	| { id?: string; type: "terminal_configure"; interactiveCommands: boolean; agentTools?: boolean }
+	| {
+			id?: string;
+			type: "terminal_configure";
+			interactiveCommands: boolean;
+			agentTools?: boolean;
+			nativeCustom?: boolean;
+	  }
 	| { id?: string; type: "browser_host_start" }
 	| { id?: string; type: "browser_host_stop" }
 	| { id?: string; type: "debug"; params: RpcDebugParams }
@@ -517,6 +535,12 @@ export interface RpcJobTreeRow {
 }
 
 /** get_jobs result: running jobs first, then recent (TUI /jobs ordering). */
+export interface RpcJobOutput {
+	streams: { id: string; kind: "pipe" | "file"; producer: string; consumer: string }[];
+	text?: string;
+	truncated: boolean;
+}
+
 export interface RpcJobsResult {
 	jobs: RpcAsyncJobItem[];
 	/** This agent's and its subagents' jobs nested as TUI /jobs shows them, in display order (newer sidecars). */
@@ -1600,7 +1624,7 @@ export interface DiscoverProviderModelsParams {
 	apiKey?: string;
 	authHeader?: boolean;
 	headers?: Record<string, string>;
-	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
+	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter";
 	timeoutMs?: number;
 }
 
@@ -1798,6 +1822,12 @@ export type ExtensionUIRequest =
 	| {
 			type: "extension_ui_request";
 			id: string;
+			method: "customView";
+			rows: ({ kind: "text"; text: string } | { kind: "button"; id: string; text: string; disabled: boolean })[];
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
 			method: "select";
 			title: string;
 			options: string[];
@@ -1865,6 +1895,8 @@ export type ExtensionUIRequest =
 			notifyType?: "info" | "warning" | "error";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setStatus"; statusKey: string; statusText?: string }
+	| { type: "extension_ui_request"; id: string; method: "setWorkingMessage"; message?: string }
+	| { type: "extension_ui_request"; id: string; method: "setPanel"; position: "header" | "footer"; lines?: string[] }
 	| {
 			type: "extension_ui_request";
 			id: string;
@@ -1878,6 +1910,8 @@ export type ExtensionUIRequest =
 			type: "extension_ui_request";
 			id: string;
 			method: "set_editor_text";
+			operation?: "insert" | "replace";
+			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
 			prepend?: boolean;
@@ -1893,6 +1927,7 @@ export type ExtensionUIRequest =
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string };
 
 export type ExtensionUIResponse =
+	| { type: "extension_ui_response"; id: string; actionId: string }
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }
 	| { type: "extension_ui_response"; id: string; askDialog: ExtensionAskDialogResult }
@@ -2135,6 +2170,7 @@ export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "
  * sidebar's waiting-for-confirmation signal.
  */
 export const BLOCKING_UI_METHODS: Record<string, true> = {
+	customView: true,
 	select: true,
 	confirm: true,
 	askDialog: true,
@@ -2502,6 +2538,7 @@ export interface ModelRoleMetadataResult {
 // ============================================================================
 
 export interface SessionStats {
+	localDirectory?: string;
 	/** Entire journal, including pre-compaction history and sibling branches. */
 	history?: {
 		input: number;
@@ -2752,7 +2789,7 @@ export type AgentSessionEvent =
 			errorId?: number;
 	  }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string; recoveredErrors?: unknown[] }
-	| { type: "retry_fallback_applied"; from: string; to: string; role: string }
+	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }
 	// Payload-free: re-read with get_config_warnings / get_advisor_status.

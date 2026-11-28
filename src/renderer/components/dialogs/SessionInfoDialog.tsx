@@ -7,6 +7,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * forwarded "/session info" text command.
  */
 
+import { Copy, FolderOpen } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { SessionStats } from "../../../shared/rpc-types";
 import { contextUsageView } from "../../lib/context-usage";
@@ -14,9 +15,11 @@ import { describeError } from "../../lib/errors";
 import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { promptCacheRows } from "../../lib/prompt-cache";
+import { accessLocalDirectory } from "../../lib/session-directory";
 import { useSessionStore } from "../../stores/session";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { AsyncSection, Modal, ProgressBar } from "../common";
+import { AsyncSection, Button, Modal, ProgressBar } from "../common";
 
 interface Row {
 	label: string;
@@ -92,6 +95,14 @@ export function SessionInfoDialog() {
 	}, [open, reload]);
 
 	const contextView = stats?.contextUsage ? contextUsageView(stats.contextUsage) : null;
+	const handleArtifactFolder = async (action: "open" | "copy") => {
+		try {
+			await accessLocalDirectory(action, tabRpc);
+			if (action === "copy") toast({ variant: "success", message: t("copySelector.copied") });
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
+		}
+	};
 	const cacheRows: Row[] = stats?.promptCache ? promptCacheRows(stats.promptCache, t) : [];
 	if (cacheWarming) {
 		const status = t(`sessionInfo.cache.warming.${cacheWarming.outcome ?? "active"}`);
@@ -127,6 +138,34 @@ export function SessionInfoDialog() {
 							/>
 						)}
 						<p className="text-omp-xs text-(--omp-dim)">{t("sessionInfo.scope")}</p>
+						{stats.localDirectory && (
+							<section>
+								<h3 className="mb-1 text-omp-xxs font-semibold text-(--omp-dim)">
+									{t("parity.sessionFolder")}
+								</h3>
+								<div className="flex items-center gap-2 rounded-md border border-(--omp-border-muted) px-2.5 py-1.5">
+									<code className="min-w-0 flex-1 truncate text-omp-sm" title={stats.localDirectory}>
+										{stats.localDirectory}
+									</code>
+									<Button
+										size="sm"
+										variant="ghost"
+										aria-label={t("parity.directory")}
+										title={t("parity.directory")}
+										icon={<FolderOpen size={14} />}
+										onClick={() => void handleArtifactFolder("open")}
+									/>
+									<Button
+										size="sm"
+										variant="ghost"
+										aria-label={t("parity.copyFolder")}
+										title={t("parity.copyFolder")}
+										icon={<Copy size={14} />}
+										onClick={() => void handleArtifactFolder("copy")}
+									/>
+								</div>
+							</section>
+						)}
 						<Section
 							title={t("sessionInfo.section.session")}
 							rows={[

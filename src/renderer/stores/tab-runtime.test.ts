@@ -10,6 +10,7 @@ import {
 	withSessionRuntime,
 } from "./session-runtime-context";
 import { createTabRuntime, replaceTabRuntime } from "./tab-runtime";
+import { pushTabExtensionUiRequest } from "./tabs";
 import type { ToolsStore } from "./tools";
 
 beforeAll(() => {
@@ -84,6 +85,53 @@ describe("tab session runtimes", () => {
 			args: { path: "/b" },
 			result: { content: [{ type: "text", text: "result B" }] },
 		});
+	});
+
+	it("applies a background extension edit to its own draft and rejects edits from the previous session", async () => {
+		vi.useFakeTimers();
+		const events = new EventTarget();
+		const dispatch = vi.stubGlobal("window", Object.assign(events, { omp: window.omp }));
+		try {
+			const rpc = vi.spyOn(window.omp.rpc, "commandForTab").mockClear();
+			createTabRuntime("tab-a");
+			createTabRuntime("tab-b");
+			const background = sessionRuntimeStore<ComposerStore>("tab-a", "composer")!;
+			const foreground = sessionRuntimeStore<ComposerStore>("tab-b", "composer")!;
+			sessionRuntimeStore<SessionStore>("tab-a", "session")!.setState({ sessionId: "session-a", status: "ready" });
+			sessionRuntimeStore<SessionStore>("tab-b", "session")!.setState({ sessionId: "session-b", status: "ready" });
+			background.getState().setDraft("draft A");
+			foreground.getState().setDraft("draft B");
+			setFocusedSessionRuntime("tab-b");
+
+			pushTabExtensionUiRequest("tab-a", {
+				type: "extension_ui_request",
+				id: "valid",
+				method: "set_editor_text",
+				operation: "insert",
+				sessionId: "session-a",
+				text: " + extension",
+			});
+			pushTabExtensionUiRequest("tab-a", {
+				type: "extension_ui_request",
+				id: "stale",
+				method: "set_editor_text",
+				operation: "replace",
+				sessionId: "previous-session",
+				text: "",
+			});
+			await vi.runOnlyPendingTimersAsync();
+
+			expect(useComposerStore.getState().draft).toBe("draft B");
+			setFocusedSessionRuntime("tab-a");
+			expect(useComposerStore.getState().draft).toBe("draft A + extension");
+			expect(rpc.mock.calls.filter(([, command]) => command.type === "sync_editor_draft")).toEqual([
+				["tab-b", { type: "sync_editor_draft", sessionId: "session-b", text: "draft B" }, undefined],
+				["tab-a", { type: "sync_editor_draft", sessionId: "session-a", text: "draft A + extension" }, undefined],
+			]);
+		} finally {
+			dispatch.unstubAllGlobals();
+			vi.useRealTimers();
+		}
 	});
 });
 

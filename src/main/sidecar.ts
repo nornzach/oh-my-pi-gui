@@ -760,7 +760,7 @@ export class SidecarManager extends EventEmitter {
 	/** Fork-only terminal wiring, sent once the fork surface is certain. */
 	#configureTerminal(): void {
 		void this.#rpcClient
-			?.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true })
+			?.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true, nativeCustom: true })
 			.catch(() => {});
 	}
 
