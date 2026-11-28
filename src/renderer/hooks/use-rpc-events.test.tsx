@@ -31,6 +31,7 @@ import { I18nProvider, translate } from "../lib/i18n";
 import type { ComposerStore } from "../stores/composer";
 import { type MessagesStore, useMessagesStore } from "../stores/messages";
 import { type ModelStore, useModelStore } from "../stores/model";
+import { useRuntimeCapabilitiesStore } from "../stores/runtime-capabilities";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import { sessionRuntime, sessionRuntimeStore, setFocusedSessionRuntime } from "../stores/session-runtime-context";
 import { useSettingsStore } from "../stores/settings";
@@ -1453,6 +1454,34 @@ describe("desktop notifications", () => {
 		seedLiveTab();
 		standInFocus(false);
 		useUiStore.setState({ notifications: false, notificationsWhenFocused: true });
+		await mount(<RpcEventsProbe />);
+
+		await act(async () => {
+			emitTabBatch(settledTurn, "t0");
+		});
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("uses the GUI-side default on an official omp and skips the fork-only get_settings read", async () => {
+		const { emitTabBatch, notify, commandForTab } = installTabRoutedMockOmp();
+		seedLiveTab();
+		standInFocus(false);
+		useRuntimeCapabilitiesStore.getState().setForTab("t0", { forkExt: false });
+		await mount(<RpcEventsProbe />);
+
+		await act(async () => {
+			emitTabBatch(settledTurn, "t0");
+		});
+		expect(notify).toHaveBeenCalledWith("Oh My Pi", "Complete");
+		const settingsReads = commandForTab.mock.calls.filter(([, command]) => command.type === "get_settings");
+		expect(settingsReads).toEqual([]);
+	});
+
+	it("still stays quiet for a focused window on an official omp", async () => {
+		const { emitTabBatch, notify } = installTabRoutedMockOmp();
+		seedLiveTab();
+		standInFocus(true);
+		useRuntimeCapabilitiesStore.getState().setForTab("t0", { forkExt: false });
 		await mount(<RpcEventsProbe />);
 
 		await act(async () => {

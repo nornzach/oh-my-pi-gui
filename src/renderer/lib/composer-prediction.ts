@@ -8,6 +8,7 @@
 
 import type { AgentMessage } from "../../shared/rpc-types";
 import type { ComposerStore } from "../stores/composer";
+import { tabForkExt } from "../stores/runtime-capabilities";
 import { sessionRuntime, sessionRuntimeStore } from "../stores/session-runtime-context";
 import type { SettingsStore } from "../stores/settings";
 import type { TabRpc } from "./tab-rpc";
@@ -26,6 +27,9 @@ export function runFinishedWithReply(messages: readonly AgentMessage[] | undefin
 
 /** Ask tab `tabId`'s sidecar for a prediction while its composer is empty. */
 export function requestComposerPrediction(tabId: string): void {
+	// The prediction engine is fork-only (composer_prediction_request); an
+	// official omp has no prediction surface, so the indicator never loads.
+	if (!tabForkExt(tabId)) return;
 	if (sessionRuntimeStore<SettingsStore>(tabId, "settings")?.getState().composerPredictions === false) return;
 	const composer = sessionRuntimeStore<ComposerStore>(tabId, "composer")?.getState();
 	// No runtime, or a draft (text or images) already under way: nothing to guess for.
@@ -49,9 +53,12 @@ export function retireComposerPrediction(tabId: string): void {
 	// A request still out (skipped or not yet answered) is cancelled as well, so it stops billing.
 	if (!shown && !awaiting.delete(tabId)) return;
 	if (shown) composer?.setPredictions([]);
-	sessionRuntime(tabId)
-		?.command({ type: "composer_prediction_feedback", action: "dismissed" })
-		.catch(() => {});
+	// Feedback is fork-only; on an official omp no prediction was ever shown.
+	if (tabForkExt(tabId)) {
+		sessionRuntime(tabId)
+			?.command({ type: "composer_prediction_feedback", action: "dismissed" })
+			.catch(() => {});
+	}
 }
 
 /** Report how the user treated the prediction; `dismissed` also aborts a request still running. */

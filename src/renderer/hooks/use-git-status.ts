@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { RpcGitStatus } from "../../shared/rpc-types";
 import { acceptsActiveTabEvents, onActiveTabRouteSettled } from "../lib/tab-routing";
+import { tabForkExt } from "../stores/runtime-capabilities";
 import { useSessionStore } from "../stores/session";
 import { useTabsStore } from "../stores/tabs";
 
@@ -24,6 +25,12 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 		let cancelled = false;
 		const refresh = async () => {
 			if (!acceptsActiveTabEvents()) return;
+			// get_git_status is fork-only; an official omp has no git surface —
+			// hide the footer segment instead of polling an unknown command.
+			if (!tabForkExt(useTabsStore.getState().activeTabId)) {
+				if (!cancelled) setStatus(null);
+				return;
+			}
 			const requestTabId = useTabsStore.getState().activeTabId;
 			try {
 				const response = await window.omp.rpc.getGitStatus();

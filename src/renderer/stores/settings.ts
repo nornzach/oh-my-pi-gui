@@ -1,7 +1,13 @@
 import { createStore } from "zustand/vanilla";
 import type { RpcSessionState, SettingProvenance } from "../../shared/rpc-types";
 import { translate } from "../lib/i18n";
-import { activeTabCommand, createScopedStoreHook, type TabCommand } from "./session-runtime-context";
+import { tabForkExt } from "./runtime-capabilities";
+import {
+	activeTabCommand,
+	createScopedStoreHook,
+	focusedSessionRuntime,
+	type TabCommand,
+} from "./session-runtime-context";
 import { toast } from "./toast";
 
 export type ApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
@@ -222,8 +228,12 @@ export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 					autoCompaction: state.autoCompactionEnabled,
 					autoRetry: state.autoRetryEnabled,
 				});
-				void syncApproval();
-				void syncDisplay();
+				// The approval/display re-read is fork-only (get_settings); an
+				// official omp skips it and keeps the get_state-derived values.
+				if (tabForkExt(focusedSessionRuntime()?.tabId ?? null)) {
+					void syncApproval();
+					void syncDisplay();
+				}
 			},
 			setApprovalMode: async mode => {
 				const version = ++approvalSyncVersion;

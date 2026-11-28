@@ -308,7 +308,6 @@ app.whenReady().then(() => {
 		pref: ompRuntimePref,
 		bundledPath: bundledOmp,
 		envOverride: process.env.OMP_BUNDLED_OMP,
-		resourcesPath: process.resourcesPath,
 	});
 	const sourceCli = resolveSourceCli();
 	// Finder-launched omp has no terminal, and a sidecar that dies before

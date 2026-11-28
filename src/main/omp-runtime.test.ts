@@ -102,7 +102,6 @@ describe("resolveOmpRuntime", () => {
 			pref: { mode: "external", path: join(dir, "external-omp") },
 			bundledPath: bundled,
 			envOverride: envPath,
-			resourcesPath: undefined,
 		});
 		expect(res).toEqual({ kind: "bundled", path: envPath });
 	});
@@ -112,7 +111,6 @@ describe("resolveOmpRuntime", () => {
 			pref: DEFAULT_OMP_RUNTIME,
 			bundledPath: bundled,
 			envOverride: "/missing/omp",
-			resourcesPath: undefined,
 		});
 		expect(res).toEqual({ kind: "bundled", path: bundled });
 	});
@@ -122,7 +120,6 @@ describe("resolveOmpRuntime", () => {
 			pref: { mode: "external", path: "/missing/omp" },
 			bundledPath: bundled,
 			envOverride: undefined,
-			resourcesPath: undefined,
 		});
 		expect(res.kind).toBe("external");
 		expect(res.path).toBeNull();
@@ -138,7 +135,6 @@ describe("resolveOmpRuntime", () => {
 			pref: { mode: "external", path: external },
 			bundledPath: bundled,
 			envOverride: undefined,
-			resourcesPath: undefined,
 		});
 		expect(res).toEqual({ kind: "external", path: external });
 	});
@@ -148,7 +144,6 @@ describe("resolveOmpRuntime", () => {
 			pref: undefined,
 			bundledPath: bundled,
 			envOverride: undefined,
-			resourcesPath: undefined,
 		});
 		expect(res).toEqual({ kind: "bundled", path: bundled });
 	});

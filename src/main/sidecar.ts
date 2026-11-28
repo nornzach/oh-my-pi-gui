@@ -473,7 +473,8 @@ export class SidecarManager extends EventEmitter {
 		// Falls back to the installed binary when no workspace source exists.
 		const command = sourceCli ? resolveBunExe() : binaryPath;
 		const spawnArgs = sourceCli ? [sourceCli, ...args] : args;
-		console.log(`[sidecar] spawning ${sourceCli ? "source" : "bundled"} omp (${args.length} args, cwd: ${cwd})`);
+		const spawnKind = sourceCli ? "source" : runtime === "external" ? "external" : "bundled";
+		console.log(`[sidecar] spawning ${spawnKind} omp (${args.length} args, cwd: ${cwd})`);
 
 		let child: ChildProcess;
 		try {

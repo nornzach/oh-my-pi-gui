@@ -50,10 +50,11 @@ import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
 import { usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
-import { useRuntimeCapabilitiesStore } from "../stores/runtime-capabilities";
+import { tabForkExt, useRuntimeCapabilitiesStore } from "../stores/runtime-capabilities";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import {
 	activeTabCommand,
+	focusedSessionRuntime,
 	sessionRuntime,
 	sessionRuntimeStore,
 	type TabCommand,
@@ -153,6 +154,12 @@ async function maybeNotify(
 		if (!ui.notifications) return;
 		const focused = typeof document.hasFocus === "function" && document.hasFocus();
 		if (focused && !ui.notificationsWhenFocused) return;
+		// The live setting read is fork-only (get_settings); an official omp
+		// has no agent notify setting, so its GUI-side default applies.
+		if (!tabForkExt(focusedSessionRuntime()?.tabId ?? null)) {
+			if (NOTIFY_DEFAULTS[kind] !== "off") window.omp.system.notify(title, body);
+			return;
+		}
 		const key = `${kind}.notify`;
 		const res = await command({ type: "get_settings", paths: [key] });
 		const values = res.success ? (res.data as { values?: Record<string, unknown> } | undefined)?.values : undefined;
@@ -779,14 +786,18 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 									useSessionStore.setState({ awaitingModelSince: Date.now() });
 								}
 								if (!wire.isStreaming) useMessagesStore.getState().clearStreaming();
-								await Promise.allSettled([
-									syncGoal("", activeTabCommand, () => true),
-									syncLoopMode("", activeTabCommand, () => true),
-									syncVibeMode("", activeTabCommand, () => true),
-									useQueueStore.getState().refresh(),
-									useSettingsStore.getState().syncDisplaySettings(),
-									useSettingsStore.getState().syncApproval(),
-								]);
+								// Goal/loop/vibe, queue and settings syncs are fork-only; an
+								// official omp skips them and the indicators stay unloaded.
+								if (tabForkExt(statusTabId)) {
+									await Promise.allSettled([
+										syncGoal("", activeTabCommand, () => true),
+										syncLoopMode("", activeTabCommand, () => true),
+										syncVibeMode("", activeTabCommand, () => true),
+										useQueueStore.getState().refresh(),
+										useSettingsStore.getState().syncDisplaySettings(),
+										useSettingsStore.getState().syncApproval(),
+									]);
+								}
 							}
 							void command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
 						}

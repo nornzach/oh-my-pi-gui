@@ -12,6 +12,7 @@ import type {
 import { type MessagesStore, mergeFetchedTranscript, useMessagesStore } from "../stores/messages";
 import { type ModelStore, useModelStore } from "../stores/model";
 import { type QueueStore, useQueueStore } from "../stores/queue";
+import { tabForkExt } from "../stores/runtime-capabilities";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import {
 	activeTabCommand,
@@ -142,6 +143,9 @@ async function refreshSidecarSnapshot(
 	apply: (data: unknown) => Partial<SessionStore>,
 ): Promise<void> {
 	if (!tabId) return;
+	// Both snapshot commands are fork-only; an official omp would answer
+	// `Unknown command` — skip the fetch and leave the indicator unloaded.
+	if (!tabForkExt(tabId)) return;
 	const runtime = isTabClosed(tabId) ? sessionRuntime(tabId) : ensureTabRuntime(tabId);
 	if (!runtime) return;
 	try {
@@ -203,6 +207,8 @@ type HydrationGuard = () => boolean;
 
 /** Fetch the live goal state (get_goal) into the session store; clears when no goal is active. */
 export async function syncGoal(tabId: string, command: TabCommand, isCurrent: HydrationGuard): Promise<void> {
+	// get_goal is fork-only; an official omp has no goal surface to mirror.
+	if (!tabForkExt(tabId)) return;
 	const before = withSessionRuntime(tabId, () => useSessionStore.getState());
 	try {
 		const res = await command({ type: "get_goal" });
@@ -233,6 +239,8 @@ export async function syncGoal(tabId: string, command: TabCommand, isCurrent: Hy
 
 /** Fetch the live loop-mode state (get_loop_mode) into the session store; null on failure. */
 export async function syncLoopMode(tabId: string, command: TabCommand, isCurrent: HydrationGuard): Promise<void> {
+	// get_loop_mode is fork-only; an official omp has no loop mode to mirror.
+	if (!tabForkExt(tabId)) return;
 	const before = withSessionRuntime(tabId, () => useSessionStore.getState().loopMode);
 	try {
 		const res = await command({ type: "get_loop_mode" });
@@ -249,6 +257,8 @@ export async function syncLoopMode(tabId: string, command: TabCommand, isCurrent
 
 /** Fetch the live vibe-mode state (get_vibe_mode) into the session store; no event exists. */
 export async function syncVibeMode(tabId: string, command: TabCommand, isCurrent: HydrationGuard): Promise<void> {
+	// get_vibe_mode is fork-only; an official omp has no vibe mode to mirror.
+	if (!tabForkExt(tabId)) return;
 	try {
 		const res = await command({ type: "get_vibe_mode" });
 		if (!isCurrent() || !res.success) return;
@@ -407,14 +417,20 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 		refreshAdvisorStatus(tabId),
 		// Queue snapshot: queue_update frames keep it fresh afterwards;
 		// get_queue is only the hydrate fallback (boot/reconnect/session
-		// switch all land here). refresh() swallows its own failures.
-		queue?.refresh(),
-		// Project-scoped agent settings can differ between tab workspaces. The
-		// settings store is per-tab (each runtime owns one bound to its own
-		// command channel), so re-read this tab's sidecar on every hydrate; both
-		// methods already reject stale out-of-order replies.
-		settings?.syncDisplaySettings(),
-		settings?.syncApproval(),
+		// switch all land here). refresh() swallows its own failures. The
+		// queue and the settings syncs are fork-only — an official omp skips
+		// them and the indicators stay unloaded instead of erroring.
+		...(tabForkExt(tabId)
+			? [
+					queue?.refresh(),
+					// Project-scoped agent settings can differ between tab workspaces.
+					// The settings store is per-tab (each runtime owns one bound to its
+					// own command channel), so re-read this tab's sidecar on every
+					// hydrate; both methods already reject stale out-of-order replies.
+					settings?.syncDisplaySettings(),
+					settings?.syncApproval(),
+				]
+			: []),
 	]);
 	const [stateResult, messagesResult] = await coreResult;
 	if (!isCurrent()) return;

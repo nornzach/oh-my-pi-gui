@@ -32,6 +32,7 @@ import { cx, formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { branchSessionFromEntry } from "../../lib/messages";
+import { tabForkExt } from "../../stores/runtime-capabilities";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useTabsStore } from "../../stores/tabs";
@@ -89,8 +90,10 @@ const CULL_MARGIN = 160;
 const clampZoom = (k: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, k));
 
 /** Load the richest tree model available: get_session_tree if the sidecar has it, else the flat lineage. */
-async function loadSessionTreeModel(rpc: TabRpc): Promise<SessionTreeModel> {
-	if (typeof rpc.getSessionTree === "function") {
+async function loadSessionTreeModel(rpc: TabRpc, tabId: string | null): Promise<SessionTreeModel> {
+	// get_session_tree is fork-only; an official omp goes straight to the
+	// flat branch-messages lineage instead of firing an unknown command.
+	if (tabForkExt(tabId) && typeof rpc.getSessionTree === "function") {
 		try {
 			const response = await rpc.getSessionTree();
 			if (response.success) {
@@ -219,7 +222,7 @@ export function SessionTreeDialog() {
 		setOffsets(dragOffsetsBySession.get(sessionKey) ?? {});
 		needsInitialViewRef.current = true;
 		let cancelled = false;
-		loadSessionTreeModel(tabRpc)
+		loadSessionTreeModel(tabRpc, tabId)
 			.then(result => {
 				if (!cancelled) setModel(result);
 			})

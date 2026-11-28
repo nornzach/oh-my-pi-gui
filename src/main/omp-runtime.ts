@@ -82,8 +82,6 @@ export interface ResolveOmpRuntimeArgs {
 	bundledPath: string | null;
 	/** `process.env.OMP_BUNDLED_OMP`, the pre-existing explicit dev override. */
 	envOverride: string | undefined;
-	/** `process.resourcesPath` for packaged path lookup context. */
-	resourcesPath: string | undefined;
 }
 
 /**
