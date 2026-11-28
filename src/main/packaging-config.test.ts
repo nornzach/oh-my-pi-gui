@@ -14,8 +14,10 @@ import { parse } from "yaml";
 
 interface BuilderConfig {
 	afterPack?: string;
+	extends?: string;
 	extraResources?: { from: string; to: string }[];
 	protocols?: { name: string; schemes?: string[] }[];
+	publish?: unknown;
 	mac?: {
 		extendInfo?: Record<string, unknown>;
 		hardenedRuntime?: boolean;
@@ -37,6 +39,33 @@ const PRIVACY_KEYS = [
 	"NSBluetoothPeripheralUsageDescription",
 ];
 
+/**
+ * electron-builder merges a config's `extends` by spreading top-level keys — a
+ * child key (like `extraResources` or `publish`) replaces the parent's
+ * wholesale, while the mac/dmg/win/linux/nsis/directories sections shallow-merge
+ * (app-builder-lib `doMergeConfigs`). Mirror it so the guards below assert the
+ * config that actually builds, not the unmerged overlay.
+ */
+function resolveExtends(file: string, config: BuilderConfig): BuilderConfig {
+	const parent = config.extends;
+	if (!parent) return config;
+	const parentConfig = parse(fs.readFileSync(path.resolve(PACKAGE_ROOT, parent), "utf8")) as BuilderConfig;
+	const merged: Record<string, unknown> = { ...parentConfig, ...config };
+	for (const key of ["mac", "dmg", "win", "linux", "nsis", "portable", "deb", "rpm", "directories"]) {
+		const parentSection = parentConfig[key as keyof BuilderConfig];
+		const childSection = config[key as keyof BuilderConfig];
+		if (
+			parentSection != null &&
+			childSection != null &&
+			typeof parentSection === "object" &&
+			typeof childSection === "object"
+		) {
+			merged[key] = { ...parentSection, ...childSection };
+		}
+	}
+	return merged as BuilderConfig;
+}
+
 function macConfigs(): { file: string; config: BuilderConfig }[] {
 	// .trial.yml configs are gitignored personal overrides — see .gitignore.
 	// They exist on some checkouts and not others, so they can't be part of
@@ -46,7 +75,7 @@ function macConfigs(): { file: string; config: BuilderConfig }[] {
 		.filter(name => /^electron-builder.*\.yml$/.test(name) && !name.endsWith(".trial.yml"))
 		.map(file => ({
 			file,
-			config: parse(fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8")) as BuilderConfig,
+			config: resolveExtends(file, parse(fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8")) as BuilderConfig),
 		}))
 		.filter(entry => entry.config.mac);
 }
@@ -62,7 +91,9 @@ describe("mac bundle configs", () => {
 				.map(entry => entry.file)
 				.sort()
 				.join(","),
-		).toBe("electron-builder.x64.yml,electron-builder.yml");
+		).toBe(
+			"electron-builder.nocore.x64.yml,electron-builder.nocore.yml,electron-builder.x64.yml,electron-builder.yml",
+		);
 	});
 
 	it("registers the omp:// scheme that src/main/deep-link.ts handles", () => {
@@ -161,6 +192,98 @@ describe("Windows package config", () => {
 			{ target: "nsis", arch: ["x64"] },
 			{ target: "portable", arch: ["x64"] },
 		]);
+	});
+});
+
+describe("external-runtime (no-core) package configs", () => {
+	const NOCORE_FILES = [
+		{ file: "electron-builder.nocore.yml", parent: "electron-builder.yml" },
+		{ file: "electron-builder.nocore.x64.yml", parent: "electron-builder.x64.yml" },
+		{ file: "electron-builder.nocore.win.yml", parent: "electron-builder.win.yml" },
+	];
+	const MARKER = "external-runtime.marker.json";
+
+	it("ships a marker instead of a sidecar, and publishes no update feed", () => {
+		for (const { file, parent } of NOCORE_FILES) {
+			const raw = parse(fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8")) as BuilderConfig;
+			expect(raw.extends, `${file} must extend its platform config`).toBe(`./${parent}`);
+			expect(raw.extraResources, `${file} must replace extraResources wholesale`).toEqual([
+				{ from: `resources/${MARKER}`, to: MARKER },
+			]);
+			expect(raw.publish, `${file} must not publish an updater feed`).toBeNull();
+		}
+	});
+
+	it("does not leak the bundled sidecar back into a no-core package", () => {
+		for (const { file } of NOCORE_FILES) {
+			const config = resolveExtends(
+				file,
+				parse(fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8")) as BuilderConfig,
+			);
+			expect(
+				(config.extraResources ?? []).map(entry => entry.from),
+				file,
+			).toEqual([`resources/${MARKER}`]);
+		}
+	});
+
+	it("keeps the bundled configs shipping their sidecar", () => {
+		const pairs = [
+			["electron-builder.yml", "resources/omp"],
+			["electron-builder.x64.yml", "resources/omp.x64"],
+			["electron-builder.win.yml", "resources/omp.exe"],
+		] as const;
+		for (const [file, from] of pairs) {
+			const config = parse(fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8")) as BuilderConfig;
+			expect(
+				(config.extraResources ?? []).map(entry => entry.from),
+				file,
+			).toContain(from);
+		}
+	});
+
+	it("fails the build if a no-core package regains a bundled sidecar", async () => {
+		const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-nocore-"));
+		const hookPath = resolveExtends(
+			"electron-builder.nocore.yml",
+			parse(fs.readFileSync(path.join(PACKAGE_ROOT, "electron-builder.nocore.yml"), "utf8")) as BuilderConfig,
+		).afterPack as string;
+		const afterPack = require(path.resolve(PACKAGE_ROOT, hookPath)).afterPack as AfterPackHook;
+		try {
+			await fs.promises.mkdir(path.join(directory, "resources"), { recursive: true });
+			await fs.promises.writeFile(path.join(directory, "resources", MARKER), "{}");
+			await fs.promises.writeFile(path.join(directory, "resources", "omp"), "sidecar");
+			await expect(afterPack({ electronPlatformName: "linux", appOutDir: directory })).rejects.toThrow(
+				/must not bundle a sidecar/,
+			);
+		} finally {
+			await fs.promises.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("locates the darwin sidecar under omp.app/Contents/Resources, not the appOutDir root", async () => {
+		const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-nocore-mac-"));
+		const hookPath = resolveExtends(
+			"electron-builder.nocore.yml",
+			parse(fs.readFileSync(path.join(PACKAGE_ROOT, "electron-builder.nocore.yml"), "utf8")) as BuilderConfig,
+		).afterPack as string;
+		const afterPack = require(path.resolve(PACKAGE_ROOT, hookPath)).afterPack as AfterPackHook;
+		try {
+			const contentsDir = path.join(directory, "omp.app", "Contents");
+			const resourcesDir = path.join(contentsDir, "Resources");
+			await fs.promises.mkdir(resourcesDir, { recursive: true });
+			await fs.promises.writeFile(path.join(resourcesDir, MARKER), "{}");
+			await fs.promises.writeFile(path.join(resourcesDir, "omp"), "sidecar");
+			await savePlistFile(path.join(contentsDir, "Info.plist"), {
+				CFBundleIdentifier: "sh.omp.gui",
+				NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true },
+			});
+			await expect(afterPack({ electronPlatformName: "darwin", appOutDir: directory })).rejects.toThrow(
+				/must not bundle a sidecar/,
+			);
+		} finally {
+			await fs.promises.rm(directory, { recursive: true, force: true });
+		}
 	});
 });
 

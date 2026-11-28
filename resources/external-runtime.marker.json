@@ -1,0 +1,6 @@
+{
+	"schema": 1,
+	"variant": "no-core",
+	"bundled": false,
+	"defaultRuntime": "external"
+}

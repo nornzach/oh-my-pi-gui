@@ -1,0 +1,16 @@
+# External-runtime ("no-core") package: the app ships with NO bundled omp
+# sidecar and runs against an externally installed omp (Settings → OMP runtime).
+# A packaged build is identified by resources/external-runtime.marker.json.
+#
+# electron-builder merges `extends` by spreading top-level keys — the child's
+# `extraResources` replaces the parent's wholesale (app-builder-lib
+# doMergeConfigs), so the base config's resources/omp entry cannot leak in.
+# `publish: null` suppresses the updater feed (no app-update.yml); the main
+# process must never run autoUpdater on a no-core install, so an update can't
+# silently turn it back into a bundled package. See electron-builder.nocore.yml
+# for the contract this file shares.
+extends: ./electron-builder.win.yml
+extraResources:
+  - from: resources/external-runtime.marker.json
+    to: external-runtime.marker.json
+publish: null

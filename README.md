@@ -213,6 +213,12 @@ Windows packages are currently unsigned. Windows SmartScreen may require **More 
 4. **Go parallel:** `⌥T` creates a fresh worktree tab. Use the tab context menu or drag a tab into the workspace for a two-pane split.
 5. **Find and revisit:** `⌘K` opens commands; `⌘P` searches session history.
 
+### External omp runtime
+
+By default the app runs its bundled `omp` sidecar. In **Settings → OMP runtime** you can instead point it at an `omp` you installed yourself: enter an **absolute path** (no PATH auto-discovery) and — on Windows — a directly launchable `omp.exe` (`.cmd`/`.ps1` are rejected). Saving takes effect after **restarting omp GUI**. A missing or unlaunchable path is an error, never a silent fallback to the bundled binary. An official upstream `omp` binary does not provide the bundled runtime's GUI extensions — those surfaces are disabled with a notice rather than shown empty.
+
+A separate **no-core** package ships without the bundled sidecar (~120 MB smaller). It is marked as such, requires an external `omp` path on first launch, and does not auto-update (so an update cannot silently re-add the bundled core).
+
 <a id="en-shortcuts"></a>
 ### Keyboard shortcuts
 
@@ -333,6 +339,8 @@ Packaging rebuilds the Electron app, **not the agent sidecar**. Re-run the match
 The Windows configuration targets x64 and bundles `resources/omp.exe`. It produces an NSIS installer and a portable executable. Windows packages are currently unsigned; production distribution should add a Windows code-signing certificate before treating SmartScreen warnings as resolved.
 
 **A standalone GUI clone cannot compile the sidecar.** It must occupy `packages/gui/` in the layout above. For artifact assembly without monorepo sources, supply trusted, compatible prebuilt sidecars at `resources/omp` and/or `resources/omp.x64`, then run `build` and the matching packaging command. A packaged app uses its bundled agent; installing a system `omp` is not a fallback for a missing sidecar.
+
+**No-core builds** (`package:mac:nocore`, `package:mac:x64:nocore`, `package:win:nocore`, `package:linux:nocore`) produce the same app without the bundled sidecar, and need neither `resources/omp*` nor the monorepo: `bun install && bun run package:mac:nocore -- --publish never` works from a standalone GUI clone. The result is the external-runtime ("no-core") package described under *External omp runtime*.
 
 #### Daily development
 
@@ -583,6 +591,12 @@ Windows 包当前未签名。首次启动前请确认下载来源；Windows Smar
 4. **并行推进：**`⌥T` 新建 worktree 标签页；使用标签右键菜单，或把标签拖入工作区，打开双面板分屏。
 5. **查找与回顾：**`⌘K` 浏览命令，`⌘P` 搜索会话历史。
 
+### 外部 omp 运行时
+
+默认情况下应用运行内置的 `omp` sidecar。在**设置 → OMP runtime** 中可改为指向你自行安装的 `omp`：需填写**绝对路径**（不自动搜索 PATH），Windows 下须选择可直接启动的 `omp.exe`（会拒绝 `.cmd`/`.ps1`）。保存后需**重启 omp GUI** 生效。路径缺失或无法启动会报错，绝不会静默回退到内置二进制。官方上游 `omp` 二进制不提供内置运行时独有的 GUI 扩展——这些界面会带提示禁用，而不是显示为空。
+
+独立的 **no-core** 包不携带内置 sidecar（约小 120 MB）。它会带标记区分，首次启动需要配置外部 `omp` 路径，且不参与自动更新（以免更新时悄悄恢复内置内核）。
+
 <a id="zh-shortcuts"></a>
 ### 快捷键
 
@@ -700,6 +714,8 @@ bun run package:win -- --publish never           # Windows NSIS + portable 安�
 Windows 配置目标为 x64，并将 `resources/omp.exe` 放入应用包；它会生成 NSIS 安装程序与便携版可执行文件。Windows 包当前未签名，正式分发前应配置 Windows 代码签名证书。
 
 **单独克隆 GUI 仓库无法编译 sidecar。**它必须位于上述结构的 `packages/gui/`。如仅组装产物、没有 monorepo 源码，可在 `resources/omp` 和/或 `resources/omp.x64` 放入可信且兼容的预编译 sidecar，再执行 `build` 与对应的打包命令。已打包应用使用内置 Agent；另装系统 `omp` 不能替代缺失的 sidecar。
+
+**no-core 构建**（`package:mac:nocore`、`package:mac:x64:nocore`、`package:win:nocore`、`package:linux:nocore`）产出不含内置 sidecar 的同一应用，既不需要 `resources/omp*` 也不需要 monorepo：在单独克隆的 GUI 仓库中执行 `bun install && bun run package:mac:nocore -- --publish never` 即可。产物即上文「外部 omp 运行时」所述的 no-core 包。
 
 #### 日常开发
 

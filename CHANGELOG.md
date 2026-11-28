@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run the GUI against an externally installed `omp` instead of the bundled sidecar. A new **Settings → OMP runtime** section chooses Bundled (default) or an explicit external `omp` path, with no silent fallback between the two. A standalone "no-core" package ships without the ~120 MB bundled sidecar: it is identified by a marker file, is excluded from automatic updates (so an update cannot silently restore the bundled core), and requires an external `omp` path on first launch. An official upstream `omp` build does not provide every fork-specific surface; those panels are disabled with a clear notice rather than returning empty data.
+
 ## [1.0.6] - 2026-11-28
 
 ### Changed
