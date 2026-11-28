@@ -3,7 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserWindow } from "electron";
 import { describe, expect, it } from "vitest";
 import { IPC_EVENTS, type IpcTabStatusPayload, type IpcTabWorktree } from "../shared/ipc-types";
-import type { OmpRuntimeCapabilities, RpcCommand, RpcResponse, SessionInfoUpdateFrame, SidecarStatus } from "../shared/rpc-types";
+import type {
+	OmpRuntimeCapabilities,
+	RpcCommand,
+	RpcResponse,
+	SessionInfoUpdateFrame,
+	SidecarStatus,
+} from "../shared/rpc-types";
 import type { SidecarManager } from "./sidecar";
 import { SidecarPool } from "./sidecar-pool";
 import type { PersistedTabLayout } from "./tab-layout";
