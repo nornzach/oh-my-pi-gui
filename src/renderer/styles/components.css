@@ -1626,7 +1626,7 @@
 .omp-composer-text {
 	min-height: min(calc(var(--composer-rows) * 1lh), 40cqh);
 }
-.omp-composer-text::placeholder, .omp-composer-prediction > span:first-child {
+.omp-composer-text::placeholder {
 	font-size: calc(var(--text-omp-xs) * var(--composer-font-scale));
 }
 

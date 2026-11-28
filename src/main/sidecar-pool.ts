@@ -541,6 +541,7 @@ export class SidecarPool {
 			// Only response-bearing requests need an origin route. Fire-and-forget
 			// UI updates never reply, so retaining them here leaks the owning tab.
 			if (BLOCKING_UI_METHODS[request.method]) this.#requestOwners.set(request.id, entry);
+			if (request.method === "cancel") this.#requestOwners.delete(request.targetId);
 			forwardToWindow(win, IPC_EVENTS.EXTENSION_UI, { tabId: entry.tabId, request });
 		});
 		sidecar.on("hostToolCall", (request: HostToolCallRequest) => {

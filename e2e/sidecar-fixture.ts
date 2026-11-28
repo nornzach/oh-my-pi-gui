@@ -219,6 +219,10 @@ if (process.argv.includes("stats")) {
 		state.availableThinkingLevels = [];
 	}
 	let queue: { id: string; text: string; lane: string }[] = [];
+	const snapshot = () => ({
+		steering: queue.filter(item => item.lane === "steering"),
+		followUp: queue.filter(item => item.lane === "followUp"),
+	});
 	let securityMode = "disabled";
 	let streamTimer: Timer | null = null;
 	let streamChunks = 0;
@@ -305,7 +309,7 @@ if (process.argv.includes("stats")) {
 				});
 				break;
 			case "get_queue":
-				ok({ steering: [], followUp: [], entries: queue });
+				ok({ ...snapshot(), entries: queue });
 				break;
 			case "get_available_models":
 				ok({ models: [model], discoveryStates: [], refreshPending: false, generation: 1 });
@@ -446,6 +450,13 @@ if (process.argv.includes("stats")) {
 					],
 				});
 				break;
+			case "inspect_job_output":
+				ok({
+					streams: [{ id: "file:1", kind: "file", producer: "printf", consumer: "local-output.txt" }],
+					text: command.streamId === "file:1" ? "Redirected fixture output" : "Command fixture output",
+					truncated: false,
+				});
+				break;
 			case "preview_share_session":
 				ok({
 					snapshotId: "fixture",
@@ -567,6 +578,21 @@ if (process.argv.includes("stats")) {
 				ok();
 				break;
 			case "extension_ui_response":
+				if ("actionId" in command && command.id === "custom-e2e") {
+					ok();
+					if (command.actionId === "advance")
+						write({
+							type: "extension_ui_request",
+							method: "customView",
+							id: "custom-e2e",
+							rows: [
+								{ kind: "text", text: "Second extension step" },
+								{ kind: "button", id: "finish", text: "Finish extension", disabled: false },
+							],
+						});
+					else write({ type: "extension_ui_request", method: "cancel", id: "custom-end", targetId: "custom-e2e" });
+					break;
+				}
 				state.isStreaming = false;
 				ok();
 				write({ type: "agent_end", messages: [], isTerminal: true });
@@ -615,6 +641,9 @@ if (process.argv.includes("stats")) {
 				state.planModeEnabled = command.enabled;
 				ok({ enabled: command.enabled });
 				break;
+			case "plan_approval":
+				ok({});
+				break;
 			case "steer":
 			case "follow_up":
 				queue = [
@@ -625,8 +654,20 @@ if (process.argv.includes("stats")) {
 						lane: command.type === "steer" ? "steering" : "followUp",
 					},
 				];
+				write({ type: "queue_update", ...snapshot() });
 				ok();
 				break;
+			case "abort_and_restore_queue":
+			case "abort_and_deliver_queue": {
+				ok(command.type === "abort_and_restore_queue" ? snapshot() : { aborted: true });
+				queue = [];
+				write({ type: "queue_update", ...snapshot() });
+				if (streamTimer) clearInterval(streamTimer);
+				streamTimer = null;
+				state.isStreaming = false;
+				write({ type: "agent_end", messages: [], isTerminal: true });
+				break;
+			}
 			case "abort":
 				if (streamTimer) clearInterval(streamTimer);
 				streamTimer = null;
@@ -653,6 +694,19 @@ if (process.argv.includes("stats")) {
 				if (command.message === "fixture builtin") {
 					write({ type: "command_output", text: "mysql | stdio | enabled [user]" });
 					localBuiltin();
+					break;
+				}
+				if (command.message === "fixture custom") {
+					ok({ agentInvoked: false });
+					write({
+						type: "extension_ui_request",
+						method: "customView",
+						id: "custom-e2e",
+						rows: [
+							{ kind: "text", text: "First extension step" },
+							{ kind: "button", id: "advance", text: "Advance extension", disabled: false },
+						],
+					});
 					break;
 				}
 				if (command.message === "fixture form") {
@@ -696,6 +750,7 @@ if (process.argv.includes("stats")) {
 											value: "",
 											placeholder: "",
 											required: true,
+											pattern: "[a-z]+",
 											rows: 1,
 										},
 									},

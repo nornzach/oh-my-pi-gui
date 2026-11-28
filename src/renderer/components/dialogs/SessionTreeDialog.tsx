@@ -169,6 +169,7 @@ export function SessionTreeDialog() {
 	const [branching, setBranching] = useState<string | null>(null);
 	/** Set while a switch writes a summary of the branch it leaves: one model call. */
 	const [summarizingSince, setSummarizingSince] = useState<number | null>(null);
+	const [summaryInstructions, setSummaryInstructions] = useState("");
 	const [menuEntryId, setMenuEntryId] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -208,6 +209,7 @@ export function SessionTreeDialog() {
 			return;
 		}
 		setLoading(true);
+		setSummaryInstructions("");
 		setError(null);
 		setBranching(null);
 		setSelectedId(null);
@@ -483,7 +485,10 @@ export function SessionTreeDialog() {
 		setBranching(entryId);
 		if (summarize) setSummarizingSince(Date.now());
 		try {
-			const response = await tabRpc.switchLeaf(entryId, summarize ? { summarize: true } : undefined);
+			const response = await tabRpc.switchLeaf(
+				entryId,
+				summarize ? { summarize: true, customInstructions: summaryInstructions.trim() || undefined } : undefined,
+			);
 			if (!response.success) {
 				toast({ variant: "error", title: t("sessionTree.switchFailed"), message: response.error });
 				return;
@@ -500,7 +505,9 @@ export function SessionTreeDialog() {
 			}
 			if (data.editorText !== undefined) {
 				window.dispatchEvent(
-					new CustomEvent("omp:fill-composer", { detail: { text: data.editorText, images: data.editorImages } }),
+					new CustomEvent("omp:fill-composer", {
+						detail: { tabId, text: data.editorText, images: data.editorImages },
+					}),
 				);
 			}
 			if (tabId) await hydrateTabSession(tabId);
@@ -917,6 +924,14 @@ export function SessionTreeDialog() {
 						label={t("sessionTree.summarizing")}
 						slowHint={t("chat.maintenance.slow")}
 						startedAt={summarizingSince}
+						onStop={() =>
+							void tabRpc
+								.command({ type: "abort_branch_summary" })
+								.then(response => {
+									if (!response.success) setError(response.error);
+								})
+								.catch(cause => setError(String(cause)))
+						}
 					/>
 				)}
 				{!error && !loading && layout && layout.nodeCount > 0 ? (
@@ -977,6 +992,30 @@ export function SessionTreeDialog() {
 								<p className="text-omp-xs leading-relaxed whitespace-pre-wrap text-(--omp-text)">
 									{selectedEntry.textPreview}
 								</p>
+								{!isHead(selectedEntry) && model?.source === "tree" && (
+									<form
+										className="mt-1 flex gap-2"
+										onSubmit={event => {
+											event.preventDefault();
+											void switchToLeaf(selectedEntry.entryId, true);
+										}}
+									>
+										<input
+											className="min-w-0 flex-1 bg-transparent text-omp-sm"
+											aria-label={t("parity.summaryFocus")}
+											placeholder={t("parity.summaryFocus")}
+											value={summaryInstructions}
+											onChange={event => setSummaryInstructions(event.target.value)}
+										/>
+										<button
+											disabled={!sidecarReady || branching !== null}
+											type="submit"
+											className="text-omp-sm text-(--omp-link)"
+										>
+											{t("parity.summarySwitch")}
+										</button>
+									</form>
+								)}
 							</div>
 							<div className="flex shrink-0 flex-col gap-1">
 								{selectedEntry.role === "user" && (

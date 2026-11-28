@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-28
+
 ### Added
+
+- Inspect live background-job output streams, change a running child agent's model or reasoning from its page, and control the host model from writable collaboration sessions.
+- See extension working messages and extension header, footer, and widget content in the desktop app.
+- Open the artifacts folder from Session actions and copy its path in Session Info. Inspect shell traces and extension activity, mark up draft images, and quote selected plan passages in review feedback.
+- Send a running child agent instructions, summarize a branch with a custom focus or cancel its summary, and choose whether stopping a turn sends or restores queued input.
 
 - Sidebar folder icons show a pulsing dot while a session in the folder or one of its subfolders is running.
 - Adjust the composer’s starting height and text size independently in Appearance & typography.
@@ -14,6 +21,8 @@
 
 ### Changed
 
+- Choose reply suggestions with the mouse or Tab. Enable automatic model discovery next to the provider's model list.
+
 - Sidebar selection and footer controls now use consistent icon buttons; hover over the globe to see the current language.
 - Create a folder and file the selected sessions or tab directly from “Add to folders”, even before the first folder exists.
 - Continue a recent session directly from an empty folder tab strip, and choose a single destination folder without an extra confirmation. Multi-folder selection remains available.
@@ -21,6 +30,10 @@
 - If a session's saved model is unavailable and no current model is set, choose an available model to open that session directly.
 
 ### Fixed
+
+- Submit Ask forms with advisory field warnings, and edit an earlier message during a running turn without sending queued input first.
+- Preserve provider discovery settings during edits and offer OpenRouter discovery. Extension paste respects the selection and no longer replaces an entire draft.
+- Configure composer predictions and cycle alternatives with Tab. Glob cards show both scope and pattern, model switches include the fallback reason, and terminal-only controls are hidden.
 
 - Search settings by their displayed Thai titles. Core settings, tool process details, and scheduled task failures now use the selected language, and sign-out warnings show the provider name.
 

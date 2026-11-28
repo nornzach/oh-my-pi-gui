@@ -68,6 +68,7 @@ function DiscoveryTypeOptions() {
 			<option value="lm-studio">LM Studio</option>
 			<option value="proxy">{t("providerCfg.form.discoveryProxy")}</option>
 			<option value="litellm">LiteLLM</option>
+			<option value="openrouter">OpenRouter</option>
 		</>
 	);
 }
@@ -144,6 +145,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	const [discoveryType, setDiscoveryType] = useState<CustomProviderDiscoveryType | undefined>(() =>
 		editing ? editing.discovery?.type : defaultProviderDiscovery(),
 	);
+	const [keepUnknownDiscovery, setKeepUnknownDiscovery] = useState(editing?.hasUnrecognizedDiscovery === true);
 	const [discoveryTimeout, setDiscoveryTimeout] = useState<number | undefined>(editing?.discovery?.timeoutMs);
 	const [fetchType, setFetchType] = useState<CustomProviderDiscoveryType>(
 		editing?.discovery?.type ?? "openai-models-list",
@@ -173,7 +175,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		() =>
 			Object.keys(editing?.headers ?? {}).length > 0 ||
 			editing?.authHeader === true ||
-			editing?.discovery !== undefined ||
+			editing?.discovery?.timeoutMs !== undefined ||
 			editing?.disableStrictTools === true ||
 			editing?.transport !== undefined ||
 			editing?.extraBody !== undefined,
@@ -269,7 +271,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		) {
 			errs.apiKey = t("providerCfg.form.apiKeyRequired");
 		}
-		if (filled.length === 0 && providerRequiresManualModels(discoveryType)) {
+		if (filled.length === 0 && providerRequiresManualModels(discoveryType) && !keepUnknownDiscovery) {
 			errs.models = t("providerCfg.form.modelsRequired");
 		} else if (models.some(row => row.id.trim().length === 0 && (row.name?.trim().length ?? 0) > 0)) {
 			errs.models = t("providerCfg.form.modelIdRequired");
@@ -344,8 +346,11 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 			baseUrl: baseUrl.trim(),
 			...(apiKey.trim().length > 0 ? { apiKey: apiKey.trim() } : {}),
 			...(clearKey ? { clearApiKey: true } : {}),
+			...((editing?.discovery || editing?.hasUnrecognizedDiscovery) && !discoveryType && !keepUnknownDiscovery
+				? { clearDiscovery: true }
+				: {}),
 			...(auth ? { auth } : {}),
-			...(authHeader ? { authHeader: true } : {}),
+			...(authHeader || editing?.authHeader !== undefined ? { authHeader } : {}),
 			...(headerEntries.length > 0
 				? { headers: Object.fromEntries(headerEntries.map(row => [row.name.trim(), row.value])) }
 				: {}),
@@ -357,7 +362,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 						},
 					}
 				: {}),
-			...(disableStrictTools ? { disableStrictTools: true } : {}),
+			...(disableStrictTools || editing?.disableStrictTools !== undefined ? { disableStrictTools } : {}),
 			...(transport ? { transport } : {}),
 			...(parsedExtraBody ? { extraBody: parsedExtraBody } : {}),
 			models: models
@@ -569,6 +574,30 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 							</div>
 						)}
 					</div>
+					<label className="mb-2 block">
+						<span className="mb-1 block text-omp-sm font-medium text-(--omp-muted)">
+							{t("providerCfg.form.discovery")}
+						</span>
+						<select
+							aria-label={t("providerCfg.form.discovery")}
+							className={SELECT_CLASS}
+							value={keepUnknownDiscovery ? "existing" : (discoveryType ?? "")}
+							disabled={readonly || submitting}
+							onChange={event => {
+								const value = event.target.value;
+								setKeepUnknownDiscovery(value === "existing");
+								const type = value && value !== "existing" ? (value as CustomProviderDiscoveryType) : undefined;
+								setDiscoveryType(type);
+								if (type) setFetchType(type);
+							}}
+						>
+							<option value="">{t("providerCfg.form.discoveryNone")}</option>
+							{editing?.hasUnrecognizedDiscovery && (
+								<option value="existing">{t("parity.keepDiscovery")}</option>
+							)}
+							<DiscoveryTypeOptions />
+						</select>
+					</label>
 					{!readonly && !fetched && !fetchError && !models.some(row => row.id.trim()) && (
 						<span className="mb-1.5 block text-omp-sm text-(--omp-dim)">{t("providerCfg.fetch.hint")}</span>
 					)}
@@ -613,7 +642,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 						</Button>
 					)}
 					<FieldError message={errors.models} />
-					{discoveryType && (
+					{(discoveryType || keepUnknownDiscovery) && (
 						<span className="mt-1 block text-omp-sm text-(--omp-dim)">
 							{t("providerCfg.form.modelsDiscoveryOptional")}
 						</span>
@@ -637,40 +666,19 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 					)}
 					{advancedOpen && (
 						<div className="mt-2 flex flex-col gap-3">
-							<div>
-								<FieldLabel>{t("providerCfg.form.discovery")}</FieldLabel>
-								<div className="flex gap-2">
-									<select
-										className={SELECT_CLASS}
-										style={{ flex: "2" }}
-										value={discoveryType ?? ""}
-										disabled={readonly || submitting}
-										onChange={event => {
-											const type = (event.target.value || undefined) as
-												| CustomProviderDiscoveryType
-												| undefined;
-											setDiscoveryType(type);
-											if (type) setFetchType(type);
-										}}
-									>
-										<option value="">{t("providerCfg.form.discoveryNone")}</option>
-										<DiscoveryTypeOptions />
-									</select>
-									<Input
-										type="number"
-										value={discoveryTimeout ?? ""}
-										onChange={e =>
-											setDiscoveryTimeout(e.target.value ? Number.parseInt(e.target.value, 10) : undefined)
-										}
-										placeholder={t("providerCfg.form.discoveryTimeout")}
-										disabled={readonly || submitting || !discoveryType}
-										style={{ flex: "1" }}
-									/>
-								</div>
-								<span className="mt-1 block text-omp-sm text-(--omp-dim)">
-									{t("providerCfg.form.discoveryHint")}
-								</span>
-							</div>
+							{discoveryType && (
+								<Input
+									type="number"
+									label={t("providerCfg.form.discoveryTimeout")}
+									value={discoveryTimeout ?? ""}
+									onChange={event =>
+										setDiscoveryTimeout(
+											event.target.value ? Number.parseInt(event.target.value, 10) : undefined,
+										)
+									}
+									disabled={readonly || submitting}
+								/>
+							)}
 
 							<label className="flex items-center gap-2">
 								<input

@@ -630,7 +630,7 @@ export class SidecarManager extends EventEmitter {
 				// and the agent's `terminal` tool reads the panel's terminals and starts
 				// long-lived commands (dev servers) there.
 				void this.#rpcClient
-					.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true })
+					.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true, nativeCustom: true })
 					.catch(() => {});
 			}
 			announceReady();

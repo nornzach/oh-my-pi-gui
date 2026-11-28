@@ -44,15 +44,17 @@ import {
 import { parseQueueShorthand, splitQueuedMessages } from "../../lib/queue-input";
 import { insertQuote } from "../../lib/quote-selection";
 import { useTabRpc } from "../../lib/tab-rpc";
-import { composerFileKey, useComposerStore } from "../../stores/composer";
+import { type ComposerImage, composerFileKey, useComposerStore } from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { type ModelSpeed, useModelStore } from "../../stores/model";
+import { useQueueStore } from "../../stores/queue";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useSettingsStore } from "../../stores/settings";
-import { useActiveTabKind, useTabsStore } from "../../stores/tabs";
+import { restoreTabComposer, useActiveTabKind, useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
+import { AttachmentAnnotator } from "../common/AttachmentAnnotator";
 import { ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
 import { COLUMN_SLIDEUP_Z } from "../common/dialog-layer";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
@@ -97,6 +99,7 @@ export function InputArea() {
 	const isCompacting = useSessionStore(s => s.isCompacting);
 	const sessionId = useSessionStore(s => s.sessionId);
 	const queuedMessageCount = useSessionStore(s => s.queuedMessageCount);
+	const hasQueuedInput = useQueueStore(state => Boolean(state.steering?.length || state.followUp?.length));
 	const cwd = useSessionStore(s => s.cwd);
 	const model = useModelStore(s => s.model);
 	const fastModeActive = useModelStore(s => s.fastModeActive);
@@ -118,7 +121,49 @@ export function InputArea() {
 	// drop-in for the old useState pair.
 	const text = useComposerStore(s => s.draft);
 	const setText = useComposerStore(s => s.setDraft);
+	useEffect(() => {
+		const element = textareaRef.current;
+		if (!element) return;
+		let composing = false;
+		const pending: Array<{ operation: "insert" | "replace"; text: string }> = [];
+		const apply = (request: (typeof pending)[number]) => {
+			const start = element.selectionStart;
+			const end = element.selectionEnd;
+			const next =
+				request.operation === "replace"
+					? request.text
+					: element.value.slice(0, start) + request.text + element.value.slice(end);
+			element.value = next;
+			setText(next);
+			const caret = (request.operation === "insert" ? start : 0) + request.text.length;
+			element.setSelectionRange(caret, caret);
+		};
+		const start = () => {
+			composing = true;
+		};
+		const end = () => {
+			composing = false;
+			queueMicrotask(() => pending.splice(0).forEach(apply));
+		};
+		const edit = (event: Event) => {
+			const { tabId, request } = (event as CustomEvent<{ tabId: string; request: (typeof pending)[number] }>).detail;
+			if (tabId !== runtimeTabId || event.defaultPrevented) return;
+			event.preventDefault();
+			if (composing) pending.push(request);
+			else apply(request);
+		};
+		element.addEventListener("compositionstart", start);
+		element.addEventListener("compositionend", end);
+		window.addEventListener("omp:extension-edit", edit);
+		return () => {
+			element.removeEventListener("compositionstart", start);
+			element.removeEventListener("compositionend", end);
+			window.removeEventListener("omp:extension-edit", edit);
+			pending.splice(0).forEach(apply);
+		};
+	}, [runtimeTabId, setText]);
 	const images = useComposerStore(s => s.images);
+	const [annotating, setAnnotating] = useState<ComposerImage | null>(null);
 	const setImages = useComposerStore(s => s.setImages);
 	const attachedFiles = useComposerStore(s => s.files);
 	const removeFile = useComposerStore(s => s.removeFile);
@@ -137,6 +182,43 @@ export function InputArea() {
 	const [filePaths, setFilePaths] = useState<string[]>([]);
 	const [historySearchOpen, setHistorySearchOpen] = useState(false);
 	const [addMenu, setAddMenu] = useState<ContextMenuAnchor | null>(null);
+	const [stopMenu, setStopMenu] = useState<ContextMenuAnchor | null>(null);
+	const queueActionPending = useRef(false);
+	const stopWithQueue = async (restore: boolean) => {
+		if (queueActionPending.current) return;
+		queueActionPending.current = true;
+		setStopMenu(null);
+		try {
+			const response = await rpc.command({ type: restore ? "abort_and_restore_queue" : "abort_and_deliver_queue" });
+			if (!response.success) throw new Error(response.error);
+			if (restore) {
+				type Entry = { text: string; images?: ImageContent[] };
+				const data = response.data as {
+					steering: Entry[];
+					followUp: Entry[];
+					truncated?: boolean;
+					imagesDropped?: boolean;
+				};
+				const entries = [...data.steering, ...data.followUp];
+				restoreTabComposer(
+					runtimeTabId,
+					sessionId,
+					entries.map(entry => entry.text).join("\n\n"),
+					entries.flatMap(entry =>
+						(entry.images ?? []).map(content => ({
+							content,
+							preview: `data:${content.mimeType};base64,${content.data}`,
+						})),
+					),
+				);
+				if (data.truncated || data.imagesDropped) toast({ variant: "warning", message: t("parity.queueLimited") });
+			}
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
+		} finally {
+			queueActionPending.current = false;
+		}
+	};
 	/** Pending large-paste choice: the paste already happened, this picks the form. */
 	const [pasteMenu, setPasteMenu] = useState<{ content: string; lineCount: number } | null>(null);
 	const pasteMenuRef = useRef<HTMLDivElement>(null);
@@ -238,13 +320,57 @@ export function InputArea() {
 	// and reroutes sending. Detected from the prefix alone so the badge appears
 	// while the user is still typing.
 	const composerMode = useMemo(() => parseComposerMode(text), [text]);
-	// The agent's guess at the next message (omp 19 composer predictions): shown
-	// over the empty, idle composer only, and reported once when first shown.
 	const predictions = useComposerStore(s => s.predictions);
+	const predictionsEnabled = useSettingsStore(state => state.composerPredictions);
 	const predictionShown = useComposerStore(s => s.predictionShown);
 	const markPredictionShown = useComposerStore(s => s.markPredictionShown);
-	const prediction =
-		status === "ready" && !isStreaming && text === "" && images.length === 0 ? predictions[0] : undefined;
+	const acceptedPrediction = useRef<{ choices: string[]; rank: number } | null>(null);
+	const [suggestionPopup, setSuggestionPopup] = useState<{
+		anchor: ContextMenuAnchor;
+		choices: string[];
+		draft: string;
+	} | null>(null);
+	const canSuggest =
+		predictionsEnabled &&
+		!collabReadOnly &&
+		status === "ready" &&
+		!isStreaming &&
+		!menu &&
+		!pasteMenu &&
+		!images.length &&
+		!attachedFiles.length &&
+		!text.includes("\n");
+	const matchingPredictions = canSuggest
+		? predictions.flatMap((choice, rank) => (choice.startsWith(text) && choice !== text ? [rank] : []))
+		: [];
+	const predictionRank = matchingPredictions[0];
+	const prediction = predictionRank === undefined ? undefined : predictions[predictionRank];
+	const predictionMenu =
+		canSuggest && suggestionPopup?.choices === predictions && suggestionPopup.draft === text
+			? suggestionPopup.anchor
+			: null;
+	const lastPrediction = acceptedPrediction.current;
+	const acceptedRank =
+		canSuggest && lastPrediction?.choices === predictions && predictions[lastPrediction.rank] === text
+			? lastPrediction.rank
+			: null;
+	const canCyclePrediction = acceptedRank !== null && predictions.length > 1;
+	const acceptPrediction = (rank: number) => {
+		const choice = predictions[rank];
+		if (!choice) return;
+		acceptedPrediction.current = { choices: predictions, rank };
+		setText(choice);
+		setSuggestionPopup(null);
+		sendPredictionFeedback(rpc, "accepted", rank);
+		requestAnimationFrame(() => {
+			const target = textareaRef.current;
+			target?.focus();
+			target?.setSelectionRange(choice.length, choice.length);
+		});
+	};
+	useEffect(() => {
+		if (!predictionMenu) setSuggestionPopup(null);
+	}, [predictionMenu]);
 	useEffect(() => {
 		if (!prediction || predictionShown) return;
 		markPredictionShown();
@@ -623,16 +749,10 @@ export function InputArea() {
 			}
 			return;
 		}
-		// Tab takes the predicted next message into the empty composer (TUI parity) once
-		// no paste decision is pending; it is only inserted, never sent.
-		if (prediction && e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+		const tabPredictionRank = canCyclePrediction ? (acceptedRank + 1) % predictions.length : predictionRank;
+		if (tabPredictionRank !== undefined && e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
 			e.preventDefault();
-			setText(prediction);
-			sendPredictionFeedback(rpc, "accepted", 0);
-			requestAnimationFrame(() => {
-				const target = textareaRef.current;
-				target?.setSelectionRange(prediction.length, prediction.length);
-			});
+			acceptPrediction(tabPredictionRank);
 			return;
 		}
 		if (menu && ["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
@@ -928,6 +1048,17 @@ export function InputArea() {
 												}
 												className="h-[6.25rem] w-28 max-w-full rounded-lg border border-(--omp-border-muted) object-cover"
 											/>
+											{!collabReadOnly && (
+												<button
+													type="button"
+													aria-label={t("parity.annotate")}
+													title={t("parity.annotate")}
+													className="absolute bottom-1 right-1 grid size-6 place-items-center rounded bg-(--omp-bg-elevated)"
+													onClick={() => setAnnotating(image)}
+												>
+													<SquarePen size={13} />
+												</button>
+											)}
 											<button
 												type="button"
 												title={t("input.removeAttachment")}
@@ -968,6 +1099,7 @@ export function InputArea() {
 									spellCheck
 									value={text}
 									onChange={event => {
+										acceptedPrediction.current = null;
 										useInputHistoryStore.getState().resetNav();
 										const value = event.target.value;
 										// TUI parity (custom-editor.ts:1001-1007): the moment the buffer
@@ -1025,13 +1157,61 @@ export function InputArea() {
 									)}
 								/>
 								{prediction && (
-									<div
-										aria-hidden="true"
-										className="omp-composer-prediction pointer-events-none absolute inset-x-0 top-0 flex h-[1lh] select-none items-center gap-1.5 leading-[1.5] text-(--omp-dim)"
-									>
-										<span className="truncate">{prediction}</span>
-										<Kbd className="leading-none">⇥ Tab</Kbd>
+									<div className="omp-composer-prediction pointer-events-none absolute inset-x-0 top-0 flex h-[1lh] select-none items-center gap-1.5 leading-[1.5] text-(--omp-dim)">
+										<span aria-hidden="true" className="truncate whitespace-pre">
+											<span className="invisible">{text}</span>
+											{prediction.slice(text.length)}
+										</span>
+										<button
+											aria-label={
+												matchingPredictions.length > 1
+													? t("parity.suggestions")
+													: t("parity.insertSuggestion", { suggestion: prediction })
+											}
+											aria-haspopup={matchingPredictions.length > 1 ? "menu" : undefined}
+											aria-expanded={matchingPredictions.length > 1 ? predictionMenu !== null : undefined}
+											className="omp-pressable pointer-events-auto flex shrink-0 items-center gap-0.5 rounded hover:bg-(--omp-selected-bg)"
+											type="button"
+											onClick={event => {
+												if (matchingPredictions.length === 1 && predictionRank !== undefined) {
+													acceptPrediction(predictionRank);
+													return;
+												}
+												const rect = event.currentTarget.getBoundingClientRect();
+												setSuggestionPopup({
+													anchor: { x: rect.left, y: rect.top },
+													choices: predictions,
+													draft: text,
+												});
+											}}
+										>
+											<Kbd className="leading-none">⇥ Tab</Kbd>
+											{matchingPredictions.length > 1 && <ChevronDown size={11} />}
+										</button>
 									</div>
+								)}
+								{predictionMenu && prediction && (
+									<ContextMenu
+										{...predictionMenu}
+										placement="above"
+										onClose={() => setSuggestionPopup(null)}
+										items={matchingPredictions.map(rank => ({
+											id: String(rank),
+											label: predictions[rank],
+											onSelect: () => acceptPrediction(rank),
+										}))}
+									/>
+								)}
+								{annotating && images.includes(annotating) && !collabReadOnly && (
+									<AttachmentAnnotator
+										key={annotating.preview.slice(-24)}
+										image={annotating}
+										onClose={() => setAnnotating(null)}
+										onSave={replacement => {
+											setImages(current => current.map(item => (item === annotating ? replacement : item)));
+											setAnnotating(null);
+										}}
+									/>
 								)}
 							</div>
 						</div>
@@ -1312,13 +1492,48 @@ export function InputArea() {
 									<button
 										type="button"
 										disabled={!routeReady || collabReadOnly}
-										onClick={() => void abortActiveTurn(rpc, runtimeTabId)}
+										aria-haspopup={hasQueuedInput ? "menu" : undefined}
+										onClick={event => {
+											if (!hasQueuedInput) {
+												void abortActiveTurn(rpc, runtimeTabId);
+												return;
+											}
+											const rect = event.currentTarget.getBoundingClientRect();
+											setStopMenu({ x: rect.left, y: rect.top });
+										}}
 										aria-label={t("input.abort")}
 										title={t("input.abort")}
 										className={cx("omp-send-button", hasDraft && "omp-send-button--secondary")}
 									>
 										<Square size={11} fill="currentColor" />
 									</button>
+								)}
+								{isStreaming && stopMenu && (
+									<ContextMenu
+										{...stopMenu}
+										placement="above"
+										onClose={() => setStopMenu(null)}
+										items={[
+											{
+												id: "abort",
+												label: t("input.abort"),
+												onSelect: () => {
+													setStopMenu(null);
+													void abortActiveTurn(rpc, runtimeTabId);
+												},
+											},
+											{
+												id: "deliver",
+												label: t("parity.deliver"),
+												onSelect: () => void stopWithQueue(false),
+											},
+											{
+												id: "restore",
+												label: t("parity.restore"),
+												onSelect: () => void stopWithQueue(true),
+											},
+										]}
+									/>
 								)}
 							</div>
 						</div>

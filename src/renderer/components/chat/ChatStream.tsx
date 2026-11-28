@@ -21,12 +21,13 @@ import { useShallow } from "zustand/react/shallow";
 import type { RpcQueuedMessage } from "../../../shared/rpc-types";
 import { useDisplayPreference } from "../../lib/display-preferences";
 import { describeError, describeProviderError } from "../../lib/errors";
-import { cx, formatClock } from "../../lib/format";
+import { cx, formatClock, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { messageTimestampMs } from "../../lib/message-identity";
 import { abortActiveTurn, isRenderableMessageText, messageText } from "../../lib/messages";
 import { collapsibleReadTarget, groupReadRows, type ReadGroupEntry } from "../../lib/read-group";
 import { useTabRpc } from "../../lib/tab-rpc";
+import { useExtensionUiStore } from "../../stores/extension-ui";
 import { useMessagesStore } from "../../stores/messages";
 import { type QueueLane, useQueuedMessages, useQueueStore } from "../../stores/queue";
 import { useSessionStore } from "../../stores/session";
@@ -1253,6 +1254,7 @@ export function TurnStatusRow() {
 	const manualMaintenance = useSessionStore(s => s.manualMaintenance);
 	const warmingCache = useSessionStore(s => s.cacheWarming !== null && s.cacheWarming.outcome === undefined);
 	const awaitingModelSince = useSessionStore(s => s.awaitingModelSince);
+	const workingMessage = useExtensionUiStore(store => store.workingMessage);
 	// The failed reply already in the transcript, so the retry row never prints its error twice.
 	const shownError = useMessagesStore(s => {
 		const last = s.liveMessages.at(-1) ?? s.messages.at(-1);
@@ -1343,8 +1345,8 @@ export function TurnStatusRow() {
 		announcement = label;
 	} else if (awaitingModelSince != null) {
 		const elapsedSeconds = Math.max(0, Math.floor((now - awaitingModelSince) / 1000));
-		label = t("chat.awaitingModel");
-		announcement = t("chat.awaitingModel.announcement");
+		label = workingMessage ? sanitizeToolText(workingMessage) : t("chat.awaitingModel");
+		announcement = workingMessage ? label : t("chat.awaitingModel.announcement");
 		if (elapsedSeconds >= ELAPSED_VISIBLE_SECONDS) elapsed = t("time.secondsShort", { count: elapsedSeconds });
 		if (elapsedSeconds >= STALLED_RESPONSE_HINT_SECONDS) {
 			hint = { text: t("chat.awaitingModel.stalled"), tone: "warning", stop: true };

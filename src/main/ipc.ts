@@ -681,7 +681,12 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// before tracking, or after a restart) fall back to the active sidecar.
 	ipcMain.handle(IPC_COMMANDS.EXTENSION_UI_RESPOND, (event, payload: IpcExtensionUiRespondPayload) => {
 		const { response } = payload;
-		if (typeof response?.id === "string" && sidecarPool.routeSideChannel(response.id, response, true)) return;
+		if (
+			typeof response?.id === "string" &&
+			sidecarPool.routeSideChannel(response.id, response, !("actionId" in response))
+		)
+			return;
+		if (response && "actionId" in response) return;
 		sidecarFor(deps, event)?.sendSideChannel(response);
 	});
 

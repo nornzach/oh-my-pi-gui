@@ -1135,6 +1135,18 @@ export function pushTabExtensionUiRequest(tabId: string, request: ExtensionUIReq
 	// A request arriving after the tab closed must not resurrect a ghost runtime.
 	if (isTabClosed(tabId)) return;
 	ensureTabRuntime(tabId);
+	if (request.method === "set_editor_text" && request.operation) {
+		const owner = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId;
+		if (request.sessionId && owner && owner !== request.sessionId) return;
+		const handled = !window.dispatchEvent(
+			new CustomEvent("omp:extension-edit", { cancelable: true, detail: { tabId, request } }),
+		);
+		if (!handled)
+			sessionRuntimeStore<ComposerStore>(tabId, "composer")
+				?.getState()
+				.setDraft(draft => (request.operation === "insert" ? draft + request.text : request.text));
+		return;
+	}
 	sessionRuntimeStore<ExtensionUiStore>(tabId, "extensionUi")?.getState().pushRequest(request);
 }
 

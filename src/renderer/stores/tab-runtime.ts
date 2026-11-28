@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
+import { expandPasteMarkers } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
 import { type ComposerStore, createComposerStore } from "./composer";
 import { createExtensionUiStore } from "./extension-ui";
@@ -57,11 +58,36 @@ function replacedSessionResponse(command: RpcCommand): RpcResponseError {
 	};
 }
 
-export function createTabRuntime(tabId: string): SessionRuntime {
+export function createTabRuntime(tabId: string, composer = createComposerStore()): SessionRuntime {
 	let generation = 0;
+	const sessionStore = createSessionStore();
+	let timer: NodeJS.Timeout | undefined;
+	let lastSnapshot: { sessionId: string; draft: string } | undefined;
+	const flushDraft = () => {
+		clearTimeout(timer);
+		const { sessionId, status, collab } = sessionStore.getState();
+		if (status !== "ready" || !sessionId || collab?.role === "guest" || sessionRuntime(tabId) !== runtime) return;
+		const draft = composer.getState().draft;
+		if (lastSnapshot?.sessionId === sessionId && lastSnapshot.draft === draft) return;
+		if (!lastSnapshot && !draft) return;
+		const snapshot = { sessionId, draft };
+		lastSnapshot = snapshot;
+		void send({ type: "sync_editor_draft", sessionId, text: expandPasteMarkers(draft) })
+			.then(response => {
+				if (!response.success && lastSnapshot === snapshot) lastSnapshot = undefined;
+			})
+			.catch(() => {
+				if (lastSnapshot === snapshot) lastSnapshot = undefined;
+			});
+	};
+	const schedule = () => {
+		clearTimeout(timer);
+		timer = setTimeout(flushDraft, 120);
+	};
 	// The chat's status row shows a manual compaction or handoff for as long as
 	// its request is out, however it was started (composer, palette, dialogs).
 	const command = async (rpcCommand: RpcCommand, timeoutMs?: number): Promise<RpcResponse> => {
+		if (rpcCommand.type === "prompt") flushDraft();
 		const kind = manualMaintenanceKind(rpcCommand);
 		const session = kind ? sessionRuntimeStore<SessionStore>(tabId, "session") : undefined;
 		if (!kind || !session) return send(rpcCommand, timeoutMs);
@@ -102,18 +128,29 @@ export function createTabRuntime(tabId: string): SessionRuntime {
 
 	const runtime: SessionRuntime = { tabId, command, stores: new Map() };
 	addRuntimeStore(runtime, "btw", createBtwStore(command));
-	addRuntimeStore(runtime, "composer", createComposerStore());
+	addRuntimeStore(runtime, "composer", composer);
 	addRuntimeStore(runtime, "extensionUi", createExtensionUiStore());
 	addRuntimeStore(runtime, "messages", createMessagesStore());
 	addRuntimeStore(runtime, "model", createModelStore(command));
 	addRuntimeStore(runtime, "planApproval", createPlanApprovalStore());
 	addRuntimeStore(runtime, "queue", createQueueStore(command));
-	addRuntimeStore(runtime, "session", createSessionStore());
+	addRuntimeStore(runtime, "session", sessionStore);
 	addRuntimeStore(runtime, "settings", createSettingsStore(command));
 	addRuntimeStore(runtime, "subagentGraph", createSubagentGraphStore());
 	addRuntimeStore(runtime, "subagents", createSubagentsStore(command));
 	addRuntimeStore(runtime, "todo", createTodoStore());
 	addRuntimeStore(runtime, "tools", createToolsStore());
+	const stopDraft = composer.subscribe((next, previous) => {
+		if (next.draft !== previous.draft) schedule();
+	});
+	const stopSession = sessionStore.subscribe((next, previous) => {
+		if (next.sessionId !== previous.sessionId || next.status !== previous.status) schedule();
+	});
+	runtime.dispose = () => {
+		clearTimeout(timer);
+		stopDraft();
+		stopSession();
+	};
 	return registerSessionRuntime(runtime);
 }
 
@@ -136,12 +173,7 @@ export function replaceTabRuntime(tabId: string): SessionRuntime {
 	const recovering = sessionRuntime(tabId)?.recovering;
 	const composer = recovering ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null;
 	deleteSessionRuntime(tabId);
-	const runtime = createTabRuntime(tabId);
+	const runtime = createTabRuntime(tabId, composer ?? undefined);
 	runtime.recovering = recovering;
-	if (composer) {
-		// The pending send still owns this draft. Its ACK/failure must settle into
-		// the recovered task even when an unsaved Core session gets a fresh id.
-		addRuntimeStore(runtime, "composer", composer);
-	}
 	return runtime;
 }

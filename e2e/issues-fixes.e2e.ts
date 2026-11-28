@@ -101,6 +101,171 @@ test.afterEach(async () => {
 	}
 });
 
+test("a chat can open its extension status in the activity drawer", async () => {
+	await page.getByRole("button", { name: "New Chat Tab", exact: true }).click();
+	await expect
+		.poll(() => page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.kind))
+		.toBe("chat");
+	const activeId = await page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.tabId);
+	await app!.evaluate(
+		({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, payload.event),
+		{
+			channel: IPC_EVENTS.EXTENSION_UI,
+			event: {
+				tabId: activeId,
+				request: {
+					type: "extension_ui_request",
+					method: "setStatus",
+					id: "extension-status",
+					statusKey: "fixture",
+					statusText: "Extension is ready",
+				},
+			},
+		},
+	);
+	const rail = page.getByRole("complementary", { name: "Task activity", exact: true });
+	await expect(rail.getByText("Extension is ready")).toBeVisible();
+	await rail.getByRole("button", { name: "Task activity", exact: true }).click();
+	await expect(rail).toHaveCount(0);
+	await expect(page.getByRole("button", { name: "Task activity", exact: true })).toHaveAttribute(
+		"aria-pressed",
+		"true",
+	);
+	await expect(page.getByText("Extension is ready", { exact: true })).toBeVisible();
+});
+
+test("a mouse can choose a composer suggestion without sending it", async () => {
+	const activeId = await page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.tabId);
+	await app!.evaluate(
+		({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, payload.event),
+		{
+			channel: IPC_EVENTS.EVENTS_BATCH,
+			event: {
+				tabId: activeId,
+				payload: [{ type: "composer_prediction", choices: ["Show the diff", "Explain the result"] }],
+			},
+		},
+	);
+	const button = page.getByRole("button", { name: "Choose a suggested reply" });
+	await button.click();
+	await page.getByRole("menuitem", { name: "Explain the result" }).click();
+	const composer = page.getByRole("textbox", { name: /Ask omp/ });
+	await expect(composer).toHaveValue("Explain the result");
+	await expect(composer).toBeFocused();
+	expect(await recorded("prompt")).toEqual([]);
+	await composer.press("Tab");
+	await expect(composer).toHaveValue("Show the diff");
+});
+
+test("extension paste replaces only the selection and explicit clear empties the draft", async () => {
+	const composer = page.getByRole("textbox", { name: /Ask omp/ });
+	await composer.fill("before middle after");
+	await composer.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(7, 13));
+	for (const [operation, text, expected] of [
+		["insert", "插入", "before 插入 after"],
+		["replace", "", ""],
+	]) {
+		await app!.evaluate(
+			({ BrowserWindow }, payload) => {
+				BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, {
+					request: payload.frame,
+					tabId: payload.tabId,
+				});
+			},
+			{
+				channel: IPC_EVENTS.EXTENSION_UI,
+				frame: {
+					type: "extension_ui_request",
+					method: "set_editor_text",
+					id: `edit-${operation}`,
+					operation,
+					text,
+				},
+				tabId: await page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.tabId),
+			},
+		);
+		await expect(composer).toHaveValue(expected);
+	}
+});
+
+test("image markup cancels without changes and saves over only its source attachment", async () => {
+	const preview = await page.evaluate(() => {
+		const canvas = document.createElement("canvas");
+		canvas.width = 110;
+		canvas.height = 70;
+		return canvas.toDataURL("image/png");
+	});
+	await page.locator('.omp-composer-box input[type="file"]').setInputFiles({
+		name: "image.png",
+		mimeType: "image/png",
+		buffer: Buffer.from(preview.split(",")[1], "base64"),
+	});
+	const image = page.locator("[data-composer-attachments] img");
+	const edit = page.getByRole("button", { name: "Mark up image" });
+	await edit.click();
+	const dialog = page.getByRole("dialog", { name: "Mark up image" });
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await expect(image).toHaveAttribute("src", preview);
+	await edit.click();
+	const canvas = dialog.locator("canvas");
+	await expect(canvas).toHaveAttribute("width", "110");
+	await canvas.click({ position: { x: 30, y: 35 } });
+	await dialog.getByRole("button", { name: "Save", exact: true }).click();
+	await expect(image).toHaveCount(1);
+	await expect(image).not.toHaveAttribute("src", preview);
+});
+
+for (const restore of [true, false]) {
+	test(`stop with queued input ${restore ? "restores" : "delivers"} without overwriting the draft`, async () => {
+		await command("fixture running");
+		await page.evaluate(() => window.omp.rpc.followUp("queued first"));
+		const composer = page.locator("textarea.omp-composer-text");
+		await composer.fill("unsent text");
+		const stop = page.getByRole("button", { name: "Abort", exact: true });
+		await expect(stop).toHaveAttribute("aria-haspopup", "menu");
+		await stop.click();
+		await page
+			.getByRole("menuitem", { name: restore ? "Stop and return queue to draft" : "Stop and send queued messages" })
+			.click();
+		await expect
+			.poll(async () => (await recorded(restore ? "abort_and_restore_queue" : "abort_and_deliver_queue")).length)
+			.toBe(1);
+		await expect(composer).toHaveValue(restore ? "queued first\nunsent text" : "unsent text");
+		expect(await recorded("abort")).toHaveLength(0);
+	});
+}
+
+test("plan feedback keeps the location of a selected passage", async () => {
+	const emit = await rendererEvents();
+	await emit([
+		{
+			type: "plan_proposal",
+			title: "Review this plan",
+			planFilePath: "local://plan.md",
+			planContent: "# Release\n\nBuild the package.\n\nVerify its checksum.",
+			options: ["refine"],
+		},
+	]);
+	const dialog = page.getByRole("dialog", { name: "Review this plan" });
+	await dialog.getByText("Verify its checksum.", { exact: true }).evaluate(element => {
+		const range = document.createRange();
+		range.selectNodeContents(element);
+		const selection = window.getSelection()!;
+		selection.removeAllRanges();
+		selection.addRange(range);
+		element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+	});
+	await dialog.getByRole("button", { name: "Quote selection in feedback" }).click();
+	const feedback = dialog.getByRole("textbox");
+	await expect(feedback).toHaveValue(/§3 Verify its checksum\./);
+	await feedback.press("End");
+	await feedback.pressSequentially("Use SHA-256.");
+	await dialog.getByRole("button", { name: "Refine plan", exact: true }).click();
+	await expect
+		.poll(async () => (await recorded("plan_approval")).at(-1)?.feedback)
+		.toMatch(/§3 Verify its checksum\.[\s\S]*Use SHA-256\./);
+});
+
 test("#75 builtin output stays on screen after the hydrate its prompt triggers", async () => {
 	await command("fixture committed reply");
 	await expect(page.getByText("Local fixture reply")).toBeVisible();
@@ -211,6 +376,49 @@ test("#74 an ask form answers inline while the conversation stays on screen", as
 	await expect
 		.poll(async () => (await recorded("extension_ui_response")).filter(item => item.cancelled === true))
 		.toHaveLength(1);
+});
+
+test("an ask form submits unanswered required fields", async () => {
+	await command("fixture form");
+	const card = page.locator("[data-inline-ask]");
+	await expect(card.getByText("Required", { exact: true })).toBeVisible();
+	await card.getByRole("button", { name: "Submit", exact: true }).click();
+	await expect(card).toHaveCount(0);
+	await expect
+		.poll(async () => (await recorded("extension_ui_response")).filter(item => item.id === "form-e2e"))
+		.toMatchObject([{ formData: { target: "" } }]);
+	await command("fixture form");
+	await card.getByRole("textbox", { name: "Target" }).fill("invalid-123");
+	await expect(card.getByText("This answer does not meet the requested constraints.")).toBeVisible();
+	await card.getByRole("button", { name: "Submit", exact: true }).click();
+	await expect(card).toHaveCount(0);
+	await expect
+		.poll(async () => (await recorded("extension_ui_response")).filter(item => item.id === "form-e2e").at(-1))
+		.toMatchObject({ formData: { target: "invalid-123" } });
+});
+
+test("background output opens from the activity rail and switches to a redirected stream", async () => {
+	const activity = page.getByRole("complementary", { name: "Task activity", exact: true });
+	await activity.getByRole("button", { name: "Background Jobs" }).click();
+	const jobs = page.getByText("Completed local job", { exact: true }).locator("..");
+	await jobs.getByText("Output streams", { exact: true }).click();
+	await expect(jobs.getByText("Command fixture output")).toBeVisible();
+	await jobs.getByRole("combobox", { name: "Output streams" }).selectOption("file:1");
+	await expect(jobs.getByText("Redirected fixture output")).toBeVisible();
+	await expect(jobs.getByText("Command fixture output")).toHaveCount(0);
+});
+
+test("native extension buttons route repeated actions until the view closes", async () => {
+	await command("fixture custom");
+	const dialog = page.getByRole("dialog");
+	await expect(dialog.getByText("First extension step")).toBeVisible();
+	await dialog.getByRole("button", { name: "Advance extension" }).click();
+	await expect(dialog.getByText("Second extension step")).toBeVisible();
+	await dialog.getByRole("button", { name: "Finish extension" }).click();
+	await expect(dialog).toHaveCount(0);
+	await expect
+		.poll(async () => (await recorded("extension_ui_response")).map(item => item.actionId))
+		.toEqual(["advance", "finish"]);
 });
 
 test("display switches align with ordinary settings before and after restoring the terminal value", async () => {

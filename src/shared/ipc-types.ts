@@ -652,6 +652,7 @@ export interface CustomProviderModelCost {
 }
 
 export type CustomProviderDiscoveryType =
+	| "openrouter"
 	| "ollama"
 	| "llama.cpp"
 	| "lm-studio"
@@ -693,6 +694,7 @@ export interface CustomProviderInput {
 	/** Erase the stored key. Blank `apiKey` alone cannot mean "delete": the field
 	 * is masked, so an untouched edit submits empty and must keep the secret. */
 	clearApiKey?: boolean;
+	clearDiscovery?: boolean;
 	auth?: "apiKey" | "none" | "oauth";
 	/** Send the key in an Authorization header instead of the provider default. */
 	authHeader?: boolean;
@@ -717,6 +719,7 @@ export interface CustomProviderView {
 	authHeader?: boolean;
 	headers?: Record<string, string>;
 	discovery?: CustomProviderDiscovery;
+	hasUnrecognizedDiscovery?: boolean;
 	disableStrictTools?: boolean;
 	transport?: "pi-native";
 	extraBody?: Record<string, unknown>;
@@ -1355,7 +1358,7 @@ export interface OmpApi {
 		newSession(parentSession?: string): Promise<RpcResponse>;
 		dropSession(): Promise<RpcResponse>;
 		switchSession(sessionPath: string, model?: SessionModelOverride): Promise<RpcResponse>;
-		branch(entryId: string): Promise<RpcResponse>;
+		branch(entryId: string, interrupt?: boolean): Promise<RpcResponse>;
 		fork(): Promise<RpcResponse>;
 		eval(code: string, language?: "python" | "js" | "ruby" | "julia", excluded?: boolean): Promise<RpcResponse>;
 		abortEval(): Promise<RpcResponse>;

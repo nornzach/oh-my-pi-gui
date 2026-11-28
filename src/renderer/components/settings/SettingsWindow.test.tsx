@@ -148,6 +148,9 @@ describe("GUI settings visibility", () => {
 	it("rejects settings whose only consumer is TUI chrome", () => {
 		expect(isSettingVisibleInGui(sharedEntry, {})).toBe(true);
 		expect(isSettingVisibleInGui(terminalEntry, {})).toBe(false);
+		const alternatives = entry({ path: "composer.predictionAlternatives", condition: "composerPredictionsEnabled" });
+		expect(isSettingVisibleInGui(alternatives, { "composer.predictions": false })).toBe(false);
+		expect(isSettingVisibleInGui(alternatives, { "composer.predictions": true })).toBe(true);
 		const unsupported = [
 			"tui.resizeScrollback",
 			"statusLine.preset",
@@ -170,8 +173,7 @@ describe("GUI settings visibility", () => {
 			"statusLine.leftSegments",
 			"statusLine.rightSegments",
 			"statusLine.segmentOptions",
-			"composer.predictions",
-			"composer.predictionAlternatives",
+			"bash.reapBackground",
 			"terminal.programStatus",
 			"input.bareExitOnEmptySession",
 			"input.bareSlashCommands",

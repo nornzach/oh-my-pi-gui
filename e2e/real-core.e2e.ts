@@ -119,6 +119,16 @@ test("real bundled sidecar persists settings and sessions and serves every stats
 		});
 		await expect(page.evaluate(() => window.omp.rpc.abortCompaction())).resolves.toMatchObject({ success: true });
 		await closeWelcome("Welcome to omp", "Close");
+		await page.getByRole("button", { name: "Session actions" }).click();
+		await expect(page.getByRole("menuitem", { name: "Open session folder" })).toBeVisible();
+		await page.getByRole("menuitem", { name: "Session Info" }).click();
+		await page.getByRole("button", { name: "Copy folder path" }).click();
+		const sessionStats = await page.evaluate(() => window.omp.rpc.getSessionStats());
+		if (!sessionStats.success) throw new Error(sessionStats.error);
+		const { localDirectory: directory } = sessionStats.data as { localDirectory: string };
+		await expect.poll(() => app.evaluate(({ clipboard }) => clipboard.readText())).toBe(directory);
+		expect((await fs.stat(directory)).isDirectory()).toBe(true);
+		await page.getByRole("button", { name: "Back to chat", exact: true }).click();
 		// The file input creates a real Electron File with a local path.
 		await page.evaluate(() => {
 			const input = document.createElement("input");
@@ -715,11 +725,13 @@ test("real bundled sidecar persists settings and sessions and serves every stats
 		);
 		await page.getByRole("button", { name: "设置", exact: true }).click();
 		await page.getByRole("dialog").getByRole("button", { name: "常规", exact: true }).click();
-		const font = page.locator('#setting-gui-fontSize input[type="number"]');
-		const chosenFont = await font.inputValue();
-		for (const value of [String(Number(chosenFont) + 1), chosenFont]) {
-			await font.fill(value);
-			await font.press("Enter");
+		const font = page.locator("#setting-gui-fontSize");
+		const chosenFont = parseInt((await font.getByRole("button", { name: /^\d+px$/ }).textContent()) ?? "", 10);
+		for (const [label, value] of [
+			["增大字号", chosenFont + 1],
+			["减小字号", chosenFont],
+		] as const) {
+			await font.getByRole("button", { name: label }).click();
 			await expect
 				.poll(() => page.evaluate(() => document.documentElement.style.getPropertyValue("--gui-font-size")))
 				.toBe(`${value}px`);

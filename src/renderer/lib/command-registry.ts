@@ -56,6 +56,7 @@ import {
 	isPluginActivationOriginActive,
 } from "./plugin-activation";
 import { isRecording, startRecording, stopRecording } from "./recording";
+import { accessLocalDirectory } from "./session-directory";
 import { findTextLinks } from "./terminal-links";
 import { copyTodosToClipboard, dumpTranscriptToClipboard, exportTodos, importTodosFromFile } from "./transcript-copy";
 import { cycleChatWidthPreference, toggleCompactDensityPreference } from "./view-preferences";
@@ -573,6 +574,12 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		description: t("cmd.import.desc"),
 		category: "session",
 		affordance: { kind: "window", open: () => ctx.openImportDialog() },
+	});
+	add({
+		name: "local",
+		label: t("parity.directory"),
+		category: "session",
+		affordance: { kind: "action", run: () => accessLocalDirectory("open") },
 	});
 	add({
 		name: "session",
@@ -1921,6 +1928,11 @@ async function copyFromChat(args?: string): Promise<void> {
 	const runtime = focusedSessionRuntime();
 	const rpc = runtime ? createTabRpc(runtime.command) : window.omp.rpc;
 	const kind = args?.trim().toLowerCase();
+	if (kind === "local") {
+		await accessLocalDirectory("copy", rpc);
+		toast({ variant: "success", message: translate("copySelector.copied") });
+		return;
+	}
 	if (!kind) {
 		useUiStore.getState().openCopySelector();
 		return;

@@ -17,7 +17,7 @@ import { editArgumentSummary } from "./edit-args";
 import { FindRenderer } from "./FindRenderer";
 import { GenericRenderer } from "./GenericRenderer";
 import { GithubRenderer } from "./GithubRenderer";
-import { GlobRenderer } from "./GlobRenderer";
+import { GlobRenderer, globSummary } from "./GlobRenderer";
 import { GoalRenderer } from "./GoalRenderer";
 import { GrepRenderer } from "./GrepRenderer";
 import { HubRenderer } from "./HubRenderer";
@@ -245,7 +245,7 @@ const SUMMARIES: Record<string, (args: Record<string, unknown>, result?: unknown
 	terminal: terminalSummary,
 	grep: args => argLine(args, ["pattern"]),
 	find: args => argLine(args, ["query"]),
-	glob: args => argLine(args, ["path", "pattern"]),
+	glob: globSummary,
 	ast_grep: args => argLine(args, ["pat", "pattern", "query"]),
 	ast_edit: args => argLine(args, ["pat", "pattern"]),
 	lsp: args => [argLine(args, ["action"]), argLine(args, ["symbol", "file", "path"])].filter(Boolean).join(" "),

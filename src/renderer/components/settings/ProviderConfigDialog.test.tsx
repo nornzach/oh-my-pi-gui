@@ -133,7 +133,13 @@ async function change(selector: string, value: string): Promise<void> {
 	const record = element as unknown as Record<string, unknown>;
 	const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
 	const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
-	(element as unknown as { value: string }).value = value;
+	if (element.tagName === "SELECT") {
+		const option = Array.from(element.querySelectorAll("option")).find(item => item.getAttribute("value") === value);
+		if (!option) throw new Error(`no option ${value} in ${selector}`);
+		Object.defineProperty(element, "value", { configurable: true, value });
+	} else {
+		(element as unknown as { value: string }).value = value;
+	}
 	await act(async () => props?.onChange?.({ target: element, currentTarget: element }));
 }
 
@@ -291,6 +297,15 @@ describe("ProviderConfigDialog", () => {
 		await click(translate("providerCfg.fetch.action"));
 		expect(discoverProviderModels).not.toHaveBeenCalled();
 		expect(text()).toContain(translate("providerCfg.form.baseUrlRequired"));
+	});
+
+	it("enables OpenRouter discovery from the model form while Advanced is collapsed", async () => {
+		useUiStore.getState().openProviderConfig(mockProvider());
+		await mountDialog();
+		expect(button(translate("providerCfg.form.advanced")).getAttribute("aria-expanded")).toBe("false");
+		await change(`select[aria-label="${translate("providerCfg.form.discovery")}"]`, "openrouter");
+		await click(translate("providerCfg.form.save"));
+		expect(upsertProvider).toHaveBeenCalledWith(expect.objectContaining({ discovery: { type: "openrouter" } }));
 	});
 
 	it("leaves a long list unpicked until you choose", async () => {

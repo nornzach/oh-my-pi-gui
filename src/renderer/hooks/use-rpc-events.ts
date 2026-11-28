@@ -551,7 +551,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						case "retry_fallback_applied": {
 							useToastStore.getState().push({
 								variant: "info",
-								message: translate("events.fallbackApplied", { from: event.from, to: event.to }),
+								message: [translate("events.fallbackApplied", { from: event.from, to: event.to }), event.reason]
+									.filter(Boolean)
+									.join(" — "),
 							});
 							break;
 						}

@@ -257,7 +257,7 @@ describe("editFromMessage", () => {
 		);
 		expect(result).toBe("branched");
 		expect(getSessionTree).not.toHaveBeenCalled();
-		expect(branch).toHaveBeenCalledWith("user-entry");
+		expect(branch).toHaveBeenCalledWith("user-entry", true);
 		expect(harness.fillDetail()).toEqual({ text: "original prompt", tabId: "pane-tab" });
 	});
 

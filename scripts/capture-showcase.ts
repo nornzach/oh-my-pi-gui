@@ -91,6 +91,34 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 				: route.abort();
 		});
 		const page = await app.firstWindow();
+		await page.evaluate(
+			({ agent, language }) => {
+				const sessions = [1, 2, 3].map(index => `${agent}/sessions/aurora-web/showcase-${index}.jsonl`);
+				const names =
+					language === "en"
+						? ["Design systems", "Accessibility", "Release desk"]
+						: ["设计系统", "无障碍体验", "版本交付"];
+				localStorage.setItem(
+					"omp.sessionFolders.v1",
+					JSON.stringify({
+						version: 0,
+						state: {
+							active: "default",
+							views: {},
+							hidden: [],
+							folders: names.map((name, index) => ({
+								id: `collection-${index}`,
+								name,
+								parentId: index === 1 ? "collection-0" : "default",
+								sessions: index === 2 ? sessions.slice(1) : [sessions[index]],
+							})),
+						},
+					}),
+				);
+			},
+			{ agent, language },
+		);
+		await page.reload();
 		const cdp = await app.context().newCDPSession(page);
 		await cdp.send("Emulation.setLocaleOverride", { locale: language === "en" ? "en-US" : "zh-CN" });
 		await page.clock.install({ time: showcaseTimestamp });
@@ -98,7 +126,6 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		page.setDefaultTimeout(15_000);
 		await page.setViewportSize({ width: 1440, height: 960 });
 		await expect(page.locator("textarea").first()).toBeVisible();
-		await page.getByRole("button", { name: t["onboarding.later"], exact: true }).click();
 		const modelButton = page.getByTitle(new RegExp(`^${escapeRegExp(t["input.model"])}: `));
 		await expect(modelButton).toBeEnabled();
 		await expect(page.getByText(titles[0], { exact: true }).first()).toBeVisible();
@@ -162,6 +189,8 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 			console.log(`Captured ${language}/${name}`);
 		}
 		async function nav(key: string): Promise<void> {
+			const direct = page.getByRole("button", { name: t[key], exact: true }).first();
+			if (await direct.isVisible()) return direct.click();
 			// A row's accessible name includes its shortcut hint, so match the label text.
 			const item = page
 				.getByRole("button")
@@ -173,7 +202,9 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 			await page.getByRole("menuitem", { name: t[key] }).click();
 		}
 		async function close(): Promise<void> {
-			await page.keyboard.press("Escape");
+			const back = page.getByRole("button", { name: t["settings.backToChat"], exact: true });
+			if (!(await page.getByRole("dialog").count()) && (await back.isVisible())) await back.click();
+			else await page.keyboard.press("Escape");
 			await expect(page.getByRole("dialog")).toHaveCount(0);
 		}
 		/** Closes dialogs stacked on each other; an edited form takes a second Escape to discard. */
@@ -203,6 +234,9 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await expect(overview).toHaveAttribute("aria-pressed", "true");
 		await expect(page.locator(".omp-inspector")).toContainText(t["overview.context.title"]);
 		await shot("13-overview");
+		await page.getByRole("button", { name: t["panel.tabs.activity"], exact: true }).click();
+		await expect(page.locator(".omp-inspector")).toContainText("320 px");
+		await shot("21-activity");
 		await page.getByRole("button", { name: t["panel.tabs.diff"], exact: true }).click();
 		const inspector = page.locator(".omp-inspector");
 		await expect(inspector).toContainText('aria-labelledby="preferences-title"');
@@ -221,26 +255,26 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await close();
 
 		await nav("titlebar.providers");
-		await expect(page.getByRole("dialog")).toContainText("Anthropic");
+		await expect(page.getByRole("main")).toContainText("Anthropic");
 		await shot("04-providers");
 		await close();
 
 		await nav("titlebar.commands");
 		await page.getByPlaceholder(t["palette.search"]).fill(t["cmd.modelRoles"]);
 		await page.keyboard.press("Enter");
-		await expect(page.getByRole("dialog")).toContainText(t["modelRoles.title"]);
+		await expect(page.getByRole("main")).toContainText(t["modelRoles.title"]);
 		await shot("05-model-roles");
 		await close();
 
 		await nav("titlebar.agentHub");
 		await page.getByRole("tab", { name: new RegExp(`^${t["agentHub.tabs.hub"]}`) }).click();
-		await expect(page.getByRole("dialog")).toContainText("scout");
+		await expect(page.getByRole("main")).toContainText("scout");
 		await shot("06-agent-hub");
 		await close();
 
 		await nav("titlebar.stats");
 		await page.getByRole("button", { name: "7d", exact: true }).click();
-		await expect(page.getByRole("dialog").locator("canvas").first()).toBeVisible();
+		await expect(page.locator("canvas").first()).toBeVisible();
 		await shot("07-statistics");
 		await close();
 
@@ -255,13 +289,14 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await close();
 
 		await nav("titlebar.settings");
-		await expect(page.getByRole("dialog")).toBeVisible();
-		await page.getByRole("dialog").getByRole("button", { name: t["settings.nav.experience"], exact: true }).click();
+		const rows = t["settings.gui.composerRows"];
+		await page.getByPlaceholder(t["settings.searchPlaceholder"]).fill(rows);
+		await page.getByRole("button", { name: new RegExp(`^${escapeRegExp(rows)}`) }).click();
 		await shot("10-settings");
 		await close();
 
 		await nav("titlebar.usage");
-		await expect(page.getByRole("dialog")).toContainText("Anthropic");
+		await expect(page.getByText(/Anthropic/).first()).toBeVisible();
 		await shot("12-usage");
 		await close();
 
@@ -305,7 +340,7 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await closeAll();
 
 		await command("cmd.debug");
-		const debug = page.getByRole("dialog");
+		const debug = page.getByRole("main");
 		await expect(debug).toContainText("demo-1");
 		await debug.getByRole("button", { name: t["debug.stack"], exact: true }).click();
 		await expect(debug).toContainText("renders visible labels");
@@ -318,7 +353,7 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		// The scheduler runs on the real clock, so these scenes come after the fixed-clock ones.
 		await page.clock.setSystemTime(Date.now());
 		await nav("tasks.title");
-		const tasks = page.getByRole("dialog");
+		const tasks = page.getByRole("main");
 		// With a run awaiting review the window opens on Review; show the task list.
 		await tasks.getByRole("tab", { name: t["tasks.view.tasks"], exact: true }).click();
 		await expect(tasks).toContainText(taskTitles[0]);
@@ -342,8 +377,7 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 async function captureSplit(page: Page, t: Record<string, string>): Promise<void> {
 	await page.keyboard.press("Meta+t");
 	await expect(page.getByRole("tab")).toHaveCount(2);
-	await expect(page.getByRole("tab").last()).toHaveAttribute("aria-selected", "true");
-	await page.getByRole("tab").first().click({ button: "right" });
+	await page.getByRole("tab", { selected: false }).click({ button: "right" });
 	await page.getByText(t["tabs.menu.splitRight"], { exact: true }).click();
 	await expect(page.locator("textarea")).toHaveCount(2);
 }
@@ -368,7 +402,7 @@ function escapeRegExp(value: string): string {
 const siteAssets: Record<string, string> = {
 	overview: "en/13-overview",
 	"split-view": "en/11-split",
-	"dock-agents": "en/01-conversation",
+	"dock-agents": "en/21-activity",
 	"agent-hub": "en/06-agent-hub",
 	"scheduled-tasks": "en/14-tasks",
 	"task-insights": "en/15-task-insights",

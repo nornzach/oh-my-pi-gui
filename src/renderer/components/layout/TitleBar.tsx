@@ -23,6 +23,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
 import { isRecording, subscribeRecording, toggleRecording } from "../../lib/recording";
+import { accessLocalDirectory } from "../../lib/session-directory";
 import { sessionDisplayTitle } from "../../lib/session-title";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { headerHasAppMenu } from "../../lib/window-chrome";
@@ -291,6 +292,21 @@ export function TitleBar() {
 				openSessionInfo();
 			},
 		},
+		...(visibleStats?.localDirectory
+			? [
+					{
+						id: "session-folder",
+						label: t("parity.directory"),
+						icon: FolderOpen,
+						onSelect: () => {
+							setActionsMenu(null);
+							void accessLocalDirectory("open", tabRpc).catch(cause =>
+								toast({ variant: "error", message: String(cause) }),
+							);
+						},
+					},
+				]
+			: []),
 		{
 			id: "share",
 			label: t("cmd.share"),

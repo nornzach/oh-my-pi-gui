@@ -9,6 +9,7 @@ const APPROVAL_MODES = new Set<string>(["always-ask", "always-ask-cached", "writ
 export type PinnedAgentsMode = "off" | "collapsed" | "full";
 const PINNED_AGENTS_MODES = new Set<string>(["off", "collapsed", "full"]);
 export interface SettingsStore {
+	composerPredictions: boolean;
 	approvalMode: ApprovalMode;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
@@ -63,6 +64,7 @@ export interface SettingsStore {
 }
 
 const initialState = {
+	composerPredictions: true,
 	approvalMode: "yolo" as ApprovalMode,
 	steeringMode: "one-at-a-time" as const,
 	followUpMode: "one-at-a-time" as const,
@@ -137,7 +139,9 @@ const DISPLAY_BOOL_MAP: Record<
 	| "speechEnabled"
 	| "sttEnabled"
 	| "emojiAutocomplete"
+	| "composerPredictions"
 > = {
+	"composer.predictions": "composerPredictions",
 	hideThinkingBlock: "hideThinkingBlock",
 	proseOnlyThinking: "proseOnlyThinking",
 	omitThinking: "omitThinking",

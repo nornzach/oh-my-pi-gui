@@ -15,6 +15,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type Document, parseDocument } from "yaml";
 import { customProviderNeedsApiKey } from "../shared/custom-provider";
 import {
@@ -160,6 +161,7 @@ const BUILTIN_PROVIDERS: ReadonlySet<string> = new Set([
 ]);
 
 const DISCOVERY_TYPES: ReadonlySet<string> = new Set([
+	"openrouter",
 	"ollama",
 	"llama.cpp",
 	"lm-studio",
@@ -339,7 +341,7 @@ function modelToView(raw: unknown): CustomProviderModelInput | null {
 		["name", asString(m.name)],
 		["api", asApi(m.api)],
 		["baseUrl", asString(m.baseUrl)],
-		["reasoning", m.reasoning === true ? true : undefined],
+		["reasoning", asBoolean(m.reasoning)],
 		["thinking", asThinking(m.thinking)],
 		["input", asInput(m.input)],
 		["supportsTools", asBoolean(m.supportsTools)],
@@ -374,6 +376,7 @@ function toView(id: string, raw: unknown): CustomProviderView & { apiKey?: strin
 			? (compat.extraBody as Record<string, unknown>)
 			: undefined;
 	const auth = asString(rec.auth);
+	const discovery = asDiscovery(rec.discovery);
 	return {
 		id,
 		api: asApi(rec.api) ?? "openai-completions",
@@ -383,7 +386,11 @@ function toView(id: string, raw: unknown): CustomProviderView & { apiKey?: strin
 		auth: auth && AUTH_MODES.has(auth) ? (auth as CustomProviderView["auth"]) : undefined,
 		authHeader: asBoolean(rec.authHeader),
 		headers: asStringRecord(rec.headers),
-		discovery: asDiscovery(rec.discovery),
+		discovery,
+		hasUnrecognizedDiscovery:
+			discovery === undefined && typeof (rec.discovery as { type?: unknown } | null)?.type === "string"
+				? true
+				: undefined,
 		disableStrictTools: asBoolean(rec.disableStrictTools),
 		transport: rec.transport === "pi-native" ? "pi-native" : undefined,
 		extraBody: extraBody && Object.keys(extraBody).length > 0 ? extraBody : undefined,
@@ -421,6 +428,7 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 				| undefined)
 		: undefined;
 	const merged: Record<string, unknown> = { ...existing };
+	if (existing && isDeepStrictEqual(input, modelToView(existing))) return merged;
 	setOrDelete(merged, "name", input.name);
 	setOrDelete(merged, "api", input.api);
 	setOrDelete(merged, "baseUrl", input.baseUrl);
@@ -477,7 +485,15 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 	setOrDelete(entry, "auth", input.auth);
 	setOrDelete(entry, "authHeader", input.authHeader);
 	setOrDelete(entry, "headers", input.headers && Object.keys(input.headers).length > 0 ? input.headers : undefined);
-	setOrDelete(entry, "discovery", input.discovery);
+	if (input.clearDiscovery) delete entry.discovery;
+	else if (input.discovery) {
+		const previous =
+			entry.discovery && typeof entry.discovery === "object" ? (entry.discovery as Record<string, unknown>) : {};
+		const next =
+			previous.type === input.discovery.type ? { ...previous, ...input.discovery } : { ...input.discovery };
+		setOrDelete(next, "timeoutMs", input.discovery.timeoutMs);
+		entry.discovery = next;
+	}
 	setOrDelete(entry, "disableStrictTools", input.disableStrictTools);
 	setOrDelete(entry, "transport", input.transport);
 	// compat: merge extraBody into the existing compat object (other flags survive).
@@ -498,7 +514,23 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 		);
 	}
 	entry.models = input.models.map(m => mergeModel(entry.models, m));
-	data.doc.setIn(["providers", input.id], entry);
+	if (existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)) {
+		const raw = existingRaw as Record<string, unknown>;
+		const view = toView(input.id, entry);
+		for (const key of new Set([...Object.keys(raw), ...Object.keys(entry)])) {
+			if (
+				key !== "discovery" &&
+				key !== "models" &&
+				key !== "compat" &&
+				key in existing &&
+				isDeepStrictEqual(Reflect.get(existing, key), Reflect.get(view, key))
+			)
+				continue;
+			if (isDeepStrictEqual(raw[key], entry[key])) continue;
+			if (key in entry) data.doc.setIn(["providers", input.id, key], entry[key]);
+			else data.doc.deleteIn(["providers", input.id, key]);
+		}
+	} else data.doc.setIn(["providers", input.id], entry);
 	writeModelsFile(data.doc);
 }
 

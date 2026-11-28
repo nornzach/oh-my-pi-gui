@@ -50,6 +50,21 @@ describe("models-config", () => {
 	});
 
 	describe("upsert and list", () => {
+		test.each(["openrouter", "future-protocol"])(
+			"editing a URL preserves %s discovery until explicitly cleared",
+			type => {
+				const discovery = { type, filter: ["demo"], timeoutMs: 7000 };
+				writeFileSync(
+					modelsPath(),
+					JSON.stringify({ providers: { example: { baseUrl: "https://old.test", discovery } } }),
+				);
+				const [view] = listModelsProviders();
+				upsertModelsProvider({ ...view, api: "openai-completions", baseUrl: "https://new.test" });
+				expect(parse(readFileSync(modelsPath(), "utf8")).providers.example.discovery).toEqual(discovery);
+				upsertModelsProvider({ ...view, api: "openai-completions", clearDiscovery: true });
+				expect(parse(readFileSync(modelsPath(), "utf8")).providers.example.discovery).toBeUndefined();
+			},
+		);
 		test("round-trips a discovery-only Anthropic Messages provider", () => {
 			const input: CustomProviderInput = {
 				id: "messages-provider",

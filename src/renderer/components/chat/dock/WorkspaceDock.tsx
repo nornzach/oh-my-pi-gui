@@ -10,6 +10,7 @@ import {
 	ListTodo,
 	PanelRightOpen,
 	Sprout,
+	Terminal,
 } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { useSubagentStreamPoll } from "../../../hooks/use-subagent-stream-poll";
@@ -27,12 +28,25 @@ import { subagentActivity } from "../../agents/agent-activity";
 import { PanelErrorBoundary } from "../../common";
 import { subagentPrimaryLabel } from "../../panels/subagent-graph";
 import { AgentsDockCard, useAgentsDockVisible } from "./AgentsDockCard";
+import { ExtensionActivity, useExtensionActivityVisible } from "./ExtensionActivity";
 import { GoalDockBar } from "./GoalDockBar";
 import { PlanDockCard } from "./PlanDockCard";
 import { TodoDockCard } from "./TodoDockCard";
 import { useWorkspaceDockFocus, WorkspaceDockFocusProvider } from "./WorkspaceDockFocus";
 
+function JobsEntry() {
+	const t = useT();
+	const openJobs = useUiStore(state => state.openJobs);
+	return (
+		<button type="button" className="omp-rail-row" onClick={openJobs}>
+			<Terminal size={14} />
+			<span>{t("jobs.title")}</span>
+		</button>
+	);
+}
+
 function WorkspaceDockContent() {
+	const extensions = useExtensionActivityVisible();
 	const t = useT();
 	const { focusedCard } = useWorkspaceDockFocus();
 	const planVisible = useSessionStore(state => state.planModeEnabled);
@@ -58,7 +72,8 @@ function WorkspaceDockContent() {
 			className="flex h-full flex-col gap-2 overflow-y-auto p-3"
 			data-focused-card={focusedCard ?? undefined}
 		>
-			{!cardsVisible && !goalVisible && history.length === 0 && (
+			<ExtensionActivity />
+			{!extensions && !cardsVisible && !goalVisible && history.length === 0 && (
 				<p className="text-omp-sm text-(--omp-muted)">{t("overview.running.none")}</p>
 			)}
 			{cardsVisible && (
@@ -77,6 +92,7 @@ function WorkspaceDockContent() {
 			<PanelErrorBoundary>
 				<GoalDockBar />
 			</PanelErrorBoundary>
+			<JobsEntry />
 			{history.length > 0 && (
 				<details className="text-omp-sm text-(--omp-muted)">
 					<summary className="cursor-pointer">{t("tasks.detail.history")}</summary>
@@ -158,6 +174,7 @@ function RailList<Item>({
 }
 
 export function FloatingActivity({ pollMs }: { pollMs?: number }) {
+	const extensions = useExtensionActivityVisible();
 	useSubagentStreamPoll(pollMs);
 	const t = useT();
 	const panelVisible = useUiStore(state => state.panelVisible);
@@ -177,7 +194,7 @@ export function FloatingActivity({ pollMs }: { pollMs?: number }) {
 	const goal = useSessionStore(state => state.goal);
 	const hasSessionInfo = Boolean(cwd || model || sessionName);
 	const hasActivity = Boolean(phases.length || lastSavedTodo || reminder || agentsVisible || plan || goal);
-	if (panelVisible || isChat || (!hasSessionInfo && !hasActivity)) return null;
+	if (panelVisible || (isChat && !extensions) || (!extensions && !hasSessionInfo && !hasActivity)) return null;
 	const activeTasks = phases.flatMap(phase => phase.tasks);
 	const tasks = phases.length ? activeTasks : (lastSavedTodo?.phases.flatMap(phase => phase.tasks) ?? []);
 	const done = tasks.filter(task => task.status === "completed").length;
@@ -210,6 +227,12 @@ export function FloatingActivity({ pollMs }: { pollMs?: number }) {
 				{detail && <span className="omp-rail-detail">{detail}</span>}
 			</button>
 			<div key={`${tabId}:${sessionId}`} className="omp-rail-sections">
+				<ExtensionActivity />
+				{!isChat && (
+					<section className="omp-rail-section">
+						<JobsEntry />
+					</section>
+				)}
 				{(cwd || model) && (
 					<section className="omp-rail-section">
 						<h3>{t("overview.workspace.title")}</h3>

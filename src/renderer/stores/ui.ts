@@ -76,7 +76,7 @@ export interface FindRequest {
 /** Memory window tabs. */
 export type MemoryTabId = "knowledge" | "skills" | "sources";
 /** Drawer tabs that exist in a tool-free chat tab: no diffs, shells, or agent browsing without tools. */
-export const CHAT_PANEL_TABS: ReadonlySet<PanelTab> = new Set(["overview", "btw", "files"]);
+export const CHAT_PANEL_TABS: ReadonlySet<PanelTab> = new Set(["overview", "activity", "btw", "files"]);
 /** What the Changes view compares: the checkout, this session's edits, their timeline, or virtual artifacts. */
 export type DiffScope = "repository" | "current" | "timeline" | "artifacts";
 /** Cards that can be opened directly in the activity tab. */
@@ -464,8 +464,6 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	toggleToolsExpandAll: () =>
 		set({ toolsExpandAll: { expanded: !get().toolsExpandAll.expanded, seq: get().toolsExpandAll.seq + 1 } }),
 	setPanelTab: tab => {
-		// Chat tabs are tool-free: only Overview, btw and Files exist there, so a
-		// force-open of any other drawer tab is a no-op.
 		if (!CHAT_PANEL_TABS.has(tab)) {
 			const activeKind = useTabsStore
 				.getState()

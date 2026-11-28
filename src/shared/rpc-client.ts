@@ -107,7 +107,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		dropSession: () => rpcCommand({ type: "drop_session" }),
 		switchSession: (sessionPath: string, model?: SessionModelOverride) =>
 			rpcCommand({ type: "switch_session", sessionPath, ...model }),
-		branch: (entryId: string) => rpcCommand({ type: "branch", entryId }),
+		branch: (entryId: string, interrupt?: boolean) => rpcCommand({ type: "branch", entryId, interrupt }),
 		fork: () => rpcCommand({ type: "fork" }),
 		eval: (code: string, language?: "python" | "js" | "ruby" | "julia", excluded?: boolean) =>
 			rpcCommand({ type: "eval", code, language, excluded }),

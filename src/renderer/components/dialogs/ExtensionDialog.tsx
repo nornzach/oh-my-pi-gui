@@ -5,7 +5,7 @@
  * toast, and enforces request timeouts with a visible countdown.
  *
  * `setStatus` / `setWidget` are captured by the extension-ui store and
- * surfaced here as floating status segments / widget panels.
+ * shown in the owning session's activity view.
  * `setTitle` / `set_editor_text` / `cancel` are consumed by the store /
  * event router and never render here; if one slips into the queue it is
  * dropped silently.
@@ -17,7 +17,6 @@ import { ExternalLink, Eye, EyeOff } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isApprovalRequest } from "../../../shared/approval-prompt";
 import type { ExtensionAskDialogResult, ExtensionUIRequest } from "../../../shared/rpc-types";
-import { AnsiText } from "../../lib/ansi";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { removeExtensionRequest, useAllPendingRequests, useExtensionUiStore } from "../../stores/extension-ui";
@@ -39,40 +38,16 @@ function belongsToOpenUrl(request: ExtensionUIRequest, pending: ExtensionUIReque
 }
 
 /** Requests handled elsewhere (store/router) — never rendered as dialogs. */
-const NON_DIALOG_METHODS = new Set(["notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "cancel"]);
-
-/**
- * Floating surface for extension-pushed widgets. Transient `setStatus` text is
- * intentionally not rendered: the GUI has no status line, and floating pills
- * obscure composer controls.
- */
-function ExtensionSurfaces() {
-	const widgetPanels = useExtensionUiStore(state => state.widgetPanels);
-	const widgets = Object.entries(widgetPanels);
-	if (widgets.length === 0) return null;
-	return (
-		<div className="pointer-events-none fixed bottom-9 left-1/2 z-40 flex max-h-[40vh] w-[min(560px,92vw)] -translate-x-1/2 flex-col gap-1.5 overflow-y-auto">
-			{widgets.map(([key, lines]) => (
-				<div
-					aria-label={key}
-					className="pointer-events-auto rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) px-2.5 py-1.5 shadow-lg shadow-black/40"
-					key={key}
-					role="region"
-				>
-					<div className="mb-0.5 text-omp-xxs font-medium text-(--omp-dim)">{key}</div>
-					{lines.map((line, index) => (
-						<div
-							className="font-mono text-omp-xs leading-snug break-words whitespace-pre-wrap text-(--omp-text)"
-							key={index}
-						>
-							{line === "" ? "\u00A0" : <AnsiText text={line} />}
-						</div>
-					))}
-				</div>
-			))}
-		</div>
-	);
-}
+const NON_DIALOG_METHODS = new Set([
+	"notify",
+	"setStatus",
+	"setWidget",
+	"setTitle",
+	"setWorkingMessage",
+	"setPanel",
+	"set_editor_text",
+	"cancel",
+]);
 
 export function useCountdown(request: ExtensionUIRequest | null): number | null {
 	const requestId = request?.id ?? null;
@@ -680,10 +655,41 @@ function ActiveDialog({
 	/** The paste prompt that belongs to an `open_url` request. */
 	codePrompt?: CodePrompt;
 }) {
+	const t = useT();
 	const respond = (response: ExtensionResponse) => answerExtensionRequest(request.id, response);
 	const cancel = () => respond({ cancelled: true });
 
 	switch (request.method) {
+		case "customView":
+			return (
+				<Modal open onClose={cancel} title={t("cmd.extensions")} size="sm">
+					<div className="flex flex-col items-start gap-3">
+						{request.rows.map((row, index) =>
+							row.kind === "text" ? (
+								<p key={index} className="whitespace-pre-wrap break-words text-omp-sm">
+									{row.text}
+								</p>
+							) : (
+								<Button
+									key={row.id}
+									disabled={row.disabled}
+									onClick={() =>
+										window.omp.ui.respondExtensionUi({
+											type: "extension_ui_response",
+											id: request.id,
+											actionId: row.id,
+										})
+									}
+									size="sm"
+									variant="secondary"
+								>
+									{row.text}
+								</Button>
+							),
+						)}
+					</div>
+				</Modal>
+			);
 		case "select":
 			return isApprovalRequest(request) ? (
 				<ApprovalDialog onRespond={respond} request={request} />
@@ -894,10 +900,5 @@ export function ExtensionDialog() {
 		removeExtensionRequest(request.id);
 	}, [request, remaining]);
 
-	return (
-		<>
-			<ExtensionSurfaces />
-			{request && <ActiveDialog codePrompt={codePrompt} remaining={remaining} request={request} />}
-		</>
-	);
+	return <>{request && <ActiveDialog codePrompt={codePrompt} remaining={remaining} request={request} />}</>;
 }
