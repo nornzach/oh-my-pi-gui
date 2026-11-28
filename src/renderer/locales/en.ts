@@ -2182,6 +2182,21 @@ export const en: Record<string, string> = {
 	"settings.editors.noMatch": "No matches",
 	"settings.editors.themes": "themes",
 	"settings.editors.shells": "shells",
+	"settings.runtime.title": "OMP runtime",
+	"settings.runtime.modeLabel": "Which omp runs the agent",
+	"settings.runtime.bundled": "Bundled",
+	"settings.runtime.external": "External",
+	"settings.runtime.bundledDesc": "Use the omp built into this app (default).",
+	"settings.runtime.externalDesc":
+		"Use your own omp install. Official builds run the core agent loop; features that need the bundled (oh-my-pi) runtime show a note and are unavailable.",
+	"settings.runtime.pathPlaceholder": "Absolute path to the omp executable",
+	"settings.runtime.browse": "Browse…",
+	"settings.runtime.restartNote":
+		"Applied after restarting omp GUI. No fallback: an invalid path errors at startup, it never silently uses the bundled binary.",
+	"settings.runtime.pathEmpty": "Enter the path to the omp executable.",
+	"settings.runtime.savedPending": "OMP runtime saved — restart omp GUI to apply.",
+	"runtime.standard.unsupported":
+		"This needs the oh-my-pi build. Your external omp runs the official build's core agent loop only.",
 	"settings.launch.title": "Launch profile",
 	"settings.launch.systemPrompt": "System prompt override",
 	"settings.launch.systemPromptPlaceholder": "Leave empty to use the default system prompt",

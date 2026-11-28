@@ -375,7 +375,9 @@ export type UpdateStatus =
 	  }
 	| { state: "downloaded"; version: string; mode: UpdateInstallMode }
 	| { state: "not-available"; version: string }
-	| { state: "error"; message: string; showInBanner?: boolean };
+	| { state: "error"; message: string; showInBanner?: boolean }
+	/** No-core installs: the updater is off so it cannot restore a bundled build. */
+	| { state: "disabled"; message: string };
 
 export type MenuAction =
 	/** Edit → Find / Find Next / Find Previous with no browser page focused: the window picks what to search. */
@@ -1218,6 +1220,8 @@ export interface IpcSidecarRestartPayload {
 	/** Omitted for manual active-tab restarts; plugin activation always supplies the origin tab. */
 	tabId?: string;
 	sessionPath?: string;
+	/** Start a fresh session instead of resuming (used to unload a dropped session). */
+	fresh?: boolean;
 }
 
 /** What changed under ~/.omp/agent: learned skills, and which project memory folders. */

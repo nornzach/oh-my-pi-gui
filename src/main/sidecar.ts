@@ -4,8 +4,8 @@
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import Store from "electron-store";
@@ -20,6 +20,7 @@ import type {
 	HostToolCallRequest,
 	HostUriRequest,
 	ModelCatalogUpdateFrame,
+	OmpRuntimeCapabilities,
 	OutboundFrame,
 	PromptResultFrame,
 	RpcBtwFrame,
@@ -38,6 +39,8 @@ import type {
 } from "../shared/rpc-types";
 import { BTW_FRAME_TYPES, DICTATION_FRAME_TYPES, LIVE_FRAME_TYPES, TERMINAL_FRAME_TYPES } from "../shared/rpc-types";
 import { EventBatcher } from "./event-batcher";
+import type { MainTextKey } from "./i18n";
+import { type ExternalPathError, isNoCoreInstall } from "./omp-runtime";
 import { dropUnsupportedProxies } from "./proxy-env";
 import { attachNdjsonParser, supportsRpcProtocolV2 } from "./rpc-bridge";
 import { RpcClient } from "./rpc-client";
@@ -141,6 +144,21 @@ export interface SidecarOptions {
 	/** When set, spawn the workspace source CLI via bun instead of the installed binary. */
 	sourceCli?: string;
 	/**
+	 * Which runtime source owns `binaryPath`: `bundled` (fork build, fork-only
+	 * launch flags allowed) or `external` (a user's own omp, official-wire
+	 * argv only). Decides spawn argv and capability probing.
+	 */
+	runtime?: "bundled" | "external";
+	/** External mode only: why the configured path was rejected (spawn-time error). */
+	invalidExternalReason?: ExternalPathError;
+	/** External mode only: the configured path, for localized error params. */
+	externalPath?: string;
+	/**
+	 * Localizes main-process user-facing messages. Injected (like reportFailure)
+	 * so the manager stays testable without Electron; absent → raw keys.
+	 */
+	translate?: (key: MainTextKey, params?: Record<string, string | number>) => string;
+	/**
 	 * Resolves proxy env vars (PI_PROXY / HTTPS_PROXY / …) injected at spawn —
 	 * the GUI proxy pref or the macOS system proxy. Finder-launched apps have
 	 * no shell env, so without this a proxy-only network (e.g. codex's
@@ -211,17 +229,28 @@ function resolveBunExe(): string {
 	return "bun";
 }
 
+type TranslateFn = (key: MainTextKey, params?: Record<string, string | number>) => string;
+
 /**
  * The "no omp binary" message, worded for the build that hit it. A dev tree
- * can rebuild the sidecar; a packaged app cannot, so telling its user to run
- * `build:omp` sends them into a source checkout they do not have.
+ * can rebuild the sidecar; a no-core package must point the user at the
+ * external-runtime setting; a corrupted packaged install needs a reinstall.
+ * All three are distinct instructions — collapsing them would mislead.
  */
-export function missingSidecarMessage(packaged: boolean, resourcesPath?: string): string {
-	if (!packaged) {
-		return "Built-in omp not found. Build it with `bun --cwd=packages/gui run build:omp`, then relaunch.";
-	}
-	const target = resourcesPath ? join(resourcesPath, "omp") : "the bundled omp binary";
-	return `omp is missing from this installation (${target}). Reinstall omp GUI, then relaunch.`;
+export function missingSidecarMessage(opts: {
+	packaged: boolean;
+	noCoreInstall: boolean;
+	translate?: TranslateFn;
+}): string {
+	const t = opts.translate ?? ((key: string) => key);
+	if (!opts.packaged) return t("runtime.missing.bundledDev");
+	if (opts.noCoreInstall) return t("runtime.missing.noCore");
+	return t("runtime.missing.bundledPackaged");
+}
+
+/** An upstream `Unknown command: <type>` failure (probe discriminator). */
+function isUnknownCommand(response: RpcResponse): boolean {
+	return !response.success && typeof response.error === "string" && /unknown command/i.test(response.error);
 }
 
 export interface SidecarEvents {
@@ -294,11 +323,31 @@ export class SidecarManager extends EventEmitter {
 	 */
 	#bindOnReady: { sessionPath: string | undefined } | null = null;
 	#disposed = false;
+	/**
+	 * Which RPC surface the current binary speaks. Set at spawn: bundled/source
+	 * builds are fork (`forkExt: true`); an external path starts as standard and
+	 * is upgraded by the `get_settings` probe when the binary answers it.
+	 */
+	#capabilities: OmpRuntimeCapabilities;
+	/** Lazily-created temp dir holding the fresh-spawn `autoResume:false` overlay. */
+	#freshOverlayDir: string | null = null;
+	/** Last status fields, re-emitted with fresh capabilities after the probe. */
+	#lastMessage: string | undefined;
+	#lastRestart: SidecarRestartProgress | undefined;
+	#lastModelFallback: string | undefined;
 
 	constructor(options: SidecarOptions) {
 		super();
 		this.#options = options;
 		this.#freshLaunchPending = options.fresh === true;
+		// External starts standard (gated) so pre-ready status never fail-opens
+		// fork-only surfaces; the probe upgrades it once the surface is proven.
+		this.#capabilities = { forkExt: options.runtime !== "external" };
+	}
+
+	/** Localize a main-process string, or fall back to the key when not injected. */
+	#t(key: MainTextKey, params?: Record<string, string | number>): string {
+		return this.#options.translate ? this.#options.translate(key, params) : key;
 	}
 
 	get status(): SidecarStatus {
@@ -313,12 +362,42 @@ export class SidecarManager extends EventEmitter {
 		return this.#rpcClient;
 	}
 
+	/** The RPC surface this manager's current spawn speaks (fork vs official). */
+	get capabilities(): OmpRuntimeCapabilities {
+		return this.#capabilities;
+	}
+
 	start(): void {
 		if (this.#disposed) return;
-		// Closed loop: only the bundled binary (or an explicit source override)
-		// may run. Missing it is an actionable error, never an external fallback.
+		// Only an explicit binary (bundled or user-selected external) or the dev
+		// source override may run. Missing it is an actionable error, never a
+		// fallback to a different source.
 		if (!this.#options.binaryPath && !this.#options.sourceCli) {
-			this.#setStatus("error", missingSidecarMessage(!!this.#options.packaged, process.resourcesPath));
+			if (this.#options.runtime === "external" && this.#options.invalidExternalReason) {
+				this.#setStatus(
+					"error",
+					this.#t(`runtime.external.invalid.${this.#options.invalidExternalReason}`, {
+						path: this.#options.externalPath ?? "",
+					}),
+				);
+				return;
+			}
+			this.#setStatus(
+				"error",
+				missingSidecarMessage({
+					packaged: !!this.#options.packaged,
+					noCoreInstall: isNoCoreInstall(process.resourcesPath),
+					translate: (key, params) => this.#t(key, params),
+				}),
+			);
+			return;
+		}
+		// `--chat` (tool-free conversation) is a fork-only launch flag. An
+		// external runtime never gets it, and mapping the tab to an agent
+		// session silently would change its contract — so the tab errors
+		// explicitly instead.
+		if (this.#options.runtime === "external" && this.#options.kind === "chat") {
+			this.#setStatus("error", this.#t("runtime.standard.chatUnsupported"));
 			return;
 		}
 		this.#setStatus("starting");
@@ -358,13 +437,28 @@ export class SidecarManager extends EventEmitter {
 		this.#lastStderr = [];
 		this.#bootedThisSpawn = false;
 		this.#bindOnReady = null;
-		const { binaryPath, sourceCli, cwd, extraFlags } = this.#options;
+		// Reset the capability per spawn cycle; the probe reclassifies external
+		// binaries that turn out to be the fork build.
+		this.#capabilities = this.#options.runtime === "external" ? { forkExt: false } : { forkExt: true };
+		const { binaryPath, sourceCli, cwd, extraFlags, runtime } = this.#options;
+		const forkBuild = runtime !== "external";
 
 		const args = ["--mode", "rpc-ui"];
 		if (this.#resumeSessionPath) args.push("--session", this.#resumeSessionPath);
-		else if (this.#freshLaunchPending) args.push("--no-auto-resume");
+		else if (this.#freshLaunchPending) {
+			if (forkBuild) {
+				args.push("--no-auto-resume");
+			} else {
+				// Official omp has no --no-auto-resume. Suppress the persistent
+				// autoResume setting with a spawn-time config overlay instead,
+				// preserving the fresh-tab "never resumes the folder's latest"
+				// contract without a fork-only flag.
+				const overlay = this.#ensureFreshOverlay();
+				if (overlay) args.push("--config", overlay);
+			}
+		}
 		if (this.#bootModelFallback) args.push("--model", DEFAULT_ROLE_MODEL_SELECTOR);
-		if (this.#options.kind === "chat") args.push("--chat");
+		if (this.#options.kind === "chat" && forkBuild) args.push("--chat");
 		const runPolicy = this.#options.runPolicy;
 		if (runPolicy) args.push(...runPolicy.flags);
 		// User-controllable flags ride the extraFlags seam + the launch profile.
@@ -414,8 +508,16 @@ export class SidecarManager extends EventEmitter {
 			}
 		};
 		this.#rpcClient = new RpcClient(send);
-		// Startup extensions can open a form before ready. Request the representation the GUI renders first.
-		void this.#rpcClient.command({ type: "set_ask_dialog", enabled: true, form: true }).catch(() => {});
+		// Startup extensions can open a form before ready. The `form` ask
+		// representation is fork-only; an official build's ask protocol is the
+		// dialog shape, so external runtimes opt in without `form`.
+		void this.#rpcClient
+			.command(
+				forkBuild
+					? { type: "set_ask_dialog", enabled: true, form: true }
+					: { type: "set_ask_dialog", enabled: true },
+			)
+			.catch(() => {});
 
 		// Set up event batcher
 		this.#batcher = new EventBatcher(events => {
@@ -451,6 +553,8 @@ export class SidecarManager extends EventEmitter {
 				this.#setStatus("exited", "Normal shutdown");
 			} else if (this.#recoverBootModelRestore()) {
 				this.#spawn();
+			} else if (this.#classifyExternalBootFailure(`Exit code ${code}${signal ? ` (${signal})` : ""}`)) {
+				// One-shot actionable error; a wrong external binary must not loop.
 			} else {
 				const msg = `Exit code ${code}${signal ? ` (signal: ${signal})` : ""}`;
 				this.#attemptRestart(msg);
@@ -461,6 +565,7 @@ export class SidecarManager extends EventEmitter {
 			if (this.#child !== child) return;
 			this.#cleanup();
 			if (this.#disposed) return;
+			if (this.#classifyExternalBootFailure(err.message)) return;
 			this.#attemptRestart(err.message);
 		});
 	}
@@ -608,6 +713,10 @@ export class SidecarManager extends EventEmitter {
 		const generation = this.#generation;
 		const announceReady = (): void => {
 			if (!this.#isLive(generation)) return;
+			// The capability probe is transport-independent: a v1-only official
+			// omp still answers (or refuses) `get_settings`. Fire it on every
+			// external boot, not only after a v2 negotiation.
+			if (this.#options.runtime === "external") void this.#probeForkCapability(generation);
 			const bind = this.#bindOnReady;
 			this.#bindOnReady = null;
 			if (bind && this.#rpcClient) {
@@ -626,12 +735,10 @@ export class SidecarManager extends EventEmitter {
 				void this.#rpcClient
 					.command({ type: "set_event_filter", events: Object.keys(AGENT_EVENT_TYPES), messageUpdates: "delta" })
 					.catch(() => {});
-				// `pty: true` bash runs in the terminal panel, where the user can answer it,
-				// and the agent's `terminal` tool reads the panel's terminals and starts
-				// long-lived commands (dev servers) there.
-				void this.#rpcClient
-					.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true })
-					.catch(() => {});
+				// `terminal_configure` is fork-only. Bundled builds send it directly;
+				// external builds send it only after the probe proves the fork surface,
+				// so an official omp never receives an unknown command.
+				if (this.#options.runtime !== "external") this.#configureTerminal();
 			}
 			announceReady();
 		};
@@ -648,6 +755,75 @@ export class SidecarManager extends EventEmitter {
 	 *  has been torn down or replaced. */
 	#isLive(generation: number): boolean {
 		return !this.#disposed && generation === this.#generation;
+	}
+
+	/** Fork-only terminal wiring, sent once the fork surface is certain. */
+	#configureTerminal(): void {
+		void this.#rpcClient
+			?.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true })
+			.catch(() => {});
+	}
+
+	/**
+	 * Classify an external binary by its RPC surface. `get_settings` is a
+	 * fork-only command; an official omp answers `Unknown command`, anything
+	 * else that answers is a fork build (the command exists, it just may have
+	 * failed on content). The result upgrades `#capabilities` and re-broadcasts
+	 * the status so renderer gating follows. Never downgrades a bundled build.
+	 */
+	async #probeForkCapability(generation: number): Promise<void> {
+		const client = this.#rpcClient;
+		if (!client) return;
+		try {
+			const response = await client.command({ type: "get_settings" }, 10_000);
+			if (!this.#isLive(generation)) return;
+			this.#capabilities = { forkExt: !isUnknownCommand(response) };
+			this.#emitCurrentStatus();
+			if (this.#capabilities.forkExt) this.#configureTerminal();
+		} catch {
+			// Timeout or teardown: leave the standard default. The health check
+			// surfaces a genuinely broken binary; a transient probe miss must not.
+		}
+	}
+
+	/**
+	 * Write (or reuse) the temp `autoResume:false` overlay an external official
+	 * omp needs in place of the fork-only `--no-auto-resume` flag. Null when the
+	 * temp dir cannot be created — the spawn then omits the overlay and the
+	 * agent may auto-resume, the same degradation the old flag would have hit
+	 * on a missing overlay.
+	 */
+	#ensureFreshOverlay(): string | null {
+		try {
+			if (!this.#freshOverlayDir) this.#freshOverlayDir = mkdtempSync(join(tmpdir(), "omp-gui-overlay-"));
+			const overlay = join(this.#freshOverlayDir, "overlay.yml");
+			writeFileSync(overlay, "autoResume: false\n");
+			return overlay;
+		} catch (error) {
+			console.warn(
+				`[sidecar] could not write fresh-spawn overlay: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return null;
+		}
+	}
+
+	/**
+	 * An external binary that exits (or fails to spawn) before ever emitting
+	 * `ready` is almost always not an omp binary, or an incompatible build:
+	 * a real omp writes `ready` first, and its own model/session failures carry
+	 * a notice or go through `#recoverBootModelRestore`. Surface it once with
+	 * its stderr instead of crash-looping a wrong target. Bundled builds keep
+	 * the existing restart budget. Returns true when it set the error.
+	 */
+	#classifyExternalBootFailure(reason: string): boolean {
+		if (this.#options.runtime !== "external") return false;
+		if (this.#bootedThisSpawn) return false;
+		const excerpt = stderrExcerpt(this.#lastStderr);
+		this.#setStatus(
+			"error",
+			this.#t("runtime.external.spawnFailed", { detail: excerpt ? `${reason} — ${excerpt}` : reason }),
+		);
+		return true;
 	}
 
 	#attemptRestart(reason: string): void {
@@ -696,7 +872,22 @@ export class SidecarManager extends EventEmitter {
 
 	#setStatus(status: SidecarStatus, message?: string, restart?: SidecarRestartProgress, modelFallback?: string): void {
 		this.#status = status;
-		this.emit("status", { status, message, cwd: this.#options.cwd, restart, modelFallback });
+		this.#lastMessage = message;
+		this.#lastRestart = restart;
+		this.#lastModelFallback = modelFallback;
+		this.#emitCurrentStatus();
+	}
+
+	/** Re-broadcast the last status with the latest capabilities (after a probe). */
+	#emitCurrentStatus(): void {
+		this.emit("status", {
+			status: this.#status,
+			message: this.#lastMessage,
+			cwd: this.#options.cwd,
+			restart: this.#lastRestart,
+			modelFallback: this.#lastModelFallback,
+			capabilities: this.#capabilities,
+		});
 	}
 
 	#cleanup(): void {
@@ -856,6 +1047,14 @@ export class SidecarManager extends EventEmitter {
 	dispose(): void {
 		this.#disposed = true;
 		this.kill();
+		if (this.#freshOverlayDir) {
+			try {
+				rmSync(this.#freshOverlayDir, { recursive: true, force: true });
+			} catch {
+				// Temp dir best-effort cleanup; the OS temp sweep reclaims it.
+			}
+			this.#freshOverlayDir = null;
+		}
 		this.removeAllListeners();
 	}
 }

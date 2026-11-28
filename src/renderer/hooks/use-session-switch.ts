@@ -30,6 +30,7 @@ import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
 import { usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
+import { tabForkExt } from "../stores/runtime-capabilities";
 import { useSessionStore } from "../stores/session";
 import { useSubagentsStore } from "../stores/subagents";
 import { type SessionTab, useTabsStore } from "../stores/tabs";
@@ -103,6 +104,22 @@ export async function newSessionNow(): Promise<RpcResponse> {
 /** Delete the attached idle session, then project its fresh replacement. */
 export async function dropSessionNow(): Promise<RpcResponseSuccess> {
 	const runtime = focusedSessionRuntime();
+	if (runtime && !tabForkExt(runtime.tabId)) {
+		// Official omp has no drop_session. Route through the same main-process
+		// delete handler the sidebar uses for other rows: it unloads the
+		// in-memory copy (fresh restart) AND unlinks the file, then this
+		// projects the fresh replacement. A tab with no file yet just restarts.
+		const sessionFile = useSessionStore.getState().sessionFile;
+		if (sessionFile) await window.omp.sessions.delete(sessionFile);
+		else await window.omp.sidecar.restart({ tabId: runtime.tabId, fresh: true });
+		if (sessionRuntime(runtime.tabId) === runtime) {
+			withSessionRuntime(runtime.tabId, () =>
+				resetSessionSurface(useTabsStore.getState().activeTabId === runtime.tabId),
+			);
+			await hydrateTabSession(runtime.tabId);
+		}
+		return { type: "response", command: "drop_session", success: true, data: { cancelled: false } };
+	}
 	const response = await (runtime ? createTabRpc(runtime.command) : window.omp.rpc).dropSession();
 	if (!response.success) throw new Error(response.error);
 	if ((response.data as { cancelled?: boolean } | undefined)?.cancelled) return response;

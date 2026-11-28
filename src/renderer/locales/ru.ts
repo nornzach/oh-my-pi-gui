@@ -2131,6 +2131,21 @@ export const ru: Record<string, string> = {
 	"settings.editors.noMatch": "Совпадений нет",
 	"settings.editors.themes": "темы",
 	"settings.editors.shells": "оболочки",
+	"settings.runtime.title": "Среда OMP",
+	"settings.runtime.modeLabel": "Какой omp запускает агента",
+	"settings.runtime.bundled": "Встроенный",
+	"settings.runtime.external": "Внешний",
+	"settings.runtime.bundledDesc": "Использовать встроенный в приложение omp (по умолчанию).",
+	"settings.runtime.externalDesc":
+		"Использовать собственный omp. Официальная сборка запускает основной цикл агента; функции, которым нужна встроенная (oh-my-pi) среда, покажут примечание и будут недоступны.",
+	"settings.runtime.pathPlaceholder": "Абсолютный путь к исполняемому файлу omp",
+	"settings.runtime.browse": "Обзор…",
+	"settings.runtime.restartNote":
+		"Применяется после перезапуска omp GUI. Без отката: неверный путь покажет ошибку при запуске, встроенный бинарник не будет использован молча.",
+	"settings.runtime.pathEmpty": "Укажите путь к исполняемому файлу omp.",
+	"settings.runtime.savedPending": "Среда OMP сохранена — перезапустите omp GUI.",
+	"runtime.standard.unsupported":
+		"Нужна сборка oh-my-pi. Ваш внешний omp запускает только основной цикл агента официальной сборки.",
 	"settings.launch.title": "Профиль запуска",
 	"settings.launch.systemPrompt": "Переопределение системного промпта",
 	"settings.launch.systemPromptPlaceholder": "Оставь пустым, чтобы использовать системный промпт по умолчанию",

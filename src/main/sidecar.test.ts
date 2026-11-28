@@ -493,7 +493,15 @@ describe("SidecarManager", () => {
 	it("surfaces a reinstall instruction, not a build instruction, when the packaged binary is missing", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-nobin-packaged-"));
 		const statuses: SidecarStatusPayload[] = [];
-		const sidecar = new SidecarManager({ binaryPath: "", cwd: tempDir, packaged: true });
+		const sidecar = new SidecarManager({
+			binaryPath: "",
+			cwd: tempDir,
+			packaged: true,
+			translate: key =>
+				key === "runtime.missing.bundledPackaged"
+					? "omp is missing from this installation. Reinstall omp GUI, then relaunch."
+					: key,
+		});
 		sidecar.on("status", payload => statuses.push(payload));
 		try {
 			sidecar.start();
@@ -508,10 +516,109 @@ describe("SidecarManager", () => {
 		}
 	});
 
-	it("keeps the build instruction for a dev tree with no sidecar binary", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-nobin-dev-"));
+	it("external runtime replaces --no-auto-resume with an autoResume:false overlay", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-ext-"));
+		const logPath = path.join(tempDir, "argv.json");
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			`#!/usr/bin/env bun\nimport * as fs from "node:fs/promises";\nawait fs.writeFile(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] }) + "\\n");\nprocess.stdin.resume();\n`,
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir, runtime: "external" });
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.restart(undefined, undefined, { fresh: true });
+			await ready;
+
+			const argv = JSON.parse(await fs.readFile(logPath, "utf8")) as string[];
+			expect(argv[0]).toBe("--mode");
+			expect(argv).toContain("--config");
+			expect(argv).not.toContain("--no-auto-resume");
+			const overlay = await fs.readFile(argv[argv.indexOf("--config") + 1], "utf8");
+			expect(overlay).toBe("autoResume: false\n");
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses chat tabs on an external runtime with an actionable error", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-chat-"));
 		const statuses: SidecarStatusPayload[] = [];
-		const sidecar = new SidecarManager({ binaryPath: "", cwd: tempDir });
+		const sidecar = new SidecarManager({
+			binaryPath: path.join(tempDir, "omp"),
+			cwd: tempDir,
+			runtime: "external",
+			kind: "chat",
+		});
+		sidecar.on("status", payload => statuses.push(payload));
+		try {
+			sidecar.start();
+			expect(statuses[0]).toMatchObject({ status: "error" });
+			expect(statuses[0].message).toBe("runtime.standard.chatUnsupported");
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("classifies an external binary's RPC surface via get_settings", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-probe-"));
+		const commandLog = path.join(tempDir, "commands.jsonl");
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				'import { createInterface } from "node:readline";',
+				'const out = (f: object) => process.stdout.write(JSON.stringify(f) + "\\n");',
+				'out({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576, maxReassembledFrameBytes: 67108864 });',
+				'createInterface({ input: process.stdin }).on("line", line => {',
+				`\tfs.appendFileSync(${JSON.stringify(commandLog)}, line + "\\n");`,
+				"\tconst cmd = JSON.parse(line);",
+				'\tconst reply = (fields: object) => out({ type: "response", id: cmd.id, command: cmd.type, ...fields });',
+				'\tif (cmd.type === "negotiate_protocol") return reply({ success: true, data: { protocolVersion: 2 } });',
+				'\tif (cmd.type === "get_settings") return reply({ success: false, error: "Unknown command: get_settings" });',
+				"\treply({ success: true, data: {} });",
+				"});",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir, runtime: "external" });
+		const capabilities: Array<{ forkExt: boolean } | undefined> = [];
+		sidecar.on("status", payload => capabilities.push(payload.capabilities));
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+			// The probe rides a round-trip after ready; give it a beat.
+			await delay(50);
+			expect(capabilities.at(-1)).toEqual({ forkExt: false });
+			const commands = (await fs.readFile(commandLog, "utf8"))
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line) as { type?: string });
+			expect(commands.some(command => command.type === "get_settings")).toBe(true);
+			expect(commands.some(command => command.type === "terminal_configure")).toBe(false);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the build instruction for a dev tree with no sidecar binary", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-missing-"));
+		const statuses: SidecarStatusPayload[] = [];
+		const sidecar = new SidecarManager({
+			binaryPath: "",
+			cwd: tempDir,
+			translate: key =>
+				key === "runtime.missing.bundledDev" ? "Built-in omp not found. Build it with build:omp." : key,
+		});
 		sidecar.on("status", payload => statuses.push(payload));
 		try {
 			sidecar.start();
@@ -523,10 +630,10 @@ describe("SidecarManager", () => {
 		}
 	});
 
-	it("names the missing packaged binary by path", () => {
-		expect(missingSidecarMessage(true, "/Applications/omp.app/Contents/Resources")).toContain(
-			path.join("/Applications/omp.app/Contents/Resources", "omp"),
-		);
+	it("distinguishes no-core from corrupted packaged installs", () => {
+		expect(missingSidecarMessage({ packaged: true, noCoreInstall: false })).toBe("runtime.missing.bundledPackaged");
+		expect(missingSidecarMessage({ packaged: true, noCoreInstall: true })).toBe("runtime.missing.noCore");
+		expect(missingSidecarMessage({ packaged: false, noCoreInstall: false })).toBe("runtime.missing.bundledDev");
 	});
 
 	it("resumes on the default model when the saved session model cannot be restored at boot", async () => {

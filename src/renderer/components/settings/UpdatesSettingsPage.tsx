@@ -28,6 +28,7 @@ export function updateOverviewState(
 	coreError: string | undefined,
 	checking: boolean,
 ): UpdateOverviewState {
+	if (status.state === "disabled") return "attention";
 	if (checking || status.state === "idle" || status.state === "checking") return "checking";
 	if (status.state === "error" || coreError) return "error";
 	if (!core) return "checking";
@@ -176,6 +177,9 @@ export function UpdatesSettingsPage() {
 						)}
 						{status.state === "error" && (
 							<span className="text-omp-sm text-(--omp-error)">{t("updates.checkFailed")}</span>
+						)}
+						{status.state === "disabled" && (
+							<span className="max-w-[260px] text-right text-omp-sm text-(--omp-dim)">{status.message}</span>
 						)}
 						{status.state === "not-available" && (
 							<span className="text-omp-sm text-(--omp-success)">{t("updates.upToDate")}</span>

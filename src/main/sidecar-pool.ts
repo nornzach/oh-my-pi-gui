@@ -705,6 +705,20 @@ export class SidecarPool {
 		const owner = this.#sessionOwners.get(sessionPath);
 		const entry = owner ? this.#byTabId.get(owner.tabId) : undefined;
 		if (!entry || entryHasWork(entry) || entry.status !== "ready") return null;
+		// Official omp has no drop_session. Freeing the session there means
+		// restarting the sidecar so its in-memory copy is discarded — a real
+		// unload, not a fabricated response. The `unloadedOnly` marker tells the
+		// delete handler the file was NOT removed server-side, so it must unlink
+		// it itself.
+		if (command.type === "drop_session" && !entry.sidecar.capabilities.forkExt) {
+			entry.sidecar.restart(undefined, undefined, { fresh: true });
+			return {
+				type: "response",
+				command: "drop_session",
+				success: true,
+				data: { cancelled: false, unloadedOnly: true },
+			};
+		}
 		const client = entry.sidecar.rpcClient;
 		return client ? await client.command(command) : null;
 	}

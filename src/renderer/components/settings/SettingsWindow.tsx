@@ -53,6 +53,7 @@ import {
 	parseLaunchProfile,
 	profileToFlags,
 } from "../../../shared/launch-profile";
+import { parseOmpRuntimePref } from "../../../shared/omp-runtime";
 import { isUnsupportedProxyUrl } from "../../../shared/proxy";
 import type { SettingEntry, SettingsSchemaResult, SidecarStatus } from "../../../shared/rpc-types";
 import { forkSessionFromGui, prefillComposer, retryFailedTurn } from "../../lib/command-registry";
@@ -356,6 +357,10 @@ export function SettingsWindow() {
 	const [proxyDirect, setProxyDirect] = useState(false);
 	const [proxySaving, setProxySaving] = useState(false);
 	const proxyPending = useRef(false);
+	const [runtimeMode, setRuntimeMode] = useState<"bundled" | "external">("bundled");
+	const [runtimePathDraft, setRuntimePathDraft] = useState<string | null>(null);
+	const [runtimeSaving, setRuntimeSaving] = useState(false);
+	const runtimePending = useRef(false);
 	const [launchProfile, setLaunchProfile] = useState<LaunchProfile>({});
 	const [launchSaving, setLaunchSaving] = useState(false);
 	const launchPending = useRef<Promise<boolean> | null>(null);
@@ -538,6 +543,15 @@ export function SettingsWindow() {
 				if (!cancelled) setProxyDirect(value === true);
 			})
 			.catch(() => {});
+		void window.omp.prefs
+			.get("ompRuntime")
+			.then(value => {
+				if (cancelled) return;
+				const parsed = parseOmpRuntimePref(value);
+				setRuntimeMode(parsed.mode);
+				setRuntimePathDraft(parsed.mode === "external" ? parsed.path : null);
+			})
+			.catch(() => {});
 		return () => {
 			cancelled = true;
 		};
@@ -672,6 +686,52 @@ export function SettingsWindow() {
 	const applyProxyDirect = async (next: boolean) => {
 		if (proxyPending.current) return;
 		await saveProxyPref("proxyDirect", next, () => setProxyDirect(next));
+	};
+
+	// ── OMP runtime (global prefs `ompRuntime`) ──
+	// Applied on the next sidecar spawn; a runtime change is a spawn-time
+	// decision, so the settings row says to restart rather than hot-applying.
+	const runtimeValidationError = (path: string): string | null => {
+		// Only the empty check is client-side. The main process owns the real
+		// validation (absolute, executable, not a script) at spawn time and
+		// reports its own localized error — duplicating it here would drift.
+		if (path.trim() === "") return t("settings.runtime.pathEmpty");
+		return null;
+	};
+	const browseRuntimePath = async () => {
+		const picked = await window.omp.system.showOpenDialog([], { directory: false }).catch(() => null);
+		if (picked && picked.length > 0) {
+			setRuntimePathDraft(picked[0]);
+			await saveRuntimePref(runtimeMode, picked[0]);
+		}
+	};
+	const saveRuntimePref = async (mode: "bundled" | "external", path: string) => {
+		if (runtimePending.current) return;
+		runtimePending.current = true;
+		setRuntimeSaving(true);
+		try {
+			await window.omp.prefs.set(
+				"ompRuntime",
+				mode === "external" ? { mode, path: path.trim() } : { mode, path: "" },
+			);
+			setRuntimeMode(mode);
+			setRuntimePathDraft(mode === "external" ? path.trim() : null);
+			toast({ variant: "info", message: t("settings.runtime.savedPending") });
+		} catch (error) {
+			toast({ variant: "error", message: describeError(error) });
+		} finally {
+			runtimePending.current = false;
+			setRuntimeSaving(false);
+		}
+	};
+	const applyRuntimeMode = async (mode: "bundled" | "external") => {
+		if (mode === runtimeMode || runtimePending.current) return;
+		await saveRuntimePref(mode, mode === "external" ? (runtimePathDraft ?? "") : "");
+	};
+	const commitRuntimePath = async () => {
+		if (runtimePathDraft === null || runtimePending.current) return;
+		if (runtimePathDraft.trim() === "") return;
+		await saveRuntimePref("external", runtimePathDraft);
 	};
 
 	// ── Launch profile (per-workspace, prefs `launchProfiles.<cwd>`) ──
@@ -1755,6 +1815,57 @@ export function SettingsWindow() {
 														<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
 															{t("settings.gui.proxyDesc")}
 														</p>
+													)}
+												</Section>
+												<Section id="setting-gui-runtime" title={t("settings.runtime.title")}>
+													<SegmentedField
+														value={runtimeMode}
+														onChange={mode => void applyRuntimeMode(mode)}
+														options={[
+															{ value: "bundled", label: t("settings.runtime.bundled") },
+															{ value: "external", label: t("settings.runtime.external") },
+														]}
+														label={t("settings.runtime.modeLabel")}
+														description={
+															runtimeMode === "external"
+																? t("settings.runtime.externalDesc")
+																: t("settings.runtime.bundledDesc")
+														}
+													/>
+													{runtimeMode === "external" && (
+														<div className="space-y-1.5">
+															<div className="flex items-center gap-2">
+																<Input
+																	compact
+																	disabled={runtimeSaving}
+																	onBlur={commitRuntimePath}
+																	onChange={event => setRuntimePathDraft(event.target.value)}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																	}}
+																	placeholder={t("settings.runtime.pathPlaceholder")}
+																	spellCheck={false}
+																	value={runtimePathDraft ?? ""}
+																/>
+																<Button
+																	onClick={() => void browseRuntimePath()}
+																	size="sm"
+																	disabled={runtimeSaving}
+																>
+																	{t("settings.runtime.browse")}
+																</Button>
+															</div>
+															{runtimePathDraft !== null && runtimeValidationError(runtimePathDraft) ? (
+																<p className="text-omp-sm text-(--omp-error)" role="alert">
+																	{runtimeValidationError(runtimePathDraft)}
+																</p>
+															) : (
+																<p className="text-omp-sm text-(--omp-muted)">
+																	{t("settings.runtime.restartNote")}
+																</p>
+															)}
+														</div>
 													)}
 												</Section>
 												<Section id="setting-gui-launch" title={t("settings.launch.title")}>

@@ -20,6 +20,7 @@ import pkg from "electron-updater";
 import type { UpdateInstallMode, UpdateStatus } from "../shared/ipc-types";
 import { IPC_COMMANDS, IPC_EVENTS } from "../shared/ipc-types";
 import { mainT } from "./i18n";
+import { isNoCoreInstall } from "./omp-runtime";
 import {
 	hasStableMacSigningIdentity,
 	installerPartialPath,
@@ -198,6 +199,81 @@ function notesOf(info: { releaseNotes?: unknown }): string | undefined {
 }
 
 export function setupUpdater(): void {
+	// No-core packages must never update back onto a bundled build. The read/
+	// no-op IPC handlers register FIRST so the renderer's getStatus/check never
+	// reject on a no-core install; the guard below then returns before any
+	// autoUpdater wiring or periodic check runs.
+	ipcMain.handle(IPC_COMMANDS.UPDATER_GET_STATUS, () => current);
+	ipcMain.handle(IPC_COMMANDS.UPDATER_VERSION, () => appVersion());
+	ipcMain.handle(IPC_COMMANDS.UPDATER_CHECK, async () => {
+		if (current.state === "disabled") return current;
+		broadcast({ state: "checking" });
+		try {
+			await autoUpdater.checkForUpdates();
+			const settled = settleIncompleteUpdateCheck(current, true, mainT("updates.noResult"));
+			if (settled !== current) broadcast(settled);
+		} catch (error) {
+			broadcast({
+				state: "error",
+				message: error instanceof Error ? error.message : String(error),
+				showInBanner: true,
+			});
+		}
+		return current;
+	});
+	ipcMain.handle(IPC_COMMANDS.UPDATER_DOWNLOAD, async () => {
+		if (current.state === "disabled" || current.state !== "available") return current;
+		try {
+			if (current.mode === "manual") {
+				if (!manualInstaller) throw new Error(mainT("updates.installerMissing"));
+				broadcast({
+					state: "downloading",
+					version: current.version,
+					mode: "manual",
+					percent: 0,
+					bytesPerSecond: 0,
+					transferred: 0,
+					total: manualInstaller.size ?? 0,
+				});
+				await downloadManualInstaller(activeUpdate?.version ?? current.version, manualInstaller);
+			} else {
+				await autoUpdater.downloadUpdate();
+			}
+		} catch (error) {
+			broadcast({
+				state: "error",
+				message: error instanceof Error ? error.message : String(error),
+				showInBanner: true,
+			});
+		}
+		return current;
+	});
+	ipcMain.handle(IPC_COMMANDS.UPDATER_APPLY, async () => {
+		if (current.state === "disabled" || current.state !== "downloaded") return;
+		if (current.mode === "manual") {
+			if (!downloadedInstallerPath) {
+				broadcast({ state: "error", message: mainT("updates.installerMissing"), showInBanner: true });
+				return;
+			}
+			try {
+				await openManualInstaller(downloadedInstallerPath);
+			} catch (error) {
+				broadcast({
+					state: "error",
+					message: error instanceof Error ? error.message : String(error),
+					showInBanner: true,
+				});
+			}
+			return;
+		}
+		autoUpdater.quitAndInstall();
+	});
+
+	if (isNoCoreInstall(process.resourcesPath)) {
+		current = { state: "disabled", message: mainT("updates.disabledNoCore") };
+		broadcast(current);
+		return;
+	}
 	installMode = detectInstallMode();
 	// Installs interrupted by older builds keyed the partial by process id, which
 	// nothing could ever continue — those orphans are the only debris a startup
@@ -313,8 +389,6 @@ export function setupUpdater(): void {
 		}
 		autoUpdater.quitAndInstall();
 	});
-	ipcMain.handle(IPC_COMMANDS.UPDATER_GET_STATUS, () => current);
-	ipcMain.handle(IPC_COMMANDS.UPDATER_VERSION, () => appVersion());
 
 	// First check once the app settles; then every 4h.
 	setTimeout(() => {

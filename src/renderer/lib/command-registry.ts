@@ -35,6 +35,7 @@ import { newSessionNow } from "../hooks/use-session-switch";
 import { openHandoffDialog } from "../stores/fork-handoff";
 import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
+import { tabForkExt } from "../stores/runtime-capabilities";
 import { useSchedulerStore } from "../stores/scheduler";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import { useSettingsStore } from "../stores/settings";
@@ -1838,10 +1839,19 @@ async function shakeContextFromGui(mode: "elide" | "images" | "thinking"): Promi
 	toast({ variant: "success", title: translate("cmd.shake"), message: removed ?? translate("shake.success") });
 }
 
+/** Fork-only actions (retry/fresh/drop) are refused with an actionable note on
+ *  an official (standard) build instead of sending an unknown command. */
+function refuseOnStandardRuntime(tabId: string | null): boolean {
+	if (tabForkExt(tabId)) return false;
+	toast({ variant: "info", message: translate("runtime.standard.unsupported") });
+	return true;
+}
+
 /** /fresh: rotate provider stream state via the fresh RPC; the server's busy
  *  refusal (mid-stream) rides a warning toast instead of failing hard. */
 async function freshProviderStateFromGui(): Promise<void> {
 	const runtime = focusedSessionRuntime();
+	if (refuseOnStandardRuntime(runtime?.tabId ?? null)) return;
 	const rpc = runtime ? createTabRpc(runtime.command) : window.omp.rpc;
 	const response = await rpc.fresh();
 	if (!response.success) {
@@ -1991,6 +2001,7 @@ async function forgeTtsrRule(complaint?: string): Promise<void> {
 
 export async function retryFailedTurn(): Promise<void> {
 	const runtime = focusedSessionRuntime();
+	if (refuseOnStandardRuntime(runtime?.tabId ?? null)) return;
 	const rpc = runtime ? createTabRpc(runtime.command) : window.omp.rpc;
 	const response = await rpc.retry();
 	if (!response.success) throw new Error(response.error);
@@ -2006,6 +2017,7 @@ export async function retryFailedTurn(): Promise<void> {
 
 export async function dropSessionFromGui(): Promise<void> {
 	const runtime = focusedSessionRuntime();
+	if (refuseOnStandardRuntime(runtime?.tabId ?? null)) return;
 	const rpc = runtime ? createTabRpc(runtime.command) : window.omp.rpc;
 	if (useUiStore.getState().confirmSessionDelete && !window.confirm(translate("drop.confirm"))) return;
 	const response = await rpc.dropSession();

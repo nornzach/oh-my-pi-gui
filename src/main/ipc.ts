@@ -727,8 +727,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const response = await sidecarPool.commandForIdleSession(payload.sessionPath, { type: "drop_session" });
 			if (!response) throw new Error("Session is currently running");
 			if (!response.success) throw new Error(response.error);
-			const cancelled = (response.data as { cancelled?: boolean } | undefined)?.cancelled ?? false;
-			if (cancelled) throw new Error("Session deletion was cancelled");
+			const data = (response.data as { cancelled?: boolean; unloadedOnly?: boolean } | undefined) ?? {};
+			if (data.cancelled) throw new Error("Session deletion was cancelled");
+			// On an official omp the drop only unloaded the in-memory copy — the
+			// file is still on disk. Release the claim and delete it here, the
+			// same as the fork path would have server-side.
+			if (data.unloadedOnly) {
+				sidecarPool.noteSessionFile(owner.tabId, null);
+				return sessionIndex.deleteSession(payload.sessionPath);
+			}
 			return;
 		}
 		// Either no tab claims the file, or the claiming tab has no process (a
@@ -1196,7 +1203,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		// before then, it has no file for `--session` to open (the agent exits
 		// "Session not found") and nothing to keep, so it starts as a new
 		// session rather than auto-resuming an older one from the folder.
-		if (sessionPath && !existsSync(sessionPath)) sidecar.restart(undefined, undefined, { fresh: true });
+		if (payload?.fresh) sidecar.restart(undefined, undefined, { fresh: true });
+		else if (sessionPath && !existsSync(sessionPath)) sidecar.restart(undefined, undefined, { fresh: true });
 		else sidecar.restart(undefined, sessionPath);
 	});
 
@@ -1467,7 +1475,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.SIDECAR_STATUS_GET, event => {
 		const sidecar = sidecarFor(deps, event);
-		return { status: sidecar?.status ?? "starting", cwd: cwdFor(deps, event) ?? "" };
+		return {
+			status: sidecar?.status ?? "starting",
+			cwd: cwdFor(deps, event) ?? "",
+			capabilities: sidecar?.capabilities,
+		};
 	});
 
 	ipcMain.handle(IPC_COMMANDS.SIDECAR_PROXY_WARNINGS, () => deps.proxyWarnings());

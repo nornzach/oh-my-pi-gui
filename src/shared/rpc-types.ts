@@ -2829,4 +2829,16 @@ export interface SidecarStatusPayload {
 	restart?: SidecarRestartProgress;
 	/** On `ready`: the saved session model that could not be restored; the session resumed on the default model. */
 	modelFallback?: string;
+	/**
+	 * Which RPC surface the running sidecar speaks. Absent until the first
+	 * spawn reaches `ready` (or is classified). `forkExt` false on an external
+	 * official omp: fork-only panels gate on it instead of failing silently.
+	 */
+	capabilities?: OmpRuntimeCapabilities;
+}
+
+/** The RPC surface a sidecar binary speaks, decided at startup. */
+export interface OmpRuntimeCapabilities {
+	/** True for the oh-my-pi fork build (full RPC surface); false for an official omp (core surface only). */
+	forkExt: boolean;
 }

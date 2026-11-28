@@ -106,6 +106,25 @@ export const RU_MAIN_TEXT: Record<MainTextKey, string> = {
 	"updates.noResult": "Проверка обновлений завершена без результата.",
 	"updates.openInstallerFailed": "Установщик скачан, но macOS не удалось его открыть.",
 	"updates.unsupportedArchitecture": "Для архитектуры этого Mac нет подходящего установщика.",
+	"runtime.missing.bundledDev":
+		"Встроенный omp не найден. Соберите его командой `bun --cwd=packages/gui run build:omp` и перезапустите.",
+	"runtime.missing.bundledPackaged": "В этой установке отсутствует omp. Переустановите omp GUI и перезапустите.",
+	"runtime.missing.noCore":
+		"В этой сборке нет встроенного omp. Откройте «Настройки → Среда OMP» и укажите исполняемый файл omp, затем перезапустите.",
+	"runtime.external.invalid.empty": "Укажите путь к внешнему omp в «Настройки → Среда OMP».",
+	"runtime.external.invalid.not-absolute":
+		"«{path}» — не абсолютный путь. Укажите полный путь к исполняемому файлу omp.",
+	"runtime.external.invalid.windows-script": "«{path}» — это скрипт. Выберите исполняемый файл omp (omp.exe).",
+	"runtime.external.invalid.not-exe": "«{path}» — не исполняемый файл Windows. Выберите omp.exe.",
+	"runtime.external.invalid.missing": "«{path}» не существует. Выберите корректный исполняемый файл omp.",
+	"runtime.external.invalid.not-file": "«{path}» — не файл. Выберите исполняемый файл omp.",
+	"runtime.external.invalid.not-executable":
+		"«{path}» неисполняемый. Сделайте его исполняемым (chmod +x) или выберите другой файл omp.",
+	"runtime.external.spawnFailed": "Внешний omp не смог запуститься. {detail}",
+	"runtime.standard.chatUnsupported":
+		"Чат-сессии требуют сборки oh-my-pi. На официальной сборке omp доступны только агентские сессии.",
+	"updates.disabledNoCore":
+		"Обновления отключены для этой сборки (без встроенного omp). Установите полную сборку для автообновлений.",
 };
 export const RU_TRAY_TEXT: Record<TrayLabelKey, string> = {
 	showHide: "Показать / Скрыть",

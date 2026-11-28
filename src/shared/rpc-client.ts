@@ -41,6 +41,7 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 	get_transcript: 30_000,
 	get_messages: 30_000,
 	get_transcript_page: 30_000,
+	get_messages_page: 30_000,
 	// Both reach the provider's reset-credit API.
 	list_reset_credits: 60_000,
 	redeem_reset_credit: 60_000,
@@ -65,29 +66,70 @@ function transcriptPageData(response: RpcResponse): MessagesPage | undefined {
 	return data as unknown as MessagesPage;
 }
 
-async function fetchTranscript(transport: RpcTransport): Promise<RpcResponse> {
-	const legacy = () => transport({ type: "get_transcript" });
-	let page = await transport({ type: "get_transcript_page", limit: TRANSCRIPT_PAGE_LIMIT });
-	if (!page.success) return legacy();
+type TranscriptPageCommand = "get_transcript_page" | "get_messages_page";
 
-	const messages: MessagesPage["messages"] = [];
-	const seenCursors = new Set<string>();
-	let totalMessages: number | undefined;
-	for (;;) {
-		const data = transcriptPageData(page);
-		if (!data || (totalMessages !== undefined && totalMessages !== data.totalMessages)) return legacy();
-		totalMessages = data.totalMessages;
-		messages.push(...data.messages);
-		const cursor = data.nextCursor;
-		if (!cursor) {
-			if (messages.length !== totalMessages) return legacy();
-			return { id: page.id, type: "response", command: "get_transcript", success: true, data: { messages } };
+function transcriptPageCommand(cmd: TranscriptPageCommand, cursor?: string): RpcCommand {
+	return cmd === "get_messages_page"
+		? { type: "get_messages_page", cursor, limit: TRANSCRIPT_PAGE_LIMIT }
+		: { type: "get_transcript_page", cursor, limit: TRANSCRIPT_PAGE_LIMIT };
+}
+
+async function fetchTranscript(transport: RpcTransport): Promise<RpcResponse> {
+	// Official omp has get_messages_page but not get_transcript_page; the fork
+	// has both (get_transcript_page wins there). Try each paginated command in
+	// turn so the transcript hydrates on either build without a capability
+	// round-trip. Both share the MessagesPage shape (messages / totalMessages /
+	// nextCursor). A busy/stale failure on the pages falls through to the
+	// snapshot fallbacks below.
+	for (const pageType of ["get_transcript_page", "get_messages_page"] as const) {
+		let page = await transport(transcriptPageCommand(pageType));
+		if (!page.success) continue;
+
+		const messages: MessagesPage["messages"] = [];
+		const seenCursors = new Set<string>();
+		let totalMessages: number | undefined;
+		for (;;) {
+			const data = transcriptPageData(page);
+			if (!data || (totalMessages !== undefined && totalMessages !== data.totalMessages)) break;
+			totalMessages = data.totalMessages;
+			messages.push(...data.messages);
+			const cursor = data.nextCursor;
+			if (!cursor) {
+				if (messages.length !== totalMessages) break;
+				return { id: page.id, type: "response", command: "get_transcript", success: true, data: { messages } };
+			}
+			if (seenCursors.has(cursor)) break;
+			seenCursors.add(cursor);
+			page = await transport(transcriptPageCommand(pageType, cursor));
+			if (!page.success) break;
 		}
-		if (seenCursors.has(cursor)) return legacy();
-		seenCursors.add(cursor);
-		page = await transport({ type: "get_transcript_page", cursor, limit: TRANSCRIPT_PAGE_LIMIT });
-		if (!page.success) return legacy();
 	}
+
+	// Snapshot fallbacks: the fork's legacy get_transcript first (preserves its
+	// semantics when pagination is busy/stale), then the universal get_messages
+	// snapshot — real on both builds. An official omp answers get_transcript
+	// with an unknown-command failure and falls through to get_messages, so the
+	// final error is the session's own (busy, etc.), never a fork-only command.
+	// A success with a non-array `messages` is an explicit failure, never a
+	// silently empty transcript.
+	const snapshot = async (cmd: "get_transcript" | "get_messages"): Promise<RpcResponse> => {
+		const response = await transport({ type: cmd });
+		if (!response.success) return response;
+		const data = response.data as { messages?: unknown } | null;
+		if (data !== null && typeof data === "object" && Array.isArray(data.messages)) {
+			return {
+				id: response.id,
+				type: "response",
+				command: "get_transcript",
+				success: true,
+				data: { messages: data.messages },
+			};
+		}
+		return { id: response.id, type: "response", command: cmd, success: false, error: "unsupported transcript shape" };
+	};
+	const legacy = await snapshot("get_transcript");
+	if (legacy.success) return legacy;
+	return await snapshot("get_messages");
 }
 
 /** One wire adapter shared by preload and task-bound renderer clients. */

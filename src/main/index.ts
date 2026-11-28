@@ -17,11 +17,13 @@ import { CustomThemesWatcher } from "./custom-themes";
 import { setupDeepLinks, startupFolder } from "./deep-link";
 import { ensureDefaultWorkspace } from "./default-workspace";
 import { applyGpuFallbackIfNeeded, handleGpuProcessGone } from "./gpu-fallback";
+import { getMainLanguage, mainT } from "./i18n";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
 import { LogWatcher } from "./log-watcher";
 import { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
+import { parseOmpRuntimePref, resolveOmpRuntime } from "./omp-runtime";
 import { dropUnsupportedProxies, type ProxyResolution, resolveProxyForSpawn } from "./proxy-env";
 import { writeRuntimeLog } from "./runtime-log";
 import { SchedulerHost } from "./scheduler/host";
@@ -67,13 +69,14 @@ app.setName("omp");
 }
 
 /**
- * Locate the GUI's built-in omp binary — the ONLY sidecar the GUI runs in the
- * closed loop. Packaged apps ship it at `process.resourcesPath/omp`; in dev it
- * lives at `packages/gui/resources/omp` (built by `bun --cwd=packages/gui run
- * build:omp`). No system-installed omp is consulted and there is no external
- * fallback: when it is missing the GUI surfaces an error telling the user to
- * build it. The workspace source sidecar is available only as an explicit dev
- * override (`OMP_SIDECAR=source`), never automatically.
+ * Locate the GUI's built-in omp binary — the default sidecar source. Packaged
+ * apps ship it at `process.resourcesPath/omp`; in dev it lives at
+ * `packages/gui/resources/omp` (built by `bun --cwd=packages/gui run
+ * build:omp`). No system-installed omp is probed and there is no external
+ * fallback: when it is missing the GUI surfaces an error. A user-selected
+ * external runtime (`prefs.ompRuntime`, see omp-runtime.ts) and the explicit
+ * dev overrides (`OMP_BUNDLED_OMP`, `OMP_SIDECAR=source`) are the only other
+ * sources, all explicit, never automatic.
  */
 function resolveBundledOmp(): string | null {
 	const override = process.env.OMP_BUNDLED_OMP;
@@ -132,6 +135,8 @@ interface MainPrefs {
 	tabLayouts?: PersistedTabLayout[];
 	/** Pre-multi-window shape, migrated on the first persist. */
 	tabLayout?: PersistedTabLayout;
+	/** User-selected omp runtime source; parsed by `resolveOmpRuntime` (tolerant). */
+	ompRuntime?: unknown;
 	[key: string]: unknown;
 }
 
@@ -298,6 +303,13 @@ app.whenReady().then(() => {
 	const initialCwd = resolveInitialCwd();
 	const explicitStartupCwd = startupFolder();
 	const bundledOmp = resolveBundledOmp();
+	const ompRuntimePref = parseOmpRuntimePref(prefsStore().get("ompRuntime"));
+	const ompRuntime = resolveOmpRuntime({
+		pref: ompRuntimePref,
+		bundledPath: bundledOmp,
+		envOverride: process.env.OMP_BUNDLED_OMP,
+		resourcesPath: process.resourcesPath,
+	});
 	const sourceCli = resolveSourceCli();
 	// Finder-launched omp has no terminal, and a sidecar that dies before
 	// it can write its own log only speaks through stderr — land the tail
@@ -314,7 +326,11 @@ app.whenReady().then(() => {
 	};
 	sidecarPool = new SidecarPool((cwd, kind, fresh) => {
 		const sc = new SidecarManager({
-			binaryPath: bundledOmp ?? "",
+			binaryPath: ompRuntime.path ?? "",
+			runtime: ompRuntime.kind,
+			invalidExternalReason: ompRuntime.invalid,
+			externalPath: ompRuntimePref.mode === "external" ? ompRuntimePref.path : undefined,
+			translate: (key, params) => mainT(key, getMainLanguage(), params),
 			packaged: app.isPackaged,
 			sourceCli: sourceCli ?? undefined,
 			cwd,
@@ -370,7 +386,10 @@ app.whenReady().then(() => {
 			dbPath: join(app.getPath("userData"), "scheduler.db"),
 			createRunSidecar: spec =>
 				new SidecarManager({
-					binaryPath: bundledOmp ?? "",
+					binaryPath: ompRuntime.path ?? "",
+					runtime: ompRuntime.kind,
+					invalidExternalReason: ompRuntime.invalid,
+					translate: (key, params) => mainT(key, getMainLanguage(), params),
 					packaged: app.isPackaged,
 					sourceCli: sourceCli ?? undefined,
 					cwd: spec.cwd,
@@ -392,10 +411,11 @@ app.whenReady().then(() => {
 		schedulerHost = null;
 	}
 	statsClient = new StatsClient();
-	// Built-in stats dashboard: spawned from the SAME bundled binary. No
-	// external `omp stats` process is required (closed loop).
-	if (bundledOmp) {
-		statsServer = new StatsServerManager(bundledOmp);
+	// Built-in stats dashboard: spawned from the SAME bundled binary. External
+	// runtimes skip it — the dashboard is a fork surface, gated by capability,
+	// and the UI explains why instead of pretending the server is absent.
+	if (ompRuntime.kind === "bundled" && ompRuntime.path) {
+		statsServer = new StatsServerManager(ompRuntime.path);
 		statsServer.on("ready", (port: number) => {
 			statsClient.port = port;
 		});

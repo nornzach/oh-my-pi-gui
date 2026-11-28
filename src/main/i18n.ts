@@ -107,7 +107,20 @@ export type MainTextKey =
 	| "updates.installerMissing"
 	| "updates.noResult"
 	| "updates.openInstallerFailed"
-	| "updates.unsupportedArchitecture";
+	| "updates.unsupportedArchitecture"
+	| "runtime.missing.bundledDev"
+	| "runtime.missing.bundledPackaged"
+	| "runtime.missing.noCore"
+	| "runtime.external.invalid.empty"
+	| "runtime.external.invalid.not-absolute"
+	| "runtime.external.invalid.windows-script"
+	| "runtime.external.invalid.not-exe"
+	| "runtime.external.invalid.missing"
+	| "runtime.external.invalid.not-file"
+	| "runtime.external.invalid.not-executable"
+	| "runtime.external.spawnFailed"
+	| "runtime.standard.chatUnsupported"
+	| "updates.disabledNoCore";
 
 const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ru" | "th">, string>> = {
 	"browser.back": { en: "Back", zh: "后退" },
@@ -258,6 +271,58 @@ const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ru" | "th">, strin
 	"updates.unsupportedArchitecture": {
 		en: "This Mac architecture does not have a supported installer.",
 		zh: "当前 Mac 架构没有受支持的安装程序。",
+	},
+	"runtime.missing.bundledDev": {
+		en: "Built-in omp not found. Build it with `bun --cwd=packages/gui run build:omp`, then relaunch.",
+		zh: "未找到内置 omp。请运行 `bun --cwd=packages/gui run build:omp` 构建后重启。",
+	},
+	"runtime.missing.bundledPackaged": {
+		en: "omp is missing from this installation. Reinstall omp GUI, then relaunch.",
+		zh: "此安装缺少 omp。请重新安装 omp GUI 后重启。",
+	},
+	"runtime.missing.noCore": {
+		en: "This build ships without the built-in omp. Open Settings → OMP runtime and select your omp binary, then relaunch.",
+		zh: "此版本不包含内置 omp。请在「设置 → OMP 运行时」中选择你的 omp 可执行文件后重启。",
+	},
+	"runtime.external.invalid.empty": {
+		en: "Set the external omp path in Settings → OMP runtime.",
+		zh: "请在「设置 → OMP 运行时」中填写外部 omp 路径。",
+	},
+	"runtime.external.invalid.not-absolute": {
+		en: '"{path}" is not an absolute path. Enter the full path to the omp executable.',
+		zh: "「{path}」不是绝对路径。请输入 omp 可执行文件的完整路径。",
+	},
+	"runtime.external.invalid.windows-script": {
+		en: '"{path}" is a script file. Choose the omp executable (omp.exe) instead.',
+		zh: "「{path}」是脚本文件。请选择 omp 可执行文件（omp.exe）。",
+	},
+	"runtime.external.invalid.not-exe": {
+		en: '"{path}" is not a Windows executable. Choose omp.exe.',
+		zh: "「{path}」不是 Windows 可执行文件。请选择 omp.exe。",
+	},
+	"runtime.external.invalid.missing": {
+		en: '"{path}" does not exist. Choose a valid omp binary in Settings → OMP runtime.',
+		zh: "「{path}」不存在。请在「设置 → OMP 运行时」中选择有效的 omp 可执行文件。",
+	},
+	"runtime.external.invalid.not-file": {
+		en: '"{path}" is not a file. Choose the omp executable.',
+		zh: "「{path}」不是文件。请选择 omp 可执行文件。",
+	},
+	"runtime.external.invalid.not-executable": {
+		en: '"{path}" is not executable. Make it executable (chmod +x) or choose another omp binary.',
+		zh: "「{path}」不可执行。请先 chmod +x 或选择其他 omp 可执行文件。",
+	},
+	"runtime.external.spawnFailed": {
+		en: "The external omp could not start. {detail}",
+		zh: "外部 omp 启动失败。{detail}",
+	},
+	"runtime.standard.chatUnsupported": {
+		en: "Chat sessions require the oh-my-pi build. This tab runs agent sessions only on an official omp build.",
+		zh: "聊天会话需要 oh-my-pi 构建。官方 omp 下本标签页仅支持代理会话。",
+	},
+	"updates.disabledNoCore": {
+		en: "Updates are disabled for this build (no bundled omp). Install the full build to get automatic updates.",
+		zh: "此版本（不含内置 omp）已禁用自动更新。请安装完整版以获得自动更新。",
 	},
 };
 

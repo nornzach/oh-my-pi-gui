@@ -50,6 +50,7 @@ import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
 import { usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
+import { useRuntimeCapabilitiesStore } from "../stores/runtime-capabilities";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import {
 	activeTabCommand,
@@ -718,6 +719,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		const handleStatus = (payload: IpcSidecarStatusPayload, statusTabId: string) => {
 			if (disposed || closedTabFrame(statusTabId)) return;
 			statusVersion++;
+			if (payload.capabilities) useRuntimeCapabilitiesStore.getState().setForTab(statusTabId, payload.capabilities);
 			const isFocused = () => useTabsStore.getState().activeTabId === statusTabId;
 			if (payload.status === "starting") {
 				if (isFocused()) stopHeartbeat();

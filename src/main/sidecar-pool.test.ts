@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserWindow } from "electron";
 import { describe, expect, it } from "vitest";
 import { IPC_EVENTS, type IpcTabStatusPayload, type IpcTabWorktree } from "../shared/ipc-types";
-import type { RpcCommand, RpcResponse, SessionInfoUpdateFrame, SidecarStatus } from "../shared/rpc-types";
+import type { OmpRuntimeCapabilities, RpcCommand, RpcResponse, SessionInfoUpdateFrame, SidecarStatus } from "../shared/rpc-types";
 import type { SidecarManager } from "./sidecar";
 import { SidecarPool } from "./sidecar-pool";
 import type { PersistedTabLayout } from "./tab-layout";
@@ -27,6 +27,8 @@ class FakeSidecar extends EventEmitter {
 	get status(): SidecarStatus {
 		return this.currentStatus;
 	}
+	/** Mirrors SidecarManager's public capability surface; mutable so tests can act as a standard build. */
+	capabilities: OmpRuntimeCapabilities = { forkExt: true };
 	/**
 	 * A manager exists before any process does: `start()` is what reports
 	 * `starting`, exactly like SidecarManager.
@@ -809,6 +811,23 @@ describe("SidecarPool session ownership (F-OWN)", () => {
 		expect(await pool.commandForIdleSession("/sessions/s.jsonl", { type: "drop_session" })).toMatchObject({
 			success: true,
 		});
+	});
+
+	it("unloads a standard sidecar with a fresh restart and marks the file for deletion", async () => {
+		const { pool, sidecars } = fakePool();
+		const fw = fakeWindow(1);
+		pool.acquire("/a", fw.win, "tab-a", "/sessions/s.jsonl");
+		const [sidecar] = sidecars;
+		if (!sidecar) throw new Error("expected a sidecar");
+		sidecar.emitStatus("ready");
+		sidecar.capabilities = { forkExt: false };
+
+		const response = await pool.commandForIdleSession("/sessions/s.jsonl", { type: "drop_session" });
+		expect(response).toMatchObject({ success: true, data: { cancelled: false, unloadedOnly: true } });
+		// No drop_session reaches the sidecar — the unload is a fresh restart,
+		// and the caller deletes the file after seeing the marker.
+		expect(sidecar.rpcCommands).toEqual([]);
+		expect(sidecar.restartArgs.at(-1)).toEqual({ cwd: undefined, sessionPath: undefined });
 	});
 
 	it("reports a session as live only while some process holds it", () => {
