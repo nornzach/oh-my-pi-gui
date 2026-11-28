@@ -872,8 +872,12 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			if (closedTabFrame(tabId)) return;
 			withSessionRuntime(tabId, () => {
 				applyModelInfo(frame.model, tabId);
-				void useSettingsStore.getState().syncDisplaySettings();
-				void useSettingsStore.getState().syncApproval();
+				// The settings re-read is fork-only (get_settings); an official omp
+				// never emits config_update, and its absence stays silent either way.
+				if (tabForkExt(tabId)) {
+					void useSettingsStore.getState().syncDisplaySettings();
+					void useSettingsStore.getState().syncApproval();
+				}
 			});
 		};
 		const unsubConfig =
