@@ -14,7 +14,15 @@ export const MAX_MENU_ITEMS = 8;
 /** Cap on fuzzy file results shown above the scheme entries in the @ menu. */
 export const MAX_MENTION_FILE_ITEMS = 20;
 /** Internal URL schemes always offered in the @ menu, below file results. */
-export const MENTION_SCHEMES = ["skill://", "memory://", "artifact://", "issue://", "pr://", "local://plan.md"];
+export const MENTION_SCHEMES = [
+	"skill://",
+	"memory://",
+	"artifact://",
+	"issue://",
+	"pr://",
+	"mr://",
+	"local://plan.md",
+];
 
 /**
  * Slash-command query at buffer end. TUI parity (`autocomplete.ts` uses

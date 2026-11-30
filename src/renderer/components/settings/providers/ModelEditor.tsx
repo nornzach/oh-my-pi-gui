@@ -6,12 +6,12 @@
 
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { CUSTOM_PROVIDER_APIS, type CustomProviderModelInput } from "../../../../shared/ipc-types";
+import { modelApiSupportsKind } from "../../../../shared/custom-provider";
+import type { CustomProviderModelInput } from "../../../../shared/ipc-types";
+import { CUSTOM_MODEL_APIS } from "../../../../shared/provider-contract.generated";
 import { useT } from "../../../lib/i18n";
 import { Button } from "../../common";
 
-/** Protocols accepted by models.yml (re-export from shared types). */
-const PROVIDER_PROTOCOLS = CUSTOM_PROVIDER_APIS;
 const COST_FIELDS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 type CostField = (typeof COST_FIELDS)[number];
 
@@ -21,6 +21,7 @@ export interface ModelRow extends Omit<CustomProviderModelInput, "id"> {
 }
 
 interface ModelEditorProps {
+	providerApi: string;
 	model: ModelRow;
 	readonly: boolean;
 	disabled: boolean;
@@ -29,9 +30,10 @@ interface ModelEditorProps {
 	canRemove: boolean;
 }
 
-function ModelEditor({ model, readonly, disabled, onUpdate, onRemove, canRemove }: ModelEditorProps) {
+function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemove, canRemove }: ModelEditorProps) {
 	const t = useT();
 	const [expanded, setExpanded] = useState(false);
+	const unsupportedApi = model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api);
 	const [costDrafts, setCostDrafts] = useState<Record<CostField, string>>(() => ({
 		input: model.cost?.input?.toString() ?? "",
 		output: model.cost?.output?.toString() ?? "",
@@ -140,14 +142,35 @@ function ModelEditor({ model, readonly, disabled, onUpdate, onRemove, canRemove 
 								className={INPUT_CLASS}
 								disabled={readonly || disabled}
 							>
-								<option value="">{t("providerCfg.form.modelApiInherit")}</option>
-								{PROVIDER_PROTOCOLS.map(protocol => (
-									<option key={protocol} value={protocol}>
+								<option value="" disabled={!modelApiSupportsKind(providerApi, model.kind)}>
+									{t("providerCfg.form.modelApiInherit")}
+								</option>
+								{unsupportedApi && (
+									<option disabled value={model.api}>
+										{model.api}
+									</option>
+								)}
+								{CUSTOM_MODEL_APIS.map(protocol => (
+									<option
+										key={protocol}
+										value={protocol}
+										disabled={!modelApiSupportsKind(protocol, model.kind)}
+									>
 										{protocol}
 									</option>
 								))}
 							</select>
-							<span className="text-omp-xs text-(--omp-dim)">{t("providerCfg.form.modelApiHint")}</span>
+							{model.kind && !modelApiSupportsKind(model.api ?? providerApi, model.kind) ? (
+								<span className="text-omp-xs text-(--omp-warning)">
+									{t("providerCfg.kindMismatch", { protocol: model.api ?? providerApi, kind: model.kind })}
+								</span>
+							) : unsupportedApi && model.api ? (
+								<span className="text-omp-xs text-(--omp-warning)">
+									{t("providerCfg.invalidProtocol", { protocol: model.api })}
+								</span>
+							) : (
+								<span className="text-omp-xs text-(--omp-dim)">{t("providerCfg.form.modelApiHint")}</span>
+							)}
 						</label>
 
 						<label className="flex flex-col gap-1">

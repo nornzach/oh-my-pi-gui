@@ -50,10 +50,15 @@ export interface TaskConfig {
 	/** Model selector the user pinned; null runs on the workspace default. */
 	model: string | null;
 	tools: TaskToolPolicy;
+	useWorktree?: boolean;
 	depth: TaskDepth;
 	timeoutMs: number;
 	verify: TaskVerify | null;
 	notify: TaskNotify;
+}
+
+export function taskUsesWorktree(config: Pick<TaskConfig, "tools" | "useWorktree">): boolean {
+	return config.tools !== "read_only" && (config.useWorktree ?? true);
 }
 
 export interface TaskDraft extends TaskConfig {

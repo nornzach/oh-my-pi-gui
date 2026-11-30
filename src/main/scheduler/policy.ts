@@ -96,11 +96,6 @@ export function runPolicyFlags(policy: TaskToolPolicy, model: string | null): st
 	return flags;
 }
 
-/** Policies that edit files always run in a fresh worktree. */
-export function policyUsesWorktree(policy: TaskToolPolicy): boolean {
-	return policy !== "read_only";
-}
-
 export interface ErrorFacts {
 	message: string;
 	httpStatus?: number;

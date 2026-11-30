@@ -102,6 +102,35 @@ describe("omp 17.3.5 renderer parity", () => {
 	});
 });
 
+it("opens the selected GitLab file diff without fetching the other files", async () => {
+	const getGitlabDiffSlice = vi.fn().mockResolvedValue({ success: true, data: { text: "+selected file content" } });
+	const previous = Reflect.get(window, "omp");
+	Reflect.set(window, "omp", { rpc: { getGitlabDiffSlice } });
+	try {
+		await mount(
+			<ReadRenderer
+				args={{ path: "mr://42/diff" }}
+				result={{
+					content: [],
+					details: {
+						displayContent: {
+							text: "1. first.ts  +1 -0  [modified]\n   mr://gitlab.com/team/app/42/diff/1\n\n2. second.ts  +2 -0  [added]\n   mr://gitlab.com/team/app/42/diff/2",
+						},
+					},
+				}}
+			/>,
+		);
+		const button = [...container.querySelectorAll("button")].find(item => item.textContent?.includes("second.ts"));
+		expect(button).toBeDefined();
+		await act(async () => button?.click());
+		expect(getGitlabDiffSlice.mock.calls).toEqual([["mr://gitlab.com/team/app/42/diff/2"]]);
+		expect(document.querySelector('[role="dialog"]')?.textContent).toContain("+selected file content");
+	} finally {
+		if (previous === undefined) Reflect.deleteProperty(window, "omp");
+		else Reflect.set(window, "omp", previous);
+	}
+});
+
 describe("omp 18.1.9 renderer parity", () => {
 	it("renders every image while an eval cell is still streaming", async () => {
 		await mount(

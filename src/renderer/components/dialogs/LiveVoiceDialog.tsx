@@ -1,6 +1,11 @@
 import { Mic, MicOff, PhoneOff } from "lucide-react";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import type { RpcLiveFrame, RpcLiveMuteResult, RpcLiveStartResult } from "../../../shared/rpc-types";
+import type {
+	RpcLiveFrame,
+	RpcLiveMuteResult,
+	RpcLiveStartResult,
+	SettingsSchemaResult,
+} from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { INITIAL_LIVE_STATE, type LiveViewState, reduceLiveFrame } from "../../lib/live-state";
@@ -30,6 +35,27 @@ export function LiveVoiceDialog() {
 	const closeStore = useUiStore(state => state.closeLive);
 	const [state, dispatch] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 	const [busy, setBusy] = useState(false);
+	const [voice, setVoice] = useState("");
+	const [voices, setVoices] = useState<Array<{ value: string; label: string }>>([]);
+	useEffect(() => {
+		if (!open) return;
+		let active = true;
+		setVoice("");
+		setVoices([]);
+		void command({ type: "get_settings_schema" })
+			.then(result => {
+				if (!active || !result.success) return;
+				const entries = (result.data as SettingsSchemaResult).entries;
+				const setting = entries.find(entry => entry.path === "live.voice");
+				const custom = entries.find(entry => entry.path === "live.endpoint")?.value;
+				setVoices(custom ? [] : (setting?.options ?? []));
+				setVoice(typeof setting?.value === "string" ? setting.value : "");
+			})
+			.catch(() => {});
+		return () => {
+			active = false;
+		};
+	}, [open, command]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -52,7 +78,7 @@ export function LiveVoiceDialog() {
 	}, [lastEntry]);
 
 	const run = useCallback(
-		async (type: "live_start" | "live_stop" | "live_mute", payload: { muted?: boolean } = {}) => {
+		async (type: "live_start" | "live_stop" | "live_mute", payload: { muted?: boolean; voice?: string } = {}) => {
 			const version = generation.current;
 			setBusy(true);
 			if (type === "live_start") dispatch({ kind: "patch", patch: { ...INITIAL_LIVE_STATE, active: true } });
@@ -133,7 +159,30 @@ export function LiveVoiceDialog() {
 				{state.error ? <div className="text-omp-md text-(--omp-error)">{state.error}</div> : null}
 				<div className="flex justify-end gap-2">
 					{!state.active && (
-						<Button disabled={busy} loading={busy} onClick={() => void run("live_start")}>
+						<label className="mr-auto flex items-center gap-2">
+							{t("speech.voiceLabel")}
+							{voices.length ? (
+								<select value={voice} onChange={event => setVoice(event.target.value)}>
+									<option value="">{t("common.defaultParenthesized")}</option>
+									{voice && !voices.some(option => option.value === voice) && <option>{voice}</option>}
+									{voices.map(option => (
+										<option key={option.value} value={option.value}>
+											{option.label}
+										</option>
+									))}
+								</select>
+							) : (
+								<input
+									className="w-28"
+									value={voice}
+									onChange={event => setVoice(event.target.value)}
+									placeholder={t("common.defaultParenthesized")}
+								/>
+							)}
+						</label>
+					)}
+					{!state.active && (
+						<Button disabled={busy} loading={busy} onClick={() => void run("live_start", voice ? { voice } : {})}>
 							{t("live.start")}
 						</Button>
 					)}

@@ -47,6 +47,7 @@ export function asTaskConfig(value: unknown): TaskConfig | null {
 		return null;
 	if (value.model !== null && typeof value.model !== "string") return null;
 	if (typeof value.tools !== "string" || !(value.tools in TOOL_POLICIES)) return null;
+	if (value.useWorktree !== undefined && typeof value.useWorktree !== "boolean") return null;
 	if (typeof value.notify !== "string" || !(value.notify in NOTIFY_MODES)) return null;
 	if (!isFiniteNumber(value.timeoutMs)) return null;
 	const depth = asTaskDepth(value.depth);
@@ -69,6 +70,7 @@ export function asTaskConfig(value: unknown): TaskConfig | null {
 		schedule,
 		model: value.model === "" ? null : (value.model as string | null),
 		tools: value.tools as TaskToolPolicy,
+		useWorktree: value.useWorktree,
 		depth,
 		timeoutMs: value.timeoutMs,
 		verify,

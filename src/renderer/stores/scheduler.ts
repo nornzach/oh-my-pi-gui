@@ -74,6 +74,7 @@ function configOf(draft: TaskDraft): TaskConfig {
 		schedule: draft.schedule,
 		model: draft.model,
 		tools: draft.tools,
+		useWorktree: draft.useWorktree,
 		depth: draft.depth,
 		timeoutMs: draft.timeoutMs,
 		verify: draft.verify,

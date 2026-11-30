@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import type { AvailableCommand, ImageContent } from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
@@ -70,7 +70,14 @@ import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
 import { fileToImage, listMentionFiles, mentionFileCache } from "./input-area-utils";
 import { ThinkingControl } from "./ThinkingControl";
-import { type CompletionItem, type CompletionMenu, useCompletionMenu } from "./use-completion-menu";
+import {
+	applyCompletion,
+	type CompletionItem,
+	type CompletionMenu,
+	MENTION_SCOPES,
+	mentionToken,
+	useCompletionMenu,
+} from "./use-completion-menu";
 import { useComposerFiles } from "./use-composer-files";
 import { useComposerSubmit } from "./use-composer-submit";
 import { useDictation } from "./use-dictation";
@@ -168,6 +175,12 @@ export function InputArea() {
 	const attachedFiles = useComposerStore(s => s.files);
 	const removeFile = useComposerStore(s => s.removeFile);
 	const [menu, setMenu] = useState<CompletionMenu | null>(null);
+	const insertedRef = useRef<{ draft: string; start: number; end: number; sessionId: typeof sessionId } | null>(null);
+	useEffect(() => {
+		const ref = insertedRef.current;
+		if (ref && !ref.sessionId && sessionId) ref.sessionId = sessionId;
+		if (ref && (ref.draft !== text || ref.sessionId !== sessionId)) insertedRef.current = null;
+	}, [text, sessionId]);
 	const menuListRef = useRef<HTMLDivElement>(null);
 	// The menu lists every match and scrolls; keep the keyboard selection in view.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the selected index and the item set are what move it.
@@ -452,8 +465,9 @@ export function InputArea() {
 		};
 	}, [status, sessionId, runtimeTabId, rpc]);
 
-	useCompletionMenu({
+	const dismissMenu = useCompletionMenu({
 		text,
+		sessionId,
 		filePaths,
 		commands,
 		emojiAutocomplete,
@@ -474,7 +488,7 @@ export function InputArea() {
 		if (mentionFileCache.has(cwd)) return;
 		const el = textareaRef.current;
 		const before = text.slice(0, el?.selectionStart ?? text.length);
-		if (!/(^|\s)@[\w./-]*$/.test(before)) return;
+		if (!mentionToken(before)) return;
 		const key = cwd;
 		const timer = setTimeout(() => {
 			void listMentionFiles(key, runtimeTabId).then(paths => {
@@ -576,21 +590,22 @@ export function InputArea() {
 		(item: CompletionItem) => {
 			const el = textareaRef.current;
 			if (!el || !menu) return;
-			const pos = el.selectionStart ?? text.length;
-			if (pos !== menu.rangeEnd) {
+			const completion = applyCompletion(text, el.selectionStart, menu, item);
+			if (!completion) {
 				setMenu(null);
 				return;
 			}
-			const replaced = `${text.slice(0, menu.rangeStart)}${item.value}${text.slice(pos)}`;
-			setText(replaced);
-			setMenu(null);
-			requestAnimationFrame(() => {
-				el.focus();
-				const newPos = menu.rangeStart + item.value.length;
-				el.setSelectionRange(newPos, newPos);
+			insertedRef.current = /^(?:(?:agent|session|git|pr|mr|issue|mcp|ssh):\/\/\S+|\^\S+\/\S+) $/u.test(item.value)
+				? { draft: completion.text, start: menu.rangeStart, end: completion.caret, sessionId }
+				: null;
+			flushSync(() => {
+				setText(completion.text);
+				setMenu(null);
 			});
+			el.focus();
+			el.setSelectionRange(completion.caret, completion.caret);
 		},
-		[text, menu, setText],
+		[text, menu, setText, sessionId],
 	);
 
 	const insertTextAtCaret = useCallback(
@@ -609,6 +624,11 @@ export function InputArea() {
 		},
 		[text, setText],
 	);
+	function switchMentionScope(scope: string) {
+		if (menu?.source !== "mention") return;
+		const query = text.slice(menu.rangeStart, menu.rangeEnd).replace(/^@(?:\w+:)?/, "");
+		insertCompletion({ value: scope ? `@${scope}:${query}` : `@${query}`, label: scope });
+	}
 
 	// Collapse a large paste into a `[Paste #N]` marker with the blob held in
 	// memory; the marker expands back to full content at submit time (TUI
@@ -741,6 +761,19 @@ export function InputArea() {
 		// window is open, Enter and friends belong to the IME — committing the
 		// composition must never send the message.
 		if (isImeKeyEvent(e)) return;
+		if (e.key === "Backspace" && !e.altKey && !e.metaKey && !e.ctrlKey && !collabReadOnly) {
+			const el = e.currentTarget;
+			const end = el.selectionStart;
+			const ref = insertedRef.current;
+			if (ref && ref.draft === text && ref.sessionId === sessionId && ref.end === end && end === el.selectionEnd) {
+				e.preventDefault();
+				const start = ref.start;
+				insertedRef.current = null;
+				flushSync(() => setText(text.slice(0, start) + text.slice(end)));
+				el.setSelectionRange(start, start);
+				return;
+			}
+		}
 		// Pending paste choice: Esc cancels the decision without inserting text.
 		if (pasteMenu) {
 			if (e.key === "Escape") {
@@ -750,36 +783,55 @@ export function InputArea() {
 			return;
 		}
 		const tabPredictionRank = canCyclePrediction ? (acceptedRank + 1) % predictions.length : predictionRank;
-		if (tabPredictionRank !== undefined && e.key === "Tab" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+		if (
+			!menu &&
+			tabPredictionRank !== undefined &&
+			e.key === "Tab" &&
+			!e.shiftKey &&
+			!e.altKey &&
+			!e.ctrlKey &&
+			!e.metaKey
+		) {
 			e.preventDefault();
 			acceptPrediction(tabPredictionRank);
 			return;
 		}
+		if (menu?.source === "mention" && !isChat && (e.key === "ArrowRight" || e.key === "ArrowLeft") && e.altKey) {
+			e.preventDefault();
+			const namespace = /^@(\w+):/.exec(text.slice(menu.rangeStart, menu.rangeEnd))?.[1] ?? "";
+			const index = MENTION_SCOPES.findIndex(([scope]) => scope === namespace);
+			const [next] =
+				MENTION_SCOPES[(index + (e.key === "ArrowRight" ? 1 : -1) + MENTION_SCOPES.length) % MENTION_SCOPES.length];
+			switchMentionScope(next);
+			return;
+		}
+		if (
+			e.key === "Escape" &&
+			(menu || mentionToken(e.currentTarget.value.slice(0, e.currentTarget.selectionStart)))
+		) {
+			if (dismissMenu() || menu) {
+				e.preventDefault();
+				return;
+			}
+		}
 		if (menu && ["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
-			setMenu(null);
+			dismissMenu();
 			return;
 		}
 		if (menu) {
 			const count = menu.items.length;
-			if (e.key === "ArrowDown") {
+			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 				e.preventDefault();
-				setMenu({ ...menu, index: (menu.index + 1) % Math.max(1, count) });
+				if (count) {
+					const index = (menu.index + (e.key === "ArrowDown" ? 1 : -1) + count) % count;
+					setMenu({ ...menu, index, keyboardSelection: menu.items[index].value });
+				}
 				return;
 			}
-			if (e.key === "ArrowUp") {
-				e.preventDefault();
-				setMenu({ ...menu, index: (menu.index - 1 + Math.max(1, count)) % Math.max(1, count) });
-				return;
-			}
-			if (e.key === "Tab" || e.key === "Enter") {
+			if (count > 0 && (e.key === "Tab" || e.key === "Enter")) {
 				e.preventDefault();
 				const item = menu.items[menu.index];
 				if (item) insertCompletion(item);
-				return;
-			}
-			if (e.key === "Escape") {
-				e.preventDefault();
-				setMenu(null);
 				return;
 			}
 		}
@@ -958,8 +1010,28 @@ export function InputArea() {
 							data-completion-menu
 							className={`absolute bottom-full left-0 ${COLUMN_SLIDEUP_Z} mb-2 max-h-[60vh] w-[420px] max-w-full overflow-y-auto rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] p-1 shadow-[var(--omp-shadow-lg)]`}
 						>
+							{menu.source === "mention" && !isChat && (
+								<div className="flex flex-wrap gap-1 border-b border-(--omp-border) pb-1">
+									{MENTION_SCOPES.map(([scope, key]) => (
+										<button
+											key={key}
+											type="button"
+											aria-pressed={
+												scope
+													? text.slice(menu.rangeStart, menu.rangeEnd).startsWith(`@${scope}:`)
+													: text.slice(menu.rangeStart, menu.rangeEnd) === "@"
+											}
+											className="rounded px-2 py-1 text-omp-xs text-(--omp-muted) aria-pressed:bg-(--omp-selected-bg)"
+											onMouseDown={event => event.preventDefault()}
+											onClick={() => switchMentionScope(scope)}
+										>
+											{key.includes(".") ? t(key) : key}
+										</button>
+									))}
+								</div>
+							)}
 							{menu.items.map((item, index) => (
-								<Fragment key={`${menu.source}:${item.label}`}>
+								<Fragment key={`${menu.source}:${item.group ?? ""}:${item.value}`}>
 									{menu.source === "command" && item.group && item.group !== menu.items[index - 1]?.group && (
 										<div className="px-3 pt-2.5 pb-1 text-omp-xs font-medium text-(--omp-dim)">
 											{t(`input.commandGroup.${item.group}`)}
@@ -1099,6 +1171,7 @@ export function InputArea() {
 									spellCheck
 									value={text}
 									onChange={event => {
+										insertedRef.current = null;
 										acceptedPrediction.current = null;
 										useInputHistoryStore.getState().resetNav();
 										const value = event.target.value;
@@ -1136,7 +1209,7 @@ export function InputArea() {
 										}
 									}}
 									onKeyDown={handleKeyDown}
-									onClick={() => setMenu(null)}
+									onClick={dismissMenu}
 									onPaste={handlePaste}
 									rows={1}
 									placeholder={

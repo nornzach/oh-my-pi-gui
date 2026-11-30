@@ -1,5 +1,19 @@
 /** Simplified Chinese text for backend-provided settings enum labels and descriptions. */
 export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
+	Detailed: "详细",
+	Concise: "精简",
+	Ladder: "逐级等待",
+	"Active Model Only": "仅用当前模型",
+	"No time limit": "不限时",
+	"Vision role, default role, active model, then any vision model.":
+		"依次尝试视觉角色、默认角色、当前模型和其他视觉模型。",
+	"Never send images to another model or provider.": "图片只发送给当前模型。",
+	"Default; 5s, then 4m back-to-back": "默认先等 5 秒，连续等待时延长。",
+	"Block until a job or service finishes, or a message arrives": "等待任务或服务完成，或收到消息。",
+	"Full tool cards with arguments and output previews": "显示包含参数和输出预览的完整工具卡片",
+	"One row per call: time, status, tool and intent; no arguments or output":
+		"每次调用一行，显示时间、状态、工具和用途",
+	"Hide tool calls and results from the transcript": "在终端记录中隐藏工具调用及结果",
 	"0": "0",
 	"1": "1",
 	"2": "2",

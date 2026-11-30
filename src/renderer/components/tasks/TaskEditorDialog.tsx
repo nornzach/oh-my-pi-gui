@@ -52,10 +52,10 @@ function TaskEditor({ draftKey, editor }: { draftKey: string; editor: TaskEditor
 			open
 			size="lg"
 			title={editor.mode === "edit" ? t("tasks.editor.editTitle") : t("tasks.editor.newTitle")}
-			bodyClassName="p-0"
+			bodyClassName="flex max-h-[min(80dvh,52rem)] flex-col p-0"
 		>
-			<div className="flex max-h-[min(80dvh,52rem)] flex-col">
-				<fieldset disabled={saving} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+			<div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+				<fieldset disabled={saving}>
 					<TaskForm
 						draft={draft}
 						onChange={value => {
@@ -65,32 +65,32 @@ function TaskEditor({ draftKey, editor }: { draftKey: string; editor: TaskEditor
 						problems={problems}
 					/>
 				</fieldset>
-				<div className="flex shrink-0 items-center justify-between gap-3 border-t border-(--omp-border-muted) px-5 py-3">
-					<span className="text-omp-sm text-(--omp-dim)">
-						{editor.mode === "edit" ? t("tasks.editor.revisionNote") : t("tasks.editor.createNote")}
-					</span>
-					<div className="flex gap-2">
-						<Button
-							disabled={saving}
-							onClick={() => {
-								drafts.delete(draftKey);
-								closeEditor();
-							}}
-							size="sm"
-							variant="ghost"
-						>
-							{t(drafts.has(draftKey) ? "filesPanel.discard" : "common.cancel")}
-						</Button>
-						<Button
-							disabled={problems.length > 0}
-							loading={saving}
-							onClick={() => void save()}
-							size="sm"
-							variant="primary"
-						>
-							{editor.mode === "edit" ? t("tasks.editor.save") : t("tasks.editor.create")}
-						</Button>
-					</div>
+			</div>
+			<div className="flex shrink-0 items-center justify-between gap-3 border-t border-(--omp-border-muted) px-5 py-3">
+				<span className="text-omp-sm text-(--omp-dim)">
+					{editor.mode === "edit" ? t("tasks.editor.revisionNote") : t("tasks.editor.createNote")}
+				</span>
+				<div className="flex gap-2">
+					<Button
+						disabled={saving}
+						onClick={() => {
+							drafts.delete(draftKey);
+							closeEditor();
+						}}
+						size="sm"
+						variant="ghost"
+					>
+						{t(drafts.has(draftKey) ? "filesPanel.discard" : "common.cancel")}
+					</Button>
+					<Button
+						disabled={problems.length > 0}
+						loading={saving}
+						onClick={() => void save()}
+						size="sm"
+						variant="primary"
+					>
+						{editor.mode === "edit" ? t("tasks.editor.save") : t("tasks.editor.create")}
+					</Button>
 				</div>
 			</div>
 		</Modal>

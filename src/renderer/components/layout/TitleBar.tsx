@@ -95,7 +95,7 @@ export function TitleBar() {
 	const renameRequested = useUiStore(state => state.renameDialogOpen);
 	const [nameTarget, setNameTarget] = useState<{ tabId: string | null; sessionId: string } | null>(null);
 	const editingName = nameTarget !== null && nameTarget.tabId === tabId && nameTarget.sessionId === sessionId;
-	const [workspaceOpen, setWorkspaceOpen] = useState(false);
+	const [workspaceIntent, setWorkspaceIntent] = useState<"switch" | "new-session" | null>(null);
 	const [actionsMenu, setActionsMenu] = useState<ContextMenuAnchor | null>(null);
 	const [meterAnchor, setMeterAnchor] = useState<{ x: number; y: number } | null>(null);
 	const meterButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -251,6 +251,15 @@ export function TitleBar() {
 				: "var(--omp-warning)";
 
 	const actionMenuItems: ContextMenuItem[] = [
+		{
+			id: "new-session",
+			label: t("workspaces.newSessionTitle"),
+			icon: FolderOpen,
+			onSelect: () => {
+				setActionsMenu(null);
+				setWorkspaceIntent("new-session");
+			},
+		},
 		{
 			id: "import",
 			label: t("cmd.import"),
@@ -412,7 +421,7 @@ export function TitleBar() {
 				<button
 					className="omp-pressable flex min-w-0 max-w-48 shrink-0 items-center gap-2 truncate rounded-lg px-2 py-1.5 text-omp-lg font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:text-[var(--omp-dim)]"
 					disabled={isStreaming}
-					onClick={() => setWorkspaceOpen(true)}
+					onClick={() => setWorkspaceIntent("switch")}
 					title={
 						isStreaming
 							? t("titlebar.abortHint")
@@ -593,7 +602,11 @@ export function TitleBar() {
 					</span>
 				)}
 			</button>
-			<WorkspaceDialog open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} />
+			<WorkspaceDialog
+				open={workspaceIntent !== null}
+				intent={workspaceIntent ?? "switch"}
+				onClose={() => setWorkspaceIntent(null)}
+			/>
 		</header>
 	);
 }

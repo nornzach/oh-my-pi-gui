@@ -2,9 +2,26 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
 ### Added
 
+- Search for files, models, agents across workspaces, sessions, Git references, pull requests, issues, MCP resources and SSH hosts from the composer’s `@` menu.
+- Review previously inherited configuration in Settings, choose a model preset when opening a workspace session from Session actions, and select a voice before a live call.
+- Preview GitLab merge request changes and CI output in the conversation and see reported Copilot AI credits and missing billing records in session usage.
+
 - Play MP4/WebM videos inline with native controls and seeking. Use `![label](clip.mp4)` or `<video src="clip.webm" title="label"></video>`; relative paths resolve in the session workspace, and Windows drive paths work in both forms. File paths follow the existing image-preview policy, including network shares. Playback streams without base64 copies, stays manual unless HTML `autoplay` is explicitly supplied, does not automatically fetch HTTP(S) video, and depends on Electron's codec and autoplay policies. ([#95](https://github.com/nornzach/oh-my-pi-gui/pull/95) by [@nirvash](https://github.com/nirvash))
+
+### Changed
+
+- Updated the bundled omp Core to 19.3.0. Clearing a provider credential from the desktop app still signs out only on this device.
+- Scheduled tasks can run directly in ordinary folders, with Git worktree isolation available separately for tasks that edit files.
+
+### Fixed
+
+- Keep the selected `@` suggestion during refresh, respect Escape, complete quoted file paths, and delete pasted references one character at a time.
+- Show the selected folder before opening a workspace session and reject incompatible model protocols before saving provider configuration.
+- Restore a conversation’s model preset when reopening it, use workspace defaults for the next new session, and retry only unresolved configuration migrations.
 
 ## [1.1.0] - 2026-11-28
 

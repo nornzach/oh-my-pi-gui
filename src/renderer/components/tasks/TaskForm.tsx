@@ -5,7 +5,7 @@
  * main would refuse.
  */
 
-import { ChevronRight, CircleCheck, Eye, FolderOpen, GitBranch, Microscope, ShieldAlert, Target } from "lucide-react";
+import { ChevronRight, CircleCheck, Eye, FolderOpen, Microscope, Pencil, ShieldAlert, Target } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type {
 	DraftProblem,
@@ -15,6 +15,7 @@ import type {
 	TaskSchedule,
 	TaskToolPolicy,
 } from "../../../shared/scheduler-types";
+import { taskUsesWorktree } from "../../../shared/scheduler-types";
 import { RESEARCH_ROUNDS } from "../../../shared/task-depth";
 import { cx, formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -459,7 +460,7 @@ function DepthField({
 
 const ACCESS: { id: TaskToolPolicy; icon: typeof Eye }[] = [
 	{ id: "read_only", icon: Eye },
-	{ id: "workspace", icon: GitBranch },
+	{ id: "workspace", icon: Pencil },
 	{ id: "full", icon: ShieldAlert },
 ];
 
@@ -508,6 +509,7 @@ export function TaskForm({
 	problems: DraftProblem[];
 }) {
 	const t = useT();
+	const useWorktree = taskUsesWorktree(draft);
 	const [advanced, setAdvanced] = useState(
 		draft.verify !== null || draft.notify !== "on_change" || draft.timeoutMs !== 30 * 60_000,
 	);
@@ -567,7 +569,26 @@ export function TaskForm({
 				schedule={draft.schedule}
 			/>
 			<DepthField error={problemText("depth_invalid")} onChange={depth => patch({ depth })} value={draft.depth} />
-			<AccessField onChange={tools => patch({ tools })} value={draft.tools} />
+			<AccessField
+				onChange={tools => patch({ tools, useWorktree: draft.useWorktree ?? useWorktree })}
+				value={draft.tools}
+			/>
+			{draft.tools !== "read_only" && (
+				<label className="flex items-start gap-2 text-omp-md text-(--omp-text)">
+					<input
+						checked={useWorktree}
+						className="mt-0.5 size-4 shrink-0 accent-(--omp-accent)"
+						onChange={event => patch({ useWorktree: event.target.checked })}
+						type="checkbox"
+					/>
+					<span className="flex flex-col gap-0.5">
+						{t("tasks.form.useWorktree")}
+						<span className="text-omp-sm text-(--omp-dim)">
+							{t(useWorktree ? "tasks.form.worktreeHint" : "tasks.form.directFolderHint")}
+						</span>
+					</span>
+				</label>
+			)}
 			<div>
 				<FieldLabel>{t("tasks.form.model")}</FieldLabel>
 				<div className="flex flex-wrap items-center gap-2">
@@ -630,9 +651,7 @@ export function TaskForm({
 						<div className="sm:col-span-2">
 							<Input
 								error={problemText("verify_invalid")}
-								hint={t(
-									draft.tools === "read_only" ? "tasks.form.verifyHintReadOnly" : "tasks.form.verifyHint",
-								)}
+								hint={t(useWorktree ? "tasks.form.verifyHint" : "tasks.form.verifyHintFolder")}
 								label={t("tasks.form.verify")}
 								mono
 								onChange={event => {

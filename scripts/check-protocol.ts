@@ -11,6 +11,7 @@ if (!(await Bun.file(path.join(root, "packages/coding-agent/src/modes/rpc/rpc-ty
 }
 // Not named tsconfig.json: Vite would load it for every file in protocol/, and its
 // monorepo `extends` cannot resolve in a standalone GUI checkout.
+await $`bun ${path.join(import.meta.dir, "sync-provider-contract.ts")} --check`;
 const result =
 	await $`${path.join(root, "node_modules/.bin/tsc")} -p ${path.join(import.meta.dir, "protocol/tsconfig.protocol.json")} --noEmit`.nothrow();
 

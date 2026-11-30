@@ -30,14 +30,13 @@ import type {
 	RunWorktree,
 	TaskConfig,
 } from "../../shared/scheduler-types";
-import { TASK_RUN_FAILURE } from "../../shared/scheduler-types";
+import { TASK_RUN_FAILURE, taskUsesWorktree } from "../../shared/scheduler-types";
 import {
 	classifyRunError,
 	MIN_ROUND_MS,
 	type NextRound,
 	nextRound,
 	outputTail,
-	policyUsesWorktree,
 	RUN_DENIED_FLAGS,
 	RUN_DENIED_FLAGS_WITH_VALUE,
 	runPolicyFlags,
@@ -206,6 +205,7 @@ export function renderRunPrompt(
 		title: config.title,
 		prompt: config.prompt,
 		readOnly: config.tools === "read_only",
+		directEdits: config.tools !== "read_only" && worktree === null,
 		worktree: worktree !== null,
 		branch: worktree?.branch,
 		previousSummary: previous?.summary,
@@ -425,7 +425,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		sidecar.start();
 		await waitForReady(sidecar, input.signal);
 
-		if (policyUsesWorktree(config.tools)) {
+		if (taskUsesWorktree(config)) {
 			let created: { path: string; branch: string; baseCwd: string };
 			try {
 				created = await command(sidecar, {

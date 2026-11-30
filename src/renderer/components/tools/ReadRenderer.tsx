@@ -13,6 +13,7 @@ import { PREVIEW_HEIGHT_LG, PREVIEW_SCROLL_LG, READ_PREVIEW_LINES } from "../../
 import { CodeBlock } from "../chat/CodeBlock";
 import { ZoomableImage } from "../common/ImageViewer";
 import { ProcReadRenderer } from "./CoordinationRenderer";
+import { GitlabRenderer } from "./GitlabRenderer";
 import { PathLink } from "./PathLink";
 import type { ToolRendererProps } from "./ToolCard";
 
@@ -41,6 +42,16 @@ function stripReadSelector(path: string): string {
 export function ReadRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
 	const path = typeof args.path === "string" ? args.path : "";
+	if (path.startsWith("mr://"))
+		return (
+			<GitlabRenderer
+				args={args}
+				result={result}
+				partialResult={partialResult}
+				isError={isError}
+				isPartial={isPartial}
+			/>
+		);
 	const effective = isPartial ? partialResult : result;
 	const details = (resultDetails(effective) ?? {}) as ReadToolDetails;
 	if (/^proc:\/\//i.test(path) || details.proc !== undefined) {

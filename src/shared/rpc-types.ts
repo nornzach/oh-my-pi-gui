@@ -104,9 +104,13 @@ export type RpcCommand =
 	| { id?: string; type: "login"; providerId: string }
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "get_logout_accounts"; providerId: string }
-	| { id?: string; type: "logout"; providerId: string; credentialId: number }
+	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
 	| { id?: string; type: "get_usage" }
 	| { id?: string; type: "get_settings_schema" }
+	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
+	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_workspace_presets"; cwd: string }
+	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
 	| { id?: string; type: "set_setting"; path: string; value: unknown }
 	| { id?: string; type: "get_providers"; forceRefresh?: boolean }
@@ -2374,6 +2378,7 @@ export interface UsageReport {
 }
 
 export interface UsageSessionStats {
+	aiu?: SessionStats["aiu"];
 	input: number;
 	output: number;
 	cacheRead: number;
@@ -2538,6 +2543,7 @@ export interface ModelRoleMetadataResult {
 // ============================================================================
 
 export interface SessionStats {
+	aiu?: { nano: number; unknownCalls: number };
 	localDirectory?: string;
 	/** Entire journal, including pre-compaction history and sibling branches. */
 	history?: {

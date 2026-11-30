@@ -18,7 +18,7 @@
 
 import { ChevronDown, ChevronRight, CloudDownload, Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { customProviderNeedsApiKey } from "../../../shared/custom-provider";
+import { customProviderNeedsApiKey, modelApiSupportsKind } from "../../../shared/custom-provider";
 import type {
 	CustomProviderApi,
 	CustomProviderDiscoveryType,
@@ -26,6 +26,7 @@ import type {
 	CustomProviderView,
 } from "../../../shared/ipc-types";
 import { CUSTOM_PROVIDER_APIS } from "../../../shared/ipc-types";
+import { CUSTOM_MODEL_APIS } from "../../../shared/provider-contract.generated";
 import type { DiscoveredModel } from "../../../shared/rpc-types";
 import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -250,6 +251,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 
 	const validate = (): Record<string, string> => {
 		const errs: Record<string, string> = {};
+		if (!PROVIDER_PROTOCOLS.includes(api)) errs.api = t("providerCfg.invalidProtocol", { protocol: api });
 		if (!editing) {
 			const candidate = id.trim();
 			if (!candidate) errs.id = t("providerCfg.form.idRequired");
@@ -290,6 +292,14 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		// Cost validation: if any field filled, all four required and finite ≥ 0
 		for (const row of filled) {
 			const cost = row.cost;
+			if (row.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(row.api)) {
+				errs.models = `${row.id} · ${t("providerCfg.invalidProtocol", { protocol: row.api })}`;
+				break;
+			}
+			if (row.kind && !modelApiSupportsKind(row.api ?? api, row.kind)) {
+				errs.models = `${row.id} · ${t("providerCfg.kindMismatch", { protocol: row.api ?? api, kind: row.kind })}`;
+				break;
+			}
 			if (cost) {
 				const fields = [cost.input, cost.output, cost.cacheRead, cost.cacheWrite];
 				const anyFilled = fields.some(v => v !== undefined);
@@ -448,7 +458,17 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 								{protocol}
 							</option>
 						))}
+						{!PROVIDER_PROTOCOLS.includes(api) && (
+							<option disabled value={api}>
+								{api}
+							</option>
+						)}
 					</select>
+					<FieldError
+						message={
+							!PROVIDER_PROTOCOLS.includes(api) ? t("providerCfg.invalidProtocol", { protocol: api }) : undefined
+						}
+					/>
 				</div>
 
 				<Input
@@ -621,6 +641,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 							<ModelEditor
 								key={row.key}
 								model={row}
+								providerApi={api}
 								readonly={readonly}
 								disabled={submitting}
 								onUpdate={updateModel}

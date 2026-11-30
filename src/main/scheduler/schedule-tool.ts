@@ -136,6 +136,7 @@ export function parseScheduleToolArgs(args: Record<string, unknown>, context: Sc
 			schedule,
 			model: null,
 			tools: "read_only",
+			useWorktree: false,
 			depth: depth.depth ?? DEFAULT_TASK_DEPTH,
 			timeoutMs: DEFAULT_TIMEOUT_MS,
 			verify: null,

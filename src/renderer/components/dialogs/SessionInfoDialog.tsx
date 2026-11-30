@@ -1,3 +1,4 @@
+import { copilotBillingRows } from "../../lib/copilot-billing";
 import { getFormattingLocale } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 /**
@@ -129,7 +130,7 @@ export function SessionInfoDialog() {
 								rows={[
 									{ label: t("sessionInfo.total"), value: formatTokens(stats.history.totalTokens) },
 									{ label: t("sessionInfo.cost"), value: formatCost(stats.history.cost) },
-									{ label: t("sessionInfo.premiumRequests"), value: String(stats.history.premiumRequests) },
+									...copilotBillingRows(stats.history.premiumRequests),
 									{
 										label: t("sessionInfo.sampledAt"),
 										value: new Date(stats.history.sampledAt).toLocaleTimeString(getFormattingLocale()),
@@ -205,7 +206,7 @@ export function SessionInfoDialog() {
 						<Section
 							title={t("sessionInfo.section.usage")}
 							rows={[
-								{ label: t("sessionInfo.premiumRequests"), value: String(stats.premiumRequests) },
+								...copilotBillingRows(stats.premiumRequests, stats.aiu),
 								{ label: t("sessionInfo.cost"), value: formatCost(stats.cost) },
 								...(stats.credits
 									? [

@@ -3,6 +3,12 @@
  * writes the file) and the renderer form (which validates before saving) apply.
  */
 
+import { MODEL_API_KINDS } from "./provider-contract.generated";
+
+export function modelApiSupportsKind(api: string, kind: string | undefined): boolean {
+	return kind === undefined || (Object.hasOwn(MODEL_API_KINDS, api) && (MODEL_API_KINDS[api]?.includes(kind) ?? true));
+}
+
 /**
  * The agent rejects the whole of models.yml when one entry fails validation,
  * so every custom provider leaves the model picker, not just the broken one.

@@ -10,6 +10,9 @@ This run is read-only. You can read and search files and the web, but you cannot
 {{#if worktree}}
 You are working in a fresh git worktree on branch `{{branch}}`, made for this run only. Edit files here freely. When the run ends, your changes are committed on this branch and a person reviews them. Do not merge, push, rebase or switch branches.
 {{/if}}
+{{#if directEdits}}
+This run works directly in the selected folder. Keep any edits limited to the task and preserve existing changes.
+{{/if}}
 {{#if previousSummary}}
 ## Last run
 

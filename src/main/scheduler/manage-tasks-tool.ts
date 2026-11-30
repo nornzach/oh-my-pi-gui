@@ -17,6 +17,7 @@ import type {
 	TaskState,
 	TaskToolPolicy,
 } from "../../shared/scheduler-types";
+import { taskUsesWorktree } from "../../shared/scheduler-types";
 import manageTasksChanged from "./prompts/manage-tasks-changed.md?raw";
 import manageTasksList from "./prompts/manage-tasks-list.md?raw";
 import manageTasksDescription from "./prompts/manage-tasks-tool.md?raw";
@@ -183,6 +184,7 @@ async function updatedConfig(
 		schedule: task.schedule,
 		model: task.model,
 		tools: task.tools,
+		useWorktree: task.useWorktree,
 		depth: task.depth,
 		timeoutMs: task.timeoutMs,
 		verify: task.verify,
@@ -251,7 +253,7 @@ const DEPTH_TEXT: Record<TaskDepth["kind"], string> = {
 
 const ACCESS_TEXT: Record<TaskToolPolicy, string> = {
 	read_only: "read-only",
-	workspace: "edits files in a worktree",
+	workspace: "can edit files",
 	full: "full access",
 };
 
@@ -260,7 +262,8 @@ function taskLine(task: ScheduledTask, timeZone: string): string {
 	const state = STATE_TEXT[task.state];
 	const next = task.nextFireAt === null ? "" : `, next run ${wallClock(task.nextFireAt, timeZone)}`;
 	const model = task.model ?? "workspace default model";
-	return `- ${task.id}: "${task.title}", ${scheduleText(task.schedule, timeZone)}, ${state}${next}, ${model}, ${DEPTH_TEXT[task.depth.kind]}${task.depth.kind === "research" ? ` (${task.depth.rounds} rounds)` : ""}, ${ACCESS_TEXT[task.tools]}`;
+	const location = taskUsesWorktree(task) ? " (in a worktree)" : "";
+	return `- ${task.id}: "${task.title}", ${scheduleText(task.schedule, timeZone)}, ${state}${next}, ${model}, ${DEPTH_TEXT[task.depth.kind]}${task.depth.kind === "research" ? ` (${task.depth.rounds} rounds)` : ""}, ${ACCESS_TEXT[task.tools]}${location}`;
 }
 
 function scheduleText(schedule: TaskSchedule, timeZone: string): string {

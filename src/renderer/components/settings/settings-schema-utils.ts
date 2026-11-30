@@ -42,6 +42,12 @@ function isSettingVisible(entry: SettingEntry, values: Record<string, unknown>):
 
 /** Terminal display settings and equivalents owned by GUI preferences. */
 const TERMINAL_DISPLAY_SETTINGS = new Set([
+	"tui.screen",
+	"tui.exitTranscript",
+	"tui.fullscreenMouse",
+	"tui.copyOnSelect",
+	"tui.scrollbar",
+	"tui.wheelLines",
 	...GUI_DISPLAY_LEGACY_PATHS,
 	"tui.resizeScrollback",
 	"statusLine.preset",

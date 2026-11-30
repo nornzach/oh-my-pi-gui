@@ -43,6 +43,7 @@ function Harness({ onUpdate }: { onUpdate: (model: ModelRow) => void }) {
 	const [model, setModel] = useState<ModelRow>({ key: 1, id: "priced-model" });
 	return (
 		<ModelEditor
+			providerApi="openai-completions"
 			model={model}
 			readonly={false}
 			disabled={false}

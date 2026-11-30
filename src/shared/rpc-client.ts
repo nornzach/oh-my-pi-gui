@@ -169,6 +169,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getGitStatus: () => rpcCommand({ type: "get_git_status" }),
 		getGitChanges: () => rpcCommand({ type: "get_git_changes" }),
 		getGitDiff: path => rpcCommand({ type: "get_git_diff", path }),
+		getGitlabDiffSlice: url => rpcCommand({ type: "get_gitlab_diff_slice", url }, 30_000),
 		// Worktree mutations are background RPC commands — generous timeouts for
 		// large repos (git worktree add copies the index, remove walks the tree).
 		worktreeCreate: (name: string, options?: { baseCwd?: string; baseRef?: "HEAD" | "default" }) =>
@@ -234,9 +235,14 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		login: (providerId: string) => rpcCommand({ type: "login", providerId }),
 		setApiKey: (providerId: string, apiKey: string) => rpcCommand({ type: "set_api_key", providerId, apiKey }),
 		getLogoutAccounts: (providerId: string) => rpcCommand({ type: "get_logout_accounts", providerId }),
-		logout: (providerId: string, credentialId: number) => rpcCommand({ type: "logout", providerId, credentialId }),
+		logout: (providerId: string, credentialId: number) =>
+			rpcCommand({ type: "logout", providerId, credentialId, action: "sign-out-local" }),
 		getUsage: () => rpcCommand({ type: "get_usage" }),
 		getSettingsSchema: () => rpcCommand({ type: "get_settings_schema" }),
+		reviewForeignConfig: (choices?: Record<string, "copy" | "symlink" | "skip">) =>
+			rpcCommand({ type: "review_foreign_config", choices }),
+		getMentionCandidates: (token: string) => rpcCommand({ type: "get_mention_candidates", token }),
+		getWorkspacePresets: (cwd: string) => rpcCommand({ type: "get_workspace_presets", cwd }),
 		getSettings: (paths?: string[]) => rpcCommand({ type: "get_settings", paths }),
 		setSetting: (path: string, value: unknown) => rpcCommand({ type: "set_setting", path, value }),
 		getProviders: (forceRefresh?: boolean) => rpcCommand({ type: "get_providers", forceRefresh }),

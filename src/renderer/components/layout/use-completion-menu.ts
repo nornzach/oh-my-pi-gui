@@ -6,7 +6,7 @@
  * + debounce. Extracted verbatim from InputArea.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SessionKind } from "../../../shared/ipc-types";
 import type { AvailableCommand, AvailableModelsResult, ModelInfo } from "../../../shared/rpc-types";
 import { isCommandAvailable } from "../../lib/command-availability";
@@ -31,6 +31,18 @@ export interface CompletionItem {
 	/** Section the item sits under in the menu (slash commands: their source). */
 	group?: string;
 }
+
+export const MENTION_SCOPES = [
+	["", "settings.tabs.files"],
+	["m", "stats.models"],
+	["p2p", "dock.agents"],
+	["ses", "debug.sessions"],
+	["git", "Git"],
+	["pr", "PR"],
+	["iss", "mention.issues"],
+	["mcp", "MCP"],
+	["ssh", "SSH"],
+] as const;
 
 /** Order the `/` menu sections appear in; sources not listed sort last. */
 export const COMMAND_GROUP_ORDER = ["builtin", "skill", "extension", "custom", "mcp_prompt", "file"] as const;
@@ -81,6 +93,7 @@ export interface CompletionMenu {
 	rangeEnd: number;
 	items: CompletionItem[];
 	index: number;
+	keyboardSelection?: string;
 }
 
 /** Replace only the provider's prefix; never consume text after the live caret. */
@@ -94,6 +107,7 @@ export function applyCompletion(text: string, cursor: number, menu: CompletionMe
 
 export function useCompletionMenu({
 	text,
+	sessionId,
 	filePaths,
 	commands,
 	emojiAutocomplete,
@@ -102,18 +116,28 @@ export function useCompletionMenu({
 	setMenu,
 }: {
 	text: string;
+	sessionId: string | null | undefined;
 	filePaths: string[];
 	commands: AvailableCommand[];
 	emojiAutocomplete: boolean;
 	tabKind: SessionKind;
 	textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-	setMenu: (menu: CompletionMenu | null) => void;
+	setMenu: React.Dispatch<React.SetStateAction<CompletionMenu | null>>;
 }) {
 	const t = useT();
 	const rpc = useTabRpc();
 	const models = useModelStore(state => state.availableModels);
 	const isChat = tabKind === "chat";
 	const [selection, setSelection] = useState("");
+	const dismissed = useRef<{ text: string; cursor: number; sessionId: typeof sessionId } | null>(null);
+	function dismissMenu() {
+		const el = textareaRef.current;
+		const value = el?.value ?? text;
+		const alreadyDismissed = dismissed.current?.text === value && dismissed.current.sessionId === sessionId;
+		dismissed.current = { text: value, cursor: el?.selectionStart ?? value.length, sessionId };
+		setMenu(null);
+		return !alreadyDismissed;
+	}
 	useEffect(() => {
 		const el = textareaRef.current;
 		if (!el) return;
@@ -141,10 +165,32 @@ export function useCompletionMenu({
 		let cancelled = false;
 		let timer: number | undefined;
 		const cursor = el.selectionStart ?? text.length;
+		const last = dismissed.current;
+		if (last && !last.sessionId && sessionId) last.sessionId = sessionId;
+		if (el.value !== text || (last && last.text === text && last.cursor === cursor && last.sessionId === sessionId))
+			return;
+		dismissed.current = null;
 		const before = text.slice(0, cursor);
 		const apply = (result: Omit<CompletionMenu, "index" | "rangeEnd"> | null) => {
-			if (cancelled || (el.selectionStart ?? text.length) !== cursor) return;
-			setMenu(result && result.items.length > 0 ? { ...result, rangeEnd: cursor, index: 0 } : null);
+			if (cancelled || dismissed.current || el.value !== text || el.selectionStart !== cursor) return;
+			setMenu(previous => {
+				if (!result || (!result.items.length && (result.source !== "mention" || isChat))) return null;
+				const selected =
+					previous?.source === result.source &&
+					previous.rangeStart === result.rangeStart &&
+					previous.rangeEnd === cursor
+						? previous.keyboardSelection
+						: undefined;
+				return {
+					...result,
+					rangeEnd: cursor,
+					keyboardSelection: selected,
+					index: Math.max(
+						0,
+						result.items.findIndex(item => item.value === selected),
+					),
+				};
+			});
 		};
 		if (el.selectionEnd !== cursor) {
 			apply(null);
@@ -252,9 +298,10 @@ export function useCompletionMenu({
 		}
 
 		// 4. @ mention: workspace files (fuzzy) above internal URL schemes.
-		const mentionMatch = /(^|\s)@([\w./-]*)$/.exec(before);
-		if (mentionMatch) {
-			const q = mentionMatch[2] ?? "";
+		const token = mentionToken(before);
+		if (token) {
+			const q = token.slice(token.startsWith('@"') ? 2 : 1);
+			const rangeStart = cursor - token.length;
 			const items: CompletionItem[] = [];
 			const scored: { path: string; score: number }[] = [];
 			for (const path of filePaths) {
@@ -263,15 +310,35 @@ export function useCompletionMenu({
 			}
 			scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
 			for (const { path } of scored.slice(0, MAX_MENTION_FILE_ITEMS)) {
-				items.push({ value: `@${path} `, label: path });
+				items.push({
+					value: token.startsWith('@"') || /\s/u.test(path) ? `@"${path}" ` : `@${path} `,
+					label: path,
+				});
 			}
 			const lowerQuery = q.toLowerCase();
 			for (const scheme of MENTION_SCHEMES) {
 				if (scheme.toLowerCase().includes(lowerQuery)) items.push({ value: scheme, label: scheme });
 			}
-			apply({ source: "mention", rangeStart: cursor - q.length - 1, items });
+			apply({ source: "mention", rangeStart, items });
+			if (!isChat && rpc.getMentionCandidates)
+				timer = window.setTimeout(() => {
+					void rpc
+						.getMentionCandidates(token)
+						.then(result => {
+							if (!result.success || !result.data) return;
+							const candidates = (result.data as { items: CompletionItem[] }).items;
+							const schemes = items.filter(item => MENTION_SCHEMES.includes(item.value));
+							apply({
+								source: "mention",
+								rangeStart,
+								items: [...candidates, ...schemes],
+							});
+						})
+						.catch(() => {});
+				}, 100);
 			return () => {
 				cancelled = true;
+				window.clearTimeout(timer);
 			};
 		}
 
@@ -344,5 +411,23 @@ export function useCompletionMenu({
 		return () => {
 			cancelled = true;
 		};
-	}, [text, selection, models, filePaths, commands, emojiAutocomplete, tabKind, textareaRef, setMenu, t, rpc]);
+	}, [
+		text,
+		sessionId,
+		selection,
+		models,
+		filePaths,
+		commands,
+		emojiAutocomplete,
+		tabKind,
+		textareaRef,
+		setMenu,
+		t,
+		rpc,
+	]);
+	return dismissMenu;
+}
+
+export function mentionToken(before: string): string | undefined {
+	return /(?:^|\s)(@(?:"[^"\n]*|[^\s@"]*))$/u.exec(before)?.[1];
 }

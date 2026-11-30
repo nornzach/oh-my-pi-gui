@@ -131,6 +131,7 @@ export interface SidecarOptions {
 	packaged?: boolean;
 	/** Fresh GUI tabs must not inherit the CLI's persistent autoResume setting. */
 	fresh?: boolean;
+	preset?: string;
 	/** Session kind: "agent" (default) or "chat" (tool-free conversation). Immutable per sidecar. */
 	kind?: "agent" | "chat";
 	/**
@@ -362,7 +363,10 @@ export class SidecarManager extends EventEmitter {
 
 		const args = ["--mode", "rpc-ui"];
 		if (this.#resumeSessionPath) args.push("--session", this.#resumeSessionPath);
-		else if (this.#freshLaunchPending) args.push("--no-auto-resume");
+		else if (this.#freshLaunchPending) {
+			args.push("--no-auto-resume");
+			if (this.#options.preset) args.push("--preset", this.#options.preset);
+		}
 		if (this.#bootModelFallback) args.push("--model", DEFAULT_ROLE_MODEL_SELECTOR);
 		if (this.#options.kind === "chat") args.push("--chat");
 		const runPolicy = this.#options.runPolicy;
@@ -599,6 +603,7 @@ export class SidecarManager extends EventEmitter {
 		// tab has booted successfully, later crash/manual restarts may auto-resume
 		// the session it has since created or opened.
 		this.#freshLaunchPending = false;
+		if (this.#options.preset) this.#options = { ...this.#options, preset: undefined };
 		// Negotiation settles after this frame — and when the sidecar dies on boot,
 		// `#cleanup()` rejects the pending command on a generation that is already
 		// gone. Unguarded, that rejection announced "ready" and zeroed the restart

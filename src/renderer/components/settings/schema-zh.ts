@@ -80,6 +80,54 @@ export const ZH_GROUP_TITLES: Record<string, string> = {
 
 /** Per-setting row text, keyed by schema setting path. */
 export const ZH_SETTINGS: Record<string, { label: string; description?: string }> = {
+	"auth.encrypt": {
+		label: "加密本机凭据",
+		description: "使用系统凭据库保护凭据数据库。未指定时由 Core 根据现有数据库和系统支持决定。",
+	},
+	"display.toolActivity": {
+		label: "终端工具活动",
+		description: "仅控制终端记录中工具调用的内容。桌面端的过程折叠与间距在外观中设置。",
+	},
+	"compaction.summaryMaxTokens": {
+		label: "压缩摘要预算",
+		description: "普通上下文压缩摘要最多可输出的 Token 数。留空使用默认预算。",
+	},
+	"compaction.handoffTimeoutSeconds": {
+		label: "交接文档生成时限",
+		description: "单位为秒，0 表示不限时。超时后自动压缩会尝试下一个方法。",
+	},
+	"find.timeoutMs": {
+		label: "查找时限",
+		description: "一次查找可用的毫秒数（1000 至 600000）。到期后返回已验证的结果。",
+	},
+	"git.childRepoDiscovery": {
+		label: "发现子目录仓库",
+		description: "工作区不是仓库时，若直接子目录中只有一个仓库，则用它提供 Git 和合并请求上下文。",
+	},
+	"wait.idleTimeout": {
+		label: "后台任务等待时限",
+		description: "设置等待后台任务或服务更新的时长，可选择逐级等待、固定时长或持续等待。",
+	},
+	"gitlab.enabled": {
+		label: "GitLab 工具",
+		description: "让助手访问 GitLab 项目、文件、议题、合并请求和 CI 流水线。",
+	},
+	"images.questionRouting": {
+		label: "图片问题的模型选择",
+		description: "自动模式可使用其他服务商的视觉模型；仅用当前模型时，不支持图片的模型将报错。",
+	},
+	"codexResets.expirySalvage": {
+		label: "兑换即将过期的 Codex 重置额度",
+		description: "即使窗口未耗尽也使用即将过期的重置机会，当前周的剩余额度会被替换。",
+	},
+	"speech.cloud": {
+		label: "云端语音朗读",
+		description: "将要朗读的文本片段发送给配置的语音模型；关闭时使用本地 Phonon。",
+	},
+	"startup.modelScopeNotice": {
+		label: "启动时提示可切换模型",
+		description: "启动时列出当前范围内的模型。静默启动会隐藏此提示。",
+	},
 	"auth.unpausedProviders": {
 		label: "重新启用的服务商",
 		description:

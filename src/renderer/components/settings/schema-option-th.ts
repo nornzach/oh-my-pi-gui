@@ -1,4 +1,18 @@
 export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
+	Detailed: "ละเอียด",
+	Concise: "ย่อ",
+	Ladder: "เพิ่มเวลาทีละขั้น",
+	"Active Model Only": "เฉพาะโมเดลปัจจุบัน",
+	"No time limit": "ไม่จำกัดเวลา",
+	"Vision role, default role, active model, then any vision model.":
+		"ลองโมเดลภาพ โมเดลเริ่มต้น โมเดลปัจจุบัน แล้วจึงลองโมเดลภาพอื่น",
+	"Never send images to another model or provider.": "ส่งภาพให้โมเดลปัจจุบันเท่านั้น",
+	"Default; 5s, then 4m back-to-back": "เริ่มรอ 5 วินาที และรอนานขึ้นเมื่อรอติดต่อกัน",
+	"Block until a job or service finishes, or a message arrives": "รอจนกว่างานหรือบริการจะเสร็จหรือมีข้อความใหม่",
+	"Full tool cards with arguments and output previews": "แสดงการ์ดเครื่องมือพร้อมอาร์กิวเมนต์และตัวอย่างผลลัพธ์",
+	"One row per call: time, status, tool and intent; no arguments or output":
+		"หนึ่งแถวต่อการเรียก แสดงเวลา สถานะ เครื่องมือ และจุดประสงค์",
+	"Hide tool calls and results from the transcript": "ซ่อนการเรียกเครื่องมือและผลลัพธ์ในเทอร์มินัล",
 	"0": "0",
 	"1": "1",
 	"2": "2",

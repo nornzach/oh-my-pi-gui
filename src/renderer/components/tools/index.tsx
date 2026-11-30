@@ -17,6 +17,7 @@ import { editArgumentSummary } from "./edit-args";
 import { FindRenderer } from "./FindRenderer";
 import { GenericRenderer } from "./GenericRenderer";
 import { GithubRenderer } from "./GithubRenderer";
+import { GitlabRenderer, gitlabSummary } from "./GitlabRenderer";
 import { GlobRenderer, globSummary } from "./GlobRenderer";
 import { GoalRenderer } from "./GoalRenderer";
 import { GrepRenderer } from "./GrepRenderer";
@@ -133,6 +134,7 @@ const REGISTRY: Record<string, ComponentType<ToolRendererProps>> = {
 	debug: DebugRenderer,
 	lsp: LspRenderer,
 	github: GithubRenderer,
+	gitlab: GitlabRenderer,
 	gh: GithubRenderer,
 	hub: HubRenderer,
 	wait: WaitRenderer,
@@ -234,7 +236,10 @@ function terminalSummary(args: Record<string, unknown>, result?: unknown): strin
  * layer is what let `find`, `checkpoint` and every device call show nothing.
  */
 const SUMMARIES: Record<string, (args: Record<string, unknown>, result?: unknown) => string> = {
-	read: args => argLine(args, ["path", "file"]),
+	read: args =>
+		typeof args.path === "string" && args.path.startsWith("mr://")
+			? gitlabSummary(args)
+			: argLine(args, ["path", "file"]),
 	write: args => {
 		const device = xdevWriteTarget(args);
 		return device ? xdevSummary(device, args.content) : argLine(args, ["path", "file"]);
@@ -254,6 +259,7 @@ const SUMMARIES: Record<string, (args: Record<string, unknown>, result?: unknown
 	eval: args => argLine(args, ["title", "language"]),
 	debug: args => [argLine(args, ["action"]), argLine(args, ["program", "file", "symbol"])].filter(Boolean).join(" "),
 	github: args => [argLine(args, ["action"]), argLine(args, ["repo", "url"])].filter(Boolean).join(" "),
+	gitlab: gitlabSummary,
 	hub: args => [argLine(args, ["op"]), argLine(args, ["agent", "id"])].filter(Boolean).join(" "),
 	wait: () => translate("tools.coordination.waitForResult"),
 	ask: (args, result) => {

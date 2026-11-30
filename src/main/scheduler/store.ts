@@ -222,6 +222,7 @@ export function configOf(task: TaskConfig): TaskConfig {
 		schedule: task.schedule,
 		model: task.model,
 		tools: task.tools,
+		useWorktree: task.useWorktree,
 		depth: task.depth,
 		timeoutMs: task.timeoutMs,
 		verify: task.verify,

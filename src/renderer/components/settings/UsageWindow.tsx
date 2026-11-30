@@ -1,3 +1,4 @@
+import { copilotBillingRows } from "../../lib/copilot-billing";
 import { useTabRpc } from "../../lib/tab-rpc";
 /**
  * Usage window: provider quota reports (limit bars with reset countdowns)
@@ -251,6 +252,7 @@ function sessionTallies(stats: SessionStats): UsageSessionStats {
 			totalTokens: stats.tokens.total,
 			orchestrationTokens: 0,
 			premiumRequests: stats.premiumRequests,
+			aiu: stats.aiu,
 			cost: stats.cost,
 		};
 	}
@@ -262,6 +264,7 @@ function sessionTallies(stats: SessionStats): UsageSessionStats {
 		totalTokens: history.totalTokens,
 		orchestrationTokens: history.orchestrationInput + history.orchestrationOutput + history.orchestrationCacheRead,
 		premiumRequests: history.premiumRequests,
+		aiu: stats.aiu,
 		cost: history.cost,
 	};
 }
@@ -450,9 +453,7 @@ export function UsageWindow() {
 					: []),
 				// Premium requests only exist on multiplier-billed providers (Copilot);
 				// a permanent "0" everywhere else reads as a broken counter.
-				...(session.premiumRequests > 0
-					? [{ icon: Sparkles, label: t("usage.premiumRequests"), value: String(session.premiumRequests) }]
-					: []),
+				...copilotBillingRows(session.premiumRequests, session.aiu).map(row => ({ icon: Sparkles, ...row })),
 				{
 					icon: Coins,
 					label: t("usage.cost"),

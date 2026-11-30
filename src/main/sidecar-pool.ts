@@ -67,7 +67,7 @@ import type { SidecarManager } from "./sidecar";
 import { nextSnowflake } from "./snowflake";
 import { type PersistedTabDescriptor, type PersistedTabLayout, TAB_LAYOUT_VERSION } from "./tab-layout";
 
-export type SidecarFactory = (cwd: string, kind: "agent" | "chat", fresh: boolean) => SidecarManager;
+export type SidecarFactory = (cwd: string, kind: "agent" | "chat", fresh: boolean, preset?: string) => SidecarManager;
 
 function forwardToWindow(win: BrowserWindow, channel: string, data: unknown): void {
 	if (!win.isDestroyed()) win.webContents.send(channel, data);
@@ -84,6 +84,7 @@ interface PoolEntry {
 	kind: "agent" | "chat";
 	/** Untargeted startup tab; disposed when the user opens an explicit tab. */
 	placeholder: boolean;
+	preset?: string;
 	/**
 	 * Git-worktree binding (plan/20). Immutable, set at acquire from the spawn
 	 * payload; surfaced via tabStatusPayload so the chip and close flow know
@@ -245,14 +246,16 @@ export class SidecarPool {
 		sessionPath?: string,
 		kind: "agent" | "chat" = "agent",
 		worktree?: IpcTabWorktree,
-		fresh = false,
+		fresh: boolean | { preset: string } = false,
 		placeholder = false,
 		deferStart = false,
 		title?: string,
 		folderTabId?: string,
 	): SidecarManager | null {
 		try {
-			const sidecar = this.#factory(cwd, kind, fresh);
+			const preset = typeof fresh === "object" ? fresh.preset : undefined;
+			const sidecar =
+				typeof fresh === "object" ? this.#factory(cwd, kind, true, preset) : this.#factory(cwd, kind, fresh);
 			const entry: PoolEntry = {
 				sidecar,
 				tabId,
@@ -261,6 +264,7 @@ export class SidecarPool {
 				folderTabId,
 				kind,
 				placeholder,
+				preset,
 				worktree,
 				status: sidecar.status,
 				running: false,
@@ -328,7 +332,7 @@ export class SidecarPool {
 	#takeSpare(entry: PoolEntry): SidecarManager | null {
 		const spare = this.#spare;
 		// Chat tabs run a different argv; a worktree tab's checkout is not the spare's.
-		if (!spare || entry.kind !== "agent" || entry.worktree) return null;
+		if (!spare || entry.kind !== "agent" || entry.worktree || entry.preset) return null;
 		// A spare still booting is worth taking: the part of its boot already
 		// done is time the tab does not wait again.
 		const status = spare.sidecar.status;

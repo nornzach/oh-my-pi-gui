@@ -52,9 +52,18 @@ export async function spawnTabForWindow(
 	const tabId = nextSnowflake();
 	// A no-path tab is an explicit New Tab action. It must start empty even
 	// when the CLI's persistent autoResume setting is enabled for the project.
-	return deps.sidecarPool.acquire(cwd, win, tabId, sessionPath, kind, payload?.worktree, !sessionPath)
-		? payload.defaultWorkspace
-			? { tabId, cwd }
-			: { tabId }
-		: null;
+	const preset =
+		!sessionPath && typeof payload.preset === "string" && !payload.preset.startsWith("-")
+			? payload.preset.trim()
+			: undefined;
+	const acquired = deps.sidecarPool.acquire(
+		cwd,
+		win,
+		tabId,
+		sessionPath,
+		kind,
+		payload?.worktree,
+		preset ? { preset } : !sessionPath,
+	);
+	return acquired ? (payload.defaultWorkspace ? { tabId, cwd } : { tabId }) : null;
 }

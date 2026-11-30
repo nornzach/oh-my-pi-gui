@@ -359,6 +359,7 @@ export interface TabsStore {
 	 * `worktree` binds the tab to a git worktree created by a prior
 	 * worktree_create RPC (cwd must be the worktree path). */
 	openTab: (args?: {
+		preset?: string;
 		cwd?: string;
 		sessionPath?: string;
 		kind?: SessionKind;
@@ -668,6 +669,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			let result: IpcSpawnTabResult | null;
 			try {
 				result = await window.omp.tabs.spawn({
+					...(args?.preset ? { preset: args.preset } : {}),
 					cwd: args?.work ? undefined : cwd || undefined,
 					sessionPath: args?.sessionPath,
 					kind,

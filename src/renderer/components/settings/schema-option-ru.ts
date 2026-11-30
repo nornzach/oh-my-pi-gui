@@ -1,5 +1,21 @@
 // Russian labels/descriptions for backend enum values.
 export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
+	Detailed: "Подробно",
+	Concise: "Кратко",
+	Ladder: "Поэтапно",
+	"Active Model Only": "Только текущая модель",
+	"No time limit": "Без ограничения времени",
+	"Vision role, default role, active model, then any vision model.":
+		"Сначала роль для изображений, затем роль по умолчанию, текущая модель и другие модели с поддержкой изображений.",
+	"Never send images to another model or provider.": "Отправлять изображения только текущей модели.",
+	"Default; 5s, then 4m back-to-back": "Сначала 5 секунд, затем более долгое ожидание.",
+	"Block until a job or service finishes, or a message arrives":
+		"Ждать завершения задания или службы либо нового сообщения.",
+	"Full tool cards with arguments and output previews":
+		"Карточки инструментов с аргументами и предварительным выводом",
+	"One row per call: time, status, tool and intent; no arguments or output":
+		"Одна строка на вызов: время, состояние, инструмент и цель",
+	"Hide tool calls and results from the transcript": "Скрывать вызовы и результаты инструментов в терминале",
 	"Google Antigravity (Gemini, Claude, GPT-OSS)": "Google Antigravity (Gemini, Claude, GPT-OSS)",
 	"Google Antigravity is paused: Google's terms do not allow third-party sign-in and Google has suspended accounts that used it (see #18341). Use GEMINI_API_KEY (AI Studio) or google-vertex instead.":
 		"Google Antigravity приостановлен: Условия Google не позволяют входу через третьих сторон, и Google приостановил аккаунты, использовавшие его (см. #18341). Используйте GEMINI_API_KEY (AI Studio) или google-vertex вместо этого.",

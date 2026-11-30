@@ -317,7 +317,7 @@ app.whenReady().then(() => {
 			{ cwd: report.cwd },
 		);
 	};
-	sidecarPool = new SidecarPool((cwd, kind, fresh) => {
+	sidecarPool = new SidecarPool((cwd, kind, fresh, preset) => {
 		const sc = new SidecarManager({
 			binaryPath: bundledOmp ?? "",
 			packaged: app.isPackaged,
@@ -325,6 +325,7 @@ app.whenReady().then(() => {
 			cwd,
 			kind,
 			fresh,
+			preset,
 			proxyEnv: resolveProxyEnvForSpawn,
 			shellEnv: shellSpawnEnv,
 			reportFailure: reportSidecarFailure,

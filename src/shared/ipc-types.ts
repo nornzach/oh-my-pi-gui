@@ -611,17 +611,9 @@ export interface IpcCommandsUpdatePayload {
 
 /** API protocols accepted by the agent's models.yml (mirror of ApiSchema in
  *  coding-agent/src/config/models-config-schema-bundle.ts — keep in sync). */
-export const CUSTOM_PROVIDER_APIS = [
-	"openai-completions",
-	"openai-responses",
-	"openai-codex-responses",
-	"azure-openai-responses",
-	"anthropic-messages",
-	"bedrock-converse-stream",
-	"google-generative-ai",
-	"google-gemini-cli",
-	"google-vertex",
-] as const;
+import { CUSTOM_PROVIDER_APIS } from "./provider-contract.generated";
+
+export { CUSTOM_PROVIDER_APIS };
 
 export type CustomProviderApi = (typeof CUSTOM_PROVIDER_APIS)[number];
 
@@ -668,10 +660,11 @@ export interface CustomProviderDiscovery {
 }
 
 export interface CustomProviderModelInput {
+	kind?: string;
 	id: string;
 	name?: string;
 	/** Per-model protocol override (falls back to the provider's api). */
-	api?: CustomProviderApi;
+	api?: string;
 	/** Per-model endpoint override. */
 	baseUrl?: string;
 	reasoning?: boolean;
@@ -1156,6 +1149,7 @@ export interface IpcActiveTabEnvelope<T> {
 
 /** Spawn a tab bound to the calling window. Defaults: caller's cwd, fresh session. */
 export interface IpcSpawnTabPayload {
+	preset?: string;
 	cwd?: string;
 	sessionPath?: string;
 	/** Session kind for the new tab; omitted = "agent". Immutable once spawned. */
@@ -1416,6 +1410,7 @@ export interface OmpApi {
 		getGitStatus(): Promise<RpcResponse>;
 		getGitChanges(): Promise<RpcResponse>;
 		getGitDiff(path: string): Promise<RpcResponse>;
+		getGitlabDiffSlice(url: string): Promise<RpcResponse>;
 		worktreeCreate(name: string, options?: { baseCwd?: string; baseRef?: "HEAD" | "default" }): Promise<RpcResponse>;
 		worktreeRemove(path: string, force?: boolean): Promise<RpcResponse>;
 		prRepo(): Promise<RpcResponse>;
@@ -1479,6 +1474,9 @@ export interface OmpApi {
 		logout(providerId: string, credentialId: number): Promise<RpcResponse>;
 		getUsage(): Promise<RpcResponse>;
 		getSettingsSchema(): Promise<RpcResponse>;
+		reviewForeignConfig(choices?: Record<string, "copy" | "symlink" | "skip">): Promise<RpcResponse>;
+		getMentionCandidates(token: string): Promise<RpcResponse>;
+		getWorkspacePresets(cwd: string): Promise<RpcResponse>;
 		getSettings(paths?: string[]): Promise<RpcResponse>;
 		setSetting(path: string, value: unknown): Promise<RpcResponse>;
 		getProviders(forceRefresh?: boolean): Promise<RpcResponse>;

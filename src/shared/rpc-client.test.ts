@@ -2,6 +2,14 @@ import { describe, expect, it } from "vitest";
 import { createSessionRpcClient } from "./rpc-client";
 import type { RpcResponse } from "./rpc-types";
 
+it("clears the credential on this device without requesting provider-wide revocation", async () => {
+	const rpc = createSessionRpcClient(async command => {
+		expect(command).toMatchObject({ type: "logout", providerId: "test", credentialId: 7, action: "sign-out-local" });
+		return { type: "response", command: command.type, success: true };
+	});
+	await rpc.logout("test", 7);
+});
+
 describe("model RPC timeouts", () => {
 	it("gives model switches enough time for provider/session reconfiguration", async () => {
 		const calls: Array<{ type: string; timeoutMs: number | undefined }> = [];

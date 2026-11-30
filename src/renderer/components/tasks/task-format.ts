@@ -199,6 +199,7 @@ export function blankDraft(cwd: string): TaskDraft {
 		schedule: { kind: "cron", expr: "0 9 * * 1-5", tz: Intl.DateTimeFormat().resolvedOptions().timeZone },
 		model: null,
 		tools: "read_only",
+		useWorktree: false,
 		depth: DEFAULT_TASK_DEPTH,
 		timeoutMs: DEFAULT_TASK_TIMEOUT_MS,
 		verify: null,

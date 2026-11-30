@@ -6,6 +6,7 @@ import {
 	useDisplayPreference,
 } from "../../lib/display-preferences";
 import { useTabRpc } from "../../lib/tab-rpc";
+import { ForeignConfigReview } from "./ForeignConfigReview";
 /**
  * Settings window (Cmd+,): schema-driven editor for the agent settings
  * schema. Tabs, groups, labels, and control types all come from the
@@ -1261,6 +1262,13 @@ export function SettingsWindow() {
 								{searchGroups === null ? (
 									<>
 										{tab === SKILLS_TAB_ID && <SkillsSettingsPage query={query} />}
+										{open &&
+											sidecarReady &&
+											(tab === GUI_TAB_ID || tab === CAPABILITIES_TAB_ID || tab === ADVANCED_TAB_ID) && (
+												<ForeignConfigReview
+													onReview={tab !== ADVANCED_TAB_ID ? () => setTab(ADVANCED_TAB_ID) : undefined}
+												/>
+											)}
 										{tab === MCP_TAB_ID && <ExtensionSettingsPage query={query} tabId="mcp" />}
 										{tab === RESOURCES_TAB_ID && (
 											<InventorySettingsPage initialTab={resourceTab} query={query} />

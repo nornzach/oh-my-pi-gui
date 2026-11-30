@@ -239,6 +239,19 @@ describe("the clock", () => {
 });
 
 describe("task state", () => {
+	it("uses the saved folder setting when rerunning a legacy task after turning isolation off", async () => {
+		const scheduler = makeScheduler();
+		scheduler.start();
+		const task = created(scheduler, { tools: "full" });
+		expect(scheduler.updateTask(task.id, { ...task, useWorktree: false }).ok).toBe(true);
+
+		scheduler.runNow(task.id);
+		await settle();
+		expect(pending[0].input.config).toMatchObject({ cwd: "/work", tools: "full", useWorktree: false });
+		pending[0].resolve({});
+		await settle();
+	});
+
 	it("restores an archived task paused, and refuses to resume it straight from the archive", async () => {
 		const scheduler = makeScheduler();
 		scheduler.start();

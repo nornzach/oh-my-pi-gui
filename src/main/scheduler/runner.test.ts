@@ -395,6 +395,29 @@ describe("rounds", () => {
 	});
 });
 
+describe("run location", () => {
+	it("runs a full-access task in a non-Git folder when worktree isolation is off", async () => {
+		const { result, sidecar, spec } = await run(
+			config({ cwd: "/reports", tools: "full", useWorktree: false }),
+			sidecar => {
+				sidecar.callTool("task_report", goodReport);
+				sidecar.finishPrompt();
+			},
+			{
+				worktree_create: () => {
+					throw new Error("Not a git repository: /reports");
+				},
+			},
+		);
+
+		expect(spec.cwd).toBe("/reports");
+		expect(spec.flags).toEqual(["--approval-mode", "yolo"]);
+		expect(sidecar.restartedTo).toBeNull();
+		expect(result).toMatchObject({ state: "succeeded", report: { summary: goodReport.summary } });
+		expect(result.worktree).toBeUndefined();
+	});
+});
+
 describe("worktree runs", () => {
 	const bashLog: string[] = [];
 	const worktreeHandlers = (files: string[], verifyExit?: number): Partial<Record<string, Handler>> => ({

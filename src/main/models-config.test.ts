@@ -50,6 +50,26 @@ describe("models-config", () => {
 	});
 
 	describe("upsert and list", () => {
+		test.each(["models", "modelOverrides"])("an incompatible protocol preserves the original %s file", location => {
+			const provider = {
+				auth: "none",
+				baseUrl: "https://example.test",
+				api: "openai-responses",
+				models: [{ id: "demo", ...(location === "models" ? { kind: "chat" } : {}) }],
+				...(location === "modelOverrides" ? { modelOverrides: { demo: { kind: "chat" } } } : {}),
+			};
+			const original = JSON.stringify({ providers: { example: provider } });
+			writeFileSync(modelsPath(), original);
+			expect(() =>
+				upsertModelsProvider({
+					...listModelsProviders()[0],
+					baseUrl: provider.baseUrl,
+					api: "openai-responses",
+					models: [{ id: "demo", api: "openai-embeddings" }],
+				}),
+			).toThrow(/demo.*openai-embeddings.*chat/);
+			expect(readFileSync(modelsPath(), "utf8")).toBe(original);
+		});
 		test.each(["openrouter", "future-protocol"])(
 			"editing a URL preserves %s discovery until explicitly cleared",
 			type => {

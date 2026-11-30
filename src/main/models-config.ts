@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Document, parseDocument } from "yaml";
-import { customProviderNeedsApiKey } from "../shared/custom-provider";
+import { customProviderNeedsApiKey, modelApiSupportsKind } from "../shared/custom-provider";
 import {
 	CUSTOM_MODEL_EFFORTS,
 	CUSTOM_PROVIDER_APIS,
@@ -30,135 +30,14 @@ import {
 	type CustomProviderModelThinking,
 	type CustomProviderView,
 } from "../shared/ipc-types";
+import { BUILTIN_PROVIDER_IDS, CUSTOM_MODEL_APIS } from "../shared/provider-contract.generated";
 import { agentDir } from "./agent-paths";
 
 export type { CustomProviderInput, CustomProviderModelInput, CustomProviderView };
 
 const MASK_PREVIEW_LEN = 4;
 
-/**
- * Provider ids the agent already knows — a `models.yml` entry under one of
- * these is an *override* of the built-in, not a custom provider, so the GUI
- * must neither create nor delete it.
- *
- * Union of `KnownProvider` and `AuthProviderId`, generated from
- * `packages/catalog/src/compat/{provider-ids,auth-ids}.ts` by
- * `bun run gen:compat` in the monorepo. The GUI has no catalog dependency, so
- * this is a checked-in copy: when the catalog adds a provider, a missing id
- * here lets the GUI write a silent override.
- */
-const BUILTIN_PROVIDERS: ReadonlySet<string> = new Set([
-	"abliteration",
-	"aiand",
-	"aimlapi",
-	"alibaba-coding-plan",
-	"alibaba-token-plan",
-	"amazon-bedrock",
-	"anthropic",
-	"antigravity-cli",
-	"apple",
-	"azure",
-	"baseten",
-	"bedrock-mantle",
-	"bifrost",
-	"cerebras",
-	"charm-hyper",
-	"chutes",
-	"cline-pass",
-	"cloudflare-ai-gateway",
-	"cloudflare-workers-ai",
-	"commandcode",
-	"coralbricks",
-	"coreweave",
-	"cursor",
-	"deepinfra",
-	"deepseek",
-	"devin",
-	"devin-cli",
-	"devin-windsurf",
-	"exa",
-	"factory-droid",
-	"firepass",
-	"fireworks",
-	"github-copilot",
-	"gitlab-duo",
-	"gitlab-duo-agent",
-	"gmi-cloud",
-	"google",
-	"google-antigravity",
-	"google-gemini-cli",
-	"google-vertex",
-	"groq",
-	"helmcode",
-	"huggingface",
-	"inception",
-	"kagi",
-	"kilo",
-	"kimi-code",
-	"kiro",
-	"liquid",
-	"litellm",
-	"llama.cpp",
-	"lm-studio",
-	"local",
-	"meta",
-	"minimax",
-	"minimax-code",
-	"minimax-code-cn",
-	"mistral",
-	"modal",
-	"modular",
-	"moonshot",
-	"muse-code",
-	"nace",
-	"nanogpt",
-	"novita",
-	"nvidia",
-	"ollama",
-	"ollama-cloud",
-	"openai",
-	"openai-codex",
-	"openai-codex-device",
-	"opencode-go",
-	"opencode-zen",
-	"openrouter",
-	"otari",
-	"parallel",
-	"perplexity",
-	"qianfan",
-	"qwen-portal",
-	"sakana",
-	"sambanova",
-	"scaleway",
-	"siliconflow",
-	"siliconflow-cn",
-	"singularityapi-dev",
-	"singularityapi-tech",
-	"snowflake",
-	"stencil",
-	"stepfun",
-	"synthetic",
-	"tavily",
-	"together",
-	"typesafe",
-	"umans",
-	"venice",
-	"vercel-ai-gateway",
-	"vllm",
-	"wafer-serverless",
-	"web",
-	"xai",
-	"xai-oauth",
-	"xiaomi",
-	"xiaomi-token-plan-ams",
-	"xiaomi-token-plan-cn",
-	"xiaomi-token-plan-sgp",
-	"yolo-auto",
-	"zai",
-	"zai-coding-plan",
-	"zenmux",
-	"zhipu-coding-plan",
-]);
+const BUILTIN_PROVIDERS: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
 
 const DISCOVERY_TYPES: ReadonlySet<string> = new Set([
 	"openrouter",
@@ -339,7 +218,8 @@ function modelToView(raw: unknown): CustomProviderModelInput | null {
 	const view: CustomProviderModelInput = { id };
 	const fields: Array<[keyof CustomProviderModelInput, unknown]> = [
 		["name", asString(m.name)],
-		["api", asApi(m.api)],
+		["kind", asString(m.kind)],
+		["api", asString(m.api)],
 		["baseUrl", asString(m.baseUrl)],
 		["reasoning", asBoolean(m.reasoning)],
 		["thinking", asThinking(m.thinking)],
@@ -379,7 +259,7 @@ function toView(id: string, raw: unknown): CustomProviderView & { apiKey?: strin
 	const discovery = asDiscovery(rec.discovery);
 	return {
 		id,
-		api: asApi(rec.api) ?? "openai-completions",
+		api: typeof rec.api === "string" ? rec.api : "openai-completions",
 		baseUrl: asString(rec.baseUrl) ?? "",
 		hasApiKey,
 		apiKeyPreview,
@@ -430,6 +310,7 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 	const merged: Record<string, unknown> = { ...existing };
 	if (existing && isDeepStrictEqual(input, modelToView(existing))) return merged;
 	setOrDelete(merged, "name", input.name);
+	if (input.kind !== undefined) merged.kind = input.kind;
 	setOrDelete(merged, "api", input.api);
 	setOrDelete(merged, "baseUrl", input.baseUrl);
 	setOrDelete(merged, "reasoning", input.reasoning);
@@ -466,6 +347,11 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 /** Insert or update a custom provider. Keeps the stored apiKey unless the input
  * re-supplies one or sets `clearApiKey`. */
 export function upsertModelsProvider(input: CustomProviderInput): void {
+	if (!asApi(input.api)) throw new Error(`Unsupported provider protocol: ${input.api}`);
+	for (const model of input.models) {
+		if (model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api))
+			throw new Error(`Unsupported model protocol: ${model.api}`);
+	}
 	if (BUILTIN_PROVIDERS.has(input.id)) {
 		throw new Error(`"${input.id}" is a built-in provider id; choose a distinct custom id.`);
 	}
@@ -513,7 +399,20 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 			`"${input.id}" lists models but has no API key. Add a key, or set the auth mode to none for a server that needs no key.`,
 		);
 	}
-	entry.models = input.models.map(m => mergeModel(entry.models, m));
+	const mergedModels = input.models.map(m => mergeModel(entry.models, m));
+	const checkKind = (id: string, api: string | undefined, kind: unknown) => {
+		if (api && typeof kind === "string" && !modelApiSupportsKind(api, kind))
+			throw new Error(`${id}: protocol ${api} does not support model kind ${kind}`);
+	};
+	for (const model of mergedModels) checkKind(String(model.id), asString(model.api) ?? input.api, model.kind);
+	if (entry.modelOverrides && typeof entry.modelOverrides === "object") {
+		for (const [id, override] of Object.entries(entry.modelOverrides)) {
+			if (!override || typeof override !== "object") continue;
+			const model = mergedModels.find(model => model.id === id);
+			checkKind(id, asString(override.api) ?? (model && (asString(model.api) ?? input.api)), override.kind);
+		}
+	}
+	entry.models = mergedModels;
 	if (existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)) {
 		const raw = existingRaw as Record<string, unknown>;
 		const view = toView(input.id, entry);

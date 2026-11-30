@@ -24,9 +24,9 @@ Keep the conversation, code changes, and agent activity in one place. Review a d
 
 Built on [omp](https://github.com/can1357/oh-my-pi), this Electron desktop app bundles its own agent: **users of the DMG, NSIS, and portable packages do not need to install omp, Bun, or Node separately.** It complements the TUI and shares the usual `~/.omp` configuration and sessions.
 
-[Features](#en-features) · [What's new in 1.1.0](#en-recent) · [Gallery](#en-gallery) · [Install](#en-install) · [Shortcuts](#en-shortcuts) · [Themes](#en-themes) · [Development](#en-development) · [Help](#en-help) · [Releasing](#en-release)
+[Features](#en-features) · [What's new in 1.2.0](#en-recent) · [Gallery](#en-gallery) · [Install](#en-install) · [Shortcuts](#en-shortcuts) · [Themes](#en-themes) · [Development](#en-development) · [Help](#en-help) · [Releasing](#en-release)
 
-> **v1.1.0 release.** The bundled agent uses OMP Core 19.2.1, built from [Core fork commit `db5f12f825`](https://github.com/nornzach/oh-my-pi/commit/db5f12f825d9c4ddf667c528a5f7fb3a2f1bdb49). The gallery screenshots are from v1.1.0. See [GitHub Releases](https://github.com/nornzach/oh-my-pi-gui/releases) for current downloads and release notes.
+> **v1.2.0** bundles OMP Core 19.3.0. The gallery screenshots are from v1.1.0. [Core source](https://github.com/nornzach/oh-my-pi/commit/54ba9a23b5ed71a0a430f85edc3f493b56b7a3fd) · [Downloads and release notes](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0)
 
 <img src="docs/screenshots/en/01-conversation.png" alt="English omp GUI conversation in the synthetic aurora-web project" width="100%">
 
@@ -47,7 +47,7 @@ The distinctive part is not just a chat window: it is being able to **separate p
 | **Terminal & browser** | The side panel's **Terminal** view opens shells in the project folder; agent commands that wait for input (`pty: true`) run there so you can answer them, the agent can read what your terminals show, and dev servers it starts get their own terminal you can watch or close. The **Browser** view is a full browser — address bar, several pages, DevTools — where the agent's `browser` tool opens and drives its pages (or works on the page you have open) so you can watch or take over; links in replies open there too (⌘-click for your default browser). | Terminals and pages belong to their tab and close with it. Browser sign-ins persist and are shared by all tabs, so the agent's pages act as you. The agent still uses another browser when a call names one (`app: "relay"`, a CDP URL or executable, or `"own"`/`"webkit"`/`"chromium"`) or the relay or `browser.cdpUrl` is set. |
 | **Background coordination** | Follow `wait` jobs, inspect `proc://` task and service state, and review `agent://` messages and process controls in compact structured cards. | Coordination details stay bounded and expandable; legacy `hub` transcripts remain readable. |
 | **Plans, Todos & queues** | Review plans and approvals, queue follow-up messages, and monitor bounded Todos/Agents dock cards. Expand a card for a focused full list. | Compact summaries keep large task lists from taking over the conversation. |
-| **Scheduled tasks** | Turn a request into a recurring task or create one from the sidebar. Runs happen in the background, read-only or in their own Git worktree, with a report, an optional shell check, a review queue and an insights page. | Runs happen only while omp is running; slots the computer slept through are recorded as missed, never replayed. Runs use the providers and credentials you configured. |
+| **Scheduled tasks** | Turn a request into a recurring task or create one from the sidebar. Run in the selected folder or opt into a separate Git worktree for edits. Get a report, an optional shell check, a review queue and an insights page. | Runs happen only while omp is running; slots the computer slept through are recorded as missed, never replayed. Runs use the providers and credentials you configured. |
 | **Agent Hub** | Manage agent definitions, enable/disable agents, set model and prewalk overrides, inspect progress/logs, abort work, and wake parked agents. | Available actions follow the agent's current state; role assignments and per-agent overrides serve different purposes. |
 | **Models & roles** | Pick models by provider, assign models to roles, and adjust reasoning/thinking levels. | Reasoning controls appear only for models that support them. |
 | **Providers** | Sign in, add/edit/remove custom providers, and fetch a model list from compatible OpenAI or Anthropic endpoints, then pick models and edit them before saving. | OAuth or API-key support depends on the provider; endpoint compatibility and advertised models vary. |
@@ -65,9 +65,9 @@ The distinctive part is not just a chat window: it is being able to **separate p
 Model requests still go to the providers you configure. The bundled agent removes the separate runtime install, not the need to configure credentials, project dependencies, external Git/OpenSSH/MCP tools, or optional services. Only connect tools and services you trust.
 
 <a id="en-recent"></a>
-### What's new in 1.1.0
+### What's new in 1.2.0
 
-Group conversations from different workspaces in one folder without duplicating sessions. Switch folders to change the tab strip while agents keep working. In the activity panel, follow a running child, send it instructions, or change its model. Reviewers can quote a plan passage and annotate an attached image before sending feedback.
+Use `@` to find workspace files, agents, sessions and Git references. Choose a model preset when opening a workspace conversation and keep its model and reasoning level when you reopen it. Scheduled tasks can run in an ordinary folder, and Settings lets you review inherited configuration and retry individual conflicts. Conversations now show GitLab merge request previews and play local MP4 and WebM videos.
 
 ![Three accessibility checks handed off for review, with nested session folders on the left and the live task and agent list on the right](docs/screenshots/en/21-activity.png)
 
@@ -187,23 +187,23 @@ Talk to the agent, share a session over a relay, and work through a debug sessio
 <a id="en-install"></a>
 ### Install & start
 
-**Documented install baseline: [v1.1.0](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.1.0).** Check [Releases](https://github.com/nornzach/oh-my-pi-gui/releases) for authoritative current downloads and release notes.
+**Download omp v1.2.0 for your platform.** [Release notes and all downloads](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0)
 
-| Mac | v1.1.0 download |
+| Mac | v1.2.0 download |
 |---|---|
-| Apple Silicon | [omp-1.1.0-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-arm64.dmg) |
-| Intel | [omp-1.1.0.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.dmg) |
+| Apple Silicon | [omp-1.2.0-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-arm64.dmg) |
+| Intel | [omp-1.2.0.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0.dmg) |
 
-| Windows x64 | v1.1.0 download |
+| Windows x64 | v1.2.0 download |
 |---|---|
-| Installer | [omp-1.1.0-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-setup.exe) |
-| Portable | [omp-1.1.0-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-portable.exe) |
+| Installer | [omp-1.2.0-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-setup.exe) |
+| Portable | [omp-1.2.0-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-portable.exe) |
 
-| Linux x64 | v1.1.0 download |
+| Linux x64 | v1.2.0 download |
 |---|---|
-| AppImage | [omp-1.1.0.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.AppImage) |
-| Debian/Ubuntu | [omp_1.1.0_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp_1.1.0_amd64.deb) |
-| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.1.0) |
+| AppImage | [omp-1.2.0.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0.AppImage) |
+| Debian/Ubuntu | [omp_1.2.0_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp_1.2.0_amd64.deb) |
+| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0) |
 
 Open the DMG and drag **omp** into **Applications**. The app and bundled macOS sidecar are ad-hoc signed but not notarized. If macOS blocks the first launch, use **right-click → Open**, or **System Settings → Privacy & Security → Open Anyway**, after confirming the download's source.
 
@@ -396,9 +396,9 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 
 这是基于 [omp](https://github.com/can1357/oh-my-pi) 的 Electron 桌面应用，内置 Agent 二进制：**通过 DMG、NSIS 或便携版安装的用户无需另装 omp、Bun 或 Node。** GUI 与 TUI 互补，共享常规的 `~/.omp` 配置与会话。
 
-[功能全览](#zh-features) · [1.1.0 更新内容](#zh-recent) · [界面导览](#zh-gallery) · [安装](#zh-install) · [快捷键](#zh-shortcuts) · [主题](#zh-themes) · [开发](#zh-development) · [常见问题](#zh-help) · [发布](#zh-release)
+[功能全览](#zh-features) · [1.2.0 更新内容](#zh-recent) · [界面导览](#zh-gallery) · [安装](#zh-install) · [快捷键](#zh-shortcuts) · [主题](#zh-themes) · [开发](#zh-development) · [常见问题](#zh-help) · [发布](#zh-release)
 
-> **v1.1.0 版本。** 内置 Agent 使用 OMP Core 19.2.1，基于 [Core fork 提交 `db5f12f825`](https://github.com/nornzach/oh-my-pi/commit/db5f12f825d9c4ddf667c528a5f7fb3a2f1bdb49) 构建。界面导览截图取自 v1.1.0。最新下载及发布说明见 [GitHub Releases](https://github.com/nornzach/oh-my-pi-gui/releases)。
+> **v1.2.0** 内置 OMP Core 19.3.0。界面导览截图取自 v1.1.0。[Core 源码](https://github.com/nornzach/oh-my-pi/commit/54ba9a23b5ed71a0a430f85edc3f493b56b7a3fd) · [下载与发布说明](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0)
 
 <img src="docs/screenshots/zh/01-conversation.png" alt="中文 omp GUI 中的合成 aurora-web 项目对话" width="100%">
 
@@ -419,7 +419,7 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 | **终端与浏览器** | 侧边面板的 **终端** 视图在项目目录中打开 shell；需要输入的 Agent 命令（`pty: true`）也在这里运行，由你直接作答；Agent 能读取你终端里显示的内容，它启动的开发服务器会有独立的终端，你可以旁观或关闭。**浏览器** 视图是完整的浏览器——地址栏、多个页面、DevTools——Agent 的 `browser` 工具在这里打开并操作页面（也可以直接使用你已打开的页面），你可以旁观或随时接手；回复中的链接也在这里打开（⌘ 点击则用默认浏览器打开）。 | 终端与页面属于各自的标签页，随标签页关闭。浏览器登录状态会保留并由所有标签页共享，因此 Agent 的页面以你的身份操作。调用明确指定其他浏览器（`app: "relay"`、CDP 地址或可执行文件路径，或 `"own"`/`"webkit"`/`"chromium"`），或启用了 relay、设置了 `browser.cdpUrl` 时，Agent 仍使用对应的浏览器。 |
 | **后台协作状态** | `wait` 任务、`proc://` 进程与服务状态、`agent://` 消息及进程控制操作均以紧凑结构化卡片呈现。 | 详情保持有边界并可展开；历史 `hub` 记录仍可正常阅读。 |
 | **计划、待办与队列** | 审查计划与审批、排队发送后续消息，通过有高度约束的 Todos/Agents Dock 卡片查看状态；展开单张卡片查看完整列表。 | 大量任务以紧凑摘要呈现，不占满对话区域。 |
-| **定时任务** | 把一句请求变成周期任务，或在侧边栏新建。任务在后台运行，可只读或在独立 Git worktree 中执行，附带报告、可选的 shell 检查、审查队列与分析页。 | 只有 omp 运行时才会执行；电脑休眠错过的时段记为错过，不会补跑。运行使用你配置的 Provider 与凭据。 |
+| **定时任务** | 把一句请求变成周期任务，或在侧边栏新建。任务可直接在所选目录运行，也可以为编辑任务启用独立 Git 工作树，附带报告、可选的 shell 检查、审查队列与分析页。 | 只有 omp 运行时才会执行；电脑休眠错过的时段记为错过，不会补跑。运行使用你配置的 Provider 与凭据。 |
 | **Agent Hub** | 管理 Agent 定义、启用/停用、覆盖模型与 prewalk 设置，查看进度和日志、中止任务、唤醒已停驻的 Agent。 | 可用操作取决于 Agent 当前状态；角色模型分配与单个 Agent 覆盖是不同层次的控制。 |
 | **模型与角色** | 按 Provider 选择模型，为不同角色分配模型，调整推理/思考等级。 | 只有支持的模型才提供推理等级控制。 |
 | **Provider 管理** | 登录，新增/编辑/删除自定义 Provider，从兼容 OpenAI 或 Anthropic 的端点获取模型列表，挑选并修改后再保存。 | OAuth 或 API key 支持取决于 Provider；端点兼容程度与返回的模型列表可能不同。 |
@@ -437,9 +437,9 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 模型请求仍会发送到你配置的 Provider。内置 Agent 省去了单独安装运行时的步骤，但不替你配置凭据、项目依赖、外部 Git/OpenSSH/MCP 工具或可选服务。请只连接你信任的工具与服务。
 
 <a id="zh-recent"></a>
-### 1.1.0 更新内容
+### 1.2.0 更新内容
 
-把不同工作区的会话收进同一个文件夹，无需重复打开。切换文件夹时，顶部标签随之切换，后台代理继续工作。从右侧活动区进入正在运行的子代理，可以追加指令或更换模型。审查计划时可以引用具体段落，发送截图前也可以直接标注。
+在输入框中用 `@` 查找工作区文件、代理、会话和 Git 引用。新建工作区会话时可以选择模型预设，重新打开后会恢复模型和推理档位。定时任务可以直接在普通文件夹中运行；设置中可以审核继承的配置，并单独重试迁移冲突项。对话内现在可预览 GitLab 合并请求、播放本地 MP4 和 WebM 视频。
 
 ![无障碍审查交接：左侧是分层会话文件夹，中间列出三项验证结果，右侧同步展示待办和子代理进度](docs/screenshots/zh/21-activity.png)
 
@@ -559,23 +559,23 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 <a id="zh-install"></a>
 ### 安装与开始使用
 
-**本文安装基线：[v1.1.0](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.1.0)。** 最新可下载版本与发布说明以 [Releases](https://github.com/nornzach/oh-my-pi-gui/releases) 为准。
+**按平台下载 omp v1.2.0。** [发布说明与全部下载](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0)
 
-| Mac | v1.1.0 下载 |
+| Mac | v1.2.0 下载 |
 |---|---|
-| Apple Silicon | [omp-1.1.0-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-arm64.dmg) |
-| Intel | [omp-1.1.0.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.dmg) |
+| Apple Silicon | [omp-1.2.0-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-arm64.dmg) |
+| Intel | [omp-1.2.0.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0.dmg) |
 
-| Windows x64 | v1.1.0 下载 |
+| Windows x64 | v1.2.0 下载 |
 |---|---|
-| 安装程序 | [omp-1.1.0-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-setup.exe) |
-| 便携版 | [omp-1.1.0-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-portable.exe) |
+| 安装程序 | [omp-1.2.0-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-setup.exe) |
+| 便携版 | [omp-1.2.0-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0-portable.exe) |
 
-| Linux x64 | v1.1.0 下载 |
+| Linux x64 | v1.2.0 下载 |
 |---|---|
-| AppImage | [omp-1.1.0.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.AppImage) |
-| Debian/Ubuntu | [omp_1.1.0_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp_1.1.0_amd64.deb) |
-| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.1.0) |
+| AppImage | [omp-1.2.0.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp-1.2.0.AppImage) |
+| Debian/Ubuntu | [omp_1.2.0_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.2.0/omp_1.2.0_amd64.deb) |
+| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.2.0) |
 
 打开 DMG，把 **omp** 拖入**应用程序**。应用与内置 macOS sidecar 均采用 ad-hoc 签名，未经公证。如果 macOS 拦截首次启动，请先确认下载来源，再使用**右键 → 打开**，或**系统设置 → 隐私与安全性 → 仍要打开**。
 

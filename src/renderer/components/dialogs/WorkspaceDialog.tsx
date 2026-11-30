@@ -6,11 +6,12 @@
  */
 
 import { Check, Folder, FolderPlus } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSessionList } from "../../hooks/use-session-list";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { browsableSessions } from "../../lib/session-tree";
+import { useTabRpc } from "../../lib/tab-rpc";
 import { pickWorkspaceDirectory } from "../../lib/workspace-dirs";
 import { useSessionStore } from "../../stores/session";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
@@ -43,6 +44,41 @@ export function WorkspaceDialog({
 	const groupAliases = useSidebarPrefs(s => s.groupAliases);
 	const registeredWorkspaces = useSidebarPrefs(s => s.registeredWorkspaces);
 	const openTab = useTabsStore(s => s.openTab);
+	const rpc = useTabRpc();
+	const [target, setTarget] = useState("");
+	const selectedRow = useRef<HTMLButtonElement>(null);
+	const [names, setNames] = useState<string[]>([]);
+	const [preset, setPreset] = useState("");
+	const [loading, setLoading] = useState(false);
+	const [opening, setOpening] = useState(false);
+	useEffect(() => {
+		if (!open) {
+			setTarget("");
+			return;
+		}
+		if (!target) return;
+		selectedRow.current?.scrollIntoView({ block: "nearest" });
+		let active = true;
+		setLoading(true);
+		setNames([]);
+		setPreset("");
+		void rpc
+			.getWorkspacePresets(target)
+			.then(result => {
+				if (!active) return;
+				if (!result.success) throw new Error(result.error);
+				setNames((result.data as { names: string[] }).names);
+			})
+			.catch(error => {
+				if (active) toast({ variant: "error", message: String(error) });
+			})
+			.finally(() => {
+				if (active) setLoading(false);
+			});
+		return () => {
+			active = false;
+		};
+	}, [open, target, rpc]);
 
 	const workspaces = useMemo<WorkspaceRow[]>(() => {
 		const byCwd = new Map<string, WorkspaceRow>();
@@ -62,7 +98,7 @@ export function WorkspaceDialog({
 				});
 			}
 		}
-		for (const path of [...registeredWorkspaces, cwd]) {
+		for (const path of [...registeredWorkspaces, cwd, target]) {
 			if (path && !byCwd.has(path)) {
 				byCwd.set(path, { cwd: path, name: basename(path) || path, lastModified: 0, sessionCount: 0 });
 			}
@@ -72,7 +108,7 @@ export function WorkspaceDialog({
 			workspace.lastModified = Math.max(workspace.lastModified, workspaceLastUsed[workspace.cwd] ?? 0);
 		}
 		return [...byCwd.values()].sort((a, b) => b.lastModified - a.lastModified);
-	}, [sessions, cwd, groupAliases, registeredWorkspaces, workspaceLastUsed]);
+	}, [sessions, cwd, target, groupAliases, registeredWorkspaces, workspaceLastUsed]);
 
 	/** In-place workspace switches abort the active sidecar run. New-session
 	 * intent opens an independent agent tab and does not need this guard. */
@@ -84,13 +120,19 @@ export function WorkspaceDialog({
 	};
 
 	const newSessionHere = async (target: string) => {
-		const tabId = await openTab({ cwd: target, kind: "agent" });
-		if (tabId) onClose();
+		if (opening) return;
+		setOpening(true);
+		try {
+			const tabId = await openTab({ cwd: target, kind: "agent", ...(preset ? { preset } : {}) });
+			if (tabId) onClose();
+		} finally {
+			setOpening(false);
+		}
 	};
 
 	const pick = async (target: string) => {
 		if (intent === "new-session") {
-			await newSessionHere(target);
+			setTarget(target);
 			return;
 		}
 		// The breadcrumb already points at this workspace.
@@ -117,7 +159,7 @@ export function WorkspaceDialog({
 		try {
 			if (intent === "new-session") {
 				const picked = await pickWorkspaceDirectory();
-				if (picked) await newSessionHere(picked);
+				if (picked) setTarget(picked);
 				return;
 			}
 			if (await window.omp.sidecar.selectProject()) onClose();
@@ -150,10 +192,12 @@ export function WorkspaceDialog({
 						</div>
 					) : (
 						workspaces.map(ws => {
-							const isCurrent = ws.cwd === cwd;
+							const isCurrent = ws.cwd === (intent === "new-session" ? target : cwd);
 							return (
 								<button
 									key={ws.cwd}
+									aria-pressed={isCurrent}
+									ref={ws.cwd === target ? selectedRow : undefined}
 									type="button"
 									onClick={() => void pick(ws.cwd)}
 									className={cx(
@@ -189,7 +233,7 @@ export function WorkspaceDialog({
 									{isCurrent ? (
 										<span className="flex shrink-0 items-center gap-1 text-omp-sm font-medium text-[var(--omp-accent)]">
 											<Check size={13} />
-											{t("workspaces.current")}
+											{intent === "switch" && t("workspaces.current")}
 										</span>
 									) : null}
 								</button>
@@ -197,6 +241,27 @@ export function WorkspaceDialog({
 						})
 					)}
 				</div>
+				{intent === "new-session" && target && (
+					<div className="flex items-center justify-between gap-2 border-t border-(--omp-border) pt-2">
+						<label>
+							{t("cmd.modelpreset")}{" "}
+							<select disabled={loading} value={preset} onChange={event => setPreset(event.target.value)}>
+								<option value="">{t("common.defaultParenthesized")}</option>
+								{names.map(name => (
+									<option key={name}>{name}</option>
+								))}
+							</select>
+						</label>
+						<button
+							type="button"
+							className="omp-pressable px-2 py-1"
+							disabled={loading || opening}
+							onClick={() => void newSessionHere(target)}
+						>
+							{t("sidebar.newSession")}
+						</button>
+					</div>
+				)}
 			</div>
 		</Modal>
 	);

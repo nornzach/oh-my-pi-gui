@@ -89,6 +89,7 @@ say "5/7 gen:stats (embed stats dashboard)"
 bun --cwd=packages/stats run gen:stats
 
 say "6/7 build:omp (rebuild bundled sidecar)"
+bun "$GUI/scripts/sync-provider-contract.ts"
 bun --cwd="$GUI" run build:omp
 "$GUI/resources/omp" --smoke-test
 
