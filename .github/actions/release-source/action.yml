@@ -16,6 +16,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: git config --global core.autocrlf false
     - uses: actions/checkout@v6
       with:
         ref: ${{ inputs.gui_ref }}
