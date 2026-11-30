@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { app, BrowserWindow, desktopCapturer, nativeImage, session, webContents } from "electron";
+import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, webContents } from "electron";
 import Store from "electron-store";
 import type { SessionKind } from "../shared/ipc-types";
 import { installQuitGuard, requestQuit } from "./app-quit";
@@ -16,6 +16,7 @@ import { type ConversationIndex, openConversationIndex } from "./conversation-in
 import { CustomThemesWatcher } from "./custom-themes";
 import { setupDeepLinks, startupFolder } from "./deep-link";
 import { ensureDefaultWorkspace } from "./default-workspace";
+import { VIDEO_SCHEME } from "./fs-video";
 import { applyGpuFallbackIfNeeded, handleGpuProcessGone } from "./gpu-fallback";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
@@ -45,6 +46,10 @@ if (userDataDirectory) {
 	mkdirSync(directory, { recursive: true });
 	app.setPath("userData", directory);
 }
+
+protocol.registerSchemesAsPrivileged([
+	{ scheme: VIDEO_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
+]);
 
 // Software-rendering escape hatch (must precede whenReady): a crashed GPU
 // process leaves every window black — the marker relaunches without it.

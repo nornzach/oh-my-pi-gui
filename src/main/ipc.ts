@@ -4,7 +4,7 @@
 import { type Dirent, existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, net, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, net, protocol, shell } from "electron";
 import Store from "electron-store";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
@@ -79,6 +79,7 @@ import { readDocumentPreview } from "./document-preview";
 import { openInExternalEditor, openMacConfigEditor } from "./editor";
 import { setWindowFileDrafts } from "./file-draft-guard";
 import { readImageFile } from "./fs-image";
+import { VIDEO_SCHEME, VideoFiles } from "./fs-video";
 import { mainT } from "./i18n";
 import type { LogWatcher } from "./log-watcher";
 import type { MemoryWatcher } from "./memory-watcher";
@@ -418,6 +419,36 @@ function aggregateProgress(states: RunProgressState[]): RunProgressState {
 }
 
 export function registerIpcHandlers(deps: IpcDeps): void {
+	const videos = new VideoFiles();
+	const videoOwners = new Set<number>();
+	protocol.handle(VIDEO_SCHEME, request => videos.respond(request));
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, async (event, payload: { path: string; tabId?: string }) => {
+		try {
+			if (typeof payload?.path !== "string" || !payload.path) return { url: null, error: "Invalid path" };
+			const absolute = await previewPathFor(deps, event, payload.path, payload.tabId);
+			if ("error" in absolute) return { url: null, error: absolute.error };
+			const owner = event.sender.id;
+			if (!videoOwners.has(owner)) {
+				videoOwners.add(owner);
+				event.sender.once("destroyed", () => {
+					videos.releaseOwner(owner);
+					videoOwners.delete(owner);
+				});
+			}
+			const url = await videos.open(absolute.path, owner);
+			if (event.sender.isDestroyed()) {
+				videos.release(url, owner);
+				return { url: null, error: "Window closed" };
+			}
+			return { url };
+		} catch (error) {
+			return { url: null, error: error instanceof Error ? error.message : String(error) };
+		}
+	});
+	ipcMain.handle(IPC_COMMANDS.FS_RELEASE_VIDEO, (event, url: unknown) => {
+		if (typeof url === "string") videos.release(url, event.sender.id);
+	});
+
 	const benchmarkRunners = new Map<number, BenchmarkRunner>();
 	const fileSearches = new Map<number, AbortController>();
 	const { sidecarPool, sessionIndex, statsClient, logWatcher, memoryWatcher, customThemesWatcher, windowManager } =

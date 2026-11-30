@@ -134,6 +134,7 @@ const SANITIZE_SCHEMA: SanitizeSchema = {
 		"h5",
 		"h6",
 		"img",
+		"video",
 		// GFM task-list checkboxes. rehype-raw runs BEFORE sanitize, so a raw
 		// `<input>` in model output also survives — the attribute value pin below
 		// is what keeps `type="password"/"file"/"text"` from becoming interactive.
@@ -154,6 +155,7 @@ const SANITIZE_SCHEMA: SanitizeSchema = {
 		// the whole app). Spans get no className at all — nothing consumes one.
 		code: [["className", /^language-[a-zA-Z0-9_-]+$/]],
 		img: ["src", "alt", "title"],
+		video: ["src", "title", ["autoPlay", true]],
 		// Value-pinned: only type="checkbox" survives; any other type value is
 		// dropped with the attribute. checked/disabled carry the GFM state.
 		input: [["type", "checkbox"], "checked", "disabled"],
@@ -195,6 +197,7 @@ const REHYPE_PLUGINS: Options["rehypePlugins"] = [
 // defer to the default everywhere else.
 const URL_TRANSFORM: NonNullable<Options["urlTransform"]> = (url, key, node) => {
 	if (key === "src" && node?.tagName === "img" && /^(data|blob|file):/i.test(url)) return url;
+	if (key === "src" && node?.tagName === "video" && /^file:/i.test(url)) return url;
 	if (key === "href" && node?.tagName === "a" && /^(?:file:|(?:local|artifact):\/\/)/i.test(url)) return url;
 	return defaultUrlTransform(url);
 };
@@ -648,12 +651,88 @@ function LocalMarkdownImage({ path: imagePath, alt, title }: { path: string; alt
 	);
 }
 
+/** Only the explicitly supported playback option is forwarded from raw HTML. */
+function LocalMarkdownVideo({
+	path: videoPath,
+	label,
+	autoPlay = false,
+}: {
+	path: string;
+	label: string;
+	autoPlay?: boolean;
+}) {
+	const t = useT();
+	const tabId = useRuntimeTabId();
+	const path = useMarkdownFilePath(videoPath);
+	const [resolved, setResolved] = useState<{ path: string; url: string | null } | null>(null);
+	const [failed, setFailed] = useState(false);
+	useEffect(() => {
+		let cancelled = false;
+		let opened: string | null = null;
+		setResolved(null);
+		setFailed(false);
+		window.omp.fs
+			.openVideo(path, tabId ?? undefined)
+			.then(result => {
+				opened = result.url;
+				if (cancelled) {
+					if (opened) void window.omp.fs.releaseVideo(opened);
+				} else {
+					setResolved({ path, url: result.url });
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setResolved({ path, url: null });
+			});
+		return () => {
+			cancelled = true;
+			if (opened) void window.omp.fs.releaseVideo(opened);
+		};
+	}, [path, tabId]);
+	if (resolved?.path !== path || !resolved.url || failed) {
+		return (
+			<span
+				title={
+					failed ? t("markdown.videoFailed") : resolved?.path === path ? t("markdown.videoUnavailable") : undefined
+				}
+			>
+				<MarkdownImageFallback alt={label} path={path} />
+			</span>
+		);
+	}
+	return (
+		<video
+			src={resolved.url}
+			title={label || path}
+			aria-label={label || path}
+			controls
+			playsInline
+			autoPlay={autoPlay}
+			preload="metadata"
+			className={MARKDOWN_IMAGE_CLASS}
+			onError={() => setFailed(true)}
+		/>
+	);
+}
+
+function MarkdownVideo({ src, title, autoPlay }: ComponentPropsWithoutRef<"video">) {
+	const t = useT();
+	const classified = classifyImageSrc(src);
+	if (classified.kind !== "local") return <MarkdownImageFallback alt={title || t("markdown.video")} />;
+	return (
+		<LocalMarkdownVideo path={classified.path} label={title || t("markdown.video")} autoPlay={autoPlay === true} />
+	);
+}
+
 function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"img">) {
 	const t = useT();
 	const classified = classifyImageSrc(typeof src === "string" ? src : undefined);
 	const altText = typeof alt === "string" ? alt : "";
 	if (classified.kind === "none") return <MarkdownImageFallback alt={altText} />;
 	if (classified.kind === "local") {
+		if (/\.(?:mp4|webm)$/i.test(classified.path)) {
+			return <LocalMarkdownVideo path={classified.path} label={altText} />;
+		}
 		return (
 			<LocalMarkdownImage
 				path={classified.path}
@@ -691,6 +770,7 @@ const COMPONENTS: Components = {
 	pre: Pre,
 	input: TaskCheckbox,
 	img: MarkdownImage,
+	video: MarkdownVideo,
 };
 
 /**

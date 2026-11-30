@@ -1,5 +1,5 @@
 /**
- * Keeps a Windows drive path usable as a link or image address. Sanitize and
+ * Keeps a Windows drive path usable as a link, image or video address. Sanitize and
  * react-markdown read the `E:` of `E:\src\a.ts` as a URL scheme they do not
  * allow and drop the address, so a reply's `[a.ts](E:\src\a.ts)` rendered as a
  * dead link. Written as a file URL it passes both, and the main process reads
@@ -14,7 +14,7 @@ interface HastNode {
 
 // Markdown percent-encodes a backslash in a link destination (`%5C`); raw HTML keeps it.
 const DRIVE_PATH = /^[A-Za-z]:(?:[\\/]|%5C)/i;
-const ADDRESS_PROPERTY: Record<string, string> = { a: "href", img: "src" };
+const ADDRESS_PROPERTY: Record<string, string> = { a: "href", img: "src", video: "src" };
 
 function rewrite(node: HastNode): void {
 	const key = node.tagName ? ADDRESS_PROPERTY[node.tagName] : undefined;
