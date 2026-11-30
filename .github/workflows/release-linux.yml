@@ -29,7 +29,7 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -45,19 +45,22 @@ jobs:
       - name: Build native addons from the pinned Core source
         working-directory: oh-my-pi
         shell: bash
-        env:
-          OMP_NATIVE_CARGO_PROFILE: ci
         run: |
-          PI_NATIVE_VARIANT=modern bun --cwd=packages/natives run build
-          PI_NATIVE_VARIANT=baseline bun --cwd=packages/natives run build
+          set -euo pipefail
+          for variant in modern baseline; do
+            bun scripts/bazel-natives.ts "linux-x64-$variant" --dest packages/natives/native
+            addon="packages/natives/native/pi_natives.linux-x64-$variant.node"
+            required=$(readelf --version-info "$addon" | awk '/Name: GLIBC_[0-9]/{for (field = 1; field < NF; field++) if ($field == "Name:") print $(field+1)}' | sort -V | tail -1)
+            test -n "$required"
+            if [[ $(printf '%s\n' "$required" GLIBC_2.17 | sort -V | tail -1) != GLIBC_2.17 ]]; then
+              echo "::error::$addon requires $required (maximum GLIBC_2.17)"
+              exit 1
+            fi
+          done
 
       - name: Build the bundled Linux sidecar
         working-directory: oh-my-pi
         run: bun --cwd=packages/gui run build:omp
-
-      - name: Smoke-test the sidecar (RPC handshake + settings round-trip)
-        working-directory: oh-my-pi/packages/gui
-        run: bun scripts/smoke-sidecar.mjs resources/omp
 
       - name: Build GUI + Linux packages
         working-directory: oh-my-pi/packages/gui
@@ -70,6 +73,15 @@ jobs:
           bun ../../node_modules/electron-builder/cli.js \
             --config electron-builder.yml --linux AppImage deb rpm --publish never \
             -c.publish.owner="${GITHUB_REPOSITORY%/*}" -c.publish.repo="${GITHUB_REPOSITORY#*/}"
+
+      - name: Smoke-test the packaged sidecar on Ubuntu 22.04
+        working-directory: oh-my-pi/packages/gui
+        run: |
+          set -euo pipefail
+          extracted=$(mktemp -d)
+          trap 'rm -rf "$extracted"' EXIT
+          dpkg-deb -x dist/*.deb "$extracted"
+          bun scripts/smoke-sidecar.mjs "$extracted/opt/omp/resources/omp"
 
       - name: Upload Linux assets to the release
         working-directory: oh-my-pi/packages/gui/dist

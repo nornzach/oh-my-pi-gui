@@ -436,7 +436,6 @@ export function EmptyFolderView() {
 	const active = useSessionFolders(state => state.active);
 	const folders = useSessionFolders(state => state.folders);
 	const archived = useSidebarPrefs(state => state.archivedSessions);
-	const lastUsed = useSidebarPrefs(state => state.sessionLastUsed);
 	const { sessions } = useSessionList("global");
 	const recent = useMemo(() => {
 		const membership = folderMembership(folders);
@@ -453,13 +452,9 @@ export function EmptyFolderView() {
 				}
 				return true;
 			})
-			.sort(
-				(first, second) =>
-					(lastUsed[second.path] ?? Date.parse(second.modified)) -
-					(lastUsed[first.path] ?? Date.parse(first.modified)),
-			)
+			.sort((first, second) => Date.parse(second.modified) - Date.parse(first.modified))
 			.slice(0, 4);
-	}, [active, folders, archived, lastUsed, sessions]);
+	}, [active, folders, archived, sessions]);
 	return (
 		<section className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6" data-empty-folder="">
 			<p className="text-omp-md text-(--omp-muted)">{t(recent.length ? "folders.resume" : "folders.empty")}</p>

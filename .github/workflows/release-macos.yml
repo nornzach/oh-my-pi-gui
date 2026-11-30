@@ -80,6 +80,19 @@ jobs:
           test "$(lipo -archs "$app/Contents/MacOS/omp")" = '${{ matrix.machine }}'
           test "$(lipo -archs "$app/Contents/Resources/omp")" = '${{ matrix.machine }}'
           bun scripts/smoke-sidecar.mjs "$app/Contents/Resources/omp"
+      - name: Verify the ZIP used by the updater
+        working-directory: oh-my-pi/packages/gui
+        run: |
+          set -euo pipefail
+          zip=(dist/*.zip)
+          test "${#zip[@]}" = 1
+          extracted=$(mktemp -d)
+          trap 'rm -rf "$extracted"' EXIT
+          ditto -x -k "${zip[0]}" "$extracted"
+          app="$extracted/omp.app"
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$app/Contents/Resources/omp")" = '${{ matrix.machine }}'
+          bun scripts/smoke-sidecar.mjs "$app/Contents/Resources/omp"
       - uses: actions/upload-artifact@v4
         with:
           name: mac-${{ matrix.arch }}

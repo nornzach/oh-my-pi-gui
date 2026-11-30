@@ -11,7 +11,7 @@ import Store from "electron-store";
 import type { SessionKind } from "../shared/ipc-types";
 import { installQuitGuard, requestQuit } from "./app-quit";
 import { BrowserHost } from "./browser-host";
-import { bundledOmpFilename, resolveOmpCandidate } from "./bundled-omp-path";
+import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
 import { type ConversationIndex, openConversationIndex } from "./conversation-index";
 import { CustomThemesWatcher } from "./custom-themes";
 import { setupDeepLinks, startupFolder } from "./deep-link";
@@ -82,13 +82,14 @@ app.setName("omp");
  */
 function resolveBundledOmp(): string | null {
 	const override = process.env.OMP_BUNDLED_OMP;
-	if (override && existsSync(override)) return override;
+	if (override && isUsableBundledOmp(override)) return override;
 	const name = bundledOmpFilename();
 	if (process.resourcesPath) {
 		const packaged =
 			resolveOmpCandidate(process.resourcesPath, name) ?? resolveOmpCandidate(process.resourcesPath, "omp");
 		if (packaged) return packaged;
 	}
+	if (app.isPackaged) return null;
 	for (const start of [app.getAppPath(), process.cwd()]) {
 		let dir = start;
 		for (let i = 0; i < 8; i++) {

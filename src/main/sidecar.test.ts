@@ -523,6 +523,27 @@ describe("SidecarManager", () => {
 		}
 	});
 
+	it.each(["directory", "empty file", "removed file"])(
+		"reports an incomplete packaged installation without retrying a %s sidecar",
+		async invalidSidecar => {
+			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-incomplete-"));
+			const binaryPath = path.join(tempDir, "omp");
+			if (invalidSidecar === "directory") await fs.mkdir(binaryPath);
+			if (invalidSidecar === "empty file") await fs.writeFile(binaryPath, "", { mode: 0o755 });
+			const statuses: SidecarStatusPayload[] = [];
+			const sidecar = new SidecarManager({ binaryPath, cwd: tempDir, packaged: true });
+			sidecar.on("status", payload => statuses.push(payload));
+			try {
+				sidecar.start();
+				expect(statuses.map(payload => payload.status)).toEqual(["starting", "error"]);
+				expect(statuses.at(-1)?.message).toContain("Reinstall");
+			} finally {
+				sidecar.dispose();
+				await fs.rm(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("names the missing packaged binary by path", () => {
 		expect(missingSidecarMessage(true, "/Applications/omp.app/Contents/Resources")).toContain(
 			path.join("/Applications/omp.app/Contents/Resources", "omp"),

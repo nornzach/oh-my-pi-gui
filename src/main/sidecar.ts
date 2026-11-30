@@ -37,6 +37,7 @@ import type {
 	SubagentFrame,
 } from "../shared/rpc-types";
 import { BTW_FRAME_TYPES, DICTATION_FRAME_TYPES, LIVE_FRAME_TYPES, TERMINAL_FRAME_TYPES } from "../shared/rpc-types";
+import { bundledOmpFilename, isUsableBundledOmp } from "./bundled-omp-path";
 import { EventBatcher } from "./event-batcher";
 import { dropUnsupportedProxies } from "./proxy-env";
 import { attachNdjsonParser, supportsRpcProtocolV2 } from "./rpc-bridge";
@@ -221,7 +222,7 @@ export function missingSidecarMessage(packaged: boolean, resourcesPath?: string)
 	if (!packaged) {
 		return "Built-in omp not found. Build it with `bun --cwd=packages/gui run build:omp`, then relaunch.";
 	}
-	const target = resourcesPath ? join(resourcesPath, "omp") : "the bundled omp binary";
+	const target = resourcesPath ? join(resourcesPath, bundledOmpFilename()) : "the bundled omp binary";
 	return `omp is missing from this installation (${target}). Reinstall omp GUI, then relaunch.`;
 }
 
@@ -360,6 +361,10 @@ export class SidecarManager extends EventEmitter {
 		this.#bootedThisSpawn = false;
 		this.#bindOnReady = null;
 		const { binaryPath, sourceCli, cwd, extraFlags } = this.#options;
+		if (this.#options.packaged && !sourceCli && !isUsableBundledOmp(binaryPath)) {
+			this.#setStatus("error", missingSidecarMessage(true, process.resourcesPath));
+			return;
+		}
 
 		const args = ["--mode", "rpc-ui"];
 		if (this.#resumeSessionPath) args.push("--session", this.#resumeSessionPath);

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-11-30
+
+### Fixed
+
+- Opening a session for viewing keeps its position and last modified time in session lists ([#94](https://github.com/nornzach/oh-my-pi-gui/issues/94)).
+- Linux x64 packages build native addons against glibc 2.17 and verify that the packaged agent can start on Ubuntu 22.04 ([#96](https://github.com/nornzach/oh-my-pi-gui/issues/96)).
+- Incomplete installations show a reinstall instruction when the bundled agent is missing or unusable. macOS releases verify the agent inside both the DMG and update ZIP ([#97](https://github.com/nornzach/oh-my-pi-gui/issues/97)).
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

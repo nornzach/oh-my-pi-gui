@@ -332,8 +332,7 @@ export function Sidebar() {
 	const workspaceLastUsed = useSidebarPrefs(s => s.workspaceLastUsed);
 	const workspaceSort = useSidebarPrefs(s => s.workspaceSort);
 	const setWorkspaceSort = useSidebarPrefs(s => s.setWorkspaceSort);
-	const sessionLastUsed = useSidebarPrefs(s => s.sessionLastUsed);
-	const touchSession = useSidebarPrefs(s => s.touchSession);
+	const touchWorkspace = useSidebarPrefs(s => s.touchWorkspace);
 	const renameRef = useRef<HTMLInputElement>(null);
 	const {
 		sessions: sessionFiles,
@@ -393,10 +392,6 @@ export function Sidebar() {
 			.catch(() => {});
 	}, []);
 
-	const recencyForSession = useCallback(
-		(session: SessionInfo) => sessionLastUsed[session.path] ?? modifiedAt(session),
-		[sessionLastUsed],
-	);
 	// A child session follows its root's project or projectless group and
 	// goes into Archived with an archived ancestor. Archiving a session takes its
 	// family along instead of leaving the children behind as top-level rows.
@@ -446,9 +441,9 @@ export function Sidebar() {
 		return {
 			projectSessions,
 			projectlessSessions,
-			archivedSessions: archivedSessions.sort((a, b) => recencyForSession(b) - recencyForSession(a)),
+			archivedSessions: archivedSessions.sort((a, b) => modifiedAt(b) - modifiedAt(a)),
 		};
-	}, [sessions, defaultWorkspace, familyRoot, isArchived, recencyForSession]);
+	}, [sessions, defaultWorkspace, familyRoot, isArchived]);
 
 	// Pins remain a priority partition, with project recency inside it.
 	const groups = useMemo<WorkspaceGroup[]>(() => {
@@ -469,7 +464,7 @@ export function Sidebar() {
 				const aPinned = pinnedSessions.includes(a.path) ? 0 : 1;
 				const bPinned = pinnedSessions.includes(b.path) ? 0 : 1;
 				if (aPinned !== bPinned) return aPinned - bPinned;
-				return recencyForSession(b) - recencyForSession(a);
+				return modifiedAt(b) - modifiedAt(a);
 			}),
 		}));
 		result.sort((a, b) => {
@@ -481,8 +476,8 @@ export function Sidebar() {
 			if (workspaceSort === "name") {
 				return workspaceNameCollator.compare(a.name, b.name) || a.cwd.localeCompare(b.cwd);
 			}
-			const aRecency = Math.max(workspaceLastUsed[a.cwd] ?? 0, ...a.sessions.map(recencyForSession));
-			const bRecency = Math.max(workspaceLastUsed[b.cwd] ?? 0, ...b.sessions.map(recencyForSession));
+			const aRecency = Math.max(workspaceLastUsed[a.cwd] ?? 0, ...a.sessions.map(modifiedAt));
+			const bRecency = Math.max(workspaceLastUsed[b.cwd] ?? 0, ...b.sessions.map(modifiedAt));
 			return bRecency - aRecency;
 		});
 		return result;
@@ -495,7 +490,6 @@ export function Sidebar() {
 		projectSessions,
 		pinnedSessions,
 		registeredWorkspaces,
-		recencyForSession,
 		workspaceLastUsed,
 		workspaceSort,
 	]);
@@ -523,7 +517,7 @@ export function Sidebar() {
 	const rowsOf = (list: readonly SessionInfo[]): SessionRowSpec[] => {
 		const forest = orderSessionForest(buildSessionTree(list), {
 			pinned: session => pinnedSessions.includes(session.path),
-			recency: recencyForSession,
+			recency: modifiedAt,
 		});
 		const byPath = new Map(forest.map(node => [node.session.path, node]));
 		const placed = new Set<string>();
@@ -668,7 +662,7 @@ export function Sidebar() {
 			toast({ variant: "error", message: t("sidebar.newWindowFailed") });
 			return;
 		}
-		touchSession(session.path, session.kind === "chat" ? undefined : session.cwd);
+		if (session.kind !== "chat") touchWorkspace(session.cwd);
 	};
 
 	const startRename = (session: SessionInfo) => {
@@ -943,7 +937,7 @@ export function Sidebar() {
 		const hasActions = !signalActive;
 		const renaming = renamingSessionPath === session.path;
 		const pinned = pinnedSessions.includes(session.path);
-		const recency = recencyForSession(session);
+		const recency = modifiedAt(session);
 		const selected = selection?.has(session.path) === true;
 		const SelectIcon = selected ? SquareCheck : Square;
 		// A pair split across sections can't share a frame: its rows carry a mark,

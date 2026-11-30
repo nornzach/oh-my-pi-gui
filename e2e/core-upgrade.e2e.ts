@@ -164,6 +164,7 @@ test("migrate inherited rules and launch a fresh preset session without changing
 			async () => ((await window.omp.rpc.getState()).data as { sessionFile: string }).sessionFile,
 		);
 		expect((await page.evaluate(() => window.omp.rpc.newSession())).success).toBe(true);
+		const savedModified = (await fs.stat(saved)).mtimeMs;
 		expect(await state()).toMatchObject({ model: { id: "standard" }, thinkingLevel: "low" });
 		expect(await settings()).toMatchObject({ values: { defaultThinkingLevel: "low" } });
 		expect(await settings()).not.toMatchObject({ values: { modelRoles: { smol: "openai/gpt-4o-mini" } } });
@@ -172,6 +173,7 @@ test("migrate inherited rules and launch a fresh preset session without changing
 		await page.evaluate(sessionPath => window.omp.sidecar.restart({ sessionPath }), saved);
 		await expect.poll(settings, { timeout: 45_000 }).toMatchObject(expected);
 		expect(await state()).toMatchObject({ model: { id: "reviewer" }, thinkingLevel: "high", sessionFile: saved });
+		expect((await fs.stat(saved)).mtimeMs).toBe(savedModified);
 	} finally {
 		await app.close();
 		await fs.rm(profile, { recursive: true, force: true });

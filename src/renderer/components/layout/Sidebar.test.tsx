@@ -297,7 +297,7 @@ describe("Sidebar menus and pinned ordering", () => {
 		expect(useUiStore.getState().settingsOpen).toBe(true);
 	});
 
-	it("moves the most recently used session and its workspace to the front immediately", async () => {
+	it("keeps session order and timestamps when opening an older session while updating workspace recency", async () => {
 		const omp = installMockOmp(LIST);
 		useSessionStore.setState({ sessionId: "", cwd: "/neutral", isStreaming: false });
 		useTabsStore.setState({
@@ -325,6 +325,7 @@ describe("Sidebar menus and pinned ordering", () => {
 
 		expect(workspaceOrder()).toEqual(["/work/beta", "/work/alpha"]);
 		expect(alphaSessionOrder()[0]).toContain("Session /work/alpha/one");
+		const priorRows = alphaSessionOrder();
 
 		await act(async () => {
 			useTabsStore.setState({
@@ -340,13 +341,12 @@ describe("Sidebar menus and pinned ordering", () => {
 		await flush();
 
 		expect(workspaceOrder()).toEqual(["/work/alpha", "/work/beta"]);
-		expect(alphaSessionOrder()[0]).toContain("Session /work/alpha/two");
-		expect(useSidebarPrefs.getState().sessionLastUsed["/work/alpha/two.jsonl"]).toBeGreaterThan(0);
+		expect(alphaSessionOrder()).toEqual(priorRows);
 		expect(useSidebarPrefs.getState().workspaceLastUsed["/work/alpha"]).toBeGreaterThan(0);
 		expect(omp.prefs.set).toHaveBeenCalledWith(
 			"sidebar",
 			expect.objectContaining({
-				sessionLastUsed: expect.objectContaining({ "/work/alpha/two.jsonl": expect.any(Number) }),
+				workspaceLastUsed: expect.objectContaining({ "/work/alpha": expect.any(Number) }),
 			}),
 		);
 	});
