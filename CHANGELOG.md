@@ -17,7 +17,7 @@
 
 ### Changed
 
-- Updated the bundled omp Core to 19.4.1 (`c984098823a4a9e5508e06f031ecea06ef3a90ea`) with full 4-locale coverage across all 670 bundled settings.
+- Updated the bundled omp Core to 19.4.1 (`6b5d0c7cdc47251a0a76ccf0e7c5bf066e3954a4`) with full 4-locale coverage across all 670 bundled settings.
 - Unified native addon release builds (`linux-x64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) while enforcing the `GLIBC_2.17` ABI gate on Linux x64 ([#96](https://github.com/nornzach/oh-my-pi-gui/issues/96)).
 
 ### Fixed

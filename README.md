@@ -26,7 +26,7 @@ Built on [omp](https://github.com/can1357/oh-my-pi), this Electron desktop app b
 
 [Features](#en-features) · [What's new in 1.3.0](#en-recent) · [Gallery](#en-gallery) · [Install](#en-install) · [Shortcuts](#en-shortcuts) · [Themes](#en-themes) · [Development](#en-development) · [Help](#en-help) · [Releasing](#en-release)
 
-> **v1.3.0** bundles OMP Core 19.4.1. The gallery screenshots are from v1.1.0. [Core source](https://github.com/nornzach/oh-my-pi/commit/c984098823a4a9e5508e06f031ecea06ef3a90ea) · [Downloads and release notes](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.3.0)
+> **v1.3.0** bundles OMP Core 19.4.1. The gallery screenshots are from v1.1.0. [Core source](https://github.com/nornzach/oh-my-pi/commit/6b5d0c7cdc47251a0a76ccf0e7c5bf066e3954a4) · [Downloads and release notes](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.3.0)
 
 <img src="docs/screenshots/en/01-conversation.png" alt="English omp GUI conversation in the synthetic aurora-web project" width="100%">
 
@@ -398,7 +398,7 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 
 [功能全览](#zh-features) · [1.3.0 更新内容](#zh-recent) · [界面导览](#zh-gallery) · [安装](#zh-install) · [快捷键](#zh-shortcuts) · [主题](#zh-themes) · [开发](#zh-development) · [常见问题](#zh-help) · [发布](#zh-release)
 
-> **v1.3.0** 内置 OMP Core 19.4.1。界面导览截图取自 v1.1.0。[Core 源码](https://github.com/nornzach/oh-my-pi/commit/c984098823a4a9e5508e06f031ecea06ef3a90ea) · [下载与发布说明](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.3.0)
+> **v1.3.0** 内置 OMP Core 19.4.1。界面导览截图取自 v1.1.0。[Core 源码](https://github.com/nornzach/oh-my-pi/commit/6b5d0c7cdc47251a0a76ccf0e7c5bf066e3954a4) · [下载与发布说明](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.3.0)
 
 <img src="docs/screenshots/zh/01-conversation.png" alt="中文 omp GUI 中的合成 aurora-web 项目对话" width="100%">
 
