@@ -108,11 +108,10 @@ function SelectDialog({
 }) {
 	const t = useT();
 	return (
-		<Modal onClose={onCancel} open size="sm" title={request.title}>
+		<Modal initialFocus="panel" onClose={onCancel} open size="sm" title={request.title}>
 			<div className="space-y-1">
 				{request.options.map((option, index) => (
 					<button
-						autoFocus={index === 0}
 						className="flex w-full items-center gap-2 rounded-md border border-(--omp-border-muted) px-3 py-2 text-left text-omp-xs text-(--omp-text) transition-colors hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg) focus-visible:outline-2 focus-visible:outline-(--omp-border-accent)"
 						key={option}
 						onClick={() => onValue(option)}
@@ -153,7 +152,7 @@ function ConfirmDialog({
 }) {
 	const t = useT();
 	return (
-		<Modal onClose={onCancel} open size="sm" title={request.title}>
+		<Modal initialFocus="panel" onClose={onCancel} open size="sm" title={request.title}>
 			<p className="text-omp-xs leading-relaxed break-words whitespace-pre-wrap text-(--omp-muted)">
 				{request.message}
 			</p>
@@ -163,7 +162,7 @@ function ConfirmDialog({
 					<Button onClick={() => onConfirm(false)} size="sm" variant="ghost">
 						{t("approval.deny")}
 					</Button>
-					<Button autoFocus onClick={() => onConfirm(true)} size="sm" variant="primary">
+					<Button onClick={() => onConfirm(true)} size="sm" variant="primary">
 						{t("approval.approve")}
 					</Button>
 				</div>
@@ -490,7 +489,8 @@ type ExtensionResponse =
 	| { confirmed: boolean }
 	| { askDialog: ExtensionAskDialogResult }
 	| { answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }> }
-	| { formData: Record<string, string | string[]> }
+	| { formData: Record<string, string | string[] | boolean> }
+	| { declined: true }
 	| { cancelled: true; timedOut?: boolean };
 
 export function answerExtensionRequest(id: string, response: ExtensionResponse): void {
@@ -760,10 +760,13 @@ function ActiveDialog({
 		case "form":
 			return (
 				<FormDialog
+					cards={request.cards}
+					declinable={request.declinable}
 					draftKey={request.id}
 					footer={<TimeoutFooter remaining={remaining} />}
 					key={request.id}
 					onCancel={cancel}
+					onDecline={request.declinable ? () => respond({ declined: true }) : undefined}
 					onSubmit={formData => respond({ formData })}
 					sections={request.sections}
 				/>

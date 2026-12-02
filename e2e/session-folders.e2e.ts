@@ -660,6 +660,58 @@ test("a filed session opened in another window is visible without changing the s
 	}
 });
 
+test("wrapped session tabs use the space below the folder switcher", async () => {
+	const setup = await fixture();
+	const app = await setup.launch();
+	const page = await app.firstWindow();
+	try {
+		await ready(page);
+		await createFolder(page, "Platform");
+		await addReference(page, chatTitle, ["Platform"]);
+		await addReference(page, sharedTitle, ["Platform"]);
+		await chooseFolder(page, "Default", "Platform");
+		await row(page, sharedTitle).click();
+		await row(page, chatTitle).click();
+		const first = tabs(page).filter({ hasText: sharedTitle });
+		const second = tabs(page).filter({ hasText: chatTitle });
+		const picker = page.getByRole("button", { name: "Switch session folder: Platform", exact: true });
+		await first.click({ button: "right" });
+		await page.getByRole("menuitem", { name: "Tab width: Standard", exact: true }).click();
+		await first.click({ button: "right" });
+		await page.getByRole("menuitem", { name: "Wrap tabs onto more rows", exact: true }).click();
+		await app.evaluate(({ BrowserWindow }) => {
+			const window = BrowserWindow.getAllWindows()[0];
+			window.setSize(800, 700);
+			window.webContents.setZoomFactor(1.25);
+		});
+		await expect
+			.poll(async () => {
+				const [folder, firstTab, secondTab] = await Promise.all([
+					picker.boundingBox(),
+					first.boundingBox(),
+					second.boundingBox(),
+				]);
+				return !!(
+					folder &&
+					firstTab &&
+					secondTab &&
+					Math.abs(firstTab.y - folder.y) < 5 &&
+					firstTab.x >= folder.x + folder.width &&
+					secondTab.y >= firstTab.y + firstTab.height &&
+					Math.abs(secondTab.x - folder.x) < 2
+				);
+			})
+			.toBe(true);
+		await second.click();
+		await expect(second).toHaveAttribute("aria-selected", "true");
+		await chooseFolder(page, "Platform", "Default");
+		await chooseFolder(page, "Default", "Platform");
+		await expect(second).toHaveAttribute("aria-selected", "true");
+	} finally {
+		await disposeFixture(app, setup.root);
+	}
+});
+
 test("a narrow window shows only the local split panes, and its folder picker stays reachable", async () => {
 	const setup = await fixture();
 	const app = await setup.launch();

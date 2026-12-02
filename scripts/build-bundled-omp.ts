@@ -112,9 +112,7 @@ interface SidecarTarget {
 }
 
 function addonFilenamesFor(platformTag: string): readonly string[] {
-	return platformTag.endsWith("-x64")
-		? [`pi_natives.${platformTag}-modern.node`, `pi_natives.${platformTag}-baseline.node`]
-		: [`pi_natives.${platformTag}.node`];
+	return [`pi_natives.${platformTag}.node`];
 }
 
 function sidecarOutName(osName: string, arch: string): string {

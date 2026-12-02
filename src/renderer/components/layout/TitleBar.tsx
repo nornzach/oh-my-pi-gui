@@ -42,6 +42,7 @@ import { ContextMenu, type ContextMenuAnchor, type ContextMenuItem } from "../co
 import { WorkspaceDialog } from "../dialogs/WorkspaceDialog";
 import { NotificationBell } from "./NotificationBell";
 import { sessionCacheHitPercent, sessionExecutionDurationMs } from "./session-metrics";
+import { TitleBarTools } from "./TitleBarTools";
 import { TokenMeterPopover } from "./TokenMeterPopover";
 import { ViewControlsPopover } from "./ViewControlsPopover";
 
@@ -555,6 +556,7 @@ export function TitleBar() {
 					stats={visibleStats}
 				/>
 			)}
+			<TitleBarTools iconButton={iconButton} sidebarVisible={sidebarVisible} />
 			<ViewControlsPopover className={iconButton} />
 			<NotificationBell className={iconButton} />
 			<button

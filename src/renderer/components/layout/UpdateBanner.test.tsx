@@ -2,7 +2,9 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, useLang } from "../../lib/i18n";
+import { en } from "../../locales/en";
+import { zh } from "../../locales/zh";
 import { useUpdaterStore } from "../../stores/updater";
 import { UpdateBanner } from "./UpdateBanner";
 
@@ -26,6 +28,15 @@ Object.assign(window, { omp: { updater: { check, download, apply } } });
 let container: TestElement;
 let root: Root;
 
+function LanguageSwitch() {
+	const { setLang } = useLang();
+	return (
+		<button type="button" onClick={() => setLang("zh")}>
+			中文
+		</button>
+	);
+}
+
 async function mount(element: ReactElement): Promise<void> {
 	container = document.createElement("div") as unknown as TestElement;
 	document.body.appendChild(container as never);
@@ -44,6 +55,7 @@ afterEach(async () => {
 	check.mockClear();
 	download.mockClear();
 	apply.mockClear();
+	vi.unstubAllGlobals();
 });
 
 describe("UpdateBanner", () => {
@@ -103,6 +115,37 @@ describe("UpdateBanner", () => {
 			retryButton?.click();
 		});
 		expect(check).toHaveBeenCalledOnce();
+	});
+
+	it("re-localizes an emitted updater failure after the interface language changes", async () => {
+		const storage = new Map([["omp.lang", "en"]]);
+		vi.stubGlobal("localStorage", {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+		});
+		useUpdaterStore.setState({
+			status: {
+				state: "error",
+				message: "更新检查已完成，但未返回结果。",
+				code: "no-result",
+				showInBanner: true,
+			},
+			dismissed: {},
+		});
+		await mount(
+			<>
+				<UpdateBanner />
+				<LanguageSwitch />
+			</>,
+		);
+
+		expect(container.textContent).toContain(en["updater.noResult"]);
+		const switchButton = container.querySelectorAll("button").find(button => button.textContent?.trim() === "中文");
+		await act(async () => {
+			switchButton?.click();
+		});
+		expect(container.textContent).toContain(zh["updater.noResult"]);
+		expect(container.textContent).not.toContain(en["updater.noResult"]);
 	});
 
 	it("lets a user close a failure banner, and keeps the closed notice closed", async () => {

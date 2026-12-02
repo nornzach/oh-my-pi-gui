@@ -1,0 +1,63 @@
+services:
+  supervisor:
+    image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
+    init: true
+    command: ["bun", "run", "src/main/bot-host/index.ts"]
+    environment:
+      OMP_BOT_ROLE: supervisor
+      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
+      OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
+      OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
+      OMP_BOT_AUTH_FILE: ${OMP_BOT_AUTH_FILE:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    networks: [omp-bot]
+
+  host:
+    image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
+    init: true
+    command: ["bun", "run", "src/main/bot-host/index.ts"]
+    environment:
+      OMP_BOT_ROLE: host
+      OMP_BOT_SUPERVISOR_URL: http://supervisor:7800
+      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
+      OMP_BOT_DB: /data/bot-host.db
+      OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
+      OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
+      OMP_BOT_PORT: 8080
+    ports:
+      - "${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - bot-host-data:/data
+    depends_on: [supervisor]
+    restart: unless-stopped
+    networks: [omp-bot]
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
+    depends_on: [host]
+    restart: unless-stopped
+    networks: [omp-bot]
+
+  cloudflared-named:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel-named"]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:?CLOUDFLARED_TUNNEL_TOKEN must be set}
+    depends_on: [host]
+    restart: unless-stopped
+    networks: [omp-bot]
+
+networks:
+  omp-bot:
+    name: omp-bot
+
+volumes:
+  bot-host-data:
+    name: omp-bot-host-data

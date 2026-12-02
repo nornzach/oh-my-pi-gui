@@ -29,6 +29,7 @@ import { basename, copyText, formatBytes } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isSelectAll } from "../../lib/keymap";
 import { MarkdownRenderer } from "../../lib/markdown";
+import { limitFilePreview } from "../../lib/preview";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
@@ -382,12 +383,14 @@ export function FilesPanel() {
 			cancelled = true;
 		};
 	}, [draftId, filePreviewPath, tabId, wantsEditor, hasDraft]);
-	const previewLines = useMemo(() => {
-		const content = activePreview?.content;
-		if (!content || formattedPreview) return 0;
-		// A trailing newline ends the last line; it does not start another.
-		return content.split("\n").length - (content.endsWith("\n") ? 1 : 0);
-	}, [activePreview?.content, formattedPreview]);
+	const fallbackPreview = useMemo(
+		() =>
+			formattedPreview
+				? { content: "", lineCount: 0, truncated: false }
+				: limitFilePreview(activePreview?.content ?? ""),
+		[activePreview?.content, formattedPreview],
+	);
+	const previewLines = formattedPreview ? 0 : fallbackPreview.lineCount;
 	const [copied, setCopied] = useState(false);
 
 	// A link that named a line (`src/a.ts:42`) lands on it: scrolled into view
@@ -562,11 +565,13 @@ export function FilesPanel() {
 									))}
 								</div>
 								<pre ref={setPreviewContent} className="m-0 pr-4 whitespace-pre text-(--omp-text) [tab-size:4]">
-									{activePreview.content}
-									{activePreview.truncated && (
+									{fallbackPreview.content}
+									{(fallbackPreview.truncated || activePreview.truncated) && (
 										<span className="text-(--omp-dim)">
 											{"\n"}
-											{t("filesPanel.truncated", { kb: PREVIEW_MAX_BYTES / 1000 })}
+											{fallbackPreview.truncated
+												? t("filesPanel.truncatedLines", { lines: fallbackPreview.lineCount })
+												: t("filesPanel.truncated", { kb: PREVIEW_MAX_BYTES / 1000 })}
 										</span>
 									)}
 								</pre>
@@ -662,6 +667,9 @@ export function FilesPanel() {
 						onClick={() => setShowIgnored(!showIgnored)}
 					>
 						{showIgnored ? <EyeOff size={14} /> : <Eye size={14} />}
+					</ToolbarIconButton>
+					<ToolbarIconButton label={t("cmd.dirs")} onClick={() => useUiStore.getState().openWorkspaceDirs()}>
+						<FolderOpen size={14} />
 					</ToolbarIconButton>
 					<ToolbarIconButton label={t("filesPanel.refresh")} disabled={!directory} onClick={refresh}>
 						<RefreshCw size={14} />

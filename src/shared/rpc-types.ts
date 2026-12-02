@@ -112,7 +112,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_workspace_presets"; cwd: string }
 	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
-	| { id?: string; type: "set_setting"; path: string; value: unknown }
+	| { id?: string; type: "set_setting"; path: string; value: unknown; scope?: "global" | "runtime" }
 	| { id?: string; type: "get_providers"; forceRefresh?: boolean }
 	| { id?: string; type: "set_plan_mode"; enabled: boolean }
 	| { id?: string; type: "get_plan_mode" }
@@ -190,6 +190,9 @@ export type RpcCommand =
 	| { id?: string; type: "get_goal" }
 	| { id?: string; type: "guided_goal"; initial?: string }
 	| { id?: string; type: "set_agents_paused"; enabled: boolean }
+	| { id?: string; type: "get_scheduled_prompts" }
+	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
+	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
 	| { id?: string; type: "btw"; question: string; recordId?: string }
 	| { id?: string; type: "btw_branch" }
 	| { id?: string; type: "btw_cancel"; recordId: string }
@@ -1025,6 +1028,26 @@ export interface RpcQueueClearResult {
 // ============================================================================
 
 /** A discoverable skill with its session enable state. */
+export interface ManagedSkillProvenance {
+	generator: "manage_skill" | "learn";
+	created?: string;
+	updated: string;
+	sessions: string[];
+	projects: string[];
+}
+
+export interface ScheduledPromptsUpdateFrame {
+	type: "scheduled_prompts_update";
+	prompts: readonly ScheduledPrompt[];
+}
+
+export interface ScheduledPrompt {
+	readonly id: number;
+	readonly text: string;
+	readonly dueAt: number;
+	readonly createdAt: number;
+}
+
 export interface RpcSkillInfo {
 	name: string;
 	description: string;
@@ -1039,6 +1062,8 @@ export interface RpcSkillInfo {
 	hidden: boolean;
 	/** Managed skills only: last write to SKILL.md, ms since epoch. */
 	modifiedAt?: number;
+	/** Managed skills only: origin/provenance recorded by autolearn or manage_skill. */
+	provenance?: ManagedSkillProvenance;
 }
 export interface RpcSkillsResult {
 	skills: RpcSkillInfo[];
@@ -1707,6 +1732,10 @@ export interface RpcSessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDump[];
 	contextUsage?: ContextUsage | null;
+	/** Number of compactions performed along the active branch. */
+	compactionCount?: number;
+	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
+	scheduledPrompts?: readonly ScheduledPrompt[];
 	planModeEnabled: boolean;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed?: boolean;
@@ -1811,11 +1840,18 @@ export type ExtensionFormBlock =
 	| { kind: "text"; spans: ExtensionFormSpan[]; heading: boolean }
 	| { kind: "list"; items: ExtensionFormSpan[][]; ordered: boolean }
 	| { kind: "pre"; text: string }
+	| { kind: "mermaid"; source: string }
 	| { kind: "table"; rows: ExtensionFormSpan[][][]; headerRows: number }
 	| { kind: "field"; field: ExtensionFormField };
 export interface ExtensionFormSection {
 	title: ExtensionFormSpan[];
 	blocks: ExtensionFormBlock[];
+}
+export interface ExtensionSwipeCard {
+	name: string;
+	blocks: ExtensionFormBlock[];
+	yes: string;
+	no: string;
 }
 
 export interface ExtensionUISelectOptionDetail {
@@ -1859,6 +1895,8 @@ export type ExtensionUIRequest =
 			id: string;
 			method: "form";
 			sections: ExtensionFormSection[];
+			cards?: ExtensionSwipeCard[];
+			declinable?: boolean;
 			timeout?: number;
 	  }
 	| {
@@ -1941,8 +1979,10 @@ export type ExtensionUIResponse =
 			id: string;
 			answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }>;
 	  }
-	/** Answers a `form` request by control name; a multi-choice field gives an array. */
-	| { type: "extension_ui_response"; id: string; formData: Record<string, string | string[]> }
+	/** Answers a `form` request by control name; a multi-choice field gives an array and a swipe card gives a boolean. */
+	| { type: "extension_ui_response"; id: string; formData: Record<string, string | string[] | boolean> }
+	/** Explicit decline for a declinable `form` dialog (e.g. MCP elicitation). */
+	| { type: "extension_ui_response"; id: string; declined: true }
 	| { type: "extension_ui_response"; id: string; cancelled: true; timedOut?: boolean };
 
 // ============================================================================
@@ -2294,6 +2334,9 @@ export interface TextContent {
 export interface ThinkingContent {
 	type: "thinking";
 	thinking: string;
+	duration?: number;
+	summary?: boolean;
+	narration?: boolean;
 }
 
 export interface ToolCallContent {
@@ -2347,6 +2390,9 @@ export interface LoginProvider {
 	name: string;
 	available: boolean;
 	authenticated: boolean;
+	logo?: string;
+	loginGroup?: { title: string; label: string; order: number };
+	storeCredentialsAs?: string;
 }
 
 // ============================================================================
@@ -2436,6 +2482,12 @@ export interface SettingsSchemaResult {
 // Providers
 // ============================================================================
 
+export interface ProviderLoginGroup {
+	title: string;
+	label: string;
+	order: number;
+}
+
 export interface ProviderInfo {
 	id: string;
 	name: string;
@@ -2447,6 +2499,9 @@ export interface ProviderInfo {
 	apiKeyLogin?: boolean;
 	disabled: boolean;
 	baseUrl?: string;
+	logo?: string;
+	loginGroup?: ProviderLoginGroup;
+	storeCredentialsAs?: string;
 	modelCount: number;
 }
 
@@ -2716,6 +2771,7 @@ export interface SessionInfoUpdateFrame {
 
 export interface ConfigUpdateFrame {
 	type: "config_update";
+	scope?: "global" | "runtime";
 	[key: string]: unknown;
 }
 
@@ -2827,6 +2883,7 @@ export type AgentSessionEvent =
 	// drain/consume, remove, move, clear, dequeue restore). The queue store
 	// treats this as the update channel; get_queue is only a hydrate fallback.
 	| { type: "queue_update"; steering: RpcQueuedMessage[]; followUp: RpcQueuedMessage[] }
+	| ScheduledPromptsUpdateFrame
 	/** The user's likely next message after a finished run, most likely first; empty withdraws it. */
 	| { type: "composer_prediction"; choices: string[] };
 
@@ -2838,7 +2895,9 @@ export type AgentSessionEvent =
 export type AssistantMessageEvent =
 	| { type: "toolcall_start"; contentIndex: number; block?: MessageContent; partial?: AgentMessage }
 	| { type: "text_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
+	| { type: "thinking_start"; contentIndex: number; block?: ThinkingContent; partial?: AgentMessage }
 	| { type: "thinking_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
+	| { type: "thinking_end"; contentIndex: number; block?: ThinkingContent; partial?: AgentMessage }
 	| { type: "toolcall_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
 	| { type: "toolcall_end"; contentIndex: number; toolCall: ToolCallContent; partial?: AgentMessage };
 

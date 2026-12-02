@@ -10,6 +10,19 @@ import {
 	onSessionRuntimeListChange,
 } from "./session-runtime-context";
 
+export interface FormDraftState {
+	fields?: FormFieldDraft[];
+	cards?: Record<string, boolean | "skipped">;
+	cardIndex?: number;
+}
+
+export type FormDraft = FormFieldDraft[] | FormDraftState;
+
+function normalizeFormDraft(draft: FormDraft | undefined): FormDraftState | undefined {
+	if (!draft) return undefined;
+	return Array.isArray(draft) ? { fields: draft } : draft;
+}
+
 export interface ExtensionUiSnapshot {
 	pendingRequests: ExtensionUIRequest[];
 	statusWidgets: Record<string, string>;
@@ -19,7 +32,7 @@ export interface ExtensionUiSnapshot {
 	panels?: Partial<Record<"header" | "footer", string[]>>;
 	/** Typed answers of a pending form, kept with its request so switching between
 	 *  the modal and the inline card (or across tabs) never retypes them. */
-	formDrafts: Record<string, FormFieldDraft[]>;
+	formDrafts: Record<string, FormDraft>;
 }
 
 export interface ExtensionUiStore extends ExtensionUiSnapshot {
@@ -214,23 +227,29 @@ export function removeExtensionRequest(id: string): void {
 }
 
 /** Drafts of a pending form, from whichever tab store owns the request. */
-export function readFormDraft(id: string | undefined): FormFieldDraft[] | undefined {
+export function readFormDraft(id: string | undefined): FormDraftState | undefined {
 	if (!id) return undefined;
 	for (const { store } of runtimeExtensionStores()) {
 		const draft = store.getState().formDrafts[id];
-		if (draft) return draft;
+		if (draft) return normalizeFormDraft(draft);
 	}
-	return defaultExtensionUiStore.getState().formDrafts[id];
+	return normalizeFormDraft(defaultExtensionUiStore.getState().formDrafts[id]);
 }
 
-export function writeFormDraft(id: string, drafts: FormFieldDraft[]): void {
+export function writeFormDraft(id: string, draft: FormDraftState): void {
+	const merge = (existing: FormDraft | undefined): FormDraftState => ({
+		...normalizeFormDraft(existing),
+		...draft,
+	});
 	for (const { store } of runtimeExtensionStores()) {
 		if (store.getState().pendingRequests.some(request => request.id === id)) {
-			store.setState(state => ({ formDrafts: { ...state.formDrafts, [id]: drafts } }));
+			store.setState(state => ({ formDrafts: { ...state.formDrafts, [id]: merge(state.formDrafts[id]) } }));
 			return;
 		}
 	}
-	defaultExtensionUiStore.setState(state => ({ formDrafts: { ...state.formDrafts, [id]: drafts } }));
+	defaultExtensionUiStore.setState(state => ({
+		formDrafts: { ...state.formDrafts, [id]: merge(state.formDrafts[id]) },
+	}));
 }
 
 export function forgetFormDraft(id: string): void {

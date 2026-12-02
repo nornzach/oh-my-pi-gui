@@ -18,6 +18,7 @@ describe("update check terminal state", () => {
 		expect(settleIncompleteUpdateCheck({ state: "checking" }, true)).toEqual({
 			state: "error",
 			message: "Update check completed without a result.",
+			code: "no-result",
 		});
 	});
 

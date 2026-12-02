@@ -52,6 +52,13 @@ export interface ModalProps {
 	 * layout (Settings, chromeless pickers, tree/hub windows).
 	 */
 	bodyClassName?: string;
+	/**
+	 * Initial focus target when opening: `"first"` (default) focuses the first
+	 * focusable control inside the modal; `"panel"` focuses the dialog panel
+	 * itself (`tabIndex={-1}`) so Space/Enter cannot accidentally trigger Close
+	 * or an action button while Tab still enters controls and Escape cancels.
+	 */
+	initialFocus?: "first" | "panel";
 	children: ReactNode;
 }
 
@@ -125,6 +132,7 @@ function OverlayModal({
 	ariaLabel,
 	panelClassName,
 	bodyClassName = "px-5 py-4",
+	initialFocus = "first",
 	children,
 }: ModalProps) {
 	const t = useT();
@@ -161,8 +169,9 @@ function OverlayModal({
 		// Preserve a caller-autofocused control inside the new dialog, but never
 		// leave focus on its trigger or on a dialog now covered by this one.
 		if (!(active instanceof HTMLElement && panel?.contains(active))) {
-			const first = panel?.querySelector<HTMLElement>(DIALOG_FOCUSABLE);
-			(first ?? panel)?.focus();
+			const target =
+				initialFocus === "panel" ? panel : (panel?.querySelector<HTMLElement>(DIALOG_FOCUSABLE) ?? panel);
+			target?.focus();
 		}
 
 		const onKeyDown = (event: KeyboardEvent) => {
@@ -194,7 +203,7 @@ function OverlayModal({
 			unregisterLayer();
 			if (wasTopmost) restoreRef.current?.focus();
 		};
-	}, [open]);
+	}, [open, initialFocus]);
 
 	// Render on the opening commit so the focus/layer effect sees a real panel.
 	// `mounted` only extends the closing phase for the exit animation.
@@ -214,7 +223,7 @@ function OverlayModal({
 				aria-label={shown.ariaLabel ?? (typeof shown.title === "string" ? shown.title : undefined)}
 				aria-labelledby={!chromeless && shown.title ? titleId : undefined}
 				aria-modal={!closing}
-				className={`omp-dialog-panel ${closing ? "omp-scale-out" : "omp-scale-in"} flex flex-col overflow-hidden rounded-2xl border border-(--omp-modal-border) bg-(--omp-modal-bg) shadow-(--omp-shadow-lg) ${SIZE_CLASSES[size]} ${panelClassName ?? ""}`.trim()}
+				className={`omp-dialog-panel ${closing ? "omp-scale-out" : "omp-scale-in"} flex flex-col overflow-hidden rounded-2xl border border-(--omp-modal-border) bg-(--omp-modal-bg) shadow-(--omp-shadow-lg) outline-none ${SIZE_CLASSES[size]} ${panelClassName ?? ""}`.trim()}
 				onKeyDown={event => {
 					if (event.key === "Escape") event.stopPropagation();
 				}}

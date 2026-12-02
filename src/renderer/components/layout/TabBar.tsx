@@ -689,7 +689,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					multiRow ? "min-h-11 items-start py-1.5" : "h-11 items-center",
 				)}
 			>
-				<SessionFolderSwitcher />
+				{!multiRow && <SessionFolderSwitcher />}
 				{/* Only the chips scroll: the tab actions and "+" stay pinned at the end,
 				    reachable however many tabs are open. */}
 				<div
@@ -707,6 +707,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					onScroll={measure}
 					{...stripDropProps}
 				>
+					{multiRow && <SessionFolderSwitcher />}
 					{units.map(unit => {
 						const first = unit.tabs[0];
 						if (!first) return null;

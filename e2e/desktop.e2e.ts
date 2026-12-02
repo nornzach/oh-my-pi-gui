@@ -345,6 +345,8 @@ test("collaboration permission events immediately gate the originating composer 
 	await expect(input).not.toBeEditable();
 	await expect(page.getByRole("button", { name: "Send (Enter)", exact: true })).toBeDisabled();
 	await expect(input).toHaveValue("retained collaboration draft");
+	await input.press("Control+g");
+	await expect(page.getByRole("dialog", { name: "Edit Draft" })).toHaveCount(0);
 	await page.evaluate(() => window.omp.rpc.bash("fixture:writable"));
 	await expect(input).toBeEditable();
 	await expect(input).toHaveValue("retained collaboration draft");

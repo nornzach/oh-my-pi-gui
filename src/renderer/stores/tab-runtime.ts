@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
-import { expandPasteMarkers } from "../lib/paste-blobs";
+import { dropUnreferencedPastes, expandPasteMarkers } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
 import { type ComposerStore, createComposerStore } from "./composer";
 import { createExtensionUiStore } from "./extension-ui";
@@ -12,6 +12,7 @@ import { createSessionStore, type ManualMaintenance, type SessionStore } from ".
 import {
 	activeTabCommand,
 	addRuntimeStore,
+	allSessionRuntimes,
 	deleteSessionRuntime,
 	onSessionRuntimeListChange,
 	registerSessionRuntime,
@@ -56,6 +57,21 @@ function replacedSessionResponse(command: RpcCommand): RpcResponseError {
 		success: false,
 		error: "The originating session was replaced or closed. Refresh this view before retrying.",
 	};
+}
+
+/** Drop every paste blob that is not referenced by another live runtime. */
+export function prunePastesExcept(tabId: string | null): void {
+	const drafts: string[] = [];
+	for (const runtime of allSessionRuntimes()) {
+		if (runtime.tabId === tabId) continue;
+		const composer = sessionRuntimeStore<ComposerStore>(runtime.tabId, "composer");
+		if (composer) drafts.push(composer.getState().draft);
+	}
+	dropUnreferencedPastes(drafts);
+}
+
+export function releaseTabPastes(tabId: string): void {
+	prunePastesExcept(tabId);
 }
 
 export function createTabRuntime(tabId: string, composer = createComposerStore()): SessionRuntime {
@@ -172,6 +188,7 @@ export function useTabRuntime(tabId: string | null): SessionRuntime | null {
 export function replaceTabRuntime(tabId: string): SessionRuntime {
 	const recovering = sessionRuntime(tabId)?.recovering;
 	const composer = recovering ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null;
+	if (!recovering) releaseTabPastes(tabId);
 	deleteSessionRuntime(tabId);
 	const runtime = createTabRuntime(tabId, composer ?? undefined);
 	runtime.recovering = recovering;

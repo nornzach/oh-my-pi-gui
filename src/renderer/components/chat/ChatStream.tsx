@@ -221,13 +221,14 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		const prompt = displayMessages.findLast(message => message.role === "user");
 		return prompt ? messageTimestampMs(prompt) : null;
 	}, [displayMessages]);
+	const cwd = useSessionStore(s => s.cwd);
 	const settledTools = useToolsStore(s => (isStreaming ? null : s.activeTools));
 	const turnChanges = useMemo(
 		() =>
 			toolsTab && settledTools && lastPromptAt !== null
-				? summarizeTurnChanges(buildEditCandidates(settledTools), lastPromptAt)
+				? summarizeTurnChanges(buildEditCandidates(settledTools, cwd), lastPromptAt)
 				: null,
-		[toolsTab, settledTools, lastPromptAt],
+		[toolsTab, settledTools, lastPromptAt, cwd],
 	);
 
 	// The assistant message exists as an empty shell from message_start until
@@ -1059,6 +1060,10 @@ export function StreamingRows({
 }) {
 	const streamingMessage = useMessagesStore(s => s.streamingMessage);
 	const streamingThinking = useMessagesStore(s => s.streamingThinking);
+	const streamingThinkingStartedAt = useMessagesStore(s => s.streamingThinkingStartedAt);
+	const streamingThinkingCompletedMs = useMessagesStore(s => s.streamingThinkingCompletedMs);
+	const streamingThinkingDurationMs = useMessagesStore(s => s.streamingThinkingDurationMs);
+	const streamingThinkingActive = useMessagesStore(s => s.streamingThinkingActive);
 	const hasText = useMessagesStore(s => isRenderableMessageText(s.streamingText));
 	// Full-map subscription is intentional here: this ONE live row legitimately
 	// watches the whole active set (it renders every pending/running card).
@@ -1177,6 +1182,10 @@ export function StreamingRows({
 		</>
 	);
 
+	const thinkingStartTime = streamingThinkingActive ? (streamingThinkingStartedAt ?? undefined) : undefined;
+	const thinkingDurationMs = streamingThinkingActive ? undefined : (streamingThinkingDurationMs ?? undefined);
+	const thinkingCompletedMs = streamingThinkingActive ? streamingThinkingCompletedMs : undefined;
+
 	if (!compact) {
 		return (
 			<div className={cx("omp-streaming-turn group flex px-6", turnClass)}>
@@ -1184,7 +1193,14 @@ export function StreamingRows({
 					{/* streamingMessage.content only fills at message_end; mid-stream the
 				    thinking deltas accumulate in the streamingThinking buffer, which
 				    ThinkingBlock reads itself when live. */}
-					{hasThinking ? <ThinkingBlock live /> : null}
+					{hasThinking ? (
+						<ThinkingBlock
+							live
+							startTime={thinkingStartTime}
+							completedDurationMs={thinkingCompletedMs}
+							durationMs={thinkingDurationMs}
+						/>
+					) : null}
 					<StreamingText />
 					{toolCards}
 				</div>
@@ -1196,7 +1212,13 @@ export function StreamingRows({
 		<div className={cx("omp-streaming-turn group flex px-6", turnClass)}>
 			<div className="omp-transcript-content min-w-0">
 				{showThinkingSeparately && (
-					<ThinkingBlock live disclosure={allCards.length === 0 ? { expanded, onExpandedChange } : undefined} />
+					<ThinkingBlock
+						live
+						startTime={thinkingStartTime}
+						completedDurationMs={thinkingCompletedMs}
+						durationMs={thinkingDurationMs}
+						disclosure={allCards.length === 0 ? { expanded, onExpandedChange } : undefined}
+					/>
 				)}
 				{!hasTools && <StreamingText />}
 				{allCards.length > 0 && (
@@ -1209,7 +1231,14 @@ export function StreamingRows({
 						tool={allCards.at(-1)}
 					>
 						<div className="omp-process-group omp-process-group--live">
-							{hasThinking && !showThinkingSeparately && <ThinkingBlock live />}
+							{hasThinking && !showThinkingSeparately && (
+								<ThinkingBlock
+									live
+									startTime={thinkingStartTime}
+									completedDurationMs={thinkingCompletedMs}
+									durationMs={thinkingDurationMs}
+								/>
+							)}
 							<StreamingText />
 							{toolCards}
 						</div>

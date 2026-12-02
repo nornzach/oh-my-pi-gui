@@ -187,8 +187,17 @@ describe("renderer content security policy", () => {
 		expect(sources("img-src")).toEqual(["'self'", "data:", "blob:"]);
 	});
 
-	it("keeps script execution and network calls inside the app", () => {
+	it("keeps scripts local while allowing the remote Bot Host transport", () => {
 		expect(sources("script-src")).toEqual(["'self'"]);
-		expect(sources("connect-src")).toEqual(["'self'"]);
+		expect(sources("connect-src")).toEqual([
+			"'self'",
+			"https:",
+			"wss:",
+			"ws://localhost:*",
+			"ws://127.0.0.1:*",
+			"http://localhost:*",
+			"http://127.0.0.1:*",
+		]);
+		expect(sources("frame-src")).toEqual(["'self'", "https:", "http://localhost:*", "http://127.0.0.1:*"]);
 	});
 });

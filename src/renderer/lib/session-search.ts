@@ -31,10 +31,18 @@ export type SessionSortMode = "recent" | "alpha";
 /** Lowercased per-session haystack, built once per listing via WeakMap. */
 const haystacks = new WeakMap<SessionInfo, string>();
 
+/** Extract the short model id from a `provider/model` string (e.g. `anthropic/claude-sonnet-4-5` → `claude-sonnet-4-5`). */
+export function shortModelId(model: string): string {
+	const slash = model.lastIndexOf("/");
+	const short = slash >= 0 ? model.slice(slash + 1) : model;
+	return short || model;
+}
+
 function haystack(session: SessionInfo): string {
 	let text = haystacks.get(session);
 	if (text === undefined) {
-		text = `${session.title ?? ""} ${session.firstMessage} ${session.cwd} ${session.id}`.toLowerCase();
+		text =
+			`${session.title ?? ""} ${session.firstMessage} ${session.cwd} ${session.id} ${session.model ?? ""}`.toLowerCase();
 		haystacks.set(session, text);
 	}
 	return text;

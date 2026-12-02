@@ -10,12 +10,10 @@ name: Release Windows builds
 # recorded in that GUI revision's sidecar-source.json.
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach artifacts to (e.g. v0.9.15)"
+        description: "Release tag to attach artifacts to (e.g. v1.3.0)"
         required: true
       gui_ref:
         description: "GUI checkout ref (default: the tag; use main to backfill an old tag)"
@@ -28,7 +26,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
   windows:
@@ -40,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
-          gui_ref: ${{ github.event_name == 'release' && github.sha || inputs.gui_ref || format('refs/tags/{0}', inputs.tag) }}
+          gui_ref: ${{ inputs.gui_ref || format('refs/tags/{0}', inputs.tag) }}
           tag: ${{ env.RELEASE_TAG }}
           monorepo_sha: ${{ inputs.monorepo_sha }}
           core_repo: ${{ vars.OMP_CORE_REPO || 'nornzach/oh-my-pi' }}
@@ -51,8 +49,7 @@ jobs:
         env:
           OMP_NATIVE_CARGO_PROFILE: ci
         run: |
-          PI_NATIVE_VARIANT=modern bun --cwd=packages/natives run build
-          PI_NATIVE_VARIANT=baseline bun --cwd=packages/natives run build
+          bun --cwd=packages/natives run build
 
       - name: Build the bundled Windows sidecar
         working-directory: oh-my-pi

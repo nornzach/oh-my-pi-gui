@@ -5,7 +5,7 @@
  */
 
 import { useCallback, useEffect, useRef } from "react";
-import type { AgentMessage, AvailableCommand } from "../../../shared/rpc-types";
+import type { AgentMessage, AvailableCommand, ScheduledPrompt } from "../../../shared/rpc-types";
 import { hydrateTabSession, recordPendingSlashCommand } from "../../hooks/use-rpc-events";
 import {
 	type ComposerSendMode,
@@ -15,6 +15,7 @@ import {
 } from "../../lib/composer-submit";
 import { expandEmoticons } from "../../lib/emoji";
 import { describeError } from "../../lib/errors";
+import { formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { parseComposerMode } from "../../lib/input-modes";
 import { clearSessionContext } from "../../lib/messages";
@@ -31,6 +32,19 @@ import { restoreTabComposer, useTabsStore } from "../../stores/tabs";
 import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { appendMentions, droppedFileMention } from "./input-area-utils";
+
+/** Mirror Core's `parseScheduleCommand`: `/schedule [list | cancel <id|all> | <when> <prompt…>]`. */
+function parseScheduleArgs(
+	args: string,
+): { kind: "list" } | { kind: "cancel"; target: string } | { kind: "add"; when: string; text: string } {
+	const trimmed = args.trim();
+	const split = trimmed.search(/\s/);
+	const head = split === -1 ? trimmed : trimmed.slice(0, split);
+	const rest = split === -1 ? "" : trimmed.slice(split).trim();
+	if (!head || head.toLowerCase() === "list") return { kind: "list" };
+	if (head.toLowerCase() === "cancel") return { kind: "cancel", target: rest };
+	return { kind: "add", when: head, text: rest };
+}
 
 /** The agent reads file mentions on the wire. The editable draft keeps text and cards separate. */
 function withFileMentions(message: string, files: ComposerFile[], cwd: string): string {
@@ -133,12 +147,14 @@ export function useComposerSubmit({
 			// Paste markers expand to full blob content BEFORE mode/queue parsing and
 			// every dispatch path (bash, python, prompt, queue items) — the wire only
 			// ever sees expanded text (TUI getExpandedText parity, regression #3737).
-			// History records the raw typed text (markers included), matching the TUI.
+			// History stores that same expanded content: markers are transient editor
+			// state and their blobs are dropped after a successful send.
 			// Emoticon expansion also runs at submit time over the whole message
 			// (input-controller.ts:617 — Enter without a trailing space after `:)`).
 			const expandedMessage = emojiAutocomplete
 				? expandEmoticons(expandPasteMarkers(message))
 				: expandPasteMarkers(message);
+			const historyMessage = withFileMentions(expandedMessage, files, originCwd);
 
 			// ↑ history is a record of what the model received, so it is written only
 			// once delivery is confirmed. Recording up front left every failed or
@@ -171,9 +187,9 @@ export function useComposerSubmit({
 							return;
 						}
 						accepted = true;
-						useInputHistoryStore.getState().record(message, originCwd);
-						if (!originStillActive()) return;
+						useInputHistoryStore.getState().record(expandedMessage, originCwd);
 						dropReferencedPastes(message);
+						if (!originStillActive()) return;
 						await hydrateTabSession(originTabId);
 					})
 					.catch(error => {
@@ -221,9 +237,9 @@ export function useComposerSubmit({
 							return;
 						}
 						accepted = true;
-						useInputHistoryStore.getState().record(message, originCwd);
-						if (!originStillActive()) return;
+						useInputHistoryStore.getState().record(expandedMessage, originCwd);
 						dropReferencedPastes(message);
+						if (!originStillActive()) return;
 						await hydrateTabSession(originTabId);
 					})
 					.catch(error => {
@@ -302,8 +318,8 @@ export function useComposerSubmit({
 						// Only a fully dispatched shorthand enters history. A partial run
 						// restores the unsent remainder as the draft, so recording the
 						// original would offer ↑ a list whose first items already ran.
-						useInputHistoryStore.getState().record(withFileMentions(message, files, originCwd), originCwd);
-						if (originStillActive()) dropReferencedPastes(message);
+						useInputHistoryStore.getState().record(historyMessage, originCwd);
+						dropReferencedPastes(message);
 					} catch (error) {
 						if (deliveryPending) markUncertain();
 						if (sent === 0) {
@@ -320,7 +336,7 @@ export function useComposerSubmit({
 											.map((item, index) => `${index + 1}. ${item.replaceAll("\n", "\n   ")}`)
 											.join("\n")}`;
 							restoreDraft(remainingDraft, [], files);
-							if (originStillActive()) dropReferencedPastes(message);
+							dropReferencedPastes(message);
 						}
 						toast({
 							variant: "error",
@@ -330,6 +346,110 @@ export function useComposerSubmit({
 									? t("input.queue.partial", { sent, total: dispatchItems.length })
 									: describeError(error),
 						});
+					} finally {
+						if (originStillActive()) setSending(false);
+					}
+				})();
+				return;
+			}
+
+			// Native `/schedule`: list, cancel, or schedule a prompt for later delivery.
+			const scheduleMatch = /^\/schedule(?:\s+([\s\S]*))?$/i.exec(expandedMessage);
+			if (scheduleMatch) {
+				const parsedSchedule = parseScheduleArgs(scheduleMatch[1] ?? "");
+				const previousImages = images;
+				const hasAttachments = previousImages.length > 0 || files.length > 0;
+				// Scheduled prompts carry text only: keep any composer attachments intact.
+				setText("");
+				setMenu(null);
+				setSending(true);
+				void (async () => {
+					try {
+						if (parsedSchedule.kind === "list") {
+							const response = await rpc.getScheduledPrompts();
+							if (!response.success) throw new Error(response.error);
+							const prompts = (response.data as { prompts?: ScheduledPrompt[] } | undefined)?.prompts ?? [];
+							(originSession ?? useSessionStore).setState({ scheduledPrompts: [...prompts] });
+							if (prompts.length === 0) {
+								toast({ variant: "info", message: t("schedule.stripCount", { count: 0 }) });
+							} else {
+								const summary = prompts
+									.map(
+										item =>
+											`#${item.id} (${formatClock(item.dueAt)}): ${item.text.replace(/\s+/g, " ").slice(0, 60)}`,
+									)
+									.join("\n");
+								toast({
+									variant: "info",
+									title: t("schedule.stripCount", { count: prompts.length }),
+									message: summary,
+								});
+							}
+							useInputHistoryStore.getState().record(expandedMessage, originCwd);
+							dropReferencedPastes(message);
+							return;
+						}
+						if (parsedSchedule.kind === "cancel") {
+							const target = parsedSchedule.target.trim().replace(/^#/, "");
+							if (target.toLowerCase() === "all") {
+								const response = await rpc.cancelScheduledPrompt({ all: true });
+								if (!response.success) throw new Error(response.error);
+								const cancelled = (response.data as { cancelled?: number } | undefined)?.cancelled;
+								toast(
+									cancelled === 0
+										? { variant: "info", message: t("schedule.nothingToCancel") }
+										: {
+												variant: "success",
+												message: t("schedule.cancelled", {
+													count: cancelled ?? 1,
+													plural: (cancelled ?? 1) === 1 ? "" : "s",
+												}),
+											},
+								);
+							} else {
+								const promptId = /^\d+$/.test(target) ? Number(target) : Number.NaN;
+								if (!Number.isInteger(promptId)) {
+									restoreDraft(message, previousImages, files);
+									toast({ variant: "warning", message: t("schedule.whenPlaceholder") });
+									return;
+								}
+								const response = await rpc.cancelScheduledPrompt({ promptId });
+								if (!response.success) throw new Error(response.error);
+								const cancelled = (response.data as { cancelled?: number } | undefined)?.cancelled;
+								toast(
+									cancelled === 0
+										? { variant: "info", message: t("schedule.nothingToCancel") }
+										: {
+												variant: "success",
+												message: t("schedule.cancelled", {
+													count: cancelled ?? 1,
+													plural: (cancelled ?? 1) === 1 ? "" : "s",
+												}),
+											},
+								);
+							}
+							useInputHistoryStore.getState().record(expandedMessage, originCwd);
+							dropReferencedPastes(message);
+							return;
+						}
+						if (!parsedSchedule.text) {
+							restoreDraft(message, previousImages, files);
+							toast({ variant: "warning", message: t("schedule.emptyPrompt") });
+							return;
+						}
+						const response = await rpc.schedulePrompt({ when: parsedSchedule.when, text: parsedSchedule.text });
+						if (!response.success) throw new Error(response.error);
+						const scheduled = (response.data as { prompt?: ScheduledPrompt } | undefined)?.prompt;
+						const time = scheduled ? formatClock(scheduled.dueAt) : parsedSchedule.when;
+						toast({ variant: "success", message: t("schedule.scheduled", { time }) });
+						if (hasAttachments) {
+							toast({ variant: "warning", message: t("schedule.attachmentsIgnored") });
+						}
+						useInputHistoryStore.getState().record(expandedMessage, originCwd);
+						dropReferencedPastes(message);
+					} catch (error) {
+						restoreDraft(message, previousImages, files);
+						toast({ variant: "error", title: t("schedule.title"), message: describeError(error) });
 					} finally {
 						if (originStillActive()) setSending(false);
 					}
@@ -365,8 +485,8 @@ export function useComposerSubmit({
 					.getState()
 					.ask(submit.question)
 					.then(() => {
-						useInputHistoryStore.getState().record(withFileMentions(message, files, originCwd), originCwd);
-						if (originStillActive()) dropReferencedPastes(message);
+						useInputHistoryStore.getState().record(historyMessage, originCwd);
+						dropReferencedPastes(message);
 					})
 					.catch(error => {
 						restoreDraft(message, [], files);
@@ -378,7 +498,7 @@ export function useComposerSubmit({
 				return;
 			}
 			if (submit.kind === "handled") {
-				useInputHistoryStore.getState().record(message, originCwd);
+				useInputHistoryStore.getState().record(expandedMessage, originCwd);
 				setText("");
 				setImages([]);
 				setMenu(null);
@@ -394,8 +514,8 @@ export function useComposerSubmit({
 				setMenu(null);
 				void clearSessionContext(rpc, () => hydrateTabSession(originTabId)).then(cleared => {
 					if (cleared) {
-						useInputHistoryStore.getState().record(message, originCwd);
-						if (originStillActive()) dropReferencedPastes(message);
+						useInputHistoryStore.getState().record(expandedMessage, originCwd);
+						dropReferencedPastes(message);
 						return;
 					}
 					restoreDraft(message, previousImages);
@@ -412,9 +532,10 @@ export function useComposerSubmit({
 					.request()
 					.then(async response => {
 						if (response.success) {
-							useInputHistoryStore.getState().record(message, originCwd);
+							useInputHistoryStore.getState().record(expandedMessage, originCwd);
 							if (originStillActive())
 								await settleComposerResponse(response, () => hydrateTabSession(originTabId));
+							dropReferencedPastes(message);
 							return;
 						}
 						if (response.code === "rpc_delivery_unknown") {
@@ -482,9 +603,9 @@ export function useComposerSubmit({
 							return;
 						}
 						accepted = true;
-						useInputHistoryStore.getState().record(withFileMentions(message, files, originCwd), originCwd);
-						if (!originStillActive()) return;
+						useInputHistoryStore.getState().record(historyMessage, originCwd);
 						dropReferencedPastes(message);
+						if (!originStillActive()) return;
 						await settleComposerResponse(response, () => hydrateTabSession(originTabId));
 					})
 					.catch(error => {

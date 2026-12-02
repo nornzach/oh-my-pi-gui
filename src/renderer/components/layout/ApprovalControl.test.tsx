@@ -35,7 +35,12 @@ const command = vi.fn(
 					type: "response",
 					command: req.type,
 					success: true,
-					data: { value: req.value, provenance: { layers: [] } },
+					data: {
+						value: req.value ?? "write",
+						provenance: {
+							layers: req.scope === "runtime" && req.value !== undefined ? ["runtime"] : ["global"],
+						},
+					},
 				}
 			: { type: "response", command: req.type, success: true, data: { provenance: {} } },
 );
@@ -44,8 +49,8 @@ Object.assign(window as unknown as Record<string, unknown>, { omp: { rpc: { comm
 
 const roots: Root[] = [];
 
-async function mountControl(mode: "yolo" | "write" | "always-ask"): Promise<void> {
-	useSettingsStore.setState({ approvalMode: mode });
+async function mountControl(mode: "yolo" | "write" | "always-ask", overridden = false): Promise<void> {
+	useSettingsStore.setState({ approvalMode: mode, approvalModeOverridden: overridden });
 	const root = createRoot(document.body as unknown as Element);
 	await act(async () => {
 		root.render(
@@ -92,16 +97,19 @@ afterEach(async () => {
 	roots.length = 0;
 	while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
 	useToastStore.setState({ toasts: [] });
+	useSettingsStore.getState().reset();
 	command.mockClear();
 });
 
 describe("ApprovalControl", () => {
-	it("confirms before granting full access", async () => {
+	it("confirms before granting full access and applies it with runtime scope", async () => {
 		await mountControl("write");
 
 		await act(async () => {
 			trigger()?.click();
 		});
+		expect(document.body.textContent ?? "").toContain(translate("approval.sessionScope"));
+
 		await act(async () => {
 			modeRow("yolo")?.click();
 		});
@@ -113,10 +121,11 @@ describe("ApprovalControl", () => {
 			buttonWithLabel(translate("input.approval.yoloConfirmAction"))?.click();
 		});
 
-		expect(writes()).toEqual([{ type: "set_setting", path: "tools.approvalMode", value: "yolo" }]);
+		expect(writes()).toEqual([{ type: "set_setting", path: "tools.approvalMode", value: "yolo", scope: "runtime" }]);
+		expect(useSettingsStore.getState().approvalModeOverridden).toBe(true);
 	});
 
-	it("steps down to a stricter mode in one click", async () => {
+	it("steps down to a stricter mode in one click with runtime scope", async () => {
 		await mountControl("yolo");
 
 		await act(async () => {
@@ -126,6 +135,32 @@ describe("ApprovalControl", () => {
 			modeRow("always-ask")?.click();
 		});
 
-		expect(writes()).toEqual([{ type: "set_setting", path: "tools.approvalMode", value: "always-ask" }]);
+		expect(writes()).toEqual([
+			{ type: "set_setting", path: "tools.approvalMode", value: "always-ask", scope: "runtime" },
+		]);
+		expect(useSettingsStore.getState().approvalModeOverridden).toBe(true);
+	});
+
+	it("shows override indicator and resets to global default when clicked", async () => {
+		await mountControl("always-ask", true);
+
+		expect(trigger()?.querySelector(`[aria-label="${translate("approval.sessionOverridden")}"]`)).toBeTruthy();
+
+		await act(async () => {
+			trigger()?.click();
+		});
+		expect(document.body.textContent ?? "").toContain(translate("approval.sessionOverridden"));
+		const resetButton = buttonWithLabel(translate("approval.resetDefault"));
+		expect(resetButton).toBeTruthy();
+
+		await act(async () => {
+			resetButton?.click();
+		});
+
+		expect(writes()).toEqual([
+			{ type: "set_setting", path: "tools.approvalMode", value: undefined, scope: "runtime" },
+		]);
+		expect(useSettingsStore.getState().approvalMode).toBe("write");
+		expect(useSettingsStore.getState().approvalModeOverridden).toBe(false);
 	});
 });

@@ -10,6 +10,10 @@ files:
 extraResources:
   - from: resources/omp
     to: omp
+  - from: src/main/bot-host/compose.yml
+    to: bot-host/compose.yml
+  - from: scripts/install-bot-host.sh
+    to: bot-host/install-bot-host.sh
 # `omp://` deep links only work if LaunchServices sees CFBundleURLTypes, which
 # this block is the only thing that writes. Without it `open-url` never fires in
 # an installed build and the handler in src/main/deep-link.ts is dead code.

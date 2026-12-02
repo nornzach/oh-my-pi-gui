@@ -4,7 +4,7 @@
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -117,6 +117,7 @@ const AGENT_EVENT_TYPES: Record<string, true> = {
 	loop_mode_update: true,
 	plan_proposal: true,
 	queue_update: true,
+	scheduled_prompts_update: true,
 	collab_state: true,
 	composer_prediction: true,
 };
@@ -218,6 +219,19 @@ function resolveBunExe(): string {
  * can rebuild the sidecar; a packaged app cannot, so telling its user to run
  * `build:omp` sends them into a source checkout they do not have.
  */
+function isExistingDirectory(dir: string): boolean {
+	if (!dir) return false;
+	try {
+		return statSync(dir).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+export function missingWorkspaceMessage(cwd: string): string {
+	return `Workspace directory not found: ${cwd}`;
+}
+
 export function missingSidecarMessage(packaged: boolean, resourcesPath?: string): string {
 	if (!packaged) {
 		return "Built-in omp not found. Build it with `bun --cwd=packages/gui run build:omp`, then relaunch.";
@@ -363,6 +377,13 @@ export class SidecarManager extends EventEmitter {
 		const { binaryPath, sourceCli, cwd, extraFlags } = this.#options;
 		if (this.#options.packaged && !sourceCli && !isUsableBundledOmp(binaryPath)) {
 			this.#setStatus("error", missingSidecarMessage(true, process.resourcesPath));
+			return;
+		}
+		// Node reports a missing `cwd` with the same `spawn <omp> ENOENT` error as a
+		// missing binary (issue #97). Check `cwd` first so renamed/deleted folders fail
+		// fast with a clear message instead of retrying 3 times and blaming the install.
+		if (!isExistingDirectory(cwd)) {
+			this.#setStatus("error", missingWorkspaceMessage(cwd));
 			return;
 		}
 
@@ -539,11 +560,13 @@ export class SidecarManager extends EventEmitter {
 			return;
 		}
 		if (obj.type === "prompt_result") {
+			this.#batcher?.flushNow();
 			this.emit("promptResult", obj as unknown as PromptResultFrame);
 			this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "session_settled") {
+			this.#batcher?.flushNow();
 			this.emit("sessionSettled", obj as unknown as SessionSettledFrame);
 			this.emit("frame", obj);
 			return;

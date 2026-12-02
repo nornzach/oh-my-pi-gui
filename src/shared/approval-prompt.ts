@@ -10,16 +10,60 @@ import type { ExtensionUIRequest } from "./rpc-types";
 
 export const APPROVAL_TITLE_PREFIX = "Allow tool: ";
 export const APPROVAL_APPROVE = "Approve";
+export const APPROVAL_APPROVE_ONCE = "Approve Once";
 export const APPROVAL_DENY = "Deny";
 
 export type ApprovalSelect = Extract<ExtensionUIRequest, { method: "select" }>;
+export type ApprovalConfirm = Extract<ExtensionUIRequest, { method: "confirm" }>;
 
 export function isApprovalRequest(request: ExtensionUIRequest): request is ApprovalSelect {
 	if (request.method !== "select" || !request.title.startsWith(APPROVAL_TITLE_PREFIX)) return false;
 	const { options } = request;
-	// Grants shift "Approve" off index 0; its presence anywhere plus a "Deny"
-	// tail is the approval shape.
-	return options.includes("Approve") && options.at(-1) === APPROVAL_DENY;
+	// Grants shift "Approve" to "Approve Once" alongside scope grants; either label plus a "Deny" tail is an approval.
+	return (
+		(options.includes(APPROVAL_APPROVE) || options.includes(APPROVAL_APPROVE_ONCE)) &&
+		options.at(-1) === APPROVAL_DENY
+	);
+}
+
+/** Foreground computer takeover confirmation prompt issued by the computer-use supervisor. */
+export function isComputerTakeoverConfirm(request: ExtensionUIRequest): request is ApprovalConfirm {
+	if (request.method !== "confirm") return false;
+	const title = request.title.toLowerCase();
+	return (
+		title.includes("foreground computer control") ||
+		(title.includes("computer") && (title.includes("control") || title.includes("takeover")))
+	);
+}
+
+/** Pick an exact choice label present in `options` so omp accepts the approval answer even when grants are offered. */
+export function resolveApprovalChoice(options: readonly string[], approved: boolean, preferredChoice?: string): string {
+	if (!approved) return options.includes(APPROVAL_DENY) ? APPROVAL_DENY : (options.at(-1) ?? APPROVAL_DENY);
+	if (preferredChoice && options.includes(preferredChoice) && preferredChoice !== APPROVAL_DENY) {
+		return preferredChoice;
+	}
+	if (options.includes(APPROVAL_APPROVE)) return APPROVAL_APPROVE;
+	if (options.includes(APPROVAL_APPROVE_ONCE)) return APPROVAL_APPROVE_ONCE;
+	return options.find(opt => opt !== APPROVAL_DENY) ?? APPROVAL_APPROVE;
+}
+
+/** Split approval select options into distinct approve choices (preserving exact labels) and the deny label. */
+export function partitionApprovalOptions(
+	options: readonly string[],
+	fallbackAllow: string,
+	fallbackDeny: string,
+): { allowOptions: string[]; denyLabel: string; hasExplicitOptions: boolean } {
+	const cleaned = options.map(opt => opt.trim()).filter(Boolean);
+	if (cleaned.length === 0) {
+		return { allowOptions: [fallbackAllow], denyLabel: fallbackDeny, hasExplicitOptions: false };
+	}
+	const denyOpt = cleaned.find(opt => /^deny$/i.test(opt));
+	const allowOptions = cleaned.filter(opt => !/^deny$/i.test(opt));
+	return {
+		allowOptions: allowOptions.length > 0 ? allowOptions : [fallbackAllow],
+		denyLabel: denyOpt ?? fallbackDeny,
+		hasExplicitOptions: allowOptions.length > 0,
+	};
 }
 
 /** Tool name (empty when the title has none) and the detail lines under it. */

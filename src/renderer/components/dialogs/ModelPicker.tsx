@@ -5,7 +5,18 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * set_model.
  */
 
-import { Check, ChevronRight, Cpu, Plus, Search, TriangleAlert } from "lucide-react";
+import {
+	Check,
+	ChevronRight,
+	ClipboardCheck,
+	Cpu,
+	GitCompareArrows,
+	Layers,
+	Plus,
+	Search,
+	TestTube2,
+	TriangleAlert,
+} from "lucide-react";
 import {
 	type CSSProperties,
 	type KeyboardEvent as ReactKeyboardEvent,
@@ -20,6 +31,7 @@ import {
 import { createPortal } from "react-dom";
 import type { LoginProvider, ModelInfo } from "../../../shared/rpc-types";
 import { applyModelInfo, hydrateTabSession, refreshModelState } from "../../hooks/use-rpc-events";
+import { prefillComposer } from "../../lib/command-registry";
 import { describeProviderError } from "../../lib/errors";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -47,6 +59,9 @@ export function ModelPicker() {
 	const current = useModelStore(state => state.model);
 	const refreshAvailableModels = useModelStore(state => state.refreshAvailableModels);
 	const openProviders = useUiStore(state => state.openProviders);
+	const openModelRoles = useUiStore(state => state.openModelRoles);
+	const openModelCompare = useUiStore(state => state.openModelCompare);
+	const openBenchmark = useUiStore(state => state.openBenchmark);
 	// Live session usage: models whose window is smaller render with an
 	// over-context warning and compact-first on pick (TUI markOverContext parity).
 	const contextUsage = useSessionStore(state => state.contextUsage);
@@ -186,7 +201,30 @@ export function ModelPicker() {
 
 	const authByProvider = useMemo(() => {
 		const map = new Map<string, LoginProvider>();
-		for (const provider of providers) map.set(provider.id, provider);
+		const record = (key: string, candidate: LoginProvider) => {
+			const existing = map.get(key);
+			if (!existing) {
+				map.set(key, candidate);
+				return;
+			}
+			if (candidate.authenticated && !existing.authenticated) {
+				map.set(key, candidate);
+				return;
+			}
+			if (candidate.authenticated === existing.authenticated) {
+				if (candidate.id === key && existing.id !== key) {
+					map.set(key, candidate);
+				} else if (!existing.available && candidate.available) {
+					map.set(key, candidate);
+				}
+			}
+		};
+		for (const provider of providers) {
+			record(provider.id, provider);
+			if (provider.storeCredentialsAs) {
+				record(provider.storeCredentialsAs, provider);
+			}
+		}
 		return map;
 	}, [providers]);
 
@@ -547,8 +585,7 @@ export function ModelPicker() {
 						})
 					)}
 				</div>
-				{/* Adding a model means adding (or signing in to) its provider. */}
-				<div className="flex shrink-0 items-center border-t border-(--omp-border-muted) px-3 py-2">
+				<div className="flex shrink-0 flex-wrap items-center gap-1 border-t border-(--omp-border-muted) px-3 py-2">
 					<button
 						type="button"
 						className="omp-pressable flex items-center gap-1.5 rounded-md px-1.5 py-1 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
@@ -559,6 +596,50 @@ export function ModelPicker() {
 					>
 						<Plus aria-hidden size={13} />
 						{t("modelPicker.addModels")}
+					</button>
+					<button
+						type="button"
+						className="omp-pressable flex items-center gap-1.5 rounded-md px-1.5 py-1 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						onClick={() => {
+							close();
+							openModelRoles();
+						}}
+					>
+						<Layers aria-hidden size={13} />
+						{t("cmd.modelRoles")}
+					</button>
+					<button
+						type="button"
+						className="omp-pressable flex items-center gap-1.5 rounded-md px-1.5 py-1 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						onClick={() => {
+							close();
+							prefillComposer("/modelpreset ");
+						}}
+					>
+						<ClipboardCheck aria-hidden size={13} />
+						{t("cmd.modelpreset")}
+					</button>
+					<button
+						type="button"
+						className="omp-pressable flex items-center gap-1.5 rounded-md px-1.5 py-1 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						onClick={() => {
+							close();
+							openModelCompare();
+						}}
+					>
+						<GitCompareArrows aria-hidden size={13} />
+						{t("cmd.modelCompare")}
+					</button>
+					<button
+						type="button"
+						className="omp-pressable flex items-center gap-1.5 rounded-md px-1.5 py-1 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						onClick={() => {
+							close();
+							openBenchmark();
+						}}
+					>
+						<TestTube2 aria-hidden size={13} />
+						{t("cmd.benchmark")}
 					</button>
 				</div>
 			</div>

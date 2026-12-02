@@ -63,9 +63,10 @@ function JobOutput({ job }: { job: RpcAsyncJobItem }) {
 		};
 	}, [job.id, job.status, open, rpc, streamId]);
 	const text = output ? output.text : (job.errorPreview ?? job.resultPreview);
+	const isFailed = job.status === "failed";
 	return (
 		<details className="mt-2 text-omp-sm" onToggle={event => setOpen(event.currentTarget.open)}>
-			<summary className="cursor-pointer">{t("jobs.output")}</summary>
+			<summary className={cx("cursor-pointer", isFailed && "text-[var(--omp-error)]")}>{t("jobs.output")}</summary>
 			{open && (
 				<>
 					{Boolean(output?.streams.length) && (
@@ -88,8 +89,17 @@ function JobOutput({ job }: { job: RpcAsyncJobItem }) {
 							))}
 						</select>
 					)}
-					{error && <p role="alert">{error}</p>}
-					<pre className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`}>
+					{error && (
+						<p role="alert" className="text-[var(--omp-error)]">
+							{error}
+						</p>
+					)}
+					<pre
+						className={cx(
+							`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`,
+							isFailed && "text-[var(--omp-error)]",
+						)}
+					>
 						<AnsiText text={(text ?? (output ? t("jobs.outputUnavailable") : "")).replace(/\t/g, "    ")} />
 					</pre>
 					{(output?.truncated ?? job.previewTruncated) && <p>{t("diffPanel.previewLimited")}</p>}
@@ -168,59 +178,95 @@ export function JobsDialog() {
 	const nestMark = (depth: number) =>
 		depth > 0 ? <CornerDownRight aria-hidden className="shrink-0 text-(--omp-dim)" size={12} /> : null;
 
-	const renderJob = (job: RpcAsyncJobItem, depth = 0, agentId?: string) => (
-		<div className="px-3 py-2" key={job.id} style={indent(depth)}>
-			<div className="flex items-center gap-2">
-				{nestMark(depth)}
-				<span className="font-mono text-omp-xs text-(--omp-dim)">[{job.id}]</span>
-				<span className="text-omp-xs font-medium text-(--omp-text)">{t(`jobs.type.${job.type}`)}</span>
-				<Badge dot pulse={job.status === "running"} variant={STATUS_VARIANT[job.status]}>
-					{t(job.cancellationPending ? "jobs.cancelling" : `jobs.status.${job.status}`)}
-				</Badge>
-				{agentId && agentId !== job.id ? (
-					<span className="truncate font-mono text-omp-xs text-(--omp-dim)">{agentId}</span>
-				) : null}
-				<span className="ml-auto shrink-0 text-omp-xs tabular-nums text-(--omp-dim)">
-					{job.status === "running" || job.cancellationPending || job.endedAt !== undefined
-						? formatDuration(Math.max(0, (job.endedAt ?? now) - job.startTime))
-						: t("jobs.durationUnavailable")}
-				</span>
-			</div>
-			{job.intent ? (
-				<div data-job-intent="" className="mt-0.5 break-words text-omp-sm text-(--omp-text)">
-					{job.intent}
-				</div>
-			) : null}
-			{job.caption ? (
-				<div data-job-caption="" className="mt-0.5 break-words text-omp-xs text-(--omp-text-secondary) italic">
-					{job.caption}
-				</div>
-			) : null}
+	const renderJob = (job: RpcAsyncJobItem, depth = 0, agentId?: string) => {
+		const isFailed = job.status === "failed";
+		const isCancelled = job.status === "cancelled" || job.cancellationPending === true;
+		const badgeVariant: JobStatusVariant = job.cancellationPending ? "warning" : STATUS_VARIANT[job.status];
+		return (
 			<div
 				className={cx(
-					"mt-0.5 break-words whitespace-pre-wrap text-omp-xs text-(--omp-dim)",
-					job.intent && "font-mono",
+					"px-3 py-2",
+					isFailed &&
+						"border-l-2 border-l-[var(--omp-error)] bg-[color-mix(in_srgb,var(--omp-error)_5%,transparent)]",
+					!isFailed &&
+						isCancelled &&
+						"border-l-2 border-l-[var(--omp-warning)] bg-[color-mix(in_srgb,var(--omp-warning)_5%,transparent)]",
 				)}
-				title={job.command && job.command !== job.label ? job.command : undefined}
+				data-job-status={job.status}
+				key={job.id}
+				style={indent(depth)}
 			>
-				{job.label}
+				<div className="flex flex-wrap items-center gap-2">
+					{nestMark(depth)}
+					<span
+						className={cx(
+							"shrink-0 whitespace-nowrap font-mono text-omp-xs",
+							isFailed
+								? "text-[var(--omp-error)]"
+								: isCancelled
+									? "text-[var(--omp-warning)]"
+									: "text-(--omp-dim)",
+						)}
+					>
+						[{job.id}]
+					</span>
+					<span className="shrink-0 text-omp-xs font-medium text-(--omp-text)">{t(`jobs.type.${job.type}`)}</span>
+					<Badge dot pulse={job.status === "running" && !job.cancellationPending} variant={badgeVariant}>
+						{t(job.cancellationPending ? "jobs.cancelling" : `jobs.status.${job.status}`)}
+					</Badge>
+					{agentId && agentId !== job.id ? (
+						<span className="min-w-0 truncate font-mono text-omp-xs text-(--omp-dim)">{agentId}</span>
+					) : null}
+					<span className="ml-auto shrink-0 text-omp-xs tabular-nums text-(--omp-dim)">
+						{job.status === "running" || job.cancellationPending || job.endedAt !== undefined
+							? formatDuration(Math.max(0, (job.endedAt ?? now) - job.startTime))
+							: t("jobs.durationUnavailable")}
+					</span>
+				</div>
+				{job.intent ? (
+					<div data-job-intent="" className="mt-0.5 break-words text-omp-sm text-(--omp-text)">
+						{job.intent}
+					</div>
+				) : null}
+				{job.caption ? (
+					<div data-job-caption="" className="mt-0.5 break-words text-omp-xs text-(--omp-text-secondary) italic">
+						{job.caption}
+					</div>
+				) : null}
+				<div
+					className={cx(
+						"mt-0.5 break-words whitespace-pre-wrap text-omp-xs",
+						isFailed ? "text-[var(--omp-error)]" : isCancelled ? "text-[var(--omp-warning)]" : "text-(--omp-dim)",
+						job.intent && "font-mono",
+					)}
+					title={job.command && job.command !== job.label ? job.command : undefined}
+				>
+					{job.label}
+				</div>
+				{job.widget ? <JobWidgetCard widget={job.widget} /> : null}
+				{job.type === "bash" ? (
+					<JobOutput job={job} />
+				) : (
+					(job.resultPreview || job.errorPreview) && (
+						<details className="mt-2 text-omp-sm">
+							<summary className={cx("cursor-pointer", isFailed && "text-[var(--omp-error)]")}>
+								{t("jobs.result")}
+							</summary>
+							<pre
+								className={cx(
+									`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`,
+									isFailed && "text-[var(--omp-error)]",
+								)}
+							>
+								<AnsiText text={job.errorPreview ?? job.resultPreview ?? ""} />
+							</pre>
+							{job.previewTruncated && <p>{t("diffPanel.previewLimited")}</p>}
+						</details>
+					)
+				)}
 			</div>
-			{job.widget ? <JobWidgetCard widget={job.widget} /> : null}
-			{job.type === "bash" ? (
-				<JobOutput job={job} />
-			) : (
-				(job.resultPreview || job.errorPreview) && (
-					<details className="mt-2 text-omp-sm">
-						<summary className="cursor-pointer">{t("jobs.result")}</summary>
-						<pre className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words`}>
-							<AnsiText text={job.errorPreview ?? job.resultPreview ?? ""} />
-						</pre>
-						{job.previewTruncated && <p>{t("diffPanel.previewLimited")}</p>}
-					</details>
-				)
-			)}
-		</div>
-	);
+		);
+	};
 
 	return (
 		<Modal dockable onClose={close} open={open} size="lg" title={t("jobs.title")}>

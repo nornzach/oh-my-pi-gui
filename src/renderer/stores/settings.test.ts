@@ -6,8 +6,8 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RpcResponse } from "../../shared/rpc-types";
-import { useSettingsStore } from "./settings";
+import type { RpcCommand, RpcResponse } from "../../shared/rpc-types";
+import { createSettingsStore, useSettingsStore } from "./settings";
 
 const getSettings = vi.fn<(paths?: string[]) => Promise<RpcResponse>>();
 
@@ -101,5 +101,85 @@ describe("settings store display sync", () => {
 		await firstSync;
 
 		expect(useSettingsStore.getState().titleState).toBe(false);
+	});
+});
+
+describe("settings store per-session approval mode", () => {
+	it("sends scope='runtime' by default and tracks approvalModeOverridden from provenance", async () => {
+		const command = vi.fn(async (req: RpcCommand): Promise<RpcResponse> => {
+			if (req.type === "set_setting") {
+				return {
+					type: "response",
+					command: "set_setting",
+					success: true,
+					data: {
+						value: req.value ?? "yolo",
+						provenance: { layers: req.scope === "runtime" && req.value !== undefined ? ["runtime"] : ["global"] },
+					},
+				};
+			}
+			return { type: "response", command: req.type, success: true, data: {} };
+		});
+		const store = createSettingsStore(command);
+
+		await store.getState().setApprovalMode("always-ask");
+		expect(command).toHaveBeenCalledWith({
+			type: "set_setting",
+			path: "tools.approvalMode",
+			value: "always-ask",
+			scope: "runtime",
+		});
+		expect(store.getState().approvalMode).toBe("always-ask");
+		expect(store.getState().approvalModeOverridden).toBe(true);
+
+		await store.getState().resetApprovalModeOverride();
+		expect(command).toHaveBeenLastCalledWith({
+			type: "set_setting",
+			path: "tools.approvalMode",
+			value: undefined,
+			scope: "runtime",
+		});
+		expect(store.getState().approvalMode).toBe("yolo");
+		expect(store.getState().approvalModeOverridden).toBe(false);
+	});
+
+	it("supports explicit global scope and derives approvalModeOverridden during syncApproval", async () => {
+		const command = vi.fn(async (req: RpcCommand): Promise<RpcResponse> => {
+			if (req.type === "get_settings") {
+				return {
+					type: "response",
+					command: "get_settings",
+					success: true,
+					data: {
+						values: { "tools.approvalMode": "always-ask-cached" },
+						provenance: { "tools.approvalMode": { layers: ["global", "runtime"] } },
+					},
+				};
+			}
+			if (req.type === "set_setting") {
+				return {
+					type: "response",
+					command: "set_setting",
+					success: true,
+					data: { value: req.value, provenance: { layers: ["global"] } },
+				};
+			}
+			return { type: "response", command: req.type, success: true, data: {} };
+		});
+		const store = createSettingsStore(command);
+
+		await store.getState().syncApproval();
+		expect(store.getState().approvalMode).toBe("always-ask-cached");
+		expect(store.getState().approvalModeOverridden).toBe(true);
+
+		await store.getState().setApprovalMode("write", "global");
+		expect(command).toHaveBeenLastCalledWith({
+			type: "set_setting",
+			path: "tools.approvalMode",
+			value: "write",
+			scope: "global",
+		});
+		expect(store.getState().approvalMode).toBe("write");
+		expect(store.getState().approvalModeOverridden).toBe(false);
 	});
 });

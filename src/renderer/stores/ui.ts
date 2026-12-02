@@ -40,6 +40,7 @@ const CLOSED_WORKSPACE_PAGES = {
 	sessionInfoOpen: false,
 	sessionTreeOpen: false,
 	statsDashboardOpen: false,
+	toolsOpen: false,
 	usageOpen: false,
 	workspaceDirsOpen: false,
 };
@@ -109,6 +110,12 @@ interface UiStore {
 	panelVisible: boolean;
 	panelTab: PanelTab;
 	workspacePage: WorkspacePageId | null;
+	toolsOpen: boolean;
+	openTools: () => void;
+	closeTools: () => void;
+	botsOpen: boolean;
+	openBots: () => void;
+	closeBots: () => void;
 	openTasksPage: () => void;
 	closeTasksPage: () => void;
 	returnToConversation: () => void;
@@ -203,6 +210,7 @@ interface UiStore {
 	/** The banner was dismissed by the user. A new diagnostic — or the sidecar
 	 * coming back — clears it; the one that was closed stays hidden. */
 	sidecarDismissed: boolean;
+	dismissedConfigWarnings: ReadonlySet<string>;
 	theme: ThemeMode;
 	fontSize: number;
 	composerRows: number;
@@ -366,6 +374,7 @@ interface UiStore {
 	setSidecarError: (error: string | null, restart?: SidecarRestartProgress | null) => void;
 	clearSidecarError: () => void;
 	dismissSidecarBanner: () => void;
+	dismissConfigWarnings: (keys: string[]) => void;
 	setTheme: (theme: ThemeMode) => void;
 	setFontSize: (size: number) => void;
 	setInterfaceFont: (font: string) => void;
@@ -407,11 +416,17 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	panelVisible: false,
 	panelTab: "overview",
 	workspacePage: null,
+	toolsOpen: false,
+	openTools: () => set(workspacePagePatch("toolsOpen")),
+	closeTools: () => set({ toolsOpen: false }),
+	botsOpen: false,
+	openBots: () => set({ ...workspacePagePatch(null), botsOpen: true }),
+	closeBots: () => set({ botsOpen: false }),
 	openTasksPage: () => set(workspacePagePatch("tasks")),
 	closeTasksPage: () => {
 		if (get().workspacePage === "tasks") set({ workspacePage: null });
 	},
-	returnToConversation: () => set(workspacePagePatch(null)),
+	returnToConversation: () => set({ ...workspacePagePatch(null), botsOpen: false }),
 	diffScope: "repository",
 	logsOpen: false,
 	filePreviewPath: null,
@@ -675,6 +690,8 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	closeSessionOverlays: () =>
 		set({
 			workspacePage: null,
+			toolsOpen: false,
+			botsOpen: false,
 			commandPaletteOpen: false,
 			modelPickerOpen: false,
 			settingsOpen: false,
@@ -718,10 +735,13 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	sidecarError: null as string | null,
 	sidecarRestart: null as SidecarRestartProgress | null,
 	sidecarDismissed: false,
+	dismissedConfigWarnings: new Set(),
 	setSidecarError: (error, restart = null) =>
 		set({ sidecarError: error, sidecarRestart: restart, sidecarDismissed: false }),
 	clearSidecarError: () => set({ sidecarError: null, sidecarRestart: null, sidecarDismissed: false }),
 	dismissSidecarBanner: () => set({ sidecarDismissed: true }),
+	dismissConfigWarnings: keys =>
+		set(state => ({ dismissedConfigWarnings: new Set([...state.dismissedConfigWarnings, ...keys]) })),
 	setTheme: theme => set({ theme }),
 	setFontSize: size => set({ fontSize: size }),
 	setInterfaceFont: font => set({ interfaceFont: font }),

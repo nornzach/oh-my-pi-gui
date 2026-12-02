@@ -10,6 +10,10 @@ files:
 extraResources:
   - from: resources/omp.x64
     to: omp
+  - from: src/main/bot-host/compose.yml
+    to: bot-host/compose.yml
+  - from: scripts/install-bot-host.sh
+    to: bot-host/install-bot-host.sh
 # Must match electron-builder.yml: the x64 bundle is a separate config, so the
 # `omp://` scheme has to be declared here too or Intel Macs get no deep links.
 protocols:

@@ -4,8 +4,8 @@
  * Text rules (type, pattern, min/max) provide advisory validation.
  */
 
-import { Check } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { Check, RotateCcw } from "lucide-react";
+import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	ExtensionFormBlock,
 	ExtensionFormChoiceField,
@@ -13,9 +13,11 @@ import type {
 	ExtensionFormSection,
 	ExtensionFormSpan,
 	ExtensionFormTextField,
+	ExtensionSwipeCard,
 } from "../../../shared/rpc-types";
 import { cx, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { forgetFormDraft, readFormDraft, writeFormDraft } from "../../stores/extension-ui";
 import { Button, Input, Modal, TextArea } from "../common";
 import { CopyButton } from "../common/CopyButton";
@@ -165,6 +167,8 @@ function isFormBlock(value: unknown): value is ExtensionFormBlock {
 			);
 		case "pre":
 			return typeof value.text === "string";
+		case "mermaid":
+			return typeof value.source === "string";
 		case "table":
 			return (
 				typeof value.headerRows === "number" &&
@@ -189,6 +193,21 @@ function validFormSections(value: unknown): value is ExtensionFormSection[] {
 				section.blocks.every(isFormBlock),
 		)
 	);
+}
+
+function isSwipeCard(value: unknown): value is ExtensionSwipeCard {
+	return (
+		isRecord(value) &&
+		typeof value.name === "string" &&
+		typeof value.yes === "string" &&
+		typeof value.no === "string" &&
+		Array.isArray(value.blocks) &&
+		value.blocks.every(isFormBlock)
+	);
+}
+
+function validSwipeCards(value: unknown): value is ExtensionSwipeCard[] {
+	return Array.isArray(value) && value.every(isSwipeCard);
 }
 
 function plainText(spans: ExtensionFormSpan[]): string {
@@ -390,6 +409,12 @@ function ContextBlock({ block }: { block: Exclude<ExtensionFormBlock, { kind: "f
 					{sanitizeToolText(block.text)}
 				</pre>
 			);
+		case "mermaid":
+			return (
+				<pre className="overflow-x-auto rounded-md bg-(--omp-code-bg) px-2.5 py-2 font-mono text-omp-xs text-(--omp-text)">
+					{sanitizeToolText(block.source)}
+				</pre>
+			);
 		case "table":
 			return (
 				<div className="overflow-x-auto">
@@ -414,23 +439,244 @@ function ContextBlock({ block }: { block: Exclude<ExtensionFormBlock, { kind: "f
 	}
 }
 
+type SwipeCardDecision = boolean | "skipped";
+
+const EDITABLE_SELECTOR = "input, textarea, select, [contenteditable='true']";
+const INTERACTIVE_ACTIVATION_SELECTOR = "button, a, input, textarea, select, [contenteditable='true']";
+const INTERACTIVE_OUTSIDE_SELECTOR =
+	"button, a, input, textarea, select, [contenteditable='true'], [role='button'], [role='menuitem'], [role='option'], [role='tab'], [role='listbox']";
+
+function SwipeDeck({
+	cards,
+	cardIndex,
+	cardAnswers,
+	isModal,
+	containerRef,
+	onDecide,
+	onUndo,
+	onJump,
+	onSubmit,
+}: {
+	cards: ExtensionSwipeCard[];
+	cardIndex: number;
+	cardAnswers: Record<string, SwipeCardDecision>;
+	isModal: boolean;
+	containerRef: RefObject<HTMLElement | null>;
+	onDecide: (choice: SwipeCardDecision) => void;
+	onUndo: () => void;
+	onJump: (index: number) => void;
+	onSubmit: () => void;
+}) {
+	const t = useT();
+	const currentCard = cardIndex < cards.length ? cards[cardIndex] : undefined;
+	const currentAnswer = currentCard ? cardAnswers[currentCard.name] : undefined;
+	const answeredCount = cards.reduce(
+		(count, card) => (typeof cardAnswers[card.name] === "boolean" ? count + 1 : count),
+		0,
+	);
+
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.metaKey || event.ctrlKey || event.altKey) return;
+			const target = event.target instanceof HTMLElement ? event.target : null;
+			if (target?.closest(EDITABLE_SELECTOR)) return;
+
+			if (!isModal) {
+				if (document.querySelector('[role="dialog"][aria-modal="true"], .omp-dialog-overlay')) return;
+				const container = containerRef.current;
+				const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+				const inContainer = Boolean(
+					container && ((target && container.contains(target)) || (active && container.contains(active))),
+				);
+				if (!inContainer) {
+					if (target?.closest(INTERACTIVE_OUTSIDE_SELECTOR) || active?.closest(INTERACTIVE_OUTSIDE_SELECTOR))
+						return;
+				}
+			}
+
+			if (event.key === "Backspace") {
+				if (cardIndex > 0) {
+					event.preventDefault();
+					onUndo();
+				}
+				return;
+			}
+			const onInteractive = Boolean(target?.closest(INTERACTIVE_ACTIVATION_SELECTOR));
+			if (!currentCard) {
+				if (event.key === "Enter" && !onInteractive) {
+					event.preventDefault();
+					onSubmit();
+				}
+				return;
+			}
+			if (event.key === "ArrowLeft") {
+				event.preventDefault();
+				onDecide(false);
+			} else if (event.key === "ArrowRight") {
+				event.preventDefault();
+				onDecide(true);
+			} else if (event.key === " " && !onInteractive) {
+				event.preventDefault();
+				onDecide("skipped");
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [cardIndex, containerRef, currentCard, isModal, onDecide, onSubmit, onUndo]);
+
+	return (
+		<div className="omp-swipe-deck">
+			<div className="omp-swipe-header">
+				<span>
+					{currentCard
+						? t("form.swipe.progress", { current: cardIndex + 1, total: cards.length })
+						: t("form.swipe.complete")}
+				</span>
+				<div
+					aria-label={t("form.swipe.progress", {
+						current: Math.min(cardIndex + 1, cards.length),
+						total: cards.length,
+					})}
+					className="omp-swipe-dots"
+					role="tablist"
+				>
+					{cards.map((card, index) => {
+						const answer = cardAnswers[card.name];
+						const dotState =
+							index === cardIndex
+								? "active"
+								: answer === true
+									? "yes"
+									: answer === false
+										? "no"
+										: answer === "skipped"
+											? "skipped"
+											: undefined;
+						return (
+							<button
+								aria-label={t("form.swipe.progress", { current: index + 1, total: cards.length })}
+								aria-selected={index === cardIndex}
+								className="omp-swipe-dot cursor-pointer border-0 p-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent)"
+								data-state={dotState}
+								key={card.name || index}
+								onClick={() => onJump(index)}
+								role="tab"
+								title={card.name}
+								type="button"
+							/>
+						);
+					})}
+				</div>
+			</div>
+
+			{currentCard ? (
+				<>
+					<div className="omp-swipe-card">
+						{currentCard.blocks.map((block, blockIndex) =>
+							block.kind === "field" ? null : <ContextBlock block={block} key={blockIndex} />,
+						)}
+					</div>
+					<div className="omp-swipe-actions">
+						<button
+							aria-pressed={currentAnswer === false}
+							className="omp-swipe-btn"
+							data-tone="no"
+							onClick={() => onDecide(false)}
+							type="button"
+						>
+							{sanitizeToolText(currentCard.no)}
+						</button>
+						<button
+							aria-pressed={currentAnswer === "skipped"}
+							className="omp-swipe-btn"
+							data-tone="skip"
+							onClick={() => onDecide("skipped")}
+							type="button"
+						>
+							{t("form.swipe.skip")}
+						</button>
+						<button
+							aria-pressed={currentAnswer === true}
+							className="omp-swipe-btn"
+							data-tone="yes"
+							onClick={() => onDecide(true)}
+							type="button"
+						>
+							{sanitizeToolText(currentCard.yes)}
+						</button>
+					</div>
+					<div className="flex items-center justify-between gap-2 text-omp-xs text-(--omp-dim)">
+						<span>
+							{t("form.swipe.hint", {
+								no: sanitizeToolText(currentCard.no),
+								yes: sanitizeToolText(currentCard.yes),
+							})}
+						</span>
+						{cardIndex > 0 && (
+							<Button icon={<RotateCcw size={12} />} onClick={onUndo} size="sm" type="button" variant="ghost">
+								{t("form.swipe.undo")}
+							</Button>
+						)}
+					</div>
+				</>
+			) : (
+				<div className="omp-swipe-card items-center text-center">
+					<p className="text-omp-sm font-medium text-(--omp-text)">{t("form.swipe.complete")}</p>
+					<p className="text-omp-xs text-(--omp-muted)">
+						{t("form.swipe.answered", { answered: answeredCount, total: cards.length })}
+					</p>
+					{cards.length > 0 && (
+						<div className="pt-1">
+							<Button icon={<RotateCcw size={12} />} onClick={onUndo} size="sm" type="button" variant="ghost">
+								{t("form.swipe.undo")}
+							</Button>
+						</div>
+					)}
+				</div>
+			)}
+		</div>
+	);
+}
+
+export interface AskFormBodyProps {
+	sections: ExtensionFormSection[];
+	cards?: ExtensionSwipeCard[];
+	declinable?: boolean;
+	/** Countdown shown beside the buttons. */
+	footer: ReactNode;
+	onSubmit: (formData: Record<string, string | string[] | boolean>) => void;
+	onCancel: () => void;
+	onDecline?: () => void;
+	/** Pending request id: drafts survive switching between the modal and the inline card. */
+	draftKey?: string;
+	/** True when rendered inside a modal dialog; false when rendered inline in the transcript. */
+	isModal?: boolean;
+	/** Optional enclosing container ref for scoping keyboard shortcuts when rendered inline. */
+	containerRef?: RefObject<HTMLElement | null>;
+}
+
 export function AskFormBody({
 	sections,
+	cards,
+	declinable,
 	footer,
 	onSubmit,
 	onCancel,
+	onDecline,
 	draftKey,
-}: {
-	sections: ExtensionFormSection[];
-	/** Countdown shown beside the buttons. */
-	footer: ReactNode;
-	onSubmit: (formData: Record<string, string | string[]>) => void;
-	onCancel: () => void;
-	/** Pending request id: drafts survive switching between the modal and the inline card. */
-	draftKey?: string;
-}) {
+	isModal = true,
+	containerRef,
+}: AskFormBodyProps) {
 	const t = useT();
-	const safeSections = validFormSections(sections) ? sections : null;
+	const formRef = useRef<HTMLFormElement | null>(null);
+	const effectiveContainerRef = containerRef ?? formRef;
+	const safeCards = cards === undefined ? [] : validSwipeCards(cards) ? cards : null;
+	const safeSections = validFormSections(sections)
+		? sections
+		: sections === undefined && safeCards !== null && safeCards.length > 0
+			? []
+			: null;
+	const isValid = safeSections !== null && safeCards !== null;
 	const fields = useMemo(
 		() =>
 			safeSections?.flatMap(section =>
@@ -438,13 +684,23 @@ export function AskFormBody({
 			) ?? [],
 		[safeSections],
 	);
-	const [drafts, setDrafts] = useState<FormFieldDraft[]>(() => readFormDraft(draftKey) ?? fields.map(initialDraft));
+	const [drafts, setDrafts] = useState<FormFieldDraft[]>(
+		() => readFormDraft(draftKey)?.fields ?? fields.map(initialDraft),
+	);
 	const [warnings, setWarnings] = useState<Record<number, boolean>>({});
+	const [cardAnswers, setCardAnswers] = useState<Record<string, SwipeCardDecision>>(
+		() => readFormDraft(draftKey)?.cards ?? {},
+	);
+	const [cardIndex, setCardIndex] = useState<number>(() => {
+		const saved = readFormDraft(draftKey)?.cardIndex;
+		if (typeof saved !== "number" || !safeCards) return 0;
+		return Math.max(0, Math.min(saved, safeCards.length));
+	});
 
 	const update = (index: number, draft: FormFieldDraft) => {
 		const next = drafts.map((item, position) => (position === index ? draft : item));
 		setDrafts(next);
-		if (draftKey) writeFormDraft(draftKey, next);
+		if (draftKey) writeFormDraft(draftKey, { fields: next });
 	};
 
 	const cancel = () => {
@@ -452,11 +708,56 @@ export function AskFormBody({
 		onCancel();
 	};
 
-	const submit = () => {
-		if (!safeSections) return;
+	const decline = () => {
 		if (draftKey) forgetFormDraft(draftKey);
-		onSubmit(formDataOf(fields, drafts));
+		onDecline?.();
 	};
+
+	const submit = useCallback(() => {
+		if (!safeSections || !safeCards) return;
+		if (draftKey) forgetFormDraft(draftKey);
+		const data: Record<string, string | string[] | boolean> = { ...formDataOf(fields, drafts) };
+		for (const card of safeCards) {
+			const answer = cardAnswers[card.name];
+			if (card.name && typeof answer === "boolean") data[card.name] = answer;
+		}
+		onSubmit(data);
+	}, [cardAnswers, draftKey, drafts, fields, onSubmit, safeCards, safeSections]);
+
+	const decideCard = useCallback(
+		(choice: SwipeCardDecision) => {
+			if (!safeCards || cardIndex >= safeCards.length) return;
+			const card = safeCards[cardIndex];
+			if (!card) return;
+			const nextAnswers = card.name ? { ...cardAnswers, [card.name]: choice } : cardAnswers;
+			const nextIndex = Math.min(cardIndex + 1, safeCards.length);
+			setCardAnswers(nextAnswers);
+			setCardIndex(nextIndex);
+			if (draftKey) writeFormDraft(draftKey, { cards: nextAnswers, cardIndex: nextIndex });
+		},
+		[cardAnswers, cardIndex, draftKey, safeCards],
+	);
+
+	const undoCard = useCallback(() => {
+		if (!safeCards || cardIndex <= 0) return;
+		const prevIndex = cardIndex - 1;
+		const prevCard = safeCards[prevIndex];
+		const nextAnswers = { ...cardAnswers };
+		if (prevCard?.name) delete nextAnswers[prevCard.name];
+		setCardAnswers(nextAnswers);
+		setCardIndex(prevIndex);
+		if (draftKey) writeFormDraft(draftKey, { cards: nextAnswers, cardIndex: prevIndex });
+	}, [cardAnswers, cardIndex, draftKey, safeCards]);
+
+	const jumpCard = useCallback(
+		(index: number) => {
+			if (!safeCards) return;
+			const nextIndex = Math.max(0, Math.min(index, safeCards.length));
+			setCardIndex(nextIndex);
+			if (draftKey) writeFormDraft(draftKey, { cardIndex: nextIndex });
+		},
+		[draftKey, safeCards],
+	);
 
 	const renderField = (field: ExtensionFormField) => {
 		const index = fields.indexOf(field);
@@ -505,22 +806,38 @@ export function AskFormBody({
 				event.preventDefault();
 				submit();
 			}}
+			ref={formRef}
 		>
-			{safeSections ? (
-				safeSections.map((section, sectionIndex) => (
-					<div className="space-y-3" key={sectionIndex}>
-						{section.title.length > 0 && (
-							<h3 className="text-omp-xs font-semibold break-words whitespace-pre-wrap text-(--omp-text)">
-								<Spans spans={section.title} />
-							</h3>
-						)}
-						{section.blocks.map((block, blockIndex) => (
-							<div key={blockIndex}>
-								{block.kind === "field" ? renderField(block.field) : <ContextBlock block={block} />}
-							</div>
-						))}
-					</div>
-				))
+			{isValid ? (
+				<>
+					{safeSections.map((section, sectionIndex) => (
+						<div className="space-y-3" key={sectionIndex}>
+							{section.title.length > 0 && (
+								<h3 className="text-omp-xs font-semibold break-words whitespace-pre-wrap text-(--omp-text)">
+									<Spans spans={section.title} />
+								</h3>
+							)}
+							{section.blocks.map((block, blockIndex) => (
+								<div key={blockIndex}>
+									{block.kind === "field" ? renderField(block.field) : <ContextBlock block={block} />}
+								</div>
+							))}
+						</div>
+					))}
+					{safeCards.length > 0 && (
+						<SwipeDeck
+							cardAnswers={cardAnswers}
+							cardIndex={cardIndex}
+							cards={safeCards}
+							containerRef={effectiveContainerRef}
+							isModal={isModal}
+							onDecide={decideCard}
+							onJump={jumpCard}
+							onSubmit={submit}
+							onUndo={undoCard}
+						/>
+					)}
+				</>
 			) : (
 				<p role="alert" className="text-omp-sm text-(--omp-error)">
 					{t("extDialog.form.invalid")}
@@ -532,7 +849,12 @@ export function AskFormBody({
 					<Button onClick={cancel} size="sm" type="button" variant="ghost">
 						{t("common.cancel")}
 					</Button>
-					<Button disabled={!safeSections} size="sm" type="submit" variant="primary">
+					{declinable && onDecline && (
+						<Button onClick={decline} size="sm" type="button" variant="secondary">
+							{t("form.decline")}
+						</Button>
+					)}
+					<Button disabled={!isValid} size="sm" type="submit" variant="primary">
 						{t("extDialog.submit")}
 					</Button>
 				</div>
@@ -541,24 +863,32 @@ export function AskFormBody({
 	);
 }
 
+export type FormDialogProps = AskFormBodyProps;
+
 export function FormDialog({
 	sections,
+	cards,
+	declinable,
 	footer,
 	onSubmit,
 	onCancel,
+	onDecline,
 	draftKey,
-}: {
-	sections: ExtensionFormSection[];
-	/** Countdown shown beside the buttons. */
-	footer: ReactNode;
-	onSubmit: (formData: Record<string, string | string[]>) => void;
-	onCancel: () => void;
-	draftKey?: string;
-}) {
+}: FormDialogProps) {
 	const t = useT();
 	return (
 		<Modal onClose={onCancel} open size="lg" title={t("extDialog.ask.title")}>
-			<AskFormBody draftKey={draftKey} footer={footer} onCancel={onCancel} onSubmit={onSubmit} sections={sections} />
+			<AskFormBody
+				cards={cards}
+				declinable={declinable}
+				draftKey={draftKey}
+				footer={footer}
+				isModal
+				onCancel={onCancel}
+				onDecline={onDecline}
+				onSubmit={onSubmit}
+				sections={sections}
+			/>
 		</Modal>
 	);
 }

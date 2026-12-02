@@ -1,0 +1,777 @@
+import { Check, Cloud, Container, Cpu, PlugZap, RefreshCw, Rocket, Shield, Trash2 } from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import type {
+	BotActMode,
+	BotApprovalMode,
+	BotComputerTakeover,
+	BotGroup,
+	BotHostMode,
+	BotProfile,
+} from "../../../shared/bot-protocol";
+import { cx } from "../../lib/format";
+import { useT } from "../../lib/i18n";
+import { useBotHostStore } from "../../stores/bot-host";
+import { useModelStore } from "../../stores/model";
+import { Button, ConfirmDialog, Input, Spinner, TextArea } from "../common";
+import { BotAvatar } from "./avatar/BotAvatar";
+import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
+import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { RemoteDeployModal } from "./RemoteDeployModal";
+
+export interface BotSettingsPanelProps {
+	activeBot: BotProfile | null;
+	activeGroup: BotGroup | null;
+}
+
+function extractPort(hostUrl: string | null): string {
+	if (!hostUrl) return "4195";
+	try {
+		return new URL(hostUrl).port || "4195";
+	} catch {
+		return "4195";
+	}
+}
+
+export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelProps) {
+	const t = useT();
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const connection = useBotHostStore(s => s.connection);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const dockerStatus = useBotHostStore(s => s.dockerStatus);
+	const dockerStarting = useBotHostStore(s => s.dockerStarting);
+	const bots = useBotHostStore(s => s.bots);
+	const switchHostMode = useBotHostStore(s => s.switchHostMode);
+	const connect = useBotHostStore(s => s.connect);
+	const disconnect = useBotHostStore(s => s.disconnect);
+	const refreshDockerStatus = useBotHostStore(s => s.refreshDockerStatus);
+	const startLocalDocker = useBotHostStore(s => s.startLocalDocker);
+	const stopLocalDocker = useBotHostStore(s => s.stopLocalDocker);
+	const updateBot = useBotHostStore(s => s.updateBot);
+	const deleteBot = useBotHostStore(s => s.deleteBot);
+	const updateGroup = useBotHostStore(s => s.updateGroup);
+	const deleteGroup = useBotHostStore(s => s.deleteGroup);
+
+	const availableModels = useModelStore(s => s.availableModels);
+
+	// Remote pairing state
+	const [remoteUrl, setRemoteUrl] = useState(connection?.baseUrl ?? "");
+	const [pairingCode, setPairingCode] = useState("");
+	const [pairingError, setPairingError] = useState<string | null>(null);
+	const [pairingBusy, setPairingBusy] = useState(false);
+	const [deployModalOpen, setDeployModalOpen] = useState(false);
+
+	// Active bot draft state
+	const [botName, setBotName] = useState("");
+	const [botRole, setBotRole] = useState("");
+	const [botModel, setBotModel] = useState("");
+	const [botCustomModel, setBotCustomModel] = useState("");
+	const [botShape, setBotShape] = useState("");
+	const [botColor, setBotColor] = useState("");
+	const [botApprovalMode, setBotApprovalMode] = useState<BotApprovalMode>("workspace-auto");
+	const [botActMode, setBotActMode] = useState<BotActMode>("auto");
+	const [botComputerEnabled, setBotComputerEnabled] = useState(false);
+	const [botComputerTakeover, setBotComputerTakeover] = useState<BotComputerTakeover>("fallback");
+	const [botCrossInstance, setBotCrossInstance] = useState(false);
+	const [botApprovalTimeoutSec, setBotApprovalTimeoutSec] = useState(600);
+	const [botInstructions, setBotInstructions] = useState("");
+	const [botSaving, setBotSaving] = useState(false);
+	const [botSaved, setBotSaved] = useState(false);
+	const [deleteBotOpen, setDeleteBotOpen] = useState(false);
+
+	// Active group draft state
+	const [groupName, setGroupName] = useState("");
+	const [groupNotice, setGroupNotice] = useState("");
+	const [groupMode, setGroupMode] = useState<"admin" | "everyone">("admin");
+	const [groupMembers, setGroupMembers] = useState<string[]>([]);
+	const [groupSaving, setGroupSaving] = useState(false);
+	const [deleteGroupOpen, setDeleteGroupOpen] = useState(false);
+	const [settingsError, setSettingsError] = useState<string | null>(null);
+
+	const modelOptions = useMemo(() => {
+		const seen = new Set<string>();
+		const list: Array<{ id: string; label: string }> = [];
+		for (const item of availableModels) {
+			const full = item.provider ? `${item.provider}/${item.id}` : item.id;
+			if (!seen.has(full)) {
+				seen.add(full);
+				list.push({ id: full, label: item.name ? `${item.name} (${full})` : full });
+			}
+		}
+		return list;
+	}, [availableModels]);
+
+	const activeBotId = activeBot?.id;
+	const activeGroupId = activeGroup?.id;
+	const syncedBotRef = useRef<BotProfile | null>(null);
+
+	const isDirty = useMemo(() => {
+		const synced = syncedBotRef.current;
+		if (!synced || !activeBot || synced.id !== activeBot.id) return false;
+		const draftModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+		return (
+			botName !== synced.name ||
+			botRole !== (synced.role ?? "") ||
+			botShape !== (synced.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle") ||
+			botColor !== (synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3") ||
+			draftModel !== (synced.model ?? "") ||
+			botApprovalMode !== (synced.approvalMode ?? "workspace-auto") ||
+			botActMode !== (synced.actMode ?? "auto") ||
+			botComputerEnabled !== Boolean(synced.computerEnabled) ||
+			botComputerTakeover !== (synced.computerTakeover ?? "fallback") ||
+			botCrossInstance !== Boolean(synced.crossInstance) ||
+			botApprovalTimeoutSec !== (synced.approvalTimeoutSec ?? 600) ||
+			botInstructions !== (synced.instructions ?? "")
+		);
+	}, [
+		activeBot,
+		botName,
+		botRole,
+		botShape,
+		botColor,
+		botModel,
+		botCustomModel,
+		botApprovalMode,
+		botActMode,
+		botComputerEnabled,
+		botComputerTakeover,
+		botCrossInstance,
+		botApprovalTimeoutSec,
+		botInstructions,
+	]);
+
+	useEffect(() => {
+		if (connection?.baseUrl) setRemoteUrl(connection.baseUrl);
+	}, [connection?.baseUrl]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sync drafts when switching bots or when activeBot updates externally without unsaved edits
+	useEffect(() => {
+		if (!activeBot) {
+			syncedBotRef.current = null;
+			return;
+		}
+		const switchedBot = syncedBotRef.current?.id !== activeBot.id;
+		if (!switchedBot && isDirty) return;
+		syncedBotRef.current = activeBot;
+		setBotName(activeBot.name);
+		setBotRole(activeBot.role ?? "");
+		setBotShape(activeBot.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
+		setBotColor(activeBot.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
+		const nextModel = activeBot.model ?? "";
+		if (!nextModel || modelOptions.some(opt => opt.id === nextModel)) {
+			setBotModel(nextModel);
+			setBotCustomModel("");
+		} else {
+			setBotModel("__custom__");
+			setBotCustomModel(nextModel);
+		}
+		setBotApprovalMode(activeBot.approvalMode ?? "workspace-auto");
+		setBotActMode(activeBot.actMode ?? "auto");
+		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
+		setBotComputerTakeover(activeBot.computerTakeover ?? "fallback");
+		setBotCrossInstance(Boolean(activeBot.crossInstance));
+		setBotApprovalTimeoutSec(activeBot.approvalTimeoutSec ?? 600);
+		setBotInstructions(activeBot.instructions ?? "");
+		if (switchedBot) {
+			setBotSaved(false);
+			setDeleteBotOpen(false);
+			setSettingsError(null);
+		}
+	}, [activeBot, activeBotId, modelOptions]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sync group drafts only when switching active group
+	useEffect(() => {
+		if (!activeGroup) return;
+		setGroupName(activeGroup.name);
+		setGroupNotice(activeGroup.notice);
+		setGroupMode(activeGroup.mode);
+		setGroupMembers(activeGroup.memberIds);
+		setDeleteGroupOpen(false);
+		setSettingsError(null);
+	}, [activeGroupId]);
+
+	const handleRemoteConnect = async (event: FormEvent) => {
+		event.preventDefault();
+		if (!remoteUrl.trim() || !pairingCode.trim() || pairingBusy) return;
+		setPairingBusy(true);
+		setPairingError(null);
+		try {
+			await connect(remoteUrl, pairingCode, "remote");
+			setPairingCode("");
+		} catch (err) {
+			setPairingError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setPairingBusy(false);
+		}
+	};
+
+	const handleSaveBot = async () => {
+		if (!activeBot || !botName.trim() || botSaving) return;
+		setBotSaving(true);
+		setSettingsError(null);
+		try {
+			const resolvedModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+			const updated = await updateBot(activeBot.id, {
+				name: botName.trim(),
+				role: botRole.trim(),
+				avatarShape: botShape,
+				avatarColor: botColor,
+				model: resolvedModel,
+				approvalMode: botApprovalMode,
+				actMode: botActMode,
+				computerEnabled: botComputerEnabled,
+				computerTakeover: botComputerTakeover,
+				crossInstance: botCrossInstance,
+				approvalTimeoutSec: botApprovalTimeoutSec,
+				instructions: botInstructions,
+			});
+			syncedBotRef.current = updated;
+			setBotSaved(true);
+			setTimeout(() => setBotSaved(false), 1500);
+		} catch (err) {
+			setSettingsError(botErrorMessage(err));
+		} finally {
+			setBotSaving(false);
+		}
+	};
+
+	const handleSaveGroup = async () => {
+		if (!activeGroup || !groupName.trim() || groupSaving) return;
+		setGroupSaving(true);
+		setSettingsError(null);
+		try {
+			await updateGroup(activeGroup.id, {
+				name: groupName.trim(),
+				notice: groupNotice.trim(),
+				mode: groupMode,
+				memberIds: groupMembers,
+			});
+		} catch (err) {
+			setSettingsError(botErrorMessage(err));
+		} finally {
+			setGroupSaving(false);
+		}
+	};
+
+	const modeCards: Array<{ mode: BotHostMode; label: string; desc: string; icon: typeof Cpu }> = [
+		{ mode: "local", label: t("bots.mode.local"), desc: t("bots.mode.localDesc"), icon: Cpu },
+		{ mode: "local-docker", label: t("bots.mode.docker"), desc: t("bots.mode.dockerDesc"), icon: Container },
+		{ mode: "remote", label: t("bots.mode.remote"), desc: t("bots.mode.remoteDesc"), icon: Cloud },
+	];
+
+	return (
+		<div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3">
+			<BotActionError message={settingsError} onDismiss={() => setSettingsError(null)} />
+			{/* Always reachable Host / Execution Mode section */}
+			<section className="omp-bot-card p-3">
+				<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.hostSettings")}</h3>
+				<div className="mt-2 flex flex-col gap-1.5">
+					{modeCards.map(item => {
+						const Icon = item.icon;
+						const active = hostMode === item.mode;
+						return (
+							<button
+								key={item.mode}
+								type="button"
+								onClick={() =>
+									void switchHostMode(item.mode).catch(err => setSettingsError(botErrorMessage(err)))
+								}
+								className={cx(
+									"flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors",
+									active
+										? "border-(--omp-accent) bg-(--omp-accent-dim)"
+										: "border-(--omp-border-muted) bg-(--omp-input-bg) hover:border-(--omp-border)",
+								)}
+							>
+								<Icon
+									size={15}
+									className={cx("mt-0.5 shrink-0", active ? "text-(--omp-accent)" : "text-(--omp-muted)")}
+								/>
+								<div className="min-w-0 flex-1">
+									<div className="text-omp-xs font-medium text-(--omp-text)">{item.label}</div>
+									<div className="text-omp-xxs text-(--omp-muted)">{item.desc}</div>
+								</div>
+							</button>
+						);
+					})}
+				</div>
+
+				{hostMode === "local-docker" && (
+					<div className="omp-bot-surface-subtle mt-3 p-2.5 text-omp-xs">
+						<div className="flex items-center justify-between gap-2">
+							<span className="font-medium text-[var(--omp-text)]">{t("bots.dockerStatusTitle")}</span>
+							<button
+								type="button"
+								aria-label={t("bots.refreshFiles")}
+								onClick={() => void refreshDockerStatus()}
+								className="text-[var(--omp-muted)] hover:text-[var(--omp-text)]"
+							>
+								<RefreshCw size={12} />
+							</button>
+						</div>
+						<div className="mt-1.5 text-omp-xxs text-[var(--omp-muted)]">
+							{dockerStatus
+								? dockerStatus.available
+									? dockerStatus.running
+										? t("bots.dockerRunning", { port: extractPort(dockerStatus.hostUrl) })
+										: t("bots.dockerStopped")
+									: dockerStatus.error || t("bots.dockerMissing")
+								: t("bots.dockerChecking")}
+						</div>
+						{dockerStatus?.pairingCode && (
+							<div className="mt-1 font-mono text-omp-xxs text-[var(--omp-text)]">
+								{t("bots.pairingCode")}: {dockerStatus.pairingCode}
+							</div>
+						)}
+						<div className="mt-2.5 flex items-center gap-2">
+							{dockerStatus?.running ? (
+								<Button size="sm" variant="secondary" onClick={() => void stopLocalDocker()}>
+									{t("bots.dockerStop")}
+								</Button>
+							) : (
+								<Button
+									size="sm"
+									variant="primary"
+									disabled={dockerStarting || (dockerStatus !== null && !dockerStatus.available)}
+									onClick={() => void startLocalDocker()}
+								>
+									{dockerStarting && <Spinner size="sm" className="mr-1.5" />}
+									{t("bots.dockerStart")}
+								</Button>
+							)}
+						</div>
+					</div>
+				)}
+
+				{hostMode === "remote" && (
+					<div className="mt-3 flex flex-col gap-3">
+						<div className="omp-bot-surface-subtle flex items-center justify-between gap-2 p-2.5">
+							<div className="min-w-0">
+								<div className="text-omp-xs font-medium text-(--omp-text)">
+									{t("bots.remoteDeploy.ctaTitle")}
+								</div>
+								<div className="text-omp-xxs text-(--omp-muted)">{t("bots.remoteDeploy.ctaDesc")}</div>
+							</div>
+							<Button type="button" size="sm" variant="secondary" onClick={() => setDeployModalOpen(true)}>
+								<Rocket size={12} className="mr-1" />
+								{t("bots.remoteDeploy.openWizard")}
+							</Button>
+						</div>
+
+						<form className="flex flex-col gap-2" onSubmit={event => void handleRemoteConnect(event)}>
+							<label className="flex flex-col gap-1 text-omp-xxs">
+								<span className="text-[var(--omp-muted)]">{t("bots.hostUrl")}</span>
+								<Input
+									value={remoteUrl}
+									onChange={event => setRemoteUrl(event.target.value)}
+									placeholder="https://bots.example.com"
+								/>
+							</label>
+							<label className="flex flex-col gap-1 text-omp-xxs">
+								<span className="text-[var(--omp-muted)]">{t("bots.pairingCode")}</span>
+								<Input
+									value={pairingCode}
+									onChange={event => setPairingCode(event.target.value)}
+									placeholder="ABCD-1234"
+								/>
+							</label>
+							{pairingError && <div className="text-omp-xxs text-(--omp-error)">{pairingError}</div>}
+							<div className="flex items-center justify-between gap-2 pt-1">
+								{connection && (
+									<Button type="button" size="sm" variant="ghost" onClick={disconnect}>
+										{t("bots.disconnect")}
+									</Button>
+								)}
+								<Button
+									type="submit"
+									size="sm"
+									variant="primary"
+									disabled={pairingBusy || !remoteUrl.trim() || !pairingCode.trim()}
+								>
+									<PlugZap size={12} className="mr-1" />
+									{connectionState === "connected" ? t("bots.reconnect") : t("bots.connect")}
+								</Button>
+							</div>
+						</form>
+					</div>
+				)}
+			</section>
+
+			{/* Active Bot Settings */}
+			{activeBot && (
+				<section className="omp-bot-card p-3">
+					<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.botProfileSettings")}</h3>
+					<div className="mt-2.5 flex flex-col gap-2.5">
+						<div className="flex items-center gap-2.5">
+							<BotAvatar
+								botId={activeBot.id}
+								color={botColor}
+								interactive
+								shape={botShape}
+								size={44}
+								state="done"
+								still
+							/>
+							<div className="min-w-0 flex-1">
+								<div className="truncate text-omp-xs font-semibold text-(--omp-text)">
+									{botName || activeBot.name}
+								</div>
+								{activeBot.workDir && (
+									<div className="truncate font-mono text-omp-xxs text-(--omp-dim)">
+										{activeBot.workDir.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")}
+									</div>
+								)}
+							</div>
+						</div>
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.name")}</span>
+							<Input value={botName} onChange={event => setBotName(event.target.value)} />
+						</label>
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.role")}</span>
+							<Input value={botRole} onChange={event => setBotRole(event.target.value)} />
+						</label>
+
+						<div>
+							<div className="mb-1 text-omp-xxs text-[var(--omp-muted)]">{t("bots.avatarShape")}</div>
+							<div className="flex flex-wrap gap-1">
+								{AVATAR_PRESETS.map(preset => (
+									<button
+										key={preset.id}
+										type="button"
+										onClick={() => setBotShape(preset.id)}
+										className={cx(
+											"rounded-md border px-1.5 py-0.5 text-omp-xxs",
+											preset.id === botShape
+												? "border-(--omp-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
+												: "border-[var(--omp-border)] text-[var(--omp-muted)]",
+										)}
+									>
+										{preset.id}
+									</button>
+								))}
+							</div>
+						</div>
+
+						<div>
+							<div className="mb-1 text-omp-xxs text-[var(--omp-muted)]">{t("bots.avatarColor")}</div>
+							<div className="flex flex-wrap gap-1.5">
+								{AVATAR_COLORS.map(hex => (
+									<button
+										key={hex}
+										type="button"
+										aria-label={hex}
+										onClick={() => setBotColor(hex)}
+										className={cx(
+											"size-5 rounded-full border-2",
+											hex === botColor ? "border-[var(--omp-text)]" : "border-transparent",
+										)}
+										style={{ backgroundColor: hex }}
+									/>
+								))}
+							</div>
+						</div>
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.model")}</span>
+							<select
+								value={botModel}
+								onChange={event => setBotModel(event.target.value)}
+								className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs text-[var(--omp-text)]"
+							>
+								<option value="">{t("bots.modelDefault")}</option>
+								{modelOptions.map(opt => (
+									<option key={opt.id} value={opt.id}>
+										{opt.label}
+									</option>
+								))}
+								<option value="__custom__">{t("bots.modelCustom")}</option>
+							</select>
+						</label>
+
+						{botModel === "__custom__" && (
+							<Input
+								value={botCustomModel}
+								onChange={event => setBotCustomModel(event.target.value)}
+								placeholder="provider/model-id"
+							/>
+						)}
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.approvalMode")}</span>
+							<select
+								value={botApprovalMode}
+								onChange={event => setBotApprovalMode(event.target.value as BotApprovalMode)}
+								className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs text-[var(--omp-text)]"
+							>
+								<option value="workspace-auto">{t("bots.approvalMode.autoSafe")}</option>
+								<option value="ask">{t("bots.approvalMode.ask")}</option>
+								<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
+							</select>
+						</label>
+
+						{/* Capabilities & Safety */}
+						<div className="omp-bot-surface-subtle flex flex-col gap-2.5 p-2.5">
+							<div className="flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+								<Shield size={13} className="shrink-0 text-(--omp-accent)" />
+								<span>{t("bots.settings.capabilitiesTitle")}</span>
+							</div>
+
+							<label className="flex flex-col gap-1 text-omp-xxs">
+								<span className="text-(--omp-muted)">{t("bots.settings.actMode")}</span>
+								<select
+									value={botActMode}
+									onChange={event => setBotActMode(event.target.value as BotActMode)}
+									className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+								>
+									<option value="auto">{t("bots.settings.actMode.auto")}</option>
+									<option value="on">{t("bots.settings.actMode.on")}</option>
+									<option value="off">{t("bots.settings.actMode.off")}</option>
+								</select>
+							</label>
+
+							<div className="flex flex-col gap-2">
+								<div className="flex items-center justify-between gap-2">
+									<span className="text-omp-xxs font-medium text-(--omp-text)">
+										{t("bots.settings.computerEnabled")}
+									</span>
+									<button
+										type="button"
+										role="switch"
+										aria-checked={botComputerEnabled}
+										aria-label={t("bots.settings.computerEnabled")}
+										onClick={() => setBotComputerEnabled(prev => !prev)}
+										className={cx(
+											"relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
+											botComputerEnabled
+												? "border-(--omp-accent) bg-(--omp-accent)"
+												: "border-(--omp-border) bg-(--omp-input-bg)",
+										)}
+									>
+										<span
+											className={cx(
+												"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
+												botComputerEnabled ? "translate-x-4" : "translate-x-0.5",
+											)}
+										/>
+									</button>
+								</div>
+
+								<label className={cx("flex flex-col gap-1 text-omp-xxs", !botComputerEnabled && "opacity-60")}>
+									<span className="text-(--omp-muted)">{t("bots.settings.computerTakeover")}</span>
+									<select
+										value={botComputerTakeover}
+										disabled={!botComputerEnabled}
+										onChange={event => setBotComputerTakeover(event.target.value as BotComputerTakeover)}
+										className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) disabled:cursor-not-allowed"
+									>
+										<option value="fallback">{t("bots.settings.computerTakeover.fallback")}</option>
+										<option value="foreground">{t("bots.settings.computerTakeover.foreground")}</option>
+										<option value="always">{t("bots.settings.computerTakeover.always")}</option>
+										<option value="refuse">{t("bots.settings.computerTakeover.refuse")}</option>
+									</select>
+								</label>
+							</div>
+
+							<div className="flex items-start justify-between gap-2">
+								<div className="min-w-0">
+									<div className="text-omp-xxs font-medium text-(--omp-text)">
+										{t("bots.settings.crossInstance")}
+									</div>
+									<div className="text-omp-xxs leading-snug text-(--omp-muted)">
+										{t("bots.settings.crossInstanceHint")}
+									</div>
+								</div>
+								<button
+									type="button"
+									role="switch"
+									aria-checked={botCrossInstance}
+									aria-label={t("bots.settings.crossInstance")}
+									onClick={() => setBotCrossInstance(prev => !prev)}
+									className={cx(
+										"relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
+										botCrossInstance
+											? "border-(--omp-accent) bg-(--omp-accent)"
+											: "border-(--omp-border) bg-(--omp-input-bg)",
+									)}
+								>
+									<span
+										className={cx(
+											"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
+											botCrossInstance ? "translate-x-4" : "translate-x-0.5",
+										)}
+									/>
+								</button>
+							</div>
+
+							<label className="flex flex-col gap-1 text-omp-xxs">
+								<span className="text-(--omp-muted)">{t("bots.settings.approvalTimeout")}</span>
+								<select
+									value={String(botApprovalTimeoutSec)}
+									onChange={event => setBotApprovalTimeoutSec(Number(event.target.value))}
+									className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+								>
+									<option value="120">2m</option>
+									<option value="600">10m</option>
+									<option value="1800">30m</option>
+									<option value="0">{t("bots.settings.approvalTimeoutNever")}</option>
+									{![120, 600, 1800, 0].includes(botApprovalTimeoutSec) && (
+										<option value={String(botApprovalTimeoutSec)}>{botApprovalTimeoutSec}s</option>
+									)}
+								</select>
+							</label>
+						</div>
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.instructions")}</span>
+							<TextArea
+								rows={3}
+								value={botInstructions}
+								onChange={event => setBotInstructions(event.target.value)}
+							/>
+						</label>
+
+						<div className="flex items-center justify-between gap-2 pt-1">
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								disabled={Boolean(activeBot.isMain)}
+								onClick={() => setDeleteBotOpen(true)}
+								className="text-(--omp-error)"
+							>
+								<Trash2 size={12} className="mr-1" />
+								{t("bots.delete")}
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="primary"
+								disabled={botSaving || !botName.trim()}
+								onClick={() => void handleSaveBot()}
+							>
+								{botSaved && <Check size={12} className="mr-1" />}
+								{t("common.save")}
+							</Button>
+						</div>
+					</div>
+				</section>
+			)}
+
+			{/* Active Group Settings */}
+			{activeGroup && (
+				<section className="omp-bot-card p-3">
+					<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.groupSettings")}</h3>
+					<div className="mt-2.5 flex flex-col gap-2.5">
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.groupName")}</span>
+							<Input value={groupName} onChange={event => setGroupName(event.target.value)} />
+						</label>
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.groupDescription")}</span>
+							<TextArea rows={2} value={groupNotice} onChange={event => setGroupNotice(event.target.value)} />
+						</label>
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-[var(--omp-muted)]">{t("bots.dispatchMode")}</span>
+							<select
+								value={groupMode}
+								onChange={event => setGroupMode(event.target.value as "admin" | "everyone")}
+								className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs text-[var(--omp-text)]"
+							>
+								<option value="admin">{t("bots.dispatchMode.admin")}</option>
+								<option value="everyone">{t("bots.dispatchMode.everyone")}</option>
+							</select>
+						</label>
+						<div className="flex flex-col gap-1">
+							<span className="text-omp-xxs text-[var(--omp-muted)]">{t("bots.groupMembers")}</span>
+							<div className="flex flex-wrap gap-1">
+								{bots.map(bot => {
+									const included = groupMembers.includes(bot.id);
+									return (
+										<button
+											key={bot.id}
+											type="button"
+											onClick={() =>
+												setGroupMembers(prev =>
+													prev.includes(bot.id) ? prev.filter(id => id !== bot.id) : [...prev, bot.id],
+												)
+											}
+											className={cx(
+												"rounded-full border px-2 py-0.5 text-omp-xxs",
+												included
+													? "border-(--omp-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
+													: "border-[var(--omp-border)] text-[var(--omp-muted)]",
+											)}
+										>
+											{bot.name}
+										</button>
+									);
+								})}
+							</div>
+						</div>
+						<div className="flex items-center justify-between gap-2 pt-1">
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								onClick={() => setDeleteGroupOpen(true)}
+								className="text-(--omp-error)"
+							>
+								<Trash2 size={12} className="mr-1" />
+								{t("bots.deleteGroup")}
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="primary"
+								disabled={groupSaving || !groupName.trim()}
+								onClick={() => void handleSaveGroup()}
+							>
+								{t("common.save")}
+							</Button>
+						</div>
+					</div>
+				</section>
+			)}
+
+			{activeBot && (
+				<ConfirmDialog
+					open={deleteBotOpen}
+					onCancel={() => setDeleteBotOpen(false)}
+					onConfirm={() => {
+						setDeleteBotOpen(false);
+						setSettingsError(null);
+						void deleteBot(activeBot.id).catch(err => setSettingsError(botErrorMessage(err)));
+					}}
+					title={t("bots.deleteNamed", { name: activeBot.name })}
+					message={t("bots.deleteConfirm", { name: activeBot.name })}
+					confirmLabel={t("bots.delete")}
+					cancelLabel={t("common.cancel")}
+				/>
+			)}
+
+			{activeGroup && (
+				<ConfirmDialog
+					open={deleteGroupOpen}
+					onCancel={() => setDeleteGroupOpen(false)}
+					onConfirm={() => {
+						setDeleteGroupOpen(false);
+						setSettingsError(null);
+						void deleteGroup(activeGroup.id).catch(err => setSettingsError(botErrorMessage(err)));
+					}}
+					title={t("bots.deleteGroup")}
+					message={t("bots.deleteGroupConfirm", { name: activeGroup.name })}
+					confirmLabel={t("common.delete")}
+					cancelLabel={t("common.cancel")}
+				/>
+			)}
+
+			<RemoteDeployModal
+				open={deployModalOpen}
+				onClose={() => setDeployModalOpen(false)}
+				onDeployed={deployedUrl => setRemoteUrl(deployedUrl)}
+			/>
+		</div>
+	);
+}

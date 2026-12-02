@@ -1,5 +1,5 @@
 import "@xterm/xterm/css/xterm.css";
-import { Bot, Plus, SquareTerminal, X } from "lucide-react";
+import { Bot, KeyRound, Plus, SquareTerminal, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RpcTerminalInfo } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
@@ -16,6 +16,7 @@ import {
 	useTabTerminals,
 	useTerminalsStore,
 } from "../../stores/terminals";
+import { useUiStore } from "../../stores/ui";
 import { Button } from "../common";
 import { PanelEmpty } from "./workspace-ui";
 
@@ -218,6 +219,15 @@ export function TerminalPanel() {
 					className="omp-pressable ml-0.5 flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
 				>
 					<Plus size={15} />
+				</button>
+				<button
+					type="button"
+					aria-label={t("cmd.ssh")}
+					title={t("cmd.ssh")}
+					onClick={() => useUiStore.getState().openSettings("ssh")}
+					className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+				>
+					<KeyRound size={14} />
 				</button>
 			</div>
 			{active?.kind === "session" && active.running ? (

@@ -6,6 +6,7 @@ import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { contextSegments, contextUsageView, formatContextUsage } from "../../lib/context-usage";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
 import { Button } from "../common";
 import { ContextBreakdown } from "./ContextBreakdown";
@@ -35,6 +36,7 @@ function approximateTokens(tokens: number): string {
 export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: number | null }) {
 	const t = useT();
 	const openContextReport = useUiStore(state => state.openContextReport);
+	const compactionCount = useSessionStore(state => state.compactionCount);
 	const [open, setOpen] = useState(false);
 	const [pinned, setPinned] = useState(false);
 	const [anchor, setAnchor] = useState<AnchorPosition | null>(null);
@@ -127,7 +129,7 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 		: undefined;
 
 	return (
-		<div className="relative shrink-0" onMouseEnter={reveal} onMouseLeave={scheduleClose}>
+		<div className="relative flex shrink-0 items-center" onMouseEnter={reveal} onMouseLeave={scheduleClose}>
 			<button
 				aria-controls="omp-context-usage-popover"
 				aria-expanded={open}
@@ -172,6 +174,11 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 					</>
 				)}
 			</button>
+			{compactionCount > 0 && (
+				<span className="omp-compaction-badge" title={t("context.compactions", { count: compactionCount })}>
+					{t("context.compactionsBadge", { count: compactionCount })}
+				</span>
+			)}
 
 			{mounted &&
 				anchor &&
@@ -204,6 +211,11 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 									: approximateTokens(usedTokens)}
 							</span>
 						</div>
+						{compactionCount > 0 && (
+							<div className="mt-1 text-omp-xs text-[var(--omp-dim)]">
+								{t("context.compactions", { count: compactionCount })}
+							</div>
+						)}
 
 						{capacityKnown ? null : (
 							<div className="mt-3 rounded-lg border border-[var(--omp-border-muted)] px-2.5 py-2 text-omp-md text-[var(--omp-dim)]">

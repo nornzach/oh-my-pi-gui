@@ -1098,4 +1098,60 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Push to a secret gist (needs authenticated gh), falling back to the share server":
 		"ส่งไปยัง gist ที่เป็นความลับ (ต้องมีการยืนยันตัวตนด้วย gh) หากไม่สำเร็จจะกลับไปใช้เซิร์ฟเวอร์แชร์",
 	med: "med",
+	Inline: "แบบอินไลน์",
+	"Draw below the shell prompt; settled output goes into terminal scrollback":
+		"วาดใต้พรอมต์เชลล์ ผลลัพธ์ที่เสร็จสิ้นแล้วจะเข้าสู่ scrollback ของเทอร์มินัล",
+	Fullscreen: "เต็มหน้าจอ",
+	"Alternate screen, composer pinned to the bottom, transcript scrolled in omp":
+		"หน้าจอสำรอง ตรึงช่องพิมพ์ไว้ด้านล่าง และเลื่อนบันทึกบทสนทนาใน omp",
+	Centered: "กึ่งกลาง",
+	"Three-dot ⠙⠸⢰⣠ snake around the full cell, centered on the title (default)":
+		"จุดสามจุด ⠙⠸⢰⣠ วิ่งวนรอบเซลล์เต็ม อยู่กึ่งกลางระดับชื่อเรื่อง (ค่าเริ่มต้น)",
+	"Classic ⠋⠙⠹ sweep, sitting high beside the title": "แบบคลาสสิก ⠋⠙⠹ กวาดวน อยู่ระดับบนข้างชื่อเรื่อง",
+	"Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro":
+		"ตัวหมุนที่ 250 มิลลิวินาที ไม่มีแสงระยิบระยับ ไม่กะพริบ/จางหาย ไม่มีหน้าเริ่มต้นหรือแอนิเมชันปิดท้าย",
+	"Static spinners and title, no shimmer, no blink/fade, no setup splash or outro":
+		"ตัวหมุนและชื่อเรื่องแบบนิ่ง ไม่มีแสงระยิบระยับ ไม่กะพริบ/จางหาย ไม่มีหน้าเริ่มต้นหรือแอนิเมชันปิดท้าย",
+	Aube: "Aube",
+	Bubbie: "Bubbie",
+	Haetsal: "Haetsal",
+	Hanul: "Hanul",
+	Himari: "Himari",
+	Leher: "Leher",
+	Marin: "Marin",
+	Miko: "Miko",
+	Neer: "Neer",
+	Porto: "Porto",
+	Rindo: "Rindo",
+	Rio: "Rio",
+	Rivage: "Rivage",
+	Selva: "Selva",
+	Sonna: "Sonna",
+	Tinta: "Tinta",
+	Viola: "Viola",
+	"Window less its reserve, at most 690K tokens": "ขนาดหน้าต่างหักส่วนสำรอง สูงสุดไม่เกิน 690K โทเค็น",
+	"Square cells in black ink; each line repeats on a pale highlight band.":
+		"เซลล์สี่เหลี่ยมหมึกสีดำ แต่ละบรรทัดพิมพ์ซ้ำบนแถบไฮไลต์สีอ่อน",
+	"Square cells, single-printed lines, black ink.": "เซลล์สี่เหลี่ยม พิมพ์บรรทัดเดียว หมึกสีดำ",
+	"Square cells with sentence-hue ink.": "เซลล์สี่เหลี่ยมหมึกสีตามประโยค",
+	"Dense 6x6 cells fit more characters per frame, in black ink.": "เซลล์ 6x6 แบบหนาแน่น จุตัวอักษรได้มากขึ้นต่อเฟรม หมึกสีดำ",
+	"Original 5x8 grid on the 2576px frame, black ink.": "ตาราง 5x8 ดั้งเดิมบนเฟรม 2576px หมึกสีดำ",
+	"6x12 cells, black ink, function words dimmed gray.": "เซลล์ 6x12 หมึกสีดำ คำเชื่อมจางเป็นสีเทา",
+	"8x13 cells, black ink.": "เซลล์ 8x13 หมึกสีดำ",
+	"8x16, black": "8x16, สีดำ",
+	"8x16 cells with extra line spacing, black ink.": "เซลล์ 8x16 เพิ่มระยะห่างระหว่างบรรทัด หมึกสีดำ",
+	"8x22 with extra leading, black": "8x22 เพิ่มระยะห่างบรรทัด, สีดำ",
+	"8x22 cells with extra line spacing so rows don't crowd. Default for OpenAI/Google.":
+		"เซลล์ 8x22 เพิ่มระยะห่างระหว่างบรรทัดไม่ให้แถวเบียดกัน ค่าเริ่มต้นสำหรับ OpenAI/Google",
+	"11x16 with extra tracking, black": "11x16 เพิ่มระยะห่างตัวอักษร, สีดำ",
+	"11x16 cells with extra spacing between characters. Default for Anthropic.":
+		"เซลล์ 11x16 เพิ่มระยะห่างระหว่างตัวอักษร ค่าเริ่มต้นสำหรับ Anthropic",
+	"CJK 16x22, black": "CJK 16x22, สีดำ",
+	"16px-wide cells with extra row spacing. Each wide character uses one cell.":
+		"เซลล์กว้าง 16px เพิ่มระยะห่างระหว่างแถว อักขระกว้างแต่ละตัวใช้หนึ่งเซลล์",
+	"Two word-wrapped columns of 8x16 cells, black ink.": "สองคอลัมน์ตัดคำอัตโนมัติขนาดเซลล์ 8x16 หมึกสีดำ",
+	"Online (memory role)": "ออนไลน์ (บทบาท memory)",
+	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
+		"ใช้โมเดลออนไลน์ (บทบาท MEMORY จาก /models หากไม่มีใช้ TINY หากไม่มีใช้ @smol)",
+	"Disable the act helpers": "ปิดใช้งานตัวช่วย act",
 };

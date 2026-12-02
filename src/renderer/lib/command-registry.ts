@@ -1531,6 +1531,20 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		affordance: { kind: "window", open: ctx.openSettings },
 	});
 	add({
+		name: "tools-hub",
+		label: t("toolsHub.title"),
+		description: t("toolsHub.subtitle"),
+		category: "view",
+		affordance: { kind: "window", open: () => useUiStore.getState().openTools() },
+	});
+	add({
+		name: "bots",
+		label: t("bots.title"),
+		description: t("bots.subtitle"),
+		category: "view",
+		affordance: { kind: "window", open: () => useUiStore.getState().openBots() },
+	});
+	add({
 		name: "stats",
 		label: t("cmd.stats"),
 		description: t("cmd.stats.desc"),

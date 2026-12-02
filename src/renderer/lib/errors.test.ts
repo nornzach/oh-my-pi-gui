@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { en } from "../locales/en";
 import { ru } from "../locales/ru";
 import { zh } from "../locales/zh";
-import { describeError, describeProviderError, isCyberPolicyError } from "./errors";
+import { describeError, describeProviderError, describeUpdateError, isCyberPolicyError } from "./errors";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -170,6 +170,8 @@ const CASES: Array<[string, string]> = [
 		"No model selected.\n\nUse /login, set an API key environment variable, or create /var/folders/x/T/agent/agent.db\n\nThen use /model to select a model.",
 		en["errors.noModel"],
 	],
+	["No default model selected. Use /login or /model.", en["errors.noModel"]],
+	["Update check completed without a result.", en["updater.noResult"]],
 	[
 		"No API key found for openrouter.\n\nUse /login or set an API key environment variable.",
 		"No API key found for openrouter. Add one in the provider's settings.",
@@ -256,6 +258,20 @@ describe("describeError", () => {
 		expect(describeError("401 Unauthorized")).toBe(zh["errors.http.auth"].replace("{status}", "401"));
 		vi.stubGlobal("localStorage", { getItem: () => "ru", setItem: () => {} });
 		expect(describeError("getaddrinfo ENOTFOUND")).toBe(ru["errors.net.dns"]);
+	});
+
+	it("re-localizes coded updater failures after the interface language changes", () => {
+		const status = { state: "error", code: "no-result", message: "更新检查已完成，但未返回结果。" } as const;
+		vi.stubGlobal("localStorage", { getItem: () => "en", setItem: () => {} });
+		expect(describeUpdateError(status)).toBe(en["updater.noResult"]);
+		vi.stubGlobal("localStorage", { getItem: () => "zh", setItem: () => {} });
+		expect(describeUpdateError(status)).toBe(zh["updater.noResult"]);
+	});
+
+	it("keeps uncoded updater failures intact", () => {
+		expect(describeUpdateError({ state: "error", message: "Installer failed SHA-512 verification." })).toBe(
+			"Installer failed SHA-512 verification.",
+		);
 	});
 
 	// Failure toasts pass through here after a caller has already written the sentence.

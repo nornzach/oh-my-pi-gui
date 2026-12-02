@@ -8,10 +8,13 @@ import {
 	clearPastes,
 	dropPaste,
 	dropReferencedPastes,
+	expandPasteMarker,
 	expandPasteMarkers,
+	findPasteMarkers,
 	isMarkerSized,
 	pasteMarkerText,
 	referencedPasteIds,
+	removePasteMarker,
 	shouldOfferPasteMenu,
 	storePaste,
 	wrapPasteInAttachmentBlock,
@@ -97,5 +100,65 @@ describe("expansion", () => {
 
 		expect(expandPasteMarkers(activeMarker)).toBe(activeMarker);
 		expect(expandPasteMarkers(backgroundMarker)).toBe(background.content);
+	});
+});
+
+describe("composer paste controls", () => {
+	it("finds known markers with exact draft ranges and ignores unknown markers", () => {
+		const first = storePaste("first paste");
+		const second = storePaste("second paste");
+		const draft = `before ${pasteMarkerText(first.id, first.content)} middle [Paste #999, +20 lines] ${pasteMarkerText(second.id, second.content)} after`;
+
+		const matches = findPasteMarkers(draft);
+
+		expect(matches.map(match => match.id)).toEqual([first.id, second.id]);
+		expect(matches.map(match => draft.slice(match.start, match.end))).toEqual([
+			pasteMarkerText(first.id, first.content),
+			pasteMarkerText(second.id, second.content),
+		]);
+		expect(matches[0]?.blob.content).toBe("first paste");
+	});
+
+	it("expands only the selected occurrence and keeps other pastes folded", () => {
+		const first = storePaste("first paste");
+		const second = storePaste("second paste");
+		const draft = `${pasteMarkerText(first.id, first.content)}\n${pasteMarkerText(second.id, second.content)}`;
+		const firstStart = findPasteMarkers(draft)[0]?.start ?? -1;
+
+		expect(expandPasteMarker(draft, firstStart)).toBe(`first paste\n${pasteMarkerText(second.id, second.content)}`);
+		expect(expandPasteMarker(draft, 999)).toBe(draft);
+	});
+
+	it("expands and removes one occurrence when the same marker is referenced twice", () => {
+		const blob = storePaste("alpha\nbravo");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		const draft = `${marker}\n${marker}`;
+		const [first, second] = findPasteMarkers(draft);
+
+		expect(first).toBeDefined();
+		expect(second).toBeDefined();
+		expect(expandPasteMarker(draft, first?.start ?? -1)).toBe(`alpha\nbravo\n${marker}`);
+		expect(removePasteMarker(draft, second?.start ?? -1)).toBe(marker);
+	});
+
+	it("removes only the selected marker without consuming another paste", () => {
+		const first = storePaste("first paste");
+		const second = storePaste("second paste");
+		const firstMarker = pasteMarkerText(first.id, first.content);
+		const secondMarker = pasteMarkerText(second.id, second.content);
+		const draft = `${firstMarker}\n${secondMarker}`;
+		const firstStart = findPasteMarkers(draft)[0]?.start ?? -1;
+
+		expect(removePasteMarker(draft, firstStart)).toBe(secondMarker);
+		expect(expandPasteMarkers(secondMarker)).toBe("second paste");
+	});
+
+	it("cleans one adjacent separator when removing an inline or standalone marker", () => {
+		const blob = storePaste("alpha\nbravo");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		expect(removePasteMarker(`summary ${marker}`, "summary ".length)).toBe("summary");
+		expect(removePasteMarker(`summary ${marker} thanks`, "summary ".length)).toBe("summary thanks");
+		expect(removePasteMarker(`${marker}\nnext`, 0)).toBe("next");
+		expect(removePasteMarker(`previous\n${marker}`, "previous\n".length)).toBe("previous");
 	});
 });

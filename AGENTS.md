@@ -61,12 +61,12 @@ The GUI runs the agent as a **bundled sidecar** (`resources/omp`, a compiled `Bu
 
 ## Release Runbook
 
-Follow these steps for an authorized GUI release. A local test package needs the same source and architecture checks, but no tag, upload, or updater changes.
+Follow these steps for an authorized GUI release. Keep the previous complete release as `latest` while the candidate is built and verified. A local test package uses the matching source and architecture without creating a tag or uploading any assets.
 
-### 1. Confirm source and sync Core
+### 1. Select and verify the candidate
 
-- Start from current, clean GUI `main` and the intended fork ref. Compare each with its own `origin`; fast-forward clean tracking branches with `git pull --ff-only`. The enclosing repo may show separate GUI and wiki checkouts as untracked.
-- Check Bun against the Core `packageManager` requirement before provisioning natives. Sync upstream via `scripts/sync-upstream.sh` and verify compatibility with the merged Core. Use `UPSTREAM_TAG=vX.Y.Z` in a clean fork release checkout when intentionally targeting published Core and its matching npm addons.
+- Check status, active refs, and remotes in the GUI and Core repositories separately. Fast-forward clean tracking branches with `git pull --ff-only` where needed. Use a clean checkout or an isolated build directory and preserve unrelated changes and ignored binaries. The nested GUI and wiki checkouts can appear as untracked at the Core root.
+- Keep the verified Core pin for GUI-only releases. When the release includes an upstream update, use `scripts/sync-upstream.sh` and verify compatibility with the selected Core. Use `UPSTREAM_TAG=vX.Y.Z` when intentionally targeting a published Core release.
 
 ```bash
 bash packages/gui/scripts/sync-upstream.sh
@@ -74,17 +74,21 @@ bash packages/gui/scripts/sync-upstream.sh
 # SKIP_MERGE=1 bash packages/gui/scripts/sync-upstream.sh
 ```
 
-- Push Core changes to the fork first. Use the monorepo's oxfmt/oxlint for Core and Biome for GUI files. Generate the full Core SHA from `git rev-parse HEAD`, resolve it in the fork locally and on GitHub, and verify it is reachable from the intended remote ref. A matching short prefix or release note is insufficient.
+- Push any Core changes to the fork first. Generate the full SHA with `git rev-parse HEAD`, verify it resolves locally and on GitHub, and check that it is reachable from the intended fork ref. Record that SHA and repository in `sidecar-source.json`.
+- Set `package.json` to `X.Y.Z`, finalize the changelog, and update version notes or fixed links in both README languages where applicable. Run `bun run test`, `bun run check`, `bun run check:protocol`, and `bun run build` from the GUI repo. Run targeted Electron tests for changed interactions.
+- Check the candidate's workflow triggers before tagging. The current `release: published` handlers build and upload with `--clobber`. The candidate's workflows must leave verified assets intact when the draft goes public. Remove or guard those handlers before cutting the tag.
+- Commit in the GUI repo with `release(gui): vX.Y.Z`. Check the tag's `package.json` and `sidecar-source.json` with `git show` and compare them with the intended version and verified full Core SHA. Push GUI `main` and the tag to its `origin`, and read back the remote tag's commit. Keep pushed tags immutable.
 
-### 2. Prepare and verify the GUI tag
+### 2. Stage and build
 
-1. Set `package.json` to `X.Y.Z`, finalize the changelog, and update version notes or fixed links in both languages of README. Keep new user-facing notes under `[Unreleased]` during development and leave prior release sections intact.
-2. Set `sidecar-source.json` to `nornzach/oh-my-pi` and the verified **full** Core SHA. Use the same Core source for local builds and CI. Run `bun run test`, `bun run check`, `bun run check:protocol`, and `bun run build` from the GUI repo. Run targeted Electron tests for changed interactions.
-3. Commit in the GUI repo with `release(gui): vX.Y.Z` and tag it `vX.Y.Z`. Before pushing, read `git show vX.Y.Z:sidecar-source.json` and compare both fields with the verified fork and full build SHA. Push GUI `main` and the tag to its `origin`, then check the remote ref resolves to the expected GUI commit. Treat pushed release tags as immutable.
+- Create a draft Release for the existing tag with `gh release create vX.Y.Z --verify-tag --draft --repo nornzach/oh-my-pi-gui --notes-file <file>`. Include the changelog and full Core SHA. Dispatch `release-macos.yml`, `release-windows.yml`, and `release-linux.yml` with `gh workflow run <workflow> --repo nornzach/oh-my-pi-gui --ref vX.Y.Z -f tag=vX.Y.Z -f gui_ref=refs/tags/vX.Y.Z`. Normal releases use the tagged `sidecar-source.json`. Check the workflow revision, GUI checkout, and Core checkout in each run before accepting its artifacts.
+- Start macOS arm64, macOS x64, Windows x64, and Linux x64 jobs in parallel. Resolve both checkouts and version metadata, check the lockfiles and actual toolchain versions, and run type and generated protocol checks on the target platform before expensive native builds. Use the same recorded Bun version for candidate builds and retries, respecting the Core minimum. Preserve LF for exact generated-file comparisons on Windows.
+- Reuse verified native outputs when the native build inputs match. Compare the native source and dependency closure, build scripts and flags, Rust toolchain and target SDK or sysroot, platform, architecture, and CPU variant. Check the artifact digest and keep its source and toolchain provenance. A Core version string or addon version sentinel alone cannot establish that match. Rebuild affected outputs on a mismatch or cache miss and recompile the sidecar whenever its inputs change. For GUI-only changes, an already verified sidecar can be reused when its source, toolchain, target, and embedded assets match the candidate. Package the exact verified binary and record its digest.
+- Linux uses the explicit `linux-x64` Bazel target and requires the addon to pass the `GLIBC_2.17` symbol-version gate. Use isolated output directories and `--publish never` during installer creation.
 
-### 3. Build and verify packages
+### 3. Verify the packaged applications
 
-Build from the clean GUI tag and pinned Core checkout. Check that each sidecar matches its target and Core version; matching the version string alone does not prove the source was current. Choose the architecture explicitly, especially for an arm64 test package after new commits.
+For local Mac builds, stage the verified native inputs before building the sidecar:
 
 ```bash
 bun run build:omp          # → resources/omp     (darwin-arm64)
@@ -94,24 +98,29 @@ bun run package:mac:arm64 -- --publish never
 bun run package:mac:x64   -- --publish never
 ```
 
-- macOS: verify the DMGs (`hdiutil verify`), the mounted app seal (`codesign --verify --deep --strict`), the installed ASAR and sidecar freshness, and the sidecar architecture (`file`). The unsuffixed DMG is Intel; the `-arm64.dmg` is Apple silicon. Keep the matching ZIPs and generated blockmaps. Merge the two builds' updater entries into **one** `latest-mac.yml` containing both architectures' DMGs and ZIPs; check filename, SHA-512 and size against the files. Ad-hoc signing does not imply notarization.
-- Launch or run the sidecar smoke on a compatible host. Require `VERDICT PASS` and a zero exit status for RPC and the settings round trip. Test an installed GUI with a separate user data directory and a temporary profile; unset a leaked `ELECTRON_RUN_AS_NODE` before launching. Separate static packaging checks, runtime smoke, and full interaction E2E when reporting results.
-- Windows x64 and Linux x64 are built by [release-windows.yml](.github/workflows/release-windows.yml) and [release-linux.yml](.github/workflows/release-linux.yml). They build from the tagged GUI and pinned fork, smoke the sidecar, and attach their assets when the release is published. Windows CI also checks PE architecture, locale `.pak` files, and renderer startup. For local Windows verification use `bun run build:omp:win` and `bun run package:win -- --publish never` on a compatible host; a cross-built executable is not runtime evidence.
+- Run `scripts/smoke-sidecar.mjs` against the packaged binary on a compatible host and require a successful RPC handshake and settings round trip. Use an isolated app data directory and Agent profile for packaged GUI startup checks. Unset `ELECTRON_RUN_AS_NODE` before launching the GUI. Report native-host, Rosetta, static, runtime smoke, and full interaction results at the level actually verified.
+- On macOS, verify DMG integrity with `hdiutil verify`. For both the DMG-mounted app and the updater ZIP-extracted app, check `codesign --verify --deep --strict`, the app version, the GUI and sidecar architectures, and the packaged sidecar smoke. Signing is ad-hoc and the app is unnotarized. Use `scripts/merge-mac-feeds.ts` to produce one `latest-mac.yml` covering both architectures and to check SHA-512 and size against the payloads.
+- On Windows, check x64 PE, locale `.pak` files, renderer startup, and sidecar smoke. On Linux, smoke-test the `.deb`-extracted sidecar on Ubuntu 22.04 and retain the addon ABI check results. When changing updater behavior, test an upgrade from the previous supported release with an isolated profile and check that the updated app can start its bundled sidecar.
 
-### 4. Publish and read back
+### 4. Verify the draft and publish
 
-When a maintainer requests a GUI release, use `vX.Y.Z` from the prepared GUI version and include the changelog and full Core SHA in the Release notes. Ordinary changes do not publish a version. Publishing the verified tag's Release starts the three `release: published` workflows. Check all three runs for this exact tag and commit and check the nonempty attachments below, substituting the GUI version for `X.Y.Z`. The macOS workflow builds and smoke-tests both architectures on native runners and checks both updater feeds against the build outputs. Signing is ad-hoc, not notarized.
+Verify the following files are uploaded and nonempty in the same draft. Upload payloads and blockmaps before publishing their updater metadata.
 
 | Platform | Release assets |
 |---|---|
 | [macOS](.github/workflows/release-macos.yml) | `omp-X.Y.Z-arm64.dmg`, `omp-X.Y.Z-arm64-mac.zip`, `omp-X.Y.Z.dmg`, `omp-X.Y.Z-mac.zip`, their four `.blockmap` files, and `latest-mac.yml` |
 | [Windows](.github/workflows/release-windows.yml) | `omp-X.Y.Z-setup.exe`, `omp-X.Y.Z-setup.exe.blockmap`, `omp-X.Y.Z-portable.exe`, and `latest.yml` |
-| [Linux](.github/workflows/release-linux.yml) | `omp-X.Y.Z.AppImage`, `omp_X.Y.Z_amd64.deb`, and `latest-linux.yml`; also upload a blockmap if generated |
+| [Linux](.github/workflows/release-linux.yml) | `omp-X.Y.Z.AppImage`, `omp_X.Y.Z_amd64.deb`, `omp-X.Y.Z-x86_64.rpm`, and `latest-linux.yml`. Include any separately generated blockmap. |
 
-- Query the release asset list using `gh release view vX.Y.Z --repo nornzach/oh-my-pi-gui --json assets`. Read back the three updater feeds; confirm the version, filenames, sizes and hashes against the referenced release files. During an upload with no terminal output, check GitHub for progress before restarting it.
-- Fork drills publish to the triggering GUI repository only. To use a different Core fork, set the repository Actions variable `OMP_CORE_REPO` and commit its matching `sidecar-source.json`. The default source remains `nornzach/oh-my-pi`.
-- If an authorized backfill needs a corrected pin, leave the tag unchanged. Correct the pin on GUI `main` and dispatch the affected workflow from `main` with `tag=vX.Y.Z`, `gui_ref=vX.Y.Z` and `monorepo_sha=<verified full SHA>`. An ordinary rerun still uses the original tag's pin. Verify the rerun and the new assets and updater metadata again.
-- `site/` reads versions and download links from GitHub; a normal release needs no site edit. For follow-up comments, inspect existing replies, link the shipped version and say what the reporter should retest. The enclosing `AGENTS.md` requires approval for the exact target and text before posting; posting a reply does not authorize closing the issue.
+- Query the assets through the authenticated release API. Match the required filenames and compare uploaded SHA-256 digests and sizes with the verified build outputs. Read back `latest-mac.yml`, `latest.yml`, and `latest-linux.yml`. Verify each version, payload name, size, and SHA-512, including each feed's primary path and hash. Derive the expected set from the target list and generated artifacts.
+- Publish the verified draft with `gh release edit vX.Y.Z --draft=false --latest --repo nornzach/oh-my-pi-gui`. Read back `/releases/latest`, check public download links and updater feeds for that exact tag, and report the verified targets. The site reads these links from GitHub. Update other docs and post issue replies only when requested, following the enclosing GitHub rules.
+
+### 5. Recover a failed build or release
+
+- Keep the draft private on any failed gate. Read the failed job step and log before retrying. Retry only the failed target or step when inputs match, preserve passing artifacts, and resume failed transfers where possible. Check the asset state and digest before retrying a quiet upload.
+- Fix source or pin errors in a new candidate commit. An existing pushed tag stays immutable. For an already published tag, prefer a new version when shipped behavior changes. For an authorized asset backfill with a corrected pin, dispatch the fixed workflow with `tag=vX.Y.Z`, `gui_ref=refs/tags/vX.Y.Z`, and `monorepo_sha=<verified full SHA>`. Record the actual build inputs and reason in the release notes. A plain rerun still uses the old pin. Reverify the affected artifacts and the combined feeds.
+- When public packages are confirmed broken, restore the previous verified release as `latest` while preparing the fix and verify the actual public URLs and update behavior. Users already on a bad version may need a newer fixed release or manual reinstall. Never silently replace payload bytes under an existing version without updating and verifying the matching hashes and blockmaps.
+- Fork drills publish only to the triggering GUI repository. To use a different Core fork, set `OMP_CORE_REPO` and commit its matching `sidecar-source.json`.
 
 ## Local Verification
 

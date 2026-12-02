@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentMessage, RpcCommand, RpcResponse } from "../../shared/rpc-types";
+import { clearPastes, expandPasteMarkers, pasteMarkerText, storePaste } from "../lib/paste-blobs";
 import { type ComposerStore, useComposerStore } from "./composer";
 import { type MessagesStore, useMessagesStore } from "./messages";
 import type { SessionStore } from "./session";
@@ -9,7 +10,7 @@ import {
 	setFocusedSessionRuntime,
 	withSessionRuntime,
 } from "./session-runtime-context";
-import { createTabRuntime, replaceTabRuntime } from "./tab-runtime";
+import { createTabRuntime, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
 import { pushTabExtensionUiRequest } from "./tabs";
 import type { ToolsStore } from "./tools";
 
@@ -35,6 +36,7 @@ afterEach(() => {
 	deleteSessionRuntime("tab-a");
 	deleteSessionRuntime("tab-b");
 	setFocusedSessionRuntime(null);
+	clearPastes();
 });
 
 function toolMessages(path: string, result: string): AgentMessage[] {
@@ -132,6 +134,63 @@ describe("tab session runtimes", () => {
 			dispatch.unstubAllGlobals();
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("paste lifecycle", () => {
+	it("drops a closed tab's paste blobs when no other runtime references them", () => {
+		createTabRuntime("tab-a");
+		const composer = sessionRuntimeStore<ComposerStore>("tab-a", "composer")!;
+		const blob = storePaste("alpha\nbravo");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		composer.getState().setDraft(marker);
+
+		releaseTabPastes("tab-a");
+
+		expect(expandPasteMarkers(marker)).toBe(marker);
+	});
+
+	it("keeps a paste blob until every referencing runtime releases it", () => {
+		createTabRuntime("tab-a");
+		createTabRuntime("tab-b");
+		const composerA = sessionRuntimeStore<ComposerStore>("tab-a", "composer")!;
+		const composerB = sessionRuntimeStore<ComposerStore>("tab-b", "composer")!;
+		const blob = storePaste("shared paste");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		composerA.getState().setDraft(marker);
+		composerB.getState().setDraft(marker);
+
+		releaseTabPastes("tab-a");
+		deleteSessionRuntime("tab-a");
+		expect(expandPasteMarkers(marker)).toBe("shared paste");
+		releaseTabPastes("tab-b");
+		expect(expandPasteMarkers(marker)).toBe(marker);
+	});
+
+	it("drops blobs whose markers were manually removed from every draft", () => {
+		createTabRuntime("tab-a");
+		const composer = sessionRuntimeStore<ComposerStore>("tab-a", "composer")!;
+		const blob = storePaste("manually removed");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		composer.getState().setDraft(marker);
+		composer.getState().setDraft("marker removed");
+
+		releaseTabPastes("tab-a");
+
+		expect(expandPasteMarkers(marker)).toBe(marker);
+	});
+
+	it("preserves paste blobs when a recovering runtime keeps its composer", () => {
+		const runtime = createTabRuntime("tab-a");
+		runtime.recovering = true;
+		const composer = sessionRuntimeStore<ComposerStore>("tab-a", "composer")!;
+		const blob = storePaste("recoverable paste");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		composer.getState().setDraft(marker);
+
+		replaceTabRuntime("tab-a");
+
+		expect(expandPasteMarkers(marker)).toBe("recoverable paste");
 	});
 });
 

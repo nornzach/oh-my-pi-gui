@@ -1371,4 +1371,64 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"Сжимать при первом решении, как только промпт достигнет порога сжатия",
 	"Refresh while the refresh spend stays within the cheaper buy-out, then compact large prompts or let the entry expire":
 		"Обновлять, пока расходы ниже повторной записи, затем сжимать большие промпты или дать записи истечь",
+	Inline: "Встроенный",
+	"Draw below the shell prompt; settled output goes into terminal scrollback":
+		"Отрисовка под приглашением оболочки; готовый вывод попадает в буфер прокрутки терминала",
+	Fullscreen: "Полный экран",
+	"Alternate screen, composer pinned to the bottom, transcript scrolled in omp":
+		"Альтернативный экран, поле ввода закреплено внизу, история диалога прокручивается внутри omp",
+	Centered: "По центру",
+	"Three-dot ⠙⠸⢰⣠ snake around the full cell, centered on the title (default)":
+		"Змейка из трёх точек ⠙⠸⢰⣠ по всей ячейке, по центру заголовка (по умолчанию)",
+	"Classic ⠋⠙⠹ sweep, sitting high beside the title":
+		"Классическая анимация ⠋⠙⠹, расположенная сверху рядом с заголовком",
+	"Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro":
+		"Индикаторы загрузки раз в 250 мс, без переливания, мигания/затухания, заставки настройки и финальной анимации",
+	"Static spinners and title, no shimmer, no blink/fade, no setup splash or outro":
+		"Статичные индикаторы и заголовок, без переливания, мигания/затухания, заставки настройки и финальной анимации",
+	Aube: "Aube",
+	Bubbie: "Bubbie",
+	Haetsal: "Haetsal",
+	Hanul: "Hanul",
+	Himari: "Himari",
+	Leher: "Leher",
+	Marin: "Marin",
+	Miko: "Miko",
+	Neer: "Neer",
+	Porto: "Porto",
+	Rindo: "Rindo",
+	Rio: "Rio",
+	Rivage: "Rivage",
+	Selva: "Selva",
+	Sonna: "Sonna",
+	Tinta: "Tinta",
+	Viola: "Viola",
+	"Window less its reserve, at most 690K tokens": "Окно контекста за вычетом резерва, не более 690K токенов",
+	"Square cells in black ink; each line repeats on a pale highlight band.":
+		"Квадратные ячейки чёрными чернилами; каждая строка повторяется на светлой полосе выделения.",
+	"Square cells, single-printed lines, black ink.": "Квадратные ячейки, однократная печать строк, чёрные чернила.",
+	"Square cells with sentence-hue ink.": "Квадратные ячейки с цветами по предложениям.",
+	"Dense 6x6 cells fit more characters per frame, in black ink.":
+		"Плотные ячейки 6×6 вмещают больше символов на кадр, чёрные чернила.",
+	"Original 5x8 grid on the 2576px frame, black ink.": "Исходная сетка 5×8 на кадре 2576px, чёрные чернила.",
+	"6x12 cells, black ink, function words dimmed gray.":
+		"Ячейки 6×12, чёрные чернила, служебные слова приглушены серым.",
+	"8x13 cells, black ink.": "Ячейки 8×13, чёрные чернила.",
+	"8x16, black": "8×16, чёрный",
+	"8x16 cells with extra line spacing, black ink.":
+		"Ячейки 8×16 с увеличенным межстрочным интервалом, чёрные чернила.",
+	"8x22 with extra leading, black": "8×22 с увеличенным интерлиньяжем, чёрный",
+	"8x22 cells with extra line spacing so rows don't crowd. Default for OpenAI/Google.":
+		"Ячейки 8×22 с увеличенным межстрочным интервалом, чтобы строки не сливались. По умолчанию для OpenAI/Google.",
+	"11x16 with extra tracking, black": "11×16 с увеличенным трекингом, чёрный",
+	"11x16 cells with extra spacing between characters. Default for Anthropic.":
+		"Ячейки 11×16 с увеличенным интервалом между символами. По умолчанию для Anthropic.",
+	"CJK 16x22, black": "CJK 16×22, чёрный",
+	"16px-wide cells with extra row spacing. Each wide character uses one cell.":
+		"Ячейки шириной 16px с увеличенным межстрочным интервалом. Каждый широкий символ занимает одну ячейку.",
+	"Two word-wrapped columns of 8x16 cells, black ink.": "Две колонки с переносом слов из ячеек 8×16, чёрные чернила.",
+	"Online (memory role)": "Онлайн (роль memory)",
+	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
+		"Использовать онлайн-модель (роль MEMORY из /models, иначе TINY, иначе @smol)",
+	"Disable the act helpers": "Отключить помощники act",
 };

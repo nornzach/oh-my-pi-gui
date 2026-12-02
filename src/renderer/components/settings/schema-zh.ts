@@ -448,7 +448,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"statusLine.showHookStatus": { label: "显示钩子状态", description: "在状态栏下方显示钩子状态消息" },
 	"terminal.showImages": { label: "显示内联图片", description: "在终端中内联渲染图片" },
-	"images.autoResize": { label: "自动缩放图片", description: "将大图缩放至最大 2000x2000，以获得更好的模型兼容性" },
+	"images.noAutoResize": {
+		label: "保留原始图片尺寸",
+		description:
+			"不再为了模型兼容性将大图缩放到最大 1568px：附加图片和 @file 图片会保留原始尺寸，但服务商可能会拒收。来自扩展 before_agent_start 载荷和自定义消息的图片无论如何仍会受尺寸上限限制。扩展上下文钩子添加的图片不会被缩放，但如果模型无法解码 WebP，开启此项后会按原始尺寸重新编码。",
+	},
 	"images.blockImages": { label: "屏蔽图片", description: "阻止图片发送给 LLM 提供商" },
 	"terminal.showProgress": {
 		label: "原生运行进度",
@@ -2325,5 +2329,58 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "输入框预测",
 		description:
 			"回合完成后，让当前模型预测你的下一条消息，并以浅色文字显示在空输入框中；按 Tab 填入但不发送。额外用量：每个完成的回合会针对整个对话多发一次计费请求（计入 /stats）",
+	},
+	"composer.providerIcon": {
+		label: "提供商图标",
+		description:
+			"在原生输入框栏中，在模型名称前显示对应提供商的图标：优先使用 /model 中心中设置的图标（models.yml 中的 `providerIcons`），否则使用 Tern 内置的对应徽标。",
+	},
+	"tui.screen": {
+		label: "屏幕模式",
+		description:
+			"会话在普通终端中的绘制方式（Tern 会自行绘制）：内联模式将对话记录保留在终端滚动历史中；全屏模式使用备用屏幕，输入框固定在底部，对话记录在 omp 内滚动（PgUp/PgDn、Ctrl+Home/Ctrl+End、鼠标滚轮），退出时会写入终端，除非关闭“全屏退出时输出记录”。拖动可选择文本；双击选词，三击选行。按住 ⇧ 拖动（iTerm2 中为 Option+拖动）可绕过 omp 选择。",
+	},
+	"tui.copyOnSelect": {
+		label: "全屏选中即复制",
+		description: "在全屏模式下松开鼠标时自动复制选中的文本（默认开启）。",
+	},
+	"tui.wheelLines": {
+		label: "全屏滚轮滚动行数",
+		description: "全屏模式下每次滚轮事件滚动的行数；设为 0 则跟随手势速度。",
+	},
+	"tui.fullscreenMouse": {
+		label: "全屏鼠标支持",
+		description: "使用鼠标进行对话记录选择、滚动条拖动和滚轮滚动。关闭后交由终端处理文本选择，请改用键盘滚动。",
+	},
+	"tui.exitTranscript": {
+		label: "全屏退出时输出记录",
+		description: "退出全屏时将对话记录写入普通屏幕。关闭后会恢复原始屏幕而不追加记录。",
+	},
+	"tui.scrollbar": {
+		label: "全屏滚动条",
+		description: "内容超出视口时在全屏模式下显示滚动条（默认开启）。",
+	},
+	"tui.codeFrame": {
+		label: "代码块边框",
+		description:
+			"用带有语言标识的顶部虚线和底部空白虚线来框住代码块，代替字面上的 ``` 行（包括缩进代码块）。选择代码行会复制相同文本；选择整个代码块时会复制细虚线而非 ``` 围栏。仅适用于普通终端，原生视图会忽略此项。",
+	},
+	"providers.openaiExternalWebAccess": {
+		label: "OpenAI 实时网页搜索",
+		description: "允许 OpenAI API 网页搜索抓取实时网页。关闭后仅搜索 OpenAI 的缓存索引；医疗模型仅搜索其临床索引。",
+	},
+	"toolInterceptor.enabled": {
+		label: "工具拦截器",
+		description: "在请求用户审批之前，拦截匹配拦截规则或评判问题的工具调用。",
+	},
+	"act.enabled": {
+		label: "Act（评判模型选点操作）",
+		description:
+			"在浏览器操作中启用 tab.act/tab.expect，在桌面控制中启用 win.act/win.expect：由 judge 模型角色根据意图选择目标元素或检查屏幕。设为自动时，当首个可用的评判模型为原生模型时启用。",
+	},
+	"ssh.multiplexing": {
+		label: "SSH 多路复用",
+		description:
+			"针对每台主机共享一条 OpenSSH ControlMaster 连接用于 ssh:// 读取、写入和探测。关闭后不再传递 ControlMaster/ControlPath/ControlPersist 参数，使 ssh_config（或 ssh 包装脚本）原样生效，每次调用都会建立独立连接。",
 	},
 };

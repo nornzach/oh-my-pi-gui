@@ -125,6 +125,7 @@ export interface AgentTranscriptState {
 	loaded: boolean;
 	error: string | null;
 	retry: () => void;
+	refresh: () => void;
 }
 
 /**
@@ -143,13 +144,18 @@ export function useAgentTranscript(
 	const workingRef = useRef(working);
 	workingRef.current = working;
 	const inFlight = useRef(false);
+	const pendingRefresh = useRef(false);
 	const generation = useRef(0);
 	const [loaded, setLoaded] = useState(() => storeOf<SessionStore>(runtime, "session").getState().status === "ready");
 	const [error, setError] = useState<string | null>(null);
 
 	const read = useCallback(
 		async (fromByte: number) => {
-			if (!agentId || inFlight.current) return;
+			if (!agentId) return;
+			if (inFlight.current) {
+				pendingRefresh.current = true;
+				return;
+			}
 			inFlight.current = true;
 			const version = generation.current;
 			try {
@@ -183,7 +189,13 @@ export function useAgentTranscript(
 			} catch (cause) {
 				if (version === generation.current) setError(describeError(cause));
 			} finally {
-				if (version === generation.current) inFlight.current = false;
+				if (version === generation.current) {
+					inFlight.current = false;
+					if (pendingRefresh.current) {
+						pendingRefresh.current = false;
+						void read(readCursors.get(runtime) ?? 0);
+					}
+				}
 			}
 		},
 		[agentId, runtime, sessionFile],
@@ -194,10 +206,12 @@ export function useAgentTranscript(
 	useEffect(() => {
 		generation.current++;
 		inFlight.current = false;
+		pendingRefresh.current = false;
 		void read(readCursors.get(runtime) ?? 0);
 		return () => {
 			generation.current++;
 			inFlight.current = false;
+			pendingRefresh.current = false;
 		};
 	}, [read, runtime]);
 
@@ -235,5 +249,8 @@ export function useAgentTranscript(
 		readCursors.delete(runtime);
 		void read(0);
 	}, [read, runtime]);
-	return { loaded, error, retry };
+	const refresh = useCallback(() => {
+		void read(readCursors.get(runtime) ?? 0);
+	}, [read, runtime]);
+	return { loaded, error, retry, refresh };
 }

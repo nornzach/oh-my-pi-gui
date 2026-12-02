@@ -347,6 +347,12 @@ function isBareError(message: AgentMessage): boolean {
 	);
 }
 
+const SILENT_ABORT_FLAG = 0x0200_0000;
+
+export function isSilentAbort(message: AgentMessage): boolean {
+	return ((message.errorId ?? 0) & SILENT_ABORT_FLAG) !== 0 || message.errorMessage === "__omp.silent_abort__";
+}
+
 /**
  * Keep zero-height/non-display messages out of the virtualizer. Estimating an
  * invisible toolResult row at 128px was the remaining source of blank bands
@@ -367,7 +373,13 @@ export function isVisibleTranscriptMessage(message: AgentMessage, hideTodoCalls 
 	) {
 		return true;
 	}
-	if (message.errorMessage || message.steering) return true;
+	const silentAbort = isSilentAbort(message);
+	if (!silentAbort) {
+		if (message.errorMessage || message.steering) return true;
+		if (message.role === "assistant" && message.stopReason === "aborted") return true;
+	} else if (message.steering) {
+		return true;
+	}
 	return messageContent(message).some(block => {
 		switch (block.type) {
 			case "text":

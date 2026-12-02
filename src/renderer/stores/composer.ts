@@ -32,8 +32,10 @@ export interface ComposerStore {
 	draft: string;
 	sending: boolean;
 	submissionUncertain: boolean;
+	readOnly: boolean;
 	setSending: (value: boolean) => void;
 	setSubmissionUncertain: (value: boolean) => void;
+	setReadOnly: (value: boolean) => void;
 	images: ComposerImage[];
 	files: ComposerFile[];
 	/** Replace the draft, or compute the next value from the current one
@@ -60,14 +62,19 @@ export const createComposerStore = () =>
 		draft: "",
 		sending: false,
 		submissionUncertain: false,
+		readOnly: false,
 		setSending: sending => set({ sending }),
 		setSubmissionUncertain: submissionUncertain => set({ submissionUncertain }),
+		setReadOnly: readOnly => set({ readOnly }),
 		images: [],
 		files: [],
-		setDraft: next => set(state => ({ draft: typeof next === "function" ? next(state.draft) : next })),
-		setImages: next => set(state => ({ images: typeof next === "function" ? next(state.images) : next })),
-		addFiles: files => set(state => ({ files: mergeComposerFiles(state.files, files) })),
-		removeFile: key => set(state => ({ files: state.files.filter(file => composerFileKey(file) !== key) })),
+		setDraft: next =>
+			set(state => (state.readOnly ? state : { draft: typeof next === "function" ? next(state.draft) : next })),
+		setImages: next =>
+			set(state => (state.readOnly ? state : { images: typeof next === "function" ? next(state.images) : next })),
+		addFiles: files => set(state => (state.readOnly ? state : { files: mergeComposerFiles(state.files, files) })),
+		removeFile: key =>
+			set(state => (state.readOnly ? state : { files: state.files.filter(file => composerFileKey(file) !== key) })),
 		predictions: [],
 		predictionShown: false,
 		setPredictions: choices => set({ predictions: choices, predictionShown: false }),

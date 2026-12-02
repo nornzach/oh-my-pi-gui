@@ -919,6 +919,24 @@ describe("tabs store close", () => {
 		expect(state.bundles.has("t1")).toBe(false);
 	});
 
+	it("closing the active tab in a folder activates its right neighbor", async () => {
+		seedTabs("t1");
+		const savedFolders = useSessionFolders.getState();
+		try {
+			useSessionFolders.setState({
+				active: "work",
+				folders: [{ id: "work", name: "Work", parentId: "default", sessions: ["tab:t0", "tab:t1", "tab:t2"] }],
+				views: { work: { order: ["tab:t0", "tab:t1", "tab:t2"], focused: "tab:t1" } },
+			});
+
+			await useTabsStore.getState().closeTab("t1");
+
+			expect(useTabsStore.getState().activeTabId).toBe("t2");
+		} finally {
+			useSessionFolders.setState(savedFolders);
+		}
+	});
+
 	it("closing the last tab in the strip activates its left neighbor", async () => {
 		seedTabs("t2");
 

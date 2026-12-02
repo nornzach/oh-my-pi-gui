@@ -38,16 +38,17 @@ import {
 	Rows2,
 	Search,
 	Settings,
-	Sparkles,
 	Square,
 	SquareCheck,
 	SquarePen,
 	SquareTerminal,
 	TextSearch,
 	Trash2,
+	Wrench,
 	X,
 } from "lucide-react";
 import {
+	type ComponentType,
 	Fragment,
 	type DragEvent as ReactDragEvent,
 	type MouseEvent as ReactMouseEvent,
@@ -70,6 +71,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { compileKeymap, KEYMAP_ACTIONS, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
+import { shortModelId } from "../../lib/session-search";
 import { sessionDisplayTitle } from "../../lib/session-title";
 import {
 	buildSessionTree,
@@ -99,6 +101,7 @@ import {
 	transcriptKey,
 	useSidebarAgentTranscripts,
 } from "../agents/SidebarAgents";
+import { BotBrandLogo } from "../bots/avatar/BotBrandLogo";
 import { Button } from "../common";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { anchorFromEvent, ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
@@ -1136,6 +1139,14 @@ export function Sidebar() {
 						title={title}
 					/>
 				)}
+				{!renaming && session.model && (
+					<span
+						className="omp-session-model-badge ml-1.5 max-w-[84px] shrink-0"
+						title={t("sidebar.lastModel", { model: session.model })}
+					>
+						{shortModelId(session.model)}
+					</span>
+				)}
 				{disclosure && !disclosure.expanded && !renaming && (
 					<button
 						type="button"
@@ -1266,7 +1277,7 @@ export function Sidebar() {
 	interface NavigationItem {
 		id: string;
 		page?: WorkspacePageId;
-		icon: LucideIcon;
+		icon: LucideIcon | ComponentType<{ className?: string; size?: number; strokeWidth?: number }>;
 		label: string;
 		title?: string;
 		shortcut?: string;
@@ -1303,6 +1314,13 @@ export function Sidebar() {
 			label: t("titlebar.agentHub"),
 			shortcut: actionChords.get("agents.hub")?.[0],
 			onClick: () => useUiStore.getState().openAgentHub(),
+		},
+		{
+			id: "bots",
+			icon: BotBrandLogo,
+			label: t("bots.title"),
+			title: t("bots.subtitle"),
+			onClick: () => useUiStore.getState().openBots(),
 		},
 		{
 			id: "memory",
@@ -1347,10 +1365,11 @@ export function Sidebar() {
 		},
 		{
 			id: "capabilities",
-			icon: Sparkles,
-			label: t("sidebar.navigation.capabilities"),
-			title: t("settings.capabilities.description"),
-			onClick: () => useUiStore.getState().openSettings("capabilities"),
+			page: "toolsOpen",
+			icon: Wrench,
+			label: t("toolsHub.title"),
+			title: t("toolsHub.subtitle"),
+			onClick: () => useUiStore.getState().openTools(),
 		},
 		{
 			id: "providers",

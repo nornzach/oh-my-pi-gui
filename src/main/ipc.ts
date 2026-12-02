@@ -4,7 +4,19 @@
 import { type Dirent, existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, net, protocol, shell } from "electron";
+import {
+	app,
+	BrowserWindow,
+	clipboard,
+	dialog,
+	ipcMain,
+	Menu,
+	Notification,
+	net,
+	protocol,
+	safeStorage,
+	shell,
+} from "electron";
 import Store from "electron-store";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
@@ -71,6 +83,7 @@ import type { RpcCommand, RpcSessionState } from "../shared/rpc-types";
 import { isSessionOutputPath } from "../shared/session-output";
 import { requestQuit } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
+import { BotHostCredentialStore, type CredentialSchema } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
 import type { ConversationIndex } from "./conversation-index";
 import { type CustomThemesWatcher, deleteCustomTheme, readCustomThemes, saveCustomTheme } from "./custom-themes";
@@ -81,6 +94,9 @@ import { setWindowFileDrafts } from "./file-draft-guard";
 import { readImageFile } from "./fs-image";
 import { VIDEO_SCHEME, VideoFiles } from "./fs-video";
 import { mainT } from "./i18n";
+import type { LocalDockerManager } from "./local-bot/docker-manager";
+import type { LocalBotRuntime } from "./local-bot/runtime";
+import type { SshBotDeployer } from "./local-bot/ssh-deployer";
 import type { LogWatcher } from "./log-watcher";
 import type { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
@@ -131,6 +147,9 @@ export interface IpcDeps {
 	initialCwd: () => string;
 	/** Scheduled tasks: owns `schedule_task` calls and hides run sessions from the sidebar. */
 	schedulerHost: SchedulerHost | null;
+	localBots?: LocalBotRuntime | null;
+	localDocker?: LocalDockerManager | null;
+	remoteDeployer?: SshBotDeployer | null;
 }
 
 /**
@@ -454,6 +473,120 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	const { sidecarPool, sessionIndex, statsClient, logWatcher, memoryWatcher, customThemesWatcher, windowManager } =
 		deps;
 	const prefsStore = new Store<PrefsSchema>({ name: "prefs" });
+	const botHostCredentials = new BotHostCredentialStore(
+		new Store<CredentialSchema>({ name: "bot-host-credentials" }),
+		safeStorage,
+	);
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, () => botHostCredentials.read());
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, (_event, credential: unknown) => {
+		if (
+			typeof credential !== "object" ||
+			credential === null ||
+			!("baseUrl" in credential) ||
+			typeof credential.baseUrl !== "string" ||
+			!("token" in credential) ||
+			typeof credential.token !== "string" ||
+			!credential.token
+		) {
+			throw new Error("Invalid Bot Host credential.");
+		}
+		botHostCredentials.write({ baseUrl: credential.baseUrl, token: credential.token });
+	});
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR, () => botHostCredentials.clear());
+
+	const requireLocalBots = (): LocalBotRuntime => {
+		if (!deps.localBots) throw new Error("Local bot runtime is unavailable.");
+		return deps.localBots;
+	};
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP, () => requireLocalBots().getBootstrap());
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, (_event, input) => requireLocalBots().createBot(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, (_event, botId: string, patch) =>
+		requireLocalBots().updateBot(botId, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, (_event, botId: string) => requireLocalBots().deleteBot(botId));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, (_event, botId: string, content: string) =>
+		requireLocalBots().sendMessage(botId, content),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, (_event, botId: string) =>
+		requireLocalBots().listMessages(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, (_event, botId: string) =>
+		requireLocalBots().resetSession(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, (_event, input) => requireLocalBots().createRoutine(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, (_event, routineId: string) =>
+		requireLocalBots().deleteRoutine(routineId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, (_event, routineId: string) =>
+		requireLocalBots().toggleRoutine(routineId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, (_event, routineId: string) =>
+		requireLocalBots().runManualRoutine(routineId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, (_event, proposalId: string, approved: boolean) =>
+		requireLocalBots().resolveRoutineProposal(proposalId, approved),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, (_event, runId: string) => requireLocalBots().cancelRun(runId));
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL,
+		(_event, approvalId: string, approved: boolean, choice?: string) =>
+			requireLocalBots().resolveApproval(approvalId, approved, choice),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, (_event, botId: string) => requireLocalBots().takeover(botId));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RELEASE, (_event, botId: string) => requireLocalBots().release(botId));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, (_event, botId: string, relPath?: string) =>
+		requireLocalBots().listFiles(botId, relPath),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, (_event, botId: string, relPath: string) =>
+		requireLocalBots().readFile(botId, relPath),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, (_event, botId: string, relPath: string, content: string) =>
+		requireLocalBots().writeFile(botId, relPath, content),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, (_event, botId: string, command: string) =>
+		requireLocalBots().runTerminal(botId, command),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, (_event, input) => requireLocalBots().createGroup(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, (_event, groupId: string, patch) =>
+		requireLocalBots().updateGroup(groupId, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, (_event, groupId: string) =>
+		requireLocalBots().deleteGroup(groupId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, (_event, groupId: string, content: string) =>
+		requireLocalBots().sendGroupMessage(groupId, content),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, (_event, groupId: string) =>
+		requireLocalBots().listGroupMessages(groupId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, () =>
+		deps.localDocker
+			? deps.localDocker.getStatus()
+			: {
+					available: false,
+					running: false,
+					runtime: null,
+					hostUrl: null,
+					pairingCode: null,
+					imageReady: false,
+					error: "Docker manager unavailable.",
+				},
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_START, () => {
+		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
+		return deps.localDocker.start();
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STOP, () => {
+		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
+		return deps.localDocker.stop();
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, (_event, request) => {
+		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
+		return deps.remoteDeployer.deploy(request);
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL, () => {
+		deps.remoteDeployer?.cancel();
+	});
 
 	// Drop a closed window's tray/progress snapshot so the aggregate reflects
 	// only live windows (and re-render the tray with the new aggregate).

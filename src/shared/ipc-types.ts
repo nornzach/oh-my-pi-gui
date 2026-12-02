@@ -3,6 +3,29 @@
  * Type-safe contract for the contextBridge API.
  */
 
+import type {
+	BotApproval,
+	BotBootstrapSnapshot,
+	BotComputer,
+	BotEvent,
+	BotFileEntry,
+	BotGroup,
+	BotGroupMessage,
+	BotMessage,
+	BotProfile,
+	BotRoutine,
+	BotRoutineProposal,
+	BotRun,
+	CreateBotInput,
+	CreateGroupInput,
+	CreateRoutineInput,
+	LocalDockerStatus,
+	RemoteDeployProgress,
+	RemoteDeployRequest,
+	RemoteDeployResult,
+	UpdateBotInput,
+	UpdateGroupInput,
+} from "./bot-protocol";
 import type { KeyEventLike } from "./chord";
 import type { DocumentPreviewResult } from "./document-preview";
 import type { Language } from "./languages";
@@ -146,6 +169,10 @@ export const IPC_EVENTS = {
 	BROWSER_STATE: "browser:state",
 	/** A key the focused built-in browser page handed to the app (IpcBrowserKeyPayload). */
 	BROWSER_KEY: "browser:key",
+	/** Local zero-Docker bot runtime live event stream. */
+	BOT_EVENT: "bots:event",
+	/** Live SSH remote Bot Host deployment progress updates. */
+	BOT_DEPLOY_PROGRESS: "bots:deploy-progress",
 } as const;
 
 // ============================================================================
@@ -326,6 +353,43 @@ export const IPC_COMMANDS = {
 	BROWSER_CAPTURE: "browser:capture",
 	/** The app keymap's chords, so a focused page hands them to the app instead of keeping them. */
 	BROWSER_SET_SHORTCUTS: "browser:set-shortcuts",
+	/** Read the securely stored remote Bot Host credential. */
+	BOT_HOST_CREDENTIAL_GET: "bot-host:credential-get",
+	/** Persist the remote Bot Host credential with OS-backed encryption. */
+	BOT_HOST_CREDENTIAL_SET: "bot-host:credential-set",
+	/** Remove the remote Bot Host credential from secure storage. */
+	BOT_HOST_CREDENTIAL_CLEAR: "bot-host:credential-clear",
+	/** Local bot runtime IPC endpoints. */
+	BOTS_LOCAL_BOOTSTRAP: "bots:local-bootstrap",
+	BOTS_LOCAL_CREATE_BOT: "bots:local-create-bot",
+	BOTS_LOCAL_UPDATE_BOT: "bots:local-update-bot",
+	BOTS_LOCAL_DELETE_BOT: "bots:local-delete-bot",
+	BOTS_LOCAL_SEND_MESSAGE: "bots:local-send-message",
+	BOTS_LOCAL_LOAD_MESSAGES: "bots:local-load-messages",
+	BOTS_LOCAL_RESET_SESSION: "bots:local-reset-session",
+	BOTS_LOCAL_CREATE_ROUTINE: "bots:local-create-routine",
+	BOTS_LOCAL_DELETE_ROUTINE: "bots:local-delete-routine",
+	BOTS_LOCAL_TOGGLE_ROUTINE: "bots:local-toggle-routine",
+	BOTS_LOCAL_RUN_ROUTINE: "bots:local-run-routine",
+	BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL: "bots:local-resolve-routine-proposal",
+	BOTS_LOCAL_CANCEL_RUN: "bots:local-cancel-run",
+	BOTS_LOCAL_RESOLVE_APPROVAL: "bots:local-resolve-approval",
+	BOTS_LOCAL_TAKEOVER: "bots:local-takeover",
+	BOTS_LOCAL_RELEASE: "bots:local-release",
+	BOTS_LOCAL_LIST_FILES: "bots:local-list-files",
+	BOTS_LOCAL_READ_FILE: "bots:local-read-file",
+	BOTS_LOCAL_WRITE_FILE: "bots:local-write-file",
+	BOTS_LOCAL_RUN_TERMINAL: "bots:local-run-terminal",
+	BOTS_LOCAL_CREATE_GROUP: "bots:local-create-group",
+	BOTS_LOCAL_UPDATE_GROUP: "bots:local-update-group",
+	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
+	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
+	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
+	BOTS_DOCKER_STATUS: "bots:docker-status",
+	BOTS_DOCKER_START: "bots:docker-start",
+	BOTS_DOCKER_STOP: "bots:docker-stop",
+	BOTS_REMOTE_DEPLOY: "bots:remote-deploy",
+	BOTS_REMOTE_DEPLOY_CANCEL: "bots:remote-deploy-cancel",
 } as const;
 
 export type RuntimeErrorSource =
@@ -362,6 +426,14 @@ export interface RuntimeErrorReport {
 
 export type UpdateInstallMode = "automatic" | "manual";
 
+export type UpdateErrorCode =
+	| "no-result"
+	| "download-failed"
+	| "hash-mismatch"
+	| "installer-missing"
+	| "open-installer-failed"
+	| "unsupported-architecture";
+
 export type UpdateStatus =
 	| { state: "idle" }
 	| { state: "checking" }
@@ -377,7 +449,7 @@ export type UpdateStatus =
 	  }
 	| { state: "downloaded"; version: string; mode: UpdateInstallMode }
 	| { state: "not-available"; version: string }
-	| { state: "error"; message: string; showInBanner?: boolean };
+	| { state: "error"; message: string; code?: UpdateErrorCode; showInBanner?: boolean };
 
 export type MenuAction =
 	/** Edit → Find / Find Next / Find Previous with no browser page focused: the window picks what to search. */
@@ -1288,6 +1360,8 @@ export interface SessionInfo {
 	continuationOf?: string;
 	/** A subagent's transcript, found in a session's artifact directory. */
 	subagent?: boolean;
+	/** Last-used `provider/model` from the session's final assistant reply, when available. */
+	model?: string;
 	firstMessage: string;
 }
 
@@ -1317,9 +1391,54 @@ export interface CaptionColors {
 	symbolColor: string;
 }
 
+export interface BotHostCredential {
+	baseUrl: string;
+	token: string;
+}
+
 export interface OmpApi {
 	/** `process.platform`: which window controls sit over the header. */
 	platform: string;
+	botHost: {
+		/** OS-backed credential storage; never persisted in renderer localStorage. */
+		getCredential(): Promise<BotHostCredential | null>;
+		setCredential(credential: BotHostCredential): Promise<void>;
+		clearCredential(): Promise<void>;
+	};
+	bots?: {
+		bootstrap(): Promise<BotBootstrapSnapshot>;
+		createBot(input: CreateBotInput): Promise<BotProfile>;
+		updateBot(botId: string, patch: UpdateBotInput): Promise<BotProfile>;
+		deleteBot(botId: string): Promise<void>;
+		sendMessage(botId: string, content: string): Promise<BotRun>;
+		loadMessages(botId: string): Promise<BotMessage[]>;
+		resetSession(botId: string): Promise<void>;
+		createRoutine(input: CreateRoutineInput): Promise<BotRoutine>;
+		deleteRoutine(routineId: string): Promise<void>;
+		toggleRoutine(routineId: string): Promise<BotRoutine>;
+		runRoutine(routineId: string): Promise<BotRun>;
+		resolveRoutineProposal(proposalId: string, approved: boolean): Promise<BotRoutineProposal | null>;
+		cancelRun(runId: string): Promise<BotRun | null>;
+		resolveApproval(approvalId: string, approved: boolean, choice?: string): Promise<BotApproval | null>;
+		takeover(botId: string): Promise<BotComputer>;
+		release(botId: string): Promise<BotComputer>;
+		listFiles(botId: string, path?: string): Promise<BotFileEntry[]>;
+		readFile(botId: string, path: string): Promise<string>;
+		writeFile(botId: string, path: string, content: string): Promise<void>;
+		runTerminal(botId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+		createGroup(input: CreateGroupInput): Promise<BotGroup>;
+		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
+		deleteGroup(groupId: string): Promise<void>;
+		sendGroupMessage(groupId: string, content: string): Promise<BotGroupMessage>;
+		loadGroupMessages(groupId: string): Promise<BotGroupMessage[]>;
+		dockerStatus(): Promise<LocalDockerStatus>;
+		dockerStart(): Promise<LocalDockerStatus>;
+		dockerStop(): Promise<LocalDockerStatus>;
+		deployRemote(request: RemoteDeployRequest): Promise<RemoteDeployResult>;
+		cancelRemoteDeploy(): Promise<void>;
+		onEvent(callback: (event: BotEvent) => void): () => void;
+		onDeployProgress(callback: (progress: RemoteDeployProgress) => void): () => void;
+	};
 	windowChrome: {
 		isFullScreen(): Promise<boolean>;
 		onFullScreenChange(callback: (fullScreen: boolean) => void): () => void;
@@ -1541,6 +1660,9 @@ export interface OmpApi {
 		getGoal(): Promise<RpcResponse>;
 		guidedGoal(initial?: string): Promise<RpcResponse>;
 		setAgentsPaused(enabled: boolean): Promise<RpcResponse>;
+		getScheduledPrompts(): Promise<RpcResponse>;
+		schedulePrompt(args: { text: string; when?: string; dueAt?: number }): Promise<RpcResponse>;
+		cancelScheduledPrompt(args: { promptId?: number; all?: boolean }): Promise<RpcResponse>;
 		setGoal(args: {
 			objective?: string;
 			tokenBudget?: number | null;

@@ -21,10 +21,13 @@ import {
 	GitCompareArrows,
 	History,
 	type LucideIcon,
+	MessageSquarePlus,
 	Package,
 	Rows3,
+	Search,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { prefillComposer } from "../../lib/command-registry";
 import { DiffView, parseDiff } from "../../lib/diff";
 import { cx, formatClock, formatTimeAgo, resultDetails, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -46,12 +49,14 @@ import {
 } from "./workspace-ui";
 
 const DIFF_TOOLS = new Set(["edit", "apply_patch", "ast_edit", "write"]);
+const CHANGE_CARRIER_TOOLS = new Set(["bash", "eval"]);
 
 export interface DiffCandidate {
 	id: string;
 	toolName: string;
 	file: string;
 	diff: string;
+	op?: string;
 	timestamp: number;
 	adds: number;
 	removes: number;
@@ -62,6 +67,59 @@ export interface DiffCandidate {
 
 function asString(value: unknown): string | null {
 	return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function asAnyString(value: unknown): string | null {
+	return typeof value === "string" ? value : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function isVirtualPath(filePath: string): boolean {
+	return /^[a-z][a-z0-9+.-]*:\/\//i.test(filePath) && !filePath.startsWith("file://");
+}
+
+function normalizeCandidatePath(filePath: string, cwd?: string): string {
+	if (isVirtualPath(filePath)) return filePath;
+	let normalized = filePath.replace(/\\/g, "/");
+	if (normalized.startsWith("file://")) {
+		try {
+			normalized = decodeURIComponent(new URL(normalized).pathname);
+		} catch {
+			// Keep original string if malformed.
+		}
+	}
+	normalized = normalized.replace(/\/+/g, "/");
+	if (cwd) {
+		let base = cwd.replace(/\\/g, "/").replace(/\/+/g, "/");
+		if (base.length > 1 && base.endsWith("/")) base = base.slice(0, -1);
+		if (normalized === base) return ".";
+		const prefix = base === "/" ? "/" : `${base}/`;
+		if (normalized.startsWith(prefix)) {
+			normalized = normalized.slice(prefix.length);
+		} else if (
+			/^[a-z]:\//i.test(base) &&
+			/^[a-z]:\//i.test(normalized) &&
+			normalized.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+		) {
+			normalized = normalized.slice(prefix.length);
+		}
+	}
+	while (normalized.startsWith("./")) normalized = normalized.slice(2);
+	const parts: string[] = [];
+	const absolute = normalized.startsWith("/");
+	for (const part of normalized.split("/")) {
+		if (!part || part === ".") continue;
+		if (part === ".." && parts.length > 0 && parts.at(-1) !== "..") {
+			parts.pop();
+		} else {
+			parts.push(part);
+		}
+	}
+	if (parts.length === 0) return absolute ? "/" : filePath;
+	return absolute ? `/${parts.join("/")}` : parts.join("/");
 }
 
 /** Best-effort file name from tool args, result details, or hashline input header. */
@@ -78,10 +136,46 @@ function deriveFile(args: Record<string, unknown>, diff: string, details: Record
 }
 
 /** Keep multi-file results distinct; failed or pending writes are never counted as applied changes. */
-export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>): DiffCandidate[] {
+export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>, cwd?: string): DiffCandidate[] {
 	const out: DiffCandidate[] = [];
 	for (const [id, entry] of activeTools) {
-		if (!DIFF_TOOLS.has(entry.toolName) || (entry.status !== "done" && entry.status !== "error")) continue;
+		if (entry.status !== "done" && entry.status !== "error") continue;
+		if (CHANGE_CARRIER_TOOLS.has(entry.toolName)) {
+			const details = resultDetails(entry.result);
+			const changes = details?.changes;
+			if (!Array.isArray(changes)) continue;
+			for (const [changeIndex, rawChange] of changes.entries()) {
+				const change = asRecord(rawChange);
+				if (!change || (change.tool !== "edit" && change.tool !== "write")) continue;
+				const args = asRecord(change.args);
+				const inner = asRecord(change.inner);
+				const rawFilePath = asString(args?.path) ?? asString(inner?.path) ?? asString(inner?.resolvedPath);
+				if (!rawFilePath) continue;
+				const op = asString(inner?.op) ?? asString(args?.op) ?? undefined;
+				const actualDiff = asString(inner?.diff);
+				const content = change.tool === "write" ? asAnyString(args?.content) : null;
+				const diff = actualDiff ?? content ?? (op === "delete" ? "" : null);
+				if (diff === null) continue;
+				const isContent = !actualDiff;
+				const rows = isContent ? [] : parseDiff(diff);
+				const file = normalizeCandidatePath(rawFilePath, cwd);
+				out.push({
+					id: `${id}:change:${changeIndex}`,
+					toolName: change.tool,
+					file,
+					diff,
+					op,
+					timestamp: entry.endTime ?? entry.startTime,
+					adds: rows.filter(row => row.type === "add").length,
+					removes: rows.filter(row => row.type === "remove").length,
+					isError: false,
+					isContent,
+					isVirtual: isVirtualPath(file),
+				});
+			}
+			continue;
+		}
+		if (!DIFF_TOOLS.has(entry.toolName)) continue;
 		const details = resultDetails(entry.result);
 		const files = Array.isArray(details?.perFileResults) ? details.perFileResults : [details ?? {}];
 		for (const [index, raw] of files.entries()) {
@@ -89,25 +183,30 @@ export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>)
 			const fileResult = raw as Record<string, unknown>;
 			const isError =
 				fileResult.error != null || fileResult.isError === true || (entry.isError && files.length === 1);
+			const op = asString(fileResult.op) ?? asString(entry.args.op) ?? undefined;
 			const actualDiff = asString(fileResult.diff);
 			const isContent = isError || !actualDiff;
 			const diff = isError
 				? (asString(fileResult.error) ?? resultText(entry.result))
-				: (actualDiff ?? (entry.toolName === "write" ? asString(entry.args.content) : null));
+				: (actualDiff ??
+					(entry.toolName === "write" ? asAnyString(entry.args.content) : null) ??
+					(op === "delete" ? "" : null));
 			if (diff === null) continue;
-			const file = asString(fileResult.path) ?? deriveFile(entry.args, diff, details);
+			const rawFile = asString(fileResult.path) ?? deriveFile(entry.args, diff, details);
+			const file = normalizeCandidatePath(rawFile, cwd);
 			const rows = isContent ? [] : parseDiff(diff);
 			out.push({
 				id: `${id}:${index}`,
 				toolName: entry.toolName,
 				file,
 				diff,
+				op,
 				timestamp: entry.endTime ?? entry.startTime,
 				adds: rows.filter(row => row.type === "add").length,
 				removes: rows.filter(row => row.type === "remove").length,
 				isError,
 				isContent,
-				isVirtual: /^[a-z][a-z0-9+.-]*:\/\//i.test(file) && !file.startsWith("file://"),
+				isVirtual: isVirtualPath(file),
 			});
 		}
 	}
@@ -119,11 +218,19 @@ function EditPreview({ entry }: { entry: DiffCandidate }) {
 	return entry.isContent ? (
 		<div className="px-3 py-2">
 			<p className={cx("mb-1.5 text-omp-xs", entry.isError ? "text-(--omp-error)" : "text-(--omp-dim)")}>
-				{t(entry.isError ? "diffPanel.failedEdit" : "diffPanel.writtenContent")}
+				{t(
+					entry.isError
+						? "diffPanel.failedEdit"
+						: entry.op === "delete"
+							? "tools.edit.op.delete"
+							: "diffPanel.writtenContent",
+				)}
 			</p>
-			<pre className="overflow-auto whitespace-pre-wrap break-words font-mono text-omp-xs leading-[1.45] text-(--omp-text-secondary)">
-				{entry.diff.slice(0, PREVIEW_TEXT_CHARS)}
-			</pre>
+			{entry.diff.length > 0 && (
+				<pre className="overflow-auto whitespace-pre-wrap break-words font-mono text-omp-xs leading-[1.45] text-(--omp-text-secondary)">
+					{entry.diff.slice(0, PREVIEW_TEXT_CHARS)}
+				</pre>
+			)}
 			{entry.diff.length > PREVIEW_TEXT_CHARS && (
 				<p className="mt-1.5 text-omp-xs text-(--omp-warning)">{t("diffPanel.previewLimited")}</p>
 			)}
@@ -137,6 +244,9 @@ function EditPreview({ entry }: { entry: DiffCandidate }) {
 function EditOutcome({ entry }: { entry: DiffCandidate }) {
 	const t = useT();
 	if (entry.isError) return <span className="shrink-0 text-omp-xs text-(--omp-error)">{t("diffPanel.error")}</span>;
+	if (entry.op === "delete" && entry.isContent) {
+		return <span className="shrink-0 text-omp-xs text-(--omp-dim)">{t("tools.edit.op.delete")}</span>;
+	}
 	if (entry.isContent) return <span className="shrink-0 text-omp-xs text-(--omp-dim)">{t("diffPanel.written")}</span>;
 	return <DiffStat adds={entry.adds} removes={entry.removes} />;
 }
@@ -508,7 +618,8 @@ export function DiffPanel() {
 	const setMode = useUiStore(state => state.setDiffScope);
 	const [scopeMenu, setScopeMenu] = useState<ContextMenuAnchor | null>(null);
 	const sessionId = useSessionStore(state => state.sessionId);
-	const allCandidates = useMemo(() => buildEditCandidates(activeTools), [activeTools]);
+	const cwd = useSessionStore(state => state.cwd);
+	const allCandidates = useMemo(() => buildEditCandidates(activeTools, cwd), [activeTools, cwd]);
 	const candidates = useMemo(
 		() => allCandidates.filter(entry => (mode === "artifacts" ? entry.isVirtual : !entry.isVirtual)),
 		[allCandidates, mode],
@@ -540,6 +651,24 @@ export function DiffPanel() {
 					<ChevronDown aria-hidden="true" size={13} className="shrink-0 text-(--omp-dim)" />
 				</button>
 				<span className="flex-1" />
+				<ToolbarIconButton
+					label={t("toolsHub.automation.review")}
+					onClick={() => {
+						useUiStore.getState().returnToConversation();
+						prefillComposer("/review ");
+					}}
+				>
+					<Search size={13} />
+				</ToolbarIconButton>
+				<ToolbarIconButton
+					label={t("toolsHub.automation.annotate")}
+					onClick={() => {
+						useUiStore.getState().returnToConversation();
+						prefillComposer("/annotate ");
+					}}
+				>
+					<MessageSquarePlus size={13} />
+				</ToolbarIconButton>
 				{showLayout && (
 					<div className="omp-segmented" role="group" aria-label={t("diffPanel.layout")}>
 						<Glide activeKey={split ? "split" : "unified"} selector='[aria-pressed="true"]' variant="thumb" />

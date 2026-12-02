@@ -1,6 +1,7 @@
-import { ArrowLeft, ArrowRight, Bot, Code, ExternalLink, Globe, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bot, Code, ExternalLink, Globe, Monitor, Plus, RotateCw, X } from "lucide-react";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { IpcBrowserAction, IpcBrowserKeyPayload, IpcBrowserPage } from "../../../shared/ipc-types";
+import { prefillComposer } from "../../lib/command-registry";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -443,6 +444,15 @@ export function BrowserPanel() {
 					onClick={() => act({ action: "devtools" })}
 				>
 					<Code size={14} />
+				</ToolbarIconButton>
+				<ToolbarIconButton
+					label={t("cmd.browser")}
+					onClick={() => {
+						useUiStore.getState().returnToConversation();
+						prefillComposer("/browser ");
+					}}
+				>
+					<Monitor size={14} />
 				</ToolbarIconButton>
 			</div>
 			{pages.length > 0 && (

@@ -188,6 +188,23 @@ test("extension paste replaces only the selection and explicit clear empties the
 	}
 });
 
+test("#98 long pastes can be expanded from the composer tray", async () => {
+	const composer = page.getByRole("textbox", { name: /Ask omp/ });
+	const pasted = Array.from({ length: 20 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+	await composer.evaluate((element, text) => {
+		const clipboardData = new DataTransfer();
+		clipboardData.setData("text/plain", text);
+		element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+	}, pasted);
+
+	const tray = page.locator("[data-composer-pastes]");
+	await expect(tray).toBeVisible();
+	await expect(composer).toHaveValue(/\[Paste #\d+, \+20 lines\]/);
+	await tray.getByRole("button", { name: /Expand paste #/ }).click();
+	await expect(composer).toHaveValue(pasted);
+	await expect(tray).toHaveCount(0);
+});
+
 test("image markup cancels without changes and saves over only its source attachment", async () => {
 	const preview = await page.evaluate(() => {
 		const canvas = document.createElement("canvas");

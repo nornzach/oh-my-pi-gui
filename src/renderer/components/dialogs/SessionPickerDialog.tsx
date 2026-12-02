@@ -27,7 +27,7 @@ import { describeError } from "../../lib/errors";
 import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { mergeContentMatches, rankSessions, type SessionSortMode } from "../../lib/session-search";
+import { mergeContentMatches, rankSessions, type SessionSortMode, shortModelId } from "../../lib/session-search";
 import { browsableSessions } from "../../lib/session-tree";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
@@ -342,6 +342,14 @@ export function SessionPickerDialog() {
 											{formatTimeAgo(session.modified)}
 										</span>
 									</span>
+									{session.model && (
+										<span
+											className="omp-session-model-badge shrink-0"
+											title={t("sidebar.lastModel", { model: session.model })}
+										>
+											{shortModelId(session.model)}
+										</span>
+									)}
 									{contentOnly.has(session.path) && (
 										<Badge className="shrink-0" variant="info">
 											{t("sessionPicker.contentMatch")}

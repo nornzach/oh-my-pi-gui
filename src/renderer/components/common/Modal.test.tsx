@@ -125,7 +125,32 @@ describe("Modal", () => {
 		expect(close).toHaveBeenCalledTimes(1);
 	});
 
-	it("keeps the full approval operation visible without focusing Approve", async () => {
+	it("focuses the panel itself when initialFocus='panel' so Spacebar cannot trigger Close or actions", async () => {
+		const close = vi.fn();
+		const action = vi.fn();
+		vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) {
+			activeElement = this;
+		});
+		await mount(
+			<Modal initialFocus="panel" open onClose={close} title="Confirm">
+				<button onClick={action} type="button">
+					Approve
+				</button>
+			</Modal>,
+		);
+		const dialog = document.querySelector<HTMLElement>("[role='dialog']");
+		expect(activeElement).toBe(dialog);
+		expect(activeElement?.tagName).toBe("DIV");
+		const space = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperties(space, { key: { value: " " }, code: { value: "Space" } });
+		await act(async () => {
+			activeElement?.dispatchEvent(space);
+		});
+		expect(close).not.toHaveBeenCalled();
+		expect(action).not.toHaveBeenCalled();
+	});
+
+	it("keeps the full approval operation visible and focuses the dialog panel (not Close or Approve)", async () => {
 		vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) {
 			activeElement = this;
 		});
@@ -143,8 +168,17 @@ describe("Modal", () => {
 				onRespond={respond}
 			/>,
 		);
+		const dialog = document.querySelector<HTMLElement>("[role='dialog']");
 		expect(document.querySelector("pre")?.textContent).toBe(operation);
-		expect(activeElement?.textContent).not.toContain("Approve");
+		expect(activeElement).toBe(dialog);
+		expect(activeElement?.getAttribute("aria-label")).not.toBe("Close");
+		expect(activeElement?.textContent).not.toBe("Approve");
+		const space = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperties(space, { key: { value: " " }, code: { value: "Space" } });
+		await act(async () => {
+			activeElement?.dispatchEvent(space);
+		});
+		expect(respond).not.toHaveBeenCalled();
 		await pressEscape();
 		expect(respond).toHaveBeenCalledWith({ value: "Deny" });
 	});
@@ -191,6 +225,31 @@ describe("Modal", () => {
 			grant?.dispatchEvent(new Event("click", { bubbles: true }));
 		});
 		expect(respond).toHaveBeenCalledWith({ value: "Always allow reads in /tmp/work" });
+	});
+
+	it("responds with 'Approve Once' on always-ask-cached Approve click and does not duplicate it in grant chips", async () => {
+		const request = {
+			type: "extension_ui_request" as const,
+			id: "approval-cached",
+			method: "select" as const,
+			title: "Allow tool: bash\nls /tmp",
+			options: ["Approve Once", "Approve for Session", "Approve Directory: /tmp", "Deny"],
+		};
+		expect(isApprovalRequest(request)).toBe(true);
+		const respond = vi.fn();
+		await mount(<ApprovalDialog request={request} onRespond={respond} />);
+
+		const allButtons = [...document.querySelectorAll("button")];
+		expect(allButtons.some(b => b.textContent?.trim() === "Approve Once")).toBe(false);
+		expect(allButtons.some(b => b.textContent?.trim() === "Approve for Session")).toBe(true);
+		expect(allButtons.some(b => b.textContent?.trim() === "Approve Directory: /tmp")).toBe(true);
+
+		const approveBtn = allButtons.find(b => b.textContent?.trim() === "Approve");
+		expect(approveBtn).toBeTruthy();
+		await act(async () => {
+			approveBtn?.dispatchEvent(new Event("click", { bubbles: true }));
+		});
+		expect(respond).toHaveBeenCalledWith({ value: "Approve Once" });
 	});
 	it("focuses the dialog on open and restores the trigger on close", async () => {
 		const trigger = document.createElement("button");

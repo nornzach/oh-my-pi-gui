@@ -97,6 +97,7 @@ export const BUILTIN_PROVIDER_IDS = [
 	"umans",
 	"venice",
 	"vercel-ai-gateway",
+	"verda",
 	"vllm",
 	"wafer-serverless",
 	"web",

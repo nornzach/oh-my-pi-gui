@@ -11,6 +11,8 @@ const PINNED_AGENTS_MODES = new Set<string>(["off", "collapsed", "full"]);
 export interface SettingsStore {
 	composerPredictions: boolean;
 	approvalMode: ApprovalMode;
+	/** True when `tools.approvalMode` has an active per-session (`runtime`) override. */
+	approvalModeOverridden: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
@@ -47,7 +49,9 @@ export interface SettingsStore {
 	/** Agent `display.pinnedAgents` setting: the dock Agents card is hidden, a summary, or the full list. */
 	pinnedAgents: PinnedAgentsMode;
 	setFromState: (state: RpcSessionState) => void;
-	setApprovalMode: (mode: ApprovalMode) => Promise<void>;
+	setApprovalMode: (mode: ApprovalMode, scope?: "runtime" | "global") => Promise<void>;
+	/** Clear any per-session (`runtime`) override on `tools.approvalMode` and fall back to the global/project default. */
+	resetApprovalModeOverride: () => Promise<void>;
 	/** Re-read the live display settings via get_settings. */
 	syncDisplaySettings: () => Promise<void>;
 	/** Re-read the live tools.approvalMode into the store (config_update / TUI edits). */
@@ -66,6 +70,7 @@ export interface SettingsStore {
 const initialState = {
 	composerPredictions: true,
 	approvalMode: "yolo" as ApprovalMode,
+	approvalModeOverridden: false,
 	steeringMode: "one-at-a-time" as const,
 	followUpMode: "one-at-a-time" as const,
 	interruptMode: "immediate" as const,
@@ -92,6 +97,10 @@ const initialState = {
 	pinnedAgents: "collapsed" as PinnedAgentsMode,
 };
 
+function hasRuntimeLayer(provenance: SettingProvenance | undefined): boolean {
+	return provenance?.layers?.includes("runtime") ?? false;
+}
+
 /** Read the live tools.approvalMode config setting into the store. */
 async function syncApprovalMode(
 	set: (partial: Partial<SettingsStore>) => void,
@@ -117,8 +126,16 @@ async function syncApprovalMode(
 		}
 		if (!isCurrent()) return;
 		if (res.success) {
-			const value = (res.data as { values?: Record<string, unknown> } | undefined)?.values?.["tools.approvalMode"];
-			if (typeof value === "string" && APPROVAL_MODES.has(value)) set({ approvalMode: value as ApprovalMode });
+			const data = res.data as
+				| { values?: Record<string, unknown>; provenance?: Record<string, SettingProvenance> }
+				| undefined;
+			const value = data?.values?.["tools.approvalMode"];
+			const finalProvenance = data?.provenance?.["tools.approvalMode"];
+			const partial: Partial<SettingsStore> = {
+				approvalModeOverridden: hasRuntimeLayer(finalProvenance),
+			};
+			if (typeof value === "string" && APPROVAL_MODES.has(value)) partial.approvalMode = value as ApprovalMode;
+			set(partial);
 		}
 	} catch {
 		// Settings unreadable - keep the current value.
@@ -212,6 +229,29 @@ export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 			const version = ++displaySyncVersion;
 			return syncDisplaySettings(set, command, () => version === displaySyncVersion);
 		};
+		const applyApprovalSetting = async (
+			value: ApprovalMode | undefined,
+			scope: "runtime" | "global",
+		): Promise<void> => {
+			const version = ++approvalSyncVersion;
+			try {
+				const res = await command({ type: "set_setting", path: "tools.approvalMode", value, scope });
+				if (version !== approvalSyncVersion) return;
+				if (!res.success) throw new Error(res.error);
+				const data = res.data as { value?: unknown; provenance?: SettingProvenance } | undefined;
+				if (data?.provenance && typeof data.value === "string" && APPROVAL_MODES.has(data.value)) {
+					set({
+						approvalMode: data.value as ApprovalMode,
+						approvalModeOverridden: hasRuntimeLayer(data.provenance),
+					});
+				} else {
+					await syncApproval();
+				}
+			} catch (error) {
+				if (version === approvalSyncVersion)
+					toast({ variant: "error", title: translate("settings.saveFailed"), message: String(error) });
+			}
+		};
 		return {
 			...initialState,
 			setFromState: state => {
@@ -225,21 +265,8 @@ export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 				void syncApproval();
 				void syncDisplay();
 			},
-			setApprovalMode: async mode => {
-				const version = ++approvalSyncVersion;
-				try {
-					const res = await command({ type: "set_setting", path: "tools.approvalMode", value: mode });
-					if (version !== approvalSyncVersion) return;
-					if (!res.success) throw new Error(res.error);
-					const data = res.data as { value?: unknown; provenance?: SettingProvenance } | undefined;
-					if (data?.provenance && typeof data.value === "string" && APPROVAL_MODES.has(data.value))
-						set({ approvalMode: data.value as ApprovalMode });
-					else await syncApproval();
-				} catch (error) {
-					if (version === approvalSyncVersion)
-						toast({ variant: "error", title: translate("settings.saveFailed"), message: String(error) });
-				}
-			},
+			setApprovalMode: (mode, scope = "runtime") => applyApprovalSetting(mode, scope),
+			resetApprovalModeOverride: () => applyApprovalSetting(undefined, "runtime"),
 			syncDisplaySettings: syncDisplay,
 			syncApproval,
 			update: partial => set(partial),

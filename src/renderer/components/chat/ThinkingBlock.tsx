@@ -3,10 +3,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ThinkingLevel } from "../../../shared/rpc-types";
 import { STREAM_FORMAT_FLUSH_MS, useThrottledText } from "../../hooks/use-throttled-text";
 import { useDisplayPreference } from "../../lib/display-preferences";
-import { cx, durationBetween } from "../../lib/format";
+import { cx, formatDuration } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { isRenderableMessageText } from "../../lib/messages";
+import { useNowTick } from "../../lib/now-tick";
 import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
@@ -27,6 +28,10 @@ export interface ThinkingBlockProps {
 	text?: string;
 	/** Render the live streamingThinking buffer instead of `text`. */
 	live?: boolean;
+	/** Explicit thinking duration in milliseconds (preferred over startTime/endTime). */
+	durationMs?: number;
+	/** Accumulated duration in milliseconds from earlier completed thinking blocks in this turn. */
+	completedDurationMs?: number;
 	/** Start/end (epoch ms or ISO) for the duration badge. */
 	startTime?: number | string;
 	endTime?: number | string;
@@ -62,6 +67,8 @@ const LEVEL_LABEL: Record<ThinkingLevel, string> = {
 export function ThinkingBlock({
 	text,
 	live = false,
+	durationMs,
+	completedDurationMs,
 	startTime,
 	endTime,
 	level,
@@ -81,8 +88,9 @@ export function ThinkingBlock({
 	const thinkingExpanded = useUiStore(s => s.thinkingExpanded);
 	const autoCollapseProcess = useUiStore(s => s.autoCollapseProcess);
 	const compact = useUiStore(s => s.transcriptDetail === "compact");
+	const thinkingEnded = typeof durationMs === "number" && Number.isFinite(durationMs);
 	const defaultOpen =
-		live && !streamingTextStarted
+		live && !streamingTextStarted && !thinkingEnded
 			? thinkingExpanded || (!compact && autoCollapseProcess)
 			: thinkingExpanded && !autoCollapseProcess;
 	const [localOpen, setLocalOpen] = useState(defaultOpen);
@@ -93,7 +101,7 @@ export function ThinkingBlock({
 	useEffect(() => setLocalOpen(defaultOpen), [defaultOpen]);
 
 	const content = live ? streamingThinking : (text ?? "");
-	const isLive = live && !streamingTextStarted && content.length > 0;
+	const isLive = live && !streamingTextStarted && !thinkingEnded && content.length > 0;
 	// Formatting, word/line counts, and Markdown parse share the same bounded cadence as reply text.
 	// Previously a long reasoning stream reprocessed its entire growing prefix
 	// on every 16 ms event batch, even while the block was collapsed.
@@ -103,7 +111,43 @@ export function ThinkingBlock({
 	const resolvedLevel: ThinkingLevel = level ?? storeLevel ?? "medium";
 	// Theme tokens only go up to xhigh; "max" shares its color.
 	const tokenLevel = resolvedLevel === "max" ? "xhigh" : resolvedLevel;
-	const duration = durationBetween(startTime, endTime);
+	const explicitDurationMs = thinkingEnded && durationMs > 0 ? durationMs : undefined;
+	const baseDurationMs =
+		typeof completedDurationMs === "number" && Number.isFinite(completedDurationMs) && completedDurationMs > 0
+			? completedDurationMs
+			: 0;
+	const liveClockActive = isLive && !thinkingEnded && startTime !== undefined;
+	const now = useNowTick(liveClockActive);
+	const formatMs = (ms: number): string | null => {
+		if (!Number.isFinite(ms) || ms <= 0) return null;
+		if (ms >= 10_000 && ms < 60_000) {
+			const roundedSeconds = Math.round(ms / 1000);
+			if (roundedSeconds >= 60) return formatDuration(roundedSeconds * 1000);
+			return t("time.secondsShort", { count: roundedSeconds });
+		}
+		return formatDuration(ms);
+	};
+	const duration = (() => {
+		if (explicitDurationMs !== undefined) return formatMs(explicitDurationMs);
+		if (thinkingEnded) return null;
+		if (liveClockActive && startTime !== undefined) {
+			const startMs = typeof startTime === "number" ? startTime : Date.parse(startTime);
+			if (Number.isFinite(startMs)) {
+				const total = baseDurationMs + Math.max(0, now - startMs);
+				return total > 0 ? formatMs(total) : null;
+			}
+			return baseDurationMs > 0 ? formatMs(baseDurationMs) : null;
+		}
+		if (baseDurationMs > 0) return formatMs(baseDurationMs);
+		if (startTime !== undefined && endTime !== undefined) {
+			const startMs = typeof startTime === "number" ? startTime : Date.parse(startTime);
+			const endMs = typeof endTime === "number" ? endTime : Date.parse(endTime);
+			if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+				return formatMs(endMs - startMs);
+			}
+		}
+		return null;
+	})();
 
 	// The hidden pulse mirrors the TUI: only while this block is still
 	// streaming and the model is reasoning right now — once text output starts
@@ -157,6 +201,9 @@ export function ThinkingBlock({
 				</span>
 				<span className="font-medium text-[var(--omp-muted)]">{t("chat.thinking.live")}</span>
 				{gauge}
+				{duration && (
+					<span className="omp-thinking-duration ml-auto tabular-nums text-[var(--omp-dim)]">{duration}</span>
+				)}
 			</div>
 		);
 	}

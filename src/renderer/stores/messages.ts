@@ -17,6 +17,10 @@ export interface MessagesSnapshot {
 	streamingMessage: AgentMessage | null;
 	streamingText: string;
 	streamingThinking: string;
+	streamingThinkingStartedAt: number | null;
+	streamingThinkingCompletedMs: number;
+	streamingThinkingDurationMs: number | null;
+	streamingThinkingActive: boolean;
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
@@ -36,6 +40,10 @@ export interface MessagesStore {
 	streamingMessage: AgentMessage | null;
 	streamingText: string;
 	streamingThinking: string;
+	streamingThinkingStartedAt: number | null;
+	streamingThinkingCompletedMs: number;
+	streamingThinkingDurationMs: number | null;
+	streamingThinkingActive: boolean;
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
@@ -74,6 +82,10 @@ const initialState = {
 	streamingMessage: null as AgentMessage | null,
 	streamingText: "",
 	streamingThinking: "",
+	streamingThinkingStartedAt: null as number | null,
+	streamingThinkingCompletedMs: 0,
+	streamingThinkingDurationMs: null as number | null,
+	streamingThinkingActive: false,
 	totalMessages: 0,
 	nextCursor: undefined as string | undefined,
 	isLoadingPage: false,
@@ -258,8 +270,18 @@ export const createMessagesStore = () =>
 		...initialState,
 		applyEvents: events => {
 			const state = get();
-			let { messages, liveMessages, streamingMessage, streamingText, streamingThinking, needsTranscriptSync } =
-				state;
+			let {
+				messages,
+				liveMessages,
+				streamingMessage,
+				streamingText,
+				streamingThinking,
+				streamingThinkingStartedAt,
+				streamingThinkingCompletedMs,
+				streamingThinkingDurationMs,
+				streamingThinkingActive,
+				needsTranscriptSync,
+			} = state;
 			for (const event of events) {
 				switch (event.type) {
 					case "message_start":
@@ -268,6 +290,10 @@ export const createMessagesStore = () =>
 						streamingMessage = event.message;
 						streamingText = "";
 						streamingThinking = "";
+						streamingThinkingStartedAt = null;
+						streamingThinkingCompletedMs = 0;
+						streamingThinkingDurationMs = null;
+						streamingThinkingActive = false;
 						break;
 					case "message_update": {
 						const update = event.assistantMessageEvent;
@@ -280,8 +306,38 @@ export const createMessagesStore = () =>
 						) {
 							streamingMessage = { ...streamingMessage, usage };
 						}
-						if (update.type === "text_delta") streamingText += update.delta;
-						else if (update.type === "thinking_delta") streamingThinking += update.delta;
+						if (update.type === "text_delta") {
+							streamingText += update.delta;
+						} else if (update.type === "thinking_start") {
+							if (!streamingThinkingActive) {
+								streamingThinkingActive = true;
+								streamingThinkingStartedAt = Date.now();
+							}
+						} else if (update.type === "thinking_delta") {
+							if (!streamingThinkingActive) {
+								streamingThinkingActive = true;
+								streamingThinkingStartedAt = Date.now();
+							} else if (streamingThinkingStartedAt === null) {
+								streamingThinkingStartedAt = Date.now();
+							}
+							streamingThinking += update.delta;
+						} else if (update.type === "thinking_end") {
+							const partialBlock = Array.isArray(update.partial?.content)
+								? update.partial.content[update.contentIndex]
+								: undefined;
+							const partialDuration = partialBlock?.type === "thinking" ? partialBlock.duration : undefined;
+							const blockDuration = update.block?.duration ?? partialDuration;
+							const elapsed =
+								typeof blockDuration === "number" && Number.isFinite(blockDuration) && blockDuration >= 0
+									? blockDuration
+									: streamingThinkingStartedAt !== null
+										? Math.max(0, Date.now() - streamingThinkingStartedAt)
+										: 0;
+							streamingThinkingCompletedMs += elapsed;
+							streamingThinkingDurationMs = streamingThinkingCompletedMs;
+							streamingThinkingStartedAt = null;
+							streamingThinkingActive = false;
+						}
 						break;
 					}
 					case "message_end":
@@ -292,6 +348,10 @@ export const createMessagesStore = () =>
 							streamingMessage = null;
 							streamingText = "";
 							streamingThinking = "";
+							streamingThinkingStartedAt = null;
+							streamingThinkingCompletedMs = 0;
+							streamingThinkingDurationMs = null;
+							streamingThinkingActive = false;
 						}
 						break;
 					case "agent_end":
@@ -319,6 +379,10 @@ export const createMessagesStore = () =>
 						streamingMessage = null;
 						streamingText = "";
 						streamingThinking = "";
+						streamingThinkingStartedAt = null;
+						streamingThinkingCompletedMs = 0;
+						streamingThinkingDurationMs = null;
+						streamingThinkingActive = false;
 						break;
 				}
 			}
@@ -328,6 +392,10 @@ export const createMessagesStore = () =>
 				streamingMessage === state.streamingMessage &&
 				streamingText === state.streamingText &&
 				streamingThinking === state.streamingThinking &&
+				streamingThinkingStartedAt === state.streamingThinkingStartedAt &&
+				streamingThinkingCompletedMs === state.streamingThinkingCompletedMs &&
+				streamingThinkingDurationMs === state.streamingThinkingDurationMs &&
+				streamingThinkingActive === state.streamingThinkingActive &&
 				needsTranscriptSync === state.needsTranscriptSync
 			)
 				return;
@@ -339,6 +407,10 @@ export const createMessagesStore = () =>
 				streamingMessage,
 				streamingText,
 				streamingThinking,
+				streamingThinkingStartedAt,
+				streamingThinkingCompletedMs,
+				streamingThinkingDurationMs,
+				streamingThinkingActive,
 				needsTranscriptSync,
 				...(messages !== state.messages ? { totalMessages: messages.length } : {}),
 				...(appended.length > 0 ? { lastAppended: appended } : {}),
@@ -370,7 +442,16 @@ export const createMessagesStore = () =>
 			}),
 		appendLiveMessage: message => set(s => ({ liveMessages: [...s.liveMessages, message] })),
 		removeLiveMessage: message => set(s => ({ liveMessages: s.liveMessages.filter(entry => entry !== message) })),
-		clearStreaming: () => set({ streamingMessage: null, streamingText: "", streamingThinking: "" }),
+		clearStreaming: () =>
+			set({
+				streamingMessage: null,
+				streamingText: "",
+				streamingThinking: "",
+				streamingThinkingStartedAt: null,
+				streamingThinkingCompletedMs: 0,
+				streamingThinkingDurationMs: null,
+				streamingThinkingActive: false,
+			}),
 		clearDeliveredLiveMessages: () =>
 			set(s => ({
 				liveMessages: s.liveMessages.filter(message => isOptimisticUser(message) && !message.optimisticDelivered),
@@ -417,6 +498,10 @@ export const createMessagesStore = () =>
 				streamingMessage: state.streamingMessage,
 				streamingText: state.streamingText,
 				streamingThinking: state.streamingThinking,
+				streamingThinkingStartedAt: state.streamingThinkingStartedAt,
+				streamingThinkingCompletedMs: state.streamingThinkingCompletedMs,
+				streamingThinkingDurationMs: state.streamingThinkingDurationMs,
+				streamingThinkingActive: state.streamingThinkingActive,
 				totalMessages: state.totalMessages,
 				nextCursor: state.nextCursor,
 				isLoadingPage: state.isLoadingPage,
@@ -434,6 +519,10 @@ export const createMessagesStore = () =>
 				streamingMessage: snapshot.streamingMessage,
 				streamingText: snapshot.streamingText,
 				streamingThinking: snapshot.streamingThinking,
+				streamingThinkingStartedAt: snapshot.streamingThinkingStartedAt ?? null,
+				streamingThinkingCompletedMs: snapshot.streamingThinkingCompletedMs ?? 0,
+				streamingThinkingDurationMs: snapshot.streamingThinkingDurationMs ?? null,
+				streamingThinkingActive: snapshot.streamingThinkingActive ?? false,
 				totalMessages: snapshot.totalMessages,
 				nextCursor: snapshot.nextCursor,
 				isLoadingPage: snapshot.isLoadingPage,

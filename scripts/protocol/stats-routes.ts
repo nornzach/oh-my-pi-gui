@@ -61,6 +61,11 @@ export function checkStatsRoutes(table: StatsRouteTable, gui: GuiStatsUsage): st
 	return errors;
 }
 
+/** True for renderer modules that call the bundled stats API rather than another `/api` service. */
+export function isStatsConsumer(source: string): boolean {
+	return /\b(?:useStats(?:List)?|runStatsSync|fetchStats)\b|window\.omp\.stats/.test(source);
+}
+
 /** Double-quoted `/api/...` literals; template-built paths (`/api/request/${id}`) are matched by StatsClient's pattern instead. */
 export function rendererStatsPaths(source: string): string[] {
 	return [...source.matchAll(/"(\/api\/[a-z/-]+)"/g)].map(([, route]) => route);

@@ -8,6 +8,7 @@ import type {
 	RpcCollabState,
 	RpcLoopModeState,
 	RpcSessionState,
+	ScheduledPrompt,
 	SidecarStatus,
 } from "../../shared/rpc-types";
 import { createScopedStoreHook } from "./session-runtime-context";
@@ -65,6 +66,10 @@ export interface SessionStore {
 	cacheWarming: (CacheWarmingContext & { outcome?: "hit" | "miss" | "error" | "aborted"; cost?: number }) | null;
 	status: SidecarStatus;
 	contextUsage: ContextUsage | null;
+	/** Number of compactions performed along the active branch. */
+	compactionCount: number;
+	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
+	scheduledPrompts: ScheduledPrompt[];
 	/** Bumped every time a get_state snapshot actually carries fresh context
 	 * usage. Cost displays pace their refetch on this instead of on message
 	 * appends, so spend that arrives without a new transcript entry (subagent
@@ -89,8 +94,6 @@ export interface SessionStore {
 	configWarnings: string[];
 	/** Proxies the GUI kept from this sidecar because the agent can't use them; shown with configWarnings. */
 	proxyWarnings: DroppedProxy[];
-	/** The warning set the user dismissed; a changed set shows the banner again. */
-	configWarningsDismissed: string | null;
 	/** Advisor roster + spend (get_advisor_status); null until fetched. */
 	advisorStatus: RpcAdvisorStatus | null;
 	setFromState: (state: RpcSessionState) => void;
@@ -118,6 +121,8 @@ const initialState = {
 	cacheWarming: null,
 	status: "starting" as SidecarStatus,
 	contextUsage: null,
+	compactionCount: 0,
+	scheduledPrompts: [] as ScheduledPrompt[],
 	statsPulse: 0,
 	messageCount: 0,
 	queuedMessageCount: 0,
@@ -131,7 +136,6 @@ const initialState = {
 	vibeModeEnabled: false,
 	configWarnings: [] as string[],
 	proxyWarnings: [] as DroppedProxy[],
-	configWarningsDismissed: null as string | null,
 	advisorStatus: null as RpcAdvisorStatus | null,
 };
 
@@ -163,6 +167,8 @@ export const createSessionStore = () =>
 				// auto_compaction_end must not leave it up once the agent reports idle.
 				...(state.isCompacting ? {} : { compactionInfo: null }),
 				contextUsage: state.contextUsage ?? null,
+				compactionCount: state.compactionCount ?? current.compactionCount,
+				...(state.scheduledPrompts !== undefined ? { scheduledPrompts: [...state.scheduledPrompts] } : {}),
 				messageCount: state.messageCount,
 				queuedMessageCount: state.queuedMessageCount,
 				planModeEnabled: state.planModeEnabled ?? false,

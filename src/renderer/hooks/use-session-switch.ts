@@ -33,6 +33,7 @@ import { useQueueStore } from "../stores/queue";
 import { useSessionStore } from "../stores/session";
 import { useSessionFolders } from "../stores/session-folders";
 import { useSubagentsStore } from "../stores/subagents";
+import { prunePastesExcept } from "../stores/tab-runtime";
 import { type SessionTab, useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
@@ -42,6 +43,8 @@ import { hydrateSession, hydrateTabSession } from "./use-rpc-events";
 
 /** Clear every renderer slice owned by one session before a replacement hydrates. */
 export function resetSessionSurface(closeOverlays = true): void {
+	const runtime = focusedSessionRuntime();
+	prunePastesExcept(runtime?.tabId ?? null);
 	useMessagesStore.getState().reset();
 	useComposerStore.getState().reset();
 	useToolsStore.getState().reset();
@@ -68,6 +71,8 @@ export function resetSessionSurface(closeOverlays = true): void {
 		awaitingModelSince: null,
 		retryInfo: null,
 		compactionInfo: null,
+		compactionCount: 0,
+		scheduledPrompts: [],
 		contextUsage: null,
 		messageCount: 0,
 		queuedMessageCount: 0,

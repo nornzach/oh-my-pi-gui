@@ -1340,6 +1340,102 @@ describe("useRpcEvents mode-state sync", () => {
 		});
 		expect(useSessionStore.getState().loopMode).toEqual({ enabled: false, state: "off" });
 	});
+
+	it("preserves paused and budget-limited goals from get_goal hydration when enabled is false", async () => {
+		const { omp } = installMockOmp();
+		omp.rpc.getGoal.mockResolvedValueOnce(
+			success({ enabled: false, status: "paused", objective: "Resume after review" }),
+		);
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		expect(useSessionStore.getState().goal).toEqual({ objective: "Resume after review" });
+		expect(useSessionStore.getState().goalState).toEqual({ status: "paused" });
+
+		// Budget-limited goals are also non-terminal and must remain visible.
+		useSessionStore.setState({ goal: null, goalState: null });
+		omp.rpc.getGoal.mockResolvedValueOnce(
+			success({ enabled: false, status: "budget-limited", objective: "Hit token cap" }),
+		);
+		await act(async () => {
+			await hydrateSession();
+		});
+		expect(useSessionStore.getState().goal).toEqual({ objective: "Hit token cap" });
+		expect(useSessionStore.getState().goalState).toEqual({ status: "budget-limited" });
+
+		// Terminal statuses (dropped / complete) must clear the goal.
+		omp.rpc.getGoal.mockResolvedValueOnce(success({ enabled: false, status: "complete", objective: "Done" }));
+		await act(async () => {
+			await hydrateSession();
+		});
+		expect(useSessionStore.getState().goal).toBeNull();
+		expect(useSessionStore.getState().goalState).toBeNull();
+	});
+
+	it("keeps paused and budget-limited goals on goal_updated with enabled=false, and clears on terminal statuses", async () => {
+		const { emitBatch } = installMockOmp();
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		await act(async () => {
+			emitBatch([
+				{
+					type: "goal_updated",
+					goal: { objective: "Ship audit fixes", status: "paused" },
+					state: { enabled: false },
+				},
+			]);
+		});
+		expect(useSessionStore.getState().goal).toEqual({ objective: "Ship audit fixes" });
+		expect(useSessionStore.getState().goalState).toEqual({ status: "paused" });
+
+		await act(async () => {
+			emitBatch([
+				{
+					type: "goal_updated",
+					goal: { objective: "Ship audit fixes", status: "budget-limited" },
+					state: { enabled: false },
+				},
+			]);
+		});
+		expect(useSessionStore.getState().goal).toEqual({ objective: "Ship audit fixes" });
+		expect(useSessionStore.getState().goalState).toEqual({ status: "budget-limited" });
+
+		await act(async () => {
+			emitBatch([
+				{
+					type: "goal_updated",
+					goal: { objective: "Ship audit fixes", status: "dropped" },
+					state: { enabled: false },
+				},
+			]);
+		});
+		expect(useSessionStore.getState().goal).toBeNull();
+		expect(useSessionStore.getState().goalState).toBeNull();
+
+		await act(async () => {
+			emitBatch([
+				{
+					type: "goal_updated",
+					goal: { objective: "Ship audit fixes", status: "active" },
+					state: { enabled: true },
+				},
+			]);
+		});
+		expect(useSessionStore.getState().goalState).toEqual({ status: "active" });
+
+		await act(async () => {
+			emitBatch([
+				{
+					type: "goal_updated",
+					goal: { objective: "Ship audit fixes", status: "complete" },
+					state: { enabled: false },
+				},
+			]);
+		});
+		expect(useSessionStore.getState().goal).toBeNull();
+		expect(useSessionStore.getState().goalState).toBeNull();
+	});
 });
 
 describe("failure toasts", () => {

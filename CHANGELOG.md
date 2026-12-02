@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-03
+
+### Added
+
+- **omp Bots workspace**: Added local Zero-Docker, local Docker, and Remote Host (SSH + Cloudflare Tunnel/TLS) Bot workspaces with multi-bot team collaboration, group chats (`@mentions`, shared activity & approvals), natural-language routines with confirmation cards, desktop takeover & VNC watch/control, terminal, clipboard, workspace files, and per-bot Capabilities & Safety controls (Semantic Act, host desktop control, takeover policy, cross-instance Agent Mesh, and approval timeout).
+- **Scheduled prompts (`/schedule`)**: Schedule prompts directly from the composer popover or `/schedule` commands with preset times, live countdown strip, and one-click cancellation.
+- **Swipe Deck & declinable forms**: Interactive yes/no/skip card decks (`<booldeck>`) with keyboard navigation, undo, draft persistence, `mermaid` blocks, and Decline support.
+- **Per-session Tool Approval** ([#99](https://github.com/nornzach/oh-my-pi-gui/issues/99)): Changing approval mode from the composer applies only to the current session without modifying global defaults, with a session-override indicator and one-click reset to global default.
+- **Provider grouping & brand marks**: Group multi-method vendor login flows in Providers with brand monograms, shared-credential deduplication, and revocation warning feedback.
+- **Richer transcript & session cues**: Display reasoning duration on thinking blocks, compaction count (`×N`) in context usage, inline diff cards for Bash/Eval file changes, dedicated slash-command output cards, last-used model badges in the sidebar & session picker, skill provenance/origin with Forget for auto-learned skills, and quick slash commands (`/tools`, `/context`, `/stats`, `/fast`) on child agent pages.
+- Added a searchable Tools hub with pinned and recent features, plus direct entry points for collaboration, voice, statistics, model comparison, benchmarking, review, annotation, SSH, and workspace management.
+- Expand, edit, or remove folded long pastes from a compact tray above the composer ([#98](https://github.com/nornzach/oh-my-pi-gui/issues/98)).
+
+### Changed
+
+- Updated the bundled omp Core to 19.4.1 (`c984098823a4a9e5508e06f031ecea06ef3a90ea`) with full 4-locale coverage across all 670 bundled settings.
+- Unified native addon release builds (`linux-x64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) while enforcing the `GLIBC_2.17` ABI gate on Linux x64 ([#96](https://github.com/nornzach/oh-my-pi-gui/issues/96)).
+
+### Fixed
+
+- Paused and budget-limited goals now remain visible in the Goal dock bar and `Modes → Goal` tab so they can be resumed or dropped from the GUI ([#100](https://github.com/nornzach/oh-my-pi-gui/issues/100)).
+- Tool approval, confirmation, and selection dialogs focus the dialog panel instead of auto-focusing Approve or option 0, preventing Spacebar from blindly approving or dismissing prompts while typing; also fixed `always-ask-cached` Approve Once matching ([#99](https://github.com/nornzach/oh-my-pi-gui/issues/99)).
+- Renamed or missing project folders now fail fast with a localized missing-folder error instead of retrying 3 times and reporting the bundled agent as uninstalled ([#97](https://github.com/nornzach/oh-my-pi-gui/issues/97)).
+- Opening or closing an existing session without sending new messages preserves its conversation-activity timestamp, order in the session list, and completion status ([#94](https://github.com/nornzach/oh-my-pi-gui/issues/94)).
+- Bot Host credentials stay in OS-backed secure storage, and desktop tickets expire and revoke when control is released.
+- History recall resends the full content of long pastes instead of their temporary markers.
+- Read-only collaboration blocks alternate draft edits, including history recall and the full-screen editor.
+- Closing tabs or replacing sessions releases unused long-paste data.
+- Fallback file previews cap rendered lines to keep large files responsive.
+- Closing a tab in a session folder selects the adjacent tab instead of the first tab.
+- Wrapped session tabs use the full width on later rows when session folders are enabled.
+- Dismissed configuration warnings stay hidden when opening other conversations in the same window.
+- Configuration and update warnings follow the selected interface language, including after language switches.
+
 ## [1.2.1] - 2026-11-30
 
 ### Fixed

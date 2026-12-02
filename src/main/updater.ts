@@ -17,7 +17,7 @@ import * as path from "node:path";
 import { app, BrowserWindow, ipcMain, net, shell } from "electron";
 import type { UpdateInfo } from "electron-updater";
 import pkg from "electron-updater";
-import type { UpdateInstallMode, UpdateStatus } from "../shared/ipc-types";
+import type { UpdateErrorCode, UpdateInstallMode, UpdateStatus } from "../shared/ipc-types";
 import { IPC_COMMANDS, IPC_EVENTS } from "../shared/ipc-types";
 import { mainT } from "./i18n";
 import {
@@ -33,6 +33,26 @@ import {
 } from "./updater-state";
 
 const { autoUpdater } = pkg;
+
+class UpdateFailure extends Error {
+	constructor(
+		readonly code: UpdateErrorCode,
+		message: string,
+	) {
+		super(message);
+		this.name = "UpdateFailure";
+	}
+}
+
+function failureStatus(error: unknown, showInBanner: boolean): UpdateStatus {
+	const code = error instanceof UpdateFailure ? error.code : undefined;
+	return {
+		state: "error",
+		message: error instanceof Error ? error.message : String(error),
+		...(code ? { code } : {}),
+		showInBanner,
+	};
+}
 
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const RELEASE_DOWNLOAD_BASE = "https://github.com/nornzach/oh-my-pi-gui/releases/download/";
@@ -102,7 +122,7 @@ async function fileSize(filePath: string): Promise<number> {
 async function openManualInstaller(filePath: string): Promise<void> {
 	shell.showItemInFolder(filePath);
 	const openError = await shell.openPath(filePath);
-	if (openError) throw new Error(mainT("updates.openInstallerFailed"));
+	if (openError) throw new UpdateFailure("open-installer-failed", mainT("updates.openInstallerFailed"));
 }
 
 async function downloadManualInstaller(version: string, asset: MacInstallerAsset): Promise<void> {
@@ -126,7 +146,7 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 		// A 416 means the offset is past the release's bytes, so the partial could
 		// never complete; everything else leaves it for the next attempt.
 		if (response.status === 416) await fs.promises.rm(partialPath, { force: true });
-		throw new Error(`${mainT("updates.downloadFailed")} (${response.status})`);
+		throw new UpdateFailure("download-failed", `${mainT("updates.downloadFailed")} (${response.status})`);
 	}
 
 	const contentLength = Number(response.headers.get("content-length"));
@@ -170,7 +190,7 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 
 	if ((await sha512FileBase64(partialPath)) !== asset.sha512) {
 		await fs.promises.rm(partialPath, { force: true });
-		throw new Error(mainT("updates.hashMismatch"));
+		throw new UpdateFailure("hash-mismatch", mainT("updates.hashMismatch"));
 	}
 
 	await fs.promises.rename(partialPath, destinationPath);
@@ -218,12 +238,16 @@ export function setupUpdater(): void {
 			const architecture: MacInstallerArchitecture | undefined =
 				process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : undefined;
 			if (!architecture) {
-				broadcast({ state: "error", message: mainT("updates.unsupportedArchitecture") });
+				broadcast({
+					state: "error",
+					message: mainT("updates.unsupportedArchitecture"),
+					code: "unsupported-architecture",
+				});
 				return;
 			}
 			manualInstaller = selectMacInstaller(info.files, info.version, architecture);
 			if (!manualInstaller) {
-				broadcast({ state: "error", message: mainT("updates.installerMissing") });
+				broadcast({ state: "error", message: mainT("updates.installerMissing"), code: "installer-missing" });
 				return;
 			}
 		}
@@ -248,7 +272,7 @@ export function setupUpdater(): void {
 	autoUpdater.on("error", error => {
 		// Passive poll failures remain unobtrusive. Explicit IPC actions catch
 		// and rebroadcast the same failure as user-visible.
-		broadcast({ state: "error", message: error.message, showInBanner: false });
+		broadcast(failureStatus(error, false));
 	});
 
 	ipcMain.handle(IPC_COMMANDS.UPDATER_CHECK, async () => {
@@ -258,11 +282,7 @@ export function setupUpdater(): void {
 			const settled = settleIncompleteUpdateCheck(current, true, mainT("updates.noResult"));
 			if (settled !== current) broadcast(settled);
 		} catch (error) {
-			broadcast({
-				state: "error",
-				message: error instanceof Error ? error.message : String(error),
-				showInBanner: true,
-			});
+			broadcast(failureStatus(error, true));
 		}
 		return current;
 	});
@@ -270,7 +290,7 @@ export function setupUpdater(): void {
 		if (current.state !== "available") return current;
 		try {
 			if (current.mode === "manual") {
-				if (!manualInstaller) throw new Error(mainT("updates.installerMissing"));
+				if (!manualInstaller) throw new UpdateFailure("installer-missing", mainT("updates.installerMissing"));
 				broadcast({
 					state: "downloading",
 					version: current.version,
@@ -285,11 +305,7 @@ export function setupUpdater(): void {
 				await autoUpdater.downloadUpdate();
 			}
 		} catch (error) {
-			broadcast({
-				state: "error",
-				message: error instanceof Error ? error.message : String(error),
-				showInBanner: true,
-			});
+			broadcast(failureStatus(error, true));
 		}
 		return current;
 	});
@@ -297,17 +313,18 @@ export function setupUpdater(): void {
 		if (current.state !== "downloaded") return;
 		if (current.mode === "manual") {
 			if (!downloadedInstallerPath) {
-				broadcast({ state: "error", message: mainT("updates.installerMissing"), showInBanner: true });
+				broadcast({
+					state: "error",
+					message: mainT("updates.installerMissing"),
+					code: "installer-missing",
+					showInBanner: true,
+				});
 				return;
 			}
 			try {
 				await openManualInstaller(downloadedInstallerPath);
 			} catch (error) {
-				broadcast({
-					state: "error",
-					message: error instanceof Error ? error.message : String(error),
-					showInBanner: true,
-				});
+				broadcast(failureStatus(error, true));
 			}
 			return;
 		}

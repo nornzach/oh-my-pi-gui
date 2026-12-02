@@ -91,7 +91,8 @@ export function useParentAgent(agent: SubagentSnapshot | undefined): SubagentSna
 function transcriptText(messages: readonly AgentMessage[]): string {
 	const parts: string[] = [];
 	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "assistant") continue;
+		if (message.role !== "user" && message.role !== "assistant" && message.role !== "custom") continue;
+		if (message.role === "custom" && message.display === false) continue;
 		const content = message.content;
 		const text =
 			typeof content === "string"
@@ -104,7 +105,10 @@ function transcriptText(messages: readonly AgentMessage[]): string {
 							.filter(Boolean)
 							.join("\n")
 					: "";
-		if (text.trim()) parts.push(`## ${message.role}\n\n${text.trim()}`);
+		if (text.trim()) {
+			const heading = message.role === "custom" ? (message.customType ?? message.role) : message.role;
+			parts.push(`## ${heading}\n\n${text.trim()}`);
+		}
 	}
 	return parts.join("\n\n");
 }
@@ -200,6 +204,7 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 						messages={() =>
 							(runtime.stores.get("messages")?.getState() as MessagesStore | undefined)?.messages ?? []
 						}
+						onRefreshTranscript={transcript.refresh}
 						parentLabel={parentLabel}
 						tabId={tabId}
 					/>
@@ -257,6 +262,13 @@ function AgentLiveTail({ agent }: { agent: SubagentSnapshot }) {
 	);
 }
 
+const SUBAGENT_QUICK_COMMANDS = [
+	{ cmd: "/tools", labelKey: "agents.quick.tools" },
+	{ cmd: "/context", labelKey: "agents.quick.context" },
+	{ cmd: "/stats", labelKey: "agents.quick.stats" },
+	{ cmd: "/fast", labelKey: "agents.quick.fast" },
+] as const;
+
 function reasonKey(reason: string | undefined): string {
 	switch (reason) {
 		case "advisor_readonly":
@@ -277,6 +289,7 @@ function AgentBar({
 	beside,
 	disabled,
 	messages,
+	onRefreshTranscript,
 	parentLabel,
 	tabId,
 }: {
@@ -284,6 +297,7 @@ function AgentBar({
 	beside: boolean;
 	disabled: boolean;
 	messages: () => AgentMessage[];
+	onRefreshTranscript: () => void;
 	parentLabel: string | null;
 	tabId: string;
 }) {
@@ -305,7 +319,9 @@ function AgentBar({
 	const activity = subagentActivity(agent);
 	const ended = activity === "done" || activity === "failed" || activity === "stopped";
 	const live = activity === "working" || activity === "waiting";
+	const isLiveStatus = agent.status === "running" || agent.status === "pending";
 	const advisor = agent.kind === "advisor";
+	const showQuickCommands = isLiveStatus && !advisor && !disabled && !readOnly;
 	// The Hub's conditions (plan/24 §5.4).
 	const abortable = (live || agent.status === "stale") && !advisor && !disabled;
 	const revivable = agent.status === "parked" && !advisor && !disabled;
@@ -313,6 +329,25 @@ function AgentBar({
 	const progress = agent.progress;
 	const model = selection?.model ?? progress?.resolvedModel;
 	const canChangeSelection = live && ready && !advisor && !disabled && !readOnly && !guest && !agent.parentSubagentId;
+
+	const sendQuickCommand = async (cmd: string) => {
+		if (!showQuickCommands || working || !ready) return;
+		setWorking(true);
+		try {
+			const response = await rpc.command({
+				type: "steer_subagent",
+				subagentId: agent.id,
+				message: cmd,
+			});
+			if (!response.success) throw new Error(response.error);
+			onRefreshTranscript();
+			toast({ variant: "info", message: t("agents.quick.sent", { command: cmd }) });
+		} catch (cause) {
+			toast({ variant: "error", message: String(cause) });
+		} finally {
+			setWorking(false);
+		}
+	};
 
 	const changeSelection = async (field: "model" | "effort", value: string) => {
 		if (!canChangeSelection || !value || working) return;
@@ -446,6 +481,22 @@ function AgentBar({
 					<span className="min-w-0 truncate">{instruction}</span>
 				)}
 			</div>
+			{showQuickCommands && (
+				<div className="flex flex-wrap items-center gap-1 px-4 pb-1" role="group" aria-label={t("input.commands")}>
+					{SUBAGENT_QUICK_COMMANDS.map(({ cmd, labelKey }) => (
+						<button
+							key={cmd}
+							type="button"
+							disabled={working || !ready}
+							onClick={() => void sendQuickCommand(cmd)}
+							title={t(labelKey)}
+							className="omp-pressable rounded-full border border-[var(--omp-border-muted)] px-2 py-0.5 font-mono text-omp-xxs font-medium text-[var(--omp-muted)] transition-colors hover:border-[var(--omp-border)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:opacity-40"
+						>
+							{cmd}
+						</button>
+					))}
+				</div>
+			)}
 			<div className="omp-composer-toolbar flex h-11 min-w-0 items-center gap-1 px-2 pb-2 pt-1">
 				<span className="flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium text-[var(--omp-muted)]">
 					<Bot aria-hidden size={14} />

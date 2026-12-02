@@ -1,0 +1,295 @@
+import { AlertTriangle, Check, CheckCircle2, Info } from "lucide-react";
+import { useEffect, useState } from "react";
+import type { BotViewCard } from "../../../shared/bot-protocol";
+import { cx } from "../../lib/format";
+import { useT } from "../../lib/i18n";
+import { Button } from "../common";
+
+export interface BotViewCardRendererProps {
+	card: BotViewCard;
+	onAction?: (value: string) => void | Promise<void>;
+}
+
+interface MetricEntry {
+	label: string;
+	value: string;
+	tone?: "default" | "success" | "warn" | "danger";
+	hint?: string;
+}
+
+interface OptionEntry {
+	label: string;
+	value: string;
+	description?: string;
+}
+
+function asString(value: unknown, fallback = ""): string {
+	return typeof value === "string" ? value : typeof value === "number" ? String(value) : fallback;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function parseMetrics(data: Record<string, unknown>): MetricEntry[] {
+	if (!Array.isArray(data.items)) return [];
+	return data.items
+		.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+		.map(item => {
+			const rawTone = asString(item.tone);
+			const tone: MetricEntry["tone"] =
+				rawTone === "success" || rawTone === "warn" || rawTone === "danger" ? rawTone : "default";
+			return {
+				label: asString(item.label),
+				value: asString(item.value),
+				tone,
+				hint: typeof item.hint === "string" ? item.hint : undefined,
+			};
+		});
+}
+
+function parseTable(data: Record<string, unknown>): { columns: string[]; rows: string[][] } {
+	const columns = Array.isArray(data.columns) ? data.columns.map(c => asString(c)) : [];
+	const rows = Array.isArray(data.rows)
+		? data.rows.map(row => (Array.isArray(row) ? row.map(cell => asString(cell)) : []))
+		: [];
+	return { columns, rows };
+}
+
+function parseOptions(data: Record<string, unknown>): OptionEntry[] {
+	if (!Array.isArray(data.options)) return [];
+	return data.options.map(opt => {
+		if (typeof opt === "string") return { label: opt, value: opt };
+		if (opt && typeof opt === "object") {
+			const record = opt as Record<string, unknown>;
+			const label = asString(record.label, asString(record.value));
+			const value = asString(record.value, label);
+			return {
+				label,
+				value,
+				description: typeof record.description === "string" ? record.description : undefined,
+			};
+		}
+		return { label: String(opt), value: String(opt) };
+	});
+}
+
+export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps) {
+	const t = useT();
+	const [chosenAnswer, setChosenAnswer] = useState<string | null>(card.answer ?? null);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when switching card instances
+	useEffect(() => {
+		setChosenAnswer(card.answer ?? null);
+	}, [card.id, card.answer]);
+	const settledAnswer = chosenAnswer ?? (card.state === "answered" ? (card.answer ?? "") : null);
+	const isSettled = settledAnswer !== null || card.state === "dismissed";
+	const data = card.data ?? {};
+
+	const handleChoice = (value: string, label: string) => {
+		if (isSettled) return;
+		setChosenAnswer(label);
+		try {
+			const maybePromise = onAction?.(value);
+			if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
+				void (maybePromise as Promise<void>).catch(() => {
+					setChosenAnswer(null);
+				});
+			}
+		} catch {
+			setChosenAnswer(null);
+		}
+	};
+
+	if (card.kind === "metrics") {
+		const items = parseMetrics(data);
+		return (
+			<div className="omp-bot-card mt-2 p-3">
+				{card.title && <div className="mb-2 text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
+				<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+					{items.map(item => (
+						<div key={item.label} className="omp-bot-surface-subtle px-2.5 py-2">
+							<div className="text-omp-xxs text-(--omp-muted)">{item.label}</div>
+							<div
+								className={cx(
+									"mt-0.5 text-omp-md font-semibold tabular-nums",
+									item.tone === "success" && "text-(--omp-success)",
+									item.tone === "warn" && "text-(--omp-warning)",
+									item.tone === "danger" && "text-(--omp-error)",
+									(!item.tone || item.tone === "default") && "text-(--omp-text)",
+								)}
+							>
+								{item.value}
+							</div>
+							{item.hint && <div className="mt-0.5 text-omp-xxs text-(--omp-dim)">{item.hint}</div>}
+						</div>
+					))}
+				</div>
+			</div>
+		);
+	}
+
+	if (card.kind === "table") {
+		const { columns, rows } = parseTable(data);
+		return (
+			<div className="omp-bot-card mt-2 overflow-hidden">
+				{card.title && (
+					<div className="border-b border-(--omp-border-muted) px-3 py-2 text-omp-xs font-semibold text-(--omp-text)">
+						{card.title}
+					</div>
+				)}
+				<div className="overflow-x-auto">
+					<table className="w-full border-collapse text-left text-omp-xs">
+						<thead>
+							<tr className="border-b border-(--omp-border-muted) text-(--omp-muted)">
+								{columns.map(column => (
+									<th key={column} className="px-3 py-1.5 font-medium">
+										{column}
+									</th>
+								))}
+							</tr>
+						</thead>
+						<tbody className="divide-y divide-(--omp-border-muted)">
+							{rows.map((row, rowIndex) => (
+								<tr key={`${row.join("|")}-${rowIndex}`}>
+									{row.map((cell, cellIndex) => (
+										<td key={`${rowIndex}-${cellIndex}`} className="px-3 py-1.5 text-(--omp-text)">
+											{cell}
+										</td>
+									))}
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</div>
+			</div>
+		);
+	}
+
+	if (card.kind === "progress") {
+		const pct = Math.max(0, Math.min(100, Math.round(asNumber(data.percent))));
+		const detail = asString(data.detail);
+		return (
+			<div className="omp-bot-card mt-2 p-3">
+				<div className="flex items-center justify-between gap-2 text-omp-xs">
+					<span className="font-medium text-(--omp-text)">{card.title}</span>
+					<span className="tabular-nums font-medium text-(--omp-accent)">{pct}%</span>
+				</div>
+				<div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-(--omp-input-bg)">
+					<div className="h-full rounded-full bg-(--omp-accent)" style={{ width: `${pct}%` }} />
+				</div>
+				{detail && <div className="mt-1.5 text-omp-xxs text-(--omp-muted)">{detail}</div>}
+			</div>
+		);
+	}
+
+	if (card.kind === "callout") {
+		const tone = asString(data.tone, "info");
+		const body = asString(data.body);
+		const isDanger = tone === "danger";
+		const isWarn = tone === "warn";
+		const isSuccess = tone === "success";
+		return (
+			<div
+				className={cx(
+					"mt-2 flex items-start gap-2.5 rounded-xl border p-3 text-omp-xs",
+					isDanger && "border-(--omp-error)/35 bg-(--omp-error-dim)",
+					isWarn && "border-(--omp-warning)/35 bg-(--omp-warning-dim)",
+					isSuccess && "border-(--omp-success)/35 bg-(--omp-success-dim)",
+					!isDanger && !isWarn && !isSuccess && "omp-bot-card",
+				)}
+			>
+				{isSuccess ? (
+					<CheckCircle2 size={15} className="mt-0.5 shrink-0 text-(--omp-success)" />
+				) : isDanger || isWarn ? (
+					<AlertTriangle
+						size={15}
+						className={cx("mt-0.5 shrink-0", isDanger ? "text-(--omp-error)" : "text-(--omp-warning)")}
+					/>
+				) : (
+					<Info size={15} className="mt-0.5 shrink-0 text-(--omp-accent)" />
+				)}
+				<div className="min-w-0 flex-1">
+					{card.title && <div className="font-semibold text-(--omp-text)">{card.title}</div>}
+					{body && <div className="mt-0.5 whitespace-pre-wrap text-(--omp-text-secondary)">{body}</div>}
+				</div>
+			</div>
+		);
+	}
+
+	if (card.kind === "options") {
+		const description = asString(data.description);
+		const options = parseOptions(data);
+		return (
+			<div className="omp-bot-card mt-2 p-3">
+				{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
+				{description && <div className="mt-0.5 text-omp-xxs text-(--omp-muted)">{description}</div>}
+				<div className="mt-2.5 flex flex-wrap gap-1.5">
+					{options.map(opt => {
+						const isSelected = settledAnswer === opt.label || settledAnswer === opt.value;
+						return (
+							<Button
+								key={opt.value}
+								type="button"
+								variant={isSelected ? "primary" : "secondary"}
+								size="sm"
+								disabled={isSettled}
+								title={opt.description}
+								onClick={() => handleChoice(opt.value, opt.label)}
+							>
+								{isSelected && <Check size={12} className="mr-1" />}
+								{opt.label}
+							</Button>
+						);
+					})}
+				</div>
+				{settledAnswer && (
+					<div className="mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-success)">
+						<CheckCircle2 size={12} />
+						{t("bots.viewCard.answered", { value: settledAnswer })}
+					</div>
+				)}
+			</div>
+		);
+	}
+
+	const description = asString(data.description);
+	const confirmLabel = asString(data.confirmLabel, "Confirm");
+	const confirmValue = asString(data.confirmValue, confirmLabel);
+	const cancelLabel = asString(data.cancelLabel);
+
+	return (
+		<div className="omp-bot-card mt-2 p-3">
+			{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
+			{description && <div className="mt-0.5 text-omp-xs text-(--omp-text-secondary)">{description}</div>}
+			<div className="mt-2.5 flex items-center gap-2">
+				<Button
+					type="button"
+					variant="primary"
+					size="sm"
+					disabled={isSettled}
+					onClick={() => handleChoice(confirmValue, confirmLabel)}
+				>
+					{settledAnswer === confirmLabel && <Check size={12} className="mr-1" />}
+					{confirmLabel}
+				</Button>
+				{cancelLabel && (
+					<Button
+						type="button"
+						variant="secondary"
+						size="sm"
+						disabled={isSettled}
+						onClick={() => handleChoice(cancelLabel, cancelLabel)}
+					>
+						{cancelLabel}
+					</Button>
+				)}
+			</div>
+			{settledAnswer && (
+				<div className="mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-success)">
+					<CheckCircle2 size={12} />
+					{t("bots.viewCard.answered", { value: settledAnswer })}
+				</div>
+			)}
+		</div>
+	);
+}

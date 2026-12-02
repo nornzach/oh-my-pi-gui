@@ -7,10 +7,11 @@ export const DEFAULT_PINNED_NAV_IDS: readonly string[] = [
 	"commands",
 	"search",
 	"agents",
+	"bots",
 	"memory",
-	"plugins",
 	"pull-requests",
 	"scheduled-tasks",
+	"capabilities",
 ];
 
 function normalizedBase(current: readonly string[] | null, validIds: ReadonlySet<string>): string[] {

@@ -28,3 +28,16 @@ export const GREP_PREVIEW_MATCHES = 200;
 export const GLOB_PREVIEW_PATHS = 300;
 /** Maximum characters inserted into any line-bounded text preview. */
 export const PREVIEW_TEXT_CHARS = 20_000;
+/** Maximum line-number rows rendered by the non-editor file preview fallback. */
+export const FILE_PREVIEW_LINES = 5_000;
+
+export function limitFilePreview(
+	content: string,
+	maxLines = FILE_PREVIEW_LINES,
+): { content: string; lineCount: number; truncated: boolean } {
+	if (!content) return { content: "", lineCount: 0, truncated: false };
+	const lines = content.split("\n");
+	const lineCount = lines.length - (content.endsWith("\n") ? 1 : 0);
+	if (lineCount <= maxLines) return { content, lineCount, truncated: false };
+	return { content: lines.slice(0, maxLines).join("\n"), lineCount: maxLines, truncated: true };
+}

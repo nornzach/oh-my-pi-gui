@@ -3,32 +3,34 @@
  * TUI header's "Warning: …" rows. A broken models.yml, an extension that failed
  * to load, an invalid WATCHDOG.yml, or a missing default model otherwise fail
  * silently here. Proxies Main kept from the agent join them, since nothing else
- * would say why requests stopped using them. Dismissal hides the current set
- * only; a changed set shows again.
+ * would say why requests stopped using them. Dismissed warnings stay hidden
+ * across session changes in the same window.
  */
 
 import { AlertTriangle, ChevronDown, ChevronUp, X } from "lucide-react";
 import { useState } from "react";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { useUiStore } from "../../stores/ui";
 
 export function ConfigWarningsBanner() {
 	const t = useT();
 	const configWarnings = useSessionStore(s => s.configWarnings);
 	const proxyWarnings = useSessionStore(s => s.proxyWarnings);
-	const dismissed = useSessionStore(s => s.configWarningsDismissed);
+	const dismissed = useUiStore(s => s.dismissedConfigWarnings);
 	const [expanded, setExpanded] = useState(false);
 	const warnings = [
-		...proxyWarnings.map(dropped =>
-			t(
-				`proxy.dropped.${dropped.source}`,
-				dropped.source === "environment" ? { names: dropped.names.join(", ") } : undefined,
-			),
-		),
-		...configWarnings,
-	];
-	const key = warnings.join("\n");
-	if (warnings.length === 0 || dismissed === key) return null;
+		...proxyWarnings.map(dropped => {
+			const names = dropped.source === "environment" ? dropped.names : undefined;
+			return {
+				key: `proxy:${dropped.source}:${JSON.stringify(names?.toSorted() ?? [])}`,
+				text: t(`proxy.dropped.${dropped.source}`, names ? { names: names.join(", ") } : undefined),
+			};
+		}),
+		...configWarnings.map(text => ({ key: `config:${text}`, text: describeError(text) })),
+	].filter(warning => !dismissed.has(warning.key));
+	if (warnings.length === 0) return null;
 	const multiple = warnings.length > 1;
 
 	return (
@@ -43,19 +45,19 @@ export function ConfigWarningsBanner() {
 				</div>
 				{expanded ? (
 					<ul className="mt-1 space-y-1">
-						{warnings.map(warning => (
-							<li key={warning} className="whitespace-pre-wrap break-words text-omp-sm text-[var(--omp-muted)]">
-								{warning}
+						{warnings.map(({ key, text }) => (
+							<li key={key} className="whitespace-pre-wrap break-words text-omp-sm text-[var(--omp-muted)]">
+								{text}
 							</li>
 						))}
 					</ul>
 				) : (
-					<div className="truncate text-omp-sm text-[var(--omp-muted)]" title={warnings[0]}>
-						{warnings[0]}
+					<div className="truncate text-omp-sm text-[var(--omp-muted)]" title={warnings[0]?.text}>
+						{warnings[0]?.text}
 					</div>
 				)}
 			</div>
-			{(multiple || (warnings[0]?.length ?? 0) > 80) && (
+			{(multiple || (warnings[0]?.text.length ?? 0) > 80) && (
 				<button
 					type="button"
 					onClick={() => setExpanded(open => !open)}
@@ -67,7 +69,10 @@ export function ConfigWarningsBanner() {
 			)}
 			<button
 				type="button"
-				onClick={() => useSessionStore.setState({ configWarningsDismissed: key })}
+				onClick={() => {
+					useUiStore.getState().dismissConfigWarnings(warnings.map(warning => warning.key));
+					setExpanded(false);
+				}}
 				aria-label={t("common.close")}
 				className="omp-pressable flex shrink-0 items-center justify-center rounded-md p-1 text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 			>

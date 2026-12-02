@@ -63,7 +63,7 @@ import {
 	useRuntimeTabId,
 } from "./session-runtime-context";
 import { SUBAGENT_SUBSCRIPTION_LEVEL } from "./subagents";
-import { ensureTabRuntime, replaceTabRuntime } from "./tab-runtime";
+import { ensureTabRuntime, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
 import { toast } from "./toast";
 import { useUiStore } from "./ui";
 
@@ -938,11 +938,14 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				// Activate a neighbor BEFORE releasing — main's routing needs a live
 				// target and the window keeps painting a real session. Prefer the
 				// right neighbor (it shifts into the closed slot), else the left.
-				const remaining = state.tabs.filter(tab => tab.id !== id);
-				const neighbor =
-					folders.folders.length > 0
-						? folderTabs(remaining, folders)[0]
-						: (state.tabs[index + 1] ?? state.tabs[index - 1]);
+				let neighbor: SessionTab | undefined;
+				if (folders.folders.length > 0) {
+					const shown = folderTabs(state.tabs, folders);
+					const shownIndex = shown.findIndex(tab => tab.id === id);
+					neighbor = shown[shownIndex + 1] ?? shown[shownIndex - 1];
+				} else {
+					neighbor = state.tabs[index + 1] ?? state.tabs[index - 1];
+				}
 				await showView(neighbor?.id ?? null, state.groups);
 			}
 			// A pair in the background loses this tab too; main drops it on release.
@@ -955,6 +958,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				};
 			});
 			closedTabIds.add(id);
+			releaseTabPastes(id);
 			deleteSessionRuntime(id);
 			try {
 				await window.omp.tabs.close(id);
@@ -1076,7 +1080,10 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				clearTimeout(ratioFlushTimer);
 				ratioFlushTimer = null;
 			}
-			for (const tab of get().tabs) deleteSessionRuntime(tab.id);
+			for (const tab of get().tabs) {
+				releaseTabPastes(tab.id);
+				deleteSessionRuntime(tab.id);
+			}
 			closedTabIds.clear();
 			routedGroupsKey = "[]";
 			routedFolder = undefined;

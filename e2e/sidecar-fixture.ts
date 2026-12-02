@@ -859,6 +859,24 @@ if (process.argv.includes("stats")) {
 							},
 						});
 					}, 16);
+				} else if (command.message === "fixture slow") {
+					const answer: AgentMessage = {
+						role: "assistant",
+						content: [],
+						timestamp: Date.now(),
+						entryId: crypto.randomUUID(),
+					};
+					write({ type: "message_start", message: answer });
+					write({
+						type: "message_update",
+						message: answer,
+						assistantMessageEvent: {
+							type: "text_delta",
+							contentIndex: 0,
+							delta: "Working slow step...",
+							partial: answer,
+						},
+					});
 				} else if (command.message === "fixture approval") {
 					write({
 						type: "extension_ui_request",
@@ -951,6 +969,9 @@ T_{\\text{请求}} = T_{\\text{排队等待}} + T_{\\text{网络传输}} + T_{\\
 					write({ type: "message_end", message: answer });
 					state.isStreaming = false;
 					write({ type: "agent_end", messages: [answer], isTerminal: true });
+					if (process.env.OMP_FIXTURE_EMIT_PROMPT_RESULT === "1") {
+						write({ type: "prompt_result", id: command.id, status: "completed" });
+					}
 				}
 				break;
 			}

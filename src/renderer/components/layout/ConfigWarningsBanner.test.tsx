@@ -1,15 +1,21 @@
 /**
  * ConfigWarningsBanner contract: sidecar configuration warnings are visible
  * (nothing renders without them), several collapse to a count with the full
- * list one click away, and dismissal hides only the set it was clicked on —
- * a new warning brings the banner back.
+ * list one click away, and dismissal follows the warnings across sessions.
  */
 import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { I18nProvider, translate } from "../../lib/i18n";
-import { useSessionStore } from "../../stores/session";
+import { type SessionStore, useSessionStore } from "../../stores/session";
+import {
+	deleteSessionRuntime,
+	SessionRuntimeProvider,
+	sessionRuntimeStore,
+} from "../../stores/session-runtime-context";
+import { createTabRuntime } from "../../stores/tab-runtime";
+import { useUiStore } from "../../stores/ui";
 import { ConfigWarningsBanner } from "./ConfigWarningsBanner";
 
 const { document, window, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -19,6 +25,7 @@ globals.requestAnimationFrame = (callback: () => void) => setTimeout(callback, 0
 
 interface TestElement {
 	textContent: string | null;
+	getAttribute: (name: string) => string | null;
 	click: () => void;
 	remove: () => void;
 	querySelectorAll: (selector: string) => TestElement[];
@@ -39,7 +46,7 @@ async function mount(element: ReactElement): Promise<void> {
 async function clickButton(label: string): Promise<void> {
 	const button = container
 		.querySelectorAll("button")
-		.find(candidate => candidate.textContent?.includes(label) || label === "close");
+		.find(candidate => candidate.textContent?.includes(label) || candidate.getAttribute("aria-label") === label);
 	if (!button) throw new Error(`no button ${label}`);
 	await act(async () => {
 		button.click();
@@ -52,6 +59,9 @@ afterEach(async () => {
 	});
 	container.remove();
 	useSessionStore.getState().reset();
+	useUiStore.setState({ dismissedConfigWarnings: new Set() });
+	deleteSessionRuntime("first");
+	deleteSessionRuntime("second");
 });
 
 describe("ConfigWarningsBanner", () => {
@@ -64,6 +74,16 @@ describe("ConfigWarningsBanner", () => {
 		useSessionStore.setState({ configWarnings: ["models.yml: unknown provider 'foo'"] });
 		await mount(<ConfigWarningsBanner />);
 		expect(container.textContent).toContain("Configuration warning");
+		expect(container.textContent).toContain("models.yml: unknown provider 'foo'");
+	});
+
+	it("translates known agent warnings while preserving unknown warning text", async () => {
+		useSessionStore.setState({
+			configWarnings: ["No default model selected. Use /login or /model.", "models.yml: unknown provider 'foo'"],
+		});
+		await mount(<ConfigWarningsBanner />);
+		expect(container.textContent).toContain("No model selected. Add a provider or sign in, then choose a model.");
+		await clickButton("Show all");
 		expect(container.textContent).toContain("models.yml: unknown provider 'foo'");
 	});
 
@@ -98,14 +118,30 @@ describe("ConfigWarningsBanner", () => {
 		expect(container.textContent).not.toContain("models.yml");
 	});
 
-	it("hides the dismissed set and returns when a new warning arrives", async () => {
-		useSessionStore.setState({ configWarnings: ["only problem"] });
-		await mount(<ConfigWarningsBanner />);
-		await clickButton("close");
+	it("keeps the same warning dismissed in another session and only shows new warnings", async () => {
+		const first = createTabRuntime("first");
+		const second = createTabRuntime("second");
+		const warning = "Fallback chain for role 'web' does not resolve to a compatible model";
+		sessionRuntimeStore<SessionStore>(first.tabId, "session")?.setState({ configWarnings: [warning] });
+		const secondSession = sessionRuntimeStore<SessionStore>(second.tabId, "session");
+		secondSession?.setState({ configWarnings: [warning] });
+		const banner = (runtime: typeof first) => (
+			<SessionRuntimeProvider runtime={runtime}>
+				<ConfigWarningsBanner />
+			</SessionRuntimeProvider>
+		);
+		await mount(banner(first));
+		expect(container.textContent).toContain(warning);
+		await clickButton("Close");
 		expect(container.textContent).toBe("");
 		await act(async () => {
-			useSessionStore.setState({ configWarnings: ["only problem", "new problem"] });
+			root.render(<I18nProvider>{banner(second)}</I18nProvider>);
 		});
-		expect(container.textContent).toContain("2 configuration warnings");
+		expect(container.textContent).toBe("");
+		await act(async () => {
+			secondSession?.setState({ configWarnings: [warning, "new problem"] });
+		});
+		expect(container.textContent).toContain("new problem");
+		expect(container.textContent).not.toContain(warning);
 	});
 });

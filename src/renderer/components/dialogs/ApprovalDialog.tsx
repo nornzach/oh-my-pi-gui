@@ -11,7 +11,14 @@
 
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import { useMemo } from "react";
-import { type ApprovalSelect, parseApprovalTitle } from "../../../shared/approval-prompt";
+import {
+	APPROVAL_APPROVE,
+	APPROVAL_APPROVE_ONCE,
+	APPROVAL_DENY,
+	type ApprovalSelect,
+	parseApprovalTitle,
+	resolveApprovalChoice,
+} from "../../../shared/approval-prompt";
 import { useT } from "../../lib/i18n";
 import { Badge, type BadgeVariant, Button, Modal } from "../common";
 
@@ -28,9 +35,15 @@ function sessionOption(request: ApprovalSelect): { value: string; subject: strin
 	return undefined;
 }
 
-/** Grant ("remember") options: every option that is not Approve/session/Deny. */
+/** Grant ("remember") options: every option that is not Approve/Approve Once/session/Deny. */
 function grantOptions(request: ApprovalSelect, sessionValue: string | undefined): string[] {
-	return request.options.filter(option => option !== "Approve" && option !== "Deny" && option !== sessionValue);
+	return request.options.filter(
+		option =>
+			option !== APPROVAL_APPROVE &&
+			option !== APPROVAL_APPROVE_ONCE &&
+			option !== APPROVAL_DENY &&
+			option !== sessionValue,
+	);
 }
 
 const READ_TOOLS = new Set([
@@ -84,10 +97,11 @@ export function ApprovalDialog({
 	const tier = tierFor(toolName);
 	const session = sessionOption(request);
 	const grants = grantOptions(request, session?.value);
-	const deny = () => onRespond({ value: "Deny" });
+	const deny = () => onRespond({ value: resolveApprovalChoice(request.options, false) });
+	const approve = () => onRespond({ value: resolveApprovalChoice(request.options, true) });
 
 	return (
-		<Modal onClose={deny} open size="md" title={t("approval.title")}>
+		<Modal initialFocus="panel" onClose={deny} open size="md" title={t("approval.title")}>
 			<div className="flex flex-col">
 				<div className="flex items-center gap-2.5">
 					<ShieldAlert className="shrink-0 text-(--omp-warning)" size={18} />
@@ -139,12 +153,7 @@ export function ApprovalDialog({
 								<span className="truncate">{t("approval.approveSession", { subject: session.subject })}</span>
 							</Button>
 						) : null}
-						<Button
-							variant="primary"
-							size="md"
-							icon={<ShieldCheck size={13} />}
-							onClick={() => onRespond({ value: "Approve" })}
-						>
+						<Button variant="primary" size="md" icon={<ShieldCheck size={13} />} onClick={approve}>
 							{t("approval.approve")}
 						</Button>
 					</div>

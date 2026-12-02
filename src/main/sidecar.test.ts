@@ -775,4 +775,73 @@ describe("SidecarManager warm spare", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	it("flushes batched events synchronously before emitting prompt_result", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-flush-"));
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import { createInterface } from "node:readline";',
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				'out({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] });',
+				'createInterface({ input: process.stdin }).on("line", line => {',
+				"\tconst command = JSON.parse(line);",
+				'\tif (command.type !== "prompt") return reply();',
+				'\tout({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Fast reply" }] } });',
+				'\tout({ type: "agent_end", messages: [] });',
+				'\tout({ type: "prompt_result", id: command.id, status: "completed" });',
+				"\tfunction reply() {",
+				'\t\tout({ type: "response", id: command.id, command: command.type, success: true, data: {} });',
+				"\t}",
+				"});",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir });
+		const order: string[] = [];
+		const finished = Promise.withResolvers<void>();
+		sidecar.on("events", (batch: Array<{ type: string }>) => {
+			order.push(`events:${batch.map(e => e.type).join(",")}`);
+		});
+		sidecar.on("frame", frame => {
+			if (frame.type === "prompt_result") {
+				order.push("frame:prompt_result");
+				finished.resolve();
+			}
+		});
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+			sidecar.rpcClient!.fire({ type: "prompt", message: "ping" });
+			await finished.promise;
+
+			expect(order).toEqual(["events:message_end,agent_end", "frame:prompt_result"]);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails fast with a missing-workspace error when cwd does not exist (issue #97)", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-missing-cwd-"));
+		const binaryPath = path.join(tempDir, "omp");
+		await fs.writeFile(binaryPath, "#!/bin/sh\n", { mode: 0o755 });
+		const missingCwd = path.join(tempDir, "renamed-away-project");
+		const statuses: SidecarStatusPayload[] = [];
+		const sidecar = new SidecarManager({ binaryPath, cwd: missingCwd });
+		sidecar.on("status", payload => statuses.push(payload));
+		try {
+			sidecar.start();
+			expect(statuses.map(payload => payload.status)).toEqual(["starting", "error"]);
+			expect(statuses.at(-1)?.message).toContain("Workspace directory not found:");
+			expect(statuses.at(-1)?.message).toContain(missingCwd);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
 });

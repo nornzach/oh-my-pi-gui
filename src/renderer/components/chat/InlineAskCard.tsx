@@ -58,10 +58,17 @@ export function InlineAskCard() {
 			<div className="p-3">
 				{request.method === "form" ? (
 					<AskFormBody
+						cards={request.cards}
+						containerRef={cardRef}
+						declinable={request.declinable}
 						draftKey={request.id}
 						footer={<TimeoutFooter remaining={remaining} />}
+						isModal={false}
 						key={request.id}
 						onCancel={() => answerExtensionRequest(request.id, { cancelled: true })}
+						onDecline={
+							request.declinable ? () => answerExtensionRequest(request.id, { declined: true }) : undefined
+						}
 						onSubmit={formData => answerExtensionRequest(request.id, { formData })}
 						sections={request.sections}
 					/>

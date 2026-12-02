@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { $, Glob } from "bun";
 import { POST_PATHS, VALID_PATHS } from "../src/main/stats-client";
-import { checkStatsRoutes, parseStatsRoutes, rendererStatsPaths } from "./protocol/stats-routes";
+import { checkStatsRoutes, isStatsConsumer, parseStatsRoutes, rendererStatsPaths } from "./protocol/stats-routes";
 
 const root = path.resolve(import.meta.dir, "../../..");
 if (!(await Bun.file(path.join(root, "packages/coding-agent/src/modes/rpc/rpc-types.ts")).exists())) {
@@ -19,7 +19,9 @@ const rendererDir = path.join(import.meta.dir, "../src/renderer");
 const rendererPaths: string[] = [];
 for await (const file of new Glob("**/*.{ts,tsx}").scan(rendererDir)) {
 	if (/\.test\.tsx?$/.test(file)) continue;
-	rendererPaths.push(...rendererStatsPaths(await Bun.file(path.join(rendererDir, file)).text()));
+	const source = await Bun.file(path.join(rendererDir, file)).text();
+	if (!isStatsConsumer(source)) continue;
+	rendererPaths.push(...rendererStatsPaths(source));
 }
 const routeErrors = checkStatsRoutes(
 	parseStatsRoutes(await Bun.file(path.join(root, "packages/stats/src/server.ts")).text()),

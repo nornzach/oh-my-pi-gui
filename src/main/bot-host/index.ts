@@ -1,0 +1,40 @@
+import { BotEventBus, BotRuntime } from "./runtime";
+import { RoutineScheduler } from "./scheduler";
+import { BotHostServer } from "./server";
+import { BotStore } from "./store";
+import { startSupervisor } from "./supervisor";
+import { SupervisorClient } from "./supervisor-client";
+
+const role = process.env.OMP_BOT_ROLE ?? "host";
+
+if (role === "supervisor") {
+	startSupervisor(Number(process.env.SUPERVISOR_PORT ?? 7800));
+	console.log("[bot-supervisor] ready");
+} else {
+	const store = new BotStore(process.env.OMP_BOT_DB ?? "/data/bot-host.db");
+	const supervisor = new SupervisorClient(
+		process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
+		process.env.SUPERVISOR_TOKEN ?? "",
+	);
+	const events = new BotEventBus();
+	const runtime = new BotRuntime(store, supervisor, events);
+	const scheduler = new RoutineScheduler(store, routine => {
+		void runtime.runRoutine(routine).catch(error => {
+			events.emit({ type: "log", botId: routine.botId, level: "error", message: String(error) });
+		});
+	});
+	const server = new BotHostServer(store, runtime);
+	server.start(Number(process.env.OMP_BOT_PORT ?? 8080));
+	scheduler.start();
+	void runtime.reconcile();
+	console.log(`[bot-host] ready; pairing code ${server.pairing.code}`);
+
+	const shutdown = () => {
+		scheduler.stop();
+		server.stop();
+		store.close();
+		process.exit(0);
+	};
+	process.on("SIGTERM", shutdown);
+	process.on("SIGINT", shutdown);
+}

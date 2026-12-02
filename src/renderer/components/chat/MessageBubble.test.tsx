@@ -582,7 +582,8 @@ describe("MessageBubble ended replies", () => {
 
 	it("shows a reply the user stopped as stopped, not as a failed request", () => {
 		const html = ended("aborted", "Request was aborted");
-		expect(html).toContain("Stopped");
+		expect(html).toContain("Interrupted");
+		expect(html).toContain("omp-interrupted-pill");
 		expect(html).not.toContain("Request was aborted");
 		expect(html).not.toContain("The request failed");
 		expect(html).not.toContain('role="alert"');

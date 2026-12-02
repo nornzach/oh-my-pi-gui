@@ -34,6 +34,22 @@ type EditorState = {
 	body: string;
 };
 
+export function formatSkillProvenanceMeta(
+	provenance: NonNullable<RpcSkillInfo["provenance"]>,
+	t: (key: string, params?: Record<string, string | number>) => string,
+): string | null {
+	const parts: string[] = [];
+	const sessions = provenance.sessions.length;
+	const projects = provenance.projects.length;
+	if (sessions > 0) {
+		parts.push(t("skills.provenanceSessions", { count: sessions, plural: sessions === 1 ? "" : "s" }));
+	}
+	if (projects > 0) {
+		parts.push(t("skills.provenanceProjects", { count: projects, plural: projects === 1 ? "" : "s" }));
+	}
+	return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function filterSkills(skills: RpcSkillInfo[], query: string, filter: SkillFilter): RpcSkillInfo[] {
 	const needle = query.trim().toLocaleLowerCase();
 	return skills.filter(skill => {
@@ -43,7 +59,15 @@ export function filterSkills(skills: RpcSkillInfo[], query: string, filter: Skil
 		if (filter === "project" && skill.level !== "project") return false;
 		if (filter === "user" && skill.level !== "user") return false;
 		if (!needle) return true;
-		return [skill.name, skill.description, skill.provider, skill.providerName, skill.source]
+		return [
+			skill.name,
+			skill.description,
+			skill.provider,
+			skill.providerName,
+			skill.source,
+			skill.provenance?.generator,
+		]
+			.filter(Boolean)
 			.join(" ")
 			.toLocaleLowerCase()
 			.includes(needle);
@@ -254,16 +278,21 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 	const remove = async () => {
 		if (!sidecarReady || !selected?.managed || busyName) return;
 		const mutationRoute = routeKey;
-		setBusyName(selected.name);
+		const skillName = selected.name;
+		const isLearned = selected.provenance?.generator === "learn";
+		setBusyName(skillName);
 		try {
-			const response = await tabRpc.manageSkill({ action: "delete", name: selected.name });
+			const response = await tabRpc.manageSkill({ action: "delete", name: skillName });
 			if (!response.success) throw new Error(response.error);
 			if (mutationRoute !== routeRef.current) return;
 			setDeleteArmed(false);
 			setDetail(null);
-			await useSkillReviewStore.getState().forget(selected.name);
+			await useSkillReviewStore.getState().forget(skillName);
 			await loadSkills(null);
-			toast({ variant: "success", message: t("settings.skills.deleteSuccess") });
+			toast({
+				variant: "success",
+				message: isLearned ? t("skills.forgot", { name: skillName }) : t("settings.skills.deleteSuccess"),
+			});
 		} catch (cause) {
 			if (mutationRoute !== routeRef.current) return;
 			toast({ variant: "error", message: describeError(cause) });
@@ -386,6 +415,8 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 											</span>
 											<span className="mt-0.5 block truncate text-omp-xxs text-(--omp-dim)">
 												{skill.providerName} · {t(`settings.skills.scope.${skill.level}`)}
+												{skill.provenance &&
+													` · ${skill.provenance.generator === "learn" ? t("skills.origin.learn") : t("skills.origin.manage")}`}
 											</span>
 										</span>
 										<Toggle
@@ -486,6 +517,13 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 									<div className="flex flex-wrap items-center gap-1.5">
 										<h3 className="font-mono text-omp-lg font-semibold text-(--omp-text)">{selected.name}</h3>
 										{selected.managed && <SkillBadge accent>{t("settings.skills.managed")}</SkillBadge>}
+										{selected.provenance && (
+											<SkillBadge accent={selected.provenance.generator === "learn"}>
+												{selected.provenance.generator === "learn"
+													? t("skills.origin.learn")
+													: t("skills.origin.manage")}
+											</SkillBadge>
+										)}
 										<SkillBadge>{t(`settings.skills.scope.${selected.level}`)}</SkillBadge>
 										{selected.hidden && <SkillBadge>{t("settings.skills.manualOnly")}</SkillBadge>}
 									</div>
@@ -494,26 +532,35 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 									</p>
 								</div>
 								{selected.managed && (
-									<div className="flex gap-1">
+									<div className="flex items-center gap-1">
 										<button
 											aria-label={t("common.edit")}
 											className="rounded-md p-1.5 text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
 											disabled={!sidecarReady || !detail}
 											onClick={startEdit}
-											title={!sidecarReady ? t("common.notConnected") : undefined}
+											title={!sidecarReady ? t("common.notConnected") : t("common.edit")}
 											type="button"
 										>
 											<Pencil size={13} />
 										</button>
 										<button
-											aria-label={t("common.delete")}
-											className="rounded-md p-1.5 text-(--omp-dim) hover:bg-(--omp-error-dim) hover:text-(--omp-error)"
+											aria-label={
+												selected.provenance?.generator === "learn" ? t("skills.forget") : t("common.delete")
+											}
+											className="flex items-center gap-1 rounded-md px-2 py-1 text-omp-xs font-medium text-(--omp-dim) hover:bg-(--omp-error-dim) hover:text-(--omp-error) disabled:opacity-40"
 											disabled={!sidecarReady}
 											onClick={() => setDeleteArmed(true)}
-											title={!sidecarReady ? t("common.notConnected") : undefined}
+											title={
+												!sidecarReady
+													? t("common.notConnected")
+													: selected.provenance?.generator === "learn"
+														? t("skills.forget")
+														: t("common.delete")
+											}
 											type="button"
 										>
-											<Trash2 size={13} />
+											<Trash2 size={12} />
+											{selected.provenance?.generator === "learn" ? t("skills.forget") : t("common.delete")}
 										</button>
 									</div>
 								)}
@@ -535,7 +582,7 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 										title={!sidecarReady ? t("common.notConnected") : undefined}
 										variant="danger"
 									>
-										{t("common.delete")}
+										{selected.provenance?.generator === "learn" ? t("skills.forget") : t("common.delete")}
 									</Button>
 								</div>
 							)}
@@ -554,6 +601,20 @@ export function SkillsSettingsPage({ query }: { query: string }) {
 									{selected.enabled && <Check size={11} />}
 									{selected.enabled ? t("settings.skills.enabled") : t("settings.skills.disabled")}
 								</span>
+								{selected.provenance && (
+									<>
+										<span className="text-(--omp-dim)">{t("skills.originLabel")}</span>
+										<span className="tabular-nums text-(--omp-muted)">
+											{selected.provenance.generator === "learn"
+												? t("skills.origin.learn")
+												: t("skills.origin.manage")}
+											{(() => {
+												const meta = formatSkillProvenanceMeta(selected.provenance, t);
+												return meta ? ` · ${meta}` : null;
+											})()}
+										</span>
+									</>
+								)}
 							</div>
 
 							<div className="flex min-h-48 flex-1 flex-col">

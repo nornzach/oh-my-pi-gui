@@ -56,7 +56,7 @@ export function settleIncompleteUpdateCheck(
 	noResultMessage = "Update check completed without a result.",
 ): UpdateStatus {
 	if (status.state !== "checking") return status;
-	return manual ? { state: "error", message: noResultMessage } : { state: "idle" };
+	return manual ? { state: "error", message: noResultMessage, code: "no-result" } : { state: "idle" };
 }
 
 /* -------------------------------------------- macOS manual installer transfer */

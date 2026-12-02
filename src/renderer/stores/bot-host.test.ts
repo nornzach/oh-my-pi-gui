@@ -1,0 +1,601 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BotMessage, BotProfile, BotRoutine, BotRoutineProposal } from "../../shared/bot-protocol";
+import { useBotHostStore } from "./bot-host";
+
+const connection = { baseUrl: "https://bot.example", token: "test-token" };
+const originalFetch = globalThis.fetch;
+const originalWebSocket = globalThis.WebSocket;
+const originalWindow = globalThis.window;
+const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+const credentialStore = {
+	getCredential: vi.fn(async (): Promise<typeof connection | null> => null),
+	setCredential: vi.fn(async (_credential: typeof connection) => {}),
+	clearCredential: vi.fn(async () => {}),
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "content-type": "application/json" },
+	});
+}
+
+function bootstrap(bots: BotProfile[] = []) {
+	return { bots, routines: [], routineProposals: [], runs: [], approvals: [], audit: [] };
+}
+
+function bot(id: string): BotProfile {
+	return {
+		id,
+		name: id,
+		avatar: "B",
+		instructions: "",
+		model: "",
+		engine: "omp",
+		status: "ready",
+		createdAt: 1,
+		updatedAt: 1,
+	};
+}
+
+function message(id: string, botId: string, content: string, role: BotMessage["role"] = "user"): BotMessage {
+	return { id, botId, runId: null, role, content, createdAt: 1 };
+}
+
+type SocketListener = (event: { data?: unknown }) => void;
+
+class FakeWebSocket {
+	static instances: FakeWebSocket[] = [];
+	readonly url: string;
+	readyState = 0;
+	#listeners = new Map<string, Set<SocketListener>>();
+
+	constructor(url: string | URL) {
+		this.url = String(url);
+		FakeWebSocket.instances.push(this);
+	}
+
+	addEventListener(type: string, listener: SocketListener): void {
+		const listeners = this.#listeners.get(type) ?? new Set<SocketListener>();
+		listeners.add(listener);
+		this.#listeners.set(type, listeners);
+	}
+
+	close(): void {
+		this.readyState = 3;
+	}
+
+	emit(type: string, data?: unknown): void {
+		for (const listener of this.#listeners.get(type) ?? []) listener({ data });
+	}
+}
+
+beforeEach(() => {
+	FakeWebSocket.instances = [];
+	credentialStore.getCredential.mockResolvedValue(null);
+	credentialStore.setCredential.mockClear();
+	credentialStore.clearCredential.mockClear();
+	globalThis.window = { omp: { botHost: credentialStore } } as unknown as Window & typeof globalThis;
+	useBotHostStore.getState().disconnect();
+	useBotHostStore.setState({
+		connection,
+		connectionState: "disconnected",
+		connected: false,
+		connecting: false,
+		error: null,
+		bots: [],
+		routines: [],
+		routineProposals: [],
+		runs: [],
+		approvals: [],
+		audit: [],
+		messages: {},
+		computers: {},
+		streaming: {},
+		activeBotId: null,
+	});
+	globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+});
+
+afterEach(() => {
+	useBotHostStore.getState().disconnect();
+	globalThis.fetch = originalFetch;
+	globalThis.WebSocket = originalWebSocket;
+	if (originalWindow === undefined) Reflect.deleteProperty(globalThis, "window");
+	else globalThis.window = originalWindow;
+	if (originalLocalStorage) Object.defineProperty(globalThis, "localStorage", originalLocalStorage);
+	else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
+describe("Bot Host store", () => {
+	it("migrates a legacy localStorage credential into secure storage once", async () => {
+		const values = new Map<string, string>([["omp.bot-host.connection", JSON.stringify(connection)]]);
+		const localStorage = {
+			getItem: (key: string) => values.get(key) ?? null,
+			removeItem: (key: string) => values.delete(key),
+		} as unknown as Storage;
+		Object.defineProperty(globalThis, "localStorage", { configurable: true, value: localStorage });
+		globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ ticket: "event-ticket" })) as unknown as typeof fetch;
+		useBotHostStore.setState({ connection: null, connectionState: "disconnected", connected: false });
+
+		await useBotHostStore.getState().restoreConnection();
+		expect(credentialStore.setCredential).toHaveBeenCalledWith(connection);
+		expect(values.has("omp.bot-host.connection")).toBe(false);
+		expect(useBotHostStore.getState().connection).toEqual(connection);
+		await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+		expect(FakeWebSocket.instances[0]?.url).toContain("ticket=event-ticket");
+		expect(FakeWebSocket.instances[0]?.url).not.toContain(connection.token);
+
+		await useBotHostStore.getState().restoreConnection();
+		expect(credentialStore.setCredential).toHaveBeenCalledTimes(1);
+		expect(credentialStore.getCredential).not.toHaveBeenCalled();
+		expect(FakeWebSocket.instances).toHaveLength(1);
+	});
+
+	it("shares one in-flight sync and releases the guard after it settles", async () => {
+		const firstResponse = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn().mockReturnValueOnce(firstResponse.promise).mockResolvedValue(jsonResponse(bootstrap()));
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+		const firstSync = useBotHostStore.getState().sync();
+		const overlappingSync = useBotHostStore.getState().sync();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		firstResponse.resolve(jsonResponse(bootstrap()));
+		await Promise.all([firstSync, overlappingSync]);
+		await useBotHostStore.getState().sync();
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("turns a JSON error body into an actionable Error message", async () => {
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(
+				jsonResponse({ error: { message: "Pairing code is invalid." } }, 400),
+			) as unknown as typeof fetch;
+
+		await expect(useBotHostStore.getState().readClipboard("bot-1")).rejects.toThrow(
+			"The server rejected the request (400). The server said: Pairing code is invalid.",
+		);
+	});
+
+	it("ignores history from a bot that is no longer active", async () => {
+		useBotHostStore.setState({ activeBotId: "bot-a", bots: [bot("bot-a"), bot("bot-b")] });
+		const olderResponse = Promise.withResolvers<Response>();
+		const activeResponse = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn().mockReturnValueOnce(olderResponse.promise).mockReturnValueOnce(activeResponse.promise);
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+		const olderLoad = useBotHostStore.getState().loadMessages("bot-a");
+		useBotHostStore.setState({ activeBotId: "bot-b" });
+		const activeLoad = useBotHostStore.getState().loadMessages("bot-b");
+		const activeMessage = message("b-1", "bot-b", "current bot");
+
+		activeResponse.resolve(jsonResponse({ messages: [activeMessage] }));
+		await activeLoad;
+		olderResponse.resolve(jsonResponse({ messages: [message("a-1", "bot-a", "stale bot")] }));
+		await olderLoad;
+
+		expect(useBotHostStore.getState().activeBotId).toBe("bot-b");
+		expect(useBotHostStore.getState().messages["bot-b"]).toEqual([activeMessage]);
+		expect(useBotHostStore.getState().messages["bot-a"]).toBeUndefined();
+	});
+
+	it("merges live messages and streaming into a late history response", async () => {
+		const historyResponse = Promise.withResolvers<Response>();
+		const historyStarted = Promise.withResolvers<void>();
+		const fetchMock = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/pair")) return Promise.resolve(jsonResponse({ token: "test-token" }));
+			if (url.endsWith("/api/events")) return Promise.resolve(jsonResponse({ ticket: "event-ticket" }));
+			if (url.endsWith("/api/bootstrap")) return Promise.resolve(jsonResponse(bootstrap([bot("bot-1")])));
+			if (url.endsWith("/computer"))
+				return Promise.resolve(
+					jsonResponse({
+						computer: {
+							botId: "bot-1",
+							state: "running",
+							containerId: "container-1",
+							ip: "10.0.0.2",
+							takeover: false,
+						},
+					}),
+				);
+			if (url.endsWith("/messages")) {
+				historyStarted.resolve();
+				return historyResponse.promise;
+			}
+			return Promise.reject(new Error(`Unexpected request: ${url}`));
+		});
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+		const connecting = useBotHostStore.getState().connect("https://bot.example/", " CODE ");
+		await historyStarted.promise;
+		const socket = FakeWebSocket.instances[0];
+		const historicalMessage = message("history-1", "bot-1", "Earlier message");
+		const liveMessage = message("live-1", "bot-1", "Live message", "assistant");
+		socket.emit("message", JSON.stringify({ type: "message.created", message: liveMessage }));
+		socket.emit(
+			"message",
+			JSON.stringify({ type: "message.delta", botId: "bot-1", runId: "run-1", delta: "Live stream" }),
+		);
+
+		historyResponse.resolve(jsonResponse({ messages: [historicalMessage] }));
+		await connecting;
+
+		expect(useBotHostStore.getState().messages["bot-1"]).toEqual([historicalMessage, liveMessage]);
+		expect(useBotHostStore.getState().streaming["bot-1"]).toBe("Live stream");
+	});
+
+	it("creates one reconnect socket and ignores stale close events", async () => {
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		try {
+			globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.endsWith("/api/pair")) return Promise.resolve(jsonResponse({ token: "test-token" }));
+				if (url.endsWith("/api/events")) return Promise.resolve(jsonResponse({ ticket: "event-ticket" }));
+				if (url.endsWith("/api/bootstrap")) return Promise.resolve(jsonResponse(bootstrap()));
+				return Promise.reject(new Error(`Unexpected request: ${url}`));
+			}) as unknown as typeof fetch;
+
+			await useBotHostStore.getState().connect("https://bot.example", "CODE");
+			const firstSocket = FakeWebSocket.instances[0];
+			firstSocket.emit("close");
+			firstSocket.emit("close");
+
+			const reconnectCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 1000);
+			expect(reconnectCalls).toHaveLength(1);
+			const callIndex = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === 1000);
+			const timer = setTimeoutSpy.mock.results[callIndex]?.value as ReturnType<typeof setTimeout>;
+			clearTimeout(timer);
+			const reconnect = reconnectCalls[0]?.[0];
+			if (typeof reconnect !== "function") throw new Error("Reconnect timer was not scheduled.");
+			reconnect();
+			await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+			firstSocket.emit("close");
+			expect(setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(1);
+		} finally {
+			setTimeoutSpy.mockRestore();
+		}
+	});
+
+	it("applies live routine proposal events and posts confirmation decisions", async () => {
+		const proposal: BotRoutineProposal = {
+			id: "proposal-1",
+			botId: "bot-1",
+			runId: "run-1",
+			action: "create",
+			routineId: null,
+			name: "Morning brief",
+			prompt: "Summarize the inbox.",
+			schedule: { kind: "cron", expr: "0 9 * * 1-5", tz: "UTC" },
+			enabled: true,
+			expectedUpdatedAt: null,
+			state: "pending",
+			createdAt: 1,
+			resolvedAt: null,
+			resultRoutineId: null,
+			error: null,
+		};
+		globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/pair")) return Promise.resolve(jsonResponse({ token: "test-token" }));
+			if (url.endsWith("/api/events")) return Promise.resolve(jsonResponse({ ticket: "event-ticket" }));
+			if (url.endsWith("/api/bootstrap")) return Promise.resolve(jsonResponse(bootstrap([bot("bot-1")])));
+			if (url.endsWith("/computer"))
+				return Promise.resolve(
+					jsonResponse({
+						computer: {
+							botId: "bot-1",
+							state: "running",
+							containerId: "container-1",
+							ip: "10.0.0.2",
+							takeover: false,
+						},
+					}),
+				);
+			if (url.endsWith("/messages")) return Promise.resolve(jsonResponse({ messages: [] }));
+			return Promise.reject(new Error(`Unexpected request: ${url}`));
+		}) as unknown as typeof fetch;
+
+		await useBotHostStore.getState().connect("https://bot.example", "CODE");
+		const socket = FakeWebSocket.instances[0];
+		socket?.emit("message", JSON.stringify({ type: "routineProposal.updated", proposal }));
+		expect(useBotHostStore.getState().routineProposals).toEqual([proposal]);
+
+		const applied = { ...proposal, state: "applied" as const, resolvedAt: 2, resultRoutineId: "routine-1" };
+		const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ proposal: applied }));
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+		await useBotHostStore.getState().resolveRoutineProposal(proposal.id, true);
+
+		expect(fetchMock).toHaveBeenCalledWith(
+			"https://bot.example/api/routine-proposals/proposal-1/resolve",
+			expect.objectContaining({ method: "POST", body: JSON.stringify({ approved: true }) }),
+		);
+		expect(useBotHostStore.getState().routineProposals).toEqual([applied]);
+	});
+
+	it("exposes UI actions for clearing errors and patching routines", () => {
+		const routine: BotRoutine = {
+			id: "routine-1",
+			botId: "bot-1",
+			name: "Old name",
+			prompt: "Check the server",
+			schedule: { kind: "interval", everyMs: 60_000, anchor: 1 },
+			enabled: true,
+			nextRunAt: 2,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		useBotHostStore.setState({ error: "Failure", routines: [routine] });
+
+		useBotHostStore.getState().clearError();
+		useBotHostStore.getState().updateRoutine(routine.id, { name: "New name", enabled: false });
+
+		expect(useBotHostStore.getState().error).toBeNull();
+		expect(useBotHostStore.getState().routines).toEqual([
+			{ ...routine, name: "New name", enabled: false, updatedAt: expect.any(Number) },
+		]);
+	});
+
+	it("initializes local mode via IPC bridge, processes live tool/group events, and deduplicates optimistic sends", async () => {
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const chief: BotProfile = {
+			...bot("chief-1"),
+			name: "Chief",
+			isMain: true,
+			avatarShape: "shield",
+		};
+		const botsBridge = {
+			bootstrap: vi.fn(async () => ({
+				bots: [chief],
+				routines: [],
+				routineProposals: [],
+				runs: [],
+				approvals: [],
+				audit: [],
+				groups: [
+					{
+						id: "group-1",
+						name: "Squad",
+						notice: "Daily sync",
+						memberIds: [chief.id],
+						adminBotId: chief.id,
+						mode: "admin" as const,
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+			})),
+			loadMessages: vi.fn(async () => []),
+			loadGroupMessages: vi.fn(async () => []),
+			sendMessage: vi.fn(async () => ({
+				id: "run-1",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message" as const,
+				state: "running" as const,
+				createdAt: 10,
+				startedAt: 10,
+				endedAt: null,
+				error: null,
+			})),
+			dockerStatus: vi.fn(async () => ({
+				available: false,
+				running: false,
+				runtime: null,
+				hostUrl: null,
+				pairingCode: null,
+				imageReady: false,
+				error: null,
+			})),
+			onEvent: vi.fn((cb: (event: unknown) => void) => {
+				listeners.add(cb);
+				return () => {
+					listeners.delete(cb);
+				};
+			}),
+		};
+		globalThis.window = {
+			omp: { botHost: credentialStore, bots: botsBridge },
+		} as unknown as Window & typeof globalThis;
+
+		await useBotHostStore.getState().restoreConnection();
+		expect(useBotHostStore.getState().hostMode).toBe("local");
+		expect(useBotHostStore.getState().bots).toHaveLength(1);
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: chief.id });
+
+		// Optimistic message added right away, then replaced without duplication on message.created
+		await useBotHostStore.getState().sendMessage(chief.id, "Run health check");
+		expect(useBotHostStore.getState().messages[chief.id]).toHaveLength(1);
+		expect(useBotHostStore.getState().messages[chief.id]?.[0]?.id).toMatch(/^optimistic:/);
+
+		emitLocalEvent({
+			type: "message.created",
+			message: {
+				id: "msg-user-1",
+				botId: chief.id,
+				runId: "run-1",
+				role: "user",
+				source: "chat",
+				content: "Run health check",
+				createdAt: Date.now(),
+			},
+		});
+		expect(useBotHostStore.getState().messages[chief.id]).toHaveLength(1);
+		expect(useBotHostStore.getState().messages[chief.id]?.[0]?.id).toBe("msg-user-1");
+
+		// Tool started / ended events update toolSteps and workingPhrases
+		emitLocalEvent({
+			type: "tool.started",
+			botId: chief.id,
+			runId: "run-1",
+			toolId: "step-1",
+			toolName: "read",
+			args: { path: "package.json" },
+		});
+		expect(useBotHostStore.getState().toolSteps["run-1"]).toHaveLength(1);
+		expect(useBotHostStore.getState().workingPhrases[chief.id]).toContain("read");
+
+		emitLocalEvent({
+			type: "tool.ended",
+			botId: chief.id,
+			runId: "run-1",
+			toolId: "step-1",
+			toolName: "read",
+			ok: true,
+			outputPreview: "40 lines",
+		});
+		expect(useBotHostStore.getState().toolSteps["run-1"]?.[0]?.state).toBe("succeeded");
+
+		// Group message event updates groupMessages
+		emitLocalEvent({
+			type: "group.message.created",
+			message: {
+				id: "gm-1",
+				groupId: "group-1",
+				runId: null,
+				senderKind: "bot",
+				senderBotId: chief.id,
+				content: "All checks green.",
+				mentions: [],
+				intent: "visible",
+				createdAt: 20,
+			},
+		});
+		expect(useBotHostStore.getState().groupMessages["group-1"]).toHaveLength(1);
+	});
+
+	it("preserves run-grouped message ordering on loadMessages and updates approvals optimistically", async () => {
+		const botA = bot("bot-1");
+		const m1 = { ...message("m1", "bot-1", "Turn 1 user", "user"), runId: "r1", createdAt: 100 };
+		const m2 = { ...message("m2", "bot-1", "Turn 1 reply", "assistant"), runId: "r1", createdAt: 300 };
+		const m3 = { ...message("m3", "bot-1", "Turn 2 user", "user"), runId: "r2", createdAt: 200 };
+
+		const resolveDeferred = Promise.withResolvers<Response>();
+		globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/messages")) return Promise.resolve(jsonResponse({ messages: [m1, m2, m3] }));
+			if (url.endsWith("/resolve")) return resolveDeferred.promise;
+			return Promise.reject(new Error(`Unexpected URL: ${url}`));
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			activeBotId: "bot-1",
+			activeTarget: { kind: "bot", id: "bot-1" },
+			bots: [botA],
+			approvals: [
+				{
+					id: "apr-1",
+					botId: "bot-1",
+					runId: "r1",
+					title: "Run shell command",
+					body: "ls -la",
+					options: ["Allow", "Deny"],
+					state: "pending",
+					createdAt: 1,
+					resolvedAt: null,
+				},
+			],
+		});
+
+		await useBotHostStore.getState().loadMessages("bot-1");
+		expect(useBotHostStore.getState().messages["bot-1"]?.map(m => m.id)).toEqual(["m1", "m2", "m3"]);
+
+		const approving = useBotHostStore.getState().resolveApproval("apr-1", true);
+		expect(useBotHostStore.getState().approvals[0]?.state).toBe("approved");
+		resolveDeferred.resolve(jsonResponse({ ok: true }));
+		await approving;
+	});
+
+	it("preserves active streaming on queued run events and clears both streaming and groupStreaming on terminal failure", async () => {
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const chief = { ...bot("chief-1"), name: "Chief", isMain: true };
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r1",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 10,
+				startedAt: 10,
+				endedAt: null,
+				error: null,
+			},
+		});
+		emitLocalEvent({ type: "message.delta", botId: chief.id, runId: "r1", delta: "Streaming now" });
+		emitLocalEvent({ type: "group.delta", groupId: "grp-1", botId: chief.id, runId: "r1", delta: "Group stream" });
+
+		// A queued follow-up run must NOT wipe active streaming or working phrase
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r2",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "queued",
+				createdAt: 20,
+				startedAt: null,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Streaming now");
+		expect(useBotHostStore.getState().groupStreaming["grp-1"]?.[chief.id]).toBe("Group stream");
+		expect(useBotHostStore.getState().workingPhrases[chief.id]).toBe("Thinking…");
+
+		// When the active run fails and no other running run exists, both DM and group streams clear
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r1",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "failed",
+				createdAt: 10,
+				startedAt: 10,
+				endedAt: 30,
+				error: "Boom",
+			},
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
+		expect(useBotHostStore.getState().groupStreaming["grp-1"]?.[chief.id]).toBeUndefined();
+	});
+});

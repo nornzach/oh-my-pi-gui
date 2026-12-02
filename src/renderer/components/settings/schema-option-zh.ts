@@ -1312,4 +1312,60 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"提示词达到衔接压缩阈值后，在第一次决策时就压缩",
 	"Refresh while the refresh spend stays within the cheaper buy-out, then compact large prompts or let the entry expire":
 		"续期花费低于重新写入成本时继续续期，之后压缩较大的提示词或让缓存过期",
+	Inline: "内联",
+	"Draw below the shell prompt; settled output goes into terminal scrollback":
+		"绘制在 Shell 提示符下方；定稿输出进入终端滚动历史",
+	Fullscreen: "全屏",
+	"Alternate screen, composer pinned to the bottom, transcript scrolled in omp":
+		"使用备用屏幕，输入框固定在底部，对话记录在 omp 内滚动",
+	Centered: "居中",
+	"Three-dot ⠙⠸⢰⣠ snake around the full cell, centered on the title (default)":
+		"三点 ⠙⠸⢰⣠ 围绕整格游动，与标题居中对齐（默认）",
+	"Classic ⠋⠙⠹ sweep, sitting high beside the title": "经典 ⠋⠙⠹ 扫动，靠上显示在标题旁",
+	"Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro":
+		"加载动画帧间隔 250 毫秒，无微光、无闪烁/淡入淡出、无启动画面或收尾动画",
+	"Static spinners and title, no shimmer, no blink/fade, no setup splash or outro":
+		"静态加载动画与标题，无微光、无闪烁/淡入淡出、无启动画面或收尾动画",
+	Aube: "Aube",
+	Bubbie: "Bubbie",
+	Haetsal: "Haetsal",
+	Hanul: "Hanul",
+	Himari: "Himari",
+	Leher: "Leher",
+	Marin: "Marin",
+	Miko: "Miko",
+	Neer: "Neer",
+	Porto: "Porto",
+	Rindo: "Rindo",
+	Rio: "Rio",
+	Rivage: "Rivage",
+	Selva: "Selva",
+	Sonna: "Sonna",
+	Tinta: "Tinta",
+	Viola: "Viola",
+	"Window less its reserve, at most 690K tokens": "窗口减去预留量，最多 690K token",
+	"Square cells in black ink; each line repeats on a pale highlight band.":
+		"方形单元格，黑色字迹；每行在浅色高亮带上重复一次。",
+	"Square cells, single-printed lines, black ink.": "方形单元格，单次打印行，黑色字迹。",
+	"Square cells with sentence-hue ink.": "方形单元格，使用句子色调字迹。",
+	"Dense 6x6 cells fit more characters per frame, in black ink.": "高密度 6x6 单元格，每帧容纳更多字符，黑色字迹。",
+	"Original 5x8 grid on the 2576px frame, black ink.": "2576px 画幅上的原始 5x8 网格，黑色字迹。",
+	"6x12 cells, black ink, function words dimmed gray.": "6x12 单元格，黑色字迹，功能词以浅灰色淡化显示。",
+	"8x13 cells, black ink.": "8x13 单元格，黑色字迹。",
+	"8x16, black": "8x16，黑色",
+	"8x16 cells with extra line spacing, black ink.": "带额外行距的 8x16 单元格，黑色字迹。",
+	"8x22 with extra leading, black": "8x22（加大行距），黑色",
+	"8x22 cells with extra line spacing so rows don't crowd. Default for OpenAI/Google.":
+		"带额外行距的 8x22 单元格，避免各行拥挤。OpenAI/Google 默认选项。",
+	"11x16 with extra tracking, black": "11x16（加大字距），黑色",
+	"11x16 cells with extra spacing between characters. Default for Anthropic.":
+		"带额外字符间距的 11x16 单元格。Anthropic 默认选项。",
+	"CJK 16x22, black": "CJK 16x22，黑色",
+	"16px-wide cells with extra row spacing. Each wide character uses one cell.":
+		"带额外行距的 16px 宽单元格，每个全角宽字符占一格。",
+	"Two word-wrapped columns of 8x16 cells, black ink.": "两栏自动换行的 8x16 单元格，黑色字迹。",
+	"Online (memory role)": "在线（memory 角色）",
+	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
+		"使用在线模型（优先 /models 中的 MEMORY 角色，否则为 TINY，否则为 @smol）",
+	"Disable the act helpers": "禁用 act 辅助工具",
 };

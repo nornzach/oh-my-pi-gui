@@ -8,10 +8,10 @@ import { Bot } from "lucide-react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
-import type { AgentMessage, RpcResponse } from "../../../shared/rpc-types";
+import type { AgentMessage, RpcCollabState, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
 import { IS_MAC } from "../../lib/keymap";
-import { pasteMarkerText, storePaste } from "../../lib/paste-blobs";
+import { clearPastes, expandPasteMarkers, pasteMarkerText, storePaste } from "../../lib/paste-blobs";
 import { useBtwStore } from "../../stores/btw";
 import { useComposerStore } from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
@@ -20,13 +20,14 @@ import { useModelStore } from "../../stores/model";
 import { useQueueStore } from "../../stores/queue";
 import { useSessionStore } from "../../stores/session";
 import {
+	deleteSessionRuntime,
 	SessionRuntimeProvider,
 	sessionRuntime,
 	setFocusedSessionRuntime,
 	withSessionRuntime,
 } from "../../stores/session-runtime-context";
 import { useSettingsStore } from "../../stores/settings";
-import { createTabRuntime, replaceTabRuntime } from "../../stores/tab-runtime";
+import { createTabRuntime, releaseTabPastes, replaceTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { DockCard } from "../chat/dock/DockCard";
@@ -46,6 +47,16 @@ globals.requestAnimationFrame = (callback: () => void) => setTimeout(callback, 0
 const elementPrototype = HTMLElement.prototype as unknown as Record<string, unknown>;
 if (typeof elementPrototype.focus !== "function") elementPrototype.focus = () => {};
 if (typeof elementPrototype.scrollIntoView !== "function") elementPrototype.scrollIntoView = () => {};
+if (typeof elementPrototype.setSelectionRange !== "function") {
+	elementPrototype.setSelectionRange = function (
+		this: { selectionStart: number; selectionEnd: number },
+		start: number,
+		end: number,
+	) {
+		this.selectionStart = start;
+		this.selectionEnd = end;
+	};
+}
 elementPrototype.getBoundingClientRect = () => ({
 	bottom: 0,
 	height: 0,
@@ -262,6 +273,7 @@ afterEach(async () => {
 	useMessagesStore.getState().reset();
 	useModelStore.getState().reset();
 	useComposerStore.getState().reset();
+	clearPastes();
 	useBtwStore.getState().reset();
 	useInputHistoryStore.setState({ entries: [], navIndex: -1, navDraft: "", navContext: undefined });
 	useQueueStore.getState().setFromFrame({ steering: [], followUp: [] });
@@ -670,6 +682,46 @@ describe("InputArea prompt history", () => {
 		expect(useInputHistoryStore.getState().entries.map(entry => entry.prompt)).toEqual(["delivered prompt"]);
 	});
 
+	it("records expanded paste content so history recall resends the original text", async () => {
+		await mount();
+		await act(async () => useSessionStore.setState({ isStreaming: false }));
+		const blob = storePaste("alpha\nbravo");
+		await typeInto(findTextarea(), `summary ${pasteMarkerText(blob.id, blob.content)}`);
+		await pressEnter(findTextarea());
+		await flush();
+		await flush();
+
+		expect(prompt).toHaveBeenCalledWith("summary alpha\nbravo", []);
+		expect(useInputHistoryStore.getState().entries.map(entry => entry.prompt)).toEqual(["summary alpha\nbravo"]);
+		const recalled = useInputHistoryStore.getState().prev("", { cwd: "/tmp", owner: "t0:s1" });
+		expect(recalled).toBe("summary alpha\nbravo");
+		await typeInto(findTextarea(), recalled ?? "");
+		await pressEnter(findTextarea());
+		await flush();
+		await flush();
+		expect(prompt).toHaveBeenLastCalledWith("summary alpha\nbravo", []);
+	});
+
+	it("drops paste blobs when the sending tab closes before the RPC settles", async () => {
+		await mount(true);
+		await act(async () => useSessionStore.setState({ isStreaming: false }));
+		const blob = storePaste("alpha\nbravo");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		await typeInto(findTextarea(), marker);
+		const pending = Promise.withResolvers<RpcResponse>();
+		prompt.mockReturnValueOnce(pending.promise);
+		await pressEnter(findTextarea());
+		await vi.waitFor(() => expect(prompt).toHaveBeenCalledWith("alpha\nbravo", []));
+
+		releaseTabPastes("t0");
+		deleteSessionRuntime("t0");
+		pending.resolve({ type: "response", command: "prompt", success: true, data: {} });
+		await flush();
+		await flush();
+
+		expect(expandPasteMarkers(marker)).toBe(marker);
+	});
+
 	it("keeps a refused prompt out of history", async () => {
 		await mount();
 		await act(async () => useSessionStore.setState({ isStreaming: false }));
@@ -834,6 +886,147 @@ describe("InputArea draft editor", () => {
 
 		expect(useUiStore.getState().composerEditorOpen).toBe(true);
 		expect(useUiStore.getState().composerEditorInitial).toBe("summary alpha\nbravo");
+	});
+});
+
+describe("InputArea paste tray", () => {
+	it("shows folded pastes and expands only the selected one inline", async () => {
+		await mount();
+		const first = storePaste("alpha\nbravo");
+		const second = storePaste("charlie\ndelta");
+		await typeInto(
+			findTextarea(),
+			`summary ${pasteMarkerText(first.id, first.content)}\n${pasteMarkerText(second.id, second.content)}`,
+		);
+
+		const tray = document.querySelector("[data-composer-pastes]");
+		expect(tray?.textContent).toContain("alpha");
+		expect(tray?.textContent).toContain("charlie");
+		const expand = tray?.querySelector(
+			`button[aria-label="${translate("input.paste.expandLabel", { id: first.id })}"]`,
+		);
+		if (!expand) throw new Error("paste expand action missing");
+		await click(expand);
+		await flush();
+
+		expect(useComposerStore.getState().draft).toBe(
+			`summary alpha\nbravo\n${pasteMarkerText(second.id, second.content)}`,
+		);
+		expect(document.querySelector(`[data-composer-paste^="${first.id}:"]`)).toBeNull();
+		expect(document.querySelector(`[data-composer-paste^="${second.id}:"]`)).not.toBeNull();
+	});
+
+	it("expands a paste for editing and selects its content in the composer", async () => {
+		await mount();
+		const blob = storePaste("alpha\nbravo");
+		const prefix = "summary ";
+		await typeInto(findTextarea(), `${prefix}${pasteMarkerText(blob.id, blob.content)}`);
+
+		const edit = document.querySelector(
+			`button[aria-label="${translate("input.paste.editLabel", { id: blob.id })}"]`,
+		);
+		if (!edit) throw new Error("paste edit action missing");
+		await click(edit);
+		await flush();
+
+		const textarea = findTextarea() as unknown as { selectionStart: number; selectionEnd: number };
+		expect(useComposerStore.getState().draft).toBe("summary alpha\nbravo");
+		expect(textarea.selectionStart).toBe(prefix.length);
+		expect(textarea.selectionEnd).toBe(prefix.length + blob.content.length);
+	});
+
+	it("removes a folded paste without consuming another paste", async () => {
+		await mount();
+		const first = storePaste("alpha\nbravo");
+		const second = storePaste("charlie\ndelta");
+		await typeInto(
+			findTextarea(),
+			`${pasteMarkerText(first.id, first.content)}\n${pasteMarkerText(second.id, second.content)}`,
+		);
+
+		const remove = document.querySelector(
+			`button[aria-label="${translate("input.paste.removeLabel", { id: first.id })}"]`,
+		);
+		if (!remove) throw new Error("paste remove action missing");
+		await click(remove);
+		await flush();
+
+		expect(useComposerStore.getState().draft).toBe(pasteMarkerText(second.id, second.content));
+		expect(document.querySelector(`[data-composer-paste^="${first.id}:"]`)).toBeNull();
+		expect(document.querySelector(`[data-composer-paste^="${second.id}:"]`)).not.toBeNull();
+	});
+
+	it("keeps repeated references to the same paste independent", async () => {
+		await mount();
+		const blob = storePaste("alpha\nbravo");
+		const marker = pasteMarkerText(blob.id, blob.content);
+		await typeInto(findTextarea(), `${marker}\n${marker}`);
+
+		const chips = Array.from(document.querySelectorAll(`[data-composer-paste^="${blob.id}:"]`));
+		expect(chips).toHaveLength(2);
+		const secondEditLabel = `${translate("input.paste.editLabel", { id: blob.id })} · ${translate("input.paste.occurrence", { occurrence: 2 })}`;
+		const edit = document.querySelector(`button[aria-label="${secondEditLabel}"]`);
+		if (!edit) throw new Error("repeated paste edit action missing");
+		await click(edit);
+		await flush();
+
+		expect(useComposerStore.getState().draft).toBe(`${marker}\nalpha\nbravo`);
+		expect(document.querySelectorAll(`[data-composer-paste^="${blob.id}:"]`)).toHaveLength(1);
+	});
+
+	it("disables paste controls in read-only collaboration", async () => {
+		await mount();
+		const collab: RpcCollabState = { role: "guest", readOnly: true, participants: [] };
+		await act(async () => useSessionStore.setState({ collab }));
+		const blob = storePaste("alpha\nbravo");
+		await act(async () => useComposerStore.getState().setDraft(pasteMarkerText(blob.id, blob.content)));
+		await flush();
+
+		for (const key of ["input.paste.editLabel", "input.paste.expandLabel", "input.paste.removeLabel"] as const) {
+			const button = document.querySelector(`button[aria-label="${translate(key, { id: blob.id })}"]`);
+			expect(button?.getAttribute("disabled")).not.toBeNull();
+		}
+	});
+
+	it("does not apply a stale selection after the session changes", async () => {
+		await mount();
+		const blob = storePaste("alpha\nbravo");
+		await typeInto(findTextarea(), `summary ${pasteMarkerText(blob.id, blob.content)}`);
+		let pendingFrame: FrameRequestCallback | undefined;
+		vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(callback => {
+			pendingFrame = callback;
+			return 0;
+		});
+		const edit = document.querySelector(
+			`button[aria-label="${translate("input.paste.editLabel", { id: blob.id })}"]`,
+		);
+		if (!edit) throw new Error("paste edit action missing");
+		await click(edit);
+		await act(async () => useSessionStore.setState({ sessionId: "another-session" }));
+		expect(pendingFrame).toBeDefined();
+		await act(async () => pendingFrame?.(0));
+
+		const textarea = findTextarea() as unknown as { selectionStart?: number; selectionEnd?: number };
+		expect(textarea.selectionStart).toBeUndefined();
+		expect(textarea.selectionEnd).toBeUndefined();
+	});
+
+	it("expands every folded paste from the tray header", async () => {
+		await mount();
+		const first = storePaste("alpha\nbravo");
+		const second = storePaste("charlie\ndelta");
+		await typeInto(
+			findTextarea(),
+			`${pasteMarkerText(first.id, first.content)}\n${pasteMarkerText(second.id, second.content)}`,
+		);
+
+		const expandAll = buttonWithText(translate("input.paste.expandAll"));
+		if (!expandAll) throw new Error("expand all action missing");
+		await click(expandAll);
+		await flush();
+
+		expect(useComposerStore.getState().draft).toBe("alpha\nbravo\ncharlie\ndelta");
+		expect(document.querySelector("[data-composer-pastes]")).toBeNull();
 	});
 });
 

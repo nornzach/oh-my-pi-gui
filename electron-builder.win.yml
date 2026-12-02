@@ -10,6 +10,10 @@ files:
 extraResources:
   - from: resources/omp.exe
     to: omp.exe
+  - from: src/main/bot-host/compose.yml
+    to: bot-host/compose.yml
+  - from: scripts/install-bot-host.sh
+    to: bot-host/install-bot-host.sh
 protocols:
   - name: omp
     schemes:

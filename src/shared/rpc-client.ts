@@ -235,8 +235,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		login: (providerId: string) => rpcCommand({ type: "login", providerId }),
 		setApiKey: (providerId: string, apiKey: string) => rpcCommand({ type: "set_api_key", providerId, apiKey }),
 		getLogoutAccounts: (providerId: string) => rpcCommand({ type: "get_logout_accounts", providerId }),
-		logout: (providerId: string, credentialId: number) =>
-			rpcCommand({ type: "logout", providerId, credentialId, action: "sign-out-local" }),
+		logout: (providerId: string, credentialId: number, action: "sign-out-local" | "disconnect" = "sign-out-local") =>
+			rpcCommand({ type: "logout", providerId, credentialId, action }),
 		getUsage: () => rpcCommand({ type: "get_usage" }),
 		getSettingsSchema: () => rpcCommand({ type: "get_settings_schema" }),
 		reviewForeignConfig: (choices?: Record<string, "copy" | "symlink" | "skip">) =>
@@ -244,7 +244,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getMentionCandidates: (token: string) => rpcCommand({ type: "get_mention_candidates", token }),
 		getWorkspacePresets: (cwd: string) => rpcCommand({ type: "get_workspace_presets", cwd }),
 		getSettings: (paths?: string[]) => rpcCommand({ type: "get_settings", paths }),
-		setSetting: (path: string, value: unknown) => rpcCommand({ type: "set_setting", path, value }),
+		setSetting: (path: string, value: unknown, scope?: "global" | "runtime") =>
+			rpcCommand({ type: "set_setting", path, value, ...(scope ? { scope } : {}) }),
 		getProviders: (forceRefresh?: boolean) => rpcCommand({ type: "get_providers", forceRefresh }),
 		setPlanMode: (enabled: boolean) => rpcCommand({ type: "set_plan_mode", enabled }),
 		getPlanMode: () => rpcCommand({ type: "get_plan_mode" }),
@@ -311,6 +312,11 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getGoal: () => rpcCommand({ type: "get_goal" }),
 		guidedGoal: (initial?: string) => rpcCommand({ type: "guided_goal", initial }),
 		setAgentsPaused: (enabled: boolean) => rpcCommand({ type: "set_agents_paused", enabled }),
+		getScheduledPrompts: () => rpcCommand({ type: "get_scheduled_prompts" }),
+		schedulePrompt: (args: { text: string; when?: string; dueAt?: number }) =>
+			rpcCommand({ type: "schedule_prompt", ...args }),
+		cancelScheduledPrompt: (args: { promptId?: number; all?: boolean }) =>
+			rpcCommand({ type: "cancel_scheduled_prompt", ...args }),
 		setGoal: (args: { objective?: string; tokenBudget?: number | null; action?: "pause" | "resume" | "drop" }) =>
 			rpcCommand({ type: "set_goal", ...args }),
 		btw: (question: string) => rpcCommand({ type: "btw", question }),

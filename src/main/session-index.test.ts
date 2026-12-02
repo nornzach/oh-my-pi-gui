@@ -244,4 +244,200 @@ describe("SessionIndex headers and watching", () => {
 			index.stop();
 		}
 	});
+
+	it("extracts last-used model from model_change and falls back to head when tail exceeds 32KB", async () => {
+		const { index, dir } = await makeIndex();
+		const sessionFile = path.join(dir, "project-a", "large-tail.jsonl");
+		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
+		const header = {
+			type: "session",
+			version: 3,
+			id: "large-tail",
+			timestamp: new Date().toISOString(),
+			cwd: dir,
+		};
+		const bigToolOutput = "x".repeat(40_000);
+		const lines = [
+			JSON.stringify({ type: "title", title: "Large Tail Session" }),
+			JSON.stringify(header),
+			JSON.stringify({ type: "model_change", model: "anthropic/claude-sonnet-4-6" }),
+			JSON.stringify({ type: "message", message: { role: "user", content: "run build" } }),
+			JSON.stringify({ type: "message", message: { role: "toolResult", content: bigToolOutput } }),
+		];
+		await fs.writeFile(sessionFile, `${lines.join("\n")}\n`);
+
+		const listed = await index.list("global");
+		const found = listed.find(info => info.id === "large-tail");
+		expect(found?.model).toBe("anthropic/claude-sonnet-4-6");
+	});
+});
+
+describe("SessionIndex conversation activity ordering (Issue #94)", () => {
+	async function writeTimedSession(
+		dir: string,
+		id: string,
+		entries: Record<string, unknown>[],
+		mtime?: Date,
+	): Promise<string> {
+		const projectDir = path.join(dir, "project-x");
+		await fs.mkdir(projectDir, { recursive: true });
+		const file = path.join(projectDir, `${id}.jsonl`);
+		const header = {
+			type: "session",
+			version: 3,
+			id,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			cwd: dir,
+		};
+		const lines = [
+			JSON.stringify({ type: "title", v: 1, title: id }),
+			JSON.stringify(header),
+			...entries.map(entry => JSON.stringify(entry)),
+		];
+		await fs.writeFile(file, `${lines.join("\n")}\n`);
+		if (mtime) {
+			await fs.utimes(file, mtime, mtime);
+		}
+		return file;
+	}
+
+	it("does not reorder or flip status when session_activation and session_exit are appended", async () => {
+		const { index, dir } = await makeIndex();
+		const olderMsgTime = "2026-01-01T10:00:00.000Z";
+		const newerMsgTime = "2026-01-01T12:00:00.000Z";
+
+		const olderFile = await writeTimedSession(
+			dir,
+			"older-session",
+			[
+				{ type: "message", timestamp: "2026-01-01T09:59:00.000Z", message: { role: "user", content: "hi" } },
+				{ type: "message", timestamp: olderMsgTime, message: { role: "assistant", content: "done" } },
+			],
+			new Date(olderMsgTime),
+		);
+		await writeTimedSession(
+			dir,
+			"newer-session",
+			[
+				{ type: "message", timestamp: "2026-01-01T11:59:00.000Z", message: { role: "user", content: "work" } },
+				{ type: "message", timestamp: newerMsgTime, message: { role: "assistant", content: "all set" } },
+			],
+			new Date(newerMsgTime),
+		);
+
+		const before = await index.list("global");
+		expect(before.map(info => info.id)).toEqual(["newer-session", "older-session"]);
+		expect(before.find(info => info.id === "older-session")?.modified).toBe(olderMsgTime);
+		expect(before.find(info => info.id === "older-session")?.status).toBe("complete");
+
+		// Opening and closing the older session appends custom bookkeeping entries
+		// with much newer timestamps and bumps file mtime.
+		const reopenTime = "2026-01-02T08:00:00.000Z";
+		const exitTime = "2026-01-02T08:05:00.000Z";
+		await fs.appendFile(
+			olderFile,
+			`${JSON.stringify({ type: "custom", customType: "session_activation", timestamp: reopenTime, data: {} })}\n${JSON.stringify({ type: "custom", customType: "session_exit", timestamp: exitTime, data: {} })}\n`,
+		);
+		const bumpedMtime = new Date("2026-01-02T08:05:01.000Z");
+		await fs.utimes(olderFile, bumpedMtime, bumpedMtime);
+
+		const after = await index.list("global");
+		expect(after.map(info => info.id)).toEqual(["newer-session", "older-session"]);
+		const olderAfter = after.find(info => info.id === "older-session");
+		expect(olderAfter?.modified).toBe(olderMsgTime);
+		expect(olderAfter?.status).toBe("complete");
+	});
+
+	it("updates modified and moves a session to the top when a new message is appended", async () => {
+		const { index, dir } = await makeIndex();
+		const olderMsgTime = "2026-01-01T10:00:00.000Z";
+		const newerMsgTime = "2026-01-01T12:00:00.000Z";
+
+		const olderFile = await writeTimedSession(
+			dir,
+			"older-session",
+			[{ type: "message", timestamp: olderMsgTime, message: { role: "assistant", content: "done" } }],
+			new Date(olderMsgTime),
+		);
+		await writeTimedSession(
+			dir,
+			"newer-session",
+			[{ type: "message", timestamp: newerMsgTime, message: { role: "assistant", content: "recent" } }],
+			new Date(newerMsgTime),
+		);
+
+		expect((await index.list("global")).map(info => info.id)).toEqual(["newer-session", "older-session"]);
+
+		const replyTime = "2026-01-02T09:00:00.000Z";
+		await fs.appendFile(
+			olderFile,
+			`${JSON.stringify({ type: "message", timestamp: replyTime, message: { role: "user", content: "follow up" } })}\n`,
+		);
+
+		const after = await index.list("global");
+		expect(after.map(info => info.id)).toEqual(["older-session", "newer-session"]);
+		expect(after[0]?.modified).toBe(replyTime);
+	});
+
+	it("recovers the conversation timestamp and status past >32KB of trailing non-conversation entries", async () => {
+		const { index, dir } = await makeIndex();
+		const msgTime = "2026-01-01T10:00:00.000Z";
+		// Each bookkeeping entry is ~1KB; 50 of them (~50KB) push the last message
+		// well outside the initial 32KB tail window.
+		const padding = "p".repeat(1000);
+		const trailingCustom = Array.from({ length: 50 }, (_, i) => ({
+			type: "custom",
+			customType: i % 2 === 0 ? "session_activation" : "session_exit",
+			timestamp: `2026-01-02T00:${String(i).padStart(2, "0")}:00.000Z`,
+			data: { padding },
+		}));
+
+		const file = await writeTimedSession(
+			dir,
+			"padded-tail",
+			[
+				{ type: "message", timestamp: "2026-01-01T09:59:00.000Z", message: { role: "user", content: "hi" } },
+				{ type: "message", timestamp: msgTime, message: { role: "assistant", content: "complete" } },
+				{
+					type: "custom_message",
+					customType: "eval_state_context",
+					timestamp: "2026-01-02T05:00:00.000Z",
+					content: "ignored eval snapshot",
+				},
+				...trailingCustom,
+			],
+			new Date("2026-01-03T00:00:00.000Z"),
+		);
+		const statInfo = await fs.stat(file);
+		expect(statInfo.size).toBeGreaterThan(32 * 1024);
+
+		const [info] = await index.list("global");
+		expect(info?.id).toBe("padded-tail");
+		expect(info?.modified).toBe(msgTime);
+		expect(info?.status).toBe("complete");
+	});
+
+	it("reads epoch ms from message.timestamp and breaks equal-modified ties by mtime for fork-copied transcripts", async () => {
+		const { index, dir } = await makeIndex();
+		const parent = await writeTimedSession(dir, "parent", [
+			{ type: "message", timestamp: "2026-01-01T10:00:00.000Z", message: { role: "user", content: "p" } },
+		]);
+		const fork = await writeTimedSession(dir, "fork", [
+			{ type: "message", timestamp: "2026-01-01T11:00:00.000Z", message: { role: "user", content: "f" } },
+		]);
+		const transcript = (session: string) => path.join(session.slice(0, -".jsonl".length), "agent.jsonl");
+		const epochMs = Date.parse("2026-01-01T10:05:00.000Z");
+		const header = { type: "session", version: 3, id: "agent", timestamp: "2026-01-01T10:00:00.000Z", cwd: dir };
+		const body = `${JSON.stringify({ type: "title", title: "" })}\n${JSON.stringify(header)}\n${JSON.stringify({ type: "message", message: { role: "user", content: "task", timestamp: epochMs } })}\n`;
+		for (const session of [parent, fork]) await fs.mkdir(path.dirname(transcript(session)), { recursive: true });
+		await fs.writeFile(transcript(parent), body);
+		await fs.writeFile(transcript(fork), body);
+		const hourAgo = new Date(Date.now() - 3_600_000);
+		await fs.utimes(transcript(parent), hourAgo, hourAgo);
+
+		const agents = (await index.list("global")).filter(info => info.id === "agent");
+		expect(agents).toHaveLength(1);
+		expect(agents[0]?.parentSessionPath).toBe(parent);
+		expect(agents[0]?.modified).toBe("2026-01-01T10:05:00.000Z");
+	});
 });

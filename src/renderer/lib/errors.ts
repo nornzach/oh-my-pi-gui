@@ -9,6 +9,7 @@
  * the patterns are tied to wording those emit. The raw text stays available to
  * callers for tooltips; stats, logs and the debug console show it as it is.
  */
+import type { UpdateErrorCode, UpdateStatus } from "../../shared/ipc-types";
 import { translate } from "./i18n";
 
 const MAX_LENGTH = 600;
@@ -157,7 +158,8 @@ const RULES: ReadonlyArray<readonly [RegExp, (text: string, match: RegExpExecArr
 	[/^Unknown tab$|^Tab \S+ is no longer available/, () => translate("errors.tabGone")],
 
 	// Agent sentences aimed at its terminal version: slash commands and a path to its database.
-	[/^No model selected\./, () => translate("errors.noModel")],
+	[/^No (?:default )?model selected\./, () => translate("errors.noModel")],
+	[/^Update check completed without a result\.?$/, () => translate("updater.noResult")],
 	[
 		/^No API key found for (.+?)\.(?:\s|$)/,
 		(_text, match) => translate("errors.noApiKey", { provider: match[1] ?? "" }),
@@ -208,6 +210,10 @@ const RULES: ReadonlyArray<readonly [RegExp, (text: string, match: RegExpExecArr
 	[/^terminated$/, () => translate("errors.net.dropped")],
 
 	// Programs and files.
+	[
+		/^Workspace directory not found:\s*(.+)$/,
+		(_text, match) => translate("errors.workspace.missing", { path: (match[1] ?? "").trim() }),
+	],
 	[/\bspawn (\S+) ENOENT\b/, (_text, match) => translate("errors.command.missing", { command: match[1] ?? "" })],
 	[/\bspawn (\S+) EACCES\b/, (_text, match) => translate("errors.command.denied", { command: match[1] ?? "" })],
 	[/\bENOENT\b|no such file or directory/i, text => withPath(text, "errors.file.missing")],
@@ -291,6 +297,21 @@ function sentenceFor(cause: unknown, source: HttpSource): string {
 /** The sentence to show for a failure: an Error, a rejected IPC call's cause, or a response's error text. */
 export function describeError(cause: unknown): string {
 	return sentenceFor(cause, "any");
+}
+
+const UPDATE_ERROR_KEYS: Record<UpdateErrorCode, string> = {
+	"no-result": "updater.noResult",
+	"download-failed": "updater.downloadFailed",
+	"hash-mismatch": "updater.hashMismatch",
+	"installer-missing": "updater.installerMissing",
+	"open-installer-failed": "updater.openInstallerFailed",
+	"unsupported-architecture": "updater.unsupportedArchitecture",
+};
+
+/** Updater failures carry a stable code so a language switch can re-localize an already-emitted status. */
+export function describeUpdateError(status: Extract<UpdateStatus, { state: "error" }>): string {
+	const key = status.code ? UPDATE_ERROR_KEYS[status.code] : undefined;
+	return key ? translate(key) : describeError(status.message);
 }
 
 /** {@link describeError} for a request to a model provider, whose settings are where the fix is. */

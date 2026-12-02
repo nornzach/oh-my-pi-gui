@@ -106,3 +106,9 @@ export type RpcWorkspaceDirectoriesResult = Accepts<
 >;
 export type RpcWorkspaceDirectory = Accepts<Gui.RpcWorkspaceDirectory, Wire<Core.RpcWorkspaceDirectory>>;
 export type RpcWorktreeCreateResult = Accepts<Gui.RpcWorktreeCreateResult, Wire<Core.RpcWorktreeCreateResult>>;
+export type RpcProviderInfo = Accepts<Gui.ProviderInfo, Wire<Core.RpcProviderInfo>>;
+export type RpcScheduledPromptsUpdateFrame = Accepts<
+	Gui.ScheduledPromptsUpdateFrame,
+	Wire<Core.RpcScheduledPromptsUpdateFrame>
+>;
+export type RpcSwipeCard = Accepts<Gui.ExtensionSwipeCard, Wire<Core.RpcSwipeCard>>;

@@ -225,6 +225,46 @@ describe("ExtensionDialog select", () => {
 			value: "Subscription",
 		});
 	});
+
+	it("focuses the dialog panel rather than option 0 on mount so Spacebar cannot pick option 0", async () => {
+		let focused: unknown = null;
+		vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) {
+			focused = this;
+		});
+		await mount();
+		await act(async () => {
+			useExtensionUiStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "select-focus",
+				method: "select",
+				title: "Pick an option",
+				options: ["First option", "Second option"],
+			});
+		});
+		const dialog = document.querySelector("[role='dialog']");
+		expect(focused).toBe(dialog);
+		expect(respondExtensionUi).not.toHaveBeenCalled();
+	});
+
+	it("focuses the dialog panel rather than Approve in ConfirmDialog on mount", async () => {
+		let focused: unknown = null;
+		vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement) {
+			focused = this;
+		});
+		await mount();
+		await act(async () => {
+			useExtensionUiStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "confirm-focus",
+				method: "confirm",
+				title: "Proceed?",
+				message: "Run dangerous operation",
+			});
+		});
+		const dialog = document.querySelector("[role='dialog']");
+		expect(focused).toBe(dialog);
+		expect(respondExtensionUi).not.toHaveBeenCalled();
+	});
 });
 
 describe("ExtensionDialog form", () => {

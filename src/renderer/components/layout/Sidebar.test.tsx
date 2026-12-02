@@ -246,7 +246,7 @@ describe("Sidebar menus and pinned ordering", () => {
 		await mount(<Sidebar />);
 
 		const navigation = container.querySelector("[data-sidebar-navigation]");
-		for (const label of ["New session", "Commands", "Agent Hub", "Plugins", "PR Center", "More"]) {
+		for (const label of ["New session", "Commands", "Agent Hub", "Tools", "PR Center", "More"]) {
 			expect(navigation?.textContent).toContain(label);
 		}
 		// App-wide tools do not compete with the task list until asked for.
@@ -257,21 +257,14 @@ describe("Sidebar menus and pinned ordering", () => {
 		await fire(more, "onClick");
 		expect(more?.getAttribute("aria-expanded")).toBe("true");
 		const labels = menuItemLabels();
-		for (const label of [
-			"OMP capabilities",
-			"Providers & login",
-			"Usage & quotas",
-			"Session stats",
-			"Keyboard shortcuts",
-		]) {
+		for (const label of ["Plugins", "Providers & login", "Usage & quotas", "Session stats", "Keyboard shortcuts"]) {
 			expect(labels.some(item => item.includes(label))).toBe(true);
 		}
-		const capabilities = [...document.body.querySelectorAll('[role="menu"] button')].find(button =>
-			(button.textContent ?? "").includes("OMP capabilities"),
-		);
-		await fire(capabilities as Element, "onClick");
-		expect(useUiStore.getState().settingsOpen).toBe(true);
-		expect(useUiStore.getState().settingsTab).toBe("capabilities");
+		await fire(more, "onClick");
+		const tools = navigation?.querySelector('[data-nav-item="capabilities"]');
+		await fire(tools as unknown as Element, "onClick");
+		expect(useUiStore.getState().toolsOpen).toBe(true);
+		expect(useUiStore.getState().workspacePage).toBe("toolsOpen");
 		expect(document.body.querySelector('[role="menu"]')).toBeNull();
 
 		await fire(more, "onClick");

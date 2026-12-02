@@ -7,12 +7,10 @@ name: Release Linux builds
 # in that GUI revision's sidecar-source.json.
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach artifacts to (e.g. v0.9.14)"
+        description: "Release tag to attach artifacts to (e.g. v1.3.0)"
         required: true
       gui_ref:
         description: "GUI checkout ref (default: the tag; use main to backfill an old tag)"
@@ -25,7 +23,7 @@ permissions:
   contents: write
 
 env:
-  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
   linux:
@@ -37,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
-          gui_ref: ${{ github.event_name == 'release' && github.sha || inputs.gui_ref || format('refs/tags/{0}', inputs.tag) }}
+          gui_ref: ${{ inputs.gui_ref || format('refs/tags/{0}', inputs.tag) }}
           tag: ${{ env.RELEASE_TAG }}
           monorepo_sha: ${{ inputs.monorepo_sha }}
           core_repo: ${{ vars.OMP_CORE_REPO || 'nornzach/oh-my-pi' }}
@@ -47,16 +45,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for variant in modern baseline; do
-            bun scripts/bazel-natives.ts "linux-x64-$variant" --dest packages/natives/native
-            addon="packages/natives/native/pi_natives.linux-x64-$variant.node"
-            required=$(readelf --version-info "$addon" | awk '/Name: GLIBC_[0-9]/{for (field = 1; field < NF; field++) if ($field == "Name:") print $(field+1)}' | sort -V | tail -1)
-            test -n "$required"
-            if [[ $(printf '%s\n' "$required" GLIBC_2.17 | sort -V | tail -1) != GLIBC_2.17 ]]; then
-              echo "::error::$addon requires $required (maximum GLIBC_2.17)"
-              exit 1
-            fi
-          done
+          bun scripts/bazel-natives.ts linux-x64 --dest packages/natives/native
+          addon="packages/natives/native/pi_natives.linux-x64.node"
+          required=$(readelf --version-info "$addon" | awk '/Name: GLIBC_[0-9]/{for (field = 1; field < NF; field++) if ($field == "Name:") print $(field+1)}' | sort -V | tail -1)
+          test -n "$required"
+          if [[ $(printf '%s\n' "$required" GLIBC_2.17 | sort -V | tail -1) != GLIBC_2.17 ]]; then
+            echo "::error::$addon requires $required (maximum GLIBC_2.17)"
+            exit 1
+          fi
 
       - name: Build the bundled Linux sidecar
         working-directory: oh-my-pi

@@ -1,0 +1,172 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RemoteDeployProgress } from "../../shared/bot-protocol";
+import { buildSshDeployArgs, SshBotDeployer, validateRemoteDeployRequest } from "./ssh-deployer";
+
+class FakeChildProcess extends EventEmitter {
+	readonly stdin = new PassThrough();
+	readonly stdout = new PassThrough();
+	readonly stderr = new PassThrough();
+	killed = false;
+	written = "";
+
+	constructor() {
+		super();
+		this.stdin.on("data", chunk => {
+			this.written += chunk.toString("utf8");
+		});
+	}
+
+	kill(): boolean {
+		this.killed = true;
+		queueMicrotask(() => this.emit("close", null, "SIGTERM"));
+		return true;
+	}
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		await cleanups.pop()?.();
+	}
+});
+
+async function makeInstallerScript(): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ssh-deployer-"));
+	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+	const scriptPath = path.join(dir, "install-bot-host.sh");
+	await fs.writeFile(scriptPath, "#!/usr/bin/env bash\necho ok\n", "utf8");
+	return scriptPath;
+}
+
+describe("SshBotDeployer", () => {
+	it("rejects SSH option injection, invalid ports, invalid usernames, and missing key files", () => {
+		expect(() => validateRemoteDeployRequest({ host: "-oProxyCommand=evil", username: "root" })).toThrow(
+			/Invalid SSH host/,
+		);
+		expect(() => validateRemoteDeployRequest({ host: "example.com;rm -rf /", username: "root" })).toThrow(
+			/Invalid SSH host/,
+		);
+		expect(() => validateRemoteDeployRequest({ host: "example.com", port: 70000, username: "root" })).toThrow(
+			/SSH port/,
+		);
+		expect(() => validateRemoteDeployRequest({ host: "example.com", username: "-bad" })).toThrow(
+			/Invalid SSH username/,
+		);
+		expect(() =>
+			validateRemoteDeployRequest({
+				host: "example.com",
+				username: "ubuntu",
+				identityFile: "/definitely/missing/id_ed25519",
+			}),
+		).toThrow(/SSH private key not found/);
+	});
+
+	it("builds safe SSH argument arrays with BatchMode and StrictHostKeyChecking=accept-new", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ssh-key-"));
+		cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+		const keyPath = path.join(dir, "id_ed25519");
+		await fs.writeFile(keyPath, "dummy", "utf8");
+
+		const validated = validateRemoteDeployRequest({
+			host: "203.0.113.10",
+			port: 2222,
+			username: "ubuntu",
+			identityFile: keyPath,
+			exposureMode: "cloudflare-tunnel",
+			publicUrl: "https://bots.example.com/",
+		});
+		const args = buildSshDeployArgs(validated);
+		expect(args).toContain("BatchMode=yes");
+		expect(args).toContain("StrictHostKeyChecking=accept-new");
+		expect(args).toContain("2222");
+		expect(args).toContain(keyPath);
+		expect(args).toContain("ubuntu@203.0.113.10");
+		expect(args.at(-1)).toContain("'--mode' 'cloudflare-tunnel'");
+		expect(args.at(-1)).toContain("'--public-url' 'https://bots.example.com'");
+	});
+
+	it("streams progress phases and extracts Cloudflare URL + 6-char pairing code", async () => {
+		const scriptPath = await makeInstallerScript();
+		const progress: RemoteDeployProgress[] = [];
+		let capturedArgs: string[] = [];
+		const fakeChild = new FakeChildProcess();
+
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			onProgress: p => progress.push(p),
+			spawnProcess: (_cmd, args) => {
+				capturedArgs = args;
+				queueMicrotask(() => {
+					fakeChild.stdout.write("[phase:checking-docker] Docker OK\n");
+					fakeChild.stdout.write("[phase:pulling-images] Pulling ghcr.io images\n");
+					fakeChild.stdout.write("[phase:starting-services] Starting containers\n");
+					fakeChild.stdout.write("[phase:waiting-tunnel] Waiting for tunnel\n");
+					fakeChild.stdout.write("OMP_BOT_HOST_URL=https://calm-fox.trycloudflare.com\n");
+					fakeChild.stdout.write("OMP_BOT_PAIRING_CODE=AB12CD\n");
+					fakeChild.stdout.write("[phase:done] Ready\n");
+					fakeChild.stdout.end();
+					fakeChild.emit("close", 0, null);
+				});
+				return fakeChild as unknown as ChildProcess;
+			},
+		});
+
+		const result = await deployer.deploy({
+			host: "198.51.100.7",
+			username: "root",
+			exposureMode: "cloudflare-tunnel",
+		});
+
+		expect(capturedArgs).toContain("root@198.51.100.7");
+		expect(fakeChild.written).toContain("#!/usr/bin/env bash");
+		expect(result).toEqual({
+			hostUrl: "https://calm-fox.trycloudflare.com",
+			pairingCode: "AB12CD",
+			exposureMode: "cloudflare-tunnel",
+		});
+		expect(progress.map(p => p.phase)).toContain("checking-docker");
+		expect(progress.map(p => p.phase)).toContain("pulling-images");
+		expect(progress.at(-1)?.phase).toBe("done");
+	});
+
+	it("surfaces remote stderr failures and supports clean cancellation", async () => {
+		const scriptPath = await makeInstallerScript();
+
+		const failingDeployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stderr.write("[omp-bot-host] Docker is not installed.\n");
+					child.emit("close", 1, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		await expect(failingDeployer.deploy({ host: "198.51.100.8", username: "root" })).rejects.toThrow(
+			/Docker is not installed/,
+		);
+
+		const hungChild = new FakeChildProcess();
+		const spawned = Promise.withResolvers<void>();
+		const cancellableDeployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				spawned.resolve();
+				return hungChild as unknown as ChildProcess;
+			},
+		});
+		const running = cancellableDeployer.deploy({ host: "198.51.100.9", username: "root" });
+		await spawned.promise;
+		cancellableDeployer.cancel();
+		await expect(running).rejects.toThrow(/cancelled/i);
+		expect(hungChild.killed).toBe(true);
+	});
+});

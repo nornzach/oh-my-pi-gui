@@ -25,6 +25,7 @@ import {
 import { toast } from "../../stores/toast";
 import { Badge, Button, Input, Spinner, TextArea } from "../common";
 import { Toggle } from "../settings/editors/Toggle";
+import { formatSkillProvenanceMeta } from "../settings/SkillsSettingsPage";
 import { useArmed } from "./MemoryEntries";
 
 const AUTOLEARN = "autolearn.enabled";
@@ -34,18 +35,29 @@ function iso(ms: number | undefined): string | undefined {
 	return ms === undefined ? undefined : new Date(ms).toISOString();
 }
 
-function Switch({ checked, label, onChange }: { checked: boolean; label: string; onChange: (on: boolean) => void }) {
+function Switch({
+	checked,
+	disabled = false,
+	label,
+	onChange,
+}: {
+	checked: boolean;
+	disabled?: boolean;
+	label: string;
+	onChange: (on: boolean) => void;
+}) {
 	return (
 		<button
 			aria-checked={checked}
 			aria-label={label}
 			className={cx(
-				"relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors duration-(--omp-motion-fast)",
+				"relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors duration-(--omp-motion-fast) disabled:cursor-not-allowed disabled:opacity-50",
 				checked ? "border-(--omp-accent) bg-(--omp-accent)" : "border-(--omp-border-strong) bg-transparent",
 			)}
+			disabled={disabled}
 			onClick={event => {
 				event.stopPropagation();
-				onChange(!checked);
+				if (!disabled) onChange(!checked);
 			}}
 			role="switch"
 			title={label}
@@ -166,6 +178,10 @@ function SkillCard({
 		}
 	};
 
+	const provenance = skill.provenance;
+	const isLearned = provenance?.generator === "learn";
+	const provenanceMeta = provenance ? formatSkillProvenanceMeta(provenance, t) : null;
+
 	const remove = async () => {
 		if (!arm("remove")) return;
 		setBusy("remove");
@@ -174,7 +190,12 @@ function SkillCard({
 			if (!response.success) throw new Error(response.error);
 			await forget(skill.name);
 			await onChanged();
-			toast({ variant: "success", message: t("memory.skills.removed", { name: skill.name }) });
+			toast({
+				variant: "success",
+				message: isLearned
+					? t("skills.forgot", { name: skill.name })
+					: t("memory.skills.removed", { name: skill.name }),
+			});
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
 			setBusy(null);
@@ -199,15 +220,23 @@ function SkillCard({
 						size={14}
 					/>
 					<span className="min-w-0 flex-1">
-						<span className="flex items-center gap-2">
+						<span className="flex flex-wrap items-center gap-2">
 							<span className="truncate font-mono text-omp-md text-(--omp-text)">{skill.name}</span>
 							{state === "new" && <Badge variant="info">{t("memory.skills.new")}</Badge>}
 							{state === "changed" && <Badge variant="warning">{t("memory.skills.changed")}</Badge>}
+							{provenance && (
+								<Badge variant={isLearned ? "info" : "muted"}>
+									{isLearned ? t("skills.origin.learn") : t("skills.origin.manage")}
+								</Badge>
+							)}
 							{!skill.enabled && <Badge variant="muted">{t("memory.skills.off")}</Badge>}
 						</span>
 						<span className="mt-0.5 line-clamp-2 block text-omp-sm leading-snug text-(--omp-muted)">
 							{skill.description}
 						</span>
+						{provenanceMeta && (
+							<span className="mt-1 block text-omp-xxs tabular-nums text-(--omp-dim)">{provenanceMeta}</span>
+						)}
 					</span>
 				</button>
 				{skill.modifiedAt !== undefined && (
@@ -217,6 +246,7 @@ function SkillCard({
 				)}
 				<Switch
 					checked={skill.enabled}
+					disabled={busy !== null}
 					label={skill.enabled ? t("memory.skills.turnOff") : t("memory.skills.turnOn")}
 					onChange={on => void setActive(on)}
 				/>
@@ -318,9 +348,14 @@ function SkillCard({
 									loading={busy === "remove"}
 									onClick={() => void remove()}
 									size="sm"
+									title={isLearned ? t("skills.forget") : t("memory.skills.remove")}
 									variant={armed ? "danger" : "ghost"}
 								>
-									{armed ? t("memory.skills.confirmRemove") : t("memory.skills.remove")}
+									{armed
+										? t("memory.skills.confirmRemove")
+										: isLearned
+											? t("skills.forget")
+											: t("memory.skills.remove")}
 								</Button>
 							</div>
 						</div>

@@ -193,4 +193,19 @@ describe("ThinkingBlock", () => {
 		});
 		expect(document.querySelector(".omp-thinking-header")?.getAttribute("aria-expanded")).toBe("false");
 	});
+
+	it("formats 59_500ms rollover as 1m 0s (never 60s) and stops live clock when durationMs is 0", async () => {
+		await mount(<ThinkingBlock text="Done thinking" durationMs={59_500} />);
+		expect(container.textContent).toContain("1m 0s");
+		expect(container.textContent).not.toContain("60s");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ThinkingBlock live text="Instant reasoning" durationMs={0} startTime={Date.now() - 5000} />
+				</I18nProvider>,
+			);
+		});
+		expect(container.querySelector(".omp-thinking-pulse")).toBeNull();
+	});
 });

@@ -32,12 +32,16 @@ import { type ToolsStore, useToolsStore } from "../stores/tools";
 
 /** Apply the usage half of a snapshot; caller must already be runtime-scoped. */
 function writeUsage(state: RpcSessionState): void {
-	// A snapshot without usage proves nothing — the ring renders from this field,
-	// so overwriting a good reading with null would make it vanish.
-	if (!state.contextUsage) return;
+	const hasUsage = Boolean(state.contextUsage);
+	const hasCompactionCount = typeof state.compactionCount === "number";
+	const hasScheduled = Array.isArray(state.scheduledPrompts);
+	if (!hasUsage && !hasCompactionCount && !hasScheduled) return;
 	useSessionStore.setState(session => ({
-		contextUsage: state.contextUsage ?? null,
-		statsPulse: session.statsPulse + 1,
+		// A snapshot without usage proves nothing — the ring renders from this field,
+		// so overwriting a good reading with null would make it vanish.
+		...(hasUsage ? { contextUsage: state.contextUsage ?? null, statsPulse: session.statsPulse + 1 } : {}),
+		...(hasCompactionCount ? { compactionCount: state.compactionCount } : {}),
+		...(hasScheduled ? { scheduledPrompts: [...(state.scheduledPrompts ?? [])] } : {}),
 	}));
 }
 
@@ -201,7 +205,29 @@ export function applyModelInfo(model: unknown, tabId: string | null): void {
 
 type HydrationGuard = () => boolean;
 
-/** Fetch the live goal state (get_goal) into the session store; clears when no goal is active. */
+/** Goal statuses past which no live goal remains — UI surfaces must clear. */
+const TERMINAL_GOAL_STATUSES: Record<string, true> = { dropped: true, complete: true };
+
+/** True when a goal status is terminal (`complete` or `dropped`). */
+export function isTerminalGoalStatus(status?: string): boolean {
+	return status !== undefined && TERMINAL_GOAL_STATUSES[status] === true;
+}
+
+/**
+ * True when a goal status represents an unfinished, actionable goal even when
+ * `enabled` is false (e.g. a paused or budget-limited goal waiting for Resume or Drop).
+ */
+export function isLiveGoalStatus(status?: string): boolean {
+	return status === "paused" || status === "budget-limited";
+}
+
+/** True when a goal snapshot has a live, non-terminal goal to display and manage. */
+export function isLiveGoal(state: { enabled?: boolean; status?: string } | null | undefined): boolean {
+	if (!state || isTerminalGoalStatus(state.status)) return false;
+	return state.enabled === true || isLiveGoalStatus(state.status);
+}
+
+/** Fetch the live goal state (get_goal) into the session store; clears when no goal is live. */
 export async function syncGoal(tabId: string, command: TabCommand, isCurrent: HydrationGuard): Promise<void> {
 	const before = withSessionRuntime(tabId, () => useSessionStore.getState());
 	try {
@@ -217,7 +243,7 @@ export async function syncGoal(tabId: string, command: TabCommand, isCurrent: Hy
 		// get_goal wire payload is RpcGoalState; `data` crosses the bridge as unknown.
 		const data = res.data as RpcGoalState | undefined;
 		withSessionRuntime(tabId, () => {
-			if (data?.enabled !== true) {
+			if (!data || !isLiveGoal(data)) {
 				useSessionStore.setState({ goal: null, goalState: null });
 				return;
 			}

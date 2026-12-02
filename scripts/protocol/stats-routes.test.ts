@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkStatsRoutes, parseStatsRoutes, rendererStatsPaths } from "./stats-routes";
+import { checkStatsRoutes, isStatsConsumer, parseStatsRoutes, rendererStatsPaths } from "./stats-routes";
 
 const SERVER = `
 	if (path === "/api/status") { return Response.json(statsLive().status()); }
@@ -55,5 +55,11 @@ describe("stats route contract", () => {
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: the fixture is source text containing a template literal
 		const source = 'useStats("/api/stats/costs", p); fetch(`/api/request/${id}`); runStatsSync("/api/sync")';
 		expect(rendererStatsPaths(source)).toEqual(["/api/stats/costs", "/api/sync"]);
+	});
+
+	it("does not treat another renderer API service as a stats consumer", () => {
+		expect(isStatsConsumer('request(connection, "/api/bootstrap")')).toBe(false);
+		expect(isStatsConsumer('useStats("/api/stats/costs")')).toBe(true);
+		expect(isStatsConsumer("window.omp.stats.fetch(path)")).toBe(true);
 	});
 });

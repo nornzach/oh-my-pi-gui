@@ -1,5 +1,6 @@
 import { LoaderCircle, Pause, Pencil, Play, Target, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { isTerminalGoalStatus } from "../../../hooks/session-hydration";
 import { useTabGuard } from "../../../hooks/use-tab-guard";
 import { useT } from "../../../lib/i18n";
 import { useTabRpc } from "../../../lib/tab-rpc";
@@ -9,7 +10,7 @@ import { useUiStore } from "../../../stores/ui";
 
 type GoalAction = "pause" | "resume" | "drop";
 
-/** Compact, persistent control strip for the session's active goal. */
+/** Compact, persistent control strip for the session's active, paused, or budget-limited goal. */
 export function GoalDockBar() {
 	const t = useT();
 	const rpc = useTabRpc();
@@ -19,10 +20,16 @@ export function GoalDockBar() {
 	const [busy, setBusy] = useState<GoalAction | null>(null);
 	const { capture, isActive } = useTabGuard();
 
-	if (!goal) return null;
+	if (!goal || isTerminalGoalStatus(goalState?.status)) return null;
 
 	const paused = goalState?.status === "paused";
+	const budgetLimited = goalState?.status === "budget-limited";
 	const objective = goal.objective?.trim() || t("input.goal.label");
+	const statusLabel = paused
+		? t("dock.goal.paused")
+		: budgetLimited
+			? t("modesPanel.goal.statusValue.budgetLimited")
+			: t("dock.goal.active");
 
 	const runAction = async (action: GoalAction) => {
 		if (busy) return;
@@ -50,27 +57,33 @@ export function GoalDockBar() {
 	return (
 		<div className="omp-goal-dock flex min-w-0 items-center gap-2 rounded-[14px] border border-[var(--omp-border)] px-3 py-2">
 			<Target aria-hidden="true" className="shrink-0 text-[var(--omp-muted)]" size={16} />
-			<span className="shrink-0 text-omp-lg font-semibold text-[var(--omp-text)]">
-				{paused ? t("dock.goal.paused") : t("dock.goal.active")}
+			<span
+				className={`shrink-0 text-omp-lg font-semibold ${
+					budgetLimited ? "text-[var(--omp-error)]" : "text-[var(--omp-text)]"
+				}`}
+			>
+				{statusLabel}
 			</span>
 			<span className="min-w-0 flex-1 truncate text-omp-lg text-[var(--omp-text)]" title={objective}>
 				{objective}
 			</span>
-			<button
-				aria-label={paused ? t("modesPanel.goal.resume") : t("modesPanel.goal.pause")}
-				className="omp-goal-dock-action omp-pressable"
-				disabled={busy !== null}
-				onClick={() => void runAction(paused ? "resume" : "pause")}
-				type="button"
-			>
-				{busy === "pause" || busy === "resume" ? (
-					<LoaderCircle className="animate-spin" size={15} />
-				) : paused ? (
-					<Play size={15} />
-				) : (
-					<Pause size={15} />
-				)}
-			</button>
+			{!budgetLimited && (
+				<button
+					aria-label={paused ? t("modesPanel.goal.resume") : t("modesPanel.goal.pause")}
+					className="omp-goal-dock-action omp-pressable"
+					disabled={busy !== null}
+					onClick={() => void runAction(paused ? "resume" : "pause")}
+					type="button"
+				>
+					{busy === "pause" || busy === "resume" ? (
+						<LoaderCircle className="animate-spin" size={15} />
+					) : paused ? (
+						<Play size={15} />
+					) : (
+						<Pause size={15} />
+					)}
+				</button>
+			)}
 			<button
 				aria-label={t("dock.goal.edit")}
 				className="omp-goal-dock-action omp-pressable"

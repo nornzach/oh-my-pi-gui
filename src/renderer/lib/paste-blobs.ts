@@ -17,6 +17,13 @@ export interface PasteBlob {
 	charCount: number;
 }
 
+export interface PasteMarkerMatch {
+	id: number;
+	start: number;
+	end: number;
+	blob: PasteBlob;
+}
+
 export function isMarkerSized(text: string): boolean {
 	return text.split("\n").length > 10 || text.length > 1000;
 }
@@ -60,12 +67,47 @@ export function clearPastes(): void {
 // Accept markers with edited-away suffixes so the agent receives the paste text.
 const MARKER_RE = /\[Paste #(\d+)(?:, (?:\+\d+ lines|\d+ chars))?\]/g;
 
+/** Locate known paste markers in a draft, in document order. */
+export function findPasteMarkers(draft: string): PasteMarkerMatch[] {
+	const matches: PasteMarkerMatch[] = [];
+	for (const match of draft.matchAll(MARKER_RE)) {
+		const id = Number(match[1]);
+		const blob = blobs.get(id);
+		const start = match.index;
+		if (!blob || start === undefined) continue;
+		matches.push({ id, start, end: start + match[0].length, blob });
+	}
+	return matches;
+}
+
 /** Substitute every known marker back to its full content (submit-time). */
 export function expandPasteMarkers(draft: string): string {
 	return draft.replace(MARKER_RE, (marker, idText: string) => {
 		const blob = blobs.get(Number(idText));
 		return blob ? blob.content : marker;
 	});
+}
+
+/** Replace one marker occurrence with its full content, leaving every other marker folded. */
+export function expandPasteMarker(draft: string, start: number): string {
+	const marker = findPasteMarkers(draft).find(candidate => candidate.start === start);
+	if (!marker) return draft;
+	return draft.slice(0, marker.start) + marker.blob.content + draft.slice(marker.end);
+}
+
+/** Remove one marker occurrence and one adjacent separator when it would leave visible whitespace. */
+export function removePasteMarker(draft: string, start: number): string {
+	const marker = findPasteMarkers(draft).find(candidate => candidate.start === start);
+	if (!marker) return draft;
+	let from = marker.start;
+	let to = marker.end;
+	const before = from > 0 ? draft[from - 1] : undefined;
+	const after = to < draft.length ? draft[to] : undefined;
+	if (before === " " && after === " ") from--;
+	else if (before === " " && (after === undefined || /[.,!?;:]/.test(after))) from--;
+	else if ((before === "\n" || from === 0) && after === "\n") to++;
+	else if (before === "\n" && after === undefined) from--;
+	return draft.slice(0, from) + draft.slice(to);
 }
 
 export function referencedPasteIds(draft: string): number[] {
@@ -82,4 +124,11 @@ export function referencedPasteIds(draft: string): number[] {
  * process-wide store. */
 export function dropReferencedPastes(draft: string): void {
 	for (const id of referencedPasteIds(draft)) blobs.delete(id);
+}
+
+/** Drop every blob that is not referenced by one of the supplied live drafts. */
+export function dropUnreferencedPastes(drafts: Iterable<string>): void {
+	const retained = new Set<number>();
+	for (const draft of drafts) for (const id of referencedPasteIds(draft)) retained.add(id);
+	for (const id of blobs.keys()) if (!retained.has(id)) blobs.delete(id);
 }

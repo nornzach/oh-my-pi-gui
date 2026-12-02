@@ -1,0 +1,217 @@
+import {
+	AlertCircle,
+	CalendarClock,
+	Camera,
+	CheckCircle2,
+	ChevronDown,
+	ChevronRight,
+	Code2,
+	FileText,
+	GitBranch,
+	Globe,
+	Monitor,
+	Network,
+	Search,
+	Sparkles,
+	Terminal,
+	Wrench,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import type { BotToolStep } from "../../../shared/bot-protocol";
+import { cx } from "../../lib/format";
+import { useT } from "../../lib/i18n";
+
+export function WorkingDots({ className }: { className?: string }) {
+	return (
+		<span aria-hidden="true" className={cx("inline-flex items-center gap-0.5 text-(--omp-accent)", className)}>
+			<span className="omp-bot-dot" />
+			<span className="omp-bot-dot" />
+			<span className="omp-bot-dot" />
+		</span>
+	);
+}
+
+export interface ToolRunGroupProps {
+	steps: BotToolStep[];
+	defaultExpanded?: boolean;
+}
+
+function formatDurationMs(startedAt: number, endedAt: number | null, now?: number): string | null {
+	const end = endedAt ?? now;
+	if (!end || end < startedAt) return null;
+	const ms = end - startedAt;
+	if (ms < 1000) return `${ms}ms`;
+	return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string, unknown> }) {
+	const name = toolName.toLowerCase();
+	if (name.includes("agent://") || name.includes("peer") || name.includes("mesh")) {
+		return <Network size={12} className="shrink-0 text-(--omp-accent)" />;
+	}
+	if (/(?:^|[._:-])(act|expect)(?:$|[._:-])/.test(name)) {
+		return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
+	}
+	if (name === "eval" || name.includes("eval")) {
+		const code = typeof args?.code === "string" ? args.code : typeof args?.script === "string" ? args.script : "";
+		if (/\.(?:act|expect)\s*\(/.test(code)) {
+			return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
+		}
+		return <Code2 size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.includes("screenshot")) return <Camera size={12} className="shrink-0 text-(--omp-muted)" />;
+	if (name.includes("open_url") || name.includes("browser") || name.includes("web")) {
+		return <Globe size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.startsWith("computer_")) return <Monitor size={12} className="shrink-0 text-(--omp-muted)" />;
+	if (name.includes("bash") || name.includes("exec") || name.includes("terminal")) {
+		return <Terminal size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.includes("delegate") || name.includes("dispatch") || name.includes("wait_work")) {
+		return <GitBranch size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.includes("routine") || name.includes("check_back")) {
+		return <CalendarClock size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.includes("grep") || name.includes("find") || name.includes("search") || name.includes("recall")) {
+		return <Search size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	if (name.includes("read") || name.includes("write") || name.includes("edit")) {
+		return <FileText size={12} className="shrink-0 text-(--omp-muted)" />;
+	}
+	return <Wrench size={12} className="shrink-0 text-(--omp-muted)" />;
+}
+
+function summarizeArgs(args: Record<string, unknown>): string {
+	for (const key of [
+		"intent",
+		"condition",
+		"path",
+		"command",
+		"code",
+		"script",
+		"query",
+		"url",
+		"name",
+		"to",
+		"toBotId",
+		"goal",
+		"note",
+	]) {
+		const val = args[key];
+		if (typeof val === "string" && val.trim()) {
+			const clean = val.trim().replace(/\s+/g, " ");
+			return clean.length > 52 ? `${clean.slice(0, 49)}…` : clean;
+		}
+	}
+	return Object.keys(args).slice(0, 3).join(", ");
+}
+
+export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupProps) {
+	const t = useT();
+	const [expanded, setExpanded] = useState(defaultExpanded);
+	const runningStep = steps.find(step => step.state === "running");
+	const runningStepId = runningStep?.id;
+	const [liveNow, setLiveNow] = useState(() => Date.now());
+
+	useEffect(() => {
+		if (!runningStepId) return;
+		setLiveNow(Date.now());
+		const timer = setInterval(() => setLiveNow(Date.now()), 250);
+		return () => clearInterval(timer);
+	}, [runningStepId]);
+
+	if (steps.length === 0) return null;
+
+	const failedCount = steps.filter(step => step.state === "failed").length;
+	const doneCount = steps.filter(step => step.state === "succeeded").length;
+
+	const headline = runningStep
+		? `${runningStep.toolName}${summarizeArgs(runningStep.args) ? ` · ${summarizeArgs(runningStep.args)}` : ""}`
+		: failedCount > 0
+			? t("bots.toolsFailed", { count: failedCount })
+			: t("bots.toolsCompleted", { count: doneCount });
+	const runningElapsed = runningStep ? formatDurationMs(runningStep.startedAt, null, liveNow) : null;
+
+	return (
+		<div className="omp-bot-surface-subtle my-1 text-omp-xs">
+			<button
+				type="button"
+				aria-expanded={expanded}
+				onClick={() => setExpanded(prev => !prev)}
+				className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-(--omp-text-secondary) hover:text-(--omp-text)"
+			>
+				{runningStep ? (
+					<WorkingDots />
+				) : failedCount > 0 ? (
+					<AlertCircle size={13} className="shrink-0 text-(--omp-error)" />
+				) : (
+					<CheckCircle2 size={13} className="shrink-0 text-(--omp-success)" />
+				)}
+				<ToolGlyph
+					toolName={runningStep?.toolName ?? steps[steps.length - 1]?.toolName ?? ""}
+					args={runningStep?.args ?? steps[steps.length - 1]?.args}
+				/>
+				<span className="min-w-0 flex-1 truncate font-medium">{headline}</span>
+				{runningElapsed ? (
+					<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-accent)">
+						{runningElapsed}
+					</span>
+				) : (
+					<span className="shrink-0 tabular-nums text-omp-xxs text-(--omp-dim)">
+						{t("bots.toolStepsCount", { count: steps.length })}
+					</span>
+				)}
+				{expanded ? (
+					<ChevronDown size={13} className="shrink-0 text-(--omp-muted)" />
+				) : (
+					<ChevronRight size={13} className="shrink-0 text-(--omp-muted)" />
+				)}
+			</button>
+			{expanded && (
+				<div className="divide-y divide-(--omp-border-muted) border-t border-(--omp-border-muted) px-3 py-1">
+					{steps.map(step => {
+						const duration = formatDurationMs(
+							step.startedAt,
+							step.endedAt,
+							step.state === "running" ? liveNow : undefined,
+						);
+						const argSummary = summarizeArgs(step.args);
+						return (
+							<div key={step.id} className="py-1.5">
+								<div className="flex items-center justify-between gap-2">
+									<div className="flex min-w-0 items-center gap-1.5">
+										{step.state === "running" ? (
+											<WorkingDots />
+										) : step.state === "failed" ? (
+											<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
+										) : (
+											<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
+										)}
+										<ToolGlyph toolName={step.toolName} args={step.args} />
+										<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">
+											{step.toolName}
+										</span>
+										{argSummary && (
+											<span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>
+										)}
+									</div>
+									{duration && (
+										<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
+											{duration}
+										</span>
+									)}
+								</div>
+								{step.outputPreview && (
+									<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg bg-(--omp-input-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
+										{step.outputPreview}
+									</pre>
+								)}
+							</div>
+						);
+					})}
+				</div>
+			)}
+		</div>
+	);
+}

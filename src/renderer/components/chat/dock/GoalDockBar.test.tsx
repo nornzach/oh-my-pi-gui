@@ -87,4 +87,34 @@ describe("GoalDockBar", () => {
 		expect(useSessionStore.getState().goalState?.status).toBe("paused");
 		expect(container.textContent).toContain("Paused goal");
 	});
+
+	it("renders a paused goal with Resume and Drop controls", async () => {
+		useSessionStore.setState({ goal: { objective: "Paused objective" }, goalState: { status: "paused" } });
+		await mount();
+
+		expect(container.textContent).toContain("Paused goal");
+		expect(container.textContent).toContain("Paused objective");
+		expect(button("Resume")).toBeTruthy();
+		expect(button("Drop goal")).toBeTruthy();
+
+		await act(async () => button("Resume").click());
+		expect(setGoal).toHaveBeenCalledWith({ action: "resume" });
+		expect(useSessionStore.getState().goalState?.status).toBe("active");
+	});
+
+	it("renders a budget-limited goal with Edit and Drop controls and hides Pause/Resume", async () => {
+		useSessionStore.setState({ goal: { objective: "Over budget task" }, goalState: { status: "budget-limited" } });
+		await mount();
+
+		expect(container.textContent).toContain("budget-limited");
+		expect(container.textContent).toContain("Over budget task");
+		expect(button("Pause")).toBeNull();
+		expect(button("Resume")).toBeNull();
+		expect(button("Edit goal")).toBeTruthy();
+
+		await act(async () => button("Drop goal").click());
+		expect(setGoal).toHaveBeenCalledWith({ action: "drop" });
+		expect(useSessionStore.getState().goal).toBeNull();
+		expect(useSessionStore.getState().goalState).toBeNull();
+	});
 });

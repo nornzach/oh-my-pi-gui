@@ -5,6 +5,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { BotEvent, RemoteDeployProgress } from "../shared/bot-protocol";
 import type { DocumentPreviewResult } from "../shared/document-preview";
 import type {
 	ConversationSearchResponse,
@@ -447,6 +448,49 @@ const api: OmpApi = {
 
 	progress: {
 		set: (state: RunProgressState) => ipcRenderer.send(IPC_EVENTS.PROGRESS_SET, state),
+	},
+
+	botHost: {
+		getCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET),
+		setCredential: credential => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, credential),
+		clearCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
+	},
+	bots: {
+		bootstrap: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP),
+		createBot: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, input),
+		updateBot: (botId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, botId, patch),
+		deleteBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, botId),
+		sendMessage: (botId, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content),
+		loadMessages: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId),
+		resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
+		createRoutine: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, input),
+		deleteRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, routineId),
+		toggleRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, routineId),
+		runRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, routineId),
+		resolveRoutineProposal: (proposalId, approved) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, proposalId, approved),
+		cancelRun: runId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, runId),
+		resolveApproval: (approvalId, approved, choice) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL, approvalId, approved, choice),
+		takeover: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, botId),
+		release: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RELEASE, botId),
+		listFiles: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, botId, path),
+		readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
+		writeFile: (botId, path, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, botId, path, content),
+		runTerminal: (botId, command) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, botId, command),
+		createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
+		updateGroup: (groupId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, groupId, patch),
+		deleteGroup: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, groupId),
+		sendGroupMessage: (groupId, content) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content),
+		loadGroupMessages: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId),
+		dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
+		dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
+		dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),
+		deployRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, request),
+		cancelRemoteDeploy: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
+		onEvent: callback => subscribe<BotEvent>(IPC_EVENTS.BOT_EVENT, callback),
+		onDeployProgress: callback => subscribe<RemoteDeployProgress>(IPC_EVENTS.BOT_DEPLOY_PROGRESS, callback),
 	},
 
 	platform: process.platform,

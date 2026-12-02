@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, webContents } from "electron";
 import Store from "electron-store";
-import type { SessionKind } from "../shared/ipc-types";
+import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { installQuitGuard, requestQuit } from "./app-quit";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
@@ -20,6 +20,10 @@ import { VIDEO_SCHEME } from "./fs-video";
 import { applyGpuFallbackIfNeeded, handleGpuProcessGone } from "./gpu-fallback";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
+import { LocalDockerManager } from "./local-bot/docker-manager";
+import { LocalBotRuntime } from "./local-bot/runtime";
+import { SshBotDeployer } from "./local-bot/ssh-deployer";
+import { LocalBotStore } from "./local-bot/store";
 import { LogWatcher } from "./log-watcher";
 import { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
@@ -186,6 +190,8 @@ let memoryWatcher: MemoryWatcher | undefined;
 let customThemesWatcher: CustomThemesWatcher | undefined;
 let conversationIndex: ConversationIndex | null = null;
 let schedulerHost: SchedulerHost | null = null;
+let localBotRuntime: LocalBotRuntime | null = null;
+let localBotStore: LocalBotStore | null = null;
 
 function errorMessage(value: unknown): { message: string; stack?: string } {
 	if (value instanceof Error) return { message: value.message, stack: value.stack };
@@ -420,6 +426,94 @@ app.whenReady().then(() => {
 		error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }),
 	);
 
+	let localDocker: LocalDockerManager | null = null;
+	let remoteDeployer: SshBotDeployer | null = null;
+	try {
+		const userData = app.getPath("userData");
+		localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
+		localBotRuntime = new LocalBotRuntime({
+			store: localBotStore,
+			workRoot: join(userData, "bot-workspaces"),
+			sessionRoot: join(userData, "bot-sessions"),
+			memoryRoot: join(userData, "bot-memory"),
+			createSidecar: spec =>
+				new SidecarManager({
+					binaryPath: bundledOmp ?? "",
+					packaged: app.isPackaged,
+					sourceCli: sourceCli ?? undefined,
+					cwd: spec.cwd,
+					kind: "agent",
+					fresh: spec.fresh,
+					runPolicy: {
+						flags: spec.flags,
+						deny: {
+							names: {
+								"--config": true,
+								"--session-dir": true,
+								"--approval-mode": true,
+								"--append-system-prompt": true,
+								"--system-prompt": true,
+								"--continue": true,
+								"--yolo": true,
+								"--auto-approve": true,
+								...(spec.flags.includes("--model") ? { "--model": true } : {}),
+							},
+							withValue: {
+								"--config": true,
+								"--session-dir": true,
+								"--approval-mode": true,
+								"--append-system-prompt": true,
+								"--system-prompt": true,
+								...(spec.flags.includes("--model") ? { "--model": true } : {}),
+							},
+						},
+					},
+					proxyEnv: resolveProxyEnvForSpawn,
+					shellEnv: shellSpawnEnv,
+					reportFailure: reportSidecarFailure,
+				}),
+			emit: event => {
+				for (const win of windowManager.getAllWindows()) {
+					if (!win.isDestroyed()) {
+						win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+					}
+				}
+			},
+		});
+		localBotRuntime.init();
+		const composeCandidate = [
+			join(process.resourcesPath, "bot-host", "compose.yml"),
+			join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),
+			join(process.cwd(), "src", "main", "bot-host", "compose.yml"),
+			join(process.cwd(), "packages", "gui", "src", "main", "bot-host", "compose.yml"),
+		].find(candidate => existsSync(candidate));
+		localDocker = new LocalDockerManager(
+			userData,
+			composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
+		);
+		const installerCandidate = [
+			join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+			join(app.getAppPath(), "scripts", "install-bot-host.sh"),
+			join(process.cwd(), "scripts", "install-bot-host.sh"),
+			join(process.cwd(), "packages", "gui", "scripts", "install-bot-host.sh"),
+		].find(candidate => existsSync(candidate));
+		remoteDeployer = new SshBotDeployer({
+			installerScriptPath: installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+			onProgress: progress => {
+				for (const win of windowManager.getAllWindows()) {
+					if (!win.isDestroyed()) {
+						win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
+					}
+				}
+			},
+		});
+	} catch (error) {
+		writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+		localBotRuntime = null;
+		localBotStore?.close();
+		localBotStore = null;
+	}
+
 	// Register all handlers and sidecar listeners before loading the renderer.
 	registerIpcHandlers({
 		sidecarPool,
@@ -439,6 +533,9 @@ app.whenReady().then(() => {
 		spawnWindow,
 		initialCwd: resolveInitialCwd,
 		schedulerHost,
+		localBots: localBotRuntime,
+		localDocker,
+		remoteDeployer,
 	});
 	schedulerHost?.start();
 
@@ -524,6 +621,8 @@ app.on("window-all-closed", () => {
 installQuitGuard(
 	() => (sidecarPool ? sidecarPool.tabInventory() : []),
 	() => {
+		localBotRuntime?.dispose();
+		localBotStore?.close();
 		schedulerHost?.dispose();
 		statsServer?.kill();
 		sidecarPool?.disposeAll();

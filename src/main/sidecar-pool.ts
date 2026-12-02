@@ -433,8 +433,10 @@ export class SidecarPool {
 		sidecar.on("terminalFrame", (frame: RpcTerminalFrame) => {
 			forwardToWindow(win, IPC_EVENTS.TERMINAL_FRAME, { tabId: entry.tabId, frame });
 		});
-		// Settings are read at boot; the spare must not keep the ones a tab just changed.
-		sidecar.on("configUpdate", () => {
+		// Settings are read at boot; the spare must not keep global settings a tab just changed.
+		// Runtime-only (per-session) overrides do not touch config.yml, so the spare stays valid.
+		sidecar.on("configUpdate", (frame?: ConfigUpdateFrame) => {
+			if (frame?.scope === "runtime") return;
 			this.refreshSpare();
 		});
 		sidecar.on("sessionInfoUpdate", (frame: SessionInfoUpdateFrame) => {

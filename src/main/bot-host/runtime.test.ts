@@ -1,0 +1,695 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { BotApproval, BotEvent } from "./protocol";
+import { BotEventBus, BotRuntime } from "./runtime";
+import type { BotStore } from "./store";
+import { BotStore as SqliteBotStore } from "./store";
+import type { ExecSession, SupervisorClient, SupervisorContainer } from "./supervisor-client";
+
+interface PromptFrame {
+	type?: string;
+	id?: string;
+	message?: string;
+	value?: string;
+	cancelled?: boolean;
+}
+
+interface FakeExecSession extends ExecSession {
+	readonly botId: string;
+	readonly sent: PromptFrame[];
+	closed: boolean;
+	emit(frame: unknown): void;
+}
+
+interface Fixture {
+	store: BotStore;
+	runtime: BotRuntime;
+	supervisor: FakeSupervisor;
+	events: BotEventBus;
+	emitted: BotEvent[];
+}
+
+class FakeSupervisor {
+	readonly prompts: string[] = [];
+	readonly gates: Promise<void>[] = [];
+	readonly aborts: string[] = [];
+	readonly sessions: FakeExecSession[] = [];
+	readonly sent: Array<{ botId: string; frame: PromptFrame }> = [];
+	readonly commands: Array<{ botId: string; args: string[]; stdin?: string }> = [];
+	readonly fileReads: Array<{ botId: string; path: string }> = [];
+	readonly fileWrites: Array<{ botId: string; path: string; content: Uint8Array }> = [];
+	readonly messageIds: string[] = [];
+	readonly routineTokens: string[] = [];
+	connectError: Error | null = null;
+	active = 0;
+	maxActive = 0;
+
+	async getContainer(): Promise<SupervisorContainer> {
+		return { id: "container", name: "omp-bot-test", state: "running", ip: "127.0.0.1" };
+	}
+
+	async command(
+		botId: string,
+		args: string[],
+		stdin?: string,
+	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+		this.commands.push({ botId, args, stdin });
+		return { stdout: "", stderr: "", exitCode: 0 };
+	}
+
+	async readFile(botId: string, path: string): Promise<Uint8Array> {
+		this.fileReads.push({ botId, path });
+		return new TextEncoder().encode("file contents");
+	}
+
+	async writeFile(botId: string, path: string, content: Uint8Array): Promise<void> {
+		this.fileWrites.push({ botId, path, content });
+	}
+
+	async deleteContainer(botId: string): Promise<void> {
+		this.commands.push({ botId, args: ["delete-container"] });
+	}
+
+	async connectExec(
+		bot: { id: string },
+		routineToken: string,
+		onMessage: (frame: unknown) => void,
+		onClose: () => void,
+	): Promise<ExecSession> {
+		if (this.connectError) throw this.connectError;
+		this.routineTokens.push(routineToken);
+		const session: FakeExecSession = {
+			botId: bot.id,
+			sent: [],
+			closed: false,
+			send: (frame: object) => {
+				const prompt = frame as PromptFrame;
+				session.sent.push(prompt);
+				this.sent.push({ botId: bot.id, frame: prompt });
+				if (prompt.type === "abort") {
+					this.aborts.push(prompt.id ?? "");
+					return;
+				}
+				if (prompt.type !== "prompt" || !prompt.message) return;
+				this.prompts.push(prompt.message);
+				this.active++;
+				this.maxActive = Math.max(this.maxActive, this.active);
+				const gate = this.gates.shift() ?? Promise.resolve();
+				void gate.then(() => {
+					const id = this.messageIds.shift();
+					onMessage({
+						type: "message_end",
+						message: {
+							...(id ? { id } : {}),
+							role: "assistant",
+							content: [{ type: "text", text: `reply:${prompt.message}` }],
+						},
+					});
+					onMessage({ type: "prompt_result", id: prompt.id, status: "completed" });
+					this.active--;
+				});
+			},
+			close: () => {
+				if (session.closed) return;
+				session.closed = true;
+				onClose();
+			},
+			emit: frame => onMessage(frame),
+		};
+		this.sessions.push(session);
+		queueMicrotask(() => session.emit({ type: "ready" }));
+		return session;
+	}
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+async function fixture(): Promise<Fixture> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bot-runtime-"));
+	const store = new SqliteBotStore(path.join(dir, "bot.db"));
+	const supervisor = new FakeSupervisor();
+	const events = new BotEventBus();
+	const emitted: BotEvent[] = [];
+	const unsubscribe = events.subscribe(event => emitted.push(event));
+	const runtime = new BotRuntime(store, supervisor as unknown as SupervisorClient, events);
+	cleanups.push(async () => {
+		unsubscribe();
+		store.close();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+	return { store, runtime, supervisor, events, emitted };
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+	for (let attempt = 0; attempt < 100; attempt++) {
+		if (predicate()) return;
+		await Bun.sleep(10);
+	}
+	throw new Error("Timed out waiting for bot runtime.");
+}
+
+async function requestApproval(fixture: Fixture, requestId = "approval-request"): Promise<BotApproval> {
+	await waitFor(() => fixture.supervisor.prompts.length > 0 && fixture.supervisor.sessions.length > 0);
+	const session = fixture.supervisor.sessions.at(-1);
+	if (!session) throw new Error("Bot exec session was not opened.");
+	session.emit({
+		type: "extension_ui_request",
+		id: requestId,
+		method: "select",
+		title: "Allow tool: bash\nRun command?",
+		options: ["Approve", "Deny"],
+	});
+	await waitFor(() => fixture.store.listApprovals().some(approval => approval.state === "pending"));
+	const approval = fixture.store.listApprovals().find(approval => approval.state === "pending");
+	if (!approval) throw new Error("Bot approval was not created.");
+	return approval;
+}
+
+describe("BotRuntime", () => {
+	test("interactive messages return immediately and execute one at a time", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Queue Bot" });
+		const firstGate = Promise.withResolvers<void>();
+		const secondGate = Promise.withResolvers<void>();
+		supervisor.gates.push(firstGate.promise, secondGate.promise);
+
+		const first = await runtime.sendMessage(bot.id, "first");
+		const second = await runtime.sendMessage(bot.id, "second");
+		expect(first.state).toBe("queued");
+		expect(second.state).toBe("queued");
+		await waitFor(() => supervisor.prompts.length === 1);
+		expect(supervisor.active).toBe(1);
+
+		firstGate.resolve();
+		await waitFor(() => supervisor.prompts.length === 2);
+		expect(supervisor.maxActive).toBe(1);
+		secondGate.resolve();
+		await waitFor(
+			() => store.getRun(first.id)?.state === "succeeded" && store.getRun(second.id)?.state === "succeeded",
+		);
+		expect(store.listMessages(bot.id).map(message => message.content)).toEqual([
+			"first",
+			"reply:first",
+			"second",
+			"reply:second",
+		]);
+	});
+
+	test("a routine that overlaps active work is skipped instead of queued", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Routine Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		await runtime.sendMessage(bot.id, "busy");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const routine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "Overlap",
+				prompt: "routine work",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+			},
+			Date.now() + 60_000,
+		);
+
+		const skipped = await runtime.runRoutine(routine);
+		expect(skipped.state).toBe("skipped_overlap");
+		expect(supervisor.prompts).toEqual(["busy"]);
+		gate.resolve();
+		await waitFor(() => store.listRuns(bot.id).every(run => run.state !== "running"));
+	});
+
+	test("takeover cancels active and queued work, denies approvals, and aborts the engine", async () => {
+		const ctx = await fixture();
+		const { store, runtime, supervisor, emitted } = ctx;
+		const bot = store.createBot({ name: "Takeover Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const active = await runtime.sendMessage(bot.id, "active");
+		const queued = await runtime.sendMessage(bot.id, "queued");
+		const approval = await requestApproval(ctx);
+
+		const computer = await runtime.takeover(bot.id);
+		expect(computer.takeover).toBe(true);
+		expect(store.getRun(active.id)?.state).toBe("cancelled");
+		expect(store.getRun(queued.id)?.state).toBe("cancelled");
+		expect(store.getApproval(approval.id)?.state).toBe("denied");
+		expect(supervisor.aborts).toHaveLength(1);
+		expect(
+			emitted.some(
+				event =>
+					event.type === "approval.resolved" &&
+					event.approval.id === approval.id &&
+					event.approval.state === "denied",
+			),
+		).toBe(true);
+		expect(store.listAudit(bot.id).some(entry => entry.runId === active.id && entry.decision === "deny")).toBe(true);
+		gate.resolve();
+		await waitFor(() => supervisor.active === 0);
+	});
+
+	test("cancelRun denies pending approvals and emits resolution and audit events", async () => {
+		const ctx = await fixture();
+		const { store, runtime, supervisor, emitted } = ctx;
+		const bot = store.createBot({ name: "Cancel Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "needs approval");
+		const approval = await requestApproval(ctx);
+
+		await runtime.cancelRun(run.id);
+
+		expect(store.getRun(run.id)?.state).toBe("cancelled");
+		expect(store.getApproval(approval.id)?.state).toBe("denied");
+		expect(store.getApproval(approval.id)?.resolvedAt).not.toBeNull();
+		expect(
+			emitted.some(
+				event =>
+					event.type === "approval.resolved" &&
+					event.approval.id === approval.id &&
+					event.approval.state === "denied",
+			),
+		).toBe(true);
+		const audit = store.listAudit(bot.id).find(entry => entry.runId === run.id && entry.decision === "deny");
+		expect(audit).toBeDefined();
+		expect(emitted.some(event => event.type === "audit.created" && event.entry.id === audit?.id)).toBe(true);
+		await waitFor(() =>
+			supervisor.sent.some(
+				({ frame }) =>
+					frame.type === "extension_ui_response" && frame.id === "approval-request" && frame.value === "Deny",
+			),
+		);
+		gate.resolve();
+		await waitFor(() => supervisor.active === 0);
+	});
+
+	test("session close denies pending approvals without responding on the closed session", async () => {
+		const ctx = await fixture();
+		const { store, runtime, supervisor, emitted } = ctx;
+		const bot = store.createBot({ name: "Disconnect Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "needs approval");
+		const approval = await requestApproval(ctx);
+		const session = supervisor.sessions[0];
+		if (!session) throw new Error("Bot exec session was not opened.");
+
+		session.close();
+
+		await waitFor(
+			() => store.getApproval(approval.id)?.state === "denied" && store.getRun(run.id)?.state === "failed",
+		);
+		expect(
+			supervisor.sent.filter(
+				({ frame }) => frame.type === "extension_ui_response" && frame.id === "approval-request",
+			),
+		).toHaveLength(0);
+		expect(emitted.some(event => event.type === "approval.resolved" && event.approval.id === approval.id)).toBe(true);
+		expect(store.listAudit(bot.id).some(entry => entry.runId === run.id && entry.decision === "deny")).toBe(true);
+		gate.resolve();
+		await waitFor(() => supervisor.active === 0);
+	});
+
+	test("deleteBot resolves pending approvals before removing bot data", async () => {
+		const ctx = await fixture();
+		const { store, runtime, supervisor, emitted } = ctx;
+		const bot = store.createBot({ name: "Delete Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "needs approval");
+		const approval = await requestApproval(ctx);
+
+		await runtime.deleteBot(bot.id);
+
+		expect(store.getBot(bot.id)).toBeNull();
+		expect(store.getApproval(approval.id)).toBeNull();
+		expect(supervisor.sessions[0]?.closed).toBe(true);
+		expect(
+			emitted.some(
+				event =>
+					event.type === "approval.resolved" &&
+					event.approval.id === approval.id &&
+					event.approval.state === "denied",
+			),
+		).toBe(true);
+		expect(
+			emitted.some(
+				event =>
+					event.type === "audit.created" &&
+					event.entry.botId === bot.id &&
+					event.entry.runId === run.id &&
+					event.entry.decision === "deny",
+			),
+		).toBe(true);
+		gate.resolve();
+		await waitFor(() => supervisor.active === 0);
+	});
+
+	test("reconcile denies persisted approvals for interrupted, terminal, and orphaned runs", async () => {
+		const { store, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Restart Bot" });
+		const queued = store.createRun(bot.id, "message");
+		const running = store.updateRun(store.createRun(bot.id, "message").id, {
+			state: "running",
+			startedAt: Date.now(),
+		});
+		const terminal = store.updateRun(store.createRun(bot.id, "message").id, {
+			state: "succeeded",
+			endedAt: Date.now(),
+		});
+		if (!running || !terminal) throw new Error("Could not create restart fixtures.");
+		const approvals = [
+			store.createApproval(bot.id, queued.id, "queued tool", "queued", ["Approve", "Deny"]),
+			store.createApproval(bot.id, running.id, "running tool", "running", ["Approve", "Deny"]),
+			store.createApproval(bot.id, terminal.id, "terminal tool", "terminal", ["Approve", "Deny"]),
+			store.createApproval(bot.id, "missing-run", "orphan tool", "orphan", ["Approve", "Deny"]),
+		];
+		const events = new BotEventBus();
+		const emitted: BotEvent[] = [];
+		events.subscribe(event => emitted.push(event));
+		const restarted = new BotRuntime(store, supervisor as unknown as SupervisorClient, events);
+
+		await restarted.reconcile();
+
+		expect(store.getRun(queued.id)?.state).toBe("failed");
+		expect(store.getRun(running.id)?.state).toBe("failed");
+		expect(store.getRun(terminal.id)?.state).toBe("succeeded");
+		for (const approval of approvals) {
+			expect(store.getApproval(approval.id)?.state).toBe("denied");
+			expect(emitted.some(event => event.type === "approval.resolved" && event.approval.id === approval.id)).toBe(
+				true,
+			);
+		}
+		expect(store.listAudit(bot.id).filter(entry => entry.decision === "deny")).toHaveLength(approvals.length);
+	});
+
+	test("records audits for bot, file, clipboard, terminal, takeover, and release actions", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture();
+		const bot = await runtime.createBot({ name: "Audit Bot" });
+
+		await runtime.readFile(bot.id, "notes.txt");
+		await runtime.writeFile(bot.id, "notes.txt", new TextEncoder().encode("updated"));
+		await runtime.runTerminal(bot.id, "printf audit");
+		await runtime.readClipboard(bot.id);
+		await runtime.writeClipboard(bot.id, "clipboard");
+		await runtime.takeover(bot.id);
+		await runtime.release(bot.id);
+
+		const expectedActions = [
+			"bot.create",
+			"file.read",
+			"file.write",
+			"terminal.command",
+			"clipboard.read",
+			"clipboard.write",
+			"bot.takeover",
+			"bot.release",
+		];
+		expect(store.listAudit(bot.id).map(entry => entry.action)).toEqual(expect.arrayContaining(expectedActions));
+		expect(emitted.filter(event => event.type === "audit.created").map(event => event.entry.action)).toEqual(
+			expect.arrayContaining(expectedActions),
+		);
+		expect(store.listAudit(bot.id).find(entry => entry.action === "file.read")?.detail).toBe(
+			"/data/workspace/notes.txt",
+		);
+		expect(store.listAudit(bot.id).find(entry => entry.action === "terminal.command")?.detail).toBe("printf audit");
+		expect(supervisor.fileWrites[0]?.path).toBe("/data/workspace/notes.txt");
+
+		await runtime.deleteBot(bot.id);
+		expect(
+			emitted.some(
+				event =>
+					event.type === "audit.created" && event.entry.action === "bot.delete" && event.entry.botId === bot.id,
+			),
+		).toBe(true);
+	});
+
+	test("routine proposals persist until confirmation and then create the routine", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture();
+		const bot = store.createBot({ name: "Proposal Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Every day at 09:00, summarize my inbox.");
+		await waitFor(() => supervisor.routineTokens.length === 1);
+		const token = supervisor.routineTokens[0]!;
+
+		expect(runtime.listRoutinesForToken(token).routines).toEqual([]);
+		const proposal = await runtime.proposeRoutine(token, {
+			action: "create",
+			instructions: "Summarize my inbox.",
+			schedule_type: "daily",
+			time: "09:00",
+			timezone: "UTC",
+		});
+		expect(proposal.state).toBe("pending");
+		expect(store.listRoutines(bot.id)).toEqual([]);
+
+		const applied = await runtime.resolveRoutineProposal(proposal.id, true);
+		expect(applied?.state).toBe("applied");
+		const routine = store.listRoutines(bot.id)[0];
+		expect(routine).toMatchObject({
+			botId: bot.id,
+			name: "Summarize my inbox.",
+			prompt: "Summarize my inbox.",
+			schedule: { kind: "cron", expr: "0 9 * * *", tz: "UTC" },
+			enabled: true,
+		});
+		expect(
+			emitted.some(
+				event =>
+					event.type === "routineProposal.updated" &&
+					event.proposal.id === proposal.id &&
+					event.proposal.state === "applied",
+			),
+		).toBe(true);
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("denying a routine proposal leaves the routine list unchanged", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Deny Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Schedule a check.");
+		await waitFor(() => supervisor.routineTokens.length === 1);
+		const proposal = await runtime.proposeRoutine(supervisor.routineTokens[0]!, {
+			action: "create",
+			instructions: "Check the inbox.",
+			schedule_type: "interval",
+			every_minutes: 60,
+		});
+
+		const denied = await runtime.resolveRoutineProposal(proposal.id, false);
+		expect(denied?.state).toBe("denied");
+		expect(store.listRoutines(bot.id)).toEqual([]);
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("a stale routine update proposal fails instead of overwriting a newer revision", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Stale Bot" });
+		const routine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "Daily check",
+				prompt: "Check the inbox.",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+			},
+			Date.now() + 60_000,
+		);
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Change the daily check.");
+		await waitFor(() => supervisor.routineTokens.length === 1);
+		const proposal = await runtime.proposeRoutine(supervisor.routineTokens[0]!, {
+			action: "update",
+			routine_id: routine.id,
+			instructions: "Check the inbox and calendar.",
+		});
+		store.updateRoutine(routine.id, { prompt: "A newer instruction from another edit." });
+
+		const failed = await runtime.resolveRoutineProposal(proposal.id, true);
+		expect(failed).toMatchObject({ state: "failed", error: "The routine changed after this proposal was created." });
+		expect(store.getRoutine(routine.id)?.prompt).toBe("A newer instruction from another edit.");
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("VNC tickets require takeover and are revoked on release", async () => {
+		const { store, runtime } = await fixture();
+		const bot = store.createBot({ name: "VNC Bot" });
+		store.setComputer({
+			botId: bot.id,
+			state: "running",
+			containerId: "container-1",
+			ip: "127.0.0.1",
+			takeover: false,
+		});
+		expect(() => runtime.issueVncTicket(bot.id)).toThrow("Take control");
+
+		await runtime.takeover(bot.id);
+		const ticket = runtime.issueVncTicket(bot.id);
+		expect(runtime.resolveVncTicket(ticket)).toBe(bot.id);
+		await runtime.release(bot.id);
+		expect(runtime.resolveVncTicket(ticket)).toBeNull();
+	});
+
+	test("VNC tickets expire after two minutes and remain bound to their bot", async () => {
+		const { store, runtime } = await fixture();
+		const bot = store.createBot({ name: "Expiring VNC Bot" });
+		const other = store.createBot({ name: "Other VNC Bot" });
+		store.setComputer({
+			botId: bot.id,
+			state: "running",
+			containerId: "container-1",
+			ip: "127.0.0.1",
+			takeover: true,
+		});
+		store.setComputer({
+			botId: other.id,
+			state: "running",
+			containerId: "container-2",
+			ip: "127.0.0.2",
+			takeover: true,
+		});
+		const now = spyOn(Date, "now").mockReturnValue(1_000);
+		try {
+			const ticket = runtime.issueVncTicket(bot.id);
+			expect(runtime.resolveVncTicket(ticket)).toBe(bot.id);
+			expect(runtime.resolveVncTicket(ticket)).not.toBe(other.id);
+			now.mockReturnValue(121_000);
+			expect(runtime.resolveVncTicket(ticket)).toBeNull();
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	test("assistant message deduplication is scoped to each run", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Message Bot" });
+		supervisor.messageIds.push("shared-message", "shared-message");
+
+		const first = await runtime.sendMessage(bot.id, "first");
+		await waitFor(() => store.getRun(first.id)?.state === "succeeded");
+		const second = await runtime.sendMessage(bot.id, "second");
+		await waitFor(() => store.getRun(second.id)?.state === "succeeded");
+
+		expect(
+			store
+				.listMessages(bot.id)
+				.filter(message => message.role === "assistant")
+				.map(message => message.content),
+		).toEqual(["reply:first", "reply:second"]);
+	});
+
+	test("registers computer host tools on ready and enforces refusal-based takeover when preserveActiveRun is true", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Computer Tool Bot", computerEnabled: true });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+
+		const run = await runtime.sendMessage(bot.id, "inspect desktop");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const session = supervisor.sessions[0]!;
+
+		// Verify set_host_tools was sent before prompt
+		const setToolsFrame = session.sent.find(frame => frame.type === "set_host_tools") as
+			| { type: string; tools?: Array<{ name: string }> }
+			| undefined;
+		expect(setToolsFrame?.tools?.some(t => t.name === "computer_click")).toBe(true);
+		expect(setToolsFrame?.tools?.some(t => t.name === "computer_screenshot")).toBe(true);
+
+		// Normal click succeeds
+		session.emit({
+			type: "host_tool_call",
+			id: "call-1",
+			toolName: "computer_click",
+			arguments: { x: 100, y: 200 },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "call-1"));
+		const okResult = session.sent.find(f => f.type === "host_tool_result" && f.id === "call-1") as {
+			isError?: boolean;
+		};
+		expect(okResult.isError).toBeUndefined();
+
+		// Non-destructive takeover keeps run active but refuses mutating click
+		const computer = await runtime.takeover(bot.id, { preserveActiveRun: true });
+		expect(computer.takeover).toBe(true);
+		expect(computer.controlState).toBe("human");
+		expect(store.getRun(run.id)?.state).toBe("running");
+
+		session.emit({
+			type: "host_tool_call",
+			id: "call-2",
+			toolName: "computer_click",
+			arguments: { x: 100, y: 200 },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "call-2"));
+		const refused = session.sent.find(f => f.type === "host_tool_result" && f.id === "call-2") as {
+			isError?: boolean;
+			result?: { content?: Array<{ text?: string }> };
+		};
+		expect(refused.isError).toBe(true);
+		expect(refused.result?.content?.[0]?.text).toContain("Takeover");
+
+		await runtime.release(bot.id);
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("supports remote team delegation, memory, and show_view host tools", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const chief = store.createBot({ name: "Chief" });
+		const worker = store.createBot({ name: "Specialist" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+
+		const run = await runtime.sendMessage(chief.id, "orchestrate");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const session = supervisor.sessions[0]!;
+
+		session.emit({
+			type: "host_tool_call",
+			id: "mem-1",
+			toolName: "bot_remember",
+			arguments: { text: "Deploy target is eu-west-1" },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "mem-1"));
+
+		session.emit({
+			type: "host_tool_call",
+			id: "mem-2",
+			toolName: "bot_recall",
+			arguments: { query: "eu-west-1" },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "mem-2"));
+		const recalled = session.sent.find(f => f.type === "host_tool_result" && f.id === "mem-2") as {
+			result?: { content?: Array<{ text?: string }> };
+		};
+		expect(recalled.result?.content?.[0]?.text).toContain("eu-west-1");
+
+		session.emit({
+			type: "host_tool_call",
+			id: "del-1",
+			toolName: "delegate_work",
+			arguments: { to: worker.name, goal: "check build" },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "del-1"));
+		const delegated = session.sent.find(f => f.type === "host_tool_result" && f.id === "del-1") as {
+			result?: { content?: Array<{ text?: string }> };
+		};
+		expect(delegated.result?.content?.[0]?.text).toContain("#W1");
+		expect(store.listDelegations()[0]?.state).toBe("done");
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+});

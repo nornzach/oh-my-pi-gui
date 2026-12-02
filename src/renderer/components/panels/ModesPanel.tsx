@@ -23,6 +23,7 @@ import type {
 	RpcResponse,
 	RpcVibeModeState,
 } from "../../../shared/rpc-types";
+import { isLiveGoal } from "../../hooks/session-hydration";
 import { describeError } from "../../lib/errors";
 import { formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -598,7 +599,7 @@ function GoalTab({ rpc }: { rpc: ModeRpc<RpcGoalState> }) {
 			{state && (
 				<div className="flex flex-col gap-4">
 					<p className="text-omp-sm leading-relaxed text-(--omp-muted)">{t("modesPanel.goal.desc")}</p>
-					{state.enabled ? <GoalEnabledView rpc={rpc} state={state} /> : <GoalStartForm rpc={rpc} />}
+					{isLiveGoal(state) ? <GoalEnabledView rpc={rpc} state={state} /> : <GoalStartForm rpc={rpc} />}
 				</div>
 			)}
 		</ModeFrame>
@@ -736,7 +737,7 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 			{
 				id: "goal",
 				label: t("modesPanel.tabs.goal"),
-				badge: goal.state?.enabled ? goalStatusLabel(t, goal.state.status) : undefined,
+				badge: isLiveGoal(goal.state) ? goalStatusLabel(t, goal.state?.status) : undefined,
 			},
 			{
 				id: "loop",

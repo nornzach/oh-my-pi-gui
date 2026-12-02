@@ -1,0 +1,774 @@
+import { EventEmitter } from "node:events";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotEvent } from "../../shared/bot-protocol";
+import type { HostToolCallRequest, RpcCommand, RpcResponse, SidecarStatus } from "../../shared/rpc-types";
+import { LocalBotRuntime, type LocalBotSidecar, type LocalBotSidecarSpec } from "./runtime";
+import { LocalBotStore } from "./store";
+
+type SidecarHandler = (sidecar: FakeSidecar, cmd: RpcCommand, spec: LocalBotSidecarSpec) => Promise<void> | void;
+
+class FakeSidecar extends EventEmitter implements LocalBotSidecar {
+	status: SidecarStatus = "asleep";
+	readonly commands: RpcCommand[] = [];
+	readonly sideChannels: object[] = [];
+	readonly rpcClient: LocalBotSidecar["rpcClient"];
+
+	constructor(
+		private readonly spec: LocalBotSidecarSpec,
+		private readonly handler: SidecarHandler,
+	) {
+		super();
+		this.rpcClient = {
+			command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+				this.commands.push(cmd);
+				await this.handler(this, cmd, this.spec);
+				return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true };
+			},
+			fire: (cmd: RpcCommand) => {
+				this.commands.push(cmd);
+				void this.handler(this, cmd, this.spec);
+				return cmd.id ?? "fire-1";
+			},
+		};
+	}
+
+	start(): void {
+		this.status = "ready";
+		queueMicrotask(() => this.emit("status", { status: "ready" }));
+	}
+
+	dispose(): void {
+		this.status = "exited";
+		this.removeAllListeners();
+	}
+
+	sendSideChannel(frame: object): void {
+		this.sideChannels.push(frame);
+	}
+
+	emitHostToolCall(request: HostToolCallRequest): void {
+		this.emit("hostToolCall", request);
+	}
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		await cleanups.pop()?.();
+	}
+});
+
+async function setupRuntime(handler: SidecarHandler) {
+	const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-runtime-"));
+	const store = new LocalBotStore(":memory:");
+	const events: BotEvent[] = [];
+	const runtime = new LocalBotRuntime({
+		store,
+		workRoot: path.join(rootDir, "work"),
+		sessionRoot: path.join(rootDir, "sessions"),
+		memoryRoot: path.join(rootDir, "memory"),
+		createSidecar: spec => new FakeSidecar(spec, handler),
+		emit: event => events.push(event),
+	});
+	cleanups.push(async () => {
+		runtime.dispose();
+		store.close();
+		await fs.rm(rootDir, { recursive: true, force: true });
+	});
+	runtime.init();
+	return { runtime, store, events, rootDir };
+}
+
+describe("LocalBotRuntime", () => {
+	it("auto-bootstraps Chief and streams text + tool steps + show_view card", async () => {
+		const { runtime, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type === "prompt") {
+				sidecar.emit("events", [
+					{
+						type: "tool_execution_start",
+						toolCallId: "tc-1",
+						toolName: "read",
+						args: { path: "README.md" },
+					},
+					{
+						type: "tool_execution_end",
+						toolCallId: "tc-1",
+						toolName: "read",
+						result: { content: [{ type: "text", text: "ok" }] },
+						isError: false,
+					},
+					{
+						type: "message_update",
+						assistantMessageEvent: { type: "text_delta", delta: "Summary ready." },
+					},
+					{
+						type: "message_end",
+						message: { role: "assistant", content: [{ type: "text", text: "Summary ready." }] },
+					},
+				] as never);
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "ht-1",
+					toolCallId: "ht-1",
+					toolName: "show_view",
+					arguments: {
+						kind: "metrics",
+						title: "Health",
+						data: { items: [{ label: "Status", value: "OK" }] },
+					},
+				});
+				queueMicrotask(() => {
+					sidecar.emit("events", [{ type: "agent_end", messages: [] }] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+			}
+		});
+
+		const snap = runtime.getBootstrap();
+		expect(snap.bots).toHaveLength(1);
+		const chief = snap.bots[0]!;
+		expect(chief.isMain).toBe(true);
+
+		const run = await runtime.sendMessage(chief.id, "Check status");
+		await vi.waitFor(() => {
+			const done = runtime.getBootstrap().runs.find(r => r.id === run.id);
+			expect(done?.state).toBe("succeeded");
+		});
+
+		expect(events.some(e => e.type === "tool.started" && e.toolName === "read")).toBe(true);
+		expect(events.some(e => e.type === "tool.ended" && e.toolName === "read" && e.ok)).toBe(true);
+		expect(events.some(e => e.type === "message.delta" && e.delta === "Summary ready.")).toBe(true);
+
+		const msgs = runtime.listMessages(chief.id);
+		expect(msgs.some(m => m.viewCard?.kind === "metrics")).toBe(true);
+		expect(msgs.some(m => m.role === "assistant" && m.content.includes("Summary ready."))).toBe(true);
+	});
+
+	it("enforces cycle protection in delegate_work and routes #W1 delegations", async () => {
+		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type === "prompt") {
+				const text = (cmd as { message?: string }).message ?? "";
+				if (text.includes("self-loop")) {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-cycle",
+						toolCallId: "ht-cycle",
+						toolName: "delegate_work",
+						arguments: { to: "Chief", goal: "recurse" },
+					});
+				} else if (text.includes("ask worker")) {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-delegate",
+						toolCallId: "ht-delegate",
+						toolName: "delegate_work",
+						arguments: { to: "Reviewer", goal: "Audit PR #1" },
+					});
+				}
+				const replyText = text.includes("Audit PR #1") ? "Audit LGTM" : "Done";
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_update",
+							assistantMessageEvent: { type: "text_delta", delta: replyText },
+						},
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: replyText }] },
+						},
+						{ type: "agent_end", messages: [] },
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+			}
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const reviewer = runtime.createBot({ name: "Reviewer", role: "Code reviewer" });
+
+		// Cycle check: Chief delegating to itself must return error on side channel
+		const cycleRun = await runtime.sendMessage(chief.id, "self-loop");
+		await vi.waitFor(() => {
+			expect(store.getRun(cycleRun.id)?.state).toBe("succeeded");
+		});
+		expect(store.listDelegations()).toHaveLength(0);
+
+		// Valid delegation: Chief -> Reviewer creates #W1 and settles to done
+		const validRun = await runtime.sendMessage(chief.id, "ask worker");
+		await vi.waitFor(() => {
+			expect(store.getRun(validRun.id)?.state).toBe("succeeded");
+			expect(store.listDelegations()[0]?.state).toBe("done");
+		});
+		const delegation = store.listDelegations()[0]!;
+		expect(delegation.workRef).toBe("W1");
+		expect(delegation.fromBotId).toBe(chief.id);
+		expect(delegation.toBotId).toBe(reviewer.id);
+		expect(delegation.result).toContain("Audit LGTM");
+	});
+
+	it("routes @mention group messages only to mentioned bots and supports non-destructive takeover", async () => {
+		const promptedBots: string[] = [];
+		const { runtime, store } = await setupRuntime((sidecar, cmd, spec) => {
+			if (cmd.type === "prompt") {
+				promptedBots.push(path.basename(spec.cwd));
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_update",
+							assistantMessageEvent: { type: "text_delta", delta: "Group reply ok" },
+						},
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Group reply ok" }] },
+						},
+						{ type: "agent_end", messages: [] },
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+			}
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const ops = runtime.createBot({ name: "Ops" });
+		const group = runtime.createGroup({
+			name: "Ops Room",
+			memberIds: [chief.id, ops.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+
+		await runtime.sendGroupMessage(group.id, "@Ops check deploy");
+		await vi.waitFor(() => {
+			const groupMsgs = store.listGroupMessages(group.id);
+			expect(groupMsgs.some(m => m.senderKind === "bot" && m.senderBotId === ops.id)).toBe(true);
+		});
+		expect(promptedBots.some(dir => dir.includes(ops.id))).toBe(true);
+		expect(promptedBots.some(dir => dir.includes(chief.id))).toBe(false);
+
+		const paused = runtime.takeover(chief.id);
+		expect(paused.takeover).toBe(true);
+		expect(paused.controlState).toBe("human");
+		const resumed = runtime.release(chief.id);
+		expect(resumed.takeover).toBe(false);
+		expect(resumed.controlState).toBe("bot");
+	});
+
+	it("unblocks queued runs when cancelRun or resetSession cancels a mid-flight run", async () => {
+		let callCount = 0;
+		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type === "prompt") {
+				callCount += 1;
+				if (callCount === 1) {
+					// Simulate hung provider call that never emits prompt_result even on abort
+					return;
+				}
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Second run ok" }] },
+						},
+						{ type: "agent_end", messages: [] },
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+			}
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const run1 = await runtime.sendMessage(chief.id, "first hung");
+		const run2 = await runtime.sendMessage(chief.id, "second ok");
+
+		await vi.waitFor(() => {
+			expect(store.getRun(run1.id)?.state).toBe("running");
+			expect(callCount).toBe(1);
+		});
+
+		await runtime.cancelRun(run1.id);
+
+		await vi.waitFor(() => {
+			expect(store.getRun(run1.id)?.state).toBe("cancelled");
+			expect(store.getRun(run2.id)?.state).toBe("succeeded");
+		});
+		expect(store.listMessages(chief.id).some(m => m.content === "Second run ok")).toBe(true);
+
+		// Reset session also clears messages and allows fresh follow-up turns
+		await runtime.resetSession(chief.id);
+		expect(store.listMessages(chief.id)).toHaveLength(0);
+	});
+
+	it("defers sidecar disposal across updateBot until the active run completes and persists text_delta fallback", async () => {
+		const spawnedModels: string[] = [];
+		const holdFirst = Promise.withResolvers<void>();
+		let activeSidecar: FakeSidecar | null = null;
+		let turn = 0;
+
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-update-"));
+		const store = new LocalBotStore(":memory:");
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec => {
+				const modelFlagIdx = spec.flags.indexOf("--model");
+				spawnedModels.push(modelFlagIdx >= 0 ? (spec.flags[modelFlagIdx + 1] ?? "") : "");
+				return new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					turn += 1;
+					if (turn === 1) {
+						activeSidecar = sidecar;
+						return holdFirst.promise;
+					}
+					queueMicrotask(() => {
+						// Emit text_delta only (no message_end) to verify streamed fallback persistence
+						sidecar.emit("events", [
+							{
+								type: "message_update",
+								assistantMessageEvent: { type: "text_delta", delta: "Streamed fallback" },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const run1 = await runtime.sendMessage(chief.id, "first");
+		await vi.waitFor(() => {
+			expect(activeSidecar).not.toBeNull();
+		});
+
+		// Updating model during run1 must NOT interrupt activeSidecar mid-flight
+		runtime.updateBot(chief.id, { model: "new/model" });
+		expect((activeSidecar as FakeSidecar | null)?.status).toBe("ready");
+
+		activeSidecar!.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "First done" }] } },
+		] as never);
+		activeSidecar!.emit("frame", { type: "prompt_result", status: "completed" });
+		holdFirst.resolve();
+
+		await vi.waitFor(() => {
+			expect(store.getRun(run1.id)?.state).toBe("succeeded");
+		});
+
+		const run2 = await runtime.sendMessage(chief.id, "second");
+		await vi.waitFor(() => {
+			expect(store.getRun(run2.id)?.state).toBe("succeeded");
+		});
+		expect(spawnedModels).toContain("new/model");
+		expect(store.listMessages(chief.id).some(m => m.content === "Streamed fallback")).toBe(true);
+	});
+
+	it("supports workspace_exec_bg polling and enforces takeover refusal on mutating host tools", async () => {
+		let bgProcessId = "";
+		let mutatingRefused = false;
+		let readOnlyAllowed = false;
+		let activeSidecar: FakeSidecar | null = null;
+		const hold = Promise.withResolvers<void>();
+
+		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			activeSidecar = sidecar;
+			return hold.promise;
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const run = await runtime.sendMessage(chief.id, "run bg job");
+		await vi.waitFor(() => {
+			expect(activeSidecar).not.toBeNull();
+		});
+		const sc = activeSidecar!;
+
+		// Start background command
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "bg-start",
+			toolCallId: "bg-start",
+			toolName: "workspace_exec_bg",
+			arguments: { command: "printf 'hello-bg'" },
+		});
+		await vi.waitFor(() => {
+			const res = sc.sideChannels.find(
+				(f): f is { type: string; id: string; result?: { content?: Array<{ text?: string }> } } =>
+					(f as { id?: string }).id === "bg-start",
+			);
+			expect(res).toBeDefined();
+			const parsed = JSON.parse(res!.result?.content?.[0]?.text ?? "{}") as { processId?: string };
+			bgProcessId = parsed.processId ?? "";
+			expect(bgProcessId).toMatch(/^bg-/);
+		});
+
+		// Take control: mutating host tool must be refused, read-only status poll must still work
+		runtime.takeover(chief.id);
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "mut-refused",
+			toolCallId: "mut-refused",
+			toolName: "bot_remember",
+			arguments: { text: "blocked during takeover" },
+		});
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "ro-poll",
+			toolCallId: "ro-poll",
+			toolName: "workspace_exec_status",
+			arguments: { processId: bgProcessId },
+		});
+
+		await vi.waitFor(() => {
+			const mut = sc.sideChannels.find(
+				(f): f is { id?: string; isError?: boolean; result?: { content?: Array<{ text?: string }> } } =>
+					(f as { id?: string }).id === "mut-refused",
+			);
+			const ro = sc.sideChannels.find(
+				(f): f is { id?: string; isError?: boolean; result?: { content?: Array<{ text?: string }> } } =>
+					(f as { id?: string }).id === "ro-poll",
+			);
+			expect(mut).toBeDefined();
+			expect(ro).toBeDefined();
+			mutatingRefused = mut!.isError === true && Boolean(mut!.result?.content?.[0]?.text?.includes("Takeover"));
+			readOnlyAllowed = ro!.isError !== true;
+		});
+
+		expect(mutatingRefused).toBe(true);
+		expect(readOnlyAllowed).toBe(true);
+
+		runtime.release(chief.id);
+		sc.emit("frame", { type: "prompt_result", status: "completed" });
+		hold.resolve();
+		await vi.waitFor(() => {
+			expect(store.getRun(run.id)?.state).toBe("succeeded");
+		});
+	});
+
+	it("re-drains persisted queued runs across restart, reclaims idle sidecars, and fires check_back timers", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-phase3-"));
+		const dbPath = path.join(rootDir, "bots.db");
+		const store1 = new LocalBotStore(dbPath);
+		const holdFirst = Promise.withResolvers<void>();
+		let firstSidecar: FakeSidecar | null = null;
+		const runtime1 = new LocalBotRuntime({
+			store: store1,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			idleSidecarTimeoutMs: 500,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					firstSidecar = sidecar;
+					return holdFirst.promise;
+				}),
+			emit: () => {},
+		});
+		runtime1.init();
+		const chief = runtime1.getBootstrap().bots[0]!;
+		const run1 = await runtime1.sendMessage(chief.id, "in-flight");
+		const run2 = await runtime1.sendMessage(chief.id, "queued-for-recovery");
+		await vi.waitFor(() => expect(firstSidecar).not.toBeNull());
+		expect(store1.listQueuedRuns(chief.id).map(q => q.runId)).toEqual([run2.id]);
+
+		// Simulate app restart while run1 is running and run2 is queued
+		runtime1.dispose();
+		store1.close();
+
+		const resumedPrompts: string[] = [];
+		const spawnedSidecars: FakeSidecar[] = [];
+		const store2 = new LocalBotStore(dbPath);
+		const runtime2 = new LocalBotRuntime({
+			store: store2,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			idleSidecarTimeoutMs: 500,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = (cmd as { message?: string }).message ?? "";
+					resumedPrompts.push(msg);
+					if (msg === "queued-for-recovery") {
+						sidecar.emitHostToolCall({
+							type: "host_tool_call",
+							id: "cb-1",
+							toolCallId: "cb-1",
+							toolName: "check_back",
+							arguments: { in_minutes: 5, note: "Check deploy health" },
+						});
+					}
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: `ok:${msg}` }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+				spawnedSidecars.push(sc);
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			runtime2.dispose();
+			store2.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		runtime2.init();
+		await vi.waitFor(() => {
+			expect(store2.getRun(run1.id)?.state).toBe("failed");
+			expect(store2.getRun(run2.id)?.state).toBe("succeeded");
+		});
+		expect(resumedPrompts).toContain("queued-for-recovery");
+
+		// Idle sidecar reclamation after timeout
+		expect(spawnedSidecars[0]?.status).toBe("ready");
+		const reclaimed = runtime2.sweepIdleSidecars(Date.now() + 1_000);
+		expect(reclaimed).toBe(1);
+		expect(spawnedSidecars[0]?.status).toBe("exited");
+
+		// Advance clock past 5 minutes so check_back wakes the bot
+		await vi.waitFor(() => expect(store2.listCheckBacks(chief.id)).toHaveLength(1));
+		runtime2.tickScheduler(Date.now() + 6 * 60_000);
+		await vi.waitFor(() => {
+			expect(resumedPrompts.some(p => p.includes("Check deploy health"))).toBe(true);
+		});
+	});
+
+	it("enforces idempotent routine occurrences, daily guardrail cap, and failure backoff", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-guardrails-"));
+		const store = new LocalBotStore(":memory:");
+		const fired: string[] = [];
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxDailyRoutineRuns: 1,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					fired.push((cmd as { message?: string }).message ?? "");
+					queueMicrotask(() => {
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "failed",
+							error: { message: "provider timeout" },
+						});
+					});
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		const now = Date.now();
+		const r1 = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Hourly Check",
+				prompt: "Check status",
+				schedule: { kind: "interval", everyMs: 5 * 60_000, anchor: now - 10 * 60_000 },
+				enabled: true,
+			},
+			now - 1_000,
+		);
+
+		runtime.tickScheduler(now);
+		await vi.waitFor(() => expect(fired).toHaveLength(1));
+		await vi.waitFor(() => expect(store.listRuns(chief.id).some(r => r.state === "failed")).toBe(true));
+
+		// Exponential backoff pushed nextRunAt at least 15 minutes into the future
+		const afterFail = store.getRoutine(r1.id)!;
+		expect((afterFail.nextRunAt ?? 0) - now).toBeGreaterThanOrEqual(14 * 60_000);
+
+		// A second routine on the same bot exceeds maxDailyRoutineRuns=1 and gets capped with an audit entry
+		store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Second Routine",
+				prompt: "Should be capped",
+				schedule: { kind: "interval", everyMs: 5 * 60_000, anchor: now - 10 * 60_000 },
+				enabled: true,
+			},
+			now - 1_000,
+		);
+		runtime.tickScheduler(now + 1_000);
+		expect(store.listAudit(chief.id).some(a => a.action === "routine.guardrail_cap")).toBe(true);
+	});
+
+	it("supports parallel dispatch_work/wait_work, request_id idempotency, ask_back/answer_work, and group [PASS] silence", async () => {
+		let chiefSidecar: FakeSidecar | null = null;
+		const workerAnswered = Promise.withResolvers<string>();
+
+		const { runtime, store } = await setupRuntime((sidecar, cmd, spec) => {
+			if (cmd.type !== "prompt") return;
+			const msg = (cmd as { message?: string }).message ?? "";
+			if (msg.includes("fanout")) {
+				chiefSidecar = sidecar;
+				// Dispatch two parallel tasks + duplicate request_id
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "d1",
+					toolCallId: "d1",
+					toolName: "dispatch_work",
+					arguments: { to: "Researcher", goal: "Gather stats", request_id: "req-alpha" },
+				});
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "d1-dup",
+					toolCallId: "d1-dup",
+					toolName: "dispatch_work",
+					arguments: { to: "Researcher", goal: "Gather stats", request_id: "req-alpha" },
+				});
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "d2",
+					toolCallId: "d2",
+					toolName: "dispatch_work",
+					arguments: { to: "Reviewer", goal: "Audit PR" },
+				});
+				return;
+			}
+			if (msg.includes("Gather stats")) {
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "stats=42" }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+				return;
+			}
+			if (msg.includes("Audit PR")) {
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "ask-1",
+					toolCallId: "ask-1",
+					toolName: "ask_back",
+					arguments: { question: "Strict mode?" },
+				});
+				void workerAnswered.promise.then(ans => {
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: `audit:${ans}` }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+				return;
+			}
+			if (msg.includes("Quiet Squad")) {
+				const reply = spec.cwd.includes("silent") ? "[PASS]" : "Active reply";
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: reply }] } },
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+				});
+			}
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const researcher = runtime.createBot({ name: "Researcher", workDir: path.join(os.tmpdir(), "omp-silent-bot") });
+		const reviewer = runtime.createBot({ name: "Reviewer" });
+
+		const run = await runtime.sendMessage(chief.id, "fanout");
+		await vi.waitFor(() => {
+			expect(chiefSidecar).not.toBeNull();
+			const d1 = chiefSidecar!.sideChannels.find(f => (f as { id?: string }).id === "d1");
+			const d1Dup = chiefSidecar!.sideChannels.find(f => (f as { id?: string }).id === "d1-dup");
+			const d2 = chiefSidecar!.sideChannels.find(f => (f as { id?: string }).id === "d2");
+			expect(d1 && d1Dup && d2).toBeTruthy();
+		});
+
+		const getText = (id: string) => {
+			const frame = chiefSidecar!.sideChannels.find(f => (f as { id?: string }).id === id) as {
+				result?: { content?: Array<{ text?: string }> };
+			};
+			return JSON.parse(frame.result?.content?.[0]?.text ?? "{}") as { workRef?: string };
+		};
+		const ref1 = getText("d1").workRef!;
+		const ref1Dup = getText("d1-dup").workRef!;
+		const ref2 = getText("d2").workRef!;
+		// Idempotent request_id returns the exact same workRef
+		expect(ref1Dup).toBe(ref1);
+		expect(ref2).not.toBe(ref1);
+
+		// Wait until Reviewer pauses in ask_back ("waiting"), then answer via answer_work
+		await vi.waitFor(() => {
+			const w2 = store.listDelegations().find(d => d.workRef === ref2);
+			expect(w2?.state).toBe("waiting");
+			expect(w2?.result).toBe("Strict mode?");
+		});
+		chiefSidecar!.emitHostToolCall({
+			type: "host_tool_call",
+			id: "ans-1",
+			toolCallId: "ans-1",
+			toolName: "answer_work",
+			arguments: { work_ref: ref2, answer: "yes" },
+		});
+		workerAnswered.resolve("yes");
+
+		chiefSidecar!.emitHostToolCall({
+			type: "host_tool_call",
+			id: "wait-all",
+			toolCallId: "wait-all",
+			toolName: "wait_work",
+			arguments: { work_refs: [ref1, ref2] },
+		});
+		await vi.waitFor(() => {
+			const waitFrame = chiefSidecar!.sideChannels.find(f => (f as { id?: string }).id === "wait-all") as
+				| { result?: { content?: Array<{ text?: string }> } }
+				| undefined;
+			expect(waitFrame).toBeDefined();
+			const parsed = JSON.parse(waitFrame!.result?.content?.[0]?.text ?? "{}") as {
+				results?: Array<{ workRef: string; state: string; result: string }>;
+			};
+			expect(parsed.results).toHaveLength(2);
+			expect(parsed.results?.find(r => r.workRef === ref1)?.result).toBe("stats=42");
+			expect(parsed.results?.find(r => r.workRef === ref2)?.result).toBe("audit:yes");
+		});
+
+		chiefSidecar!.emit("frame", { type: "prompt_result", status: "completed" });
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		// Verify group [PASS] silence suppresses researcher's silent turn while reviewer responds
+		const group = runtime.createGroup({
+			name: "Quiet Squad",
+			memberIds: [researcher.id, reviewer.id],
+			mode: "everyone",
+		});
+		await runtime.sendGroupMessage(group.id, "Status check");
+		await vi.waitFor(() => {
+			const msgs = runtime.listGroupMessages(group.id);
+			expect(msgs.some(m => m.senderBotId === reviewer.id && m.content === "Active reply")).toBe(true);
+		});
+		expect(runtime.listGroupMessages(group.id).some(m => m.senderBotId === researcher.id)).toBe(false);
+	});
+});

@@ -142,6 +142,8 @@ const PrCenterWindow = lazy(() =>
 );
 const PluginsWindow = lazy(() => import("./components/panels/PluginsWindow").then(m => ({ default: m.PluginsWindow })));
 const TasksWindow = lazy(() => import("./components/tasks/TasksWindow").then(m => ({ default: m.TasksWindow })));
+const ToolsHub = lazy(() => import("./components/tools/ToolsHub").then(m => ({ default: m.ToolsHub })));
+const BotWindow = lazy(() => import("./components/bots/BotWindow").then(m => ({ default: m.BotWindow })));
 const TaskEditorDialog = lazy(() =>
 	import("./components/tasks/TaskEditorDialog").then(m => ({ default: m.TaskEditorDialog })),
 );
@@ -212,6 +214,7 @@ export function App() {
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
 	const panelVisible = useUiStore(s => s.panelVisible);
 	const workspacePage = useUiStore(activeWorkspacePage);
+	const botsOpen = useUiStore(s => s.botsOpen);
 	const theme = useUiStore(s => s.theme);
 	const fontSize = useUiStore(s => s.fontSize);
 	const interfaceFont = useUiStore(s => s.interfaceFont);
@@ -991,6 +994,7 @@ export function App() {
 				sessionTreeOpen: <SessionTreeDialog />,
 				statsDashboardOpen: <StatsDashboard open={statsDashboardOpen} onClose={closeStatsDashboard} />,
 				tasks: <TasksWindow />,
+				toolsOpen: <ToolsHub />,
 				usageOpen: <UsageWindow />,
 				workspaceDirsOpen: <WorkspaceDirsDialog />,
 			}[workspacePage]
@@ -998,13 +1002,17 @@ export function App() {
 	const surface = (
 		<div
 			className="flex h-screen w-screen overflow-hidden text-[var(--omp-text)]"
-			data-inspector={panelVisible && !workspace ? "open" : "closed"}
-			data-sidebar={sidebarVisible ? "open" : "closed"}
+			data-inspector={panelVisible && !workspace && !botsOpen ? "open" : "closed"}
+			data-sidebar={sidebarVisible && !botsOpen ? "open" : "closed"}
 		>
 			{focusedRuntime && <FocusedSessionEffects />}
-			{sidebarVisible && <Sidebar />}
+			{sidebarVisible && (
+				<div className={botsOpen ? "hidden" : "contents"}>
+					<Sidebar />
+				</div>
+			)}
 
-			<main className="omp-workspace-main relative flex min-w-0 flex-1 flex-col">
+			<main className={botsOpen ? "hidden" : "omp-workspace-main relative flex min-w-0 flex-1 flex-col"}>
 				<div className={workspace ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
 					<TitleBar />
 					<TabBar />
@@ -1037,7 +1045,22 @@ export function App() {
 				)}
 			</main>
 
-			{panelVisible && !workspace && <PanelContainer />}
+			{panelVisible && !workspace && !botsOpen && <PanelContainer />}
+			{botsOpen && (
+				<div className="h-full min-h-0 flex-1 overflow-hidden">
+					<PanelErrorBoundary key="bots-workspace">
+						<Suspense
+							fallback={
+								<div className="flex h-full items-center justify-center">
+									<Spinner size="sm" />
+								</div>
+							}
+						>
+							<BotWindow />
+						</Suspense>
+					</PanelErrorBoundary>
+				</div>
+			)}
 
 			<CommandPalette />
 			<ExtensionDialog />

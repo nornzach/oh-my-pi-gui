@@ -3,6 +3,7 @@ import {
 	Box,
 	Check,
 	ChevronDown,
+	Clock,
 	History,
 	ListEnd,
 	Loader2,
@@ -12,13 +13,14 @@ import {
 	SlidersHorizontal,
 	Square,
 	SquarePen,
+	Wrench,
 	X,
 	Zap,
 } from "lucide-react";
 import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
-import type { AvailableCommand, ImageContent } from "../../../shared/rpc-types";
+import type { AvailableCommand, ImageContent, ScheduledPrompt } from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
@@ -26,17 +28,23 @@ import { sendPredictionFeedback } from "../../lib/composer-prediction";
 import { useDisplayPreference } from "../../lib/display-preferences";
 import { tryEmojiInlineReplace } from "../../lib/emoji";
 import { describeError } from "../../lib/errors";
-import { cx } from "../../lib/format";
+import { cx, formatClock, formatDuration } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { parseComposerMode } from "../../lib/input-modes";
 import { effectiveOverrides, FOLLOW_UP_CHORD, isComposerShortcut, isFollowUpSend, onEscape } from "../../lib/keymap";
 import { abortActiveTurn } from "../../lib/messages";
+import { useNowTick } from "../../lib/now-tick";
 import {
+	dropPaste,
 	dropReferencedPastes,
+	expandPasteMarker,
 	expandPasteMarkers,
+	findPasteMarkers,
 	isMarkerSized,
 	pasteMarkerText,
+	referencedPasteIds,
+	removePasteMarker,
 	shouldOfferPasteMenu,
 	storePaste,
 	wrapPasteInAttachmentBlock,
@@ -44,12 +52,12 @@ import {
 import { parseQueueShorthand, splitQueuedMessages } from "../../lib/queue-input";
 import { insertQuote } from "../../lib/quote-selection";
 import { useTabRpc } from "../../lib/tab-rpc";
-import { type ComposerImage, composerFileKey, useComposerStore } from "../../stores/composer";
+import { type ComposerImage, type ComposerStore, composerFileKey, useComposerStore } from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { type ModelSpeed, useModelStore } from "../../stores/model";
 import { useQueueStore } from "../../stores/queue";
 import { type SessionStore, useSessionStore } from "../../stores/session";
-import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
+import { sessionRuntimeStore, useRuntimeTabId, useSessionRuntime } from "../../stores/session-runtime-context";
 import { useSettingsStore } from "../../stores/settings";
 import { restoreTabComposer, useActiveTabKind, useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
@@ -64,6 +72,7 @@ import { AdvisorBadge } from "./AdvisorBadge";
 import { ApprovalControl } from "./ApprovalControl";
 import { ChatContextBar } from "./ChatContextBar";
 import { ComposerModes } from "./ComposerModes";
+import { ComposerPasteChips } from "./ComposerPasteChips";
 import { ContextStrategyBar } from "./ContextStrategyBar";
 import { CurrentWorkspaceControl } from "./CurrentWorkspaceControl";
 import { DictationStrip } from "./DictationStrip";
@@ -95,6 +104,7 @@ export function InputArea() {
 	const isStreaming = useSessionStore(s => s.isStreaming);
 	const t = useT();
 	const rpc = useTabRpc();
+	const runtime = useSessionRuntime();
 	const contextTabId = useRuntimeTabId();
 	const activeTabId = useTabsStore(state => state.activeTabId);
 	const runtimeTabId = contextTabId ?? activeTabId;
@@ -105,7 +115,17 @@ export function InputArea() {
 	const status = useSessionStore(s => s.status);
 	const isCompacting = useSessionStore(s => s.isCompacting);
 	const sessionId = useSessionStore(s => s.sessionId);
+	const runtimeTabIdRef = useRef(runtimeTabId);
+	const sessionIdRef = useRef(sessionId);
+	runtimeTabIdRef.current = runtimeTabId;
+	sessionIdRef.current = sessionId;
+	useEffect(() => {
+		const composer = runtime ? sessionRuntimeStore<ComposerStore>(runtime.tabId, "composer") : null;
+		const target = composer ?? useComposerStore;
+		if (target.getState().readOnly !== collabReadOnly) target.getState().setReadOnly(collabReadOnly);
+	}, [collabReadOnly, runtime]);
 	const queuedMessageCount = useSessionStore(s => s.queuedMessageCount);
+	const scheduledPrompts = useSessionStore(s => s.scheduledPrompts);
 	const hasQueuedInput = useQueueStore(state => Boolean(state.steering?.length || state.followUp?.length));
 	const cwd = useSessionStore(s => s.cwd);
 	const model = useModelStore(s => s.model);
@@ -240,6 +260,20 @@ export function InputArea() {
 	const [runSettingsPos, setRunSettingsPos] = useState<{ left: number; bottom: number } | null>(null);
 	const runSettingsTriggerRef = useRef<HTMLButtonElement>(null);
 	const runSettingsMenuRef = useRef<HTMLDivElement>(null);
+	const [scheduleOpen, setScheduleOpen] = useState(false);
+	const { mounted: scheduleMounted, closing: scheduleClosing } = useOverlayPresence(scheduleOpen);
+	const [schedulePos, setSchedulePos] = useState<{
+		left: number;
+		width: number;
+		bottom?: number;
+		top?: number;
+	} | null>(null);
+	const [scheduleWhen, setScheduleWhen] = useState("");
+	const [scheduleSubmitting, setScheduleSubmitting] = useState(false);
+	const [cancellingScheduleId, setCancellingScheduleId] = useState<number | "all" | null>(null);
+	const scheduleTriggerRef = useRef<HTMLButtonElement>(null);
+	const schedulePopoverRef = useRef<HTMLDivElement>(null);
+	const scheduleNow = useNowTick(scheduledPrompts.length > 0);
 	const composerToolbarRef = useRef<HTMLDivElement>(null);
 	const [compactRunSettings, setCompactRunSettings] = useState(false);
 	const approvalMode = useSettingsStore(s => s.approvalMode);
@@ -306,6 +340,112 @@ export function InputArea() {
 			document.removeEventListener("keydown", onKey);
 		};
 	}, [runSettingsOpen]);
+
+	const prevSessionIdRef = useRef(sessionId);
+	useEffect(() => {
+		if (prevSessionIdRef.current && prevSessionIdRef.current !== sessionId) {
+			setScheduleOpen(false);
+		}
+		prevSessionIdRef.current = sessionId;
+	}, [sessionId]);
+
+	useLayoutEffect(() => {
+		if (!scheduleOpen || !scheduleTriggerRef.current) return;
+		const place = () => {
+			const trigger = scheduleTriggerRef.current;
+			if (!trigger) return;
+			const rect = trigger.getBoundingClientRect();
+			const width = Math.min(312, Math.max(0, window.innerWidth - 24));
+			const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
+			if (rect.top < 200) {
+				setSchedulePos({ left, width, top: rect.bottom + 10 });
+			} else {
+				setSchedulePos({ left, width, bottom: window.innerHeight - rect.top + 12 });
+			}
+		};
+		place();
+		window.addEventListener("resize", place);
+		window.addEventListener("scroll", place, true);
+		return () => {
+			window.removeEventListener("resize", place);
+			window.removeEventListener("scroll", place, true);
+		};
+	}, [scheduleOpen]);
+
+	useEffect(() => {
+		if (!scheduleOpen) return;
+		const onDown = (event: PointerEvent) => {
+			const target = event.target as Node;
+			if (scheduleTriggerRef.current?.contains(target) || schedulePopoverRef.current?.contains(target)) return;
+			setScheduleOpen(false);
+		};
+		const onKey = (event: globalThis.KeyboardEvent) => {
+			onEscape(event, () => setScheduleOpen(false));
+		};
+		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey);
+		return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey);
+		};
+	}, [scheduleOpen]);
+
+	const submitSchedule = async (when: string) => {
+		if (scheduleSubmitting || !routeReady || collabReadOnly || status !== "ready") return;
+		const trimmedWhen = when.trim();
+		if (!trimmedWhen) return;
+		const promptText = expandPasteMarkers(text).trim();
+		if (!promptText) {
+			toast({ variant: "warning", message: t("schedule.emptyPrompt") });
+			setScheduleOpen(false);
+			requestAnimationFrame(() => textareaRef.current?.focus());
+			return;
+		}
+		const hasAttachments = images.length > 0 || attachedFiles.length > 0;
+		setScheduleSubmitting(true);
+		try {
+			const response = await rpc.schedulePrompt({ text: promptText, when: trimmedWhen });
+			if (!response.success) throw new Error(response.error);
+			const scheduled = (response.data as { prompt?: ScheduledPrompt } | undefined)?.prompt;
+			const time = scheduled ? formatClock(scheduled.dueAt) : trimmedWhen;
+			dropReferencedPastes(text);
+			setText("");
+			setScheduleWhen("");
+			setScheduleOpen(false);
+			toast({ variant: "success", message: t("schedule.scheduled", { time }) });
+			if (hasAttachments) {
+				toast({ variant: "warning", message: t("schedule.attachmentsIgnored") });
+			}
+		} catch (cause) {
+			toast({ variant: "error", title: t("schedule.title"), message: describeError(cause) });
+		} finally {
+			setScheduleSubmitting(false);
+		}
+	};
+
+	const formatScheduleCountdown = (dueAt: number): string => {
+		const remainingMs = dueAt - scheduleNow;
+		if (remainingMs <= 0) return t("schedule.dueNow");
+		const seconds = Math.ceil(remainingMs / 1000);
+		if (seconds < 60) return `in ${t("time.secondsShort", { count: seconds })}`;
+		return `in ${formatDuration(seconds * 1000)}`;
+	};
+
+	const cancelScheduled = async (target: number | "all") => {
+		if (cancellingScheduleId !== null || !routeReady || collabReadOnly) return;
+		setCancellingScheduleId(target);
+		try {
+			const response =
+				target === "all"
+					? await rpc.cancelScheduledPrompt({ all: true })
+					: await rpc.cancelScheduledPrompt({ promptId: target });
+			if (!response.success) throw new Error(response.error);
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
+		} finally {
+			setCancellingScheduleId(null);
+		}
+	};
 
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const fileInputRef = useRef<HTMLInputElement>(null);
@@ -744,6 +884,45 @@ export function InputArea() {
 		useUiStore.getState().openComposerEditor(expandPasteMarkers(text));
 	};
 
+	const focusComposerRange = (start: number, end = start, originTabId = runtimeTabId, originSessionId = sessionId) => {
+		requestAnimationFrame(() => {
+			if (runtimeTabIdRef.current !== originTabId || sessionIdRef.current !== originSessionId) return;
+			const target = textareaRef.current;
+			if (!target) return;
+			target.focus();
+			target.setSelectionRange(start, end);
+		});
+	};
+
+	const expandPaste = (start: number, selectContent = false) => {
+		const marker = findPasteMarkers(text).find(candidate => candidate.start === start);
+		if (!marker) return;
+		const next = expandPasteMarker(text, start);
+		setText(next);
+		if (!referencedPasteIds(next).includes(marker.id)) dropPaste(marker.id);
+		const end = marker.start + marker.blob.content.length;
+		focusComposerRange(selectContent ? marker.start : end, end);
+	};
+
+	const editPaste = (start: number) => expandPaste(start, true);
+
+	const removePaste = (start: number) => {
+		const marker = findPasteMarkers(text).find(candidate => candidate.start === start);
+		if (!marker) return;
+		const next = removePasteMarker(text, start);
+		setText(next);
+		if (!referencedPasteIds(next).includes(marker.id)) dropPaste(marker.id);
+		focusComposerRange(marker.start);
+	};
+
+	const expandAllPastes = () => {
+		if (findPasteMarkers(text).length === 0) return;
+		const next = expandPasteMarkers(text);
+		dropReferencedPastes(text);
+		setText(next);
+		focusComposerRange(next.length);
+	};
+
 	/** Types the `/` trigger at the caret so the completion menu opens on every command. */
 	const openCommandMenu = () => {
 		const el = textareaRef.current;
@@ -837,20 +1016,27 @@ export function InputArea() {
 		}
 		// ⌃R unless remapped or turned off: history search overlay (TUI `app.history.search`).
 		const shortcuts = effectiveOverrides(useUiStore.getState().keymapOverrides, useUiStore.getState().keymapDisabled);
-		if (isComposerShortcut("composer.history", e, shortcuts)) {
+		if (!collabReadOnly && isComposerShortcut("composer.history", e, shortcuts)) {
 			e.preventDefault();
 			setHistorySearchOpen(open => !open);
 			return;
 		}
 		// ⌃G unless remapped or turned off: fullscreen editor dialog.
-		if (isComposerShortcut("composer.editor", e, shortcuts)) {
+		if (!collabReadOnly && isComposerShortcut("composer.editor", e, shortcuts)) {
 			e.preventDefault();
 			openDraftEditor();
 			return;
 		}
 		// Up/Down prompt-history recall: Up from the first line cycles to older
 		// entries, Down from the last line cycles back to the stashed draft.
-		if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+		if (
+			!collabReadOnly &&
+			(e.key === "ArrowUp" || e.key === "ArrowDown") &&
+			!e.ctrlKey &&
+			!e.metaKey &&
+			!e.altKey &&
+			!e.shiftKey
+		) {
 			const el = textareaRef.current;
 			if (el) {
 				const caretStart = el.selectionStart ?? 0;
@@ -1001,6 +1187,54 @@ export function InputArea() {
 					</div>
 				)}
 
+				{scheduledPrompts.length > 0 && (
+					<div className="omp-schedule-strip" role="region" aria-label={t("schedule.title")}>
+						{scheduledPrompts.length > 1 && (
+							<div className="omp-schedule-strip-row justify-between text-[var(--omp-dim)]">
+								<span className="flex items-center gap-1.5 font-medium">
+									<Clock aria-hidden size={12} className="shrink-0 text-[var(--omp-accent)]" />
+									{t("schedule.stripCount", { count: scheduledPrompts.length })}
+								</span>
+								{!collabReadOnly && (
+									<button
+										type="button"
+										disabled={cancellingScheduleId !== null || !routeReady}
+										onClick={() => void cancelScheduled("all")}
+										className="omp-pressable shrink-0 rounded px-1.5 py-0.5 text-omp-xs font-medium text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-error)] disabled:opacity-40"
+									>
+										{t("schedule.cancelAll")}
+									</button>
+								)}
+							</div>
+						)}
+						{scheduledPrompts.map(prompt => (
+							<div key={prompt.id} className="omp-schedule-strip-row">
+								<Clock aria-hidden size={12} className="shrink-0 text-[var(--omp-accent)]" />
+								<span className="min-w-0 flex-1 truncate text-[var(--omp-text)]" title={prompt.text}>
+									{prompt.text}
+								</span>
+								<span
+									className="shrink-0 tabular-nums text-omp-xs text-[var(--omp-dim)]"
+									title={t("schedule.dueAt", { time: formatClock(prompt.dueAt) })}
+								>
+									{t("schedule.dueAt", { time: formatClock(prompt.dueAt) })} ·{" "}
+									{formatScheduleCountdown(prompt.dueAt)}
+								</span>
+								{!collabReadOnly && (
+									<button
+										type="button"
+										disabled={cancellingScheduleId !== null || !routeReady}
+										onClick={() => void cancelScheduled(prompt.id)}
+										className="omp-pressable shrink-0 rounded px-1.5 py-0.5 text-omp-xs font-medium text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-error)] disabled:opacity-40"
+									>
+										{t("schedule.cancel")}
+									</button>
+								)}
+							</div>
+						))}
+					</div>
+				)}
+
 				{/* Anchoring context for completion/history overlays: they sit directly
 				    above the input box instead of the surrounding composer region. */}
 				<div className="relative">
@@ -1133,6 +1367,7 @@ export function InputArea() {
 											)}
 											<button
 												type="button"
+												disabled={collabReadOnly}
 												title={t("input.removeAttachment")}
 												onClick={() =>
 													setImages(previous => previous.filter((_, itemIndex) => itemIndex !== index))
@@ -1154,6 +1389,14 @@ export function InputArea() {
 									))}
 								</div>
 							)}
+							<ComposerPasteChips
+								draft={text}
+								readOnly={collabReadOnly}
+								onExpand={start => expandPaste(start)}
+								onEdit={editPaste}
+								onRemove={removePaste}
+								onExpandAll={expandAllPastes}
+							/>
 							<div
 								className="relative"
 								style={
@@ -1382,6 +1625,15 @@ export function InputArea() {
 													setHistorySearchOpen(true);
 												},
 											},
+											{
+												id: "composer-tools",
+												label: t("toolsHub.title"),
+												icon: Wrench,
+												onSelect: () => {
+													setAddMenu(null);
+													useUiStore.getState().openTools();
+												},
+											},
 										]}
 									/>
 								)}
@@ -1532,6 +1784,107 @@ export function InputArea() {
 										<ListEnd aria-hidden size={13} />
 										{t("input.followUpHint")}
 									</span>
+								)}
+								{!collabReadOnly && (
+									<>
+										<button
+											ref={scheduleTriggerRef}
+											type="button"
+											disabled={!routeReady || status !== "ready" || dictating}
+											aria-haspopup="dialog"
+											aria-expanded={scheduleOpen}
+											aria-label={t("schedule.button")}
+											title={t("schedule.button")}
+											onClick={() => setScheduleOpen(open => !open)}
+											className={cx(
+												"omp-pressable flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:opacity-40",
+												(scheduleOpen || scheduledPrompts.length > 0) && "text-[var(--omp-accent)]",
+											)}
+										>
+											<Clock size={15} />
+										</button>
+										{scheduleMounted &&
+											schedulePos &&
+											createPortal(
+												<div
+													ref={schedulePopoverRef}
+													role="dialog"
+													aria-label={t("schedule.title")}
+													aria-hidden={scheduleClosing || undefined}
+													inert={scheduleClosing}
+													style={{
+														left: schedulePos.left,
+														width: schedulePos.width,
+														top: schedulePos.top,
+														bottom: schedulePos.bottom,
+													}}
+													className={cx(
+														"omp-schedule-popover fixed z-[100]",
+														scheduleClosing ? "omp-scale-out pointer-events-none" : "omp-pop-in",
+													)}
+												>
+													<div className="flex items-center justify-between gap-2">
+														<span className="flex items-center gap-1.5 text-omp-sm font-semibold text-[var(--omp-text)]">
+															<Clock aria-hidden size={13} className="text-[var(--omp-accent)]" />
+															{t("schedule.title")}
+														</span>
+														<button
+															type="button"
+															aria-label={t("common.cancel")}
+															onClick={() => setScheduleOpen(false)}
+															className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+														>
+															<X size={13} />
+														</button>
+													</div>
+													<div className="omp-schedule-presets">
+														{(
+															[
+																{ when: "5m", key: "schedule.preset5m" },
+																{ when: "15m", key: "schedule.preset15m" },
+																{ when: "1h", key: "schedule.preset1h" },
+																{ when: "reset", key: "schedule.presetReset" },
+															] as const
+														).map(preset => (
+															<button
+																key={preset.when}
+																type="button"
+																disabled={scheduleSubmitting}
+																onClick={() => void submitSchedule(preset.when)}
+																className="omp-pressable truncate rounded-lg border border-[var(--omp-border-muted)] px-2.5 py-1.5 text-left text-omp-xs font-medium text-[var(--omp-text)] hover:border-[var(--omp-border)] hover:bg-[var(--omp-selected-bg)] disabled:opacity-50"
+															>
+																{t(preset.key)}
+															</button>
+														))}
+													</div>
+													<form
+														className="flex items-center gap-1.5"
+														onSubmit={event => {
+															event.preventDefault();
+															void submitSchedule(scheduleWhen);
+														}}
+													>
+														<input
+															type="text"
+															value={scheduleWhen}
+															disabled={scheduleSubmitting}
+															onChange={event => setScheduleWhen(event.target.value)}
+															placeholder={t("schedule.whenPlaceholder")}
+															aria-label={t("schedule.whenPlaceholder")}
+															className="min-w-0 flex-1 rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2.5 py-1.5 text-omp-xs text-[var(--omp-text)] placeholder:text-[var(--omp-dim)] focus:border-[var(--omp-accent)] focus:outline-none"
+														/>
+														<button
+															type="submit"
+															disabled={!scheduleWhen.trim() || scheduleSubmitting}
+															className="omp-pressable shrink-0 rounded-lg bg-[var(--omp-btn-primary-bg)] px-2.5 py-1.5 text-omp-xs font-medium text-[var(--omp-btn-primary-text)] hover:brightness-110 disabled:opacity-40"
+														>
+															{t("schedule.submit")}
+														</button>
+													</form>
+												</div>,
+												document.body,
+											)}
+									</>
 								)}
 								{(!isStreaming || hasDraft) && (
 									<button

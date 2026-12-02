@@ -23,6 +23,158 @@ import { ApiKeyDialog } from "./ApiKeyDialog";
 /** Lists past this length get a filter box: the bundled catalog alone is ~80 rows. */
 const SEARCH_THRESHOLD = 8;
 
+interface BrandMarkSpec {
+	monogram: string;
+	accent: string;
+}
+
+const BRAND_MARK_RULES: ReadonlyArray<{ match: readonly string[]; mark: BrandMarkSpec }> = [
+	{ match: ["anthropic", "claude"], mark: { monogram: "A", accent: "#d97706" } },
+	{ match: ["openai", "codex"], mark: { monogram: "O", accent: "#10b981" } },
+	{ match: ["google", "gemini", "vertex"], mark: { monogram: "G", accent: "#3b82f6" } },
+	{ match: ["kimi", "moonshot"], mark: { monogram: "K", accent: "#6366f1" } },
+	{ match: ["deepseek"], mark: { monogram: "D", accent: "#06b6d4" } },
+	{ match: ["xai", "grok"], mark: { monogram: "X", accent: "#64748b" } },
+	{ match: ["github-copilot", "copilot", "github"], mark: { monogram: "GH", accent: "#8b5cf6" } },
+	{ match: ["mistral"], mark: { monogram: "M", accent: "#f97316" } },
+	{ match: ["qwen", "alibaba", "dashscope"], mark: { monogram: "Q", accent: "#7c3aed" } },
+	{ match: ["openrouter"], mark: { monogram: "OR", accent: "#ec4899" } },
+	{ match: ["groq"], mark: { monogram: "GR", accent: "#ef4444" } },
+	{ match: ["perplexity"], mark: { monogram: "P", accent: "#14b8a6" } },
+	{ match: ["cohere"], mark: { monogram: "CO", accent: "#059669" } },
+	{ match: ["minimax"], mark: { monogram: "MM", accent: "#e11d48" } },
+	{ match: ["zai", "zhipu", "glm"], mark: { monogram: "Z", accent: "#2563eb" } },
+	{ match: ["ollama"], mark: { monogram: "OL", accent: "#71717a" } },
+	{ match: ["bedrock", "aws"], mark: { monogram: "AW", accent: "#ea580c" } },
+	{ match: ["azure"], mark: { monogram: "AZ", accent: "#0284c7" } },
+	{ match: ["cloudflare"], mark: { monogram: "CF", accent: "#f59e0b" } },
+	{ match: ["together"], mark: { monogram: "TG", accent: "#0ea5e9" } },
+	{ match: ["fireworks"], mark: { monogram: "FW", accent: "#a855f7" } },
+	{ match: ["cerebras"], mark: { monogram: "CB", accent: "#d946ef" } },
+	{ match: ["vercel"], mark: { monogram: "V", accent: "#64748b" } },
+	{ match: ["cursor"], mark: { monogram: "CU", accent: "#475569" } },
+	{ match: ["tavily"], mark: { monogram: "TV", accent: "#2563eb" } },
+	{ match: ["exa"], mark: { monogram: "EX", accent: "#4f46e5" } },
+];
+
+function fallbackMonogram(label: string): string {
+	const words = label
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean);
+	if (words.length >= 2) return `${words[0]![0]}${words[1]![0]}`.toUpperCase();
+	const first = words[0] ?? "";
+	return first.slice(0, 2).toUpperCase() || "?";
+}
+
+function resolveBrandMark(provider: ProviderInfo): { monogram: string; accent?: string } {
+	const key = (provider.logo ?? provider.id).toLowerCase();
+	for (const rule of BRAND_MARK_RULES) {
+		if (rule.match.some(token => key === token || key.includes(token))) {
+			return rule.mark;
+		}
+	}
+	return { monogram: fallbackMonogram(provider.name || provider.id) };
+}
+
+function ProviderMark({ provider }: { provider: ProviderInfo }) {
+	const { monogram, accent } = resolveBrandMark(provider);
+	return (
+		<span
+			aria-hidden="true"
+			className="omp-provider-mark"
+			style={
+				accent
+					? {
+							background: `color-mix(in srgb, ${accent} 14%, var(--omp-bg-secondary))`,
+							borderColor: `color-mix(in srgb, ${accent} 32%, var(--omp-border))`,
+							color: accent,
+						}
+					: undefined
+			}
+		>
+			{monogram}
+		</span>
+	);
+}
+
+function credentialKey(provider: ProviderInfo): string {
+	return provider.storeCredentialsAs ?? provider.id;
+}
+
+function deduplicateAuthenticatedProviders(readyProviders: readonly ProviderInfo[]): ProviderInfo[] {
+	const chosen = new Map<string, ProviderInfo>();
+	const order: string[] = [];
+	for (const provider of readyProviders) {
+		const key = credentialKey(provider);
+		const existing = chosen.get(key);
+		if (!existing) {
+			chosen.set(key, provider);
+			order.push(key);
+			continue;
+		}
+		const existingIsOwner = existing.id === key;
+		const candidateIsOwner = provider.id === key;
+		if (
+			(candidateIsOwner && !existingIsOwner) ||
+			(candidateIsOwner === existingIsOwner && provider.modelCount > existing.modelCount)
+		) {
+			chosen.set(key, provider);
+		}
+	}
+	return order.map(key => chosen.get(key)!);
+}
+
+type AvailableProviderEntry =
+	| { kind: "single"; provider: ProviderInfo }
+	| { kind: "group"; title: string; label?: string; providers: ProviderInfo[]; connectedCount: number };
+
+function groupAvailableProviders(
+	unauthenticated: readonly ProviderInfo[],
+	allProviders: readonly ProviderInfo[],
+	isReady: (provider: ProviderInfo) => boolean,
+): AvailableProviderEntry[] {
+	const totalByGroup = new Map<string, number>();
+	const connectedKeysByGroup = new Map<string, Set<string>>();
+	for (const provider of allProviders) {
+		const title = provider.loginGroup?.title;
+		if (!title) continue;
+		totalByGroup.set(title, (totalByGroup.get(title) ?? 0) + 1);
+		if (isReady(provider)) {
+			const keys = connectedKeysByGroup.get(title) ?? new Set<string>();
+			keys.add(credentialKey(provider));
+			connectedKeysByGroup.set(title, keys);
+		}
+	}
+	const membersByGroup = new Map<string, ProviderInfo[]>();
+	for (const provider of unauthenticated) {
+		const title = provider.loginGroup?.title;
+		if (!title) continue;
+		const list = membersByGroup.get(title) ?? [];
+		list.push(provider);
+		membersByGroup.set(title, list);
+	}
+	const entries: AvailableProviderEntry[] = [];
+	const emittedGroups = new Set<string>();
+	for (const provider of unauthenticated) {
+		const title = provider.loginGroup?.title;
+		const groupMembers = title ? membersByGroup.get(title) : undefined;
+		const totalInGroup = title ? (totalByGroup.get(title) ?? 0) : 0;
+		const connectedCount = title ? (connectedKeysByGroup.get(title)?.size ?? 0) : 0;
+		if (title && groupMembers && (groupMembers.length > 1 || (totalInGroup > 1 && connectedCount > 0))) {
+			if (emittedGroups.has(title)) continue;
+			emittedGroups.add(title);
+			const sorted = [...groupMembers].sort((a, b) => (a.loginGroup?.order ?? 0) - (b.loginGroup?.order ?? 0));
+			const groupLabel = sorted.find(member => member.loginGroup?.label)?.loginGroup?.label;
+			entries.push({ kind: "group", title, label: groupLabel, providers: sorted, connectedCount });
+		} else {
+			entries.push({ kind: "single", provider });
+		}
+	}
+	return entries;
+}
+
 /** models.yml entries that declare `auth: none`: usable with no credential at all. */
 function keylessProviderIds(customConfigs: CustomProviderView[]): Set<string> {
 	return new Set(customConfigs.filter(config => !config.builtin && config.auth === "none").map(config => config.id));
@@ -81,6 +233,7 @@ export function providerDiscoveryErrors(
 }
 export function ProviderRow({
 	provider,
+	displayName,
 	customConfigs,
 	onLogin,
 	onApiKey,
@@ -92,6 +245,8 @@ export function ProviderRow({
 	t,
 }: {
 	provider: ProviderInfo;
+	/** Optional override label when rendered inside a grouped vendor card. */
+	displayName?: string;
 	customConfigs: CustomProviderView[];
 	onLogin: (id: string) => void;
 	onApiKey: (id: string) => void;
@@ -103,6 +258,7 @@ export function ProviderRow({
 	sidecarReady?: boolean;
 	t: (k: string, p?: Record<string, string | number>) => string;
 }) {
+	const label = displayName || provider.name;
 	const editAction = resolveProviderEditAction(provider, customConfigs);
 	const custom = customConfigs.some(config => config.id === provider.id && !config.builtin);
 	const keyless = keylessProviderIds(customConfigs).has(provider.id);
@@ -118,9 +274,10 @@ export function ProviderRow({
 			className="omp-list-row flex items-center gap-3 rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5"
 			data-ready={provider.authenticated ? "true" : undefined}
 		>
+			<ProviderMark provider={provider} />
 			<div className="flex min-w-0 flex-1 flex-col gap-0.5">
 				<div className="flex items-center gap-2">
-					<span className="text-omp-lg font-semibold text-[var(--omp-text)]">{provider.name}</span>
+					<span className="text-omp-lg font-semibold text-[var(--omp-text)]">{label}</span>
 					<AuthBadge provider={provider} keyless={keyless} t={t} />
 					{provider.disabled && <Badge variant="warning">{t("providers.badge.disabled")}</Badge>}
 				</div>
@@ -343,7 +500,9 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 
 	const handleLogout = async (providerId: string) => {
 		setPendingLogout(null);
-		const name = providers.find(p => p.id === providerId)?.name ?? providerId;
+		const target = providers.find(p => p.id === providerId);
+		const name = target?.name ?? providerId;
+		const credentialTarget = target?.storeCredentialsAs ?? providerId;
 		setBusyProvider(providerId);
 		try {
 			// Upstream logout is credential-scoped: sign out every stored
@@ -361,12 +520,20 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 					toast({ variant: "error", title: t("providers.logoutFailed"), message: res.error });
 					return;
 				}
+				const signOutError = (res.data as { signOutError?: string } | undefined)?.signOutError;
+				if (signOutError) {
+					toast({ variant: "warning", message: t("providers.signOutWarning", { error: signOutError }) });
+				}
 			}
 			// Non-forced is answered from a cache row that is still fresh, which is
 			// how a signed-out provider used to keep showing as authenticated.
 			const fresh = await load(true);
 			toast({ variant: "success", message: t("providers.logoutSuccess", { provider: name }) });
-			if (fresh?.providers.some(provider => provider.id === providerId && provider.authenticated)) {
+			if (
+				fresh?.providers.some(
+					provider => (provider.storeCredentialsAs ?? provider.id) === credentialTarget && provider.authenticated,
+				)
+			) {
 				toast({ variant: "warning", message: t("providers.logoutKept", { provider: name }) });
 			}
 		} catch (cause) {
@@ -410,10 +577,15 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	const isReady = (provider: ProviderInfo) => provider.authenticated || keyless.has(provider.id);
 	const needle = query.trim().toLowerCase();
 	const matches = (provider: ProviderInfo) =>
-		!needle || provider.name.toLowerCase().includes(needle) || provider.id.toLowerCase().includes(needle);
-	const authenticated = providers.filter(p => isReady(p) && matches(p));
+		!needle ||
+		provider.name.toLowerCase().includes(needle) ||
+		provider.id.toLowerCase().includes(needle) ||
+		(provider.loginGroup?.title.toLowerCase().includes(needle) ?? false) ||
+		(provider.loginGroup?.label.toLowerCase().includes(needle) ?? false);
+	const authenticated = deduplicateAuthenticatedProviders(providers.filter(p => isReady(p) && matches(p)));
 	const unauthenticated = providers.filter(p => !isReady(p) && matches(p));
-	const readyCount = providers.filter(isReady).length;
+	const availableEntries = groupAvailableProviders(unauthenticated, providers, isReady);
+	const readyCount = deduplicateAuthenticatedProviders(providers.filter(isReady)).length;
 	// The agent drops all of models.yml over one invalid entry, so every custom
 	// provider vanishes at once. Name the entry; nothing else on screen can.
 	const rejectedConfig = customConfigs.find(
@@ -588,23 +760,51 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 								<span className="omp-section-count">{unauthenticated.length}</span>
 							</span>
 							<div className="flex flex-col gap-2">
-								{unauthenticated.map(p => (
-									<ProviderRow
-										key={p.id}
-										provider={p}
-										customConfigs={customConfigs}
-										onLogin={handleLogin}
-										onApiKey={setApiKeyFor}
-										onLogout={requestLogout}
-										onEdit={handleEdit}
-										// One credential flow at a time: a second Login would overwrite the
-										// first one's waiting state and its result toast.
-										busy={busyProvider !== null}
-										signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
-										sidecarReady={sidecarReady}
-										t={t}
-									/>
-								))}
+								{availableEntries.map(entry => {
+									const renderRow = (p: ProviderInfo) => (
+										<ProviderRow
+											key={p.id}
+											provider={p}
+											customConfigs={customConfigs}
+											onLogin={handleLogin}
+											onApiKey={setApiKeyFor}
+											onLogout={requestLogout}
+											onEdit={handleEdit}
+											// One credential flow at a time: a second Login would overwrite the
+											// first one's waiting state and its result toast.
+											busy={busyProvider !== null}
+											signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
+											sidecarReady={sidecarReady}
+											t={t}
+										/>
+									);
+									if (entry.kind === "single") return renderRow(entry.provider);
+									return (
+										<div
+											className="flex flex-col gap-2 rounded-xl border border-[var(--omp-border-muted)] p-2.5"
+											key={`group:${entry.title}`}
+										>
+											<div className="flex items-center justify-between gap-2 px-1">
+												<div className="flex min-w-0 items-baseline gap-2">
+													<span className="shrink-0 text-omp-sm font-semibold text-[var(--omp-text-secondary)]">
+														{entry.title}
+													</span>
+													{entry.label && entry.label !== entry.title && (
+														<span className="truncate text-omp-xs text-[var(--omp-dim)]">
+															{entry.label}
+														</span>
+													)}
+												</div>
+												{entry.connectedCount > 0 && (
+													<Badge variant="success" dot>
+														{t("providers.groupConnected", { count: entry.connectedCount })}
+													</Badge>
+												)}
+											</div>
+											<div className="flex flex-col gap-1.5">{entry.providers.map(p => renderRow(p))}</div>
+										</div>
+									);
+								})}
 							</div>
 						</>
 					)}

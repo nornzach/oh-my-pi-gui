@@ -5,6 +5,8 @@ import {
 	hydrateLegacySession,
 	hydrateSession,
 	hydrateTabSession,
+	isLiveGoalStatus,
+	isTerminalGoalStatus,
 	refreshAdvisorStatus,
 	refreshConfigWarnings,
 	refreshModelState,
@@ -289,9 +291,6 @@ function tabOnScreen(tabId: string): boolean {
 	return focused && visibleTabIds(useTabsStore.getState()).includes(tabId);
 }
 
-/** Goal statuses past which no live goal remains — the composer chip must clear. */
-const TERMINAL_GOAL_STATUSES: Record<string, true> = { dropped: true, complete: true };
-
 /** Narrow an untyped goal payload to the fields the session store tracks. */
 function goalFields(value: unknown): { objective?: string; status?: string } | null {
 	if (!value || typeof value !== "object") return null;
@@ -305,6 +304,8 @@ function goalFields(value: unknown): { objective?: string; status?: string } | n
  * emits the TERMINAL goal object (status "dropped"/"complete") alongside
  * state.enabled=false — storing it verbatim leaves the composer chip stuck
  * ON (`!!goal`), so terminal/disabled frames clear the store instead.
+ * Paused and budget-limited goals also report `enabled=false` while remaining
+ * non-terminal and actionable (Resume / Drop), so they stay in the store.
  */
 function goalPatchFromEvent(
 	goal: unknown,
@@ -312,13 +313,19 @@ function goalPatchFromEvent(
 ): { goal: { objective?: string } | null; goalState: { status?: string } | null } {
 	const goalInfo = goalFields(goal);
 	const stateGoal = state && typeof state === "object" && "goal" in state ? goalFields(state.goal) : null;
+	const stateStatus =
+		state && typeof state === "object" && "status" in state && typeof state.status === "string"
+			? state.status
+			: undefined;
 	const enabled =
 		state && typeof state === "object" && "enabled" in state && typeof state.enabled === "boolean"
 			? state.enabled
 			: undefined;
-	const status = stateGoal?.status ?? goalInfo?.status;
-	const terminal = status !== undefined && TERMINAL_GOAL_STATUSES[status] === true;
-	if (terminal || enabled === false || !goalInfo) return { goal: null, goalState: null };
+	const status = stateGoal?.status ?? stateStatus ?? goalInfo?.status;
+	const terminal = isTerminalGoalStatus(status);
+	if (terminal || !goalInfo || (enabled === false && !isLiveGoalStatus(status))) {
+		return { goal: null, goalState: null };
+	}
 	return { goal: { objective: goalInfo.objective }, goalState: { status } };
 }
 
@@ -641,9 +648,13 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						}
 						case "queue_update": {
 							// Authoritative queue snapshot — fires on every queue mutation
-							// (enqueue, drain/consume, remove, move, clear), so the strip,
+							// (enqueue, drain/consume, remove, move, clear, dequeue restore), so the strip,
 							// panel, and pending bubbles never poll mid-run.
 							useQueueStore.getState().setFromFrame({ steering: event.steering, followUp: event.followUp });
+							break;
+						}
+						case "scheduled_prompts_update": {
+							useSessionStore.setState({ scheduledPrompts: [...event.prompts] });
 							break;
 						}
 						case "irc_message": {

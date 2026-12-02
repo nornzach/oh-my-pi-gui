@@ -2,23 +2,38 @@ import {
 	Archive,
 	Bot,
 	Check,
+	ChevronRight,
 	CircleAlert,
 	Copy,
 	CornerDownRight,
+	FileDiff,
+	FilePlus2,
 	FileText,
 	GitBranch,
 	Pencil,
 	RotateCw,
 	Square,
 	Terminal,
+	Trash2,
 } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import type { AgentMessage, ImageContent, MessageContent, ToolCallContent } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
+import { DiffView, parseDiff } from "../../lib/diff";
 import { describeProviderError, isCyberPolicyError } from "../../lib/errors";
-import { copyText, cx, formatClock, formatTokens } from "../../lib/format";
+import {
+	basename,
+	copyText,
+	cx,
+	dirname,
+	formatClock,
+	formatTokens,
+	languageFromPath,
+	resultDetails,
+	resultText,
+} from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { editFromMessage, forkSessionFromMessageInNewTab, isRenderableMessageText } from "../../lib/messages";
@@ -30,14 +45,18 @@ import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
-import { toolEntryKey } from "../../stores/tools";
+import { toolEntryKey, useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
-import { CollapseButton } from "../common/Collapse";
+import { Collapse, CollapseButton } from "../common/Collapse";
+import { CopyButton } from "../common/CopyButton";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
 import { TechnicalDetails } from "../common/TechnicalDetails";
+import { PathLink } from "../tools/PathLink";
 import { type RunningIndicator, ToolCard } from "../tools/ToolCard";
+import { CodeBlock } from "./CodeBlock";
 import { CustomMessageCard, isCustomMessageCardType } from "./CustomMessageCard";
+import { isSilentAbort } from "./chat-stream-utils";
 import { ThinkingBlock, type ThinkingBlockProps } from "./ThinkingBlock";
 import { useReadOnlyTranscript } from "./transcript-mode";
 import { UsageRow } from "./UsageRow";
@@ -83,7 +102,18 @@ function InlineImage({ image }: { image: ImageContent }) {
  * older ones are history and only say what went wrong.
  */
 /** The agent's text for a plain user abort, which adds nothing to "Stopped". */
-const GENERIC_ABORT_RE = /^(?:(?:Request was aborted|Stopped before model call|Interrupted by user)\.?)?$/i;
+const GENERIC_ABORT_RE =
+	/^(?:(?:Request was aborted|Stopped before model call|Interrupted by user|Stopped by parent agent)\.?)?$/i;
+
+const QUIET_USER_INTERRUPT_FLAG = 0x0400_0000;
+
+function isQuietUserInterrupt(message: AgentMessage): boolean {
+	return (
+		((message.errorId ?? 0) & QUIET_USER_INTERRUPT_FLAG) !== 0 ||
+		message.errorMessage === "Interrupted by user" ||
+		message.errorMessage === "Stopped by parent agent"
+	);
+}
 
 function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats?: number }) {
 	const t = useT();
@@ -93,6 +123,7 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 	const isLatest = useMessagesStore(s => (s.liveMessages.at(-1) ?? s.messages.at(-1)) === message);
 	const idle = useSessionStore(s => !s.isStreaming && s.retryInfo === null && s.status === "ready");
 	const stillTrying = useSessionStore(s => s.isStreaming || s.retryInfo !== null) && isLatest && !readOnly;
+	if (isSilentAbort(message)) return null;
 	const retry = async () => {
 		setRetrying(true);
 		try {
@@ -119,17 +150,22 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 			{t("common.retry")}
 		</button>
 	);
-	// A reply the user stopped is not a failure: a quiet note, with the abort
-	// reason only when it says more than that the request was aborted.
-	if (message.stopReason === "aborted") {
-		const reason = GENERIC_ABORT_RE.test(message.errorMessage?.trim() ?? "") ? null : message.errorMessage;
+	// A reply the user stopped is not a failure: a calm interrupted pill, with
+	// the abort reason only when it says more than that the request was aborted.
+	if (message.stopReason === "aborted" || isQuietUserInterrupt(message)) {
+		const quiet = isQuietUserInterrupt(message);
+		const reason = quiet || GENERIC_ABORT_RE.test(message.errorMessage?.trim() ?? "") ? null : message.errorMessage;
 		return (
 			<div className="omp-message-stopped flex min-h-(--omp-step-height) min-w-0 items-center gap-2 px-1 text-omp-sm text-[var(--omp-dim)]">
-				<Square aria-hidden size={10} className="shrink-0 fill-current" />
-				<span className="min-w-0 truncate" title={reason ?? undefined}>
-					{t("chat.stopped")}
-					{reason && <span className="text-[var(--omp-muted)]"> · {describeProviderError(reason)}</span>}
+				<span className="omp-interrupted-pill shrink-0">
+					<Square aria-hidden size={9} className="shrink-0 fill-current" />
+					{t("chat.interruptedBadge")}
 				</span>
+				{reason && (
+					<span className="min-w-0 truncate text-[var(--omp-muted)]" title={reason}>
+						{describeProviderError(reason)}
+					</span>
+				)}
 				{retryButton}
 			</div>
 		);
@@ -179,16 +215,202 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 	);
 }
 
+interface BashFileChange {
+	tool: "edit" | "write";
+	path: string;
+	diff?: string;
+	content?: string;
+	op?: string;
+	firstChangedLine?: number;
+}
+
+function extractBashFileChanges(result: unknown): BashFileChange[] {
+	const details = resultDetails(result);
+	const raw = details?.changes;
+	if (!Array.isArray(raw)) return [];
+	const out: BashFileChange[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const record = item as Record<string, unknown>;
+		if (record.tool !== "edit" && record.tool !== "write") continue;
+		const args =
+			record.args && typeof record.args === "object" && !Array.isArray(record.args)
+				? (record.args as Record<string, unknown>)
+				: {};
+		const inner =
+			record.inner && typeof record.inner === "object" && !Array.isArray(record.inner)
+				? (record.inner as Record<string, unknown>)
+				: {};
+		const path =
+			(typeof args.path === "string" && args.path) ||
+			(typeof inner.path === "string" && inner.path) ||
+			(typeof inner.resolvedPath === "string" && inner.resolvedPath) ||
+			"";
+		if (!path) continue;
+		out.push({
+			tool: record.tool,
+			path,
+			diff: typeof inner.diff === "string" && inner.diff ? inner.diff : undefined,
+			content: typeof args.content === "string" ? args.content : undefined,
+			op: typeof inner.op === "string" ? inner.op : typeof args.op === "string" ? args.op : undefined,
+			firstChangedLine: typeof inner.firstChangedLine === "number" ? inner.firstChangedLine : undefined,
+		});
+	}
+	return out;
+}
+
+function BashFileChangeCard({ change }: { change: BashFileChange }) {
+	const t = useT();
+	const [open, setOpen] = useState(false);
+	const isDelete = change.op === "delete";
+	const isWrite = change.tool === "write";
+	const Icon = isDelete ? Trash2 : isWrite ? FilePlus2 : Pencil;
+	const stats = change.diff
+		? (() => {
+				const rows = parseDiff(change.diff);
+				let added = 0;
+				let removed = 0;
+				for (const row of rows) {
+					if (row.type === "add") added += 1;
+					else if (row.type === "remove") removed += 1;
+				}
+				return { added, removed };
+			})()
+		: null;
+	const hasBody = Boolean(change.diff || change.content);
+	return (
+		<div className="overflow-hidden rounded-lg border border-[var(--omp-border-muted)]">
+			<div
+				className={cx(
+					"flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left font-mono text-omp-xs transition-colors",
+					hasBody && "hover:bg-[var(--omp-selected-bg)]/50",
+				)}
+			>
+				<button
+					type="button"
+					aria-expanded={hasBody ? open : undefined}
+					disabled={!hasBody}
+					onClick={() => hasBody && setOpen(v => !v)}
+					className="flex shrink-0 items-center gap-1.5 text-left"
+				>
+					{hasBody ? (
+						<ChevronRight
+							aria-hidden
+							size={12}
+							className={cx("omp-disclosure-chevron shrink-0 text-[var(--omp-dim)]", open && "rotate-90")}
+						/>
+					) : (
+						<span aria-hidden className="inline-block w-3 shrink-0" />
+					)}
+					<Icon aria-hidden size={12} className="shrink-0 text-[var(--omp-dim)]" />
+					<span className="shrink-0 font-semibold text-[var(--omp-muted)]">
+						{isDelete ? t("tools.edit.op.delete") : isWrite ? t("tools.edit.op.create") : t("tools.edit.op.edit")}
+					</span>
+				</button>
+				<span className="min-w-0 flex-1 truncate">
+					<PathLink path={change.path} className="truncate text-[var(--omp-text)]">
+						{basename(change.path)}
+						{change.firstChangedLine ? `:${change.firstChangedLine}` : ""}
+					</PathLink>
+					{dirname(change.path) && <span className="ml-1.5 text-[var(--omp-dim)]">{dirname(change.path)}</span>}
+				</span>
+				{stats && (stats.added > 0 || stats.removed > 0) && (
+					<span className="shrink-0 tabular-nums text-omp-xxs">
+						{stats.added > 0 && <span className="text-[var(--omp-diff-added)]">+{stats.added}</span>}
+						{stats.added > 0 && stats.removed > 0 && <span className="mx-0.5 text-[var(--omp-dim)]">/</span>}
+						{stats.removed > 0 && <span className="text-[var(--omp-diff-removed)]">-{stats.removed}</span>}
+					</span>
+				)}
+			</div>
+			{hasBody && (
+				<Collapse open={open}>
+					<div className="border-t border-[var(--omp-border-muted)]/70 p-2">
+						{change.diff ? (
+							<DiffView diff={change.diff} filePath={change.path} className={cx("rounded", PREVIEW_SCROLL_LG)} />
+						) : change.content != null ? (
+							<CodeBlock
+								code={change.content}
+								language={languageFromPath(change.path)}
+								showLanguage={false}
+								showCopy={false}
+								maxHeightClass="max-h-72"
+							/>
+						) : null}
+					</div>
+				</Collapse>
+			)}
+		</div>
+	);
+}
+
+function BashFileChangesStrip({ toolCallId }: { toolCallId: string }) {
+	const t = useT();
+	const entry = useToolsStore(s => s.activeTools.get(toolCallId));
+	if (!entry || (entry.status !== "done" && entry.status !== "error")) return null;
+	const changes = extractBashFileChanges(entry.result);
+	if (changes.length === 0) return null;
+	return (
+		<div className="omp-bash-changes-strip">
+			<div className="flex items-center gap-1.5 px-1 text-omp-xs font-medium text-[var(--omp-dim)]">
+				<FileDiff aria-hidden size={12} className="shrink-0" />
+				<span>{t("chat.bashFileChanges", { count: changes.length, plural: changes.length === 1 ? "" : "s" })}</span>
+			</div>
+			{changes.map((change, index) => (
+				<BashFileChangeCard key={`${change.path}:${index}`} change={change} />
+			))}
+		</div>
+	);
+}
+
 /** ToolCard subscribes to the tools store itself, so the tool result lands inline. */
 function ToolCardWithResult({ call, runningIndicator }: { call: ToolCallContent; runningIndicator: RunningIndicator }) {
+	const key = toolEntryKey(call);
+	const isShellOrEval = call.name === "bash" || call.name === "eval";
 	return (
-		<ToolCard
-			toolCallId={toolEntryKey(call)}
-			toolName={call.name}
-			intent={call.intent}
-			args={call.arguments}
-			runningIndicator={runningIndicator}
-		/>
+		<>
+			<ToolCard
+				toolCallId={key}
+				toolName={call.name}
+				intent={call.intent}
+				args={call.arguments}
+				runningIndicator={runningIndicator}
+			/>
+			{isShellOrEval && <BashFileChangesStrip toolCallId={key} />}
+		</>
+	);
+}
+
+function SlashCommandOutputBubble({ message, compact }: { message: AgentMessage; compact: boolean }) {
+	const t = useT();
+	const body = resultText(message.content).trim();
+	const details = resultDetails(message);
+	const command = typeof details?.command === "string" && details.command.trim() ? details.command.trim() : null;
+	return (
+		<div
+			className={cx(
+				"omp-custom-turn ps-(--omp-editorial-inset) pe-(--omp-editorial-edge)",
+				compact ? "py-1.5" : "py-2.5",
+			)}
+		>
+			<div className="omp-transcript-content omp-slash-output-card">
+				<div className="mb-1.5 flex items-center gap-1.5 text-omp-xs font-semibold text-[var(--omp-dim)]">
+					<Terminal aria-hidden size={12} className="shrink-0 text-[var(--omp-accent)]" />
+					<span>{t("chat.commandOutput")}</span>
+					{command && <span className="truncate font-mono font-normal text-[var(--omp-muted)]">{command}</span>}
+					{body && <CopyButton className="ml-auto font-normal" text={body} />}
+				</div>
+				{body && (
+					<pre
+						className={cx(
+							"font-mono text-omp-xs leading-[1.55] break-words whitespace-pre-wrap text-[var(--omp-text)]",
+							PREVIEW_SCROLL_LG,
+						)}
+					>
+						<OutputText text={body} />
+					</pre>
+				)}
+			</div>
+		</div>
 	);
 }
 
@@ -431,6 +653,10 @@ export const MessageBubble = memo(function MessageBubble({
 	if (message.role === "branchSummary" || message.role === "compactionSummary" || message.role === "fileMention") {
 		return <ContextBubble message={message} />;
 	}
+	if (message.role === "custom" && message.customType === "slash-command-output") {
+		if (message.display === false) return null;
+		return <SlashCommandOutputBubble message={message} compact={compact} />;
+	}
 	if (message.role === "custom" || message.role === "hookMessage") {
 		if (message.display === false) return null;
 		// Dedicated cards for the TUI customType set; unknown types fall through
@@ -626,6 +852,8 @@ export const MessageBubble = memo(function MessageBubble({
 	let sawNonToolBlock = false;
 	let sawReplyContent = false;
 	let thinking: string[] = [];
+	let thinkingDurationMs = 0;
+	let hasThinkingDuration = false;
 	let messageReasoningTokens = reportedReasoningTokens(message.usage);
 	const flushThinking = () => {
 		if (thinking.length === 0) return;
@@ -633,17 +861,26 @@ export const MessageBubble = memo(function MessageBubble({
 			<ThinkingBlock
 				key={blocks.length}
 				text={thinking.join("\n\n")}
+				durationMs={hasThinkingDuration && thinkingDurationMs > 0 ? thinkingDurationMs : undefined}
 				messageReasoningTokens={messageReasoningTokens}
 				disclosure={thinkingDisclosure}
 			/>,
 		);
 		messageReasoningTokens = undefined;
 		thinking = [];
+		thinkingDurationMs = 0;
+		hasThinkingDuration = false;
 		sawNonToolBlock = true;
 	};
 	for (const block of content) {
 		if (block.type === "thinking") {
-			if (isRenderableMessageText(block.thinking)) thinking.push(block.thinking);
+			if (isRenderableMessageText(block.thinking)) {
+				thinking.push(block.thinking);
+				if (typeof block.duration === "number" && Number.isFinite(block.duration) && block.duration > 0) {
+					thinkingDurationMs += block.duration;
+					hasThinkingDuration = true;
+				}
+			}
 			continue;
 		}
 		if (block.type === "text" && !isRenderableMessageText(block.text)) continue;
@@ -671,12 +908,16 @@ export const MessageBubble = memo(function MessageBubble({
 	}
 	flushThinking();
 
-	if (blocks.length === 0 && !message.errorMessage && !customLabel && !isSteering) return null;
+	const showMessageError =
+		!isSilentAbort(message) &&
+		(Boolean(message.errorMessage) || (message.role === "assistant" && message.stopReason === "aborted"));
+
+	if (blocks.length === 0 && !showMessageError && !customLabel && !isSteering) return null;
 
 	// Tool-only messages and messages nested inside an expanded Process group
 	// don't need the 28px hover footer plus py-3 padding. Tool-only copy would
 	// be empty; the Process disclosure owns the grouped chrome and branch point.
-	const compactChrome = compact || (!sawNonToolBlock && !message.errorMessage && !customLabel && !isSteering);
+	const compactChrome = compact || (!sawNonToolBlock && !showMessageError && !customLabel && !isSteering);
 	const hasToolCalls = content.some(block => block.type === "toolCall");
 	const showActions = !compact && !intermediate && !hasToolCalls && sawReplyContent;
 
@@ -701,9 +942,7 @@ export const MessageBubble = memo(function MessageBubble({
 					</div>
 				)}
 				{blocks}
-				{(message.errorMessage || (message.role === "assistant" && message.stopReason === "aborted")) && (
-					<MessageError message={message} repeats={repeats} />
-				)}
+				{showMessageError && <MessageError message={message} repeats={repeats} />}
 				{(!intermediate || hasToolCalls) && <UsageRow message={message} />}
 				{showActions && (
 					<div className="omp-message-actions mt-1 flex h-6 items-center gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
