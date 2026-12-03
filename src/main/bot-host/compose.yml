@@ -11,6 +11,7 @@ services:
       OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: ${OMP_BOT_AUTH_FILE:-}
+      OMP_BOT_AGENT_SEED_DIR: ${OMP_BOT_AGENT_SEED_DIR:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped

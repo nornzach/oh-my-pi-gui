@@ -12,6 +12,7 @@ import type {
 	RemotePreflightReport,
 	RemotePreflightSummary,
 } from "../../shared/bot-protocol";
+import { buildLocalAgentSeedTarGzBase64 } from "./agent-seed";
 
 const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/;
 const USER_PATTERN = /^[a-z_][a-z0-9._-]{0,63}$/i;
@@ -493,14 +494,10 @@ export class SshBotDeployer {
 			preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
 		}
 		if (validated.syncAuth) {
-			const localAuthPath = path.join(homedir(), ".omp", "agent", "auth.json");
-			try {
-				const rawAuth = await fs.readFile(localAuthPath);
-				if (rawAuth.byteLength > 0 && rawAuth.byteLength <= 512 * 1024) {
-					preambleLines.push(`export OMP_BOT_AUTH_B64='${rawAuth.toString("base64")}'`);
-				}
-			} catch {
-				// local auth.json is optional
+			const seedTarGzB64 = await buildLocalAgentSeedTarGzBase64();
+			if (seedTarGzB64) {
+				// Non-exported shell variable avoids Linux MAX_ARG_STRLEN limits and keeps credentials out of child env.
+				preambleLines.push(`OMP_BOT_AGENT_SEED_TGZ_B64='${seedTarGzB64}'`);
 			}
 		}
 		const stdinPayload = preambleLines.length > 0 ? `${preambleLines.join("\n")}\n${scriptBody}` : scriptBody;

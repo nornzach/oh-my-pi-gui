@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { LocalDockerStatus } from "../../shared/bot-protocol";
+import { materializeLocalAgentSeedDir } from "./agent-seed";
 
 const execFileAsync = promisify(execFile);
 
@@ -180,6 +181,8 @@ export class LocalDockerManager {
 	async #writeLocalOverride(token: string, controlImage: string, desktopImage: string): Promise<string> {
 		const authFile = path.join(homedir(), ".omp", "agent", "auth.json");
 		const hasAuth = existsSync(authFile);
+		const seedDir = path.join(this.#userDataDir, "agent-seed");
+		const hasSeed = await materializeLocalAgentSeedDir(seedDir);
 		const lines = [
 			"services:",
 			"  supervisor:",
@@ -188,6 +191,7 @@ export class LocalDockerManager {
 			`      SUPERVISOR_TOKEN: "${token}"`,
 			`      OMP_BOT_IMAGE: "${desktopImage}"`,
 			...(hasAuth ? [`      OMP_BOT_AUTH_FILE: "${authFile}"`] : []),
+			...(hasSeed ? [`      OMP_BOT_AGENT_SEED_DIR: "${seedDir}"`] : []),
 			"  host:",
 			`    image: "${controlImage}"`,
 			"    ports:",

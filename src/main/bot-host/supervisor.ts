@@ -372,6 +372,7 @@ async function createContainer(
 	const rawMem = Number(options?.memoryMb ?? defaultMem);
 	const memory = `${Number.isFinite(rawMem) && rawMem >= 256 && rawMem <= 32_768 ? Math.round(rawMem) : defaultMem}m`;
 	const authFile = process.env.OMP_BOT_AUTH_FILE?.trim();
+	const agentSeedDir = process.env.OMP_BOT_AGENT_SEED_DIR?.trim();
 	await docker(["volume", "create", volume]);
 	const runArgs = [
 		"run",
@@ -411,11 +412,27 @@ async function createContainer(
 		"-v",
 		`${volume}:/data`,
 		...(authFile ? ["-v", `${authFile}:/data/.omp/agent/auth.json:ro`] : []),
+		...(agentSeedDir ? ["-v", `${agentSeedDir}:/omp-seed:ro`] : []),
 		image,
 	];
 	const created = await docker(runArgs, undefined, 120_000);
 	if (created.exitCode !== 0) throw new Error(created.stderr.trim() || "Could not create bot container.");
+	if (agentSeedDir) {
+		await seedContainerAgentFiles(name);
+	}
 	return await inspectContainer(id);
+}
+
+async function seedContainerAgentFiles(containerNameValue: string): Promise<void> {
+	const script = [
+		"mkdir -p /data/.omp/agent",
+		"for f in agent.db models.yml auth.json; do",
+		'  if [ -f "/omp-seed/$f" ] && [ ! -s "/data/.omp/agent/$f" ]; then',
+		'    cp "/omp-seed/$f" "/data/.omp/agent/$f" && chmod 600 "/data/.omp/agent/$f"',
+		"  fi",
+		"done",
+	].join("\n");
+	await docker(["exec", containerNameValue, "sh", "-c", script], undefined, 15_000);
 }
 
 async function getContainerStats(id: string): Promise<BotContainerStats> {

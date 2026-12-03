@@ -582,6 +582,28 @@ if [ -z "$SUPERVISOR_TOKEN" ]; then
   fi
 fi
 
+if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
+  SEED_DIR="$INSTALL_DIR/agent-seed"
+  rm -rf "$SEED_DIR"
+  mkdir -p "$SEED_DIR"
+  if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - -C "$SEED_DIR" 2>/dev/null; then
+    if [ "$(id -u)" = "1000" ]; then
+      chmod 700 "$SEED_DIR"
+      chmod 600 "$SEED_DIR"/* 2>/dev/null || true
+    else
+      # Parent INSTALL_DIR is chmod 700; allow uid 1000 inside bot container to read mounted :ro seed files.
+      chmod 755 "$SEED_DIR"
+      chmod 644 "$SEED_DIR"/* 2>/dev/null || true
+    fi
+    OMP_BOT_AGENT_SEED_DIR="$SEED_DIR"
+  else
+    rm -rf "$SEED_DIR"
+  fi
+  unset OMP_BOT_AGENT_SEED_TGZ_B64
+elif [ -z "${OMP_BOT_AGENT_SEED_DIR:-}" ] && [ -d "$INSTALL_DIR/agent-seed" ]; then
+  OMP_BOT_AGENT_SEED_DIR="$INSTALL_DIR/agent-seed"
+fi
+
 if [ -n "${OMP_BOT_AUTH_B64:-}" ]; then
   if printf '%s' "$OMP_BOT_AUTH_B64" | base64 -d > "$INSTALL_DIR/auth.json" 2>/dev/null || printf '%s' "$OMP_BOT_AUTH_B64" | base64 -D > "$INSTALL_DIR/auth.json" 2>/dev/null; then
     if [ "$(id -u)" = "1000" ]; then
@@ -594,6 +616,7 @@ if [ -n "${OMP_BOT_AUTH_B64:-}" ]; then
   else
     rm -f "$INSTALL_DIR/auth.json"
   fi
+  unset OMP_BOT_AUTH_B64
 elif [ -z "${OMP_BOT_AUTH_FILE:-}" ] && [ -f "$INSTALL_DIR/auth.json" ]; then
   OMP_BOT_AUTH_FILE="$INSTALL_DIR/auth.json"
 fi
@@ -605,6 +628,7 @@ OMP_BOT_DESKTOP_IMAGE=$DESKTOP_IMAGE
 OMP_BOT_HEADLESS_IMAGE=$HEADLESS_IMAGE
 OMP_BOT_BIND=$BIND_ADDR
 OMP_BOT_AUTH_FILE=${OMP_BOT_AUTH_FILE:-}
+OMP_BOT_AGENT_SEED_DIR=${OMP_BOT_AGENT_SEED_DIR:-}
 CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
 EOF
 chmod 600 "$ENV_FILE"
@@ -650,6 +674,7 @@ services:
       OMP_BOT_CPUS: \${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: \${OMP_BOT_AUTH_FILE:-}
+      OMP_BOT_AGENT_SEED_DIR: \${OMP_BOT_AGENT_SEED_DIR:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
