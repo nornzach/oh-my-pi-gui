@@ -1630,7 +1630,7 @@ export interface OmpApi {
 		getMentionCandidates(token: string): Promise<RpcResponse>;
 		getWorkspacePresets(cwd: string): Promise<RpcResponse>;
 		getSettings(paths?: string[]): Promise<RpcResponse>;
-		setSetting(path: string, value: unknown): Promise<RpcResponse>;
+		setSetting(path: string, value: unknown, scope?: "global" | "runtime"): Promise<RpcResponse>;
 		getProviders(forceRefresh?: boolean): Promise<RpcResponse>;
 		setPlanMode(enabled: boolean): Promise<RpcResponse>;
 		getPlanMode(): Promise<RpcResponse>;

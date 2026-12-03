@@ -440,4 +440,84 @@ describe("SessionIndex conversation activity ordering (Issue #94)", () => {
 		expect(agents[0]?.parentSessionPath).toBe(parent);
 		expect(agents[0]?.modified).toBe("2026-01-01T10:05:00.000Z");
 	});
+
+	it("ignores hyphenated eval-state-context and header-only mtime updates when opening child/fork sessions (#94)", async () => {
+		const { index, dir } = await makeIndex();
+		const parentTime = "2026-01-01T09:00:00.000Z";
+		const forkMsgTime = "2026-01-01T10:00:00.000Z";
+		const emptyForkHeaderTime = "2026-01-01T10:30:00.000Z";
+		const recentTime = "2026-01-02T12:00:00.000Z";
+
+		const parentFile = await writeTimedSession(dir, "parent-session", [
+			{ type: "message", timestamp: parentTime, message: { role: "user", content: "parent" } },
+		]);
+		const projectDir = path.dirname(parentFile);
+		const forkFile = path.join(projectDir, "fork-session.jsonl");
+		await fs.writeFile(
+			forkFile,
+			`${[
+				JSON.stringify({ type: "title", title: "Fork with eval" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "fork-session",
+					timestamp: "2026-01-01T09:30:00.000Z",
+					cwd: dir,
+					parentSession: parentFile,
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: forkMsgTime,
+					message: { role: "assistant", content: "done" },
+				}),
+			].join("\n")}\n`,
+		);
+		const emptyForkFile = path.join(projectDir, "empty-fork.jsonl");
+		await fs.writeFile(
+			emptyForkFile,
+			`${[
+				JSON.stringify({ type: "title", title: "Untouched Fork" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "empty-fork",
+					timestamp: emptyForkHeaderTime,
+					cwd: dir,
+					parentSession: parentFile,
+				}),
+			].join("\n")}\n`,
+		);
+		await writeTimedSession(dir, "recent-session", [
+			{ type: "message", timestamp: recentTime, message: { role: "user", content: "newer" } },
+		]);
+
+		// Simulate opening both child/fork sessions later: Core appends hyphenated
+		// `eval-state-context` and `session_activation`, bumping file mtime to "now".
+		const openTime = "2026-01-05T18:00:00.000Z";
+		await fs.appendFile(
+			forkFile,
+			`${[
+				JSON.stringify({ type: "custom", customType: "session_activation", timestamp: openTime }),
+				JSON.stringify({
+					type: "custom_message",
+					customType: "eval-state-context",
+					timestamp: openTime,
+					content: "eval snapshot on open",
+				}),
+			].join("\n")}\n`,
+		);
+		await fs.appendFile(
+			emptyForkFile,
+			`${JSON.stringify({ type: "custom", customType: "session_activation", timestamp: openTime })}\n`,
+		);
+		const openDate = new Date(openTime);
+		await fs.utimes(forkFile, openDate, openDate);
+		await fs.utimes(emptyForkFile, openDate, openDate);
+
+		const sessions = await index.list("global");
+		expect(sessions[0]?.id).toBe("recent-session");
+		expect(sessions.find(s => s.id === "fork-session")?.modified).toBe(forkMsgTime);
+		expect(sessions.find(s => s.id === "fork-session")?.status).toBe("complete");
+		expect(sessions.find(s => s.id === "empty-fork")?.modified).toBe(emptyForkHeaderTime);
+	});
 });

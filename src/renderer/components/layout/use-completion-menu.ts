@@ -11,7 +11,7 @@ import type { SessionKind } from "../../../shared/ipc-types";
 import type { AvailableCommand, AvailableModelsResult, ModelInfo } from "../../../shared/rpc-types";
 import { isCommandAvailable } from "../../lib/command-availability";
 import { getEmojiSuggestions } from "../../lib/emoji";
-import { useT } from "../../lib/i18n";
+import { translate, useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useModelStore } from "../../stores/model";
 import {
@@ -64,8 +64,26 @@ export function slashCommandItems(commands: AvailableCommand[], query: string, t
 		const index = COMMAND_GROUP_ORDER.indexOf((command.source ?? "builtin") as (typeof COMMAND_GROUP_ORDER)[number]);
 		return index === -1 ? COMMAND_GROUP_ORDER.length : index;
 	};
-	const ranked: { command: AvailableCommand; rank: number; group: number }[] = [];
+	const hasExplicitModels = commands.some(command => command.name.toLowerCase() === "models");
+	const expandedCommands: AvailableCommand[] = [];
 	for (const command of commands) {
+		expandedCommands.push(command);
+		// Core advertises `/models` as an alias of `/model`; surface `/models` as its
+		// own visible slash item so users can open Model Roles / default model directly.
+		if (
+			!hasExplicitModels &&
+			command.name.toLowerCase() === "model" &&
+			command.aliases?.some(alias => alias.toLowerCase() === "models")
+		) {
+			expandedCommands.push({
+				name: "models",
+				description: translate("cmd.modelRoles.desc"),
+				source: "builtin",
+			});
+		}
+	}
+	const ranked: { command: AvailableCommand; rank: number; group: number }[] = [];
+	for (const command of expandedCommands) {
 		// Every surface shares one availability rule: never offer a command
 		// that does nothing in this tab kind.
 		if (!isCommandAvailable(tabKind, command.name)) continue;

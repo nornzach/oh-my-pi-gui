@@ -745,7 +745,6 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.model"),
 		description: t("cmd.model.desc"),
 		category: "model",
-		aliases: ["models"],
 		affordance: { kind: "picker", open: ctx.openModelPicker },
 	});
 	add({
@@ -870,6 +869,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.modelRoles"),
 		description: t("cmd.modelRoles.desc"),
 		category: "model",
+		aliases: ["models"],
 		affordance: { kind: "window", open: ctx.openModelRoles },
 	});
 	add({

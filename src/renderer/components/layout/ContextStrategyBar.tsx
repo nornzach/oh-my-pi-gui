@@ -8,7 +8,7 @@
  * writes the chosen settings back through `set_setting`.
  */
 
-import { Check, ChevronRight, Layers } from "lucide-react";
+import { Check, ChevronRight, Layers, RotateCcw } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useCompactionConfig } from "../../hooks/use-compaction-config";
@@ -169,7 +169,7 @@ export function ContextStrategyBar() {
 	const ready = useSessionStore(state => state.status) === "ready";
 	const autoCompaction = useSettingsStore(state => state.autoCompaction);
 	const openSettings = useUiStore(state => state.openSettings);
-	const { config, saving, write } = useCompactionConfig();
+	const { config, saving, overridden, write, resetOverrides } = useCompactionConfig();
 	const [open, setOpen] = useState(false);
 	const [pos, setPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
 	const { mounted, closing } = useOverlayPresence(open);
@@ -219,22 +219,41 @@ export function ContextStrategyBar() {
 	// Nudge only a reader still on the defaults: someone who chose a strategy knows why.
 	const suggest = strategy === "balanced" && recommended.strategy !== "balanced";
 
+	const syncAutoCompactionState = async () => {
+		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings") ?? useSettingsStore;
+		const state = await rpc.getState();
+		if (state.success && state.data) {
+			settings.getState().setFromState(state.data as Parameters<SettingsStore["setFromState"]>[0]);
+		}
+	};
 	const applyStrategy = async (id: StrategyId) => {
 		if (strategy === id) return;
 		await write(strategyPatch(id));
 	};
 	const toggleAutoCompaction = async (next: boolean) => {
+		const ok = await write([{ path: CONTEXT_SETTING_PATHS.enabled, value: next }]);
+		if (!ok) return;
 		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings") ?? useSettingsStore;
+		settings.getState().update({ autoCompaction: next });
 		try {
-			const response = await rpc.setAutoCompaction(next);
-			if (!response.success) throw new Error(response.error);
-			const state = await rpc.getState();
-			if (state.success)
-				settings.getState().setFromState(state.data as Parameters<SettingsStore["setFromState"]>[0]);
+			await syncAutoCompactionState();
 		} catch (cause) {
 			toast({ variant: "error", title: t("contextStrategy.saveFailed"), message: String(cause) });
 		}
 	};
+	const handleResetOverrides = async () => {
+		const ok = await resetOverrides();
+		if (!ok) return;
+		try {
+			await syncAutoCompactionState();
+		} catch {
+			// Live config already re-read; state sync is best-effort.
+		}
+	};
+	const effectiveAutoCompaction = config.enabled && autoCompaction;
+	const triggerTitle = overridden
+		? `${t("contextStrategy.title")} (${t("contextStrategy.sessionOverridden")})`
+		: t("contextStrategy.title");
 
 	return (
 		<div className="omp-context-bar flex h-6 min-w-0 items-center justify-between gap-2 px-1">
@@ -245,12 +264,12 @@ export function ContextStrategyBar() {
 				aria-haspopup="dialog"
 				aria-label={t("contextStrategy.title")}
 				onClick={() => setOpen(value => !value)}
-				title={t("contextStrategy.title")}
+				title={triggerTitle}
 				className="omp-pressable flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 text-omp-xs text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-muted)"
 			>
 				<Layers aria-hidden size={12} className="shrink-0" />
 				<span className="shrink-0 font-medium text-(--omp-muted)">{t(`contextStrategy.strategy.${strategy}`)}</span>
-				{autoCompaction ? (
+				{effectiveAutoCompaction ? (
 					<span className="omp-context-bar-detail flex min-w-0 items-center gap-1.5">
 						<span aria-hidden>·</span>
 						<span className="truncate">{methodName}</span>
@@ -262,6 +281,13 @@ export function ContextStrategyBar() {
 						{t("contextStrategy.off")}
 					</span>
 				)}
+				{overridden && (
+					<span
+						aria-label={t("contextStrategy.sessionOverridden")}
+						title={t("contextStrategy.sessionOverridden")}
+						className="size-1.5 shrink-0 rounded-full bg-(--omp-accent)"
+					/>
+				)}
 				{suggest && (
 					<span
 						role="img"
@@ -272,7 +298,7 @@ export function ContextStrategyBar() {
 					/>
 				)}
 			</button>
-			<ContextUsagePopover autoCompactAt={autoCompaction ? threshold : null} />
+			<ContextUsagePopover autoCompactAt={effectiveAutoCompaction ? threshold : null} />
 
 			{mounted &&
 				pos &&
@@ -343,7 +369,7 @@ export function ContextStrategyBar() {
 							/>
 							<Switch
 								label={t("contextStrategy.autoCompact")}
-								checked={autoCompaction}
+								checked={effectiveAutoCompaction}
 								disabled={saving}
 								onChange={next => void toggleAutoCompaction(next)}
 							/>
@@ -356,7 +382,25 @@ export function ContextStrategyBar() {
 							/>
 						</div>
 
-						<div className="mt-3 flex items-center justify-between gap-3 border-t border-(--omp-border-muted) pt-2.5 text-omp-xs text-(--omp-dim)">
+						{overridden && (
+							<div className="mt-2.5 flex items-center justify-between gap-2 border-t border-(--omp-border-muted) pt-2">
+								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-accent) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
+									<span aria-hidden className="size-1.5 rounded-full bg-(--omp-accent)" />
+									{t("contextStrategy.sessionOverridden")}
+								</span>
+								<button
+									type="button"
+									disabled={saving}
+									onClick={() => void handleResetOverrides()}
+									className="omp-pressable flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-omp-xs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-50"
+								>
+									<RotateCcw size={12} className="shrink-0" />
+									<span>{t("contextStrategy.resetDefault")}</span>
+								</button>
+							</div>
+						)}
+
+						<div className="mt-2.5 flex items-center justify-between gap-3 border-t border-(--omp-border-muted) pt-2.5 text-omp-xs text-(--omp-dim)">
 							<span>{t("contextStrategy.scope")}</span>
 							<button
 								type="button"

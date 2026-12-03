@@ -93,6 +93,7 @@ import { isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { ExtensionSettingsPage } from "../panels/ExtensionsPanel";
 import { InventorySettingsPage, type TabId as InventoryTabId } from "../panels/InventoryPanel";
 import { ConfigEditorSetting } from "./ConfigEditorSetting";
+import { DefaultModelSetting } from "./DefaultModelSetting";
 import { ArrayChipEditor } from "./editors/ArrayChipEditor";
 import { Section } from "./editors/Section";
 import { SegmentedField } from "./editors/SegmentedField";
@@ -2061,6 +2062,7 @@ export function SettingsWindow() {
 													{general && (
 														<h2 className="mt-7 mb-3 text-omp-xl font-semibold">{tabTitle(schemaTab)}</h2>
 													)}
+													{schemaTab.id === "model" && <DefaultModelSetting />}
 													<SchemaTabContent
 														entries={schema.entries}
 														groups={schemaTab.groups ?? []}

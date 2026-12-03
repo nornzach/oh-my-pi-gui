@@ -478,6 +478,37 @@ describe("planComposerSubmit GUI-only routing", () => {
 		expect(omp.rpc.prompt).not.toHaveBeenCalled();
 		expect(useToastStore.getState().toasts.some(toast => toast.variant === "warning")).toBe(true);
 	});
+
+	it("opens Model Roles for typed /models while keeping /model on the text-mode RPC path (#101)", () => {
+		const omp = installMockOmp();
+		const modelCmd = {
+			name: "model",
+			aliases: ["models"],
+			description: "Show current model selection",
+			source: "builtin" as const,
+			textModeExecutable: true,
+		};
+
+		const modelsSubmit = planComposerSubmit({
+			message: "/models",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [modelCmd],
+		});
+		expect(modelsSubmit.kind).toBe("handled");
+		expect(useUiStore.getState().modelRolesOpen).toBe(true);
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+
+		const modelSubmit = planComposerSubmit({
+			message: "/model",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [modelCmd],
+		});
+		expect(modelSubmit.kind).toBe("send");
+	});
 });
 
 describe("settleComposerResponse", () => {

@@ -958,7 +958,9 @@ export const en: Record<string, string> = {
 	"contextStrategy.autoCompact": "Compact automatically",
 	"contextStrategy.promotion": "Switch to a larger model on overflow",
 	"contextStrategy.promotionHint": "Needs a larger sibling set as contextPromotionTarget in models.yml.",
-	"contextStrategy.scope": "Saved to your global settings.",
+	"contextStrategy.scope": "Applies to this session only.",
+	"contextStrategy.sessionOverridden": "Session override",
+	"contextStrategy.resetDefault": "Reset to default",
 	"contextStrategy.allSettings": "All compaction settings",
 	"chatContext.title": "Chat history and system prompt",
 	"chatContext.history.all": "All turns",
@@ -2384,6 +2386,9 @@ export const en: Record<string, string> = {
 	"settings.capabilities.modelRolesDesc":
 		"Assign different models to planning, fast lookups, deep work, design, review, and advisor roles instead of using one model for everything.",
 	"settings.capabilities.configureModelRoles": "Configure model roles",
+	"settings.defaultModel.section": "Default model",
+	"settings.defaultModel.label": "Default model",
+	"settings.defaultModel.desc": "Model used for new sessions (`modelRoles.default` in config.yml).",
 	"settings.capabilities.advisor": "Second-model advisor",
 	"settings.capabilities.advisorDesc":
 		"Have an independent model review the primary agent's work each turn and return inline guidance or a blocking correction.",

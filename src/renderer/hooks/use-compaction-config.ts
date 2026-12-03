@@ -11,10 +11,17 @@ import { type LiveSettingsHandle, useLiveSettings } from "./use-live-settings";
 
 export type CompactionConfigHandle = LiveSettingsHandle<CompactionConfig>;
 
-/** Live compaction settings for the focused task. */
+const RUNTIME_SCOPE_OPTIONS = { scope: "runtime" as const };
+
+/** Live compaction settings for the focused task (composer edits apply per-session). */
 export function useCompactionConfig(): CompactionConfigHandle {
 	const t = useT();
-	return useLiveSettings(CONTEXT_SETTING_PATH_LIST, parseCompactionConfig, t("contextStrategy.saveFailed"));
+	return useLiveSettings(
+		CONTEXT_SETTING_PATH_LIST,
+		parseCompactionConfig,
+		t("contextStrategy.saveFailed"),
+		RUNTIME_SCOPE_OPTIONS,
+	);
 }
 
 /**

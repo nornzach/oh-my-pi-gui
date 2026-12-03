@@ -947,7 +947,9 @@ export const ru: Record<string, string> = {
 	"contextStrategy.promotion": "При переполнении переключаться на более крупную модель",
 	"contextStrategy.promotionHint":
 		"Требуется набор более крупных родственных моделей в качестве contextPromotionTarget в models.yml.",
-	"contextStrategy.scope": "Сохранено в глобальных настройках.",
+	"contextStrategy.scope": "Действует только в этой сессии.",
+	"contextStrategy.sessionOverridden": "Переопределение сессии",
+	"contextStrategy.resetDefault": "Сбросить по умолчанию",
 	"contextStrategy.allSettings": "Все параметры сжатия",
 	"chatContext.title": "История и системный промпт Chat",
 	"chatContext.history.all": "Все ходы",
@@ -2328,6 +2330,9 @@ export const ru: Record<string, string> = {
 	"settings.capabilities.modelRolesDesc":
 		"Назначай разные модели для планирования, быстрых поисков, сложной работы, дизайна, проверки и роли советника вместо использования одной модели для всего.",
 	"settings.capabilities.configureModelRoles": "Настроить роли моделей",
+	"settings.defaultModel.section": "Модель по умолчанию",
+	"settings.defaultModel.label": "Модель по умолчанию",
+	"settings.defaultModel.desc": "Модель для новых сессий (modelRoles.default в config.yml).",
 	"settings.capabilities.advisor": "Советник на второй модели",
 	"settings.capabilities.advisorDesc":
 		"Поручи независимой модели проверять работу основного агента после каждого хода и возвращать встроенные рекомендации или блокирующую правку.",

@@ -34,7 +34,11 @@ const SEARCH_CACHE_BYTES = 64 * 1024 * 1024;
 /** Files read concurrently during a content search (bounds FD pressure). */
 const SEARCH_BATCH = 16;
 
-const EVAL_STATE_CONTEXT_TYPE = "eval_state_context";
+/**
+ * Core writes `eval-state-context` (packages/coding-agent/src/eval/state.ts);
+ * keep the legacy underscored spelling too so older fixtures remain ignored.
+ */
+const EVAL_STATE_CONTEXT_TYPES = new Set(["eval-state-context", "eval_state_context"]);
 
 /**
  * Mirrors Core's `CONVERSATION_ENTRY_TYPES` (session-listing.ts): entries that
@@ -47,6 +51,10 @@ const CONVERSATION_ENTRY_TYPES: Record<string, true> = {
 	reset_boundary: true,
 };
 
+function isEvalStateContextType(value: unknown): boolean {
+	return typeof value === "string" && EVAL_STATE_CONTEXT_TYPES.has(value);
+}
+
 function movesConversation(entry: Record<string, unknown>): boolean {
 	if (typeof entry.type !== "string" || !Object.hasOwn(CONVERSATION_ENTRY_TYPES, entry.type)) return false;
 	const customType =
@@ -55,11 +63,11 @@ function movesConversation(entry: Record<string, unknown>): boolean {
 			: typeof entry.message === "object" && entry.message !== null && "customType" in entry.message
 				? (entry.message as { customType?: unknown }).customType
 				: undefined;
-	return customType !== EVAL_STATE_CONTEXT_TYPE;
+	return !isEvalStateContextType(customType);
 }
 
 function isBookkeepingStatusEntry(entry: Record<string, unknown>): boolean {
-	return entry.type === "custom" || (entry.type === "custom_message" && entry.customType === EVAL_STATE_CONTEXT_TYPE);
+	return entry.type === "custom" || (entry.type === "custom_message" && isEvalStateContextType(entry.customType));
 }
 
 function parseTimestampMs(value: unknown): number | null {
@@ -391,9 +399,10 @@ export class SessionIndex {
 			const titleBuf = headBuf.subarray(0, Math.min(TITLE_SLOT_BYTES, headBuf.length));
 			const title = this.#parseTitleSlot(titleBuf);
 
-			// Read header line (second line, after first newline)
-			const headerStart = headBuf.indexOf(0x0a);
-			let header: {
+			// Read header line (second line after the title slot, or first line when no title slot exists)
+			const firstNewline = headBuf.indexOf(0x0a);
+			interface ParsedSessionHeader {
+				type?: string;
 				id?: string;
 				title?: string;
 				timestamp?: string;
@@ -401,22 +410,38 @@ export class SessionIndex {
 				parentSession?: string;
 				continuationOf?: string;
 				kind?: "chat";
-			} | null = null;
+			}
+			let header: ParsedSessionHeader | null = null;
 
-			if (headerStart !== -1) {
+			const firstLineText = headBuf
+				.subarray(0, firstNewline === -1 ? headBuf.length : firstNewline)
+				.toString("utf-8")
+				.trimEnd();
+			if (firstLineText.startsWith("{")) {
+				try {
+					const firstParsed = JSON.parse(firstLineText) as ParsedSessionHeader;
+					if (firstParsed?.type === "session") {
+						header = firstParsed;
+					}
+				} catch {
+					// First line may be truncated or non-session; fall through to line 2.
+				}
+			}
+
+			if (!header && firstNewline !== -1) {
 				// The header is the second line. It usually fits in the head already read;
 				// a longer one (imported sessions carry kilobytes of metadata) is read on
 				// until its newline. Cutting it at a fixed 4KB lost the session's folder,
 				// and the sidebar filed it under a group with no name.
-				let headerEnd = headBuf.indexOf(0x0a, headerStart + 1);
+				let headerEnd = headBuf.indexOf(0x0a, firstNewline + 1);
 				let headerBytes = headBuf;
 				if (headerEnd === -1 && size > headBuf.length) {
 					headerBytes = Buffer.alloc(Math.min(MAX_HEADER_BYTES, size));
 					await fh.read(headerBytes, 0, headerBytes.length, 0);
-					headerEnd = headerBytes.indexOf(0x0a, headerStart + 1);
+					headerEnd = headerBytes.indexOf(0x0a, firstNewline + 1);
 				}
 				const headerLine = headerBytes
-					.subarray(headerStart + 1, headerEnd === -1 ? headerBytes.length : headerEnd)
+					.subarray(firstNewline + 1, headerEnd === -1 ? headerBytes.length : headerEnd)
 					.toString("utf-8");
 				try {
 					header = JSON.parse(headerLine);
@@ -450,7 +475,12 @@ export class SessionIndex {
 			const firstMessage = this.#parseFirstMessage(headText);
 
 			const id = header?.id ?? filePath.split("/").pop()?.replace(".jsonl", "") ?? "unknown";
-			const modifiedMs = lastActivityMs ?? fileStat.mtimeMs;
+			// Mirror Core's session-listing.ts: when no conversation entry carries a
+			// timestamp (e.g. an untouched fork or bookkeeping-only tail), fall back
+			// to the session header's creation time rather than file mtime so opening
+			// or closing the session never bumps it to "now".
+			const headerTimestampMs = parseTimestampMs(header?.timestamp);
+			const modifiedMs = lastActivityMs ?? headerTimestampMs ?? fileStat.birthtimeMs ?? fileStat.mtimeMs;
 
 			const info: SessionInfo = {
 				path: filePath,

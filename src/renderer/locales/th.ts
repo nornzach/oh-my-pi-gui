@@ -931,7 +931,9 @@ export const th: Record<string, string> = {
 	"contextStrategy.autoCompact": "ย่อบริบทอัตโนมัติ",
 	"contextStrategy.promotion": "สลับไปใช้โมเดลที่ใหญ่กว่าเมื่อบริบทล้น",
 	"contextStrategy.promotionHint": "ต้องตั้งโมเดลที่ใหญ่กว่าเป็น contextPromotionTarget ใน models.yml",
-	"contextStrategy.scope": "บันทึกไว้ในการตั้งค่าส่วนกลางของคุณ",
+	"contextStrategy.scope": "มีผลเฉพาะเซสชันนี้เท่านั้น",
+	"contextStrategy.sessionOverridden": "กำหนดเฉพาะเซสชันนี้",
+	"contextStrategy.resetDefault": "รีเซ็ตเป็นค่าเริ่มต้น",
 	"contextStrategy.allSettings": "การตั้งค่าการย่อบริบททั้งหมด",
 	"chatContext.title": "ประวัติ Chat และพรอมต์ระบบ",
 	"chatContext.history.all": "ทุกรอบ",
@@ -2329,6 +2331,9 @@ export const th: Record<string, string> = {
 	"settings.capabilities.modelRolesDesc":
 		"กำหนดโมเดลต่างกันให้บทบาทวางแผน ค้นหาเร็ว งานลึก ออกแบบ ตรวจงาน และที่ปรึกษา แทนที่จะใช้โมเดลเดียวกับทุกงาน",
 	"settings.capabilities.configureModelRoles": "ตั้งค่าบทบาทโมเดล",
+	"settings.defaultModel.section": "โมเดลเริ่มต้น",
+	"settings.defaultModel.label": "โมเดลเริ่มต้น",
+	"settings.defaultModel.desc": "โมเดลที่ใช้สำหรับเซสชันใหม่ (modelRoles.default ใน config.yml)",
 	"settings.capabilities.advisor": "ที่ปรึกษาจากโมเดลตัวที่สอง",
 	"settings.capabilities.advisorDesc":
 		"ให้โมเดลอิสระตรวจงานของ agent หลักในทุกเทิร์น แล้วส่งกลับคำแนะนำแทรกในบทสนทนา หรือคำแก้ที่บล็อกไม่ให้เดินหน้าต่อ",

@@ -72,7 +72,9 @@ function findGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): Avai
 		command => command.name.toLowerCase() === name || command.aliases?.some(alias => alias.toLowerCase() === name),
 	);
 	if (
-		(GUI_CONFIRMATION_COMMANDS.has(name) || message.trim().toLowerCase() === "/rename") &&
+		(GUI_CONFIRMATION_COMMANDS.has(name) ||
+			message.trim().toLowerCase() === "/rename" ||
+			message.trim().toLowerCase() === "/models") &&
 		(!command || command.source === "builtin")
 	) {
 		return command ?? { name, source: "builtin", description: name, textModeExecutable: false };
@@ -90,11 +92,12 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 	const match = /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i.exec(message.trim());
 	const name = match?.[1]?.toLowerCase() ?? wireCommand.name.toLowerCase();
 	const args = match?.[2]?.trim() || undefined;
-	const item = buildCurrentCommandMenu(commands).find(
-		candidate =>
-			candidate.name.toLowerCase() === wireCommand.name.toLowerCase() ||
-			candidate.aliases?.some(alias => alias.toLowerCase() === name),
-	);
+	const menu = buildCurrentCommandMenu(commands);
+	const item =
+		menu.find(
+			candidate =>
+				candidate.name.toLowerCase() === name || candidate.aliases?.some(alias => alias.toLowerCase() === name),
+		) ?? menu.find(candidate => candidate.name.toLowerCase() === wireCommand.name.toLowerCase());
 	if (!item) {
 		toast({ variant: "warning", message: translate("unavailable.tuiOnly") });
 		return false;

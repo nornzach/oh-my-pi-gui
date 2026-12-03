@@ -24,10 +24,29 @@ Object.assign(globalThis as Record<string, unknown>, {
 
 /** The agent's live settings, as `get_settings` returns them. */
 let values: Record<string, unknown> = {};
+let runtimePaths = new Set<string>();
 const ok = (data?: unknown): RpcResponse => ({ type: "response", command: "x", success: true, data });
-const getSettings = vi.fn(async () => ok({ values }));
-const setSetting = vi.fn(async (path: string, value: unknown) => {
-	values = { ...values, [path]: value };
+const getSettings = vi.fn(async (paths?: string[]) => {
+	const provenance: Record<string, { layers: string[] }> = {};
+	for (const p of paths ?? Object.keys(values)) {
+		provenance[p] = { layers: runtimePaths.has(p) ? ["runtime"] : [] };
+	}
+	return ok({ values, provenance });
+});
+const setSetting = vi.fn(async (path: string, value: unknown, scope?: "global" | "runtime") => {
+	if (scope === "runtime") {
+		if (value === undefined) {
+			runtimePaths.delete(path);
+			const next = { ...values };
+			delete next[path];
+			values = next;
+		} else {
+			runtimePaths.add(path);
+			values = { ...values, [path]: value };
+		}
+	} else {
+		values = { ...values, [path]: value };
+	}
 	return ok();
 });
 const setAutoCompaction = vi.fn(async () => ok());
@@ -91,6 +110,7 @@ afterEach(async () => {
 	container?.remove();
 	for (const node of [...document.querySelectorAll("[role='dialog']")]) node.remove();
 	values = {};
+	runtimePaths = new Set<string>();
 	vi.clearAllMocks();
 	useModelStore.getState().reset();
 	useSessionStore.getState().reset();
@@ -138,21 +158,37 @@ describe("ContextStrategyBar", () => {
 		expect(getSettings).not.toHaveBeenCalled();
 	});
 
-	it("applies a strategy as the three settings that define it, and the row follows", async () => {
+	it("applies a strategy as per-session runtime overrides, and the row follows", async () => {
 		await mount(kimi);
 		await openPopover();
 
 		await act(async () => radio("Preserve detail")?.click());
 
 		expect(setSetting.mock.calls).toEqual([
-			["compaction.methodOrder", ["shake", "handoff", "soft"]],
-			["compaction.keepRecentTokens", 40_000],
-			["compaction.experimentalContextManagement", false],
+			["compaction.methodOrder", ["shake", "handoff", "soft"], "runtime"],
+			["compaction.keepRecentTokens", 40_000, "runtime"],
+			["compaction.experimentalContextManagement", false, "runtime"],
 		]);
 		expect(container.textContent).toContain("Preserve detail");
 		expect(container.textContent).toContain("Shake");
 		// The strategy matches the recommendation now: the nudge is gone.
 		expect(container.querySelector("[role='img']")).toBeNull();
+		// Session override badge and one-click reset button are visible.
+		expect(document.body.textContent).toContain("Session override");
+		expect(document.body.textContent).toContain("Reset to default");
+
+		setSetting.mockClear();
+		const resetBtn = [...document.querySelectorAll("button")].find(btn =>
+			btn.textContent?.includes("Reset to default"),
+		) as unknown as HTMLElement | undefined;
+		expect(resetBtn).toBeDefined();
+		await act(async () => resetBtn?.click());
+		expect(setSetting.mock.calls).toEqual([
+			["compaction.methodOrder", undefined, "runtime"],
+			["compaction.keepRecentTokens", undefined, "runtime"],
+			["compaction.experimentalContextManagement", undefined, "runtime"],
+		]);
+		expect(container.textContent).toContain("Balanced");
 	});
 
 	it("labels a setup that matches no strategy as custom instead of picking one", async () => {
@@ -166,13 +202,13 @@ describe("ContextStrategyBar", () => {
 		expect(setSetting).not.toHaveBeenCalled();
 	});
 
-	it("writes a threshold change on its own, without touching the strategy", async () => {
+	it("writes a threshold change on its own as a session override, without touching the strategy", async () => {
 		await mount(kimi);
 		await openPopover();
 
 		await act(async () => radio("80%")?.click());
 
-		expect(setSetting.mock.calls).toEqual([["compaction.thresholdPercent", 80]]);
+		expect(setSetting.mock.calls).toEqual([["compaction.thresholdPercent", 80, "runtime"]]);
 		// 80% of 262,144.
 		expect(container.textContent).toContain("at 209.7k");
 	});

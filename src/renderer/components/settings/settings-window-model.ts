@@ -136,6 +136,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: `${GUI_DISPLAY_LEGACY_PATHS[index]} display 显示 偏好`,
 	})),
 	{
+		id: "defaultModel",
+		tabId: "model" as const,
+		labelKey: "settings.defaultModel.label",
+		aliases: "defaultModel default model modelRoles.default 默认模型 模型 角色 модель по умолчанию โมเดลเริ่มต้น",
+	},
+	{
 		id: "collapseLargePastes",
 		labelKey: "settings.gui.collapseLargePastes",
 		aliases: "collapseLargePastes paste marker fold expand 粘贴 折叠 展开 вставка",

@@ -81,4 +81,12 @@ describe("slashCommandItems", () => {
 	it("leaves out commands that do nothing on a chat tab", () => {
 		expect(slashCommandItems(commands, "plan", "chat")).toEqual([]);
 	});
+
+	it("surfaces /models beside /model when Core advertises models as an alias (#101)", () => {
+		const withAlias: AvailableCommand[] = [
+			{ name: "model", aliases: ["models"], description: "Show current model selection", source: "builtin" },
+		];
+		expect(slashCommandItems(withAlias, "mod", "agent").map(item => item.label)).toEqual(["/model", "/models"]);
+		expect(slashCommandItems(withAlias, "models", "agent").map(item => item.label)).toEqual(["/model", "/models"]);
+	});
 });
