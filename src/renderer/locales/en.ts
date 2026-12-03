@@ -5338,6 +5338,9 @@ export const en: Record<string, string> = {
 	"bots.currentPairingCode": "Current Host Pairing Code (for other devices)",
 	"bots.copyPairingCode": "Copy code",
 	"bots.savedHostsTitle": "Saved Remote Hosts",
+	"bots.savedHostRepair": "Re-pair",
+	"bots.savedHostRepairHint":
+		"Saved credentials were upgraded from an older Keychain format. The host URL has been filled in below — enter the pairing code once to reconnect.",
 	"bots.remoteDeploy.syncAuth": "Sync local model credentials & models (~/.omp/agent)",
 	"bots.remoteDeploy.syncAuthHint":
 		"Mounts your local provider auth read-only into remote Bot containers so Chief can reply immediately.",

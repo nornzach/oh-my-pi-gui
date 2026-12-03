@@ -461,6 +461,11 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 															variant="secondary"
 															disabled={pairingBusy}
 															onClick={() => {
+																setRemoteUrl(item.baseUrl);
+																if (item.needsRepair) {
+																	setPairingError(t("bots.savedHostRepairHint"));
+																	return;
+																}
 																setPairingBusy(true);
 																setPairingError(null);
 																void connectSavedRemoteHost(item.id)
@@ -468,7 +473,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 																	.finally(() => setPairingBusy(false));
 															}}
 														>
-															{t("bots.connect")}
+															{item.needsRepair ? t("bots.savedHostRepair") : t("bots.connect")}
 														</Button>
 													)}
 													<button

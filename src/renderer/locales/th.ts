@@ -5247,6 +5247,8 @@ export const th: Record<string, string> = {
 	"bots.currentPairingCode": "รหัสจับคู่โฮสต์ปัจจุบัน (สำหรับอุปกรณ์อื่น)",
 	"bots.copyPairingCode": "คัดลอกรหัส",
 	"bots.savedHostsTitle": "โฮสต์ระยะไกลที่บันทึกไว้",
+	"bots.savedHostRepair": "จับคู่ใหม่",
+	"bots.savedHostRepairHint": "ข้อมูลรับรองเดิมมาจาก Keychain รุ่นเก่า ระบบกรอกที่อยู่โฮสต์ให้แล้ว กรุณาใส่รหัสจับคู่อีกครั้งเพื่อเชื่อมต่อ",
 	"bots.remoteDeploy.syncAuth": "ซิงก์การยืนยันตัวตนและโมเดลจากเครื่องนี้ (~/.omp/agent)",
 	"bots.remoteDeploy.syncAuthHint": "เมานต์ไฟล์ auth แบบอ่านอย่างเดียวในคอนเทนเนอร์เพื่อให้ Chief ตอบกลับได้ทันที",
 };

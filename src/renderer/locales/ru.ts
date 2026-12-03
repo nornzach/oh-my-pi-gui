@@ -5177,6 +5177,9 @@ export const ru: Record<string, string> = {
 	"bots.currentPairingCode": "Код сопряжения хоста (для других устройств)",
 	"bots.copyPairingCode": "Копировать код",
 	"bots.savedHostsTitle": "Сохранённые удалённые хосты",
+	"bots.savedHostRepair": "Переподключить",
+	"bots.savedHostRepairHint":
+		"Старые учётные данные из Keychain требуют однократного повторного сопряжения. Адрес уже подставлен ниже — введите код сопряжения.",
 	"bots.remoteDeploy.syncAuth": "Синхронизировать локальные ключи и модели (~/.omp/agent)",
 	"bots.remoteDeploy.syncAuthHint":
 		"Монтирует файл auth только для чтения в контейнеры ботов, чтобы Chief мог отвечать сразу.",

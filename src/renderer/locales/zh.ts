@@ -5226,6 +5226,9 @@ export const zh: Record<string, string> = {
 	"bots.currentPairingCode": "当前主机配对码（供其他设备接入）",
 	"bots.copyPairingCode": "复制配对码",
 	"bots.savedHostsTitle": "已保存的远程主机",
+	"bots.savedHostRepair": "重新配对",
+	"bots.savedHostRepairHint":
+		"该主机使用的是旧版钥匙串加密凭证，已为你自动填入地址，请输入配对码重新配对一次即可（之后免密直连）。",
 	"bots.remoteDeploy.syncAuth": "同步本机模型认证与自定义模型（~/.omp/agent）",
 	"bots.remoteDeploy.syncAuthHint": "以只读方式挂载到远端 Bot 容器，让远程 Chief 主调度开箱即可调用模型回复。",
 };

@@ -55,7 +55,7 @@ function defaultHostName(baseUrl: string, sshHost?: string | null): string {
 	}
 }
 
-function toPublicSavedHost(entry: StoredSavedRemoteHost): SavedRemoteHost {
+function toPublicSavedHost(entry: StoredSavedRemoteHost, needsRepair = false): SavedRemoteHost {
 	return {
 		id: entry.id,
 		name: entry.name,
@@ -66,6 +66,7 @@ function toPublicSavedHost(entry: StoredSavedRemoteHost): SavedRemoteHost {
 		sshUser: entry.sshUser ?? null,
 		exposureMode: entry.exposureMode ?? null,
 		lastConnectedAt: entry.lastConnectedAt,
+		...(needsRepair ? { needsRepair: true } : {}),
 	};
 }
 
@@ -95,6 +96,16 @@ export class BotHostCredentialStore {
 		if (!this.#encryption.isEncryptionAvailable()) return false;
 		if (this.#platform === "linux" && this.#encryption.getSelectedStorageBackend?.() === "basic_text") return false;
 		return true;
+	}
+
+	#canDecryptToken(encryptedToken: string): boolean {
+		if (!this.#canEncrypt()) return false;
+		try {
+			const token = this.#encryption.decryptString(Buffer.from(encryptedToken, "base64"));
+			return Boolean(token);
+		} catch {
+			return false;
+		}
 	}
 
 	#readSavedRaw(): StoredSavedRemoteHost[] {
@@ -166,10 +177,12 @@ export class BotHostCredentialStore {
 					lastConnectedAt: Date.now(),
 				};
 				this.#store.set("savedHosts", [migrated]);
-				return [toPublicSavedHost(migrated)];
+				return [toPublicSavedHost(migrated, !this.#canDecryptToken(migrated.encryptedToken))];
 			}
 		}
-		return [...saved].sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).map(toPublicSavedHost);
+		return [...saved]
+			.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
+			.map(entry => toPublicSavedHost(entry, !this.#canDecryptToken(entry.encryptedToken)));
 	}
 
 	selectSavedHost(id: string): (BotHostCredential & { host: SavedRemoteHost }) | null {
@@ -205,7 +218,9 @@ export class BotHostCredentialStore {
 		if (target && active && active.baseUrl.replace(/\/+$/, "") === target.baseUrl.replace(/\/+$/, "")) {
 			this.#store.delete("botHost");
 		}
-		return [...next].sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).map(toPublicSavedHost);
+		return [...next]
+			.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
+			.map(entry => toPublicSavedHost(entry, !this.#canDecryptToken(entry.encryptedToken)));
 	}
 
 	clear(): void {

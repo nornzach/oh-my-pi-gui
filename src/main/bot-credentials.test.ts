@@ -155,4 +155,35 @@ describe("BotHostCredentialStore", () => {
 		expect(remaining[0]?.name).toBe("Cloud VPS");
 		expect(current.store.read()).toBeNull();
 	});
+
+	it("marks legacy undecryptable credentials as needsRepair", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cred-legacy-"));
+		try {
+			const encryption = createFileBackedEncryption(path.join(tmpDir, ".bot-host.key"));
+			let active: StoredBotHostCredential | undefined = {
+				baseUrl: "http://100.90.162.47:8080",
+				encryptedToken: Buffer.from("v10-old-keychain-ciphertext").toString("base64"),
+			};
+			let saved: StoredSavedRemoteHost[] | undefined;
+			const storage: BotHostCredentialStorage = {
+				get: ((key: "botHost" | "savedHosts") =>
+					key === "botHost" ? active : saved) as BotHostCredentialStorage["get"],
+				set: ((key: "botHost" | "savedHosts", value: StoredBotHostCredential | StoredSavedRemoteHost[]) => {
+					if (key === "botHost") active = value as StoredBotHostCredential;
+					else saved = value as StoredSavedRemoteHost[];
+				}) as BotHostCredentialStorage["set"],
+				delete: (key: "botHost" | "savedHosts") => {
+					if (key === "botHost") active = undefined;
+					else saved = undefined;
+				},
+			};
+			const store = new BotHostCredentialStore(storage, encryption, "darwin");
+			const hosts = store.listSavedHosts();
+			expect(hosts).toHaveLength(1);
+			expect(hosts[0]?.needsRepair).toBe(true);
+			expect(store.selectSavedHost(hosts[0]!.id)).toBeNull();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

@@ -516,6 +516,8 @@ export interface SavedRemoteHost {
 	sshUser?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	lastConnectedAt: number;
+	/** True when stored credentials were encrypted by an older/unavailable backend and must be re-paired once. */
+	needsRepair?: boolean;
 }
 
 export type RemotePreflightStatus = "pass" | "warn" | "fail";
