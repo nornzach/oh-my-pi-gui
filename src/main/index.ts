@@ -60,6 +60,12 @@ protocol.registerSchemesAsPrivileged([
 // process leaves every window black — the marker relaunches without it.
 applyGpuFallbackIfNeeded();
 
+// Avoid macOS Keychain password prompts ("omp Safe Storage") on ad-hoc signed builds.
+// Bot Host credentials use a dedicated 0600 AES-256-GCM key file instead of Keychain.
+if (process.platform === "darwin") {
+	app.commandLine.appendSwitch("use-mock-keychain");
+}
+
 // Single instance lock
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {

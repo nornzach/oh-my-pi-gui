@@ -84,7 +84,7 @@ import type { RpcCommand, RpcSessionState } from "../shared/rpc-types";
 import { isSessionOutputPath } from "../shared/session-output";
 import { requestQuit } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
-import { BotHostCredentialStore, type CredentialSchema } from "./bot-credentials";
+import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
 import type { ConversationIndex } from "./conversation-index";
 import { type CustomThemesWatcher, deleteCustomTheme, readCustomThemes, saveCustomTheme } from "./custom-themes";
@@ -475,9 +475,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	const { sidecarPool, sessionIndex, statsClient, logWatcher, memoryWatcher, customThemesWatcher, windowManager } =
 		deps;
 	const prefsStore = new Store<PrefsSchema>({ name: "prefs" });
+	const botHostEncryption =
+		process.platform === "darwin"
+			? createFileBackedEncryption(path.join(app.getPath("userData"), ".bot-host.key"))
+			: safeStorage;
 	const botHostCredentials = new BotHostCredentialStore(
 		new Store<CredentialSchema>({ name: "bot-host-credentials" }),
-		safeStorage,
+		botHostEncryption,
 	);
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, () => botHostCredentials.read());
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, (_event, credential: unknown) => {

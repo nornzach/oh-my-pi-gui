@@ -1,8 +1,12 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
 	type BotHostCredentialStorage,
 	BotHostCredentialStore,
 	type BotHostEncryption,
+	createFileBackedEncryption,
 	type StoredBotHostCredential,
 } from "./bot-credentials";
 
@@ -88,5 +92,27 @@ describe("BotHostCredentialStore", () => {
 
 		expect(current.store.read()).toBeNull();
 		expect(decryptString).toHaveBeenCalledTimes(1);
+	});
+
+	it("encrypts and decrypts via file-backed AES-256-GCM without OS Keychain prompts", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cred-test-"));
+		try {
+			const keyPath = path.join(tmpDir, ".bot-host.key");
+			const enc = createFileBackedEncryption(keyPath);
+			const cipher = enc.encryptString("super-secret-bot-token");
+			expect(cipher.toString("utf8")).not.toContain("super-secret-bot-token");
+			expect(enc.decryptString(cipher)).toBe("super-secret-bot-token");
+
+			// Reloading from the same key file on restart still decrypts cleanly.
+			const enc2 = createFileBackedEncryption(keyPath);
+			expect(enc2.decryptString(cipher)).toBe("super-secret-bot-token");
+
+			// Tampering with ciphertext fails GCM authentication cleanly.
+			const tampered = Buffer.from(cipher);
+			tampered[tampered.length - 1] ^= 0xff;
+			expect(() => enc2.decryptString(tampered)).toThrow();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });
