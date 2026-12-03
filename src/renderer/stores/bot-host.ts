@@ -101,6 +101,7 @@ export interface ComputerFilesState {
 interface BotHostState {
 	hostMode: BotHostMode;
 	connection: BotHostConnection | null;
+	activePairingCode: string | null;
 	connectionState: ConnectionState;
 	connected: boolean;
 	connecting: boolean;
@@ -561,6 +562,7 @@ function applyBootstrapSnapshot(
 				: state.groupMessages,
 		computers: data.computers ? { ...state.computers, ...data.computers } : state.computers,
 		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
+		...(typeof data.pairingCode === "string" && data.pairingCode ? { activePairingCode: data.pairingCode } : {}),
 		activeBotId: nextActiveBotId,
 		activeTarget: nextActiveTarget,
 	};
@@ -1136,6 +1138,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	return {
 		hostMode: defaultHostMode(),
 		connection: null,
+		activePairingCode: null,
 		connectionState: "disconnected",
 		connected: false,
 		connecting: false,
@@ -1334,6 +1337,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				set({
 					hostMode: mode,
 					connection,
+					activePairingCode: pairingCode.trim() || null,
 					connecting: false,
 					connected: true,
 					connectionState: "connected",
@@ -1366,6 +1370,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			void clearSecureConnection();
 			set({
 				connection: null,
+				activePairingCode: null,
 				connectionState: "disconnected",
 				connected: false,
 				connecting: false,

@@ -5243,4 +5243,7 @@ export const th: Record<string, string> = {
 	"bots.container.statsCpu": "CPU",
 	"bots.container.statsMem": "หน่วยความจำ",
 	"bots.container.statsPids": "PIDs",
+	"bots.remotePaired": "จับคู่และเชื่อมต่อแล้ว",
+	"bots.currentPairingCode": "รหัสจับคู่โฮสต์ปัจจุบัน (สำหรับอุปกรณ์อื่น)",
+	"bots.copyPairingCode": "คัดลอกรหัส",
 };

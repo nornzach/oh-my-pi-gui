@@ -2,6 +2,7 @@ import {
 	Check,
 	Cloud,
 	Container,
+	Copy,
 	Cpu,
 	Eye,
 	Maximize2,
@@ -63,6 +64,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connection = useBotHostStore(s => s.connection);
+	const activePairingCode = useBotHostStore(s => s.activePairingCode);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
 	const dockerStarting = useBotHostStore(s => s.dockerStarting);
@@ -89,6 +91,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const [pairingCode, setPairingCode] = useState("");
 	const [pairingError, setPairingError] = useState<string | null>(null);
 	const [pairingBusy, setPairingBusy] = useState(false);
+	const [copiedPairingCode, setCopiedPairingCode] = useState(false);
 	const [deployModalOpen, setDeployModalOpen] = useState(false);
 
 	// Active bot draft state
@@ -409,6 +412,50 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 								{t("bots.remoteDeploy.openWizard")}
 							</Button>
 						</div>
+
+						{connection && connectionState === "connected" && (
+							<div className="omp-bot-surface-subtle flex flex-col gap-2 p-2.5">
+								<div className="flex items-center justify-between gap-2 text-omp-xs">
+									<span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-(--omp-text)">
+										<span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-(--omp-success)" />
+										<span className="truncate">{t("bots.remotePaired")}</span>
+									</span>
+									<span className="truncate font-mono text-omp-xxs text-(--omp-muted)">
+										{connection.baseUrl}
+									</span>
+								</div>
+								{activePairingCode && (
+									<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-1.5">
+										<div className="min-w-0">
+											<div className="text-omp-xxs text-(--omp-muted)">{t("bots.currentPairingCode")}</div>
+											<div className="font-mono text-omp-sm font-semibold tracking-widest text-(--omp-text)">
+												{activePairingCode}
+											</div>
+										</div>
+										<Button
+											type="button"
+											size="sm"
+											variant="ghost"
+											onClick={() => {
+												if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+													void navigator.clipboard.writeText(activePairingCode).then(() => {
+														setCopiedPairingCode(true);
+														setTimeout(() => setCopiedPairingCode(false), 1800);
+													});
+												}
+											}}
+										>
+											{copiedPairingCode ? (
+												<Check size={12} className="mr-1 text-(--omp-success)" />
+											) : (
+												<Copy size={12} className="mr-1" />
+											)}
+											{copiedPairingCode ? t("bots.remoteDeploy.copied") : t("bots.copyPairingCode")}
+										</Button>
+									</div>
+								)}
+							</div>
+						)}
 
 						<form className="flex flex-col gap-2" onSubmit={event => void handleRemoteConnect(event)}>
 							<label className="flex flex-col gap-1 text-omp-xxs">

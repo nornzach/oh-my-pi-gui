@@ -406,6 +406,7 @@ run_preflight() {
   local port_num="${BIND_ADDR##*:}"
   port_num="${port_num:-8080}"
   local existing_omp="0"
+  local legacy_conflict=""
   if [ "$docker_ok" = "1" ]; then
     local omp_containers=""
     omp_containers="$(docker ps -a --filter 'name=omp-bot-host-host' --format '{{.Names}}' 2>/dev/null || true)"
@@ -413,9 +414,13 @@ run_preflight() {
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
     fi
+    legacy_conflict="$(docker ps -a --filter 'network=omp-bot' --format '{{.Names}}' 2>/dev/null | grep -E '^bot-host-(supervisor|host|cloudflared)' | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)"
   fi
 
-  if [ "$existing_omp" = "1" ]; then
+  if [ -n "$legacy_conflict" ]; then
+    add_check "port" "warn" "Port & Existing Stack" \
+      "Legacy conflicting containers detected on omp-bot network (${legacy_conflict}) — deploy will stop and remove them to prevent Supervisor 401 conflicts."
+  elif [ "$existing_omp" = "1" ]; then
     add_check "port" "pass" "Port & Existing Stack" \
       "Existing omp Bot Host stack detected (port ${port_num}) — deploy will update in place and refresh pairing."
   else
@@ -632,7 +637,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
-    networks: [omp-bot]
+    networks:
+      omp-bot:
+        aliases:
+          - omp-bot-host-supervisor
 
   host:
     image: \${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
@@ -640,7 +648,7 @@ services:
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: host
-      OMP_BOT_SUPERVISOR_URL: http://supervisor:7800
+      OMP_BOT_SUPERVISOR_URL: http://omp-bot-host-supervisor:7800
       SUPERVISOR_TOKEN: \${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
       OMP_BOT_DB: /data/bot-host.db
       OMP_BOT_IMAGE: \${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
@@ -710,6 +718,13 @@ fi
 
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "[phase:starting-services] Starting Bot Host stack..."
+# Clean up legacy 'bot-host-*' containers sharing the omp-bot network so DNS aliases never conflict.
+LEGACY_CONTAINERS="$(docker ps -a --filter 'network=omp-bot' --format '{{.Names}}' 2>/dev/null | grep -E '^bot-host-(supervisor|host|cloudflared)' || true)"
+if [ -n "$LEGACY_CONTAINERS" ]; then
+  echo "[omp-bot-host] Removing legacy conflicting containers on omp-bot network..."
+  # shellcheck disable=SC2086
+  docker rm -f $LEGACY_CONTAINERS >/dev/null 2>&1 || true
+fi
 if [ -n "$TUNNEL_PROFILE" ]; then
   docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
 else

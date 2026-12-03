@@ -5222,4 +5222,7 @@ export const zh: Record<string, string> = {
 	"bots.container.statsCpu": "CPU",
 	"bots.container.statsMem": "内存",
 	"bots.container.statsPids": "进程数",
+	"bots.remotePaired": "已配对并连接",
+	"bots.currentPairingCode": "当前主机配对码（供其他设备接入）",
+	"bots.copyPairingCode": "复制配对码",
 };

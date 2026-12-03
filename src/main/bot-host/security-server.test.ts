@@ -366,8 +366,14 @@ describe("BotHostServer security boundaries", () => {
 
 		const bootstrap = await api(current, "/api/bootstrap");
 		expect(bootstrap.status).toBe(200);
-		const body = (await bootstrap.json()) as { computers?: Record<string, unknown> };
+		const body = (await bootstrap.json()) as { computers?: Record<string, unknown>; pairingCode?: string };
 		expect(body.computers).toBeDefined();
+		expect(body.pairingCode).toBe(current.host.pairing.code);
+
+		const pairing = await api(current, "/api/pairing");
+		expect(pairing.status).toBe(200);
+		expect(await pairing.json()).toEqual({ pairingCode: current.host.pairing.code });
+		expect((await fetch(`${current.baseUrl}/api/pairing`)).status).toBe(401);
 	});
 
 	test("validates container profile/quotas and blocks VNC tickets on headless containers", async () => {

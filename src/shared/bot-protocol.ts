@@ -476,6 +476,7 @@ export interface BotBootstrapSnapshot {
 	delegations?: BotDelegation[];
 	computers?: Record<string, BotComputer>;
 	workspaceSettings?: BotWorkspaceSettings;
+	pairingCode?: string;
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";

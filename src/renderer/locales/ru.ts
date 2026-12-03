@@ -5173,4 +5173,7 @@ export const ru: Record<string, string> = {
 	"bots.container.statsCpu": "CPU",
 	"bots.container.statsMem": "Память",
 	"bots.container.statsPids": "PIDs",
+	"bots.remotePaired": "Подключено и сопряжено",
+	"bots.currentPairingCode": "Код сопряжения хоста (для других устройств)",
+	"bots.copyPairingCode": "Копировать код",
 };

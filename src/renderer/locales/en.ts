@@ -5334,4 +5334,7 @@ export const en: Record<string, string> = {
 	"bots.container.statsCpu": "CPU",
 	"bots.container.statsMem": "Memory",
 	"bots.container.statsPids": "PIDs",
+	"bots.remotePaired": "Paired & Connected",
+	"bots.currentPairingCode": "Current Host Pairing Code (for other devices)",
+	"bots.copyPairingCode": "Copy code",
 };

@@ -14,7 +14,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
-    networks: [omp-bot]
+    networks:
+      omp-bot:
+        aliases:
+          - omp-bot-host-supervisor
 
   host:
     image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
@@ -22,7 +25,7 @@ services:
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: host
-      OMP_BOT_SUPERVISOR_URL: http://supervisor:7800
+      OMP_BOT_SUPERVISOR_URL: http://omp-bot-host-supervisor:7800
       SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
       OMP_BOT_DB: /data/bot-host.db
       OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}

@@ -604,6 +604,9 @@ export class BotHostServer {
 				setTimeout(() => this.#eventTickets.delete(ticket), 30_000).unref();
 				return json({ ticket });
 			}
+			if (route.length === 1 && route[0] === "pairing" && request.method === "GET") {
+				return json({ pairingCode: this.#code });
+			}
 			if (route.length === 1 && route[0] === "bootstrap" && request.method === "GET") {
 				const bots = this.#store.listBots();
 				const computers: Record<string, BotComputer> = {};
@@ -623,6 +626,7 @@ export class BotHostServer {
 					delegations: this.#store.listDelegations(),
 					computers,
 					workspaceSettings: this.#store.getWorkspaceSettings(),
+					pairingCode: this.#code,
 				});
 			}
 			if (route.length === 1 && route[0] === "workspace-settings") {
