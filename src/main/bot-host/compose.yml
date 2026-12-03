@@ -49,7 +49,7 @@ services:
     profiles: ["tunnel-named"]
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
-      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:?CLOUDFLARED_TUNNEL_TOKEN must be set}
+      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
     restart: unless-stopped
     networks: [omp-bot]

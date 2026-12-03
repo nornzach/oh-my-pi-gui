@@ -18,6 +18,7 @@ import {
 	shell,
 } from "electron";
 import Store from "electron-store";
+import type { BotAttachment } from "../shared/bot-protocol";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
 import type {
@@ -150,6 +151,7 @@ export interface IpcDeps {
 	localBots?: LocalBotRuntime | null;
 	localDocker?: LocalDockerManager | null;
 	remoteDeployer?: SshBotDeployer | null;
+	ensurePrivateProxyBypass?: () => Promise<void>;
 }
 
 /**
@@ -504,8 +506,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		requireLocalBots().updateBot(botId, patch),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, (_event, botId: string) => requireLocalBots().deleteBot(botId));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, (_event, botId: string, content: string) =>
-		requireLocalBots().sendMessage(botId, content),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
+		(_event, botId: string, content: string, attachments?: BotAttachment[]) =>
+			requireLocalBots().sendMessage(botId, content, attachments),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, (_event, botId: string) =>
 		requireLocalBots().listMessages(botId),
@@ -525,6 +529,12 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, (_event, proposalId: string, approved: boolean) =>
 		requireLocalBots().resolveRoutineProposal(proposalId, approved),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, (_event, proposalId: string) =>
+		requireLocalBots().undoRoutineProposal(proposalId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, (_event, patch) =>
+		requireLocalBots().updateWorkspaceSettings(patch),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, (_event, runId: string) => requireLocalBots().cancelRun(runId));
 	ipcMain.handle(
@@ -553,11 +563,21 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, (_event, groupId: string) =>
 		requireLocalBots().deleteGroup(groupId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, (_event, groupId: string, content: string) =>
-		requireLocalBots().sendGroupMessage(groupId, content),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE,
+		(_event, groupId: string, content: string, attachments?: BotAttachment[]) =>
+			requireLocalBots().sendGroupMessage(groupId, content, attachments),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, (_event, groupId: string) =>
 		requireLocalBots().listGroupMessages(groupId),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
+		(_event, query?: string, options?: { refresh?: boolean; botId?: string }) =>
+			requireLocalBots().searchConnectors(query, options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, (_event, input) =>
+		requireLocalBots().runConnectorAction(input),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, () =>
 		deps.localDocker
@@ -580,9 +600,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
 		return deps.localDocker.stop();
 	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, (_event, request) => {
+	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, async (_event, request) => {
 		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
-		return deps.remoteDeployer.deploy(request);
+		const result = await deps.remoteDeployer.deploy(request);
+		if (result.exposureMode === "direct") {
+			await deps.ensurePrivateProxyBypass?.();
+		}
+		return result;
 	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL, () => {
 		deps.remoteDeployer?.cancel();

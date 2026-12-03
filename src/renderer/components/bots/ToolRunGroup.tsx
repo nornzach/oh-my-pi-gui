@@ -3,7 +3,6 @@ import {
 	CalendarClock,
 	Camera,
 	CheckCircle2,
-	ChevronDown,
 	ChevronRight,
 	Code2,
 	FileText,
@@ -20,6 +19,7 @@ import { useEffect, useState } from "react";
 import type { BotToolStep } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { Collapse } from "../common/Collapse";
 
 export function WorkingDots({ className }: { className?: string }) {
 	return (
@@ -162,13 +162,12 @@ export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupPro
 						{t("bots.toolStepsCount", { count: steps.length })}
 					</span>
 				)}
-				{expanded ? (
-					<ChevronDown size={13} className="shrink-0 text-(--omp-muted)" />
-				) : (
-					<ChevronRight size={13} className="shrink-0 text-(--omp-muted)" />
-				)}
+				<ChevronRight
+					size={13}
+					className={cx("omp-disclosure-chevron shrink-0 text-(--omp-muted)", expanded && "rotate-90")}
+				/>
 			</button>
-			{expanded && (
+			<Collapse open={expanded}>
 				<div className="divide-y divide-(--omp-border-muted) border-t border-(--omp-border-muted) px-3 py-1">
 					{steps.map(step => {
 						const duration = formatDurationMs(
@@ -211,7 +210,7 @@ export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupPro
 						);
 					})}
 				</div>
-			)}
+			</Collapse>
 		</div>
 	);
 }

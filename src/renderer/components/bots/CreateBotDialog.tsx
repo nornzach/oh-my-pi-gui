@@ -1,11 +1,13 @@
-import { Shield } from "lucide-react";
+import { Shield, Sparkles } from "lucide-react";
 import { type FormEvent, useMemo, useState } from "react";
+import { BOT_ROLE_PRESETS, isChineseLocale } from "../../../shared/bot-presets";
 import type { BotActMode, BotApprovalMode, BotComputerTakeover } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
-import { useT } from "../../lib/i18n";
+import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useModelStore } from "../../stores/model";
 import { Button, Input, Modal, TextArea } from "../common";
+import { SwitchTrack } from "../common/SwitchTrack";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
 
@@ -16,6 +18,8 @@ export interface CreateBotDialogProps {
 
 export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const t = useT();
+	const { lang } = useLang();
+	const isZh = isChineseLocale(lang);
 	const createBot = useBotHostStore(s => s.createBot);
 	const availableModels = useModelStore(s => s.availableModels);
 
@@ -26,7 +30,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [customModel, setCustomModel] = useState("");
 	const [avatarShape, setAvatarShape] = useState<string>(AVATAR_PRESETS[0]?.id ?? "oval");
 	const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLORS[0] ?? "#5B8DEF");
-	const [approvalMode, setApprovalMode] = useState<BotApprovalMode>("workspace-auto");
+	const [approvalMode, setApprovalMode] = useState<BotApprovalMode>("inherit");
 	const [actMode, setActMode] = useState<BotActMode>("auto");
 	const [computerEnabled, setComputerEnabled] = useState(false);
 	const [computerTakeover, setComputerTakeover] = useState<BotComputerTakeover>("fallback");
@@ -76,6 +80,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setInstructions("");
 			setModel("");
 			setCustomModel("");
+			setApprovalMode("inherit");
 			setActMode("auto");
 			setComputerEnabled(false);
 			setComputerTakeover("fallback");
@@ -106,6 +111,34 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							{name.trim() || t("bots.namePlaceholder")}
 						</div>
 						<div className="text-omp-xs text-[var(--omp-muted)]">{role.trim() || t("bots.rolePlaceholder")}</div>
+					</div>
+				</div>
+
+				{/* Quick OpenClaw-style Role Presets */}
+				<div className="flex flex-col gap-1.5">
+					<div className="flex items-center justify-between text-omp-xxs">
+						<span className="font-medium text-(--omp-text-secondary)">{t("bots.presets.label")}</span>
+						<span className="text-(--omp-dim)">{t("bots.presets.applyHint")}</span>
+					</div>
+					<div className="flex flex-wrap gap-1.5">
+						{BOT_ROLE_PRESETS.filter(preset => preset.id !== "chief").map(preset => (
+							<button
+								key={preset.id}
+								type="button"
+								title={isZh ? preset.tagline.zh : preset.tagline.en}
+								onClick={() => {
+									if (!name.trim()) setName(isZh ? preset.defaultName.zh : preset.defaultName.en);
+									setRole(isZh ? preset.defaultRole.zh : preset.defaultRole.en);
+									setInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
+									setAvatarShape(preset.avatarShape);
+									setAvatarColor(preset.avatarColor);
+								}}
+								className="inline-flex items-center gap-1 rounded-full border border-(--omp-border) px-2.5 py-1 text-omp-xxs font-medium text-(--omp-text-secondary) transition-colors hover:border-(--omp-accent) hover:bg-(--omp-accent-dim) hover:text-(--omp-accent)"
+							>
+								<Sparkles size={11} className="text-(--omp-accent)" />
+								<span>{isZh ? preset.label.zh : preset.label.en}</span>
+							</button>
+						))}
 					</div>
 				</div>
 
@@ -206,9 +239,10 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							onChange={event => setApprovalMode(event.target.value as BotApprovalMode)}
 							className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2.5 text-omp-xs text-[var(--omp-text)]"
 						>
-							<option value="workspace-auto">{t("bots.approvalMode.autoSafe")}</option>
-							<option value="ask">{t("bots.approvalMode.ask")}</option>
+							<option value="inherit">{t("bots.approvalMode.inherit")}</option>
+							<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
 							<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
+							<option value="ask">{t("bots.approvalMode.ask")}</option>
 						</select>
 					</label>
 				</div>
@@ -270,19 +304,9 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 								aria-checked={computerEnabled}
 								aria-label={t("bots.settings.computerEnabled")}
 								onClick={() => setComputerEnabled(prev => !prev)}
-								className={cx(
-									"relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
-									computerEnabled
-										? "border-(--omp-accent) bg-(--omp-accent)"
-										: "border-(--omp-border) bg-(--omp-input-bg)",
-								)}
+								className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 							>
-								<span
-									className={cx(
-										"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
-										computerEnabled ? "translate-x-4" : "translate-x-0.5",
-									)}
-								/>
+								<SwitchTrack on={computerEnabled} />
 							</button>
 						</div>
 
@@ -317,19 +341,9 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							aria-checked={crossInstance}
 							aria-label={t("bots.settings.crossInstance")}
 							onClick={() => setCrossInstance(prev => !prev)}
-							className={cx(
-								"relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
-								crossInstance
-									? "border-(--omp-accent) bg-(--omp-accent)"
-									: "border-(--omp-border) bg-(--omp-input-bg)",
-							)}
+							className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 						>
-							<span
-								className={cx(
-									"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
-									crossInstance ? "translate-x-4" : "translate-x-0.5",
-								)}
-							/>
+							<SwitchTrack on={crossInstance} />
 						</button>
 					</div>
 				</div>

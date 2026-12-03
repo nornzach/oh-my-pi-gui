@@ -27,6 +27,9 @@ export const LOCAL_NO_PROXY = [
 	"127.0.0.0/8",
 	"0.0.0.0/8",
 	"::1",
+	"100.64.0.0/10",
+	".ts.net",
+	".local",
 	"10.0.0.0/8",
 	"172.16.0.0/12",
 	"192.168.0.0/16",
@@ -35,6 +38,42 @@ export const LOCAL_NO_PROXY = [
 	"fc00::/7",
 	"metadata.google.internal",
 ].join(",");
+
+/**
+ * Chromium / Electron `proxyBypassRules` keeping local, LAN, and Tailscale
+ * CGNAT/MagicDNS hosts off system proxies (many desktop proxy tools omit
+ * `100.64.0.0/10` from macOS ExceptionsList, causing 503/timeouts to Tailscale
+ * Bot Hosts).
+ */
+export const ELECTRON_LOCAL_PROXY_BYPASS = [
+	"<local>",
+	"localhost",
+	"127.0.0.0/8",
+	"[::1]",
+	"100.64.0.0/10",
+	"*.ts.net",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.0.0/16",
+	"*.local",
+].join(",");
+
+/** Convert a Chromium `resolveProxy()` PAC string into Electron `setProxy` `proxyRules`, or null if DIRECT. */
+export function proxyRulesFromSystemPac(pac: string): string | null {
+	const rules: string[] = [];
+	for (const entry of pac.split(";")) {
+		const [rawKind, endpoint] = entry.trim().split(/\s+/, 2);
+		const kind = rawKind?.toUpperCase();
+		if (kind === "DIRECT") break;
+		if (!endpoint) continue;
+		if (kind === "PROXY") rules.push(`http://${endpoint}`);
+		else if (kind === "HTTPS") rules.push(`https://${endpoint}`);
+		else if (kind === "SOCKS5") rules.push(`socks5://${endpoint}`);
+		else if (kind === "SOCKS" || kind === "SOCKS4") rules.push(`socks4://${endpoint}`);
+	}
+	return rules.length > 0 ? rules.join(",") : null;
+}
 
 /** Combine bypass lists, keeping the user's own entries and dropping duplicates. */
 export function mergeNoProxy(...lists: (string | undefined)[]): string {

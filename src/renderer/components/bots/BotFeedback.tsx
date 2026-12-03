@@ -71,12 +71,12 @@ export function BotConnectionBadge() {
 				? t("bots.connection.connected")
 				: t("bots.connection.offline");
 	const tone = error
-		? "text-(--omp-error)"
+		? "border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-0.5 text-(--omp-error)"
 		: connecting
-			? "text-(--omp-warning)"
+			? "border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-0.5 text-(--omp-warning)"
 			: connected
-				? "text-(--omp-success)"
-				: "text-(--omp-muted)";
+				? "px-1.5 py-0.5 text-(--omp-muted)"
+				: "border border-(--omp-border-muted) px-2.5 py-0.5 text-(--omp-muted)";
 	const dot = error
 		? "bg-(--omp-error)"
 		: connecting
@@ -87,7 +87,7 @@ export function BotConnectionBadge() {
 	return (
 		<span
 			aria-label={label}
-			className={`ml-auto flex shrink-0 items-center gap-1.5 rounded-full border border-(--omp-border-muted) px-2.5 py-1 text-omp-xxs ${tone}`}
+			className={`ml-auto flex shrink-0 items-center gap-1.5 rounded-full text-omp-xxs ${tone}`}
 			title={error ?? label}
 		>
 			<span className={`size-1.5 rounded-full ${dot}`} />

@@ -13,8 +13,7 @@ export interface RemoteDeployModalProps {
 	onDeployed?: (hostUrl: string) => void;
 }
 
-const MANUAL_INSTALL_CMD =
-	"curl -fsSL https://raw.githubusercontent.com/nornzach/oh-my-pi-gui/main/scripts/install-bot-host.sh | bash -s -- --mode cloudflare-tunnel";
+const MANUAL_INSTALL_URL = "https://raw.githubusercontent.com/nornzach/oh-my-pi-gui/main/scripts/install-bot-host.sh";
 
 export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployModalProps) {
 	const t = useT();
@@ -72,8 +71,9 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 	};
 
 	const handleCopyManual = () => {
+		const cmd = `curl -fsSL ${MANUAL_INSTALL_URL} | bash -s -- --mode ${exposureMode}`;
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(MANUAL_INSTALL_CMD).then(() => {
+			void navigator.clipboard.writeText(cmd).then(() => {
 				setCopied(true);
 				setTimeout(() => setCopied(false), 1800);
 			});

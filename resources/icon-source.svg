@@ -1,27 +1,86 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
-  <!-- omp app icon: a deep-navy tile with a luminous π. The crossbar arches, the
-       left leg is straight and the right foot flicks outward, so the mark reads as
-       a pi and not as a letter. The in-app PiLogo uses the same geometry. -->
+  <!-- Orbital Core app icon (B-White ceramic monochrome): warm porcelain squircle
+       tile with a sculpted matte-obsidian central core, two precision open orbital
+       arcs, and two diagonally balanced satellite nodes. -->
   <defs>
-    <linearGradient id="tile" x1="512" y1="92" x2="512" y2="932" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#1d2a4f"/>
-      <stop offset="1" stop-color="#0b1122"/>
+    <!-- Warm porcelain ceramic base -->
+    <linearGradient id="ceramicBase" x1="220" y1="92" x2="820" y2="932" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fbfaf7"/>
+      <stop offset="0.52" stop-color="#f2f0ea"/>
+      <stop offset="1" stop-color="#e4e0d8"/>
     </linearGradient>
-    <linearGradient id="glyph" x1="300" y1="320" x2="720" y2="720" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#b4dcff"/>
-      <stop offset="1" stop-color="#5b8cff"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="512" cy="300" r="460" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#5b8cff" stop-opacity="0.28"/>
-      <stop offset="1" stop-color="#5b8cff" stop-opacity="0"/>
+    <!-- Soft overhead ceramic sheen -->
+    <radialGradient id="ceramicSheen" cx="420" cy="240" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#c9c4ba" stop-opacity="0.16"/>
     </radialGradient>
+    <!-- Subtle inner bevel stroke -->
+    <linearGradient id="bevelStroke" x1="512" y1="92" x2="512" y2="932" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="0.45" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#1a1a1a" stop-opacity="0.12"/>
+    </linearGradient>
+
+    <!-- Silky sculpted matte-obsidian central sphere -->
+    <radialGradient id="obsidianCore" cx="458" cy="436" r="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3c3e44"/>
+      <stop offset="0.22" stop-color="#2b2d32"/>
+      <stop offset="0.48" stop-color="#1b1c20"/>
+      <stop offset="0.76" stop-color="#101114"/>
+      <stop offset="0.94" stop-color="#0b0c0e"/>
+      <stop offset="1" stop-color="#17181c"/>
+    </radialGradient>
+    <!-- Dark graphite gradient for machined arcs -->
+    <linearGradient id="graphiteBar" x1="280" y1="240" x2="744" y2="784" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3c3e44"/>
+      <stop offset="0.48" stop-color="#26282d"/>
+      <stop offset="1" stop-color="#17181b"/>
+    </linearGradient>
+    <radialGradient id="satelliteNode" cx="38%" cy="32%" r="72%">
+      <stop offset="0" stop-color="#45484e"/>
+      <stop offset="0.5" stop-color="#25272b"/>
+      <stop offset="1" stop-color="#121316"/>
+    </radialGradient>
+
+    <!-- Diffused architectural shadows -->
+    <filter id="tileShadow" x="52" y="64" width="920" height="928" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.18"/>
+    </filter>
+    <filter id="coreShadow" x="310" y="320" width="404" height="428" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#0c0d10" flood-opacity="0.32"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0c0d10" flood-opacity="0.24"/>
+    </filter>
+    <filter id="orbitShadow" x="210" y="210" width="604" height="624" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="8" flood-color="#0c0d10" flood-opacity="0.2"/>
+    </filter>
   </defs>
-  <rect x="92" y="92" width="840" height="840" rx="190" fill="url(#tile)"/>
-  <rect x="92" y="92" width="840" height="840" rx="190" fill="url(#glow)"/>
-  <rect x="93" y="93" width="838" height="838" rx="189" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
-  <g stroke="url(#glyph)" stroke-width="80" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M292 352 Q512 316 732 352"/>
-    <path d="M420 346 V690"/>
-    <path d="M604 346 V610 C604 664 628 690 676 690"/>
+
+  <!-- Ceramic macOS squircle tile (exact 840x840 grid on 1024 canvas) -->
+  <g filter="url(#tileShadow)">
+    <rect x="92" y="92" width="840" height="840" rx="190" fill="url(#ceramicBase)"/>
+    <rect x="92" y="92" width="840" height="840" rx="190" fill="url(#ceramicSheen)"/>
+    <rect x="94" y="94" width="836" height="836" rx="188" stroke="url(#bevelStroke)" stroke-width="4"/>
+  </g>
+
+  <!-- Open orbital arcs & diagonally balanced satellite nodes -->
+  <g filter="url(#orbitShadow)">
+    <!-- Upper-left arc (159° → 291° on r=244) -->
+    <path d="M 284.2 599.4 A 244 244 0 0 1 599.4 284.2"
+          stroke="url(#graphiteBar)" stroke-width="34" stroke-linecap="round"/>
+    <!-- Lower-right arc (-21° → 111° on r=244) -->
+    <path d="M 739.8 424.6 A 244 244 0 0 1 424.6 739.8"
+          stroke="url(#graphiteBar)" stroke-width="34" stroke-linecap="round"/>
+
+    <!-- Top-right satellite node (-45° on r=244) -->
+    <circle cx="684.5" cy="339.5" r="29" fill="url(#satelliteNode)"/>
+    <!-- Bottom-left satellite node (135° on r=244) -->
+    <circle cx="339.5" cy="684.5" r="29" fill="url(#satelliteNode)"/>
+  </g>
+
+  <!-- Central sculpted matte-obsidian core -->
+  <g filter="url(#coreShadow)">
+    <circle cx="512" cy="512" r="146" fill="url(#obsidianCore)"/>
+    <circle cx="512" cy="512" r="145" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
   </g>
 </svg>

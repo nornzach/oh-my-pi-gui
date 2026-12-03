@@ -169,4 +169,42 @@ describe("SshBotDeployer", () => {
 		await expect(running).rejects.toThrow(/cancelled/i);
 		expect(hungChild.killed).toBe(true);
 	});
+
+	it("keeps Tailscale/direct SSH host address and never requires CLOUDFLARED_TUNNEL_TOKEN in compose templates", async () => {
+		const scriptPath = await makeInstallerScript();
+		const fakeChild = new FakeChildProcess();
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				queueMicrotask(() => {
+					fakeChild.stdout.write("OMP_BOT_HOST_URL=http://192.168.1.50:8080\n");
+					fakeChild.stdout.write("OMP_BOT_PAIRING_CODE=ZX98CV\n");
+					fakeChild.stdout.write("[phase:done] Ready\n");
+					fakeChild.stdout.end();
+					fakeChild.emit("close", 0, null);
+				});
+				return fakeChild as unknown as ChildProcess;
+			},
+		});
+
+		const result = await deployer.deploy({
+			host: "100.90.162.47",
+			username: "zach",
+			exposureMode: "direct",
+		});
+		expect(result).toEqual({
+			hostUrl: "http://100.90.162.47:8080",
+			pairingCode: "ZX98CV",
+			exposureMode: "direct",
+		});
+
+		const composePath = path.resolve(import.meta.dirname, "../bot-host/compose.yml");
+		const installerPath = path.resolve(import.meta.dirname, "../../../scripts/install-bot-host.sh");
+		const [composeYaml, installerSh] = await Promise.all([
+			fs.readFile(composePath, "utf8"),
+			fs.readFile(installerPath, "utf8"),
+		]);
+		expect(composeYaml).not.toContain("CLOUDFLARED_TUNNEL_TOKEN:?");
+		expect(installerSh).not.toContain("CLOUDFLARED_TUNNEL_TOKEN:?");
+	});
 });

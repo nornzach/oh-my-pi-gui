@@ -91,7 +91,7 @@ function InspectorTab({ label, description, icon: Icon, active, signal, onSelect
  * files it touched. Hidden by default; the bare toggle opens it on Overview,
  * while the activity peek, the transcript's "Review" link, a file link or /btw open their own tab.
  */
-export function PanelContainer() {
+export function PanelContainer({ closing = false }: { closing?: boolean } = {}) {
 	const t = useT();
 	const panelTab = useUiStore(s => s.panelTab);
 	const setPanelTab = useUiStore(s => s.setPanelTab);
@@ -161,10 +161,13 @@ export function PanelContainer() {
 	return (
 		<aside
 			aria-busy={!routeReady}
+			aria-hidden={closing || undefined}
 			data-inspector-left-edge={viewportWidth - panelWidth < 78 ? "" : undefined}
+			inert={closing || undefined}
 			className={cx(
 				"omp-inspector flex h-full flex-col border-l border-[var(--omp-border-muted)]",
 				overlay ? "absolute inset-y-0 right-0 z-30 shadow-[var(--omp-shadow-lg)]" : "relative shrink-0",
+				closing ? "omp-slide-out-right pointer-events-none" : "omp-slide-in-right",
 				!routeReady && "pointer-events-none",
 			)}
 			style={{ width: panelWidth }}
@@ -211,7 +214,7 @@ export function PanelContainer() {
 					<X size={16} />
 				</button>
 			</div>
-			<div className="min-h-0 flex-1 overflow-hidden">
+			<div key={visiblePanelTab} className="omp-surface-enter min-h-0 flex-1 overflow-hidden">
 				<PanelErrorBoundary key={`${activeTabId ?? "no-tab"}:${visiblePanelTab}`}>
 					{visiblePanelTab === "overview" && <OverviewPanel />}
 					{visiblePanelTab === "activity" && <WorkspaceDock />}

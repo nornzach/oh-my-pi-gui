@@ -1237,8 +1237,9 @@ export function SettingsWindow() {
 							)}
 						>
 							<div
+								key={searchGroups === null ? tab : "__search__"}
 								className={cx(
-									"settings-content",
+									"settings-content omp-surface-enter",
 									// Forms keep a reading measure so a switch stays beside its label;
 									// management pages (lists with detail panes) use the full column.
 									!wideTab && "settings-form-measure",

@@ -134,28 +134,12 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		username,
 		identityFile,
 		exposureMode,
-		tunnelToken,
+		tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken : null,
 		publicUrl,
 		remoteDir,
 		controlImage,
 		desktopImage,
 	};
-}
-
-function isPrivateOrLoopbackHostUrl(rawUrl: string): boolean {
-	try {
-		const host = new URL(rawUrl).hostname;
-		return (
-			host === "localhost" ||
-			host === "127.0.0.1" ||
-			host === "::1" ||
-			/^10\./.test(host) ||
-			/^192\.168\./.test(host) ||
-			/^172\.(?:1[6-9]|2\d|3[01])\./.test(host)
-		);
-	} catch {
-		return false;
-	}
 }
 
 export function buildSshDeployArgs(validated: ValidatedRemoteDeployRequest): string[] {
@@ -258,14 +242,15 @@ export class SshBotDeployer {
 			const urlMatch = HOST_URL_PATTERN.exec(line);
 			if (urlMatch?.[1]) {
 				const emitted = urlMatch[1];
-				if (
-					validated.exposureMode === "direct" &&
-					!validated.publicUrl &&
-					isPrivateOrLoopbackHostUrl(emitted) &&
-					!isPrivateOrLoopbackHostUrl(`http://${validated.host}`)
-				) {
-					const port = new URL(emitted).port || "8080";
-					hostUrl = `http://${validated.host}:${port}`;
+				if (validated.exposureMode === "direct" && !validated.publicUrl) {
+					let port = "8080";
+					try {
+						port = new URL(emitted).port || "8080";
+					} catch {
+						// fall back to default host port
+					}
+					const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
+					hostUrl = `http://${formattedHost}:${port}`;
 				} else {
 					hostUrl = emitted;
 				}

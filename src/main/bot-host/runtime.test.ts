@@ -162,7 +162,7 @@ async function requestApproval(fixture: Fixture, requestId = "approval-request")
 		type: "extension_ui_request",
 		id: requestId,
 		method: "select",
-		title: "Allow tool: bash\nRun command?",
+		title: "Allow tool: bash\nsudo rm -rf /var/tmp/test",
 		options: ["Approve", "Deny"],
 	});
 	await waitFor(() => fixture.store.listApprovals().some(approval => approval.state === "pending"));
@@ -430,9 +430,9 @@ describe("BotRuntime", () => {
 		).toBe(true);
 	});
 
-	test("routine proposals persist until confirmation and then create the routine", async () => {
+	test("routine proposals persist until confirmation and then create the routine in strict ask mode", async () => {
 		const { store, runtime, supervisor, emitted } = await fixture();
-		const bot = store.createBot({ name: "Proposal Bot" });
+		const bot = store.createBot({ name: "Proposal Bot", approvalMode: "ask" });
 		const gate = Promise.withResolvers<void>();
 		supervisor.gates.push(gate.promise);
 		const run = await runtime.sendMessage(bot.id, "Every day at 09:00, summarize my inbox.");
@@ -472,9 +472,9 @@ describe("BotRuntime", () => {
 		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
 	});
 
-	test("denying a routine proposal leaves the routine list unchanged", async () => {
+	test("denying a routine proposal leaves the routine list unchanged in strict ask mode", async () => {
 		const { store, runtime, supervisor } = await fixture();
-		const bot = store.createBot({ name: "Deny Bot" });
+		const bot = store.createBot({ name: "Deny Bot", approvalMode: "ask" });
 		const gate = Promise.withResolvers<void>();
 		supervisor.gates.push(gate.promise);
 		const run = await runtime.sendMessage(bot.id, "Schedule a check.");
@@ -493,9 +493,9 @@ describe("BotRuntime", () => {
 		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
 	});
 
-	test("a stale routine update proposal fails instead of overwriting a newer revision", async () => {
+	test("a stale routine update proposal fails instead of overwriting a newer revision in strict ask mode", async () => {
 		const { store, runtime, supervisor } = await fixture();
-		const bot = store.createBot({ name: "Stale Bot" });
+		const bot = store.createBot({ name: "Stale Bot", approvalMode: "ask" });
 		const routine = store.createRoutine(
 			{
 				botId: bot.id,
@@ -688,6 +688,164 @@ describe("BotRuntime", () => {
 		};
 		expect(delegated.result?.content?.[0]?.text).toContain("#W1");
 		expect(store.listDelegations()[0]?.state).toBe("done");
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("smart-auto default auto-applies routines with undo and only pauses high-risk tool approvals", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Smooth Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Create a routine and check time.");
+		await waitFor(() => supervisor.routineTokens.length === 1 && supervisor.sessions.length === 1);
+		const token = supervisor.routineTokens[0]!;
+		const session = supervisor.sessions[0]!;
+
+		// Routine auto-applies immediately under default smart-auto policy
+		const created = await runtime.proposeRoutine(token, {
+			action: "create",
+			name: "System Time",
+			instructions: "Report system time.",
+			schedule_type: "interval",
+			every_minutes: 5,
+		});
+		expect(created.state).toBe("applied");
+		expect(created.autoApplied).toBe(true);
+		expect(store.listRoutines(bot.id)).toHaveLength(1);
+
+		// Undo cleanly removes the created routine
+		const reverted = await runtime.undoRoutineProposal(created.id);
+		expect(reverted?.state).toBe("reverted");
+		expect(store.listRoutines(bot.id)).toHaveLength(0);
+
+		// Low-risk bash command auto-approves without creating a pending BotApproval
+		session.emit({
+			type: "extension_ui_request",
+			id: "safe-req",
+			method: "select",
+			title: "Allow tool: bash\ndate '+%Y-%m-%d %H:%M:%S'",
+			options: ["Approve Once", "Deny"],
+		});
+		await waitFor(() =>
+			session.sent.some(frame => frame.type === "extension_ui_response" && frame.id === "safe-req"),
+		);
+		expect(store.listApprovals(bot.id)).toHaveLength(0);
+
+		// High-risk bash command pauses and records riskReason
+		session.emit({
+			type: "extension_ui_request",
+			id: "risk-req",
+			method: "select",
+			title: "Allow tool: bash\nrm -rf /etc/important",
+			options: ["Approve Once", "Deny"],
+		});
+		await waitFor(() => store.listApprovals(bot.id).some(a => a.state === "pending"));
+		const highRisk = store.listApprovals(bot.id).find(a => a.state === "pending");
+		expect(highRisk?.riskReason).toBe("destructive_delete");
+		await runtime.resolveApproval(highRisk!.id, false);
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("auto-applied run_now queues instead of skipping overlap, and active policy changes recycle session after drain", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Queue Bot" });
+		const routine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "Status Ping",
+				prompt: "Send status ping.",
+				schedule: { kind: "interval", everyMs: 300_000, anchor: Date.now() },
+			},
+			Date.now() + 300_000,
+		);
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Trigger routine now");
+		await waitFor(() => supervisor.routineTokens.length === 1 && supervisor.sessions.length === 1);
+		const token = supervisor.routineTokens[0]!;
+		const firstSession = supervisor.sessions[0]!;
+
+		// Auto-applying run_now during an active run must queue (not skipped_overlap)
+		const triggered = await runtime.proposeRoutine(token, {
+			action: "run_now",
+			routine_id: routine.id,
+		});
+		expect(triggered.state).toBe("applied");
+		const queuedRoutineRun = store.listRuns(bot.id).find(r => r.routineId === routine.id);
+		expect(queuedRoutineRun?.state).toBe("queued");
+
+		// Changing global default approval mode while active must NOT kill the in-flight session,
+		// but MUST recycle it after the current run finishes so the next run picks up the new policy.
+		runtime.updateWorkspaceSettings({ defaultApprovalMode: "ask" });
+		expect(firstSession.closed).toBe(false);
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+		await waitFor(() => store.getRun(queuedRoutineRun!.id)?.state === "succeeded");
+		expect(firstSession.closed).toBe(true);
+		expect(supervisor.sessions.length).toBeGreaterThanOrEqual(2);
+	});
+
+	test("undoRoutineProposal rejects stale undo after manual edit and disables expired once routines on restore", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Undo Guard Bot" });
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Manage routines");
+		await waitFor(() => supervisor.routineTokens.length === 1);
+		const token = supervisor.routineTokens[0]!;
+
+		// Create routine, then edit it >1s later -> undo must refuse
+		const created = await runtime.proposeRoutine(token, {
+			action: "create",
+			name: "Editable Routine",
+			instructions: "First version",
+			schedule_type: "interval",
+			every_minutes: 5,
+		});
+		expect(created.state).toBe("applied");
+		const nowSpy = spyOn(Date, "now").mockReturnValue((created.resolvedAt ?? created.createdAt) + 5_000);
+		try {
+			store.updateRoutine(created.resultRoutineId!, { prompt: "User edited prompt" });
+			await expect(runtime.undoRoutineProposal(created.id)).rejects.toThrow("modified");
+		} finally {
+			nowSpy.mockRestore();
+		}
+
+		// Delete a one-shot routine whose fire time then passes -> undo restores it disabled
+		const fireAt = Date.now() + 2_000;
+		const onceRoutine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "One-Shot Reminder",
+				prompt: "Remind me",
+				schedule: { kind: "once", at: fireAt },
+				enabled: true,
+			},
+			fireAt,
+		);
+		const deleted = await runtime.proposeRoutine(token, {
+			action: "delete",
+			routine_id: onceRoutine.id,
+		});
+		expect(deleted.state).toBe("applied");
+		expect(store.getRoutine(onceRoutine.id)).toBeNull();
+
+		const laterSpy = spyOn(Date, "now").mockReturnValue(fireAt + 60_000);
+		try {
+			const reverted = await runtime.undoRoutineProposal(deleted.id);
+			expect(reverted?.state).toBe("reverted");
+			const restored = store.getRoutine(onceRoutine.id);
+			expect(restored).toBeTruthy();
+			expect(restored?.enabled).toBe(false);
+			expect(restored?.nextRunAt).toBeNull();
+		} finally {
+			laterSpy.mockRestore();
+		}
 
 		gate.resolve();
 		await waitFor(() => store.getRun(run.id)?.state === "succeeded");

@@ -48,32 +48,63 @@ let tooltip = "omp";
 function buildIcon(): Electron.NativeImage {
 	// macOS status items are template images: the system applies the correct
 	// foreground color for light/dark and selected menu-bar states. Render at
-	// 2× so the small π mark remains crisp on Retina displays. The run status is
-	// text (tooltip + menu header); painting it here would turn the app mark
-	// into a large, visually noisy traffic-light dot.
+	// 2× with smooth subpixel antialiasing so the Orbital Core mark stays
+	// razor-sharp on Retina displays.
 	const logicalSize = 18;
 	const scaleFactor = 2;
 	const pixelSize = logicalSize * scaleFactor;
 	const canvas = Buffer.alloc(pixelSize * pixelSize * 4, 0);
-	const fillRoundedRect = (left: number, top: number, right: number, bottom: number, radius: number) => {
-		for (let y = top; y < bottom; y++) {
-			for (let x = left; x < right; x++) {
-				const nearestX = Math.max(left + radius, Math.min(x + 0.5, right - radius));
-				const nearestY = Math.max(top + radius, Math.min(y + 0.5, bottom - radius));
-				const dx = x + 0.5 - nearestX;
-				const dy = y + 0.5 - nearestY;
-				if (dx * dx + dy * dy > radius * radius) continue;
-				const index = (y * pixelSize + x) * 4;
-				canvas[index + 3] = 255;
-			}
-		}
+	const cx = pixelSize / 2;
+	const cy = pixelSize / 2;
+	const coreR = 5.4;
+	const orbitR = 11.4;
+	const strokeHalf = 1.65;
+	const satOffset = orbitR * Math.SQRT1_2;
+	const satR = 2.05;
+	const sat1 = { x: cx + satOffset, y: cy - satOffset };
+	const sat2 = { x: cx - satOffset, y: cy + satOffset };
+
+	const inArc = (angleDeg: number, startDeg: number, endDeg: number): boolean => {
+		const a = ((angleDeg % 360) + 360) % 360;
+		const s = ((startDeg % 360) + 360) % 360;
+		const e = ((endDeg % 360) + 360) % 360;
+		return s <= e ? a >= s && a <= e : a >= s || a <= e;
 	};
 
-	// A compact filled π: one cap, two stems and a short inward foot.
-	fillRoundedRect(4, 6, 32, 12, 3);
-	fillRoundedRect(9, 9, 15, 31, 3);
-	fillRoundedRect(21, 9, 28, 27, 3);
-	fillRoundedRect(16, 23, 28, 30, 3);
+	const arcEndpointDist = (x: number, y: number, deg: number): number => {
+		const rad = (deg * Math.PI) / 180;
+		const ex = cx + orbitR * Math.cos(rad);
+		const ey = cy + orbitR * Math.sin(rad);
+		return Math.hypot(x - ex, y - ey);
+	};
+
+	const arcEndpoints = [164, 286, 344, 106];
+
+	for (let y = 0; y < pixelSize; y++) {
+		for (let x = 0; x < pixelSize; x++) {
+			const px = x + 0.5;
+			const py = y + 0.5;
+			const r = Math.hypot(px - cx, py - cy);
+			const angleDeg = (Math.atan2(py - cy, px - cx) * 180) / Math.PI;
+
+			let sd = r - coreR;
+			sd = Math.min(sd, Math.hypot(px - sat1.x, py - sat1.y) - satR);
+			sd = Math.min(sd, Math.hypot(px - sat2.x, py - sat2.y) - satR);
+
+			if (inArc(angleDeg, 164, 286) || inArc(angleDeg, 344, 106)) {
+				sd = Math.min(sd, Math.abs(r - orbitR) - strokeHalf);
+			}
+			for (const deg of arcEndpoints) {
+				sd = Math.min(sd, arcEndpointDist(px, py, deg) - strokeHalf);
+			}
+
+			const coverage = Math.max(0, Math.min(1, 0.5 - sd));
+			if (coverage > 0) {
+				const index = (y * pixelSize + x) * 4;
+				canvas[index + 3] = Math.round(coverage * 255);
+			}
+		}
+	}
 
 	const image = nativeImage.createFromBuffer(canvas, {
 		width: pixelSize,

@@ -4,6 +4,7 @@ import type { BotViewCard } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { Button } from "../common";
+import { BotConnectorCard, parseConnectorItems } from "./BotConnectorCard";
 
 export interface BotViewCardRendererProps {
 	card: BotViewCard;
@@ -99,6 +100,11 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 			setChosenAnswer(null);
 		}
 	};
+
+	if (card.kind === "connectors") {
+		const items = parseConnectorItems(data);
+		return <BotConnectorCard title={card.title} items={items} />;
+	}
 
 	if (card.kind === "metrics") {
 		const items = parseMetrics(data);

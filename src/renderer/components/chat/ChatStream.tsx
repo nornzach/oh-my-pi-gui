@@ -980,8 +980,10 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 					onClick={jumpToLatest}
 					aria-label={t("chat.jumpToLatest")}
 					className={cx(
-						"absolute bottom-5 left-1/2 flex h-9 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] px-4 text-omp-md font-medium text-[var(--omp-text)] shadow-[var(--omp-shadow-md)] transition-all hover:bg-[var(--omp-selected-bg)]",
-						pinned ? "pointer-events-none translate-y-12 opacity-0" : "translate-y-0 opacity-100",
+						"absolute bottom-5 left-1/2 flex h-9 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] px-4 text-omp-md font-medium text-[var(--omp-text)] shadow-[var(--omp-shadow-md)] transition-all duration-200 ease-out hover:-translate-y-0.5 hover:bg-[var(--omp-selected-bg)] active:scale-[0.97]",
+						pinned
+							? "pointer-events-none translate-y-6 scale-95 opacity-0"
+							: "translate-y-0 scale-100 opacity-100",
 					)}
 				>
 					<ArrowDown size={14} />

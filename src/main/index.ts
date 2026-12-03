@@ -6,9 +6,10 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, webContents } from "electron";
+import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, shell, webContents } from "electron";
 import Store from "electron-store";
 import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
+import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
 import { installQuitGuard, requestQuit } from "./app-quit";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
@@ -173,6 +174,27 @@ async function resolveProxy(): Promise<ProxyResolution> {
 
 async function resolveProxyEnvForSpawn(): Promise<Record<string, string>> {
 	return (await resolveProxy()).env;
+}
+
+/**
+ * Ensure Electron's renderer network stack bypasses the system proxy for
+ * Tailscale (`100.64.0.0/10`, `*.ts.net`) and private LAN addresses. macOS
+ * proxy tools commonly omit Tailscale from `ExceptionsList`, which turns
+ * direct Bot Host requests into HTTP 503/timeouts from the local proxy.
+ */
+async function ensureSessionBypassesPrivateNetworks(): Promise<void> {
+	try {
+		const tailscalePac = await session.defaultSession.resolveProxy("http://100.64.0.1:8080");
+		const proxyRules = proxyRulesFromSystemPac(tailscalePac);
+		if (!proxyRules) return;
+		await session.defaultSession.setProxy({
+			mode: "fixed_servers",
+			proxyRules,
+			proxyBypassRules: ELECTRON_LOCAL_PROXY_BYPASS,
+		});
+	} catch {
+		// Best effort: never block startup or remote pairing if proxy inspection fails.
+	}
 }
 
 /** A tab's own startup and transcript load go first; the warm spare boots after. */
@@ -479,6 +501,49 @@ app.whenReady().then(() => {
 					}
 				}
 			},
+			ompEcosystem: {
+				runGuiRpc: async (command, timeoutMs) => {
+					for (const win of windowManager.getAllWindows()) {
+						if (win.isDestroyed()) continue;
+						const sc = sidecarPool.sidecarForWindow(win);
+						if (sc && sc.status === "ready" && sc.rpcClient) {
+							return await sc.rpcClient.command(command, timeoutMs);
+						}
+					}
+					return null;
+				},
+				reloadGuiSidecars: async () => {
+					const seen = new Set<SidecarManager>();
+					const tasks: Array<Promise<unknown>> = [];
+					for (const win of windowManager.getAllWindows()) {
+						if (win.isDestroyed()) continue;
+						const sc = sidecarPool.sidecarForWindow(win);
+						if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
+							seen.add(sc);
+							tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+						}
+					}
+					await Promise.all(tasks);
+				},
+				fetchStats: async (endpoint, params) => {
+					if (!statsClient.port && statsServer) {
+						statsServer.ensureRunning();
+					}
+					return await statsClient.fetch(endpoint, params);
+				},
+				listSessions: scope => sessionIndex.list(scope ?? "global"),
+				searchConversations: (query, cwd) => {
+					if (!conversationIndex) {
+						return Promise.resolve({ results: [], indexed: 0, indexing: null, unavailable: true });
+					}
+					return conversationIndex.searchFresh(query, { cwd: cwd ?? null });
+				},
+				searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
+				sessionsDir: sessionIndex.sessionsDir,
+				openExternalUrl: url => {
+					void shell.openExternal(url).catch(() => {});
+				},
+			},
 		});
 		localBotRuntime.init();
 		const composeCandidate = [
@@ -536,6 +601,7 @@ app.whenReady().then(() => {
 		localBots: localBotRuntime,
 		localDocker,
 		remoteDeployer,
+		ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
 	});
 	schedulerHost?.start();
 
@@ -566,6 +632,7 @@ app.whenReady().then(() => {
 	void customThemesWatcher.start();
 	// /record: renderer getDisplayMedia resolves to the window that asked, so a
 	// recording always captures the window the user is looking at (no picker).
+	void ensureSessionBypassesPrivateNetworks();
 	session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
 		void desktopCapturer.getSources({ types: ["window"] }).then(
 			sources => {

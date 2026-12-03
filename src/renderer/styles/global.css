@@ -340,10 +340,10 @@ kbd,
    ============================================================================ */
 
 :root {
-	--omp-motion-instant: 80ms; /* motion-ok: token definition */
-	--omp-motion-fast: 140ms;
-	--omp-motion-med: 220ms;
-	--omp-motion-slow: 320ms; /* motion-ok: token definition */
+	--omp-motion-instant: 120ms; /* motion-ok: token definition */
+	--omp-motion-fast: 170ms;
+	--omp-motion-med: 240ms;
+	--omp-motion-slow: 340ms; /* motion-ok: token definition */
 	--omp-ease: cubic-bezier(0.25, 0.1, 0.25, 1);
 	--omp-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
 	--omp-ease-exit: cubic-bezier(0.4, 0, 1, 1);
@@ -478,7 +478,7 @@ kbd,
 }
 
 .omp-slide-in-right {
-	animation: omp-slide-in-right var(--omp-motion-spring) var(--omp-ease-spring) both;
+	animation: omp-slide-in-right var(--omp-motion-spring) var(--omp-ease-spring) backwards;
 }
 
 /* The exit half of the enter utilities above. Keyframes alone are not a class:
@@ -490,6 +490,21 @@ kbd,
 
 .omp-scale-out {
 	animation: omp-scale-out var(--omp-motion-fast) var(--omp-ease-exit) both;
+}
+
+.omp-slide-out-right {
+	animation: omp-slide-out-right var(--omp-motion-fast) var(--omp-ease-exit) both;
+}
+
+@keyframes omp-slide-out-right {
+	from {
+		opacity: 1;
+		transform: none;
+	}
+	to {
+		opacity: 0;
+		transform: translateX(20px);
+	}
 }
 
 @keyframes omp-scale-out {
@@ -605,7 +620,9 @@ kbd,
 }
 
 .omp-disclosure-chevron {
-	transition: transform var(--omp-motion-spring) var(--omp-ease-spring);
+	transition:
+		transform var(--omp-motion-spring) var(--omp-ease-spring),
+		rotate var(--omp-motion-spring) var(--omp-ease-spring);
 }
 
 /* Disclosure body: rows animate 0fr <-> 1fr so the height is never measured.
@@ -656,10 +673,15 @@ kbd,
 
 .omp-pressable {
 	transition:
-		background-color var(--omp-motion-instant) var(--omp-ease),
-		border-color var(--omp-motion-instant) var(--omp-ease),
-		color var(--omp-motion-instant) var(--omp-ease),
-		box-shadow var(--omp-motion-instant) var(--omp-ease);
+		background-color var(--omp-motion-fast) var(--omp-ease),
+		border-color var(--omp-motion-fast) var(--omp-ease),
+		color var(--omp-motion-fast) var(--omp-ease),
+		box-shadow var(--omp-motion-fast) var(--omp-ease),
+		transform var(--omp-motion-instant) var(--omp-ease-enter);
+}
+
+.omp-pressable:active:not(:disabled) {
+	transform: scale(0.985);
 }
 
 /* Hover, focus and selection color changes were instant on every control that
@@ -955,7 +977,6 @@ kbd,
 		right: 0;
 		z-index: 30;
 		box-shadow: var(--omp-shadow-lg);
-		animation: omp-slide-in-right var(--omp-motion-spring) var(--omp-ease-spring) both;
 	}
 }
 
@@ -1343,11 +1364,130 @@ kbd,
 	animation: omp-bot-handoff-glide 1.3s ease-in-out infinite; /* motion-ok */
 }
 
+/* ---------------------------------------------------------------------------
+ * Soft tactile & presence motion utilities (shared across Coding GUI & Bots)
+ * ------------------------------------------------------------------------- */
+@keyframes omp-msg-enter {
+	from {
+		opacity: 0;
+		transform: translateY(7px);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}
+
+@keyframes omp-surface-enter {
+	from {
+		opacity: 0;
+		transform: translateY(4px);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}
+
+.omp-msg-enter {
+	animation: omp-msg-enter var(--omp-motion-med) var(--omp-ease-enter) backwards;
+}
+
+.omp-surface-enter {
+	animation: omp-surface-enter var(--omp-motion-fast) var(--omp-ease-enter) backwards;
+}
+
+.omp-stagger-1 {
+	animation-delay: calc(var(--omp-stagger) * 1);
+}
+.omp-stagger-2 {
+	animation-delay: calc(var(--omp-stagger) * 2);
+}
+.omp-stagger-3 {
+	animation-delay: calc(var(--omp-stagger) * 3);
+}
+.omp-stagger-4 {
+	animation-delay: calc(var(--omp-stagger) * 4);
+}
+
+.omp-card-interactive {
+	transition:
+		background-color var(--omp-motion-fast) var(--omp-ease),
+		border-color var(--omp-motion-fast) var(--omp-ease),
+		box-shadow var(--omp-motion-fast) var(--omp-ease),
+		transform var(--omp-motion-fast) var(--omp-ease-enter);
+}
+
+.omp-card-interactive:hover:not(:disabled) {
+	transform: translateY(-1px);
+	box-shadow: var(--omp-shadow-md);
+}
+
+.omp-card-interactive:active:not(:disabled) {
+	transform: scale(0.985);
+}
+
+.omp-bot-drawer-shell {
+	width: 0;
+	opacity: 0;
+	overflow: hidden;
+	pointer-events: none;
+	transform: translateX(12px);
+	transition:
+		width var(--omp-motion-med) var(--omp-ease-enter),
+		opacity var(--omp-motion-fast) var(--omp-ease),
+		transform var(--omp-motion-med) var(--omp-ease-enter);
+}
+
+.omp-bot-drawer-shell[data-open="true"] {
+	width: 360px;
+	opacity: 1;
+	pointer-events: auto;
+	transform: none;
+}
+
+@media (min-width: 1280px) {
+	.omp-bot-drawer-shell[data-open="true"] {
+		width: 400px;
+	}
+}
+
+.omp-pill-float {
+	opacity: 0;
+	transform: translateY(8px) scale(0.95);
+	pointer-events: none;
+	transition:
+		opacity var(--omp-motion-fast) var(--omp-ease),
+		transform var(--omp-motion-med) var(--omp-ease-enter);
+}
+
+.omp-pill-float[data-visible="true"] {
+	opacity: 1;
+	transform: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.omp-bot-dot,
 	.omp-bot-handoff-arrow {
 		animation: none;
 		opacity: 0.75;
+		transform: none;
+	}
+
+	.omp-msg-enter,
+	.omp-surface-enter {
+		animation: none;
+	}
+
+	.omp-card-interactive,
+	.omp-bot-drawer-shell,
+	.omp-pill-float {
+		transition: none;
+	}
+
+	.omp-card-interactive:hover:not(:disabled),
+	.omp-card-interactive:active:not(:disabled),
+	.omp-pressable:active:not(:disabled) {
 		transform: none;
 	}
 }

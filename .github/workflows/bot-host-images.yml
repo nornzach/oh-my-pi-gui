@@ -41,6 +41,8 @@ jobs:
           file: src/main/bot-host/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: |
             ghcr.io/nornzach/omp-bot-control:latest
             ghcr.io/nornzach/omp-bot-control:${{ github.sha }}
@@ -49,27 +51,32 @@ jobs:
           cache-to: type=gha,mode=max
 
   publish-desktop:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: gui
       - uses: actions/checkout@v4
         with:
           repository: nornzach/oh-my-pi
           path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: core/packages/gui
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
-      - name: Install core dependencies
+          bun-version-file: core/package.json
+      - name: Install workspace dependencies
         working-directory: core
-        run: bun install --frozen-lockfile
-      - name: Compile Linux amd64 & arm64 omp binaries
+        run: bun install
+      - name: Build Linux amd64 & arm64 native addons from Core source
+        working-directory: core
+        run: bun scripts/bazel-natives.ts linux-x64 linux-arm64 --dest packages/natives/native
+      - name: Compile Linux amd64 & arm64 omp sidecars
+        working-directory: core
         run: |
-          mkdir -p gui/resources
-          ln -s "$PWD/gui" "$PWD/core/packages/gui"
-          bun --cwd=core/packages/gui scripts/build-bundled-omp.ts --target bun-linux-x64-baseline --out "$PWD/gui/resources/omp.linux-amd64"
-          bun --cwd=core/packages/gui scripts/build-bundled-omp.ts --target bun-linux-arm64 --output "$PWD/gui/resources/omp.linux-arm64"
+          mkdir -p packages/gui/resources
+          bun --cwd=packages/gui scripts/build-bundled-omp.ts --target bun-linux-x64-baseline --out "$PWD/packages/gui/resources/omp.linux-amd64"
+          bun --cwd=packages/gui scripts/build-bundled-omp.ts --target bun-linux-arm64 --out "$PWD/packages/gui/resources/omp.linux-arm64"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -80,10 +87,12 @@ jobs:
       - name: Build and push omp-bot-desktop (amd64 + arm64)
         uses: docker/build-push-action@v6
         with:
-          context: gui
-          file: gui/src/main/bot-host/bot-image/Dockerfile
+          context: core/packages/gui
+          file: core/packages/gui/src/main/bot-host/bot-image/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: |
             ghcr.io/nornzach/omp-bot-desktop:latest
             ghcr.io/nornzach/omp-bot-desktop:${{ github.sha }}

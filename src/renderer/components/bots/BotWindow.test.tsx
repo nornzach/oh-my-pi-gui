@@ -204,7 +204,7 @@ describe("BotWindow", () => {
 		expect(document.querySelector(".omp-streaming strong")?.textContent).toBe("Live answer");
 	});
 
-	it("shows queue order and cancels the active run without hiding failures", async () => {
+	it("cancels the active run without showing cryptic queue pills and surfaces failures", async () => {
 		seedBot();
 		const cancelRun = vi.fn(async () => {
 			throw new Error("Stop failed");
@@ -219,10 +219,7 @@ describe("BotWindow", () => {
 		});
 		await mount();
 
-		const queued = [...document.querySelectorAll("ol li")];
-		expect(queued).toHaveLength(2);
-		expect(queued[0]?.textContent).toContain("#1");
-		expect(queued[1]?.textContent).toContain("#2");
+		expect(document.querySelectorAll("ol li")).toHaveLength(0);
 		await click(button("Stop run"));
 		expect(cancelRun).toHaveBeenCalledWith("running-1");
 		expect(document.querySelector("[data-bot-action-error]")?.textContent).toContain("Stop failed");
@@ -287,6 +284,12 @@ describe("BotWindow", () => {
 		const form = composer?.closest("form");
 		await act(async () => form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
 		expect(sendMessage).toHaveBeenCalledWith("bot-1", request);
+		const drawer = document.querySelector('aside[aria-label="Bot inspector"]');
+		expect(drawer?.getAttribute("data-open")).toBe("false");
+		expect(drawer?.getAttribute("aria-hidden")).toBe("true");
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 220));
+		});
 		expect(
 			document.querySelector('textarea[aria-label="e.g. Every weekday at 9am, summarize my unread messages."]'),
 		).toBeNull();
@@ -373,6 +376,7 @@ describe("BotWindow", () => {
 					},
 				],
 			},
+			displayPrefs: { showToolSteps: true, delegationDisplay: "compact" },
 		});
 		await mount();
 

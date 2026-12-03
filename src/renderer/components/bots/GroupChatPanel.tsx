@@ -1,7 +1,7 @@
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock3, ShieldAlert, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Clock3, Paperclip, ShieldAlert, X } from "lucide-react";
+import { type ClipboardEvent, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
-import type { BotApproval, BotGroup, BotProfile, BotToolStep } from "../../../shared/bot-protocol";
+import type { BotApproval, BotAttachment, BotGroup, BotProfile, BotToolStep } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -9,8 +9,11 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import { useBotHostStore } from "../../stores/bot-host";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { Button } from "../common";
+import { Collapse } from "../common/Collapse";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
+import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-format";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
 export interface GroupChatPanelProps {
@@ -18,6 +21,11 @@ export interface GroupChatPanelProps {
 }
 
 const SCROLL_BOTTOM_THRESHOLD = 80;
+const PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
+
+function formatMessageTime(ts: number): string {
+	return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
 
 function formatApprovalCountdown(ms: number): string {
 	const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -32,16 +40,22 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const bots = useBotHostStore(s => s.bots);
 	const runs = useBotHostStore(s => s.runs);
 	const toolSteps = useBotHostStore(s => s.toolSteps);
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const approvals = useBotHostStore(s => s.approvals);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const rawMessages = useBotHostStore(s => s.groupMessages[group.id]);
 	const messages = rawMessages ?? [];
 	const rawStreamingMap = useBotHostStore(s => s.groupStreaming[group.id]);
 	const streamingMap = rawStreamingMap ?? {};
+	const hostMode = useBotHostStore(s => s.hostMode);
 	const sendGroupMessage = useBotHostStore(s => s.sendGroupMessage);
 
 	const [draft, setDraft] = useState("");
+	const [pendingAttachments, setPendingAttachments] = useState<BotAttachment[]>([]);
+	const [dragActive, setDragActive] = useState(false);
 	const [sending, setSending] = useState(false);
+	const fileInputRef = useRef<HTMLInputElement>(null);
+	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [mentionFilter, setMentionFilter] = useState<string | null>(null);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -49,8 +63,12 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const [approvalNow, setApprovalNow] = useState(() => Date.now());
 
 	const scrollContainerRef = useRef<HTMLDivElement>(null);
+	const transcriptContentRef = useRef<HTMLDivElement>(null);
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const seenMessageIdsRef = useRef<Set<string>>(new Set());
+	const hydratedRef = useRef(messages.length > 0);
+	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
 	const botById = useMemo(() => {
@@ -87,6 +105,16 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		}
 		return map;
 	}, [toolSteps, group.id]);
+
+	const firstBotMsgIdByRun = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const msg of messages) {
+			if (msg.senderKind === "bot" && msg.runId && !map.has(msg.runId)) {
+				map.set(msg.runId, msg.id);
+			}
+		}
+		return map;
+	}, [messages]);
 
 	const activeRunByBotId = useMemo(() => {
 		const map = new Map<string, string>();
@@ -183,20 +211,73 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		textareaRef.current?.focus();
 	};
 
+	const attachFiles = useCallback(
+		async (fileList: FileList | File[]) => {
+			const files = Array.from(fileList);
+			if (files.length === 0) return;
+			try {
+				const parsed = await readBotAttachmentsFromFiles(files, hostMode !== "local");
+				if (parsed.length > 0) setPendingAttachments(prev => [...prev, ...parsed]);
+			} catch (err) {
+				setActionError(botErrorMessage(err));
+			}
+		},
+		[hostMode],
+	);
+
+	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+		const files = event.clipboardData?.files;
+		if (!files || files.length === 0) return;
+		event.preventDefault();
+		void attachFiles(files);
+	};
+
+	const handleDragEnter = (event: DragEvent<HTMLElement>) => {
+		if (!event.dataTransfer?.types?.includes("Files")) return;
+		event.preventDefault();
+		dragDepthRef.current += 1;
+		setDragActive(true);
+	};
+
+	const handleDragOver = (event: DragEvent<HTMLElement>) => {
+		if (!event.dataTransfer?.types?.includes("Files")) return;
+		event.preventDefault();
+		event.dataTransfer.dropEffect = "copy";
+	};
+
+	const handleDragLeave = (event: DragEvent<HTMLElement>) => {
+		if (!event.dataTransfer?.types?.includes("Files")) return;
+		event.preventDefault();
+		dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+		if (dragDepthRef.current === 0) setDragActive(false);
+	};
+
+	const handleDrop = (event: DragEvent<HTMLElement>) => {
+		if (!event.dataTransfer?.files || event.dataTransfer.files.length === 0) return;
+		event.preventDefault();
+		dragDepthRef.current = 0;
+		setDragActive(false);
+		void attachFiles(event.dataTransfer.files);
+	};
+
 	const handleSend = async () => {
 		const trimmed = draft.trim();
-		if (!trimmed || sending) return;
+		const list = pendingAttachments;
+		if ((!trimmed && list.length === 0) || sending) return;
 		setSending(true);
 		setActionError(null);
 		setDraft("");
+		setPendingAttachments([]);
 		setMentionFilter(null);
 		if (textareaRef.current) textareaRef.current.style.height = "auto";
 		pinnedToBottomRef.current = true;
 		try {
-			await sendGroupMessage(group.id, trimmed);
+			if (list.length > 0) await sendGroupMessage(group.id, trimmed, list);
+			else await sendGroupMessage(group.id, trimmed);
 			scrollToBottom();
 		} catch (err) {
 			setDraft(trimmed);
+			if (list.length > 0) setPendingAttachments(list);
 			setActionError(botErrorMessage(err));
 		} finally {
 			setSending(false);
@@ -209,135 +290,233 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		runningMemberBots.length > 0 ||
 		unattachedGroupRuns.length > 0;
 
+	for (const runId of activeRunByBotId.values()) {
+		recentLiveRunIdsRef.current.add(runId);
+	}
+	const shouldAnimateNew = hydratedRef.current;
+	useEffect(() => {
+		for (const msg of messages) {
+			seenMessageIdsRef.current.add(msg.id);
+		}
+		if (!hydratedRef.current && messages.length > 0) {
+			hydratedRef.current = true;
+		}
+	}, [messages]);
+
+	useEffect(() => {
+		if (!hasTranscript || typeof ResizeObserver === "undefined") return;
+		const contentEl = transcriptContentRef.current;
+		if (!contentEl) return;
+		const observer = new ResizeObserver(() => {
+			if (pinnedToBottomRef.current) scrollToBottom();
+		});
+		observer.observe(contentEl);
+		return () => observer.disconnect();
+	}, [hasTranscript, scrollToBottom]);
+
 	return (
-		<section className="relative flex h-full min-w-0 flex-1 flex-col">
+		<section
+			onDragEnter={handleDragEnter}
+			onDragOver={handleDragOver}
+			onDragLeave={handleDragLeave}
+			onDrop={handleDrop}
+			className="omp-surface-enter relative flex h-full min-w-0 flex-1 flex-col"
+		>
+			{dragActive && (
+				<div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-(--omp-accent) bg-(--omp-accent-dim) backdrop-blur-xs">
+					<div className="flex items-center gap-2 rounded-full bg-(--omp-accent-dim) px-4 py-2 text-omp-sm font-medium text-(--omp-accent)">
+						<Paperclip size={15} />
+						<span>{t("bots.dropFilesHint")}</span>
+					</div>
+				</div>
+			)}
 			{/* Scrollable transcript */}
 			<div
 				ref={scrollContainerRef}
 				onScroll={handleScroll}
-				className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-6"
+				className="omp-bot-transcript-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-6"
 			>
 				{!hasTranscript ? (
 					<div className="mx-auto my-auto flex max-w-md flex-col items-center text-center">
-						<RoomAvatar members={memberBots} size={56} />
+						<RoomAvatar members={memberBots} size={64} />
 						<h3 className="mt-3 text-omp-xl font-semibold text-(--omp-text)">{group.name}</h3>
 						<p className="mt-1.5 text-omp-sm leading-relaxed text-(--omp-muted)">
 							{group.notice || t("bots.groupEmptyHint")}
 						</p>
 					</div>
 				) : (
-					<div className="mx-auto flex w-full max-w-[740px] flex-col gap-5">
-						{messages.map(msg => {
-							const isUser = msg.senderKind === "user";
-							const isSystem = msg.senderKind === "system";
-							const senderBot = msg.senderBotId ? botById.get(msg.senderBotId) : undefined;
-							if (isSystem) {
+					<div ref={transcriptContentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+						{messages
+							.filter(msg => !(msg.senderKind === "bot" && PUNCTUATION_ONLY_RE.test(msg.content.trim())))
+							.map((msg, index, visibleGroupMsgs) => {
+								const isUser = msg.senderKind === "user";
+								const isSystem = msg.senderKind === "system";
+								const senderBot = msg.senderBotId ? botById.get(msg.senderBotId) : undefined;
+								const isFresh = shouldAnimateNew && !seenMessageIdsRef.current.has(msg.id);
+								const settledFromLive =
+									msg.senderKind === "bot" && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
+								const animateItem = isFresh && !settledFromLive;
+								if (isSystem) {
+									return (
+										<div
+											key={msg.id}
+											className={cx(
+												"omp-bot-surface-subtle px-3.5 py-2 text-omp-xs text-(--omp-muted)",
+												animateItem && "omp-msg-enter",
+											)}
+										>
+											{msg.content}
+										</div>
+									);
+								}
+								if (isUser) {
+									return (
+										<div
+											key={msg.id}
+											className={animateItem ? "omp-msg-enter flex justify-end" : "flex justify-end"}
+										>
+											<div className="flex max-w-[78%] flex-col gap-2 rounded-2xl rounded-br-md border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
+												<BotMessageAttachments attachments={msg.attachments} />
+												{msg.content && (
+													<div className="whitespace-pre-wrap break-words">{msg.content}</div>
+												)}
+											</div>
+										</div>
+									);
+								}
+								const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? []) : [];
+								const activeBotRunId = msg.senderBotId ? activeRunByBotId.get(msg.senderBotId) : undefined;
+								const isPrimaryForRun = !msg.runId || firstBotMsgIdByRun.get(msg.runId) === msg.id;
+								const showMsgSteps =
+									displayPrefs.showToolSteps &&
+									isPrimaryForRun &&
+									msgSteps.length > 0 &&
+									msg.runId !== activeBotRunId;
+								const prevMsg = index > 0 ? visibleGroupMsgs[index - 1] : null;
+								const isGroupedContinuation =
+									prevMsg?.senderKind === "bot" && prevMsg.senderBotId === msg.senderBotId;
+								if (isGroupedContinuation) {
+									return (
+										<div
+											key={msg.id}
+											className={
+												animateItem
+													? "omp-msg-enter -mt-2 flex flex-col gap-2 pl-[46px]"
+													: "-mt-2 flex flex-col gap-2 pl-[46px]"
+											}
+										>
+											{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
+											<div className="omp-markdown-prose text-omp-md leading-[1.68] text-(--omp-text)">
+												<MarkdownRenderer content={msg.content} />
+											</div>
+										</div>
+									);
+								}
 								return (
 									<div
 										key={msg.id}
-										className="omp-bot-surface-subtle px-3.5 py-2 text-omp-xs text-(--omp-muted)"
+										className={
+											animateItem
+												? "group omp-msg-enter flex items-start gap-3"
+												: "group flex items-start gap-3"
+										}
 									>
-										{msg.content}
-									</div>
-								);
-							}
-							if (isUser) {
-								return (
-									<div key={msg.id} className="flex justify-end">
-										<div className="max-w-[80%] rounded-2xl border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
-											<div className="whitespace-pre-wrap break-words">{msg.content}</div>
+										<div className="mt-0.5 shrink-0">
+											{senderBot ? (
+												<BotAvatar
+													botId={senderBot.id}
+													color={senderBot.avatarColor}
+													interactive={false}
+													shape={senderBot.avatarShape}
+													size={34}
+													still
+												/>
+											) : (
+												<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
+											)}
+										</div>
+										<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+											<div className="flex items-center gap-2">
+												<span className="text-omp-sm font-semibold text-(--omp-text)">
+													{senderBot?.name ?? msg.senderBotId ?? "Bot"}
+												</span>
+												<span className="text-omp-xxs tabular-nums text-(--omp-dim) opacity-0 transition-opacity group-hover:opacity-100">
+													{formatMessageTime(msg.createdAt)}
+												</span>
+											</div>
+											{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
+											<div className="omp-markdown-prose text-omp-md leading-[1.68] text-(--omp-text)">
+												<MarkdownRenderer content={msg.content} />
+											</div>
 										</div>
 									</div>
 								);
-							}
-							const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? []) : [];
-							const activeBotRunId = msg.senderBotId ? activeRunByBotId.get(msg.senderBotId) : undefined;
-							const showMsgSteps = msgSteps.length > 0 && msg.runId !== activeBotRunId;
-							return (
-								<div key={msg.id} className="flex flex-col items-start gap-2">
-									<div className="flex items-center gap-2">
-										{senderBot && (
-											<BotAvatar
-												botId={senderBot.id}
-												color={senderBot.avatarColor}
-												interactive={false}
-												shape={senderBot.avatarShape}
-												size={22}
-												still
-											/>
-										)}
-										<span className="text-omp-xs font-semibold text-(--omp-text)">
-											{senderBot?.name ?? msg.senderBotId ?? "Bot"}
-										</span>
-									</div>
-									{showMsgSteps && (
-										<div className="w-full pl-7">
-											<ToolRunGroup steps={msgSteps} />
-										</div>
-									)}
-									<div className="w-full pl-7">
-										<div className="omp-markdown-prose text-omp-md leading-[1.68] text-(--omp-text)">
-											<MarkdownRenderer content={msg.content} />
-										</div>
-									</div>
-								</div>
-							);
-						})}
+							})}
 
-						{unattachedGroupRuns.map(entry => {
-							const senderBot = entry.botId ? botById.get(entry.botId) : undefined;
-							return (
-								<div key={`group-run-${entry.runId}`} className="flex flex-col items-start gap-1.5">
-									{senderBot && (
-										<div className="flex items-center gap-2">
-											<BotAvatar
-												botId={senderBot.id}
-												color={senderBot.avatarColor}
-												interactive={false}
-												shape={senderBot.avatarShape}
-												size={20}
-												still
-											/>
-											<span className="text-omp-xs font-semibold text-(--omp-text-secondary)">
-												{senderBot.name}
-											</span>
+						{displayPrefs.showToolSteps &&
+							unattachedGroupRuns.map(entry => {
+								const senderBot = entry.botId ? botById.get(entry.botId) : undefined;
+								return (
+									<div key={`group-run-${entry.runId}`} className="flex items-start gap-3">
+										<div className="mt-0.5 shrink-0">
+											{senderBot ? (
+												<BotAvatar
+													botId={senderBot.id}
+													color={senderBot.avatarColor}
+													interactive={false}
+													shape={senderBot.avatarShape}
+													size={34}
+													still
+												/>
+											) : (
+												<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
+											)}
 										</div>
-									)}
-									<div className="w-full pl-7">
-										<ToolRunGroup steps={entry.steps} />
+										<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+											{senderBot && (
+												<span className="text-omp-sm font-semibold text-(--omp-text-secondary)">
+													{senderBot.name}
+												</span>
+											)}
+											<ToolRunGroup steps={entry.steps} />
+										</div>
 									</div>
-								</div>
-							);
-						})}
+								);
+							})}
 
 						{runningMemberBots.map(member => {
 							const activeRunId = activeRunByBotId.get(member.id);
 							const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? []) : [];
+							const runningStep =
+								activeSteps.find(step => step.state === "running") ?? activeSteps[activeSteps.length - 1];
+							const progressLabel = displayPrefs.showToolSteps
+								? t("bots.thinking")
+								: friendlyToolProgressLabel(runningStep, botById, t) || t("bots.thinking");
 							return (
-								<div key={`thinking-${member.id}`} className="flex flex-col items-start gap-2">
-									<div className="flex items-center gap-2">
+								<div key={`thinking-${member.id}`} className="omp-msg-enter flex items-start gap-3">
+									<div className="mt-0.5 shrink-0">
 										<BotAvatar
 											botId={member.id}
 											color={member.avatarColor}
 											interactive={false}
 											shape={member.avatarShape}
-											size={22}
+											size={34}
 											state="working"
 										/>
-										<span className="text-omp-xs font-semibold text-(--omp-accent)">{member.name}</span>
 									</div>
-									{activeSteps.length > 0 && (
-										<div className="w-full pl-7">
+									<div className="flex min-w-0 flex-1 flex-col gap-2">
+										<span className="text-omp-sm font-semibold text-(--omp-accent)">{member.name}</span>
+										{displayPrefs.showToolSteps && activeSteps.length > 0 && (
 											<ToolRunGroup steps={activeSteps} defaultExpanded />
-										</div>
-									)}
-									<div className="w-full pl-7">
-										<div
-											data-bot-thinking=""
-											className="omp-bot-surface-subtle inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-omp-xs text-(--omp-muted)"
-										>
-											<WorkingDots />
-											<span>{t("bots.thinking")}</span>
+										)}
+										<div>
+											<div
+												data-bot-thinking=""
+												className="omp-bot-surface-subtle inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-omp-xs text-(--omp-muted)"
+											>
+												<WorkingDots />
+												<span>{progressLabel}</span>
+											</div>
 										</div>
 									</div>
 								</div>
@@ -349,29 +528,31 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 							const activeRunId = activeRunByBotId.get(botId);
 							const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? []) : [];
 							return (
-								<div key={`stream-${botId}`} className="flex flex-col items-start gap-2">
-									<div className="flex items-center gap-2">
-										{senderBot && (
+								<div key={`stream-${botId}`} className="flex items-start gap-3">
+									<div className="mt-0.5 shrink-0">
+										{senderBot ? (
 											<BotAvatar
 												botId={senderBot.id}
 												color={senderBot.avatarColor}
 												interactive={false}
 												shape={senderBot.avatarShape}
-												size={22}
+												size={34}
 												state="working"
 											/>
+										) : (
+											<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
 										)}
-										<span className="text-omp-xs font-semibold text-(--omp-accent)">
-											{senderBot?.name ?? botId}
-										</span>
-										<WorkingDots />
 									</div>
-									{activeSteps.length > 0 && (
-										<div className="w-full pl-7">
-											<ToolRunGroup steps={activeSteps} defaultExpanded />
+									<div className="flex min-w-0 flex-1 flex-col gap-2">
+										<div className="flex items-center gap-2">
+											<span className="text-omp-sm font-semibold text-(--omp-accent)">
+												{senderBot?.name ?? botId}
+											</span>
+											<WorkingDots />
 										</div>
-									)}
-									<div className="w-full pl-7">
+										{displayPrefs.showToolSteps && activeSteps.length > 0 && (
+											<ToolRunGroup steps={activeSteps} defaultExpanded />
+										)}
 										<div className="omp-streaming omp-markdown-prose text-omp-md leading-[1.68] text-(--omp-text)">
 											<StreamingMarkdown content={text} />
 										</div>
@@ -383,27 +564,35 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 				)}
 			</div>
 
-			{showJumpToLatest && (
-				<div className="pointer-events-none absolute right-0 bottom-32 left-0 flex justify-center">
-					<button
-						type="button"
-						onClick={scrollToBottom}
-						className="omp-bot-card pointer-events-auto inline-flex items-center gap-1 px-3 py-1.5 text-omp-xs font-medium text-(--omp-text)"
-					>
-						<ArrowDown size={13} />
-						{t("bots.jumpToLatest")}
-					</button>
-				</div>
-			)}
+			<div
+				data-visible={showJumpToLatest ? "true" : "false"}
+				aria-hidden={!showJumpToLatest}
+				inert={!showJumpToLatest || undefined}
+				className="omp-pill-float pointer-events-none absolute right-0 bottom-32 left-0 flex justify-center"
+			>
+				<button
+					type="button"
+					tabIndex={showJumpToLatest ? 0 : -1}
+					onClick={scrollToBottom}
+					className={cx(
+						"omp-bot-card omp-card-interactive inline-flex items-center gap-1 px-3 py-1.5 text-omp-xs font-medium text-(--omp-text)",
+						showJumpToLatest ? "pointer-events-auto" : "pointer-events-none",
+					)}
+				>
+					<ArrowDown size={13} />
+					{t("bots.jumpToLatest")}
+				</button>
+			</div>
 
 			{/* Sticky group composer + @mention popover */}
 			<div className="relative px-6 pt-2 pb-5">
-				<div className="relative mx-auto flex w-full max-w-[740px] flex-col gap-2">
+				<div className="relative mx-auto flex w-full max-w-[760px] flex-col gap-2">
 					<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
 					{groupPendingApprovals.map(approval => {
 						const requestingBot = botById.get(approval.botId);
 						const expanded = Boolean(expandedApprovals[approval.id]);
 						const hasBody = Boolean(approval.body.trim());
+						const riskLabel = formatRiskReasonLabel(approval.riskReason, t);
 						const countdown =
 							typeof approval.expiresAt === "number"
 								? formatApprovalCountdown(approval.expiresAt - approvalNow)
@@ -418,7 +607,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 								key={approval.id}
 								role="region"
 								aria-label={approval.title}
-								className="omp-bot-card flex flex-col gap-2 px-3.5 py-2.5 text-omp-xs"
+								className="omp-bot-card omp-msg-enter flex flex-col px-3.5 py-2.5 text-omp-xs"
 							>
 								<div className="flex flex-wrap items-center justify-between gap-2">
 									<div className="flex min-w-0 flex-1 items-center gap-2">
@@ -431,6 +620,11 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 													</span>
 												)}
 												<span className="truncate font-semibold text-(--omp-text)">{approval.title}</span>
+												{riskLabel && (
+													<span className="inline-flex shrink-0 items-center rounded-full bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+														{riskLabel}
+													</span>
+												)}
 												{countdown && (
 													<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
 														<Clock3 size={10} />
@@ -488,10 +682,14 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 										))}
 									</div>
 								</div>
-								{hasBody && expanded && (
-									<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text-secondary)">
-										{approval.body}
-									</pre>
+								{hasBody && (
+									<Collapse open={expanded}>
+										<div className="pt-2">
+											<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text-secondary)">
+												{approval.body}
+											</pre>
+										</div>
+									</Collapse>
 								)}
 							</div>
 						);
@@ -522,40 +720,70 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 						</div>
 					)}
 
-					<div className="omp-bot-composer flex items-end gap-2 px-3 py-2">
-						<textarea
-							ref={textareaRef}
-							rows={1}
-							value={draft}
-							placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
-							aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
-							onChange={event => {
-								handleDraftChange(event.target.value);
-								const el = event.currentTarget;
-								el.style.height = "auto";
-								el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-							}}
-							onKeyDown={event => {
-								if (isImeKeyEvent(event.nativeEvent)) return;
-								if (event.key === "Enter" && !event.shiftKey) {
-									event.preventDefault();
-									void handleSend();
-								}
-							}}
-							className={cx(
-								"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-1.5 text-omp-md text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none",
-							)}
+					<div className="omp-bot-composer flex flex-col overflow-hidden">
+						<BotAttachmentTray
+							attachments={pendingAttachments}
+							onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
 						/>
-						<Button
-							type="button"
-							size="sm"
-							variant="primary"
-							aria-label={t("bots.send")}
-							disabled={!draft.trim() || sending}
-							onClick={() => void handleSend()}
-						>
-							<ArrowUp size={14} />
-						</Button>
+						<div className="flex items-end gap-1.5 py-2 pr-2 pl-2">
+							<input
+								ref={fileInputRef}
+								type="file"
+								multiple
+								accept="image/*,video/*,*/*"
+								className="hidden"
+								onChange={event => {
+									if (event.target.files) void attachFiles(event.target.files);
+									event.target.value = "";
+								}}
+							/>
+							<button
+								type="button"
+								aria-label={t("bots.attachFiles")}
+								title={t("bots.attachFiles")}
+								onClick={() => fileInputRef.current?.click()}
+								className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<Paperclip size={16} />
+							</button>
+							<textarea
+								ref={textareaRef}
+								rows={1}
+								value={draft}
+								placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
+								aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
+								onPaste={handlePaste}
+								onChange={event => {
+									handleDraftChange(event.target.value);
+									const el = event.currentTarget;
+									el.style.height = "auto";
+									el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+								}}
+								onKeyDown={event => {
+									if (isImeKeyEvent(event.nativeEvent)) return;
+									if (event.key === "Enter" && !event.shiftKey) {
+										event.preventDefault();
+										void handleSend();
+									}
+								}}
+								className={cx(
+									"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none",
+								)}
+							/>
+							<button
+								type="button"
+								aria-label={t("bots.send")}
+								disabled={(!draft.trim() && pendingAttachments.length === 0) || sending}
+								onClick={() => void handleSend()}
+								className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
+									(draft.trim() || pendingAttachments.length > 0) && !sending
+										? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
+										: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
+								}`}
+							>
+								<ArrowUp size={16} strokeWidth={2.25} />
+							</button>
+						</div>
 					</div>
 				</div>
 			</div>

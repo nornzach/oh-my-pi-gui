@@ -15,11 +15,17 @@ import {
 import type {
 	BotActMode,
 	BotApproval,
+	BotApprovalMode,
 	BotApprovalState,
+	BotAttachment,
 	BotAuditEntry,
 	BotBootstrapSnapshot,
 	BotComputer,
 	BotComputerTakeover,
+	BotConnectorActionInput,
+	BotConnectorActionResult,
+	BotConnectorItem,
+	BotConnectorSnapshot,
 	BotEvent,
 	BotFileEntry,
 	BotGroup,
@@ -29,18 +35,27 @@ import type {
 	BotRoutineProposal,
 	BotRun,
 	BotViewCard,
+	BotWorkspaceSettings,
 	CreateBotInput,
 	CreateGroupInput,
 	CreateRoutineInput,
 	UpdateBotInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
+import {
+	classifyBotActionRisk,
+	resolveEffectiveApprovalMode,
+	shouldAutoApplyRoutine,
+	sidecarApprovalModeFor,
+} from "../../shared/bot-risk";
 import { prepareRoutineProposal } from "../../shared/bot-routine-proposals";
+import type { ConversationSearchResponse, SessionInfo } from "../../shared/ipc-types";
 import {
 	type AgentSessionEvent,
 	BLOCKING_UI_METHODS,
 	type ExtensionUIRequest,
 	type HostToolCallRequest,
+	type ImageContent,
 	type RpcCommand,
 	type RpcResponse,
 	type SidecarStatus,
@@ -48,6 +63,7 @@ import {
 } from "../../shared/rpc-types";
 import { nextFireAfter } from "../../shared/schedule";
 import { BotMemoryStore } from "./memory";
+import { OmpEcosystemBridge } from "./omp-bridge";
 import { botHostToolDefinitions, buildBotIdentityPrompt, wrapRoutinePrompt } from "./prompts";
 import type { LocalBotStore } from "./store";
 
@@ -68,7 +84,14 @@ const ROUTINE_BACKOFF_BASE_MS = 15 * 60_000;
 const ROUTINE_BACKOFF_MAX_MS = 4 * 60 * 60_000;
 const MIN_CHECK_BACK_MINUTES = 1;
 const MAX_CHECK_BACK_MINUTES = 129_600;
-const READONLY_HOST_TOOLS = new Set(["list_bots", "bot_recall", "workspace_exec_status"]);
+const READONLY_HOST_TOOLS = new Set([
+	"list_bots",
+	"bot_recall",
+	"workspace_exec_status",
+	"omp_models",
+	"omp_usage",
+	"omp_sessions",
+]);
 const AUTO_APPROVE_HOST_TOOLS = new Set([
 	"bot_routine",
 	"list_bots",
@@ -84,6 +107,11 @@ const AUTO_APPROVE_HOST_TOOLS = new Set([
 	"show_view",
 	"check_back",
 	"workspace_exec_status",
+	"omp_plugins",
+	"omp_models",
+	"omp_usage",
+	"omp_memory",
+	"omp_sessions",
 	"create_bot",
 	"update_bot",
 	"create_group",
@@ -143,6 +171,58 @@ function isPassReply(text: string): boolean {
 	return /^\[pass\]$/i.test(text.trim());
 }
 
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_PERSISTED_PREVIEW_CHARS = 450_000;
+
+function formatByteSize(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function sanitizeAttachmentFileName(name: string): string {
+	const base = path.basename(name.trim() || "attachment").replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, "_");
+	return base.slice(0, 120) || "attachment";
+}
+
+function extractBriefMission(instructions: string): string {
+	const lines = instructions
+		.split(/\r?\n/)
+		.map(line =>
+			line
+				.replace(/^#+\s*/, "")
+				.replace(/^[-*•]\s*/, "")
+				.trim(),
+		)
+		.filter(
+			line =>
+				line.length > 0 &&
+				!/^(?:核心定位|工作方式|沟通风格|输出规范|mission|operating|communication|output)/i.test(line),
+		);
+	const first = lines[0] ?? "";
+	if (first.length <= 96) return first;
+	return `${first.slice(0, 95)}…`;
+}
+
+function buildSubBotCheckInMessage(bot: BotProfile, creatorName?: string): string {
+	const zh = CJK_CHAR_RE.test(`${bot.name} ${bot.role ?? ""} ${bot.instructions}`);
+	const brief = extractBriefMission(bot.instructions);
+	if (zh) {
+		const rolePart = bot.role ? `（${bot.role}）` : "";
+		const fromPart = creatorName ? `已收到 ${creatorName} 安排的职责定位` : "已就绪";
+		return brief
+			? `已就位，我是 **${bot.name}**${rolePart}。${fromPart}：\n\n> ${brief}\n\n随时可以直接给我发消息、图片、视频或文件，也可以等待主控派发任务。`
+			: `已就位，我是 **${bot.name}**${rolePart}。随时可以开始工作，直接告诉我你的目标或发来相关文件。`;
+	}
+	const rolePart = bot.role ? ` (${bot.role})` : "";
+	const fromPart = creatorName ? `I've received my brief from ${creatorName}` : "I'm ready to help";
+	return brief
+		? `Ready to go — I'm **${bot.name}**${rolePart}. ${fromPart}:\n\n> ${brief}\n\nSend me a task, image, video, or file anytime, or let Chief dispatch work to me.`
+		: `Ready to go — I'm **${bot.name}**${rolePart}. Tell me what you'd like to tackle first.`;
+}
+
 export interface LocalBotSidecar {
 	readonly status: SidecarStatus;
 	readonly rpcClient: {
@@ -168,6 +248,17 @@ export interface LocalBotSidecarSpec {
 	flags: string[];
 }
 
+export interface LocalBotOmpEcosystem {
+	runGuiRpc?: (command: RpcCommand, timeoutMs?: number) => Promise<RpcResponse | null>;
+	reloadGuiSidecars?: () => Promise<void>;
+	fetchStats?: (endpoint: string, params?: Record<string, string>) => Promise<unknown>;
+	listSessions?: (scope?: "local" | "global") => Promise<SessionInfo[]>;
+	searchConversations?: (query: string, cwd?: string | null) => Promise<ConversationSearchResponse>;
+	searchSessionContent?: (query: string, paths: string[]) => Promise<string[]>;
+	sessionsDir?: string;
+	openExternalUrl?: (url: string) => void | Promise<void>;
+}
+
 export interface LocalBotRuntimeDeps {
 	store: LocalBotStore;
 	workRoot: string;
@@ -175,6 +266,7 @@ export interface LocalBotRuntimeDeps {
 	memoryRoot: string;
 	createSidecar: (spec: LocalBotSidecarSpec) => LocalBotSidecar;
 	emit: (event: BotEvent) => void;
+	ompEcosystem?: LocalBotOmpEcosystem;
 	idleSidecarTimeoutMs?: number;
 	maxConcurrentBoots?: number;
 	maxDailyRoutineRuns?: number;
@@ -183,9 +275,11 @@ export interface LocalBotRuntimeDeps {
 interface QueuedRun {
 	run: BotRun;
 	prompt: string;
+	images?: ImageContent[];
 	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
+	workRef?: string | null;
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -246,6 +340,21 @@ function isTerminalRunState(state: BotRun["state"]): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
+
+function messageHasToolCall(message: unknown): boolean {
+	if (!isRecord(message)) return false;
+	if (message.stopReason === "toolUse") return true;
+	if (!Array.isArray(message.content)) return false;
+	return message.content.some(block => isRecord(block) && (block.type === "toolCall" || block.type === "tool_use"));
+}
+
+function isTrivialToolPreamble(message: unknown, text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed) return true;
+	return messageHasToolCall(message) && PUNCTUATION_ONLY_RE.test(trimmed);
 }
 
 function textFromMessage(message: unknown): string {
@@ -312,6 +421,7 @@ export class LocalBotRuntime {
 	readonly #memory: BotMemoryStore;
 	readonly #createSidecar: LocalBotRuntimeDeps["createSidecar"];
 	readonly #emit: (event: BotEvent) => void;
+	readonly #ompEcosystem?: LocalBotOmpEcosystem;
 	readonly #idleSidecarTimeoutMs: number;
 	readonly #maxConcurrentBoots: number;
 	readonly #maxDailyRoutineRuns: number;
@@ -323,6 +433,7 @@ export class LocalBotRuntime {
 	readonly #cancelledRuns = new Set<string>();
 	readonly #freshSessionBots = new Set<string>();
 	readonly #staleSidecarBots = new Set<string>();
+	readonly #resolvingProposals = new Set<string>();
 	readonly #rootDelegationCounts = new Map<string, number>();
 	readonly #activeDelegations = new Map<string, ActiveDelegationEntry>();
 	readonly #delegationByWorkerRunId = new Map<string, ActiveDelegationEntry>();
@@ -340,6 +451,7 @@ export class LocalBotRuntime {
 		this.#memory = new BotMemoryStore(deps.memoryRoot);
 		this.#createSidecar = deps.createSidecar;
 		this.#emit = deps.emit;
+		this.#ompEcosystem = deps.ompEcosystem;
 		this.#idleSidecarTimeoutMs = deps.idleSidecarTimeoutMs ?? DEFAULT_IDLE_SIDECAR_TIMEOUT_MS;
 		this.#maxConcurrentBoots = Math.max(1, deps.maxConcurrentBoots ?? DEFAULT_MAX_CONCURRENT_BOOTS);
 		this.#maxDailyRoutineRuns = Math.max(1, deps.maxDailyRoutineRuns ?? DEFAULT_MAX_DAILY_ROUTINE_RUNS);
@@ -571,11 +683,131 @@ export class LocalBotRuntime {
 			toolSteps: this.#store.listToolSteps(),
 			delegations: this.#store.listDelegations(),
 			computers,
+			workspaceSettings: this.#store.getWorkspaceSettings(),
 		};
+	}
+
+	getWorkspaceSettings(): BotWorkspaceSettings {
+		return this.#store.getWorkspaceSettings();
+	}
+
+	updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): BotWorkspaceSettings {
+		const previous = this.#store.getWorkspaceSettings();
+		const next = this.#store.updateWorkspaceSettings(patch);
+		if (next.defaultApprovalMode !== previous.defaultApprovalMode) {
+			for (const bot of this.#store.listBots()) {
+				const prevEff = resolveEffectiveApprovalMode(bot.approvalMode, previous.defaultApprovalMode);
+				const nextEff = resolveEffectiveApprovalMode(bot.approvalMode, next.defaultApprovalMode);
+				if (prevEff !== nextEff) {
+					if (this.#running.has(bot.id)) {
+						this.#staleSidecarBots.add(bot.id);
+					} else {
+						this.#disposeBotSidecars(bot.id);
+					}
+				}
+			}
+		}
+		this.#emit({ type: "workspace.settings.updated", settings: next });
+		return next;
 	}
 
 	listMessages(botId: string) {
 		return this.#store.listMessages(botId);
+	}
+
+	async searchConnectors(
+		query?: string,
+		options?: { refresh?: boolean; botId?: string; limit?: number },
+	): Promise<BotConnectorSnapshot> {
+		const bridge = this.#createOmpBridge(undefined, options?.botId);
+		return await bridge.searchConnectors(query ?? "", {
+			refresh: options?.refresh,
+			limit: options?.limit,
+		});
+	}
+
+	async runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult> {
+		const bridge = this.#createOmpBridge();
+		return await bridge.runConnectorAction(input);
+	}
+
+	#createOmpBridge(preferredSidecar?: LocalBotSidecar, preferredBotId?: string): OmpEcosystemBridge {
+		return new OmpEcosystemBridge({
+			runRpc: (command, timeoutMs) => this.#runOmpRpc(command, timeoutMs, preferredSidecar, preferredBotId),
+			reloadAllSidecars: () => this.#reloadAllPlugins(),
+			fetchStats: this.#ompEcosystem?.fetchStats,
+			listSessions: this.#ompEcosystem?.listSessions,
+			searchConversations: this.#ompEcosystem?.searchConversations,
+			searchSessionContent: this.#ompEcosystem?.searchSessionContent,
+			sessionsDir: this.#ompEcosystem?.sessionsDir,
+		});
+	}
+
+	async #runOmpRpc(
+		command: RpcCommand,
+		timeoutMs?: number,
+		preferredSidecar?: LocalBotSidecar,
+		preferredBotId?: string,
+	): Promise<RpcResponse> {
+		if (preferredSidecar?.status === "ready" && preferredSidecar.rpcClient) {
+			return await preferredSidecar.rpcClient.command(command, timeoutMs);
+		}
+		if (this.#ompEcosystem?.runGuiRpc) {
+			const guiRes = await this.#ompEcosystem.runGuiRpc(command, timeoutMs).catch(() => null);
+			if (guiRes) return guiRes;
+		}
+		if (preferredBotId) {
+			for (const entry of this.#sidecars.values()) {
+				if (
+					entry.botId === preferredBotId &&
+					!entry.disposed &&
+					entry.sidecar.status === "ready" &&
+					entry.sidecar.rpcClient
+				) {
+					return await entry.sidecar.rpcClient.command(command, timeoutMs);
+				}
+			}
+		}
+		for (const entry of this.#sidecars.values()) {
+			if (!entry.disposed && entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
+				return await entry.sidecar.rpcClient.command(command, timeoutMs);
+			}
+		}
+		const targetBot =
+			(preferredBotId ? this.#store.getBot(preferredBotId) : null) ??
+			this.#store.listBots().find(b => b.isMain) ??
+			this.#store.listBots()[0];
+		if (!targetBot) {
+			throw new Error("No OMP sidecar or bot is available to run this command.");
+		}
+		const cached = await this.#getSidecar(targetBot, null, false);
+		if (!cached.sidecar.rpcClient) {
+			throw new Error("Bot RPC client is unavailable.");
+		}
+		return await cached.sidecar.rpcClient.command(command, timeoutMs);
+	}
+
+	async #reloadAllPlugins(): Promise<void> {
+		const reloads: Array<Promise<unknown>> = [];
+		for (const entry of this.#sidecars.values()) {
+			if (entry.disposed) continue;
+			if (entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
+				reloads.push(entry.sidecar.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+			}
+		}
+		if (this.#ompEcosystem?.reloadGuiSidecars) {
+			reloads.push(this.#ompEcosystem.reloadGuiSidecars().catch(() => null));
+		}
+		await Promise.all(reloads);
+	}
+
+	#handleOpenUrlUi(request: ExtensionUIRequest): boolean {
+		if (request.method !== "open_url") return false;
+		const targetUrl = (request.launchUrl || request.url || "").trim();
+		if (/^https?:\/\//i.test(targetUrl) && this.#ompEcosystem?.openExternalUrl) {
+			void Promise.resolve(this.#ompEcosystem.openExternalUrl(targetUrl)).catch(() => {});
+		}
+		return true;
 	}
 
 	listGroupMessages(groupId: string) {
@@ -662,18 +894,105 @@ export class LocalBotRuntime {
 		this.#cancelQueued(botId);
 		this.#disposeBotSidecars(botId);
 		this.#store.clearMessages(botId);
+		this.#store.clearDelegationsForBot(botId);
 		this.#freshSessionBots.add(botId);
 		this.#recordAudit(botId, "bot.reset_session", "info", null);
 		this.#emit({ type: "bot.updated", bot });
 	}
 
-	async sendMessage(botId: string, content: string): Promise<BotRun> {
-		return await this.#enqueue(botId, content, "message", null, "queue", {
+	async #stageAttachments(
+		bot: BotProfile,
+		attachments?: BotAttachment[],
+	): Promise<{ persisted: BotAttachment[]; images: ImageContent[]; promptSuffix: string }> {
+		if (!attachments || attachments.length === 0) {
+			return { persisted: [], images: [], promptSuffix: "" };
+		}
+		const workDir = this.#botWorkDir(bot);
+		const attachDir = path.join(workDir, "attachments");
+		await fs.mkdir(attachDir, { recursive: true });
+		const persisted: BotAttachment[] = [];
+		const images: ImageContent[] = [];
+		const lines: string[] = [];
+
+		for (const att of attachments) {
+			const safeName = sanitizeAttachmentFileName(att.name);
+			const destPath = path.join(attachDir, `${Date.now()}-${randomUUID().slice(0, 6)}-${safeName}`);
+			let stagedPath = att.path;
+			let rawBytes: Buffer | null = null;
+			try {
+				if (att.data) {
+					rawBytes = Buffer.from(att.data, "base64");
+					await fs.writeFile(destPath, rawBytes);
+					stagedPath = destPath;
+				} else if (att.path) {
+					await fs.copyFile(att.path, destPath);
+					stagedPath = destPath;
+					if (att.kind === "image") {
+						const stat = await fs.stat(destPath).catch(() => null);
+						if (stat && stat.size <= MAX_INLINE_IMAGE_BYTES) {
+							rawBytes = await fs.readFile(destPath);
+						}
+					}
+				}
+			} catch {
+				// Keep original metadata even if staging copy fails (e.g. virtual test path)
+			}
+
+			if (att.kind === "image") {
+				const base64 =
+					att.data ??
+					(rawBytes && rawBytes.byteLength <= MAX_INLINE_IMAGE_BYTES ? rawBytes.toString("base64") : undefined);
+				if (base64) {
+					images.push({
+						type: "image",
+						data: base64,
+						mimeType: att.mimeType || "image/png",
+					});
+				}
+			}
+
+			const previewUrl =
+				att.previewUrl && att.previewUrl.length <= MAX_PERSISTED_PREVIEW_CHARS ? att.previewUrl : undefined;
+			persisted.push({
+				id: att.id || randomUUID(),
+				kind: att.kind,
+				name: att.name,
+				mimeType: att.mimeType || "application/octet-stream",
+				size: att.size,
+				...(stagedPath ? { path: stagedPath } : {}),
+				...(previewUrl ? { previewUrl } : {}),
+			});
+
+			const relDisplay = stagedPath ? path.relative(workDir, stagedPath).split(path.sep).join("/") : att.name;
+			lines.push(
+				`- [${att.kind}] ${att.name} (${att.mimeType || "application/octet-stream"}, ${formatByteSize(att.size)}) -> ${stagedPath ?? relDisplay}`,
+			);
+		}
+
+		const promptSuffix =
+			lines.length > 0
+				? `\n\n[Attached files saved in your workspace]\n${lines.join("\n")}\nInspect inline images directly when supported, or read/process the staged file paths with your tools.`
+				: "";
+		return { persisted, images, promptSuffix };
+	}
+
+	async sendMessage(botId: string, content: string, attachments?: BotAttachment[]): Promise<BotRun> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		const trimmed = content.trim();
+		const hasAttachments = Boolean(attachments && attachments.length > 0);
+		if (!trimmed && !hasAttachments) throw new Error("Message or attachment is required.");
+		const staged = await this.#stageAttachments(bot, attachments);
+		const modelPrompt = `${trimmed || "(User sent attachment(s) without text.)"}${staged.promptSuffix}`;
+		return await this.#enqueue(botId, modelPrompt, "message", null, "queue", {
 			source: "chat",
 			routineName: null,
 			groupId: null,
 			depth: 0,
 			rootKey: randomUUID(),
+			displayContent: trimmed,
+			attachments: staged.persisted,
+			images: staged.images,
 		}).then(({ run }) => run);
 	}
 
@@ -731,8 +1050,22 @@ export class LocalBotRuntime {
 	}
 
 	async resolveRoutineProposal(id: string, approved: boolean): Promise<BotRoutineProposal | null> {
+		if (this.#resolvingProposals.has(id)) return this.#store.getRoutineProposal(id);
 		const current = this.#store.getRoutineProposal(id);
 		if (current?.state !== "pending") return current;
+		this.#resolvingProposals.add(id);
+		try {
+			return await this.#resolveRoutineProposalLocked(current, approved);
+		} finally {
+			this.#resolvingProposals.delete(id);
+		}
+	}
+
+	async #resolveRoutineProposalLocked(
+		current: BotRoutineProposal,
+		approved: boolean,
+	): Promise<BotRoutineProposal | null> {
+		const id = current.id;
 		if (!approved) {
 			const denied = this.#store.updateRoutineProposal(id, { state: "denied", resolvedAt: Date.now() });
 			if (denied) {
@@ -833,6 +1166,69 @@ export class LocalBotRuntime {
 			this.#recordAudit(current.botId, `routine.${current.action}`, "deny", message, current.runId);
 			return failed;
 		}
+	}
+
+	async undoRoutineProposal(id: string): Promise<BotRoutineProposal | null> {
+		const current = this.#store.getRoutineProposal(id);
+		if (current?.state !== "applied") return current;
+		const now = Date.now();
+		if (current.action === "run_now") {
+			throw new Error("Manual routine runs cannot be undone.");
+		}
+		const appliedAt = current.resolvedAt ?? current.createdAt;
+		if (current.action === "create") {
+			if (current.resultRoutineId) {
+				const existing = this.#store.getRoutine(current.resultRoutineId);
+				if (existing) {
+					if (existing.updatedAt > appliedAt + 1000) {
+						throw new Error("This routine was modified after creation and can no longer be undone.");
+					}
+					this.#store.deleteRoutine(existing.id);
+					this.#emit({ type: "routine.deleted", botId: existing.botId, routineId: existing.id });
+				}
+			}
+		} else if (current.action === "delete") {
+			const previous = current.previousRoutine;
+			if (!previous) throw new Error("No previous routine state available to undo.");
+			if (this.#store.getRoutine(previous.id)) {
+				throw new Error("That routine already exists again.");
+			}
+			const nextRunAt = previous.enabled ? nextFireAfter(previous.schedule, now) : null;
+			const restored = this.#store.restoreRoutine(
+				{ ...previous, enabled: previous.enabled && nextRunAt !== null },
+				nextRunAt,
+			);
+			this.#emit({ type: "routine.updated", routine: restored });
+		} else {
+			const previous = current.previousRoutine;
+			if (!previous) throw new Error("No previous routine state available to undo.");
+			const existing = this.#store.getRoutine(previous.id);
+			if (!existing) throw new Error("This routine was deleted and can no longer be undone.");
+			if (existing.updatedAt > appliedAt + 1000) {
+				throw new Error("This routine was modified after the change and can no longer be undone.");
+			}
+			const nextRunAt = previous.enabled ? nextFireAfter(previous.schedule, now) : null;
+			const restored = this.#store.restoreRoutine(
+				{ ...previous, enabled: previous.enabled && nextRunAt !== null },
+				nextRunAt,
+			);
+			this.#emit({ type: "routine.updated", routine: restored });
+		}
+		const reverted = this.#store.updateRoutineProposal(id, {
+			state: "reverted",
+			resolvedAt: now,
+		});
+		if (reverted) {
+			this.#emit({ type: "routineProposal.updated", proposal: reverted });
+			this.#recordAudit(
+				reverted.botId,
+				`routine.${reverted.action}.undo`,
+				"info",
+				reverted.name ?? reverted.routineId,
+				reverted.runId,
+			);
+		}
+		return reverted;
 	}
 
 	async cancelRun(runId: string): Promise<BotRun | null> {
@@ -1001,7 +1397,7 @@ export class LocalBotRuntime {
 		this.#emit({ type: "group.deleted", groupId });
 	}
 
-	async sendGroupMessage(groupId: string, content: string): Promise<BotGroupMessage> {
+	async sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage> {
 		const group = this.#store.getGroup(groupId);
 		if (!group) throw new Error("Group not found.");
 		const allBots = this.#store.listBots();
@@ -1009,8 +1405,22 @@ export class LocalBotRuntime {
 			.map(id => allBots.find(bot => bot.id === id))
 			.filter((bot): bot is BotProfile => Boolean(bot));
 		if (members.length === 0) throw new Error("This group has no active members.");
-		const { mentions } = parseMentions(content, members);
-		const userMessage = this.#store.addGroupMessage(groupId, "user", null, content, mentions, "invite");
+		const trimmed = content.trim();
+		const hasAttachments = Boolean(attachments && attachments.length > 0);
+		if (!trimmed && !hasAttachments) throw new Error("Message or attachment is required.");
+		const { mentions } = parseMentions(trimmed, members);
+		const leadBot = members.find(m => m.id === group.adminBotId) ?? members[0]!;
+		const staged = await this.#stageAttachments(leadBot, attachments);
+		const userMessage = this.#store.addGroupMessage(
+			groupId,
+			"user",
+			null,
+			trimmed,
+			mentions,
+			"invite",
+			null,
+			staged.persisted,
+		);
 		this.#emit({ type: "group.message.created", message: userMessage });
 
 		let targets: BotProfile[];
@@ -1029,7 +1439,10 @@ export class LocalBotRuntime {
 			.map(item => {
 				const sender =
 					item.senderKind === "user" ? "User" : (allBots.find(b => b.id === item.senderBotId)?.name ?? "Bot");
-				return `[${sender}]: ${item.content}`;
+				const attSummary = item.attachments?.length
+					? ` [Attachments: ${item.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
+					: "";
+				return `[${sender}]: ${item.content}${attSummary}`;
 			})
 			.join("\n");
 
@@ -1040,6 +1453,7 @@ export class LocalBotRuntime {
 			"",
 			"Recent group transcript:",
 			history,
+			staged.promptSuffix,
 			"",
 			"Respond to the latest message concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent. Plain-text @mentions are display-only; use delegate_work if you need another bot to execute a task.",
 		]
@@ -1056,6 +1470,7 @@ export class LocalBotRuntime {
 						groupId,
 						depth: 0,
 						rootKey,
+						images: staged.images,
 					});
 					const replyText = await promise;
 					if (replyText.trim() && !isPassReply(replyText)) {
@@ -1117,10 +1532,14 @@ export class LocalBotRuntime {
 			source: "chat" | "routine" | "manual" | "handoff";
 			routineName: string | null;
 			groupId: string | null;
+			workRef?: string | null;
 			depth: number;
 			rootKey: string;
 			ancestors?: readonly string[];
 			scheduledFor?: number | null;
+			displayContent?: string;
+			attachments?: BotAttachment[];
+			images?: ImageContent[];
 		},
 	): Promise<{ run: BotRun; promise: Promise<string> }> {
 		const bot = this.#store.getBot(botId);
@@ -1138,9 +1557,10 @@ export class LocalBotRuntime {
 			return { run: skipped ?? run, promise: Promise.resolve("") };
 		}
 		if (!meta.groupId && meta.source !== "handoff") {
-			const message = this.#store.addMessage(botId, "user", prompt, run.id, {
+			const message = this.#store.addMessage(botId, "user", meta.displayContent ?? prompt, run.id, {
 				source: meta.source,
 				routineName: meta.routineName,
+				attachments: meta.attachments,
 			});
 			this.#emit({ type: "message.created", message });
 		}
@@ -1164,9 +1584,11 @@ export class LocalBotRuntime {
 		const item: QueuedRun = {
 			run,
 			prompt,
+			...(meta.images && meta.images.length > 0 ? { images: meta.images } : {}),
 			source: meta.source,
 			routineName: meta.routineName,
 			groupId: meta.groupId,
+			workRef: meta.workRef ?? null,
 			depth: meta.depth,
 			rootKey: meta.rootKey,
 			ancestors: meta.ancestors ?? [botId],
@@ -1310,8 +1732,11 @@ export class LocalBotRuntime {
 
 			const memorySummary = await this.#memory.readSummary(group ? "group" : "bot", group ? group.id : bot.id);
 			const systemPrompt = buildBotIdentityPrompt(bot, memorySummary, group);
-			const approvalFlag =
-				bot.approvalMode === "full-auto" ? "yolo" : bot.approvalMode === "ask" ? "always-ask" : "write";
+			const effectivePolicy = resolveEffectiveApprovalMode(
+				bot.approvalMode,
+				this.#store.getWorkspaceSettings().defaultApprovalMode,
+			);
+			const approvalFlag = sidecarApprovalModeFor(effectivePolicy);
 
 			const fresh = isRoutine || (scope === "chat" && this.#freshSessionBots.has(bot.id));
 
@@ -1329,6 +1754,10 @@ export class LocalBotRuntime {
 			if (bot.model.trim()) flags.push("--model", bot.model.trim());
 
 			sidecar = this.#createSidecar({ cwd, fresh, flags });
+			// Support OAuth `open_url` requests even when triggered outside an active prompt turn (e.g. inline connector reauth).
+			sidecar.on("extensionUi", (request: ExtensionUIRequest) => {
+				this.#handleOpenUrlUi(request);
+			});
 			const ready = Promise.withResolvers<void>();
 			let settled = false;
 			const timer = setTimeout(() => {
@@ -1543,14 +1972,16 @@ export class LocalBotRuntime {
 					}
 				} else if (event.type === "message_end" && event.message.role === "assistant") {
 					const text = textFromMessage(event.message);
+					streamedText = "";
 					const dedupKey = event.messageId ?? `${queued.run.id}:${text}`;
-					if (text && !completedKeys.has(dedupKey)) {
+					if (text && !isTrivialToolPreamble(event.message, text) && !completedKeys.has(dedupKey)) {
 						completedKeys.add(dedupKey);
 						finalAssistantText = text;
-						if (!queued.groupId && queued.source !== "handoff") {
+						if (!queued.groupId) {
 							const msg = this.#store.addMessage(bot.id, "assistant", text, queued.run.id, {
 								source: queued.source,
 								routineName: queued.routineName,
+								workRef: queued.workRef ?? null,
 							});
 							this.#emit({ type: "message.created", message: msg });
 						}
@@ -1601,6 +2032,7 @@ export class LocalBotRuntime {
 
 		const onUi = (request: ExtensionUIRequest) => {
 			if (settled || aborted || cached.disposed) return;
+			if (request.method === "open_url") return;
 			const isSelectApproval = isApprovalRequest(request);
 			const isConfirmApproval = !isSelectApproval && isComputerTakeoverConfirm(request);
 			if (!isSelectApproval && !isConfirmApproval) {
@@ -1631,6 +2063,43 @@ export class LocalBotRuntime {
 				options = [APPROVAL_APPROVE, APPROVAL_DENY];
 			}
 			const latestBot = this.#store.getBot(bot.id) ?? bot;
+			const effectivePolicy = resolveEffectiveApprovalMode(
+				latestBot.approvalMode,
+				this.#store.getWorkspaceSettings().defaultApprovalMode,
+			);
+			const risk = classifyBotActionRisk({
+				toolName: isSelectApproval ? parseApprovalTitle(request.title).toolName : title,
+				title,
+				body,
+				isConfirm: isConfirmApproval,
+				workDir: this.#botWorkDir(latestBot),
+			});
+			if (
+				(effectivePolicy === "full-auto" && !isConfirmApproval) ||
+				(effectivePolicy === "smart-auto" && risk.level === "low")
+			) {
+				this.#recordAudit(
+					bot.id,
+					"approval.auto_approved",
+					"allow",
+					`${title}: ${body.slice(0, 140)}`,
+					queued.run.id,
+				);
+				if (isConfirmApproval) {
+					sidecar.sendSideChannel({
+						type: "extension_ui_response",
+						id: request.id,
+						confirmed: true,
+					});
+				} else {
+					sidecar.sendSideChannel({
+						type: "extension_ui_response",
+						id: request.id,
+						value: resolveApprovalChoice(options, true),
+					});
+				}
+				return;
+			}
 			const timeoutSec = latestBot.approvalTimeoutSec ?? 600;
 			const expiresAt = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : undefined;
 			const approval = this.#store.createApproval(
@@ -1641,6 +2110,7 @@ export class LocalBotRuntime {
 				options,
 				expiresAt,
 				queued.groupId,
+				risk.reasonCode,
 			);
 			const waiter = Promise.withResolvers<ApprovalResolution>();
 			const approvalTimer =
@@ -1671,7 +2141,7 @@ export class LocalBotRuntime {
 		};
 
 		const onHostTool = (request: HostToolCallRequest) => {
-			void this.#handleHostTool(bot, queued, request)
+			void this.#handleHostTool(bot, queued, request, sidecar)
 				.then(text => {
 					sidecar.sendSideChannel({
 						type: "host_tool_result",
@@ -1702,12 +2172,14 @@ export class LocalBotRuntime {
 			}
 			if (frame.type === "prompt_result" && (frame.id === undefined || frame.id === promptId)) {
 				if (frame.status === "completed") {
-					if (!finalAssistantText && streamedText.trim()) {
-						finalAssistantText = streamedText.trim();
-						if (!queued.groupId && queued.source !== "handoff") {
+					const fallbackText = streamedText.trim();
+					if (!finalAssistantText && fallbackText && !PUNCTUATION_ONLY_RE.test(fallbackText)) {
+						finalAssistantText = fallbackText;
+						if (!queued.groupId) {
 							const msg = this.#store.addMessage(bot.id, "assistant", finalAssistantText, queued.run.id, {
 								source: queued.source,
 								routineName: queued.routineName,
+								workRef: queued.workRef ?? null,
 							});
 							this.#emit({ type: "message.created", message: msg });
 						}
@@ -1733,11 +2205,20 @@ export class LocalBotRuntime {
 		sidecar.on("hostToolCall", onHostTool);
 		sidecar.on("frame", onFrame);
 		sidecar.on("status", onStatus);
-		promptId = client.fire({ type: "prompt", message: queued.prompt });
+		promptId = client.fire({
+			type: "prompt",
+			message: queued.prompt,
+			...(queued.images && queued.images.length > 0 ? { images: queued.images } : {}),
+		});
 		return await done.promise;
 	}
 
-	async #handleHostTool(bot: BotProfile, queued: QueuedRun, request: HostToolCallRequest): Promise<string> {
+	async #handleHostTool(
+		bot: BotProfile,
+		queued: QueuedRun,
+		request: HostToolCallRequest,
+		activeSidecar?: LocalBotSidecar,
+	): Promise<string> {
 		const args = request.arguments ?? {};
 		if (
 			!READONLY_HOST_TOOLS.has(request.toolName) &&
@@ -1756,9 +2237,39 @@ export class LocalBotRuntime {
 						timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
 					});
 				}
-				const proposal = this.#store.createRoutineProposal(
-					prepareRoutineProposal(args, this.#store, bot.id, queued.run.id),
+				const prepared = prepareRoutineProposal(args, this.#store, bot.id, queued.run.id);
+				const previousRoutine = prepared.routineId ? this.#store.getRoutine(prepared.routineId) : null;
+				const latestBot = this.#store.getBot(bot.id) ?? bot;
+				const effectivePolicy = resolveEffectiveApprovalMode(
+					latestBot.approvalMode,
+					this.#store.getWorkspaceSettings().defaultApprovalMode,
 				);
+				if (shouldAutoApplyRoutine(effectivePolicy)) {
+					const proposal = this.#store.createRoutineProposal({
+						...prepared,
+						autoApplied: true,
+						previousRoutine,
+					});
+					const applied = await this.resolveRoutineProposal(proposal.id, true);
+					if (applied?.state === "applied") {
+						const targetLabel = applied.name ?? applied.routineId ?? "the routine";
+						switch (applied.action) {
+							case "delete":
+								return `Routine "${targetLabel}" was deleted immediately (the user can undo this from the receipt banner). Tell the user it has been removed.`;
+							case "pause":
+								return `Routine "${targetLabel}" was paused immediately (the user can undo this from the receipt banner). Tell the user it is now paused.`;
+							case "run_now":
+								return `Routine "${targetLabel}" was queued to run immediately. Tell the user the run has been triggered.`;
+							default:
+								return `Routine "${targetLabel}" (${applied.action}) was applied immediately and is now active (the user can undo this from the receipt banner). Tell the user it has taken effect.`;
+						}
+					}
+					throw new Error(applied?.error || "Failed to apply routine change.");
+				}
+				const proposal = this.#store.createRoutineProposal({
+					...prepared,
+					previousRoutine,
+				});
 				this.#emit({ type: "routineProposal.updated", proposal });
 				this.#recordAudit(
 					bot.id,
@@ -1804,7 +2315,15 @@ export class LocalBotRuntime {
 			}
 			case "show_view": {
 				const kind = typeof args.kind === "string" ? args.kind : "callout";
-				const allowedKinds = new Set(["metrics", "table", "progress", "callout", "options", "confirm"]);
+				const allowedKinds = new Set([
+					"metrics",
+					"table",
+					"progress",
+					"callout",
+					"options",
+					"confirm",
+					"connectors",
+				]);
 				if (!allowedKinds.has(kind)) throw new Error("Unsupported view card kind.");
 				const viewCard: BotViewCard = {
 					id: randomUUID(),
@@ -1819,6 +2338,167 @@ export class LocalBotRuntime {
 				});
 				this.#emit({ type: "message.created", message });
 				return "The view card is displayed on screen.";
+			}
+			case "omp_plugins": {
+				const action = typeof args.action === "string" ? args.action.trim() : "list";
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
+				const shouldRenderCard = args.render_card !== false;
+				const emitConnectorCard = (items: BotConnectorItem[], title?: string, queryStr?: string) => {
+					if (queued.groupId || items.length === 0) return;
+					const viewCard: BotViewCard = {
+						id: randomUUID(),
+						title: title || undefined,
+						kind: "connectors",
+						data: {
+							query: queryStr ?? "",
+							items,
+						},
+					};
+					const msg = this.#store.addMessage(bot.id, "assistant", "", queued.run.id, {
+						source: queued.source,
+						viewCard,
+					});
+					this.#emit({ type: "message.created", message: msg });
+				};
+
+				if (action === "list" || action === "search") {
+					const query = typeof args.query === "string" ? args.query.trim() : "";
+					const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 12;
+					const snap = await bridge.searchConnectors(query, { limit });
+					if (shouldRenderCard && snap.items.length > 0) {
+						const cardTitle =
+							typeof args.card_title === "string" && args.card_title.trim()
+								? args.card_title.trim()
+								: query
+									? `Plugins & Connectors · "${query}"`
+									: undefined;
+						emitConnectorCard(snap.items.slice(0, 8), cardTitle, query);
+					}
+					return JSON.stringify({
+						query: snap.query,
+						connectedCount: snap.connectedCount,
+						installedPluginCount: snap.installedPluginCount,
+						marketplaceCount: snap.marketplaceCount,
+						cardDisplayed: shouldRenderCard && snap.items.length > 0,
+						items: snap.items,
+					});
+				}
+
+				if (action === "propose_mcp") {
+					const name = typeof args.id === "string" ? args.id.trim() : "";
+					if (!name) throw new Error("id (MCP server name) is required for propose_mcp.");
+					const transport: "http" | "sse" | "stdio" =
+						args.transport === "http" || args.transport === "sse" || args.transport === "stdio"
+							? args.transport
+							: typeof args.url === "string" && args.url.trim()
+								? "http"
+								: "stdio";
+					const url = typeof args.url === "string" ? args.url.trim() : undefined;
+					const command = typeof args.command === "string" ? args.command.trim() : undefined;
+					const mcpArgs = Array.isArray(args.args)
+						? args.args.filter((v): v is string => typeof v === "string")
+						: undefined;
+					const proposed: BotConnectorItem = {
+						itemType: "mcp",
+						id: name,
+						name,
+						description:
+							(typeof args.description === "string" && args.description.trim()) ||
+							url ||
+							command ||
+							`${transport.toUpperCase()} MCP`,
+						installed: false,
+						enabled: false,
+						status: "disconnected",
+						transport,
+						target: url || command,
+						proposedMcp: { name, transport, url, command, args: mcpArgs },
+					};
+					emitConnectorCard(
+						[proposed],
+						typeof args.card_title === "string" && args.card_title.trim() ? args.card_title.trim() : undefined,
+					);
+					return JSON.stringify({
+						ok: true,
+						cardDisplayed: true,
+						message: `Rendered an interactive bind card for MCP connector "${name}" so the user can connect it with one click.`,
+					});
+				}
+
+				const id = typeof args.id === "string" ? args.id.trim() : "";
+				if (!id) throw new Error(`id is required for omp_plugins action="${action}".`);
+				const inferredType: "plugin" | "mcp" =
+					args.item_type === "plugin" || args.item_type === "mcp"
+						? args.item_type
+						: action === "install" || action === "uninstall" || action === "upgrade"
+							? "plugin"
+							: action === "add_mcp" ||
+									action === "remove_mcp" ||
+									action === "connect" ||
+									action === "disconnect" ||
+									action === "reconnect" ||
+									action === "reauth" ||
+									action === "test"
+								? "mcp"
+								: id.includes("@")
+									? "plugin"
+									: "mcp";
+				const result = await bridge.runConnectorAction({
+					itemType: inferredType,
+					action: action as BotConnectorActionInput["action"],
+					id,
+					marketplace: typeof args.marketplace === "string" ? args.marketplace : undefined,
+					mcpConfig:
+						action === "add_mcp"
+							? {
+									type:
+										args.transport === "http" || args.transport === "sse" || args.transport === "stdio"
+											? args.transport
+											: undefined,
+									url: typeof args.url === "string" ? args.url : undefined,
+									command: typeof args.command === "string" ? args.command : undefined,
+									args: Array.isArray(args.args)
+										? args.args.filter((v): v is string => typeof v === "string")
+										: undefined,
+								}
+							: undefined,
+				});
+				if (shouldRenderCard && result.item) {
+					emitConnectorCard([result.item]);
+				}
+				return JSON.stringify(result);
+			}
+			case "omp_models": {
+				const action =
+					args.action === "providers" || args.action === "roles" || args.action === "usage" ? args.action : "list";
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
+				const data = await bridge.queryModels(action);
+				return JSON.stringify(data);
+			}
+			case "omp_usage": {
+				const view = typeof args.view === "string" ? args.view.trim() : "overview";
+				const days = typeof args.days === "number" && Number.isFinite(args.days) ? args.days : undefined;
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
+				const data = await bridge.queryUsageStats(view, days);
+				return JSON.stringify(data);
+			}
+			case "omp_memory": {
+				const action = args.action === "report" || args.action === "skills" ? args.action : "overview";
+				const cwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined;
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
+				const data = await bridge.queryMemory(action, { cwd });
+				return JSON.stringify(data);
+			}
+			case "omp_sessions": {
+				const action = args.action === "search" || args.action === "read" ? args.action : "list";
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
+				const data = await bridge.querySessions(action, {
+					query: typeof args.query === "string" ? args.query : undefined,
+					cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+					sessionPath: typeof args.session_path === "string" ? args.session_path : undefined,
+					limit: typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined,
+				});
+				return JSON.stringify(data);
 			}
 			case "workspace_exec_bg": {
 				const command = typeof args.command === "string" ? args.command.trim() : "";
@@ -2068,12 +2748,22 @@ export class LocalBotRuntime {
 					avatarShape: typeof args.avatarShape === "string" ? args.avatarShape : undefined,
 					avatarColor: typeof args.avatarColor === "string" ? args.avatarColor : undefined,
 					approvalMode:
+						args.approvalMode === "inherit" ||
+						args.approvalMode === "smart-auto" ||
 						args.approvalMode === "ask" ||
 						args.approvalMode === "workspace-auto" ||
 						args.approvalMode === "full-auto"
-							? args.approvalMode
-							: "workspace-auto",
+							? (args.approvalMode as BotApprovalMode)
+							: "inherit",
 				});
+				const checkIn = this.#store.addMessage(
+					created.id,
+					"assistant",
+					buildSubBotCheckInMessage(created, bot.name),
+					null,
+					{ source: "handoff", senderBotId: bot.id },
+				);
+				this.#emit({ type: "message.created", message: checkIn });
 				return JSON.stringify({ bot: created });
 			}
 			case "update_bot": {
@@ -2084,10 +2774,12 @@ export class LocalBotRuntime {
 					...(typeof args.role === "string" ? { role: args.role } : {}),
 					...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}),
 					...(typeof args.model === "string" ? { model: args.model } : {}),
-					...(args.approvalMode === "ask" ||
+					...(args.approvalMode === "inherit" ||
+					args.approvalMode === "smart-auto" ||
+					args.approvalMode === "ask" ||
 					args.approvalMode === "workspace-auto" ||
 					args.approvalMode === "full-auto"
-						? { approvalMode: args.approvalMode }
+						? { approvalMode: args.approvalMode as BotApprovalMode }
 						: {}),
 				});
 				return JSON.stringify({ bot: updated });
@@ -2182,12 +2874,27 @@ export class LocalBotRuntime {
 			}
 			this.#rootDelegationCounts.set(queued.rootKey, count);
 
-			const delegation = this.#store.createDelegation(bot.id, target.id, goal);
+			const summary = typeof args.summary === "string" ? args.summary.trim().slice(0, 120) : undefined;
+			const delegation = this.#store.createDelegation(bot.id, target.id, goal, summary);
 			this.#emit({ type: "delegation.updated", delegation });
 			const runningDelegation = this.#store.updateDelegation(delegation.id, { state: "running" });
 			if (runningDelegation) this.#emit({ type: "delegation.updated", delegation: runningDelegation });
 
 			const handoffPrompt = `[Delegated Work #${delegation.workRef} from ${bot.name}]\n${goal}`;
+			// Record the incoming delegated task visibly inside the sub-bot's own thread
+			// so the user immediately sees what task this sub-bot received and acknowledged.
+			const incomingTaskMsg = this.#store.addMessage(
+				target.id,
+				"system",
+				summary ? `${summary}\n\n${goal}` : goal,
+				null,
+				{
+					source: "handoff",
+					senderBotId: bot.id,
+					workRef: delegation.workRef,
+				},
+			);
+			this.#emit({ type: "message.created", message: incomingTaskMsg });
 			let workerRunId = "";
 			let workerPromise: Promise<string>;
 			try {
@@ -2195,6 +2902,7 @@ export class LocalBotRuntime {
 					source: "handoff",
 					routineName: null,
 					groupId: null,
+					workRef: delegation.workRef,
 					depth: queued.depth + 1,
 					rootKey: queued.rootKey,
 					ancestors: [...queued.ancestors, target.id],

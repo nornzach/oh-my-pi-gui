@@ -51,6 +51,7 @@ import { connectFileDraftGuard } from "./components/panels/WorkspaceFileEditor";
 import { useAwaitingConfirmation } from "./hooks/use-awaiting-confirmation";
 import { useExtensionUi } from "./hooks/use-extension-ui";
 import { useLearnedSkillsSync } from "./hooks/use-learned-skills";
+import { useOverlayPresence } from "./hooks/use-overlay-presence";
 import { useQuotaPolling } from "./hooks/use-quota-polling";
 import { useRpcEvents } from "./hooks/use-rpc-events";
 import { newSessionNow, requestSessionSwitch } from "./hooks/use-session-switch";
@@ -999,10 +1000,12 @@ export function App() {
 				workspaceDirsOpen: <WorkspaceDirsDialog />,
 			}[workspacePage]
 		: null;
+	const inspectorOpen = panelVisible && !workspace && !botsOpen;
+	const { mounted: inspectorMounted, closing: inspectorClosing } = useOverlayPresence(inspectorOpen);
 	const surface = (
 		<div
 			className="flex h-screen w-screen overflow-hidden text-[var(--omp-text)]"
-			data-inspector={panelVisible && !workspace && !botsOpen ? "open" : "closed"}
+			data-inspector={inspectorOpen ? "open" : "closed"}
 			data-sidebar={sidebarVisible && !botsOpen ? "open" : "closed"}
 		>
 			{focusedRuntime && <FocusedSessionEffects />}
@@ -1027,7 +1030,11 @@ export function App() {
 					</div>
 				</div>
 				{workspace && (
-					<div className="omp-workspace-page min-h-0 min-w-0 flex-1" data-workspace-page="">
+					<div
+						key={workspacePage ?? "workspace"}
+						className="omp-workspace-page omp-surface-enter min-h-0 min-w-0 flex-1"
+						data-workspace-page=""
+					>
 						<WorkspacePageContext.Provider value>
 							<PanelErrorBoundary key={workspacePage}>
 								<Suspense
@@ -1045,9 +1052,9 @@ export function App() {
 				)}
 			</main>
 
-			{panelVisible && !workspace && !botsOpen && <PanelContainer />}
+			{inspectorMounted && <PanelContainer closing={inspectorClosing} />}
 			{botsOpen && (
-				<div className="h-full min-h-0 flex-1 overflow-hidden">
+				<div className="omp-surface-enter h-full min-h-0 flex-1 overflow-hidden">
 					<PanelErrorBoundary key="bots-workspace">
 						<Suspense
 							fallback={

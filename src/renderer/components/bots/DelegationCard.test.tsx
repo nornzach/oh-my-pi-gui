@@ -69,7 +69,54 @@ afterEach(() => {
 });
 
 describe("DelegationCard & BotViewCardRenderer", () => {
-	it("renders inline #W1 delegation card and navigates to target bot", () => {
+	it("renders compact human-friendly delegation capsule by default and hides raw jargon", () => {
+		const onSelect = vi.fn();
+		const delegation: BotDelegation = {
+			id: "del-compact",
+			workRef: "W1",
+			fromBotId: chief.id,
+			toBotId: reviewer.id,
+			goal: "用 bot_routine 工具为自己创建一个 recurring routine，参数如下 (action=create): - name: 系统时间汇报 - schedule_type: interval",
+			state: "done",
+			result: "确认卡片已弹出 - routineId: r-1 - nextRunAt: 12345",
+			createdAt: 1,
+			updatedAt: 2,
+		};
+		const el = mount(
+			<DelegationCard delegation={delegation} fromBot={chief} toBot={reviewer} onSelectBot={onSelect} />,
+		);
+		expect(el.querySelector('[data-delegation-mode="compact"]')).toBeTruthy();
+		expect(el.textContent).toContain("Reviewer");
+		expect(el.textContent).toContain("系统时间汇报");
+		expect(el.textContent).not.toContain("#W1");
+		expect(el.textContent).not.toContain("bot_routine");
+		expect(el.textContent).not.toContain("schedule_type");
+		expect(el.textContent).not.toContain("nextRunAt");
+		const viewBtn = el.querySelector("button");
+		expect(viewBtn).toBeTruthy();
+		act(() => {
+			viewBtn?.click();
+		});
+		expect(onSelect).toHaveBeenCalledWith("bot-rev");
+	});
+
+	it("hides delegation card completely when mode is hidden", () => {
+		const delegation: BotDelegation = {
+			id: "del-hidden",
+			workRef: "W2",
+			fromBotId: chief.id,
+			toBotId: reviewer.id,
+			goal: "Audit PR #42",
+			state: "done",
+			result: "LGTM",
+			createdAt: 1,
+			updatedAt: 2,
+		};
+		const el = mount(<DelegationCard delegation={delegation} fromBot={chief} toBot={reviewer} mode="hidden" />);
+		expect(el.textContent).toBe("");
+	});
+
+	it("renders detailed #W1 delegation card when mode is detailed and navigates to target bot", () => {
 		const onSelect = vi.fn();
 		const delegation: BotDelegation = {
 			id: "del-1",
@@ -83,7 +130,13 @@ describe("DelegationCard & BotViewCardRenderer", () => {
 			updatedAt: 2,
 		};
 		const el = mount(
-			<DelegationCard delegation={delegation} fromBot={chief} toBot={reviewer} onSelectBot={onSelect} />,
+			<DelegationCard
+				delegation={delegation}
+				fromBot={chief}
+				toBot={reviewer}
+				mode="detailed"
+				onSelectBot={onSelect}
+			/>,
 		);
 		expect(el.textContent).toContain("#W1");
 		expect(el.textContent).toContain("Audit PR #42");

@@ -2,7 +2,12 @@ import type { TaskSchedule } from "./scheduler-types";
 
 export type BotEngine = "omp";
 export type BotHostMode = "local" | "local-docker" | "remote";
-export type BotApprovalMode = "ask" | "workspace-auto" | "full-auto";
+export type BotGlobalApprovalPolicy = "smart-auto" | "full-auto" | "ask";
+export type BotApprovalMode = "inherit" | "smart-auto" | "workspace-auto" | "full-auto" | "ask";
+export type BotDelegationDisplayMode = "compact" | "detailed" | "hidden";
+export interface BotWorkspaceSettings {
+	defaultApprovalMode: BotGlobalApprovalPolicy;
+}
 export type BotActMode = "auto" | "on" | "off";
 export type BotComputerTakeover = "fallback" | "foreground" | "always" | "refuse";
 export type BotRunState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "skipped_overlap";
@@ -33,13 +38,113 @@ export interface BotProfile {
 	updatedAt: number;
 }
 
+export interface BotConnectorItem {
+	/** Unified connector kind: OMP marketplace/installed plugin or MCP server connector. */
+	itemType: "plugin" | "mcp";
+	id: string;
+	name: string;
+	description?: string;
+	/** For plugins: marketplace name (e.g. "claude-plugins-official"). */
+	marketplace?: string;
+	/** For plugins: raw source / GitHub repo ref for logo lookup. */
+	source?: string;
+	/** GitHub org owner for organization avatar logo lookup. */
+	logoOwner?: string;
+	category?: string;
+	version?: string;
+	installed?: boolean;
+	enabled?: boolean;
+	/** For MCP connectors: live connection status. */
+	status?: "connected" | "connecting" | "disconnected";
+	/** For MCP connectors: OAuth / credential status. */
+	authState?: "none" | "authorized" | "expired" | "required";
+	transport?: "stdio" | "http" | "sse";
+	/** Command or URL target for MCP connectors. */
+	target?: string;
+	toolCount?: number;
+	scope?: "user" | "project";
+	/** Optional proposed MCP server config for one-click bind-in-chat cards. */
+	proposedMcp?: {
+		name: string;
+		transport: "stdio" | "http" | "sse";
+		url?: string;
+		command?: string;
+		args?: string[];
+		headers?: Record<string, string>;
+		env?: Record<string, string>;
+	};
+}
+
+export interface BotConnectorSnapshot {
+	query: string;
+	items: BotConnectorItem[];
+	connectedCount: number;
+	installedPluginCount: number;
+	marketplaceCount: number;
+	unavailableReason?: string;
+}
+
+export type BotConnectorActionKind =
+	| "install"
+	| "uninstall"
+	| "upgrade"
+	| "enable"
+	| "disable"
+	| "connect"
+	| "disconnect"
+	| "reconnect"
+	| "reauth"
+	| "test"
+	| "add_mcp"
+	| "remove_mcp";
+
+export interface BotConnectorActionInput {
+	itemType: "plugin" | "mcp";
+	action: BotConnectorActionKind;
+	/** Plugin id/name or MCP server name. */
+	id: string;
+	marketplace?: string;
+	scope?: "user" | "project";
+	mcpConfig?: {
+		type?: "stdio" | "http" | "sse";
+		url?: string;
+		command?: string;
+		args?: string[];
+		headers?: Record<string, string>;
+		env?: Record<string, string>;
+	};
+}
+
+export interface BotConnectorActionResult {
+	ok: boolean;
+	message: string;
+	item?: BotConnectorItem;
+	error?: string;
+}
+
 export interface BotViewCard {
 	id: string;
 	title?: string;
-	kind: "metrics" | "table" | "progress" | "callout" | "options" | "confirm";
+	kind: "metrics" | "table" | "progress" | "callout" | "options" | "confirm" | "connectors";
 	data: Record<string, unknown>;
 	state?: "pending" | "answered" | "dismissed";
 	answer?: string;
+}
+
+export type BotAttachmentKind = "image" | "video" | "file";
+
+export interface BotAttachment {
+	id: string;
+	kind: BotAttachmentKind;
+	name: string;
+	mimeType: string;
+	size: number;
+	/** Absolute local path (on client or saved inside bot workspace attachments/). */
+	path?: string;
+	/** Base64 payload without data: prefix (used for inline image/file transfer). */
+	data?: string;
+	/** Data URL for UI thumbnail/video rendering. */
+	previewUrl?: string;
 }
 
 export interface BotMessage {
@@ -53,6 +158,7 @@ export interface BotMessage {
 	senderBotId?: string | null;
 	workRef?: string | null;
 	viewCard?: BotViewCard | null;
+	attachments?: BotAttachment[];
 	createdAt: number;
 }
 
@@ -83,7 +189,7 @@ export interface BotRoutine {
 }
 
 export type BotRoutineProposalAction = "create" | "update" | "pause" | "resume" | "delete" | "run_now";
-export type BotRoutineProposalState = "pending" | "applied" | "denied" | "failed";
+export type BotRoutineProposalState = "pending" | "applied" | "denied" | "failed" | "reverted";
 
 export interface BotRoutineProposal {
 	id: string;
@@ -97,6 +203,8 @@ export interface BotRoutineProposal {
 	enabled: boolean | null;
 	expectedUpdatedAt: number | null;
 	state: BotRoutineProposalState;
+	autoApplied?: boolean;
+	previousRoutine?: BotRoutine | null;
 	createdAt: number;
 	resolvedAt: number | null;
 	resultRoutineId: string | null;
@@ -125,6 +233,7 @@ export interface BotApproval {
 	body: string;
 	options: string[];
 	state: BotApprovalState;
+	riskReason?: string | null;
 	expiresAt?: number;
 	createdAt: number;
 	resolvedAt: number | null;
@@ -176,6 +285,7 @@ export interface BotGroupMessage {
 	content: string;
 	mentions: string[];
 	intent: "visible" | "invite" | "call" | "result";
+	attachments?: BotAttachment[];
 	createdAt: number;
 }
 
@@ -185,6 +295,7 @@ export interface BotDelegation {
 	fromBotId: string;
 	toBotId: string;
 	goal: string;
+	summary?: string | null;
 	state: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 	result: string | null;
 	createdAt: number;
@@ -249,6 +360,7 @@ export type BotEvent =
 	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string }
 	| { type: "delegation.updated"; delegation: BotDelegation }
 	| { type: "memory.updated"; botId: string; count: number }
+	| { type: "workspace.settings.updated"; settings: BotWorkspaceSettings }
 	| { type: "log"; botId: string; level: "info" | "warn" | "error"; message: string };
 
 export interface CreateBotInput {
@@ -334,6 +446,7 @@ export interface BotBootstrapSnapshot {
 	toolSteps?: BotToolStep[];
 	delegations?: BotDelegation[];
 	computers?: Record<string, BotComputer>;
+	workspaceSettings?: BotWorkspaceSettings;
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";

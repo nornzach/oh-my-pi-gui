@@ -1,10 +1,12 @@
 import { Activity, ArrowLeft, CalendarClock, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useUiStore } from "../../stores/ui";
 import { Button, Spinner } from "../common";
+import { Glide } from "../common/Glide";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import { BotBrandLogo } from "./avatar/BotBrandLogo";
 import { BotActivityPanel } from "./BotActivityPanel";
@@ -29,6 +31,7 @@ export function BotWindow() {
 	const groups = useBotHostStore(s => s.groups);
 	const runs = useBotHostStore(s => s.runs);
 	const workingPhrases = useBotHostStore(s => s.workingPhrases);
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const activeBotId = useBotHostStore(s => s.activeBotId);
 	const activeTarget = useBotHostStore(s => s.activeTarget);
 	const restoreConnection = useBotHostStore(s => s.restoreConnection);
@@ -94,6 +97,12 @@ export function BotWindow() {
 		return drawerTab;
 	}, [drawerTab, activeBot]);
 
+	const drawerOpen = Boolean(effectiveDrawerTab);
+	const { mounted: drawerMounted } = useOverlayPresence(drawerOpen);
+	const lastDrawerTabRef = useRef<BotDrawerTab>("settings");
+	if (effectiveDrawerTab) lastDrawerTabRef.current = effectiveDrawerTab;
+	const renderedDrawerTab = effectiveDrawerTab ?? lastDrawerTabRef.current;
+
 	const handleResetSession = async () => {
 		if (!activeBot) return;
 		if (!confirmReset) {
@@ -128,8 +137,8 @@ export function BotWindow() {
 					<div className="h-4 w-px bg-(--omp-border-muted)" />
 
 					{activeGroup ? (
-						<div className="flex min-w-0 items-center gap-2">
-							<RoomAvatar members={activeGroupMembers} size={26} />
+						<div className="flex min-w-0 items-center gap-2.5">
+							<RoomAvatar members={activeGroupMembers} size={28} />
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeGroup.name}</span>
 							<span className="hidden items-center gap-1 rounded-full bg-(--omp-selected-bg) px-2 py-0.5 text-omp-xxs text-(--omp-muted) sm:inline-flex">
 								<Users size={11} />
@@ -143,20 +152,23 @@ export function BotWindow() {
 								color={activeBot.avatarColor}
 								interactive={false}
 								shape={activeBot.avatarShape}
-								size={26}
+								size={28}
 								state={activeBotWorking ? "working" : activeBot.status === "error" ? "error" : "idle"}
 								still={!activeBotWorking}
 							/>
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeBot.name}</span>
-							{activeBot.isMain && (
-								<span className="rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
-									{t("bots.chiefBadge")}
-								</span>
-							)}
-							<span className="hidden truncate text-omp-xs text-(--omp-dim) md:inline">
+							<span
+								className="hidden truncate text-omp-xs text-(--omp-dim) md:inline"
+								title={activeBot.model || t("bots.modelDefault")}
+							>
 								{activeBotWorking
-									? workingPhrases[activeBot.id] || t("bots.thinking")
-									: activeBot.model || t("bots.modelDefault")}
+									? (displayPrefs.showToolSteps ? workingPhrases[activeBot.id] : undefined) ||
+										t("bots.thinking")
+									: activeBot.role
+										? activeBot.model
+											? `${activeBot.role} · ${activeBot.model}`
+											: activeBot.role
+										: activeBot.model || t("bots.modelDefault")}
 							</span>
 						</div>
 					) : (
@@ -170,24 +182,35 @@ export function BotWindow() {
 				<div className="no-drag flex items-center gap-2">
 					<BotConnectionBadge />
 
-					{activeBot && (
-						<Button
-							size="sm"
-							variant={confirmReset ? "danger" : "ghost"}
-							disabled={resetting}
-							onClick={() => void handleResetSession()}
-							onBlur={() => setConfirmReset(false)}
-							aria-label={confirmReset ? t("bots.resetConfirm") : t("bots.resetConversation")}
-							title={t("bots.resetConversation")}
-						>
-							<RotateCcw size={13} className="mr-1" />
-							<span className="hidden md:inline">
-								{confirmReset ? t("bots.resetConfirm") : t("bots.resetShort")}
-							</span>
-						</Button>
-					)}
+					{activeBot &&
+						(confirmReset ? (
+							<Button
+								size="sm"
+								variant="danger"
+								disabled={resetting}
+								onClick={() => void handleResetSession()}
+								onBlur={() => setConfirmReset(false)}
+								aria-label={t("bots.resetConfirm")}
+								title={t("bots.resetConversation")}
+							>
+								<RotateCcw size={13} className="mr-1" />
+								<span>{t("bots.resetConfirm")}</span>
+							</Button>
+						) : (
+							<button
+								type="button"
+								disabled={resetting}
+								onClick={() => void handleResetSession()}
+								aria-label={t("bots.resetConversation")}
+								title={t("bots.resetConversation")}
+								className="omp-bot-row omp-pressable flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+							>
+								<RotateCcw size={14} />
+							</button>
+						))}
 
-					<div className="omp-bot-surface-subtle flex items-center gap-0.5 p-0.5">
+					<div className="omp-segmented omp-bot-surface-subtle relative flex items-center gap-0.5 p-0.5">
+						<Glide activeKey={effectiveDrawerTab} selector='[aria-pressed="true"]' variant="thumb" />
 						{drawerTabs.map(tab => {
 							const Icon = tab.icon;
 							const disabled = Boolean(tab.requiresBot && !activeBot);
@@ -201,10 +224,8 @@ export function BotWindow() {
 									aria-pressed={active}
 									onClick={() => setDrawerTab(effectiveDrawerTab === tab.id ? null : tab.id)}
 									className={cx(
-										"inline-flex items-center gap-1 rounded-[9px] px-2.5 py-1 text-omp-xxs font-medium transition-colors",
-										active
-											? "bg-(--omp-bg-elevated) text-(--omp-text) shadow-(--omp-shadow-sm)"
-											: "text-(--omp-muted) hover:text-(--omp-text)",
+										"relative z-1 inline-flex items-center gap-1 rounded-[8px] px-2.5 py-1 text-omp-xxs font-medium transition-colors duration-150 ease-out",
+										active ? "text-(--omp-text)" : "text-(--omp-muted) hover:text-(--omp-text)",
 										disabled && "cursor-not-allowed opacity-40",
 									)}
 								>
@@ -260,52 +281,60 @@ export function BotWindow() {
 				</main>
 
 				{/* Right Inspector / Control Drawer */}
-				{effectiveDrawerTab && (
-					<aside
-						aria-label={t("bots.inspectorLabel")}
-						className="omp-bot-drawer flex h-full w-[360px] shrink-0 flex-col xl:w-[400px]"
-					>
-						<div className="flex items-center justify-between border-b border-(--omp-border-muted) px-4 py-2.5">
-							<span className="text-omp-xs font-semibold text-(--omp-text)">
-								{effectiveDrawerTab === "computer"
-									? t("bots.computer")
-									: effectiveDrawerTab === "routines"
-										? t("bots.routines")
-										: effectiveDrawerTab === "activity"
-											? t("bots.activity")
-											: t("bots.settings")}
-							</span>
-							<button
-								type="button"
-								aria-label={t("common.close")}
-								onClick={() => setDrawerTab(null)}
-								className="omp-bot-row p-1 text-(--omp-muted) hover:text-(--omp-text)"
-							>
-								<X size={14} />
-							</button>
-						</div>
+				<aside
+					aria-label={t("bots.inspectorLabel")}
+					aria-hidden={!drawerOpen}
+					data-open={drawerOpen ? "true" : "false"}
+					inert={!drawerOpen || undefined}
+					className="omp-bot-drawer-shell flex h-full shrink-0 flex-col"
+				>
+					{drawerMounted && (
+						<div className="omp-bot-drawer flex h-full w-[360px] min-w-[360px] flex-col xl:w-[400px] xl:min-w-[400px]">
+							<div className="flex items-center justify-between border-b border-(--omp-border-muted) px-4 py-2.5">
+								<span className="text-omp-xs font-semibold text-(--omp-text)">
+									{renderedDrawerTab === "computer"
+										? t("bots.computer")
+										: renderedDrawerTab === "routines"
+											? t("bots.routines")
+											: renderedDrawerTab === "activity"
+												? t("bots.activity")
+												: t("bots.settings")}
+								</span>
+								<button
+									type="button"
+									aria-label={t("common.close")}
+									onClick={() => setDrawerTab(null)}
+									className="omp-bot-row omp-pressable p-1 text-(--omp-muted) hover:text-(--omp-text)"
+								>
+									<X size={14} />
+								</button>
+							</div>
 
-						<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-							{effectiveDrawerTab === "computer" && activeBot ? (
-								<BotComputerPanel
-									key={activeBot.id}
-									bot={activeBot}
-									onOpenSettings={() => setDrawerTab("settings")}
-								/>
-							) : effectiveDrawerTab === "routines" && activeBot ? (
-								<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => setDrawerTab(null)} />
-							) : effectiveDrawerTab === "activity" ? (
-								<BotActivityPanel
-									botId={activeBot?.id}
-									groupId={activeGroup?.id}
-									groupMemberIds={activeGroup?.memberIds}
-								/>
-							) : (
-								<BotSettingsPanel activeBot={activeBot} activeGroup={activeGroup} />
-							)}
+							<div
+								key={renderedDrawerTab}
+								className="omp-surface-enter flex min-h-0 flex-1 flex-col overflow-hidden"
+							>
+								{renderedDrawerTab === "computer" && activeBot ? (
+									<BotComputerPanel
+										key={activeBot.id}
+										bot={activeBot}
+										onOpenSettings={() => setDrawerTab("settings")}
+									/>
+								) : renderedDrawerTab === "routines" && activeBot ? (
+									<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => setDrawerTab(null)} />
+								) : renderedDrawerTab === "activity" ? (
+									<BotActivityPanel
+										botId={activeBot?.id}
+										groupId={activeGroup?.id}
+										groupMemberIds={activeGroup?.memberIds}
+									/>
+								) : (
+									<BotSettingsPanel activeBot={activeBot} activeGroup={activeGroup} />
+								)}
+							</div>
 						</div>
-					</aside>
-				)}
+					)}
+				</aside>
 			</div>
 
 			<CreateBotDialog open={createBotOpen} onClose={() => setCreateBotOpen(false)} />

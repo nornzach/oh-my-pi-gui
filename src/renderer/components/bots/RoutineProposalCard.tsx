@@ -1,4 +1,4 @@
-import { Check, Clock3, X } from "lucide-react";
+import { Check, Clock3, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 import type { BotRoutineProposal } from "../../../shared/bot-protocol";
 import { nextFireAfter } from "../../../shared/schedule";
@@ -13,14 +13,29 @@ function formatTime(value: number | null): string {
 	return new Date(value).toLocaleString();
 }
 
-export function RoutineProposalCard({ proposal }: { proposal: BotRoutineProposal }) {
+export interface RoutineProposalCardProps {
+	proposal: BotRoutineProposal;
+	onDismiss?: (proposalId: string) => void;
+}
+
+export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCardProps) {
 	const t = useT();
 	const resolveRoutineProposal = useBotHostStore(state => state.resolveRoutineProposal);
+	const undoRoutineProposal = useBotHostStore(state => state.undoRoutineProposal);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const pending = proposal.state === "pending";
+	const isAutoAppliedReceipt =
+		Boolean(proposal.autoApplied) && (proposal.state === "applied" || proposal.state === "reverted");
+	const canUndo =
+		proposal.state === "applied" &&
+		Boolean(proposal.autoApplied) &&
+		proposal.action !== "run_now" &&
+		(proposal.action === "create" ? Boolean(proposal.resultRoutineId) : Boolean(proposal.previousRoutine));
+
 	const nextRunAt =
 		proposal.schedule && proposal.enabled ? nextFireAfter(proposal.schedule, proposal.createdAt) : null;
+
 	const answer = async (approved: boolean) => {
 		setBusy(true);
 		setError(null);
@@ -32,6 +47,75 @@ export function RoutineProposalCard({ proposal }: { proposal: BotRoutineProposal
 			setBusy(false);
 		}
 	};
+
+	const handleUndo = async () => {
+		setBusy(true);
+		setError(null);
+		try {
+			await undoRoutineProposal(proposal.id);
+		} catch (cause) {
+			setError(botErrorMessage(cause));
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	if (isAutoAppliedReceipt) {
+		const reverted = proposal.state === "reverted";
+		const freqText = proposal.schedule ? scheduleLabel(t, proposal.schedule) : null;
+		return (
+			<div
+				data-bot-routine-proposal={proposal.state}
+				data-auto-applied="true"
+				data-proposal-id={proposal.id}
+				className="flex flex-col gap-1 rounded-xl border border-(--omp-border-muted)/70 bg-transparent px-3 py-1.5 text-omp-xs"
+			>
+				<div className="flex items-center justify-between gap-2">
+					<div className="flex min-w-0 items-center gap-2">
+						{reverted ? (
+							<RotateCcw size={13} className="shrink-0 text-(--omp-muted)" />
+						) : (
+							<Check size={13} className="shrink-0 text-(--omp-success)" />
+						)}
+						<span className="truncate text-(--omp-text-secondary)">
+							{reverted
+								? t("bots.routineProposal.revertedBanner", {
+										action: t(`bots.routineProposal.${proposal.action}`),
+										name: proposal.name ?? proposal.routineId ?? "",
+									})
+								: t("bots.routineProposal.autoAppliedBanner", {
+										action: t(`bots.routineProposal.${proposal.action}`),
+										name: proposal.name ?? proposal.routineId ?? "",
+									})}
+						</span>
+						{!reverted && freqText && (
+							<span className="hidden shrink-0 text-omp-xxs text-(--omp-muted) sm:inline">· {freqText}</span>
+						)}
+					</div>
+					<div className="flex shrink-0 items-center gap-1">
+						{canUndo && (
+							<Button disabled={busy} loading={busy} onClick={() => void handleUndo()} size="sm" variant="ghost">
+								{!busy && <RotateCcw size={12} />}
+								{t("bots.routineProposal.undo")}
+							</Button>
+						)}
+						{onDismiss && (
+							<button
+								type="button"
+								aria-label={t("common.close")}
+								onClick={() => onDismiss(proposal.id)}
+								className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<X size={13} />
+							</button>
+						)}
+					</div>
+				</div>
+				<BotActionError message={error} />
+			</div>
+		);
+	}
+
 	const tone =
 		proposal.state === "applied"
 			? "border-(--omp-success) bg-(--omp-success-dim)"

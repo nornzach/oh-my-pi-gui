@@ -1,15 +1,14 @@
 /**
- * The omp π mark: an arched crossbar, a straight left leg and a right foot that
- * flicks outward, so it reads as a pi (the old inward curl read as a "J").
- * Single source of truth for the glyph geometry; colored via `color` (defaults
- * to currentColor) and sized via `size`. `tile` wraps it in the rounded tile
- * used as the sidebar badge. The app icon (resources/icon-source.svg) is the
- * same geometry on a 1024 grid.
+ * Orbital Core brand mark (matches resources/icon-source.svg): a central core
+ * encircled by two open orbital arcs and two diagonally balanced satellite dots.
+ * Single source of truth for the in-app logo geometry; colored via `color`
+ * (defaults to currentColor) and sized via `size`. `tile` wraps it in a rounded
+ * badge tile for sidebars and headers.
  */
 import { cx } from "../../lib/format";
 
-/** Glyph strokes on a 32-unit grid, shared by the plain and tiled forms. */
-const GLYPH_PATHS = ["M4.6 7.6 Q16 5.6 27.4 7.6", "M11.2 7.3 V25", "M20.8 7.3 V20.8 C20.8 23.6 22 25 24.3 25"] as const;
+/** Open orbital arc paths on a 32-unit grid (r=11 centered at 16,16). */
+const ORBIT_ARCS = ["M 5.73 19.94 A 11 11 0 0 1 19.94 5.73", "M 26.27 12.06 A 11 11 0 0 1 12.06 26.27"] as const;
 
 function Glyph({ size, stroke }: { size: number; stroke: string }) {
 	return (
@@ -22,9 +21,12 @@ function Glyph({ size, stroke }: { size: number; stroke: string }) {
 			aria-hidden="true"
 			className="shrink-0"
 		>
-			{GLYPH_PATHS.map(d => (
-				<path key={d} d={d} stroke={stroke} strokeWidth="3.6" strokeLinecap="round" strokeLinejoin="round" />
+			<circle cx="16" cy="16" r="5.5" fill={stroke} />
+			{ORBIT_ARCS.map(d => (
+				<path key={d} d={d} stroke={stroke} strokeWidth="2.4" strokeLinecap="round" />
 			))}
+			<circle cx="23.78" cy="8.22" r="1.85" fill={stroke} />
+			<circle cx="8.22" cy="23.78" r="1.85" fill={stroke} />
 		</svg>
 	);
 }
@@ -53,8 +55,7 @@ export function PiLogo({ size = 16, color, tile, className }: PiLogoProps) {
 			className={cx("inline-flex items-center justify-center rounded-md bg-[var(--omp-btn-primary-bg)]", className)}
 			style={{ width: size, height: size }}
 		>
-			{/* Tile glyph is ~62% of the tile, drawn in the button-text color. */}
-			<Glyph size={size * 0.62} stroke="var(--omp-btn-primary-text)" />
+			<Glyph size={size * 0.7} stroke="var(--omp-btn-primary-text)" />
 		</span>
 	);
 }

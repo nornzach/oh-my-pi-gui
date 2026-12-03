@@ -55,6 +55,12 @@ async function flushFrame(elapsed = 50): Promise<void> {
 	});
 }
 
+async function flushSmoothStream(maxFrames = 24): Promise<void> {
+	for (let i = 0; i < maxFrames && frameCallbacks.size > 0; i++) {
+		await flushFrame(32);
+	}
+}
+
 afterEach(async () => {
 	await act(async () => root?.unmount());
 	container?.remove();
@@ -115,7 +121,7 @@ describe("StreamingText presentation", () => {
 		await act(async () => {
 			useMessagesStore.setState({ streamingText: "| File | Status |\n| --- | --- |\n| README.md | modi" });
 		});
-		await flushFrame();
+		await flushSmoothStream();
 		const tail = container.querySelector(".omp-streaming-tail");
 		expect(tail?.querySelectorAll("th").map(node => node.textContent)).toEqual(["File", "Status"]);
 		expect(tail?.querySelectorAll("td").map(node => node.textContent)).toEqual(["README.md", "modi"]);
@@ -136,7 +142,7 @@ describe("StreamingText presentation", () => {
 		await act(async () => {
 			useMessagesStore.setState({ streamingText: `${paragraph}\n\nTail still growing` });
 		});
-		await flushFrame();
+		await flushSmoothStream();
 
 		expect(container.querySelectorAll(".omp-streaming-block")).toHaveLength(1);
 		expect(container.querySelector("strong")?.textContent).toBe("complete");
@@ -156,7 +162,7 @@ describe("StreamingText presentation", () => {
 		await act(async () => {
 			useMessagesStore.setState({ streamingText: completed });
 		});
-		await flushFrame();
+		await flushSmoothStream();
 
 		expect(container.querySelector(".omp-streaming-block code.language-typescript")?.textContent).toContain(
 			"const answer = 42;",
@@ -180,7 +186,7 @@ TPS_{\text{decode}}
 		await act(async () => {
 			useMessagesStore.setState({ streamingText: `${unfinished}\\]\nExplanation` });
 		});
-		await flushFrame();
+		await flushSmoothStream();
 
 		expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
 		expect(container.querySelector("h1, h2, .katex-error")).toBeNull();

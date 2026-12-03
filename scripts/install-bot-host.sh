@@ -186,7 +186,7 @@ services:
     profiles: ["tunnel-named"]
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
-      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:?CLOUDFLARED_TUNNEL_TOKEN must be set}
+      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
     restart: unless-stopped
     networks: [omp-bot]
@@ -263,7 +263,13 @@ if [ -z "$HOST_URL" ]; then
     fi
   else
     PORT_NUM="${BIND_ADDR##*:}"
-    HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    HOST_IP=""
+    if command -v tailscale >/dev/null 2>&1; then
+      HOST_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -z "$HOST_IP" ]; then
+      HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
     HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM:-8080}"
   fi
 fi

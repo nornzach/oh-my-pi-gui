@@ -1,18 +1,36 @@
-import { Check, Cloud, Container, Cpu, PlugZap, RefreshCw, Rocket, Shield, Trash2 } from "lucide-react";
+import {
+	Check,
+	Cloud,
+	Container,
+	Cpu,
+	Eye,
+	Maximize2,
+	PlugZap,
+	RefreshCw,
+	Rocket,
+	Shield,
+	SlidersHorizontal,
+	Sparkles,
+	Trash2,
+} from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { BOT_ROLE_PRESETS, buildLayeredPromptPreview, isChineseLocale } from "../../../shared/bot-presets";
 import type {
 	BotActMode,
 	BotApprovalMode,
 	BotComputerTakeover,
+	BotDelegationDisplayMode,
+	BotGlobalApprovalPolicy,
 	BotGroup,
 	BotHostMode,
 	BotProfile,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
-import { useT } from "../../lib/i18n";
+import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useModelStore } from "../../stores/model";
-import { Button, ConfirmDialog, Input, Spinner, TextArea } from "../common";
+import { Button, ConfirmDialog, Input, Modal, Spinner, TextArea } from "../common";
+import { SwitchTrack } from "../common/SwitchTrack";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
@@ -32,14 +50,26 @@ function extractPort(hostUrl: string | null): string {
 	}
 }
 
+function normalizeBotApprovalDraft(mode: BotApprovalMode | undefined): BotApprovalMode {
+	if (!mode || mode === "inherit") return "inherit";
+	if (mode === "workspace-auto" || mode === "smart-auto") return "smart-auto";
+	return mode;
+}
+
 export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelProps) {
 	const t = useT();
+	const { lang } = useLang();
+	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connection = useBotHostStore(s => s.connection);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
 	const dockerStarting = useBotHostStore(s => s.dockerStarting);
 	const bots = useBotHostStore(s => s.bots);
+	const workspaceSettings = useBotHostStore(s => s.workspaceSettings);
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
+	const updateWorkspaceSettings = useBotHostStore(s => s.updateWorkspaceSettings);
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const connect = useBotHostStore(s => s.connect);
 	const disconnect = useBotHostStore(s => s.disconnect);
@@ -67,13 +97,15 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const [botCustomModel, setBotCustomModel] = useState("");
 	const [botShape, setBotShape] = useState("");
 	const [botColor, setBotColor] = useState("");
-	const [botApprovalMode, setBotApprovalMode] = useState<BotApprovalMode>("workspace-auto");
+	const [botApprovalMode, setBotApprovalMode] = useState<BotApprovalMode>("inherit");
 	const [botActMode, setBotActMode] = useState<BotActMode>("auto");
 	const [botComputerEnabled, setBotComputerEnabled] = useState(false);
 	const [botComputerTakeover, setBotComputerTakeover] = useState<BotComputerTakeover>("fallback");
 	const [botCrossInstance, setBotCrossInstance] = useState(false);
 	const [botApprovalTimeoutSec, setBotApprovalTimeoutSec] = useState(600);
 	const [botInstructions, setBotInstructions] = useState("");
+	const [promptEditorOpen, setPromptEditorOpen] = useState(false);
+	const [promptEditorTab, setPromptEditorTab] = useState<"edit" | "preview">("edit");
 	const [botSaving, setBotSaving] = useState(false);
 	const [botSaved, setBotSaved] = useState(false);
 	const [deleteBotOpen, setDeleteBotOpen] = useState(false);
@@ -114,7 +146,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			botShape !== (synced.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle") ||
 			botColor !== (synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3") ||
 			draftModel !== (synced.model ?? "") ||
-			botApprovalMode !== (synced.approvalMode ?? "workspace-auto") ||
+			botApprovalMode !== normalizeBotApprovalDraft(synced.approvalMode) ||
 			botActMode !== (synced.actMode ?? "auto") ||
 			botComputerEnabled !== Boolean(synced.computerEnabled) ||
 			botComputerTakeover !== (synced.computerTakeover ?? "fallback") ||
@@ -164,7 +196,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			setBotModel("__custom__");
 			setBotCustomModel(nextModel);
 		}
-		setBotApprovalMode(activeBot.approvalMode ?? "workspace-auto");
+		setBotApprovalMode(normalizeBotApprovalDraft(activeBot.approvalMode));
 		setBotActMode(activeBot.actMode ?? "auto");
 		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
 		setBotComputerTakeover(activeBot.computerTakeover ?? "fallback");
@@ -396,6 +428,80 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 				)}
 			</section>
 
+			{/* Global Safety & Chat Display */}
+			<section className="omp-bot-card p-3" data-bot-global-preferences="">
+				<div className="flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+					<SlidersHorizontal size={13} className="shrink-0 text-(--omp-accent)" />
+					<h3>{t("bots.settings.globalSectionTitle")}</h3>
+				</div>
+				<div className="mt-2.5 flex flex-col gap-3">
+					<label className="flex flex-col gap-1 text-omp-xxs">
+						<span className="font-medium text-(--omp-text)">{t("bots.settings.globalApprovalPolicy")}</span>
+						<select
+							data-bot-global-approval=""
+							disabled={hostMode !== "local" && connectionState !== "connected"}
+							value={workspaceSettings.defaultApprovalMode}
+							onChange={event => {
+								const next = event.target.value as BotGlobalApprovalPolicy;
+								setSettingsError(null);
+								void updateWorkspaceSettings({ defaultApprovalMode: next }).catch(err =>
+									setSettingsError(botErrorMessage(err)),
+								);
+							}}
+							className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
+							<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
+							<option value="ask">{t("bots.approvalMode.ask")}</option>
+						</select>
+						<span className="text-omp-xxs leading-snug text-(--omp-muted)">
+							{t("bots.settings.globalApprovalHint")}
+						</span>
+					</label>
+
+					<div className="flex items-start justify-between gap-2">
+						<div className="min-w-0">
+							<div className="text-omp-xxs font-medium text-(--omp-text)">
+								{t("bots.settings.showToolSteps")}
+							</div>
+							<div className="text-omp-xxs leading-snug text-(--omp-muted)">
+								{t("bots.settings.showToolStepsHint")}
+							</div>
+						</div>
+						<button
+							type="button"
+							role="switch"
+							data-bot-toggle-tool-steps=""
+							aria-checked={displayPrefs.showToolSteps}
+							aria-label={t("bots.settings.showToolSteps")}
+							onClick={() => setDisplayPrefs({ showToolSteps: !displayPrefs.showToolSteps })}
+							className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
+						>
+							<SwitchTrack on={displayPrefs.showToolSteps} />
+						</button>
+					</div>
+
+					<label className="flex flex-col gap-1 text-omp-xxs">
+						<span className="font-medium text-(--omp-text)">{t("bots.settings.delegationDisplay")}</span>
+						<select
+							data-bot-delegation-display=""
+							value={displayPrefs.delegationDisplay}
+							onChange={event =>
+								setDisplayPrefs({ delegationDisplay: event.target.value as BotDelegationDisplayMode })
+							}
+							className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+						>
+							<option value="compact">{t("bots.settings.delegationDisplay.compact")}</option>
+							<option value="hidden">{t("bots.settings.delegationDisplay.hidden")}</option>
+							<option value="detailed">{t("bots.settings.delegationDisplay.detailed")}</option>
+						</select>
+						<span className="text-omp-xxs leading-snug text-(--omp-muted)">
+							{t("bots.settings.delegationDisplayHint")}
+						</span>
+					</label>
+				</div>
+			</section>
+
 			{/* Active Bot Settings */}
 			{activeBot && (
 				<section className="omp-bot-card p-3">
@@ -505,9 +611,10 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 								onChange={event => setBotApprovalMode(event.target.value as BotApprovalMode)}
 								className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs text-[var(--omp-text)]"
 							>
-								<option value="workspace-auto">{t("bots.approvalMode.autoSafe")}</option>
-								<option value="ask">{t("bots.approvalMode.ask")}</option>
+								<option value="inherit">{t("bots.approvalMode.inherit")}</option>
+								<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
 								<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
+								<option value="ask">{t("bots.approvalMode.ask")}</option>
 							</select>
 						</label>
 
@@ -542,19 +649,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 										aria-checked={botComputerEnabled}
 										aria-label={t("bots.settings.computerEnabled")}
 										onClick={() => setBotComputerEnabled(prev => !prev)}
-										className={cx(
-											"relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
-											botComputerEnabled
-												? "border-(--omp-accent) bg-(--omp-accent)"
-												: "border-(--omp-border) bg-(--omp-input-bg)",
-										)}
+										className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 									>
-										<span
-											className={cx(
-												"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
-												botComputerEnabled ? "translate-x-4" : "translate-x-0.5",
-											)}
-										/>
+										<SwitchTrack on={botComputerEnabled} />
 									</button>
 								</div>
 
@@ -589,19 +686,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 									aria-checked={botCrossInstance}
 									aria-label={t("bots.settings.crossInstance")}
 									onClick={() => setBotCrossInstance(prev => !prev)}
-									className={cx(
-										"relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)",
-										botCrossInstance
-											? "border-(--omp-accent) bg-(--omp-accent)"
-											: "border-(--omp-border) bg-(--omp-input-bg)",
-									)}
+									className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 								>
-									<span
-										className={cx(
-											"inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform",
-											botCrossInstance ? "translate-x-4" : "translate-x-0.5",
-										)}
-									/>
+									<SwitchTrack on={botCrossInstance} />
 								</button>
 							</div>
 
@@ -623,14 +710,48 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 							</label>
 						</div>
 
-						<label className="flex flex-col gap-1 text-omp-xxs">
-							<span className="text-[var(--omp-muted)]">{t("bots.instructions")}</span>
+						<div className="flex flex-col gap-1.5 text-omp-xxs">
+							<div className="flex items-center justify-between gap-2">
+								<span className="font-medium text-(--omp-text)">{t("bots.instructions")}</span>
+								<button
+									type="button"
+									onClick={() => {
+										setPromptEditorTab("edit");
+										setPromptEditorOpen(true);
+									}}
+									className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim)"
+								>
+									<Maximize2 size={11} />
+									<span>{t("bots.prompt.expand")}</span>
+								</button>
+							</div>
+							<div className="flex flex-wrap gap-1" data-bot-role-presets="">
+								{BOT_ROLE_PRESETS.map(preset => (
+									<button
+										key={preset.id}
+										type="button"
+										title={isZh ? preset.tagline.zh : preset.tagline.en}
+										onClick={() => {
+											setBotInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
+											if (!botRole.trim()) {
+												setBotRole(isZh ? preset.defaultRole.zh : preset.defaultRole.en);
+											}
+										}}
+										className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-accent) hover:text-(--omp-accent)"
+									>
+										<Sparkles size={10} />
+										<span>{isZh ? preset.label.zh : preset.label.en}</span>
+									</button>
+								))}
+							</div>
 							<TextArea
-								rows={3}
+								rows={6}
 								value={botInstructions}
+								placeholder={t("bots.instructionsPlaceholder")}
 								onChange={event => setBotInstructions(event.target.value)}
+								className="font-mono text-omp-xs leading-relaxed"
 							/>
-						</label>
+						</div>
 
 						<div className="flex items-center justify-between gap-2 pt-1">
 							<Button
@@ -765,6 +886,108 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 					confirmLabel={t("common.delete")}
 					cancelLabel={t("common.cancel")}
 				/>
+			)}
+
+			{activeBot && (
+				<Modal
+					open={promptEditorOpen}
+					onClose={() => setPromptEditorOpen(false)}
+					title={t("bots.prompt.modalTitle", { name: botName.trim() || activeBot.name })}
+					size="lg"
+				>
+					<div className="flex flex-col gap-3">
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="omp-segmented omp-bot-surface-subtle inline-flex items-center gap-0.5 p-0.5 text-omp-xs">
+								<button
+									type="button"
+									aria-pressed={promptEditorTab === "edit"}
+									onClick={() => setPromptEditorTab("edit")}
+									className={cx(
+										"rounded-[8px] px-3 py-1 font-medium transition-colors",
+										promptEditorTab === "edit" ? "text-(--omp-text)" : "text-(--omp-muted)",
+									)}
+								>
+									{t("bots.prompt.roleTab")}
+								</button>
+								<button
+									type="button"
+									aria-pressed={promptEditorTab === "preview"}
+									onClick={() => setPromptEditorTab("preview")}
+									className={cx(
+										"inline-flex items-center gap-1 rounded-[8px] px-3 py-1 font-medium transition-colors",
+										promptEditorTab === "preview" ? "text-(--omp-text)" : "text-(--omp-muted)",
+									)}
+								>
+									<Eye size={12} />
+									<span>{t("bots.prompt.previewTab")}</span>
+								</button>
+							</div>
+							<span className="text-omp-xxs tabular-nums text-(--omp-dim)">{botInstructions.length} chars</span>
+						</div>
+
+						{promptEditorTab === "edit" ? (
+							<>
+								<div className="flex flex-wrap items-center gap-1.5">
+									<span className="text-omp-xxs text-(--omp-muted)">{t("bots.presets.label")}:</span>
+									{BOT_ROLE_PRESETS.map(preset => (
+										<button
+											key={preset.id}
+											type="button"
+											title={isZh ? preset.tagline.zh : preset.tagline.en}
+											onClick={() => {
+												setBotInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
+												if (!botRole.trim()) {
+													setBotRole(isZh ? preset.defaultRole.zh : preset.defaultRole.en);
+												}
+											}}
+											className="inline-flex items-center gap-1 rounded-full border border-(--omp-border) px-2.5 py-1 text-omp-xxs font-medium text-(--omp-text-secondary) transition-colors hover:border-(--omp-accent) hover:text-(--omp-accent)"
+										>
+											<Sparkles size={11} className="text-(--omp-accent)" />
+											<span>{isZh ? preset.label.zh : preset.label.en}</span>
+										</button>
+									))}
+								</div>
+								<TextArea
+									rows={15}
+									value={botInstructions}
+									placeholder={t("bots.instructionsPlaceholder")}
+									onChange={event => setBotInstructions(event.target.value)}
+									className="font-mono text-omp-xs leading-relaxed"
+								/>
+							</>
+						) : (
+							<pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) p-4 font-mono text-omp-xs leading-relaxed text-(--omp-text-secondary)">
+								{buildLayeredPromptPreview(
+									{
+										name: botName.trim() || activeBot.name,
+										role: botRole.trim() || activeBot.role,
+										isMain: activeBot.isMain,
+										instructions: botInstructions,
+									},
+									lang,
+								)}
+							</pre>
+						)}
+
+						<div className="flex items-center justify-end gap-2 pt-1">
+							<Button type="button" size="sm" variant="secondary" onClick={() => setPromptEditorOpen(false)}>
+								{t("common.close")}
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="primary"
+								disabled={botSaving || !botName.trim()}
+								onClick={() => {
+									void handleSaveBot().then(() => setPromptEditorOpen(false));
+								}}
+							>
+								<Check size={12} className="mr-1" />
+								{t("common.save")}
+							</Button>
+						</div>
+					</div>
+				</Modal>
 			)}
 
 			<RemoteDeployModal

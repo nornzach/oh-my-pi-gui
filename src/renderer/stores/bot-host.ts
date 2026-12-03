@@ -2,11 +2,13 @@ import { create } from "zustand";
 import type {
 	BotActMode,
 	BotApproval,
+	BotAttachment,
 	BotAuditEntry,
 	BotBootstrapSnapshot,
 	BotComputer,
 	BotComputerTakeover,
 	BotDelegation,
+	BotDelegationDisplayMode,
 	BotEvent,
 	BotFileEntry,
 	BotGroup,
@@ -18,6 +20,7 @@ import type {
 	BotRoutineProposal,
 	BotRun,
 	BotToolStep,
+	BotWorkspaceSettings,
 	CreateBotInput,
 	CreateGroupInput,
 	LocalDockerStatus,
@@ -31,9 +34,24 @@ import type { TaskSchedule } from "../../shared/scheduler-types";
 
 const LEGACY_CONNECTION_KEY = "omp.bot-host.connection";
 const MODE_PREFERENCE_KEY = "omp.bots.preferredMode";
+const DISPLAY_PREFS_KEY = "omp.bots.displayPrefs";
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const WORKING_PHRASE_HOLD_MS = 5000;
+
+export interface BotChatDisplayPrefs {
+	showToolSteps: boolean;
+	delegationDisplay: BotDelegationDisplayMode;
+}
+
+export const DEFAULT_BOT_CHAT_DISPLAY_PREFS: BotChatDisplayPrefs = {
+	showToolSteps: false,
+	delegationDisplay: "compact",
+};
+
+const DEFAULT_WORKSPACE_SETTINGS: BotWorkspaceSettings = {
+	defaultApprovalMode: "smart-auto",
+};
 
 export interface BotHostConnection {
 	baseUrl: string;
@@ -106,6 +124,10 @@ interface BotHostState {
 	remoteDeployProgress: RemoteDeployProgress | null;
 	remoteDeployLogs: string[];
 	restoreAttempted: boolean;
+	workspaceSettings: BotWorkspaceSettings;
+	displayPrefs: BotChatDisplayPrefs;
+	setDisplayPrefs: (patch: Partial<BotChatDisplayPrefs>) => void;
+	updateWorkspaceSettings: (patch: Partial<BotWorkspaceSettings>) => Promise<BotWorkspaceSettings>;
 	clearError: () => void;
 	restoreConnection: () => Promise<void>;
 	switchHostMode: (mode: BotHostMode) => Promise<void>;
@@ -121,12 +143,12 @@ interface BotHostState {
 	deleteBot: (botId: string) => Promise<void>;
 	resetBotSession: (botId: string) => Promise<void>;
 	loadMessages: (botId: string) => Promise<void>;
-	sendMessage: (botId: string, content: string) => Promise<void>;
+	sendMessage: (botId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
 	createGroup: (input: CreateGroupInput) => Promise<BotGroup>;
 	updateGroup: (groupId: string, patch: UpdateGroupInput) => Promise<BotGroup>;
 	deleteGroup: (groupId: string) => Promise<void>;
 	loadGroupMessages: (groupId: string) => Promise<void>;
-	sendGroupMessage: (groupId: string, content: string) => Promise<void>;
+	sendGroupMessage: (groupId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
 	createRoutine: (payload: CreateRoutinePayload) => Promise<BotRoutine>;
 	updateRoutine: (
 		routineId: string,
@@ -136,6 +158,7 @@ interface BotHostState {
 	runRoutine: (routineId: string) => Promise<void>;
 	deleteRoutine: (routineId: string) => Promise<void>;
 	resolveRoutineProposal: (proposalId: string, approved: boolean) => Promise<BotRoutineProposal | null | void>;
+	undoRoutineProposal: (proposalId: string) => Promise<BotRoutineProposal | null | void>;
 	cancelRun: (runId: string) => Promise<void>;
 	resolveApproval: (approvalId: string, approved: boolean, choice?: string) => Promise<void>;
 	refreshComputer: (botId: string) => Promise<BotComputer>;
@@ -186,6 +209,35 @@ function writePreferredMode(mode: BotHostMode): void {
 	try {
 		if (typeof localStorage !== "undefined") {
 			localStorage.setItem(MODE_PREFERENCE_KEY, mode);
+		}
+	} catch {
+		// ignore storage failure
+	}
+}
+
+function readDisplayPrefs(): BotChatDisplayPrefs {
+	try {
+		if (typeof localStorage === "undefined") return { ...DEFAULT_BOT_CHAT_DISPLAY_PREFS };
+		const raw = localStorage.getItem(DISPLAY_PREFS_KEY);
+		if (!raw) return { ...DEFAULT_BOT_CHAT_DISPLAY_PREFS };
+		const parsed = JSON.parse(raw) as Partial<BotChatDisplayPrefs>;
+		const showToolSteps = typeof parsed.showToolSteps === "boolean" ? parsed.showToolSteps : false;
+		const delegationDisplay: BotDelegationDisplayMode =
+			parsed.delegationDisplay === "compact" ||
+			parsed.delegationDisplay === "detailed" ||
+			parsed.delegationDisplay === "hidden"
+				? parsed.delegationDisplay
+				: "compact";
+		return { showToolSteps, delegationDisplay };
+	} catch {
+		return { ...DEFAULT_BOT_CHAT_DISPLAY_PREFS };
+	}
+}
+
+function writeDisplayPrefs(prefs: BotChatDisplayPrefs): void {
+	try {
+		if (typeof localStorage !== "undefined") {
+			localStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(prefs));
 		}
 	} catch {
 		// ignore storage failure
@@ -492,6 +544,7 @@ function applyBootstrapSnapshot(
 				? { ...state.groupMessages, ...incomingGroupMessages }
 				: state.groupMessages,
 		computers: data.computers ? { ...state.computers, ...data.computers } : state.computers,
+		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
 		activeBotId: nextActiveBotId,
 		activeTarget: nextActiveTarget,
 	};
@@ -812,8 +865,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						dupIdx >= 0
 							? existing.map((item, idx) => (idx === dupIdx ? { ...item, ...step } : item))
 							: [...existing, step];
+					let nextStreaming = state.streaming;
+					const liveText = state.streaming[event.botId];
+					if (liveText && /^[\s.。,，:：;；\-–—•·…!?！？]+$/.test(liveText)) {
+						nextStreaming = { ...state.streaming };
+						delete nextStreaming[event.botId];
+					}
 					return {
 						toolSteps: { ...state.toolSteps, [event.runId]: nextSteps },
+						streaming: nextStreaming,
 					};
 				});
 				const argHint = summarizeToolArgs(event.args);
@@ -1032,6 +1092,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				set(state => ({ delegations: upsertById(state.delegations, event.delegation) }));
 				break;
 			}
+			case "workspace.settings.updated": {
+				set({ workspaceSettings: event.settings });
+				break;
+			}
 		}
 	};
 
@@ -1083,6 +1147,29 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		dockerStarting: false,
 		remoteDeploying: false,
 		remoteDeployProgress: null,
+		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
+		displayPrefs: readDisplayPrefs(),
+		setDisplayPrefs: patch => {
+			const next: BotChatDisplayPrefs = { ...get().displayPrefs, ...patch };
+			writeDisplayPrefs(next);
+			set({ displayPrefs: next });
+		},
+		updateWorkspaceSettings: async patch => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				const settings = await bridge.updateWorkspaceSettings(patch);
+				set({ workspaceSettings: settings });
+				return settings;
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a bot host.");
+			const res = await apiRequest<{ settings: BotWorkspaceSettings }>(connection, "/api/workspace-settings", {
+				method: "PATCH",
+				body: JSON.stringify(patch),
+			});
+			set({ workspaceSettings: res.settings });
+			return res.settings;
+		},
 		remoteDeployLogs: [],
 		restoreAttempted: false,
 
@@ -1149,6 +1236,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				toolSteps: {} as Record<string, BotToolStep[]>,
 				workingPhrases: {} as Record<string, string>,
 				unreadCounts: {} as Record<string, number>,
+				workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 				activeBotId: null as string | null,
 				activeTarget: null as BotTarget | null,
 			};
@@ -1280,6 +1368,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				groupStreaming: {},
 				workingPhrases: {},
 				unreadCounts: {},
+				workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 				activeBotId: null,
 				activeTarget: null,
 				restoreAttempted: false,
@@ -1475,6 +1564,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					streaming: nextStreaming,
 					workingPhrases: nextPhrases,
 					runs: state.runs.filter(r => r.botId !== botId),
+					delegations: state.delegations.filter(d => d.fromBotId !== botId),
 					toolSteps: nextToolSteps,
 				};
 			});
@@ -1503,9 +1593,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}));
 		},
 
-		sendMessage: async (botId, content) => {
+		sendMessage: async (botId, content, attachments) => {
 			const trimmed = content.trim();
-			if (!trimmed) return;
+			const hasAttachments = Boolean(attachments && attachments.length > 0);
+			if (!trimmed && !hasAttachments) return;
 			const optimisticId = `optimistic:${crypto.randomUUID?.() ?? Date.now()}`;
 			const optimisticMessage: BotMessage = {
 				id: optimisticId,
@@ -1514,6 +1605,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				role: "user",
 				source: "chat",
 				content: trimmed,
+				...(hasAttachments ? { attachments } : {}),
 				createdAt: Date.now(),
 			};
 			set(state => ({
@@ -1525,14 +1617,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
-					await bridge.sendMessage(botId, trimmed);
+					await bridge.sendMessage(botId, trimmed, attachments);
 					return;
 				}
 				const connection = get().connection;
 				if (!connection) throw new Error("Not connected to a bot host.");
 				await apiRequest(connection, `/api/bots/${botId}/messages`, {
 					method: "POST",
-					body: JSON.stringify({ content: trimmed }),
+					body: JSON.stringify({ content: trimmed, ...(hasAttachments ? { attachments } : {}) }),
 				});
 			} catch (error) {
 				set(state => ({
@@ -1621,9 +1713,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}));
 		},
 
-		sendGroupMessage: async (groupId, content) => {
+		sendGroupMessage: async (groupId, content, attachments) => {
 			const trimmed = content.trim();
-			if (!trimmed) return;
+			const hasAttachments = Boolean(attachments && attachments.length > 0);
+			if (!trimmed && !hasAttachments) return;
 			const optimisticId = `optimistic:${crypto.randomUUID?.() ?? Date.now()}`;
 			const optimisticMessage: BotGroupMessage = {
 				id: optimisticId,
@@ -1634,6 +1727,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				content: trimmed,
 				mentions: [],
 				intent: "visible",
+				...(hasAttachments ? { attachments } : {}),
 				createdAt: Date.now(),
 			};
 			set(state => ({
@@ -1645,14 +1739,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
-					await bridge.sendGroupMessage(groupId, trimmed);
+					await bridge.sendGroupMessage(groupId, trimmed, attachments);
 					return;
 				}
 				const connection = get().connection;
 				if (!connection) throw new Error("Not connected to a bot host.");
 				await apiRequest(connection, `/api/groups/${groupId}/messages`, {
 					method: "POST",
-					body: JSON.stringify({ content: trimmed }),
+					body: JSON.stringify({ content: trimmed, ...(hasAttachments ? { attachments } : {}) }),
 				});
 			} catch (error) {
 				set(state => ({
@@ -1749,6 +1843,40 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				},
 			);
 			set(state => ({ routineProposals: upsertById(state.routineProposals, res.proposal) }));
+			return res.proposal;
+		},
+
+		undoRoutineProposal: async proposalId => {
+			const applyRevertedState = (proposal: BotRoutineProposal) => {
+				set(state => {
+					let nextRoutines = state.routines;
+					if (proposal.state === "reverted") {
+						if (proposal.action === "create" && proposal.resultRoutineId) {
+							nextRoutines = state.routines.filter(r => r.id !== proposal.resultRoutineId);
+						} else if (proposal.previousRoutine) {
+							nextRoutines = upsertById(state.routines, proposal.previousRoutine);
+						}
+					}
+					return {
+						routineProposals: upsertById(state.routineProposals, proposal),
+						routines: nextRoutines,
+					};
+				});
+			};
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				const proposal = await bridge.undoRoutineProposal(proposalId);
+				if (proposal) applyRevertedState(proposal);
+				return proposal;
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a bot host.");
+			const res = await apiRequest<{ proposal: BotRoutineProposal }>(
+				connection,
+				`/api/routine-proposals/${proposalId}/undo`,
+				{ method: "POST" },
+			);
+			applyRevertedState(res.proposal);
 			return res.proposal;
 		},
 
@@ -2078,7 +2206,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const unsubscribe = bridge.onDeployProgress?.(progress => {
 				set(state => ({
 					remoteDeployProgress: progress,
-					remoteDeployLogs: [...state.remoteDeployLogs.slice(-199), progress.message],
+					remoteDeployLogs:
+						state.remoteDeployLogs.at(-1) === progress.message
+							? state.remoteDeployLogs
+							: [...state.remoteDeployLogs.slice(-199), progress.message],
 				}));
 			});
 			try {

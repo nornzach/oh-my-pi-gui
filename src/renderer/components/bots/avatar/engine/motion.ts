@@ -3,7 +3,7 @@
  * mood, gaze, reducedMotion): no wall clock, no Math.random, so any frame can
  * be reproduced exactly (tests, SSR, scrubbing).
  */
-import { BANG, blendMarks, DOTS, type PoseMark, poseMarks } from "./marks";
+import { blendMarks, type PoseMark, poseMarks } from "./marks";
 import type { AvatarMood, AvatarMotion, AvatarMotionBlend, AvatarState } from "./types";
 
 /**
@@ -396,19 +396,20 @@ const STATE_DEFINITIONS: Record<AvatarState, AvatarStateDefinition> = {
 	},
 	thinking: {
 		id: "thinking",
-		// Looks up and away while it gives way to the three dots.
+		// Keeps the cute robot head visible: tilts curiously, floats softly, glances up and blinks thoughtfully.
 		pose({ seed, t, reducedMotion, live, sway, wave, base }) {
 			const pose = { ...base };
-			pose.yaw += 0.12 + 0.05 * sway * wave(7.3);
-			pose.pitch += 0.08;
-			pose.roll = -5 + 1.4 * wave(4.1);
-			pose.lift = -0.5 * (1 - Math.cos((TAU * t) / 5.2)) * live;
-			pose.gazeX = 0.55 + 0.3 * wave(5.6);
-			pose.gazeY = -0.8;
-			pose.squintL = 0.22;
-			pose.squintR = 0.32 + 0.1 * wave(3.1);
-			if (!reducedMotion) pose.blink = blinkAt(seed, t * 0.7);
-			pose.marks = [{ mark: DOTS, weight: 1 }];
+			pose.yaw += 0.14 + 0.08 * sway * wave(4.8);
+			pose.pitch += 0.1 + 0.04 * wave(3.6, 0.5);
+			pose.roll = -7 + 2.4 * wave(3.4);
+			pose.lift = -0.9 * (1 - Math.cos((TAU * t) / 2.8)) * live;
+			pose.sy = 1 + 0.02 * wave(2.8) * live;
+			pose.sx = 1 - 0.015 * wave(2.8) * live;
+			pose.gazeX = 0.45 + 0.35 * wave(3.8);
+			pose.gazeY = -0.65 + 0.15 * wave(5.1, 1.2);
+			pose.squintL = 0.18;
+			pose.squintR = 0.3 + 0.12 * wave(3.1);
+			if (!reducedMotion) pose.blink = blinkAt(seed, t * 0.85);
 			return pose;
 		},
 	},
@@ -479,8 +480,20 @@ const STATE_DEFINITIONS: Record<AvatarState, AvatarStateDefinition> = {
 	},
 	blocked: {
 		id: "blocked",
-		// Stops still while it gives way to the exclamation mark.
-		pose: () => ({ sy: 1.02, sx: 0.99, marks: [{ mark: BANG, weight: 1 }] }),
+		// Keeps the robot head visible with an alert, puzzled tilt and narrowed gaze.
+		pose({ seed, t, reducedMotion, live, wave, base }) {
+			const pose = { ...base };
+			pose.roll = -6 + 1.8 * wave(1.6) * live;
+			pose.pitch -= 0.06;
+			pose.sy = 1.02;
+			pose.sx = 0.99;
+			pose.squintL = 0.35;
+			pose.squintR = 0.15;
+			pose.gazeX = 0.2 * wave(2.4);
+			pose.gazeY = 0.1;
+			if (!reducedMotion) pose.blink = blinkAt(seed, t * 0.5);
+			return pose;
+		},
 	},
 	done: {
 		id: "done",

@@ -5,8 +5,12 @@
 
 import type {
 	BotApproval,
+	BotAttachment,
 	BotBootstrapSnapshot,
 	BotComputer,
+	BotConnectorActionInput,
+	BotConnectorActionResult,
+	BotConnectorSnapshot,
 	BotEvent,
 	BotFileEntry,
 	BotGroup,
@@ -16,6 +20,7 @@ import type {
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotWorkspaceSettings,
 	CreateBotInput,
 	CreateGroupInput,
 	CreateRoutineInput,
@@ -372,6 +377,8 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_TOGGLE_ROUTINE: "bots:local-toggle-routine",
 	BOTS_LOCAL_RUN_ROUTINE: "bots:local-run-routine",
 	BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL: "bots:local-resolve-routine-proposal",
+	BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL: "bots:local-undo-routine-proposal",
+	BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS: "bots:local-update-workspace-settings",
 	BOTS_LOCAL_CANCEL_RUN: "bots:local-cancel-run",
 	BOTS_LOCAL_RESOLVE_APPROVAL: "bots:local-resolve-approval",
 	BOTS_LOCAL_TAKEOVER: "bots:local-takeover",
@@ -385,6 +392,8 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
+	BOTS_LOCAL_CONNECTORS_SEARCH: "bots:local-connectors-search",
+	BOTS_LOCAL_CONNECTOR_ACTION: "bots:local-connector-action",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
@@ -1410,7 +1419,7 @@ export interface OmpApi {
 		createBot(input: CreateBotInput): Promise<BotProfile>;
 		updateBot(botId: string, patch: UpdateBotInput): Promise<BotProfile>;
 		deleteBot(botId: string): Promise<void>;
-		sendMessage(botId: string, content: string): Promise<BotRun>;
+		sendMessage(botId: string, content: string, attachments?: BotAttachment[]): Promise<BotRun>;
 		loadMessages(botId: string): Promise<BotMessage[]>;
 		resetSession(botId: string): Promise<void>;
 		createRoutine(input: CreateRoutineInput): Promise<BotRoutine>;
@@ -1418,6 +1427,8 @@ export interface OmpApi {
 		toggleRoutine(routineId: string): Promise<BotRoutine>;
 		runRoutine(routineId: string): Promise<BotRun>;
 		resolveRoutineProposal(proposalId: string, approved: boolean): Promise<BotRoutineProposal | null>;
+		undoRoutineProposal(proposalId: string): Promise<BotRoutineProposal | null>;
+		updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): Promise<BotWorkspaceSettings>;
 		cancelRun(runId: string): Promise<BotRun | null>;
 		resolveApproval(approvalId: string, approved: boolean, choice?: string): Promise<BotApproval | null>;
 		takeover(botId: string): Promise<BotComputer>;
@@ -1429,8 +1440,10 @@ export interface OmpApi {
 		createGroup(input: CreateGroupInput): Promise<BotGroup>;
 		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
 		deleteGroup(groupId: string): Promise<void>;
-		sendGroupMessage(groupId: string, content: string): Promise<BotGroupMessage>;
+		sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage>;
 		loadGroupMessages(groupId: string): Promise<BotGroupMessage[]>;
+		searchConnectors(query?: string, options?: { refresh?: boolean; botId?: string }): Promise<BotConnectorSnapshot>;
+		runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult>;
 		dockerStatus(): Promise<LocalDockerStatus>;
 		dockerStart(): Promise<LocalDockerStatus>;
 		dockerStop(): Promise<LocalDockerStatus>;

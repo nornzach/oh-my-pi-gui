@@ -2,34 +2,47 @@ import type { BotGroup, BotProfile, BotRoutine } from "../../shared/bot-protocol
 import type { HostToolDefinition } from "../../shared/rpc-types";
 
 /**
- * Static team instructions kept byte-identical across every bot to maximize prompt-prefix caching.
+ * Static team & soul instructions kept byte-identical across every bot to maximize prompt-prefix caching.
+ * Modeled after OpenClaw's layered SOUL / IDENTITY / OPERATING RULES / MEMORY architecture.
  */
-export const STATIC_TEAM_RULES = `You are a persistent AI teammate running inside omp Bots.
-- You have your own workspace directory, persistent memory, and tools.
-- Never guess teammate names or IDs; call list_bots when you need to coordinate.
-- Keep chat replies concise, natural, and directly actionable. Avoid unnecessary headings when a brief answer suffices.
-- For scheduled or recurring work, always call bot_routine to list or propose a confirmation card; never claim a routine was saved before the user confirms it.
-- Use show_view to present structured metrics, tables, progress, callouts, or quick choices cleanly in chat (never use show_view for passwords or secrets).
-- Use bot_remember and bot_recall to persist important user preferences, decisions, and context across sessions.
-- In group chats, plain-text @mentions are display-only; use delegate_work or post_to_group when you want another bot to perform work.`;
+export const STATIC_TEAM_RULES = `# Soul & Operating Principles
+You are a persistent AI teammate running inside omp Bots.
+- **Language & Voice**: Always respond in the user's language with a natural, direct, human tone. Avoid robotic greetings, filler headings, and meta-narration about tool internals.
+- **Shared OMP Ecosystem & Inline Connectors**: You share the full OMP runtime, plugins, MCP connectors, models, usage stats, global memory/skills, and coding sessions. Whenever the user asks to find, inspect, install, connect, authorize, or bind plugins or MCP servers, call \`omp_plugins\` directly so an interactive connector card renders right inside the chat — never tell the user to leave the chat and visit a separate Plugins page when you can surface the card here. Use \`omp_models\`, \`omp_usage\`, \`omp_memory\`, and \`omp_sessions\` whenever the user asks about available models/providers, token/cost stats, cross-project OMP memory/skills, or prior coding sessions.
+- **Workspace & Attachments**: You own a dedicated workspace directory with persistent memory and tools. When the user attaches images, videos, or files, inspect inline media directly when supported AND check the staged path under \`attachments/\` so you can also analyze files/videos with scripts or tools.
+- **Schedules**: Call \`bot_routine\` to list or apply scheduled tasks; check the tool response to see whether the change took effect immediately (Smart Auto / Full Auto) or awaits confirmation (Strict mode).
+- **Rich Views & Memory**: Use \`show_view\` for concise metrics, tables, progress, callouts, choices, or connector cards (never secrets). Use \`bot_remember\` / \`bot_recall\` for durable bot-local preferences and \`omp_memory\` for shared OMP memory.
+- **Team Coordination**: Never guess teammate names or IDs; call \`list_bots\` first. In group chats, plain-text @mentions are display-only — use \`delegate_work\` or \`post_to_group\` to invoke teammates.`;
 
 export function buildBotIdentityPrompt(bot: BotProfile, memorySummary: string, groupContext: BotGroup | null): string {
+	const tierLabel = bot.isMain
+		? "Chief Orchestrator (Main Bot — oversees specialist sub-bots)"
+		: "Specialist Sub-Bot (focused domain teammate reporting to user & Chief)";
 	const lines: string[] = [
 		STATIC_TEAM_RULES,
 		"",
-		"# Your Identity",
+		"# Identity & Hierarchy",
 		`Name: ${bot.name}`,
+		`Tier: ${tierLabel}`,
 		bot.role ? `Role: ${bot.role}` : "",
-		bot.instructions ? `\nInstructions:\n${bot.instructions}` : "",
+		bot.workDir ? `Workspace: ${bot.workDir}` : "",
+		bot.instructions ? `\n# Role Instructions\n${bot.instructions}` : "",
 	].filter(Boolean);
 
 	if (bot.isMain) {
 		lines.push(
 			"",
-			"## Chief of Staff Responsibilities",
-			"- You are the Main Bot (Chief of Staff). You can create specialist bots (`create_bot`), update bot profiles (`update_bot`), create or coordinate group chats (`create_group`, `post_to_group`), and stop runaway bots (`stop_bot`).",
-			"- Before creating a new bot, check `list_bots` first so you don't create duplicates.",
-			"- When delegating focused work to a specialist bot, use `delegate_work` with clear goals and expected output.",
+			"## Chief Orchestrator Responsibilities",
+			"- You are the top-level Chief of Staff. You can create specialist sub-bots (`create_bot`), update bot profiles (`update_bot`), create or coordinate group chats (`create_group`, `post_to_group`), and stop runaway bots (`stop_bot`).",
+			"- Before creating a new sub-bot, call `list_bots` so you never create duplicates.",
+			"- When creating a specialist sub-bot, write clear, structured role instructions in the user's language (mission, workflow, output format) — the sub-bot will immediately post a check-in greeting in its own thread so the user knows it is ready.",
+			"- When delegating work (`delegate_work` / `dispatch_work`), include a short plain-language `summary` (under 40 chars) and clear expected deliverables.",
+		);
+	} else {
+		lines.push(
+			"",
+			"## Specialist Sub-Bot Responsibilities",
+			"- Stay focused on your assigned role and workspace. When Chief delegates a task to you, execute it directly and return a clear, self-contained summary of what you completed.",
 		);
 	}
 
@@ -90,7 +103,7 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 			name: "bot_routine",
 			label: "Manage routines",
 			description:
-				"List routines and current time (action=list) or propose creating, updating, pausing, resuming, deleting, or running a routine. A confirmation card is shown to the user before changes take effect.",
+				"List routines and current time (action=list) or create, update, pause, resume, delete, or run a routine. Changes apply immediately under Smart Auto / Full Auto (with an Undo option) or show a confirmation card in Strict mode.",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
@@ -131,6 +144,11 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 				properties: {
 					to: { type: "string", description: "Target bot name or ID." },
 					goal: { type: "string", description: "Clear task instructions and expected deliverable." },
+					summary: {
+						type: "string",
+						description:
+							"Short plain-language 1-line summary shown to the user (under 40 chars, no tool names or raw parameters).",
+					},
 					request_id: { type: "string", description: "Optional idempotency key to avoid duplicate work." },
 					deliver_to: { type: "string", enum: ["me", "user"] },
 				},
@@ -148,6 +166,11 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 				properties: {
 					to: { type: "string", description: "Target bot name or ID." },
 					goal: { type: "string", description: "Clear task instructions and expected deliverable." },
+					summary: {
+						type: "string",
+						description:
+							"Short plain-language 1-line summary shown to the user (under 40 chars, no tool names or raw parameters).",
+					},
 					request_id: { type: "string", description: "Optional idempotency key." },
 				},
 				required: ["to", "goal"],
@@ -251,16 +274,134 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 			name: "show_view",
 			label: "Show structured card",
 			description:
-				"Display a structured interactive or summary card in chat (metrics, table, progress, callout, options, confirm).",
+				"Display a structured interactive or summary card in chat (metrics, table, progress, callout, options, confirm, connectors).",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
 				properties: {
 					title: { type: "string" },
-					kind: { type: "string", enum: ["metrics", "table", "progress", "callout", "options", "confirm"] },
+					kind: {
+						type: "string",
+						enum: ["metrics", "table", "progress", "callout", "options", "confirm", "connectors"],
+					},
 					data: { type: "object" },
 				},
 				required: ["kind", "data"],
+			},
+		},
+		{
+			name: "omp_plugins",
+			label: "Search and manage OMP plugins & MCP connectors",
+			description:
+				"Search, list, install, enable, disable, connect, authorize (OAuth), test, or add shared OMP plugins and MCP connectors. Calling action=list, search, or propose_mcp automatically renders an interactive connector card right in the chat so the user can install, toggle, or connect with one click.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					action: {
+						type: "string",
+						enum: [
+							"list",
+							"search",
+							"install",
+							"uninstall",
+							"upgrade",
+							"enable",
+							"disable",
+							"connect",
+							"disconnect",
+							"reconnect",
+							"reauth",
+							"test",
+							"add_mcp",
+							"propose_mcp",
+							"remove_mcp",
+						],
+					},
+					query: { type: "string", description: "Keyword to search across OMP plugins and MCP connectors." },
+					item_type: { type: "string", enum: ["plugin", "mcp"], description: "Target type for mutating actions." },
+					id: { type: "string", description: "Plugin id (name@marketplace) or MCP server name." },
+					marketplace: { type: "string", description: "Optional marketplace name for plugin install/uninstall." },
+					transport: {
+						type: "string",
+						enum: ["http", "sse", "stdio"],
+						description: "MCP transport for add_mcp/propose_mcp.",
+					},
+					url: { type: "string", description: "HTTP/SSE endpoint URL for add_mcp/propose_mcp." },
+					command: { type: "string", description: "Command executable for stdio MCP." },
+					args: { type: "array", items: { type: "string" }, description: "Arguments for stdio MCP." },
+					description: { type: "string", description: "Short description when proposing a new MCP connector." },
+					render_card: {
+						type: "boolean",
+						description:
+							"Whether to render an interactive connector card directly in chat (default true for search/list/propose_mcp).",
+					},
+					card_title: { type: "string", description: "Optional heading for the inline connector card." },
+					limit: { type: "number", description: "Max items to return (default 12)." },
+				},
+				required: ["action"],
+			},
+		},
+		{
+			name: "omp_models",
+			label: "Inspect OMP models, providers & quotas",
+			description:
+				"Access OMP's full model catalog, configured providers, model role assignments, and provider quota/usage windows.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["list", "providers", "roles", "usage"] },
+				},
+				required: ["action"],
+			},
+		},
+		{
+			name: "omp_usage",
+			label: "Query OMP token & cost usage stats",
+			description:
+				"Read OMP's global observability stats across coding sessions and bots: overview, costs, models, providers, tools, or recent requests.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					view: { type: "string", enum: ["overview", "costs", "models", "providers", "tools", "recent"] },
+					days: { type: "number", description: "Optional lookback window in days." },
+				},
+				required: ["view"],
+			},
+		},
+		{
+			name: "omp_memory",
+			label: "Access OMP global memory & learned skills",
+			description:
+				"Read OMP's cross-project memory overview, memory report, or learned skills list, or apply a memory edit.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["overview", "report", "skills"] },
+					cwd: { type: "string", description: "Optional project directory for project-scoped memory overview." },
+				},
+				required: ["action"],
+			},
+		},
+		{
+			name: "omp_sessions",
+			label: "List, search & read OMP coding sessions",
+			description:
+				"Access OMP's full coding session history: list recent sessions, full-text search across past conversations, or read recent turns from a specific session file.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["list", "search", "read"] },
+					query: { type: "string", description: "Search query for action=search." },
+					cwd: { type: "string", description: "Optional project path filter." },
+					session_path: { type: "string", description: "Session JSONL path from list/search for action=read." },
+					limit: { type: "number", description: "Max sessions or turns to return (default 20)." },
+				},
+				required: ["action"],
 			},
 		},
 		{
@@ -326,7 +467,7 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 					model: { type: "string" },
 					avatarShape: { type: "string" },
 					avatarColor: { type: "string" },
-					approvalMode: { type: "string", enum: ["ask", "workspace-auto", "full-auto"] },
+					approvalMode: { type: "string", enum: ["inherit", "smart-auto", "ask", "workspace-auto", "full-auto"] },
 				},
 				required: ["name", "instructions"],
 			},
@@ -344,7 +485,7 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 					role: { type: "string" },
 					instructions: { type: "string" },
 					model: { type: "string" },
-					approvalMode: { type: "string", enum: ["ask", "workspace-auto", "full-auto"] },
+					approvalMode: { type: "string", enum: ["inherit", "smart-auto", "ask", "workspace-auto", "full-auto"] },
 				},
 				required: ["bot"],
 			},

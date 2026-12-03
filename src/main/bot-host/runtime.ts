@@ -8,8 +8,9 @@ import {
 	parseApprovalTitle,
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
-import type { BotViewCard } from "../../shared/bot-protocol";
-import type { ExtensionUIRequest, HostToolDefinition } from "../../shared/rpc-types";
+import type { BotAttachment, BotViewCard, BotWorkspaceSettings } from "../../shared/bot-protocol";
+import { classifyBotActionRisk, resolveEffectiveApprovalMode, shouldAutoApplyRoutine } from "../../shared/bot-risk";
+import type { ExtensionUIRequest, HostToolDefinition, ImageContent } from "../../shared/rpc-types";
 import { nextFireAfter } from "../../shared/schedule";
 import { ComputerToolExecutor, computerHostToolDefinitions } from "./computer-tools";
 import type {
@@ -42,6 +43,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isTerminalRunState(state: BotRun["state"]): boolean {
 	return state === "succeeded" || state === "failed" || state === "cancelled" || state === "skipped_overlap";
+}
+
+const PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
+
+function messageHasToolCall(message: unknown): boolean {
+	if (!isRecord(message)) return false;
+	if (message.stopReason === "toolUse") return true;
+	if (!Array.isArray(message.content)) return false;
+	return message.content.some(block => isRecord(block) && (block.type === "toolCall" || block.type === "tool_use"));
+}
+
+function isTrivialToolPreamble(message: unknown, text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed) return true;
+	return messageHasToolCall(message) && PUNCTUATION_ONLY_RE.test(trimmed);
 }
 
 function textFromMessage(message: unknown): string {
@@ -128,6 +144,7 @@ interface ActiveRun {
 interface QueuedRun {
 	run: BotRun;
 	prompt: string;
+	images?: ImageContent[];
 	source: "chat" | "routine" | "manual";
 	routineName: string | null;
 	groupId: string | null;
@@ -157,22 +174,24 @@ function isPassReply(text: string): boolean {
 	return /^\[pass\]$/i.test(text.trim());
 }
 
-const REMOTE_TEAM_RULES = `You are a persistent AI teammate running inside omp Bots.
-- You have your own workspace directory, persistent memory, and tools.
-- Never guess teammate names or IDs; call list_bots when you need to coordinate.
-- Keep chat replies concise, natural, and directly actionable. Avoid unnecessary headings when a brief answer suffices.
-- For scheduled or recurring work, always propose a routine confirmation card rather than claiming a routine was saved before the user confirms it.
-- Use show_view to present structured metrics, tables, progress, callouts, or quick choices cleanly in chat (never use show_view for passwords or secrets).
-- Use bot_remember and bot_recall to persist important user preferences, decisions, and context across sessions.`;
+const REMOTE_TEAM_RULES = `# Soul & Operating Principles
+You are a persistent AI teammate running inside omp Bots.
+- **Language & Voice**: Always respond in the user's language with a natural, direct, human tone. Avoid robotic greetings, filler headings, and meta-narration.
+- **Workspace & Attachments**: You have your own workspace directory, persistent memory, and tools. When the user attaches images, videos, or files, inspect inline media directly when supported and check the staged paths under \`attachments/\`.
+- **Schedules**: Call \`bot_routine\` to list or apply scheduled changes; check the tool response to see whether the change took effect immediately or awaits confirmation in strict mode.
+- **Rich Views & Memory**: Use \`show_view\` for metrics, tables, progress, callouts, or choices (never secrets). Use \`bot_remember\` and \`bot_recall\` for durable context across sessions.
+- **Team Coordination**: Never guess teammate names or IDs; call \`list_bots\` first.`;
 
 export function buildBotIdentityPrompt(bot: BotProfile, memorySummary = ""): string {
+	const tierLabel = bot.isMain ? "Chief Orchestrator (Main Bot)" : "Specialist Sub-Bot";
 	const lines: string[] = [
 		REMOTE_TEAM_RULES,
 		"",
-		"# Your Identity",
+		"# Identity & Hierarchy",
 		`Name: ${bot.name}`,
+		`Tier: ${tierLabel}`,
 		bot.role ? `Role: ${bot.role}` : "",
-		bot.instructions ? `\nInstructions:\n${bot.instructions}` : "",
+		bot.instructions ? `\n# Role Instructions\n${bot.instructions}` : "",
 	].filter(Boolean);
 
 	const capabilityLines: string[] = [];
@@ -229,6 +248,11 @@ function remoteTeamHostToolDefinitions(): HostToolDefinition[] {
 				properties: {
 					to: { type: "string" },
 					goal: { type: "string" },
+					summary: {
+						type: "string",
+						description:
+							"Short plain-language 1-line summary for the user (under 40 chars, no raw tool parameters).",
+					},
 					request_id: { type: "string" },
 				},
 				required: ["to", "goal"],
@@ -244,6 +268,11 @@ function remoteTeamHostToolDefinitions(): HostToolDefinition[] {
 				properties: {
 					to: { type: "string" },
 					goal: { type: "string" },
+					summary: {
+						type: "string",
+						description:
+							"Short plain-language 1-line summary for the user (under 40 chars, no raw tool parameters).",
+					},
 					request_id: { type: "string" },
 				},
 				required: ["to", "goal"],
@@ -325,6 +354,8 @@ export class BotRuntime {
 	readonly #activeDelegations = new Map<string, RemoteDelegationEntry>();
 	readonly #delegationsByRequestId = new Map<string, Promise<RemoteDelegationEntry>>();
 	readonly #rootDelegationCounts = new Map<string, number>();
+	readonly #staleSessions = new Set<string>();
+	readonly #resolvingProposals = new Set<string>();
 	#nextId = 0;
 
 	constructor(store: BotStore, supervisor: SupervisorClient, events: BotEventBus) {
@@ -385,6 +416,7 @@ export class BotRuntime {
 		const active = this.#activeRuns.get(botId);
 		if (active) await this.cancelRun(active.runId);
 		this.#closeSession(botId);
+		this.#store.clearDelegationsForBot(botId);
 		await this.#supervisor.command(botId, ["rm", "-rf", "/data/.omp/agent/sessions"]).catch(() => undefined);
 		this.#recordAudit(botId, "bot.reset_session", "info", null);
 	}
@@ -424,8 +456,68 @@ export class BotRuntime {
 		this.#events.emit({ type: "bot.deleted", botId });
 	}
 
-	async sendMessage(botId: string, content: string): Promise<BotRun> {
-		return await this.#enqueue(botId, content, "message", null, "queue", "chat", null);
+	async #stageRemoteAttachments(
+		botId: string,
+		attachments?: BotAttachment[],
+	): Promise<{ persisted: BotAttachment[]; images: ImageContent[]; promptSuffix: string }> {
+		if (!attachments || attachments.length === 0) return { persisted: [], images: [], promptSuffix: "" };
+		const persisted: BotAttachment[] = [];
+		const images: ImageContent[] = [];
+		const lines: string[] = [];
+		for (const att of attachments) {
+			const safeName = path
+				.basename(att.name.trim() || "attachment")
+				.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, "_");
+			const relPath = `attachments/${Date.now()}-${randomUUID().slice(0, 6)}-${safeName}`;
+			let stagedPath = `/data/workspace/${relPath}`;
+			if (att.data) {
+				try {
+					await this.writeFile(botId, relPath, Buffer.from(att.data, "base64"));
+				} catch {
+					stagedPath = att.name;
+				}
+				if (att.kind === "image") {
+					images.push({ type: "image", data: att.data, mimeType: att.mimeType || "image/png" });
+				}
+			}
+			persisted.push({
+				id: att.id || randomUUID(),
+				kind: att.kind,
+				name: att.name,
+				mimeType: att.mimeType || "application/octet-stream",
+				size: att.size,
+				path: stagedPath,
+				...(att.previewUrl && att.previewUrl.length <= 450_000 ? { previewUrl: att.previewUrl } : {}),
+			});
+			lines.push(
+				`- [${att.kind}] ${att.name} (${att.mimeType || "application/octet-stream"}, ${att.size} B) -> ${stagedPath}`,
+			);
+		}
+		const promptSuffix =
+			lines.length > 0
+				? `\n\n[Attached files saved in /data/workspace/attachments]\n${lines.join("\n")}\nInspect inline images directly when supported, or read/process the staged paths with your tools.`
+				: "";
+		return { persisted, images, promptSuffix };
+	}
+
+	async sendMessage(botId: string, content: string, attachments?: BotAttachment[]): Promise<BotRun> {
+		const trimmed = content.trim();
+		const staged = await this.#stageRemoteAttachments(botId, attachments);
+		const modelPrompt = `${trimmed || "(User sent attachment(s) without text.)"}${staged.promptSuffix}`;
+		return await this.#enqueue(
+			botId,
+			modelPrompt,
+			"message",
+			null,
+			"queue",
+			"chat",
+			null,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			{ displayContent: trimmed, attachments: staged.persisted, images: staged.images },
+		);
 	}
 
 	async runRoutine(routine: BotRoutine): Promise<BotRun> {
@@ -506,15 +598,57 @@ export class BotRuntime {
 		};
 	}
 
+	getWorkspaceSettings(): BotWorkspaceSettings {
+		return this.#store.getWorkspaceSettings();
+	}
+
+	updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): BotWorkspaceSettings {
+		const previous = this.#store.getWorkspaceSettings();
+		const next = this.#store.updateWorkspaceSettings(patch);
+		if (next.defaultApprovalMode !== previous.defaultApprovalMode) {
+			for (const bot of this.#store.listBots()) {
+				const prevEff = resolveEffectiveApprovalMode(bot.approvalMode, previous.defaultApprovalMode);
+				const nextEff = resolveEffectiveApprovalMode(bot.approvalMode, next.defaultApprovalMode);
+				if (prevEff !== nextEff) {
+					if (this.#running.has(bot.id) || this.#activeRuns.has(bot.id)) {
+						this.#staleSessions.add(bot.id);
+					} else {
+						this.#closeSession(bot.id);
+					}
+				}
+			}
+		}
+		this.#events.emit({ type: "workspace.settings.updated", settings: next });
+		return next;
+	}
+
 	async proposeRoutine(token: string, input: unknown): Promise<BotRoutineProposal> {
 		const botId = this.#routineTokens.get(token);
 		if (!botId) throw new Error("Invalid routine callback token.");
 		const active = this.#activeRuns.get(botId);
 		if (!active) throw new Error("No bot run is active.");
 		if (this.#store.getComputer(botId).takeover) throw new Error("A person is controlling this bot's computer.");
-		const proposal = this.#store.createRoutineProposal(
-			prepareRoutineProposal(input, this.#store, botId, active.runId),
+		const prepared = prepareRoutineProposal(input, this.#store, botId, active.runId);
+		const previousRoutine = prepared.routineId ? this.#store.getRoutine(prepared.routineId) : null;
+		const bot = this.#store.getBot(botId);
+		const effectivePolicy = resolveEffectiveApprovalMode(
+			bot?.approvalMode,
+			this.#store.getWorkspaceSettings().defaultApprovalMode,
 		);
+		if (shouldAutoApplyRoutine(effectivePolicy)) {
+			const proposal = this.#store.createRoutineProposal({
+				...prepared,
+				autoApplied: true,
+				previousRoutine,
+			});
+			const applied = await this.resolveRoutineProposal(proposal.id, true);
+			if (applied?.state === "applied") return applied;
+			throw new Error(applied?.error || "Failed to apply routine change.");
+		}
+		const proposal = this.#store.createRoutineProposal({
+			...prepared,
+			previousRoutine,
+		});
 		this.#events.emit({ type: "routineProposal.updated", proposal });
 		this.#recordAudit(
 			botId,
@@ -527,109 +661,180 @@ export class BotRuntime {
 	}
 
 	async resolveRoutineProposal(id: string, approved: boolean): Promise<BotRoutineProposal | null> {
+		if (this.#resolvingProposals.has(id)) {
+			return this.#store.getRoutineProposal(id);
+		}
 		const current = this.#store.getRoutineProposal(id);
 		if (current?.state !== "pending") return current;
-		if (!approved) {
-			const denied = this.#store.updateRoutineProposal(id, { state: "denied", resolvedAt: Date.now() });
-			if (denied) {
-				this.#events.emit({ type: "routineProposal.updated", proposal: denied });
-				this.#recordAudit(
-					denied.botId,
-					"routine.proposal.deny",
-					"deny",
-					denied.name ?? denied.routineId,
-					denied.runId,
-				);
-			}
-			return denied;
-		}
-
-		let resultRoutineId: string | null = null;
-		let routine: BotRoutine | null = null;
+		this.#resolvingProposals.add(id);
 		try {
-			const now = Date.now();
-			if (current.action === "create") {
-				if (!current.name || !current.prompt || !current.schedule)
-					throw new Error("The routine proposal is incomplete.");
-				const nextRunAt = current.enabled ? nextFireAfter(current.schedule, now) : null;
-				if (current.enabled && nextRunAt === null) throw new Error("The schedule has no future run.");
-				routine = this.#store.createRoutine(
-					{
-						botId: current.botId,
-						name: current.name,
-						prompt: current.prompt,
-						schedule: current.schedule,
-						enabled: current.enabled ?? true,
-					},
-					nextRunAt,
-				);
-				resultRoutineId = routine.id;
-			} else {
-				const existing = current.routineId ? this.#store.getRoutine(current.routineId) : null;
-				if (!existing || existing.botId !== current.botId) throw new Error("That routine no longer exists.");
-				if (current.expectedUpdatedAt !== existing.updatedAt)
-					throw new Error("The routine changed after this proposal was created.");
-				resultRoutineId = existing.id;
-				switch (current.action) {
-					case "update": {
-						if (!current.name || !current.prompt || !current.schedule)
-							throw new Error("The routine proposal is incomplete.");
-						const nextRunAt = current.enabled ? nextFireAfter(current.schedule, now) : null;
-						if (current.enabled && nextRunAt === null) throw new Error("The schedule has no future run.");
-						routine = this.#store.updateRoutine(existing.id, {
+			if (!approved) {
+				const denied = this.#store.updateRoutineProposal(id, { state: "denied", resolvedAt: Date.now() });
+				if (denied) {
+					this.#events.emit({ type: "routineProposal.updated", proposal: denied });
+					this.#recordAudit(
+						denied.botId,
+						"routine.proposal.deny",
+						"deny",
+						denied.name ?? denied.routineId,
+						denied.runId,
+					);
+				}
+				return denied;
+			}
+
+			let resultRoutineId: string | null = null;
+			let routine: BotRoutine | null = null;
+			try {
+				const now = Date.now();
+				if (current.action === "create") {
+					if (!current.name || !current.prompt || !current.schedule)
+						throw new Error("The routine proposal is incomplete.");
+					const nextRunAt = current.enabled ? nextFireAfter(current.schedule, now) : null;
+					if (current.enabled && nextRunAt === null) throw new Error("The schedule has no future run.");
+					routine = this.#store.createRoutine(
+						{
+							botId: current.botId,
 							name: current.name,
 							prompt: current.prompt,
 							schedule: current.schedule,
-							enabled: current.enabled ?? existing.enabled,
-							nextRunAt,
-						});
-						break;
+							enabled: current.enabled ?? true,
+						},
+						nextRunAt,
+					);
+					resultRoutineId = routine.id;
+				} else {
+					const existing = current.routineId ? this.#store.getRoutine(current.routineId) : null;
+					if (!existing || existing.botId !== current.botId) throw new Error("That routine no longer exists.");
+					if (current.expectedUpdatedAt !== existing.updatedAt)
+						throw new Error("The routine changed after this proposal was created.");
+					resultRoutineId = existing.id;
+					switch (current.action) {
+						case "update": {
+							if (!current.name || !current.prompt || !current.schedule)
+								throw new Error("The routine proposal is incomplete.");
+							const nextRunAt = current.enabled ? nextFireAfter(current.schedule, now) : null;
+							if (current.enabled && nextRunAt === null) throw new Error("The schedule has no future run.");
+							routine = this.#store.updateRoutine(existing.id, {
+								name: current.name,
+								prompt: current.prompt,
+								schedule: current.schedule,
+								enabled: current.enabled ?? existing.enabled,
+								nextRunAt,
+							});
+							break;
+						}
+						case "pause":
+							routine = this.#store.updateRoutine(existing.id, { enabled: false, nextRunAt: null });
+							break;
+						case "resume": {
+							const nextRunAt = nextFireAfter(existing.schedule, now);
+							if (nextRunAt === null) throw new Error("The routine has no future run.");
+							routine = this.#store.updateRoutine(existing.id, { enabled: true, nextRunAt });
+							break;
+						}
+						case "delete":
+							this.#store.deleteRoutine(existing.id);
+							this.#events.emit({ type: "routine.deleted", botId: existing.botId, routineId: existing.id });
+							break;
+						case "run_now":
+							await this.runManual(existing.botId, wrapRoutinePrompt(existing), existing.id, existing.name);
+							routine = existing;
+							break;
 					}
-					case "pause":
-						routine = this.#store.updateRoutine(existing.id, { enabled: false, nextRunAt: null });
-						break;
-					case "resume": {
-						const nextRunAt = nextFireAfter(existing.schedule, now);
-						if (nextRunAt === null) throw new Error("The routine has no future run.");
-						routine = this.#store.updateRoutine(existing.id, { enabled: true, nextRunAt });
-						break;
+				}
+				const applied = this.#store.updateRoutineProposal(id, {
+					state: "applied",
+					resolvedAt: Date.now(),
+					resultRoutineId,
+				});
+				if (routine) this.#events.emit({ type: "routine.updated", routine });
+				if (applied) this.#events.emit({ type: "routineProposal.updated", proposal: applied });
+				this.#recordAudit(
+					current.botId,
+					`routine.${current.action}`,
+					"allow",
+					current.name ?? current.routineId,
+					current.runId,
+				);
+				return applied;
+			} catch (cause) {
+				const message = cause instanceof Error ? cause.message : String(cause);
+				const failed = this.#store.updateRoutineProposal(id, {
+					state: "failed",
+					resolvedAt: Date.now(),
+					error: message,
+				});
+				if (failed) this.#events.emit({ type: "routineProposal.updated", proposal: failed });
+				this.#recordAudit(current.botId, `routine.${current.action}`, "deny", message, current.runId);
+				return failed;
+			}
+		} finally {
+			this.#resolvingProposals.delete(id);
+		}
+	}
+
+	async undoRoutineProposal(id: string): Promise<BotRoutineProposal | null> {
+		const current = this.#store.getRoutineProposal(id);
+		if (current?.state !== "applied") return current;
+		const now = Date.now();
+		if (current.action === "run_now") {
+			throw new Error("Manual routine runs cannot be undone.");
+		}
+		const appliedAt = current.resolvedAt ?? current.createdAt;
+		if (current.action === "create") {
+			if (current.resultRoutineId) {
+				const existing = this.#store.getRoutine(current.resultRoutineId);
+				if (existing) {
+					if (existing.updatedAt > appliedAt + 1000) {
+						throw new Error("This routine was modified after creation and can no longer be undone.");
 					}
-					case "delete":
-						this.#store.deleteRoutine(existing.id);
-						this.#events.emit({ type: "routine.deleted", botId: existing.botId, routineId: existing.id });
-						break;
-					case "run_now":
-						await this.runRoutine(existing);
-						routine = existing;
-						break;
+					this.#store.deleteRoutine(existing.id);
+					this.#events.emit({ type: "routine.deleted", botId: existing.botId, routineId: existing.id });
 				}
 			}
-			const applied = this.#store.updateRoutineProposal(id, {
-				state: "applied",
-				resolvedAt: Date.now(),
-				resultRoutineId,
-			});
-			if (routine) this.#events.emit({ type: "routine.updated", routine });
-			if (applied) this.#events.emit({ type: "routineProposal.updated", proposal: applied });
-			this.#recordAudit(
-				current.botId,
-				`routine.${current.action}`,
-				"allow",
-				current.name ?? current.routineId,
-				current.runId,
+		} else if (current.action === "delete") {
+			const previous = current.previousRoutine;
+			if (!previous) throw new Error("No previous routine state available to undo.");
+			if (this.#store.getRoutine(previous.id)) {
+				throw new Error("That routine already exists again.");
+			}
+			const nextRunAt = previous.enabled ? nextFireAfter(previous.schedule, now) : null;
+			const restored = this.#store.restoreRoutine(
+				{ ...previous, enabled: previous.enabled && nextRunAt !== null },
+				nextRunAt,
 			);
-			return applied;
-		} catch (cause) {
-			const message = cause instanceof Error ? cause.message : String(cause);
-			const failed = this.#store.updateRoutineProposal(id, {
-				state: "failed",
-				resolvedAt: Date.now(),
-				error: message,
-			});
-			if (failed) this.#events.emit({ type: "routineProposal.updated", proposal: failed });
-			this.#recordAudit(current.botId, `routine.${current.action}`, "deny", message, current.runId);
-			return failed;
+			this.#events.emit({ type: "routine.updated", routine: restored });
+		} else {
+			const previous = current.previousRoutine;
+			if (!previous) throw new Error("No previous routine state available to undo.");
+			const existing = this.#store.getRoutine(previous.id);
+			if (!existing) throw new Error("This routine was deleted and can no longer be undone.");
+			if (existing.updatedAt > appliedAt + 1000) {
+				throw new Error("This routine was modified after the change and can no longer be undone.");
+			}
+			const nextRunAt = previous.enabled ? nextFireAfter(previous.schedule, now) : null;
+			const restored = this.#store.restoreRoutine(
+				{ ...previous, enabled: previous.enabled && nextRunAt !== null },
+				nextRunAt,
+			);
+			this.#events.emit({ type: "routine.updated", routine: restored });
 		}
+		const reverted = this.#store.updateRoutineProposal(id, {
+			state: "reverted",
+			resolvedAt: now,
+		});
+		if (reverted) {
+			this.#events.emit({ type: "routineProposal.updated", proposal: reverted });
+			this.#recordAudit(
+				reverted.botId,
+				`routine.${reverted.action}.undo`,
+				"info",
+				reverted.name ?? reverted.routineId,
+				reverted.runId,
+			);
+		}
+		return reverted;
 	}
 
 	issueVncTicket(botId: string): string {
@@ -844,7 +1049,7 @@ export class BotRuntime {
 		this.#events.emit({ type: "group.deleted", groupId });
 	}
 
-	async sendGroupMessage(groupId: string, content: string): Promise<BotGroupMessage> {
+	async sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage> {
 		const group = this.#store.getGroup(groupId);
 		if (!group) throw new Error("Group not found.");
 		const allBots = this.#store.listBots();
@@ -852,21 +1057,27 @@ export class BotRuntime {
 			.map(id => allBots.find(bot => bot.id === id))
 			.filter((bot): bot is BotProfile => Boolean(bot));
 		if (members.length === 0) throw new Error("Group has no active members.");
-		const userMsg = this.#store.addGroupMessage(groupId, "user", null, content, [], "invite");
-		this.#events.emit({ type: "group.message.created", message: userMsg });
+		const trimmed = content.trim();
 		const targets =
 			group.mode === "admin" && group.adminBotId
 				? [members.find(m => m.id === group.adminBotId) ?? members[0]!]
 				: members;
+		const leadBot = targets[0] ?? members[0]!;
+		const staged = await this.#stageRemoteAttachments(leadBot.id, attachments);
+		const userMsg = this.#store.addGroupMessage(groupId, "user", null, trimmed, [], "invite", null, staged.persisted);
+		this.#events.emit({ type: "group.message.created", message: userMsg });
 		const history = this.#store
 			.listGroupMessages(groupId)
 			.slice(-12)
 			.map(m => {
 				const name = m.senderKind === "user" ? "User" : (allBots.find(b => b.id === m.senderBotId)?.name ?? "Bot");
-				return `[${name}]: ${m.content}`;
+				const attSummary = m.attachments?.length
+					? ` [Attachments: ${m.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
+					: "";
+				return `[${name}]: ${m.content}${attSummary}`;
 			})
 			.join("\n");
-		const prompt = `Group "${group.name}". Recent messages:\n${history}\n\nRespond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.`;
+		const prompt = `Group "${group.name}". Recent messages:\n${history}${staged.promptSuffix}\n\nRespond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.`;
 		void (async () => {
 			for (const target of targets) {
 				try {
@@ -882,6 +1093,8 @@ export class BotRuntime {
 						groupId,
 						replyWaiter.resolve,
 						replyWaiter.reject,
+						undefined,
+						{ images: staged.images },
 					);
 					const reply = await replyWaiter.promise;
 					if (reply.trim() && !isPassReply(reply)) {
@@ -928,6 +1141,7 @@ export class BotRuntime {
 		resolve?: (text: string) => void,
 		reject?: (error: Error) => void,
 		lineage?: { depth: number; rootKey: string; ancestors: readonly string[] },
+		extra?: { displayContent?: string; attachments?: BotAttachment[]; images?: ImageContent[] },
 	): Promise<BotRun> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
@@ -943,7 +1157,11 @@ export class BotRuntime {
 			return skipped ?? run;
 		}
 		if (!groupId) {
-			const message = this.#store.addMessage(botId, "user", prompt, run.id, { source, routineName });
+			const message = this.#store.addMessage(botId, "user", extra?.displayContent ?? prompt, run.id, {
+				source,
+				routineName,
+				attachments: extra?.attachments,
+			});
 			this.#events.emit({ type: "message.created", message });
 		}
 		this.#events.emit({ type: "run.updated", run });
@@ -952,6 +1170,7 @@ export class BotRuntime {
 		queue.push({
 			run,
 			prompt,
+			...(extra?.images && extra.images.length > 0 ? { images: extra.images } : {}),
 			source,
 			routineName,
 			groupId,
@@ -1019,6 +1238,9 @@ export class BotRuntime {
 				this.#cleanupTerminalRun(current);
 				this.#events.emit({ type: "run.updated", run: current });
 			}
+			if (this.#staleSessions.delete(botId)) {
+				this.#closeSession(botId);
+			}
 			if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
 		}
 	}
@@ -1054,8 +1276,13 @@ export class BotRuntime {
 			this.#routineTokens.delete(routineToken);
 		};
 		const memoryLines = this.#store.recallMemory("bot", bot.id);
+		const effectivePolicy = resolveEffectiveApprovalMode(
+			bot.approvalMode,
+			this.#store.getWorkspaceSettings().defaultApprovalMode,
+		);
 		const sessionBot: BotProfile = {
 			...bot,
+			approvalMode: effectivePolicy,
 			instructions: buildBotIdentityPrompt(bot, memoryLines.join("\n")),
 		};
 		try {
@@ -1168,7 +1395,12 @@ export class BotRuntime {
 		try {
 			const { session, ready } = await this.#getSession(bot);
 			await ready;
-			session.send({ type: "prompt", id: promptId, message: prompt });
+			session.send({
+				type: "prompt",
+				id: promptId,
+				message: prompt,
+				...(meta?.images && meta.images.length > 0 ? { images: meta.images } : {}),
+			});
 			await done.promise;
 		} finally {
 			clearRunTimer();
@@ -1192,7 +1424,7 @@ export class BotRuntime {
 		if (frame.type === "prompt_result" && (frame.id === undefined || frame.id === active.promptId)) {
 			if (frame.status === "completed") {
 				const streamed = this.#streamedTexts.get(active.runId)?.trim() ?? "";
-				if (!this.#lastAssistantTexts.has(active.runId) && streamed) {
+				if (!this.#lastAssistantTexts.has(active.runId) && streamed && !PUNCTUATION_ONLY_RE.test(streamed)) {
 					this.#lastAssistantTexts.set(active.runId, streamed);
 					if (!active.groupId) {
 						const message = this.#store.addMessage(bot.id, "assistant", streamed, active.runId, {
@@ -1244,9 +1476,10 @@ export class BotRuntime {
 		}
 		if (frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant") {
 			const text = textFromMessage(frame.message);
+			this.#streamedTexts.delete(active.runId);
 			const messageKey = typeof frame.message.id === "string" ? frame.message.id : `${active.runId}:${text}`;
 			const completed = this.#completedMessages.get(active.runId) ?? new Set<string>();
-			if (text && !completed.has(messageKey)) {
+			if (text && !isTrivialToolPreamble(frame.message, text) && !completed.has(messageKey)) {
 				completed.add(messageKey);
 				this.#completedMessages.set(active.runId, completed);
 				this.#lastAssistantTexts.set(active.runId, text);
@@ -1441,7 +1674,8 @@ export class BotRuntime {
 			}
 			this.#rootDelegationCounts.set(active.rootKey, count);
 
-			const delegation = this.#store.createDelegation(bot.id, target.id, goal);
+			const summary = typeof args.summary === "string" ? args.summary.trim().slice(0, 120) : undefined;
+			const delegation = this.#store.createDelegation(bot.id, target.id, goal, summary);
 			createdDelegationId = delegation.id;
 			this.#events.emit({ type: "delegation.updated", delegation });
 			const running = this.#store.updateDelegation(delegation.id, { state: "running" });
@@ -1731,11 +1965,47 @@ export class BotRuntime {
 			options = [APPROVAL_APPROVE, APPROVAL_DENY];
 		}
 		const bot = this.#store.getBot(botId);
+		const effectivePolicy = resolveEffectiveApprovalMode(
+			bot?.approvalMode,
+			this.#store.getWorkspaceSettings().defaultApprovalMode,
+		);
+		const risk = classifyBotActionRisk({
+			toolName: isSelectApproval ? parseApprovalTitle(request.title).toolName : title,
+			title,
+			body,
+			isConfirm: isConfirmApproval,
+			workDir: bot?.workDir || "/data/workspace",
+		});
+		if (
+			(effectivePolicy === "full-auto" && !isConfirmApproval) ||
+			(effectivePolicy === "smart-auto" && risk.level === "low")
+		) {
+			this.#recordAudit(botId, "approval.auto_approved", "allow", `${title}: ${body.slice(0, 140)}`, runId);
+			if (isConfirmApproval) {
+				session.send({ type: "extension_ui_response", id: request.id, confirmed: true });
+			} else {
+				session.send({
+					type: "extension_ui_response",
+					id: request.id,
+					value: resolveApprovalChoice(options, true),
+				});
+			}
+			return;
+		}
 		const timeoutSec = bot?.approvalTimeoutSec ?? 600;
 		const expiresAt = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : undefined;
 		const active = this.#activeRuns.get(botId);
 		const groupId = active?.runId === runId ? active.groupId : (run.groupId ?? null);
-		const approval = this.#store.createApproval(botId, runId, title, body, options, expiresAt, groupId);
+		const approval = this.#store.createApproval(
+			botId,
+			runId,
+			title,
+			body,
+			options,
+			expiresAt,
+			groupId,
+			risk.reasonCode,
+		);
 		const result = Promise.withResolvers<ApprovalResolution>();
 		const timer =
 			timeoutSec > 0

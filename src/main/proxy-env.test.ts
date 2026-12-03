@@ -4,7 +4,7 @@
  * skipped for the next source and reported, without ever repeating its value.
  */
 import { describe, expect, it, vi } from "vitest";
-import { LOCAL_NO_PROXY } from "../shared/proxy";
+import { ELECTRON_LOCAL_PROXY_BYPASS, LOCAL_NO_PROXY, proxyRulesFromSystemPac } from "../shared/proxy";
 import { dropUnsupportedProxies, type ProxySources, resolveProxyForSpawn } from "./proxy-env";
 
 const SOCKS = "socks5://127.0.0.1:1085";
@@ -261,5 +261,16 @@ describe("dropUnsupportedProxies", () => {
 				DOCS_URL: SOCKS,
 			}),
 		).toEqual({ HTTPS_PROXY: HTTP, HTTP_PROXY: "127.0.0.1:7890", NO_PROXY: "localhost", DOCS_URL: SOCKS });
+	});
+});
+
+describe("Tailscale and LAN Electron session proxy bypass", () => {
+	it("converts Chromium PAC results into Electron proxyRules and bypasses Tailscale CGNAT", () => {
+		expect(proxyRulesFromSystemPac("DIRECT")).toBeNull();
+		expect(proxyRulesFromSystemPac("PROXY 127.0.0.1:1085; SOCKS5 127.0.0.1:1085; DIRECT")).toBe(
+			"http://127.0.0.1:1085,socks5://127.0.0.1:1085",
+		);
+		expect(ELECTRON_LOCAL_PROXY_BYPASS).toContain("100.64.0.0/10");
+		expect(ELECTRON_LOCAL_PROXY_BYPASS).toContain("*.ts.net");
 	});
 });

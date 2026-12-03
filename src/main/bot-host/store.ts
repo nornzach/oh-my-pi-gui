@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import type { BotAttachment } from "../../shared/bot-protocol";
+import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 import type {
 	BotActMode,
@@ -18,6 +20,7 @@ import type {
 	BotRun,
 	BotRunState,
 	BotToolStep,
+	BotWorkspaceSettings,
 	CreateBotInput,
 	CreateGroupInput,
 	CreateRoutineInput,
@@ -61,6 +64,7 @@ interface MessageRow {
 	sender_bot_id: string | null;
 	work_ref: string | null;
 	view_card_json: string | null;
+	attachments_json: string | null;
 	created_at: number;
 }
 
@@ -100,6 +104,7 @@ interface GroupMessageRow {
 	content: string;
 	mentions: string;
 	intent: BotGroupMessage["intent"];
+	attachments_json: string | null;
 	created_at: number;
 }
 
@@ -109,6 +114,7 @@ interface DelegationRow {
 	from_bot_id: string;
 	to_bot_id: string;
 	goal: string;
+	summary: string | null;
 	state: BotDelegation["state"];
 	result: string | null;
 	created_at: number;
@@ -139,6 +145,8 @@ interface RoutineProposalRow {
 	enabled: number | null;
 	expected_updated_at: number | null;
 	state: BotRoutineProposal["state"];
+	auto_applied: number | null;
+	previous_routine_json: string | null;
 	created_at: number;
 	resolved_at: number | null;
 	result_routine_id: string | null;
@@ -167,6 +175,7 @@ interface ApprovalRow {
 	body: string;
 	options: string;
 	state: BotApprovalState;
+	risk_reason: string | null;
 	expires_at: number | null;
 	created_at: number;
 	resolved_at: number | null;
@@ -196,7 +205,7 @@ const botFromRow = (row: BotRow): BotProfile => ({
 	status: row.status,
 	section: row.section ?? null,
 	pinned: row.pinned === 1,
-	approvalMode: row.approval_mode ?? "workspace-auto",
+	approvalMode: row.approval_mode ?? "inherit",
 	workDir: row.work_dir ?? null,
 	actMode: row.act_mode ?? "auto",
 	computerEnabled: row.computer_enabled === 1,
@@ -207,19 +216,33 @@ const botFromRow = (row: BotRow): BotProfile => ({
 	updatedAt: row.updated_at,
 });
 
-const messageFromRow = (row: MessageRow): BotMessage => ({
-	id: row.id,
-	botId: row.bot_id,
-	runId: row.run_id,
-	role: row.role,
-	content: row.content,
-	source: row.source ?? undefined,
-	routineName: row.routine_name ?? null,
-	senderBotId: row.sender_bot_id ?? null,
-	workRef: row.work_ref ?? null,
-	viewCard: row.view_card_json ? (JSON.parse(row.view_card_json) as BotMessage["viewCard"]) : null,
-	createdAt: row.created_at,
-});
+function parseAttachmentsJson(raw: string | null | undefined): BotAttachment[] | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw);
+		return Array.isArray(parsed) && parsed.length > 0 ? (parsed as BotAttachment[]) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+const messageFromRow = (row: MessageRow): BotMessage => {
+	const attachments = parseAttachmentsJson(row.attachments_json);
+	return {
+		id: row.id,
+		botId: row.bot_id,
+		runId: row.run_id,
+		role: row.role,
+		content: row.content,
+		source: row.source ?? undefined,
+		routineName: row.routine_name ?? null,
+		senderBotId: row.sender_bot_id ?? null,
+		workRef: row.work_ref ?? null,
+		viewCard: row.view_card_json ? (JSON.parse(row.view_card_json) as BotMessage["viewCard"]) : null,
+		...(attachments ? { attachments } : {}),
+		createdAt: row.created_at,
+	};
+};
 
 const toolStepFromRow = (row: ToolStepRow): BotToolStep => ({
 	id: row.id,
@@ -248,17 +271,21 @@ const groupFromRow = (row: GroupRow): BotGroup => ({
 	updatedAt: row.updated_at,
 });
 
-const groupMessageFromRow = (row: GroupMessageRow): BotGroupMessage => ({
-	id: row.id,
-	groupId: row.group_id,
-	runId: row.run_id,
-	senderKind: row.sender_kind,
-	senderBotId: row.sender_bot_id,
-	content: row.content,
-	mentions: JSON.parse(row.mentions) as string[],
-	intent: row.intent,
-	createdAt: row.created_at,
-});
+const groupMessageFromRow = (row: GroupMessageRow): BotGroupMessage => {
+	const attachments = parseAttachmentsJson(row.attachments_json);
+	return {
+		id: row.id,
+		groupId: row.group_id,
+		runId: row.run_id,
+		senderKind: row.sender_kind,
+		senderBotId: row.sender_bot_id,
+		content: row.content,
+		mentions: JSON.parse(row.mentions) as string[],
+		intent: row.intent,
+		...(attachments ? { attachments } : {}),
+		createdAt: row.created_at,
+	};
+};
 
 const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	id: row.id,
@@ -266,6 +293,7 @@ const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	fromBotId: row.from_bot_id,
 	toBotId: row.to_bot_id,
 	goal: row.goal,
+	...(row.summary != null ? { summary: row.summary } : {}),
 	state: row.state,
 	result: row.result,
 	createdAt: row.created_at,
@@ -284,23 +312,37 @@ const routineFromRow = (row: RoutineRow): BotRoutine => ({
 	updatedAt: row.updated_at,
 });
 
-const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => ({
-	id: row.id,
-	botId: row.bot_id,
-	runId: row.run_id,
-	action: row.action,
-	routineId: row.routine_id,
-	name: row.name,
-	prompt: row.prompt,
-	schedule: row.schedule === null ? null : (JSON.parse(row.schedule) as TaskSchedule),
-	enabled: row.enabled === null ? null : row.enabled === 1,
-	expectedUpdatedAt: row.expected_updated_at,
-	state: row.state,
-	createdAt: row.created_at,
-	resolvedAt: row.resolved_at,
-	resultRoutineId: row.result_routine_id,
-	error: row.error,
-});
+function parsePreviousRoutineJson(raw: string | null): BotRoutine | undefined {
+	if (!raw) return undefined;
+	try {
+		return JSON.parse(raw) as BotRoutine;
+	} catch {
+		return undefined;
+	}
+}
+
+const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => {
+	const previousRoutine = parsePreviousRoutineJson(row.previous_routine_json);
+	return {
+		id: row.id,
+		botId: row.bot_id,
+		runId: row.run_id,
+		action: row.action,
+		routineId: row.routine_id,
+		name: row.name,
+		prompt: row.prompt,
+		schedule: row.schedule === null ? null : (JSON.parse(row.schedule) as TaskSchedule),
+		enabled: row.enabled === null ? null : row.enabled === 1,
+		expectedUpdatedAt: row.expected_updated_at,
+		state: row.state,
+		...(row.auto_applied === 1 ? { autoApplied: true } : {}),
+		...(previousRoutine ? { previousRoutine } : {}),
+		createdAt: row.created_at,
+		resolvedAt: row.resolved_at,
+		resultRoutineId: row.result_routine_id,
+		error: row.error,
+	};
+};
 
 const runFromRow = (row: RunRow): BotRun => ({
 	id: row.id,
@@ -324,6 +366,7 @@ const approvalFromRow = (row: ApprovalRow): BotApproval => ({
 	body: row.body,
 	options: JSON.parse(row.options) as string[],
 	state: row.state,
+	...(row.risk_reason != null ? { riskReason: row.risk_reason } : {}),
 	...(row.expires_at != null ? { expiresAt: row.expires_at } : {}),
 	createdAt: row.created_at,
 	resolvedAt: row.resolved_at,
@@ -514,11 +557,21 @@ export class BotStore {
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
+		this.#ensureColumn("approvals", "risk_reason", "TEXT");
+		this.#ensureColumn("routine_proposals", "auto_applied", "INTEGER DEFAULT 0");
+		this.#ensureColumn("routine_proposals", "previous_routine_json", "TEXT");
+		this.#ensureColumn("delegations", "summary", "TEXT");
 		this.#ensureColumn("messages", "source", "TEXT");
 		this.#ensureColumn("messages", "routine_name", "TEXT");
 		this.#ensureColumn("messages", "sender_bot_id", "TEXT");
 		this.#ensureColumn("messages", "work_ref", "TEXT");
 		this.#ensureColumn("messages", "view_card_json", "TEXT");
+		this.#ensureColumn("messages", "attachments_json", "TEXT");
+		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
+		if (!this.getSetting("migration.inherit_default_v1")) {
+			this.#db.query("UPDATE bots SET approval_mode = 'inherit' WHERE approval_mode = 'workspace-auto'").run();
+			this.setSetting("migration.inherit_default_v1", "1");
+		}
 	}
 
 	#ensureColumn(table: string, column: string, def: string): void {
@@ -542,6 +595,38 @@ export class BotStore {
 		this.#db
 			.query("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
 			.run(key, value);
+	}
+
+	getWorkspaceSettings(): BotWorkspaceSettings {
+		const raw = this.getSetting("workspace_settings");
+		if (raw) {
+			try {
+				const parsed = JSON.parse(raw) as Partial<BotWorkspaceSettings>;
+				if (
+					parsed.defaultApprovalMode === "smart-auto" ||
+					parsed.defaultApprovalMode === "full-auto" ||
+					parsed.defaultApprovalMode === "ask"
+				) {
+					return { defaultApprovalMode: parsed.defaultApprovalMode };
+				}
+			} catch {
+				// Fall through to default settings.
+			}
+		}
+		return { defaultApprovalMode: DEFAULT_GLOBAL_APPROVAL_POLICY };
+	}
+
+	updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): BotWorkspaceSettings {
+		const current = this.getWorkspaceSettings();
+		const nextMode =
+			patch.defaultApprovalMode === "smart-auto" ||
+			patch.defaultApprovalMode === "full-auto" ||
+			patch.defaultApprovalMode === "ask"
+				? patch.defaultApprovalMode
+				: current.defaultApprovalMode;
+		const next: BotWorkspaceSettings = { defaultApprovalMode: nextMode };
+		this.setSetting("workspace_settings", JSON.stringify(next));
+		return next;
 	}
 
 	listBots(): BotProfile[] {
@@ -575,7 +660,7 @@ export class BotStore {
 			status: "provisioning",
 			section: input.section ?? null,
 			pinned: input.pinned === true,
-			approvalMode: input.approvalMode ?? "workspace-auto",
+			approvalMode: input.approvalMode ?? "inherit",
 			workDir: input.workDir ?? null,
 			actMode: input.actMode ?? "auto",
 			computerEnabled: input.computerEnabled === true,
@@ -608,7 +693,7 @@ export class BotStore {
 				bot.status,
 				bot.section ?? null,
 				bot.pinned ? 1 : 0,
-				bot.approvalMode ?? "workspace-auto",
+				bot.approvalMode ?? "inherit",
 				bot.workDir ?? null,
 				bot.actMode ?? "auto",
 				bot.computerEnabled ? 1 : 0,
@@ -637,6 +722,7 @@ export class BotStore {
 			role: patch.role !== undefined ? patch.role.trim().slice(0, 24) || undefined : current.role,
 			instructions: patch.instructions !== undefined ? patch.instructions.trim() : current.instructions,
 			model: patch.model !== undefined ? patch.model.trim() : current.model,
+			approvalMode: patch.approvalMode ?? current.approvalMode ?? "inherit",
 			actMode: patch.actMode ?? current.actMode ?? "auto",
 			computerEnabled:
 				patch.computerEnabled !== undefined ? Boolean(patch.computerEnabled) : Boolean(current.computerEnabled),
@@ -667,7 +753,7 @@ export class BotStore {
 				next.status,
 				next.section ?? null,
 				next.pinned ? 1 : 0,
-				next.approvalMode ?? "workspace-auto",
+				next.approvalMode ?? "inherit",
 				next.workDir ?? null,
 				next.actMode ?? "auto",
 				next.computerEnabled ? 1 : 0,
@@ -706,8 +792,11 @@ export class BotStore {
 		role: BotMessage["role"],
 		content: string,
 		runId: string | null = null,
-		meta?: Partial<Pick<BotMessage, "source" | "routineName" | "senderBotId" | "workRef" | "viewCard">>,
+		meta?: Partial<
+			Pick<BotMessage, "source" | "routineName" | "senderBotId" | "workRef" | "viewCard" | "attachments">
+		>,
 	): BotMessage {
+		const attachments = meta?.attachments && meta.attachments.length > 0 ? meta.attachments : undefined;
 		const message: BotMessage = {
 			id: randomUUID(),
 			botId,
@@ -719,11 +808,12 @@ export class BotStore {
 			senderBotId: meta?.senderBotId ?? null,
 			workRef: meta?.workRef ?? null,
 			viewCard: meta?.viewCard ?? null,
+			...(attachments ? { attachments } : {}),
 			createdAt: Date.now(),
 		};
 		this.#db
 			.query(
-				"INSERT INTO messages(id, bot_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO messages(id, bot_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				message.id,
@@ -736,6 +826,7 @@ export class BotStore {
 				message.senderBotId ?? null,
 				message.workRef ?? null,
 				message.viewCard ? JSON.stringify(message.viewCard) : null,
+				attachments ? JSON.stringify(attachments) : null,
 				message.createdAt,
 			);
 		return message;
@@ -855,8 +946,8 @@ export class BotStore {
 			.query(`
 			INSERT INTO routine_proposals(
 				id, bot_id, run_id, action, routine_id, name, prompt, schedule, enabled,
-				expected_updated_at, state, created_at, resolved_at, result_routine_id, error
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				expected_updated_at, state, auto_applied, previous_routine_json, created_at, resolved_at, result_routine_id, error
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				proposal.id,
@@ -870,12 +961,36 @@ export class BotStore {
 				proposal.enabled === null ? null : proposal.enabled ? 1 : 0,
 				proposal.expectedUpdatedAt,
 				proposal.state,
+				proposal.autoApplied ? 1 : 0,
+				proposal.previousRoutine ? JSON.stringify(proposal.previousRoutine) : null,
 				proposal.createdAt,
 				proposal.resolvedAt,
 				proposal.resultRoutineId,
 				proposal.error,
 			);
 		return proposal;
+	}
+
+	restoreRoutine(routine: BotRoutine, nextRunAt: number | null): BotRoutine {
+		const now = Date.now();
+		const restored: BotRoutine = { ...routine, nextRunAt, updatedAt: now };
+		this.#db
+			.query(`
+			INSERT OR REPLACE INTO routines(id, bot_id, name, prompt, schedule, enabled, next_run_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+			.run(
+				restored.id,
+				restored.botId,
+				restored.name,
+				restored.prompt,
+				JSON.stringify(restored.schedule),
+				restored.enabled ? 1 : 0,
+				restored.nextRunAt,
+				restored.createdAt,
+				restored.updatedAt,
+			);
+		return restored;
 	}
 
 	getRoutineProposal(id: string): BotRoutineProposal | null {
@@ -979,6 +1094,7 @@ export class BotStore {
 		options: string[],
 		expiresAt?: number,
 		groupId: string | null = null,
+		riskReason: string | null = null,
 	): BotApproval {
 		const approval: BotApproval = {
 			id: randomUUID(),
@@ -989,14 +1105,15 @@ export class BotStore {
 			body,
 			options,
 			state: "pending",
+			...(riskReason != null ? { riskReason } : {}),
 			...(expiresAt != null ? { expiresAt } : {}),
 			createdAt: Date.now(),
 			resolvedAt: null,
 		};
 		this.#db
 			.query(`
-			INSERT INTO approvals(id, bot_id, group_id, run_id, title, body, options, state, expires_at, created_at, resolved_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO approvals(id, bot_id, group_id, run_id, title, body, options, state, risk_reason, expires_at, created_at, resolved_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				approval.id,
@@ -1007,6 +1124,7 @@ export class BotStore {
 				approval.body,
 				JSON.stringify(approval.options),
 				approval.state,
+				riskReason,
 				approval.expiresAt ?? null,
 				approval.createdAt,
 				approval.resolvedAt,
@@ -1235,7 +1353,9 @@ export class BotStore {
 		mentions: string[] = [],
 		intent: BotGroupMessage["intent"] = "visible",
 		runId: string | null = null,
+		attachments?: BotAttachment[],
 	): BotGroupMessage {
+		const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined;
 		const message: BotGroupMessage = {
 			id: randomUUID(),
 			groupId,
@@ -1245,11 +1365,12 @@ export class BotStore {
 			content,
 			mentions,
 			intent,
+			...(cleanAttachments ? { attachments: cleanAttachments } : {}),
 			createdAt: Date.now(),
 		};
 		this.#db
 			.query(
-				"INSERT INTO group_messages(id, group_id, run_id, sender_kind, sender_bot_id, content, mentions, intent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO group_messages(id, group_id, run_id, sender_kind, sender_bot_id, content, mentions, intent, attachments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				message.id,
@@ -1260,6 +1381,7 @@ export class BotStore {
 				message.content,
 				JSON.stringify(message.mentions),
 				message.intent,
+				cleanAttachments ? JSON.stringify(cleanAttachments) : null,
 				message.createdAt,
 			);
 		return message;
@@ -1276,16 +1398,18 @@ export class BotStore {
 		return rows.slice(-limit).map(groupMessageFromRow);
 	}
 
-	createDelegation(fromBotId: string, toBotId: string, goal: string): BotDelegation {
+	createDelegation(fromBotId: string, toBotId: string, goal: string, summary?: string | null): BotDelegation {
 		const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
 		this.setSetting("delegation.seq", String(nextNum));
 		const now = Date.now();
+		const cleanSummary = summary?.trim() || null;
 		const delegation: BotDelegation = {
 			id: randomUUID(),
 			workRef: `W${nextNum}`,
 			fromBotId,
 			toBotId,
 			goal,
+			...(cleanSummary ? { summary: cleanSummary } : {}),
 			state: "queued",
 			result: null,
 			createdAt: now,
@@ -1293,7 +1417,7 @@ export class BotStore {
 		};
 		this.#db
 			.query(
-				"INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, state, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, state, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				delegation.id,
@@ -1301,6 +1425,7 @@ export class BotStore {
 				delegation.fromBotId,
 				delegation.toBotId,
 				delegation.goal,
+				cleanSummary,
 				delegation.state,
 				delegation.result,
 				delegation.createdAt,
@@ -1324,6 +1449,10 @@ export class BotStore {
 		return (
 			this.#db.query("SELECT * FROM delegations ORDER BY created_at DESC LIMIT ?").all(limit) as DelegationRow[]
 		).map(delegationFromRow);
+	}
+
+	clearDelegationsForBot(botId: string): void {
+		this.#db.query("DELETE FROM delegations WHERE from_bot_id = ?").run(botId);
 	}
 
 	addMemory(scope: "bot" | "group", scopeId: string, text: string, author: string): number {

@@ -6,6 +6,7 @@ import type {
 	BotApprovalMode,
 	BotComputer,
 	BotComputerTakeover,
+	BotGlobalApprovalPolicy,
 	CreateBotInput,
 	CreateGroupInput,
 	CreateRoutineInput,
@@ -32,7 +33,14 @@ const json = (body: unknown, status = 200): Response =>
 const error = (message: string, status = 400): Response => json({ error: message }, status);
 
 const VNC_STATIC_PATH = /^(?:app\/|core\/|vendor\/|styles\/|images\/|favicon\.ico$)/;
-const ALLOWED_APPROVAL_MODES = new Set<BotApprovalMode>(["ask", "workspace-auto", "full-auto"]);
+const ALLOWED_APPROVAL_MODES = new Set<BotApprovalMode>([
+	"inherit",
+	"smart-auto",
+	"ask",
+	"workspace-auto",
+	"full-auto",
+]);
+const ALLOWED_GLOBAL_APPROVAL_POLICIES = new Set<BotGlobalApprovalPolicy>(["smart-auto", "full-auto", "ask"]);
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const MAX_APPROVAL_TIMEOUT_SEC = 86_400;
@@ -325,15 +333,27 @@ export class BotHostServer {
 							);
 						}
 						const proposal = await this.#runtime.proposeRoutine(token, body);
-						return respond(
-							json(
-								{
-									proposal,
-									message: `A confirmation card is ready for ${proposal.name ?? proposal.routineId ?? "the routine"}. Wait for the person to confirm; do not claim it is applied.`,
-								},
-								201,
-							),
-						);
+						const targetLabel = proposal.name ?? proposal.routineId ?? "the routine";
+						let message: string;
+						if (proposal.state === "applied") {
+							switch (proposal.action) {
+								case "delete":
+									message = `Routine "${targetLabel}" was deleted immediately. Tell the person it has been removed (they can undo it from the receipt banner).`;
+									break;
+								case "pause":
+									message = `Routine "${targetLabel}" was paused immediately. Tell the person it is now paused (they can undo it from the receipt banner).`;
+									break;
+								case "run_now":
+									message = `Routine "${targetLabel}" was queued to run now. Tell the person it has been triggered.`;
+									break;
+								default:
+									message = `Routine "${targetLabel}" (${proposal.action}) was applied immediately and is now active. Tell the person it has taken effect (they can undo it from the receipt banner).`;
+									break;
+							}
+						} else {
+							message = `A confirmation card is ready for ${targetLabel}. Wait for the person to confirm; do not claim it is applied.`;
+						}
+						return respond(json({ proposal, message }, 201));
 					} catch (cause) {
 						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
 						return respond(error(cause instanceof Error ? cause.message : String(cause), 400));
@@ -540,7 +560,27 @@ export class BotHostServer {
 					toolSteps: this.#store.listToolSteps(),
 					delegations: this.#store.listDelegations(),
 					computers,
+					workspaceSettings: this.#store.getWorkspaceSettings(),
 				});
+			}
+			if (route.length === 1 && route[0] === "workspace-settings") {
+				if (request.method === "GET") return json({ settings: this.#store.getWorkspaceSettings() });
+				if (request.method === "PATCH") {
+					const body = await readLimitedJson<Record<string, unknown>>(request);
+					if (!isPlainRecord(body)) return error("Invalid settings payload.", 400);
+					const nextPolicy = body.defaultApprovalMode;
+					if (
+						nextPolicy !== undefined &&
+						(typeof nextPolicy !== "string" ||
+							!ALLOWED_GLOBAL_APPROVAL_POLICIES.has(nextPolicy as BotGlobalApprovalPolicy))
+					) {
+						return error("Invalid defaultApprovalMode.", 400);
+					}
+					const settings = this.#runtime.updateWorkspaceSettings({
+						...(nextPolicy !== undefined ? { defaultApprovalMode: nextPolicy as BotGlobalApprovalPolicy } : {}),
+					});
+					return json({ settings });
+				}
 			}
 			if (route.length === 1 && route[0] === "bots") {
 				if (request.method === "GET") return json({ bots: this.#store.listBots() });
@@ -574,9 +614,13 @@ export class BotHostServer {
 				if (route[2] === "messages") {
 					if (request.method === "GET") return json({ messages: this.#store.listMessages(botId) });
 					if (request.method === "POST") {
-						const body = await readLimitedJson<{ content?: unknown }>(request);
-						if (typeof body.content !== "string" || !body.content.trim()) return error("Message is required.");
-						return json({ run: await this.#runtime.sendMessage(botId, body.content) }, 201);
+						const body = await readLimitedJson<{ content?: unknown; attachments?: unknown }>(request);
+						const content = typeof body.content === "string" ? body.content : "";
+						const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+						if (!content.trim() && (!attachments || attachments.length === 0)) {
+							return error("Message or attachment is required.");
+						}
+						return json({ run: await this.#runtime.sendMessage(botId, content, attachments) }, 201);
 					}
 				}
 				if (route[2] === "routines") {
@@ -678,6 +722,10 @@ export class BotHostServer {
 				const proposal = await this.#runtime.resolveRoutineProposal(route[1], body.approved === true);
 				return proposal ? json({ proposal }) : error("Routine proposal not found.", 404);
 			}
+			if (route[0] === "routine-proposals" && route[1] && route[2] === "undo" && request.method === "POST") {
+				const proposal = await this.#runtime.undoRoutineProposal(route[1]);
+				return proposal ? json({ proposal }) : error("Routine proposal not found.", 404);
+			}
 			if (route.length === 1 && route[0] === "runs" && request.method === "GET")
 				return json({ runs: this.#store.listRuns() });
 			if (route[0] === "runs" && route[1] && route[2] === "cancel" && request.method === "POST") {
@@ -720,9 +768,13 @@ export class BotHostServer {
 					if (route[2] === "messages") {
 						if (request.method === "GET") return json({ messages: this.#store.listGroupMessages(groupId) });
 						if (request.method === "POST") {
-							const body = await readLimitedJson<{ content?: unknown }>(request);
-							if (typeof body.content !== "string" || !body.content.trim()) return error("Message is required.");
-							return json({ message: await this.#runtime.sendGroupMessage(groupId, body.content) }, 201);
+							const body = await readLimitedJson<{ content?: unknown; attachments?: unknown }>(request);
+							const content = typeof body.content === "string" ? body.content : "";
+							const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+							if (!content.trim() && (!attachments || attachments.length === 0)) {
+								return error("Message or attachment is required.");
+							}
+							return json({ message: await this.#runtime.sendGroupMessage(groupId, content, attachments) }, 201);
 						}
 					}
 				}
