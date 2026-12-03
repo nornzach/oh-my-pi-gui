@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-04
+
+### Added
+
+- **Default Model selector in Settings & `/models` command** ([#101](https://github.com/nornzach/oh-my-pi-gui/issues/101)): Choose the global default model (`modelRoles.default`) and optional default thinking level directly from `Settings → Model`, with a quick link to full Model Roles; typing `/models` in the composer now ranks exact slash command matches first and opens Model Roles directly while keeping `/model` for quick model switching.
+- **Per-session Context Strategy & composer quick controls** ([#99](https://github.com/nornzach/oh-my-pi-gui/issues/99)): Changing context condensing/compaction options from the Context Strategy bar (strategy, auto-compact, threshold, keep-recent, promotion) or quick toggles in the composer (`ComposerModes`) and Command Palette (`/auto-compact`, `/auto-retry`, `/advisor`, `/computer`) now applies only to the active session (`runtime` scope) without altering global defaults, with a session-override indicator and one-click reset to global defaults.
+- **Docker Bot Host overhaul & Remote Host parity**:
+  - Auto-bootstrap a default primary orchestrator (`Chief`) with orchestration tools on newly connected remote Bot Hosts so remote hosts match local host behavior out of the box.
+  - Persist connected remote Bot Hosts in a multi-host saved server library for one-click reconnect and management.
+  - Seed active unsealed model credentials and custom provider definitions (`agent.db`, `models.yml`, and legacy `auth.json`) into both local Docker and SSH-deployed remote Bot containers, plus preflight checks (Docker, network, permissions), headless profile support, container lifecycle/stats controls, inline OMP connectors, and Tailscale one-click deploy.
+
+### Changed
+
+- **Eliminated macOS Keychain password prompts on ad-hoc builds**: Replaced `safeStorage` Keychain prompts for Bot Host tokens with an owner-only (`0600`) AES-256-GCM key file and `--use-mock-keychain`, surfacing a one-click re-pair flow for legacy Keychain-encrypted entries.
+- Updated the desktop app icon to the new B-White mark and added native slash command interception for common GUI commands and aliases (`/models`, `/roles`, `/config`, `/theme`, `/keybindings`, `/hooks`, `/modes`, `/search`, `/bots`, `/prs`, `/logs`, `/schedule`).
+
+### Fixed
+
+- **Forked & child session recency and status** ([#94](https://github.com/nornzach/oh-my-pi-gui/issues/94)): Opening forked or child sessions no longer jumps them to `now` in the sidebar or Conversation Search. Fixed hyphenated `eval-state-context` filtering, ignored non-message bookkeeping entries (`label`, `title_change`, `model_change`, `thinking_level_change`, `compaction`) when deriving session status and timestamps, preserved untouched fork header timestamps (including `birthtimeMs === 0` on Linux and >32 KB headers), preferred earlier message timestamps on synthetic abort recovery entries, and stabilized subagent deduplication by parent creation time.
+- **Remote Bot Host reliability**: Fixed a legacy supervisor DNS conflict causing `401 Unauthorized` on fresh remote pairings, displayed the live pairing code for connected remote hosts, and fixed an unhandled rejection crash when disconnecting from a remote Bot Host.
+- **Settings & composer polish**: Fixed split-pane live config updates for runtime overrides, cleared chat system prompt drafts on session switch, fixed `methodOrder: []` compaction handling, enabled multi-word Settings search tokenization, and fixed `/git` submenu execution from composer completion.
+
 ## [1.3.0] - 2026-12-03
 
 ### Added
