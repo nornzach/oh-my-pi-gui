@@ -1,4 +1,7 @@
 import {
+	Activity,
+	AlertTriangle,
+	ArrowUpCircle,
 	Check,
 	Clipboard,
 	Container,
@@ -11,6 +14,8 @@ import {
 	Maximize2,
 	Play,
 	RefreshCw,
+	RotateCw,
+	Square,
 	Terminal,
 	Trash2,
 	Upload,
@@ -46,7 +51,13 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
+	const containerStats = useBotHostStore(s => s.containerStats[bot.id]);
 	const filesByDir = useBotHostStore(s => s.filesCache[bot.id]);
+	const refreshContainerStats = useBotHostStore(s => s.refreshContainerStats);
+	const startComputer = useBotHostStore(s => s.startComputer);
+	const stopComputer = useBotHostStore(s => s.stopComputer);
+	const restartComputer = useBotHostStore(s => s.restartComputer);
+	const recreateComputer = useBotHostStore(s => s.recreateComputer);
 	const takeover = useBotHostStore(s => s.takeover);
 	const release = useBotHostStore(s => s.release);
 	const createVncUrl = useBotHostStore(s => s.createVncUrl);
@@ -65,6 +76,12 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [takeoverConfirmOpen, setTakeoverConfirmOpen] = useState(false);
 	const [vncError, setVncError] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [containerBusy, setContainerBusy] = useState(false);
+	const [statsLoading, setStatsLoading] = useState(false);
+	const [recreateConfirm, setRecreateConfirm] = useState<{ open: boolean; pull: boolean }>({
+		open: false,
+		pull: false,
+	});
 
 	const [currentDir, setCurrentDir] = useState(".");
 	const [selectedFile, setSelectedFile] = useState("");
@@ -85,6 +102,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [runningCmd, setRunningCmd] = useState(false);
 
 	const isLocalMode = hostMode === "local";
+	const effectiveProfile = computer?.profile ?? bot.containerProfile ?? "desktop";
+	const isHeadless = !isLocalMode && effectiveProfile === "headless";
 	const entries: BotFileEntry[] = useMemo(() => filesByDir?.[currentDir] ?? [], [filesByDir, currentDir]);
 
 	const refreshDir = useCallback(
@@ -128,16 +147,33 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 
 	const capabilities = useMemo(
 		() => [
-			{ id: "browser", label: t("bots.computer.capBrowser"), active: true },
-			{ id: "desktop", label: t("bots.computer.capDesktop"), active: Boolean(bot.computerEnabled) },
+			{ id: "browser", label: t("bots.computer.capBrowser"), active: !isHeadless },
+			{ id: "desktop", label: t("bots.computer.capDesktop"), active: !isHeadless && Boolean(bot.computerEnabled) },
 			{ id: "act", label: t("bots.computer.capAct"), active: (bot.actMode ?? "auto") !== "off" },
 			{ id: "mesh", label: t("bots.computer.capMesh"), active: Boolean(bot.crossInstance) },
 		],
-		[t, bot.computerEnabled, bot.actMode, bot.crossInstance],
+		[t, isHeadless, bot.computerEnabled, bot.actMode, bot.crossInstance],
 	);
 
+	const loadStats = useCallback(async () => {
+		if (isLocalMode) return;
+		setStatsLoading(true);
+		try {
+			await refreshContainerStats(bot.id);
+		} catch {
+			// non-fatal telemetry refresh failure
+		} finally {
+			setStatsLoading(false);
+		}
+	}, [bot.id, isLocalMode, refreshContainerStats]);
+
 	useEffect(() => {
-		if (isLocalMode || computerState !== "running") {
+		if (isLocalMode || computerState !== "running") return;
+		void loadStats();
+	}, [isLocalMode, computerState, loadStats]);
+
+	useEffect(() => {
+		if (isLocalMode || isHeadless || computerState !== "running") {
 			setVncUrl(null);
 			return;
 		}
@@ -158,7 +194,24 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		return () => {
 			cancelled = true;
 		};
-	}, [bot.id, isLocalMode, computerState, computerTakeover, createVncUrl, createWatchVncUrl]);
+	}, [bot.id, isLocalMode, isHeadless, computerState, computerTakeover, createVncUrl, createWatchVncUrl]);
+
+	const handleContainerAction = async (action: "start" | "stop" | "restart" | "recreate", pull = false) => {
+		if (containerBusy) return;
+		setContainerBusy(true);
+		setActionError(null);
+		try {
+			if (action === "start") await startComputer(bot.id);
+			else if (action === "stop") await stopComputer(bot.id);
+			else if (action === "restart") await restartComputer(bot.id);
+			else await recreateComputer(bot.id, { pull });
+			await loadStats();
+		} catch (err) {
+			setActionError(botErrorMessage(err));
+		} finally {
+			setContainerBusy(false);
+		}
+	};
 
 	const handleConfirmTakeover = async () => {
 		setTakeoverConfirmOpen(false);
@@ -304,7 +357,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								{t("bots.computer.takeoverElapsed", { time: takeoverElapsedLabel })}
 							</span>
 						)}
-						{!isLocalMode && vncUrl && (
+						{!isLocalMode && !isHeadless && vncUrl && (
 							<Button
 								size="sm"
 								variant="ghost"
@@ -314,21 +367,167 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								<Maximize2 size={13} />
 							</Button>
 						)}
-						{computer?.takeover ? (
-							<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
-								<Play size={12} className="mr-1" />
-								{t("bots.release")}
-							</Button>
-						) : (
-							<Button size="sm" variant="secondary" onClick={() => setTakeoverConfirmOpen(true)}>
-								<Hand size={12} className="mr-1" />
-								{t("bots.takeover")}
-							</Button>
-						)}
+						{!isHeadless &&
+							(computer?.takeover ? (
+								<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
+									<Play size={12} className="mr-1" />
+									{t("bots.release")}
+								</Button>
+							) : (
+								<Button size="sm" variant="secondary" onClick={() => setTakeoverConfirmOpen(true)}>
+									<Hand size={12} className="mr-1" />
+									{t("bots.takeover")}
+								</Button>
+							))}
 					</div>
 				</div>
 
-				{/* VNC Viewport (Docker/Remote) OR Local Workspace Explanation */}
+				{/* Docker Container Status, Live Metrics & Lifecycle Controls */}
+				{!isLocalMode && (
+					<div className="omp-bot-surface-subtle mt-2.5 flex flex-col gap-2 p-2.5">
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex flex-wrap items-center gap-1.5 text-omp-xxs">
+								<span
+									className={cx(
+										"inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium",
+										computer?.state === "running"
+											? "border-(--omp-success)/35 bg-(--omp-success-dim) text-(--omp-success)"
+											: computer?.state === "error"
+												? "border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error)"
+												: "border-(--omp-border-muted) bg-(--omp-input-bg) text-(--omp-muted)",
+									)}
+								>
+									<span
+										aria-hidden="true"
+										className={cx(
+											"size-1.5 rounded-full",
+											computer?.state === "running"
+												? "bg-(--omp-success)"
+												: computer?.state === "error"
+													? "bg-(--omp-error)"
+													: "bg-(--omp-dim)",
+										)}
+									/>
+									{t(
+										computer?.state === "running"
+											? "bots.container.state.running"
+											: computer?.state === "stopped"
+												? "bots.container.state.stopped"
+												: computer?.state === "error"
+													? "bots.container.state.error"
+													: "bots.container.state.missing",
+									)}
+								</span>
+								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-0.5 font-medium text-(--omp-text-secondary)">
+									<Container size={11} className="text-(--omp-accent)" />
+									{isHeadless ? "Headless" : "Desktop"}
+								</span>
+							</div>
+							<button
+								type="button"
+								disabled={statsLoading}
+								onClick={() => void loadStats()}
+								aria-label={t("common.refresh")}
+								className="inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<RefreshCw size={11} className={cx(statsLoading && "animate-spin")} />
+							</button>
+						</div>
+
+						{containerStats && computer?.state === "running" && (
+							<div className="grid grid-cols-3 gap-1.5 text-omp-xxs">
+								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+									<div className="text-(--omp-muted)">{t("bots.container.statsCpu")}</div>
+									<div className="font-mono font-medium tabular-nums text-(--omp-text)">
+										{containerStats.cpuPercent !== null ? `${containerStats.cpuPercent}%` : "—"}
+									</div>
+								</div>
+								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+									<div className="text-(--omp-muted)">{t("bots.container.statsMem")}</div>
+									<div className="truncate font-mono font-medium tabular-nums text-(--omp-text)">
+										{containerStats.memoryUsageMb !== null
+											? `${Math.round(containerStats.memoryUsageMb)}${
+													containerStats.memoryLimitMb !== null
+														? ` / ${Math.round(containerStats.memoryLimitMb)}`
+														: ""
+												} MB`
+											: "—"}
+									</div>
+								</div>
+								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+									<div className="text-(--omp-muted)">{t("bots.container.statsPids")}</div>
+									<div className="font-mono font-medium tabular-nums text-(--omp-text)">
+										{containerStats.pids !== null ? String(containerStats.pids) : "—"}
+									</div>
+								</div>
+							</div>
+						)}
+
+						{computer?.restartRequired && (
+							<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)">
+								<span className="inline-flex items-center gap-1.5">
+									<AlertTriangle size={12} className="shrink-0" />
+									<span>{t("bots.container.restartRequired")}</span>
+								</span>
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={containerBusy}
+									onClick={() => setRecreateConfirm({ open: true, pull: false })}
+								>
+									{t("bots.container.recreate")}
+								</Button>
+							</div>
+						)}
+
+						<div className="flex flex-wrap items-center gap-1.5">
+							{computer?.state !== "running" ? (
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={containerBusy}
+									onClick={() => void handleContainerAction("start")}
+								>
+									<Play size={11} className="mr-1" />
+									{t("bots.container.start")}
+								</Button>
+							) : (
+								<>
+									<Button
+										size="sm"
+										variant="ghost"
+										disabled={containerBusy}
+										onClick={() => void handleContainerAction("restart")}
+									>
+										<RotateCw size={11} className="mr-1" />
+										{t("bots.container.restart")}
+									</Button>
+									<Button
+										size="sm"
+										variant="ghost"
+										disabled={containerBusy}
+										onClick={() => void handleContainerAction("stop")}
+									>
+										<Square size={11} className="mr-1" />
+										{t("bots.container.stop")}
+									</Button>
+								</>
+							)}
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={containerBusy}
+								onClick={() => setRecreateConfirm({ open: true, pull: true })}
+							>
+								<ArrowUpCircle size={11} className="mr-1" />
+								{t("bots.container.upgrade")}
+							</Button>
+							{containerBusy && <Spinner size="sm" />}
+						</div>
+					</div>
+				)}
+
+				{/* VNC Viewport (Docker/Remote) OR Headless Card OR Local Workspace Explanation */}
 				<div className="mt-2.5 flex flex-col gap-2.5">
 					{isLocalMode ? (
 						<div className="omp-bot-surface-subtle flex flex-col gap-2.5 p-3 text-omp-xs">
@@ -342,6 +541,16 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 									{t("bots.openDockerSettings")}
 								</Button>
 							</div>
+						</div>
+					) : isHeadless ? (
+						<div className="omp-bot-surface-subtle flex flex-col gap-1.5 p-3 text-omp-xs">
+							<div className="flex items-center gap-2 font-medium text-(--omp-text)">
+								<Activity size={14} className="text-(--omp-accent)" />
+								<span>{t("bots.container.headlessReady")}</span>
+							</div>
+							<p className="text-omp-xxs leading-relaxed text-(--omp-muted)">
+								{t("bots.container.headlessHint")}
+							</p>
 						</div>
 					) : computer?.state !== "running" ? (
 						<div className="rounded-lg border border-dashed border-(--omp-border-muted) p-4 text-center text-omp-xs text-(--omp-muted)">
@@ -632,6 +841,20 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				title={t("bots.takeoverConfirmTitle")}
 				message={isLocalMode ? t("bots.takeoverConfirmLocal") : t("bots.takeoverConfirmRemote")}
 				confirmLabel={t("bots.takeover")}
+				cancelLabel={t("common.cancel")}
+			/>
+
+			<ConfirmDialog
+				open={recreateConfirm.open}
+				onCancel={() => setRecreateConfirm({ open: false, pull: false })}
+				onConfirm={() => {
+					const pull = recreateConfirm.pull;
+					setRecreateConfirm({ open: false, pull: false });
+					void handleContainerAction("recreate", pull);
+				}}
+				title={t("bots.container.recreateTitle")}
+				message={t("bots.container.recreateConfirm")}
+				confirmLabel={recreateConfirm.pull ? t("bots.container.upgrade") : t("bots.container.recreate")}
 				cancelLabel={t("common.cancel")}
 			/>
 

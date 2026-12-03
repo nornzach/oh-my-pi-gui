@@ -99,3 +99,18 @@ jobs:
             ${{ inputs.tag != '' && format('ghcr.io/nornzach/omp-bot-desktop:{0}', inputs.tag) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build and push omp-bot-headless (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: core/packages/gui
+          file: core/packages/gui/src/main/bot-host/bot-image/Dockerfile.headless
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: |
+            ghcr.io/nornzach/omp-bot-headless:latest
+            ghcr.io/nornzach/omp-bot-headless:${{ github.sha }}
+            ${{ inputs.tag != '' && format('ghcr.io/nornzach/omp-bot-headless:{0}', inputs.tag) || '' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

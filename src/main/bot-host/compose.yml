@@ -7,6 +7,7 @@ services:
       OMP_BOT_ROLE: supervisor
       SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
       OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_HEADLESS_IMAGE: ${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}
       OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: ${OMP_BOT_AUTH_FILE:-}
@@ -25,6 +26,7 @@ services:
       SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
       OMP_BOT_DB: /data/bot-host.db
       OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_HEADLESS_IMAGE: ${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}
       OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080

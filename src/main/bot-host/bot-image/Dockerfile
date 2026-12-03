@@ -6,6 +6,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:99
 ENV HOME=/data
 ENV TZ=UTC
+ENV OMP_BOT_PROFILE=desktop
+
+LABEL omp.bot.profile="desktop"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	at-spi2-core \

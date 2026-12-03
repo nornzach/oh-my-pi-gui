@@ -10,6 +10,7 @@ import type {
 	BotAuditEntry,
 	BotComputer,
 	BotComputerTakeover,
+	BotContainerProfile,
 	BotDelegation,
 	BotGroup,
 	BotGroupMessage,
@@ -49,6 +50,9 @@ interface BotRow {
 	computer_takeover: BotComputerTakeover | null;
 	cross_instance: number | null;
 	approval_timeout_sec: number | null;
+	container_profile: BotContainerProfile | null;
+	container_cpus: number | null;
+	container_memory_mb: number | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -191,6 +195,22 @@ interface AuditRow {
 	created_at: number;
 }
 
+function normalizeContainerProfile(raw: unknown): BotContainerProfile {
+	return raw === "headless" ? "headless" : "desktop";
+}
+
+function normalizeContainerCpus(raw: unknown): number | undefined {
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+	if (raw < 0.5 || raw > 16) return undefined;
+	return Math.round(raw * 2) / 2;
+}
+
+function normalizeContainerMemoryMb(raw: unknown): number | undefined {
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+	if (raw < 256 || raw > 32_768) return undefined;
+	return Math.round(raw);
+}
+
 const botFromRow = (row: BotRow): BotProfile => ({
 	id: row.id,
 	name: row.name,
@@ -212,6 +232,9 @@ const botFromRow = (row: BotRow): BotProfile => ({
 	computerTakeover: row.computer_takeover ?? "fallback",
 	crossInstance: row.cross_instance === 1,
 	approvalTimeoutSec: row.approval_timeout_sec ?? 600,
+	containerProfile: normalizeContainerProfile(row.container_profile),
+	...(row.container_cpus != null ? { containerCpus: row.container_cpus } : {}),
+	...(row.container_memory_mb != null ? { containerMemoryMb: row.container_memory_mb } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -554,6 +577,9 @@ export class BotStore {
 		this.#ensureColumn("bots", "computer_takeover", "TEXT");
 		this.#ensureColumn("bots", "cross_instance", "INTEGER DEFAULT 0");
 		this.#ensureColumn("bots", "approval_timeout_sec", "INTEGER");
+		this.#ensureColumn("bots", "container_profile", "TEXT DEFAULT 'desktop'");
+		this.#ensureColumn("bots", "container_cpus", "REAL");
+		this.#ensureColumn("bots", "container_memory_mb", "INTEGER");
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
@@ -646,6 +672,9 @@ export class BotStore {
 			input.approvalTimeoutSec >= 0
 				? Math.round(input.approvalTimeoutSec)
 				: 600;
+		const containerProfile = normalizeContainerProfile(input.containerProfile);
+		const containerCpus = normalizeContainerCpus(input.containerCpus);
+		const containerMemoryMb = normalizeContainerMemoryMb(input.containerMemoryMb);
 		const bot: BotProfile = {
 			id: randomUUID(),
 			name: input.name.trim() || "Bot",
@@ -663,10 +692,13 @@ export class BotStore {
 			approvalMode: input.approvalMode ?? "inherit",
 			workDir: input.workDir ?? null,
 			actMode: input.actMode ?? "auto",
-			computerEnabled: input.computerEnabled === true,
+			computerEnabled: containerProfile === "headless" ? false : input.computerEnabled === true,
 			computerTakeover: input.computerTakeover ?? "fallback",
 			crossInstance: input.crossInstance === true,
 			approvalTimeoutSec,
+			containerProfile,
+			...(containerCpus !== undefined ? { containerCpus } : {}),
+			...(containerMemoryMb !== undefined ? { containerMemoryMb } : {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -676,8 +708,9 @@ export class BotStore {
 				id, name, avatar, role, is_main, avatar_shape, avatar_color,
 				instructions, model, engine, status, section, pinned, approval_mode, work_dir,
 				act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
+				container_profile, container_cpus, container_memory_mb,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				bot.id,
@@ -700,6 +733,9 @@ export class BotStore {
 				bot.computerTakeover ?? "fallback",
 				bot.crossInstance ? 1 : 0,
 				bot.approvalTimeoutSec ?? 600,
+				bot.containerProfile ?? "desktop",
+				bot.containerCpus ?? null,
+				bot.containerMemoryMb ?? null,
 				bot.createdAt,
 				bot.updatedAt,
 			);
@@ -715,6 +751,16 @@ export class BotStore {
 			patch.approvalTimeoutSec >= 0
 				? Math.round(patch.approvalTimeoutSec)
 				: (current.approvalTimeoutSec ?? 600);
+		const containerProfile =
+			patch.containerProfile !== undefined
+				? normalizeContainerProfile(patch.containerProfile)
+				: normalizeContainerProfile(current.containerProfile);
+		const containerCpus =
+			patch.containerCpus !== undefined ? normalizeContainerCpus(patch.containerCpus) : current.containerCpus;
+		const containerMemoryMb =
+			patch.containerMemoryMb !== undefined
+				? normalizeContainerMemoryMb(patch.containerMemoryMb)
+				: current.containerMemoryMb;
 		const next: BotProfile = {
 			...current,
 			...patch,
@@ -725,11 +771,18 @@ export class BotStore {
 			approvalMode: patch.approvalMode ?? current.approvalMode ?? "inherit",
 			actMode: patch.actMode ?? current.actMode ?? "auto",
 			computerEnabled:
-				patch.computerEnabled !== undefined ? Boolean(patch.computerEnabled) : Boolean(current.computerEnabled),
+				containerProfile === "headless"
+					? false
+					: patch.computerEnabled !== undefined
+						? Boolean(patch.computerEnabled)
+						: Boolean(current.computerEnabled),
 			computerTakeover: patch.computerTakeover ?? current.computerTakeover ?? "fallback",
 			crossInstance:
 				patch.crossInstance !== undefined ? Boolean(patch.crossInstance) : Boolean(current.crossInstance),
 			approvalTimeoutSec,
+			containerProfile,
+			...(containerCpus !== undefined ? { containerCpus } : { containerCpus: undefined }),
+			...(containerMemoryMb !== undefined ? { containerMemoryMb } : { containerMemoryMb: undefined }),
 			updatedAt: Date.now(),
 		};
 		this.#db
@@ -738,6 +791,7 @@ export class BotStore {
 				name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
 				instructions = ?, model = ?, engine = ?, status = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 				act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
+				container_profile = ?, container_cpus = ?, container_memory_mb = ?,
 				updated_at = ?
 			WHERE id = ?
 		`)
@@ -760,6 +814,9 @@ export class BotStore {
 				next.computerTakeover ?? "fallback",
 				next.crossInstance ? 1 : 0,
 				next.approvalTimeoutSec ?? 600,
+				next.containerProfile ?? "desktop",
+				next.containerCpus ?? null,
+				next.containerMemoryMb ?? null,
 				next.updatedAt,
 				next.id,
 			);

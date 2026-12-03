@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type SupervisorContainerInspection, startSupervisor } from "./supervisor";
-import { isBotContainerName } from "./supervisor-client";
+import {
+	parseDockerMemoryMb,
+	parseDockerStatsJson,
+	type SupervisorContainerInspection,
+	startSupervisor,
+	validateContainerFilePath,
+} from "./supervisor";
+import { isBotContainerName, timingSafeTokenEqual } from "./supervisor-client";
 
 const originalSupervisorToken = process.env.SUPERVISOR_TOKEN;
 
@@ -152,5 +158,58 @@ describe("supervisor exec container boundary", () => {
 		});
 		expect(response.status).toBe(200);
 		expect(removed).toEqual([`omp-bot-${id}-data`]);
+	});
+
+	test("blocks container file path traversal in defense-in-depth and rejects via HTTP 400", async () => {
+		expect(validateContainerFilePath("/data/workspace/app.ts")).toBe("/data/workspace/app.ts");
+		expect(validateContainerFilePath("/data")).toBe("/data");
+		expect(validateContainerFilePath("/data/workspace/../secret")).toBeNull();
+		expect(validateContainerFilePath("/etc/passwd")).toBeNull();
+		expect(validateContainerFilePath("/data/workspace/a\0b")).toBeNull();
+		expect(validateContainerFilePath("relative/path")).toBeNull();
+
+		const { baseUrl, token } = supervisorUrl(async () => ({ exists: true, attached: true }));
+		const id = "e".repeat(36);
+		const traversalRead = await fetch(
+			`${baseUrl}/containers/${id}/file?token=${token}&path=${encodeURIComponent("/data/../etc/passwd")}`,
+		);
+		expect(traversalRead.status).toBe(400);
+		const traversalList = await fetch(
+			`${baseUrl}/containers/${id}/files?token=${token}&path=${encodeURIComponent("/etc")}`,
+		);
+		expect(traversalList.status).toBe(400);
+	});
+
+	test("parses Docker container stats units and uses constant-time token comparison", () => {
+		expect(parseDockerMemoryMb("512MiB")).toBeCloseTo(512, 1);
+		expect(parseDockerMemoryMb("2.5GiB")).toBeCloseTo(2560, 1);
+		expect(parseDockerMemoryMb("1024KiB")).toBeCloseTo(1, 1);
+		expect(parseDockerMemoryMb("invalid")).toBeNull();
+
+		const stats = parseDockerStatsJson(
+			"bot-1",
+			{
+				id: "cid",
+				name: "omp-bot-1",
+				state: "running",
+				ip: "172.18.0.5",
+				profile: "headless",
+				image: "ghcr.io/nornzach/omp-bot-headless:latest",
+				startedAt: Date.now() - 12_000,
+			},
+			JSON.stringify({ CPUPerc: "3.45%", MemUsage: "84.2MiB / 1GiB", MemPerc: "8.22%", PIDs: "14" }),
+		);
+		expect(stats.profile).toBe("headless");
+		expect(stats.cpuPercent).toBe(3.5);
+		expect(stats.memoryUsageMb).toBe(84.2);
+		expect(stats.memoryLimitMb).toBe(1024);
+		expect(stats.memoryPercent).toBe(8.2);
+		expect(stats.pids).toBe(14);
+		expect(stats.uptimeSec).toBeGreaterThanOrEqual(11);
+
+		expect(timingSafeTokenEqual("abc", "abc")).toBe(true);
+		expect(timingSafeTokenEqual("abc", "abd")).toBe(false);
+		expect(timingSafeTokenEqual("abc", "abcd")).toBe(false);
+		expect(timingSafeTokenEqual("", "")).toBe(false);
 	});
 });

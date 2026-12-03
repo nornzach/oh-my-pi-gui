@@ -1,0 +1,38 @@
+FROM debian:bookworm-slim
+
+ARG TARGETARCH=amd64
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV HOME=/data
+ENV TZ=UTC
+ENV OMP_BOT_PROFILE=headless
+
+LABEL omp.bot.profile="headless"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	ca-certificates \
+	curl \
+	git \
+	jq \
+	procps \
+	ripgrep \
+	tini \
+	tzdata \
+	&& ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
+	&& echo $TZ > /etc/timezone \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& useradd --create-home --uid 1000 bot \
+	&& mkdir -p /data/workspace /data/downloads /data/artifacts /data/.omp/agent \
+	&& chown -R bot:bot /data
+
+COPY resources/omp.linux-${TARGETARCH} /usr/local/bin/omp
+COPY src/main/bot-host/bot-image/start-headless.sh /usr/local/bin/start-headless
+COPY src/main/bot-host/bot-image/omp-bot-routines.js /usr/local/lib/omp-bot-routines.js
+COPY src/main/bot-host/bot-image/omp-bot-routines.md /usr/local/lib/omp-bot-routines.md
+RUN chmod +x /usr/local/bin/start-headless /usr/local/bin/omp
+
+USER bot
+WORKDIR /data/workspace
+VOLUME ["/data"]
+
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/start-headless"]

@@ -19,6 +19,7 @@ import type {
 	BotActMode,
 	BotApprovalMode,
 	BotComputerTakeover,
+	BotContainerProfile,
 	BotDelegationDisplayMode,
 	BotGlobalApprovalPolicy,
 	BotGroup,
@@ -103,6 +104,8 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const [botComputerTakeover, setBotComputerTakeover] = useState<BotComputerTakeover>("fallback");
 	const [botCrossInstance, setBotCrossInstance] = useState(false);
 	const [botApprovalTimeoutSec, setBotApprovalTimeoutSec] = useState(600);
+	const [botContainerProfile, setBotContainerProfile] = useState<BotContainerProfile>("desktop");
+	const [botContainerQuota, setBotContainerQuota] = useState("2-4096");
 	const [botInstructions, setBotInstructions] = useState("");
 	const [promptEditorOpen, setPromptEditorOpen] = useState(false);
 	const [promptEditorTab, setPromptEditorTab] = useState<"edit" | "preview">("edit");
@@ -140,6 +143,8 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		const synced = syncedBotRef.current;
 		if (!synced || !activeBot || synced.id !== activeBot.id) return false;
 		const draftModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+		const syncedProfile: BotContainerProfile = synced.containerProfile === "headless" ? "headless" : "desktop";
+		const syncedQuota = `${synced.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${synced.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`;
 		return (
 			botName !== synced.name ||
 			botRole !== (synced.role ?? "") ||
@@ -152,6 +157,8 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			botComputerTakeover !== (synced.computerTakeover ?? "fallback") ||
 			botCrossInstance !== Boolean(synced.crossInstance) ||
 			botApprovalTimeoutSec !== (synced.approvalTimeoutSec ?? 600) ||
+			botContainerProfile !== syncedProfile ||
+			botContainerQuota !== syncedQuota ||
 			botInstructions !== (synced.instructions ?? "")
 		);
 	}, [
@@ -168,6 +175,8 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		botComputerTakeover,
 		botCrossInstance,
 		botApprovalTimeoutSec,
+		botContainerProfile,
+		botContainerQuota,
 		botInstructions,
 	]);
 
@@ -202,6 +211,11 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		setBotComputerTakeover(activeBot.computerTakeover ?? "fallback");
 		setBotCrossInstance(Boolean(activeBot.crossInstance));
 		setBotApprovalTimeoutSec(activeBot.approvalTimeoutSec ?? 600);
+		const syncedProfile: BotContainerProfile = activeBot.containerProfile === "headless" ? "headless" : "desktop";
+		setBotContainerProfile(syncedProfile);
+		setBotContainerQuota(
+			`${activeBot.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${activeBot.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`,
+		);
 		setBotInstructions(activeBot.instructions ?? "");
 		if (switchedBot) {
 			setBotSaved(false);
@@ -254,6 +268,13 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 				computerTakeover: botComputerTakeover,
 				crossInstance: botCrossInstance,
 				approvalTimeoutSec: botApprovalTimeoutSec,
+				...(hostMode !== "local"
+					? {
+							containerProfile: botContainerProfile,
+							containerCpus: Number(botContainerQuota.split("-")[0]) || undefined,
+							containerMemoryMb: Number(botContainerQuota.split("-")[1]) || undefined,
+						}
+					: {}),
 				instructions: botInstructions,
 			});
 			syncedBotRef.current = updated;
@@ -708,6 +729,43 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 									)}
 								</select>
 							</label>
+
+							{hostMode !== "local" && (
+								<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+									<label className="flex flex-col gap-1 text-omp-xxs">
+										<span className="text-(--omp-muted)">{t("bots.container.profile")}</span>
+										<select
+											value={botContainerProfile}
+											onChange={event => {
+												const next = event.target.value as BotContainerProfile;
+												setBotContainerProfile(next);
+												if (next === "headless") setBotComputerEnabled(false);
+											}}
+											className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+										>
+											<option value="desktop">{t("bots.container.profile.desktop")}</option>
+											<option value="headless">{t("bots.container.profile.headless")}</option>
+										</select>
+									</label>
+									<label className="flex flex-col gap-1 text-omp-xxs">
+										<span className="text-(--omp-muted)">{t("bots.container.resources")}</span>
+										<select
+											value={botContainerQuota}
+											onChange={event => setBotContainerQuota(event.target.value)}
+											className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+										>
+											<option value="1-1024">1 CPU · 1 GB RAM</option>
+											<option value="2-4096">2 CPU · 4 GB RAM</option>
+											<option value="4-8192">4 CPU · 8 GB RAM</option>
+											{!["1-1024", "2-4096", "4-8192"].includes(botContainerQuota) && (
+												<option value={botContainerQuota}>
+													{botContainerQuota.replace("-", " CPU · ")} MB
+												</option>
+											)}
+										</select>
+									</label>
+								</div>
+							)}
 						</div>
 
 						<div className="flex flex-col gap-1.5 text-omp-xxs">

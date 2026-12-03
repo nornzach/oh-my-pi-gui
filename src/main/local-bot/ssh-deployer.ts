@@ -8,6 +8,9 @@ import type {
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemotePreflightCheck,
+	RemotePreflightReport,
+	RemotePreflightSummary,
 } from "../../shared/bot-protocol";
 
 const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/;
@@ -17,7 +20,9 @@ const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9._=-]{8,512}$/;
 const SAFE_IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,200}$/;
 const PAIRING_CODE_PATTERN = /^OMP_BOT_PAIRING_CODE=([A-Z0-9]{6})$/;
 const HOST_URL_PATTERN = /^OMP_BOT_HOST_URL=(https?:\/\/\S+)$/;
+const PREFLIGHT_JSON_PATTERN = /^OMP_BOT_PREFLIGHT_JSON=(\{.*\})$/;
 const PHASE_MARKER_PATTERN = /^\[phase:([a-z-]+)\]\s*(.*)$/;
+const PREFLIGHT_TIMEOUT_MS = 35_000;
 
 const PHASE_PERCENT: Record<RemoteDeployPhase, number> = {
 	connecting: 10,
@@ -54,6 +59,7 @@ export interface ValidatedRemoteDeployRequest {
 	tunnelToken: string | null;
 	publicUrl: string | null;
 	remoteDir: string | null;
+	hostPort: number | null;
 	controlImage: string | null;
 	desktopImage: string | null;
 }
@@ -114,6 +120,14 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		remoteDir = clean;
 	}
 
+	let hostPort: number | null = null;
+	if (req.hostPort !== undefined) {
+		if (!Number.isInteger(req.hostPort) || req.hostPort < 1 || req.hostPort > 65535) {
+			throw new Error("Host HTTP port must be between 1 and 65535.");
+		}
+		hostPort = req.hostPort;
+	}
+
 	let controlImage: string | null = null;
 	if (req.controlImage?.trim()) {
 		const clean = req.controlImage.trim();
@@ -137,12 +151,16 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken : null,
 		publicUrl,
 		remoteDir,
+		hostPort,
 		controlImage,
 		desktopImage,
 	};
 }
 
-export function buildSshDeployArgs(validated: ValidatedRemoteDeployRequest): string[] {
+export function buildSshDeployArgs(
+	validated: ValidatedRemoteDeployRequest,
+	options?: { preflightOnly?: boolean },
+): string[] {
 	const sshArgs: string[] = [
 		"-o",
 		"BatchMode=yes",
@@ -165,14 +183,117 @@ export function buildSshDeployArgs(validated: ValidatedRemoteDeployRequest): str
 	const remoteFlags: string[] = ["--mode", validated.exposureMode];
 	if (validated.remoteDir) remoteFlags.push("--dir", validated.remoteDir);
 	if (validated.publicUrl) remoteFlags.push("--public-url", validated.publicUrl);
+	if (validated.hostPort) {
+		const bindHost = validated.exposureMode === "direct" ? "0.0.0.0" : "127.0.0.1";
+		remoteFlags.push("--bind", `${bindHost}:${validated.hostPort}`);
+	}
 	if (validated.controlImage) remoteFlags.push("--control-image", validated.controlImage);
 	if (validated.desktopImage) remoteFlags.push("--desktop-image", validated.desktopImage);
+	if (options?.preflightOnly) remoteFlags.push("--preflight-only");
 
 	// Pass flags via bash -s -- ... using single-quoted literals (every value was already allowlist-validated).
 	// Sensitive tunnel tokens are injected via stdin env preamble rather than CLI argv so they never leak in `ps`.
 	const quotedFlags = remoteFlags.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
 	sshArgs.push(`bash -s -- ${quotedFlags}`);
 	return sshArgs;
+}
+
+interface RawRemotePreflightPayload {
+	ok?: boolean;
+	summary?: RemotePreflightSummary;
+	checks?: RemotePreflightCheck[];
+}
+
+function classifySshFailure(
+	validated: ValidatedRemoteDeployRequest,
+	stderrText: string,
+	exitCode: number | null,
+): RemotePreflightCheck {
+	const trimmed = stderrText.trim();
+	const lower = trimmed.toLowerCase();
+
+	if (lower.includes("permission denied")) {
+		return {
+			id: "ssh",
+			status: "fail",
+			title: "SSH Connection & Authentication",
+			detail: `Authentication failed for ${validated.username}@${validated.host}:${validated.port}.`,
+			remediation: validated.identityFile
+				? `Verify that ${validated.identityFile} is authorized in ~/.ssh/authorized_keys for '${validated.username}'.`
+				: `Add your SSH public key to ~/.ssh/authorized_keys on ${validated.host}, run ssh-add, or specify an SSH private key path.`,
+		};
+	}
+	if (lower.includes("connection refused")) {
+		return {
+			id: "ssh",
+			status: "fail",
+			title: "SSH Connection & Authentication",
+			detail: `SSH connection refused by ${validated.host}:${validated.port}.`,
+			remediation: `Verify sshd is running on port ${validated.port} and firewall / Tailscale ACLs allow SSH.`,
+		};
+	}
+	if (lower.includes("timed out") || lower.includes("no route to host") || lower.includes("network is unreachable")) {
+		return {
+			id: "ssh",
+			status: "fail",
+			title: "SSH Connection & Authentication",
+			detail: `Could not reach ${validated.host}:${validated.port} (${trimmed || "connection timed out"}).`,
+			remediation: "Check the host IP/hostname, VPN/Tailscale connection, and firewall rules.",
+		};
+	}
+	if (lower.includes("could not resolve hostname") || lower.includes("name or service not known")) {
+		return {
+			id: "ssh",
+			status: "fail",
+			title: "SSH Connection & Authentication",
+			detail: `Could not resolve hostname '${validated.host}'.`,
+			remediation: "Check the hostname spelling or use the server's IP / Tailscale IP directly.",
+		};
+	}
+	if (lower.includes("host key verification failed")) {
+		return {
+			id: "ssh",
+			status: "fail",
+			title: "SSH Connection & Authentication",
+			detail: `SSH host key mismatch for ${validated.host}.`,
+			remediation: `Inspect the host fingerprint and clean stale entries with: ssh-keygen -R ${validated.host}`,
+		};
+	}
+	if (
+		lower.includes("'bash' is not recognized") ||
+		lower.includes("bash: command not found") ||
+		lower.includes("bash: not found")
+	) {
+		return {
+			id: "os",
+			status: "fail",
+			title: "Host OS & Architecture",
+			detail: "Remote host does not provide a Linux/macOS bash shell.",
+			remediation: "Remote Bot Host requires a Linux or macOS host (amd64 / arm64) running Docker.",
+		};
+	}
+	return {
+		id: "ssh",
+		status: "fail",
+		title: "SSH Connection & Authentication",
+		detail: trimmed || `SSH preflight exited with code ${exitCode ?? "unknown"}.`,
+		remediation: `Verify connectivity with: ssh -p ${validated.port} ${validated.username}@${validated.host} "docker info"`,
+	};
+}
+
+function summarizePreflightPayload(payload: RawRemotePreflightPayload): string {
+	const parts: string[] = [];
+	if (payload.summary?.os) {
+		parts.push(payload.summary.arch ? `${payload.summary.os} (${payload.summary.arch})` : payload.summary.os);
+	}
+	if (payload.summary?.dockerVersion) {
+		parts.push(`Docker ${payload.summary.dockerVersion}`);
+	}
+	if (payload.summary?.diskFreeGb !== undefined) {
+		parts.push(`${payload.summary.diskFreeGb} GB free`);
+	}
+	const prefix = payload.ok ? "Preflight passed" : "Preflight failed";
+	return parts.length > 0 ? `${prefix}: ${parts.join(" · ")}` : `${prefix}.`;
 }
 
 export class SshBotDeployer {
@@ -204,6 +325,155 @@ export class SshBotDeployer {
 			}
 			this.#activeChild = null;
 		}
+	}
+
+	async preflight(request: RemoteDeployRequest): Promise<RemotePreflightReport> {
+		const validated = validateRemoteDeployRequest(request);
+		if (!existsSync(this.#installerScriptPath)) {
+			throw new Error(`Remote installer script not found at ${this.#installerScriptPath}.`);
+		}
+		const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
+		const sshArgs = buildSshDeployArgs(validated, { preflightOnly: true });
+		const child = this.#spawnProcess("ssh", sshArgs);
+
+		const deferred = Promise.withResolvers<RemotePreflightReport>();
+		let stdoutBuf = "";
+		let stderrText = "";
+		let parsedPayload: RawRemotePreflightPayload | null = null;
+		let timedOut = false;
+
+		const timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// ignore
+			}
+		}, PREFLIGHT_TIMEOUT_MS);
+
+		const handleStdoutLine = (rawLine: string) => {
+			const line = rawLine.trim();
+			if (!line) return;
+			const match = PREFLIGHT_JSON_PATTERN.exec(line);
+			if (match?.[1]) {
+				try {
+					parsedPayload = JSON.parse(match[1]) as RawRemotePreflightPayload;
+				} catch {
+					// keep null; handled on close
+				}
+			}
+		};
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdoutBuf += chunk.toString("utf8");
+			const parts = stdoutBuf.split(/\r?\n/);
+			stdoutBuf = parts.pop() ?? "";
+			for (const part of parts) handleStdoutLine(part);
+		});
+
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrText += chunk.toString("utf8");
+		});
+
+		child.on("error", err => {
+			clearTimeout(timer);
+			const isNoSsh = (err as NodeJS.ErrnoException).code === "ENOENT";
+			const check: RemotePreflightCheck = {
+				id: "ssh",
+				status: "fail",
+				title: "SSH Connection & Authentication",
+				detail: isNoSsh ? "OpenSSH client ('ssh') was not found on PATH." : err.message,
+				remediation: isNoSsh
+					? "Install OpenSSH client so omp can connect to the remote host."
+					: "Check local SSH configuration and retry.",
+			};
+			deferred.resolve({
+				ok: false,
+				checkedAt: Date.now(),
+				host: validated.host,
+				port: validated.port,
+				username: validated.username,
+				exposureMode: validated.exposureMode,
+				summary: {},
+				checks: [check],
+			});
+		});
+
+		child.on("close", code => {
+			clearTimeout(timer);
+			if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
+
+			if (timedOut) {
+				deferred.resolve({
+					ok: false,
+					checkedAt: Date.now(),
+					host: validated.host,
+					port: validated.port,
+					username: validated.username,
+					exposureMode: validated.exposureMode,
+					summary: {},
+					checks: [
+						{
+							id: "ssh",
+							status: "fail",
+							title: "SSH Connection & Authentication",
+							detail: `Preflight timed out while connecting to ${validated.host}:${validated.port}.`,
+							remediation:
+								"Check network connectivity, Tailscale/VPN status, and outbound HTTPS from the remote host.",
+						},
+					],
+				});
+				return;
+			}
+
+			if (parsedPayload && Array.isArray(parsedPayload.checks)) {
+				const sshCheck: RemotePreflightCheck = {
+					id: "ssh",
+					status: "pass",
+					title: "SSH Connection & Authentication",
+					detail: `Connected to ${validated.username}@${validated.host}:${validated.port}`,
+				};
+				const checks = [sshCheck, ...parsedPayload.checks];
+				const ok = checks.every(item => item.status !== "fail");
+				deferred.resolve({
+					ok,
+					checkedAt: Date.now(),
+					host: validated.host,
+					port: validated.port,
+					username: validated.username,
+					exposureMode: validated.exposureMode,
+					summary: parsedPayload.summary ?? {},
+					checks,
+				});
+				return;
+			}
+
+			const failureCheck = classifySshFailure(validated, stderrText, code);
+			deferred.resolve({
+				ok: false,
+				checkedAt: Date.now(),
+				host: validated.host,
+				port: validated.port,
+				username: validated.username,
+				exposureMode: validated.exposureMode,
+				summary: {},
+				checks: [failureCheck],
+			});
+		});
+
+		const stdinPayload = validated.tunnelToken
+			? `export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'\n${scriptBody}`
+			: scriptBody;
+
+		child.stdin?.on("error", () => {});
+		try {
+			child.stdin?.write(stdinPayload);
+			child.stdin?.end();
+		} catch {
+			// close/error handler will settle the promise
+		}
+
+		return await deferred.promise;
 	}
 
 	async deploy(request: RemoteDeployRequest): Promise<RemoteDeployResult> {
@@ -239,15 +509,26 @@ export class SshBotDeployer {
 			const line = rawLine.trim();
 			if (!line) return;
 
+			const preflightMatch = PREFLIGHT_JSON_PATTERN.exec(line);
+			if (preflightMatch?.[1]) {
+				try {
+					const parsed = JSON.parse(preflightMatch[1]) as RawRemotePreflightPayload;
+					this.#emitProgress(currentPhase, summarizePreflightPayload(parsed));
+				} catch {
+					// ignore malformed preflight line during deploy
+				}
+				return;
+			}
+
 			const urlMatch = HOST_URL_PATTERN.exec(line);
 			if (urlMatch?.[1]) {
 				const emitted = urlMatch[1];
 				if (validated.exposureMode === "direct" && !validated.publicUrl) {
-					let port = "8080";
+					let port = String(validated.hostPort ?? 8080);
 					try {
-						port = new URL(emitted).port || "8080";
+						port = new URL(emitted).port || port;
 					} catch {
-						// fall back to default host port
+						// fall back to configured or default host port
 					}
 					const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
 					hostUrl = `http://${formattedHost}:${port}`;
@@ -309,7 +590,7 @@ export class SshBotDeployer {
 			}
 			if (code !== 0) {
 				const detail =
-					errorLines.slice(-3).join(" ").trim() ||
+					errorLines.slice(-4).join(" ").trim() ||
 					`SSH deployment failed (exit ${code ?? "null"}${signal ? `, ${signal}` : ""}).`;
 				this.#emitProgress("error", detail);
 				deferred.reject(new Error(detail));

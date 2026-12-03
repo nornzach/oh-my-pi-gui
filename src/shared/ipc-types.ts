@@ -28,6 +28,7 @@ import type {
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemotePreflightReport,
 	UpdateBotInput,
 	UpdateGroupInput,
 } from "./bot-protocol";
@@ -397,6 +398,7 @@ export const IPC_COMMANDS = {
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
+	BOTS_REMOTE_PREFLIGHT: "bots:remote-preflight",
 	BOTS_REMOTE_DEPLOY: "bots:remote-deploy",
 	BOTS_REMOTE_DEPLOY_CANCEL: "bots:remote-deploy-cancel",
 } as const;
@@ -1447,6 +1449,7 @@ export interface OmpApi {
 		dockerStatus(): Promise<LocalDockerStatus>;
 		dockerStart(): Promise<LocalDockerStatus>;
 		dockerStop(): Promise<LocalDockerStatus>;
+		preflightRemote(request: RemoteDeployRequest): Promise<RemotePreflightReport>;
 		deployRemote(request: RemoteDeployRequest): Promise<RemoteDeployResult>;
 		cancelRemoteDeploy(): Promise<void>;
 		onEvent(callback: (event: BotEvent) => void): () => void;

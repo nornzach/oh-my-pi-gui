@@ -18,6 +18,7 @@ import type {
 	BotApprovalState,
 	BotAuditEntry,
 	BotComputer,
+	BotContainerStats,
 	BotEvent,
 	BotFileEntry,
 	BotGroup,
@@ -393,8 +394,19 @@ export class BotRuntime {
 			updated.actMode !== previous.actMode ||
 			updated.computerEnabled !== previous.computerEnabled ||
 			updated.computerTakeover !== previous.computerTakeover ||
-			updated.crossInstance !== previous.crossInstance;
+			updated.crossInstance !== previous.crossInstance ||
+			updated.containerProfile !== previous.containerProfile;
+		const affectsContainer =
+			updated.containerProfile !== previous.containerProfile ||
+			updated.containerCpus !== previous.containerCpus ||
+			updated.containerMemoryMb !== previous.containerMemoryMb;
 		if (affectsRuntime) this.#closeSession(botId);
+		if (affectsContainer) {
+			const existing = this.#store.getComputer(botId);
+			const nextComputer: BotComputer = { ...existing, restartRequired: true };
+			this.#store.setComputer(nextComputer);
+			this.#events.emit({ type: "computer.updated", computer: nextComputer });
+		}
 		this.#events.emit({ type: "bot.updated", bot: updated });
 		this.#recordAudit(botId, "bot.update", "info", updated.name);
 		return updated;
@@ -950,6 +962,10 @@ export class BotRuntime {
 	}
 
 	async readClipboard(botId: string): Promise<string> {
+		const bot = this.#store.getBot(botId);
+		if (bot?.containerProfile === "headless") {
+			throw new Error("Clipboard sync requires a desktop container.");
+		}
 		this.#recordAudit(botId, "clipboard.read", "info", null);
 		const result = await this.#supervisor.command(botId, ["xclip", "-selection", "clipboard", "-o"]);
 		if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Could not read clipboard.");
@@ -957,6 +973,10 @@ export class BotRuntime {
 	}
 
 	async writeClipboard(botId: string, content: string): Promise<void> {
+		const bot = this.#store.getBot(botId);
+		if (bot?.containerProfile === "headless") {
+			throw new Error("Clipboard sync requires a desktop container.");
+		}
 		this.#recordAudit(botId, "clipboard.write", "info", null);
 		const result = await this.#supervisor.command(
 			botId,
@@ -970,22 +990,133 @@ export class BotRuntime {
 		if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Could not write clipboard.");
 	}
 
+	#syncComputer(bot: BotProfile | null, container: SupervisorContainer, restartRequired?: boolean): BotComputer {
+		const botId = bot?.id ?? container.name.replace(/^omp-bot-/, "");
+		const existing = this.#store.getComputer(botId);
+		const desiredProfile = bot?.containerProfile ?? "desktop";
+		const actualProfile = container.profile ?? existing.profile ?? desiredProfile;
+		const drifted =
+			container.state !== "missing" &&
+			bot !== null &&
+			((container.profile !== undefined && container.profile !== desiredProfile) ||
+				(bot.containerCpus !== undefined &&
+					container.cpus !== null &&
+					container.cpus !== undefined &&
+					Math.abs(container.cpus - bot.containerCpus) > 0.05) ||
+				(bot.containerMemoryMb !== undefined &&
+					container.memoryMb !== null &&
+					container.memoryMb !== undefined &&
+					Math.abs(container.memoryMb - bot.containerMemoryMb) > 16));
+		const computer: BotComputer = {
+			...existing,
+			botId,
+			state: container.state,
+			containerId: container.id,
+			ip: container.ip,
+			takeover: container.state === "running" ? existing.takeover : false,
+			profile: actualProfile,
+			image: container.image ?? existing.image ?? null,
+			cpus: container.cpus ?? existing.cpus ?? null,
+			memoryMb: container.memoryMb ?? existing.memoryMb ?? null,
+			restartRequired:
+				restartRequired !== undefined ? restartRequired : Boolean(existing.restartRequired || drifted),
+		};
+		this.#store.setComputer(computer);
+		return computer;
+	}
+
 	async getComputer(botId: string): Promise<BotComputer> {
 		try {
 			const container = await this.#supervisor.getContainer(botId);
-			const existing = this.#store.getComputer(botId);
-			const computer: BotComputer = {
-				...existing,
-				botId,
-				state: container.state,
-				containerId: container.id,
-				ip: container.ip,
-				takeover: existing.takeover,
-			};
-			this.#store.setComputer(computer);
-			return computer;
+			const bot = this.#store.getBot(botId);
+			return this.#syncComputer(bot, container);
 		} catch {
 			return this.#store.getComputer(botId);
+		}
+	}
+
+	async getContainerStats(botId: string): Promise<BotContainerStats> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		return await this.#supervisor.getContainerStats(botId);
+	}
+
+	async #quiesceBotForContainerOp(botId: string): Promise<void> {
+		const active = this.#activeRuns.get(botId);
+		if (active) await this.cancelRun(active.runId);
+		this.#closeSession(botId);
+		this.#computerTools.cleanupBot(botId);
+		for (const [ticket, value] of this.#vncTickets) {
+			if (value.botId === botId) this.#vncTickets.delete(ticket);
+		}
+		for (const [ticket, value] of this.#watchVncTickets) {
+			if (value.botId === botId) this.#watchVncTickets.delete(ticket);
+		}
+	}
+
+	async startComputer(botId: string): Promise<BotComputer> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		const container = await this.#ensureComputer(bot);
+		const updatedBot = this.#store.updateBot(botId, { status: "ready" });
+		if (updatedBot) this.#events.emit({ type: "bot.updated", bot: updatedBot });
+		const computer = this.#syncComputer(updatedBot ?? bot, container);
+		this.#events.emit({ type: "computer.updated", computer });
+		this.#recordAudit(botId, "computer.start", "info", computer.profile ?? "desktop");
+		return computer;
+	}
+
+	async stopComputer(botId: string): Promise<BotComputer> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		await this.#quiesceBotForContainerOp(botId);
+		const container = await this.#supervisor.stopContainer(botId);
+		const updatedBot = this.#store.updateBot(botId, { status: "stopped" });
+		if (updatedBot) this.#events.emit({ type: "bot.updated", bot: updatedBot });
+		const computer = this.#syncComputer(updatedBot ?? bot, container);
+		this.#events.emit({ type: "computer.updated", computer });
+		this.#recordAudit(botId, "computer.stop", "info", null);
+		return computer;
+	}
+
+	async restartComputer(botId: string): Promise<BotComputer> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		await this.#quiesceBotForContainerOp(botId);
+		const restarted = await this.#supervisor.restartContainer(botId);
+		await this.#waitForContainerReady(bot, restarted);
+		const updatedBot = this.#store.updateBot(botId, { status: "ready" });
+		if (updatedBot) this.#events.emit({ type: "bot.updated", bot: updatedBot });
+		const computer = this.#syncComputer(updatedBot ?? bot, restarted);
+		this.#events.emit({ type: "computer.updated", computer });
+		this.#recordAudit(botId, "computer.restart", "info", computer.profile ?? "desktop");
+		return computer;
+	}
+
+	async recreateComputer(botId: string, options?: { pull?: boolean }): Promise<BotComputer> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		await this.#quiesceBotForContainerOp(botId);
+		const provisioning = this.#store.updateBot(botId, { status: "provisioning" });
+		if (provisioning) this.#events.emit({ type: "bot.updated", bot: provisioning });
+		try {
+			const recreated = await this.#supervisor.recreateContainer(bot, { pull: options?.pull === true });
+			await this.#waitForContainerReady(bot, recreated);
+			const readyBot = this.#store.updateBot(botId, { status: "ready" });
+			if (readyBot) this.#events.emit({ type: "bot.updated", bot: readyBot });
+			const computer = this.#syncComputer(readyBot ?? bot, recreated, false);
+			this.#events.emit({ type: "computer.updated", computer });
+			this.#recordAudit(
+				botId,
+				"computer.recreate",
+				"info",
+				`${computer.profile ?? "desktop"}${options?.pull ? " (pulled latest)" : ""}`,
+			);
+			return computer;
+		} catch (error) {
+			const failedBot = this.#store.updateBot(botId, { status: "error" });
+			if (failedBot) this.#events.emit({ type: "bot.updated", bot: failedBot });
+			throw error;
 		}
 	}
 
@@ -1001,11 +1132,20 @@ export class BotRuntime {
 		}
 	}
 
-	async #ensureComputer(bot: BotProfile): Promise<SupervisorContainer> {
-		let container = await this.#supervisor.getContainer(bot.id).catch(() => null);
-		if (!container || container.state === "missing") container = await this.#supervisor.createContainer(bot);
-		else if (container.state === "stopped") container = await this.#supervisor.startContainer(bot.id);
+	async #waitForContainerReady(bot: BotProfile, container: SupervisorContainer): Promise<void> {
 		if (container.state !== "running") throw new Error(`Bot computer is ${container.state}.`);
+		const profile = container.profile ?? bot.containerProfile ?? "desktop";
+		if (profile === "headless") {
+			for (let attempt = 0; attempt < 20; attempt++) {
+				const probe = await this.#supervisor
+					.command(bot.id, ["sh", "-c", "test -f /tmp/omp-headless-ready || test -d /data/workspace"])
+					.catch(() => null);
+				if (probe?.exitCode === 0) return;
+				if (attempt === 19) throw new Error("Bot headless container did not become ready.");
+				await Bun.sleep(250);
+			}
+			return;
+		}
 		for (let attempt = 0; attempt < 60; attempt++) {
 			const probe = await this.#supervisor
 				.command(bot.id, [
@@ -1014,20 +1154,18 @@ export class BotRuntime {
 					"curl -fsS http://127.0.0.1:9222/json/version >/dev/null && curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null",
 				])
 				.catch(() => null);
-			if (probe?.exitCode === 0) break;
+			if (probe?.exitCode === 0) return;
 			if (attempt === 59) throw new Error("Bot desktop did not become ready.");
 			await Bun.sleep(500);
 		}
-		const existing = this.#store.getComputer(bot.id);
-		const computer: BotComputer = {
-			...existing,
-			botId: bot.id,
-			state: container.state,
-			containerId: container.id,
-			ip: container.ip,
-			takeover: existing.takeover,
-		};
-		this.#store.setComputer(computer);
+	}
+
+	async #ensureComputer(bot: BotProfile): Promise<SupervisorContainer> {
+		let container = await this.#supervisor.getContainer(bot.id).catch(() => null);
+		if (!container || container.state === "missing") container = await this.#supervisor.createContainer(bot);
+		else if (container.state === "stopped") container = await this.#supervisor.startContainer(bot.id);
+		await this.#waitForContainerReady(bot, container);
+		const computer = this.#syncComputer(bot, container);
 		this.#events.emit({ type: "computer.updated", computer });
 		return container;
 	}
@@ -1247,7 +1385,7 @@ export class BotRuntime {
 
 	#hostToolDefinitions(bot: BotProfile): HostToolDefinition[] {
 		return [
-			...(bot.computerEnabled === false ? [] : computerHostToolDefinitions()),
+			...(bot.computerEnabled === false || bot.containerProfile === "headless" ? [] : computerHostToolDefinitions()),
 			...remoteTeamHostToolDefinitions(),
 		];
 	}

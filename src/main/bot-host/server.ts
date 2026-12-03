@@ -6,6 +6,7 @@ import type {
 	BotApprovalMode,
 	BotComputer,
 	BotComputerTakeover,
+	BotContainerProfile,
 	BotGlobalApprovalPolicy,
 	CreateBotInput,
 	CreateGroupInput,
@@ -15,7 +16,13 @@ import type {
 } from "./protocol";
 import { type BotRuntime, wrapRoutinePrompt } from "./runtime";
 import type { BotStore } from "./store";
-import { MAX_FILE_BODY_BYTES, RequestBodyError, readLimitedBody, readLimitedJson } from "./supervisor-client";
+import {
+	MAX_FILE_BODY_BYTES,
+	RequestBodyError,
+	readLimitedBody,
+	readLimitedJson,
+	timingSafeTokenEqual,
+} from "./supervisor-client";
 
 interface EventSocket {
 	unsubscribe?: () => void;
@@ -43,6 +50,7 @@ const ALLOWED_APPROVAL_MODES = new Set<BotApprovalMode>([
 const ALLOWED_GLOBAL_APPROVAL_POLICIES = new Set<BotGlobalApprovalPolicy>(["smart-auto", "full-auto", "ask"]);
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
+const ALLOWED_CONTAINER_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
 const MAX_APPROVAL_TIMEOUT_SEC = 86_400;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -75,11 +83,27 @@ function validateBotCapabilityFields(
 	record: Record<string, unknown>,
 ): Pick<
 	UpdateBotInput,
-	"approvalMode" | "actMode" | "computerEnabled" | "computerTakeover" | "crossInstance" | "approvalTimeoutSec"
+	| "approvalMode"
+	| "actMode"
+	| "computerEnabled"
+	| "computerTakeover"
+	| "crossInstance"
+	| "approvalTimeoutSec"
+	| "containerProfile"
+	| "containerCpus"
+	| "containerMemoryMb"
 > {
 	const result: Pick<
 		UpdateBotInput,
-		"approvalMode" | "actMode" | "computerEnabled" | "computerTakeover" | "crossInstance" | "approvalTimeoutSec"
+		| "approvalMode"
+		| "actMode"
+		| "computerEnabled"
+		| "computerTakeover"
+		| "crossInstance"
+		| "approvalTimeoutSec"
+		| "containerProfile"
+		| "containerCpus"
+		| "containerMemoryMb"
 	> = {};
 	if (record.approvalMode !== undefined) {
 		if (
@@ -118,6 +142,37 @@ function validateBotCapabilityFields(
 			throw new RequestBodyError("approvalTimeoutSec must be a non-negative number.", 400);
 		}
 		result.approvalTimeoutSec = Math.min(MAX_APPROVAL_TIMEOUT_SEC, Math.round(record.approvalTimeoutSec));
+	}
+	if (record.containerProfile !== undefined) {
+		if (
+			typeof record.containerProfile !== "string" ||
+			!ALLOWED_CONTAINER_PROFILES.has(record.containerProfile as BotContainerProfile)
+		) {
+			throw new RequestBodyError("Invalid containerProfile.", 400);
+		}
+		result.containerProfile = record.containerProfile as BotContainerProfile;
+	}
+	if (record.containerCpus !== undefined) {
+		if (
+			typeof record.containerCpus !== "number" ||
+			!Number.isFinite(record.containerCpus) ||
+			record.containerCpus < 0.5 ||
+			record.containerCpus > 16
+		) {
+			throw new RequestBodyError("containerCpus must be between 0.5 and 16.", 400);
+		}
+		result.containerCpus = Math.round(record.containerCpus * 2) / 2;
+	}
+	if (record.containerMemoryMb !== undefined) {
+		if (
+			typeof record.containerMemoryMb !== "number" ||
+			!Number.isFinite(record.containerMemoryMb) ||
+			record.containerMemoryMb < 256 ||
+			record.containerMemoryMb > 32_768
+		) {
+			throw new RequestBodyError("containerMemoryMb must be between 256 and 32768.", 400);
+		}
+		result.containerMemoryMb = Math.round(record.containerMemoryMb);
 	}
 	return result;
 }
@@ -374,7 +429,9 @@ export class BotHostServer {
 						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
 						return respond(error("Invalid pairing code.", 401));
 					}
-					if (body?.code !== this.#code) return respond(error("Invalid pairing code.", 401));
+					if (typeof body?.code !== "string" || !timingSafeTokenEqual(body.code, this.#code)) {
+						return respond(error("Invalid pairing code.", 401));
+					}
 					return respond(json({ token: this.#token }));
 				}
 				if (url.pathname === "/api/events" && request.method === "GET") {
@@ -405,15 +462,19 @@ export class BotHostServer {
 				}
 				const vncTicket = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/ticket$/.exec(url.pathname);
 				if (vncTicket && request.method === "POST") {
-					if (request.headers.get("authorization") !== `Bearer ${this.#token}`)
-						return respond(error("Unauthorized.", 401));
+					const authHeader = request.headers.get("authorization") ?? "";
+					const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+					if (!timingSafeTokenEqual(bearer, this.#token)) return respond(error("Unauthorized.", 401));
+					const computer = await this.#runtime.getComputer(vncTicket[1]!);
+					if (computer.profile === "headless") {
+						return respond(error("Desktop view is unavailable in headless container mode.", 409));
+					}
 					const body = await readLimitedJson<{ mode?: unknown }>(request).catch(() => ({}) as { mode?: unknown });
 					const watch = body?.mode === "watch";
 					if (watch && typeof this.#runtime.issueWatchVncTicket === "function") {
 						const ticket = this.#runtime.issueWatchVncTicket(vncTicket[1]!);
 						return respond(json({ ticket, mode: "watch" }));
 					}
-					const computer = await this.#runtime.getComputer(vncTicket[1]!);
 					if (!computer.takeover) return respond(error("Take control before opening the bot desktop.", 409));
 					const ticket = this.#runtime.issueVncTicket(vncTicket[1]!);
 					return respond(json({ ticket, mode: "control" }));
@@ -448,8 +509,9 @@ export class BotHostServer {
 					}
 				}
 				if (url.pathname.startsWith("/api/")) {
-					const authorized = request.headers.get("authorization") === `Bearer ${this.#token}`;
-					if (!authorized) return respond(error("Unauthorized.", 401));
+					const authHeader = request.headers.get("authorization") ?? "";
+					const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+					if (!timingSafeTokenEqual(bearer, this.#token)) return respond(error("Unauthorized.", 401));
 					return respond(await this.#api(request, url));
 				}
 				return respond(error("Not found.", 404));
@@ -671,7 +733,27 @@ export class BotHostServer {
 					}
 				}
 				if (route[2] === "computer") {
-					if (request.method === "GET") return json({ computer: await this.#runtime.getComputer(botId) });
+					if (route.length === 3 && request.method === "GET") {
+						return json({ computer: await this.#runtime.getComputer(botId) });
+					}
+					if (route[3] === "stats" && request.method === "GET") {
+						return json({ stats: await this.#runtime.getContainerStats(botId) });
+					}
+					if (route[3] === "start" && request.method === "POST") {
+						return json({ computer: await this.#runtime.startComputer(botId) });
+					}
+					if (route[3] === "stop" && request.method === "POST") {
+						return json({ computer: await this.#runtime.stopComputer(botId) });
+					}
+					if (route[3] === "restart" && request.method === "POST") {
+						return json({ computer: await this.#runtime.restartComputer(botId) });
+					}
+					if (route[3] === "recreate" && request.method === "POST") {
+						const body = await readLimitedJson<{ pull?: unknown }>(request).catch(
+							() => ({}) as { pull?: unknown },
+						);
+						return json({ computer: await this.#runtime.recreateComputer(botId, { pull: body?.pull === true }) });
+					}
 					if (route[3] === "takeover" && request.method === "POST") {
 						const body = await readLimitedJson<{ preserveActiveRun?: unknown }>(request).catch(
 							() => ({}) as { preserveActiveRun?: unknown },

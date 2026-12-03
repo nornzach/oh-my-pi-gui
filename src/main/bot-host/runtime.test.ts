@@ -46,8 +46,73 @@ class FakeSupervisor {
 	active = 0;
 	maxActive = 0;
 
+	containerProfile: "desktop" | "headless" = "desktop";
+	containerState: SupervisorContainer["state"] = "running";
+	readonly recreatedCalls: Array<{
+		botId: string;
+		pull: boolean;
+		profile?: string;
+		cpus?: number;
+		memoryMb?: number;
+	}> = [];
+
 	async getContainer(): Promise<SupervisorContainer> {
-		return { id: "container", name: "omp-bot-test", state: "running", ip: "127.0.0.1" };
+		return {
+			id: "container",
+			name: "omp-bot-test",
+			state: this.containerState,
+			ip: this.containerState === "running" ? "127.0.0.1" : null,
+			profile: this.containerProfile,
+		};
+	}
+
+	async stopContainer(botId: string): Promise<SupervisorContainer> {
+		this.commands.push({ botId, args: ["stop-container"] });
+		this.containerState = "stopped";
+		return await this.getContainer();
+	}
+
+	async restartContainer(botId: string): Promise<SupervisorContainer> {
+		this.commands.push({ botId, args: ["restart-container"] });
+		this.containerState = "running";
+		return await this.getContainer();
+	}
+
+	async recreateContainer(
+		bot: {
+			id: string;
+			containerProfile?: "desktop" | "headless";
+			containerCpus?: number;
+			containerMemoryMb?: number;
+		},
+		options?: { pull?: boolean },
+	): Promise<SupervisorContainer> {
+		this.recreatedCalls.push({
+			botId: bot.id,
+			pull: options?.pull === true,
+			profile: bot.containerProfile,
+			cpus: bot.containerCpus,
+			memoryMb: bot.containerMemoryMb,
+		});
+		this.containerProfile = bot.containerProfile ?? "desktop";
+		this.containerState = "running";
+		return await this.getContainer();
+	}
+
+	async getContainerStats(botId: string) {
+		return {
+			botId,
+			state: this.containerState,
+			profile: this.containerProfile,
+			image: `ghcr.io/nornzach/omp-bot-${this.containerProfile}:latest`,
+			cpuPercent: 1.5,
+			memoryUsageMb: 96,
+			memoryLimitMb: 1024,
+			memoryPercent: 9.4,
+			pids: 12,
+			uptimeSec: 120,
+			collectedAt: Date.now(),
+		};
 	}
 
 	async command(
@@ -849,5 +914,52 @@ describe("BotRuntime", () => {
 
 		gate.resolve();
 		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("headless container skips desktop probes/tools, marks restartRequired on config change, and supports stop/restart/recreate", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		supervisor.containerProfile = "headless";
+		const bot = store.createBot({
+			name: "Headless Runner",
+			containerProfile: "headless",
+			containerCpus: 1,
+			containerMemoryMb: 1024,
+		});
+
+		const started = await runtime.startComputer(bot.id);
+		expect(started.state).toBe("running");
+		expect(started.profile).toBe("headless");
+		expect(supervisor.commands.some(c => c.args.join(" ").includes("omp-headless-ready"))).toBe(true);
+		expect(supervisor.commands.some(c => c.args.join(" ").includes("9222"))).toBe(false);
+
+		await expect(runtime.readClipboard(bot.id)).rejects.toThrow(/desktop container/i);
+		await expect(runtime.writeClipboard(bot.id, "hello")).rejects.toThrow(/desktop container/i);
+
+		const stats = await runtime.getContainerStats(bot.id);
+		expect(stats.profile).toBe("headless");
+		expect(stats.memoryUsageMb).toBe(96);
+
+		await runtime.updateBot(bot.id, { containerProfile: "desktop", containerCpus: 2, containerMemoryMb: 4096 });
+		expect(store.getComputer(bot.id).restartRequired).toBe(true);
+
+		const recreated = await runtime.recreateComputer(bot.id, { pull: true });
+		expect(recreated.restartRequired).toBe(false);
+		expect(recreated.profile).toBe("desktop");
+		expect(supervisor.recreatedCalls).toEqual([
+			{ botId: bot.id, pull: true, profile: "desktop", cpus: 2, memoryMb: 4096 },
+		]);
+
+		const stopped = await runtime.stopComputer(bot.id);
+		expect(stopped.state).toBe("stopped");
+		expect(store.getBot(bot.id)?.status).toBe("stopped");
+
+		const restarted = await runtime.restartComputer(bot.id);
+		expect(restarted.state).toBe("running");
+		expect(store.getBot(bot.id)?.status).toBe("ready");
+
+		const auditActions = store.listAudit(bot.id).map(entry => entry.action);
+		expect(auditActions).toEqual(
+			expect.arrayContaining(["computer.start", "computer.recreate", "computer.stop", "computer.restart"]),
+		);
 	});
 });

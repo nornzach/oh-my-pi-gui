@@ -1,7 +1,12 @@
-import { Shield, Sparkles } from "lucide-react";
+import { Container, Shield, Sparkles } from "lucide-react";
 import { type FormEvent, useMemo, useState } from "react";
 import { BOT_ROLE_PRESETS, isChineseLocale } from "../../../shared/bot-presets";
-import type { BotActMode, BotApprovalMode, BotComputerTakeover } from "../../../shared/bot-protocol";
+import type {
+	BotActMode,
+	BotApprovalMode,
+	BotComputerTakeover,
+	BotContainerProfile,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
@@ -20,8 +25,10 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const t = useT();
 	const { lang } = useLang();
 	const isZh = isChineseLocale(lang);
+	const hostMode = useBotHostStore(s => s.hostMode);
 	const createBot = useBotHostStore(s => s.createBot);
 	const availableModels = useModelStore(s => s.availableModels);
+	const isDockerHost = hostMode !== "local";
 
 	const [name, setName] = useState("");
 	const [role, setRole] = useState("");
@@ -36,6 +43,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [computerTakeover, setComputerTakeover] = useState<BotComputerTakeover>("fallback");
 	const [crossInstance, setCrossInstance] = useState(false);
 	const [approvalTimeoutSec, setApprovalTimeoutSec] = useState(600);
+	const [containerProfile, setContainerProfile] = useState<BotContainerProfile>("desktop");
+	const [containerQuota, setContainerQuota] = useState<"1-1024" | "2-4096" | "4-8192">("2-4096");
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
@@ -60,6 +69,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 		setError(null);
 		try {
 			const chosenModel = model === "__custom__" ? customModel.trim() : model.trim();
+			const [quotaCpus, quotaMem] = containerQuota.split("-").map(Number);
 			await createBot({
 				name: trimmedName,
 				avatar: trimmedName.slice(0, 2).toUpperCase(),
@@ -70,10 +80,17 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				model: chosenModel,
 				approvalMode,
 				actMode,
-				computerEnabled,
+				computerEnabled: isDockerHost && containerProfile === "headless" ? false : computerEnabled,
 				computerTakeover,
 				crossInstance,
 				approvalTimeoutSec,
+				...(isDockerHost
+					? {
+							containerProfile,
+							containerCpus: quotaCpus,
+							containerMemoryMb: quotaMem,
+						}
+					: {}),
 			});
 			setName("");
 			setRole("");
@@ -86,6 +103,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setComputerTakeover("fallback");
 			setCrossInstance(false);
 			setApprovalTimeoutSec(600);
+			setContainerProfile("desktop");
+			setContainerQuota("2-4096");
 			onClose();
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
@@ -256,6 +275,70 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							placeholder="provider/model-id"
 						/>
 					</label>
+				)}
+
+				{isDockerHost && (
+					<div className="omp-bot-surface-subtle flex flex-col gap-2.5 p-2.5">
+						<div className="flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+							<Container size={13} className="shrink-0 text-(--omp-accent)" />
+							<span>{t("bots.container.title")}</span>
+						</div>
+						<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+							<button
+								type="button"
+								onClick={() => {
+									setContainerProfile("desktop");
+									setContainerQuota("2-4096");
+								}}
+								className={cx(
+									"flex flex-col gap-0.5 rounded-xl border p-2 text-left transition-colors",
+									containerProfile === "desktop"
+										? "border-(--omp-accent) bg-(--omp-accent-dim)"
+										: "border-(--omp-border-muted) bg-(--omp-input-bg) hover:border-(--omp-border)",
+								)}
+							>
+								<span className="text-omp-xs font-medium text-(--omp-text)">
+									{t("bots.container.profile.desktop")}
+								</span>
+								<span className="text-omp-xxs leading-snug text-(--omp-muted)">
+									{t("bots.container.profile.desktopDesc")}
+								</span>
+							</button>
+							<button
+								type="button"
+								onClick={() => {
+									setContainerProfile("headless");
+									setContainerQuota("1-1024");
+									setComputerEnabled(false);
+								}}
+								className={cx(
+									"flex flex-col gap-0.5 rounded-xl border p-2 text-left transition-colors",
+									containerProfile === "headless"
+										? "border-(--omp-accent) bg-(--omp-accent-dim)"
+										: "border-(--omp-border-muted) bg-(--omp-input-bg) hover:border-(--omp-border)",
+								)}
+							>
+								<span className="text-omp-xs font-medium text-(--omp-text)">
+									{t("bots.container.profile.headless")}
+								</span>
+								<span className="text-omp-xxs leading-snug text-(--omp-muted)">
+									{t("bots.container.profile.headlessDesc")}
+								</span>
+							</button>
+						</div>
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-(--omp-muted)">{t("bots.container.resources")}</span>
+							<select
+								value={containerQuota}
+								onChange={event => setContainerQuota(event.target.value as "1-1024" | "2-4096" | "4-8192")}
+								className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+							>
+								<option value="1-1024">1 CPU · 1 GB RAM (Light)</option>
+								<option value="2-4096">2 CPU · 4 GB RAM (Standard)</option>
+								<option value="4-8192">4 CPU · 8 GB RAM (Performance)</option>
+							</select>
+						</label>
+					</div>
 				)}
 
 				<div className="omp-bot-surface-subtle flex flex-col gap-2.5 p-2.5">

@@ -7,6 +7,8 @@ import type {
 	BotBootstrapSnapshot,
 	BotComputer,
 	BotComputerTakeover,
+	BotContainerProfile,
+	BotContainerStats,
 	BotDelegation,
 	BotDelegationDisplayMode,
 	BotEvent,
@@ -27,6 +29,7 @@ import type {
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemotePreflightReport,
 	UpdateBotInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
@@ -77,6 +80,9 @@ export interface CreateBotPayload {
 	computerTakeover?: BotComputerTakeover;
 	crossInstance?: boolean;
 	approvalTimeoutSec?: number;
+	containerProfile?: BotContainerProfile;
+	containerCpus?: number;
+	containerMemoryMb?: number;
 }
 
 export interface CreateRoutinePayload {
@@ -111,6 +117,7 @@ interface BotHostState {
 	messages: Record<string, BotMessage[]>;
 	groupMessages: Record<string, BotGroupMessage[]>;
 	computers: Record<string, BotComputer>;
+	containerStats: Record<string, BotContainerStats>;
 	filesCache: Record<string, Record<string, BotFileEntry[]>>;
 	streaming: Record<string, string>;
 	groupStreaming: Record<string, Record<string, string>>;
@@ -120,6 +127,8 @@ interface BotHostState {
 	activeTarget: BotTarget | null;
 	dockerStatus: LocalDockerStatus | null;
 	dockerStarting: boolean;
+	remotePreflighting: boolean;
+	remotePreflightReport: RemotePreflightReport | null;
 	remoteDeploying: boolean;
 	remoteDeployProgress: RemoteDeployProgress | null;
 	remoteDeployLogs: string[];
@@ -162,6 +171,11 @@ interface BotHostState {
 	cancelRun: (runId: string) => Promise<void>;
 	resolveApproval: (approvalId: string, approved: boolean, choice?: string) => Promise<void>;
 	refreshComputer: (botId: string) => Promise<BotComputer>;
+	refreshContainerStats: (botId: string) => Promise<BotContainerStats | null>;
+	startComputer: (botId: string) => Promise<BotComputer>;
+	stopComputer: (botId: string) => Promise<BotComputer>;
+	restartComputer: (botId: string) => Promise<BotComputer>;
+	recreateComputer: (botId: string, options?: { pull?: boolean }) => Promise<BotComputer>;
 	takeover: (botId: string, options?: { preserveActiveRun?: boolean }) => Promise<void>;
 	release: (botId: string) => Promise<void>;
 	createVncUrl: (botId: string) => Promise<string>;
@@ -176,6 +190,8 @@ interface BotHostState {
 	refreshDockerStatus: () => Promise<LocalDockerStatus | null>;
 	startLocalDocker: () => Promise<LocalDockerStatus | null>;
 	stopLocalDocker: () => Promise<LocalDockerStatus | null>;
+	preflightRemoteHost: (request: RemoteDeployRequest) => Promise<RemotePreflightReport>;
+	resetRemotePreflight: () => void;
 	deployRemoteHost: (request: RemoteDeployRequest) => Promise<RemoteDeployResult>;
 	cancelRemoteDeploy: () => Promise<void>;
 	resetRemoteDeploy: () => void;
@@ -1136,6 +1152,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		messages: {},
 		groupMessages: {},
 		computers: {},
+		containerStats: {},
 		filesCache: {},
 		streaming: {},
 		groupStreaming: {},
@@ -1145,6 +1162,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		activeTarget: null,
 		dockerStatus: null,
 		dockerStarting: false,
+		remotePreflighting: false,
+		remotePreflightReport: null,
 		remoteDeploying: false,
 		remoteDeployProgress: null,
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
@@ -1952,6 +1971,66 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return res.computer;
 		},
 
+		refreshContainerStats: async botId => {
+			if (!isRemoteTransport(get())) return null;
+			const connection = get().connection;
+			if (!connection) return null;
+			const res = await apiRequest<{ stats: BotContainerStats }>(connection, `/api/bots/${botId}/computer/stats`);
+			set(state => ({
+				containerStats: { ...state.containerStats, [botId]: res.stats },
+			}));
+			return res.stats;
+		},
+
+		startComputer: async botId => {
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/start`, {
+				method: "POST",
+			});
+			set(state => ({
+				computers: { ...state.computers, [botId]: res.computer },
+			}));
+			return res.computer;
+		},
+
+		stopComputer: async botId => {
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/stop`, {
+				method: "POST",
+			});
+			set(state => ({
+				computers: { ...state.computers, [botId]: res.computer },
+			}));
+			return res.computer;
+		},
+
+		restartComputer: async botId => {
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/restart`, {
+				method: "POST",
+			});
+			set(state => ({
+				computers: { ...state.computers, [botId]: res.computer },
+			}));
+			return res.computer;
+		},
+
+		recreateComputer: async (botId, options) => {
+			const connection = get().connection;
+			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/recreate`, {
+				method: "POST",
+				body: JSON.stringify({ pull: options?.pull === true }),
+			});
+			set(state => ({
+				computers: { ...state.computers, [botId]: res.computer },
+			}));
+			return res.computer;
+		},
+
 		takeover: async (botId, options) => {
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
@@ -2187,6 +2266,30 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return status;
 		},
 
+		preflightRemoteHost: async request => {
+			const bridge = getLocalBotsBridge();
+			if (!bridge?.preflightRemote) {
+				throw new Error("SSH remote preflight requires the desktop app.");
+			}
+			set({ remotePreflighting: true, error: null });
+			try {
+				const report = await bridge.preflightRemote(request);
+				set({ remotePreflighting: false, remotePreflightReport: report });
+				return report;
+			} catch (error) {
+				set({
+					remotePreflighting: false,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				throw error;
+			}
+		},
+
+		resetRemotePreflight: () => {
+			if (get().remotePreflighting) return;
+			set({ remotePreflightReport: null });
+		},
+
 		deployRemoteHost: async request => {
 			const bridge = getLocalBotsBridge();
 			if (!bridge?.deployRemote) {
@@ -2240,7 +2343,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		resetRemoteDeploy: () => {
 			if (get().remoteDeploying) return;
-			set({ remoteDeployProgress: null, remoteDeployLogs: [] });
+			set({ remoteDeployProgress: null, remoteDeployLogs: [], remotePreflightReport: null });
 		},
 	};
 });

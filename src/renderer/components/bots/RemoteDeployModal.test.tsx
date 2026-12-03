@@ -95,4 +95,74 @@ describe("RemoteDeployModal", () => {
 		expect(onDeployed).toHaveBeenCalledWith("https://calm-fox.trycloudflare.com");
 		expect(onClose).toHaveBeenCalled();
 	});
+
+	it("runs environment preflight, renders blocking fixes, and prevents deploy while blocked", async () => {
+		const preflightRemoteHost = vi.fn(async () => {
+			const report = {
+				ok: false,
+				checkedAt: Date.now(),
+				host: "100.90.162.47",
+				port: 22,
+				username: "root",
+				exposureMode: "cloudflare-tunnel" as const,
+				summary: { os: "Ubuntu 24.04", arch: "amd64", username: "root" },
+				checks: [
+					{ id: "ssh" as const, status: "pass" as const, title: "SSH", detail: "Connected" },
+					{
+						id: "permissions" as const,
+						status: "fail" as const,
+						title: "Permissions",
+						detail: "User lacks access to /var/run/docker.sock",
+						remediation: "sudo usermod -aG docker root",
+					},
+				],
+			};
+			useBotHostStore.setState({ remotePreflightReport: report });
+			return report;
+		});
+		const deployRemoteHost = vi.fn();
+		useBotHostStore.setState({
+			preflightRemoteHost,
+			deployRemoteHost,
+			remotePreflighting: false,
+			remotePreflightReport: null,
+			remoteDeploying: false,
+		});
+
+		await mount(<RemoteDeployModal open onClose={vi.fn()} />);
+
+		const hostInput = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
+		const hostPropsKey = hostInput
+			? Object.getOwnPropertyNames(hostInput).find(k => k.startsWith("__reactProps$"))
+			: undefined;
+		const hostProps =
+			hostInput && hostPropsKey
+				? ((hostInput as unknown as Record<string, unknown>)[hostPropsKey] as {
+						onChange?: (e: { target: { value: string } }) => void;
+					})
+				: undefined;
+		await act(async () => {
+			hostProps?.onChange?.({ target: { value: "100.90.162.47" } });
+		});
+
+		const checkButton = Array.from(document.querySelectorAll("button")).find(btn =>
+			btn.textContent?.includes("Check Environment"),
+		);
+		expect(checkButton).toBeDefined();
+		await act(async () => {
+			checkButton?.click();
+		});
+
+		expect(preflightRemoteHost).toHaveBeenCalledWith(
+			expect.objectContaining({ host: "100.90.162.47", port: 22, username: "root" }),
+		);
+		expect(document.body.textContent).toContain("User lacks access to /var/run/docker.sock");
+		expect(document.body.textContent).toContain("sudo usermod -aG docker root");
+
+		const submitButton = Array.from(document.querySelectorAll('button[type="submit"]'))[0] as
+			| HTMLButtonElement
+			| undefined;
+		expect(submitButton?.disabled).toBe(true);
+		expect(deployRemoteHost).not.toHaveBeenCalled();
+	});
 });

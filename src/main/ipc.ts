@@ -600,6 +600,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
 		return deps.localDocker.stop();
 	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, async (_event, request) => {
+		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
+		return await deps.remoteDeployer.preflight(request);
+	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, async (_event, request) => {
 		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
 		const result = await deps.remoteDeployer.deploy(request);

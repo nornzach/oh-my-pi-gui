@@ -369,4 +369,62 @@ describe("BotHostServer security boundaries", () => {
 		const body = (await bootstrap.json()) as { computers?: Record<string, unknown> };
 		expect(body.computers).toBeDefined();
 	});
+
+	test("validates container profile/quotas and blocks VNC tickets on headless containers", async () => {
+		const current = await fixture();
+
+		const badProfile = await api(
+			current,
+			"/api/bots",
+			jsonRequest({ name: "Bad Profile", containerProfile: "windows" }),
+		);
+		expect(badProfile.status).toBe(400);
+
+		const badCpu = await api(current, "/api/bots", jsonRequest({ name: "Bad CPU", containerCpus: 64 }));
+		expect(badCpu.status).toBe(400);
+
+		const badMem = await api(current, "/api/bots", jsonRequest({ name: "Bad Mem", containerMemoryMb: 128 }));
+		expect(badMem.status).toBe(400);
+
+		const created = await api(
+			current,
+			"/api/bots",
+			jsonRequest({
+				name: "Headless Ops",
+				containerProfile: "headless",
+				containerCpus: 1,
+				containerMemoryMb: 1024,
+				computerEnabled: true,
+			}),
+		);
+		expect(created.status).toBe(201);
+		const { bot } = (await created.json()) as {
+			bot: {
+				id: string;
+				containerProfile?: string;
+				containerCpus?: number;
+				containerMemoryMb?: number;
+				computerEnabled?: boolean;
+			};
+		};
+		expect(bot.containerProfile).toBe("headless");
+		expect(bot.containerCpus).toBe(1);
+		expect(bot.containerMemoryMb).toBe(1024);
+		expect(bot.computerEnabled).toBe(false);
+
+		current.store.setComputer({
+			botId: bot.id,
+			state: "running",
+			containerId: "cid-headless",
+			ip: "172.18.0.9",
+			takeover: true,
+			profile: "headless",
+		});
+
+		const vncDenied = await api(current, `/api/bots/${bot.id}/computer/vnc/ticket`, jsonRequest({ mode: "watch" }));
+		expect(vncDenied.status).toBe(409);
+
+		const unauthStats = await fetch(`${current.baseUrl}/api/bots/${bot.id}/computer/stats`);
+		expect(unauthStats.status).toBe(401);
+	});
 });

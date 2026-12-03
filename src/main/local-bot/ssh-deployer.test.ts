@@ -207,4 +207,77 @@ describe("SshBotDeployer", () => {
 		expect(composeYaml).not.toContain("CLOUDFLARED_TUNNEL_TOKEN:?");
 		expect(installerSh).not.toContain("CLOUDFLARED_TUNNEL_TOKEN:?");
 	});
+
+	it("parses structured remote preflight reports and classifies SSH / permission failures", async () => {
+		const scriptPath = await makeInstallerScript();
+		let capturedArgs: string[] = [];
+
+		const okDeployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: (_cmd, args) => {
+				capturedArgs = args;
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stdout.write("[phase:checking-docker] Running Docker environment preflight checks...\n");
+					child.stdout.write(
+						'OMP_BOT_PREFLIGHT_JSON={"ok":true,"exposureMode":"direct","summary":{"os":"Ubuntu 24.04","arch":"amd64","username":"zach","dockerVersion":"27.5.1","composeVersion":"2.32.0","diskFreeGb":42.5,"memoryGb":16,"existingStack":true,"tailscaleIp":"100.90.162.47"},"checks":[{"id":"os","status":"pass","title":"Host OS & Architecture","detail":"Ubuntu 24.04 (amd64)"},{"id":"docker","status":"pass","title":"Docker Engine & Compose v2","detail":"Docker 27.5.1 · Compose v2.32.0"}]}\n',
+					);
+					child.stdout.end();
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		const report = await okDeployer.preflight({
+			host: "100.90.162.47",
+			username: "zach",
+			exposureMode: "direct",
+			hostPort: 8088,
+		});
+		expect(capturedArgs.at(-1)).toContain("'--preflight-only'");
+		expect(capturedArgs.at(-1)).toContain("'--bind' '0.0.0.0:8088'");
+		expect(report.ok).toBe(true);
+		expect(report.checks[0]).toMatchObject({ id: "ssh", status: "pass" });
+		expect(report.summary.dockerVersion).toBe("27.5.1");
+		expect(report.summary.tailscaleIp).toBe("100.90.162.47");
+
+		const authFailDeployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stderr.write("zach@100.90.162.47: Permission denied (publickey).\n");
+					child.emit("close", 255, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const authReport = await authFailDeployer.preflight({
+			host: "100.90.162.47",
+			username: "zach",
+			exposureMode: "direct",
+		});
+		expect(authReport.ok).toBe(false);
+		expect(authReport.checks[0]).toMatchObject({ id: "ssh", status: "fail" });
+		expect(authReport.checks[0]?.remediation).toContain("authorized_keys");
+
+		const windowsDeployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stderr.write("'bash' is not recognized as an internal or external command\n");
+					child.emit("close", 1, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const winReport = await windowsDeployer.preflight({
+			host: "10.0.0.5",
+			username: "admin",
+		});
+		expect(winReport.ok).toBe(false);
+		expect(winReport.checks[0]).toMatchObject({ id: "os", status: "fail" });
+	});
 });

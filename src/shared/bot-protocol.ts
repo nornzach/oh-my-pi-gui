@@ -10,6 +10,7 @@ export interface BotWorkspaceSettings {
 }
 export type BotActMode = "auto" | "on" | "off";
 export type BotComputerTakeover = "fallback" | "foreground" | "always" | "refuse";
+export type BotContainerProfile = "desktop" | "headless";
 export type BotRunState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "skipped_overlap";
 export type BotApprovalState = "pending" | "approved" | "denied" | "timed_out";
 
@@ -34,6 +35,9 @@ export interface BotProfile {
 	computerTakeover?: BotComputerTakeover;
 	crossInstance?: boolean;
 	approvalTimeoutSec?: number;
+	containerProfile?: BotContainerProfile;
+	containerCpus?: number;
+	containerMemoryMb?: number;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -260,6 +264,25 @@ export interface BotComputer {
 	controlState?: "bot" | "human" | "waiting_human";
 	helpReason?: string | null;
 	workDir?: string | null;
+	profile?: BotContainerProfile;
+	image?: string | null;
+	cpus?: number | null;
+	memoryMb?: number | null;
+	restartRequired?: boolean;
+}
+
+export interface BotContainerStats {
+	botId: string;
+	state: BotComputer["state"];
+	profile: BotContainerProfile;
+	image: string | null;
+	cpuPercent: number | null;
+	memoryUsageMb: number | null;
+	memoryLimitMb: number | null;
+	memoryPercent: number | null;
+	pids: number | null;
+	uptimeSec: number | null;
+	collectedAt: number;
 }
 
 export interface BotGroup {
@@ -382,6 +405,9 @@ export interface CreateBotInput {
 	computerTakeover?: BotComputerTakeover;
 	crossInstance?: boolean;
 	approvalTimeoutSec?: number;
+	containerProfile?: BotContainerProfile;
+	containerCpus?: number;
+	containerMemoryMb?: number;
 }
 
 export type UpdateBotInput = Partial<
@@ -403,6 +429,9 @@ export type UpdateBotInput = Partial<
 		| "computerTakeover"
 		| "crossInstance"
 		| "approvalTimeoutSec"
+		| "containerProfile"
+		| "containerCpus"
+		| "containerMemoryMb"
 	>
 >;
 
@@ -470,8 +499,44 @@ export interface RemoteDeployRequest {
 	tunnelToken?: string;
 	publicUrl?: string;
 	remoteDir?: string;
+	hostPort?: number;
 	controlImage?: string;
 	desktopImage?: string;
+}
+
+export type RemotePreflightStatus = "pass" | "warn" | "fail";
+
+export type RemotePreflightCheckId = "ssh" | "os" | "docker" | "permissions" | "resources" | "port" | "network";
+
+export interface RemotePreflightCheck {
+	id: RemotePreflightCheckId;
+	status: RemotePreflightStatus;
+	title: string;
+	detail: string;
+	remediation?: string;
+}
+
+export interface RemotePreflightSummary {
+	os?: string;
+	arch?: string;
+	username?: string;
+	dockerVersion?: string;
+	composeVersion?: string;
+	diskFreeGb?: number;
+	memoryGb?: number;
+	existingStack?: boolean;
+	tailscaleIp?: string;
+}
+
+export interface RemotePreflightReport {
+	ok: boolean;
+	checkedAt: number;
+	host: string;
+	port: number;
+	username: string;
+	exposureMode: RemoteExposureMode;
+	summary: RemotePreflightSummary;
+	checks: RemotePreflightCheck[];
 }
 
 export interface RemoteDeployProgress {

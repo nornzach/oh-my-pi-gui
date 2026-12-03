@@ -1,9 +1,17 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
-import type { BotFileEntry, BotProfile } from "./protocol";
+import type { BotContainerProfile, BotContainerStats, BotFileEntry, BotProfile } from "./protocol";
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const MAX_FILE_BODY_BYTES = 25 * 1024 * 1024;
+
+export function timingSafeTokenEqual(a: string, b: string): boolean {
+	if (!a || !b) return false;
+	const ha = createHash("sha256").update(a).digest();
+	const hb = createHash("sha256").update(b).digest();
+	return timingSafeEqual(ha, hb);
+}
 
 export function isBotContainerName(value: string): boolean {
 	return /^omp-bot-[0-9a-f-]{36}$/.test(value);
@@ -66,6 +74,11 @@ export interface SupervisorContainer {
 	name: string;
 	state: "missing" | "stopped" | "running" | "error";
 	ip: string | null;
+	profile?: BotContainerProfile;
+	image?: string | null;
+	cpus?: number | null;
+	memoryMb?: number | null;
+	startedAt?: number | null;
 }
 
 export interface ExecSession {
@@ -96,13 +109,16 @@ export class SupervisorClient {
 	}
 
 	async createContainer(bot: BotProfile): Promise<SupervisorContainer> {
+		const profile: BotContainerProfile = bot.containerProfile === "headless" ? "headless" : "desktop";
+		const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
+		const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
 		const response = await this.#request("/containers", {
 			method: "POST",
 			body: JSON.stringify({
 				id: bot.id,
-				image: process.env.OMP_BOT_IMAGE ?? "omp-bot-desktop:local",
-				cpus: Number(process.env.OMP_BOT_CPUS ?? 2),
-				memoryMb: Number(process.env.OMP_BOT_MEMORY_MB ?? 4096),
+				profile,
+				cpus: bot.containerCpus ?? defaultCpus,
+				memoryMb: bot.containerMemoryMb ?? defaultMem,
 			}),
 		});
 		return (await response.json()) as SupervisorContainer;
@@ -121,6 +137,32 @@ export class SupervisorClient {
 	async stopContainer(botId: string): Promise<SupervisorContainer> {
 		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/stop`, { method: "POST" });
 		return (await response.json()) as SupervisorContainer;
+	}
+
+	async restartContainer(botId: string): Promise<SupervisorContainer> {
+		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/restart`, { method: "POST" });
+		return (await response.json()) as SupervisorContainer;
+	}
+
+	async recreateContainer(bot: BotProfile, options?: { pull?: boolean }): Promise<SupervisorContainer> {
+		const profile: BotContainerProfile = bot.containerProfile === "headless" ? "headless" : "desktop";
+		const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
+		const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
+		const response = await this.#request(`/containers/${encodeURIComponent(bot.id)}/reset`, {
+			method: "POST",
+			body: JSON.stringify({
+				profile,
+				cpus: bot.containerCpus ?? defaultCpus,
+				memoryMb: bot.containerMemoryMb ?? defaultMem,
+				pull: options?.pull === true,
+			}),
+		});
+		return (await response.json()) as SupervisorContainer;
+	}
+
+	async getContainerStats(botId: string): Promise<BotContainerStats> {
+		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/stats`);
+		return (await response.json()) as BotContainerStats;
 	}
 
 	async deleteContainer(botId: string): Promise<void> {

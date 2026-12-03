@@ -2,9 +2,15 @@
 set -euo pipefail
 
 # omp Bot Host one-command installer (standalone or piped over SSH from omp GUI).
-# Emits structured marker lines on success:
+# Requires a Linux or macOS host (amd64 / arm64) with Docker Engine + Compose v2.
+#
+# Structured output markers:
+#   OMP_BOT_PREFLIGHT_JSON=<json>
 #   OMP_BOT_HOST_URL=<https://... or http://...>
 #   OMP_BOT_PAIRING_CODE=<6-char code>
+
+# Ensure common Docker / Homebrew / OrbStack paths exist under non-interactive SSH.
+export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/sbin:/sbin"
 
 INSTALL_DIR="${OMP_BOT_HOST_DIR:-$HOME/.omp-bot-host}"
 EXPOSURE_MODE="cloudflare-tunnel"
@@ -13,7 +19,9 @@ PUBLIC_URL=""
 BIND_ADDR="127.0.0.1:8080"
 CONTROL_IMAGE="${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}"
 DESKTOP_IMAGE="${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}"
+HEADLESS_IMAGE="${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}"
 SKIP_PULL="0"
+PREFLIGHT_ONLY="0"
 
 require_arg() {
   if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
@@ -59,8 +67,17 @@ while [ "$#" -gt 0 ]; do
       DESKTOP_IMAGE="$2"
       shift 2
       ;;
+    --headless-image)
+      require_arg "$@"
+      HEADLESS_IMAGE="$2"
+      shift 2
+      ;;
     --skip-pull)
       SKIP_PULL="1"
+      shift
+      ;;
+    --preflight-only)
+      PREFLIGHT_ONLY="1"
       shift
       ;;
     *)
@@ -78,28 +95,468 @@ case "$EXPOSURE_MODE" in
     ;;
 esac
 
-if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -n "$TUNNEL_TOKEN" ] && [ -z "$PUBLIC_URL" ]; then
-  echo "[omp-bot-host] Named Cloudflare Tunnel requires --public-url https://your-domain to auto-pair." >&2
-  exit 2
-fi
-
 # Expand leading ~/ when passed inside single quotes over SSH.
 case "$INSTALL_DIR" in
   "~") INSTALL_DIR="$HOME" ;;
   "~/"*) INSTALL_DIR="$HOME/${INSTALL_DIR#~/}" ;;
 esac
 
-echo "[phase:checking-docker] Checking Docker Engine and Compose plugin..."
-if ! command -v docker >/dev/null 2>&1; then
-  echo "[omp-bot-host] Docker is not installed. Install Docker Engine first: https://docs.docker.com/engine/install/" >&2
-  exit 1
+if [ "$EXPOSURE_MODE" = "direct" ] && [ "$BIND_ADDR" = "127.0.0.1:8080" ]; then
+  BIND_ADDR="0.0.0.0:8080"
 fi
-if ! docker info >/dev/null 2>&1; then
-  echo "[omp-bot-host] Docker daemon is not reachable by $(whoami). Start dockerd or add user to the docker group." >&2
-  exit 1
+
+json_escape() {
+  local s="${1:-}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  s="${s//$'\t'/ }"
+  printf '%s' "$s"
+}
+
+PREFLIGHT_CHECKS_JSON=""
+PREFLIGHT_FAILED="0"
+PREFLIGHT_FAIL_MESSAGES=()
+
+add_check() {
+  local id="$1"
+  local status="$2"
+  local title="$3"
+  local detail="$4"
+  local remediation="${5:-}"
+
+  if [ "$status" = "fail" ]; then
+    PREFLIGHT_FAILED="1"
+    if [ -n "$remediation" ]; then
+      PREFLIGHT_FAIL_MESSAGES+=("[$title] $detail — $remediation")
+    else
+      PREFLIGHT_FAIL_MESSAGES+=("[$title] $detail")
+    fi
+  fi
+
+  local item="{\"id\":\"$(json_escape "$id")\",\"status\":\"$(json_escape "$status")\",\"title\":\"$(json_escape "$title")\",\"detail\":\"$(json_escape "$detail")\""
+  if [ -n "$remediation" ]; then
+    item="${item},\"remediation\":\"$(json_escape "$remediation")\""
+  fi
+  item="${item}}"
+
+  if [ -z "$PREFLIGHT_CHECKS_JSON" ]; then
+    PREFLIGHT_CHECKS_JSON="$item"
+  else
+    PREFLIGHT_CHECKS_JSON="${PREFLIGHT_CHECKS_JSON},${item}"
+  fi
+}
+
+check_ghcr_manifest() {
+  local image="$1"
+  local stripped="${image#ghcr.io/}"
+  local repo="${stripped%%:*}"
+  repo="${repo%%@*}"
+  local tag="latest"
+  if [[ "$stripped" == *:* ]]; then
+    tag="${stripped##*:}"
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "no-curl"
+    return 0
+  fi
+
+  local token_resp=""
+  token_resp="$(curl -fsS --connect-timeout 6 --max-time 10 "https://ghcr.io/token?scope=repository:${repo}:pull" 2>/dev/null || true)"
+  if [ -z "$token_resp" ]; then
+    echo "unreachable"
+    return 0
+  fi
+
+  local token=""
+  token="$(printf '%s' "$token_resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [ -z "$token" ]; then
+    echo "unreachable"
+    return 0
+  fi
+
+  local code=""
+  code="$(curl -sS --connect-timeout 6 --max-time 10 -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${token}" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://ghcr.io/v2/${repo}/manifests/${tag}" 2>/dev/null || echo "000")"
+  echo "$code"
+}
+
+nearest_existing_dir() {
+  local target="$1"
+  while [ ! -e "$target" ] && [ "$target" != "/" ] && [ -n "$target" ]; do
+    target="$(dirname "$target")"
+  done
+  printf '%s' "${target:-/}"
+}
+
+SUMMARY_OS=""
+SUMMARY_ARCH=""
+SUMMARY_USER=""
+SUMMARY_DOCKER_VERSION=""
+SUMMARY_COMPOSE_VERSION=""
+SUMMARY_DISK_FREE_GB=""
+SUMMARY_MEM_GB=""
+SUMMARY_EXISTING_STACK="false"
+SUMMARY_TAILSCALE_IP=""
+
+run_preflight() {
+  echo "[phase:checking-docker] Running Docker environment preflight checks..."
+
+  # 1. OS & CPU Architecture (Docker-locked: Linux or macOS, amd64 or arm64)
+  local os_kernel
+  os_kernel="$(uname -s 2>/dev/null || echo unknown)"
+  local arch_raw
+  arch_raw="$(uname -m 2>/dev/null || echo unknown)"
+
+  local os_pretty="$os_kernel"
+  if [ "$os_kernel" = "Linux" ] && [ -r /etc/os-release ]; then
+    local pretty_line
+    pretty_line="$(grep -E '^PRETTY_NAME=' /etc/os-release | head -n 1 | cut -d= -f2- | tr -d '"' || true)"
+    if [ -n "$pretty_line" ]; then
+      os_pretty="$pretty_line"
+    fi
+  elif [ "$os_kernel" = "Darwin" ]; then
+    local mac_ver
+    mac_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+    if [ -n "$mac_ver" ]; then
+      os_pretty="macOS $mac_ver"
+    else
+      os_pretty="macOS"
+    fi
+  fi
+
+  local arch_norm=""
+  case "$arch_raw" in
+    x86_64|amd64) arch_norm="amd64" ;;
+    aarch64|arm64) arch_norm="arm64" ;;
+    *) arch_norm="" ;;
+  esac
+
+  SUMMARY_OS="$os_pretty"
+  SUMMARY_ARCH="${arch_norm:-$arch_raw}"
+
+  if [ "$os_kernel" != "Linux" ] && [ "$os_kernel" != "Darwin" ]; then
+    add_check "os" "fail" "Host OS & Architecture" \
+      "Unsupported operating system: ${os_kernel} (${arch_raw})." \
+      "Remote Bot Host requires a Linux or macOS host (amd64 / arm64) running Docker."
+  elif [ -z "$arch_norm" ]; then
+    add_check "os" "fail" "Host OS & Architecture" \
+      "Unsupported CPU architecture: ${arch_raw} on ${os_pretty}." \
+      "Prebuilt Bot Host Docker images support amd64 (x86_64) and arm64 (aarch64) only."
+  else
+    add_check "os" "pass" "Host OS & Architecture" "${os_pretty} (${arch_norm})"
+  fi
+
+  # 2. Docker Engine, Compose v2 & 3. Account Permissions
+  local current_user
+  current_user="$(whoami 2>/dev/null || id -un 2>/dev/null || echo unknown)"
+  local current_uid
+  current_uid="$(id -u 2>/dev/null || echo 1000)"
+  SUMMARY_USER="$current_user"
+
+  local install_parent
+  install_parent="$(nearest_existing_dir "$INSTALL_DIR")"
+  local dir_writable="0"
+  if [ -e "$INSTALL_DIR" ]; then
+    if [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; then
+      dir_writable="1"
+    fi
+  elif [ -w "$install_parent" ]; then
+    dir_writable="1"
+  fi
+
+  local has_nopass_sudo="0"
+  if [ "$current_uid" = "0" ] || sudo -n true >/dev/null 2>&1; then
+    has_nopass_sudo="1"
+  fi
+
+  local docker_ok="0"
+  local docker_perm_denied="0"
+  local docker_info_err=""
+
+  if ! command -v docker >/dev/null 2>&1; then
+    local install_hint="curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker ${current_user}"
+    if [ "$os_kernel" = "Darwin" ]; then
+      install_hint="Install OrbStack (https://orbstack.dev) or Docker Desktop on this Mac, then start it."
+    fi
+    add_check "docker" "fail" "Docker Engine & Compose v2" \
+      "Docker CLI is not installed on this host." \
+      "$install_hint"
+  else
+    if docker_info_err="$(docker info 2>&1 >/dev/null)"; then
+      local docker_ver compose_ver
+      docker_ver="$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+      SUMMARY_DOCKER_VERSION="$docker_ver"
+      if compose_ver="$(docker compose version --short 2>/dev/null)"; then
+        SUMMARY_COMPOSE_VERSION="$compose_ver"
+        docker_ok="1"
+        add_check "docker" "pass" "Docker Engine & Compose v2" \
+          "Docker ${docker_ver} · Compose v${compose_ver#v}"
+      else
+        add_check "docker" "fail" "Docker Engine & Compose v2" \
+          "Docker ${docker_ver} is running, but the Compose v2 plugin ('docker compose') is missing." \
+          "Install docker-compose-plugin (e.g. sudo apt-get install -y docker-compose-plugin)."
+      fi
+    else
+      if printf '%s' "$docker_info_err" | grep -qiE 'permission denied|connect: permission'; then
+        docker_perm_denied="1"
+        add_check "docker" "warn" "Docker Engine & Compose v2" \
+          "Docker CLI found, but daemon access was denied for user '${current_user}'." \
+          "Grant '${current_user}' access to the docker group (see Account Permissions below)."
+      else
+        local start_hint="sudo systemctl enable --now docker"
+        if [ "$os_kernel" = "Darwin" ]; then
+          start_hint="Start OrbStack or Docker Desktop on this Mac and wait for the engine to become ready."
+        fi
+        add_check "docker" "fail" "Docker Engine & Compose v2" \
+          "Docker daemon is not reachable (${docker_info_err%%$'\n'*})." \
+          "$start_hint"
+      fi
+    fi
+  fi
+
+  if [ "$dir_writable" != "1" ]; then
+    add_check "permissions" "fail" "Account & Directory Permissions" \
+      "User '${current_user}' cannot write to install path ${INSTALL_DIR}." \
+      "Fix directory ownership or pass a writable --dir path."
+  elif [ "$docker_perm_denied" = "1" ]; then
+    add_check "permissions" "fail" "Account & Directory Permissions" \
+      "User '${current_user}' lacks permission to access /var/run/docker.sock." \
+      "Run on server: sudo usermod -aG docker ${current_user} && newgrp docker (or reconnect SSH)."
+  elif [ "$docker_ok" = "1" ]; then
+    local perm_note="User '${current_user}' can manage Docker containers and write to ${INSTALL_DIR}"
+    if [ "$current_uid" = "0" ]; then
+      perm_note="${perm_note} (root)"
+    elif [ "$has_nopass_sudo" = "1" ]; then
+      perm_note="${perm_note} (docker group, sudo ready)"
+    else
+      perm_note="${perm_note} (docker group, no sudo needed)"
+    fi
+    add_check "permissions" "pass" "Account & Directory Permissions" "$perm_note"
+  else
+    add_check "permissions" "warn" "Account & Directory Permissions" \
+      "Install directory ${INSTALL_DIR} is writable by '${current_user}', pending Docker daemon availability."
+  fi
+
+  # 4. Disk Space & Memory
+  local disk_kb=""
+  disk_kb="$(df -Pk "$install_parent" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [ -d /var/lib/docker ] && [ -r /var/lib/docker ]; then
+    local docker_disk_kb=""
+    docker_disk_kb="$(df -Pk /var/lib/docker 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if [ -n "$docker_disk_kb" ] && [ -n "$disk_kb" ] && [ "$docker_disk_kb" -lt "$disk_kb" ]; then
+      disk_kb="$docker_disk_kb"
+    fi
+  fi
+
+  local mem_mb=""
+  if [ "$os_kernel" = "Linux" ] && [ -r /proc/meminfo ]; then
+    local mem_kb
+    mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+    if [ -n "$mem_kb" ]; then
+      mem_mb=$((mem_kb / 1024))
+    fi
+  elif [ "$os_kernel" = "Darwin" ]; then
+    local mem_bytes
+    mem_bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+    if [ -n "$mem_bytes" ]; then
+      mem_mb=$((mem_bytes / 1024 / 1024))
+    fi
+  fi
+
+  local disk_gb_str=""
+  local mem_gb_str=""
+  if [ -n "$disk_kb" ]; then
+    disk_gb_str="$(awk -v kb="$disk_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
+    SUMMARY_DISK_FREE_GB="$disk_gb_str"
+  fi
+  if [ -n "$mem_mb" ]; then
+    mem_gb_str="$(awk -v mb="$mem_mb" 'BEGIN {printf "%.1f", mb / 1024}')"
+    SUMMARY_MEM_GB="$mem_gb_str"
+  fi
+
+  local res_detail=""
+  if [ -n "$disk_gb_str" ] && [ -n "$mem_gb_str" ]; then
+    res_detail="${disk_gb_str} GB free disk · ${mem_gb_str} GB RAM"
+  elif [ -n "$disk_gb_str" ]; then
+    res_detail="${disk_gb_str} GB free disk"
+  else
+    res_detail="Could not determine disk/memory capacity"
+  fi
+
+  if [ -n "$disk_kb" ] && [ "$disk_kb" -lt 3145728 ]; then
+    add_check "resources" "fail" "Disk Space & Memory" \
+      "Only ${disk_gb_str} GB free disk space (at least 3 GB required for Bot Host + Desktop images)." \
+      "Free disk space or run 'docker system prune -af' before deploying."
+  elif [ -n "$disk_kb" ] && [ "$disk_kb" -lt 6291456 ]; then
+    add_check "resources" "warn" "Disk Space & Memory" \
+      "${res_detail} — disk space is tight (< 6 GB recommended for desktop containers)."
+  elif [ -n "$mem_mb" ] && [ "$mem_mb" -lt 2048 ]; then
+    add_check "resources" "warn" "Disk Space & Memory" \
+      "${res_detail} — under 2 GB RAM; desktop bots may run slowly or hit OOM."
+  else
+    add_check "resources" "pass" "Disk Space & Memory" "$res_detail"
+  fi
+
+  # 5. Port Availability & Existing Stack Detection
+  local port_num="${BIND_ADDR##*:}"
+  port_num="${port_num:-8080}"
+  local existing_omp="0"
+  if [ "$docker_ok" = "1" ]; then
+    local omp_containers=""
+    omp_containers="$(docker ps -a --filter 'name=omp-bot-host-host' --format '{{.Names}}' 2>/dev/null || true)"
+    if [ -n "$omp_containers" ]; then
+      existing_omp="1"
+      SUMMARY_EXISTING_STACK="true"
+    fi
+  fi
+
+  if [ "$existing_omp" = "1" ]; then
+    add_check "port" "pass" "Port & Existing Stack" \
+      "Existing omp Bot Host stack detected (port ${port_num}) — deploy will update in place and refresh pairing."
+  else
+    local port_in_use="0"
+    if command -v ss >/dev/null 2>&1; then
+      if ss -tlnH "sport = :${port_num}" 2>/dev/null | grep -q .; then
+        port_in_use="1"
+      fi
+    elif command -v lsof >/dev/null 2>&1; then
+      if lsof -nP -iTCP:"${port_num}" -sTCP:LISTEN >/dev/null 2>&1; then
+        port_in_use="1"
+      fi
+    elif command -v netstat >/dev/null 2>&1; then
+      if netstat -tln 2>/dev/null | grep -qE "[:.]${port_num}[[:space:]]"; then
+        port_in_use="1"
+      fi
+    fi
+
+    if [ "$port_in_use" = "1" ]; then
+      add_check "port" "fail" "Port & Existing Stack" \
+        "Port ${port_num} is already occupied by another process on this host." \
+        "Free port ${port_num} or pass --bind 0.0.0.0:<other-port>."
+    else
+      add_check "port" "pass" "Port & Existing Stack" "Port ${port_num} is available."
+    fi
+  fi
+
+  # 6. Network & Image Registry Reachability + Exposure Mode Validation
+  if command -v tailscale >/dev/null 2>&1; then
+    SUMMARY_TAILSCALE_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+  fi
+
+  if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -n "$TUNNEL_TOKEN" ] && [ -z "$PUBLIC_URL" ]; then
+    add_check "network" "fail" "Network & Image Registry" \
+      "Named Cloudflare Tunnel token was provided without a Public Host URL." \
+      "Fill in the Public Host URL (e.g. https://bots.example.com) in Advanced options, or clear the token to use Quick Tunnel."
+  elif [ "$SKIP_PULL" = "1" ]; then
+    add_check "network" "pass" "Network & Image Registry" "Image pull check skipped (--skip-pull)."
+  else
+    local ctrl_status="" desk_status="" net_issues=()
+    if [[ "$CONTROL_IMAGE" == ghcr.io/* ]]; then
+      ctrl_status="$(check_ghcr_manifest "$CONTROL_IMAGE")"
+    else
+      ctrl_status="custom"
+    fi
+    if [[ "$DESKTOP_IMAGE" == ghcr.io/* ]]; then
+      desk_status="$(check_ghcr_manifest "$DESKTOP_IMAGE")"
+    else
+      desk_status="custom"
+    fi
+
+    local ghcr_unreachable="0"
+    local ghcr_denied="0"
+    local ghcr_missing="0"
+    for st in "$ctrl_status" "$desk_status"; do
+      case "$st" in
+        unreachable|000) ghcr_unreachable="1" ;;
+        401|403) ghcr_denied="1" ;;
+        404) ghcr_missing="1" ;;
+      esac
+    done
+
+    local cf_unreachable="0"
+    if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && command -v curl >/dev/null 2>&1; then
+      if ! curl -fsS --connect-timeout 6 --max-time 10 -o /dev/null "https://www.cloudflare.com" 2>/dev/null; then
+        cf_unreachable="1"
+      fi
+    fi
+
+    if [ "$ghcr_unreachable" = "1" ]; then
+      add_check "network" "fail" "Network & Image Registry" \
+        "Remote host cannot reach ghcr.io to pull Bot Host images." \
+        "Verify outbound HTTPS/DNS or configure Docker HTTP/HTTPS proxy on the remote host."
+    elif [ "$ghcr_denied" = "1" ]; then
+      add_check "network" "fail" "Network & Image Registry" \
+        "Registry denied anonymous pull (control=${ctrl_status}, desktop=${desk_status})." \
+        "Make the GHCR packages public or run 'docker login ghcr.io' on the remote host."
+    elif [ "$ghcr_missing" = "1" ]; then
+      add_check "network" "fail" "Network & Image Registry" \
+        "Requested image tag was not found in GHCR (control=${ctrl_status}, desktop=${desk_status})." \
+        "Verify the image tags or publish the Bot Host images first."
+    elif [ "$cf_unreachable" = "1" ]; then
+      add_check "network" "fail" "Network & Image Registry" \
+        "GHCR is reachable, but outbound HTTPS to Cloudflare failed." \
+        "Switch exposure mode to IP / Tailscale Direct, or fix outbound HTTPS to Cloudflare."
+    else
+      local net_detail="GHCR images reachable"
+      if [ "$ctrl_status" = "no-curl" ]; then
+        net_detail="curl not installed on remote host — skipped pre-pull HTTP probe"
+      elif [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ]; then
+        net_detail="GHCR images & Cloudflare HTTPS reachable"
+      elif [ -n "$SUMMARY_TAILSCALE_IP" ]; then
+        net_detail="GHCR images reachable · Tailscale IP ${SUMMARY_TAILSCALE_IP}"
+      else
+        net_detail="GHCR images reachable · Direct mode ready"
+      fi
+      add_check "network" "pass" "Network & Image Registry" "$net_detail"
+    fi
+  fi
+
+  local ok_bool="true"
+  if [ "$PREFLIGHT_FAILED" = "1" ]; then
+    ok_bool="false"
+  fi
+
+  local summary_json="{"
+  summary_json="${summary_json}\"os\":\"$(json_escape "$SUMMARY_OS")\""
+  summary_json="${summary_json},\"arch\":\"$(json_escape "$SUMMARY_ARCH")\""
+  summary_json="${summary_json},\"username\":\"$(json_escape "$SUMMARY_USER")\""
+  if [ -n "$SUMMARY_DOCKER_VERSION" ]; then
+    summary_json="${summary_json},\"dockerVersion\":\"$(json_escape "$SUMMARY_DOCKER_VERSION")\""
+  fi
+  if [ -n "$SUMMARY_COMPOSE_VERSION" ]; then
+    summary_json="${summary_json},\"composeVersion\":\"$(json_escape "$SUMMARY_COMPOSE_VERSION")\""
+  fi
+  if [ -n "$SUMMARY_DISK_FREE_GB" ]; then
+    summary_json="${summary_json},\"diskFreeGb\":${SUMMARY_DISK_FREE_GB}"
+  fi
+  if [ -n "$SUMMARY_MEM_GB" ]; then
+    summary_json="${summary_json},\"memoryGb\":${SUMMARY_MEM_GB}"
+  fi
+  summary_json="${summary_json},\"existingStack\":${SUMMARY_EXISTING_STACK}"
+  if [ -n "$SUMMARY_TAILSCALE_IP" ]; then
+    summary_json="${summary_json},\"tailscaleIp\":\"$(json_escape "$SUMMARY_TAILSCALE_IP")\""
+  fi
+  summary_json="${summary_json}}"
+
+  echo "OMP_BOT_PREFLIGHT_JSON={\"ok\":${ok_bool},\"exposureMode\":\"$(json_escape "$EXPOSURE_MODE")\",\"summary\":${summary_json},\"checks\":[${PREFLIGHT_CHECKS_JSON}]}"
+}
+
+run_preflight
+
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+  exit 0
 fi
-if ! docker compose version >/dev/null 2>&1; then
-  echo "[omp-bot-host] Docker Compose v2 plugin is required ('docker compose')." >&2
+
+if [ "$PREFLIGHT_FAILED" = "1" ]; then
+  echo "[omp-bot-host] Preflight environment check failed:" >&2
+  for msg in "${PREFLIGHT_FAIL_MESSAGES[@]}"; do
+    echo "[omp-bot-host] $msg" >&2
+  done
   exit 1
 fi
 
@@ -120,53 +577,79 @@ if [ -z "$SUPERVISOR_TOKEN" ]; then
   fi
 fi
 
-if [ "$EXPOSURE_MODE" = "direct" ] && [ "$BIND_ADDR" = "127.0.0.1:8080" ]; then
-  BIND_ADDR="0.0.0.0:8080"
-fi
-
 cat > "$ENV_FILE" <<EOF
 SUPERVISOR_TOKEN=$SUPERVISOR_TOKEN
 OMP_BOT_CONTROL_IMAGE=$CONTROL_IMAGE
 OMP_BOT_DESKTOP_IMAGE=$DESKTOP_IMAGE
+OMP_BOT_HEADLESS_IMAGE=$HEADLESS_IMAGE
 OMP_BOT_BIND=$BIND_ADDR
 OMP_BOT_AUTH_FILE=${OMP_BOT_AUTH_FILE:-}
 CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
 EOF
 chmod 600 "$ENV_FILE"
 
-cat > "$INSTALL_DIR/compose.yml" <<'EOF'
+PROJECT_NAME="$(basename "$INSTALL_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9_-]//g')"
+NET_EXTERNAL="false"
+if docker network inspect omp-bot >/dev/null 2>&1; then
+  NET_OWNER="$(docker network inspect omp-bot --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
+  if [ "$NET_OWNER" != "$PROJECT_NAME" ]; then
+    NET_EXTERNAL="true"
+  fi
+fi
+
+VOL_EXTERNAL="false"
+if docker volume inspect omp-bot-host-data >/dev/null 2>&1; then
+  VOL_OWNER="$(docker volume inspect omp-bot-host-data --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
+  if [ "$VOL_OWNER" != "$PROJECT_NAME" ]; then
+    VOL_EXTERNAL="true"
+  fi
+fi
+
+NET_EXTERNAL_LINE=""
+if [ "$NET_EXTERNAL" = "true" ]; then
+  NET_EXTERNAL_LINE=$'\n    external: true'
+fi
+
+VOL_EXTERNAL_LINE=""
+if [ "$VOL_EXTERNAL" = "true" ]; then
+  VOL_EXTERNAL_LINE=$'\n    external: true'
+fi
+
+cat > "$INSTALL_DIR/compose.yml" <<EOF
 services:
   supervisor:
-    image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
+    image: \${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: supervisor
-      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
-      OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
-      OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
-      OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
-      OMP_BOT_AUTH_FILE: ${OMP_BOT_AUTH_FILE:-}
+      SUPERVISOR_TOKEN: \${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
+      OMP_BOT_IMAGE: \${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_HEADLESS_IMAGE: \${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}
+      OMP_BOT_CPUS: \${OMP_BOT_CPUS:-2}
+      OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
+      OMP_BOT_AUTH_FILE: \${OMP_BOT_AUTH_FILE:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
     networks: [omp-bot]
 
   host:
-    image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
+    image: \${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: host
       OMP_BOT_SUPERVISOR_URL: http://supervisor:7800
-      SUPERVISOR_TOKEN: ${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
+      SUPERVISOR_TOKEN: \${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
       OMP_BOT_DB: /data/bot-host.db
-      OMP_BOT_IMAGE: ${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
-      OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
-      OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
+      OMP_BOT_IMAGE: \${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}
+      OMP_BOT_HEADLESS_IMAGE: \${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}
+      OMP_BOT_CPUS: \${OMP_BOT_CPUS:-2}
+      OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080
     ports:
-      - "${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
+      - "\${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
     volumes:
       - bot-host-data:/data
     depends_on: [supervisor]
@@ -186,18 +669,18 @@ services:
     profiles: ["tunnel-named"]
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
-      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:-}
+      TUNNEL_TOKEN: \${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
     restart: unless-stopped
     networks: [omp-bot]
 
 networks:
   omp-bot:
-    name: omp-bot
+    name: omp-bot${NET_EXTERNAL_LINE}
 
 volumes:
   bot-host-data:
-    name: omp-bot-host-data
+    name: omp-bot-host-data${VOL_EXTERNAL_LINE}
 EOF
 
 cd "$INSTALL_DIR"
@@ -222,6 +705,7 @@ if [ "$SKIP_PULL" != "1" ]; then
     docker compose pull supervisor host
   fi
   docker pull "$DESKTOP_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $DESKTOP_IMAGE (will retry on first bot boot)."
+  docker pull "$HEADLESS_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $HEADLESS_IMAGE (will retry when creating a headless bot)."
 fi
 
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -263,10 +747,7 @@ if [ -z "$HOST_URL" ]; then
     fi
   else
     PORT_NUM="${BIND_ADDR##*:}"
-    HOST_IP=""
-    if command -v tailscale >/dev/null 2>&1; then
-      HOST_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-    fi
+    HOST_IP="$SUMMARY_TAILSCALE_IP"
     if [ -z "$HOST_IP" ]; then
       HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
     fi

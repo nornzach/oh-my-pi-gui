@@ -493,6 +493,7 @@ const api: OmpApi = {
 		dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
 		dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
 		dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),
+		preflightRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, request),
 		deployRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, request),
 		cancelRemoteDeploy: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
 		onEvent: callback => subscribe<BotEvent>(IPC_EVENTS.BOT_EVENT, callback),

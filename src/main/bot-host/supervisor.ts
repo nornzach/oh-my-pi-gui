@@ -1,5 +1,6 @@
+import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
-import type { BotActMode, BotComputerTakeover, BotFileEntry } from "./protocol";
+import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
 	isBotContainerName,
 	MAX_FILE_BODY_BYTES,
@@ -7,6 +8,7 @@ import {
 	readLimitedBody,
 	readLimitedJson,
 	type SupervisorContainer,
+	timingSafeTokenEqual,
 } from "./supervisor-client";
 
 interface ExecSocket {
@@ -21,9 +23,131 @@ interface ExecSocket {
 const CONTAINER_PREFIX = "omp-bot-";
 const NETWORK = "omp-bot";
 const COMMAND_TIMEOUT_SECS = "120";
+const DEFAULT_DOCKER_TIMEOUT_MS = 60_000;
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const ALLOWED_BOOLEANS = new Set(["true", "false"]);
+const ALLOWED_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
+
+const containerLocks = new Map<string, Promise<unknown>>();
+
+async function withContainerLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+	const previous = containerLocks.get(id) ?? Promise.resolve();
+	const next = previous.catch(() => undefined).then(fn);
+	containerLocks.set(id, next);
+	try {
+		return await next;
+	} finally {
+		if (containerLocks.get(id) === next) containerLocks.delete(id);
+	}
+}
+
+export function validateContainerFilePath(rawPath: string): string | null {
+	if (!rawPath || rawPath.includes("\0") || rawPath.includes("\\")) return null;
+	if (!rawPath.startsWith("/")) return null;
+	const segments = rawPath.split("/");
+	if (segments.includes("..")) return null;
+	const normalized = posixPath.normalize(rawPath);
+	if (normalized !== "/data" && !normalized.startsWith("/data/")) return null;
+	return normalized;
+}
+
+export function parseDockerMemoryMb(raw: string): number | null {
+	const match = /^([0-9]+(?:\.[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|kB|MB|GB|TB)$/i.exec(raw.trim());
+	if (!match) return null;
+	const value = Number(match[1]);
+	if (!Number.isFinite(value)) return null;
+	const unit = match[2]!.toLowerCase();
+	switch (unit) {
+		case "b":
+			return value / (1024 * 1024);
+		case "kib":
+			return value / 1024;
+		case "kb":
+			return value / 1000;
+		case "mib":
+			return value;
+		case "mb":
+			return (value * 1_000_000) / (1024 * 1024);
+		case "gib":
+			return value * 1024;
+		case "gb":
+			return (value * 1_000_000_000) / (1024 * 1024);
+		case "tib":
+			return value * 1024 * 1024;
+		case "tb":
+			return (value * 1_000_000_000_000) / (1024 * 1024);
+		default:
+			return null;
+	}
+}
+
+export function parseDockerStatsJson(
+	botId: string,
+	container: SupervisorContainer,
+	rawLine: string,
+): BotContainerStats {
+	const collectedAt = Date.now();
+	const uptimeSec =
+		container.state === "running" && container.startedAt
+			? Math.max(0, Math.floor((collectedAt - container.startedAt) / 1000))
+			: null;
+	const base: BotContainerStats = {
+		botId,
+		state: container.state,
+		profile: container.profile ?? "desktop",
+		image: container.image ?? null,
+		cpuPercent: null,
+		memoryUsageMb: null,
+		memoryLimitMb: container.memoryMb ?? null,
+		memoryPercent: null,
+		pids: null,
+		uptimeSec,
+		collectedAt,
+	};
+	if (!rawLine.trim()) return base;
+	try {
+		const parsed = JSON.parse(rawLine) as {
+			CPUPerc?: string;
+			MemUsage?: string;
+			MemPerc?: string;
+			PIDs?: string;
+		};
+		if (typeof parsed.CPUPerc === "string") {
+			const cpu = Number.parseFloat(parsed.CPUPerc.replace(/%$/, ""));
+			if (Number.isFinite(cpu)) base.cpuPercent = Math.round(cpu * 10) / 10;
+		}
+		if (typeof parsed.MemPerc === "string") {
+			const memPct = Number.parseFloat(parsed.MemPerc.replace(/%$/, ""));
+			if (Number.isFinite(memPct)) base.memoryPercent = Math.round(memPct * 10) / 10;
+		}
+		if (typeof parsed.MemUsage === "string") {
+			const [usagePart, limitPart] = parsed.MemUsage.split("/").map(part => part.trim());
+			const usageMb = usagePart ? parseDockerMemoryMb(usagePart) : null;
+			const limitMb = limitPart ? parseDockerMemoryMb(limitPart) : null;
+			if (usageMb !== null) base.memoryUsageMb = Math.round(usageMb * 10) / 10;
+			if (limitMb !== null) base.memoryLimitMb = Math.round(limitMb * 10) / 10;
+		}
+		if (typeof parsed.PIDs === "string") {
+			const pids = Number.parseInt(parsed.PIDs, 10);
+			if (Number.isFinite(pids)) base.pids = pids;
+		}
+	} catch {
+		// fall back to inspect-derived baseline
+	}
+	return base;
+}
+
+function resolveTrustedImage(profile: BotContainerProfile, requestedImage?: unknown): string {
+	const desktopImage = process.env.OMP_BOT_IMAGE?.trim() || "ghcr.io/nornzach/omp-bot-desktop:latest";
+	const headlessImage = process.env.OMP_BOT_HEADLESS_IMAGE?.trim() || "ghcr.io/nornzach/omp-bot-headless:latest";
+	const defaultForProfile = profile === "headless" ? headlessImage : desktopImage;
+	if (typeof requestedImage === "string" && requestedImage.trim()) {
+		const clean = requestedImage.trim();
+		if (clean === desktopImage || clean === headlessImage) return clean;
+	}
+	return defaultForProfile;
+}
 
 function validateExecCapabilityParams(params: URLSearchParams): Response | null {
 	const actMode = params.get("actMode");
@@ -49,49 +173,98 @@ function containerName(id: string): string {
 	return `${CONTAINER_PREFIX}${id}`;
 }
 
-async function docker(args: string[], stdin?: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+async function docker(
+	args: string[],
+	stdin?: string,
+	timeoutMs = DEFAULT_DOCKER_TIMEOUT_MS,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 	const child = Bun.spawn(["docker", ...args], {
 		stdin: stdin === undefined ? "ignore" : "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	let timedOut = false;
+	const timer =
+		timeoutMs > 0
+			? setTimeout(() => {
+					timedOut = true;
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// ignore already exited child
+					}
+				}, timeoutMs)
+			: null;
 	if (stdin !== undefined && child.stdin && typeof child.stdin !== "number" && "write" in child.stdin) {
 		child.stdin.write(stdin);
 		child.stdin.end();
 	}
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { stdout, stderr, exitCode };
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (timedOut) {
+			return { stdout, stderr: stderr || `Docker command timed out after ${timeoutMs}ms.`, exitCode: 124 };
+		}
+		return { stdout, stderr, exitCode };
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 async function dockerBytes(
 	args: string[],
 	stdin?: Uint8Array,
+	timeoutMs = DEFAULT_DOCKER_TIMEOUT_MS,
 ): Promise<{ stdout: Uint8Array; stderr: string; exitCode: number }> {
 	const child = Bun.spawn(["docker", ...args], {
 		stdin: stdin === undefined ? "ignore" : "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	let timedOut = false;
+	const timer =
+		timeoutMs > 0
+			? setTimeout(() => {
+					timedOut = true;
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// ignore
+					}
+				}, timeoutMs)
+			: null;
 	if (stdin !== undefined && child.stdin && typeof child.stdin !== "number" && "write" in child.stdin) {
 		child.stdin.write(stdin);
 		child.stdin.end();
 	}
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).arrayBuffer(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { stdout: new Uint8Array(stdout), stderr, exitCode };
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).arrayBuffer(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (timedOut) {
+			return {
+				stdout: new Uint8Array(stdout),
+				stderr: stderr || `Docker command timed out after ${timeoutMs}ms.`,
+				exitCode: 124,
+			};
+		}
+		return { stdout: new Uint8Array(stdout), stderr, exitCode };
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 interface DockerInspect {
 	Id: string;
 	Name: string;
-	State: { Status: string };
+	State: { Status: string; StartedAt?: string };
+	Config?: { Image?: string; Labels?: Record<string, string> };
+	HostConfig?: { NanoCpus?: number; Memory?: number };
 	NetworkSettings: { Networks: Record<string, { IPAddress: string }> };
 }
 
@@ -111,7 +284,7 @@ async function inspectContainerByName(name: string): Promise<
 		container: SupervisorContainer;
 	}
 > {
-	const result = await docker(["inspect", name]);
+	const result = await docker(["inspect", name], undefined, 15_000);
 	if (result.exitCode !== 0) {
 		return { exists: false, attached: false, container: { id: "", name, state: "missing", ip: null } };
 	}
@@ -123,6 +296,18 @@ async function inspectContainerByName(name: string): Promise<
 	const state =
 		container.State.Status === "running" ? "running" : container.State.Status === "exited" ? "stopped" : "error";
 	const attached = Object.hasOwn(container.NetworkSettings.Networks, NETWORK);
+	const labelProfile = container.Config?.Labels?.["omp.bot.profile"];
+	const image = container.Config?.Image ?? null;
+	const profile: BotContainerProfile =
+		labelProfile === "headless" || (labelProfile !== "desktop" && image?.includes("headless"))
+			? "headless"
+			: "desktop";
+	const nanoCpus = container.HostConfig?.NanoCpus;
+	const cpus = typeof nanoCpus === "number" && nanoCpus > 0 ? Math.round((nanoCpus / 1e9) * 10) / 10 : null;
+	const memBytes = container.HostConfig?.Memory;
+	const memoryMb = typeof memBytes === "number" && memBytes > 0 ? Math.round(memBytes / (1024 * 1024)) : null;
+	const parsedStart = container.State.StartedAt ? Date.parse(container.State.StartedAt) : Number.NaN;
+	const startedAt = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : null;
 	return {
 		exists: true,
 		attached,
@@ -131,6 +316,11 @@ async function inspectContainerByName(name: string): Promise<
 			name: container.Name.replace(/^\//, ""),
 			state,
 			ip: container.NetworkSettings.Networks[NETWORK]?.IPAddress ?? null,
+			profile,
+			image,
+			cpus,
+			memoryMb,
+			startedAt,
 		},
 	};
 }
@@ -155,26 +345,32 @@ async function validateExecContainer(
 	return null;
 }
 
-const SAFE_IMAGE_REF = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?(?:@sha256:[a-f0-9]{64})?$/i;
-
 async function createContainer(
 	id: string,
-	options?: { image?: unknown; cpus?: unknown; memoryMb?: unknown },
+	options?: { profile?: unknown; image?: unknown; cpus?: unknown; memoryMb?: unknown; pull?: unknown },
 ): Promise<SupervisorContainer> {
 	if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Invalid bot id.");
 	const existing = await inspectContainer(id);
 	if (existing.state !== "missing") return existing;
 	const name = containerName(id);
 	const volume = `${name}-data`;
-	const requestedImage =
-		typeof options?.image === "string" && SAFE_IMAGE_REF.test(options.image.trim())
-			? options.image.trim()
-			: undefined;
-	const image = requestedImage ?? process.env.OMP_BOT_IMAGE?.trim() ?? "omp-bot-desktop:local";
-	const rawCpus = Number(options?.cpus ?? process.env.OMP_BOT_CPUS ?? 2);
-	const cpus = String(Number.isFinite(rawCpus) && rawCpus > 0 && rawCpus <= 64 ? rawCpus : 2);
-	const rawMem = Number(options?.memoryMb ?? process.env.OMP_BOT_MEMORY_MB ?? 4096);
-	const memory = `${Number.isFinite(rawMem) && rawMem >= 512 && rawMem <= 131_072 ? Math.round(rawMem) : 4096}m`;
+	const profile: BotContainerProfile =
+		typeof options?.profile === "string" && ALLOWED_PROFILES.has(options.profile as BotContainerProfile)
+			? (options.profile as BotContainerProfile)
+			: "desktop";
+	const image = resolveTrustedImage(profile, options?.image);
+	if (options?.pull === true) {
+		const pulled = await docker(["pull", image], undefined, 300_000);
+		if (pulled.exitCode !== 0) {
+			throw new Error(pulled.stderr.trim() || `Could not pull image ${image}.`);
+		}
+	}
+	const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
+	const rawCpus = Number(options?.cpus ?? defaultCpus);
+	const cpus = String(Number.isFinite(rawCpus) && rawCpus >= 0.5 && rawCpus <= 16 ? rawCpus : defaultCpus);
+	const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
+	const rawMem = Number(options?.memoryMb ?? defaultMem);
+	const memory = `${Number.isFinite(rawMem) && rawMem >= 256 && rawMem <= 32_768 ? Math.round(rawMem) : defaultMem}m`;
 	const authFile = process.env.OMP_BOT_AUTH_FILE?.trim();
 	await docker(["volume", "create", volume]);
 	const runArgs = [
@@ -186,6 +382,10 @@ async function createContainer(
 		NETWORK,
 		"--restart",
 		"unless-stopped",
+		"--label",
+		"omp.bot.managed=true",
+		"--label",
+		`omp.bot.profile=${profile}`,
 		"--cpus",
 		cpus,
 		"--memory",
@@ -198,8 +398,7 @@ async function createContainer(
 		"private",
 		"--cgroupns",
 		"private",
-		"--shm-size",
-		"512m",
+		...(profile === "desktop" ? ["--shm-size", "512m"] : []),
 		"--cap-drop",
 		"ALL",
 		"--security-opt",
@@ -214,9 +413,23 @@ async function createContainer(
 		...(authFile ? ["-v", `${authFile}:/data/.omp/agent/auth.json:ro`] : []),
 		image,
 	];
-	const created = await docker(runArgs);
+	const created = await docker(runArgs, undefined, 120_000);
 	if (created.exitCode !== 0) throw new Error(created.stderr.trim() || "Could not create bot container.");
 	return await inspectContainer(id);
+}
+
+async function getContainerStats(id: string): Promise<BotContainerStats> {
+	const container = await inspectContainer(id);
+	if (container.state !== "running") {
+		return parseDockerStatsJson(id, container, "");
+	}
+	const result = await docker(
+		["stats", "--no-stream", "--format", "{{json .}}", containerName(id)],
+		undefined,
+		15_000,
+	);
+	const firstLine = result.exitCode === 0 ? (result.stdout.split("\n").find(line => line.trim()) ?? "") : "";
+	return parseDockerStatsJson(id, container, firstLine);
 }
 
 async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
@@ -248,7 +461,10 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 				const url = new URL(request.url);
 				if (url.pathname === "/health") return Response.json({ ok: true });
 				if (!token) return Response.json({ error: "Supervisor token is not configured." }, { status: 503 });
-				if (request.headers.get("authorization") !== `Bearer ${token}` && url.searchParams.get("token") !== token) {
+				const authHeader = request.headers.get("authorization") ?? "";
+				const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+				const queryToken = url.searchParams.get("token") ?? "";
+				if (!timingSafeTokenEqual(bearerToken, token) && !timingSafeTokenEqual(queryToken, token)) {
 					return Response.json({ error: "Unauthorized." }, { status: 401 });
 				}
 				if (url.pathname === "/exec") {
@@ -272,54 +488,97 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 				if (url.pathname === "/containers" && request.method === "POST") {
 					const body = await readLimitedJson<{
 						id?: unknown;
+						profile?: unknown;
 						image?: unknown;
 						cpus?: unknown;
 						memoryMb?: unknown;
+						pull?: unknown;
 					}>(request);
 					if (typeof body.id !== "string") return Response.json({ error: "id is required" }, { status: 400 });
 					return Response.json(
-						await createContainer(body.id, {
-							image: body.image,
-							cpus: body.cpus,
-							memoryMb: body.memoryMb,
-						}),
+						await withContainerLock(body.id, () =>
+							createContainer(body.id as string, {
+								profile: body.profile,
+								image: body.image,
+								cpus: body.cpus,
+								memoryMb: body.memoryMb,
+								pull: body.pull,
+							}),
+						),
 					);
 				}
-				const match = /^\/containers\/([0-9a-f-]{36})(?:\/(start|stop|reset|exec|command|file|files))?$/.exec(
-					url.pathname,
-				);
+				const match =
+					/^\/containers\/([0-9a-f-]{36})(?:\/(start|stop|restart|reset|stats|exec|command|file|files))?$/.exec(
+						url.pathname,
+					);
 				if (match) {
 					const id = match[1]!;
 					const action = match[2];
 					if (!action) {
 						if (request.method === "GET") return Response.json(await inspectContainer(id));
 						if (request.method === "DELETE") {
-							await docker(["rm", "-f", containerName(id)]);
-							await (
-								dependencies.deleteVolume ??
-								(async name => {
-									await docker(["volume", "rm", name]);
-								})
-							)(`${containerName(id)}-data`);
+							await withContainerLock(id, async () => {
+								await docker(["rm", "-f", containerName(id)], undefined, 30_000);
+								await (
+									dependencies.deleteVolume ??
+									(async name => {
+										await docker(["volume", "rm", name], undefined, 30_000);
+									})
+								)(`${containerName(id)}-data`);
+							});
 							return Response.json({ ok: true });
 						}
 					}
-					if (action === "start") {
-						const current = await inspectContainer(id);
-						if (current.state === "missing") return Response.json(await createContainer(id));
-						await docker(["start", containerName(id)]);
-						return Response.json(await inspectContainer(id));
+					if (action === "stats" && request.method === "GET") {
+						return Response.json(await getContainerStats(id));
 					}
-					if (action === "stop") {
-						await docker(["stop", containerName(id)]);
-						return Response.json(await inspectContainer(id));
+					if (action === "start" && request.method === "POST") {
+						return Response.json(
+							await withContainerLock(id, async () => {
+								const current = await inspectContainer(id);
+								if (current.state === "missing") return await createContainer(id);
+								await docker(["start", containerName(id)], undefined, 30_000);
+								return await inspectContainer(id);
+							}),
+						);
 					}
-					if (action === "reset") {
-						await docker(["rm", "-f", containerName(id)]);
-						return Response.json(await createContainer(id));
+					if (action === "stop" && request.method === "POST") {
+						return Response.json(
+							await withContainerLock(id, async () => {
+								await docker(["stop", "-t", "10", containerName(id)], undefined, 30_000);
+								return await inspectContainer(id);
+							}),
+						);
+					}
+					if (action === "restart" && request.method === "POST") {
+						return Response.json(
+							await withContainerLock(id, async () => {
+								const current = await inspectContainer(id);
+								if (current.state === "missing") return await createContainer(id);
+								await docker(["restart", "-t", "10", containerName(id)], undefined, 45_000);
+								return await inspectContainer(id);
+							}),
+						);
+					}
+					if (action === "reset" && request.method === "POST") {
+						const body = await readLimitedJson<{
+							profile?: unknown;
+							image?: unknown;
+							cpus?: unknown;
+							memoryMb?: unknown;
+							pull?: unknown;
+						}>(request).catch(() => ({}));
+						return Response.json(
+							await withContainerLock(id, async () => {
+								await docker(["rm", "-f", containerName(id)], undefined, 30_000);
+								return await createContainer(id, body);
+							}),
+						);
 					}
 					if (action === "files" && request.method === "GET") {
-						const targetPath = url.searchParams.get("path") || "/data/workspace";
+						const rawTarget = url.searchParams.get("path") || "/data/workspace";
+						const targetPath = validateContainerFilePath(rawTarget);
+						if (!targetPath) return Response.json({ error: "Invalid container path." }, { status: 400 });
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
@@ -351,13 +610,15 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						return Response.json({ entries });
 					}
 					if (action === "file") {
-						const path = url.searchParams.get("path");
-						if (!path) return Response.json({ error: "path is required" }, { status: 400 });
+						const rawPath = url.searchParams.get("path");
+						if (!rawPath) return Response.json({ error: "path is required" }, { status: 400 });
+						const safePath = validateContainerFilePath(rawPath);
+						if (!safePath) return Response.json({ error: "Invalid container path." }, { status: 400 });
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
 						if (request.method === "GET") {
-							const result = await dockerBytes(["exec", container, "cat", "--", path]);
+							const result = await dockerBytes(["exec", container, "cat", "--", safePath]);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 							return new Response(new Blob([Uint8Array.from(result.stdout)]), {
 								headers: { "content-type": "application/octet-stream" },
@@ -366,7 +627,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (request.method === "POST") {
 							const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
 							const result = await dockerBytes(
-								["exec", "-i", container, "sh", "-c", 'cat > "$1"', "sh", path],
+								["exec", "-i", container, "sh", "-c", 'cat > "$1"', "sh", safePath],
 								body,
 							);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
