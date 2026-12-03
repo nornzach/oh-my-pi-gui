@@ -277,8 +277,21 @@ export function InputArea() {
 	const composerToolbarRef = useRef<HTMLDivElement>(null);
 	const [compactRunSettings, setCompactRunSettings] = useState(false);
 	const approvalMode = useSettingsStore(s => s.approvalMode);
+	const approvalModeOverridden = useSettingsStore(s => s.approvalModeOverridden);
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
-	const runSettingsActive = fastModeActive || planModeEnabled || approvalMode !== "yolo";
+	const prewalkArmed = useSessionStore(s => s.prewalkArmed);
+	const loopActive = useSessionStore(s => s.loopMode?.enabled === true);
+	const vibeModeEnabled = useSessionStore(s => s.vibeModeEnabled);
+	const goalActive = useSessionStore(s => s.goalState?.status === "active" || !!s.goal);
+	const runSettingsActive =
+		fastModeActive ||
+		planModeEnabled ||
+		prewalkArmed ||
+		loopActive ||
+		vibeModeEnabled ||
+		goalActive ||
+		approvalModeOverridden ||
+		approvalMode !== "yolo";
 
 	useLayoutEffect(() => {
 		const toolbar = composerToolbarRef.current;

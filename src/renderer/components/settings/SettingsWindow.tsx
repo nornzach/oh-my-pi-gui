@@ -881,6 +881,7 @@ export function SettingsWindow() {
 			target.animate?.([{ backgroundColor: "var(--omp-selected-bg)" }, { backgroundColor: "transparent" }], {
 				duration: 1600,
 			});
+			setFocusedSetting(null);
 		}
 	}, [tab, query, open, focusedSetting]);
 
@@ -2053,6 +2054,9 @@ export function SettingsWindow() {
 													{t("common.retry")}
 												</Button>
 											</div>
+										)}
+										{tab === "model" && !(loadState === "ready" && sidecarReady && schema) && (
+											<DefaultModelSetting />
 										)}
 										{loadState === "ready" &&
 											sidecarReady &&

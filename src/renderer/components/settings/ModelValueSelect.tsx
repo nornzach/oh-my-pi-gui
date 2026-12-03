@@ -83,6 +83,10 @@ export interface ModelValueSelectProps {
 	placeholder?: string;
 	/** `field` sizes the trigger like the shared `Input`, for use inside a form. */
 	size?: "compact" | "field";
+	/** Optional pre-resolved candidate pool (e.g. from `get_model_roles`). */
+	candidates?: ReadonlyArray<{ provider: string; id: string }>;
+	/** When false, suppresses arbitrary free-text commits outside the candidate pool. */
+	allowCustom?: boolean;
 }
 
 const TRIGGER_CLASS = {
@@ -98,6 +102,8 @@ export function ModelValueSelect({
 	onCommit,
 	placeholder,
 	size = "compact",
+	candidates,
+	allowCustom = true,
 }: ModelValueSelectProps) {
 	const t = useT();
 	const refreshAvailableModels = useModelStore(state => state.refreshAvailableModels);
@@ -115,6 +121,20 @@ export function ModelValueSelect({
 
 	const fetchOptions = useCallback(() => {
 		const requestId = ++requestIdRef.current;
+		if (kind === "model" && candidates && candidates.length > 0) {
+			const seen = new Set<string>();
+			const resolved: SelectOption[] = [];
+			for (const model of candidates) {
+				const id = `${model.provider}/${model.id}`;
+				if (seen.has(id)) continue;
+				seen.add(id);
+				resolved.push({ value: id, detail: model.provider });
+			}
+			setOptions(resolved);
+			setFetchState("ready");
+			setFetchError(null);
+			return Promise.resolve();
+		}
 		setFetchState("loading");
 		setFetchError(null);
 		const load = kind === "model" ? modelOptions(refreshAvailableModels) : providerOptions(refreshProviders);
@@ -129,7 +149,7 @@ export function ModelValueSelect({
 				setFetchError(describeError(cause));
 				setFetchState("error");
 			});
-	}, [kind, refreshAvailableModels, refreshProviders]);
+	}, [kind, candidates, refreshAvailableModels, refreshProviders]);
 
 	// Fetch on every open. A provider/model edit can happen while this settings
 	// row remains mounted, so retaining a previous "ready" result is stale.
@@ -323,27 +343,23 @@ export function ModelValueSelect({
 											: t("modelValue.noMatch", { noun, query: trimmedQuery })}
 									</div>
 								)}
-								{queryIsCustom && (
+								{allowCustom && queryIsCustom && (
 									<button className={ROW_CLASS} onClick={() => choose(trimmedQuery)} type="button">
 										<span className="min-w-0 flex-1 truncate text-omp-xs text-(--omp-text)">
 											{t("modelValue.useCustom", { query: trimmedQuery })}
 										</span>
 									</button>
 								)}
-								{value !== "" && (
-									<button
-										className={`${ROW_CLASS} mt-0.5 border-t border-(--omp-border-muted) rounded-t-none`}
-										onClick={() => choose("")}
-										type="button"
-									>
-										<span className="min-w-0 flex-1 text-omp-xs text-(--omp-dim)">
-											{t("modelValue.clear")}
-										</span>
-									</button>
-								)}
 							</>
 						)}
 					</div>
+					{value !== "" && (
+						<div className="border-t border-(--omp-border-muted) p-1">
+							<button className={ROW_CLASS} onClick={() => choose("")} type="button">
+								<span className="min-w-0 flex-1 text-omp-xs text-(--omp-dim)">{t("modelValue.clear")}</span>
+							</button>
+						</div>
+					)}
 				</div>
 			)}
 		</div>

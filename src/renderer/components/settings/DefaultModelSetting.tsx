@@ -1,12 +1,13 @@
 /**
  * Default model selector embedded at the top of Settings → Model so users can
- * configure `modelRoles.default` directly in Settings without editing config.yml,
- * with a quick jump to the full Model Roles window for specialized roles.
+ * configure `modelRoles.default` (including its optional `:thinkingLevel` suffix)
+ * directly in Settings without editing config.yml, with a quick jump to the full
+ * Model Roles window for specialized roles.
  */
 
 import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { ModelRoleEntry, ModelRolesResult } from "../../../shared/rpc-types";
+import type { ModelRoleEntry, ModelRolesResult, ThinkingLevel } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -16,9 +17,15 @@ import { useUiStore } from "../../stores/ui";
 import { Section } from "./editors/Section";
 import { ModelValueSelect } from "./ModelValueSelect";
 
+type ThinkingSelector = ThinkingLevel | "auto";
+
+function candidateKey(model: { provider: string; id: string }): string {
+	return `${model.provider}/${model.id}`;
+}
+
 function defaultRoleModelValue(role: ModelRoleEntry | undefined): string {
 	if (!role) return "";
-	if (role.selected) return `${role.selected.provider}/${role.selected.id}`;
+	if (role.selected) return candidateKey(role.selected);
 	return role.model ?? "";
 }
 
@@ -48,23 +55,49 @@ export function DefaultModelSetting() {
 		return window.omp.events.onConfigUpdate(() => void load());
 	}, [sidecarReady, load]);
 
-	const commit = useCallback(
+	const candidates = defaultRole?.candidates ?? [];
+	const currentValue = defaultRoleModelValue(defaultRole);
+	const currentCandidate = candidates.find(model => candidateKey(model) === currentValue);
+	const savedLevel: ThinkingSelector = defaultRole?.selected?.thinkingLevel ?? "inherit";
+	const levelOptions = currentCandidate?.thinkingLevels ?? [];
+
+	const commitModel = useCallback(
 		async (next: string) => {
 			const trimmed = next.trim();
 			const target = trimmed.length > 0 ? trimmed : null;
+			const nextCandidate = target ? candidates.find(model => candidateKey(model) === target) : undefined;
+			let thinkingToSend: ThinkingSelector | undefined;
+			let droppedLevel: ThinkingSelector | undefined;
+			if (target && savedLevel !== "inherit") {
+				if (nextCandidate?.thinkingLevels?.includes(savedLevel)) {
+					thinkingToSend = savedLevel;
+				} else if (nextCandidate) {
+					droppedLevel = savedLevel;
+				}
+			}
 			setBusy(true);
 			try {
-				const res = await rpc.setModelRole("default", target);
+				const res = await rpc.setModelRole("default", target, thinkingToSend);
 				if (!res.success) {
 					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 					return;
 				}
+				const displayTarget = target && thinkingToSend ? `${target}:${thinkingToSend}` : target;
 				toast({
 					variant: "success",
-					message: target
-						? t("modelRoles.set", { role: "default", model: target })
+					message: displayTarget
+						? t("modelRoles.set", { role: "default", model: displayTarget })
 						: t("modelRoles.cleared", { role: "default" }),
 				});
+				if (droppedLevel && target) {
+					toast({
+						variant: "warning",
+						message: t("modelRoles.levelDropped", {
+							model: target,
+							level: t(`input.thinking.name.${droppedLevel}`),
+						}),
+					});
+				}
 				await load();
 			} catch (cause) {
 				toast({ variant: "error", title: t("modelRoles.failed"), message: describeError(cause) });
@@ -72,10 +105,30 @@ export function DefaultModelSetting() {
 				setBusy(false);
 			}
 		},
-		[rpc, t, load],
+		[rpc, t, load, candidates, savedLevel],
 	);
 
-	const currentValue = defaultRoleModelValue(defaultRole);
+	const commitThinking = useCallback(
+		async (level: ThinkingSelector) => {
+			if (!currentValue) return;
+			setBusy(true);
+			try {
+				const res = await rpc.setModelRole("default", currentValue, level);
+				if (!res.success) {
+					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
+					return;
+				}
+				const displayTarget = level === "inherit" ? currentValue : `${currentValue}:${level}`;
+				toast({ variant: "success", message: t("modelRoles.set", { role: "default", model: displayTarget }) });
+				await load();
+			} catch (cause) {
+				toast({ variant: "error", title: t("modelRoles.failed"), message: describeError(cause) });
+			} finally {
+				setBusy(false);
+			}
+		},
+		[rpc, t, load, currentValue],
+	);
 
 	return (
 		<Section title={t("settings.defaultModel.section")}>
@@ -92,11 +145,34 @@ export function DefaultModelSetting() {
 						<ModelValueSelect
 							kind="model"
 							value={currentValue}
+							candidates={candidates.length > 0 ? candidates : undefined}
+							allowCustom={candidates.length === 0}
 							disabled={!sidecarReady || busy}
 							placeholder={t("modelRoles.default")}
-							onCommit={value => void commit(value)}
+							onCommit={value => void commitModel(value)}
 						/>
 					</div>
+					{currentValue && (levelOptions.length > 0 || savedLevel !== "inherit") && (
+						<select
+							aria-label={t("modelRoles.thinking", { role: "default" })}
+							value={savedLevel}
+							disabled={!sidecarReady || busy}
+							onChange={event => void commitThinking(event.target.value as ThinkingSelector)}
+							className="rounded-lg border border-(--omp-input-border) bg-(--omp-input-bg) px-2 py-1.5 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:opacity-50"
+						>
+							<option value="inherit">{t("modelRoles.thinking.inherit")}</option>
+							{levelOptions.map(level => (
+								<option key={level} value={level}>
+									{t(`input.thinking.name.${level}`)}
+								</option>
+							))}
+							{savedLevel !== "inherit" && !levelOptions.includes(savedLevel) && (
+								<option value={savedLevel}>
+									{t("modelRoles.thinking.saved", { level: t(`input.thinking.name.${savedLevel}`) })}
+								</option>
+							)}
+						</select>
+					)}
 					<button
 						type="button"
 						onClick={openModelRoles}

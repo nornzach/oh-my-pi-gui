@@ -40,6 +40,7 @@ function historyText(config: ChatConfig, t: (key: string, params?: Record<string
 export function ChatContextBar() {
 	const t = useT();
 	const ready = useSessionStore(state => state.status) === "ready";
+	const sessionId = useSessionStore(state => state.sessionId);
 	const contextWindow = useModelStore(state => state.model?.contextWindow ?? 0);
 	const openSettings = useUiStore(state => state.openSettings);
 	const { config, saving, write } = useChatConfig();
@@ -51,6 +52,13 @@ export function ChatContextBar() {
 	const popoverRef = useRef<HTMLDivElement>(null);
 	/** The system prompt being edited; `null` shows the saved one. Survives closing the popover. */
 	const [draft, setDraft] = useState<string | null>(null);
+
+	// Never carry an unsaved system-prompt draft across different chat sessions.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sessionId change is the trigger
+	useEffect(() => {
+		setDraft(null);
+		setOpen(false);
+	}, [sessionId]);
 
 	useLayoutEffect(() => {
 		if (!open || !triggerRef.current) return;

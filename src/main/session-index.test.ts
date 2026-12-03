@@ -520,4 +520,80 @@ describe("SessionIndex conversation activity ordering (Issue #94)", () => {
 		expect(sessions.find(s => s.id === "fork-session")?.status).toBe("complete");
 		expect(sessions.find(s => s.id === "empty-fork")?.modified).toBe(emptyForkHeaderTime);
 	});
+
+	it("preserves status across label/model_change/message-eval bookkeeping, backdates abort recovery, and keeps parent subagent ownership", async () => {
+		const { index, dir } = await makeIndex();
+		const oldMsgTime = "2026-01-01T10:00:00.000Z";
+		const openNowTime = "2026-01-05T18:00:00.000Z";
+
+		const parentFile = await writeTimedSession(dir, "completed-parent", [
+			{ type: "message", timestamp: oldMsgTime, message: { role: "assistant", content: "finished" } },
+			{ type: "label", timestamp: openNowTime, label: "branch-point" },
+			{ type: "model_change", timestamp: openNowTime, model: "openai/gpt-5.4" },
+			{
+				type: "message",
+				timestamp: openNowTime,
+				message: { role: "custom", customType: "eval-state-context", content: "post-compaction snapshot" },
+			},
+		]);
+		const interruptedFile = await writeTimedSession(dir, "interrupted-session", [
+			{
+				type: "message",
+				timestamp: openNowTime,
+				message: {
+					role: "assistant",
+					stopReason: "aborted",
+					timestamp: Date.parse(oldMsgTime),
+					content: [],
+				},
+			},
+		]);
+		const forkFile = path.join(path.dirname(parentFile), "newer-fork.jsonl");
+		await fs.writeFile(
+			forkFile,
+			`${[
+				JSON.stringify({ type: "title", title: "Newer fork" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "newer-fork",
+					timestamp: "2026-01-03T10:00:00.000Z",
+					cwd: dir,
+					parentSession: parentFile,
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-01-03T10:05:00.000Z",
+					message: { role: "user", content: "x" },
+				}),
+			].join("\n")}\n`,
+		);
+		const transcript = (session: string) => path.join(session.slice(0, -".jsonl".length), "agent.jsonl");
+		const subBody = `${[
+			JSON.stringify({ type: "title", title: "Subagent" }),
+			JSON.stringify({ type: "session", version: 3, id: "shared-sub", timestamp: oldMsgTime, cwd: dir }),
+			JSON.stringify({ type: "message", timestamp: oldMsgTime, message: { role: "assistant", content: "ok" } }),
+		].join("\n")}\n`;
+		for (const s of [parentFile, forkFile]) {
+			await fs.mkdir(path.dirname(transcript(s)), { recursive: true });
+			await fs.writeFile(transcript(s), subBody);
+		}
+		// Simulate opening parent/agent.jsonl later, making its mtime NEWER than fork/agent.jsonl.
+		const newerDate = new Date("2026-01-06T00:00:00.000Z");
+		await fs.utimes(transcript(parentFile), newerDate, newerDate);
+		const olderDate = new Date("2026-01-03T10:05:00.000Z");
+		await fs.utimes(transcript(forkFile), olderDate, olderDate);
+
+		const list = await index.list("global");
+		const completed = list.find(s => s.id === "completed-parent");
+		expect(completed?.status).toBe("complete");
+		expect(completed?.modified).toBe(oldMsgTime);
+
+		const interrupted = list.find(s => s.path === interruptedFile);
+		expect(interrupted?.status).toBe("aborted");
+		expect(interrupted?.modified).toBe(oldMsgTime);
+
+		const sub = list.find(s => s.id === "shared-sub");
+		expect(sub?.parentSessionPath).toBe(parentFile);
+	});
 });

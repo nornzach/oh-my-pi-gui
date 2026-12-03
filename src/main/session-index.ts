@@ -66,8 +66,21 @@ function movesConversation(entry: Record<string, unknown>): boolean {
 	return !isEvalStateContextType(customType);
 }
 
-function isBookkeepingStatusEntry(entry: Record<string, unknown>): boolean {
-	return entry.type === "custom" || (entry.type === "custom_message" && isEvalStateContextType(entry.customType));
+function isStatusBearingEntry(entry: Record<string, unknown>): boolean {
+	const t = entry.type;
+	if (t === "message") {
+		const msg = entry.message as { customType?: unknown } | undefined;
+		return !isEvalStateContextType(msg?.customType);
+	}
+	return (
+		t === "agent_end" ||
+		t === "turn_end" ||
+		t === "error" ||
+		t === "aborted" ||
+		t === "interrupted" ||
+		t === "message_start" ||
+		t === "tool_execution_start"
+	);
 }
 
 function parseTimestampMs(value: unknown): number | null {
@@ -83,12 +96,26 @@ function parseTimestampMs(value: unknown): number | null {
 
 function extractEntryTimestampMs(entry: Record<string, unknown>): number | null {
 	const top = parseTimestampMs(entry.timestamp);
-	if (top !== null) return top;
 	const msg = entry.message;
-	if (typeof msg === "object" && msg !== null && "timestamp" in msg) {
-		return parseTimestampMs((msg as { timestamp?: unknown }).timestamp);
+	const msgTs =
+		typeof msg === "object" && msg !== null && "timestamp" in msg
+			? parseTimestampMs((msg as { timestamp?: unknown }).timestamp)
+			: null;
+	// Core's interrupted-turn recovery message (`createInterruptedTurnAbortMessage`)
+	// backdates `message.timestamp` to the original `session_exit` time while the
+	// outer `entry.timestamp` is stamped with "now" on resume. Prefer the earlier
+	// `message.timestamp` so opening an old interrupted session never jumps to "now".
+	if (
+		entry.type === "message" &&
+		typeof msg === "object" &&
+		msg !== null &&
+		(msg as { stopReason?: unknown }).stopReason === "aborted" &&
+		msgTs !== null &&
+		(top === null || msgTs < top)
+	) {
+		return msgTs;
 	}
-	return null;
+	return top ?? msgTs;
 }
 
 type SessionStatus = SessionInfo["status"];
@@ -197,7 +224,15 @@ export class SessionIndex {
 			// session is deleted. The agent may write its file early (a thinking
 			// level entry), but it gets no row until it has a message, just like a
 			// new tab. Only judged when the tail read covered the whole file.
-			if (info.messageCount === 0 && !info.title && info.size <= TAIL_BYTES) return false;
+			if (
+				info.messageCount === 0 &&
+				!info.title &&
+				!info.parentSessionPath &&
+				!info.firstMessage &&
+				info.size <= TAIL_BYTES
+			) {
+				return false;
+			}
 			return scope === "global" || (info.cwd != null && resolve(info.cwd) === localCwd);
 		});
 
@@ -214,15 +249,38 @@ export class SessionIndex {
 		// id is the newest copy — keep it and drop the stale duplicates so one
 		// session never renders as two sidebar rows.
 		// A fork copies its parent's artifact folder, subagent transcripts
-		// included, and the copies get fresh mtimes. Of two copies of a
-		// transcript the older one is the original, so the subagents stay under
-		// the session that ran them.
+		// included. Prefer the transcript belonging to the older parent session
+		// (falling back to older mtime only on equal parent creation time) so
+		// inspecting the original parent's subagent never re-parents it under a fork.
+		const createdByPath = new Map<string, number>();
+		const mtimeByPath = new Map<string, number>();
+		for (const record of records) {
+			const createdMs = Date.parse(record.info.created);
+			if (Number.isFinite(createdMs)) createdByPath.set(record.info.path, createdMs);
+			mtimeByPath.set(record.info.path, record.mtimeMs);
+		}
 		const transcripts = new Set(entries.flatMap(entry => (entry.parentFile ? [entry.path] : [])));
 		const kept = new Map<string, SessionInfo>();
 		for (const { info } of records) {
 			if (!info.id) continue;
 			const first = kept.get(info.id);
-			if (!first || (transcripts.has(first.path) && transcripts.has(info.path))) kept.set(info.id, info);
+			if (!first) {
+				kept.set(info.id, info);
+				continue;
+			}
+			if (transcripts.has(first.path) && transcripts.has(info.path)) {
+				const firstParentCreated = first.parentSessionPath ? createdByPath.get(first.parentSessionPath) : undefined;
+				const nextParentCreated = info.parentSessionPath ? createdByPath.get(info.parentSessionPath) : undefined;
+				if (
+					firstParentCreated !== undefined &&
+					nextParentCreated !== undefined &&
+					firstParentCreated !== nextParentCreated
+				) {
+					if (nextParentCreated < firstParentCreated) kept.set(info.id, info);
+				} else if ((mtimeByPath.get(info.path) ?? Infinity) < (mtimeByPath.get(first.path) ?? Infinity)) {
+					kept.set(info.id, info);
+				}
+			}
 		}
 		return records.map(record => record.info).filter(info => kept.get(info.id) === info);
 	}
@@ -428,6 +486,25 @@ export class SessionIndex {
 				}
 			}
 
+			if (!header && firstNewline === -1 && size > headBuf.length) {
+				// Legacy file without title slot whose line-1 session header exceeds HEAD_BYTES.
+				const wideBuf = Buffer.alloc(Math.min(MAX_HEADER_BYTES, size));
+				await fh.read(wideBuf, 0, wideBuf.length, 0);
+				const wideEnd = wideBuf.indexOf(0x0a);
+				const wideLine = wideBuf
+					.subarray(0, wideEnd === -1 ? wideBuf.length : wideEnd)
+					.toString("utf-8")
+					.trimEnd();
+				if (wideLine.startsWith("{")) {
+					try {
+						const wideParsed = JSON.parse(wideLine) as ParsedSessionHeader;
+						if (wideParsed?.type === "session") header = wideParsed;
+					} catch {
+						// Non-fatal
+					}
+				}
+			}
+
 			if (!header && firstNewline !== -1) {
 				// The header is the second line. It usually fits in the head already read;
 				// a longer one (imported sessions carry kilobytes of metadata) is read on
@@ -464,9 +541,9 @@ export class SessionIndex {
 			const tail = this.#parseTail(tailText);
 			let status = tail.status;
 			let lastActivityMs = tail.lastActivityMs;
-			if (lastActivityMs === null && tailStart > 0) {
+			if ((lastActivityMs === null || !tail.hasStatusEntry) && tailStart > 0) {
 				const older = await this.#scanOlderTail(fh, size, TAIL_BYTES, !tail.hasStatusEntry);
-				lastActivityMs = older.lastActivityMs;
+				if (lastActivityMs === null) lastActivityMs = older.lastActivityMs;
 				if (!tail.hasStatusEntry && older.status !== null) {
 					status = older.status;
 				}
@@ -478,9 +555,13 @@ export class SessionIndex {
 			// Mirror Core's session-listing.ts: when no conversation entry carries a
 			// timestamp (e.g. an untouched fork or bookkeeping-only tail), fall back
 			// to the session header's creation time rather than file mtime so opening
-			// or closing the session never bumps it to "now".
+			// or closing the session never bumps it to "now". Guard `birthtimeMs > 0`
+			// because Linux filesystems without birthtime report 0.
 			const headerTimestampMs = parseTimestampMs(header?.timestamp);
-			const modifiedMs = lastActivityMs ?? headerTimestampMs ?? fileStat.birthtimeMs ?? fileStat.mtimeMs;
+			const birthMs =
+				Number.isFinite(fileStat.birthtimeMs) && fileStat.birthtimeMs > 0 ? fileStat.birthtimeMs : null;
+			const createdMs = headerTimestampMs ?? birthMs ?? fileStat.mtimeMs;
+			const modifiedMs = lastActivityMs ?? createdMs;
 
 			const info: SessionInfo = {
 				path: filePath,
@@ -489,7 +570,7 @@ export class SessionIndex {
 				// missing data, so fall back to the header line's title.
 				title: title || header?.title || null,
 				cwd: header?.cwd ?? "",
-				created: header?.timestamp ?? new Date(fileStat.birthtimeMs).toISOString(),
+				created: new Date(createdMs).toISOString(),
 				modified: new Date(modifiedMs).toISOString(),
 				messageCount: tail.messageCount,
 				size,
@@ -584,8 +665,20 @@ export class SessionIndex {
 			return "pending";
 		}
 		if (lastType === "message") {
-			const message = entry.message as { role?: string } | undefined;
-			return message?.role === "assistant" ? "complete" : "pending";
+			const message = entry.message as
+				| { role?: string; stopReason?: string; content?: Array<{ type?: string }> }
+				| undefined;
+			if (message?.role === "assistant") {
+				if (message.stopReason === "error") return "error";
+				if (message.stopReason === "aborted") return "aborted";
+				if (message.stopReason === "length") return "interrupted";
+				if (Array.isArray(message.content) && message.content.some(block => block?.type === "toolCall")) {
+					return "interrupted";
+				}
+				return "complete";
+			}
+			if (message?.role === "toolResult") return "interrupted";
+			return "pending";
 		}
 		return "unknown";
 	}
@@ -600,10 +693,11 @@ export class SessionIndex {
 		for (const line of lines) {
 			try {
 				const entry = JSON.parse(line) as Record<string, unknown>;
-				// Ignore bookkeeping entries (custom session_activation/session_exit
-				// and eval_state_context snapshots) so opening or closing a completed
-				// session does not clobber its status.
-				if (!isBookkeepingStatusEntry(entry)) {
+				// Only real messages / lifecycle markers determine status; ignore
+				// bookkeeping entries (`custom`, `label`, `model_change`, `title_change`,
+				// `compaction`, `eval-state-context` snapshots) so opening, renaming,
+				// or branching a completed session never clobbers its status.
+				if (isStatusBearingEntry(entry)) {
 					lastEntry = entry;
 				}
 				if (entry.type === "message") {
@@ -655,7 +749,7 @@ export class SessionIndex {
 				if (entry.type === "session") {
 					reachedHeader = true;
 				}
-				if (needStatus && status === null && !isBookkeepingStatusEntry(entry)) {
+				if (needStatus && status === null && isStatusBearingEntry(entry)) {
 					status = this.#statusFromEntry(entry);
 				}
 				if (lastActivityMs === null && movesConversation(entry)) {

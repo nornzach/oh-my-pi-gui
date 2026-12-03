@@ -218,18 +218,21 @@ export function ComposerModes() {
 								onSelect={() => select(openModelRoles)}
 							/>
 							<div className="mx-2 my-1 border-t border-[var(--omp-border-muted)]" />
-							<div className="px-2.5 pt-1 pb-0.5 text-omp-xs font-semibold text-[var(--omp-dim)]">
-								{t("input.more.label")}
+							<div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-0.5">
+								<span className="text-omp-xs font-semibold text-[var(--omp-dim)]">{t("input.more.label")}</span>
+								<span className="text-omp-xxs text-[var(--omp-dim)]">{t("approval.sessionScope")}</span>
 							</div>
 							<MoreRow
 								label={t("input.more.autoCompact")}
 								checked={autoCompaction}
-								onToggle={() => void update(() => rpc.setAutoCompaction(!autoCompaction))}
+								onToggle={() =>
+									void update(() => rpc.setSetting("compaction.enabled", !autoCompaction, "runtime"))
+								}
 							/>
 							<MoreRow
 								label={t("input.more.autoRetry")}
 								checked={autoRetry}
-								onToggle={() => void update(() => rpc.setAutoRetry(!autoRetry))}
+								onToggle={() => void update(() => rpc.setSetting("retry.enabled", !autoRetry, "runtime"))}
 							/>
 							<MoreRow
 								label={t("cmd.prewalk")}
@@ -241,7 +244,7 @@ export function ComposerModes() {
 								checked={steeringMode === "all"}
 								onToggle={() => {
 									const next = steeringMode === "all" ? "one-at-a-time" : "all";
-									void update(() => rpc.setSteeringMode(next));
+									void update(() => rpc.setSetting("steeringMode", next, "runtime"));
 								}}
 							/>
 							<MoreRow
@@ -249,7 +252,7 @@ export function ComposerModes() {
 								checked={interruptMode === "immediate"}
 								onToggle={() => {
 									const next = interruptMode === "immediate" ? "wait" : "immediate";
-									void update(() => rpc.setInterruptMode(next));
+									void update(() => rpc.setSetting("interruptMode", next, "runtime"));
 								}}
 							/>
 						</div>,

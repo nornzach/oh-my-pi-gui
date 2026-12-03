@@ -320,20 +320,26 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	};
 
 	/**
-	 * Persist a settings mutation via the same set_setting RPC the SettingsWindow
-	 * toggles use (the agent live-applies runtime keys) and toast the result.
+	 * Apply a settings mutation via set_setting RPC and toast the result.
+	 * Pass `scope = "runtime"` for session-scoped quick toggles so they never
+	 * silently mutate global `config.yml`.
 	 */
-	const writeSetting = async (path: string, value: unknown, message: string): Promise<void> => {
-		const res = await boundRpc.setSetting(path, value);
+	const writeSetting = async (
+		path: string,
+		value: unknown,
+		message: string,
+		scope?: "global" | "runtime",
+	): Promise<void> => {
+		const res = scope ? await boundRpc.setSetting(path, value, scope) : await boundRpc.setSetting(path, value);
 		if (!res.success) throw new Error(res.error);
 		toast({ variant: "success", message });
 	};
 
 	const restartSidecar = restartSidecarFromGui;
 
-	/** /advisor on|off — set_setting live-applies advisor.enabled and reports activation state. */
+	/** /advisor on|off — session-scoped runtime override matching Core TUI behavior. */
 	const setAdvisor = async (enabled: boolean): Promise<void> => {
-		const res = await boundRpc.setSetting("advisor.enabled", enabled);
+		const res = await boundRpc.setSetting("advisor.enabled", enabled, "runtime");
 		if (!res.success) throw new Error(res.error);
 		const data = res.data as { advisorEnabled?: boolean; advisorActive?: boolean } | undefined;
 		if (enabled && data?.advisorEnabled === true && data.advisorActive !== true) {
@@ -660,6 +666,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	});
 	add({
 		name: "branch",
+		aliases: ["rewind"],
 		label: t("cmd.branch"),
 		description: t("cmd.branch.desc"),
 		category: "session",
@@ -705,7 +712,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		// `window.close()` used to hide behind this name, which left every other
 		// window (and its running agents) open while reporting the app as quit.
 		name: "quit",
-		aliases: ["exit"],
+		aliases: ["exit", "q"],
 		label: t("cmd.quit"),
 		description: t("cmd.quit.desc"),
 		category: "session",
@@ -869,7 +876,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.modelRoles"),
 		description: t("cmd.modelRoles.desc"),
 		category: "model",
-		aliases: ["models"],
+		aliases: ["models", "roles"],
 		affordance: { kind: "window", open: ctx.openModelRoles },
 	});
 	add({
@@ -952,10 +959,10 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 			kind: "toggle",
 			get: () => ctx.autoCompaction,
 			set: e =>
-				runSessionCommand(ctx.rpc.setAutoCompaction(e), "Auto-compaction", data =>
+				runSessionCommand(boundRpc.setSetting("compaction.enabled", e, "runtime"), "Auto-compaction", data =>
 					useSettingsStore
 						.getState()
-						.update({ autoCompaction: (data as { enabled?: boolean } | undefined)?.enabled ?? e }),
+						.update({ autoCompaction: (data as { value?: boolean } | undefined)?.value ?? e }),
 				),
 		},
 	});
@@ -968,10 +975,8 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 			kind: "toggle",
 			get: () => ctx.autoRetry,
 			set: e =>
-				runSessionCommand(ctx.rpc.setAutoRetry(e), "Auto-retry", data =>
-					useSettingsStore
-						.getState()
-						.update({ autoRetry: (data as { enabled?: boolean } | undefined)?.enabled ?? e }),
+				runSessionCommand(boundRpc.setSetting("retry.enabled", e, "runtime"), "Auto-retry", data =>
+					useSettingsStore.getState().update({ autoRetry: (data as { value?: boolean } | undefined)?.value ?? e }),
 				),
 		},
 	});
@@ -1018,9 +1023,9 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		affordance: {
 			kind: "submenu",
 			items: [
-				// Same set_setting mutation the SettingsWindow computer.enabled toggle uses.
-				subAction("computer on", () => writeSetting("computer.enabled", true, t("computer.on"))),
-				subAction("computer off", () => writeSetting("computer.enabled", false, t("computer.off"))),
+				// Session-scoped runtime override matching Core TUI's `/computer`.
+				subAction("computer on", () => writeSetting("computer.enabled", true, t("computer.on"), "runtime")),
+				subAction("computer off", () => writeSetting("computer.enabled", false, t("computer.off"), "runtime")),
 				subAction("computer status", async () => {
 					const value = await readSetting("computer.enabled");
 					toast({
@@ -1524,6 +1529,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	});
 	add({
 		name: "settings",
+		aliases: ["config"],
 		label: t("cmd.settings"),
 		description: t("cmd.settings.desc"),
 		category: "view",
@@ -1597,6 +1603,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	});
 	add({
 		name: "hotkeys",
+		aliases: ["keybindings"],
 		label: t("cmd.hotkeys"),
 		description: t("cmd.hotkeys.desc"),
 		category: "view",
@@ -1619,10 +1626,18 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	});
 	add({
 		name: "hub",
+		aliases: ["subagents"],
 		label: t("cmd.hub"),
 		description: t("cmd.hub.desc"),
 		category: "view",
 		affordance: { kind: "window", open: () => ctx.openAgentHub("hub") },
+	});
+	add({
+		name: "schedule",
+		label: t("schedule.title"),
+		description: t("schedule.whenPlaceholder"),
+		category: "session",
+		affordance: p("/schedule ", "<when> <prompt>"),
 	});
 	add({
 		name: "prs",

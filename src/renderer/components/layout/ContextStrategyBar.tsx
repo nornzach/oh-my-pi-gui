@@ -17,6 +17,7 @@ import {
 	CONTEXT_SETTING_PATHS,
 	type CompactionConfig,
 	compactionThreshold,
+	DEFAULT_COMPACTION_CONFIG,
 	detectStrategy,
 	type ExpectedMethod,
 	expectedMethod,
@@ -33,7 +34,7 @@ import { useT } from "../../lib/i18n";
 import { onEscape } from "../../lib/keymap";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useModelStore } from "../../stores/model";
-import { useSessionStore } from "../../stores/session";
+import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { type SettingsStore, useSettingsStore } from "../../stores/settings";
 import { toast } from "../../stores/toast";
@@ -167,10 +168,16 @@ export function ContextStrategyBar() {
 	const tabId = useRuntimeTabId();
 	const model = useModelStore(state => state.model);
 	const ready = useSessionStore(state => state.status) === "ready";
-	const autoCompaction = useSettingsStore(state => state.autoCompaction);
+	const sessionId = useSessionStore(state => state.sessionId);
 	const openSettings = useUiStore(state => state.openSettings);
 	const { config, saving, overridden, write, resetOverrides } = useCompactionConfig();
 	const [open, setOpen] = useState(false);
+
+	// Close the popover when switching sessions so controls never target a stale session.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sessionId change is the trigger
+	useEffect(() => {
+		setOpen(false);
+	}, [sessionId]);
 	const [pos, setPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
 	const { mounted, closing } = useOverlayPresence(open);
 	const triggerRef = useRef<HTMLButtonElement>(null);
@@ -219,9 +226,11 @@ export function ContextStrategyBar() {
 	// Nudge only a reader still on the defaults: someone who chose a strategy knows why.
 	const suggest = strategy === "balanced" && recommended.strategy !== "balanced";
 
-	const syncAutoCompactionState = async () => {
+	const syncAutoCompactionState = async (originSession: string) => {
+		const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
 		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings") ?? useSettingsStore;
 		const state = await rpc.getState();
+		if (session.getState().sessionId !== originSession) return;
 		if (state.success && state.data) {
 			settings.getState().setFromState(state.data as Parameters<SettingsStore["setFromState"]>[0]);
 		}
@@ -231,26 +240,36 @@ export function ContextStrategyBar() {
 		await write(strategyPatch(id));
 	};
 	const toggleAutoCompaction = async (next: boolean) => {
-		const ok = await write([{ path: CONTEXT_SETTING_PATHS.enabled, value: next }]);
-		if (!ok) return;
+		const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
+		const originSession = session.getState().sessionId;
+		const patch: Array<{ path: string; value: unknown }> = [{ path: CONTEXT_SETTING_PATHS.enabled, value: next }];
+		// Match Core's `setAutoCompactionEnabled`: enabling compaction when methodOrder
+		// is explicitly empty restores the default method order so the switch does not snap back.
+		if (next && config.methodOrder.length === 0) {
+			patch.push({ path: CONTEXT_SETTING_PATHS.methodOrder, value: [...DEFAULT_COMPACTION_CONFIG.methodOrder] });
+		}
+		const ok = await write(patch);
+		if (!ok || session.getState().sessionId !== originSession) return;
 		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings") ?? useSettingsStore;
 		settings.getState().update({ autoCompaction: next });
 		try {
-			await syncAutoCompactionState();
+			await syncAutoCompactionState(originSession);
 		} catch (cause) {
 			toast({ variant: "error", title: t("contextStrategy.saveFailed"), message: String(cause) });
 		}
 	};
 	const handleResetOverrides = async () => {
+		const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
+		const originSession = session.getState().sessionId;
 		const ok = await resetOverrides();
-		if (!ok) return;
+		if (!ok || session.getState().sessionId !== originSession) return;
 		try {
-			await syncAutoCompactionState();
+			await syncAutoCompactionState(originSession);
 		} catch {
 			// Live config already re-read; state sync is best-effort.
 		}
 	};
-	const effectiveAutoCompaction = config.enabled && autoCompaction;
+	const effectiveAutoCompaction = config.enabled && config.methodOrder.length > 0;
 	const triggerTitle = overridden
 		? `${t("contextStrategy.title")} (${t("contextStrategy.sessionOverridden")})`
 		: t("contextStrategy.title");

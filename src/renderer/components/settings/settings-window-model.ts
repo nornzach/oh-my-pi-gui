@@ -264,9 +264,11 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 ] as const;
 
 export function matchesGuiSettingSearch(item: (typeof GUI_SETTING_SEARCH_ITEMS)[number], query: string): boolean {
-	return [item.id, ...localizedLabels(item.labelKey), item.aliases]
+	const tokens = query.normalize("NFKC").trim().toLowerCase().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return false;
+	const haystack = [item.id, ...localizedLabels(item.labelKey), item.aliases]
 		.join(" ")
 		.normalize("NFKC")
-		.toLowerCase()
-		.includes(query.normalize("NFKC").trim().toLowerCase());
+		.toLowerCase();
+	return tokens.every(token => haystack.includes(token));
 }

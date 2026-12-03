@@ -222,6 +222,25 @@ describe("ContextStrategyBar", () => {
 		expect(document.body.textContent).toContain("nothing will compact automatically");
 	});
 
+	it("treats explicit empty methodOrder as Auto-compact off and restores default order when switched on", async () => {
+		values = { "compaction.enabled": false, "compaction.methodOrder": [] };
+		await mount(kimi);
+		expect(container.textContent).toContain("Auto-compact off");
+
+		await openPopover();
+		const autoSwitch = [...document.querySelectorAll("[role='switch']")].find(node =>
+			node.textContent?.includes("Compact automatically"),
+		) as unknown as HTMLElement | undefined;
+		expect(autoSwitch).toBeDefined();
+		await act(async () => autoSwitch?.click());
+
+		expect(setSetting.mock.calls).toEqual([
+			["compaction.enabled", true, "runtime"],
+			["compaction.methodOrder", ["remote", "snapcompact", "handoff", "shake", "soft"], "runtime"],
+		]);
+		expect(container.textContent).not.toContain("Auto-compact off");
+	});
+
 	it("closes on Escape and unmounts after its exit animation", async () => {
 		await mount(kimi);
 		await openPopover();

@@ -55,10 +55,18 @@ export const COMMAND_GROUP_ORDER = ["builtin", "skill", "extension", "custom", "
 export function slashCommandItems(commands: AvailableCommand[], query: string, tabKind: SessionKind): CompletionItem[] {
 	const lower = query.toLowerCase();
 	const rank = (command: AvailableCommand): number | null => {
-		if (!lower) return 2;
-		const names = [command.name, ...(command.aliases ?? [])].map(name => name.toLowerCase());
-		if (names.some(name => name.startsWith(lower))) return 0;
-		return names.some(name => name.includes(lower)) ? 1 : null;
+		if (!lower) return 5;
+		const primary = command.name.toLowerCase();
+		const aliases = (command.aliases ?? []).map(alias => alias.toLowerCase());
+		// Rank exact name > exact alias > name prefix > alias prefix > substring
+		// so `/models` selects `/models` ahead of `/model`, and `/q` selects `/quit`
+		// ahead of `/queue`.
+		if (primary === lower) return 0;
+		if (aliases.includes(lower)) return 1;
+		if (primary.startsWith(lower)) return 2;
+		if (aliases.some(alias => alias.startsWith(lower))) return 3;
+		if (primary.includes(lower) || aliases.some(alias => alias.includes(lower))) return 4;
+		return null;
 	};
 	const groupIndex = (command: AvailableCommand): number => {
 		const index = COMMAND_GROUP_ORDER.indexOf((command.source ?? "builtin") as (typeof COMMAND_GROUP_ORDER)[number]);
@@ -67,19 +75,23 @@ export function slashCommandItems(commands: AvailableCommand[], query: string, t
 	const hasExplicitModels = commands.some(command => command.name.toLowerCase() === "models");
 	const expandedCommands: AvailableCommand[] = [];
 	for (const command of commands) {
-		expandedCommands.push(command);
 		// Core advertises `/models` as an alias of `/model`; surface `/models` as its
-		// own visible slash item so users can open Model Roles / default model directly.
+		// own visible slash item and strip `"models"` from `/model`'s aliases so typing
+		// `/models` + Enter selects `/models` directly instead of rewriting to `/model`.
 		if (
 			!hasExplicitModels &&
 			command.name.toLowerCase() === "model" &&
 			command.aliases?.some(alias => alias.toLowerCase() === "models")
 		) {
+			const remainingAliases = command.aliases.filter(alias => alias.toLowerCase() !== "models");
+			expandedCommands.push({ ...command, aliases: remainingAliases.length > 0 ? remainingAliases : undefined });
 			expandedCommands.push({
 				name: "models",
 				description: translate("cmd.modelRoles.desc"),
 				source: "builtin",
 			});
+		} else {
+			expandedCommands.push(command);
 		}
 	}
 	const ranked: { command: AvailableCommand; rank: number; group: number }[] = [];

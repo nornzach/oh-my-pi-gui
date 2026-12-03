@@ -23,6 +23,7 @@ Object.assign(globalThis as Record<string, unknown>, {
 const ok = (command: string, data?: unknown): RpcResponse => ({ type: "response", command, success: true, data });
 
 let currentDefaultModel: string | null = "openai/gpt-5.4";
+let currentThinkingLevel: "high" | "inherit" = "high";
 const getModelRoles = vi.fn(async () =>
 	ok("get_model_roles", {
 		roles: [
@@ -31,17 +32,39 @@ const getModelRoles = vi.fn(async () =>
 				name: "Default",
 				source: "user",
 				section: "chat",
-				candidates: [],
+				candidates: [
+					{
+						provider: "openai",
+						id: "gpt-5.4",
+						name: "GPT-5.4",
+						kind: "chat",
+						thinkingLevels: ["low", "medium", "high"],
+					},
+					{
+						provider: "anthropic",
+						id: "claude-sonnet-4-5",
+						name: "Claude Sonnet 4.5",
+						kind: "chat",
+						thinkingLevels: ["low", "high"],
+					},
+				],
 				model: currentDefaultModel ?? undefined,
 				selected: currentDefaultModel
-					? { provider: currentDefaultModel.split("/")[0]!, id: currentDefaultModel.split("/")[1]! }
+					? {
+							provider: currentDefaultModel.split("/")[0]!,
+							id: currentDefaultModel.split("/")[1]!,
+							thinkingLevel: currentThinkingLevel,
+						}
 					: undefined,
 			},
 		],
 	} satisfies ModelRolesResult),
 );
-const setModelRole = vi.fn(async (_role: string, model: string | null) => {
+const setModelRole = vi.fn(async (_role: string, model: string | null, thinkingLevel?: string) => {
 	currentDefaultModel = model;
+	if (thinkingLevel === "high" || thinkingLevel === "inherit") {
+		currentThinkingLevel = thinkingLevel;
+	}
 	return ok("set_model_role", { role: "default", model });
 });
 const getAvailableModels = vi.fn(async () =>
@@ -69,6 +92,7 @@ afterEach(async () => {
 	container?.remove();
 	for (const node of [...document.querySelectorAll("[role='listbox']")]) node.remove();
 	currentDefaultModel = "openai/gpt-5.4";
+	currentThinkingLevel = "high";
 	vi.clearAllMocks();
 	useSessionStore.getState().reset();
 	useModelStore.getState().reset();
@@ -102,7 +126,7 @@ describe("DefaultModelSetting (#101)", () => {
 		expect(option).toBeDefined();
 		await act(async () => option?.click());
 
-		expect(setModelRole).toHaveBeenCalledWith("default", "anthropic/claude-sonnet-4-5");
+		expect(setModelRole).toHaveBeenCalledWith("default", "anthropic/claude-sonnet-4-5", "high");
 		expect(container.textContent).toContain("anthropic/claude-sonnet-4-5");
 
 		// Clicking "Configure model roles" opens the full Model Roles window

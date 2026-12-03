@@ -1099,7 +1099,7 @@ describe("InputArea run settings", () => {
 		await pointerDown(ask);
 		await click(ask);
 
-		expect(setSetting).toHaveBeenCalledWith("tools.approvalMode", "always-ask");
+		expect(setSetting).toHaveBeenCalledWith("tools.approvalMode", "always-ask", "runtime");
 		expect(useSettingsStore.getState().approvalMode).toBe("always-ask");
 	});
 

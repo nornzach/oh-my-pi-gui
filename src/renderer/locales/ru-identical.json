@@ -66,5 +66,9 @@
   "plugins.readme",
   "plugins.effects.skills",
   "plugins.effects.hooks",
-  "plugins.category.api"
+  "plugins.category.api",
+  "bots.connectors.mcpUrlPlaceholder",
+  "bots.connectors.mcpCommandPlaceholder",
+  "bots.container.statsCpu",
+  "bots.container.statsPids"
 ]

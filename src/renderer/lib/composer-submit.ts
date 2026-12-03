@@ -24,6 +24,38 @@ const SESSION_REPLACING_COMMANDS: Record<string, true> = { new: true, clear: tru
 // directly executable text command, or command discovery has not completed.
 // `drop` is a GUI alias for `delete`, no longer advertised by Core.
 const GUI_CONFIRMATION_COMMANDS = new Set(["share", "live", "btw", "delete", "drop"]);
+/**
+ * GUI-native slash commands (and common aliases) backed by desktop windows/pickers
+ * rather than Core text-mode prompt execution. Intercepting them prevents typed
+ * commands from silently leaking into the LLM as literal user messages.
+ */
+const GUI_NATIVE_SLASH_COMMANDS = new Set([
+	"models",
+	"model-roles",
+	"roles",
+	"settings",
+	"config",
+	"theme",
+	"hotkeys",
+	"keybindings",
+	"hooks",
+	"modes",
+	"model-compare",
+	"compare",
+	"benchmark",
+	"bench",
+	"search",
+	"find",
+	"conversations",
+	"bots",
+	"prs",
+	"logs",
+	"tools-hub",
+	"feedback",
+	"scheduled-tasks",
+	"auto-compact",
+	"auto-retry",
+]);
 
 export type ComposerSubmit =
 	/** Session-replacing command while busy — draft stays, warning toasted. */
@@ -58,23 +90,40 @@ function runGuiAffordance(affordance: CommandAffordance, args?: string): boolean
 		case "unavailable":
 			toast({ variant: "warning", message: affordance.reason || translate("unavailable.tuiOnly") });
 			return false;
+		case "submenu": {
+			const lowerArgs = args?.trim().toLowerCase();
+			const match = lowerArgs
+				? affordance.items.find(sub => {
+						const tail = sub.label.trim().toLowerCase().split(/\s+/).at(-1);
+						return tail === lowerArgs || sub.label.trim().toLowerCase() === lowerArgs;
+					})
+				: affordance.items[0];
+			if (match) {
+				return runGuiAffordance(match.affordance);
+			}
+			toast({ variant: "warning", message: translate("unavailable.tuiOnly") });
+			return false;
+		}
 		case "prompt":
-		case "submenu":
 			toast({ variant: "warning", message: translate("unavailable.tuiOnly") });
 			return false;
 	}
 }
 
 function findGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): AvailableCommand | undefined {
-	const name = /^\/([a-z0-9-]+)/i.exec(message)?.[1]?.toLowerCase();
+	const match = /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i.exec(message.trim());
+	const name = match?.[1]?.toLowerCase();
 	if (!name) return undefined;
+	const hasArgs = Boolean(match?.[2]?.trim());
 	const command = commands.find(
-		command => command.name.toLowerCase() === name || command.aliases?.some(alias => alias.toLowerCase() === name),
+		candidate =>
+			candidate.name.toLowerCase() === name || candidate.aliases?.some(alias => alias.toLowerCase() === name),
 	);
+	if (hasArgs && command?.allowArgs === false && name !== "models") {
+		return undefined;
+	}
 	if (
-		(GUI_CONFIRMATION_COMMANDS.has(name) ||
-			message.trim().toLowerCase() === "/rename" ||
-			message.trim().toLowerCase() === "/models") &&
+		(GUI_CONFIRMATION_COMMANDS.has(name) || GUI_NATIVE_SLASH_COMMANDS.has(name) || (!hasArgs && name === "rename")) &&
 		(!command || command.source === "builtin")
 	) {
 		return command ?? { name, source: "builtin", description: name, textModeExecutable: false };

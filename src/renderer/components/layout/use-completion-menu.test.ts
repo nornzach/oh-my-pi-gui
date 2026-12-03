@@ -82,11 +82,16 @@ describe("slashCommandItems", () => {
 		expect(slashCommandItems(commands, "plan", "chat")).toEqual([]);
 	});
 
-	it("surfaces /models beside /model when Core advertises models as an alias (#101)", () => {
+	it("surfaces /models beside /model and ranks exact matches first (#101)", () => {
 		const withAlias: AvailableCommand[] = [
 			{ name: "model", aliases: ["models"], description: "Show current model selection", source: "builtin" },
+			{ name: "queue", description: "Queue a message", source: "builtin" },
+			{ name: "quit", aliases: ["q"], description: "Quit", source: "builtin" },
 		];
 		expect(slashCommandItems(withAlias, "mod", "agent").map(item => item.label)).toEqual(["/model", "/models"]);
-		expect(slashCommandItems(withAlias, "models", "agent").map(item => item.label)).toEqual(["/model", "/models"]);
+		// Typing `/models` + Enter must pick `/models`, not `/model`.
+		expect(slashCommandItems(withAlias, "models", "agent").map(item => item.label)).toEqual(["/models"]);
+		// Typing `/q` + Enter must pick `/quit` (exact alias match) ahead of `/queue` (prefix).
+		expect(slashCommandItems(withAlias, "q", "agent").map(item => item.label)).toEqual(["/quit", "/queue"]);
 	});
 });

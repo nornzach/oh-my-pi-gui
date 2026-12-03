@@ -277,7 +277,7 @@ describe("nativized action wiring", () => {
 		const affordance = wired("advisor on");
 		if (affordance.kind !== "action") throw new Error("expected action");
 		await affordance.run();
-		expect(rpc.setSetting).toHaveBeenCalledWith("advisor.enabled", true);
+		expect(rpc.setSetting).toHaveBeenCalledWith("advisor.enabled", true, "runtime");
 		expect(lastToast()?.variant).toBe("success");
 		rpc.setSetting.mockResolvedValueOnce(ok({ advisorEnabled: true, advisorActive: false }));
 		await affordance.run();

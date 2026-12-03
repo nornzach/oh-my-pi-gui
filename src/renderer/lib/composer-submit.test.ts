@@ -508,6 +508,43 @@ describe("planComposerSubmit GUI-only routing", () => {
 			commands: [modelCmd],
 		});
 		expect(modelSubmit.kind).toBe("send");
+
+		// `/models <args>` must not leak to Core's `/model` session switcher.
+		useUiStore.setState({ modelRolesOpen: false });
+		const modelsArgsSubmit = planComposerSubmit({
+			message: "/models default",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [modelCmd],
+		});
+		expect(modelsArgsSubmit.kind).toBe("handled");
+		expect(useUiStore.getState().modelRolesOpen).toBe(true);
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+
+		// Common GUI-native slash commands & aliases open desktop surfaces instead of leaking to LLM.
+		useUiStore.setState({ settingsOpen: false });
+		const configSubmit = planComposerSubmit({
+			message: "/config",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(configSubmit.kind).toBe("handled");
+		expect(useUiStore.getState().settingsOpen).toBe(true);
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+
+		// Submenu builtins like `/git` execute their primary action instead of failing as TUI-only.
+		const gitSubmit = planComposerSubmit({
+			message: "/git",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [guiOnly("git")],
+		});
+		expect(gitSubmit.kind).toBe("handled");
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
 	});
 });
 

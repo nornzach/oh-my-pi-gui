@@ -51,6 +51,7 @@ interface FileRow {
 	indexed_bytes: number;
 	/** Hex of the TAIL_CHECK_BYTES before indexed_bytes. */
 	tail: string;
+	modified: number;
 }
 
 interface SessionHead {
@@ -58,6 +59,7 @@ interface SessionHead {
 	cwd: string | null;
 	title: string | null;
 	kind: SessionKind | null;
+	createdMs: number | null;
 }
 
 interface ParsedMessage {
@@ -105,7 +107,7 @@ export function parseMessageLine(line: string): ParsedMessage | null {
 
 /** Title, id, cwd and kind from a session file's opening lines. */
 export function parseSessionHead(head: string): SessionHead {
-	const result: SessionHead = { sessionId: null, cwd: null, title: null, kind: null };
+	const result: SessionHead = { sessionId: null, cwd: null, title: null, kind: null, createdMs: null };
 	for (const line of head.split("\n").slice(0, 3)) {
 		let row: Record<string, unknown>;
 		try {
@@ -118,6 +120,10 @@ export function parseSessionHead(head: string): SessionHead {
 			if (typeof row.id === "string") result.sessionId = row.id;
 			if (typeof row.cwd === "string") result.cwd = row.cwd;
 			if (row.kind === "chat") result.kind = "chat";
+			if (typeof row.timestamp === "string") {
+				const parsedTs = Date.parse(row.timestamp);
+				if (Number.isFinite(parsedTs)) result.createdMs = parsedTs;
+			}
 			break;
 		}
 	}
@@ -328,9 +334,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	async #refresh(): Promise<void> {
 		const files = await this.#scan();
 		const known = new Map(
-			(this.#db.prepare("SELECT path, signature, indexed_bytes, tail FROM files").all() as unknown as FileRow[]).map(
-				row => [row.path, row],
-			),
+			(
+				this.#db
+					.prepare("SELECT path, signature, indexed_bytes, tail, modified FROM files")
+					.all() as unknown as FileRow[]
+			).map(row => [row.path, row]),
 		);
 		const removeEntries = this.#db.prepare("DELETE FROM entries WHERE path = ?");
 		const removeFile = this.#db.prepare("DELETE FROM files WHERE path = ?");
@@ -430,6 +438,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 				);
 				for (const message of parsed)
 					insert.run(message.body, path, message.entryId, message.role, message.timestamp);
+				const maxParsedTs = parsed.reduce((max, message) => Math.max(max, message.timestamp), 0);
+				const nextModified = append
+					? Math.max(previous.modified, maxParsedTs)
+					: maxParsedTs > 0
+						? maxParsedTs
+						: (head.createdMs ?? Math.round(info.mtimeMs));
 				this.#db
 					.prepare(
 						`INSERT OR REPLACE INTO files (path, signature, indexed_bytes, tail, session_id, cwd, title, kind, modified)
@@ -444,7 +458,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 						head.cwd,
 						head.title,
 						head.kind,
-						Math.round(info.mtimeMs),
+						nextModified,
 					);
 				this.#db.exec("COMMIT");
 			} catch (error) {

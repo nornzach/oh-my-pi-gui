@@ -211,14 +211,19 @@ export function parseCompactionConfig(values: Record<string, unknown> | undefine
 	const defaults = DEFAULT_COMPACTION_CONFIG;
 	if (!values) return { ...defaults, methodOrder: [...defaults.methodOrder] };
 	const order = values[CONTEXT_SETTING_PATHS.methodOrder];
-	const methods = Array.isArray(order) ? order.filter(isMethod) : [];
+	const methods = Array.isArray(order) ? order.filter(isMethod) : null;
 	const keep = values[CONTEXT_SETTING_PATHS.keepRecentTokens];
 	const percent = values[CONTEXT_SETTING_PATHS.thresholdPercent];
 	const flag = (path: string, fallback: boolean) =>
 		typeof values[path] === "boolean" ? (values[path] as boolean) : fallback;
 	return {
 		enabled: flag(CONTEXT_SETTING_PATHS.enabled, defaults.enabled),
-		methodOrder: methods.length > 0 ? methods : [...defaults.methodOrder],
+		// Preserve an explicitly empty `[]` (user disabled all methods), while falling
+		// back to defaults when `order` is missing or contains only unrecognized names.
+		methodOrder:
+			Array.isArray(order) && methods !== null && (order.length === 0 || methods.length > 0)
+				? methods
+				: [...defaults.methodOrder],
 		keepRecentTokens: typeof keep === "number" && keep > 0 ? keep : defaults.keepRecentTokens,
 		notesBacked: flag(CONTEXT_SETTING_PATHS.notesBacked, defaults.notesBacked),
 		thresholdPercent: typeof percent === "number" ? percent : defaults.thresholdPercent,

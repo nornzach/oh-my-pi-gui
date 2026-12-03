@@ -3,6 +3,7 @@ import type { RpcChatConfig } from "../../shared/rpc-types";
 import { useT } from "../lib/i18n";
 import { useTabRpc } from "../lib/tab-rpc";
 import { useSessionStore } from "../stores/session";
+import { useRuntimeTabId } from "../stores/session-runtime-context";
 import { useActiveTabKind } from "../stores/tabs";
 import { toast } from "../stores/toast";
 
@@ -32,6 +33,7 @@ export function chatHistoryLimit(config: ChatConfig): number | null {
 export function useChatConfig(enabled = true): ChatConfigHandle {
 	const t = useT();
 	const rpc = useTabRpc();
+	const runtimeTabId = useRuntimeTabId();
 	const ready = useSessionStore(state => state.status) === "ready";
 	const sessionId = useSessionStore(state => state.sessionId);
 	const [config, setConfig] = useState<ChatConfig | null>(null);
@@ -57,8 +59,14 @@ export function useChatConfig(enabled = true): ChatConfigHandle {
 			return;
 		}
 		void read();
-		return window.omp.events.onConfigUpdate(() => void read());
-	}, [ready, enabled, sessionId, read]);
+		const handleConfig = (_frame: unknown, tabId?: string) => {
+			if (tabId !== undefined && runtimeTabId && tabId !== runtimeTabId) return;
+			void read();
+		};
+		return typeof window.omp.events.onTabConfigUpdate === "function" && runtimeTabId
+			? window.omp.events.onTabConfigUpdate((frame, tabId) => handleConfig(frame, tabId))
+			: window.omp.events.onConfigUpdate(frame => handleConfig(frame));
+	}, [ready, enabled, sessionId, runtimeTabId, read]);
 
 	const write = useCallback(
 		async (patch: Partial<ChatConfig>) => {

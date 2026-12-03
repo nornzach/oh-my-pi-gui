@@ -179,11 +179,19 @@ const DISPLAY_NUM_MAP: Record<string, "pasteMenuThreshold"> = {
 };
 const DISPLAY_NUM_KEYS = Object.keys(DISPLAY_NUM_MAP);
 const PINNED_AGENTS_PATH = "display.pinnedAgents";
+const RUNTIME_MODE_SYNC_PATHS = [
+	"compaction.enabled",
+	"compaction.methodOrder",
+	"retry.enabled",
+	"steeringMode",
+	"followUpMode",
+	"interruptMode",
+] as const;
 
 /**
- * Read the live display config settings into the store. Re-run on session
- * hydration and on every config_update push so edits from either the
- * TUI or the GUI settings window apply to rendering immediately.
+ * Read the live display & session-mode config settings into the store. Re-run on
+ * session hydration and on every config_update push so edits from the TUI,
+ * ContextStrategyBar, ComposerModes, or SettingsWindow stay in sync immediately.
  */
 async function syncDisplaySettings(
 	set: (partial: Partial<SettingsStore>) => void,
@@ -193,7 +201,7 @@ async function syncDisplaySettings(
 	try {
 		const res = await command({
 			type: "get_settings",
-			paths: [...DISPLAY_SYNC_KEYS, ...DISPLAY_NUM_KEYS, PINNED_AGENTS_PATH],
+			paths: [...DISPLAY_SYNC_KEYS, ...DISPLAY_NUM_KEYS, PINNED_AGENTS_PATH, ...RUNTIME_MODE_SYNC_PATHS],
 		});
 		if (!isCurrent()) return;
 		if (res.success) {
@@ -210,6 +218,20 @@ async function syncDisplaySettings(
 			const pinnedAgents = values?.[PINNED_AGENTS_PATH];
 			if (typeof pinnedAgents === "string" && PINNED_AGENTS_MODES.has(pinnedAgents))
 				partial.pinnedAgents = pinnedAgents as PinnedAgentsMode;
+			const compactionEnabled = values?.["compaction.enabled"];
+			const compactionMethods = values?.["compaction.methodOrder"];
+			if (typeof compactionEnabled === "boolean") {
+				const hasMethods = !Array.isArray(compactionMethods) || compactionMethods.length > 0;
+				partial.autoCompaction = compactionEnabled && hasMethods;
+			}
+			const retryEnabled = values?.["retry.enabled"];
+			if (typeof retryEnabled === "boolean") partial.autoRetry = retryEnabled;
+			const steeringMode = values?.steeringMode;
+			if (steeringMode === "all" || steeringMode === "one-at-a-time") partial.steeringMode = steeringMode;
+			const followUpMode = values?.followUpMode;
+			if (followUpMode === "all" || followUpMode === "one-at-a-time") partial.followUpMode = followUpMode;
+			const interruptMode = values?.interruptMode;
+			if (interruptMode === "immediate" || interruptMode === "wait") partial.interruptMode = interruptMode;
 			if (Object.keys(partial).length > 0) set(partial);
 		}
 	} catch {

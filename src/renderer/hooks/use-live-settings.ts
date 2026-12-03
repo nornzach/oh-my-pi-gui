@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { SettingProvenance } from "../../shared/rpc-types";
 import { useTabRpc } from "../lib/tab-rpc";
 import { useSessionStore } from "../stores/session";
+import { useRuntimeTabId } from "../stores/session-runtime-context";
 import { toast } from "../stores/toast";
 
 export type LiveSettingsScope = "global" | "runtime";
@@ -39,6 +40,7 @@ export function useLiveSettings<T>(
 	options?: LiveSettingsOptions,
 ): LiveSettingsHandle<T> {
 	const rpc = useTabRpc();
+	const runtimeTabId = useRuntimeTabId();
 	const ready = useSessionStore(state => state.status) === "ready";
 	const sessionId = useSessionStore(state => state.sessionId);
 	const defaultScope = options?.scope;
@@ -46,6 +48,7 @@ export function useLiveSettings<T>(
 	const [overriddenPaths, setOverriddenPaths] = useState<string[]>([]);
 	const [saving, setSaving] = useState(false);
 	const version = useRef(0);
+	const inFlightWrites = useRef(0);
 
 	const read = useCallback(async () => {
 		const mine = ++version.current;
@@ -74,13 +77,26 @@ export function useLiveSettings<T>(
 			setOverriddenPaths([]);
 			return;
 		}
+		setOverriddenPaths([]);
 		void read();
-		return window.omp.events.onConfigUpdate(() => void read());
-	}, [ready, sessionId, read]);
+		const handleConfig = (_frame: unknown, tabId?: string) => {
+			if (tabId !== undefined && runtimeTabId && tabId !== runtimeTabId) return;
+			// Multi-path patches emit a config_update after each field; wait for the
+			// single authoritative read in `write`'s finally block so partial state
+			// never flashes "Custom".
+			if (inFlightWrites.current > 0) return;
+			void read();
+		};
+		return typeof window.omp.events.onTabConfigUpdate === "function" && runtimeTabId
+			? window.omp.events.onTabConfigUpdate((frame, tabId) => handleConfig(frame, tabId))
+			: window.omp.events.onConfigUpdate(frame => handleConfig(frame));
+	}, [ready, sessionId, runtimeTabId, read]);
 
 	const write = useCallback(
 		async (patch: Array<{ path: string; value: unknown }>, scopeOverride?: LiveSettingsScope) => {
 			const effectiveScope = scopeOverride ?? defaultScope;
+			inFlightWrites.current += 1;
+			version.current += 1;
 			setSaving(true);
 			try {
 				for (const { path, value } of patch) {
@@ -95,8 +111,9 @@ export function useLiveSettings<T>(
 				toast({ variant: "error", title: saveFailedTitle, message: String(cause) });
 				return false;
 			} finally {
+				inFlightWrites.current = Math.max(0, inFlightWrites.current - 1);
 				setSaving(false);
-				await read();
+				if (inFlightWrites.current === 0) await read();
 			}
 		},
 		[rpc, read, saveFailedTitle, defaultScope],
