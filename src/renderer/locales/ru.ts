@@ -5176,4 +5176,8 @@ export const ru: Record<string, string> = {
 	"bots.remotePaired": "Подключено и сопряжено",
 	"bots.currentPairingCode": "Код сопряжения хоста (для других устройств)",
 	"bots.copyPairingCode": "Копировать код",
+	"bots.savedHostsTitle": "Сохранённые удалённые хосты",
+	"bots.remoteDeploy.syncAuth": "Синхронизировать локальную авторизацию моделей (~/.omp/agent/auth.json)",
+	"bots.remoteDeploy.syncAuthHint":
+		"Монтирует файл auth только для чтения в контейнеры ботов, чтобы Chief мог отвечать сразу.",
 };

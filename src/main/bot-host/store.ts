@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { defaultChiefInstructions } from "../../shared/bot-presets";
 import type { BotAttachment } from "../../shared/bot-protocol";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import type { TaskSchedule } from "../../shared/scheduler-types";
@@ -655,8 +656,38 @@ export class BotStore {
 		return next;
 	}
 
+	ensureChiefBot(): BotProfile {
+		const existing = this.listBots().find(bot => bot.isMain);
+		if (existing) return existing;
+		const chief = this.createBot({
+			name: "Chief",
+			role: "Chief of Staff",
+			isMain: true,
+			avatar: "CH",
+			avatarShape: "shield",
+			avatarColor: "#4F7DF3",
+			instructions: defaultChiefInstructions("zh"),
+			model: "",
+			approvalMode: "inherit",
+			actMode: "auto",
+			computerEnabled: false,
+			computerTakeover: "fallback",
+			crossInstance: false,
+			containerProfile: "desktop",
+		});
+		this.addMessage(
+			chief.id,
+			"assistant",
+			"你好，我是 **Chief**（远程主机主调度）。你可以直接向我下达任务，也可以让我帮你创建专职子 Bot、组建群聊或安排定时工作流 — 先告诉我你想完成什么？",
+			null,
+		);
+		return chief;
+	}
+
 	listBots(): BotProfile[] {
-		return (this.#db.query("SELECT * FROM bots ORDER BY created_at ASC").all() as BotRow[]).map(botFromRow);
+		return (this.#db.query("SELECT * FROM bots ORDER BY is_main DESC, created_at ASC").all() as BotRow[]).map(
+			botFromRow,
+		);
 	}
 
 	getBot(id: string): BotProfile | null {

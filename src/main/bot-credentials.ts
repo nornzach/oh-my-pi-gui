@@ -1,10 +1,17 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { RemoteExposureMode, SavedRemoteHost } from "../shared/bot-protocol";
 
 export interface BotHostCredential {
 	baseUrl: string;
 	token: string;
+	name?: string;
+	lastPairingCode?: string | null;
+	sshHost?: string | null;
+	sshPort?: number | null;
+	sshUser?: string | null;
+	exposureMode?: RemoteExposureMode | null;
 }
 
 export interface StoredBotHostCredential {
@@ -12,14 +19,54 @@ export interface StoredBotHostCredential {
 	encryptedToken: string;
 }
 
+export interface StoredSavedRemoteHost {
+	id: string;
+	name: string;
+	baseUrl: string;
+	encryptedToken: string;
+	lastPairingCode?: string | null;
+	sshHost?: string | null;
+	sshPort?: number | null;
+	sshUser?: string | null;
+	exposureMode?: RemoteExposureMode | null;
+	lastConnectedAt: number;
+}
+
 export interface CredentialSchema {
 	botHost?: StoredBotHostCredential;
+	savedHosts?: StoredSavedRemoteHost[];
 }
 
 export interface BotHostCredentialStorage {
 	get(key: "botHost"): StoredBotHostCredential | undefined;
+	get(key: "savedHosts"): StoredSavedRemoteHost[] | undefined;
 	set(key: "botHost", value: StoredBotHostCredential): void;
+	set(key: "savedHosts", value: StoredSavedRemoteHost[]): void;
 	delete(key: "botHost"): void;
+	delete(key: "savedHosts"): void;
+}
+
+function defaultHostName(baseUrl: string, sshHost?: string | null): string {
+	if (sshHost?.trim()) return sshHost.trim();
+	try {
+		return new URL(baseUrl).hostname || baseUrl;
+	} catch {
+		return baseUrl;
+	}
+}
+
+function toPublicSavedHost(entry: StoredSavedRemoteHost): SavedRemoteHost {
+	return {
+		id: entry.id,
+		name: entry.name,
+		baseUrl: entry.baseUrl,
+		lastPairingCode: entry.lastPairingCode ?? null,
+		sshHost: entry.sshHost ?? null,
+		sshPort: entry.sshPort ?? null,
+		sshUser: entry.sshUser ?? null,
+		exposureMode: entry.exposureMode ?? null,
+		lastConnectedAt: entry.lastConnectedAt,
+	};
 }
 
 export interface BotHostEncryption {
@@ -44,11 +91,30 @@ export class BotHostCredentialStore {
 		this.#platform = platform;
 	}
 
+	#canEncrypt(): boolean {
+		if (!this.#encryption.isEncryptionAvailable()) return false;
+		if (this.#platform === "linux" && this.#encryption.getSelectedStorageBackend?.() === "basic_text") return false;
+		return true;
+	}
+
+	#readSavedRaw(): StoredSavedRemoteHost[] {
+		const raw = this.#store.get("savedHosts");
+		if (Array.isArray(raw)) {
+			return raw.filter(
+				item =>
+					item &&
+					typeof item.id === "string" &&
+					typeof item.baseUrl === "string" &&
+					typeof item.encryptedToken === "string",
+			);
+		}
+		return [];
+	}
+
 	read(): BotHostCredential | null {
 		const stored = this.#store.get("botHost");
 		if (!stored || typeof stored.baseUrl !== "string" || typeof stored.encryptedToken !== "string") return null;
-		if (!this.#encryption.isEncryptionAvailable()) return null;
-		if (this.#platform === "linux" && this.#encryption.getSelectedStorageBackend?.() === "basic_text") return null;
+		if (!this.#canEncrypt()) return null;
 		try {
 			const token = this.#encryption.decryptString(Buffer.from(stored.encryptedToken, "base64"));
 			if (!token) return null;
@@ -59,12 +125,87 @@ export class BotHostCredentialStore {
 	}
 
 	write(credential: BotHostCredential): void {
-		if (!this.#encryption.isEncryptionAvailable()) throw new Error("Secure credential storage is unavailable.");
-		if (this.#platform === "linux" && this.#encryption.getSelectedStorageBackend?.() === "basic_text") {
-			throw new Error("Secure credential storage is unavailable.");
-		}
+		if (!this.#canEncrypt()) throw new Error("Secure credential storage is unavailable.");
+		const normalizedUrl = credential.baseUrl.replace(/\/+$/, "");
 		const encryptedToken = this.#encryption.encryptString(credential.token).toString("base64");
-		this.#store.set("botHost", { baseUrl: credential.baseUrl.replace(/\/+$/, ""), encryptedToken });
+		this.#store.set("botHost", { baseUrl: normalizedUrl, encryptedToken });
+
+		const now = Date.now();
+		const existing = this.#readSavedRaw();
+		const index = existing.findIndex(item => item.baseUrl.replace(/\/+$/, "") === normalizedUrl);
+		const prev = index >= 0 ? existing[index] : undefined;
+		const nextEntry: StoredSavedRemoteHost = {
+			id: prev?.id ?? randomUUID(),
+			name: credential.name?.trim() || prev?.name || defaultHostName(normalizedUrl, credential.sshHost),
+			baseUrl: normalizedUrl,
+			encryptedToken,
+			lastPairingCode:
+				credential.lastPairingCode !== undefined ? credential.lastPairingCode : (prev?.lastPairingCode ?? null),
+			sshHost: credential.sshHost !== undefined ? credential.sshHost : (prev?.sshHost ?? null),
+			sshPort: credential.sshPort !== undefined ? credential.sshPort : (prev?.sshPort ?? null),
+			sshUser: credential.sshUser !== undefined ? credential.sshUser : (prev?.sshUser ?? null),
+			exposureMode: credential.exposureMode !== undefined ? credential.exposureMode : (prev?.exposureMode ?? null),
+			lastConnectedAt: now,
+		};
+		const nextList = existing.filter((_, idx) => idx !== index);
+		nextList.unshift(nextEntry);
+		this.#store.set("savedHosts", nextList.slice(0, 30));
+	}
+
+	listSavedHosts(): SavedRemoteHost[] {
+		const saved = this.#readSavedRaw();
+		if (saved.length === 0) {
+			const legacy = this.#store.get("botHost");
+			if (legacy && typeof legacy.baseUrl === "string" && typeof legacy.encryptedToken === "string") {
+				const normalizedUrl = legacy.baseUrl.replace(/\/+$/, "");
+				const migrated: StoredSavedRemoteHost = {
+					id: randomUUID(),
+					name: defaultHostName(normalizedUrl),
+					baseUrl: normalizedUrl,
+					encryptedToken: legacy.encryptedToken,
+					lastConnectedAt: Date.now(),
+				};
+				this.#store.set("savedHosts", [migrated]);
+				return [toPublicSavedHost(migrated)];
+			}
+		}
+		return [...saved].sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).map(toPublicSavedHost);
+	}
+
+	selectSavedHost(id: string): (BotHostCredential & { host: SavedRemoteHost }) | null {
+		if (!this.#canEncrypt()) return null;
+		const saved = this.#readSavedRaw();
+		const target = saved.find(item => item.id === id);
+		if (!target) return null;
+		try {
+			const token = this.#encryption.decryptString(Buffer.from(target.encryptedToken, "base64"));
+			if (!token) return null;
+			const now = Date.now();
+			const updatedTarget: StoredSavedRemoteHost = { ...target, lastConnectedAt: now };
+			const nextList = [updatedTarget, ...saved.filter(item => item.id !== id)];
+			this.#store.set("savedHosts", nextList);
+			this.#store.set("botHost", { baseUrl: updatedTarget.baseUrl, encryptedToken: updatedTarget.encryptedToken });
+			return {
+				baseUrl: updatedTarget.baseUrl,
+				token,
+				lastPairingCode: updatedTarget.lastPairingCode ?? null,
+				host: toPublicSavedHost(updatedTarget),
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	removeSavedHost(id: string): SavedRemoteHost[] {
+		const saved = this.#readSavedRaw();
+		const target = saved.find(item => item.id === id);
+		const next = saved.filter(item => item.id !== id);
+		this.#store.set("savedHosts", next);
+		const active = this.#store.get("botHost");
+		if (target && active && active.baseUrl.replace(/\/+$/, "") === target.baseUrl.replace(/\/+$/, "")) {
+			this.#store.delete("botHost");
+		}
+		return [...next].sort((a, b) => b.lastConnectedAt - a.lastConnectedAt).map(toPublicSavedHost);
 	}
 
 	clear(): void {

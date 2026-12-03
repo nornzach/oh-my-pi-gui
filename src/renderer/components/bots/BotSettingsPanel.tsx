@@ -64,6 +64,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connection = useBotHostStore(s => s.connection);
+	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
 	const activePairingCode = useBotHostStore(s => s.activePairingCode);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
@@ -75,6 +76,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const updateWorkspaceSettings = useBotHostStore(s => s.updateWorkspaceSettings);
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const connect = useBotHostStore(s => s.connect);
+	const loadSavedRemoteHosts = useBotHostStore(s => s.loadSavedRemoteHosts);
+	const connectSavedRemoteHost = useBotHostStore(s => s.connectSavedRemoteHost);
+	const removeSavedRemoteHost = useBotHostStore(s => s.removeSavedRemoteHost);
 	const disconnect = useBotHostStore(s => s.disconnect);
 	const refreshDockerStatus = useBotHostStore(s => s.refreshDockerStatus);
 	const startLocalDocker = useBotHostStore(s => s.startLocalDocker);
@@ -182,6 +186,12 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		botContainerQuota,
 		botInstructions,
 	]);
+
+	useEffect(() => {
+		if (hostMode === "remote") {
+			void loadSavedRemoteHosts();
+		}
+	}, [hostMode, loadSavedRemoteHosts]);
 
 	useEffect(() => {
 		if (connection?.baseUrl) setRemoteUrl(connection.baseUrl);
@@ -412,6 +422,71 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 								{t("bots.remoteDeploy.openWizard")}
 							</Button>
 						</div>
+
+						{savedRemoteHosts.length > 0 && (
+							<div className="omp-bot-surface-subtle flex flex-col gap-1.5 p-2.5">
+								<div className="text-omp-xxs font-medium text-(--omp-text-secondary)">
+									{t("bots.savedHostsTitle")}
+								</div>
+								<div className="flex flex-col gap-1.5">
+									{savedRemoteHosts.map(item => {
+										const isActive =
+											connectionState === "connected" &&
+											connection?.baseUrl.replace(/\/+$/, "") === item.baseUrl.replace(/\/+$/, "");
+										return (
+											<div
+												key={item.id}
+												className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-1.5"
+											>
+												<div className="min-w-0 flex-1">
+													<div className="flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
+														<span
+															aria-hidden="true"
+															className={cx(
+																"size-1.5 shrink-0 rounded-full",
+																isActive ? "bg-(--omp-success)" : "bg-(--omp-dim)",
+															)}
+														/>
+														<span className="truncate">{item.name}</span>
+													</div>
+													<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
+														{item.baseUrl}
+													</div>
+												</div>
+												<div className="flex shrink-0 items-center gap-1">
+													{!isActive && (
+														<Button
+															type="button"
+															size="sm"
+															variant="secondary"
+															disabled={pairingBusy}
+															onClick={() => {
+																setPairingBusy(true);
+																setPairingError(null);
+																void connectSavedRemoteHost(item.id)
+																	.catch(err => setPairingError(botErrorMessage(err)))
+																	.finally(() => setPairingBusy(false));
+															}}
+														>
+															{t("bots.connect")}
+														</Button>
+													)}
+													<button
+														type="button"
+														aria-label={t("common.delete")}
+														disabled={pairingBusy}
+														onClick={() => void removeSavedRemoteHost(item.id)}
+														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error)"
+													>
+														<Trash2 size={12} />
+													</button>
+												</div>
+											</div>
+										);
+									})}
+								</div>
+							</div>
+						)}
 
 						{connection && connectionState === "connected" && (
 							<div className="omp-bot-surface-subtle flex flex-col gap-2 p-2.5">

@@ -962,4 +962,19 @@ describe("BotRuntime", () => {
 			expect.arrayContaining(["computer.start", "computer.recreate", "computer.stop", "computer.restart"]),
 		);
 	});
+
+	test("auto-bootstraps a protected primary Chief bot and orders it first", async () => {
+		const { store, runtime } = await fixture();
+		const sub = store.createBot({ name: "Worker" });
+		const chief = store.ensureChiefBot();
+		expect(chief.isMain).toBe(true);
+		expect(chief.name).toBe("Chief");
+		expect(store.ensureChiefBot().id).toBe(chief.id);
+		expect(store.listBots()[0]?.id).toBe(chief.id);
+		expect(store.listMessages(chief.id).length).toBeGreaterThanOrEqual(1);
+
+		await expect(runtime.deleteBot(chief.id)).rejects.toThrow(/primary Chief bot cannot be deleted/i);
+		await runtime.deleteBot(sub.id);
+		expect(store.getBot(sub.id)).toBeNull();
+	});
 });

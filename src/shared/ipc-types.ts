@@ -28,7 +28,9 @@ import type {
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemoteExposureMode,
 	RemotePreflightReport,
+	SavedRemoteHost,
 	UpdateBotInput,
 	UpdateGroupInput,
 } from "./bot-protocol";
@@ -365,6 +367,12 @@ export const IPC_COMMANDS = {
 	BOT_HOST_CREDENTIAL_SET: "bot-host:credential-set",
 	/** Remove the remote Bot Host credential from secure storage. */
 	BOT_HOST_CREDENTIAL_CLEAR: "bot-host:credential-clear",
+	/** List saved remote Bot Host servers (without exposing tokens). */
+	BOT_HOST_SAVED_LIST: "bot-host:saved-list",
+	/** Activate and retrieve credentials for a saved remote Bot Host server. */
+	BOT_HOST_SAVED_SELECT: "bot-host:saved-select",
+	/** Remove a saved remote Bot Host server from encrypted storage. */
+	BOT_HOST_SAVED_REMOVE: "bot-host:saved-remove",
 	/** Local bot runtime IPC endpoints. */
 	BOTS_LOCAL_BOOTSTRAP: "bots:local-bootstrap",
 	BOTS_LOCAL_CREATE_BOT: "bots:local-create-bot",
@@ -1405,6 +1413,12 @@ export interface CaptionColors {
 export interface BotHostCredential {
 	baseUrl: string;
 	token: string;
+	name?: string;
+	lastPairingCode?: string | null;
+	sshHost?: string | null;
+	sshPort?: number | null;
+	sshUser?: string | null;
+	exposureMode?: RemoteExposureMode | null;
 }
 
 export interface OmpApi {
@@ -1415,6 +1429,9 @@ export interface OmpApi {
 		getCredential(): Promise<BotHostCredential | null>;
 		setCredential(credential: BotHostCredential): Promise<void>;
 		clearCredential(): Promise<void>;
+		listSavedHosts(): Promise<SavedRemoteHost[]>;
+		selectSavedHost(id: string): Promise<(BotHostCredential & { host: SavedRemoteHost }) | null>;
+		removeSavedHost(id: string): Promise<SavedRemoteHost[]>;
 	};
 	bots?: {
 		bootstrap(): Promise<BotBootstrapSnapshot>;

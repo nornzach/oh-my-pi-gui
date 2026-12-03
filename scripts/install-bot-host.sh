@@ -582,6 +582,22 @@ if [ -z "$SUPERVISOR_TOKEN" ]; then
   fi
 fi
 
+if [ -n "${OMP_BOT_AUTH_B64:-}" ]; then
+  if printf '%s' "$OMP_BOT_AUTH_B64" | base64 -d > "$INSTALL_DIR/auth.json" 2>/dev/null || printf '%s' "$OMP_BOT_AUTH_B64" | base64 -D > "$INSTALL_DIR/auth.json" 2>/dev/null; then
+    if [ "$(id -u)" = "1000" ]; then
+      chmod 600 "$INSTALL_DIR/auth.json"
+    else
+      # Parent INSTALL_DIR is chmod 700; allow uid 1000 inside bot container to read mounted :ro file.
+      chmod 644 "$INSTALL_DIR/auth.json"
+    fi
+    OMP_BOT_AUTH_FILE="$INSTALL_DIR/auth.json"
+  else
+    rm -f "$INSTALL_DIR/auth.json"
+  fi
+elif [ -z "${OMP_BOT_AUTH_FILE:-}" ] && [ -f "$INSTALL_DIR/auth.json" ]; then
+  OMP_BOT_AUTH_FILE="$INSTALL_DIR/auth.json"
+fi
+
 cat > "$ENV_FILE" <<EOF
 SUPERVISOR_TOKEN=$SUPERVISOR_TOKEN
 OMP_BOT_CONTROL_IMAGE=$CONTROL_IMAGE

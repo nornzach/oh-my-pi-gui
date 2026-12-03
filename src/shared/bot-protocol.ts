@@ -503,6 +503,19 @@ export interface RemoteDeployRequest {
 	hostPort?: number;
 	controlImage?: string;
 	desktopImage?: string;
+	syncAuth?: boolean;
+}
+
+export interface SavedRemoteHost {
+	id: string;
+	name: string;
+	baseUrl: string;
+	lastPairingCode?: string | null;
+	sshHost?: string | null;
+	sshPort?: number | null;
+	sshUser?: string | null;
+	exposureMode?: RemoteExposureMode | null;
+	lastConnectedAt: number;
 }
 
 export type RemotePreflightStatus = "pass" | "warn" | "fail";

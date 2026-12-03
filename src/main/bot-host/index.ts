@@ -12,6 +12,7 @@ if (role === "supervisor") {
 	console.log("[bot-supervisor] ready");
 } else {
 	const store = new BotStore(process.env.OMP_BOT_DB ?? "/data/bot-host.db");
+	store.ensureChiefBot();
 	const supervisor = new SupervisorClient(
 		process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
 		process.env.SUPERVISOR_TOKEN ?? "",

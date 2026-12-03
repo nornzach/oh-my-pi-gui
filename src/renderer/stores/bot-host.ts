@@ -29,7 +29,9 @@ import type {
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemoteExposureMode,
 	RemotePreflightReport,
+	SavedRemoteHost,
 	UpdateBotInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
@@ -101,6 +103,7 @@ export interface ComputerFilesState {
 interface BotHostState {
 	hostMode: BotHostMode;
 	connection: BotHostConnection | null;
+	savedRemoteHosts: SavedRemoteHost[];
 	activePairingCode: string | null;
 	connectionState: ConnectionState;
 	connected: boolean;
@@ -141,7 +144,21 @@ interface BotHostState {
 	clearError: () => void;
 	restoreConnection: () => Promise<void>;
 	switchHostMode: (mode: BotHostMode) => Promise<void>;
-	connect: (baseUrl: string, pairingCode: string, mode?: BotHostMode) => Promise<void>;
+	connect: (
+		baseUrl: string,
+		pairingCode: string,
+		mode?: BotHostMode,
+		metadata?: {
+			name?: string;
+			sshHost?: string;
+			sshPort?: number;
+			sshUser?: string;
+			exposureMode?: RemoteExposureMode;
+		},
+	) => Promise<void>;
+	loadSavedRemoteHosts: () => Promise<SavedRemoteHost[]>;
+	connectSavedRemoteHost: (id: string) => Promise<void>;
+	removeSavedRemoteHost: (id: string) => Promise<void>;
 	disconnect: () => void;
 	sync: () => Promise<void>;
 	refresh: () => Promise<void>;
@@ -362,7 +379,16 @@ async function readSecureConnection(): Promise<BotHostConnection | null> {
 	return null;
 }
 
-async function writeSecureConnection(connection: BotHostConnection): Promise<void> {
+async function writeSecureConnection(
+	connection: BotHostConnection & {
+		name?: string;
+		lastPairingCode?: string | null;
+		sshHost?: string | null;
+		sshPort?: number | null;
+		sshUser?: string | null;
+		exposureMode?: RemoteExposureMode | null;
+	},
+): Promise<void> {
 	const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
 	if (store) {
 		await store.setCredential(connection);
@@ -1138,6 +1164,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	return {
 		hostMode: defaultHostMode(),
 		connection: null,
+		savedRemoteHosts: [],
 		activePairingCode: null,
 		connectionState: "disconnected",
 		connected: false,
@@ -1312,7 +1339,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 		},
 
-		connect: async (baseUrl, pairingCode, mode = "remote") => {
+		connect: async (baseUrl, pairingCode, mode = "remote", metadata) => {
 			closeSocket();
 			const normalizedUrl = normalizeBaseUrl(baseUrl);
 			set({
@@ -1332,7 +1359,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				const data = (await res.json()) as { token: string };
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
-				await writeSecureConnection(connection);
+				await writeSecureConnection({
+					...connection,
+					lastPairingCode: pairingCode.trim() || null,
+					...metadata,
+				});
 				writePreferredMode(mode);
 				set({
 					hostMode: mode,
@@ -1350,6 +1381,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					groupStreaming: {},
 					toolSteps: {},
 				});
+				void get().loadSavedRemoteHosts();
 				await connectSocket();
 				await get().sync();
 			} catch (error) {
@@ -1360,6 +1392,72 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					error: error instanceof Error ? error.message : String(error),
 				});
 				throw error;
+			}
+		},
+
+		loadSavedRemoteHosts: async () => {
+			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+			if (!store?.listSavedHosts) return get().savedRemoteHosts;
+			try {
+				const hosts = await store.listSavedHosts();
+				set({ savedRemoteHosts: hosts });
+				return hosts;
+			} catch {
+				return get().savedRemoteHosts;
+			}
+		},
+
+		connectSavedRemoteHost: async id => {
+			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+			if (!store?.selectSavedHost) throw new Error("Saved remote hosts require the desktop app.");
+			closeSocket();
+			set({ hostMode: "remote", connecting: true, connectionState: "connecting", error: null });
+			try {
+				const selected = await store.selectSavedHost(id);
+				if (!selected) throw new Error("Saved remote host credentials could not be loaded.");
+				const connection: BotHostConnection = {
+					baseUrl: normalizeBaseUrl(selected.baseUrl),
+					token: selected.token,
+				};
+				writePreferredMode("remote");
+				set({
+					hostMode: "remote",
+					connection,
+					activePairingCode: selected.lastPairingCode ?? selected.host.lastPairingCode ?? null,
+					connecting: false,
+					connected: true,
+					connectionState: "connected",
+					error: null,
+					messages: {},
+					groupMessages: {},
+					computers: {},
+					filesCache: {},
+					streaming: {},
+					groupStreaming: {},
+					toolSteps: {},
+				});
+				void get().loadSavedRemoteHosts();
+				await connectSocket();
+				await get().sync();
+			} catch (error) {
+				set({
+					connecting: false,
+					connected: false,
+					connectionState: "disconnected",
+					error: error instanceof Error ? error.message : String(error),
+				});
+				throw error;
+			}
+		},
+
+		removeSavedRemoteHost: async id => {
+			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+			if (!store?.removeSavedHost) return;
+			const target = get().savedRemoteHosts.find(h => h.id === id);
+			const remaining = await store.removeSavedHost(id);
+			set({ savedRemoteHosts: remaining });
+			if (target && get().connection?.baseUrl === normalizeBaseUrl(target.baseUrl)) {
+				get().disconnect();
 			}
 		},
 
@@ -2323,7 +2421,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			try {
 				const result = await bridge.deployRemote(request);
 				set({ remoteDeploying: false });
-				await get().connect(result.hostUrl, result.pairingCode, "remote");
+				await get().connect(result.hostUrl, result.pairingCode, "remote", {
+					name: request.host,
+					sshHost: request.host,
+					sshPort: request.port ?? 22,
+					sshUser: request.username,
+					exposureMode: result.exposureMode,
+				});
 				return result;
 			} catch (error) {
 				set({

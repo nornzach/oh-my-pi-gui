@@ -68,6 +68,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 	const [tunnelToken, setTunnelToken] = useState("");
 	const [publicUrl, setPublicUrl] = useState("");
 	const [hostPort, setHostPort] = useState("");
+	const [syncAuth, setSyncAuth] = useState(true);
 	const [showAdvanced, setShowAdvanced] = useState(false);
 	const [showLogs, setShowLogs] = useState(true);
 	const [copied, setCopied] = useState(false);
@@ -128,6 +129,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 			tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken.trim() || undefined : undefined,
 			publicUrl: publicUrl.trim() || undefined,
 			hostPort: parsedHostPort,
+			syncAuth,
 		};
 	};
 
@@ -304,6 +306,21 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 						</button>
 					</div>
 				</div>
+
+				{/* Model auth sync option */}
+				<label className="omp-bot-surface-subtle flex cursor-pointer items-start gap-2.5 px-3 py-2 text-omp-xxs">
+					<input
+						type="checkbox"
+						checked={syncAuth}
+						disabled={busy}
+						onChange={event => setSyncAuth(event.target.checked)}
+						className="mt-0.5 accent-(--omp-accent)"
+					/>
+					<div className="min-w-0">
+						<div className="font-medium text-(--omp-text)">{t("bots.remoteDeploy.syncAuth")}</div>
+						<div className="text-(--omp-muted)">{t("bots.remoteDeploy.syncAuthHint")}</div>
+					</div>
+				</label>
 
 				{/* Optional advanced settings */}
 				<div>

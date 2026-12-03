@@ -496,9 +496,33 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		) {
 			throw new Error("Invalid Bot Host credential.");
 		}
-		botHostCredentials.write({ baseUrl: credential.baseUrl, token: credential.token });
+		const rec = credential as Record<string, unknown>;
+		botHostCredentials.write({
+			baseUrl: credential.baseUrl,
+			token: credential.token,
+			name: typeof rec.name === "string" ? rec.name : undefined,
+			lastPairingCode: typeof rec.lastPairingCode === "string" ? rec.lastPairingCode : undefined,
+			sshHost: typeof rec.sshHost === "string" ? rec.sshHost : undefined,
+			sshPort: typeof rec.sshPort === "number" ? rec.sshPort : undefined,
+			sshUser: typeof rec.sshUser === "string" ? rec.sshUser : undefined,
+			exposureMode:
+				rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct" ? rec.exposureMode : undefined,
+		});
 	});
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR, () => botHostCredentials.clear());
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_LIST, () => botHostCredentials.listSavedHosts());
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, async (_event, id: unknown) => {
+		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+		const selected = botHostCredentials.selectSavedHost(id.trim());
+		if (selected && selected.host.exposureMode === "direct") {
+			await deps.ensurePrivateProxyBypass?.();
+		}
+		return selected;
+	});
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, (_event, id: unknown) => {
+		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+		return botHostCredentials.removeSavedHost(id.trim());
+	});
 
 	const requireLocalBots = (): LocalBotRuntime => {
 		if (!deps.localBots) throw new Error("Local bot runtime is unavailable.");

@@ -5337,4 +5337,8 @@ export const en: Record<string, string> = {
 	"bots.remotePaired": "Paired & Connected",
 	"bots.currentPairingCode": "Current Host Pairing Code (for other devices)",
 	"bots.copyPairingCode": "Copy code",
+	"bots.savedHostsTitle": "Saved Remote Hosts",
+	"bots.remoteDeploy.syncAuth": "Sync local model auth (~/.omp/agent/auth.json)",
+	"bots.remoteDeploy.syncAuthHint":
+		"Mounts your local provider auth read-only into remote Bot containers so Chief can reply immediately.",
 };

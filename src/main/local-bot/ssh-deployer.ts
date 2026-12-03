@@ -62,6 +62,7 @@ export interface ValidatedRemoteDeployRequest {
 	hostPort: number | null;
 	controlImage: string | null;
 	desktopImage: string | null;
+	syncAuth: boolean;
 }
 
 export function validateRemoteDeployRequest(req: RemoteDeployRequest): ValidatedRemoteDeployRequest {
@@ -154,6 +155,7 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		hostPort,
 		controlImage,
 		desktopImage,
+		syncAuth: req.syncAuth !== false,
 	};
 }
 
@@ -486,6 +488,23 @@ export class SshBotDeployer {
 			throw new Error(`Remote installer script not found at ${this.#installerScriptPath}.`);
 		}
 		const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
+		const preambleLines: string[] = [];
+		if (validated.tunnelToken) {
+			preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
+		}
+		if (validated.syncAuth) {
+			const localAuthPath = path.join(homedir(), ".omp", "agent", "auth.json");
+			try {
+				const rawAuth = await fs.readFile(localAuthPath);
+				if (rawAuth.byteLength > 0 && rawAuth.byteLength <= 512 * 1024) {
+					preambleLines.push(`export OMP_BOT_AUTH_B64='${rawAuth.toString("base64")}'`);
+				}
+			} catch {
+				// local auth.json is optional
+			}
+		}
+		const stdinPayload = preambleLines.length > 0 ? `${preambleLines.join("\n")}\n${scriptBody}` : scriptBody;
+
 		if (this.#cancelled) {
 			this.#emitProgress("error", "Remote deployment cancelled.");
 			throw new Error("Remote deployment cancelled.");
@@ -609,10 +628,6 @@ export class SshBotDeployer {
 				exposureMode: validated.exposureMode,
 			});
 		});
-
-		const stdinPayload = validated.tunnelToken
-			? `export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'\n${scriptBody}`
-			: scriptBody;
 
 		// Prevent uncaught EPIPE if ssh closes stdin early (e.g. auth failure or host refused).
 		child.stdin?.on("error", () => {});

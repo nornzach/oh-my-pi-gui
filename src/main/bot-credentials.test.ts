@@ -8,19 +8,25 @@ import {
 	type BotHostEncryption,
 	createFileBackedEncryption,
 	type StoredBotHostCredential,
+	type StoredSavedRemoteHost,
 } from "./bot-credentials";
 
 function fixture(options: { available?: boolean; backend?: string; platform?: NodeJS.Platform } = {}) {
 	let stored: StoredBotHostCredential | undefined;
-	const storage: BotHostCredentialStorage = {
-		get: () => stored,
-		set: (_key, value) => {
-			stored = value;
+	let savedHosts: StoredSavedRemoteHost[] | undefined;
+	const storage = {
+		get(key: "botHost" | "savedHosts") {
+			return key === "botHost" ? stored : savedHosts;
 		},
-		delete: () => {
-			stored = undefined;
+		set(key: "botHost" | "savedHosts", value: StoredBotHostCredential | StoredSavedRemoteHost[]) {
+			if (key === "botHost") stored = value as StoredBotHostCredential;
+			else savedHosts = value as StoredSavedRemoteHost[];
 		},
-	};
+		delete(key: "botHost" | "savedHosts") {
+			if (key === "botHost") stored = undefined;
+			else savedHosts = undefined;
+		},
+	} as BotHostCredentialStorage;
 	const encryption: BotHostEncryption = {
 		isEncryptionAvailable: () => options.available ?? true,
 		getSelectedStorageBackend: () => options.backend ?? "gnome_libsecret",
@@ -114,5 +120,39 @@ describe("BotHostCredentialStore", () => {
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	it("persists multiple saved remote hosts with encrypted tokens and supports switching/removal", () => {
+		const current = fixture();
+		current.store.write({
+			baseUrl: "http://100.90.162.47:8080",
+			token: "token-a",
+			name: "Ubuntu Tailscale",
+			lastPairingCode: "1D08D6",
+			exposureMode: "direct",
+		});
+		current.store.write({
+			baseUrl: "https://vps.example.com",
+			token: "token-b",
+			name: "Cloud VPS",
+			exposureMode: "cloudflare-tunnel",
+		});
+
+		const list = current.store.listSavedHosts();
+		expect(list).toHaveLength(2);
+		expect(list.map(h => h.name)).toEqual(["Cloud VPS", "Ubuntu Tailscale"]);
+		expect(JSON.stringify(list)).not.toContain("token-a");
+		expect(JSON.stringify(list)).not.toContain("token-b");
+
+		const ubuntu = list.find(h => h.name === "Ubuntu Tailscale")!;
+		const selected = current.store.selectSavedHost(ubuntu.id);
+		expect(selected?.baseUrl).toBe("http://100.90.162.47:8080");
+		expect(selected?.token).toBe("token-a");
+		expect(current.store.read()?.token).toBe("token-a");
+
+		const remaining = current.store.removeSavedHost(ubuntu.id);
+		expect(remaining).toHaveLength(1);
+		expect(remaining[0]?.name).toBe("Cloud VPS");
+		expect(current.store.read()).toBeNull();
 	});
 });

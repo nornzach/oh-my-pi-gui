@@ -192,6 +192,9 @@ export function buildBotIdentityPrompt(bot: BotProfile, memorySummary = ""): str
 		`Name: ${bot.name}`,
 		`Tier: ${tierLabel}`,
 		bot.role ? `Role: ${bot.role}` : "",
+		bot.isMain
+			? "\n## Chief Orchestrator Responsibilities\n- You are the primary Chief of Staff on this remote host. You can create specialist sub-bots (`create_bot`), update bot profiles (`update_bot`), create or coordinate group chats (`create_group`, `post_to_group`), delegate tasks (`delegate_work`, `dispatch_work`), and stop runaway bots (`stop_bot`)."
+			: "",
 		bot.instructions ? `\n# Role Instructions\n${bot.instructions}` : "",
 	].filter(Boolean);
 
@@ -230,8 +233,8 @@ export function wrapRoutinePrompt(routine: BotRoutine): string {
 	].join("\n");
 }
 
-function remoteTeamHostToolDefinitions(): HostToolDefinition[] {
-	return [
+function remoteTeamHostToolDefinitions(isMain = false): HostToolDefinition[] {
+	const common: HostToolDefinition[] = [
 		{
 			name: "list_bots",
 			label: "List bots and groups",
@@ -328,6 +331,83 @@ function remoteTeamHostToolDefinitions(): HostToolDefinition[] {
 					data: { type: "object" },
 				},
 				required: ["kind", "data"],
+			},
+		},
+	];
+	if (!isMain) return common;
+	return [
+		...common,
+		{
+			name: "create_bot",
+			label: "Create specialist sub-bot",
+			description: "Create a new specialist sub-bot on this remote host (Chief only).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					name: { type: "string" },
+					role: { type: "string" },
+					instructions: { type: "string" },
+					model: { type: "string" },
+					containerProfile: { type: "string", enum: ["desktop", "headless"] },
+				},
+				required: ["name"],
+			},
+		},
+		{
+			name: "update_bot",
+			label: "Update bot profile",
+			description: "Update a bot's role, instructions, or model on this host (Chief only for other bots).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					bot: { type: "string" },
+					role: { type: "string" },
+					instructions: { type: "string" },
+					model: { type: "string" },
+				},
+				required: ["bot"],
+			},
+		},
+		{
+			name: "create_group",
+			label: "Create collaboration group",
+			description: "Create a multi-bot group chat on this remote host (Chief only).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					name: { type: "string" },
+					members: { type: "array", items: { type: "string" } },
+					notice: { type: "string" },
+				},
+				required: ["name", "members"],
+			},
+		},
+		{
+			name: "post_to_group",
+			label: "Post to group chat",
+			description: "Send a coordination message to a group chat (Chief only).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					group: { type: "string" },
+					content: { type: "string" },
+				},
+				required: ["group", "content"],
+			},
+		},
+		{
+			name: "stop_bot",
+			label: "Stop running bot",
+			description: "Cancel the currently active run of another bot (Chief only).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: { bot: { type: "string" } },
+				required: ["bot"],
 			},
 		},
 	];
@@ -448,11 +528,15 @@ export class BotRuntime {
 		}
 		for (const approval of this.#store.listPendingApprovals()) this.#settleApproval(approval.id, false);
 		this.#store.failStaleToolStepsAndDelegations();
+		this.#store.ensureChiefBot();
 		await Promise.allSettled(this.#store.listBots().map(bot => this.#provision(bot)));
 	}
 
 	async deleteBot(botId: string): Promise<void> {
 		const bot = this.#store.getBot(botId);
+		if (bot?.isMain && this.#store.listBots().filter(item => item.isMain).length <= 1) {
+			throw new Error("The primary Chief bot cannot be deleted.");
+		}
 		const running =
 			this.#activeRuns.get(botId)?.runId ?? this.#store.listRuns(botId).find(run => run.state === "running")?.id;
 		if (running) await this.cancelRun(running);
@@ -1386,7 +1470,7 @@ export class BotRuntime {
 	#hostToolDefinitions(bot: BotProfile): HostToolDefinition[] {
 		return [
 			...(bot.computerEnabled === false || bot.containerProfile === "headless" ? [] : computerHostToolDefinitions()),
-			...remoteTeamHostToolDefinitions(),
+			...remoteTeamHostToolDefinitions(Boolean(bot.isMain)),
 		];
 	}
 
@@ -1464,6 +1548,7 @@ export class BotRuntime {
 				session.send({ type: "set_host_tools", tools });
 			}
 		});
+		readyWithTools.catch(() => {});
 		const state = { session, ready: readyWithTools };
 		this.#sessions.set(bot.id, state);
 		return state;
@@ -1472,6 +1557,7 @@ export class BotRuntime {
 	async #execute(bot: BotProfile, runId: string, prompt: string, meta?: QueuedRun): Promise<void> {
 		const promptId = `bot-${++this.#nextId}`;
 		const done = Promise.withResolvers<void>();
+		done.promise.catch(() => {});
 		let settled = false;
 		let remainingMs = Number(process.env.OMP_BOT_RUN_TIMEOUT_MS ?? 6 * 60 * 60_000);
 		let timerStartedAt = Date.now();
@@ -1902,6 +1988,8 @@ export class BotRuntime {
 					id: item.id,
 					name: item.name,
 					role: item.role,
+					isMain: Boolean(item.isMain),
+					containerProfile: item.containerProfile ?? "desktop",
 					status: item.status,
 					busy: this.#running.has(item.id),
 				}));
@@ -1993,6 +2081,74 @@ export class BotRuntime {
 				const cancelled = this.#store.updateDelegation(entry.id, { state: "cancelled", result: "Cancelled" });
 				if (cancelled) this.#events.emit({ type: "delegation.updated", delegation: cancelled });
 				return `Cancelled #${ref}.`;
+			}
+			case "create_bot": {
+				if (!bot.isMain) throw new Error("Only the Main Bot (Chief) can create bots.");
+				const name = typeof args.name === "string" ? args.name.trim() : "";
+				if (!name) throw new Error("Bot name is required.");
+				const containerProfile = args.containerProfile === "headless" ? "headless" : "desktop";
+				const created = await this.createBot({
+					name,
+					role: typeof args.role === "string" ? args.role.trim() : undefined,
+					instructions: typeof args.instructions === "string" ? args.instructions.trim() : "",
+					model: typeof args.model === "string" ? args.model.trim() : "",
+					containerProfile,
+				});
+				return JSON.stringify({ id: created.id, name: created.name, role: created.role, status: created.status });
+			}
+			case "update_bot": {
+				const ref = typeof args.bot === "string" ? args.bot.trim() : "";
+				const target = this.#resolveBot(ref);
+				if (!bot.isMain && target.id !== bot.id) throw new Error("Only Chief can edit other bots.");
+				const updated = await this.updateBot(target.id, {
+					...(typeof args.role === "string" ? { role: args.role.trim() } : {}),
+					...(typeof args.instructions === "string" ? { instructions: args.instructions.trim() } : {}),
+					...(typeof args.model === "string" ? { model: args.model.trim() } : {}),
+				});
+				return updated ? JSON.stringify({ id: updated.id, name: updated.name, role: updated.role }) : "Not found.";
+			}
+			case "create_group": {
+				if (!bot.isMain) throw new Error("Only Chief can create groups.");
+				const name = typeof args.name === "string" ? args.name.trim() : "";
+				if (!name) throw new Error("Group name is required.");
+				const rawMembers = Array.isArray(args.members) ? args.members : [];
+				const memberIds = new Set<string>([bot.id]);
+				for (const item of rawMembers) {
+					if (typeof item !== "string") continue;
+					try {
+						memberIds.add(this.#resolveBot(item).id);
+					} catch {
+						// skip unresolved member name
+					}
+				}
+				const group = this.createGroup({
+					name,
+					memberIds: [...memberIds],
+					adminBotId: bot.id,
+					notice: typeof args.notice === "string" ? args.notice.trim() : "",
+				});
+				return JSON.stringify({ id: group.id, name: group.name, memberIds: group.memberIds });
+			}
+			case "post_to_group": {
+				if (!bot.isMain) throw new Error("Only Chief can post to groups externally.");
+				const ref = typeof args.group === "string" ? args.group.trim() : "";
+				const content = typeof args.content === "string" ? args.content.trim() : "";
+				if (!ref || !content) throw new Error("group and content are required.");
+				const group = this.#store
+					.listGroups()
+					.find(g => g.id === ref || g.name.toLowerCase() === ref.toLowerCase());
+				if (!group) throw new Error(`Group "${ref}" not found.`);
+				await this.sendGroupMessage(group.id, content);
+				return `Posted to group ${group.name}.`;
+			}
+			case "stop_bot": {
+				if (!bot.isMain) throw new Error("Only Chief can stop other bots.");
+				const ref = typeof args.bot === "string" ? args.bot.trim() : "";
+				const target = this.#resolveBot(ref);
+				const running = this.#activeRuns.get(target.id);
+				if (running) await this.cancelRun(running.runId);
+				this.#cancelQueued(target.id);
+				return `Stopped ${target.name}.`;
 			}
 			default:
 				return null;

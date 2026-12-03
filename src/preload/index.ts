@@ -454,6 +454,9 @@ const api: OmpApi = {
 		getCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET),
 		setCredential: credential => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, credential),
 		clearCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
+		listSavedHosts: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_LIST),
+		selectSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, id),
+		removeSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, id),
 	},
 	bots: {
 		bootstrap: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP),
