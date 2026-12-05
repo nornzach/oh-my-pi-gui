@@ -1154,4 +1154,14 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
 		"ใช้โมเดลออนไลน์ (บทบาท MEMORY จาก /models หากไม่มีใช้ TINY หากไม่มีใช้ @smol)",
 	"Disable the act helpers": "ปิดใช้งานตัวช่วย act",
+	"Never poll usage endpoints in the background": "ไม่ดึงข้อมูลโควตาในเบื้องหลัง",
+	double: "กดซ้ำสองครั้ง",
+	confirm: "ถามยืนยัน",
+	"Hold nothing beyond power.sleepPrevention during agent turns":
+		"ไม่ป้องกันการพักเพิ่มเติมนอกเหนือจาก power.sleepPrevention ระหว่างรอบการทำงาน",
+	"Keep the system awake (macOS `caffeinate -i`)": "ป้องกันระบบเข้าสู่โหมดพัก (macOS `caffeinate -i`)",
+	"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.":
+		"Enter เลือกตัวเลือกที่ไฮไลต์ หากมีข้อความร่าง Enter จะส่งข้อความและปฏิเสธคำขอที่ค้างอยู่",
+	"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.":
+		"ตอบได้เฉพาะการคลิก ปุ่มอนุมัติ (Ctrl+Enter) และ Esc เท่านั้น Enter จะไม่ทำงานและปุ่มลูกศรยังคงอยู่กับช่องพิมพ์",
 };

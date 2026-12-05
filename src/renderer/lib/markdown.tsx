@@ -20,6 +20,7 @@ import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { CodeBlock as SharedCodeBlock } from "../components/chat/CodeBlock";
 import { MermaidBlock } from "../components/chat/MermaidBlock";
+import { WireRefChip } from "../components/chat/WireRefChip";
 import { ZoomableImage } from "../components/common/ImageViewer";
 import { FileLink, PathCode, WebLink } from "../components/common/Links";
 import { useRuntimeTabId } from "../stores/session-runtime-context";
@@ -35,6 +36,7 @@ import { remarkAutolinkBoundary } from "./remark-autolink-boundary";
 import { remarkDollarGuard } from "./remark-dollar-guard";
 import { remarkFilePaths } from "./remark-file-paths";
 import { remarkLatexMath } from "./remark-latex-math";
+import { rehypeWireRefs, remarkWireRefs } from "./wire-refs";
 
 interface MarkdownRendererProps {
 	content: string;
@@ -77,6 +79,7 @@ const REMARK_PLUGINS: Options["remarkPlugins"] = [
 	remarkFilePaths,
 	remarkMath,
 	remarkDollarGuard,
+	remarkWireRefs,
 	remarkLatexMath,
 ];
 const REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR: Options["remarkPlugins"] = [
@@ -86,6 +89,7 @@ const REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR: Options["remarkPlugins"] = [
 	remarkFilePaths,
 	[remarkMath, { singleDollarTextMath: false }],
 	[remarkDollarGuard, { singleDollarTextMath: false }],
+	remarkWireRefs,
 	remarkLatexMath,
 ];
 
@@ -189,6 +193,7 @@ const REHYPE_PLUGINS: Options["rehypePlugins"] = [
 	rehypeDrivePaths,
 	[rehypeSanitize, SANITIZE_SCHEMA],
 	rehypeKatex,
+	rehypeWireRefs,
 ];
 
 // react-markdown's defaultUrlTransform blanks data:/file: URLs even when the
@@ -757,6 +762,14 @@ function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"
 	);
 }
 
+function MarkdownSpan(props: ComponentPropsWithoutRef<"span"> & { "data-omp-wire-ref"?: string }) {
+	const wireRefId = props["data-omp-wire-ref"];
+	if (typeof wireRefId === "string" && wireRefId.length > 0) {
+		return <WireRefChip refId={wireRefId} />;
+	}
+	return <span {...props} />;
+}
+
 const COMPONENTS: Components = {
 	a: ExternalLink,
 	table: StyledTable,
@@ -771,6 +784,7 @@ const COMPONENTS: Components = {
 	input: TaskCheckbox,
 	img: MarkdownImage,
 	video: MarkdownVideo,
+	span: MarkdownSpan,
 };
 
 /**

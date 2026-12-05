@@ -101,7 +101,14 @@ import type { SshBotDeployer } from "./local-bot/ssh-deployer";
 import type { LogWatcher } from "./log-watcher";
 import type { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
-import { deleteModelsProvider, listModelsProviders, modelsPath, upsertModelsProvider } from "./models-config";
+import {
+	deleteModelsProvider,
+	getFallbackImageCountBudget,
+	listModelsProviders,
+	modelsPath,
+	setFallbackImageCountBudget,
+	upsertModelsProvider,
+} from "./models-config";
 import { PluginCatalog } from "./plugin-catalog";
 import { fetchRemoteImage } from "./remote-image";
 import { runtimeLogPath, writeRuntimeLog } from "./runtime-log";
@@ -1510,6 +1517,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_DELETE, (_event, id: string) => {
 		deleteModelsProvider(id);
+	});
+
+	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_GET, () => {
+		return getFallbackImageCountBudget();
+	});
+
+	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, (_event, value: number | "off" | null) => {
+		setFallbackImageCountBudget(value);
 	});
 
 	// "Edit config" — open the agent's models.yml in the configured editor. The

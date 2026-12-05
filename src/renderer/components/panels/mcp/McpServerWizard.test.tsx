@@ -137,6 +137,20 @@ describe("buildMcpServerInput", () => {
 			url: "https://x.test",
 		});
 	});
+
+	it("includes selected platforms and omits when all platforms are allowed", () => {
+		expect(
+			buildMcpServerInput(values({ transport: "stdio", command: "npx", platforms: ["darwin", "linux"] })),
+		).toEqual({
+			transport: "stdio",
+			command: "npx",
+			platforms: ["darwin", "linux"],
+		});
+		expect(buildMcpServerInput(values({ transport: "stdio", command: "npx", platforms: [] }))).toEqual({
+			transport: "stdio",
+			command: "npx",
+		});
+	});
 });
 
 describe("summarizeMcpTestData", () => {

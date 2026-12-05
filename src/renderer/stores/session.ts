@@ -7,6 +7,7 @@ import type {
 	RpcAdvisorStatus,
 	RpcCollabState,
 	RpcLoopModeState,
+	RpcSamplingState,
 	RpcSessionState,
 	ScheduledPrompt,
 	SidecarStatus,
@@ -96,6 +97,8 @@ export interface SessionStore {
 	proxyWarnings: DroppedProxy[];
 	/** Advisor roster + spend (get_advisor_status); null until fetched. */
 	advisorStatus: RpcAdvisorStatus | null;
+	/** Effective sampling values and session-scoped overrides (`/sampling`). */
+	sampling: RpcSamplingState | null;
 	setFromState: (state: RpcSessionState) => void;
 	setStatus: (status: SidecarStatus, cwd: string) => void;
 	reset: () => void;
@@ -137,6 +140,7 @@ const initialState = {
 	configWarnings: [] as string[],
 	proxyWarnings: [] as DroppedProxy[],
 	advisorStatus: null as RpcAdvisorStatus | null,
+	sampling: null as RpcSamplingState | null,
 };
 
 export const createSessionStore = () =>
@@ -175,6 +179,7 @@ export const createSessionStore = () =>
 				prewalkArmed: state.prewalkArmed ?? false,
 				agentsPaused: state.agentsPaused ?? false,
 				agentsPausedAt: state.agentsPausedAt ?? null,
+				...(state.sampling !== undefined ? { sampling: state.sampling } : {}),
 			})),
 		setStatus: (status, cwd) => set({ status, cwd }),
 		reset: () => set(initialState),

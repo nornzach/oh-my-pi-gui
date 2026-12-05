@@ -40,6 +40,9 @@ import { CopyableError, McpTestResultView, type McpTestView, summarizeMcpTestDat
 
 export type McpTransport = RpcMcpServerInput["transport"];
 export type McpScope = "user" | "project";
+export type McpPlatform = "darwin" | "linux" | "win32";
+
+export const MCP_PLATFORMS: readonly McpPlatform[] = ["darwin", "linux", "win32"];
 
 export interface McpWizardValues {
 	name: string;
@@ -55,10 +58,22 @@ export interface McpWizardValues {
 	/** http/sse. */
 	headers: Record<string, unknown>;
 	scope: McpScope;
+	/** Empty = run on all platforms; non-empty = restrict discovery to these OSes. */
+	platforms: McpPlatform[];
 }
 
 export function initialMcpWizardValues(): McpWizardValues {
-	return { name: "", transport: "stdio", command: "", args: [], env: {}, url: "", headers: {}, scope: "project" };
+	return {
+		name: "",
+		transport: "stdio",
+		command: "",
+		args: [],
+		env: {},
+		url: "",
+		headers: {},
+		scope: "project",
+		platforms: [],
+	};
 }
 
 /**
@@ -129,6 +144,7 @@ function stringifyRecord(record: Record<string, unknown>): Record<string, string
 
 /** Assemble the wire payload: stdio fields vs http/sse fields, empties omitted. */
 export function buildMcpServerInput(values: McpWizardValues): RpcMcpServerInput {
+	const platforms = values.platforms.length > 0 ? { platforms: [...values.platforms] } : {};
 	if (values.transport === "stdio") {
 		const env = stringifyRecord(values.env);
 		return {
@@ -136,6 +152,7 @@ export function buildMcpServerInput(values: McpWizardValues): RpcMcpServerInput 
 			command: values.command.trim(),
 			...(values.args.length > 0 ? { args: values.args } : {}),
 			...(Object.keys(env).length > 0 ? { env } : {}),
+			...platforms,
 		};
 	}
 	const headers = stringifyRecord(values.headers);
@@ -143,6 +160,7 @@ export function buildMcpServerInput(values: McpWizardValues): RpcMcpServerInput 
 		transport: values.transport,
 		url: values.url.trim(),
 		...(Object.keys(headers).length > 0 ? { headers } : {}),
+		...platforms,
 	};
 }
 
@@ -385,6 +403,52 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 							</button>
 						))}
 					</div>
+				</div>
+
+				<div>
+					<FieldLabel>{t("mcp.wizard.platforms")}</FieldLabel>
+					<div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("mcp.wizard.platforms")}>
+						<button
+							type="button"
+							disabled={busy}
+							aria-pressed={values.platforms.length === 0}
+							onClick={() => patch({ platforms: [] })}
+							className={cx(
+								"rounded-md border px-2.5 py-1 text-omp-xs font-medium transition-colors disabled:opacity-50",
+								values.platforms.length === 0
+									? "border-(--omp-accent) bg-(--omp-selected-bg) text-(--omp-text)"
+									: "border-(--omp-border-muted) text-(--omp-muted) hover:text-(--omp-text)",
+							)}
+						>
+							{t("mcp.wizard.platformsAll")}
+						</button>
+						{MCP_PLATFORMS.map(platform => {
+							const selected = values.platforms.includes(platform);
+							return (
+								<button
+									key={platform}
+									type="button"
+									disabled={busy}
+									aria-pressed={selected}
+									onClick={() => {
+										const next = selected
+											? values.platforms.filter(item => item !== platform)
+											: [...values.platforms, platform];
+										patch({ platforms: next });
+									}}
+									className={cx(
+										"rounded-md border px-2.5 py-1 text-omp-xs font-medium transition-colors disabled:opacity-50",
+										selected
+											? "border-(--omp-accent) bg-(--omp-selected-bg) text-(--omp-text)"
+											: "border-(--omp-border-muted) text-(--omp-muted) hover:text-(--omp-text)",
+									)}
+								>
+									{t(`mcp.platform.${platform}`)}
+								</button>
+							);
+						})}
+					</div>
+					<span className="mt-1 block text-omp-xs text-(--omp-dim)">{t("mcp.wizard.platformsHint")}</span>
 				</div>
 
 				{(testing || testView) && <McpTestResultView testing={testing} view={testView} />}

@@ -13,7 +13,7 @@ import { mkdirSync } from "node:fs";
 import { type FileHandle, open, readdir, rm, stat } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
-import type { SessionInfo, SessionKind } from "../shared/ipc-types";
+import type { SessionForkTrigger, SessionInfo, SessionKind } from "../shared/ipc-types";
 import { agentDir } from "./agent-paths";
 import { StampedLru } from "./session-cache";
 
@@ -116,6 +116,25 @@ function extractEntryTimestampMs(entry: Record<string, unknown>): number | null 
 		return msgTs;
 	}
 	return top ?? msgTs;
+}
+
+const FORK_TRIGGERS: ReadonlySet<SessionForkTrigger> = new Set([
+	"rewind",
+	"edit",
+	"retry",
+	"fork",
+	"btw",
+	"tan",
+	"transfer",
+	"collab",
+	"task",
+	"linked",
+]);
+
+function parseForkTrigger(value: unknown): SessionForkTrigger | undefined {
+	return typeof value === "string" && FORK_TRIGGERS.has(value as SessionForkTrigger)
+		? (value as SessionForkTrigger)
+		: undefined;
 }
 
 type SessionStatus = SessionInfo["status"];
@@ -466,6 +485,9 @@ export class SessionIndex {
 				timestamp?: string;
 				cwd?: string;
 				parentSession?: string;
+				forkTrigger?: string;
+				forkedAt?: string | null;
+				branchOf?: string;
 				continuationOf?: string;
 				kind?: "chat";
 			}
@@ -563,6 +585,7 @@ export class SessionIndex {
 			const createdMs = headerTimestampMs ?? birthMs ?? fileStat.mtimeMs;
 			const modifiedMs = lastActivityMs ?? createdMs;
 
+			const forkTrigger = parseForkTrigger(header?.forkTrigger);
 			const info: SessionInfo = {
 				path: filePath,
 				id,
@@ -577,6 +600,9 @@ export class SessionIndex {
 				status,
 				kind: header?.kind,
 				parentSessionPath: header?.parentSession,
+				...(forkTrigger ? { forkTrigger } : {}),
+				...(header?.forkedAt !== undefined ? { forkedAt: header.forkedAt } : {}),
+				...(typeof header?.branchOf === "string" ? { branchOf: header.branchOf } : {}),
 				continuationOf: header?.continuationOf,
 				...(model ? { model } : {}),
 				firstMessage,

@@ -12,8 +12,14 @@ import { nextQuotaReset, QUOTA_RESET_GRACE_MS, quotaRows } from "../lib/quota-ro
 import { useModelStore } from "../stores/model";
 import { refreshQuotas, useQuotaStore } from "../stores/quotas";
 import { useSessionStore } from "../stores/session";
+import { type UsageRefreshInterval, useSettingsStore } from "../stores/settings";
 
-const POLL_MS = 5 * 60_000;
+const USAGE_POLL_MS: Record<UsageRefreshInterval, number | null> = {
+	"30s": 30_000,
+	"1m": 60_000,
+	"5m": 5 * 60_000,
+	off: null,
+};
 /** Re-reads triggered by events reuse a reading younger than this. */
 const MIN_REREAD_MS = 60_000;
 /** Past this a reset timer would overflow setTimeout; the poll catches it as it nears. */
@@ -26,38 +32,41 @@ function rereadIfOlderThan(ms: number): void {
 export function useQuotaPolling(): void {
 	const ready = useSessionStore(s => s.status) === "ready";
 	const isStreaming = useSessionStore(s => s.isStreaming);
+	const usageRefreshInterval = useSettingsStore(s => s.usageRefreshInterval);
+	const pollMs = USAGE_POLL_MS[usageRefreshInterval];
+	const minRereadMs = pollMs === null ? null : Math.min(MIN_REREAD_MS, pollMs);
 	const reports = useQuotaStore(s => s.reports);
 	const catalogEmpty = useModelStore(s => s.providers.length === 0);
 	const refreshProviders = useModelStore(s => s.refreshProviders);
 
 	useEffect(() => {
-		if (!ready) return;
-		rereadIfOlderThan(MIN_REREAD_MS);
-		const timer = window.setInterval(() => rereadIfOlderThan(MIN_REREAD_MS), POLL_MS);
-		const onFocus = () => rereadIfOlderThan(MIN_REREAD_MS);
+		if (!ready || pollMs === null || minRereadMs === null) return;
+		rereadIfOlderThan(minRereadMs);
+		const timer = window.setInterval(() => rereadIfOlderThan(minRereadMs), pollMs);
+		const onFocus = () => rereadIfOlderThan(minRereadMs);
 		window.addEventListener("focus", onFocus);
 		return () => {
 			window.clearInterval(timer);
 			window.removeEventListener("focus", onFocus);
 		};
-	}, [ready]);
+	}, [ready, pollMs, minRereadMs]);
 
 	// A finished reply has spent quota; the agent's cache already holds the
 	// provider's response headers from it.
 	const wasStreaming = useRef(isStreaming);
 	useEffect(() => {
-		if (ready && wasStreaming.current && !isStreaming) rereadIfOlderThan(MIN_REREAD_MS);
+		if (ready && minRereadMs !== null && wasStreaming.current && !isStreaming) rereadIfOlderThan(minRereadMs);
 		wasStreaming.current = isStreaming;
-	}, [ready, isStreaming]);
+	}, [ready, isStreaming, minRereadMs]);
 
 	const nextReset = useMemo(() => nextQuotaReset(reports, Date.now()), [reports]);
 	useEffect(() => {
-		if (!ready || nextReset === undefined) return;
+		if (!ready || pollMs === null || nextReset === undefined) return;
 		const delay = Math.max(0, nextReset - Date.now()) + QUOTA_RESET_GRACE_MS;
 		if (delay > MAX_RESET_TIMER_MS) return;
 		const timer = window.setTimeout(() => void refreshQuotas(), delay);
 		return () => window.clearTimeout(timer);
-	}, [ready, nextReset]);
+	}, [ready, pollMs, nextReset]);
 
 	// Reports name providers by id; the catalog that names them may not be
 	// loaded yet if the Providers window was never opened.

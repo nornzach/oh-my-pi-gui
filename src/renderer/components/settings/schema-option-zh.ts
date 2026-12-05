@@ -1368,4 +1368,13 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
 		"使用在线模型（优先 /models 中的 MEMORY 角色，否则为 TINY，否则为 @smol）",
 	"Disable the act helpers": "禁用 act 辅助工具",
+	"Never poll usage endpoints in the background": "不在后台轮询配额接口",
+	double: "连按两次",
+	confirm: "弹出确认",
+	"Hold nothing beyond power.sleepPrevention during agent turns": "除回合期间的电源防休眠外不额外保持唤醒",
+	"Keep the system awake (macOS `caffeinate -i`)": "阻止系统空闲休眠（macOS `caffeinate -i`）",
+	"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.":
+		"按 Enter 选择高亮项；输入框有草稿时按 Enter 发送草稿并拒绝待审批调用。",
+	"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.":
+		"仅点击、批准键（Ctrl+Enter）和 Esc 生效；Enter 不执行操作，方向键留给输入框。",
 };

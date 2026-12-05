@@ -8,7 +8,12 @@
  * which files get a row and what they hang under.
  */
 
-import type { SessionInfo } from "../../shared/ipc-types";
+import type { SessionForkTrigger, SessionInfo } from "../../shared/ipc-types";
+
+/** Forks created automatically by going back in a conversation (rewind, edit, retry). */
+export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {
+	return trigger === "rewind" || trigger === "edit" || trigger === "retry";
+}
 
 export interface SessionNode {
 	session: SessionInfo;
@@ -43,7 +48,7 @@ export function sessionParents(sessions: readonly SessionInfo[]): Map<string, Se
 	const linked = sessionLinks(sessions);
 	const parentOf = new Map<string, SessionInfo>();
 	for (const session of sessions) {
-		const parent = linked(session.parentSessionPath);
+		const parent = linked(session.parentSessionPath) ?? linked(session.branchOf);
 		if (parent && parent.path !== session.path) parentOf.set(session.path, parent);
 	}
 	for (const session of sessions) {
@@ -149,6 +154,36 @@ export function listedSessions(
 		return heirOf(top);
 	};
 
+	// Within an automatic rewind/edit/retry lineage (excluding deliberate forks & subagents),
+	// promote the most recently modified member to be the family's visible representative
+	// head so the active continuation sits at the top and superseded turns fold underneath.
+	const autoLineageMembers = new Map<string, SessionInfo[]>();
+	const addToAutoLineage = (rootPath: string, member: SessionInfo) => {
+		const bucket = autoLineageMembers.get(rootPath);
+		if (bucket) bucket.push(member);
+		else autoLineageMembers.set(rootPath, [member]);
+	};
+	for (const session of all) {
+		if (heirOf(session) !== session || session.subagent) continue;
+		if (!isAutomaticForkTrigger(session.forkTrigger)) continue;
+		const root = familyRoot(session);
+		if (root === session) continue;
+		addToAutoLineage(root.path, session);
+	}
+	const promotedHeadForRoot = new Map<string, SessionInfo>();
+	for (const [rootPath, autoMembers] of autoLineageMembers) {
+		const rootSession = all.find(item => item.path === rootPath);
+		const candidates =
+			rootSession && heirOf(rootSession) === rootSession ? [rootSession, ...autoMembers] : autoMembers;
+		let newest = candidates[0]!;
+		for (const candidate of candidates) {
+			if (Date.parse(candidate.modified) > Date.parse(newest.modified)) newest = candidate;
+		}
+		if (rootSession && newest.path !== rootSession.path) {
+			promotedHeadForRoot.set(rootPath, newest);
+		}
+	}
+
 	const heirs = new Map<string, string>();
 	const sessions: SessionInfo[] = [];
 	for (const session of all) {
@@ -157,15 +192,79 @@ export function listedSessions(
 			heirs.set(session.path, heir.path);
 			continue;
 		}
+		const root = familyRoot(session);
+		const promotedHead = promotedHeadForRoot.get(root.path);
+		if (promotedHead) {
+			if (session.path === promotedHead.path) {
+				sessions.push({ ...session, parentSessionPath: undefined });
+				continue;
+			}
+			const parent = parentOf.get(session.path);
+			if (session.subagent && parent) {
+				sessions.push({ ...session, parentSessionPath: heirOf(parent).path });
+				continue;
+			}
+			sessions.push({ ...session, parentSessionPath: promotedHead.path });
+			continue;
+		}
 		const parent = parentOf.get(session.path);
 		if (!parent) {
 			sessions.push(session);
 			continue;
 		}
-		const shownParent = session.subagent ? heirOf(parent) : familyRoot(session);
+		const shownParent = session.subagent ? heirOf(parent) : root;
 		sessions.push({ ...session, parentSessionPath: shownParent === session ? undefined : shownParent.path });
 	}
 	return { sessions, heirs };
+}
+
+export interface FoldedSessionFamilies {
+	/** Top-level visible sessions in input order (superseded rewind/edit/retry siblings folded). */
+	roots: SessionInfo[];
+	/** Map from visible representative head path → its folded family siblings (newest first). */
+	foldedByHead: Map<string, SessionInfo[]>;
+}
+
+/**
+ * Collapse automatic rewind/edit/retry families for flat session lists (e.g. the
+ * `/resume` picker). Manual `/fork` branches and sessions matching `keep` stay
+ * visible at top level so deliberate branches are never hidden.
+ */
+export function foldAutomaticForkFamilies(
+	sessions: readonly SessionInfo[],
+	keep: (session: SessionInfo) => boolean = () => false,
+): FoldedSessionFamilies {
+	const byPath = new Map(sessions.map(session => [session.path, session]));
+	const foldedByHead = new Map<string, SessionInfo[]>();
+	const foldedPaths = new Set<string>();
+
+	// Identify heads that have automatic-fork relatives pointing to them via parentSessionPath.
+	const headHasAutoChild = new Set<string>();
+	for (const session of sessions) {
+		if (!session.parentSessionPath) continue;
+		const head = byPath.get(session.parentSessionPath);
+		if (!head || head.path === session.path) continue;
+		if (isAutomaticForkTrigger(session.forkTrigger) || isAutomaticForkTrigger(head.forkTrigger)) {
+			headHasAutoChild.add(head.path);
+		}
+	}
+
+	for (const session of sessions) {
+		if (!session.parentSessionPath) continue;
+		const head = byPath.get(session.parentSessionPath);
+		if (!head || head.path === session.path) continue;
+		if (!headHasAutoChild.has(head.path)) continue;
+		// Keep deliberate forks (`/fork`, `/btw`, `/tan`, etc.) and explicitly kept sessions visible.
+		if (session.forkTrigger && !isAutomaticForkTrigger(session.forkTrigger)) continue;
+		if (keep(session)) continue;
+		const list = foldedByHead.get(head.path);
+		if (list) list.push(session);
+		else foldedByHead.set(head.path, [session]);
+		foldedPaths.add(session.path);
+	}
+
+	const roots = sessions.filter(session => !foldedPaths.has(session.path));
+	return { roots, foldedByHead };
 }
 
 /** The sessions a person would pick from: listed, without subagent transcripts. */

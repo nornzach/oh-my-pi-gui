@@ -103,6 +103,13 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	// Only the TUI editor implements cleared-draft recall (Ctrl+C → Up/Down);
 	// the GUI composer keeps its own history and never reads this flag.
 	"composer.recallClearedDrafts",
+	// Terminal title prefix and TUI-specific keyboard confirmation/approval guards
+	// have no effect in the Electron desktop window.
+	"tui.titlePrefix",
+	"input.confirmExit",
+	"input.confirmClear",
+	"input.confirmInterrupt",
+	"tools.approvalKeys",
 ]);
 
 export function isSettingSupportedInGui(entry: { path?: string; tuiOnly?: boolean }): boolean {

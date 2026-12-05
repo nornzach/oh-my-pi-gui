@@ -16,6 +16,7 @@ import {
 	Search,
 	TestTube2,
 	TriangleAlert,
+	Zap,
 } from "lucide-react";
 import {
 	type CSSProperties,
@@ -42,6 +43,40 @@ import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Spinner } from "../common";
+
+export type ModelPickerSpeed = "standard" | "fast" | "ultrafast" | "slow";
+
+const SPEED_SUFFIX_RE = /^(.*?):(fast|std|standard|ultra|ultrafast|slow|flex)$/i;
+
+/**
+ * Parse an optional trailing `:fast` / `:std` / `:ultra` / `:slow` speed suffix
+ * from the model picker query (mirrors TUI `/model <query>:<speed>` syntax).
+ */
+export function parseModelPickerQuery(raw: string): { filter: string; speed: ModelPickerSpeed | null } {
+	const trimmed = raw.trim();
+	const match = SPEED_SUFFIX_RE.exec(trimmed);
+	if (!match) return { filter: trimmed, speed: null };
+	const suffix = match[2]!.toLowerCase();
+	const speed: ModelPickerSpeed =
+		suffix === "fast"
+			? "fast"
+			: suffix === "ultra" || suffix === "ultrafast"
+				? "ultrafast"
+				: suffix === "slow" || suffix === "flex"
+					? "slow"
+					: "standard";
+	return { filter: match[1]!.trim(), speed };
+}
+
+function modelSpeedTiers(model: ModelInfo): ModelPickerSpeed[] {
+	const tiers = model.serviceTiers;
+	if (!tiers || tiers.length === 0) return [];
+	const out: ModelPickerSpeed[] = ["standard"];
+	if (tiers.includes("priority")) out.push("fast");
+	if (tiers.includes("ultrafast")) out.push("ultrafast");
+	if (tiers.includes("flex")) out.push("slow");
+	return out.length > 1 ? out : [];
+}
 
 function modelTrigger(tabId: string | null | undefined): HTMLButtonElement | undefined {
 	return Array.from(document.querySelectorAll<HTMLButtonElement>("[data-model-picker-trigger]")).find(
@@ -228,16 +263,24 @@ export function ModelPicker() {
 		return map;
 	}, [providers]);
 
+	const parsedQuery = useMemo(() => parseModelPickerQuery(query), [query]);
+
 	const groups = useMemo(() => {
-		const q = query.trim().toLowerCase();
-		const filtered = availableModels.filter(
-			model =>
+		const q = parsedQuery.filter.toLowerCase();
+		const wantedSpeed = parsedQuery.speed;
+		const filtered = availableModels.filter(model => {
+			if (wantedSpeed === "fast" && model.serviceTiers?.length && !model.serviceTiers.includes("priority"))
+				return false;
+			if (wantedSpeed === "ultrafast" && !model.serviceTiers?.includes("ultrafast")) return false;
+			if (wantedSpeed === "slow" && !model.serviceTiers?.includes("flex")) return false;
+			return (
 				q.length === 0 ||
 				model.id.toLowerCase().includes(q) ||
 				model.provider.toLowerCase().includes(q) ||
 				model.name?.toLowerCase().includes(q) ||
-				model.description?.toLowerCase().includes(q),
-		);
+				model.description?.toLowerCase().includes(q)
+			);
+		});
 		const map = new Map<string, typeof filtered>();
 		for (const model of filtered) {
 			const list = map.get(model.provider) ?? [];
@@ -245,9 +288,9 @@ export function ModelPicker() {
 			map.set(model.provider, list);
 		}
 		return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
-	}, [availableModels, query]);
+	}, [availableModels, parsedQuery]);
 
-	const searching = query.trim().length > 0;
+	const searching = parsedQuery.filter.length > 0 || parsedQuery.speed !== null;
 	const openProviderSet = useMemo(
 		() =>
 			new Set(
@@ -295,9 +338,10 @@ export function ModelPicker() {
 		return tokens > 0 && contextWindow > 0 && tokens > contextWindow;
 	};
 
-	const select = async (provider: string, modelId: string) => {
+	const select = async (provider: string, modelId: string, speedOverride?: ModelPickerSpeed | null) => {
 		if (!sidecarReady || switching !== null) return;
 		const key = `${provider}/${modelId}`;
+		const desiredSpeed = speedOverride ?? parsedQuery.speed;
 		setSwitching(key);
 		try {
 			// TUI parity: picking a model whose context window is smaller than the
@@ -317,6 +361,13 @@ export function ModelPicker() {
 			if (!response.success) {
 				toast({ variant: "error", title: t("modelPicker.failed"), message: response.error });
 				return;
+			}
+			if (desiredSpeed === "slow") {
+				await tabRpc.setSlowMode(true).catch(() => {});
+			} else if (desiredSpeed) {
+				await tabRpc
+					.setFastMode(desiredSpeed !== "standard", desiredSpeed === "ultrafast" ? true : undefined)
+					.catch(() => {});
 			}
 			// The response carries the sidecar's live model. Applying it here covers
 			// the switch that emits no model_changed at all — re-picking the current
@@ -394,6 +445,12 @@ export function ModelPicker() {
 						ref={inputRef}
 						value={query}
 					/>
+					{parsedQuery.speed && (
+						<Badge variant="info" className="shrink-0 font-mono text-omp-xxs">
+							<Zap size={10} className="mr-0.5 inline" />
+							{t(`modelPicker.speedTier.${parsedQuery.speed}`)}
+						</Badge>
+					)}
 				</div>
 				<div
 					className="min-h-0 flex-1 overflow-y-auto p-1.5"
@@ -492,90 +549,132 @@ export function ModelPicker() {
 												const optionIndex = indexByKey.get(key) ?? 0;
 												const isActive = optionIndex === activeIndex;
 												const over = !isCurrent && isOverContext(model);
+												const speedTiers = modelSpeedTiers(model);
 												return (
-													<button
-														aria-selected={isCurrent}
-														className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
+													<div
+														key={key}
+														className={`flex items-center gap-1 rounded-md transition-colors ${
 															isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
 														}`}
-														data-option-index={optionIndex}
-														disabled={switching !== null || !sidecarReady}
-														title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
-														id={`${listboxId}-option-${optionIndex}`}
-														key={key}
-														onClick={() => void select(provider, model.id)}
-														onMouseEnter={() => setActiveIndex(optionIndex)}
-														role="option"
-														type="button"
 													>
-														<div className="flex min-w-0 flex-1 flex-col gap-0.5">
-															<div className="flex min-w-0 items-center gap-1.5">
-																<span
-																	className={`truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : over ? "text-(--omp-dim)" : "text-(--omp-text)"}`}
-																>
-																	{model.name || model.id}
-																</span>
-																{model.isRecommended && (
-																	<Badge className="px-1.5 text-omp-xxs leading-3" variant="success">
-																		{t("modelPicker.badge.recommended")}
-																	</Badge>
-																)}
-																{model.isNew && (
-																	<Badge className="px-1.5 text-omp-xxs leading-3" variant="info">
-																		{t("modelPicker.badge.new")}
-																	</Badge>
-																)}
-																{model.isBeta && (
-																	<Badge className="px-1.5 text-omp-xxs leading-3" variant="warning">
-																		{t("modelPicker.badge.beta")}
-																	</Badge>
+														<button
+															aria-selected={isCurrent}
+															className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left"
+															data-option-index={optionIndex}
+															disabled={switching !== null || !sidecarReady}
+															title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
+															id={`${listboxId}-option-${optionIndex}`}
+															onClick={() => void select(provider, model.id)}
+															onMouseEnter={() => setActiveIndex(optionIndex)}
+															role="option"
+															type="button"
+														>
+															<div className="flex min-w-0 flex-1 flex-col gap-0.5">
+																<div className="flex min-w-0 items-center gap-1.5">
+																	<span
+																		className={`truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : over ? "text-(--omp-dim)" : "text-(--omp-text)"}`}
+																	>
+																		{model.name || model.id}
+																	</span>
+																	{model.isRecommended && (
+																		<Badge
+																			className="px-1.5 text-omp-xxs leading-3"
+																			variant="success"
+																		>
+																			{t("modelPicker.badge.recommended")}
+																		</Badge>
+																	)}
+																	{model.isNew && (
+																		<Badge className="px-1.5 text-omp-xxs leading-3" variant="info">
+																			{t("modelPicker.badge.new")}
+																		</Badge>
+																	)}
+																	{model.isBeta && (
+																		<Badge
+																			className="px-1.5 text-omp-xxs leading-3"
+																			variant="warning"
+																		>
+																			{t("modelPicker.badge.beta")}
+																		</Badge>
+																	)}
+																</div>
+																{((model.name && model.name !== model.id) || model.description) && (
+																	<span
+																		className="truncate text-omp-xxs text-(--omp-dim)"
+																		title={model.description}
+																	>
+																		{/* Only the id is code; the description is prose and stays
+																		    in the interface face, which carries CJK text. */}
+																		{model.name && model.name !== model.id && (
+																			<span className="font-mono">{model.id}</span>
+																		)}
+																		{model.name &&
+																			model.name !== model.id &&
+																			model.description &&
+																			" · "}
+																		{model.description}
+																	</span>
 																)}
 															</div>
-															{((model.name && model.name !== model.id) || model.description) && (
-																<span
-																	className="truncate text-omp-xxs text-(--omp-dim)"
-																	title={model.description}
-																>
-																	{/* Only the id is code; the description is prose and stays
-																	    in the interface face, which carries CJK text. */}
-																	{model.name && model.name !== model.id && (
-																		<span className="font-mono">{model.id}</span>
-																	)}
-																	{model.name && model.name !== model.id && model.description && " · "}
-																	{model.description}
+															{model.int != null && Number.isFinite(model.int) && (
+																<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
+																	{t("modelPicker.intelligence", { value: Math.round(model.int) })}
 																</span>
 															)}
-														</div>
-														{model.int != null && Number.isFinite(model.int) && (
-															<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-																{t("modelPicker.intelligence", { value: Math.round(model.int) })}
-															</span>
-														)}
-														{model.tps != null && Number.isFinite(model.tps) && model.tps > 0 && (
-															<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-																{t("modelPicker.speed", {
-																	value:
-																		model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1),
-																})}
-															</span>
-														)}
-														{over && (
-															<span
-																className="flex shrink-0 items-center gap-1 text-(--omp-warning)"
-																title={t("modelPicker.overContextHint", {
-																	current: formatTokens(contextUsage?.tokens),
-																	limit: formatTokens(model.contextWindow),
-																})}
-															>
-																<TriangleAlert size={12} />
-																<span className="text-omp-xxs font-medium">
-																	{t("modelPicker.overContext")}
+															{model.tps != null && Number.isFinite(model.tps) && model.tps > 0 && (
+																<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
+																	{t("modelPicker.speed", {
+																		value:
+																			model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1),
+																	})}
 																</span>
-															</span>
+															)}
+															{over && (
+																<span
+																	className="flex shrink-0 items-center gap-1 text-(--omp-warning)"
+																	title={t("modelPicker.overContextHint", {
+																		current: formatTokens(contextUsage?.tokens),
+																		limit: formatTokens(model.contextWindow),
+																	})}
+																>
+																	<TriangleAlert size={12} />
+																	<span className="text-omp-xxs font-medium">
+																		{t("modelPicker.overContext")}
+																	</span>
+																</span>
+															)}
+															{switching === key && <Spinner size="sm" />}
+															{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
+														</button>
+														{speedTiers.length > 0 && (
+															<div
+																className="mr-1.5 flex shrink-0 items-center gap-0.5"
+																onMouseEnter={() => setActiveIndex(optionIndex)}
+															>
+																{speedTiers.map(tier => (
+																	<button
+																		key={tier}
+																		type="button"
+																		data-speed-pill={tier}
+																		disabled={switching !== null || !sidecarReady}
+																		onClick={() => void select(provider, model.id, tier)}
+																		title={t("modelPicker.pickWithSpeed", {
+																			model: model.name || model.id,
+																			speed: t(`modelPicker.speedTier.${tier}`),
+																		})}
+																		className={cx(
+																			"omp-pressable rounded border px-1 py-0.5 text-omp-xxs font-medium transition-colors",
+																			parsedQuery.speed === tier
+																				? "border-(--omp-border-accent) text-(--omp-accent)"
+																				: "border-(--omp-border-muted) text-(--omp-dim) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+																		)}
+																	>
+																		{t(`modelPicker.speedTier.${tier}`)}
+																	</button>
+																))}
+															</div>
 														)}
-														{switching === key && <Spinner size="sm" />}
-														{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
-													</button>
+													</div>
 												);
 											})}
 										</div>

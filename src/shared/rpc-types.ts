@@ -42,6 +42,9 @@ export type RpcCommand =
 	| { id?: string; type: "get_state" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean; ultrafast?: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+	| { id?: string; type: "set_sampling_override"; parameter: "temperature" | "topP" | "topK"; value: number | null }
+	| { id?: string; type: "get_session_oauth_accounts" }
+	| { id?: string; type: "set_session_oauth_account"; credentialId: number | null }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: HostToolDefinition[] }
@@ -105,10 +108,14 @@ export type RpcCommand =
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "get_logout_accounts"; providerId: string }
 	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
-	| { id?: string; type: "get_usage" }
+	| { id?: string; type: "get_usage"; force?: boolean }
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
 	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_atom_refs" }
+	| { id?: string; type: "get_secrets" }
+	| { id?: string; type: "save_secret"; name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }
+	| { id?: string; type: "delete_secret"; name: string }
 	| { id?: string; type: "get_workspace_presets"; cwd: string }
 	| { id?: string; type: "get_gitlab_diff_slice"; url: string }
 	| { id?: string; type: "get_settings"; paths?: string[] }
@@ -1106,6 +1113,9 @@ export interface RpcMcpServerInfo {
 	/** http/sse only. */
 	url?: string;
 	lastError?: string;
+	platforms?: string[];
+	platformSkipped?: boolean;
+	platformReason?: string;
 	authState?: "none" | "authorized" | "expired" | "required";
 }
 export interface RpcMcpServersResult {
@@ -1121,6 +1131,7 @@ export interface RpcMcpServerInput {
 	url?: string;
 	headers?: Record<string, string>;
 	timeoutMs?: number;
+	platforms?: string[];
 }
 
 /** Where a catalog plugin's files come from, as the catalog declares it. A string is a path inside the marketplace. */
@@ -1655,6 +1666,7 @@ export interface DiscoverProviderModelsParams {
 	headers?: Record<string, string>;
 	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter";
 	timeoutMs?: number;
+	platforms?: string[];
 }
 
 /** A model an endpoint offers, as `discover_provider_models` reports it. */
@@ -1719,6 +1731,8 @@ export interface RpcSessionState {
 	slowModeEnabled?: boolean;
 	/** Where the active model's `/slow` lives: `global` (persisted config shared by every session) or `session` (this session only). */
 	slowModeScope?: "session" | "global";
+	/** Effective sampling values and session-scoped overrides (`/sampling`). */
+	sampling?: RpcSamplingState;
 	tokensPerSecond: number | null;
 	autoCompactionEnabled: boolean;
 	autoRetryEnabled: boolean;
@@ -2904,6 +2918,76 @@ export type AssistantMessageEvent =
 // ============================================================================
 // Sidecar Status
 // ============================================================================
+
+export interface RpcAtomRefInfo {
+	kind: "IMG" | "VID" | "ATT" | "MDL" | "SEC";
+	n: number;
+	label: string;
+	detail?: string;
+	sourcePath?: string;
+	selector?: string;
+	secretId?: string;
+	ephemeral?: boolean;
+	dims?: { w: number; h: number };
+}
+
+export interface RpcAtomRefsResult {
+	refs: Record<string, RpcAtomRefInfo>;
+}
+
+export interface RpcStoredSecretMeta {
+	id: string;
+	createdAt: number;
+	updatedAt: number;
+	active?: boolean;
+}
+
+export interface RpcSessionEphemeralSecret {
+	id: string;
+	n: number;
+}
+
+export interface RpcSecretsResult {
+	mode: "auto" | "on" | "off";
+	enabled: boolean;
+	encrypted: boolean;
+	saved: RpcStoredSecretMeta[];
+	ephemeral: RpcSessionEphemeralSecret[];
+}
+
+export interface RpcSamplingState {
+	temperature?: number;
+	topP?: number;
+	topK?: number;
+	overrides: {
+		temperature?: number;
+		topP?: number;
+		topK?: number;
+	};
+}
+
+export interface RpcSessionOAuthAccount {
+	credentialId: number;
+	label: string;
+	active: boolean;
+	email?: string;
+	accountId?: string;
+}
+
+export interface RpcSessionOAuthAccountsResult {
+	provider: string;
+	providerName: string;
+	pinned: boolean;
+	accounts: RpcSessionOAuthAccount[];
+}
+
+export interface RpcSaveSecretResult {
+	id: string;
+	ephemeral: boolean;
+	n?: number;
+	encrypted: boolean;
+	ref: string;
+}
 
 /**
  * `asleep` is the state of a sidecar that was created but never spawned — a

@@ -301,31 +301,34 @@ export function UsageWindow() {
 	 * that is no longer frontmost must not overwrite the new tab's numbers. */
 	const quotaOwnerRef = useRef<string | null>(null);
 
-	const loadQuotas = useCallback(async () => {
-		setLoading(true);
-		setError(null);
-		if (!sidecarReady) {
-			setError(t("usage.notConnected"));
-			setLoading(false);
-			return;
-		}
-		const owner = `${tabId}/${sessionId}`;
-		quotaOwnerRef.current = owner;
-		const originSession = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
-		try {
-			const res = await tabRpc.getUsage();
-			if (quotaOwnerRef.current !== owner || originSession.getState().sessionId !== sessionId) return;
-			if (res.success) {
-				const next = (res.data as { reports?: UsageReport[] })?.reports ?? [];
-				setReports(next);
-				publishQuotaReports(next);
-			} else setError(describeError(res.error));
-		} catch (cause) {
-			if (quotaOwnerRef.current === owner) setError(describeError(cause));
-		} finally {
-			if (quotaOwnerRef.current === owner) setLoading(false);
-		}
-	}, [sidecarReady, t, tabId, sessionId, tabRpc.getUsage]);
+	const loadQuotas = useCallback(
+		async (force = false) => {
+			setLoading(true);
+			setError(null);
+			if (!sidecarReady) {
+				setError(t("usage.notConnected"));
+				setLoading(false);
+				return;
+			}
+			const owner = `${tabId}/${sessionId}`;
+			quotaOwnerRef.current = owner;
+			const originSession = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
+			try {
+				const res = await tabRpc.getUsage(force ? true : undefined);
+				if (quotaOwnerRef.current !== owner || originSession.getState().sessionId !== sessionId) return;
+				if (res.success) {
+					const next = (res.data as { reports?: UsageReport[] })?.reports ?? [];
+					setReports(next);
+					publishQuotaReports(next);
+				} else setError(describeError(res.error));
+			} catch (cause) {
+				if (quotaOwnerRef.current === owner) setError(describeError(cause));
+			} finally {
+				if (quotaOwnerRef.current === owner) setLoading(false);
+			}
+		},
+		[sidecarReady, t, tabId, sessionId, tabRpc.getUsage],
+	);
 
 	/** Banked usage resets across provider accounts (TUI /usage reset selector). */
 	const loadResets = useCallback(async () => {
@@ -366,7 +369,7 @@ export function UsageWindow() {
 					title: t("usage.redeemReset"),
 					message: outcome?.message ?? "",
 				});
-				void loadQuotas();
+				void loadQuotas(true);
 				void loadResets();
 			} catch (cause) {
 				toast({ variant: "error", title: t("usage.redeemReset"), message: String(cause) });
@@ -495,7 +498,7 @@ export function UsageWindow() {
 								size="sm"
 								variant="ghost"
 								icon={<RefreshCw size={12} />}
-								onClick={() => void loadQuotas()}
+								onClick={() => void loadQuotas(true)}
 								disabled={!sidecarReady}
 								loading={loading}
 								title={!sidecarReady ? t("usage.notConnected") : t("usage.refresh")}

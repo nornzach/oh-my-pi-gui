@@ -15,14 +15,30 @@ import {
 	Legend,
 	LinearScale,
 	LineElement,
+	LogarithmicScale,
 	PointElement,
+	ScatterController,
 	Tooltip,
 } from "chart.js";
 
-Chart.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, ArcElement, Filler, Tooltip, Legend);
+Chart.register(
+	CategoryScale,
+	LinearScale,
+	LogarithmicScale,
+	ScatterController,
+	PointElement,
+	LineElement,
+	BarElement,
+	ArcElement,
+	Filler,
+	Tooltip,
+	Legend,
+);
 
 const css = (name: string, fallback: string): string =>
-	hexColor(getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback);
+	typeof getComputedStyle === "function" && typeof document !== "undefined"
+		? hexColor(getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback)
+		: hexColor(fallback);
 
 /** Scheme-aware fallbacks, used only when the theme stylesheets failed to load. */
 const FALLBACK_DARK = {
@@ -45,11 +61,13 @@ const FALLBACK_LIGHT = {
 };
 
 const chartFallbacks = () => {
-	const attr = document.documentElement.getAttribute("data-theme");
+	const attr = typeof document !== "undefined" ? document.documentElement.getAttribute("data-theme") : null;
 	if (attr === "light") return FALLBACK_LIGHT;
 	if (attr === "dark") return FALLBACK_DARK;
 	const osLight =
-		typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: light)").matches;
+		typeof window !== "undefined" &&
+		typeof window.matchMedia === "function" &&
+		window.matchMedia("(prefers-color-scheme: light)").matches;
 	return osLight ? FALLBACK_LIGHT : FALLBACK_DARK;
 };
 

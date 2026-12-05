@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { SessionInfo } from "../../shared/ipc-types";
-import { browsableSessions, buildSessionTree, listedSessions, orderSessionForest } from "./session-tree";
+import {
+	browsableSessions,
+	buildSessionTree,
+	foldAutomaticForkFamilies,
+	listedSessions,
+	orderSessionForest,
+} from "./session-tree";
 
 function session(path: string, overrides: Partial<SessionInfo> = {}): SessionInfo {
 	return {
@@ -208,5 +214,44 @@ describe("listedSessions", () => {
 		const agent = session("/s/second/agent.jsonl", { parentSessionPath: "/s/second.jsonl", subagent: true });
 
 		expect(browsableSessions([first, second, agent]).map(item => item.path)).toEqual(["/s/second.jsonl"]);
+	});
+
+	it("promotes the newest automatic rewind/edit/retry continuation to family head", () => {
+		const root = session("/s/root.jsonl", { id: "root", modified: "2026-01-01T00:00:00Z" });
+		const retry1 = session("/s/retry1.jsonl", {
+			id: "retry1",
+			parentSessionPath: "root",
+			forkTrigger: "retry",
+			modified: "2026-01-02T00:00:00Z",
+		});
+		const rewind2 = session("/s/rewind2.jsonl", {
+			id: "rewind2",
+			parentSessionPath: "retry1",
+			branchOf: "root",
+			forkTrigger: "rewind",
+			modified: "2026-01-03T00:00:00Z",
+		});
+		const manualFork = session("/s/fork.jsonl", {
+			id: "fork",
+			parentSessionPath: "root",
+			forkTrigger: "fork",
+			modified: "2026-01-04T00:00:00Z",
+		});
+
+		const { sessions } = listedSessions([rewind2, manualFork, retry1, root]);
+		expect(shape(sessions)).toEqual({
+			"/s/rewind2.jsonl": undefined,
+			"/s/fork.jsonl": "/s/rewind2.jsonl",
+			"/s/retry1.jsonl": "/s/rewind2.jsonl",
+			"/s/root.jsonl": "/s/rewind2.jsonl",
+		});
+
+		const folded = foldAutomaticForkFamilies(sessions);
+		// Automatic rewind/retry siblings fold behind the head; deliberate /fork stays visible!
+		expect(folded.roots.map(item => item.path)).toEqual(["/s/rewind2.jsonl", "/s/fork.jsonl"]);
+		expect(folded.foldedByHead.get("/s/rewind2.jsonl")?.map(item => item.path)).toEqual([
+			"/s/retry1.jsonl",
+			"/s/root.jsonl",
+		]);
 	});
 });

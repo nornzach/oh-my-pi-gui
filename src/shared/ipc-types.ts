@@ -301,6 +301,9 @@ export const IPC_COMMANDS = {
 	MODELS_PROVIDER_UPSERT: "models:provider-upsert",
 	/** Delete a custom provider from models.yml */
 	MODELS_PROVIDER_DELETE: "models:provider-delete",
+	/** Read/write root fallbackImageCountBudget in models.yml */
+	MODELS_IMAGE_BUDGET_GET: "models:image-budget-get",
+	MODELS_IMAGE_BUDGET_SET: "models:image-budget-set",
 	/** Open the agent's models.yml in the system editor (created when missing; falls back to revealing it in the file manager) */
 	MODELS_CONFIG_OPEN: "models:config-open",
 	/** List workspace files as a tree (main-process readdir, no sidecar needed) */
@@ -774,12 +777,16 @@ export interface CustomProviderModelInput {
 	contextWindow?: number;
 	maxTokens?: number;
 	omitMaxOutputTokens?: boolean;
+	/** compat.supportsNoneToolChoice — whether this anthropic-messages endpoint accepts `tool_choice: { type: "none" }`. */
+	supportsNoneToolChoice?: boolean;
 	headers?: Record<string, string>;
 }
 
 export interface CustomProviderInput {
 	id: string;
 	api: CustomProviderApi;
+	/** Optional serving engine / gateway endpoint type (`vllm`, `sglang`, `ollama`, `openrouter`, …). */
+	type?: string;
 	baseUrl: string;
 	apiKey?: string;
 	/** Erase the stored key. Blank `apiKey` alone cannot mean "delete": the field
@@ -803,6 +810,8 @@ export interface CustomProviderInput {
 export interface CustomProviderView {
 	id: string;
 	api: string;
+	/** Serving engine / gateway endpoint type when explicitly configured in models.yml. */
+	type?: string;
 	baseUrl: string;
 	hasApiKey: boolean;
 	apiKeyPreview?: string;
@@ -1376,6 +1385,18 @@ export type IpcSaveCustomThemeResult =
 
 export type IpcDeleteCustomThemeResult = { ok: true; themes: IpcCustomThemes } | { ok: false; error: string };
 
+export type SessionForkTrigger =
+	| "rewind"
+	| "edit"
+	| "retry"
+	| "fork"
+	| "btw"
+	| "tan"
+	| "transfer"
+	| "collab"
+	| "task"
+	| "linked";
+
 export interface SessionInfo {
 	path: string;
 	id: string;
@@ -1389,6 +1410,12 @@ export interface SessionInfo {
 	/** Session kind read from the file header; absent = agent (legacy sessions). */
 	kind?: "chat";
 	parentSessionPath?: string;
+	/** What created this session from `parentSession` (e.g. `rewind`, `edit`, `retry`, `fork`). */
+	forkTrigger?: SessionForkTrigger;
+	/** For rewind/edit/retry forks: the last kept entry id from `parentSession` (`null` = rewound to start). */
+	forkedAt?: string | null;
+	/** For rewind/edit/retry forks: the conversation root session this branch diverged from. */
+	branchOf?: string;
 	/** The session this file carries on: the agent moved off that file and kept going here. */
 	continuationOf?: string;
 	/** A subagent's transcript, found in a session's artifact directory. */
@@ -1617,6 +1644,9 @@ export interface OmpApi {
 		cycleThinkingLevel(): Promise<RpcResponse>;
 		setFastMode(enabled: boolean, ultrafast?: boolean): Promise<RpcResponse>;
 		setSlowMode(enabled: boolean): Promise<RpcResponse>;
+		setSamplingOverride(parameter: "temperature" | "topP" | "topK", value: number | null): Promise<RpcResponse>;
+		getSessionOAuthAccounts(): Promise<RpcResponse>;
+		setSessionOAuthAccount(credentialId: number | null): Promise<RpcResponse>;
 		setSteeringMode(mode: "all" | "one-at-a-time"): Promise<RpcResponse>;
 		setFollowUpMode(mode: "all" | "one-at-a-time"): Promise<RpcResponse>;
 		setInterruptMode(mode: "immediate" | "wait"): Promise<RpcResponse>;
@@ -1645,10 +1675,19 @@ export interface OmpApi {
 		setApiKey(providerId: string, apiKey: string): Promise<RpcResponse>;
 		getLogoutAccounts(providerId: string): Promise<RpcResponse>;
 		logout(providerId: string, credentialId: number): Promise<RpcResponse>;
-		getUsage(): Promise<RpcResponse>;
+		getUsage(force?: boolean): Promise<RpcResponse>;
 		getSettingsSchema(): Promise<RpcResponse>;
 		reviewForeignConfig(choices?: Record<string, "copy" | "symlink" | "skip">): Promise<RpcResponse>;
 		getMentionCandidates(token: string): Promise<RpcResponse>;
+		getAtomRefs(): Promise<RpcResponse>;
+		getSecrets(): Promise<RpcResponse>;
+		saveSecret(payload: {
+			name?: string;
+			value: string;
+			ephemeral?: boolean;
+			overwrite?: boolean;
+		}): Promise<RpcResponse>;
+		deleteSecret(name: string): Promise<RpcResponse>;
 		getWorkspacePresets(cwd: string): Promise<RpcResponse>;
 		getSettings(paths?: string[]): Promise<RpcResponse>;
 		setSetting(path: string, value: unknown, scope?: "global" | "runtime"): Promise<RpcResponse>;
@@ -1949,6 +1988,8 @@ export interface OmpApi {
 		listProviders(): Promise<CustomProviderView[]>;
 		upsertProvider(input: CustomProviderInput): Promise<void>;
 		deleteProvider(id: string): Promise<void>;
+		getFallbackImageCountBudget(): Promise<number | "off" | null>;
+		setFallbackImageCountBudget(value: number | "off" | null): Promise<void>;
 		openConfig(): Promise<{ path: string; opened: boolean }>;
 	};
 	fs: {

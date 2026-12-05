@@ -1431,4 +1431,14 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Use an online model (the MEMORY role from /models, else TINY, else @smol)":
 		"Использовать онлайн-модель (роль MEMORY из /models, иначе TINY, иначе @smol)",
 	"Disable the act helpers": "Отключить помощники act",
+	"Never poll usage endpoints in the background": "Не опрашивать эндпоинты квот в фоне",
+	double: "Двойное нажатие",
+	confirm: "Запросить подтверждение",
+	"Hold nothing beyond power.sleepPrevention during agent turns":
+		"Не удерживать сон сверх power.sleepPrevention во время ходов агента",
+	"Keep the system awake (macOS `caffeinate -i`)": "Не давать системе засыпать (macOS `caffeinate -i`)",
+	"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.":
+		"Enter выбирает подсвеченный вариант; при наличии черновика Enter отправляет его и отклоняет ожидающие вызовы.",
+	"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.":
+		"Отвечают только клик, клавиша одобрения (Ctrl+Enter) и Esc; Enter ничего не делает, стрелки остаются в редакторе.",
 };

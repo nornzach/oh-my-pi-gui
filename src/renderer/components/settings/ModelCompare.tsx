@@ -20,7 +20,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * read defensively below and degrade to "—" when unavailable.
  */
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, ScatterChart, Search, Table2 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
@@ -40,6 +40,7 @@ import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { Badge, Button, Modal, ProgressBar, Spinner } from "../common";
+import { ModelFrontierChart } from "./ModelFrontierChart";
 
 // ============================================================================
 // Derived row + helpers
@@ -68,6 +69,8 @@ export interface Row {
 	contextWindow: number | null;
 	costIn: number | null;
 	costOut: number | null;
+	intelligence: number | null;
+	tps: number | null;
 	roles: ModelRoleEntry[];
 	quota: { limit: UsageLimit; fraction: number } | null;
 }
@@ -130,6 +133,8 @@ export function buildModelRows(input: {
 			contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : null,
 			costIn: typeof model.cost?.input === "number" ? model.cost.input : null,
 			costOut: typeof model.cost?.output === "number" ? model.cost.output : null,
+			intelligence: typeof model.int === "number" && Number.isFinite(model.int) ? model.int : null,
+			tps: typeof model.tps === "number" && Number.isFinite(model.tps) ? model.tps : null,
 			roles: input.roles?.filter(role => role.model === key) ?? [],
 			quota: report ? tightestLimit(report) : null,
 		};
@@ -262,6 +267,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	const [query, setQuery] = useState("");
 	const [providerFilter, setProviderFilter] = useState("all");
 	const [authOnly, setAuthOnly] = useState(false);
+	const [viewMode, setViewMode] = useState<"table" | "frontier">("table");
 	const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "provider", dir: 1 });
 	const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -470,6 +476,29 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 			<div className="rounded-md border border-(--omp-border-muted) px-3 py-8 text-center text-omp-md text-(--omp-dim)">
 				{t("modelCompare.empty")}
 			</div>
+		);
+	} else if (viewMode === "frontier") {
+		const rowByKey = new Map(visibleRows.map(row => [row.key, row]));
+		body = (
+			<ModelFrontierChart
+				rows={visibleRows.map(row => ({
+					key: row.key,
+					provider: row.provider,
+					providerName: row.providerName,
+					id: row.id,
+					name: row.name,
+					costIn: row.costIn,
+					costOut: row.costOut,
+					intelligence: row.intelligence,
+					tps: row.tps,
+					hasRole: row.roles.length > 0,
+					isCurrent: isCurrent(row),
+				}))}
+				onSelectRow={rowKey => {
+					const row = rowByKey.get(rowKey);
+					if (row) void assignSession(row);
+				}}
+			/>
 		);
 	} else {
 		body = (
@@ -693,6 +722,40 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 						{authOnly && <Check size={11} />}
 						{t("modelCompare.authOnly")}
 					</button>
+					<div
+						role="group"
+						aria-label={t("modelCompare.viewMode")}
+						className="flex h-7 items-center rounded-md border border-(--omp-border-muted) p-0.5"
+					>
+						<button
+							type="button"
+							aria-pressed={viewMode === "table"}
+							onClick={() => setViewMode("table")}
+							className={cx(
+								"flex h-full items-center gap-1 rounded px-2 text-omp-xs font-medium transition-colors",
+								viewMode === "table"
+									? "bg-(--omp-selected-bg) text-(--omp-text)"
+									: "text-(--omp-muted) hover:text-(--omp-text)",
+							)}
+						>
+							<Table2 size={11} />
+							{t("modelCompare.view.table")}
+						</button>
+						<button
+							type="button"
+							aria-pressed={viewMode === "frontier"}
+							onClick={() => setViewMode("frontier")}
+							className={cx(
+								"flex h-full items-center gap-1 rounded px-2 text-omp-xs font-medium transition-colors",
+								viewMode === "frontier"
+									? "bg-(--omp-selected-bg) text-(--omp-text)"
+									: "text-(--omp-muted) hover:text-(--omp-text)",
+							)}
+						>
+							<ScatterChart size={11} />
+							{t("modelCompare.view.frontier")}
+						</button>
+					</div>
 					<Button
 						disabled={!sidecarReady}
 						icon={<RefreshCw size={12} />}

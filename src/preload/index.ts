@@ -530,6 +530,10 @@ const api: OmpApi = {
 		upsertProvider: (input: CustomProviderInput) =>
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_PROVIDER_UPSERT, input) as Promise<void>,
 		deleteProvider: (id: string) => ipcRenderer.invoke(IPC_COMMANDS.MODELS_PROVIDER_DELETE, id) as Promise<void>,
+		getFallbackImageCountBudget: () =>
+			ipcRenderer.invoke(IPC_COMMANDS.MODELS_IMAGE_BUDGET_GET) as Promise<number | "off" | null>,
+		setFallbackImageCountBudget: (value: number | "off" | null) =>
+			ipcRenderer.invoke(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, value) as Promise<void>,
 		openConfig: () =>
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_CONFIG_OPEN) as Promise<{ path: string; opened: boolean }>,
 	},

@@ -5,8 +5,10 @@ import {
 	ChevronDown,
 	Clock,
 	History,
+	KeyRound,
 	ListEnd,
 	Loader2,
+	Lock,
 	Mic,
 	Paperclip,
 	Plus,
@@ -20,7 +22,7 @@ import {
 import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
-import type { AvailableCommand, ImageContent, ScheduledPrompt } from "../../../shared/rpc-types";
+import type { AvailableCommand, ImageContent, RpcSaveSecretResult, ScheduledPrompt } from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
@@ -51,7 +53,9 @@ import {
 } from "../../lib/paste-blobs";
 import { parseQueueShorthand, splitQueuedMessages } from "../../lib/queue-input";
 import { insertQuote } from "../../lib/quote-selection";
+import { detectPastedSecretCandidates, maskSecretPreview, type PastedSecretCandidate } from "../../lib/secret-detect";
 import { useTabRpc } from "../../lib/tab-rpc";
+import { useAtomRefsStore } from "../../stores/atom-refs";
 import { type ComposerImage, type ComposerStore, composerFileKey, useComposerStore } from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { type ModelSpeed, useModelStore } from "../../stores/model";
@@ -255,6 +259,59 @@ export function InputArea() {
 	/** Pending large-paste choice: the paste already happened, this picks the form. */
 	const [pasteMenu, setPasteMenu] = useState<{ content: string; lineCount: number } | null>(null);
 	const pasteMenuRef = useRef<HTMLDivElement>(null);
+	/** Likely credential detected in a recent paste — offers 1-click obfuscation before sending. */
+	const [pastedSecret, setPastedSecret] = useState<{
+		candidate: PastedSecretCandidate;
+		seen: boolean;
+		sessionId: typeof sessionId;
+	} | null>(null);
+	const [hidingSecret, setHidingSecret] = useState(false);
+	const secretsMode = useSettingsStore(s => s.secretsMode);
+	useEffect(() => {
+		if (!pastedSecret) return;
+		if (pastedSecret.sessionId !== sessionId) {
+			setPastedSecret(null);
+			return;
+		}
+		if (text.includes(pastedSecret.candidate.value)) {
+			if (!pastedSecret.seen) setPastedSecret(prev => (prev ? { ...prev, seen: true } : null));
+		} else if (pastedSecret.seen) {
+			setPastedSecret(null);
+		}
+	}, [text, pastedSecret, sessionId]);
+	const hidePastedSecret = async (ephemeral: boolean) => {
+		if (!pastedSecret || hidingSecret) return;
+		const { candidate } = pastedSecret;
+		setHidingSecret(true);
+		try {
+			const res = await rpc.saveSecret({
+				...(ephemeral ? {} : { name: candidate.suggestedName }),
+				value: candidate.value,
+				ephemeral,
+				overwrite: false,
+			});
+			if (!res.success) {
+				toast({ variant: "error", title: t("secrets.title"), message: describeError(res.error) });
+				return;
+			}
+			const saved = res.data as RpcSaveSecretResult | undefined;
+			if (!saved?.ref) return;
+			const nextDraft = text.replaceAll(candidate.value, saved.ref);
+			setText(nextDraft);
+			setPastedSecret(null);
+			useAtomRefsStore.getState().invalidate(`${runtimeTabId ?? "default"}:${sessionId ?? "none"}`);
+			toast({
+				variant: "success",
+				message: saved.ephemeral
+					? t("secrets.savedEphemeral", { ref: saved.ref })
+					: t("secrets.saved", { ref: saved.ref }),
+			});
+		} catch (cause) {
+			toast({ variant: "error", title: t("secrets.title"), message: describeError(cause) });
+		} finally {
+			setHidingSecret(false);
+		}
+	};
 	const [runSettingsOpen, setRunSettingsOpen] = useState(false);
 	const { mounted: runSettingsMounted, closing: runSettingsClosing } = useOverlayPresence(runSettingsOpen);
 	const [runSettingsPos, setRunSettingsPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -1110,6 +1167,10 @@ export function InputArea() {
 			setPasteMenu({ content, lineCount });
 			return;
 		}
+		if (secretsMode !== "off") {
+			const secretCandidates = detectPastedSecretCandidates(content);
+			if (secretCandidates[0]) setPastedSecret({ candidate: secretCandidates[0], seen: false, sessionId });
+		}
 		if (!collapseLargePastes || !isMarkerSized(content)) return; // verbatim paste: default textarea behavior
 		e.preventDefault();
 		insertPasteBlob(content);
@@ -1245,6 +1306,54 @@ export function InputArea() {
 								)}
 							</div>
 						))}
+					</div>
+				)}
+
+				{pastedSecret && !collabReadOnly && (
+					<div
+						role="status"
+						data-secret-paste-banner
+						className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--omp-warning)]/40 bg-[var(--omp-bg-elevated)] px-2.5 py-1.5 text-omp-xs"
+					>
+						<div className="flex min-w-0 items-center gap-1.5 text-[var(--omp-text-secondary)]">
+							<Lock size={12} aria-hidden className="shrink-0 text-[var(--omp-warning)]" />
+							<span className="truncate font-medium text-[var(--omp-text)]">
+								{t("secrets.pasteDetected", {
+									label: pastedSecret.candidate.label,
+									preview: maskSecretPreview(pastedSecret.candidate.value),
+								})}
+							</span>
+						</div>
+						<div className="flex shrink-0 items-center gap-1">
+							<button
+								type="button"
+								disabled={hidingSecret || !routeReady}
+								onClick={() => void hidePastedSecret(true)}
+								className="omp-pressable inline-flex items-center gap-1 rounded-md border border-[var(--omp-border-muted)] px-2 py-0.5 font-medium text-[var(--omp-text)] hover:border-[var(--omp-accent)] hover:text-[var(--omp-accent)] disabled:opacity-40"
+							>
+								<Lock size={11} aria-hidden />
+								{t("secrets.hideForSession")}
+							</button>
+							<button
+								type="button"
+								disabled={hidingSecret || !routeReady}
+								onClick={() => void hidePastedSecret(false)}
+								className="omp-pressable inline-flex items-center gap-1 rounded-md border border-[var(--omp-accent)]/40 px-2 py-0.5 font-medium text-[var(--omp-accent)] hover:border-[var(--omp-accent)] disabled:opacity-40"
+							>
+								<KeyRound size={11} aria-hidden />
+								{t("secrets.saveAsNamed", { ref: `@s:${pastedSecret.candidate.suggestedName}` })}
+							</button>
+							<button
+								type="button"
+								disabled={hidingSecret}
+								onClick={() => setPastedSecret(null)}
+								aria-label={t("secrets.keepPlain")}
+								title={t("secrets.keepPlain")}
+								className="omp-pressable rounded p-0.5 text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
+							>
+								<X size={12} />
+							</button>
+						</div>
 					</div>
 				)}
 

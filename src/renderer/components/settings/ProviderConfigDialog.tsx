@@ -26,7 +26,7 @@ import type {
 	CustomProviderView,
 } from "../../../shared/ipc-types";
 import { CUSTOM_PROVIDER_APIS } from "../../../shared/ipc-types";
-import { CUSTOM_MODEL_APIS } from "../../../shared/provider-contract.generated";
+import { CUSTOM_MODEL_APIS, PROVIDER_ENDPOINT_TYPES } from "../../../shared/provider-contract.generated";
 import type { DiscoveredModel } from "../../../shared/rpc-types";
 import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -137,6 +137,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	const [api, setApi] = useState<CustomProviderApi>(
 		(editing?.api as CustomProviderApi | undefined) ?? PROVIDER_PROTOCOLS[0],
 	);
+	const [endpointType, setEndpointType] = useState(editing?.type ?? "");
 	const [baseUrl, setBaseUrl] = useState(editing?.baseUrl ?? "");
 	const [apiKey, setApiKey] = useState("");
 	const [clearKey, setClearKey] = useState(false);
@@ -353,6 +354,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		const input: CustomProviderInput = {
 			id: editing ? editing.id : id.trim(),
 			api,
+			...(endpointType ? { type: endpointType } : {}),
 			baseUrl: baseUrl.trim(),
 			...(apiKey.trim().length > 0 ? { apiKey: apiKey.trim() } : {}),
 			...(clearKey ? { clearApiKey: true } : {}),
@@ -469,6 +471,29 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 							!PROVIDER_PROTOCOLS.includes(api) ? t("providerCfg.invalidProtocol", { protocol: api }) : undefined
 						}
 					/>
+				</div>
+
+				<div>
+					<FieldLabel>{t("providerCfg.form.endpointType")}</FieldLabel>
+					<select
+						className={SELECT_CLASS}
+						value={endpointType}
+						disabled={readonly || submitting}
+						onChange={event => setEndpointType(event.target.value)}
+					>
+						<option value="">{t("providerCfg.form.endpointTypeAuto")}</option>
+						{PROVIDER_ENDPOINT_TYPES.map(engine => (
+							<option key={engine} value={engine}>
+								{engine}
+							</option>
+						))}
+						{endpointType && !(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(endpointType) && (
+							<option disabled value={endpointType}>
+								{endpointType}
+							</option>
+						)}
+					</select>
+					<span className="mt-1 block text-omp-xs text-(--omp-dim)">{t("providerCfg.form.endpointTypeHint")}</span>
 				</div>
 
 				<Input
@@ -893,6 +918,9 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 		if (request !== undefined) setView(viewFor(request));
 	}
 	const [providers, setProviders] = useState<CustomProviderView[] | null>(null);
+	const [imageBudget, setImageBudget] = useState<number | "off" | null>(null);
+	const [imageBudgetDraft, setImageBudgetDraft] = useState("");
+	const [savingBudget, setSavingBudget] = useState(false);
 	const [listError, setListError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [pendingDelete, setPendingDelete] = useState<CustomProviderView | null>(null);
@@ -902,13 +930,34 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 		setLoading(true);
 		setListError(null);
 		try {
-			setProviders(await window.omp.models.listProviders());
+			const [list, budget] = await Promise.all([
+				window.omp.models.listProviders(),
+				window.omp.models.getFallbackImageCountBudget?.().catch(() => null) ?? Promise.resolve(null),
+			]);
+			setProviders(list);
+			setImageBudget(budget);
+			setImageBudgetDraft(typeof budget === "number" ? String(budget) : "");
 		} catch (cause) {
 			setListError(describeError(cause));
 		} finally {
 			setLoading(false);
 		}
 	}, []);
+
+	const commitImageBudget = async (next: number | "off" | null) => {
+		if (!window.omp.models.setFallbackImageCountBudget || savingBudget) return;
+		setSavingBudget(true);
+		try {
+			await window.omp.models.setFallbackImageCountBudget(next);
+			setImageBudget(next);
+			setImageBudgetDraft(typeof next === "number" ? String(next) : "");
+			toast({ variant: "success", message: t("providerCfg.imageBudget.saved") });
+		} catch (cause) {
+			toast({ variant: "error", title: t("providerCfg.imageBudget.label"), message: describeError(cause) });
+		} finally {
+			setSavingBudget(false);
+		}
+	};
 
 	useEffect(() => {
 		if (open) void load();
@@ -1002,6 +1051,74 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 								</Button>
 							</div>
 						</div>
+
+						{typeof window.omp.models.setFallbackImageCountBudget === "function" && (
+							<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) px-3 py-2">
+								<div className="min-w-0 flex-1">
+									<div className="text-omp-sm font-medium text-(--omp-text)">
+										{t("providerCfg.imageBudget.label")}
+									</div>
+									<p className="text-omp-xs text-(--omp-dim)">{t("providerCfg.imageBudget.hint")}</p>
+								</div>
+								<div className="flex shrink-0 items-center gap-1.5">
+									<select
+										aria-label={t("providerCfg.imageBudget.label")}
+										disabled={savingBudget}
+										value={imageBudget === null ? "default" : imageBudget === "off" ? "off" : "custom"}
+										onChange={event => {
+											const mode = event.target.value;
+											if (mode === "default") void commitImageBudget(null);
+											else if (mode === "off") void commitImageBudget("off");
+											else {
+												const parsed = Number.parseInt(imageBudgetDraft || "5", 10);
+												void commitImageBudget(Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 5);
+											}
+										}}
+										className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+									>
+										<option value="default">{t("providerCfg.imageBudget.default")}</option>
+										<option value="custom">{t("providerCfg.imageBudget.custom")}</option>
+										<option value="off">{t("providerCfg.imageBudget.off")}</option>
+									</select>
+									{typeof imageBudget === "number" && (
+										<>
+											<input
+												type="number"
+												min={1}
+												step={1}
+												aria-label={t("providerCfg.imageBudget.count")}
+												value={imageBudgetDraft}
+												disabled={savingBudget}
+												onChange={e => setImageBudgetDraft(e.target.value)}
+												onKeyDown={e => {
+													if (e.key === "Enter") {
+														const parsed = Number.parseInt(imageBudgetDraft, 10);
+														if (Number.isSafeInteger(parsed) && parsed >= 1)
+															void commitImageBudget(parsed);
+													}
+												}}
+												className="h-7 w-16 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text)"
+											/>
+											<Button
+												size="sm"
+												variant="secondary"
+												loading={savingBudget}
+												disabled={
+													!Number.isSafeInteger(Number.parseInt(imageBudgetDraft, 10)) ||
+													Number.parseInt(imageBudgetDraft, 10) < 1
+												}
+												onClick={() => {
+													const parsed = Number.parseInt(imageBudgetDraft, 10);
+													if (Number.isSafeInteger(parsed) && parsed >= 1) void commitImageBudget(parsed);
+												}}
+											>
+												{t("common.apply")}
+											</Button>
+										</>
+									)}
+								</div>
+							</div>
+						)}
 
 						{listError && (
 							<div className="flex items-center gap-2 rounded-md border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] bg-transparent px-3 py-2 text-omp-md text-(--omp-error)">

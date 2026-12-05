@@ -1378,7 +1378,7 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"secrets.enabled": {
 		label: "隐藏密钥",
-		description: "发送给 AI 提供商前，混淆已配置的密钥并对凭据形态的 token 脱敏",
+		description: "自动：混淆粘贴内容与 @s: 密钥；开启：同时扫描环境变量、secrets.yml 与内置凭据规则；关闭：禁用",
 	},
 	"providers.ollama-cloud.maxConcurrency": {
 		label: "Ollama Cloud 最大并发",
@@ -2382,5 +2382,69 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "SSH 多路复用",
 		description:
 			"针对每台主机共享一条 OpenSSH ControlMaster 连接用于 ssh:// 读取、写入和探测。关闭后不再传递 ControlMaster/ControlPath/ControlPersist 参数，使 ssh_config（或 ssh 包装脚本）原样生效，每次调用都会建立独立连接。",
+	},
+	"usage.refreshInterval": {
+		label: "配额刷新频率",
+		description:
+			"轮询提供商配额接口以更新状态与账号排序的频率。关闭：不后台轮询，仅通过响应头、手动刷新与重置更新；若启用了认证代理则按其自身周期轮询。",
+	},
+	"tui.titlePrefix": {
+		label: "终端标题前缀",
+		description: "置于 omp 终端标题前的文本（如按配置区隔的 emoji）；留空表示无前缀。扩展自定义标题保持原样显示。",
+	},
+	"input.confirmExit": {
+		label: "退出确认",
+		description: "空输入框下按 Ctrl+D 退出前的行为：直接退出、短时间内连按两次退出，或弹出确认提示。",
+	},
+	"input.confirmClear": {
+		label: "清空输入确认",
+		description: "非空输入框下按 Ctrl+C 清空前的行为：直接清空、短时间内连按两次清空，或弹出确认提示。",
+	},
+	"input.confirmInterrupt": {
+		label: "中断回合确认",
+		description: "主代理运行时按 Esc 先确认再停止当前回合；停止按钮仍会立即中断。",
+	},
+	"prewalk.escalateTimeoutMs": {
+		label: "升级评判超时（毫秒）",
+		description:
+			"自动预查（Auto Prewalk）升级模式等待评判模型的毫秒数（默认 1000）；超时后保持当前模型执行。若评判模型常超过 1 秒返回，可适当调高。",
+	},
+	thinkingProgressUpdates: {
+		label: "以进度说明替代思考摘要",
+		description:
+			"在工具调用间隙显示模型输出的简短进度说明，而非思考摘要（适用于 Claude Fable 5、Mythos 5.1+、Opus 5.5、Sonnet 5.5）。",
+	},
+	"providers.anthropic.cacheKeepalive": {
+		label: "Anthropic 缓存保活",
+		description:
+			"在活跃会话期间每 30 秒续期一次 Claude 订阅的 1 小时提示词缓存（需账号支持 `cache-keepalive-2026-09-03` beta）。开启续期后，缓存将在最后一次续期约 5 分钟后过期，而非最后一次请求后 1 小时。",
+	},
+	"live.sleepPrevention": {
+		label: "实时语音防休眠",
+		description: "在整个实时语音通话期间（含聆听与回合间隙）阻止系统休眠；手动锁屏仍可正常生效。",
+	},
+	"tools.approvalKeys": {
+		label: "审批快捷键策略",
+		description:
+			"响应审批提示的按键方式。设为严格时将忽略 Enter 并将方向键留给输入框，防止习惯性按 Enter 误批、误拒或发出半成品草稿；使用点击或 Ctrl+Enter 批准，Esc 拒绝。",
+	},
+	"lsp.projectConfig": {
+		label: "项目级 LSP 配置",
+		description:
+			"从项目目录加载语言服务器定义（工作区下的 lsp.json/.lsp.*、.omp/ 与 .claude/ 等项目配置目录及项目级插件）。关闭时仅加载用户级配置；项目配置不可覆盖此项。",
+	},
+	"lsp.localBinaries": {
+		label: "优先使用项目本地 LSP 程序",
+		description:
+			"优先从项目目录（node_modules/.bin、.venv/bin、venv/bin、vendor/bundle/bin、bin 等）解析语言服务器可执行文件，而非系统 PATH。关闭时仅从 PATH 解析；项目配置不可覆盖此项。",
+	},
+	"lsp.workspaceDiagnostics": {
+		label: "工作区级诊断检查",
+		description:
+			'允许 file 为 "*" 的 LSP 诊断运行项目检查器（cargo check、npx tsc --noEmit、go build、pyright），该操作会执行项目内的代码与配置。项目配置不可覆盖此项。',
+	},
+	"task.peerMessaging": {
+		label: "子代理间协作消息",
+		description: "允许子代理向同级代理及主代理发送消息。关闭后子代理不获取同级列表，仅通过最终结果回报。",
 	},
 };

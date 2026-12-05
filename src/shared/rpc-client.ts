@@ -207,6 +207,11 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		cycleThinkingLevel: () => rpcCommand({ type: "cycle_thinking_level" }),
 		setFastMode: (enabled: boolean, ultrafast?: boolean) => rpcCommand({ type: "set_fast_mode", enabled, ultrafast }),
 		setSlowMode: (enabled: boolean) => rpcCommand({ type: "set_slow_mode", enabled }),
+		setSamplingOverride: (parameter: "temperature" | "topP" | "topK", value: number | null) =>
+			rpcCommand({ type: "set_sampling_override", parameter, value }),
+		getSessionOAuthAccounts: () => rpcCommand({ type: "get_session_oauth_accounts" }),
+		setSessionOAuthAccount: (credentialId: number | null) =>
+			rpcCommand({ type: "set_session_oauth_account", credentialId }),
 		setSteeringMode: (mode: "all" | "one-at-a-time") => rpcCommand({ type: "set_steering_mode", mode }),
 		setFollowUpMode: (mode: "all" | "one-at-a-time") => rpcCommand({ type: "set_follow_up_mode", mode }),
 		setInterruptMode: (mode: "immediate" | "wait") => rpcCommand({ type: "set_interrupt_mode", mode }),
@@ -237,11 +242,16 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getLogoutAccounts: (providerId: string) => rpcCommand({ type: "get_logout_accounts", providerId }),
 		logout: (providerId: string, credentialId: number, action: "sign-out-local" | "disconnect" = "sign-out-local") =>
 			rpcCommand({ type: "logout", providerId, credentialId, action }),
-		getUsage: () => rpcCommand({ type: "get_usage" }),
+		getUsage: (force?: boolean) => rpcCommand({ type: "get_usage", ...(force ? { force: true } : {}) }),
 		getSettingsSchema: () => rpcCommand({ type: "get_settings_schema" }),
 		reviewForeignConfig: (choices?: Record<string, "copy" | "symlink" | "skip">) =>
 			rpcCommand({ type: "review_foreign_config", choices }),
 		getMentionCandidates: (token: string) => rpcCommand({ type: "get_mention_candidates", token }),
+		getAtomRefs: () => rpcCommand({ type: "get_atom_refs" }),
+		getSecrets: () => rpcCommand({ type: "get_secrets" }),
+		saveSecret: (payload: { name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }) =>
+			rpcCommand({ type: "save_secret", ...payload }),
+		deleteSecret: (name: string) => rpcCommand({ type: "delete_secret", name }),
 		getWorkspacePresets: (cwd: string) => rpcCommand({ type: "get_workspace_presets", cwd }),
 		getSettings: (paths?: string[]) => rpcCommand({ type: "get_settings", paths }),
 		setSetting: (path: string, value: unknown, scope?: "global" | "runtime") =>

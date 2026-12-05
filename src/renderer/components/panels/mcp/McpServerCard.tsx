@@ -105,6 +105,13 @@ export interface McpServerCardProps {
 	onReauthCancel: () => void;
 }
 
+function formatPlatformLabel(platform: string, t: (key: string) => string): string {
+	if (platform === "darwin" || platform === "linux" || platform === "win32") {
+		return t(`mcp.platform.${platform}`);
+	}
+	return platform;
+}
+
 export function McpServerCard({
 	server,
 	enabled,
@@ -148,13 +155,29 @@ export function McpServerCard({
 	const target = (server.transport === "stdio" ? server.command : server.url) ?? server.command ?? server.url;
 
 	return (
-		<div className="flex flex-col rounded-lg border border-(--omp-border-muted) bg-transparent px-3 py-2.5">
+		<div
+			className={cx(
+				"flex flex-col rounded-lg border border-(--omp-border-muted) bg-transparent px-3 py-2.5",
+				server.platformSkipped && "opacity-75",
+			)}
+		>
 			<div className="flex items-center gap-3">
 				<div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
 					<span className="font-mono text-omp-md font-medium text-(--omp-text)">{server.name}</span>
 					<Badge variant="default">{server.transport}</Badge>
 					{server.scope && <Badge variant="info">{t(`mcp.card.scope.${server.scope}`)}</Badge>}
-					<EnabledBadge enabled={enabled} />
+					{server.platforms?.map(platform => (
+						<Badge key={platform} variant="muted">
+							{formatPlatformLabel(platform, t)}
+						</Badge>
+					))}
+					{server.platformSkipped ? (
+						<span title={server.platformReason}>
+							<Badge variant="warning">{t("mcp.card.otherPlatform")}</Badge>
+						</span>
+					) : (
+						<EnabledBadge enabled={enabled} />
+					)}
 					<AuthBadge server={server} />
 				</div>
 				<span className="shrink-0 text-omp-sm tabular-nums text-(--omp-dim)">
@@ -239,6 +262,12 @@ export function McpServerCard({
 				<span className="mt-1 block truncate font-mono text-omp-xs text-(--omp-dim)" title={target}>
 					{target}
 				</span>
+			)}
+			{server.platformReason && (
+				<span className="mt-1 block text-omp-xs text-(--omp-warning)">{server.platformReason}</span>
+			)}
+			{server.lastError && !server.platformReason && (
+				<span className="mt-1 block text-omp-xs text-(--omp-error)">{server.lastError}</span>
 			)}
 			{(testing || testView) && (
 				<McpTestResultView className="mt-1.5" onDismiss={onDismissTest} testing={testing} view={testView} />

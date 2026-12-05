@@ -8,6 +8,10 @@ export type ApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo"
 const APPROVAL_MODES = new Set<string>(["always-ask", "always-ask-cached", "write", "yolo"]);
 export type PinnedAgentsMode = "off" | "collapsed" | "full";
 const PINNED_AGENTS_MODES = new Set<string>(["off", "collapsed", "full"]);
+export type UsageRefreshInterval = "30s" | "1m" | "5m" | "off";
+const USAGE_REFRESH_INTERVALS = new Set<string>(["30s", "1m", "5m", "off"]);
+export type SecretsMode = "auto" | "on" | "off";
+const SECRETS_MODES = new Set<string>(["auto", "on", "off"]);
 export interface SettingsStore {
 	composerPredictions: boolean;
 	approvalMode: ApprovalMode;
@@ -48,6 +52,10 @@ export interface SettingsStore {
 	emojiAutocomplete: boolean;
 	/** Agent `display.pinnedAgents` setting: the dock Agents card is hidden, a summary, or the full list. */
 	pinnedAgents: PinnedAgentsMode;
+	/** Agent `usage.refreshInterval` setting: background quota poll cadence (`off` disables polling). */
+	usageRefreshInterval: UsageRefreshInterval;
+	/** Agent `secrets.enabled` setting: `auto`, `on`, or `off` secret obfuscation mode. */
+	secretsMode: SecretsMode;
 	setFromState: (state: RpcSessionState) => void;
 	setApprovalMode: (mode: ApprovalMode, scope?: "runtime" | "global") => Promise<void>;
 	/** Clear any per-session (`runtime`) override on `tools.approvalMode` and fall back to the global/project default. */
@@ -95,6 +103,10 @@ const initialState = {
 	emojiAutocomplete: true,
 	// Schema default (settings.ts display.pinnedAgents): summary card.
 	pinnedAgents: "collapsed" as PinnedAgentsMode,
+	// Schema default (model-settings.ts usage.refreshInterval): 5 minutes.
+	usageRefreshInterval: "5m" as UsageRefreshInterval,
+	// Schema default (secrets.enabled): auto.
+	secretsMode: "auto" as SecretsMode,
 };
 
 function hasRuntimeLayer(provenance: SettingProvenance | undefined): boolean {
@@ -186,6 +198,8 @@ const RUNTIME_MODE_SYNC_PATHS = [
 	"steeringMode",
 	"followUpMode",
 	"interruptMode",
+	"usage.refreshInterval",
+	"secrets.enabled",
 ] as const;
 
 /**
@@ -232,6 +246,16 @@ async function syncDisplaySettings(
 			if (followUpMode === "all" || followUpMode === "one-at-a-time") partial.followUpMode = followUpMode;
 			const interruptMode = values?.interruptMode;
 			if (interruptMode === "immediate" || interruptMode === "wait") partial.interruptMode = interruptMode;
+			const usageRefreshInterval = values?.["usage.refreshInterval"];
+			if (typeof usageRefreshInterval === "string" && USAGE_REFRESH_INTERVALS.has(usageRefreshInterval)) {
+				partial.usageRefreshInterval = usageRefreshInterval as UsageRefreshInterval;
+			}
+			const secretsEnabled = values?.["secrets.enabled"];
+			if (typeof secretsEnabled === "string" && SECRETS_MODES.has(secretsEnabled)) {
+				partial.secretsMode = secretsEnabled as SecretsMode;
+			} else if (typeof secretsEnabled === "boolean") {
+				partial.secretsMode = secretsEnabled ? "on" : "off";
+			}
 			if (Object.keys(partial).length > 0) set(partial);
 		}
 	} catch {

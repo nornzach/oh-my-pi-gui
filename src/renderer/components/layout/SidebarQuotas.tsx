@@ -165,7 +165,7 @@ export function SidebarQuotas() {
 							id: "quotas-refresh",
 							label: t("sidebar.quotas.refresh"),
 							icon: RefreshCw,
-							onSelect: () => void refreshQuotas(),
+							onSelect: () => void refreshQuotas(undefined, { force: true }),
 						},
 						{
 							id: "quotas-open",

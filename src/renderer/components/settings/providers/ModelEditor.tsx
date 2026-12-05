@@ -484,6 +484,30 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 						/>
 						<span className="text-omp-xs text-(--omp-dim)">{t("providerCfg.form.premiumMultiplierHint")}</span>
 					</label>
+
+					{((model.api ?? providerApi) === "anthropic-messages" || model.supportsNoneToolChoice !== undefined) && (
+						<label className="flex items-start gap-2 rounded-md border border-(--omp-border-muted) px-2.5 py-2">
+							<input
+								type="checkbox"
+								checked={model.supportsNoneToolChoice !== false}
+								onChange={e =>
+									onUpdate(model.key, {
+										supportsNoneToolChoice: e.target.checked ? undefined : false,
+									})
+								}
+								disabled={readonly || disabled}
+								className="mt-0.5 h-4 w-4 rounded border-(--omp-input-border)"
+							/>
+							<span className="flex flex-col gap-0.5">
+								<span className="text-omp-sm font-medium text-(--omp-text)">
+									{t("providerCfg.form.supportsNoneToolChoice")}
+								</span>
+								<span className="text-omp-xs text-(--omp-dim)">
+									{t("providerCfg.form.supportsNoneToolChoiceHint")}
+								</span>
+							</span>
+						</label>
+					)}
 				</div>
 			)}
 		</div>

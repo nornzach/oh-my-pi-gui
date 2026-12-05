@@ -28,6 +28,7 @@ import { LogsDialog } from "./components/dialogs/LogsDialog";
 import { ModelPicker } from "./components/dialogs/ModelPicker";
 import { ModelRestoreDialog } from "./components/dialogs/ModelRestoreDialog";
 import { PlanApprovalDialog } from "./components/dialogs/PlanApprovalDialog";
+import { SecretsDialog } from "./components/dialogs/SecretsDialog";
 import { SessionInfoDialog } from "./components/dialogs/SessionInfoDialog";
 import { SessionPickerDialog } from "./components/dialogs/SessionPickerDialog";
 import { SessionSwitchDialog } from "./components/dialogs/SessionSwitchDialog";
@@ -1148,6 +1149,7 @@ export function App() {
 			<CopySelectorDialog />
 			<ShareSessionDialog />
 			<ForceToolDialog />
+			<SecretsDialog />
 			<HandoffDialog />
 			<Suspense fallback={null}>
 				<SettingsWindow />

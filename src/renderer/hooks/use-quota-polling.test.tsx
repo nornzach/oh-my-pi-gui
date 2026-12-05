@@ -11,6 +11,7 @@ import type { ProviderInfo, UsageReport } from "../../shared/rpc-types";
 import { useModelStore } from "../stores/model";
 import { useQuotaStore } from "../stores/quotas";
 import { useSessionStore } from "../stores/session";
+import { useSettingsStore } from "../stores/settings";
 import { useQuotaPolling } from "./use-quota-polling";
 
 const { document, window, HTMLElement, Node } = parseHTML("<html><body></body></html>");
@@ -58,6 +59,7 @@ afterEach(async () => {
 	document.body.innerHTML = "";
 	delete ompWindow.omp;
 	useSessionStore.getState().reset();
+	useSettingsStore.getState().reset();
 	useModelStore.setState({ providers: [] });
 });
 
@@ -76,5 +78,24 @@ describe("useQuotaPolling", () => {
 		expect(getUsage).toHaveBeenCalledTimes(1);
 		expect(useQuotaStore.getState().reports).toEqual([claude]);
 		expect(useQuotaStore.getState().fetchedAt).toBeGreaterThan(0);
+	});
+
+	it("skips background polling completely when usageRefreshInterval is off", async () => {
+		useSettingsStore.setState({ usageRefreshInterval: "off" });
+		useSessionStore.setState({ status: "ready", isStreaming: true });
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host as unknown as Element);
+		await act(async () => root?.render(<Poller />));
+		await settle();
+		await act(async () => useSessionStore.setState({ isStreaming: false }));
+		window.dispatchEvent(new window.Event("focus"));
+		await settle();
+		expect(getUsage).not.toHaveBeenCalled();
+
+		// Switching back to 30s resumes polling immediately.
+		await act(async () => useSettingsStore.setState({ usageRefreshInterval: "30s" }));
+		await settle();
+		expect(getUsage).toHaveBeenCalledTimes(1);
 	});
 });

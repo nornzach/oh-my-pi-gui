@@ -8,19 +8,20 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * forwarded "/session info" text command.
  */
 
-import { Copy, FolderOpen } from "lucide-react";
+import { Copy, FolderOpen, Gauge, Pin, PinOff, RotateCcw, Sliders } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { SessionStats } from "../../../shared/rpc-types";
+import type { RpcSamplingState, RpcSessionOAuthAccountsResult, SessionStats } from "../../../shared/rpc-types";
 import { contextUsageView } from "../../lib/context-usage";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { promptCacheRows } from "../../lib/prompt-cache";
 import { accessLocalDirectory } from "../../lib/session-directory";
+import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { AsyncSection, Button, Modal, ProgressBar } from "../common";
+import { AsyncSection, Badge, Button, Input, Modal, ProgressBar } from "../common";
 
 interface Row {
 	label: string;
@@ -62,32 +63,135 @@ export function SessionInfoDialog() {
 	const tabRpc = useTabRpc();
 	const t = useT();
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const isStreaming = useSessionStore(state => state.isStreaming);
 	const cacheWarming = useSessionStore(state => state.cacheWarming);
+	const sampling = useSessionStore(state => state.sampling);
+	const slowModeSupported = useModelStore(state => state.slowModeSupported);
+	const slowModeEnabled = useModelStore(state => state.slowModeEnabled);
+	const slowModeScope = useModelStore(state => state.slowModeScope);
 	const open = useUiStore(state => state.sessionInfoOpen);
 	const close = useUiStore(state => state.closeSessionInfo);
 
 	const [stats, setStats] = useState<SessionStats | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [oauthAccounts, setOauthAccounts] = useState<RpcSessionOAuthAccountsResult | null>(null);
+	const [pinBusy, setPinBusy] = useState(false);
+	const [slowBusy, setSlowBusy] = useState(false);
+	const [samplingDraft, setSamplingDraft] = useState<{ temperature: string; topP: string; topK: string }>({
+		temperature: "",
+		topP: "",
+		topK: "",
+	});
+	const [samplingBusy, setSamplingBusy] = useState<"temperature" | "topP" | "topK" | null>(null);
+
+	useEffect(() => {
+		setSamplingDraft({
+			temperature: sampling?.temperature !== undefined ? String(sampling.temperature) : "",
+			topP: sampling?.topP !== undefined ? String(sampling.topP) : "",
+			topK: sampling?.topK !== undefined ? String(sampling.topK) : "",
+		});
+	}, [sampling?.temperature, sampling?.topP, sampling?.topK]);
 
 	const reload = useCallback(async () => {
 		if (!sidecarReady) {
 			setStats(null);
+			setOauthAccounts(null);
 			setError(t("common.notConnected"));
 			return;
 		}
 		setLoading(true);
 		setError(null);
 		try {
-			const response = await tabRpc.getSessionStats();
+			const [response, accountsResponse] = await Promise.all([
+				tabRpc.getSessionStats(),
+				tabRpc.getSessionOAuthAccounts().catch(() => null),
+			]);
 			if (response.success) setStats(response.data as SessionStats);
 			else setError(describeError(response.error));
+			if (accountsResponse?.success) {
+				setOauthAccounts((accountsResponse.data as RpcSessionOAuthAccountsResult | null) ?? null);
+			}
 		} catch (cause) {
 			setError(describeError(cause));
 		} finally {
 			setLoading(false);
 		}
-	}, [sidecarReady, t, tabRpc.getSessionStats]);
+	}, [sidecarReady, t, tabRpc]);
+
+	const toggleSlowMode = async () => {
+		if (slowBusy || !slowModeSupported) return;
+		setSlowBusy(true);
+		try {
+			const next = !slowModeEnabled;
+			const res = await tabRpc.setSlowMode(next);
+			if (!res.success) {
+				toast({ variant: "error", title: t("cmd.slow"), message: describeError(res.error) });
+				return;
+			}
+			const enabled = (res.data as { enabled?: boolean } | undefined)?.enabled ?? next;
+			useModelStore.setState({ slowModeEnabled: enabled });
+		} catch (cause) {
+			toast({ variant: "error", title: t("cmd.slow"), message: describeError(cause) });
+		} finally {
+			setSlowBusy(false);
+		}
+	};
+
+	const updateAccountPin = async (credentialId: number | null) => {
+		if (pinBusy || isStreaming) return;
+		setPinBusy(true);
+		try {
+			const res = await tabRpc.setSessionOAuthAccount(credentialId);
+			if (!res.success) {
+				toast({ variant: "error", title: t("sessionInfo.accountPin"), message: describeError(res.error) });
+				return;
+			}
+			const refreshed = await tabRpc.getSessionOAuthAccounts().catch(() => null);
+			if (refreshed?.success) {
+				setOauthAccounts((refreshed.data as RpcSessionOAuthAccountsResult | null) ?? null);
+			}
+			toast({
+				variant: "success",
+				message: credentialId === null ? t("sessionInfo.accountUnpinned") : t("sessionInfo.accountPinned"),
+			});
+		} catch (cause) {
+			toast({ variant: "error", title: t("sessionInfo.accountPin"), message: describeError(cause) });
+		} finally {
+			setPinBusy(false);
+		}
+	};
+
+	const commitSampling = async (parameter: "temperature" | "topP" | "topK", raw: string | null) => {
+		if (samplingBusy) return;
+		let parsed: number | null = null;
+		if (raw !== null && raw.trim() !== "") {
+			const num = Number(raw.trim());
+			if (!Number.isFinite(num)) {
+				toast({
+					variant: "error",
+					title: t("sessionInfo.sampling.title"),
+					message: t("sessionInfo.sampling.invalid"),
+				});
+				return;
+			}
+			parsed = num;
+		}
+		setSamplingBusy(parameter);
+		try {
+			const res = await tabRpc.setSamplingOverride(parameter, parsed);
+			if (!res.success) {
+				toast({ variant: "error", title: t("sessionInfo.sampling.title"), message: describeError(res.error) });
+				return;
+			}
+			const nextState = res.data as RpcSamplingState | undefined;
+			if (nextState) useSessionStore.setState({ sampling: nextState });
+		} catch (cause) {
+			toast({ variant: "error", title: t("sessionInfo.sampling.title"), message: describeError(cause) });
+		} finally {
+			setSamplingBusy(null);
+		}
+	};
 
 	useEffect(() => {
 		if (!open) return;
@@ -176,6 +280,186 @@ export function SessionInfoDialog() {
 									: []),
 							]}
 						/>
+						{(slowModeSupported || (oauthAccounts && oauthAccounts.accounts.length > 0)) && (
+							<section>
+								<h3 className="mb-1 text-omp-xxs font-semibold text-(--omp-dim)">
+									{t("sessionInfo.section.runtime")}
+								</h3>
+								<div className="divide-y divide-(--omp-border-muted) overflow-hidden rounded-md border border-(--omp-border-muted)">
+									{slowModeSupported && (
+										<div className="flex items-center justify-between gap-2 px-2.5 py-2">
+											<div className="flex min-w-0 items-center gap-2">
+												<Gauge size={13} className="shrink-0 text-(--omp-dim)" />
+												<div className="min-w-0">
+													<div className="flex items-center gap-1.5 text-omp-sm text-(--omp-text)">
+														<span>{t("cmd.slow")}</span>
+														{slowModeScope && (
+															<Badge variant="muted">
+																{t(`sessionInfo.slowScope.${slowModeScope}`)}
+															</Badge>
+														)}
+													</div>
+													<p className="text-omp-xs text-(--omp-dim)">{t("cmd.slow.desc")}</p>
+												</div>
+											</div>
+											<Button
+												size="sm"
+												variant={slowModeEnabled ? "primary" : "secondary"}
+												loading={slowBusy}
+												onClick={() => void toggleSlowMode()}
+											>
+												{slowModeEnabled ? t("common.on") : t("common.off")}
+											</Button>
+										</div>
+									)}
+									{oauthAccounts && oauthAccounts.accounts.length > 0 && (
+										<div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2">
+											<div className="flex min-w-0 items-center gap-2">
+												<Pin size={13} className="shrink-0 text-(--omp-dim)" />
+												<div className="min-w-0">
+													<div className="flex items-center gap-1.5 text-omp-sm text-(--omp-text)">
+														<span>{t("sessionInfo.accountPin")}</span>
+														<Badge variant={oauthAccounts.pinned ? "info" : "muted"}>
+															{oauthAccounts.pinned
+																? t("sessionInfo.accountStatusPinned")
+																: t("sessionInfo.accountStatusAuto")}
+														</Badge>
+													</div>
+													<p className="truncate text-omp-xs text-(--omp-dim)">
+														{oauthAccounts.providerName} ·{" "}
+														{oauthAccounts.accounts.find(a => a.active)?.label ??
+															oauthAccounts.accounts[0]?.label}
+													</p>
+												</div>
+											</div>
+											<div className="flex shrink-0 items-center gap-1.5">
+												{oauthAccounts.accounts.length > 1 && (
+													<select
+														aria-label={t("sessionInfo.accountPin")}
+														disabled={pinBusy || isStreaming}
+														value={
+															oauthAccounts.pinned
+																? String(oauthAccounts.accounts.find(a => a.active)?.credentialId ?? "")
+																: ""
+														}
+														onChange={event => {
+															const raw = event.target.value;
+															void updateAccountPin(raw === "" ? null : Number(raw));
+														}}
+														className="rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) px-2 py-1 text-omp-xs text-(--omp-text)"
+													>
+														<option value="">{t("sessionInfo.accountAutoOption")}</option>
+														{oauthAccounts.accounts.map(account => (
+															<option key={account.credentialId} value={String(account.credentialId)}>
+																{account.label}
+															</option>
+														))}
+													</select>
+												)}
+												{oauthAccounts.pinned && (
+													<Button
+														size="sm"
+														variant="ghost"
+														icon={<PinOff size={12} />}
+														disabled={pinBusy || isStreaming}
+														onClick={() => void updateAccountPin(null)}
+													>
+														{t("sessionInfo.unpinAccount")}
+													</Button>
+												)}
+											</div>
+										</div>
+									)}
+								</div>
+							</section>
+						)}
+						<section>
+							<div className="mb-1 flex items-center justify-between gap-2">
+								<h3 className="flex items-center gap-1.5 text-omp-xxs font-semibold text-(--omp-dim)">
+									<Sliders size={11} />
+									{t("sessionInfo.sampling.title")}
+								</h3>
+								<span className="text-omp-xxs text-(--omp-dim)">{t("sessionInfo.sampling.hint")}</span>
+							</div>
+							<div className="divide-y divide-(--omp-border-muted) overflow-hidden rounded-md border border-(--omp-border-muted)">
+								{(
+									[
+										{
+											key: "temperature",
+											label: "temperature",
+											step: "0.1",
+											min: "0",
+											max: "2",
+											placeholder: t("sessionInfo.sampling.modelDefault"),
+										},
+										{
+											key: "topP",
+											label: "top_p",
+											step: "0.05",
+											min: "0",
+											max: "1",
+											placeholder: t("sessionInfo.sampling.modelDefault"),
+										},
+										{
+											key: "topK",
+											label: "top_k",
+											step: "1",
+											min: "0",
+											placeholder: t("sessionInfo.sampling.modelDefault"),
+										},
+									] as const
+								).map(param => {
+									const overridden = sampling?.overrides?.[param.key] !== undefined;
+									return (
+										<div key={param.key} className="flex items-center gap-2 px-2.5 py-1.5">
+											<span className="w-24 shrink-0 font-mono text-omp-xs text-(--omp-muted)">
+												{param.label}
+											</span>
+											{overridden && <Badge variant="info">{t("sessionInfo.sampling.overridden")}</Badge>}
+											<div className="ml-auto flex items-center gap-1.5">
+												<Input
+													type="number"
+													step={param.step}
+													min={param.min}
+													max={"max" in param ? param.max : undefined}
+													value={samplingDraft[param.key]}
+													placeholder={param.placeholder}
+													aria-label={param.label}
+													className="w-24 font-mono text-omp-xs"
+													onChange={e =>
+														setSamplingDraft(prev => ({ ...prev, [param.key]: e.target.value }))
+													}
+													onKeyDown={e => {
+														if (e.key === "Enter") {
+															e.preventDefault();
+															void commitSampling(param.key, samplingDraft[param.key]);
+														}
+													}}
+												/>
+												<Button
+													size="sm"
+													variant="secondary"
+													loading={samplingBusy === param.key}
+													disabled={!sidecarReady}
+													onClick={() => void commitSampling(param.key, samplingDraft[param.key])}
+												>
+													{t("common.apply")}
+												</Button>
+												<Button
+													size="sm"
+													variant="ghost"
+													icon={<RotateCcw size={11} />}
+													disabled={!sidecarReady || !overridden || samplingBusy !== null}
+													title={t("sessionInfo.sampling.reset")}
+													aria-label={t("sessionInfo.sampling.reset")}
+													onClick={() => void commitSampling(param.key, null)}
+												/>
+											</div>
+										</div>
+									);
+								})}
+							</div>
+						</section>
 						<Section
 							title={t("sessionInfo.section.messages")}
 							rows={[

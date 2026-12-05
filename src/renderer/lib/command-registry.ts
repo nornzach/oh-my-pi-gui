@@ -604,6 +604,19 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 				// /session delete + /session pin stay forwarded — need dedicated RPC (P1).
 				sub("session delete", "/session delete"),
 				sub("session pin", "/session pin ", "[account]"),
+				subAction("session unpin", () =>
+					runSessionCommand(
+						createTabRpc(activeTabCommand).setSessionOAuthAccount(null),
+						t("cmd.session.unpin"),
+						data => {
+							const changed = (data as { changed?: boolean } | undefined)?.changed;
+							toast({
+								variant: changed ? "success" : "info",
+								message: changed ? t("sessionInfo.accountUnpinned") : t("sessionInfo.accountNotPinned"),
+							});
+						},
+					),
+				),
 			],
 		},
 	});
@@ -779,6 +792,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	});
 	// /effort <level>: prefill hands off to the composer's slash-arg completion,
 	// which lists only the levels the active model supports.
+	add({
+		name: "sampling",
+		label: t("cmd.sampling"),
+		description: t("cmd.sampling.desc"),
+		category: "model",
+		affordance: { kind: "window", open: ctx.openSessionInfo },
+	});
 	add({
 		name: "effort",
 		label: t("cmd.effort"),
@@ -1057,6 +1077,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		description: t("cmd.force.desc"),
 		category: "tools",
 		affordance: { kind: "picker", open: () => useUiStore.getState().openForceTool() },
+	});
+	add({
+		name: "secrets",
+		label: t("cmd.secrets"),
+		description: t("cmd.secrets.desc"),
+		category: "providers",
+		affordance: { kind: "window", open: () => useUiStore.getState().openSecrets() },
 	});
 	add({
 		name: "todo",

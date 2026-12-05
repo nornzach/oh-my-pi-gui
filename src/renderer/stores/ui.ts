@@ -161,6 +161,7 @@ interface UiStore {
 	jobsOpen: boolean;
 	workspaceDirsOpen: boolean;
 	forceToolOpen: boolean;
+	secretsOpen: boolean;
 	btwRequest: string | null;
 	collabOpen: boolean;
 	collabJoinLink: string | null;
@@ -328,6 +329,8 @@ interface UiStore {
 	closeWorkspaceDirs: () => void;
 	openForceTool: () => void;
 	closeForceTool: () => void;
+	openSecrets: () => void;
+	closeSecrets: () => void;
 	openBtw: (question: string) => void;
 	closeBtw: () => void;
 	openCollab: (joinLink?: string) => void;
@@ -621,6 +624,9 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	forceToolOpen: false,
 	openForceTool: () => set({ forceToolOpen: true }),
 	closeForceTool: () => set({ forceToolOpen: false }),
+	secretsOpen: false,
+	openSecrets: () => set({ secretsOpen: true }),
+	closeSecrets: () => set({ secretsOpen: false }),
 	btwRequest: null,
 	openBtw: question => set({ btwRequest: question }),
 	closeBtw: () => set({ btwRequest: null }),
@@ -708,6 +714,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 			jobsOpen: false,
 			workspaceDirsOpen: false,
 			forceToolOpen: false,
+			secretsOpen: false,
 			btwRequest: null,
 			collabOpen: false,
 			collabJoinLink: null,

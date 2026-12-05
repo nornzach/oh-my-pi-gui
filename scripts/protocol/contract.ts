@@ -112,3 +112,15 @@ export type RpcScheduledPromptsUpdateFrame = Accepts<
 	Wire<Core.RpcScheduledPromptsUpdateFrame>
 >;
 export type RpcSwipeCard = Accepts<Gui.ExtensionSwipeCard, Wire<Core.RpcSwipeCard>>;
+export type RpcAtomRefInfo = Accepts<Gui.RpcAtomRefInfo, Wire<Core.RpcAtomRefInfo>>;
+export type RpcAtomRefsResult = Accepts<Gui.RpcAtomRefsResult, Wire<Core.RpcAtomRefsResult>>;
+export type RpcStoredSecretMeta = Accepts<Gui.RpcStoredSecretMeta, Wire<Core.RpcStoredSecretMeta>>;
+export type RpcSessionEphemeralSecret = Accepts<Gui.RpcSessionEphemeralSecret, Wire<Core.RpcSessionEphemeralSecret>>;
+export type RpcSecretsResult = Accepts<Gui.RpcSecretsResult, Wire<Core.RpcSecretsResult>>;
+export type RpcSaveSecretResult = Accepts<Gui.RpcSaveSecretResult, Wire<Core.RpcSaveSecretResult>>;
+export type RpcSamplingState = Accepts<Gui.RpcSamplingState, Wire<Core.RpcSamplingState>>;
+export type RpcSessionOAuthAccount = Accepts<Gui.RpcSessionOAuthAccount, Wire<Core.RpcSessionOAuthAccount>>;
+export type RpcSessionOAuthAccountsResult = Accepts<
+	Gui.RpcSessionOAuthAccountsResult,
+	Wire<Core.RpcSessionOAuthAccountsResult>
+>;

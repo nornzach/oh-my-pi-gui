@@ -70,5 +70,8 @@
   "bots.connectors.mcpUrlPlaceholder",
   "bots.connectors.mcpCommandPlaceholder",
   "bots.container.statsCpu",
-  "bots.container.statsPids"
+  "bots.container.statsPids",
+  "mcp.platform.darwin",
+  "mcp.platform.linux",
+  "mcp.platform.win32"
 ]

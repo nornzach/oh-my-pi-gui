@@ -1141,6 +1141,14 @@ export function Sidebar() {
 						title={title}
 					/>
 				)}
+				{!renaming && spec.depth > 0 && !session.subagent && session.forkTrigger && (
+					<span
+						data-fork-trigger={session.forkTrigger}
+						className="ml-1 shrink-0 rounded border border-[var(--omp-border-muted)] px-1 py-0.25 text-omp-xxs font-medium text-[var(--omp-dim)]"
+					>
+						{t(`sessionFork.trigger.${session.forkTrigger}`)}
+					</span>
+				)}
 				{!renaming && session.model && (
 					<span
 						className="omp-session-model-badge ml-1.5 max-w-[84px] shrink-0"

@@ -11,9 +11,12 @@
 import {
 	ArrowDownAZ,
 	Check,
+	ChevronDown,
+	ChevronRight,
 	Clock,
 	Folder,
 	FolderTree,
+	GitBranch,
 	Globe,
 	History,
 	MessageCircle,
@@ -28,7 +31,7 @@ import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { mergeContentMatches, rankSessions, type SessionSortMode, shortModelId } from "../../lib/session-search";
-import { browsableSessions } from "../../lib/session-tree";
+import { browsableSessions, foldAutomaticForkFamilies } from "../../lib/session-tree";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Button, Kbd, Modal, Spinner } from "../common";
@@ -57,6 +60,7 @@ export function SessionPickerDialog() {
 	const [error, setError] = useState<string | null>(null);
 	const [activeIndex, setActiveIndex] = useState(0);
 	const [contentPaths, setContentPaths] = useState<ReadonlySet<string>>(new Set());
+	const [expandedFamilies, setExpandedFamilies] = useState<ReadonlySet<string>>(new Set());
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const listboxId = useId();
@@ -82,6 +86,7 @@ export function SessionPickerDialog() {
 		setSwitching(null);
 		setActiveIndex(0);
 		setContentPaths(new Set());
+		setExpandedFamilies(new Set());
 		searchGenerationRef.current++;
 		listsRef.current = {};
 		requestAnimationFrame(() => inputRef.current?.focus());
@@ -141,7 +146,7 @@ export function SessionPickerDialog() {
 		return () => clearTimeout(timer);
 	}, [query, scope]);
 
-	const { filtered, contentOnly } = useMemo(() => {
+	const { filtered, contentOnly, foldedByHead } = useMemo(() => {
 		const ranked = rankSessions(sessions, query, sortMode);
 		const merged = mergeContentMatches(ranked, sessions, contentPaths);
 		const metaPaths = new Set(ranked.map(session => session.path));
@@ -149,13 +154,40 @@ export function SessionPickerDialog() {
 		for (const session of merged) {
 			if (!metaPaths.has(session.path)) only.add(session.path);
 		}
-		return { filtered: merged, contentOnly: only };
-	}, [sessions, query, sortMode, contentPaths]);
+		if (query.trim().length > 0) {
+			return { filtered: merged, contentOnly: only, foldedByHead: new Map<string, SessionInfo[]>() };
+		}
+		const folded = foldAutomaticForkFamilies(merged, item => item.id === sessionId);
+		return { filtered: folded.roots, contentOnly: only, foldedByHead: folded.foldedByHead };
+	}, [sessions, query, sortMode, contentPaths, sessionId]);
+
+	const displayRows = useMemo(() => {
+		const rows: { session: SessionInfo; nested: boolean; foldedCount: number }[] = [];
+		for (const session of filtered) {
+			const children = foldedByHead.get(session.path) ?? [];
+			rows.push({ session, nested: false, foldedCount: children.length });
+			if (children.length > 0 && expandedFamilies.has(session.path)) {
+				for (const child of children) {
+					rows.push({ session: child, nested: true, foldedCount: 0 });
+				}
+			}
+		}
+		return rows;
+	}, [filtered, foldedByHead, expandedFamilies]);
+
+	const toggleFamily = (headPath: string) => {
+		setExpandedFamilies(prev => {
+			const next = new Set(prev);
+			if (next.has(headPath)) next.delete(headPath);
+			else next.add(headPath);
+			return next;
+		});
+	};
 
 	// Clamp the highlight when the visible list shrinks (search, reload).
 	useEffect(() => {
-		setActiveIndex(index => Math.min(index, Math.max(0, filtered.length - 1)));
-	}, [filtered.length]);
+		setActiveIndex(index => Math.min(index, Math.max(0, displayRows.length - 1)));
+	}, [displayRows.length]);
 
 	useEffect(() => {
 		listRef.current?.querySelector(`[data-option-index="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
@@ -184,7 +216,7 @@ export function SessionPickerDialog() {
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
-				setActiveIndex(index => Math.min(index + 1, filtered.length - 1));
+				setActiveIndex(index => Math.min(index + 1, displayRows.length - 1));
 				break;
 			case "ArrowUp":
 				event.preventDefault();
@@ -196,12 +228,28 @@ export function SessionPickerDialog() {
 				break;
 			case "End":
 				event.preventDefault();
-				setActiveIndex(Math.max(0, filtered.length - 1));
+				setActiveIndex(Math.max(0, displayRows.length - 1));
 				break;
+			case "ArrowRight": {
+				const row = displayRows[activeIndex];
+				if (row && row.foldedCount > 0 && !expandedFamilies.has(row.session.path)) {
+					event.preventDefault();
+					toggleFamily(row.session.path);
+				}
+				break;
+			}
+			case "ArrowLeft": {
+				const row = displayRows[activeIndex];
+				if (row && row.foldedCount > 0 && expandedFamilies.has(row.session.path)) {
+					event.preventDefault();
+					toggleFamily(row.session.path);
+				}
+				break;
+			}
 			case "Enter": {
 				event.preventDefault();
-				const session = filtered[activeIndex];
-				if (session) void select(session);
+				const row = displayRows[activeIndex];
+				if (row) void select(row.session);
 				break;
 			}
 		}
@@ -209,7 +257,7 @@ export function SessionPickerDialog() {
 
 	// role="listbox" only when option rows actually render (loading / error /
 	// empty states are plain status blocks, not listbox children).
-	const showOptions = !error && !loading && filtered.length > 0;
+	const showOptions = !error && !loading && displayRows.length > 0;
 
 	const toggleButton =
 		"flex h-5 w-5 shrink-0 items-center justify-center rounded border border-(--omp-border-muted) text-(--omp-dim) transition-colors hover:text-(--omp-text)";
@@ -228,7 +276,7 @@ export function SessionPickerDialog() {
 				<div className="flex items-center gap-2.5 border-b border-(--omp-border-muted) px-3.5 py-2.5">
 					<Search className="shrink-0 text-(--omp-dim)" size={14} />
 					<input
-						aria-activedescendant={filtered.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+						aria-activedescendant={displayRows.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
 						aria-controls={listboxId}
 						aria-label={t("sessionPicker.searchLabel")}
 						className="min-w-0 flex-1 bg-transparent text-omp-md text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none"
@@ -294,7 +342,7 @@ export function SessionPickerDialog() {
 							<Spinner size="sm" />
 							<span className="text-omp-xs text-(--omp-dim)">{t("sessionPicker.loading")}</span>
 						</div>
-					) : filtered.length === 0 ? (
+					) : displayRows.length === 0 ? (
 						<div className="py-10 text-center text-omp-xs text-(--omp-dim)">
 							{sessions.length === 0
 								? scope === "local"
@@ -303,61 +351,94 @@ export function SessionPickerDialog() {
 								: t("sessionPicker.noMatch", { query })}
 						</div>
 					) : (
-						filtered.map((session, index) => {
+						displayRows.map(({ session, nested, foldedCount }, index) => {
 							const isCurrent = session.id === sessionId;
 							const isActive = index === activeIndex;
+							const isExpanded = foldedCount > 0 && expandedFamilies.has(session.path);
 							const title = session.title ?? session.firstMessage ?? t("sessionPicker.untitled");
 							return (
-								<button
-									aria-selected={isCurrent}
-									className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
-										isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
-									}`}
-									data-option-index={index}
-									disabled={switching !== null}
-									id={`${listboxId}-option-${index}`}
-									key={session.path}
-									onClick={() => void select(session)}
-									onMouseEnter={() => setActiveIndex(index)}
-									role="option"
-									type="button"
-								>
-									<History className="shrink-0 text-(--omp-dim)" size={13} />
-									{session.kind === "chat" && (
-										<MessageCircle
-											className="shrink-0 text-(--omp-muted)"
-											size={12}
-											aria-label={t("tabs.kind.chat")}
-										/>
-									)}
-									<span className="min-w-0 flex-1">
-										<span
-											className={`block truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : "font-medium text-(--omp-text)"}`}
+								<div key={session.path} className={cx("flex items-center gap-1", nested && "pl-5")}>
+									<button
+										aria-selected={isCurrent}
+										className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
+											isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
+										}`}
+										data-option-index={index}
+										data-nested-branch={nested || undefined}
+										disabled={switching !== null}
+										id={`${listboxId}-option-${index}`}
+										onClick={() => void select(session)}
+										onMouseEnter={() => setActiveIndex(index)}
+										role="option"
+										type="button"
+									>
+										{nested ? (
+											<GitBranch className="shrink-0 text-(--omp-dim)" size={12} />
+										) : (
+											<History className="shrink-0 text-(--omp-dim)" size={13} />
+										)}
+										{session.kind === "chat" && (
+											<MessageCircle
+												className="shrink-0 text-(--omp-muted)"
+												size={12}
+												aria-label={t("tabs.kind.chat")}
+											/>
+										)}
+										<span className="min-w-0 flex-1">
+											<span
+												className={`block truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : "font-medium text-(--omp-text)"}`}
+											>
+												{title}
+											</span>
+											<span className="block truncate text-omp-xs text-(--omp-muted)">
+												{effectiveShowPath && session.cwd ? session.cwd : basename(session.cwd)} ·{" "}
+												{t("sessionPicker.messageCount", { count: session.messageCount })} ·{" "}
+												{formatTimeAgo(session.modified)}
+											</span>
+										</span>
+										{session.forkTrigger && (nested || session.forkTrigger !== "linked") && (
+											<Badge className="shrink-0" variant="muted">
+												{t(`sessionFork.trigger.${session.forkTrigger}`)}
+											</Badge>
+										)}
+										{session.model && (
+											<span
+												className="omp-session-model-badge shrink-0"
+												title={t("sidebar.lastModel", { model: session.model })}
+											>
+												{shortModelId(session.model)}
+											</span>
+										)}
+										{contentOnly.has(session.path) && (
+											<Badge className="shrink-0" variant="info">
+												{t("sessionPicker.contentMatch")}
+											</Badge>
+										)}
+										{switching === session.path && <Spinner size="sm" />}
+										{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
+									</button>
+									{foldedCount > 0 && (
+										<button
+											type="button"
+											data-expand-family={session.path}
+											aria-expanded={isExpanded}
+											title={
+												isExpanded
+													? t("sessionFork.collapseHistory", { count: foldedCount })
+													: t("sessionFork.expandHistory", { count: foldedCount })
+											}
+											onClick={event => {
+												event.stopPropagation();
+												toggleFamily(session.path);
+											}}
+											className="omp-pressable flex shrink-0 items-center gap-0.5 rounded-md border border-(--omp-border-muted) px-1.5 py-1 text-omp-xxs font-medium tabular-nums text-(--omp-muted) hover:border-(--omp-border-accent) hover:text-(--omp-text)"
 										>
-											{title}
-										</span>
-										<span className="block truncate text-omp-xs text-(--omp-muted)">
-											{effectiveShowPath && session.cwd ? session.cwd : basename(session.cwd)} ·{" "}
-											{t("sessionPicker.messageCount", { count: session.messageCount })} ·{" "}
-											{formatTimeAgo(session.modified)}
-										</span>
-									</span>
-									{session.model && (
-										<span
-											className="omp-session-model-badge shrink-0"
-											title={t("sidebar.lastModel", { model: session.model })}
-										>
-											{shortModelId(session.model)}
-										</span>
+											{isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+											<GitBranch size={10} />
+											<span>{foldedCount}</span>
+										</button>
 									)}
-									{contentOnly.has(session.path) && (
-										<Badge className="shrink-0" variant="info">
-											{t("sessionPicker.contentMatch")}
-										</Badge>
-									)}
-									{switching === session.path && <Spinner size="sm" />}
-									{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
-								</button>
+								</div>
 							);
 						})
 					)}

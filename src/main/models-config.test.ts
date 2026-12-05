@@ -11,9 +11,11 @@ import type { CustomProviderInput } from "../shared/ipc-types";
 import { CUSTOM_PROVIDER_APIS } from "../shared/ipc-types";
 import {
 	deleteModelsProvider,
+	getFallbackImageCountBudget,
 	listModelsProviders,
 	modelsPath,
 	PROVIDER_PROTOCOLS,
+	setFallbackImageCountBudget,
 	upsertModelsProvider,
 } from "./models-config";
 
@@ -548,6 +550,52 @@ providers:
 			expect(saved?.baseUrl).toBe("");
 			expect(saved?.models).toEqual([]);
 			expect(saved?.discovery).toBeUndefined();
+		});
+	});
+
+	describe("v19.4.4 provider type, supportsNoneToolChoice, and fallbackImageCountBudget", () => {
+		test("round-trips provider endpoint type and model compat.supportsNoneToolChoice without dropping unknown compat flags", () => {
+			writeFileSync(
+				modelsPath(),
+				`providers:
+  local-vllm:
+    api: anthropic-messages
+    baseUrl: http://localhost:8000/v1
+    auth: none
+    models:
+      - id: my-model
+        compat:
+          customFlag: true
+`,
+				"utf8",
+			);
+			upsertModelsProvider({
+				id: "local-vllm",
+				api: "anthropic-messages",
+				type: "vllm",
+				baseUrl: "http://localhost:8000/v1",
+				auth: "none",
+				models: [{ id: "my-model", supportsNoneToolChoice: false }],
+			});
+
+			const saved = listModelsProviders().find(p => p.id === "local-vllm");
+			expect(saved?.type).toBe("vllm");
+			expect(saved?.models[0]?.supportsNoneToolChoice).toBe(false);
+			const yamlText = readFileSync(modelsPath(), "utf8");
+			expect(yamlText).toContain("type: vllm");
+			expect(yamlText).toContain("supportsNoneToolChoice: false");
+			expect(yamlText).toContain("customFlag: true");
+		});
+
+		test("reads, writes, and clears root fallbackImageCountBudget", () => {
+			expect(getFallbackImageCountBudget()).toBeNull();
+			setFallbackImageCountBudget(12);
+			expect(getFallbackImageCountBudget()).toBe(12);
+			setFallbackImageCountBudget("off");
+			expect(getFallbackImageCountBudget()).toBe("off");
+			setFallbackImageCountBudget(null);
+			expect(getFallbackImageCountBudget()).toBeNull();
+			expect(() => setFallbackImageCountBudget(0)).toThrow();
 		});
 	});
 });

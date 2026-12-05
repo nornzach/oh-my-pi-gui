@@ -55,6 +55,7 @@ export const BUILTIN_PROVIDER_IDS = [
 	"local",
 	"meta",
 	"minimax",
+	"minimax-cn",
 	"minimax-code",
 	"minimax-code-cn",
 	"mistral",
@@ -157,6 +158,25 @@ export const CUSTOM_MODEL_APIS = [
 	"openrouter-video",
 	"openai-transcriptions",
 	"xai-stt",
+] as const;
+
+export const PROVIDER_ENDPOINT_TYPES = [
+	"dynamo",
+	"koboldcpp",
+	"litellm",
+	"llama.cpp",
+	"lm-studio",
+	"lmdeploy",
+	"localai",
+	"mistral.rs",
+	"mlx-lm",
+	"ollama",
+	"openrouter",
+	"sglang",
+	"tabbyapi",
+	"tensorrt-llm",
+	"vllm",
+	"xinference",
 ] as const;
 
 export const MODEL_API_KINDS: Readonly<Record<string, readonly string[] | null>> = {

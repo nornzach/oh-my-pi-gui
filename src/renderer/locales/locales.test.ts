@@ -87,6 +87,9 @@ const ALLOW_IDENTICAL: Record<string, true> = {
 	"themePicker.theme.solarized.label": true, // Solarized — theme name
 	"themePicker.theme.latte.label": true, // Latte — theme name
 	"themePicker.theme.rosePine.label": true, // Rosé Pine: theme name
+	"mcp.platform.darwin": true, // macOS — OS proper noun
+	"mcp.platform.linux": true, // Linux — OS proper noun
+	"mcp.platform.win32": true, // Windows — OS proper noun
 };
 
 const LATIN_LETTER = /[a-zA-Z]/;

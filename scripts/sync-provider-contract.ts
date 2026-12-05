@@ -1,5 +1,5 @@
 import { authProviders } from "../../catalog/src/compat/auth";
-import { providerEntries } from "../../catalog/src/compat/providers";
+import { endpointTypes, providerEntries } from "../../catalog/src/compat/providers";
 import { RUNNER_API_KINDS, servedKinds } from "../../catalog/src/types";
 import { PROVIDER_CONFIG_APIS } from "../../coding-agent/src/config/provider-config-apis";
 
@@ -9,10 +9,12 @@ const providers = [
 const modelApis = [
 	...new Set([...PROVIDER_CONFIG_APIS, ...Object.keys(RUNNER_API_KINDS).filter(api => api !== "web-search")]),
 ];
+const providerEndpointTypes = Object.keys(endpointTypes()).sort();
 const declarations = Object.entries({
 	BUILTIN_PROVIDER_IDS: providers,
 	CUSTOM_PROVIDER_APIS: PROVIDER_CONFIG_APIS,
 	CUSTOM_MODEL_APIS: modelApis,
+	PROVIDER_ENDPOINT_TYPES: providerEndpointTypes,
 }).map(
 	([name, values]) =>
 		`export const ${name} = [\n${values.map(value => `\t${JSON.stringify(value)},`).join("\n")}\n] as const;\n`,

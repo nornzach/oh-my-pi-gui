@@ -30,7 +30,11 @@ import {
 	type CustomProviderModelThinking,
 	type CustomProviderView,
 } from "../shared/ipc-types";
-import { BUILTIN_PROVIDER_IDS, CUSTOM_MODEL_APIS } from "../shared/provider-contract.generated";
+import {
+	BUILTIN_PROVIDER_IDS,
+	CUSTOM_MODEL_APIS,
+	PROVIDER_ENDPOINT_TYPES,
+} from "../shared/provider-contract.generated";
 import { agentDir } from "./agent-paths";
 
 export type { CustomProviderInput, CustomProviderModelInput, CustomProviderView };
@@ -216,6 +220,7 @@ function modelToView(raw: unknown): CustomProviderModelInput | null {
 	const id = asString(m.id);
 	if (!id) return null;
 	const view: CustomProviderModelInput = { id };
+	const compat = m.compat && typeof m.compat === "object" ? (m.compat as Record<string, unknown>) : undefined;
 	const fields: Array<[keyof CustomProviderModelInput, unknown]> = [
 		["name", asString(m.name)],
 		["kind", asString(m.kind)],
@@ -230,6 +235,7 @@ function modelToView(raw: unknown): CustomProviderModelInput | null {
 		["contextWindow", asNumber(m.contextWindow)],
 		["maxTokens", asNumber(m.maxTokens)],
 		["omitMaxOutputTokens", asBoolean(m.omitMaxOutputTokens)],
+		["supportsNoneToolChoice", asBoolean(compat?.supportsNoneToolChoice)],
 		["headers", asStringRecord(m.headers)],
 	];
 	for (const [key, value] of fields) {
@@ -260,6 +266,7 @@ function toView(id: string, raw: unknown): CustomProviderView & { apiKey?: strin
 	return {
 		id,
 		api: typeof rec.api === "string" ? rec.api : "openai-completions",
+		type: asString(rec.type),
 		baseUrl: asString(rec.baseUrl) ?? "",
 		hasApiKey,
 		apiKeyPreview,
@@ -340,6 +347,13 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 	setOrDelete(merged, "contextWindow", input.contextWindow);
 	setOrDelete(merged, "maxTokens", input.maxTokens);
 	setOrDelete(merged, "omitMaxOutputTokens", input.omitMaxOutputTokens);
+	const modelCompat =
+		existing?.compat && typeof existing.compat === "object"
+			? { ...(existing.compat as Record<string, unknown>) }
+			: {};
+	setOrDelete(modelCompat, "supportsNoneToolChoice", input.supportsNoneToolChoice);
+	if (Object.keys(modelCompat).length > 0) merged.compat = modelCompat;
+	else delete merged.compat;
 	setOrDelete(merged, "headers", input.headers && Object.keys(input.headers).length > 0 ? input.headers : undefined);
 	return { id: input.id, ...merged };
 }
@@ -348,6 +362,13 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
  * re-supplies one or sets `clearApiKey`. */
 export function upsertModelsProvider(input: CustomProviderInput): void {
 	if (!asApi(input.api)) throw new Error(`Unsupported provider protocol: ${input.api}`);
+	if (
+		input.type !== undefined &&
+		input.type !== "" &&
+		!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(input.type)
+	) {
+		throw new Error(`Unsupported provider endpoint type: ${input.type}`);
+	}
 	for (const model of input.models) {
 		if (model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api))
 			throw new Error(`Unsupported model protocol: ${model.api}`);
@@ -367,6 +388,7 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 		existingRaw && typeof existingRaw === "object" ? { ...(existingRaw as Record<string, unknown>) } : {};
 	entry.baseUrl = input.baseUrl;
 	entry.api = input.api;
+	setOrDelete(entry, "type", input.type);
 	setOrDelete(entry, "apiKey", apiKey);
 	setOrDelete(entry, "auth", input.auth);
 	setOrDelete(entry, "authHeader", input.authHeader);
@@ -442,6 +464,29 @@ export function deleteModelsProvider(id: string): void {
 	if (!(id in data.providers)) return;
 	data.doc.deleteIn(["providers", id]);
 	writeModelsFile(data.doc);
+}
+
+/** Read root `fallbackImageCountBudget` from models.yml (`null` = unset / Core default 5). */
+export function getFallbackImageCountBudget(): number | "off" | null {
+	const { doc } = readModelsFile();
+	const raw = doc.get("fallbackImageCountBudget");
+	if (raw === "off") return "off";
+	if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1) return raw;
+	return null;
+}
+
+/** Write or clear root `fallbackImageCountBudget` in models.yml without disturbing providers. */
+export function setFallbackImageCountBudget(value: number | "off" | null): void {
+	if (value !== null && value !== "off" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) {
+		throw new Error("fallbackImageCountBudget must be 'off', a positive integer, or null.");
+	}
+	const { doc } = readModelsFile();
+	if (value === null) {
+		doc.delete("fallbackImageCountBudget");
+	} else {
+		doc.set("fallbackImageCountBudget", value);
+	}
+	writeModelsFile(doc);
 }
 
 /** Protocol options for the add-provider form (ApiSchema in models-config-schema). */
