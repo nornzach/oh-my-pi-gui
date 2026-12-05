@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-06
+
+### Added
+
+- **Core v19.4.4 upgrade & 4-locale parity**: Bundled OMP Core 19.4.4 (`731cbae481f220f2e768daa5e926694054f208ec`) with full English, Chinese, Russian, and Thai coverage across all 691 settings and options.
+- **Native Secrets UX & `/secrets` manager**:
+  - Dedicated `/secrets` dialog to view, add (Saved in OS keychain / `agent.db` or Session-only), overwrite with confirmation, insert `@s:<name>` mentions, and delete secrets without ever returning raw secret values over RPC.
+  - Real-time paste-secret detection banner above the composer (including collapsed multi-line pastes and large paste menu insertions) with 1-click **Hide for session** or **Save as `@s:<name>`** redaction and automatic name-collision suffixing.
+  - `@s:` Secrets scope pill in composer `@` mentions with atomic backspace and `/secrets` + credential scrubbing from persisted prompt history.
+- **Typed Wire-Reference Chips (`$$IMGn$$`, `$$VIDn$$`, `$$ATTn$$`, `$$MDLn$$`, `$$SECn$$`)**: Render Core wire references inline in Markdown as interactive compact chips with metadata tooltips and click-to-preview for images/videos, without affecting KaTeX math or code blocks.
+- **Rewind / Edit / Retry Session Family Folding**: Automatically promote the newest automatic rewind/edit/retry continuation to the visible family head in the sidebar and `/resume` picker, fold superseded turns behind a collapsible history counter (respecting manual `/fork` boundaries), and display fork-trigger badges.
+- **Session Info Runtime Controls (`/sampling`, Slow Mode & Account Pinning)**:
+  - Edit session-only `temperature`, `top_p`, and `top_k` sampling overrides directly in `Session Info` with override indicators and one-click reset.
+  - Toggle `/slow` mode and pin/unpin the session's provider OAuth account directly from `Session Info` or the Command Palette (`/session unpin`).
+- **Model Picker Speed Tiers & Model Comparison Frontier Chart**:
+  - Support `:fast` / `:std` / `:ultra` / `:slow` query suffixes and inline speed-tier pills in `ModelPicker`, highlighting the active speed tier on the current model.
+  - Added a **Frontier** scatter chart view (3:1 blended price on log scale vs intelligence score with upper-left Pareto frontier line) in Model Comparison with live theme switching and click-to-switch model actions.
+- **Provider Engine Type, Image Budget & MCP Target Platforms**:
+  - Configure provider serving engine/gateway `type`, tri-state model `compat.supportsNoneToolChoice`, and root `fallbackImageCountBudget` (`Default` / `Custom` / `Off`) in Provider Configuration (`models.yml`).
+  - Configure optional OS `platforms` filters (`macOS`, `Linux`, `Windows`) in the MCP Server Wizard and show incompatible-OS servers clearly in the MCP card list.
+- **Configurable Quota Refresh Cadence (`usage.refreshInterval`)**: Respect `30s`, `1m`, `5m`, and `off` settings in background quota polling (zero background requests when set to `off`, with explicit Refresh forcing live reads).
+- **omp Bots Resilience, Timeline & Grok-Inspired UX Polish**:
+  - Multi-layer automatic retry with exponential backoff across local, remote, group, and delegated worker runs, preserving retry metadata and cancelling cleanly on human takeover.
+  - Unread message indicators, active-run timeline cues, desktop notifications, refined Bot team roster hover actions, unified bot auto-approval handling, and terminal secret masking.
+
+### Fixed
+
+- Fixed large/collapsed paste secret redaction to redact inside in-memory paste blobs as well as plain draft text, preventing raw PEM keys or `.env` blocks from leaking on submit.
+- Fixed `listedSessions` to clear `branchOf` on promoted rewind heads so `buildSessionTree` never forms parent-child cycles, and stopped automatic promotion at manual `/fork` boundaries.
+- Fixed `useQuotaPolling` to wait for display-settings hydration before initial polling so `usage.refreshInterval: "off"` never triggers a startup fetch, and added sequence guards against stale overwrites.
+- Fixed `setFallbackImageCountBudget(null)` on missing or empty `models.yml` files, preserved hand-written endpoint `type` aliases on edit, and eliminated `node="[object Object]"` attribute leaks on Markdown/KaTeX `<span>` elements.
+- Fixed `ModelPicker` `:std` mode to clear both fast and slow tiers, hardened ARIA combobox/listbox focus handling in `ModelPicker` and `SessionPickerDialog`, and aligned Core `SEC<N>` wire reference numbers with actual `SecretWireNumbers` projections.
+
 ## [1.3.1] - 2026-12-04
 
 ### Added
