@@ -245,6 +245,16 @@ describe("listedSessions", () => {
 			"/s/retry1.jsonl": "/s/rewind2.jsonl",
 			"/s/root.jsonl": "/s/rewind2.jsonl",
 		});
+		// Promoted head clears branchOf so buildSessionTree never forms a rewind2 <-> root cycle
+		// even when root precedes rewind2 in array order.
+		expect(sessions.find(s => s.path === "/s/rewind2.jsonl")?.branchOf).toBeUndefined();
+		const tree = buildSessionTree([...sessions].reverse());
+		expect(tree.map(node => node.session.path)).toEqual(["/s/rewind2.jsonl"]);
+		expect(tree[0]?.children.map(node => node.session.path).sort()).toEqual([
+			"/s/fork.jsonl",
+			"/s/retry1.jsonl",
+			"/s/root.jsonl",
+		]);
 
 		const folded = foldAutomaticForkFamilies(sessions);
 		// Automatic rewind/retry siblings fold behind the head; deliberate /fork stays visible!
@@ -253,5 +263,31 @@ describe("listedSessions", () => {
 			"/s/retry1.jsonl",
 			"/s/root.jsonl",
 		]);
+	});
+
+	it("stops automatic rewind promotion at manual /fork boundaries", () => {
+		const root = session("/s/root.jsonl", { id: "root", modified: "2026-01-01T00:00:00Z" });
+		const manualFork = session("/s/fork.jsonl", {
+			id: "fork",
+			parentSessionPath: "root",
+			forkTrigger: "fork",
+			modified: "2026-01-02T00:00:00Z",
+		});
+		const rewindOfFork = session("/s/fork-rewind.jsonl", {
+			id: "fork-rewind",
+			parentSessionPath: "fork",
+			forkTrigger: "rewind",
+			modified: "2026-01-03T00:00:00Z",
+		});
+
+		const { sessions } = listedSessions([root, manualFork, rewindOfFork]);
+		expect(shape(sessions)).toEqual({
+			"/s/root.jsonl": undefined,
+			"/s/fork.jsonl": "/s/fork-rewind.jsonl",
+			"/s/fork-rewind.jsonl": "/s/root.jsonl",
+		});
+		const folded = foldAutomaticForkFamilies(sessions);
+		expect(folded.roots.map(s => s.path)).toEqual(["/s/root.jsonl", "/s/fork-rewind.jsonl"]);
+		expect(folded.foldedByHead.get("/s/fork-rewind.jsonl")?.map(s => s.path)).toEqual(["/s/fork.jsonl"]);
 	});
 });

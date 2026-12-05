@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { type Document, parseDocument } from "yaml";
+import { type Document, isMap, parseDocument } from "yaml";
 import { customProviderNeedsApiKey, modelApiSupportsKind } from "../shared/custom-provider";
 import {
 	CUSTOM_MODEL_EFFORTS,
@@ -362,13 +362,6 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
  * re-supplies one or sets `clearApiKey`. */
 export function upsertModelsProvider(input: CustomProviderInput): void {
 	if (!asApi(input.api)) throw new Error(`Unsupported provider protocol: ${input.api}`);
-	if (
-		input.type !== undefined &&
-		input.type !== "" &&
-		!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(input.type)
-	) {
-		throw new Error(`Unsupported provider endpoint type: ${input.type}`);
-	}
 	for (const model of input.models) {
 		if (model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api))
 			throw new Error(`Unsupported model protocol: ${model.api}`);
@@ -379,6 +372,14 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 	const data = readModelsFile();
 	const existingRaw = data.providers[input.id];
 	const existing = toView(input.id, existingRaw);
+	if (
+		input.type !== undefined &&
+		input.type !== "" &&
+		!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(input.type) &&
+		input.type !== existing.type
+	) {
+		throw new Error(`Unsupported provider endpoint type: ${input.type}`);
+	}
 	const apiKey = input.clearApiKey
 		? undefined
 		: input.apiKey && input.apiKey.trim().length > 0
@@ -482,8 +483,10 @@ export function setFallbackImageCountBudget(value: number | "off" | null): void 
 	}
 	const { doc } = readModelsFile();
 	if (value === null) {
+		if (!isMap(doc.contents)) return;
 		doc.delete("fallbackImageCountBudget");
 	} else {
+		if (!isMap(doc.contents)) doc.contents = doc.createNode({});
 		doc.set("fallbackImageCountBudget", value);
 	}
 	writeModelsFile(doc);

@@ -26,6 +26,7 @@ export function ProviderConfigRow({
 				<div className="flex items-center gap-2">
 					<span className="truncate text-omp-lg font-medium text-(--omp-text)">{provider.id}</span>
 					<Badge variant="info">{provider.api}</Badge>
+					{provider.type && <Badge variant="muted">{provider.type}</Badge>}
 					{provider.builtin && <Badge variant="muted">{t("providerCfg.list.builtin")}</Badge>}
 				</div>
 				<div className="flex items-center gap-3 text-omp-sm text-(--omp-dim)">

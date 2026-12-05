@@ -163,7 +163,9 @@ export function McpServerCard({
 		>
 			<div className="flex items-center gap-3">
 				<div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-					<span className="font-mono text-omp-md font-medium text-(--omp-text)">{server.name}</span>
+					<span className="min-w-0 truncate font-mono text-omp-md font-medium text-(--omp-text)">
+						{server.name}
+					</span>
 					<Badge variant="default">{server.transport}</Badge>
 					{server.scope && <Badge variant="info">{t(`mcp.card.scope.${server.scope}`)}</Badge>}
 					{server.platforms?.map(platform => (
@@ -180,12 +182,16 @@ export function McpServerCard({
 					)}
 					<AuthBadge server={server} />
 				</div>
-				<span className="shrink-0 text-omp-sm tabular-nums text-(--omp-dim)">
-					{t("extPanel.tools", { count: server.toolCount })}
-				</span>
-				<Badge dot pulse={server.status === "connecting"} variant={MCP_STATUS_VARIANT[server.status]}>
-					{t(`extPanel.status.${server.status}`)}
-				</Badge>
+				{!server.platformSkipped && (
+					<>
+						<span className="shrink-0 text-omp-sm tabular-nums text-(--omp-dim)">
+							{t("extPanel.tools", { count: server.toolCount })}
+						</span>
+						<Badge dot pulse={server.status === "connecting"} variant={MCP_STATUS_VARIANT[server.status]}>
+							{t(`extPanel.status.${server.status}`)}
+						</Badge>
+					</>
+				)}
 				<div className="relative flex shrink-0 items-center" ref={menuRef}>
 					<button
 						aria-expanded={menuOpen}
@@ -215,7 +221,8 @@ export function McpServerCard({
 							</button>
 							<button
 								className={MENU_ITEM_CLASS}
-								disabled={!enabled || server.status === "connecting"}
+								disabled={!enabled || server.status === "connecting" || server.platformSkipped}
+								title={server.platformSkipped ? server.platformReason : undefined}
 								onClick={() => onMenuAction("reconnect")}
 								role="menuitem"
 								type="button"
@@ -225,7 +232,8 @@ export function McpServerCard({
 							</button>
 							<button
 								className={MENU_ITEM_CLASS}
-								disabled={testing}
+								disabled={testing || server.platformSkipped}
+								title={server.platformSkipped ? server.platformReason : undefined}
 								onClick={() => onMenuAction("test")}
 								role="menuitem"
 								type="button"
@@ -235,7 +243,8 @@ export function McpServerCard({
 							</button>
 							<button
 								className={MENU_ITEM_CLASS}
-								disabled={reauth !== null}
+								disabled={reauth !== null || server.platformSkipped}
+								title={server.platformSkipped ? server.platformReason : undefined}
 								onClick={() => onMenuAction("reauth")}
 								role="menuitem"
 								type="button"

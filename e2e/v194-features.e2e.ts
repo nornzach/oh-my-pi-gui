@@ -158,7 +158,7 @@ test("real omp sidecar v19.4.1+ Coding GUI & Bots UI verification in Light & Dar
 	await expect(page.getByText("Chief", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
 
 	// Open Settings drawer -> scroll to Capabilities & Safety card
-	await page.getByRole("button", { name: "Settings", exact: true }).click();
+	await page.getByRole("banner").getByRole("button", { name: "Settings", exact: true }).click();
 	const inspector = page.getByLabel("Bot inspector");
 	await expect(inspector).toContainText("Capabilities & Safety");
 	await expect(inspector).toContainText("Semantic Act (act / expect)");
@@ -210,11 +210,78 @@ test("real omp sidecar v19.4.1+ Coding GUI & Bots UI verification in Light & Dar
 	// Capture Dark Bots Settings + Capabilities
 	await page.getByRole("button", { name: "Bots" }).click();
 	await expect(page.getByText("Chief", { exact: true }).first()).toBeVisible();
-	await page.getByRole("button", { name: "Settings", exact: true }).click();
+	await page.getByRole("banner").getByRole("button", { name: "Settings", exact: true }).click();
 	const darkInspector = page.getByLabel("Bot inspector");
 	await expect(darkInspector).toContainText("Capabilities & Safety");
 	await darkInspector.getByText("Capabilities & Safety").scrollIntoViewIfNeeded();
 	await page.screenshot({ path: "test-results/v194-bots-settings-dark.png", scale: "css", animations: "disabled" });
+
+	// 4. Verify v19.4.4 native features against the real compiled omp sidecar:
+	//    (a) /secrets dialog save/insert/delete, (b) paste-secret banner redaction,
+	//    (c) Session Info /sampling controls, (d) Model Compare Frontier chart.
+	await page.getByRole("button", { name: "Back to coding" }).click();
+	await expect(composer).toBeVisible();
+
+	// (a) /secrets dialog round-trip
+	await composer.fill("/secrets");
+	await page.getByRole("button", { name: "Send (Enter)", exact: true }).click();
+	const secretsDialog = page.getByRole("dialog", { name: "Secrets" });
+	await expect(secretsDialog).toBeVisible({ timeout: 10_000 });
+	await secretsDialog.getByRole("textbox", { name: "Secret name" }).fill("e2e-demo");
+	await secretsDialog.locator('input[type="password"]').fill("sk-ant-api03-e2edemosecretvalue1234567890");
+	await secretsDialog.getByRole("button", { name: "Save secret", exact: true }).click();
+	await expect(secretsDialog).toContainText("@s:e2e-demo", { timeout: 10_000 });
+	await page.screenshot({ path: "test-results/v1944-secrets-dark.png", scale: "css", animations: "disabled" });
+	await secretsDialog.getByRole("button", { name: "Insert", exact: true }).first().click();
+	await expect(secretsDialog).toHaveCount(0);
+	await expect(composer).toHaveValue(/@s:e2e-demo/);
+	await composer.fill("");
+
+	// (b) Paste-secret banner redaction on real paste (including collapsed multi-line paste!)
+	const fakeKey = "sk-ant-api03-pasteBannerTestSecretValue9876543210";
+	await composer.focus();
+	await composer.evaluate((el, secret) => {
+		const dt = new DataTransfer();
+		dt.setData("text/plain", `Use ${secret} here`);
+		el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+		const ta = el as HTMLTextAreaElement;
+		const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+		setter?.call(ta, `Use ${secret} here`);
+		ta.dispatchEvent(new Event("input", { bubbles: true }));
+	}, fakeKey);
+	const secretBanner = page.locator("[data-secret-paste-banner]");
+	await expect(secretBanner).toBeVisible({ timeout: 5_000 });
+	await page.screenshot({ path: "test-results/v1944-secret-banner-dark.png", scale: "css", animations: "disabled" });
+	await secretBanner.getByRole("button", { name: "Hide for session", exact: true }).click();
+	await expect(secretBanner).toHaveCount(0, { timeout: 10_000 });
+	await expect(composer).toHaveValue(/Use @s:\S+ here/);
+	await composer.fill("");
+
+	// (c) Session Info docked page via Session actions menu: Sampling Overrides round-trip
+	await page.getByRole("button", { name: "Session actions", exact: true }).click();
+	await page.getByRole("menuitem", { name: "Session info", exact: false }).click();
+	const workspacePage = page.locator("[data-workspace-page]");
+	const sessionInfo = workspacePage.getByRole("region", { name: "Session Info", exact: true });
+	await expect(sessionInfo).toBeVisible({ timeout: 10_000 });
+	await expect(sessionInfo).toContainText("Sampling Overrides");
+	const tempInput = sessionInfo.getByRole("spinbutton", { name: "temperature" });
+	await expect(tempInput).toBeVisible();
+	await tempInput.fill("0.7");
+	await tempInput.press("Enter");
+	await expect(sessionInfo).toContainText("Override", { timeout: 10_000 });
+	await page.screenshot({ path: "test-results/v1944-session-info-dark.png", scale: "css", animations: "disabled" });
+	await sessionInfo.getByRole("button", { name: "Reset to default" }).first().click();
+	await sessionInfo.getByRole("button", { name: "Back to chat", exact: true }).click();
+	await expect(composer).toBeVisible();
+
+	// (d) Model Comparison Frontier toggle
+	await composer.fill("/compare");
+	await page.getByRole("button", { name: "Send (Enter)", exact: true }).click();
+	await expect(workspacePage).toContainText("Model Comparison", { timeout: 15_000 });
+	const frontierBtn = workspacePage.getByRole("button", { name: "Frontier", exact: true });
+	await frontierBtn.click();
+	await expect(frontierBtn).toHaveAttribute("aria-pressed", "true");
+	await page.screenshot({ path: "test-results/v1944-frontier-dark.png", scale: "css", animations: "disabled" });
 
 	expect(pageErrors).toEqual([]);
 });

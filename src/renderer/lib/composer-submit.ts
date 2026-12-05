@@ -53,6 +53,7 @@ const GUI_NATIVE_SLASH_COMMANDS = new Set([
 	"tools-hub",
 	"feedback",
 	"scheduled-tasks",
+	"secrets",
 	"auto-compact",
 	"auto-retry",
 ]);

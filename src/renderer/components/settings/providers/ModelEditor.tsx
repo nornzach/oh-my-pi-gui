@@ -5,7 +5,7 @@
  */
 
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { modelApiSupportsKind } from "../../../../shared/custom-provider";
 import type { CustomProviderModelInput } from "../../../../shared/ipc-types";
 import { CUSTOM_MODEL_APIS } from "../../../../shared/provider-contract.generated";
@@ -33,6 +33,8 @@ interface ModelEditorProps {
 function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemove, canRemove }: ModelEditorProps) {
 	const t = useT();
 	const [expanded, setExpanded] = useState(false);
+	const hadNoneToolChoiceInitially = useRef(model.supportsNoneToolChoice !== undefined);
+	if (model.supportsNoneToolChoice !== undefined) hadNoneToolChoiceInitially.current = true;
 	const unsupportedApi = model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api);
 	const [costDrafts, setCostDrafts] = useState<Record<CostField, string>>(() => ({
 		input: model.cost?.input?.toString() ?? "",
@@ -485,26 +487,34 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 						<span className="text-omp-xs text-(--omp-dim)">{t("providerCfg.form.premiumMultiplierHint")}</span>
 					</label>
 
-					{((model.api ?? providerApi) === "anthropic-messages" || model.supportsNoneToolChoice !== undefined) && (
-						<label className="flex items-start gap-2 rounded-md border border-(--omp-border-muted) px-2.5 py-2">
-							<input
-								type="checkbox"
-								checked={model.supportsNoneToolChoice !== false}
+					{((model.api ?? providerApi) === "anthropic-messages" || hadNoneToolChoiceInitially.current) && (
+						<label className="flex flex-col gap-1">
+							<span className="text-omp-sm font-medium text-(--omp-muted)">
+								{t("providerCfg.form.supportsNoneToolChoice")}
+							</span>
+							<select
+								value={
+									model.supportsNoneToolChoice === true
+										? "true"
+										: model.supportsNoneToolChoice === false
+											? "false"
+											: ""
+								}
 								onChange={e =>
 									onUpdate(model.key, {
-										supportsNoneToolChoice: e.target.checked ? undefined : false,
+										supportsNoneToolChoice:
+											e.target.value === "true" ? true : e.target.value === "false" ? false : undefined,
 									})
 								}
 								disabled={readonly || disabled}
-								className="mt-0.5 h-4 w-4 rounded border-(--omp-input-border)"
-							/>
-							<span className="flex flex-col gap-0.5">
-								<span className="text-omp-sm font-medium text-(--omp-text)">
-									{t("providerCfg.form.supportsNoneToolChoice")}
-								</span>
-								<span className="text-omp-xs text-(--omp-dim)">
-									{t("providerCfg.form.supportsNoneToolChoiceHint")}
-								</span>
+								className={INPUT_CLASS}
+							>
+								<option value="">{t("providerCfg.form.supportsNoneToolChoiceAuto")}</option>
+								<option value="true">{t("providerCfg.form.supportsNoneToolChoiceTrue")}</option>
+								<option value="false">{t("providerCfg.form.supportsNoneToolChoiceFalse")}</option>
+							</select>
+							<span className="text-omp-xs text-(--omp-dim)">
+								{t("providerCfg.form.supportsNoneToolChoiceHint")}
 							</span>
 						</label>
 					)}

@@ -88,6 +88,37 @@ export function expandPasteMarkers(draft: string): string {
 	});
 }
 
+/**
+ * Replace all occurrences of `target` inside every paste blob referenced by
+ * `draft`, updating each mutated blob's line/char counts and refreshing its
+ * `[Paste #N, ...]` marker text. Returns the updated draft.
+ */
+export function replaceInPasteBlobs(draft: string, target: string, replacement: string): string {
+	if (!target) return draft;
+	const seen = new Set<number>();
+	let nextDraft = draft;
+	for (const match of findPasteMarkers(draft)) {
+		if (seen.has(match.id)) continue;
+		seen.add(match.id);
+		const blob = blobs.get(match.id);
+		if (!blob?.content.includes(target)) continue;
+		const updatedContent = blob.content.replaceAll(target, replacement);
+		const updatedBlob: PasteBlob = {
+			id: blob.id,
+			content: updatedContent,
+			lineCount: updatedContent.split("\n").length,
+			charCount: updatedContent.length,
+		};
+		blobs.set(blob.id, updatedBlob);
+		const updatedMarker = pasteMarkerText(updatedBlob.id, updatedBlob.content);
+		nextDraft = nextDraft.replace(
+			new RegExp(`\\[Paste #${blob.id}(?:, (?:\\+\\d+ lines|\\d+ chars))?\\]`, "g"),
+			updatedMarker,
+		);
+	}
+	return nextDraft;
+}
+
 /** Replace one marker occurrence with its full content, leaving every other marker folded. */
 export function expandPasteMarker(draft: string, start: number): string {
 	const marker = findPasteMarkers(draft).find(candidate => candidate.start === start);

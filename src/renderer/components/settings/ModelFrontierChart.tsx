@@ -1,7 +1,7 @@
 import type { ChartData, ChartOptions, TooltipItem } from "chart.js";
 import { useMemo } from "react";
 import { Scatter } from "react-chartjs-2";
-import { baseChartOptions, CHART_COLORS, chartTheme } from "../../lib/chart";
+import { baseChartOptions, chartTheme, getChartColors, useThemeRevision } from "../../lib/chart";
 import { useT } from "../../lib/i18n";
 import { formatCost } from "./ModelCompare";
 import { buildFrontierData, type FrontierPoint, type FrontierRowInput } from "./model-frontier";
@@ -19,7 +19,15 @@ export interface ModelFrontierChartProps {
 
 export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProps) {
 	const t = useT();
-	const theme = chartTheme();
+	const themeRevision = useThemeRevision();
+	const theme = useMemo(() => {
+		void themeRevision;
+		return chartTheme();
+	}, [themeRevision]);
+	const chartColors = useMemo(() => {
+		void themeRevision;
+		return getChartColors();
+	}, [themeRevision]);
 	const { points, frontier, omittedCount } = useMemo(() => buildFrontierData(rows), [rows]);
 
 	const providerList = useMemo(() => {
@@ -48,22 +56,28 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 			});
 		}
 
-		// Group plotted points by top 6 providers + "Other" for clean legend readability.
-		const topProviders = new Set(providerList.slice(0, 6));
+		// Group plotted points by top 6 providers + "Other" (always last in legend).
+		const topProviders = providerList.slice(0, 6);
+		const topProviderSet = new Set(topProviders);
 		const buckets = new Map<string, { label: string; items: FrontierPoint[]; color: string }>();
-		let colorIdx = 0;
+		for (let i = 0; i < topProviders.length; i++) {
+			const provider = topProviders[i]!;
+			const sample = points.find(p => p.provider === provider);
+			if (!sample) continue;
+			buckets.set(provider, {
+				label: sample.providerName,
+				items: [],
+				color: chartColors[i % chartColors.length] ?? theme.accent,
+			});
+		}
 		for (const point of points) {
-			const bucketKey = topProviders.has(point.provider) ? point.provider : "__other__";
+			const bucketKey = topProviderSet.has(point.provider) ? point.provider : "__other__";
 			let bucket = buckets.get(bucketKey);
 			if (!bucket) {
-				const color =
-					bucketKey === "__other__"
-						? theme.muted
-						: (CHART_COLORS[colorIdx++ % CHART_COLORS.length] ?? theme.accent);
 				bucket = {
-					label: bucketKey === "__other__" ? t("modelCompare.frontier.other") : point.providerName,
+					label: t("modelCompare.frontier.other"),
 					items: [],
-					color,
+					color: theme.muted,
 				};
 				buckets.set(bucketKey, bucket);
 			}
@@ -71,12 +85,21 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 		}
 
 		for (const bucket of buckets.values()) {
+			if (bucket.items.length === 0) continue;
 			datasets.push({
 				label: bucket.label,
 				data: bucket.items.map(point => ({ x: point.blendedPrice, y: point.intelligence, point })),
-				backgroundColor: bucket.items.map(point => (point.isCurrent ? theme.accent : `${bucket.color}cc`)),
+				backgroundColor: bucket.items.map(point =>
+					point.blocked ? `${bucket.color}28` : point.isCurrent ? theme.accent : `${bucket.color}cc`,
+				),
 				borderColor: bucket.items.map(point =>
-					point.isCurrent ? theme.text : point.onFrontier ? theme.text : bucket.color,
+					point.blocked
+						? `${bucket.color}70`
+						: point.isCurrent
+							? theme.text
+							: point.onFrontier
+								? theme.text
+								: bucket.color,
 				),
 				borderWidth: bucket.items.map(point => (point.isCurrent ? 2.5 : point.onFrontier ? 1.5 : 1)),
 				pointRadius: bucket.items.map(point =>
@@ -87,7 +110,7 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 			});
 		}
 		return { datasets };
-	}, [frontier, points, providerList, t, theme]);
+	}, [chartColors, frontier, points, providerList, t, theme]);
 
 	const options = useMemo<ChartOptions<"scatter">>(() => {
 		const base = baseChartOptions();
@@ -95,6 +118,17 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 			responsive: true,
 			maintainAspectRatio: false,
 			animation: false,
+			onHover: (_event, elements, chart) => {
+				const canvas = chart.canvas;
+				if (!canvas) return;
+				const hit = elements[0];
+				if (!hit) {
+					canvas.style.cursor = "default";
+					return;
+				}
+				const datum = chart.data.datasets[hit.datasetIndex]?.data[hit.index] as ScatterDatum | undefined;
+				canvas.style.cursor = datum?.point.blocked ? "not-allowed" : "pointer";
+			},
 			onClick: (_event, elements, chart) => {
 				const hit = elements[0];
 				if (!hit) return;
@@ -154,9 +188,15 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 								t("modelCompare.frontier.tooltipInt", { value: Math.round(point.intelligence) }),
 							];
 							if (point.tps && point.tps > 0) {
-								parts.push(t("modelPicker.speed", { value: Math.round(point.tps) }));
+								parts.push(
+									t("modelPicker.speed", {
+										value: point.tps >= 10 ? Math.round(point.tps) : point.tps.toFixed(1),
+									}),
+								);
 							}
 							if (point.onFrontier) parts.push(t("modelCompare.frontier.paretoBadge"));
+							if (point.blocked === "disabled") parts.push(t("modelCompare.blockedDisabled"));
+							else if (point.blocked === "no-auth") parts.push(t("modelCompare.blockedNoAuth"));
 							return parts.join(" · ");
 						},
 					},

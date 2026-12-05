@@ -31,6 +31,7 @@ import { basename } from "../lib/format";
 import { translate } from "../lib/i18n";
 import { sessionDisplayTitle } from "../lib/session-title";
 import { beginTabRoute, reconcileTabRoute, resetTabRoute, settleTabRoute } from "../lib/tab-routing";
+import { useAtomRefsStore } from "./atom-refs";
 import {
 	type ComposerFile,
 	type ComposerImage,
@@ -959,6 +960,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			});
 			closedTabIds.add(id);
 			releaseTabPastes(id);
+			useAtomRefsStore.getState().clearForTab(id);
 			deleteSessionRuntime(id);
 			try {
 				await window.omp.tabs.close(id);

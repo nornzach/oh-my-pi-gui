@@ -779,9 +779,10 @@ kbd,
 		linear-gradient(to right, transparent, var(--omp-sidebar-bg) 14px);
 }
 
-/* Recency, model badge, and family counts step aside for session actions. */
+/* Recency, model badge, fork badge, and family counts step aside for session actions. */
 .omp-sidebar-time,
 .omp-sidebar-session-row .omp-session-model-badge,
+.omp-sidebar-session-row [data-fork-trigger],
 .omp-sidebar-session-row .omp-sidebar-agent-pill {
 	transition: opacity var(--omp-motion-fast) var(--omp-ease);
 }
@@ -796,7 +797,10 @@ kbd,
 
 .omp-sidebar-session-row[data-has-actions="true"]:hover .omp-session-model-badge,
 .omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-session-model-badge,
-.omp-sidebar-session-row[data-actions-open="true"] .omp-session-model-badge {
+.omp-sidebar-session-row[data-actions-open="true"] .omp-session-model-badge,
+.omp-sidebar-session-row[data-has-actions="true"]:hover [data-fork-trigger],
+.omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) [data-fork-trigger],
+.omp-sidebar-session-row[data-actions-open="true"] [data-fork-trigger] {
 	opacity: 0;
 	pointer-events: none;
 }

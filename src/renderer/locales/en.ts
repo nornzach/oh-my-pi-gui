@@ -5508,8 +5508,12 @@ export const en: Record<string, string> = {
 	"providerCfg.form.endpointTypeHint":
 		"Optional engine/gateway preset (vLLM, SGLang, Ollama, OpenRouter, …) that applies catalog wire quirks automatically.",
 	"providerCfg.form.supportsNoneToolChoice": "Supports tool_choice: none",
+	"providerCfg.form.supportsNoneToolChoiceAuto": "Default (inherit catalog)",
+	"providerCfg.form.supportsNoneToolChoiceTrue": "Supported",
+	"providerCfg.form.supportsNoneToolChoiceFalse": "Unsupported (omit tools on none)",
 	"providerCfg.form.supportsNoneToolChoiceHint":
-		"Uncheck if this Anthropic-compatible endpoint rejects tool_choice: { type: none }.",
+		"Choose Unsupported if this Anthropic-compatible endpoint rejects tool_choice: { type: none }.",
+	"providerCfg.form.endpointTypeInvalid": "Unsupported endpoint type: {type}",
 	"providerCfg.imageBudget.label": "Fallback image budget",
 	"providerCfg.imageBudget.hint":
 		"Max recent images kept in history before compacting older images (models.yml fallbackImageCountBudget).",
@@ -5525,4 +5529,25 @@ export const en: Record<string, string> = {
 	"mcp.wizard.platforms": "Target platforms",
 	"mcp.wizard.platformsAll": "All platforms",
 	"mcp.wizard.platformsHint": "Optional OS filter. Leave as All platforms to load everywhere.",
+	"input.mentionEmpty": "No matching items.",
+	"secrets.sessionTip":
+		"Session-only secrets stay in memory and disappear when this session ends. Reference with @s:name.",
+	"secrets.overwrite": "Overwrite",
+	"secrets.overwriteHint": "{ref} already exists — saving will replace it.",
+	"secrets.overwriteTitle": "Overwrite existing secret?",
+	"secrets.overwriteConfirm": "Replace the stored value for {ref}?",
+	"secrets.pasteFileWarning":
+		"Pasted text looks like it contains credentials. Saving to a file writes it unredacted to local://.",
+	"secrets.kind.anthropic": "Anthropic API key",
+	"secrets.kind.openai": "OpenAI API key",
+	"secrets.kind.github": "GitHub token",
+	"secrets.kind.gitlab": "GitLab token",
+	"secrets.kind.stripe": "Stripe key",
+	"secrets.kind.aws": "AWS access key",
+	"secrets.kind.slack": "Slack token",
+	"secrets.kind.google": "Google API key",
+	"secrets.kind.huggingface": "Hugging Face token",
+	"secrets.kind.npm": "npm token",
+	"secrets.kind.privateKey": "Private key",
+	"secrets.kind.urlPassword": "URL password",
 };

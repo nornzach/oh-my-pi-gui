@@ -253,6 +253,13 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	const validate = (): Record<string, string> => {
 		const errs: Record<string, string> = {};
 		if (!PROVIDER_PROTOCOLS.includes(api)) errs.api = t("providerCfg.invalidProtocol", { protocol: api });
+		if (
+			endpointType &&
+			!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(endpointType) &&
+			endpointType !== editing?.type
+		) {
+			errs.endpointType = t("providerCfg.form.endpointTypeInvalid", { type: endpointType });
+		}
 		if (!editing) {
 			const candidate = id.trim();
 			if (!candidate) errs.id = t("providerCfg.form.idRequired");
@@ -479,7 +486,10 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 						className={SELECT_CLASS}
 						value={endpointType}
 						disabled={readonly || submitting}
-						onChange={event => setEndpointType(event.target.value)}
+						onChange={event => {
+							setEndpointType(event.target.value);
+							setErrors(prev => dropKey(prev, "endpointType"));
+						}}
 					>
 						<option value="">{t("providerCfg.form.endpointTypeAuto")}</option>
 						{PROVIDER_ENDPOINT_TYPES.map(engine => (
@@ -493,7 +503,8 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 							</option>
 						)}
 					</select>
-					<span className="mt-1 block text-omp-xs text-(--omp-dim)">{t("providerCfg.form.endpointTypeHint")}</span>
+					<FieldError message={errors.endpointType} />
+					<span className="mt-1 block text-omp-sm text-(--omp-dim)">{t("providerCfg.form.endpointTypeHint")}</span>
 				</div>
 
 				<Input
@@ -919,6 +930,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	}
 	const [providers, setProviders] = useState<CustomProviderView[] | null>(null);
 	const [imageBudget, setImageBudget] = useState<number | "off" | null>(null);
+	const [budgetMode, setBudgetMode] = useState<"default" | "custom" | "off">("default");
 	const [imageBudgetDraft, setImageBudgetDraft] = useState("");
 	const [savingBudget, setSavingBudget] = useState(false);
 	const [listError, setListError] = useState<string | null>(null);
@@ -936,6 +948,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 			]);
 			setProviders(list);
 			setImageBudget(budget);
+			setBudgetMode(budget === null ? "default" : budget === "off" ? "off" : "custom");
 			setImageBudgetDraft(typeof budget === "number" ? String(budget) : "");
 		} catch (cause) {
 			setListError(describeError(cause));
@@ -944,12 +957,20 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 		}
 	}, []);
 
+	const parseStrictPositiveInt = (raw: string): number | null => {
+		const trimmed = raw.trim();
+		if (!/^[1-9]\d*$/.test(trimmed)) return null;
+		const parsed = Number(trimmed);
+		return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+	};
+
 	const commitImageBudget = async (next: number | "off" | null) => {
 		if (!window.omp.models.setFallbackImageCountBudget || savingBudget) return;
 		setSavingBudget(true);
 		try {
 			await window.omp.models.setFallbackImageCountBudget(next);
 			setImageBudget(next);
+			setBudgetMode(next === null ? "default" : next === "off" ? "off" : "custom");
 			setImageBudgetDraft(typeof next === "number" ? String(next) : "");
 			toast({ variant: "success", message: t("providerCfg.imageBudget.saved") });
 		} catch (cause) {
@@ -1064,14 +1085,14 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 									<select
 										aria-label={t("providerCfg.imageBudget.label")}
 										disabled={savingBudget}
-										value={imageBudget === null ? "default" : imageBudget === "off" ? "off" : "custom"}
+										value={budgetMode}
 										onChange={event => {
-											const mode = event.target.value;
+											const mode = event.target.value as "default" | "custom" | "off";
+											setBudgetMode(mode);
 											if (mode === "default") void commitImageBudget(null);
 											else if (mode === "off") void commitImageBudget("off");
-											else {
-												const parsed = Number.parseInt(imageBudgetDraft || "5", 10);
-												void commitImageBudget(Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 5);
+											else if (!imageBudgetDraft) {
+												setImageBudgetDraft(typeof imageBudget === "number" ? String(imageBudget) : "5");
 											}
 										}}
 										className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
@@ -1080,7 +1101,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 										<option value="custom">{t("providerCfg.imageBudget.custom")}</option>
 										<option value="off">{t("providerCfg.imageBudget.off")}</option>
 									</select>
-									{typeof imageBudget === "number" && (
+									{budgetMode === "custom" && (
 										<>
 											<input
 												type="number"
@@ -1092,24 +1113,20 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 												onChange={e => setImageBudgetDraft(e.target.value)}
 												onKeyDown={e => {
 													if (e.key === "Enter") {
-														const parsed = Number.parseInt(imageBudgetDraft, 10);
-														if (Number.isSafeInteger(parsed) && parsed >= 1)
-															void commitImageBudget(parsed);
+														const parsed = parseStrictPositiveInt(imageBudgetDraft);
+														if (parsed !== null) void commitImageBudget(parsed);
 													}
 												}}
-												className="h-7 w-16 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text)"
+												className="h-7 w-20 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text)"
 											/>
 											<Button
 												size="sm"
 												variant="secondary"
 												loading={savingBudget}
-												disabled={
-													!Number.isSafeInteger(Number.parseInt(imageBudgetDraft, 10)) ||
-													Number.parseInt(imageBudgetDraft, 10) < 1
-												}
+												disabled={parseStrictPositiveInt(imageBudgetDraft) === null}
 												onClick={() => {
-													const parsed = Number.parseInt(imageBudgetDraft, 10);
-													if (Number.isSafeInteger(parsed) && parsed >= 1) void commitImageBudget(parsed);
+													const parsed = parseStrictPositiveInt(imageBudgetDraft);
+													if (parsed !== null) void commitImageBudget(parsed);
 												}}
 											>
 												{t("common.apply")}

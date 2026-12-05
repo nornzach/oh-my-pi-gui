@@ -1,5 +1,5 @@
 import { Cpu, Film, Image as ImageIcon, Lock, Paperclip } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { previewFile } from "../../lib/file-actions";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -36,7 +36,7 @@ function fallbackLabel(
 }
 
 export function WireRefChip({ refId }: { refId: string }) {
-	const parsed = parseWireRefId(refId);
+	const parsed = useMemo(() => parseWireRefId(refId), [refId]);
 	const t = useT();
 	const tabRpc = useTabRpc();
 	const tabId = useRuntimeTabId() ?? "default";
@@ -44,16 +44,30 @@ export function WireRefChip({ refId }: { refId: string }) {
 	const ready = useSessionStore(s => s.status) === "ready";
 	const sessionKey = `${tabId}:${sessionId}`;
 	const info = useAtomRefsStore(s => s.bySession[sessionKey]?.refs[refId]);
+	const hasParsed = parsed !== null;
 
 	useEffect(() => {
-		if (!parsed || !ready) return;
+		if (!hasParsed || !ready) return;
 		ensureAtomRefLoaded(sessionKey, refId, tabRpc);
-	}, [parsed, ready, sessionKey, refId, tabRpc]);
+	}, [hasParsed, ready, sessionKey, refId, tabRpc]);
 
 	if (!parsed) return <span>{`$$${refId}$$`}</span>;
 
 	const Icon = KIND_ICON[parsed.kind];
-	const label = info?.label ?? fallbackLabel(parsed.kind, parsed.n, t);
+	const localizedFallback = fallbackLabel(parsed.kind, parsed.n, t);
+	// Preserve localized labels for generic/ephemeral refs so non-English UIs never flash to English.
+	const label =
+		parsed.kind === "ATT"
+			? localizedFallback
+			: parsed.kind === "SEC"
+				? info && !info.ephemeral && info.secretId
+					? `@s:${info.secretId}`
+					: localizedFallback
+				: parsed.kind === "IMG" || parsed.kind === "VID"
+					? info?.sourcePath
+						? info.label
+						: localizedFallback
+					: (info?.label ?? localizedFallback);
 	const tooltipParts: string[] = [label];
 	if (info?.dims) tooltipParts.push(`${info.dims.w}×${info.dims.h}`);
 	if (info?.selector && info.selector !== label) tooltipParts.push(info.selector);
@@ -65,10 +79,10 @@ export function WireRefChip({ refId }: { refId: string }) {
 	const clickable = Boolean(info?.sourcePath && (parsed.kind === "IMG" || parsed.kind === "VID"));
 	const accentClass =
 		parsed.kind === "SEC"
-			? "border-[var(--omp-warning)]/40 text-[var(--omp-warning)]"
+			? "border-(--omp-warning)/40 text-(--omp-warning)"
 			: parsed.kind === "MDL"
-				? "border-[var(--omp-accent)]/40 text-[var(--omp-accent)]"
-				: "border-[var(--omp-border-muted)] text-[var(--omp-text-secondary)]";
+				? "border-(--omp-accent)/40 text-(--omp-accent)"
+				: "border-(--omp-border-muted) text-(--omp-text-secondary)";
 
 	if (clickable && info?.sourcePath) {
 		const path = info.sourcePath;
@@ -78,7 +92,7 @@ export function WireRefChip({ refId }: { refId: string }) {
 				data-wire-ref-chip={refId}
 				title={title}
 				onClick={() => previewFile(path)}
-				className={`omp-pressable mx-0.5 inline-flex max-w-[240px] items-center gap-1 rounded-md border bg-[var(--omp-bg-elevated)] px-1.5 py-0.5 align-baseline font-mono text-[0.85em] leading-[1.2] hover:border-[var(--omp-accent)] hover:text-[var(--omp-text)] ${accentClass}`}
+				className={`omp-pressable mx-0.5 inline-flex max-w-[240px] items-center gap-1 rounded-md border bg-(--omp-code-bg) px-1.5 py-0.5 align-baseline font-mono text-[0.85em] leading-[1.2] hover:border-(--omp-accent) hover:text-(--omp-text) ${accentClass}`}
 			>
 				<Icon size={11} aria-hidden className="shrink-0 opacity-85" />
 				<span className="truncate">{label}</span>
@@ -90,7 +104,7 @@ export function WireRefChip({ refId }: { refId: string }) {
 		<span
 			data-wire-ref-chip={refId}
 			title={title}
-			className={`mx-0.5 inline-flex max-w-[240px] items-center gap-1 rounded-md border bg-[var(--omp-bg-elevated)] px-1.5 py-0.5 align-baseline font-mono text-[0.85em] leading-[1.2] ${accentClass}`}
+			className={`mx-0.5 inline-flex max-w-[240px] items-center gap-1 rounded-md border bg-(--omp-code-bg) px-1.5 py-0.5 align-baseline font-mono text-[0.85em] leading-[1.2] ${accentClass}`}
 		>
 			<Icon size={11} aria-hidden className="shrink-0 opacity-85" />
 			<span className="truncate">{label}</span>

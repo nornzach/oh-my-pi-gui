@@ -44,6 +44,11 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 	// Both reach the provider's reset-credit API.
 	list_reset_credits: 60_000,
 	redeem_reset_credit: 60_000,
+	// Forced usage refresh hits provider endpoints; secrets may trigger OS keychain unlock prompts.
+	get_usage: 30_000,
+	get_secrets: 30_000,
+	save_secret: 60_000,
+	delete_secret: 30_000,
 };
 
 export function timeoutForCommand(cmd: RpcCommand): number | undefined {

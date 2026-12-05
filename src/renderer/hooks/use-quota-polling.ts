@@ -32,6 +32,7 @@ function rereadIfOlderThan(ms: number): void {
 export function useQuotaPolling(): void {
 	const ready = useSessionStore(s => s.status) === "ready";
 	const isStreaming = useSessionStore(s => s.isStreaming);
+	const displaySettingsHydrated = useSettingsStore(s => s.displaySettingsHydrated);
 	const usageRefreshInterval = useSettingsStore(s => s.usageRefreshInterval);
 	const pollMs = USAGE_POLL_MS[usageRefreshInterval];
 	const minRereadMs = pollMs === null ? null : Math.min(MIN_REREAD_MS, pollMs);
@@ -40,7 +41,7 @@ export function useQuotaPolling(): void {
 	const refreshProviders = useModelStore(s => s.refreshProviders);
 
 	useEffect(() => {
-		if (!ready || pollMs === null || minRereadMs === null) return;
+		if (!ready || !displaySettingsHydrated || pollMs === null || minRereadMs === null) return;
 		rereadIfOlderThan(minRereadMs);
 		const timer = window.setInterval(() => rereadIfOlderThan(minRereadMs), pollMs);
 		const onFocus = () => rereadIfOlderThan(minRereadMs);
@@ -49,24 +50,25 @@ export function useQuotaPolling(): void {
 			window.clearInterval(timer);
 			window.removeEventListener("focus", onFocus);
 		};
-	}, [ready, pollMs, minRereadMs]);
+	}, [ready, displaySettingsHydrated, pollMs, minRereadMs]);
 
 	// A finished reply has spent quota; the agent's cache already holds the
 	// provider's response headers from it.
 	const wasStreaming = useRef(isStreaming);
 	useEffect(() => {
-		if (ready && minRereadMs !== null && wasStreaming.current && !isStreaming) rereadIfOlderThan(minRereadMs);
+		if (ready && displaySettingsHydrated && minRereadMs !== null && wasStreaming.current && !isStreaming)
+			rereadIfOlderThan(minRereadMs);
 		wasStreaming.current = isStreaming;
-	}, [ready, isStreaming, minRereadMs]);
+	}, [ready, displaySettingsHydrated, isStreaming, minRereadMs]);
 
 	const nextReset = useMemo(() => nextQuotaReset(reports, Date.now()), [reports]);
 	useEffect(() => {
-		if (!ready || pollMs === null || nextReset === undefined) return;
+		if (!ready || !displaySettingsHydrated || pollMs === null || nextReset === undefined) return;
 		const delay = Math.max(0, nextReset - Date.now()) + QUOTA_RESET_GRACE_MS;
 		if (delay > MAX_RESET_TIMER_MS) return;
 		const timer = window.setTimeout(() => void refreshQuotas(), delay);
 		return () => window.clearTimeout(timer);
-	}, [ready, pollMs, nextReset]);
+	}, [ready, displaySettingsHydrated, pollMs, nextReset]);
 
 	// Reports name providers by id; the catalog that names them may not be
 	// loaded yet if the Providers window was never opened.

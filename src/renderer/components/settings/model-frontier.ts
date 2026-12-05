@@ -17,6 +17,7 @@ export interface FrontierRowInput {
 	tps: number | null;
 	hasRole: boolean;
 	isCurrent: boolean;
+	blocked?: "disabled" | "no-auth" | null;
 }
 
 export interface FrontierPoint {
@@ -31,6 +32,7 @@ export interface FrontierPoint {
 	tps: number | null;
 	hasRole: boolean;
 	isCurrent: boolean;
+	blocked: "disabled" | "no-auth" | null;
 	onFrontier: boolean;
 }
 
@@ -75,6 +77,7 @@ export function buildFrontierData(rows: readonly FrontierRowInput[]): FrontierMo
 			tps: row.tps,
 			hasRole: row.hasRole,
 			isCurrent: row.isCurrent,
+			blocked: row.blocked ?? null,
 		});
 	}
 

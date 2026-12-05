@@ -22,7 +22,7 @@ import { useTabRpc } from "../../../lib/tab-rpc";
  */
 
 import { Globe, Radio, Terminal } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { RpcMcpServerInput } from "../../../../shared/rpc-types";
 import { describeError } from "../../../lib/errors";
 import { cx } from "../../../lib/format";
@@ -237,11 +237,23 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 					? "mcp.wizard.nameInvalid"
 					: null;
 
+	const scrollContainerRef = useRef<HTMLDivElement>(null);
+	const feedbackRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		if (testView || submitError) {
+			feedbackRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+		}
+	}, [testView, submitError]);
+
 	const handleTest = async (): Promise<void> => {
 		if (!sidecarReady) return;
 		const configErrors = validateMcpWizardConfig(values);
 		setErrors(configErrors);
-		if (Object.keys(configErrors).length > 0) return;
+		if (Object.keys(configErrors).length > 0) {
+			scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+			return;
+		}
 		setSubmitError(null);
 		setTesting(true);
 		setTestView(null);
@@ -259,7 +271,10 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 		if (!sidecarReady) return;
 		const formErrors = validateMcpWizardForm(values);
 		setErrors(formErrors);
-		if (Object.keys(formErrors).length > 0) return;
+		if (Object.keys(formErrors).length > 0) {
+			scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+			return;
+		}
 		const name = values.name.trim();
 		setTestView(null);
 		setSubmitting(true);
@@ -287,7 +302,7 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 					{t("common.notConnected")}
 				</p>
 			)}
-			<div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
+			<div ref={scrollContainerRef} className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
 				<Input
 					autoFocus
 					disabled={busy}
@@ -434,7 +449,7 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 										const next = selected
 											? values.platforms.filter(item => item !== platform)
 											: [...values.platforms, platform];
-										patch({ platforms: next });
+										patch({ platforms: next.length === MCP_PLATFORMS.length ? [] : next });
 									}}
 									className={cx(
 										"rounded-md border px-2.5 py-1 text-omp-xs font-medium transition-colors disabled:opacity-50",
@@ -451,8 +466,10 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 					<span className="mt-1 block text-omp-xs text-(--omp-dim)">{t("mcp.wizard.platformsHint")}</span>
 				</div>
 
-				{(testing || testView) && <McpTestResultView testing={testing} view={testView} />}
-				{submitError && <CopyableError text={submitError} title={t("mcp.wizard.addFailed")} />}
+				<div ref={feedbackRef}>
+					{(testing || testView) && <McpTestResultView testing={testing} view={testView} />}
+					{submitError && <CopyableError text={submitError} title={t("mcp.wizard.addFailed")} />}
+				</div>
 			</div>
 
 			<div className="flex shrink-0 items-center gap-2 border-t border-(--omp-border-muted) px-4 py-3">

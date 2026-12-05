@@ -447,6 +447,43 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 		[metaById, roles],
 	);
 
+	const visibleRowByKey = useMemo(() => new Map(visibleRows.map(row => [row.key, row])), [visibleRows]);
+	const frontierRows = useMemo(
+		() =>
+			visibleRows.map(row => ({
+				key: row.key,
+				provider: row.provider,
+				providerName: row.providerName,
+				id: row.id,
+				name: row.name,
+				costIn: row.costIn,
+				costOut: row.costOut,
+				intelligence: row.intelligence,
+				tps: row.tps,
+				hasRole: row.roles.length > 0,
+				isCurrent: isCurrent(row),
+				blocked: isCurrent(row) ? null : unusableReason(row),
+			})),
+		[visibleRows, isCurrent],
+	);
+	const handleFrontierSelect = useCallback(
+		(rowKey: string) => {
+			const row = visibleRowByKey.get(rowKey);
+			if (!row) return;
+			const blocked = isCurrent(row) ? null : unusableReason(row);
+			if (blocked === "disabled") {
+				toast({ variant: "warning", message: t("modelCompare.blockedDisabled") });
+				return;
+			}
+			if (blocked === "no-auth") {
+				toast({ variant: "warning", message: t("modelCompare.blockedNoAuth") });
+				return;
+			}
+			void assignSession(row);
+		},
+		[assignSession, isCurrent, t, visibleRowByKey],
+	);
+
 	let body: ReactNode;
 	if (fatalError !== null) {
 		body = (
@@ -478,28 +515,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 			</div>
 		);
 	} else if (viewMode === "frontier") {
-		const rowByKey = new Map(visibleRows.map(row => [row.key, row]));
-		body = (
-			<ModelFrontierChart
-				rows={visibleRows.map(row => ({
-					key: row.key,
-					provider: row.provider,
-					providerName: row.providerName,
-					id: row.id,
-					name: row.name,
-					costIn: row.costIn,
-					costOut: row.costOut,
-					intelligence: row.intelligence,
-					tps: row.tps,
-					hasRole: row.roles.length > 0,
-					isCurrent: isCurrent(row),
-				}))}
-				onSelectRow={rowKey => {
-					const row = rowByKey.get(rowKey);
-					if (row) void assignSession(row);
-				}}
-			/>
-		);
+		body = <ModelFrontierChart rows={frontierRows} onSelectRow={handleFrontierSelect} />;
 	} else {
 		body = (
 			<div className="min-h-0 flex-1 overflow-auto rounded-lg border border-(--omp-border-muted)">
@@ -682,8 +698,8 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	}
 
 	return (
-		<Modal dockable onClose={onClose} open={open} size="full" title={t("modelCompare.title")}>
-			<div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+		<Modal bodyClassName="p-0" dockable onClose={onClose} open={open} size="full" title={t("modelCompare.title")}>
+			<div className="omp-docked-fill flex h-full min-h-0 flex-col gap-3 p-4">
 				<div className="flex shrink-0 flex-wrap items-center gap-2">
 					<div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-1.5">
 						<Search className="shrink-0 text-(--omp-dim)" size={13} />

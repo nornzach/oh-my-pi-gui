@@ -23,16 +23,20 @@ export function publishQuotaReports(reports: UsageReport[]): void {
 }
 
 let inFlight: Promise<void> | null = null;
+let latestRequestSeq = 0;
 
 /** Read quotas once; concurrent non-forced callers share the read, and a failure keeps the last reading. */
 export function refreshQuotas(rpc: TabRpc = focusedTabRpc(), options?: { force?: boolean }): Promise<void> {
 	const force = options?.force === true;
 	if (!force && inFlight) return inFlight;
+	const seq = ++latestRequestSeq;
 	let run: Promise<void> | null = null;
 	run = (async () => {
 		try {
 			const res = await rpc.getUsage(force ? true : undefined);
-			if (res.success) publishQuotaReports((res.data as { reports?: UsageReport[] } | undefined)?.reports ?? []);
+			if (res.success && seq === latestRequestSeq) {
+				publishQuotaReports((res.data as { reports?: UsageReport[] } | undefined)?.reports ?? []);
+			}
 		} catch {
 			// Sidecar busy or gone: the next poll retries.
 		} finally {

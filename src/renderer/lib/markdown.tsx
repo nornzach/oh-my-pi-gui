@@ -762,12 +762,12 @@ function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"
 	);
 }
 
-function MarkdownSpan(props: ComponentPropsWithoutRef<"span"> & { "data-omp-wire-ref"?: string }) {
-	const wireRefId = props["data-omp-wire-ref"];
+function MarkdownSpan(props: ComponentPropsWithoutRef<"span"> & { "data-omp-wire-ref"?: string; node?: unknown }) {
+	const { node: _node, "data-omp-wire-ref": wireRefId, ...rest } = props;
 	if (typeof wireRefId === "string" && wireRefId.length > 0) {
 		return <WireRefChip refId={wireRefId} />;
 	}
-	return <span {...props} />;
+	return <span {...rest} />;
 }
 
 const COMPONENTS: Components = {

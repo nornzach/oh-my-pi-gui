@@ -587,15 +587,46 @@ providers:
 			expect(yamlText).toContain("customFlag: true");
 		});
 
-		test("reads, writes, and clears root fallbackImageCountBudget", () => {
+		test("reads, writes, and clears root fallbackImageCountBudget including on missing or empty files", () => {
 			expect(getFallbackImageCountBudget()).toBeNull();
-			setFallbackImageCountBudget(12);
+			// Clearing before models.yml exists or when comment-only must not throw.
+			expect(() => setFallbackImageCountBudget(null)).not.toThrow();
+			writeFileSync(modelsPath(), "# comment only\n", "utf8");
+			expect(() => setFallbackImageCountBudget(null)).not.toThrow();
+			expect(() => setFallbackImageCountBudget(12)).not.toThrow();
 			expect(getFallbackImageCountBudget()).toBe(12);
 			setFallbackImageCountBudget("off");
 			expect(getFallbackImageCountBudget()).toBe("off");
 			setFallbackImageCountBudget(null);
 			expect(getFallbackImageCountBudget()).toBeNull();
 			expect(() => setFallbackImageCountBudget(0)).toThrow();
+		});
+
+		test("preserves an unchanged hand-written endpoint type alias on provider update", () => {
+			writeFileSync(
+				modelsPath(),
+				`providers:
+  alias-srv:
+    api: openai-completions
+    type: llama-server
+    baseUrl: http://localhost:8080/v1
+    auth: none
+    models:
+      - id: qwen
+`,
+				"utf8",
+			);
+			expect(() =>
+				upsertModelsProvider({
+					id: "alias-srv",
+					api: "openai-completions",
+					type: "llama-server",
+					baseUrl: "http://localhost:8081/v1",
+					auth: "none",
+					models: [{ id: "qwen" }],
+				}),
+			).not.toThrow();
+			expect(listModelsProviders().find(p => p.id === "alias-srv")?.type).toBe("llama-server");
 		});
 	});
 });

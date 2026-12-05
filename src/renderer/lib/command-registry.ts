@@ -605,17 +605,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 				sub("session delete", "/session delete"),
 				sub("session pin", "/session pin ", "[account]"),
 				subAction("session unpin", () =>
-					runSessionCommand(
-						createTabRpc(activeTabCommand).setSessionOAuthAccount(null),
-						t("cmd.session.unpin"),
-						data => {
-							const changed = (data as { changed?: boolean } | undefined)?.changed;
-							toast({
-								variant: changed ? "success" : "info",
-								message: changed ? t("sessionInfo.accountUnpinned") : t("sessionInfo.accountNotPinned"),
-							});
-						},
-					),
+					runSessionCommand(boundRpc.setSessionOAuthAccount(null), t("cmd.session.unpin"), data => {
+						const changed = (data as { changed?: boolean } | undefined)?.changed;
+						toast({
+							variant: changed ? "success" : "info",
+							message: changed ? t("sessionInfo.accountUnpinned") : t("sessionInfo.accountNotPinned"),
+						});
+					}),
 				),
 			],
 		},

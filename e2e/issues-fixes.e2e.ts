@@ -549,7 +549,7 @@ test("Model recovery: manual selection restores reasoning without a model change
 	await expect(page.getByText("The current model does not support reasoning.")).toBeVisible();
 	await page.keyboard.press("Escape");
 	await page.locator("[data-model-picker-trigger]:visible").click();
-	await page.getByRole("textbox", { name: "Search models" }).fill("local-fixture");
+	await page.getByRole("combobox", { name: "Search models" }).fill("local-fixture");
 	await page.getByRole("option", { name: /Local fixture/ }).click();
 	await thinking.click();
 	await page.getByRole("menuitemradio", { name: /^High\b/ }).click();

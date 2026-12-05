@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { detectPastedSecretCandidates } from "../lib/secret-detect";
 
 /**
  * Composer prompt history (GUI counterpart of the TUI's HistoryStorage +
@@ -65,24 +66,27 @@ export function filterHistory(entries: InputHistoryEntry[], query: string, limit
  * correctly matched.
  */
 export function shouldSkipHistory(text: string): boolean {
-	if (!text.startsWith("/")) return false;
-	const body = text.slice(1);
-	// Match parseSlashCommand: split on earliest whitespace or colon.
-	const firstWs = body.search(/\s/);
-	const firstColon = body.indexOf(":");
-	const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
-	const name = sep === -1 ? body : body.slice(0, sep);
-	const hasArgs = sep !== -1;
-	// /login <anything> — redirect URLs, query strings (?code=...), and raw
-	// auth codes all carry secrets.
-	if (name === "login" && hasArgs) return true;
-	// /join <link> — the link carries the 32-byte room key and write token.
-	if (name === "join" && hasArgs) return true;
-	if (name === "mcp") {
-		const args = body.slice(sep + 1).trim();
-		return args.startsWith("add") && /--token\s/.test(args);
+	if (text.startsWith("/")) {
+		const body = text.slice(1);
+		// Match parseSlashCommand: split on earliest whitespace or colon.
+		const firstWs = body.search(/\s/);
+		const firstColon = body.indexOf(":");
+		const sep = firstWs === -1 ? firstColon : firstColon === -1 ? firstWs : Math.min(firstWs, firstColon);
+		const name = sep === -1 ? body : body.slice(0, sep);
+		const hasArgs = sep !== -1;
+		// /login <anything> — redirect URLs, query strings (?code=...), and raw
+		// auth codes all carry secrets.
+		if (name === "login" && hasArgs) return true;
+		// /join <link> — the link carries the 32-byte room key and write token.
+		if (name === "join" && hasArgs) return true;
+		// /secrets <args> — may include secret names/values typed by mistake.
+		if (name === "secrets" && hasArgs) return true;
+		if (name === "mcp") {
+			const args = body.slice(sep + 1).trim();
+			if (args.startsWith("add") && /--token\s/.test(args)) return true;
+		}
 	}
-	return false;
+	return detectPastedSecretCandidates(text).length > 0;
 }
 
 interface InputHistoryStore {

@@ -153,6 +153,17 @@ export function listedSessions(
 		for (let next = parentOf.get(top.path); next; next = parentOf.get(top.path)) top = next;
 		return heirOf(top);
 	};
+	// Walk only automatic rewind/edit/retry links so a rewind inside a deliberate
+	// `/fork` promotes within its own fork lineage instead of hijacking the root.
+	const autoFamilyRoot = (session: SessionInfo): SessionInfo => {
+		let top = session;
+		while (isAutomaticForkTrigger(top.forkTrigger)) {
+			const next = parentOf.get(top.path);
+			if (!next) break;
+			top = next;
+		}
+		return heirOf(top);
+	};
 
 	// Within an automatic rewind/edit/retry lineage (excluding deliberate forks & subagents),
 	// promote the most recently modified member to be the family's visible representative
@@ -166,7 +177,7 @@ export function listedSessions(
 	for (const session of all) {
 		if (heirOf(session) !== session || session.subagent) continue;
 		if (!isAutomaticForkTrigger(session.forkTrigger)) continue;
-		const root = familyRoot(session);
+		const root = autoFamilyRoot(session);
 		if (root === session) continue;
 		addToAutoLineage(root.path, session);
 	}
@@ -192,28 +203,51 @@ export function listedSessions(
 			heirs.set(session.path, heir.path);
 			continue;
 		}
-		const root = familyRoot(session);
-		const promotedHead = promotedHeadForRoot.get(root.path);
-		if (promotedHead) {
-			if (session.path === promotedHead.path) {
-				sessions.push({ ...session, parentSessionPath: undefined });
-				continue;
-			}
-			const parent = parentOf.get(session.path);
-			if (session.subagent && parent) {
-				sessions.push({ ...session, parentSessionPath: heirOf(parent).path });
-				continue;
-			}
-			sessions.push({ ...session, parentSessionPath: promotedHead.path });
+		const parent = parentOf.get(session.path);
+		if (session.subagent && parent) {
+			sessions.push({ ...session, parentSessionPath: heirOf(parent).path, branchOf: undefined });
 			continue;
 		}
-		const parent = parentOf.get(session.path);
+		const autoRoot = autoFamilyRoot(session);
+		const promotedHead = promotedHeadForRoot.get(autoRoot.path);
+		if (promotedHead) {
+			const autoRootDeliberateTrigger =
+				autoRoot.forkTrigger && !isAutomaticForkTrigger(autoRoot.forkTrigger) ? autoRoot.forkTrigger : undefined;
+			if (session.path === promotedHead.path) {
+				const autoRootParent = parentOf.get(autoRoot.path);
+				const inheritedRoot = autoRootParent ? familyRoot(autoRootParent) : undefined;
+				const shownParent = inheritedRoot
+					? (promotedHeadForRoot.get(inheritedRoot.path) ?? inheritedRoot)
+					: undefined;
+				sessions.push({
+					...session,
+					...(autoRootDeliberateTrigger ? { forkTrigger: autoRootDeliberateTrigger } : {}),
+					parentSessionPath: shownParent && shownParent.path !== session.path ? shownParent.path : undefined,
+					branchOf: undefined,
+				});
+				continue;
+			}
+			sessions.push({
+				...session,
+				...(session.path === autoRoot.path && autoRootDeliberateTrigger
+					? { forkTrigger: promotedHead.forkTrigger }
+					: {}),
+				parentSessionPath: promotedHead.path,
+				branchOf: undefined,
+			});
+			continue;
+		}
 		if (!parent) {
 			sessions.push(session);
 			continue;
 		}
-		const shownParent = session.subagent ? heirOf(parent) : root;
-		sessions.push({ ...session, parentSessionPath: shownParent === session ? undefined : shownParent.path });
+		const root = familyRoot(session);
+		const shownParent = promotedHeadForRoot.get(root.path) ?? root;
+		sessions.push({
+			...session,
+			parentSessionPath: shownParent === session ? undefined : shownParent.path,
+			branchOf: undefined,
+		});
 	}
 	return { sessions, heirs };
 }

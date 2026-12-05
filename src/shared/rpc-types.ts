@@ -1666,7 +1666,6 @@ export interface DiscoverProviderModelsParams {
 	headers?: Record<string, string>;
 	discoveryType?: "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter";
 	timeoutMs?: number;
-	platforms?: string[];
 }
 
 /** A model an endpoint offers, as `discover_provider_models` reports it. */

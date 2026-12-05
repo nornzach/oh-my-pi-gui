@@ -47,6 +47,7 @@ import {
 	pasteMarkerText,
 	referencedPasteIds,
 	removePasteMarker,
+	replaceInPasteBlobs,
 	shouldOfferPasteMenu,
 	storePaste,
 	wrapPasteInAttachmentBlock,
@@ -259,47 +260,97 @@ export function InputArea() {
 	/** Pending large-paste choice: the paste already happened, this picks the form. */
 	const [pasteMenu, setPasteMenu] = useState<{ content: string; lineCount: number } | null>(null);
 	const pasteMenuRef = useRef<HTMLDivElement>(null);
-	/** Likely credential detected in a recent paste — offers 1-click obfuscation before sending. */
-	const [pastedSecret, setPastedSecret] = useState<{
-		candidate: PastedSecretCandidate;
+	/** Likely credentials detected in recent pastes — offers 1-click obfuscation before sending. */
+	const [pastedSecrets, setPastedSecrets] = useState<{
+		queue: PastedSecretCandidate[];
 		seen: boolean;
 		sessionId: typeof sessionId;
 	} | null>(null);
 	const [hidingSecret, setHidingSecret] = useState(false);
 	const secretsMode = useSettingsStore(s => s.secretsMode);
+	const activePastedSecret = pastedSecrets?.queue[0] ?? null;
+	const enqueueSecretCandidates = useCallback(
+		(content: string) => {
+			if (secretsMode === "off") return;
+			const found = detectPastedSecretCandidates(content);
+			if (found.length === 0) return;
+			setPastedSecrets(prev => {
+				const existingValues = new Set((prev && prev.sessionId === sessionId ? prev.queue : []).map(c => c.value));
+				const fresh = found.filter(c => !existingValues.has(c.value));
+				if (fresh.length === 0) return prev;
+				const baseQueue = prev && prev.sessionId === sessionId ? prev.queue : [];
+				return { queue: [...baseQueue, ...fresh], seen: false, sessionId };
+			});
+		},
+		[secretsMode, sessionId],
+	);
 	useEffect(() => {
-		if (!pastedSecret) return;
-		if (pastedSecret.sessionId !== sessionId) {
-			setPastedSecret(null);
+		if (!pastedSecrets) return;
+		if (pastedSecrets.sessionId !== sessionId) {
+			setPastedSecrets(null);
 			return;
 		}
-		if (text.includes(pastedSecret.candidate.value)) {
-			if (!pastedSecret.seen) setPastedSecret(prev => (prev ? { ...prev, seen: true } : null));
-		} else if (pastedSecret.seen) {
-			setPastedSecret(null);
+		const expanded = expandPasteMarkers(text);
+		const current = pastedSecrets.queue[0];
+		if (!current) {
+			setPastedSecrets(null);
+			return;
 		}
-	}, [text, pastedSecret, sessionId]);
+		if (expanded.includes(current.value)) {
+			if (!pastedSecrets.seen) setPastedSecrets(prev => (prev ? { ...prev, seen: true } : null));
+		} else if (pastedSecrets.seen) {
+			const remaining = pastedSecrets.queue.slice(1).filter(c => expanded.includes(c.value));
+			setPastedSecrets(remaining.length > 0 ? { queue: remaining, seen: true, sessionId } : null);
+		}
+	}, [text, pastedSecrets, sessionId]);
+	const dismissActiveSecret = () => {
+		setPastedSecrets(prev => {
+			if (!prev) return null;
+			const rest = prev.queue.slice(1);
+			return rest.length > 0 ? { queue: rest, seen: false, sessionId: prev.sessionId } : null;
+		});
+	};
 	const hidePastedSecret = async (ephemeral: boolean) => {
-		if (!pastedSecret || hidingSecret) return;
-		const { candidate } = pastedSecret;
+		if (!activePastedSecret || hidingSecret || status !== "ready") return;
+		const candidate = activePastedSecret;
+		const originSessionId = sessionId;
 		setHidingSecret(true);
 		try {
-			const res = await rpc.saveSecret({
-				...(ephemeral ? {} : { name: candidate.suggestedName }),
-				value: candidate.value,
-				ephemeral,
-				overwrite: false,
-			});
-			if (!res.success) {
-				toast({ variant: "error", title: t("secrets.title"), message: describeError(res.error) });
+			let res: Awaited<ReturnType<typeof rpc.saveSecret>> | null = null;
+			if (ephemeral) {
+				res = await rpc.saveSecret({ value: candidate.value, ephemeral: true, overwrite: false });
+			} else {
+				// Auto-suffix on static name collision (e.g. second OpenAI key → openai-api-key-2).
+				for (let attempt = 1; attempt <= 5; attempt++) {
+					const targetName =
+						attempt === 1 ? candidate.suggestedName : `${candidate.suggestedName.slice(0, 61)}-${attempt}`;
+					res = await rpc.saveSecret({
+						name: targetName,
+						value: candidate.value,
+						ephemeral: false,
+						overwrite: false,
+					});
+					if (res.success || !/already exists/i.test(res.error ?? "")) break;
+				}
+			}
+			if (!res?.success) {
+				toast({ variant: "error", title: t("secrets.title"), message: describeError(res?.error) });
 				return;
 			}
 			const saved = res.data as RpcSaveSecretResult | undefined;
 			if (!saved?.ref) return;
-			const nextDraft = text.replaceAll(candidate.value, saved.ref);
-			setText(nextDraft);
-			setPastedSecret(null);
-			useAtomRefsStore.getState().invalidate(`${runtimeTabId ?? "default"}:${sessionId ?? "none"}`);
+			// Replace inside BOTH collapsed paste blobs and plain draft text via functional updater.
+			if (sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId === originSessionId) {
+				setText(current =>
+					replaceInPasteBlobs(current, candidate.value, saved.ref).replaceAll(candidate.value, saved.ref),
+				);
+			}
+			setPastedSecrets(prev => {
+				if (!prev) return null;
+				const rest = prev.queue.filter(item => item.value !== candidate.value);
+				return rest.length > 0 ? { queue: rest, seen: false, sessionId: prev.sessionId } : null;
+			});
+			useAtomRefsStore.getState().invalidate(`${runtimeTabId ?? "default"}:${originSessionId ?? "none"}`);
 			toast({
 				variant: "success",
 				message: saved.ephemeral
@@ -805,7 +856,9 @@ export function InputArea() {
 				setMenu(null);
 				return;
 			}
-			insertedRef.current = /^(?:(?:agent|session|git|pr|mr|issue|mcp|ssh):\/\/\S+|\^\S+\/\S+) $/u.test(item.value)
+			insertedRef.current = /^(?:(?:agent|session|git|pr|mr|issue|mcp|ssh):\/\/\S+|\^\S+\/\S+|@s:\S+) $/u.test(
+				item.value,
+			)
 				? { draft: completion.text, start: menu.rangeStart, end: completion.caret, sessionId }
 				: null;
 			flushSync(() => {
@@ -856,18 +909,20 @@ export function InputArea() {
 	// updater functions, which must never duplicate a paste or an RPC write.
 	const choosePasteInline = useCallback(() => {
 		if (!pasteMenu) return;
+		enqueueSecretCandidates(pasteMenu.content);
 		if (collapseLargePastes) insertPasteBlob(pasteMenu.content);
 		else insertTextAtCaret(pasteMenu.content);
 		setPasteMenu(null);
-	}, [collapseLargePastes, insertPasteBlob, insertTextAtCaret, pasteMenu]);
+	}, [collapseLargePastes, enqueueSecretCandidates, insertPasteBlob, insertTextAtCaret, pasteMenu]);
 
 	const choosePasteWrapped = useCallback(() => {
 		if (!pasteMenu) return;
+		enqueueSecretCandidates(pasteMenu.content);
 		const wrapped = wrapPasteInAttachmentBlock(pasteMenu.content);
 		if (collapseLargePastes) insertPasteBlob(wrapped);
 		else insertTextAtCaret(wrapped);
 		setPasteMenu(null);
-	}, [collapseLargePastes, insertPasteBlob, insertTextAtCaret, pasteMenu]);
+	}, [collapseLargePastes, enqueueSecretCandidates, insertPasteBlob, insertTextAtCaret, pasteMenu]);
 
 	// Save-as-file: the agent writes the blob into the session's local:// store
 	// (counter allocated agent-side so two windows can never collide) and the
@@ -876,6 +931,9 @@ export function InputArea() {
 	const choosePasteSaveFile = useCallback(() => {
 		if (!pasteMenu) return;
 		const pendingPaste = pasteMenu;
+		if (secretsMode !== "off" && detectPastedSecretCandidates(pendingPaste.content).length > 0) {
+			toast({ variant: "warning", title: t("secrets.title"), message: t("secrets.pasteFileWarning") });
+		}
 		setPasteMenu(null);
 		// Capture tab AND session at click time: after the RPC resolves,
 		// `setText` may belong to a different tab's draft (tab switch) or a
@@ -920,7 +978,7 @@ export function InputArea() {
 				insertPasteBlob(pendingPaste.content);
 			}
 		})();
-	}, [insertPasteBlob, pasteMenu, text, t, setText, runtimeTabId, rpc]);
+	}, [insertPasteBlob, pasteMenu, text, t, setText, runtimeTabId, rpc, secretsMode]);
 
 	const send = useComposerSubmit({
 		text,
@@ -1167,10 +1225,7 @@ export function InputArea() {
 			setPasteMenu({ content, lineCount });
 			return;
 		}
-		if (secretsMode !== "off") {
-			const secretCandidates = detectPastedSecretCandidates(content);
-			if (secretCandidates[0]) setPastedSecret({ candidate: secretCandidates[0], seen: false, sessionId });
-		}
+		enqueueSecretCandidates(content);
 		if (!collapseLargePastes || !isMarkerSized(content)) return; // verbatim paste: default textarea behavior
 		e.preventDefault();
 		insertPasteBlob(content);
@@ -1183,16 +1238,6 @@ export function InputArea() {
 	return (
 		<div className="omp-composer-region relative shrink-0 bg-transparent pb-1">
 			<div className="omp-composer-shell relative w-full">
-				{queueBody !== undefined && (
-					<div
-						className="absolute -top-2 right-5 z-10 flex items-center gap-1.5 rounded-full border border-[var(--omp-warning)] px-2 py-0.5 text-omp-xs font-semibold text-[var(--omp-warning)]"
-						style={{ backgroundColor: "var(--omp-bg-primary)" }}
-						title={t("input.queue.title")}
-					>
-						➤ {t("input.queue.badge")}
-					</div>
-				)}
-
 				{pasteMenu && (
 					<div
 						ref={pasteMenuRef}
@@ -1248,19 +1293,6 @@ export function InputArea() {
 					</div>
 				)}
 
-				{composerMode && modeColor && (
-					<div
-						className="absolute -top-2 left-5 z-10 flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-omp-xs font-semibold"
-						style={{ borderColor: modeColor, color: modeColor, backgroundColor: "var(--omp-bg-primary)" }}
-						title={composerMode.mode === "btw" ? t("cmd.btw.desc") : t(`input.mode.${composerMode.mode}.title`)}
-					>
-						<span className="font-mono text-omp-sm leading-none">
-							{{ bash: "!", python: "$", btw: "?" }[composerMode.mode]}
-						</span>
-						{composerMode.mode === "btw" ? t("btw.title") : composerMode.mode}
-					</div>
-				)}
-
 				{scheduledPrompts.length > 0 && (
 					<div className="omp-schedule-strip" role="region" aria-label={t("schedule.title")}>
 						{scheduledPrompts.length > 1 && (
@@ -1309,47 +1341,53 @@ export function InputArea() {
 					</div>
 				)}
 
-				{pastedSecret && !collabReadOnly && (
+				{activePastedSecret && !collabReadOnly && (
 					<div
 						role="status"
 						data-secret-paste-banner
-						className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--omp-warning)]/40 bg-[var(--omp-bg-elevated)] px-2.5 py-1.5 text-omp-xs"
+						className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/40 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xs"
 					>
-						<div className="flex min-w-0 items-center gap-1.5 text-[var(--omp-text-secondary)]">
-							<Lock size={12} aria-hidden className="shrink-0 text-[var(--omp-warning)]" />
-							<span className="truncate font-medium text-[var(--omp-text)]">
+						<div className="flex min-w-0 items-center gap-1.5 text-(--omp-text-secondary)">
+							<Lock size={12} aria-hidden className="shrink-0 text-(--omp-warning)" />
+							<span className="truncate font-medium text-(--omp-text)">
 								{t("secrets.pasteDetected", {
-									label: pastedSecret.candidate.label,
-									preview: maskSecretPreview(pastedSecret.candidate.value),
+									label: activePastedSecret.labelKey
+										? t(activePastedSecret.labelKey)
+										: activePastedSecret.label,
+									preview: maskSecretPreview(activePastedSecret.value),
 								})}
+								{pastedSecrets && pastedSecrets.queue.length > 1 ? ` (+${pastedSecrets.queue.length - 1})` : ""}
 							</span>
 						</div>
-						<div className="flex shrink-0 items-center gap-1">
+						<div className="flex flex-wrap items-center gap-1">
 							<button
 								type="button"
-								disabled={hidingSecret || !routeReady}
+								disabled={hidingSecret || status !== "ready"}
 								onClick={() => void hidePastedSecret(true)}
-								className="omp-pressable inline-flex items-center gap-1 rounded-md border border-[var(--omp-border-muted)] px-2 py-0.5 font-medium text-[var(--omp-text)] hover:border-[var(--omp-accent)] hover:text-[var(--omp-accent)] disabled:opacity-40"
+								className="omp-pressable inline-flex items-center gap-1 rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) px-2 py-0.5 font-medium text-(--omp-text) hover:border-(--omp-accent) hover:text-(--omp-accent) disabled:opacity-40"
 							>
 								<Lock size={11} aria-hidden />
 								{t("secrets.hideForSession")}
 							</button>
 							<button
 								type="button"
-								disabled={hidingSecret || !routeReady}
+								disabled={hidingSecret || status !== "ready"}
 								onClick={() => void hidePastedSecret(false)}
-								className="omp-pressable inline-flex items-center gap-1 rounded-md border border-[var(--omp-accent)]/40 px-2 py-0.5 font-medium text-[var(--omp-accent)] hover:border-[var(--omp-accent)] disabled:opacity-40"
+								title={t("secrets.saveAsNamed", { ref: `@s:${activePastedSecret.suggestedName}` })}
+								className="omp-pressable inline-flex max-w-[220px] items-center gap-1 rounded-md border border-(--omp-accent)/40 bg-(--omp-bg-elevated) px-2 py-0.5 font-medium text-(--omp-accent) hover:border-(--omp-accent) disabled:opacity-40"
 							>
-								<KeyRound size={11} aria-hidden />
-								{t("secrets.saveAsNamed", { ref: `@s:${pastedSecret.candidate.suggestedName}` })}
+								<KeyRound size={11} aria-hidden className="shrink-0" />
+								<span className="truncate">
+									{t("secrets.saveAsNamed", { ref: `@s:${activePastedSecret.suggestedName}` })}
+								</span>
 							</button>
 							<button
 								type="button"
 								disabled={hidingSecret}
-								onClick={() => setPastedSecret(null)}
+								onClick={dismissActiveSecret}
 								aria-label={t("secrets.keepPlain")}
 								title={t("secrets.keepPlain")}
-								className="omp-pressable rounded p-0.5 text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
+								className="omp-pressable rounded p-0.5 text-(--omp-dim) hover:text-(--omp-text)"
 							>
 								<X size={12} />
 							</button>
@@ -1357,9 +1395,32 @@ export function InputArea() {
 					</div>
 				)}
 
-				{/* Anchoring context for completion/history overlays: they sit directly
-				    above the input box instead of the surrounding composer region. */}
+				{/* Anchoring context for completion/history overlays and floating mode badges:
+				    they sit directly on the input box instead of colliding with banners above. */}
 				<div className="relative">
+					{queueBody !== undefined && (
+						<div
+							className="absolute -top-2 right-5 z-10 flex items-center gap-1.5 rounded-full border border-(--omp-warning) px-2 py-0.5 text-omp-xs font-semibold text-(--omp-warning)"
+							style={{ backgroundColor: "var(--omp-bg-primary)" }}
+							title={t("input.queue.title")}
+						>
+							➤ {t("input.queue.badge")}
+						</div>
+					)}
+					{composerMode && modeColor && (
+						<div
+							className="absolute -top-2 left-5 z-10 flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-omp-xs font-semibold"
+							style={{ borderColor: modeColor, color: modeColor, backgroundColor: "var(--omp-bg-primary)" }}
+							title={
+								composerMode.mode === "btw" ? t("cmd.btw.desc") : t(`input.mode.${composerMode.mode}.title`)
+							}
+						>
+							<span className="font-mono text-omp-sm leading-none">
+								{{ bash: "!", python: "$", btw: "?" }[composerMode.mode]}
+							</span>
+							{composerMode.mode === "btw" ? t("btw.title") : composerMode.mode}
+						</div>
+					)}
 					{menu && (
 						<div
 							ref={menuListRef}
@@ -1385,6 +1446,9 @@ export function InputArea() {
 										</button>
 									))}
 								</div>
+							)}
+							{menu.source === "mention" && menu.items.length === 0 && (
+								<div className="px-3 py-2.5 text-omp-sm text-(--omp-dim)">{t("input.mentionEmpty")}</div>
 							)}
 							{menu.items.map((item, index) => (
 								<Fragment key={`${menu.source}:${item.group ?? ""}:${item.value}`}>

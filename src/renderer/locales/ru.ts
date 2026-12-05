@@ -5347,8 +5347,12 @@ export const ru: Record<string, string> = {
 	"providerCfg.form.endpointTypeHint":
 		"Необязательный пресет движка или шлюза (vLLM, SGLang, Ollama, OpenRouter…), применяющий правила совместимости.",
 	"providerCfg.form.supportsNoneToolChoice": "Поддержка tool_choice: none",
+	"providerCfg.form.supportsNoneToolChoiceAuto": "По умолчанию (из каталога)",
+	"providerCfg.form.supportsNoneToolChoiceTrue": "Поддерживается",
+	"providerCfg.form.supportsNoneToolChoiceFalse": "Не поддерживается (скрывать tools при none)",
 	"providerCfg.form.supportsNoneToolChoiceHint":
-		"Снимите флажок, если этот Anthropic-совместимый эндпоинт отклоняет tool_choice: { type: none }.",
+		"Выберите «Не поддерживается», если этот Anthropic-совместимый эндпоинт отклоняет tool_choice: { type: none }.",
+	"providerCfg.form.endpointTypeInvalid": "Неподдерживаемый тип эндпоинта: {type}",
 	"providerCfg.imageBudget.label": "Лимит изображений в истории",
 	"providerCfg.imageBudget.hint":
 		"Максимум недавних изображений до сжатия старых (fallbackImageCountBudget в models.yml).",
@@ -5364,4 +5368,25 @@ export const ru: Record<string, string> = {
 	"mcp.wizard.platforms": "Целевые платформы",
 	"mcp.wizard.platformsAll": "Все платформы",
 	"mcp.wizard.platformsHint": "Необязательный фильтр ОС. Оставьте «Все платформы» для загрузки везде.",
+	"input.mentionEmpty": "Нет совпадений.",
+	"secrets.sessionTip":
+		"Сессионные секреты хранятся только в памяти и удаляются при завершении сессии. Ссылайтесь через @s:name.",
+	"secrets.overwrite": "Перезаписать",
+	"secrets.overwriteHint": "{ref} уже существует — сохранение заменит его.",
+	"secrets.overwriteTitle": "Перезаписать существующий секрет?",
+	"secrets.overwriteConfirm": "Заменить сохранённое значение для {ref}?",
+	"secrets.pasteFileWarning":
+		"Вставленный текст похож на учётные данные. Сохранение в файл запишет его без маскировки в local://.",
+	"secrets.kind.anthropic": "API-ключ Anthropic",
+	"secrets.kind.openai": "API-ключ OpenAI",
+	"secrets.kind.github": "Токен GitHub",
+	"secrets.kind.gitlab": "Токен GitLab",
+	"secrets.kind.stripe": "Ключ Stripe",
+	"secrets.kind.aws": "Ключ доступа AWS",
+	"secrets.kind.slack": "Токен Slack",
+	"secrets.kind.google": "API-ключ Google",
+	"secrets.kind.huggingface": "Токен Hugging Face",
+	"secrets.kind.npm": "Токен npm",
+	"secrets.kind.privateKey": "Приватный ключ",
+	"secrets.kind.urlPassword": "Пароль в URL",
 };

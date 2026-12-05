@@ -162,13 +162,13 @@ export function SessionPickerDialog() {
 	}, [sessions, query, sortMode, contentPaths, sessionId]);
 
 	const displayRows = useMemo(() => {
-		const rows: { session: SessionInfo; nested: boolean; foldedCount: number }[] = [];
+		const rows: { session: SessionInfo; nested: boolean; parentHeadPath?: string; foldedCount: number }[] = [];
 		for (const session of filtered) {
 			const children = foldedByHead.get(session.path) ?? [];
 			rows.push({ session, nested: false, foldedCount: children.length });
 			if (children.length > 0 && expandedFamilies.has(session.path)) {
 				for (const child of children) {
-					rows.push({ session: child, nested: true, foldedCount: 0 });
+					rows.push({ session: child, nested: true, parentHeadPath: session.path, foldedCount: 0 });
 				}
 			}
 		}
@@ -216,7 +216,7 @@ export function SessionPickerDialog() {
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
-				setActiveIndex(index => Math.min(index + 1, displayRows.length - 1));
+				setActiveIndex(index => Math.min(index + 1, Math.max(0, displayRows.length - 1)));
 				break;
 			case "ArrowUp":
 				event.preventDefault();
@@ -243,6 +243,11 @@ export function SessionPickerDialog() {
 				if (row && row.foldedCount > 0 && expandedFamilies.has(row.session.path)) {
 					event.preventDefault();
 					toggleFamily(row.session.path);
+				} else if (row?.nested && row.parentHeadPath) {
+					event.preventDefault();
+					const parentIndex = displayRows.findIndex(r => !r.nested && r.session.path === row.parentHeadPath);
+					toggleFamily(row.parentHeadPath);
+					if (parentIndex >= 0) setActiveIndex(parentIndex);
 				}
 				break;
 			}
@@ -276,14 +281,18 @@ export function SessionPickerDialog() {
 				<div className="flex items-center gap-2.5 border-b border-(--omp-border-muted) px-3.5 py-2.5">
 					<Search className="shrink-0 text-(--omp-dim)" size={14} />
 					<input
-						aria-activedescendant={displayRows.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+						aria-activedescendant={
+							showOptions && displayRows.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined
+						}
 						aria-controls={listboxId}
+						aria-expanded={showOptions}
 						aria-label={t("sessionPicker.searchLabel")}
 						className="min-w-0 flex-1 bg-transparent text-omp-md text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none"
 						onChange={event => setQuery(event.target.value)}
 						onKeyDown={onKeyDown}
 						placeholder={t("sessionPicker.placeholder")}
 						ref={inputRef}
+						role="combobox"
 						value={query}
 					/>
 					<button
@@ -356,20 +365,30 @@ export function SessionPickerDialog() {
 							const isActive = index === activeIndex;
 							const isExpanded = foldedCount > 0 && expandedFamilies.has(session.path);
 							const title = session.title ?? session.firstMessage ?? t("sessionPicker.untitled");
+							const expandLabel = isExpanded
+								? t("sessionFork.collapseHistory", { count: foldedCount })
+								: t("sessionFork.expandHistory", { count: foldedCount });
 							return (
-								<div key={session.path} className={cx("flex items-center gap-1", nested && "pl-5")}>
+								<div
+									key={session.path}
+									aria-selected={isCurrent}
+									data-option-index={index}
+									data-nested-branch={nested || undefined}
+									id={`${listboxId}-option-${index}`}
+									onMouseEnter={() => setActiveIndex(index)}
+									role="option"
+									className={cx(
+										"flex items-center gap-1 rounded-md transition-colors",
+										nested && "ml-5",
+										isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)",
+									)}
+								>
 									<button
-										aria-selected={isCurrent}
-										className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
-											isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
-										}`}
-										data-option-index={index}
-										data-nested-branch={nested || undefined}
+										className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left"
 										disabled={switching !== null}
-										id={`${listboxId}-option-${index}`}
+										onMouseDown={event => event.preventDefault()}
 										onClick={() => void select(session)}
-										onMouseEnter={() => setActiveIndex(index)}
-										role="option"
+										tabIndex={-1}
 										type="button"
 									>
 										{nested ? (
@@ -420,18 +439,18 @@ export function SessionPickerDialog() {
 									{foldedCount > 0 && (
 										<button
 											type="button"
+											tabIndex={-1}
 											data-expand-family={session.path}
 											aria-expanded={isExpanded}
-											title={
-												isExpanded
-													? t("sessionFork.collapseHistory", { count: foldedCount })
-													: t("sessionFork.expandHistory", { count: foldedCount })
-											}
+											aria-label={expandLabel}
+											title={expandLabel}
+											onMouseDown={event => event.preventDefault()}
 											onClick={event => {
 												event.stopPropagation();
 												toggleFamily(session.path);
+												inputRef.current?.focus();
 											}}
-											className="omp-pressable flex shrink-0 items-center gap-0.5 rounded-md border border-(--omp-border-muted) px-1.5 py-1 text-omp-xxs font-medium tabular-nums text-(--omp-muted) hover:border-(--omp-border-accent) hover:text-(--omp-text)"
+											className="omp-pressable mr-1.5 flex shrink-0 items-center gap-0.5 rounded-md border border-(--omp-border-muted) px-1.5 py-1 text-omp-xxs font-medium tabular-nums text-(--omp-muted) hover:border-(--omp-border-accent) hover:text-(--omp-text)"
 										>
 											{isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
 											<GitBranch size={10} />

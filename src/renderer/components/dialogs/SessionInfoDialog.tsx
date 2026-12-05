@@ -9,19 +9,25 @@ import { useTabRpc } from "../../lib/tab-rpc";
  */
 
 import { Copy, FolderOpen, Gauge, Pin, PinOff, RotateCcw, Sliders } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import type { RpcSamplingState, RpcSessionOAuthAccountsResult, SessionStats } from "../../../shared/rpc-types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+	RpcSamplingState,
+	RpcSessionOAuthAccountsResult,
+	RpcSessionState,
+	SessionStats,
+} from "../../../shared/rpc-types";
 import { contextUsageView } from "../../lib/context-usage";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { promptCacheRows } from "../../lib/prompt-cache";
 import { accessLocalDirectory } from "../../lib/session-directory";
-import { useModelStore } from "../../stores/model";
-import { useSessionStore } from "../../stores/session";
+import { type ModelStore, useModelStore } from "../../stores/model";
+import { type SessionStore, useSessionStore } from "../../stores/session";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { AsyncSection, Badge, Button, Input, Modal, ProgressBar } from "../common";
+import { AsyncSection, Badge, Button, Modal, ProgressBar } from "../common";
 
 interface Row {
 	label: string;
@@ -61,8 +67,10 @@ function formatCredit(value: number): string {
 
 export function SessionInfoDialog() {
 	const tabRpc = useTabRpc();
+	const tabId = useRuntimeTabId();
 	const t = useT();
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const sessionId = useSessionStore(state => state.sessionId);
 	const isStreaming = useSessionStore(state => state.isStreaming);
 	const cacheWarming = useSessionStore(state => state.cacheWarming);
 	const sampling = useSessionStore(state => state.sampling);
@@ -84,16 +92,38 @@ export function SessionInfoDialog() {
 		topK: "",
 	});
 	const [samplingBusy, setSamplingBusy] = useState<"temperature" | "topP" | "topK" | null>(null);
+	const reloadGenRef = useRef(0);
+	const prevSamplingRef = useRef<RpcSamplingState | null | undefined>(undefined);
 
 	useEffect(() => {
-		setSamplingDraft({
+		if (!open) return;
+		const nextDraft = {
 			temperature: sampling?.temperature !== undefined ? String(sampling.temperature) : "",
 			topP: sampling?.topP !== undefined ? String(sampling.topP) : "",
 			topK: sampling?.topK !== undefined ? String(sampling.topK) : "",
+		};
+		const prev = prevSamplingRef.current;
+		prevSamplingRef.current = sampling;
+		setSamplingDraft(current => {
+			// On first sync after open, populate all three fields; thereafter only
+			// overwrite fields whose underlying effective value actually changed so
+			// unsaved edits in sibling inputs aren't wiped.
+			if (!prev) return nextDraft;
+			return {
+				temperature: sampling?.temperature !== prev.temperature ? nextDraft.temperature : current.temperature,
+				topP: sampling?.topP !== prev.topP ? nextDraft.topP : current.topP,
+				topK: sampling?.topK !== prev.topK ? nextDraft.topK : current.topK,
+			};
 		});
-	}, [sampling?.temperature, sampling?.topP, sampling?.topK]);
+	}, [open, sampling]);
+
+	useEffect(() => {
+		if (!open) prevSamplingRef.current = undefined;
+	}, [open]);
 
 	const reload = useCallback(async () => {
+		const gen = ++reloadGenRef.current;
+		const originTabId = tabId;
 		if (!sidecarReady) {
 			setStats(null);
 			setOauthAccounts(null);
@@ -103,24 +133,35 @@ export function SessionInfoDialog() {
 		setLoading(true);
 		setError(null);
 		try {
-			const [response, accountsResponse] = await Promise.all([
+			const [response, accountsResponse, stateResponse] = await Promise.all([
 				tabRpc.getSessionStats(),
 				tabRpc.getSessionOAuthAccounts().catch(() => null),
+				tabRpc.getState().catch(() => null),
 			]);
+			if (reloadGenRef.current !== gen) return;
 			if (response.success) setStats(response.data as SessionStats);
 			else setError(describeError(response.error));
 			if (accountsResponse?.success) {
 				setOauthAccounts((accountsResponse.data as RpcSessionOAuthAccountsResult | null) ?? null);
 			}
+			if (stateResponse?.success && stateResponse.data) {
+				const liveState = stateResponse.data as RpcSessionState;
+				const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
+				if (originSession && liveState.sampling !== undefined) {
+					originSession.setState({ sampling: liveState.sampling });
+				}
+			}
 		} catch (cause) {
-			setError(describeError(cause));
+			if (reloadGenRef.current === gen) setError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (reloadGenRef.current === gen) setLoading(false);
 		}
-	}, [sidecarReady, t, tabRpc]);
+	}, [sidecarReady, t, tabId, tabRpc]);
 
 	const toggleSlowMode = async () => {
 		if (slowBusy || !slowModeSupported) return;
+		const originTabId = tabId;
+		const originSessionId = sessionId;
 		setSlowBusy(true);
 		try {
 			const next = !slowModeEnabled;
@@ -130,7 +171,11 @@ export function SessionInfoDialog() {
 				return;
 			}
 			const enabled = (res.data as { enabled?: boolean } | undefined)?.enabled ?? next;
-			useModelStore.setState({ slowModeEnabled: enabled });
+			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
+			const originModel = sessionRuntimeStore<ModelStore>(originTabId, "model");
+			if (originModel && (!originSession || originSession.getState().sessionId === originSessionId)) {
+				originModel.setState({ slowModeEnabled: enabled });
+			}
 		} catch (cause) {
 			toast({ variant: "error", title: t("cmd.slow"), message: describeError(cause) });
 		} finally {
@@ -140,6 +185,7 @@ export function SessionInfoDialog() {
 
 	const updateAccountPin = async (credentialId: number | null) => {
 		if (pinBusy || isStreaming) return;
+		const gen = reloadGenRef.current;
 		setPinBusy(true);
 		try {
 			const res = await tabRpc.setSessionOAuthAccount(credentialId);
@@ -147,13 +193,19 @@ export function SessionInfoDialog() {
 				toast({ variant: "error", title: t("sessionInfo.accountPin"), message: describeError(res.error) });
 				return;
 			}
+			const changed = (res.data as { changed?: boolean } | undefined)?.changed;
 			const refreshed = await tabRpc.getSessionOAuthAccounts().catch(() => null);
-			if (refreshed?.success) {
+			if (reloadGenRef.current === gen && refreshed?.success) {
 				setOauthAccounts((refreshed.data as RpcSessionOAuthAccountsResult | null) ?? null);
 			}
 			toast({
-				variant: "success",
-				message: credentialId === null ? t("sessionInfo.accountUnpinned") : t("sessionInfo.accountPinned"),
+				variant: changed === false ? "info" : "success",
+				message:
+					credentialId === null
+						? changed === false
+							? t("sessionInfo.accountNotPinned")
+							: t("sessionInfo.accountUnpinned")
+						: t("sessionInfo.accountPinned"),
 			});
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionInfo.accountPin"), message: describeError(cause) });
@@ -177,6 +229,8 @@ export function SessionInfoDialog() {
 			}
 			parsed = num;
 		}
+		const originTabId = tabId;
+		const originSessionId = sessionId;
 		setSamplingBusy(parameter);
 		try {
 			const res = await tabRpc.setSamplingOverride(parameter, parsed);
@@ -185,7 +239,15 @@ export function SessionInfoDialog() {
 				return;
 			}
 			const nextState = res.data as RpcSamplingState | undefined;
-			if (nextState) useSessionStore.setState({ sampling: nextState });
+			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
+			if (nextState && originSession && originSession.getState().sessionId === originSessionId) {
+				originSession.setState({ sampling: nextState });
+				const nextValue = nextState[parameter];
+				setSamplingDraft(prev => ({
+					...prev,
+					[parameter]: nextValue !== undefined ? String(nextValue) : "",
+				}));
+			}
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionInfo.sampling.title"), message: describeError(cause) });
 		} finally {
@@ -346,7 +408,7 @@ export function SessionInfoDialog() {
 															const raw = event.target.value;
 															void updateAccountPin(raw === "" ? null : Number(raw));
 														}}
-														className="rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) px-2 py-1 text-omp-xs text-(--omp-text)"
+														className="h-7 max-w-[220px] truncate rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
 													>
 														<option value="">{t("sessionInfo.accountAutoOption")}</option>
 														{oauthAccounts.accounts.map(account => (
@@ -417,7 +479,7 @@ export function SessionInfoDialog() {
 											</span>
 											{overridden && <Badge variant="info">{t("sessionInfo.sampling.overridden")}</Badge>}
 											<div className="ml-auto flex items-center gap-1.5">
-												<Input
+												<input
 													type="number"
 													step={param.step}
 													min={param.min}
@@ -425,7 +487,8 @@ export function SessionInfoDialog() {
 													value={samplingDraft[param.key]}
 													placeholder={param.placeholder}
 													aria-label={param.label}
-													className="w-24 font-mono text-omp-xs"
+													disabled={!sidecarReady || samplingBusy !== null}
+													className="h-7 w-24 rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
 													onChange={e =>
 														setSamplingDraft(prev => ({ ...prev, [param.key]: e.target.value }))
 													}

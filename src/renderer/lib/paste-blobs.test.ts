@@ -15,6 +15,7 @@ import {
 	pasteMarkerText,
 	referencedPasteIds,
 	removePasteMarker,
+	replaceInPasteBlobs,
 	shouldOfferPasteMenu,
 	storePaste,
 	wrapPasteInAttachmentBlock,
@@ -100,6 +101,22 @@ describe("expansion", () => {
 
 		expect(expandPasteMarkers(activeMarker)).toBe(activeMarker);
 		expect(expandPasteMarkers(backgroundMarker)).toBe(background.content);
+	});
+
+	it("redacts secrets inside collapsed paste blobs and updates marker metadata", () => {
+		const pem = [
+			"-----BEGIN PRIVATE KEY-----",
+			...Array.from({ length: 14 }, (_, i) => `LINE${String(i).padStart(2, "0")}AAAAAAAAAAAAAAAA`),
+			"-----END PRIVATE KEY-----",
+		].join("\n");
+		const blob = storePaste(`prefix\n${pem}\nsuffix`);
+		const draft = `check this: ${pasteMarkerText(blob.id, blob.content)}`;
+
+		const redactedDraft = replaceInPasteBlobs(draft, pem, "@s:private-key");
+		const expanded = expandPasteMarkers(redactedDraft);
+
+		expect(expanded).toBe("check this: prefix\n@s:private-key\nsuffix");
+		expect(expanded).not.toContain("BEGIN PRIVATE KEY");
 	});
 });
 

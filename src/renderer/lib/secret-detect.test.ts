@@ -25,12 +25,16 @@ describe("secret-detect", () => {
 		expect(detectPastedSecretCandidates("API_KEY=your-api-key")).toEqual([]);
 		expect(detectPastedSecretCandidates("API_KEY=$MY_KEY")).toEqual([]);
 		expect(detectPastedSecretCandidates("API_KEY=$$SEC1$$")).toEqual([]);
+		expect(detectPastedSecretCandidates("API_KEY=@s:my-long-secret")).toEqual([]);
+		expect(detectPastedSecretCandidates("postgres://u:@s:db-password@host/db")).toEqual([]);
 		expect(detectPastedSecretCandidates("Normal prose without secrets")).toEqual([]);
 	});
 
 	it("normalizes names and masks previews safely", () => {
 		expect(normalizeSecretName("  Stripe_API Key!! ")).toBe("stripe_api-key");
 		expect(maskSecretPreview("sk-ant-1234567890")).toBe("sk-a••••7890");
+		expect(maskSecretPreview("123456789012")).toBe("12••••12");
+		expect(maskSecretPreview("123456789")).toBe("••••••••");
 		expect(maskSecretPreview("short")).toBe("••••••••");
 	});
 });

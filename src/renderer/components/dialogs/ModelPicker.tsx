@@ -92,6 +92,16 @@ export function ModelPicker() {
 	const close = useUiStore(state => state.closeModelPicker);
 	const availableModels = useModelStore(state => state.availableModels);
 	const current = useModelStore(state => state.model);
+	const fastModeEnabled = useModelStore(state => state.fastModeEnabled);
+	const fastModeUltrafast = useModelStore(state => state.fastModeUltrafast);
+	const slowModeEnabled = useModelStore(state => state.slowModeEnabled);
+	const currentSpeedTier: ModelPickerSpeed = fastModeEnabled
+		? fastModeUltrafast
+			? "ultrafast"
+			: "fast"
+		: slowModeEnabled
+			? "slow"
+			: "standard";
 	const refreshAvailableModels = useModelStore(state => state.refreshAvailableModels);
 	const openProviders = useUiStore(state => state.openProviders);
 	const openModelRoles = useUiStore(state => state.openModelRoles);
@@ -137,7 +147,7 @@ export function ModelPicker() {
 		const place = () => {
 			const rect = anchor?.getBoundingClientRect();
 			const workspace = fallback?.getBoundingClientRect();
-			const width = Math.min(420, Math.max(0, window.innerWidth - 24));
+			const width = Math.min(480, Math.max(0, window.innerWidth - 24));
 			const left = Math.max(12, Math.min(rect?.left ?? (workspace?.left ?? 0) + 16, window.innerWidth - width - 12));
 			const above = (composer?.getBoundingClientRect().top ?? rect?.top ?? window.innerHeight - 60) - 8;
 			const below = (rect?.bottom ?? 0) + 8;
@@ -269,8 +279,7 @@ export function ModelPicker() {
 		const q = parsedQuery.filter.toLowerCase();
 		const wantedSpeed = parsedQuery.speed;
 		const filtered = availableModels.filter(model => {
-			if (wantedSpeed === "fast" && model.serviceTiers?.length && !model.serviceTiers.includes("priority"))
-				return false;
+			if (wantedSpeed === "fast" && !model.serviceTiers?.includes("priority")) return false;
 			if (wantedSpeed === "ultrafast" && !model.serviceTiers?.includes("ultrafast")) return false;
 			if (wantedSpeed === "slow" && !model.serviceTiers?.includes("flex")) return false;
 			return (
@@ -363,11 +372,28 @@ export function ModelPicker() {
 				return;
 			}
 			if (desiredSpeed === "slow") {
-				await tabRpc.setSlowMode(true).catch(() => {});
+				const fastRes = await tabRpc.setFastMode(false);
+				if (!fastRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: fastRes.error });
+				}
+				const slowRes = await tabRpc.setSlowMode(true);
+				if (!slowRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: slowRes.error });
+				}
+			} else if (desiredSpeed === "standard") {
+				const fastRes = await tabRpc.setFastMode(false);
+				if (!fastRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: fastRes.error });
+				}
+				const slowRes = await tabRpc.setSlowMode(false);
+				if (!slowRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: slowRes.error });
+				}
 			} else if (desiredSpeed) {
-				await tabRpc
-					.setFastMode(desiredSpeed !== "standard", desiredSpeed === "ultrafast" ? true : undefined)
-					.catch(() => {});
+				const fastRes = await tabRpc.setFastMode(true, desiredSpeed === "ultrafast" ? true : undefined);
+				if (!fastRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: fastRes.error });
+				}
 			}
 			// The response carries the sidecar's live model. Applying it here covers
 			// the switch that emits no model_changed at all — re-picking the current
@@ -432,8 +458,11 @@ export function ModelPicker() {
 				<div className="flex items-center gap-2.5 border-b border-(--omp-border-muted) px-3.5 py-2.5">
 					<Search className="shrink-0 text-(--omp-dim)" size={14} />
 					<input
-						aria-activedescendant={flatOptions.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+						aria-activedescendant={
+							showOptions && flatOptions.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined
+						}
 						aria-controls={listboxId}
+						aria-expanded={showOptions}
 						aria-label={t("modelPicker.searchLabel")}
 						className="min-w-0 flex-1 bg-transparent text-omp-md text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none"
 						onChange={event => {
@@ -443,11 +472,12 @@ export function ModelPicker() {
 						onKeyDown={onKeyDown}
 						placeholder={t("modelPicker.placeholder")}
 						ref={inputRef}
+						role="combobox"
 						value={query}
 					/>
 					{parsedQuery.speed && (
 						<Badge variant="info" className="shrink-0 font-mono text-omp-xxs">
-							<Zap size={10} className="mr-0.5 inline" />
+							{(parsedQuery.speed === "fast" || parsedQuery.speed === "ultrafast") && <Zap size={10} />}
 							{t(`modelPicker.speedTier.${parsedQuery.speed}`)}
 						</Badge>
 					)}
@@ -495,7 +525,12 @@ export function ModelPicker() {
 											aria-controls={expanded ? groupId : undefined}
 											aria-expanded={expanded}
 											className="omp-pressable flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-(--omp-bg-tertiary)"
-											onClick={() => toggleProvider(provider)}
+											onMouseDown={event => event.preventDefault()}
+											onClick={() => {
+												toggleProvider(provider);
+												inputRef.current?.focus();
+											}}
+											tabIndex={-1}
 											type="button"
 										>
 											<ChevronRight
@@ -553,20 +588,22 @@ export function ModelPicker() {
 												return (
 													<div
 														key={key}
-														className={`flex items-center gap-1 rounded-md transition-colors ${
+														aria-selected={isCurrent}
+														data-option-index={optionIndex}
+														id={`${listboxId}-option-${optionIndex}`}
+														onMouseEnter={() => setActiveIndex(optionIndex)}
+														role="option"
+														className={`flex flex-col rounded-md transition-colors ${
 															isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
 														}`}
 													>
 														<button
-															aria-selected={isCurrent}
-															className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left"
-															data-option-index={optionIndex}
+															className="flex min-w-0 w-full items-center gap-2 px-2.5 py-1.5 text-left"
 															disabled={switching !== null || !sidecarReady}
 															title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
-															id={`${listboxId}-option-${optionIndex}`}
+															onMouseDown={event => event.preventDefault()}
 															onClick={() => void select(provider, model.id)}
-															onMouseEnter={() => setActiveIndex(optionIndex)}
-															role="option"
+															tabIndex={-1}
 															type="button"
 														>
 															<div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -578,20 +615,23 @@ export function ModelPicker() {
 																	</span>
 																	{model.isRecommended && (
 																		<Badge
-																			className="px-1.5 text-omp-xxs leading-3"
+																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
 																			variant="success"
 																		>
 																			{t("modelPicker.badge.recommended")}
 																		</Badge>
 																	)}
 																	{model.isNew && (
-																		<Badge className="px-1.5 text-omp-xxs leading-3" variant="info">
+																		<Badge
+																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
+																			variant="info"
+																		>
 																			{t("modelPicker.badge.new")}
 																		</Badge>
 																	)}
 																	{model.isBeta && (
 																		<Badge
-																			className="px-1.5 text-omp-xxs leading-3"
+																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
 																			variant="warning"
 																		>
 																			{t("modelPicker.badge.beta")}
@@ -647,31 +687,40 @@ export function ModelPicker() {
 															{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
 														</button>
 														{speedTiers.length > 0 && (
-															<div
-																className="mr-1.5 flex shrink-0 items-center gap-0.5"
-																onMouseEnter={() => setActiveIndex(optionIndex)}
-															>
-																{speedTiers.map(tier => (
-																	<button
-																		key={tier}
-																		type="button"
-																		data-speed-pill={tier}
-																		disabled={switching !== null || !sidecarReady}
-																		onClick={() => void select(provider, model.id, tier)}
-																		title={t("modelPicker.pickWithSpeed", {
-																			model: model.name || model.id,
-																			speed: t(`modelPicker.speedTier.${tier}`),
-																		})}
-																		className={cx(
-																			"omp-pressable rounded border px-1 py-0.5 text-omp-xxs font-medium transition-colors",
-																			parsedQuery.speed === tier
-																				? "border-(--omp-border-accent) text-(--omp-accent)"
-																				: "border-(--omp-border-muted) text-(--omp-dim) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
-																		)}
-																	>
-																		{t(`modelPicker.speedTier.${tier}`)}
-																	</button>
-																))}
+															<div className="flex flex-wrap items-center gap-1 px-2.5 pb-1.5 pt-0">
+																{speedTiers.map(tier => {
+																	const pillActive =
+																		parsedQuery.speed === tier ||
+																		(parsedQuery.speed === null &&
+																			isCurrent &&
+																			currentSpeedTier === tier);
+																	return (
+																		<button
+																			key={tier}
+																			type="button"
+																			tabIndex={-1}
+																			data-speed-pill={tier}
+																			disabled={switching !== null || !sidecarReady}
+																			onMouseDown={event => event.preventDefault()}
+																			onClick={event => {
+																				event.stopPropagation();
+																				void select(provider, model.id, tier);
+																			}}
+																			title={t("modelPicker.pickWithSpeed", {
+																				model: model.name || model.id,
+																				speed: t(`modelPicker.speedTier.${tier}`),
+																			})}
+																			className={cx(
+																				"omp-pressable rounded border px-1.5 py-0.25 text-omp-xxs font-medium transition-colors",
+																				pillActive
+																					? "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-accent)"
+																					: "border-(--omp-border-muted) text-(--omp-dim) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+																			)}
+																		>
+																			{t(`modelPicker.speedTier.${tier}`)}
+																		</button>
+																	);
+																})}
 															</div>
 														)}
 													</div>

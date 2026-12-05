@@ -51,6 +51,7 @@ beforeEach(() => {
 	ompWindow.omp = { rpc: { getUsage } };
 	useModelStore.setState({ providers: [{ id: "anthropic", name: "Anthropic (Claude Pro/Max)" } as ProviderInfo] });
 	useQuotaStore.setState({ reports: null, fetchedAt: 0 });
+	useSettingsStore.setState({ displaySettingsHydrated: true });
 });
 
 afterEach(async () => {
@@ -97,5 +98,21 @@ describe("useQuotaPolling", () => {
 		await act(async () => useSettingsStore.setState({ usageRefreshInterval: "30s" }));
 		await settle();
 		expect(getUsage).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits for display settings hydration before polling so 'off' never fetches on startup", async () => {
+		useSettingsStore.setState({ displaySettingsHydrated: false, usageRefreshInterval: "5m" });
+		useSessionStore.setState({ status: "ready" });
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host as unknown as Element);
+		await act(async () => root?.render(<Poller />));
+		await settle();
+		expect(getUsage).not.toHaveBeenCalled();
+
+		// Settings hydrate as "off" — still zero network calls.
+		await act(async () => useSettingsStore.setState({ displaySettingsHydrated: true, usageRefreshInterval: "off" }));
+		await settle();
+		expect(getUsage).not.toHaveBeenCalled();
 	});
 });

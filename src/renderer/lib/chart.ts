@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { hexColor } from "./color";
 import { formatCost } from "./format";
 import { getFormattingLocale } from "./i18n";
@@ -105,9 +106,27 @@ const CHART_COLOR_FALLBACKS = [
 	"#64748b",
 ];
 
-const resolvedChartColors = CHART_COLOR_TOKENS.map((token, index) => css(token, CHART_COLOR_FALLBACKS[index]));
+export function getChartColors(): string[] {
+	const resolved = CHART_COLOR_TOKENS.map((token, index) => css(token, CHART_COLOR_FALLBACKS[index]));
+	return resolved.filter((color, index) => resolved.indexOf(color) === index);
+}
 
-export const CHART_COLORS = resolvedChartColors.filter((color, index) => resolvedChartColors.indexOf(color) === index);
+export const CHART_COLORS = getChartColors();
+
+/** Increment whenever the root theme (`data-theme` or inline CSS vars) changes so Chart.js canvases re-theme live. */
+export function useThemeRevision(): number {
+	const [rev, setRev] = useState(0);
+	useEffect(() => {
+		if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+		const observer = new MutationObserver(() => setRev(r => r + 1));
+		observer.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ["data-theme", "style", "class"],
+		});
+		return () => observer.disconnect();
+	}, []);
+	return rev;
+}
 
 export function chartTheme() {
 	const fb = chartFallbacks();

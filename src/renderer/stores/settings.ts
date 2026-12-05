@@ -56,6 +56,8 @@ export interface SettingsStore {
 	usageRefreshInterval: UsageRefreshInterval;
 	/** Agent `secrets.enabled` setting: `auto`, `on`, or `off` secret obfuscation mode. */
 	secretsMode: SecretsMode;
+	/** True once `syncDisplaySettings()` has completed at least once for this runtime. */
+	displaySettingsHydrated: boolean;
 	setFromState: (state: RpcSessionState) => void;
 	setApprovalMode: (mode: ApprovalMode, scope?: "runtime" | "global") => Promise<void>;
 	/** Clear any per-session (`runtime`) override on `tools.approvalMode` and fall back to the global/project default. */
@@ -107,6 +109,7 @@ const initialState = {
 	usageRefreshInterval: "5m" as UsageRefreshInterval,
 	// Schema default (secrets.enabled): auto.
 	secretsMode: "auto" as SecretsMode,
+	displaySettingsHydrated: false,
 };
 
 function hasRuntimeLayer(provenance: SettingProvenance | undefined): boolean {
@@ -256,10 +259,14 @@ async function syncDisplaySettings(
 			} else if (typeof secretsEnabled === "boolean") {
 				partial.secretsMode = secretsEnabled ? "on" : "off";
 			}
-			if (Object.keys(partial).length > 0) set(partial);
+			if (Object.keys(partial).length > 0) set({ ...partial, displaySettingsHydrated: true });
+			else set({ displaySettingsHydrated: true });
+		} else {
+			set({ displaySettingsHydrated: true });
 		}
 	} catch {
-		// Settings unreadable - keep the current values.
+		// Settings unreadable - keep the current values, but unblock polling.
+		if (isCurrent()) set({ displaySettingsHydrated: true });
 	}
 }
 
