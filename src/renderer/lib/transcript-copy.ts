@@ -30,10 +30,23 @@ function truncate(text: string, limit: number): string {
 	return `${text.slice(0, limit)}… [truncated ${text.length - limit} chars]`;
 }
 
-/** One-line JSON summary of tool arguments (compact, single-line, capped). */
-function summarizeArgs(args: Record<string, unknown>): string {
+/** One-line JSON summary of tool arguments (compact, single-line, capped, masking terminal secrets). */
+function summarizeArgs(toolName: string, args: Record<string, unknown>): string {
+	let safe = args;
+	if (toolName === "terminal") {
+		const hasPassword = typeof args.password === "string" && args.password.length > 0;
+		const hasSecretText =
+			args.action === "send" && args.secret === true && typeof args.text === "string" && args.text.length > 0;
+		if (hasPassword || hasSecretText) {
+			safe = {
+				...args,
+				...(hasPassword ? { password: "••••••" } : {}),
+				...(hasSecretText ? { text: "••••••" } : {}),
+			};
+		}
+	}
 	try {
-		return truncate(JSON.stringify(args), TOOL_ARGS_CHAR_LIMIT);
+		return truncate(JSON.stringify(safe), TOOL_ARGS_CHAR_LIMIT);
 	} catch {
 		return "[unserializable arguments]";
 	}
@@ -72,7 +85,7 @@ function formatContentBlock(block: MessageContent, lines: string[]): void {
 			return;
 		}
 		case "toolCall":
-			lines.push(`- **Tool call:** \`${block.name}\` — ${summarizeArgs(block.arguments)}`, "");
+			lines.push(`- **Tool call:** \`${block.name}\` — ${summarizeArgs(block.name, block.arguments)}`, "");
 			return;
 		case "image":
 			lines.push("- [image]", "");

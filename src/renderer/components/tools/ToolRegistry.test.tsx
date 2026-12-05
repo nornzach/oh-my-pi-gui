@@ -193,6 +193,95 @@ describe("tool registry coverage", () => {
 		expect(getToolSummary("terminal", args, savedResult)).toContain("enter · Build shell");
 	});
 
+	it("masks terminal password and secret send text in expanded tool cards", async () => {
+		useUiStore.setState({ toolsExpandAll: { expanded: true, seq: 1 } });
+		useToolsStore.getState().applyEvents([
+			{
+				type: "tool_execution_start",
+				toolCallId: "term-open-secret",
+				toolName: "terminal",
+				args: { action: "open", host: "zach@web-1", password: "my-ssh-password" },
+			},
+			{
+				type: "tool_execution_end",
+				toolCallId: "term-open-secret",
+				toolName: "terminal",
+				result: { content: [{ type: "text", text: "Opened" }], details: { action: "open", secretInput: true } },
+				isError: false,
+			},
+			{
+				type: "tool_execution_start",
+				toolCallId: "term-send-secret",
+				toolName: "terminal",
+				args: { action: "send", id: "term-1", text: "my-sudo-password", key: "enter" },
+			},
+			{
+				type: "tool_execution_end",
+				toolCallId: "term-send-secret",
+				toolName: "terminal",
+				result: { content: [{ type: "text", text: "ok" }], details: { action: "send", secretInput: true } },
+				isError: false,
+			},
+		]);
+		await mountCard("term-open-secret", "terminal", {
+			action: "open",
+			host: "zach@web-1",
+			password: "my-ssh-password",
+		});
+		await mountCard("term-send-secret", "terminal", {
+			action: "send",
+			id: "term-1",
+			text: "my-sudo-password",
+			key: "enter",
+		});
+		const rendered = bodyText();
+		expect(rendered).toContain("••••••");
+		expect(rendered).not.toContain("my-ssh-password");
+		expect(rendered).not.toContain("my-sudo-password");
+	});
+
+	it("never leaks terminal secrets in streaming headers, aborted fallbacks, or partial summaries", async () => {
+		expect(getToolSummary("terminal", { text: "leaked-pw" })).toBe("");
+		useUiStore.setState({ toolsExpandAll: { expanded: true, seq: 2 } });
+		useToolsStore.getState().applyEvents([
+			{
+				type: "tool_execution_start",
+				toolCallId: "term-aborted",
+				toolName: "terminal",
+				args: { action: "open", host: "web-1", password: "aborted-secret" },
+			},
+			{
+				type: "agent_end",
+				messages: [],
+			},
+		]);
+		useToolsStore.setState(state => {
+			const next = new Map(state.activeTools);
+			next.set("term-streaming", {
+				toolName: "terminal",
+				args: {},
+				streamingArgs: '{"action":"open","host":"web-1","password":"streaming-secret"}',
+				status: "pending",
+				partialResult: null,
+				result: null,
+				isError: false,
+				startTime: Date.now(),
+				endTime: null,
+			});
+			return { activeTools: next };
+		});
+		await mountCard("term-streaming", "terminal", {});
+		await mountCard("term-aborted", "terminal", {
+			action: "open",
+			host: "web-1",
+			password: "aborted-secret",
+		});
+		const rendered = bodyText();
+		expect(rendered).not.toContain("streaming-secret");
+		expect(rendered).not.toContain("aborted-secret");
+		expect(rendered).toContain("••••••");
+	});
+
 	it("names a live call in its own header", async () => {
 		useToolsStore.getState().applyEvents([
 			{

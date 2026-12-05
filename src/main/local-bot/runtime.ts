@@ -44,8 +44,10 @@ import type {
 } from "../../shared/bot-protocol";
 import {
 	classifyBotActionRisk,
+	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
+	shouldAutoApproveBotAction,
 	sidecarApprovalModeFor,
 } from "../../shared/bot-risk";
 import { prepareRoutineProposal } from "../../shared/bot-routine-proposals";
@@ -1987,13 +1989,8 @@ export class LocalBotRuntime {
 						}
 					}
 				} else if (event.type === "tool_execution_start") {
-					const step = this.#store.createToolStep(
-						bot.id,
-						queued.run.id,
-						event.toolName,
-						event.args,
-						queued.groupId,
-					);
+					const safeArgs = redactSensitiveToolArgs(event.toolName, event.args);
+					const step = this.#store.createToolStep(bot.id, queued.run.id, event.toolName, safeArgs, queued.groupId);
 					toolIds.set(event.toolCallId, step.id);
 					this.#emit({
 						type: "tool.started",
@@ -2001,16 +1998,10 @@ export class LocalBotRuntime {
 						runId: queued.run.id,
 						toolId: step.id,
 						toolName: event.toolName,
-						args: event.args,
+						args: safeArgs,
 						groupId: queued.groupId,
 					});
-					this.#recordAudit(
-						bot.id,
-						event.toolName,
-						"info",
-						JSON.stringify(event.args).slice(0, 400),
-						queued.run.id,
-					);
+					this.#recordAudit(bot.id, event.toolName, "info", JSON.stringify(safeArgs).slice(0, 400), queued.run.id);
 				} else if (event.type === "tool_execution_end") {
 					const stepId = toolIds.get(event.toolCallId) ?? event.toolCallId;
 					const preview = formatToolPreview(event.result);
@@ -2075,8 +2066,12 @@ export class LocalBotRuntime {
 				workDir: this.#botWorkDir(latestBot),
 			});
 			if (
-				(effectivePolicy === "full-auto" && !isConfirmApproval) ||
-				(effectivePolicy === "smart-auto" && risk.level === "low")
+				shouldAutoApproveBotAction({
+					effectivePolicy,
+					isConfirmApproval,
+					risk,
+					computerTakeover: latestBot.computerTakeover,
+				})
 			) {
 				this.#recordAudit(
 					bot.id,

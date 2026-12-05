@@ -7,7 +7,7 @@ import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
 import { Collapse, CollapseButton } from "../common/Collapse";
 import { GenericRenderer } from "./GenericRenderer";
-import { getToolRenderer, getToolSummary } from "./index";
+import { getToolRenderer, getToolSummary, maskStreamingToolArgs, maskTerminalArgs } from "./index";
 
 export interface ToolRendererProps {
 	args: Record<string, unknown>;
@@ -65,7 +65,7 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 	// message_end.
 	const streamingSummary =
 		entry?.status === "pending" && typeof entry.streamingArgs === "string"
-			? entry.streamingArgs.slice(0, 160)
+			? maskStreamingToolArgs(toolName, entry.streamingArgs)
 			: undefined;
 	const Renderer = getToolRenderer(toolName);
 	const summary = getToolSummary(toolName, entry?.args ?? args, entry?.result, entry?.intent ?? intent);
@@ -175,7 +175,11 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 					{/* A specialized renderer would claim "no matches" for a call that never
 					 * returned, so an output-less abort shows only what was asked for. */}
 					{isAborted && entry?.result == null && entry?.partialResult == null ? (
-						<GenericRenderer args={args} result={null} interrupted />
+						<GenericRenderer
+							args={toolName === "terminal" ? maskTerminalArgs(args) : args}
+							result={null}
+							interrupted
+						/>
 					) : (
 						<Renderer
 							args={args}

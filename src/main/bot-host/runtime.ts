@@ -9,8 +9,19 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import type { BotAttachment, BotViewCard, BotWorkspaceSettings } from "../../shared/bot-protocol";
-import { classifyBotActionRisk, resolveEffectiveApprovalMode, shouldAutoApplyRoutine } from "../../shared/bot-risk";
-import type { ExtensionUIRequest, HostToolDefinition, ImageContent } from "../../shared/rpc-types";
+import {
+	classifyBotActionRisk,
+	redactSensitiveToolArgs,
+	resolveEffectiveApprovalMode,
+	shouldAutoApplyRoutine,
+	shouldAutoApproveBotAction,
+} from "../../shared/bot-risk";
+import {
+	BLOCKING_UI_METHODS,
+	type ExtensionUIRequest,
+	type HostToolDefinition,
+	type ImageContent,
+} from "../../shared/rpc-types";
 import { nextFireAfter } from "../../shared/schedule";
 import { ComputerToolExecutor, computerHostToolDefinitions } from "./computer-tools";
 import type {
@@ -1723,7 +1734,7 @@ export class BotRuntime {
 			return;
 		}
 		if (frame.type === "tool_execution_start" && typeof frame.toolName === "string") {
-			const args = isRecord(frame.args) ? frame.args : {};
+			const args = redactSensitiveToolArgs(frame.toolName, isRecord(frame.args) ? frame.args : {});
 			const step = this.#store.createToolStep(bot.id, active.runId, frame.toolName, args, active.groupId);
 			if (typeof frame.toolCallId === "string") this.#toolStepIds.set(frame.toolCallId, step.id);
 			this.#events.emit({
@@ -2234,7 +2245,9 @@ export class BotRuntime {
 		const isSelectApproval = isApprovalRequest(request);
 		const isConfirmApproval = !isSelectApproval && isComputerTakeoverConfirm(request);
 		if (!isSelectApproval && !isConfirmApproval) {
-			session.send({ type: "extension_ui_response", id: request.id, cancelled: true });
+			if (BLOCKING_UI_METHODS[request.method]) {
+				session.send({ type: "extension_ui_response", id: request.id, cancelled: true });
+			}
 			return;
 		}
 		let title: string;
@@ -2271,8 +2284,12 @@ export class BotRuntime {
 			workDir: bot?.workDir || "/data/workspace",
 		});
 		if (
-			(effectivePolicy === "full-auto" && !isConfirmApproval) ||
-			(effectivePolicy === "smart-auto" && risk.level === "low")
+			shouldAutoApproveBotAction({
+				effectivePolicy,
+				isConfirmApproval,
+				risk,
+				computerTakeover: bot?.computerTakeover,
+			})
 		) {
 			this.#recordAudit(botId, "approval.auto_approved", "allow", `${title}: ${body.slice(0, 140)}`, runId);
 			if (isConfirmApproval) {

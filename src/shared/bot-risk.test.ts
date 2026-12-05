@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
 	classifyBotActionRisk,
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
+	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
+	shouldAutoApproveBotAction,
 	sidecarApprovalModeFor,
 } from "./bot-risk";
 
@@ -34,7 +36,18 @@ describe("bot-risk policy & automatic classifier", () => {
 			{ toolName: "bash", body: "curl -s https://docs.aws.amazon.com/s3/index.html" },
 			{ toolName: "bash", body: "rmdir /tmp/test/s" },
 			{ toolName: "bash", body: "bun test src/foo.test.ts" },
+			{ toolName: "bash", body: "systemctl restart nginx" },
+			{ toolName: "bash", body: "kill -9 1234" },
+			{ toolName: "bash", body: "cat /etc/hosts && cat ~/.ssh/config" },
+			{ toolName: "bash", body: 'git commit -m "graceful shutdown handling"' },
+			{ toolName: "bash", body: "cat .npmrc" },
 			{ toolName: "bash", body: "rm -rf ./tmp-cache", workDir: "/Users/alice/.omp/bots/chief" },
+			{ toolName: "bash", body: "Command: rm -rf ./tmp-cache", workDir: "/Users/alice/.omp/bots/chief" },
+			{
+				toolName: "bash",
+				body: "Reason: Check\nCommand: rm -rf /Users/alice/.omp/bots/chief/build",
+				workDir: "/Users/alice/.omp/bots/chief",
+			},
 			{
 				toolName: "bash",
 				body: "rm -rf /Users/alice/.omp/bots/chief/build",
@@ -88,9 +101,33 @@ describe("bot-risk policy & automatic classifier", () => {
 			level: "high",
 			reasonCode: "remote_code_pipe",
 		});
-		expect(classifyBotActionRisk({ toolName: "bash", body: "kill -9 1234" })).toEqual({
+		expect(classifyBotActionRisk({ toolName: "bash", body: "kill -9 1" })).toEqual({
 			level: "high",
 			reasonCode: "system_control",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "kill -9 1 && echo hi" })).toEqual({
+			level: "high",
+			reasonCode: "system_control",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "kill -KILL -1" })).toEqual({
+			level: "high",
+			reasonCode: "system_control",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "reboot" })).toEqual({
+			level: "high",
+			reasonCode: "system_control",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "cat ~/.kube/config" })).toEqual({
+			level: "high",
+			reasonCode: "sensitive_path",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "cat ~/.ssh/authorized_keys" })).toEqual({
+			level: "high",
+			reasonCode: "sensitive_path",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: "cat ~/.omp/agent/auth.json" })).toEqual({
+			level: "high",
+			reasonCode: "sensitive_path",
 		});
 		expect(classifyBotActionRisk({ title: "Foreground control", body: "Focus Safari?", isConfirm: true })).toEqual({
 			level: "high",
@@ -152,6 +189,65 @@ describe("bot-risk policy & automatic classifier", () => {
 		).toEqual({
 			level: "high",
 			reasonCode: "remote_code_pipe",
+		});
+	});
+
+	it("unifies auto-approval decisions and masks terminal secrets", () => {
+		const fgConfirm = { level: "high" as const, reasonCode: "foreground_control" as const };
+		const low = { level: "low" as const, reasonCode: null };
+		// `ask` NEVER auto-approves, even with foreground takeover enabled.
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "ask",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "foreground",
+			}),
+		).toBe(false);
+		// `full-auto` auto-approves foreground control confirmations too.
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "fallback",
+			}),
+		).toBe(true);
+		// `smart-auto` auto-approves foreground confirm only when foreground/always takeover is configured.
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "fallback",
+			}),
+		).toBe(false);
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "foreground",
+			}),
+		).toBe(true);
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: low,
+			}),
+		).toBe(true);
+
+		expect(redactSensitiveToolArgs("terminal", { action: "open", host: "web-1", password: "secret" })).toEqual({
+			action: "open",
+			host: "web-1",
+			password: "••••••",
+		});
+		expect(redactSensitiveToolArgs("terminal", { action: "send", id: "t-1", text: "secret", secret: true })).toEqual({
+			action: "send",
+			id: "t-1",
+			text: "••••••",
+			secret: true,
 		});
 	});
 });

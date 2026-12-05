@@ -107,6 +107,41 @@ function WriteRendererOrDevice(props: ToolRendererProps) {
 	);
 }
 
+/** Mask password and secret send text in `terminal` tool arguments for all display surfaces. */
+export function maskTerminalArgs(
+	args: Record<string, unknown>,
+	details?: Record<string, unknown>,
+): Record<string, unknown> {
+	const maskText =
+		args.action === "send" &&
+		typeof args.text === "string" &&
+		args.text.length > 0 &&
+		(args.secret === true || details?.secretInput === true);
+	const hasPassword = typeof args.password === "string" && args.password.length > 0;
+	if (!maskText && !hasPassword) return args;
+	const maskedArgs: Record<string, unknown> = { ...args };
+	if (hasPassword) maskedArgs.password = "••••••";
+	if (maskText) maskedArgs.text = "••••••";
+	return maskedArgs;
+}
+
+/** Redact raw partial JSON shown in a tool card header while `terminal` arguments stream in. */
+export function maskStreamingToolArgs(toolName: string, raw: string): string | undefined {
+	if (toolName === "terminal") return undefined;
+	return raw.slice(0, 160);
+}
+
+function TerminalRenderer(props: ToolRendererProps) {
+	const effective = props.isPartial && props.partialResult != null ? props.partialResult : props.result;
+	const details =
+		effective && typeof effective === "object" && "details" in effective
+			? (effective.details as Record<string, unknown> | undefined)
+			: undefined;
+	const maskedArgs = maskTerminalArgs(props.args, details);
+	if (maskedArgs === props.args) return <GenericRenderer {...props} />;
+	return <GenericRenderer {...props} args={maskedArgs} />;
+}
+
 /**
  * Tool name → renderer. Every name the sidecar can emit for a top-level call
  * belongs here or in `GENERIC_TOOL_NAMES` below; `xd://` device names resolve
@@ -121,6 +156,7 @@ const REGISTRY: Record<string, ComponentType<ToolRendererProps>> = {
 	goal: GoalRenderer,
 	write: WriteRendererOrDevice,
 	bash: BashRenderer,
+	terminal: TerminalRenderer,
 	grep: GrepRenderer,
 	find: FindRenderer,
 	glob: GlobRenderer,
@@ -306,7 +342,8 @@ const FALLBACK_ARG_KEYS = [
 /** Header text for any tool call; unknown tools fall back to their first scalar argument. */
 export function getToolSummary(name: string, args: Record<string, unknown>, result?: unknown, intent?: string): string {
 	const summary = SUMMARIES[name];
-	const target = summary?.(args, result) || argLine(args, FALLBACK_ARG_KEYS);
+	// Known tools own their header (e.g., `terminal` must never fall back to `FALLBACK_ARG_KEYS.text`).
+	const target = summary ? summary(args, result) : argLine(args, FALLBACK_ARG_KEYS);
 	const purpose = intent ? sanitizeToolText(intent).trim().split("\n", 1)[0] : undefined;
 	return clipCardText(purpose && target && !purpose.includes(target) ? `${purpose} · ${target}` : purpose || target);
 }

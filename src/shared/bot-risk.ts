@@ -1,4 +1,4 @@
-import type { BotApprovalMode, BotGlobalApprovalPolicy } from "./bot-protocol";
+import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy } from "./bot-protocol";
 
 export const DEFAULT_GLOBAL_APPROVAL_POLICY: BotGlobalApprovalPolicy = "smart-auto";
 
@@ -54,6 +54,42 @@ export function shouldAutoApplyRoutine(policy: BotGlobalApprovalPolicy): boolean
 	return policy !== "ask";
 }
 
+/**
+ * Unified approval auto-pass decision shared by both `bot-host` (Docker/Remote)
+ * and `local-bot` (Zero-Docker) runtimes.
+ * - `ask` NEVER auto-approves, even if `computerTakeover` is `"foreground"` or `"always"`.
+ * - `full-auto` auto-approves all requests, including foreground computer control confirmations.
+ * - `smart-auto` auto-approves low-risk actions and foreground confirmations when the bot
+ *   explicitly opted into `"foreground"` or `"always"` computer takeover.
+ */
+export function shouldAutoApproveBotAction(input: {
+	effectivePolicy: BotGlobalApprovalPolicy;
+	isConfirmApproval: boolean;
+	risk: BotActionRiskAssessment;
+	computerTakeover?: BotComputerTakeover | null;
+}): boolean {
+	if (input.effectivePolicy === "ask") return false;
+	if (input.effectivePolicy === "full-auto") return true;
+	if (input.isConfirmApproval && (input.computerTakeover === "foreground" || input.computerTakeover === "always")) {
+		return true;
+	}
+	return input.risk.level === "low";
+}
+
+/** Mask plaintext passwords/secret text in tool arguments before persisting steps or audit logs. */
+export function redactSensitiveToolArgs(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+	if (toolName !== "terminal") return args;
+	const hasPassword = typeof args.password === "string" && args.password.length > 0;
+	const hasSecretText =
+		args.action === "send" && args.secret === true && typeof args.text === "string" && args.text.length > 0;
+	if (!hasPassword && !hasSecretText) return args;
+	return {
+		...args,
+		...(hasPassword ? { password: "••••••" } : {}),
+		...(hasSecretText ? { text: "••••••" } : {}),
+	};
+}
+
 const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp }> = [
 	// Remote script piped or substituted into a shell/interpreter
 	{
@@ -99,22 +135,26 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp }> = [
 		code: "privilege_escalation",
 		pattern: /\b(?:chmod\s+(?:-R\s+)?0?777|chown\s+-R)\b/i,
 	},
-	// System/service control & destructive process termination
+	// System/host power & kernel security control (anchored to command start / shell separators so commit messages or code identifiers don't false-positive)
 	{
 		code: "system_control",
 		pattern:
-			/\b(?:shutdown|reboot|halt|poweroff|init\s+[06]|systemctl\s+(?:stop|disable|mask|restart)|launchctl\s+(?:unload|bootout|remove)|killall|pkill\s+-9|kill\s+-9|csrutil|nvram)\b/i,
+			/(?:^|(?:Command:\s*|[\r\n;&|(`]\s*))(?:(?:sudo|env)\s+|(?:\/[\w.-]+)+\/)?(?:shutdown|reboot|halt|poweroff|init\s+[06]|csrutil|nvram)(?=\s|$|[;|&)`])/i,
 	},
-	// Sensitive credentials and OS system directories (require boundary before dotfile so domains like docs.aws.amazon.com don't match)
+	{
+		code: "system_control",
+		pattern: /\bkill\s+(?:-(?:9|KILL|SIGKILL)|-s\s+(?:9|KILL|SIGKILL))\s+-?1(?=\s|$|[;|&)])/i,
+	},
+	// Sensitive private keys, credential stores, and shadow/sudoers files (allow routine ~/.ssh/config, /etc/hosts, or project-local .npmrc)
 	{
 		code: "sensitive_path",
 		pattern:
-			/(?:^|[\s"'=:/])(?:~\/|\$HOME\/|\/Users\/[^/\s]+\/|\/home\/[^/\s]+\/)?\.(?:ssh|aws|gnupg|kube|netrc|npmrc|pypirc|docker\/config\.json)(?:\/|\b)/i,
+			/(?:^|[\s"'=:/])(?:~\/|\$HOME\/|\/Users\/[^/\s]+\/|\/home\/[^/\s]+\/)(?:\.ssh\/(?:id_[^\s"'`]+|authorized_keys|[^\s"'`]+\.pem)|\.kube\/config|\.omp\/agent\/auth\.json|\.(?:aws\/credentials|gnupg\/private-keys|netrc|npmrc|pypirc|docker\/config\.json))(?=\/|\s|$|["'`;|&)])/i,
 	},
 	{
 		code: "sensitive_path",
 		pattern:
-			/(?:^|[\s"'=])(?:\/etc\/(?:passwd|shadow|sudoers|hosts|ssh)|\/System\/|\/usr\/(?:bin|sbin|local\/bin)\/|id_(?:rsa|ed25519)\b|security\s+find-(?:generic|internet)-password)/i,
+			/(?:^|[\s"'=:/])(?:\/etc\/(?:passwd|shadow|sudoers)|\/System\/|id_(?:rsa|ed25519|ecdsa)\b|security\s+find-(?:generic|internet)-password)/i,
 	},
 	// Destructive git history / working-tree wipes (supports global options like `git -C /repo push --force`)
 	{
@@ -155,14 +195,26 @@ function normalizePosixSegments(rawPath: string): string {
 	return `${leadingSlash ? "/" : ""}${stack.join("/")}`;
 }
 
+function extractBashCommand(body: string): string {
+	const lines = body
+		.split(/\r?\n/)
+		.map(line => line.trim())
+		.filter(Boolean);
+	for (const line of lines) {
+		if (/^Command:\s*/i.test(line)) return line.replace(/^Command:\s*/i, "").trim();
+	}
+	return body.trim();
+}
+
 function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 	if (!workDir) return false;
 	const normalizedWorkDir = normalizePosixSegments(workDir.replace(/\\/g, "/").replace(/\/+$/, ""));
 	if (!normalizedWorkDir || normalizedWorkDir === "/") return false;
+	const command = extractBashCommand(text);
 	// Only treat `rm -rf <target>` as safe when it is a single simple command with no shell chaining
 	// and every target resolves strictly inside the bot's own workspace directory.
-	if (/[;&|`$()<>]/.test(text)) return false;
-	const tokens = text.trim().split(/\s+/);
+	if (/[;&|`$()<>]/.test(command)) return false;
+	const tokens = command.split(/\s+/);
 	if (tokens.length < 3 || tokens[0] !== "rm") return false;
 	const targets: string[] = [];
 	let endOfOptions = false;
