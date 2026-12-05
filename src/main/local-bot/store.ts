@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
 import type {
 	BotActMode,
@@ -19,6 +20,7 @@ import type {
 	BotRoutineProposal,
 	BotRun,
 	BotRunState,
+	BotTargetSummary,
 	BotToolStep,
 	BotWorkspaceSettings,
 	CreateBotInput,
@@ -631,6 +633,10 @@ export class LocalBotStore {
 				key TEXT PRIMARY KEY,
 				value TEXT NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS read_cursors (
+				target_key TEXT PRIMARY KEY,
+				last_read_at INTEGER NOT NULL
+			);
 		`);
 		this.#ensureColumn("bots", "act_mode", "TEXT");
 		this.#ensureColumn("bots", "computer_enabled", "INTEGER NOT NULL DEFAULT 0");
@@ -906,6 +912,7 @@ export class LocalBotStore {
 		this.#db.prepare("DELETE FROM routine_executions WHERE bot_id = ?").run(id);
 		this.#db.prepare("DELETE FROM routine_proposals WHERE bot_id = ?").run(id);
 		this.#db.prepare("DELETE FROM routines WHERE bot_id = ?").run(id);
+		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 		this.#db.prepare("DELETE FROM bots WHERE id = ?").run(id);
 		for (const group of this.listGroups()) {
 			if (!group.memberIds.includes(id)) continue;
@@ -959,6 +966,9 @@ export class LocalBotStore {
 				attachments ? JSON.stringify(attachments) : null,
 				message.createdAt,
 			);
+		if (role === "user") {
+			this.markTargetRead(`bot:${botId}`, message.createdAt);
+		}
 		return message;
 	}
 
@@ -979,6 +989,88 @@ export class LocalBotStore {
 
 	clearMessages(botId: string): void {
 		this.#db.prepare("DELETE FROM messages WHERE bot_id = ?").run(botId);
+		this.markTargetRead(`bot:${botId}`, Date.now());
+	}
+
+	markTargetRead(targetKey: string, readAt = Date.now()): void {
+		this.#db
+			.prepare(
+				`INSERT INTO read_cursors(target_key, last_read_at) VALUES (?, ?)
+				ON CONFLICT(target_key) DO UPDATE SET last_read_at = MAX(read_cursors.last_read_at, excluded.last_read_at)`,
+			)
+			.run(targetKey, readAt);
+	}
+
+	listTargetSummaries(): Record<string, BotTargetSummary> {
+		const cursorRows = this.#db
+			.prepare("SELECT target_key, last_read_at FROM read_cursors")
+			.all() as unknown as Array<{ target_key: string; last_read_at: number }>;
+		const cursors = new Map<string, number>();
+		for (const row of cursorRows) cursors.set(row.target_key, row.last_read_at);
+
+		const summaries: Record<string, BotTargetSummary> = {};
+		const botMsgStmt = this.#db.prepare(
+			"SELECT * FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		for (const bot of this.listBots()) {
+			const key = `bot:${bot.id}`;
+			const lastReadAt = cursors.get(key) ?? null;
+			const rows = (botMsgStmt.all(bot.id) as unknown as MessageRow[]).map(messageFromRow);
+			let lastMessageAt: number | null = null;
+			let lastPreview: string | null = null;
+			let latestUserAt = 0;
+			for (const msg of rows) {
+				if (msg.role === "user" && msg.createdAt > latestUserAt) {
+					latestUserAt = msg.createdAt;
+				}
+				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
+					lastMessageAt = msg.createdAt;
+					lastPreview = summarizeBotMessagePreview(msg, 120);
+				}
+			}
+			let unreadCount = 0;
+			for (const msg of rows) {
+				if (msg.role !== "assistant" || isHiddenBotStubMessage(msg)) continue;
+				if (lastReadAt !== null) {
+					if (msg.createdAt > lastReadAt) unreadCount += 1;
+				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
+					unreadCount += 1;
+				}
+			}
+			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
+		}
+
+		const groupMsgStmt = this.#db.prepare(
+			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		for (const group of this.listGroups()) {
+			const key = `group:${group.id}`;
+			const lastReadAt = cursors.get(key) ?? null;
+			const rows = (groupMsgStmt.all(group.id) as unknown as GroupMessageRow[]).map(groupMessageFromRow);
+			let lastMessageAt: number | null = null;
+			let lastPreview: string | null = null;
+			let latestUserAt = 0;
+			for (const msg of rows) {
+				if (msg.senderKind === "user" && msg.createdAt > latestUserAt) {
+					latestUserAt = msg.createdAt;
+				}
+				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
+					lastMessageAt = msg.createdAt;
+					lastPreview = summarizeBotMessagePreview(msg, 120);
+				}
+			}
+			let unreadCount = 0;
+			for (const msg of rows) {
+				if (msg.senderKind !== "bot" || isHiddenBotStubMessage(msg)) continue;
+				if (lastReadAt !== null) {
+					if (msg.createdAt > lastReadAt) unreadCount += 1;
+				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
+					unreadCount += 1;
+				}
+			}
+			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
+		}
+		return summaries;
 	}
 
 	createToolStep(
@@ -1031,6 +1123,24 @@ export class LocalBotStore {
 			.prepare("UPDATE tool_steps SET state = ?, output_preview = ?, ended_at = ? WHERE id = ?")
 			.run(state, outputPreview, endedAt, id);
 		return { ...toolStepFromRow(row), state, outputPreview, endedAt };
+	}
+
+	failRunningToolStepsForRun(runId: string, endedAt = Date.now()): BotToolStep[] {
+		const rows = this.#db
+			.prepare("SELECT * FROM tool_steps WHERE run_id = ? AND state = 'running' ORDER BY started_at ASC")
+			.all(runId) as unknown as ToolStepRow[];
+		if (rows.length === 0) return [];
+		this.#db
+			.prepare("UPDATE tool_steps SET state = 'failed', ended_at = ? WHERE run_id = ? AND state = 'running'")
+			.run(endedAt, runId);
+		return rows.map(row => ({ ...toolStepFromRow(row), state: "failed", endedAt }));
+	}
+
+	listToolStepsForRun(runId: string): BotToolStep[] {
+		const rows = this.#db
+			.prepare("SELECT * FROM tool_steps WHERE run_id = ? ORDER BY started_at ASC")
+			.all(runId) as unknown as ToolStepRow[];
+		return rows.map(toolStepFromRow);
 	}
 
 	listToolSteps(botId?: string, limit = 300): BotToolStep[] {
@@ -1487,6 +1597,7 @@ export class LocalBotStore {
 
 	deleteGroup(id: string): void {
 		this.#db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
 		this.#db.prepare("DELETE FROM groups WHERE id = ?").run(id);
 	}
 
@@ -1530,18 +1641,34 @@ export class LocalBotStore {
 				cleanAttachments ? JSON.stringify(cleanAttachments) : null,
 				message.createdAt,
 			);
+		if (senderKind === "user") {
+			this.markTargetRead(`group:${groupId}`, message.createdAt);
+		}
 		return message;
 	}
 
 	listGroupMessages(groupId?: string, limit = 250): BotGroupMessage[] {
-		const rows = (groupId
-			? this.#db
-					.prepare("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC")
-					.all(groupId)
-			: this.#db
-					.prepare("SELECT * FROM group_messages ORDER BY created_at ASC, rowid ASC")
-					.all()) as unknown as GroupMessageRow[];
-		return rows.slice(-limit).map(groupMessageFromRow);
+		if (groupId) {
+			const rows = this.#db
+				.prepare("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC")
+				.all(groupId) as unknown as GroupMessageRow[];
+			return rows.slice(-limit).map(groupMessageFromRow);
+		}
+		const groups = this.listGroups();
+		if (groups.length === 0) return [];
+		const perGroupLimit = Math.max(30, Math.min(limit, Math.floor(limit / groups.length)));
+		const stmt = this.#db.prepare(
+			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+		);
+		const collected: BotGroupMessage[] = [];
+		for (const group of groups) {
+			const rows = stmt.all(group.id, perGroupLimit) as unknown as GroupMessageRow[];
+			for (let i = rows.length - 1; i >= 0; i -= 1) {
+				collected.push(groupMessageFromRow(rows[i]!));
+			}
+		}
+		collected.sort((a, b) => a.createdAt - b.createdAt);
+		return collected;
 	}
 
 	createDelegation(fromBotId: string, toBotId: string, goal: string, summary?: string | null): BotDelegation {

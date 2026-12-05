@@ -214,20 +214,34 @@ function nextCronFire(spec: CronSpec, tz: string, after: number): number | null 
 
 /** The first fire strictly after `after`, or null when the schedule is done or invalid. */
 export function nextFireAfter(schedule: TaskSchedule, after: number): number | null {
+	if (!schedule || typeof schedule !== "object" || !Number.isFinite(after)) return null;
 	switch (schedule.kind) {
 		case "once":
-			return schedule.at > after ? schedule.at : null;
+			return typeof schedule.at === "number" && Number.isFinite(schedule.at) && schedule.at > after
+				? schedule.at
+				: null;
 		case "interval": {
-			if (!(schedule.everyMs > 0)) return null;
+			if (
+				typeof schedule.everyMs !== "number" ||
+				typeof schedule.anchor !== "number" ||
+				!Number.isFinite(schedule.everyMs) ||
+				!Number.isFinite(schedule.anchor) ||
+				!(schedule.everyMs > 0)
+			) {
+				return null;
+			}
 			if (schedule.anchor > after) return schedule.anchor;
 			const elapsed = Math.floor((after - schedule.anchor) / schedule.everyMs) + 1;
 			return schedule.anchor + elapsed * schedule.everyMs;
 		}
 		case "cron": {
+			if (typeof schedule.expr !== "string" || typeof schedule.tz !== "string") return null;
 			const spec = parseCron(schedule.expr);
 			if (!spec || !isValidTimeZone(schedule.tz)) return null;
 			return nextCronFire(spec, schedule.tz, after);
 		}
+		default:
+			return null;
 	}
 }
 
@@ -252,16 +266,24 @@ export type ScheduleProblem = "schedule_invalid" | "schedule_in_past" | "too_fre
  * a short interval.
  */
 export function scheduleProblem(schedule: TaskSchedule, now: number, minIntervalMs: number): ScheduleProblem | null {
+	if (!schedule || typeof schedule !== "object" || !Number.isFinite(now)) return "schedule_invalid";
 	switch (schedule.kind) {
 		case "once":
-			if (!Number.isFinite(schedule.at)) return "schedule_invalid";
+			if (typeof schedule.at !== "number" || !Number.isFinite(schedule.at)) return "schedule_invalid";
 			return schedule.at > now ? null : "schedule_in_past";
 		case "interval":
-			if (!Number.isFinite(schedule.everyMs) || !Number.isFinite(schedule.anchor) || schedule.everyMs <= 0) {
+			if (
+				typeof schedule.everyMs !== "number" ||
+				typeof schedule.anchor !== "number" ||
+				!Number.isFinite(schedule.everyMs) ||
+				!Number.isFinite(schedule.anchor) ||
+				schedule.everyMs <= 0
+			) {
 				return "schedule_invalid";
 			}
 			return schedule.everyMs < minIntervalMs ? "too_frequent" : null;
 		case "cron": {
+			if (typeof schedule.expr !== "string" || typeof schedule.tz !== "string") return "schedule_invalid";
 			if (!parseCron(schedule.expr) || !isValidTimeZone(schedule.tz)) return "schedule_invalid";
 			const fires = nextFires(schedule, now, 24);
 			if (fires.length === 0) return "schedule_invalid";
@@ -270,7 +292,31 @@ export function scheduleProblem(schedule: TaskSchedule, now: number, minInterval
 			}
 			return null;
 		}
+		default:
+			return "schedule_invalid";
 	}
+}
+
+/** Validate a schedule coming from IPC or HTTP, even when saving a paused routine. */
+export function validateRoutineSchedule(
+	raw: unknown,
+	now: number,
+	enabled: boolean,
+	minIntervalMs = 60_000,
+): { ok: true; schedule: TaskSchedule; nextRunAt: number | null } | { ok: false; error: string } {
+	if (!raw || typeof raw !== "object") return { ok: false, error: "Invalid schedule." };
+	const schedule = raw as TaskSchedule;
+	const problem = scheduleProblem(schedule, now, minIntervalMs);
+	if (problem === "schedule_invalid") return { ok: false, error: "Invalid schedule." };
+	if (problem === "too_frequent") {
+		return { ok: false, error: `Schedule runs more often than every ${Math.round(minIntervalMs / 60_000)}m.` };
+	}
+	if (problem === "schedule_in_past" && enabled) {
+		return { ok: false, error: "One-time schedule must be in the future." };
+	}
+	const nextRunAt = enabled ? nextFireAfter(schedule, now) : null;
+	if (enabled && nextRunAt === null) return { ok: false, error: "Invalid schedule." };
+	return { ok: true, schedule, nextRunAt };
 }
 
 /** Fires that fell inside `(from, to]`: what passed while the app was closed or asleep. */

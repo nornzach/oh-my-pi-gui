@@ -676,6 +676,10 @@ export const MessageBubble = memo(function MessageBubble({
 	const isAssistant = message.role === "assistant";
 	const isSteering = Boolean(message.steering);
 	const timestamp = formatClock(message.timestamp);
+	const exactTimestamp =
+		typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+			? new Date(message.timestamp).toLocaleString()
+			: undefined;
 	// User delegations (`^provider/model`, persisted as <model …/> tags) render
 	// as atomic chips; the raw tags/selectors are stripped from the body text.
 	// Computed inline (no hook) because this component early-returns above.
@@ -808,40 +812,46 @@ export const MessageBubble = memo(function MessageBubble({
 						</div>
 					</div>
 				</div>
-				<div className="omp-user-bubble-actions flex items-center gap-0.5 text-omp-xs tabular-nums text-[var(--omp-dim)]">
-					{timestamp && <span className="me-1 font-mono">{timestamp}</span>}
-					<button
-						type="button"
-						onClick={handleCopy}
-						title={t("chat.copyMessage")}
-						className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
-					>
-						{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
-					</button>
-					{!isSteering && !readOnly && (
+				<div className="mt-1 flex items-center justify-end gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)]">
+					{timestamp && (
+						<span title={exactTimestamp} className="me-1 font-mono text-omp-xxs text-[var(--omp-dim)]">
+							{timestamp}
+						</span>
+					)}
+					<div className="omp-user-bubble-actions flex items-center gap-0.5">
 						<button
 							type="button"
-							onClick={() => void handleEdit()}
-							disabled={branching || switchPending}
-							aria-label={t("chat.editFromHere")}
-							title={t("chat.editFromHere")}
-							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
+							onClick={handleCopy}
+							title={t("chat.copyMessage")}
+							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 						>
-							<Pencil size={13} />
+							{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
 						</button>
-					)}
-					{!readOnly && (
-						<button
-							type="button"
-							onClick={() => void handleBranch()}
-							disabled={branching || switchPending}
-							aria-label={t("chat.branchFromHere")}
-							title={t("chat.branchFromHere")}
-							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
-						>
-							<GitBranch size={13} />
-						</button>
-					)}
+						{!isSteering && !readOnly && (
+							<button
+								type="button"
+								onClick={() => void handleEdit()}
+								disabled={branching || switchPending}
+								aria-label={t("chat.editFromHere")}
+								title={t("chat.editFromHere")}
+								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
+							>
+								<Pencil size={13} />
+							</button>
+						)}
+						{!readOnly && (
+							<button
+								type="button"
+								onClick={() => void handleBranch()}
+								disabled={branching || switchPending}
+								aria-label={t("chat.branchFromHere")}
+								title={t("chat.branchFromHere")}
+								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
+							>
+								<GitBranch size={13} />
+							</button>
+						)}
+					</div>
 				</div>
 			</div>
 		);
@@ -945,28 +955,34 @@ export const MessageBubble = memo(function MessageBubble({
 				{showMessageError && <MessageError message={message} repeats={repeats} />}
 				{(!intermediate || hasToolCalls) && <UsageRow message={message} />}
 				{showActions && (
-					<div className="omp-message-actions mt-1 flex h-6 items-center gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-						{timestamp && <span className="me-1 font-mono">{timestamp}</span>}
-						<button
-							type="button"
-							onClick={handleCopy}
-							title={t("chat.copyMessage")}
-							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
-						>
-							{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
-						</button>
-						{isAssistant && !readOnly && (
+					<div className="omp-message-actions mt-1 flex h-6 items-center gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)]">
+						{timestamp && (
+							<span title={exactTimestamp} className="me-1 font-mono text-omp-xxs text-[var(--omp-dim)]">
+								{timestamp}
+							</span>
+						)}
+						<div className="flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
 							<button
 								type="button"
-								onClick={() => void handleBranch()}
-								disabled={branching || switchPending}
-								aria-label={t("chat.branchFromHere")}
-								title={t("chat.branchFromHere")}
-								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
+								onClick={handleCopy}
+								title={t("chat.copyMessage")}
+								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 							>
-								<GitBranch size={13} />
+								{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
 							</button>
-						)}
+							{isAssistant && !readOnly && (
+								<button
+									type="button"
+									onClick={() => void handleBranch()}
+									disabled={branching || switchPending}
+									aria-label={t("chat.branchFromHere")}
+									title={t("chat.branchFromHere")}
+									className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
+								>
+									<GitBranch size={13} />
+								</button>
+							)}
+						</div>
 					</div>
 				)}
 			</div>

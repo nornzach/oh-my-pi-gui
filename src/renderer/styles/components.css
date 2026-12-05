@@ -789,7 +789,6 @@
    them, so they read as the prompt's own controls. The row keeps its height
    while hidden: appearing on hover must not shift the transcript. */
 .omp-transcript-editorial .omp-user-bubble-actions {
-	margin-top: 4px;
 	justify-content: flex-end;
 	white-space: nowrap;
 	opacity: 0;
@@ -2751,70 +2750,123 @@
 
 /* ---------------------------------------------------------------------------
    Bot Workspace — Soft, low-glare macOS-harmonious surfaces and composer dock
+   Wrapped in @layer components so Tailwind v4 utilities (rounded-full, borders,
+   shadows) cleanly override defaults without cascade fights.
    ------------------------------------------------------------------------- */
-.omp-bot-shell {
-	background: var(--omp-bg-primary);
-	color: var(--omp-text);
+@layer components {
+	.omp-bot-shell {
+		--omp-bot-gutter: 46px;
+		background: var(--omp-bg-primary);
+		color: var(--omp-text);
+	}
+
+	.omp-bot-header {
+		background: var(--omp-titlebar-bg);
+		border-bottom: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+	}
+
+	.omp-bot-sidebar {
+		background: var(--omp-sidebar-bg);
+		border-inline-end: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+	}
+
+	.omp-bot-drawer {
+		background: var(--omp-panel-bg);
+		border-inline-start: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+	}
+
+	.omp-bot-card {
+		background: var(--omp-bg-elevated);
+		border: 1px solid color-mix(in srgb, var(--omp-border) 84%, transparent);
+		border-radius: 14px;
+		box-shadow: var(--omp-shadow-sm);
+	}
+
+	.omp-bot-surface-subtle {
+		background: var(--omp-bg-secondary);
+		border: 1px solid color-mix(in srgb, var(--omp-border-muted) 82%, transparent);
+		border-radius: 12px;
+	}
+
+	.omp-bot-row {
+		border-radius: 10px;
+		transition: background-color var(--omp-motion-fast) var(--omp-ease);
+	}
+
+	.omp-bot-row:hover {
+		background: var(--omp-sidebar-item-hover);
+	}
+
+	.omp-bot-row-active {
+		background: var(--omp-sidebar-item-active);
+	}
+
+	.omp-bot-transcript-scroll {
+		scrollbar-gutter: stable both-edges;
+		overscroll-behavior: contain;
+	}
+
+	.omp-bot-dock-pad {
+		padding-inline: calc(1.5rem + var(--omp-scrollbar-size, 9px));
+	}
+
+	.omp-bot-composer {
+		background: var(--omp-input-bg);
+		border: 1px solid color-mix(in srgb, var(--omp-input-border) 92%, var(--omp-text) 4%);
+		border-radius: 22px;
+		box-shadow:
+			var(--omp-shadow-md),
+			inset 0 1px 0 color-mix(in srgb, #ffffff 6%, transparent);
+		transition:
+			border-color var(--omp-motion-fast) var(--omp-ease),
+			box-shadow var(--omp-motion-fast) var(--omp-ease);
+	}
+
+	.omp-bot-composer:focus-within {
+		border-color: color-mix(in srgb, var(--omp-accent) 55%, var(--omp-input-border));
+		box-shadow:
+			0 0 0 3px color-mix(in srgb, var(--omp-accent) 14%, transparent),
+			var(--omp-shadow-md),
+			inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent);
+	}
 }
 
-.omp-bot-header {
-	background: var(--omp-bg-primary);
-	border-bottom: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+/* Keep .omp-bot-prose .markdown-body unlayered to match base .markdown-body so editorial typography overrides take effect. */
+.omp-bot-prose .markdown-body {
+	font-size: var(--text-omp-md);
+	line-height: 1.66;
 }
 
-.omp-bot-sidebar {
-	background: var(--omp-sidebar-bg);
-	border-inline-end: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+.omp-bot-prose .markdown-body p {
+	margin-block: 0.65em;
 }
 
-.omp-bot-drawer {
-	background: var(--omp-panel-bg);
-	border-inline-start: 1px solid color-mix(in srgb, var(--omp-border-muted) 72%, transparent);
+.omp-bot-prose .markdown-body > :first-child {
+	margin-block-start: 0;
 }
 
-.omp-bot-card {
-	background: var(--omp-bg-elevated);
-	border: 1px solid color-mix(in srgb, var(--omp-border-muted) 88%, transparent);
-	border-radius: 14px;
-	box-shadow: var(--omp-shadow-sm);
+.omp-bot-prose .markdown-body > :last-child {
+	margin-block-end: 0;
 }
 
-.omp-bot-surface-subtle {
-	background: var(--omp-bg-secondary);
-	border: 1px solid color-mix(in srgb, var(--omp-border-muted) 75%, transparent);
-	border-radius: 12px;
+.omp-bot-prose .markdown-body :is(h1, h2, h3) {
+	line-height: 1.32;
+	font-weight: 650;
+	letter-spacing: -0.018em;
 }
 
-.omp-bot-row {
-	border-radius: 12px;
-	transition: background-color var(--omp-motion-fast) var(--omp-ease);
+.omp-bot-prose .markdown-body h1 {
+	padding-bottom: 0;
+	border-bottom: 0;
+	font-size: 1.45em;
 }
 
-.omp-bot-row:hover {
-	background: var(--omp-sidebar-item-hover);
+.omp-bot-prose .markdown-body li + li {
+	margin-top: 0.28em;
 }
 
-.omp-bot-row-active {
-	background: var(--omp-sidebar-item-active);
-}
-
-.omp-bot-transcript-scroll {
-	scrollbar-gutter: stable both-edges;
-}
-
-.omp-bot-composer {
-	background: var(--omp-input-bg);
-	border: 1px solid color-mix(in srgb, var(--omp-border) 82%, transparent);
-	border-radius: 22px;
-	box-shadow: var(--omp-shadow-md);
-	transition:
-		border-color var(--omp-motion-fast) var(--omp-ease),
-		box-shadow var(--omp-motion-fast) var(--omp-ease);
-}
-
-.omp-bot-composer:focus-within {
-	border-color: var(--omp-border-strong);
-	box-shadow: var(--omp-shadow-md), 0 0 0 3px var(--omp-input-glow);
+.omp-bot-prose .markdown-body a {
+	border-bottom-color: color-mix(in srgb, var(--omp-md-link) 20%, transparent);
 }
 
 /* ============================================================================

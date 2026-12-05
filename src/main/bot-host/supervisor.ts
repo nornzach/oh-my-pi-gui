@@ -1,5 +1,6 @@
 import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
+import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
 	isBotContainerName,
@@ -644,7 +645,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (request.method === "POST") {
 							const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
 							const result = await dockerBytes(
-								["exec", "-i", container, "sh", "-c", 'cat > "$1"', "sh", safePath],
+								[
+									"exec",
+									"-i",
+									container,
+									"sh",
+									"-c",
+									'mkdir -p "$(dirname "$1")" && cat > "$1"',
+									"sh",
+									safePath,
+								],
 								body,
 							);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
@@ -767,6 +777,7 @@ async function startExec(socket: ServerWebSocket<ExecSocket>, container: string 
 		`  takeover: ${computerTakeover}`,
 		"task:",
 		`  crossInstance: ${crossInstance}`,
+		BOT_SIDECAR_RETRY_YAML,
 		"",
 	].join("\n");
 	const overlayWrite = await docker(

@@ -7,10 +7,10 @@ const MAX_DAILY_ROUTINE_RUNS = 24;
 
 export class RoutineScheduler {
 	readonly #store: BotStore;
-	readonly #onDue: (routine: BotRoutine) => void;
+	readonly #onDue: (routine: BotRoutine, scheduledFor: number) => void;
 	#timer: NodeJS.Timeout | null = null;
 
-	constructor(store: BotStore, onDue: (routine: BotRoutine) => void) {
+	constructor(store: BotStore, onDue: (routine: BotRoutine, scheduledFor: number) => void) {
 		this.#store = store;
 		this.#onDue = onDue;
 	}
@@ -45,7 +45,7 @@ export class RoutineScheduler {
 				);
 				continue;
 			}
-			this.#onDue(routine);
+			this.#onDue(routine, scheduledFor);
 		}
 	}
 }

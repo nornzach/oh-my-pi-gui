@@ -226,6 +226,9 @@ export interface BotRun {
 	startedAt: number | null;
 	endedAt: number | null;
 	error: string | null;
+	retryAttempt?: number | null;
+	retryMaxAttempts?: number | null;
+	retryReason?: string | null;
 }
 
 export interface BotApproval {
@@ -463,6 +466,13 @@ export interface PairingInfo {
 	token: string;
 }
 
+export interface BotTargetSummary {
+	lastMessageAt: number | null;
+	lastPreview: string | null;
+	unreadCount: number;
+	lastReadAt: number | null;
+}
+
 export interface BotBootstrapSnapshot {
 	bots: BotProfile[];
 	routines: BotRoutine[];
@@ -475,6 +485,7 @@ export interface BotBootstrapSnapshot {
 	toolSteps?: BotToolStep[];
 	delegations?: BotDelegation[];
 	computers?: Record<string, BotComputer>;
+	targetSummaries?: Record<string, BotTargetSummary>;
 	workspaceSettings?: BotWorkspaceSettings;
 	pairingCode?: string;
 }

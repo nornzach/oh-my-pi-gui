@@ -105,7 +105,7 @@ export interface ErrorFacts {
 const AUTH_PATTERN =
 	/\b(401|403)\b|unauthori[sz]ed|forbidden|invalid api key|api key (is )?(missing|invalid)|not logged in|log ?in again|oauth|token (has )?expired|expired token|credentials/i;
 const TRANSIENT_PATTERN =
-	/\b(429|500|502|503|504|529)\b|rate.?limit|overloaded|timed? ?out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network/i;
+	/\b(408|425|429|500|502|503|504|520|521|522|523|524|529)\b|rate.?limit|overloaded|timed? ?out|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_[A-Z0-9_]+|FailedToOpenSocket|Unable to connect|socket hang up|fetch failed|stream closed|premature close|unexpected eof|other side closed|network|sidecar disconnected|rpc timeout/i;
 
 /** Auth failures never retry (signing in is the fix); transient ones retry once. */
 export function classifyRunError(error: ErrorFacts): RunErrorKind {
@@ -181,14 +181,14 @@ export function runNeedsReview(run: Pick<TaskRun, "changedFiles" | "report" | "v
 }
 
 /**
- * Consecutive runs, newest first, that ended in `match`. Skips, misses,
- * cancellations and retries neither extend nor break the streak: only a
- * scheduled or manual attempt that ran says anything about the task.
+ * Consecutive runs, newest first, that ended in `match`. Skips, misses, and
+ * cancellations neither extend nor break the streak. A failed retry does not
+ * double-count the same occurrence, while a succeeded (non-matching) retry
+ * recovers the task and breaks an active failure streak.
  */
 export function streakOf(runsNewestFirst: readonly TaskRun[], match: (state: RunState) => boolean): number {
 	let streak = 0;
 	for (const run of runsNewestFirst) {
-		if (run.trigger === "retry") continue;
 		if (
 			run.state === "skipped_overlap" ||
 			run.state === "skipped_backlog" ||
@@ -196,6 +196,10 @@ export function streakOf(runsNewestFirst: readonly TaskRun[], match: (state: Run
 			run.state === "cancelled" ||
 			!isFinalState(run.state)
 		) {
+			continue;
+		}
+		if (run.trigger === "retry") {
+			if (!match(run.state)) break;
 			continue;
 		}
 		if (!match(run.state)) break;

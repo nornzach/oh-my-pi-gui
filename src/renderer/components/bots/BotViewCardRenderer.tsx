@@ -109,9 +109,9 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 	if (card.kind === "metrics") {
 		const items = parseMetrics(data);
 		return (
-			<div className="omp-bot-card mt-2 p-3">
+			<div className="omp-bot-card @container mt-2 p-3">
 				{card.title && <div className="mb-2 text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
-				<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+				<div className="grid grid-cols-2 gap-2 @[440px]:grid-cols-3">
 					{items.map(item => (
 						<div key={item.label} className="omp-bot-surface-subtle px-2.5 py-2">
 							<div className="text-omp-xxs text-(--omp-muted)">{item.label}</div>
@@ -144,9 +144,9 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 					</div>
 				)}
 				<div className="overflow-x-auto">
-					<table className="w-full border-collapse text-left text-omp-xs">
+					<table className="w-full border-collapse text-left text-omp-xs tabular-nums">
 						<thead>
-							<tr className="border-b border-(--omp-border-muted) text-(--omp-muted)">
+							<tr className="border-b border-(--omp-border-muted) bg-(--omp-selected-bg)/50 text-(--omp-muted)">
 								{columns.map(column => (
 									<th key={column} className="px-3 py-1.5 font-medium">
 										{column}
@@ -156,7 +156,10 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 						</thead>
 						<tbody className="divide-y divide-(--omp-border-muted)">
 							{rows.map((row, rowIndex) => (
-								<tr key={`${row.join("|")}-${rowIndex}`}>
+								<tr
+									key={`${row.join("|")}-${rowIndex}`}
+									className="transition-colors hover:bg-(--omp-selected-bg)/50"
+								>
 									{row.map((cell, cellIndex) => (
 										<td key={`${rowIndex}-${cellIndex}`} className="px-3 py-1.5 text-(--omp-text)">
 											{cell}
@@ -180,7 +183,7 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 					<span className="font-medium text-(--omp-text)">{card.title}</span>
 					<span className="tabular-nums font-medium text-(--omp-accent)">{pct}%</span>
 				</div>
-				<div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-(--omp-input-bg)">
+				<div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-(--omp-progress-bg)">
 					<div className="h-full rounded-full bg-(--omp-accent)" style={{ width: `${pct}%` }} />
 				</div>
 				{detail && <div className="mt-1.5 text-omp-xxs text-(--omp-muted)">{detail}</div>}

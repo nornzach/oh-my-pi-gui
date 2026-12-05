@@ -1452,6 +1452,25 @@ kbd,
 	}
 }
 
+@media (max-width: 1080px) {
+	.omp-bot-drawer-shell {
+		position: absolute;
+		inset-block: 0;
+		right: 0;
+		z-index: 30;
+	}
+
+	.omp-bot-drawer-shell[data-open="true"] {
+		width: min(360px, calc(100vw - 76px));
+		box-shadow: var(--omp-shadow-lg);
+	}
+
+	.omp-bot-drawer-shell .omp-bot-drawer {
+		width: 100%;
+		min-width: 0;
+	}
+}
+
 .omp-pill-float {
 	opacity: 0;
 	transform: translateY(8px) scale(0.95);

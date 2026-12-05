@@ -94,6 +94,13 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [clipboardOpen, setClipboardOpen] = useState(false);
 	const [clipboardText, setClipboardText] = useState("");
 	const [clipboardSaved, setClipboardSaved] = useState(false);
+	const clipboardSavedTimerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (clipboardSavedTimerRef.current !== null) window.clearTimeout(clipboardSavedTimerRef.current);
+		};
+	}, []);
 
 	const [command, setCommand] = useState("");
 	const [history, setHistory] = useState<string[]>([]);
@@ -286,11 +293,21 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		const targetPath = currentDir === "." ? file.name : `${currentDir}/${file.name}`;
 		setFileError(null);
 		try {
-			const text = await file.text();
-			await writeFile(bot.id, targetPath, text);
-			setSelectedFile(targetPath);
-			setFileContent(text);
-			setFileDirty(false);
+			const buf = await file.arrayBuffer();
+			const bytes = new Uint8Array(buf);
+			await writeFile(bot.id, targetPath, bytes);
+			const isTextLike =
+				(file.type.startsWith("text/") ||
+					file.type === "application/json" ||
+					/\.(?:txt|md|json|ya?ml|toml|jsx?|tsx?|mjs|cjs|py|rb|go|rs|sh|zsh|bash|css|html|xml|svg|csv|log|ini|conf|env)$/i.test(
+						file.name,
+					)) &&
+				file.size <= 512 * 1024;
+			if (isTextLike) {
+				setSelectedFile(targetPath);
+				setFileContent(new TextDecoder("utf-8").decode(bytes));
+				setFileDirty(false);
+			}
 			await refreshDir(currentDir);
 		} catch (err) {
 			setFileError(botErrorMessage(err));
@@ -420,7 +437,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								</span>
 								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-0.5 font-medium text-(--omp-text-secondary)">
 									<Container size={11} className="text-(--omp-accent)" />
-									{isHeadless ? "Headless" : "Desktop"}
+									{t(isHeadless ? "bots.container.profile.headless" : "bots.container.profile.desktop")}
 								</span>
 							</div>
 							<button
@@ -768,7 +785,13 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 										void writeClipboard(bot.id, clipboardText)
 											.then(() => {
 												setClipboardSaved(true);
-												setTimeout(() => setClipboardSaved(false), 1500);
+												if (clipboardSavedTimerRef.current !== null) {
+													window.clearTimeout(clipboardSavedTimerRef.current);
+												}
+												clipboardSavedTimerRef.current = window.setTimeout(
+													() => setClipboardSaved(false),
+													1500,
+												);
 											})
 											.catch(err => setActionError(botErrorMessage(err)));
 									}}
@@ -804,16 +827,30 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					<Input
 						value={command}
 						placeholder={isLocalMode ? t("bots.commandPlaceholderLocal") : t("bots.commandPlaceholder")}
-						onChange={event => setCommand(event.target.value)}
+						onChange={event => {
+							setCommand(event.target.value);
+							setHistoryIndex(-1);
+						}}
 						onKeyDown={event => {
 							if (isImeKeyEvent(event.nativeEvent)) return;
 							if (event.key === "Enter") {
 								event.preventDefault();
 								void handleRunCommand();
 							} else if (event.key === "ArrowUp" && history.length > 0) {
+								event.preventDefault();
 								const nextIdx = Math.min(history.length - 1, historyIndex + 1);
 								setHistoryIndex(nextIdx);
 								setCommand(history[nextIdx] ?? "");
+							} else if (event.key === "ArrowDown" && historyIndex >= 0) {
+								event.preventDefault();
+								if (historyIndex === 0) {
+									setHistoryIndex(-1);
+									setCommand("");
+								} else {
+									const nextIdx = historyIndex - 1;
+									setHistoryIndex(nextIdx);
+									setCommand(history[nextIdx] ?? "");
+								}
 							}
 						}}
 						className="font-mono text-omp-xs"
@@ -864,16 +901,43 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				title={t("bots.desktopTitle", { name: bot.name })}
 				size="full"
 			>
-				{vncUrl && (
-					<iframe
-						className={cx(
-							"h-[72vh] w-full rounded-lg border border-[var(--omp-border)] bg-black",
-							!computer?.takeover && "pointer-events-none",
-						)}
-						src={vncUrl}
-						title={t("bots.desktopTitle", { name: bot.name })}
-					/>
-				)}
+				<div className="flex flex-col gap-2">
+					<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-panel-bg) px-3 py-1.5 text-omp-xs">
+						<div className="flex items-center gap-2 text-(--omp-muted)">
+							<Eye size={13} />
+							<span>{computer?.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}</span>
+							{takeoverElapsedLabel && (
+								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
+									<Hand size={10} />
+									{t("bots.computer.takeoverElapsed", { time: takeoverElapsedLabel })}
+								</span>
+							)}
+						</div>
+						<div className="flex items-center gap-1.5">
+							{computer?.takeover ? (
+								<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
+									<Play size={12} className="mr-1" />
+									{t("bots.release")}
+								</Button>
+							) : (
+								<Button size="sm" variant="primary" onClick={() => setTakeoverConfirmOpen(true)}>
+									<Hand size={12} className="mr-1" />
+									{t("bots.takeover")}
+								</Button>
+							)}
+						</div>
+					</div>
+					{vncUrl && (
+						<iframe
+							className={cx(
+								"h-[70vh] w-full rounded-lg border border-(--omp-border) bg-black",
+								!computer?.takeover && "pointer-events-none",
+							)}
+							src={vncUrl}
+							title={t("bots.desktopTitle", { name: bot.name })}
+						/>
+					)}
+				</div>
 			</Modal>
 		</div>
 	);

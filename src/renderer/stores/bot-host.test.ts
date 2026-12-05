@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotMessage, BotProfile, BotRoutine, BotRoutineProposal } from "../../shared/bot-protocol";
 import { useBotHostStore } from "./bot-host";
+import { useToastStore } from "./toast";
+import { useUiStore } from "./ui";
 
 const connection = { baseUrl: "https://bot.example", token: "test-token" };
 const originalFetch = globalThis.fetch;
@@ -316,7 +318,7 @@ describe("Bot Host store", () => {
 		expect(useBotHostStore.getState().routineProposals).toEqual([applied]);
 	});
 
-	it("exposes UI actions for clearing errors and patching routines", () => {
+	it("exposes UI actions for clearing errors and patching routines", async () => {
 		const routine: BotRoutine = {
 			id: "routine-1",
 			botId: "bot-1",
@@ -328,15 +330,27 @@ describe("Bot Host store", () => {
 			createdAt: 1,
 			updatedAt: 1,
 		};
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValue(jsonResponse({ routine: { ...routine, name: "New name", enabled: false, updatedAt: 2 } }));
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
 		useBotHostStore.setState({ error: "Failure", routines: [routine] });
 
 		useBotHostStore.getState().clearError();
-		useBotHostStore.getState().updateRoutine(routine.id, { name: "New name", enabled: false });
+		const pending = useBotHostStore.getState().updateRoutine(routine.id, { name: "New name", enabled: false });
 
 		expect(useBotHostStore.getState().error).toBeNull();
 		expect(useBotHostStore.getState().routines).toEqual([
 			{ ...routine, name: "New name", enabled: false, updatedAt: expect.any(Number) },
 		]);
+		await pending;
+		expect(fetchMock).toHaveBeenCalledWith(
+			"https://bot.example/api/routines/routine-1",
+			expect.objectContaining({
+				method: "PATCH",
+				body: JSON.stringify({ name: "New name", enabled: false }),
+			}),
+		);
 	});
 
 	it("initializes local mode via IPC bridge, processes live tool/group events, and deduplicates optimistic sends", async () => {
@@ -597,5 +611,283 @@ describe("Bot Host store", () => {
 		});
 		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
 		expect(useBotHostStore.getState().groupStreaming["grp-1"]?.[chief.id]).toBeUndefined();
+	});
+
+	it("tracks unread messages while Bots is closed, surfaces toast notifications, and clears partial stream on retry", async () => {
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const chief = { ...bot("chief-1"), name: "Chief", isMain: true };
+		useUiStore.setState({ botsOpen: false, notifications: false });
+		useToastStore.setState({ toasts: [] });
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: chief.id });
+
+		// Even though Chief is the activeTarget, Bots window is closed — incoming reply MUST count as unread and push a toast.
+		emitLocalEvent({
+			type: "message.created",
+			message: {
+				id: "m-unread-1",
+				botId: chief.id,
+				runId: "r-unread",
+				role: "assistant",
+				content: "Deploy finished cleanly.",
+				createdAt: Date.now(),
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts[`bot:${chief.id}`]).toBe(1);
+		expect(useToastStore.getState().toasts.some(toast => toast.message.includes("Deploy finished cleanly."))).toBe(
+			true,
+		);
+
+		useBotHostStore.getState().clearActiveUnread();
+		expect(useBotHostStore.getState().unreadCounts[`bot:${chief.id}`]).toBeUndefined();
+
+		// Retry update clears stale partial stream and updates working phrase
+		emitLocalEvent({ type: "message.delta", botId: chief.id, runId: "r-retry", delta: "Broken partial" });
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Broken partial");
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-retry",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 100,
+				startedAt: 100,
+				endedAt: null,
+				error: null,
+				retryAttempt: 1,
+				retryMaxAttempts: 3,
+				retryReason: "503 Service Unavailable",
+			},
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
+		expect(useBotHostStore.getState().workingPhrases[chief.id]).toContain("1/3");
+	});
+
+	it("hydrates unreadCounts from targetSummaries, skips punctuation stubs, notifies on viewCard/failures with clickable toast, and clears group unread on deletion", async () => {
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const chief = { ...bot("chief-1"), name: "Chief", isMain: true };
+		const ops = { ...bot("ops-1"), name: "Ops" };
+		const markRead = vi.fn(async () => {});
+		useUiStore.setState({ botsOpen: false, notifications: false });
+		useToastStore.setState({ toasts: [] });
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief, ops]),
+						groups: [
+							{
+								id: "grp-del",
+								name: "Temp Room",
+								notice: "",
+								memberIds: [chief.id, ops.id],
+								adminBotId: chief.id,
+								mode: "admin" as const,
+								workDir: null,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						targetSummaries: {
+							[`bot:${ops.id}`]: {
+								lastMessageAt: 500,
+								lastPreview: "Nightly audit finished",
+								unreadCount: 3,
+								lastReadAt: 100,
+							},
+							"group:grp-del": {
+								lastMessageAt: 600,
+								lastPreview: "Group ping",
+								unreadCount: 2,
+								lastReadAt: 100,
+							},
+						},
+					})),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async () => []),
+					markRead,
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+		expect(useBotHostStore.getState().unreadCounts[`bot:${ops.id}`]).toBe(3);
+		expect(useBotHostStore.getState().unreadCounts["group:grp-del"]).toBe(2);
+
+		// Punctuation-only assistant stub must NOT increment unread or trigger a toast.
+		emitLocalEvent({
+			type: "message.created",
+			message: {
+				id: "m-stub",
+				botId: ops.id,
+				runId: "r-stub",
+				role: "assistant",
+				content: "...",
+				createdAt: 700,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts[`bot:${ops.id}`]).toBe(3);
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+
+		// viewCard-only assistant message (empty content) MUST increment unread and push a clickable toast.
+		emitLocalEvent({
+			type: "message.created",
+			message: {
+				id: "m-card",
+				botId: ops.id,
+				runId: "r-card",
+				role: "assistant",
+				content: "",
+				viewCard: { id: "vc-1", kind: "table", title: "Disk Report", spec: {} },
+				createdAt: 800,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts[`bot:${ops.id}`]).toBe(4);
+		const cardToast = useToastStore.getState().toasts.find(item => item.message.includes("Disk Report"));
+		expect(cardToast).toBeDefined();
+		expect(typeof cardToast?.onClick).toBe("function");
+
+		// Failed run records failedAttention and pushes a clickable error toast that routes to that bot.
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-fail",
+				botId: ops.id,
+				routineId: null,
+				trigger: "message",
+				state: "failed",
+				createdAt: 900,
+				startedAt: 900,
+				endedAt: 950,
+				error: "Upstream 503",
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention[`bot:${ops.id}`]).toBe("r-fail");
+		const errorToast = useToastStore.getState().toasts.find(item => item.message.includes("Upstream 503"));
+		expect(errorToast).toBeDefined();
+		errorToast?.onClick?.();
+		expect(useUiStore.getState().botsOpen).toBe(true);
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: ops.id });
+		expect(useBotHostStore.getState().failedAttention[`bot:${ops.id}`]).toBeUndefined();
+
+		// Deleting a group clears its ghost unread count cleanly.
+		emitLocalEvent({ type: "group.deleted", groupId: "grp-del" });
+		expect(useBotHostStore.getState().unreadCounts["group:grp-del"]).toBeUndefined();
+	});
+
+	it("rolls back optimistic updateRoutine on backend failure and sets unread divider on cold switch", async () => {
+		const chief = { ...bot("chief-1"), name: "Chief", isMain: true };
+		const ops = { ...bot("ops-1"), name: "Ops" };
+		const routine: BotRoutine = {
+			id: "routine-rb",
+			botId: chief.id,
+			name: "Original",
+			prompt: "Check",
+			schedule: { kind: "interval", everyMs: 60_000, anchor: 1 },
+			enabled: true,
+			nextRunAt: 2,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const loadedOpsMsgs: BotMessage[] = [
+			{ id: "m-old", botId: ops.id, runId: null, role: "assistant", content: "Earlier", createdAt: 50 },
+			{ id: "m-new-1", botId: ops.id, runId: "r-new", role: "assistant", content: "Fresh alert", createdAt: 200 },
+		];
+		const loadMessages = vi.fn(async (botId: string) => (botId === ops.id ? loadedOpsMsgs : []));
+		const markRead = vi.fn(async () => undefined);
+		const updateRoutine = vi.fn(async () => {
+			throw new Error("Invalid schedule");
+		});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief, ops]),
+						routines: [routine],
+						targetSummaries: {
+							[`bot:${ops.id}`]: {
+								lastMessageAt: 200,
+								lastPreview: "Fresh alert",
+								unreadCount: 1,
+								lastReadAt: 100,
+							},
+						},
+					})),
+					loadMessages,
+					loadGroupMessages: vi.fn(async () => []),
+					markRead,
+					updateRoutine,
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: () => () => {},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// Failed updateRoutine must throw AND roll back optimistic name edit.
+		await expect(useBotHostStore.getState().updateRoutine(routine.id, { name: "Bad Edit" })).rejects.toThrow(
+			/Invalid schedule/,
+		);
+		expect(useBotHostStore.getState().routines[0]?.name).toBe("Original");
+
+		// Cold-switching to unread bot-ops sets unreadDividerMessageIdByTarget once loadMessages resolves and zeroes summary unreadCount.
+		useBotHostStore.getState().setActiveTarget({ kind: "bot", id: ops.id });
+		expect(useBotHostStore.getState().targetSummaries[`bot:${ops.id}`]?.unreadCount).toBe(0);
+		await useBotHostStore.getState().loadMessages(ops.id);
+		expect(useBotHostStore.getState().unreadDividerMessageIdByTarget[`bot:${ops.id}`]).toBe("m-new-1");
 	});
 });

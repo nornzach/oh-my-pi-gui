@@ -35,19 +35,21 @@ export function BotActionError({
 	if (!message) return null;
 	return (
 		<div
-			className={`flex items-start gap-2 rounded-xl border border-(--omp-error) bg-(--omp-error-dim) px-3 py-2.5 text-omp-sm text-(--omp-error) ${className}`}
+			className={`flex items-start gap-2 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3 py-2.5 text-omp-xs text-(--omp-text) ${className}`}
 			data-bot-action-error=""
 			role="alert"
 		>
-			<AlertTriangle className="mt-0.5 shrink-0" size={14} />
+			<AlertTriangle className="mt-0.5 shrink-0 text-(--omp-error)" size={14} />
 			<div className="min-w-0 flex-1">
-				<div className="font-medium">{t("bots.actionFailed")}</div>
-				<div className="mt-0.5 leading-relaxed break-words whitespace-pre-wrap [tab-size:4]">{message}</div>
+				<div className="font-medium text-(--omp-error)">{t("bots.actionFailed")}</div>
+				<div className="mt-0.5 leading-relaxed break-words whitespace-pre-wrap text-(--omp-text-secondary) [tab-size:4]">
+					{message}
+				</div>
 			</div>
 			{onDismiss && (
 				<button
 					aria-label={t("common.close")}
-					className="shrink-0 rounded p-0.5 hover:bg-(--omp-error-dim)"
+					className="shrink-0 rounded p-0.5 text-(--omp-muted) hover:bg-(--omp-error-dim) hover:text-(--omp-text)"
 					onClick={onDismiss}
 					type="button"
 				>
@@ -60,6 +62,7 @@ export function BotActionError({
 
 export function BotConnectionBadge() {
 	const t = useT();
+	const hostMode = useBotHostStore(state => state.hostMode);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const error = useBotHostStore(state => state.error);
@@ -70,6 +73,7 @@ export function BotConnectionBadge() {
 			: connected
 				? t("bots.connection.connected")
 				: t("bots.connection.offline");
+	const quietLocalHealthy = hostMode === "local" && connected && !connecting && !error;
 	const tone = error
 		? "border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-0.5 text-(--omp-error)"
 		: connecting
@@ -87,20 +91,21 @@ export function BotConnectionBadge() {
 	return (
 		<span
 			aria-label={label}
-			className={`ml-auto flex shrink-0 items-center gap-1.5 rounded-full text-omp-xxs ${tone}`}
+			className={`flex shrink-0 items-center gap-1.5 rounded-full text-omp-xxs ${tone}`}
 			title={error ?? label}
 		>
 			<span className={`size-1.5 rounded-full ${dot}`} />
-			<span className="hidden md:inline">{label}</span>
+			{!quietLocalHealthy && <span className="hidden md:inline">{label}</span>}
 		</span>
 	);
 }
 
-export function BotConnectionBanner() {
+export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () => void }) {
 	const t = useT();
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const error = useBotHostStore(state => state.error);
+	const refresh = useBotHostStore(state => state.refresh);
 	if (connected && !connecting && !error) return null;
 	const failed = !!error;
 	const Icon = failed ? AlertTriangle : connecting ? LoaderCircle : WifiOff;
@@ -110,15 +115,42 @@ export function BotConnectionBanner() {
 			aria-live="polite"
 			className={`flex shrink-0 items-center gap-2 border-b px-4 py-2 text-omp-xs sm:px-6 ${
 				failed
-					? "border-(--omp-error) bg-(--omp-error-dim) text-(--omp-error)"
-					: "border-(--omp-border-muted) bg-(--omp-warning-dim) text-(--omp-warning)"
+					? "border-(--omp-error)/30 bg-(--omp-error-dim) text-(--omp-text)"
+					: "border-(--omp-border-muted) bg-(--omp-warning-dim) text-(--omp-text)"
 			}`}
 			data-bot-connection-banner=""
 			data-toast-clearance=""
 			role={failed ? "alert" : "status"}
 		>
-			<Icon className={connecting && !failed ? "animate-spin shrink-0" : "shrink-0"} size={13} />
+			<Icon
+				className={
+					connecting && !failed
+						? "animate-spin shrink-0 text-(--omp-warning)"
+						: failed
+							? "shrink-0 text-(--omp-error)"
+							: "shrink-0 text-(--omp-warning)"
+				}
+				size={13}
+			/>
 			<span className="min-w-0 flex-1 break-words">{message}</span>
+			{!connecting && (
+				<button
+					type="button"
+					onClick={() => void refresh().catch(() => undefined)}
+					className="shrink-0 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
+				>
+					{t("bots.retry")}
+				</button>
+			)}
+			{onOpenSettings && (
+				<button
+					type="button"
+					onClick={onOpenSettings}
+					className="shrink-0 rounded-md px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+				>
+					{t("bots.settings")}
+				</button>
+			)}
 			{!failed && !connecting && <Wifi className="shrink-0 opacity-60" size={13} />}
 		</div>
 	);

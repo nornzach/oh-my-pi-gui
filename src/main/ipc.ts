@@ -546,6 +546,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		requireLocalBots().resetSession(botId),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, (_event, input) => requireLocalBots().createRoutine(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, (_event, routineId: string, patch) =>
+		requireLocalBots().updateRoutine(routineId, patch),
+	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, (_event, routineId: string) =>
 		requireLocalBots().deleteRoutine(routineId),
 	);
@@ -578,8 +581,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, (_event, botId: string, relPath: string) =>
 		requireLocalBots().readFile(botId, relPath),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, (_event, botId: string, relPath: string, content: string) =>
-		requireLocalBots().writeFile(botId, relPath, content),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, (_event, botId: string, relPath: string) =>
+		requireLocalBots().readFileBytes(botId, relPath),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE,
+		(_event, botId: string, relPath: string, content: string | Uint8Array | ArrayBuffer) =>
+			requireLocalBots().writeFile(botId, relPath, content),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, (_event, botId: string, command: string) =>
 		requireLocalBots().runTerminal(botId, command),
@@ -599,6 +607,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, (_event, groupId: string) =>
 		requireLocalBots().listGroupMessages(groupId),
 	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, (_event, targetKey: string, readAt?: number) => {
+		requireLocalBots().markRead(targetKey, readAt);
+	});
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
 		(_event, query?: string, options?: { refresh?: boolean; botId?: string }) =>
@@ -1328,18 +1339,44 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 	});
 
+	const recentNotifyKeys = new Map<string, number>();
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_NOTIFY, (event, payload: IpcNotifyPayload) => {
 		if (typeof payload.title === "string") {
-			// Dedupe within a window (a turn can emit the same notification from
-			// several renderers), but NOT across windows — two parallel sessions
-			// finishing in different windows are distinct events the user wants.
-			const winId = BrowserWindow.fromWebContents(event.sender)?.webContents.id ?? 0;
-			const key = `${winId}${payload.title}${payload.body ?? ""}`;
+			// Dedupe within a window by default; when payload.dedupeKey is provided
+			// (e.g. shared Bot events broadcast to every window), dedupe across windows.
+			const senderWin = BrowserWindow.fromWebContents(event.sender);
+			const winId = senderWin?.webContents.id ?? 0;
+			const key =
+				typeof payload.dedupeKey === "string" && payload.dedupeKey.trim()
+					? `global:${payload.dedupeKey.trim()}`
+					: `${winId}${payload.title}${payload.body ?? ""}`;
 			const now = Date.now();
+			const lastSeen = recentNotifyKeys.get(key);
+			if (lastSeen !== undefined && now - lastSeen < 3000) return;
 			if (key === lastNotifyKey && now - lastNotifyAt < 1500) return;
+			recentNotifyKeys.set(key, now);
+			if (recentNotifyKeys.size > 64) {
+				for (const [entryKey, ts] of recentNotifyKeys) {
+					if (now - ts >= 5000) recentNotifyKeys.delete(entryKey);
+				}
+			}
 			lastNotifyKey = key;
 			lastNotifyAt = now;
-			new Notification({ title: payload.title, body: payload.body ?? "" }).show();
+			const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
+			notification.on("click", () => {
+				const targetWin =
+					(senderWin && !senderWin.isDestroyed() ? senderWin : null) ??
+					BrowserWindow.getAllWindows().find(win => !win.isDestroyed()) ??
+					null;
+				if (!targetWin) return;
+				if (targetWin.isMinimized()) targetWin.restore();
+				targetWin.show();
+				targetWin.focus();
+				if (payload.route && (payload.route.kind === "bot" || payload.route.kind === "group") && payload.route.id) {
+					targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, payload.route);
+				}
+			});
+			notification.show();
 		}
 	});
 

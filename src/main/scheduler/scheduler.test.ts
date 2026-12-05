@@ -377,6 +377,71 @@ describe("failures", () => {
 		expect(pending).toHaveLength(1);
 		expect(notices.map(notice => notice.kind)).toEqual(["auth"]);
 	});
+
+	it("defers failure_streak auto-disable while a transient retry is pending and cancels retry timers on pause/archive", async () => {
+		const scheduler = makeScheduler();
+		scheduler.start();
+		const task = created(scheduler);
+
+		// Fail twice with non-transient errors (streak = 2).
+		scheduler.runNow(task.id);
+		pending[0].resolve({ state: "failed", error: { message: "boom 1", kind: "other" } });
+		await settle();
+		scheduler.runNow(task.id);
+		pending[1].resolve({ state: "failed", error: { message: "boom 2", kind: "other" } });
+		await settle();
+
+		// Third failure is transient -> must schedule retry and NOT disable the task yet.
+		scheduler.runNow(task.id);
+		pending[2].resolve({ state: "failed", error: { message: "503", kind: "transient" } });
+		await settle();
+		expect(scheduler.getTask(task.id)?.state).toBe("active");
+
+		// Pausing the task before the 10-minute retry fires must cancel the pending retry timer.
+		scheduler.setTaskEnabled(task.id, false);
+		await vi.advanceTimersByTimeAsync(20 * MINUTE);
+		expect(pending).toHaveLength(3);
+
+		// Re-enable, trigger a transient failure again, and verify archiving also cancels the retry timer.
+		scheduler.setTaskEnabled(task.id, true);
+		scheduler.runNow(task.id);
+		pending[3].resolve({ state: "failed", error: { message: "502", kind: "transient" } });
+		await settle();
+		scheduler.archiveTask(task.id, false);
+		await vi.advanceTimersByTimeAsync(20 * MINUTE);
+		expect(pending).toHaveLength(4);
+	});
+
+	it("keeps a task active and resets failure streak when the 3rd-failure transient retry succeeds", async () => {
+		const scheduler = makeScheduler();
+		scheduler.start();
+		const task = created(scheduler);
+
+		// Two non-transient failures + 3rd transient failure -> schedules retry instead of disabling.
+		scheduler.runNow(task.id);
+		pending[0].resolve({ state: "failed", error: { message: "boom 1", kind: "other" } });
+		await settle();
+		scheduler.runNow(task.id);
+		pending[1].resolve({ state: "failed", error: { message: "boom 2", kind: "other" } });
+		await settle();
+		scheduler.runNow(task.id);
+		pending[2].resolve({ state: "failed", error: { message: "503", kind: "transient" } });
+		await settle();
+		expect(scheduler.getTask(task.id)?.state).toBe("active");
+
+		// 10 minutes later, the retry fires and SUCCEEDS -> task MUST stay active (not disabled!).
+		await vi.advanceTimersByTimeAsync(10 * MINUTE);
+		expect(pending).toHaveLength(4);
+		pending[3].resolve({ state: "succeeded" });
+		await settle();
+		expect(scheduler.getTask(task.id)?.state).toBe("active");
+
+		// A subsequent single failure starts a new streak of 1, NOT 4 -> still active!
+		scheduler.runNow(task.id);
+		pending[4].resolve({ state: "failed", error: { message: "boom 4", kind: "other" } });
+		await settle();
+		expect(scheduler.getTask(task.id)?.state).toBe("active");
+	});
 });
 
 describe("review", () => {

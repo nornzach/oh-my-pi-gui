@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import type {
 	BotActMode,
 	BotApproval,
@@ -21,6 +22,7 @@ import type {
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotTargetSummary,
 	BotToolStep,
 	BotWorkspaceSettings,
 	CreateBotInput,
@@ -36,6 +38,9 @@ import type {
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
 import type { TaskSchedule } from "../../shared/scheduler-types";
+import { translate } from "../lib/i18n";
+import { useToastStore } from "./toast";
+import { useUiStore } from "./ui";
 
 const LEGACY_CONNECTION_KEY = "omp.bot-host.connection";
 const MODE_PREFERENCE_KEY = "omp.bots.preferredMode";
@@ -127,6 +132,14 @@ interface BotHostState {
 	groupStreaming: Record<string, Record<string, string>>;
 	workingPhrases: Record<string, string>;
 	unreadCounts: Record<string, number>;
+	failedAttention: Record<string, string>;
+	dismissedFailedRunIds: Record<string, true>;
+	draftsByTarget: Record<string, { text: string; attachments: BotAttachment[] }>;
+	unreadDividerMessageIdByTarget: Record<string, string>;
+	jumpToRunRequest: { target: BotTarget; runId: string; nonce: number } | null;
+	targetSummaries: Record<string, BotTargetSummary>;
+	messagesLoadedByBot: Record<string, boolean>;
+	groupMessagesLoaded: Record<string, boolean>;
 	activeBotId: string | null;
 	activeTarget: BotTarget | null;
 	dockerStatus: LocalDockerStatus | null;
@@ -165,6 +178,13 @@ interface BotHostState {
 	setActiveBotId: (botId: string | null) => void;
 	setActiveBot: (botId: string | null) => void;
 	setActiveTarget: (target: BotTarget | null) => void;
+	clearActiveUnread: () => void;
+	setTargetDraft: (targetKey: string, patch: { text?: string; attachments?: BotAttachment[] }) => void;
+	clearTargetDraft: (targetKey: string) => void;
+	dismissFailedRun: (runId: string, targetKey?: string) => void;
+	clearUnreadDivider: (targetKey: string) => void;
+	requestJumpToRun: (target: BotTarget, runId: string) => void;
+	clearJumpToRun: () => void;
 	createBot: (payload: CreateBotPayload) => Promise<BotProfile>;
 	updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotProfile>;
 	deleteBot: (botId: string) => Promise<void>;
@@ -180,7 +200,7 @@ interface BotHostState {
 	updateRoutine: (
 		routineId: string,
 		patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled">>,
-	) => void;
+	) => Promise<BotRoutine | null>;
 	toggleRoutine: (routineId: string) => Promise<void>;
 	runRoutine: (routineId: string) => Promise<void>;
 	deleteRoutine: (routineId: string) => Promise<void>;
@@ -202,7 +222,7 @@ interface BotHostState {
 	writeClipboard: (botId: string, text: string) => Promise<void>;
 	listFiles: (botId: string, dirPath?: string) => Promise<BotFileEntry[]>;
 	readFile: (botId: string, path: string) => Promise<string>;
-	writeFile: (botId: string, path: string, content: string) => Promise<void>;
+	writeFile: (botId: string, path: string, content: string | Uint8Array | ArrayBuffer) => Promise<void>;
 	downloadFile: (botId: string, path: string) => Promise<Blob>;
 	runTerminal: (botId: string, command: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 	refreshDockerStatus: () => Promise<LocalDockerStatus | null>;
@@ -217,12 +237,51 @@ interface BotHostState {
 
 let socket: WebSocket | null = null;
 let socketGeneration = 0;
+let modeSwitchGeneration = 0;
+let jumpToRunNonce = 0;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let socketWatchdogTimer: NodeJS.Timeout | null = null;
+let onlineCleanup: (() => void) | null = null;
 let reconnectAttempts = 0;
 let restorePromise: Promise<void> | null = null;
 let syncPromise: Promise<void> | null = null;
 let localUnsubscribe: (() => void) | null = null;
 const phraseHoldTimers = new Map<string, NodeJS.Timeout>();
+const pendingUnreadDividerByTarget = new Map<string, { lastReadAt: number | null; unreadCount: number }>();
+
+function emptyTransientHostState() {
+	return {
+		bots: [] as BotProfile[],
+		groups: [] as BotGroup[],
+		routines: [] as BotRoutine[],
+		routineProposals: [] as BotRoutineProposal[],
+		runs: [] as BotRun[],
+		approvals: [] as BotApproval[],
+		audit: [] as BotAuditEntry[],
+		delegations: [] as BotDelegation[],
+		messages: {} as Record<string, BotMessage[]>,
+		groupMessages: {} as Record<string, BotGroupMessage[]>,
+		computers: {} as Record<string, BotComputer>,
+		containerStats: {} as Record<string, BotContainerStats>,
+		filesCache: {} as Record<string, Record<string, BotFileEntry[]>>,
+		streaming: {} as Record<string, string>,
+		groupStreaming: {} as Record<string, Record<string, string>>,
+		toolSteps: {} as Record<string, BotToolStep[]>,
+		workingPhrases: {} as Record<string, string>,
+		unreadCounts: {} as Record<string, number>,
+		failedAttention: {} as Record<string, string>,
+		dismissedFailedRunIds: {} as Record<string, true>,
+		draftsByTarget: {} as Record<string, { text: string; attachments: BotAttachment[] }>,
+		unreadDividerMessageIdByTarget: {} as Record<string, string>,
+		jumpToRunRequest: null as { target: BotTarget; runId: string; nonce: number } | null,
+		targetSummaries: {} as Record<string, BotTargetSummary>,
+		messagesLoadedByBot: {} as Record<string, boolean>,
+		groupMessagesLoaded: {} as Record<string, boolean>,
+		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
+		activeBotId: null as string | null,
+		activeTarget: null as BotTarget | null,
+	};
+}
 
 function getLocalBotsBridge(): NonNullable<Window["omp"]>["bots"] | undefined {
 	return typeof window !== "undefined" ? window.omp?.bots : undefined;
@@ -298,11 +357,17 @@ function clearTimers(): void {
 		clearTimeout(reconnectTimer);
 		reconnectTimer = null;
 	}
+	if (socketWatchdogTimer) {
+		clearTimeout(socketWatchdogTimer);
+		socketWatchdogTimer = null;
+	}
 }
 
 function closeSocket(): void {
 	socketGeneration += 1;
 	clearTimers();
+	onlineCleanup?.();
+	onlineCleanup = null;
 	reconnectAttempts = 0;
 	if (socket) {
 		try {
@@ -436,9 +501,19 @@ function errorMessageFromBody(status: number, body: string): string {
 	return `The server rejected the request (${status}). The server said: ${trimmed.slice(0, 300)}`;
 }
 
+interface BotApiError extends Error {
+	status?: number;
+}
+
 async function apiRequest<T>(connection: BotHostConnection, path: string, init?: RequestInit): Promise<T> {
+	const signal =
+		init?.signal ??
+		(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+			? AbortSignal.timeout(30_000)
+			: undefined);
 	const res = await fetch(`${connection.baseUrl}${path}`, {
 		...init,
+		...(signal ? { signal } : {}),
 		headers: {
 			"content-type": "application/json",
 			authorization: `Bearer ${connection.token}`,
@@ -447,7 +522,9 @@ async function apiRequest<T>(connection: BotHostConnection, path: string, init?:
 	});
 	if (!res.ok) {
 		const body = await res.text();
-		throw new Error(errorMessageFromBody(res.status, body));
+		const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
+		err.status = res.status;
+		throw err;
 	}
 	return (await res.json()) as T;
 }
@@ -541,6 +618,101 @@ function targetKey(target: BotTarget | null): string | null {
 	return `${target.kind}:${target.id}`;
 }
 
+function isTargetActivelyViewed(activeTarget: BotTarget | null, key: string): boolean {
+	const ui = useUiStore.getState();
+	if (!ui.botsOpen) return false;
+	if (targetKey(activeTarget) !== key) return false;
+	if (typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus()) {
+		return false;
+	}
+	return true;
+}
+
+function summarizeNotificationText(raw: string, maxLen = 120): string {
+	const clean = raw
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/`{1,3}([^`]+)`{1,3}/g, "$1")
+		.replace(/[*_~]+([^*_~]+)[*_~]+/g, "$1")
+		.replace(/^#+\s*/gm, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!clean) return "";
+	return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+export function computeBotTotalAttention(
+	state: Pick<
+		BotHostState,
+		"unreadCounts" | "approvals" | "routineProposals" | "computers" | "failedAttention" | "bots"
+	>,
+): number {
+	let total = 0;
+	for (const count of Object.values(state.unreadCounts)) total += count;
+	for (const approval of state.approvals) {
+		if (approval.state === "pending") total += 1;
+	}
+	for (const proposal of state.routineProposals) {
+		if (proposal.state === "pending") total += 1;
+	}
+	const alertedBots = new Set<string>();
+	for (const [botId, computer] of Object.entries(state.computers)) {
+		if (computer.controlState === "waiting_human") {
+			total += 1;
+			alertedBots.add(botId);
+		}
+	}
+	for (const key of Object.keys(state.failedAttention)) {
+		total += 1;
+		if (key.startsWith("bot:")) alertedBots.add(key.slice(4));
+	}
+	for (const bot of state.bots) {
+		if (bot.status === "error" && !alertedBots.has(bot.id)) total += 1;
+	}
+	return total;
+}
+
+function notifyIncomingBotActivity(opts: {
+	title: string;
+	body: string;
+	variant?: "info" | "warning" | "error";
+	activelyViewing: boolean;
+	target?: BotTarget;
+	dedupeKey?: string;
+}): void {
+	const body = summarizeNotificationText(opts.body);
+	if (!body) return;
+	try {
+		const ui = useUiStore.getState();
+		const isUrgent = opts.variant === "warning" || opts.variant === "error";
+		if (!ui.botsOpen || (!opts.activelyViewing && isUrgent)) {
+			useToastStore.getState().push({
+				variant: opts.variant ?? "info",
+				title: opts.title,
+				message: body,
+				durationMs: opts.variant === "error" ? 8000 : 6000,
+				...(opts.target
+					? {
+							onClick: () => {
+								useBotHostStore.getState().setActiveTarget(opts.target!);
+								useUiStore.getState().openBots();
+							},
+						}
+					: {}),
+			});
+		}
+		if (!ui.notifications) return;
+		const focused = typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus();
+		if (focused && (opts.activelyViewing || !ui.notificationsWhenFocused)) return;
+		window.omp?.system?.notify?.(opts.title, body, {
+			...(opts.dedupeKey ? { dedupeKey: opts.dedupeKey } : {}),
+			...(opts.target ? { route: opts.target } : {}),
+		});
+	} catch {
+		// Best-effort: notifications must never break bot event dispatch.
+	}
+}
+
 function resolveDefaultBotId(bots: BotProfile[], currentId: string | null): string | null {
 	if (currentId && bots.some(b => b.id === currentId)) return currentId;
 	const chief = bots.find(b => b.isMain);
@@ -571,6 +743,38 @@ function applyBootstrapSnapshot(
 	const nextActiveTarget = resolveDefaultTarget(bots, groups, state.activeTarget, nextActiveBotId);
 	const incomingSteps = groupStepsByRun(data.toolSteps);
 	const incomingGroupMessages = groupMessagesByGroup(data.groupMessages);
+	const mergedGroupMessages: Record<string, BotGroupMessage[]> = { ...state.groupMessages };
+	for (const [groupId, list] of Object.entries(incomingGroupMessages)) {
+		mergedGroupMessages[groupId] = mergeGroupMessages(state.groupMessages[groupId] ?? [], list);
+	}
+	const botIdSet = new Set(bots.map(b => b.id));
+	const groupIdSet = new Set(groups.map(g => g.id));
+	const isValidKey = (key: string) =>
+		(key.startsWith("bot:") && botIdSet.has(key.slice(4))) ||
+		(key.startsWith("group:") && groupIdSet.has(key.slice(6)));
+	const nextSummaries: Record<string, BotTargetSummary> = {};
+	for (const [key, summary] of Object.entries(data.targetSummaries ?? {})) {
+		if (isValidKey(key)) nextSummaries[key] = summary;
+	}
+	const hasServerSummaries = data.targetSummaries !== undefined;
+	const nextUnread: Record<string, number> = {};
+	if (!hasServerSummaries) {
+		for (const [key, count] of Object.entries(state.unreadCounts)) {
+			if (count > 0 && isValidKey(key) && !isTargetActivelyViewed(nextActiveTarget, key)) {
+				nextUnread[key] = count;
+			}
+		}
+	} else {
+		for (const [key, summary] of Object.entries(nextSummaries)) {
+			if (summary.unreadCount > 0 && !isTargetActivelyViewed(nextActiveTarget, key)) {
+				nextUnread[key] = summary.unreadCount;
+			}
+		}
+	}
+	const nextFailedAttention: Record<string, string> = {};
+	for (const [key, runId] of Object.entries(state.failedAttention)) {
+		if (isValidKey(key)) nextFailedAttention[key] = runId;
+	}
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		bots,
@@ -582,13 +786,13 @@ function applyBootstrapSnapshot(
 		groups,
 		delegations: data.delegations ?? [],
 		toolSteps: Object.keys(incomingSteps).length > 0 ? { ...state.toolSteps, ...incomingSteps } : state.toolSteps,
-		groupMessages:
-			Object.keys(incomingGroupMessages).length > 0
-				? { ...state.groupMessages, ...incomingGroupMessages }
-				: state.groupMessages,
+		groupMessages: Object.keys(incomingGroupMessages).length > 0 ? mergedGroupMessages : state.groupMessages,
 		computers: data.computers ? { ...state.computers, ...data.computers } : state.computers,
+		targetSummaries: Object.keys(nextSummaries).length > 0 ? nextSummaries : state.targetSummaries,
 		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
 		...(typeof data.pairingCode === "string" && data.pairingCode ? { activePairingCode: data.pairingCode } : {}),
+		unreadCounts: nextUnread,
+		failedAttention: nextFailedAttention,
 		activeBotId: nextActiveBotId,
 		activeTarget: nextActiveTarget,
 	};
@@ -658,10 +862,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	const initLocalMode = async () => {
 		const bridge = getLocalBotsBridge();
 		if (!bridge) return;
+		const gen = modeSwitchGeneration;
 		ensureLocalSubscription();
 		set({ hostMode: "local", connecting: true, connectionState: "connecting", error: null });
 		try {
 			const snap = await bridge.bootstrap();
+			if (gen !== modeSwitchGeneration) return;
 			const patch = applyBootstrapSnapshot(get(), snap, "local");
 			set({
 				...patch,
@@ -681,8 +887,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} else if (target?.kind === "group") {
 				await get().loadGroupMessages(target.id);
 			}
+			if (gen !== modeSwitchGeneration) return;
 			void get().refreshDockerStatus();
 		} catch (error) {
+			if (gen !== modeSwitchGeneration) return;
 			set({
 				connected: false,
 				connecting: false,
@@ -690,6 +898,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+	};
+
+	const persistMarkRead = (key: string, readAt?: number) => {
+		const bridge = getLocalBotsBridge();
+		if (!isRemoteTransport(get()) && bridge) {
+			void bridge.markRead?.(key, readAt ?? Date.now())?.catch(() => undefined);
+			return;
+		}
+		const connection = get().connection;
+		if (!connection) return;
+		const payload: { targetKey: string; readAt?: number } = { targetKey: key };
+		if (typeof readAt === "number" && Number.isFinite(readAt)) payload.readAt = readAt;
+		void apiRequest(connection, "/api/read", {
+			method: "POST",
+			body: JSON.stringify(payload),
+		}).catch(() => undefined);
 	};
 
 	const connectSocket = async () => {
@@ -705,6 +929,28 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			socket = null;
 		}
+		const armWatchdog = (ws: WebSocket) => {
+			if (socketWatchdogTimer) clearTimeout(socketWatchdogTimer);
+			socketWatchdogTimer = setTimeout(() => {
+				if (generation !== socketGeneration || socket !== ws) return;
+				try {
+					ws.close();
+				} catch {
+					// ignore close error
+				}
+			}, 70_000);
+		};
+		if (!onlineCleanup && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+			const onOnline = () => {
+				if (get().connection && get().hostMode !== "local" && get().connectionState === "reconnecting") {
+					reconnectAttempts = 0;
+					clearTimers();
+					void connectSocket();
+				}
+			};
+			window.addEventListener("online", onOnline);
+			onlineCleanup = () => window.removeEventListener("online", onOnline);
+		}
 		try {
 			const { ticket } = await apiRequest<{ ticket: string }>(current, "/api/events", { method: "POST" });
 			if (generation !== socketGeneration || get().connection !== current) return;
@@ -716,13 +962,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			nextSocket.addEventListener("open", () => {
 				if (generation !== socketGeneration || socket !== nextSocket) return;
 				reconnectAttempts = 0;
+				armWatchdog(nextSocket);
 				set({ connected: true, connectionState: "connected", error: null });
-				void get().sync();
+				void get()
+					.sync()
+					.catch(() => undefined);
 			});
 			nextSocket.addEventListener("message", event => {
 				if (generation !== socketGeneration || socket !== nextSocket) return;
+				armWatchdog(nextSocket);
 				try {
-					const payload = JSON.parse(String(event.data)) as BotEvent;
+					const payload = JSON.parse(String(event.data)) as BotEvent | { type: "ping"; ts?: number };
+					if (payload && payload.type === "ping") return;
 					applyEvent(payload);
 				} catch {
 					// ignore malformed WS frame
@@ -730,6 +981,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 			nextSocket.addEventListener("close", () => {
 				if (generation !== socketGeneration || socket !== nextSocket) return;
+				clearTimers();
 				socket = null;
 				if (!get().connection || get().hostMode === "local") return;
 				set({ connected: false, connectionState: "reconnecting" });
@@ -737,6 +989,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 		} catch (error) {
 			if (generation !== socketGeneration || get().connection !== current) return;
+			const status = (error as BotApiError | undefined)?.status;
+			if (status === 401 || status === 403) {
+				set({
+					connected: false,
+					connectionState: "disconnected",
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return;
+			}
 			set({
 				connected: false,
 				connectionState: "reconnecting",
@@ -782,6 +1043,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextPhrases[event.botId];
 					const nextUnread = { ...state.unreadCounts };
 					delete nextUnread[`bot:${event.botId}`];
+					const nextFailedAttention = { ...state.failedAttention };
+					delete nextFailedAttention[`bot:${event.botId}`];
+					const nextSummaries = { ...state.targetSummaries };
+					delete nextSummaries[`bot:${event.botId}`];
+					const nextLoaded = { ...state.messagesLoadedByBot };
+					delete nextLoaded[event.botId];
+					const nextDrafts = { ...state.draftsByTarget };
+					delete nextDrafts[`bot:${event.botId}`];
+					const nextDividers = { ...state.unreadDividerMessageIdByTarget };
+					delete nextDividers[`bot:${event.botId}`];
 					const removedRunIds = new Set(state.runs.filter(r => r.botId === event.botId).map(r => r.id));
 					const nextToolSteps: Record<string, BotToolStep[]> = {};
 					for (const [runId, steps] of Object.entries(state.toolSteps)) {
@@ -812,6 +1083,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						streaming: nextStreaming,
 						workingPhrases: nextPhrases,
 						unreadCounts: nextUnread,
+						failedAttention: nextFailedAttention,
+						targetSummaries: nextSummaries,
+						messagesLoadedByBot: nextLoaded,
+						draftsByTarget: nextDrafts,
+						unreadDividerMessageIdByTarget: nextDividers,
 						toolSteps: nextToolSteps,
 						runs: state.runs.filter(r => r.botId !== event.botId),
 						delegations: state.delegations.filter(d => d.fromBotId !== event.botId && d.toBotId !== event.botId),
@@ -831,16 +1107,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "computer.updated": {
+				const prevControl = get().computers[event.computer.botId]?.controlState;
 				set(state => ({
 					computers: { ...state.computers, [event.computer.botId]: event.computer },
 				}));
+				if (event.computer.controlState === "waiting_human" && prevControl !== "waiting_human") {
+					const key = `bot:${event.computer.botId}`;
+					if (!isTargetActivelyViewed(get().activeTarget, key)) {
+						const botName = get().bots.find(b => b.id === event.computer.botId)?.name ?? "Bot";
+						notifyIncomingBotActivity({
+							variant: "warning",
+							title: `${botName} · ${translate("bots.takeoverConfirmTitle")}`,
+							body: event.computer.helpReason || translate("bots.approvalNeeded"),
+							activelyViewing: false,
+							target: { kind: "bot", id: event.computer.botId },
+							dedupeKey: `bot-help:${event.computer.botId}:${event.computer.helpReason ?? ""}`,
+						});
+					}
+				}
 				break;
 			}
 			case "message.created": {
+				let shouldNotify = false;
+				const preview = summarizeBotMessagePreview(event.message);
+				const hiddenStub = isHiddenBotStubMessage(event.message);
 				set(state => {
 					const current = state.messages[event.message.botId] ?? [];
+					const alreadyExists = current.some(msg => msg.id === event.message.id);
 					let nextList: BotMessage[];
-					if (current.some(msg => msg.id === event.message.id)) {
+					if (alreadyExists) {
 						nextList = current.map(msg => (msg.id === event.message.id ? event.message : msg));
 					} else {
 						const optimisticIdx =
@@ -863,20 +1158,49 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					if (event.message.role === "assistant") {
 						delete nextStreaming[event.message.botId];
 					}
-					const activeKey = targetKey(state.activeTarget);
 					const key = `bot:${event.message.botId}`;
+					const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
 					const nextUnread = { ...state.unreadCounts };
-					if (event.message.role === "assistant" && activeKey !== key) {
-						nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+					const nextFailedAttention = { ...state.failedAttention };
+					const nextSummaries = { ...state.targetSummaries };
+					if (!hiddenStub) {
+						const prevSummary = state.targetSummaries[key];
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
+							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
+							unreadCount: prevSummary?.unreadCount ?? 0,
+							lastReadAt: activelyViewed ? event.message.createdAt : (prevSummary?.lastReadAt ?? null),
+						};
+					}
+					if (event.message.role === "assistant" && !alreadyExists && !hiddenStub) {
+						delete nextFailedAttention[key];
+						if (!activelyViewed) {
+							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+							shouldNotify = true;
+						}
 					}
 					return {
 						messages: { ...state.messages, [event.message.botId]: nextList },
 						streaming: nextStreaming,
 						unreadCounts: nextUnread,
+						failedAttention: nextFailedAttention,
+						targetSummaries: nextSummaries,
 					};
 				});
 				if (event.message.role === "assistant") {
 					scheduleClearWorkingPhrase(event.message.botId, set);
+					if (shouldNotify && preview) {
+						const botName = get().bots.find(b => b.id === event.message.botId)?.name ?? "Bot";
+						notifyIncomingBotActivity({
+							title: botName,
+							body: preview,
+							activelyViewing: false,
+							target: { kind: "bot", id: event.message.botId },
+							dedupeKey: `bot-msg:${event.message.id}`,
+						});
+					} else if (!hiddenStub && isTargetActivelyViewed(get().activeTarget, `bot:${event.message.botId}`)) {
+						persistMarkRead(`bot:${event.message.botId}`, event.message.createdAt);
+					}
 				}
 				break;
 			}
@@ -967,17 +1291,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "run.updated": {
+				const prevRun = get().runs.find(r => r.id === event.run.id);
+				const prevRetryAttempt = prevRun?.retryAttempt ?? 0;
 				const isTerminal =
 					event.run.state === "succeeded" ||
 					event.run.state === "failed" ||
 					event.run.state === "cancelled" ||
 					event.run.state === "skipped_overlap";
+				const runTargetKey = event.run.groupId ? `group:${event.run.groupId}` : `bot:${event.run.botId}`;
+				const runTarget: BotTarget = event.run.groupId
+					? { kind: "group", id: event.run.groupId }
+					: { kind: "bot", id: event.run.botId };
+				let shouldNotifyFailure = false;
 				set(state => {
 					const nextRuns = upsertRun(state.runs, event.run);
 					const hasActiveRunForBot = nextRuns.some(r => r.botId === event.run.botId && r.state === "running");
 					let nextStreaming = state.streaming;
 					let nextGroupStreaming = state.groupStreaming;
 					let nextToolSteps = state.toolSteps;
+					let nextFailedAttention = state.failedAttention;
 					if (isTerminal) {
 						const runSteps = state.toolSteps[event.run.id];
 						if (runSteps?.some(step => step.state === "running")) {
@@ -992,7 +1324,20 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							};
 						}
 					}
-					if (isTerminal && !hasActiveRunForBot) {
+					if (event.run.state === "succeeded" && runTargetKey in state.failedAttention) {
+						nextFailedAttention = { ...state.failedAttention };
+						delete nextFailedAttention[runTargetKey];
+					} else if (event.run.state === "failed" && prevRun?.state !== "failed") {
+						if (!isTargetActivelyViewed(state.activeTarget, runTargetKey)) {
+							nextFailedAttention = { ...state.failedAttention, [runTargetKey]: event.run.id };
+							shouldNotifyFailure = true;
+						}
+					}
+					const isRetrying =
+						event.run.state === "running" &&
+						typeof event.run.retryAttempt === "number" &&
+						event.run.retryAttempt > 0;
+					if ((isTerminal && !hasActiveRunForBot) || isRetrying) {
 						if (event.run.botId in state.streaming) {
 							nextStreaming = { ...state.streaming };
 							delete nextStreaming[event.run.botId];
@@ -1000,7 +1345,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						let groupChanged = false;
 						const updatedGroupStreaming: Record<string, Record<string, string>> = {};
 						for (const [groupId, bucket] of Object.entries(state.groupStreaming)) {
-							if (event.run.botId in bucket) {
+							if (
+								event.run.botId in bucket &&
+								(!isRetrying || !event.run.groupId || event.run.groupId === groupId)
+							) {
 								groupChanged = true;
 								const copy = { ...bucket };
 								delete copy[event.run.botId];
@@ -1016,14 +1364,38 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						streaming: nextStreaming,
 						groupStreaming: nextGroupStreaming,
 						toolSteps: nextToolSteps,
+						failedAttention: nextFailedAttention,
 					};
 				});
 				if (event.run.state === "running") {
-					if (!get().workingPhrases[event.run.botId]) {
+					if (typeof event.run.retryAttempt === "number" && event.run.retryAttempt > 0) {
+						setWorkingPhrase(
+							event.run.botId,
+							translate("bots.retrying", {
+								attempt: event.run.retryAttempt,
+								max: event.run.retryMaxAttempts ?? 3,
+							}),
+							set,
+						);
+					} else if (prevRetryAttempt > 0 || !get().workingPhrases[event.run.botId]) {
 						setWorkingPhrase(event.run.botId, "Thinking…", set);
 					}
 				} else if (isTerminal) {
 					scheduleClearWorkingPhrase(event.run.botId, set);
+					if (shouldNotifyFailure) {
+						const botName = get().bots.find(b => b.id === event.run.botId)?.name ?? "Bot";
+						const groupName = event.run.groupId
+							? get().groups.find(g => g.id === event.run.groupId)?.name
+							: undefined;
+						notifyIncomingBotActivity({
+							variant: "error",
+							title: groupName ? `${groupName} · ${botName}` : botName,
+							body: event.run.error || translate("bots.delegation.failed"),
+							activelyViewing: false,
+							target: runTarget,
+							dedupeKey: `bot-run-failed:${event.run.id}`,
+						});
+					}
 				}
 				break;
 			}
@@ -1036,10 +1408,46 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "routineProposal.updated": {
+				const prev = get().routineProposals.find(p => p.id === event.proposal.id);
 				set(state => ({ routineProposals: upsertById(state.routineProposals, event.proposal) }));
+				if (event.proposal.state === "pending" && prev?.state !== "pending") {
+					const key = `bot:${event.proposal.botId}`;
+					if (!isTargetActivelyViewed(get().activeTarget, key)) {
+						const botName = get().bots.find(b => b.id === event.proposal.botId)?.name ?? "Bot";
+						notifyIncomingBotActivity({
+							variant: "info",
+							title: `${botName} · ${translate("bots.routines")}`,
+							body: event.proposal.name || event.proposal.prompt || event.proposal.action,
+							activelyViewing: false,
+							target: { kind: "bot", id: event.proposal.botId },
+							dedupeKey: `bot-proposal:${event.proposal.id}`,
+						});
+					}
+				}
 				break;
 			}
-			case "approval.requested":
+			case "approval.requested": {
+				set(state => ({ approvals: upsertById(state.approvals, event.approval) }));
+				if (event.approval.state === "pending") {
+					const key = event.approval.groupId ? `group:${event.approval.groupId}` : `bot:${event.approval.botId}`;
+					const target: BotTarget = event.approval.groupId
+						? { kind: "group", id: event.approval.groupId }
+						: { kind: "bot", id: event.approval.botId };
+					const activelyViewed = isTargetActivelyViewed(get().activeTarget, key);
+					if (!activelyViewed) {
+						const botName = get().bots.find(b => b.id === event.approval.botId)?.name ?? "Bot";
+						notifyIncomingBotActivity({
+							variant: "warning",
+							title: `${botName} · ${translate("bots.approvalNeeded")}`,
+							body: event.approval.title,
+							activelyViewing: false,
+							target,
+							dedupeKey: `bot-approval:${event.approval.id}`,
+						});
+					}
+				}
+				break;
+			}
 			case "approval.resolved": {
 				set(state => ({ approvals: upsertById(state.approvals, event.approval) }));
 				break;
@@ -1060,6 +1468,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const groups = state.groups.filter(g => g.id !== event.groupId);
 					const nextGroupMessages = { ...state.groupMessages };
 					delete nextGroupMessages[event.groupId];
+					const nextUnread = { ...state.unreadCounts };
+					delete nextUnread[`group:${event.groupId}`];
+					const nextFailedAttention = { ...state.failedAttention };
+					delete nextFailedAttention[`group:${event.groupId}`];
+					const nextSummaries = { ...state.targetSummaries };
+					delete nextSummaries[`group:${event.groupId}`];
+					const nextLoaded = { ...state.groupMessagesLoaded };
+					delete nextLoaded[event.groupId];
+					const nextDrafts = { ...state.draftsByTarget };
+					delete nextDrafts[`group:${event.groupId}`];
+					const nextDividers = { ...state.unreadDividerMessageIdByTarget };
+					delete nextDividers[`group:${event.groupId}`];
 					const nextTarget =
 						state.activeTarget?.kind === "group" && state.activeTarget.id === event.groupId
 							? state.activeBotId
@@ -1069,16 +1489,26 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					return {
 						groups,
 						groupMessages: nextGroupMessages,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailedAttention,
+						targetSummaries: nextSummaries,
+						groupMessagesLoaded: nextLoaded,
+						draftsByTarget: nextDrafts,
+						unreadDividerMessageIdByTarget: nextDividers,
 						activeTarget: nextTarget,
 					};
 				});
 				break;
 			}
 			case "group.message.created": {
+				let shouldNotify = false;
+				const preview = summarizeBotMessagePreview(event.message);
+				const hiddenStub = isHiddenBotStubMessage(event.message);
 				set(state => {
 					const current = state.groupMessages[event.message.groupId] ?? [];
+					const alreadyExists = current.some(msg => msg.id === event.message.id);
 					let nextList: BotGroupMessage[];
-					if (current.some(msg => msg.id === event.message.id)) {
+					if (alreadyExists) {
 						nextList = current.map(msg => (msg.id === event.message.id ? event.message : msg));
 					} else {
 						const optimisticIdx =
@@ -1103,18 +1533,54 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						delete groupMap[event.message.senderBotId];
 						nextGroupStreaming[event.message.groupId] = groupMap;
 					}
-					const activeKey = targetKey(state.activeTarget);
 					const key = `group:${event.message.groupId}`;
+					const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
 					const nextUnread = { ...state.unreadCounts };
-					if (event.message.senderKind === "bot" && activeKey !== key) {
-						nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+					const nextFailedAttention = { ...state.failedAttention };
+					const nextSummaries = { ...state.targetSummaries };
+					if (!hiddenStub) {
+						const prevSummary = state.targetSummaries[key];
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
+							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
+							unreadCount: prevSummary?.unreadCount ?? 0,
+							lastReadAt: activelyViewed ? event.message.createdAt : (prevSummary?.lastReadAt ?? null),
+						};
+					}
+					if (event.message.senderKind === "bot" && !alreadyExists && !hiddenStub) {
+						delete nextFailedAttention[key];
+						if (!activelyViewed) {
+							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+							shouldNotify = true;
+						}
 					}
 					return {
 						groupMessages: { ...state.groupMessages, [event.message.groupId]: nextList },
 						groupStreaming: nextGroupStreaming,
 						unreadCounts: nextUnread,
+						failedAttention: nextFailedAttention,
+						targetSummaries: nextSummaries,
 					};
 				});
+				if (shouldNotify && preview) {
+					const groupName = get().groups.find(g => g.id === event.message.groupId)?.name ?? "Group";
+					const senderName = event.message.senderBotId
+						? get().bots.find(b => b.id === event.message.senderBotId)?.name
+						: undefined;
+					notifyIncomingBotActivity({
+						title: senderName ? `${groupName} · ${senderName}` : groupName,
+						body: preview,
+						activelyViewing: false,
+						target: { kind: "group", id: event.message.groupId },
+						dedupeKey: `group-msg:${event.message.id}`,
+					});
+				} else if (
+					event.message.senderKind === "bot" &&
+					!hiddenStub &&
+					isTargetActivelyViewed(get().activeTarget, `group:${event.message.groupId}`)
+				) {
+					persistMarkRead(`group:${event.message.groupId}`, event.message.createdAt);
+				}
 				break;
 			}
 			case "group.delta": {
@@ -1144,21 +1610,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	};
 
 	const setActiveBotInternal = (botId: string | null) => {
-		set(state => {
-			const nextUnread = { ...state.unreadCounts };
-			if (botId) delete nextUnread[`bot:${botId}`];
-			return {
-				activeBotId: botId,
-				activeTarget: botId ? { kind: "bot", id: botId } : null,
-				unreadCounts: nextUnread,
-			};
-		});
-		if (botId) {
-			void get().loadMessages(botId);
-			void get()
-				.refreshComputer(botId)
-				.catch(() => undefined);
-		}
+		get().setActiveTarget(botId ? { kind: "bot", id: botId } : null);
 	};
 
 	return {
@@ -1188,6 +1640,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		groupStreaming: {},
 		workingPhrases: {},
 		unreadCounts: {},
+		failedAttention: {},
+		dismissedFailedRunIds: {},
+		draftsByTarget: {},
+		unreadDividerMessageIdByTarget: {},
+		jumpToRunRequest: null,
+		targetSummaries: {},
+		messagesLoadedByBot: {},
+		groupMessagesLoaded: {},
 		activeBotId: null,
 		activeTarget: null,
 		dockerStatus: null,
@@ -1265,30 +1725,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		switchHostMode: async mode => {
+			const switchGen = ++modeSwitchGeneration;
 			writePreferredMode(mode);
 			clearPhraseTimers();
-			const emptyTransient = {
-				bots: [] as BotProfile[],
-				groups: [] as BotGroup[],
-				routines: [] as BotRoutine[],
-				routineProposals: [] as BotRoutineProposal[],
-				runs: [] as BotRun[],
-				approvals: [] as BotApproval[],
-				audit: [] as BotAuditEntry[],
-				delegations: [] as BotDelegation[],
-				messages: {} as Record<string, BotMessage[]>,
-				groupMessages: {} as Record<string, BotGroupMessage[]>,
-				computers: {} as Record<string, BotComputer>,
-				filesCache: {} as Record<string, Record<string, BotFileEntry[]>>,
-				streaming: {} as Record<string, string>,
-				groupStreaming: {} as Record<string, Record<string, string>>,
-				toolSteps: {} as Record<string, BotToolStep[]>,
-				workingPhrases: {} as Record<string, string>,
-				unreadCounts: {} as Record<string, number>,
-				workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
-				activeBotId: null as string | null,
-				activeTarget: null as BotTarget | null,
-			};
+			pendingUnreadDividerByTarget.clear();
+			const emptyTransient = emptyTransientHostState();
 			if (mode === "local") {
 				closeSocket();
 				set({
@@ -1307,6 +1748,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				teardownLocalSubscription();
 				set({ ...emptyTransient, hostMode: "local-docker", error: null });
 				const status = await get().refreshDockerStatus();
+				if (switchGen !== modeSwitchGeneration) return;
 				if (status?.running && status.hostUrl && status.pairingCode) {
 					await get().connect(status.hostUrl, status.pairingCode, "local-docker");
 					return;
@@ -1324,6 +1766,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			teardownLocalSubscription();
 			set({ ...emptyTransient, hostMode: "remote", error: null });
 			const stored = await readSecureConnection();
+			if (switchGen !== modeSwitchGeneration) return;
 			if (stored) {
 				set({ connection: stored, connectionState: "connecting", connected: false });
 				await connectSocket();
@@ -1340,7 +1783,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		connect: async (baseUrl, pairingCode, mode = "remote", metadata) => {
+			const gen = ++modeSwitchGeneration;
 			closeSocket();
+			teardownLocalSubscription();
+			clearPhraseTimers();
+			pendingUnreadDividerByTarget.clear();
 			const normalizedUrl = normalizeBaseUrl(baseUrl);
 			set({
 				hostMode: mode,
@@ -1358,14 +1805,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					throw new Error(errorMessageFromBody(res.status, await res.text()));
 				}
 				const data = (await res.json()) as { token: string };
+				if (gen !== modeSwitchGeneration) return;
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
 				await writeSecureConnection({
 					...connection,
 					lastPairingCode: pairingCode.trim() || null,
 					...metadata,
 				});
+				if (gen !== modeSwitchGeneration) return;
 				writePreferredMode(mode);
 				set({
+					...emptyTransientHostState(),
 					hostMode: mode,
 					connection,
 					activePairingCode: pairingCode.trim() || null,
@@ -1373,18 +1823,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: true,
 					connectionState: "connected",
 					error: null,
-					messages: {},
-					groupMessages: {},
-					computers: {},
-					filesCache: {},
-					streaming: {},
-					groupStreaming: {},
-					toolSteps: {},
 				});
 				void get().loadSavedRemoteHosts();
 				await connectSocket();
+				if (gen !== modeSwitchGeneration) return;
 				await get().sync();
 			} catch (error) {
+				if (gen !== modeSwitchGeneration) return;
 				set({
 					connecting: false,
 					connected: false,
@@ -1410,10 +1855,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		connectSavedRemoteHost: async id => {
 			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
 			if (!store?.selectSavedHost) throw new Error("Saved remote hosts require the desktop app.");
+			const gen = ++modeSwitchGeneration;
 			closeSocket();
+			teardownLocalSubscription();
+			clearPhraseTimers();
+			pendingUnreadDividerByTarget.clear();
 			set({ hostMode: "remote", connecting: true, connectionState: "connecting", error: null });
 			try {
 				const selected = await store.selectSavedHost(id);
+				if (gen !== modeSwitchGeneration) return;
 				if (!selected) throw new Error("Saved remote host credentials could not be loaded.");
 				const connection: BotHostConnection = {
 					baseUrl: normalizeBaseUrl(selected.baseUrl),
@@ -1421,6 +1871,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				};
 				writePreferredMode("remote");
 				set({
+					...emptyTransientHostState(),
 					hostMode: "remote",
 					connection,
 					activePairingCode: selected.lastPairingCode ?? selected.host.lastPairingCode ?? null,
@@ -1428,18 +1879,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: true,
 					connectionState: "connected",
 					error: null,
-					messages: {},
-					groupMessages: {},
-					computers: {},
-					filesCache: {},
-					streaming: {},
-					groupStreaming: {},
-					toolSteps: {},
 				});
 				void get().loadSavedRemoteHosts();
 				await connectSocket();
+				if (gen !== modeSwitchGeneration) return;
 				await get().sync();
 			} catch (error) {
+				if (gen !== modeSwitchGeneration) return;
 				set({
 					connecting: false,
 					connected: false,
@@ -1462,37 +1908,20 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		disconnect: () => {
+			modeSwitchGeneration += 1;
 			closeSocket();
 			teardownLocalSubscription();
 			clearPhraseTimers();
+			pendingUnreadDividerByTarget.clear();
 			void clearSecureConnection();
 			set({
+				...emptyTransientHostState(),
 				connection: null,
 				activePairingCode: null,
 				connectionState: "disconnected",
 				connected: false,
 				connecting: false,
 				error: null,
-				bots: [],
-				routines: [],
-				routineProposals: [],
-				runs: [],
-				approvals: [],
-				audit: [],
-				groups: [],
-				delegations: [],
-				toolSteps: {},
-				messages: {},
-				groupMessages: {},
-				computers: {},
-				filesCache: {},
-				streaming: {},
-				groupStreaming: {},
-				workingPhrases: {},
-				unreadCounts: {},
-				workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
-				activeBotId: null,
-				activeTarget: null,
 				restoreAttempted: false,
 			});
 		},
@@ -1502,6 +1931,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				await syncPromise;
 				return;
 			}
+			const gen = modeSwitchGeneration;
 			syncPromise = (async () => {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get())) {
@@ -1509,6 +1939,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						ensureLocalSubscription();
 						try {
 							const data = await bridge.bootstrap();
+							if (gen !== modeSwitchGeneration) return;
 							const patch = applyBootstrapSnapshot(get(), data, "local");
 							set({
 								...patch,
@@ -1523,6 +1954,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								await get().loadGroupMessages(target.id);
 							}
 						} catch (error) {
+							if (gen !== modeSwitchGeneration) return;
 							set({ error: error instanceof Error ? error.message : String(error) });
 						}
 					}
@@ -1532,7 +1964,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (!connection) return;
 				try {
 					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap");
-					if (get().connection !== connection) return;
+					if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 					const patch = applyBootstrapSnapshot(get(), data);
 					set(patch);
 					const target = patch.activeTarget ?? get().activeTarget;
@@ -1547,6 +1979,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						await get().loadGroupMessages(target.id);
 					}
 				} catch (error) {
+					if (gen !== modeSwitchGeneration) return;
 					set({ error: error instanceof Error ? error.message : String(error) });
 				}
 			})();
@@ -1563,16 +1996,74 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		setActiveBot: setActiveBotInternal,
 
 		setActiveTarget: target => {
+			const key = targetKey(target);
 			set(state => {
 				const nextUnread = { ...state.unreadCounts };
-				const key = targetKey(target);
-				if (key) delete nextUnread[key];
+				const nextFailed = { ...state.failedAttention };
+				const nextDividers = { ...state.unreadDividerMessageIdByTarget };
+				const nextSummaries = { ...state.targetSummaries };
+				if (key && target) {
+					const unreadCount = state.unreadCounts[key] ?? 0;
+					const summary = state.targetSummaries[key];
+					const summaryReadAt = summary?.lastReadAt ?? null;
+					const isLoaded =
+						target.kind === "bot"
+							? Boolean(state.messagesLoadedByBot[target.id]) || (state.messages[target.id]?.length ?? 0) > 0
+							: Boolean(state.groupMessagesLoaded[target.id]) ||
+								(state.groupMessages[target.id]?.length ?? 0) > 0;
+					if (unreadCount > 0) {
+						if (isLoaded) {
+							pendingUnreadDividerByTarget.delete(key);
+							if (target.kind === "bot") {
+								const list = (state.messages[target.id] ?? []).filter(
+									m => m.role === "assistant" && !isHiddenBotStubMessage(m),
+								);
+								const firstUnread =
+									summaryReadAt !== null
+										? list.find(m => m.createdAt > summaryReadAt)
+										: list[Math.max(0, list.length - unreadCount)];
+								if (firstUnread) nextDividers[key] = firstUnread.id;
+							} else {
+								const list = (state.groupMessages[target.id] ?? []).filter(
+									m => m.senderKind === "bot" && !isHiddenBotStubMessage(m),
+								);
+								const firstUnread =
+									summaryReadAt !== null
+										? list.find(m => m.createdAt > summaryReadAt)
+										: list[Math.max(0, list.length - unreadCount)];
+								if (firstUnread) nextDividers[key] = firstUnread.id;
+							}
+						} else {
+							pendingUnreadDividerByTarget.set(key, { lastReadAt: summaryReadAt, unreadCount });
+						}
+					} else if (state.activeTarget && targetKey(state.activeTarget) !== key) {
+						pendingUnreadDividerByTarget.delete(key);
+						delete nextDividers[key];
+					}
+					delete nextUnread[key];
+					delete nextFailed[key];
+					const latestKnownTs =
+						target.kind === "bot"
+							? (state.messages[target.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0)
+							: (state.groupMessages[target.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0);
+					const nextReadAt = Math.max(summary?.lastReadAt ?? 0, latestKnownTs, Date.now());
+					nextSummaries[key] = {
+						lastMessageAt: summary?.lastMessageAt ?? (latestKnownTs || null),
+						lastPreview: summary?.lastPreview ?? null,
+						unreadCount: 0,
+						lastReadAt: nextReadAt,
+					};
+				}
 				return {
 					activeTarget: target,
 					activeBotId: target?.kind === "bot" ? target.id : state.activeBotId,
 					unreadCounts: nextUnread,
+					failedAttention: nextFailed,
+					unreadDividerMessageIdByTarget: nextDividers,
+					targetSummaries: nextSummaries,
 				};
 			});
+			if (key) persistMarkRead(key);
 			if (target?.kind === "bot") {
 				void get().loadMessages(target.id);
 				void get()
@@ -1582,6 +2073,90 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				void get().loadGroupMessages(target.id);
 			}
 		},
+
+		clearActiveUnread: () => {
+			const key = targetKey(get().activeTarget);
+			if (!key) return;
+			persistMarkRead(key);
+			set(state => {
+				const summary = state.targetSummaries[key];
+				const hadBadge = key in state.unreadCounts || key in state.failedAttention;
+				const nextReadAt = Math.max(summary?.lastReadAt ?? 0, summary?.lastMessageAt ?? 0, Date.now());
+				const summaryNeedsUpdate = Boolean(
+					summary && (summary.unreadCount > 0 || (summary.lastReadAt ?? 0) < nextReadAt),
+				);
+				if (!hadBadge && !summaryNeedsUpdate) return {};
+				const nextUnread = { ...state.unreadCounts };
+				const nextFailed = { ...state.failedAttention };
+				delete nextUnread[key];
+				delete nextFailed[key];
+				return {
+					unreadCounts: nextUnread,
+					failedAttention: nextFailed,
+					...(summaryNeedsUpdate && summary
+						? {
+								targetSummaries: {
+									...state.targetSummaries,
+									[key]: { ...summary, unreadCount: 0, lastReadAt: nextReadAt },
+								},
+							}
+						: {}),
+				};
+			});
+		},
+
+		setTargetDraft: (key, patch) => {
+			set(state => {
+				const prev = state.draftsByTarget[key] ?? { text: "", attachments: [] };
+				const next = {
+					text: patch.text !== undefined ? patch.text : prev.text,
+					attachments: patch.attachments !== undefined ? patch.attachments : prev.attachments,
+				};
+				if (!next.text && next.attachments.length === 0) {
+					if (!(key in state.draftsByTarget)) return {};
+					const copy = { ...state.draftsByTarget };
+					delete copy[key];
+					return { draftsByTarget: copy };
+				}
+				return { draftsByTarget: { ...state.draftsByTarget, [key]: next } };
+			});
+		},
+
+		clearTargetDraft: key => {
+			set(state => {
+				if (!(key in state.draftsByTarget)) return {};
+				const copy = { ...state.draftsByTarget };
+				delete copy[key];
+				return { draftsByTarget: copy };
+			});
+		},
+
+		dismissFailedRun: (runId, key) => {
+			set(state => {
+				const nextFailed = { ...state.failedAttention };
+				if (key) delete nextFailed[key];
+				return {
+					dismissedFailedRunIds: { ...state.dismissedFailedRunIds, [runId]: true },
+					failedAttention: nextFailed,
+				};
+			});
+		},
+
+		clearUnreadDivider: key => {
+			set(state => {
+				if (!(key in state.unreadDividerMessageIdByTarget)) return {};
+				const next = { ...state.unreadDividerMessageIdByTarget };
+				delete next[key];
+				return { unreadDividerMessageIdByTarget: next };
+			});
+		},
+
+		requestJumpToRun: (target, runId) => {
+			get().setActiveTarget(target);
+			set({ jumpToRunRequest: { target, runId, nonce: ++jumpToRunNonce } });
+		},
+
+		clearJumpToRun: () => set({ jumpToRunRequest: null }),
 
 		createBot: async payload => {
 			const bridge = getLocalBotsBridge();
@@ -1676,16 +2251,30 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				delete nextStreaming[botId];
 				const nextPhrases = { ...state.workingPhrases };
 				delete nextPhrases[botId];
-				const removedRunIds = new Set(state.runs.filter(r => r.botId === botId).map(r => r.id));
+				const nextUnread = { ...state.unreadCounts };
+				delete nextUnread[`bot:${botId}`];
+				const nextFailed = { ...state.failedAttention };
+				delete nextFailed[`bot:${botId}`];
+				const nextSummaries = { ...state.targetSummaries };
+				delete nextSummaries[`bot:${botId}`];
+				const removedRunIds = new Set(
+					state.runs.filter(r => r.botId === botId && !r.groupId && !r.routineId).map(r => r.id),
+				);
 				const nextToolSteps: Record<string, BotToolStep[]> = {};
 				for (const [runId, steps] of Object.entries(state.toolSteps)) {
 					if (!removedRunIds.has(runId)) nextToolSteps[runId] = steps;
 				}
+				const nextDividers = { ...state.unreadDividerMessageIdByTarget };
+				delete nextDividers[`bot:${botId}`];
 				return {
 					messages: nextMessages,
 					streaming: nextStreaming,
 					workingPhrases: nextPhrases,
-					runs: state.runs.filter(r => r.botId !== botId),
+					unreadCounts: nextUnread,
+					failedAttention: nextFailed,
+					targetSummaries: nextSummaries,
+					unreadDividerMessageIdByTarget: nextDividers,
+					runs: state.runs.filter(r => !(r.botId === botId && !r.groupId && !r.routineId)),
 					delegations: state.delegations.filter(d => d.fromBotId !== botId),
 					toolSteps: nextToolSteps,
 				};
@@ -1693,26 +2282,50 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		loadMessages: async botId => {
+			const gen = modeSwitchGeneration;
 			const bridge = getLocalBotsBridge();
 			let incoming: BotMessage[];
 			if (!isRemoteTransport(get()) && bridge) {
 				incoming = await bridge.loadMessages(botId);
+				if (gen !== modeSwitchGeneration) return;
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
 				const res = await apiRequest<{ messages: BotMessage[] }>(connection, `/api/bots/${botId}/messages`);
-				if (get().connection !== connection) return;
+				if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 				incoming = res.messages;
 			}
 			const target = get().activeTarget;
 			if (target?.kind === "bot" && target.id !== botId) return;
 			if (!target && get().activeBotId !== botId) return;
-			set(state => ({
-				messages: {
-					...state.messages,
-					[botId]: mergeMessages(state.messages[botId] ?? [], incoming),
-				},
-			}));
+			const key = `bot:${botId}`;
+			const pending = pendingUnreadDividerByTarget.get(key);
+			if (pending) pendingUnreadDividerByTarget.delete(key);
+			set(state => {
+				const merged = mergeMessages(state.messages[botId] ?? [], incoming);
+				let nextDividers = state.unreadDividerMessageIdByTarget;
+				if (pending) {
+					const list = merged.filter(m => m.role === "assistant" && !isHiddenBotStubMessage(m));
+					const firstUnread =
+						pending.lastReadAt !== null
+							? list.find(m => m.createdAt > pending.lastReadAt!)
+							: list[Math.max(0, list.length - pending.unreadCount)];
+					if (firstUnread) {
+						nextDividers = { ...state.unreadDividerMessageIdByTarget, [key]: firstUnread.id };
+					}
+				}
+				return {
+					messages: {
+						...state.messages,
+						[botId]: merged,
+					},
+					messagesLoadedByBot: {
+						...state.messagesLoadedByBot,
+						[botId]: true,
+					},
+					unreadDividerMessageIdByTarget: nextDividers,
+				};
+			});
 		},
 
 		sendMessage: async (botId, content, attachments) => {
@@ -1813,10 +2426,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		loadGroupMessages: async groupId => {
+			const gen = modeSwitchGeneration;
 			const bridge = getLocalBotsBridge();
 			let incoming: BotGroupMessage[];
 			if (!isRemoteTransport(get()) && bridge) {
 				incoming = await bridge.loadGroupMessages(groupId);
+				if (gen !== modeSwitchGeneration) return;
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
@@ -1824,15 +2439,37 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connection,
 					`/api/groups/${groupId}/messages`,
 				);
-				if (get().connection !== connection) return;
+				if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 				incoming = res.messages;
 			}
-			set(state => ({
-				groupMessages: {
-					...state.groupMessages,
-					[groupId]: mergeGroupMessages(state.groupMessages[groupId] ?? [], incoming),
-				},
-			}));
+			const key = `group:${groupId}`;
+			const pending = pendingUnreadDividerByTarget.get(key);
+			if (pending) pendingUnreadDividerByTarget.delete(key);
+			set(state => {
+				const merged = mergeGroupMessages(state.groupMessages[groupId] ?? [], incoming);
+				let nextDividers = state.unreadDividerMessageIdByTarget;
+				if (pending) {
+					const list = merged.filter(m => m.senderKind === "bot" && !isHiddenBotStubMessage(m));
+					const firstUnread =
+						pending.lastReadAt !== null
+							? list.find(m => m.createdAt > pending.lastReadAt!)
+							: list[Math.max(0, list.length - pending.unreadCount)];
+					if (firstUnread) {
+						nextDividers = { ...state.unreadDividerMessageIdByTarget, [key]: firstUnread.id };
+					}
+				}
+				return {
+					groupMessages: {
+						...state.groupMessages,
+						[groupId]: merged,
+					},
+					groupMessagesLoaded: {
+						...state.groupMessagesLoaded,
+						[groupId]: true,
+					},
+					unreadDividerMessageIdByTarget: nextDividers,
+				};
+			});
 		},
 
 		sendGroupMessage: async (groupId, content, attachments) => {
@@ -1898,12 +2535,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return res.routine;
 		},
 
-		updateRoutine: (routineId, patch) => {
+		updateRoutine: async (routineId, patch) => {
+			const previous = get().routines.find(routine => routine.id === routineId) ?? null;
 			set(state => ({
 				routines: state.routines.map(routine =>
 					routine.id === routineId ? { ...routine, ...patch, updatedAt: Date.now() } : routine,
 				),
 			}));
+			try {
+				const bridge = getLocalBotsBridge();
+				if (!isRemoteTransport(get()) && bridge) {
+					if (!bridge.updateRoutine) throw new Error("Routine editing is unavailable on this host.");
+					const routine = await bridge.updateRoutine(routineId, patch);
+					set(state => ({ routines: upsertById(state.routines, routine) }));
+					return routine;
+				}
+				const connection = get().connection;
+				if (!connection) throw new Error("Not connected to a bot host.");
+				const res = await apiRequest<{ routine: BotRoutine }>(connection, `/api/routines/${routineId}`, {
+					method: "PATCH",
+					body: JSON.stringify(patch),
+				});
+				if (res.routine) set(state => ({ routines: upsertById(state.routines, res.routine) }));
+				return res.routine ?? null;
+			} catch (error) {
+				if (previous) {
+					set(state => ({ routines: upsertById(state.routines, previous) }));
+				}
+				throw error;
+			}
 		},
 
 		toggleRoutine: async routineId => {
@@ -2283,13 +2943,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			const connection = get().connection;
 			if (!connection) throw new Error("Not connected to a bot host.");
+			const body: BodyInit =
+				typeof content === "string"
+					? content
+					: content instanceof Uint8Array
+						? new Blob([Uint8Array.from(content)])
+						: new Blob([content]);
 			const res = await fetch(`${connection.baseUrl}/api/bots/${botId}/files?path=${encodeURIComponent(filePath)}`, {
 				method: "POST",
 				headers: {
 					authorization: `Bearer ${connection.token}`,
 					"content-type": "application/octet-stream",
 				},
-				body: content,
+				body,
 			});
 			if (!res.ok) throw new Error(errorMessageFromBody(res.status, await res.text()));
 		},
@@ -2297,6 +2963,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		downloadFile: async (botId, filePath) => {
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
+				if (bridge.readFileBytes) {
+					const bytes = await bridge.readFileBytes(botId, filePath);
+					return new Blob([Uint8Array.from(bytes)], { type: "application/octet-stream" });
+				}
 				const content = await get().readFile(botId, filePath);
 				return new Blob([content], { type: "text/plain;charset=utf-8" });
 			}

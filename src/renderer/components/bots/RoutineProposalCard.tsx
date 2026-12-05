@@ -1,17 +1,13 @@
 import { Check, Clock3, RotateCcw, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { BotRoutineProposal } from "../../../shared/bot-protocol";
 import { nextFireAfter } from "../../../shared/schedule";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
-import { scheduleLabel } from "../tasks/task-format";
+import { scheduleLabel, untilLabel } from "../tasks/task-format";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
-
-function formatTime(value: number | null): string {
-	if (!value) return "—";
-	return new Date(value).toLocaleString();
-}
+import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
 
 export interface RoutineProposalCardProps {
 	proposal: BotRoutineProposal;
@@ -33,8 +29,19 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 		proposal.action !== "run_now" &&
 		(proposal.action === "create" ? Boolean(proposal.resultRoutineId) : Boolean(proposal.previousRoutine));
 
+	const [now, setNow] = useState(() => Date.now());
+	useEffect(() => {
+		const timer = setInterval(() => setNow(Date.now()), 60_000);
+		return () => clearInterval(timer);
+	}, []);
 	const nextRunAt =
-		proposal.schedule && proposal.enabled ? nextFireAfter(proposal.schedule, proposal.createdAt) : null;
+		proposal.schedule && proposal.enabled
+			? nextFireAfter(proposal.schedule, pending ? Math.max(proposal.createdAt, now) : proposal.createdAt)
+			: null;
+	const createdLabel = formatBotMessageTimestamp(proposal.createdAt, now, {
+		yesterday: t("bots.yesterday"),
+		justNow: t("bots.justNow"),
+	});
 
 	const answer = async (approved: boolean) => {
 		setBusy(true);
@@ -118,14 +125,14 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 
 	const tone =
 		proposal.state === "applied"
-			? "border-(--omp-success) bg-(--omp-success-dim)"
+			? "border-(--omp-success)/35 bg-(--omp-success-dim)"
 			: proposal.state === "failed"
-				? "border-(--omp-error) bg-(--omp-error-dim)"
-				: "border-(--omp-border-muted)";
+				? "border-(--omp-error)/35 bg-(--omp-error-dim)"
+				: "";
 	const Icon = proposal.state === "applied" ? Check : proposal.state === "failed" ? X : Clock3;
 	return (
 		<div
-			className={`rounded-2xl border p-4 ${tone}`}
+			className={`omp-bot-card p-3 ${tone}`}
 			data-bot-routine-proposal={proposal.state}
 			data-proposal-id={proposal.id}
 		>
@@ -133,6 +140,12 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 				<Icon size={16} />
 				<span>{t(`bots.routineProposal.${proposal.action}`)}</span>
 				{proposal.name && <span className="truncate text-(--omp-muted)">· {proposal.name}</span>}
+				<span
+					title={formatBotExactDateTime(proposal.createdAt)}
+					className="ml-auto shrink-0 text-omp-xxs font-normal tabular-nums text-(--omp-dim)"
+				>
+					{createdLabel}
+				</span>
 			</div>
 			{pending ? (
 				<>
@@ -150,7 +163,9 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 						)}
 						<div>
 							<span className="font-medium">{t("bots.nextRun")}: </span>
-							{formatTime(nextRunAt)}
+							<span title={nextRunAt ? formatBotExactDateTime(nextRunAt) : undefined} className="tabular-nums">
+								{nextRunAt ? untilLabel(t, nextRunAt, now) : "—"}
+							</span>
 						</div>
 					</div>
 					<p className="mt-3 text-omp-xs text-(--omp-muted)">{t("bots.routineProposal.pendingBody")}</p>
@@ -167,7 +182,7 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 					<Button disabled={busy} onClick={() => void answer(false)} size="sm" variant="ghost">
 						{t("common.cancel")}
 					</Button>
-					<Button disabled={busy} loading={busy} onClick={() => void answer(true)} size="sm">
+					<Button disabled={busy} loading={busy} onClick={() => void answer(true)} size="sm" variant="primary">
 						{!busy && <Check size={13} />}
 						{t("common.confirm")}
 					</Button>

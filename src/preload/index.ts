@@ -408,8 +408,17 @@ const api: OmpApi = {
 		clipboardRead: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_CLIPBOARD_READ),
 		recorderSave: (path: string, data: ArrayBuffer) =>
 			ipcRenderer.invoke(IPC_COMMANDS.RECORDER_SAVE, { path, data }) as Promise<{ ok: boolean; error?: string }>,
-		notify: (title: string, body?: string) => {
-			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_NOTIFY, { title, body });
+		notify: (
+			title: string,
+			body?: string,
+			options?: { dedupeKey?: string; route?: { kind: "bot" | "group"; id: string } },
+		) => {
+			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_NOTIFY, {
+				title,
+				body,
+				...(options?.dedupeKey ? { dedupeKey: options.dedupeKey } : {}),
+				...(options?.route ? { route: options.route } : {}),
+			});
 		},
 	},
 
@@ -468,6 +477,7 @@ const api: OmpApi = {
 		loadMessages: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId),
 		resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
 		createRoutine: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, input),
+		updateRoutine: (routineId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, routineId, patch),
 		deleteRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, routineId),
 		toggleRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, routineId),
 		runRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, routineId),
@@ -482,6 +492,7 @@ const api: OmpApi = {
 		release: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RELEASE, botId),
 		listFiles: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, botId, path),
 		readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
+		readFileBytes: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, botId, path),
 		writeFile: (botId, path, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, botId, path, content),
 		runTerminal: (botId, command) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, botId, command),
 		createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
@@ -490,6 +501,8 @@ const api: OmpApi = {
 		sendGroupMessage: (groupId, content, attachments) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments),
 		loadGroupMessages: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId),
+		markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
+		onOpenTarget: callback => subscribe<{ kind: "bot" | "group"; id: string }>(IPC_EVENTS.BOT_OPEN_TARGET, callback),
 		searchConnectors: (query, options) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
 		runConnectorAction: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input),

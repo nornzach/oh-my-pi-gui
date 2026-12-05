@@ -561,6 +561,7 @@ describe("LocalBotRuntime", () => {
 			sessionRoot: path.join(rootDir, "sessions"),
 			memoryRoot: path.join(rootDir, "memory"),
 			maxDailyRoutineRuns: 1,
+			maxRunRetries: 0,
 			createSidecar: spec =>
 				new FakeSidecar(spec, (sidecar, cmd) => {
 					if (cmd.type !== "prompt") return;
@@ -770,5 +771,265 @@ describe("LocalBotRuntime", () => {
 			expect(msgs.some(m => m.senderBotId === reviewer.id && m.content === "Active reply")).toBe(true);
 		});
 		expect(runtime.listGroupMessages(group.id).some(m => m.senderBotId === researcher.id)).toBe(false);
+	});
+
+	it("automatically retries transient API disconnects and emits live retry progress", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-retry-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		let attempts = 0;
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					attempts += 1;
+					const currentAttempt = attempts;
+					queueMicrotask(() => {
+						if (currentAttempt === 1) {
+							sidecar.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: { message: "503 Service Unavailable: fetch failed" },
+							});
+							return;
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Recovered after retry" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		const run = await runtime.sendMessage(chief.id, "Check API health");
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		expect(attempts).toBe(2);
+		expect(
+			events.some(
+				e =>
+					e.type === "run.updated" &&
+					e.run.id === run.id &&
+					e.run.retryAttempt === 1 &&
+					e.run.retryMaxAttempts === 3,
+			),
+		).toBe(true);
+		expect(
+			store.listMessages(chief.id).some(m => m.role === "assistant" && m.content === "Recovered after retry"),
+		).toBe(true);
+		expect(store.listAudit(chief.id).some(a => a.action === "run.retry")).toBe(true);
+	});
+
+	it("recovers immediately from mid-run sidecar restarting crash, skips error-stop message_end, and tracks read cursors", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-crash-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		let attempts = 0;
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					attempts += 1;
+					const currentAttempt = attempts;
+					queueMicrotask(() => {
+						if (currentAttempt === 1) {
+							// Emit an error-stopped message_end followed by mid-run sidecar restarting crash.
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										stopReason: "error",
+										content: [{ type: "text", text: "Corrupted partial error text" }],
+									},
+								},
+							]);
+							sidecar.status = "restarting";
+							sidecar.emit("status", { status: "restarting", message: "Sidecar crashed (exit 1)" });
+							return;
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Clean recovery reply" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		const run = await runtime.sendMessage(chief.id, "Run crash resilience check");
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		expect(attempts).toBe(2);
+		const msgs = store.listMessages(chief.id);
+		expect(msgs.some(m => m.content.includes("Corrupted partial error text"))).toBe(false);
+		expect(msgs.some(m => m.role === "assistant" && m.content === "Clean recovery reply")).toBe(true);
+		// Retry banner must be cleared before attempt 2 starts.
+		expect(events.some(e => e.type === "run.updated" && e.run.id === run.id && e.run.retryAttempt === null)).toBe(
+			true,
+		);
+
+		// Verify read_cursors and targetSummaries persistence.
+		const beforeRead = runtime.getBootstrap().targetSummaries?.[`bot:${chief.id}`];
+		expect(beforeRead?.unreadCount).toBeGreaterThanOrEqual(1);
+		expect(beforeRead?.lastPreview).toBe("Clean recovery reply");
+
+		runtime.markRead(`bot:${chief.id}`);
+		const afterRead = runtime.getBootstrap().targetSummaries?.[`bot:${chief.id}`];
+		expect(afterRead?.unreadCount).toBe(0);
+	});
+
+	it("cancels a sleeping retry immediately when takeover or resetSession is invoked", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-sleep-cancel-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		let attempts = 0;
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5_000,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					attempts += 1;
+					queueMicrotask(() => {
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "failed",
+							error: { message: "503 Service Unavailable" },
+						});
+					});
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		const run = await runtime.sendMessage(chief.id, "Retry then cancel");
+		await vi.waitFor(() =>
+			expect(events.some(e => e.type === "run.updated" && e.run.id === run.id && e.run.retryAttempt === 1)).toBe(
+				true,
+			),
+		);
+
+		// Reset session while the run is sleeping in retry backoff must cancel immediately without a 2nd attempt.
+		await runtime.resetSession(chief.id);
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("cancelled"));
+		expect(attempts).toBe(1);
+	});
+
+	it("updates routines persistently, writes binary files verbatim, and strips blob previewUrl when staging attachments", async () => {
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			queueMicrotask(() => {
+				sidecar.emit("events", [
+					{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ack" }] } },
+				] as never);
+				sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+			});
+		});
+
+		const chief = runtime.getBootstrap().bots[0]!;
+		const routine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Initial Check",
+			prompt: "Run status",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+		});
+		const updated = runtime.updateRoutine(routine.id, {
+			name: "Updated Check",
+			prompt: "Run deep status",
+			schedule: { kind: "interval", everyMs: 900_000, anchor: Date.now() },
+		});
+		expect(updated?.name).toBe("Updated Check");
+		expect(updated?.prompt).toBe("Run deep status");
+		expect(store.getRoutine(routine.id)?.name).toBe("Updated Check");
+		expect(
+			events.some(
+				e => e.type === "routine.updated" && e.routine.id === routine.id && e.routine.name === "Updated Check",
+			),
+		).toBe(true);
+
+		// Binary writeFile + readFileBytes preserve raw bytes verbatim (e.g. PNG magic header + high bytes).
+		const rawBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]);
+		await runtime.writeFile(chief.id, "sample.bin", rawBytes);
+		const written = await fs.readFile(path.join(chief.workDir!, "sample.bin"));
+		expect(Array.from(written)).toEqual(Array.from(rawBytes));
+		const readBack = await runtime.readFileBytes(chief.id, "sample.bin");
+		expect(Array.from(readBack)).toEqual(Array.from(rawBytes));
+
+		// Metadata-only routine edit preserves nextRunAt; invalid schedule is rejected even when paused.
+		const savedNextRun = store.getRoutine(routine.id)?.nextRunAt;
+		const renamed = runtime.updateRoutine(routine.id, { name: "Renamed Only" });
+		expect(renamed?.nextRunAt).toBe(savedNextRun);
+		expect(() =>
+			runtime.updateRoutine(routine.id, {
+				enabled: false,
+				schedule: { kind: "interval", everyMs: 5_000, anchor: Date.now() },
+			}),
+		).toThrow();
+		expect(() =>
+			runtime.updateRoutine(routine.id, {
+				enabled: false,
+				schedule: { kind: "cron", expr: "invalid cron", tz: "UTC" },
+			}),
+		).toThrow();
+
+		// Sending an attachment with an ephemeral blob: previewUrl must strip previewUrl before SQLite persistence.
+		const run = await runtime.sendMessage(chief.id, "Check video", [
+			{
+				id: "att-vid-1",
+				kind: "video",
+				name: "demo.mp4",
+				mimeType: "video/mp4",
+				size: 4,
+				data: Buffer.from([1, 2, 3, 4]).toString("base64"),
+				previewUrl: "blob:http://localhost/ephemeral-video",
+			},
+		]);
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+		const userMsg = store.listMessages(chief.id).find(m => m.role === "user");
+		expect(userMsg?.attachments?.[0]?.path).toBeTruthy();
+		expect(userMsg?.attachments?.[0]?.previewUrl).toBeUndefined();
 	});
 });

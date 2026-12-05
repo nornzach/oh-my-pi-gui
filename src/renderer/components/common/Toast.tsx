@@ -95,12 +95,28 @@ export function ToastStack() {
 						role={entry.variant === "error" ? "alert" : "status"}
 					>
 						<Icon className={`mt-px shrink-0 ${style.icon}`} size={14} />
-						<div className="min-w-0 flex-1">
-							{entry.title && (
-								<div className="mb-0.5 text-omp-sm font-semibold text-(--omp-text)">{entry.title}</div>
-							)}
-							<div className="text-omp-sm leading-snug break-words text-(--omp-muted)">{entry.message}</div>
-						</div>
+						{entry.onClick ? (
+							<button
+								type="button"
+								className="min-w-0 flex-1 cursor-pointer text-left transition-opacity hover:opacity-85"
+								onClick={() => {
+									entry.onClick?.();
+									dismiss(entry.id);
+								}}
+							>
+								{entry.title && (
+									<div className="mb-0.5 text-omp-sm font-semibold text-(--omp-text)">{entry.title}</div>
+								)}
+								<div className="text-omp-sm leading-snug break-words text-(--omp-muted)">{entry.message}</div>
+							</button>
+						) : (
+							<div className="min-w-0 flex-1">
+								{entry.title && (
+									<div className="mb-0.5 text-omp-sm font-semibold text-(--omp-text)">{entry.title}</div>
+								)}
+								<div className="text-omp-sm leading-snug break-words text-(--omp-muted)">{entry.message}</div>
+							</div>
+						)}
 						{entry.count > 1 && (
 							<span
 								className="shrink-0 rounded-full border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xs font-semibold tabular-nums text-(--omp-muted)"

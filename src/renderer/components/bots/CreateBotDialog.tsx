@@ -1,5 +1,5 @@
 import { Container, Shield, Sparkles } from "lucide-react";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { BOT_ROLE_PRESETS, isChineseLocale } from "../../../shared/bot-presets";
 import type {
 	BotActMode,
@@ -47,6 +47,29 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [containerQuota, setContainerQuota] = useState<"1-1024" | "2-4096" | "4-8192">("2-4096");
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const wasOpenRef = useRef(false);
+
+	useEffect(() => {
+		if (open && !wasOpenRef.current) {
+			setName("");
+			setRole("");
+			setInstructions("");
+			setModel("");
+			setCustomModel("");
+			setAvatarShape(AVATAR_PRESETS[0]?.id ?? "oval");
+			setAvatarColor(AVATAR_COLORS[0] ?? "#5B8DEF");
+			setApprovalMode("inherit");
+			setActMode("auto");
+			setComputerEnabled(false);
+			setComputerTakeover("fallback");
+			setCrossInstance(false);
+			setApprovalTimeoutSec(600);
+			setContainerProfile("desktop");
+			setContainerQuota("2-4096");
+			setError(null);
+		}
+		wasOpenRef.current = open;
+	}, [open]);
 
 	const modelOptions = useMemo(() => {
 		const seen = new Set<string>();

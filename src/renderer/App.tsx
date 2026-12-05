@@ -94,6 +94,7 @@ import {
 } from "./lib/themes";
 import { cycleChatWidthPreference, resetFontSizePreference, stepFontSizePreference } from "./lib/view-preferences";
 import { startVoiceAutoSpeak } from "./lib/voice";
+import { computeBotTotalAttention, useBotHostStore } from "./stores/bot-host";
 import { initCustomThemes } from "./stores/custom-themes";
 import { openHandoffDialog } from "./stores/fork-handoff";
 import { useModelStore } from "./stores/model";
@@ -160,6 +161,7 @@ const ProvidersWindow = lazy(() =>
 );
 
 function FocusedSessionEffects() {
+	const t = useT();
 	useTraySync();
 	useQuotaPolling();
 	useLearnedSkillsSync();
@@ -168,6 +170,13 @@ function FocusedSessionEffects() {
 	const titleStreaming = useSessionStore(s => s.isStreaming);
 	const titleSessionName = useSessionStore(s => s.sessionName);
 	const titleAwaiting = useAwaitingConfirmation();
+	const botsOpen = useUiStore(s => s.botsOpen);
+	const activeBotTitle = useBotHostStore(s => {
+		if (!s.activeTarget) return null;
+		if (s.activeTarget.kind === "group") return s.groups.find(g => g.id === s.activeTarget?.id)?.name ?? null;
+		return s.bots.find(b => b.id === s.activeTarget?.id)?.name ?? null;
+	});
+	const botAttentionCount = useBotHostStore(computeBotTotalAttention);
 	const progressEnabled = useDisplayPreference("showProgress");
 	const progressStreaming = useSessionStore(s => s.isStreaming);
 	const progressAwaiting = useAwaitingConfirmation();
@@ -175,9 +184,15 @@ function FocusedSessionEffects() {
 	const colorBlindMode = useUiStore(s => s.colorBlindMode);
 
 	useEffect(() => {
+		const attentionPrefix = botAttentionCount > 0 ? `(${botAttentionCount}) ` : "";
+		if (botsOpen) {
+			document.title = `${attentionPrefix}${activeBotTitle ? `${activeBotTitle} · omp` : `${t("bots.title")} · omp`}`;
+			return;
+		}
 		const name = titleSessionName ?? "omp";
-		document.title = !titleRunState ? name : titleAwaiting ? `! ${name}` : titleStreaming ? `● ${name}` : `› ${name}`;
-	}, [titleRunState, titleAwaiting, titleStreaming, titleSessionName]);
+		const base = !titleRunState ? name : titleAwaiting ? `! ${name}` : titleStreaming ? `● ${name}` : `› ${name}`;
+		document.title = `${attentionPrefix}${base}`;
+	}, [titleRunState, titleAwaiting, titleStreaming, titleSessionName, botsOpen, activeBotTitle, botAttentionCount, t]);
 	useEffect(() => startVoiceAutoSpeak(), []);
 	useEffect(() => {
 		const state: RunProgressState = !progressEnabled
@@ -212,6 +227,18 @@ export function App() {
 	useWorkspaceSurfaces();
 	// Scheduled tasks: the main-process snapshot, live run progress, agent drafts.
 	useEffect(() => useSchedulerStore.getState().connect(), []);
+	// Bots: keep the event stream connected in Coding mode so unread badges and notifications work proactively.
+	useEffect(() => {
+		void useBotHostStore
+			.getState()
+			.restoreConnection()
+			.catch(() => undefined);
+		const unsubscribeOpen = window.omp?.bots?.onOpenTarget?.(target => {
+			useBotHostStore.getState().setActiveTarget(target);
+			useUiStore.getState().openBots();
+		});
+		return () => unsubscribeOpen?.();
+	}, []);
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
 	const panelVisible = useUiStore(s => s.panelVisible);
 	const workspacePage = useUiStore(activeWorkspacePage);
@@ -518,10 +545,39 @@ export function App() {
 					moveActiveTab(1);
 					return;
 			}
+			const ui = useUiStore.getState();
+			// Window-level actions work even when Bots is open or no Coding tab is routed.
+			switch (actionId) {
+				case "settings":
+					ui.openSettings();
+					return;
+				case "view.fontSizeIncrease": {
+					const next = stepFontSizePreference(1);
+					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
+					return;
+				}
+				case "view.fontSizeDecrease": {
+					const next = stepFontSizePreference(-1);
+					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
+					return;
+				}
+				case "view.fontSizeReset": {
+					const next = resetFontSizePreference();
+					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
+					return;
+				}
+				case "hotkeys":
+					if (ui.botsOpen) {
+						ui.openSettings("hotkeys");
+						return;
+					}
+					if (ui.hotkeysOpen) ui.closeHotkeys();
+					else ui.openHotkeys();
+					return;
+			}
 			// The visible tab changes before main finishes moving the RPC/event route.
 			// Never let a shortcut mutate the outgoing sidecar during that gap.
 			if (!acceptsActiveTabEvents()) return;
-			const ui = useUiStore.getState();
 			switch (actionId) {
 				case "model.cycleForward":
 					// ⌃P — cycle to the next model (TUI parity).
@@ -604,9 +660,6 @@ export function App() {
 					if (ui.commandPaletteOpen) ui.closeCommandPalette();
 					else ui.openCommandPalette();
 					return;
-				case "settings":
-					ui.openSettings();
-					return;
 				case "sidebar.toggle":
 					ui.toggleSidebar();
 					return;
@@ -621,26 +674,6 @@ export function App() {
 					});
 					return;
 				}
-				case "view.fontSizeIncrease": {
-					const next = stepFontSizePreference(1);
-					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
-					return;
-				}
-				case "view.fontSizeDecrease": {
-					const next = stepFontSizePreference(-1);
-					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
-					return;
-				}
-				case "view.fontSizeReset": {
-					const next = resetFontSizePreference();
-					toast({ variant: "info", message: t("chat.quickView.fontChanged", { size: next }) });
-					return;
-				}
-				case "hotkeys":
-					// ⌘/ or ⌃/ — keyboard shortcuts panel (/hotkeys parity).
-					if (ui.hotkeysOpen) ui.closeHotkeys();
-					else ui.openHotkeys();
-					return;
 			}
 		};
 
@@ -649,6 +682,7 @@ export function App() {
 			if (event.repeat || isImeKeyEvent(event)) return;
 			const ui = useUiStore.getState();
 			const overlayOpen =
+				ui.botsOpen ||
 				ui.commandPaletteOpen ||
 				ui.modelPickerOpen ||
 				ui.settingsOpen ||
@@ -698,6 +732,22 @@ export function App() {
 			if (!chord) return;
 			const actionId = keymap.get(chord);
 			if (!actionId) return;
+			// While inside the Bots workspace, keep Coding-mode overlaySafe shortcuts
+			// (command palette, sidebar/panel toggle, model picker, etc.) from hijacking
+			// or mutating hidden Coding tabs — allow only window-level actions.
+			if (ui.botsOpen) {
+				if (
+					actionId === "settings" ||
+					actionId === "hotkeys" ||
+					actionId === "view.fontSizeIncrease" ||
+					actionId === "view.fontSizeDecrease" ||
+					actionId === "view.fontSizeReset"
+				) {
+					event.preventDefault();
+					dispatchKeymapAction(actionId, chord);
+				}
+				return;
+			}
 			if (KEYMAP_ACTION_BY_ID[actionId].overlaySafe) {
 				event.preventDefault();
 				dispatchKeymapAction(actionId, chord);
@@ -785,10 +835,22 @@ export function App() {
 			// while it is open, else the panel's page.
 			if (action === "find" || action === "find-next" || action === "find-previous") {
 				const command = action === "find" ? "find" : action === "find-next" ? "next" : "previous";
+				if (ui.botsOpen) {
+					window.dispatchEvent(new CustomEvent("omp:bots-find", { detail: command }));
+					return;
+				}
 				const inBrowserPanel = document.activeElement?.closest("[data-browser-panel]") != null;
 				const transcriptFindOpen = document.querySelector("[data-transcript-find]") !== null;
 				if (!inBrowserPanel && (command === "find" || transcriptFindOpen)) ui.requestTranscriptFind(command);
 				else ui.requestBrowserFind(command);
+				return;
+			}
+			// While inside Bots, ignore Coding-only menu commands so Cmd+N / Export / Sidecar
+			// actions never silently mutate hidden Coding tabs behind the Bots workspace.
+			if (ui.botsOpen) {
+				if (action === "open-settings") ui.openSettings();
+				else if (action === "open-hotkeys") ui.openSettings("hotkeys");
+				else if (action === "open-feedback") ui.openFeedback();
 				return;
 			}
 			// New tab actions never touch the live run — they must stay OUT of the

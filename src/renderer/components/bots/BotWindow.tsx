@@ -3,9 +3,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useUiStore } from "../../stores/ui";
-import { Button, Spinner } from "../common";
+import { Button, ConfirmDialog, Spinner } from "../common";
 import { Glide } from "../common/Glide";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import { BotBrandLogo } from "./avatar/BotBrandLogo";
@@ -34,8 +35,13 @@ export function BotWindow() {
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const activeBotId = useBotHostStore(s => s.activeBotId);
 	const activeTarget = useBotHostStore(s => s.activeTarget);
+	const messagesByBot = useBotHostStore(s => s.messages);
+	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
 	const restoreConnection = useBotHostStore(s => s.restoreConnection);
+	const clearActiveUnread = useBotHostStore(s => s.clearActiveUnread);
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
+	const cancelRun = useBotHostStore(s => s.cancelRun);
+	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
 	const [createBotOpen, setCreateBotOpen] = useState(false);
@@ -46,6 +52,26 @@ export function BotWindow() {
 	useEffect(() => {
 		void restoreConnection();
 	}, [restoreConnection]);
+
+	const activeTargetKey = activeTarget ? `${activeTarget.kind}:${activeTarget.id}` : "";
+	useEffect(() => {
+		if (!activeTargetKey) return;
+		if (typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus()) {
+			clearActiveUnread();
+		}
+		const onFocus = () => clearActiveUnread();
+		const onVisibilityChange = () => {
+			if (!document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus())) {
+				clearActiveUnread();
+			}
+		};
+		window.addEventListener("focus", onFocus);
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		return () => {
+			window.removeEventListener("focus", onFocus);
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+		};
+	}, [clearActiveUnread, activeTargetKey]);
 
 	const activeGroup = useMemo(
 		() => (activeTarget?.kind === "group" ? (groups.find(g => g.id === activeTarget.id) ?? null) : null),
@@ -70,6 +96,20 @@ export function BotWindow() {
 		);
 	}, [activeBot, runs]);
 
+	const activeBotHasError = useMemo(() => {
+		if (!activeBot) return false;
+		if (activeBot.status === "error") return true;
+		const botRuns = runs
+			.filter(run => run.botId === activeBot.id && !run.groupId && run.state !== "skipped_overlap")
+			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
+		const latest = botRuns[0];
+		if (latest?.state !== "failed" || dismissedFailedRunIds[latest.id]) return false;
+		const msgs = messagesByBot[activeBot.id] ?? [];
+		const lastAssistant = [...msgs].reverse().find(m => m.role === "assistant" && m.runId !== latest.id);
+		if (lastAssistant && lastAssistant.createdAt > (latest.endedAt ?? latest.createdAt)) return false;
+		return true;
+	}, [activeBot, runs, messagesByBot, dismissedFailedRunIds]);
+
 	const currentBotId = activeBot?.id;
 	useEffect(() => {
 		if (currentBotId === undefined) return;
@@ -88,6 +128,7 @@ export function BotWindow() {
 		{ id: "activity", label: t("bots.activity"), icon: Activity },
 		{ id: "settings", label: t("bots.settings"), icon: Settings },
 	];
+	const visibleDrawerTabs = activeGroup ? drawerTabs.filter(tab => !tab.requiresBot) : drawerTabs;
 
 	const effectiveDrawerTab: BotDrawerTab | null = useMemo(() => {
 		if (!drawerTab) return null;
@@ -103,12 +144,8 @@ export function BotWindow() {
 	if (effectiveDrawerTab) lastDrawerTabRef.current = effectiveDrawerTab;
 	const renderedDrawerTab = effectiveDrawerTab ?? lastDrawerTabRef.current;
 
-	const handleResetSession = async () => {
+	const handleConfirmResetSession = async () => {
 		if (!activeBot) return;
-		if (!confirmReset) {
-			setConfirmReset(true);
-			return;
-		}
 		setResetting(true);
 		try {
 			await resetBotSession(activeBot.id);
@@ -119,6 +156,38 @@ export function BotWindow() {
 			setResetting(false);
 		}
 	};
+
+	// Bots-scoped keyboard shortcuts: Esc chain (close drawer -> stop active run) & Cmd/Ctrl+K quick focus roster search.
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.repeat || isImeKeyEvent(event)) return;
+			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !event.shiftKey && !event.altKey) {
+				event.preventDefault();
+				window.dispatchEvent(new CustomEvent("omp:bots-focus-search"));
+				return;
+			}
+			if (event.key !== "Escape" || event.defaultPrevented) return;
+			if (document.querySelector('[role="dialog"]')) return;
+			if (effectiveDrawerTab) {
+				event.preventDefault();
+				setDrawerTab(null);
+				return;
+			}
+			const runningForTarget = activeGroup
+				? runs.filter(r => r.groupId === activeGroup.id && r.state === "running")
+				: activeBot
+					? runs.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "running")
+					: [];
+			if (runningForTarget.length > 0) {
+				event.preventDefault();
+				for (const run of runningForTarget) {
+					void cancelRun(run.id).catch(() => undefined);
+				}
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [effectiveDrawerTab, activeGroup, activeBot, runs, cancelRun]);
 
 	return (
 		<div className="omp-bot-shell flex h-full w-full flex-col overflow-hidden">
@@ -140,10 +209,15 @@ export function BotWindow() {
 						<div className="flex min-w-0 items-center gap-2.5">
 							<RoomAvatar members={activeGroupMembers} size={28} />
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeGroup.name}</span>
-							<span className="hidden items-center gap-1 rounded-full bg-(--omp-selected-bg) px-2 py-0.5 text-omp-xxs text-(--omp-muted) sm:inline-flex">
+							<button
+								type="button"
+								onClick={() => setDrawerTab("settings")}
+								title={t("bots.settings")}
+								className="hidden items-center gap-1 rounded-full bg-(--omp-selected-bg) px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:text-(--omp-text) sm:inline-flex"
+							>
 								<Users size={11} />
 								{activeGroupMembers.length}
-							</span>
+							</button>
 						</div>
 					) : activeBot ? (
 						<div className="flex min-w-0 items-center gap-2.5">
@@ -153,12 +227,14 @@ export function BotWindow() {
 								interactive={false}
 								shape={activeBot.avatarShape}
 								size={28}
-								state={activeBotWorking ? "working" : activeBot.status === "error" ? "error" : "idle"}
+								state={activeBotWorking ? "working" : activeBotHasError ? "error" : "idle"}
 								still={!activeBotWorking}
 							/>
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeBot.name}</span>
-							<span
-								className="hidden truncate text-omp-xs text-(--omp-dim) md:inline"
+							<button
+								type="button"
+								onClick={() => setDrawerTab("settings")}
+								className="hidden truncate rounded-md px-1.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text) md:inline"
 								title={activeBot.model || t("bots.modelDefault")}
 							>
 								{activeBotWorking
@@ -169,7 +245,7 @@ export function BotWindow() {
 											? `${activeBot.role} · ${activeBot.model}`
 											: activeBot.role
 										: activeBot.model || t("bots.modelDefault")}
-							</span>
+							</button>
 						</div>
 					) : (
 						<div className="flex items-center gap-2">
@@ -179,39 +255,25 @@ export function BotWindow() {
 					)}
 				</div>
 
-				<div className="no-drag flex items-center gap-2">
+				<div className="no-drag flex shrink-0 items-center gap-2">
 					<BotConnectionBadge />
 
-					{activeBot &&
-						(confirmReset ? (
-							<Button
-								size="sm"
-								variant="danger"
-								disabled={resetting}
-								onClick={() => void handleResetSession()}
-								onBlur={() => setConfirmReset(false)}
-								aria-label={t("bots.resetConfirm")}
-								title={t("bots.resetConversation")}
-							>
-								<RotateCcw size={13} className="mr-1" />
-								<span>{t("bots.resetConfirm")}</span>
-							</Button>
-						) : (
-							<button
-								type="button"
-								disabled={resetting}
-								onClick={() => void handleResetSession()}
-								aria-label={t("bots.resetConversation")}
-								title={t("bots.resetConversation")}
-								className="omp-bot-row omp-pressable flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
-							>
-								<RotateCcw size={14} />
-							</button>
-						))}
+					{activeBot && (
+						<button
+							type="button"
+							disabled={resetting}
+							onClick={() => setConfirmReset(true)}
+							aria-label={t("bots.resetConversation")}
+							title={t("bots.resetConversation")}
+							className="omp-bot-row omp-pressable flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+						>
+							<RotateCcw size={14} />
+						</button>
+					)}
 
-					<div className="omp-segmented omp-bot-surface-subtle relative flex items-center gap-0.5 p-0.5">
+					<div className="omp-segmented relative flex items-center gap-0.5 p-0.5">
 						<Glide activeKey={effectiveDrawerTab} selector='[aria-pressed="true"]' variant="thumb" />
-						{drawerTabs.map(tab => {
+						{visibleDrawerTabs.map(tab => {
 							const Icon = tab.icon;
 							const disabled = Boolean(tab.requiresBot && !activeBot);
 							const active = effectiveDrawerTab === tab.id;
@@ -220,6 +282,7 @@ export function BotWindow() {
 									key={tab.id}
 									type="button"
 									aria-label={tab.label}
+									title={tab.label}
 									disabled={disabled}
 									aria-pressed={active}
 									onClick={() => setDrawerTab(effectiveDrawerTab === tab.id ? null : tab.id)}
@@ -238,14 +301,18 @@ export function BotWindow() {
 				</div>
 			</header>
 
-			<BotConnectionBanner />
+			<BotConnectionBanner onOpenSettings={() => setDrawerTab("settings")} />
 
 			{/* 3-Column Body */}
-			<div className="flex min-h-0 flex-1 overflow-hidden">
+			<div className="relative flex min-h-0 flex-1 overflow-hidden">
 				<BotRosterSidebar
 					onOpenCreateBot={() => setCreateBotOpen(true)}
 					onOpenCreateGroup={() => setCreateGroupOpen(true)}
 					onOpenSettings={() => setDrawerTab("settings")}
+					onEditTarget={target => {
+						setActiveTarget(target);
+						setDrawerTab("settings");
+					}}
 				/>
 
 				{/* Center conversation workspace */}
@@ -258,7 +325,7 @@ export function BotWindow() {
 					) : activeGroup ? (
 						<GroupChatPanel key={activeGroup.id} group={activeGroup} />
 					) : activeBot ? (
-						<BotChatPanel key={activeBot.id} bot={activeBot} />
+						<BotChatPanel key={activeBot.id} bot={activeBot} onOpenDrawer={tab => setDrawerTab(tab)} />
 					) : (
 						<div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
 							<BotBrandLogo size={56} tile />
@@ -279,6 +346,15 @@ export function BotWindow() {
 						</div>
 					)}
 				</main>
+
+				{/* Click-outside backdrop when inspector drawer overlays chat on narrow viewports */}
+				{drawerOpen && (
+					<div
+						aria-hidden="true"
+						onClick={() => setDrawerTab(null)}
+						className="hidden max-[1080px]:block absolute inset-0 z-20 bg-black/25"
+					/>
+				)}
 
 				{/* Right Inspector / Control Drawer */}
 				<aside
@@ -324,12 +400,18 @@ export function BotWindow() {
 									<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => setDrawerTab(null)} />
 								) : renderedDrawerTab === "activity" ? (
 									<BotActivityPanel
+										key={activeGroup?.id ?? activeBot?.id ?? "all"}
 										botId={activeBot?.id}
 										groupId={activeGroup?.id}
 										groupMemberIds={activeGroup?.memberIds}
+										onClose={() => setDrawerTab(null)}
 									/>
 								) : (
-									<BotSettingsPanel activeBot={activeBot} activeGroup={activeGroup} />
+									<BotSettingsPanel
+										key={activeGroup?.id ?? activeBot?.id ?? "settings"}
+										activeBot={activeBot}
+										activeGroup={activeGroup}
+									/>
 								)}
 							</div>
 						</div>
@@ -339,6 +421,15 @@ export function BotWindow() {
 
 			<CreateBotDialog open={createBotOpen} onClose={() => setCreateBotOpen(false)} />
 			<CreateGroupDialog open={createGroupOpen} onClose={() => setCreateGroupOpen(false)} />
+			<ConfirmDialog
+				open={confirmReset && Boolean(activeBot)}
+				title={t("bots.resetConversation")}
+				message={t("bots.resetConversationHint")}
+				confirmLabel={t("bots.resetConfirm")}
+				busy={resetting}
+				onCancel={() => setConfirmReset(false)}
+				onConfirm={() => void handleConfirmResetSession()}
+			/>
 		</div>
 	);
 }

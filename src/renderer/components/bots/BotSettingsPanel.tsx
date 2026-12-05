@@ -119,14 +119,20 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const [botSaving, setBotSaving] = useState(false);
 	const [botSaved, setBotSaved] = useState(false);
 	const [deleteBotOpen, setDeleteBotOpen] = useState(false);
+	const [deletingBot, setDeletingBot] = useState(false);
 
 	// Active group draft state
 	const [groupName, setGroupName] = useState("");
 	const [groupNotice, setGroupNotice] = useState("");
 	const [groupMode, setGroupMode] = useState<"admin" | "everyone">("admin");
 	const [groupMembers, setGroupMembers] = useState<string[]>([]);
+	const [groupAdminBotId, setGroupAdminBotId] = useState<string>("");
 	const [groupSaving, setGroupSaving] = useState(false);
+	const [groupSaved, setGroupSaved] = useState(false);
 	const [deleteGroupOpen, setDeleteGroupOpen] = useState(false);
+	const [deletingGroup, setDeletingGroup] = useState(false);
+	const [removeHostTarget, setRemoveHostTarget] = useState<{ id: string; name: string } | null>(null);
+	const [removingHost, setRemovingHost] = useState(false);
 	const [settingsError, setSettingsError] = useState<string | null>(null);
 
 	const modelOptions = useMemo(() => {
@@ -145,6 +151,18 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 	const activeBotId = activeBot?.id;
 	const activeGroupId = activeGroup?.id;
 	const syncedBotRef = useRef<BotProfile | null>(null);
+	const syncedGroupRef = useRef<BotGroup | null>(null);
+	const botSavedTimerRef = useRef<number | null>(null);
+	const groupSavedTimerRef = useRef<number | null>(null);
+	const copiedPairingTimerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (botSavedTimerRef.current !== null) window.clearTimeout(botSavedTimerRef.current);
+			if (groupSavedTimerRef.current !== null) window.clearTimeout(groupSavedTimerRef.current);
+			if (copiedPairingTimerRef.current !== null) window.clearTimeout(copiedPairingTimerRef.current);
+		};
+	}, []);
 
 	const isDirty = useMemo(() => {
 		const synced = syncedBotRef.current;
@@ -237,16 +255,54 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		}
 	}, [activeBot, activeBotId, modelOptions]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: sync group drafts only when switching active group
+	const groupIsDirty = useMemo(() => {
+		const synced = syncedGroupRef.current;
+		if (!synced || !activeGroup || synced.id !== activeGroup.id) return false;
+		const sameMembers =
+			groupMembers.length === synced.memberIds.length &&
+			groupMembers.every((id, idx) => id === synced.memberIds[idx]);
+		const expectedAdmin = groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null;
+		const currentAdmin = synced.mode === "admin" ? (synced.adminBotId ?? synced.memberIds[0] ?? null) : null;
+		return (
+			groupName !== synced.name ||
+			groupNotice !== synced.notice ||
+			groupMode !== synced.mode ||
+			!sameMembers ||
+			expectedAdmin !== currentAdmin
+		);
+	}, [activeGroup, groupName, groupNotice, groupMode, groupMembers, groupAdminBotId]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sync group drafts when switching groups or when activeGroup updates externally without unsaved edits
 	useEffect(() => {
-		if (!activeGroup) return;
+		if (!activeGroup) {
+			syncedGroupRef.current = null;
+			return;
+		}
+		const switchedGroup = syncedGroupRef.current?.id !== activeGroup.id;
+		if (!switchedGroup && groupIsDirty) return;
+		syncedGroupRef.current = activeGroup;
 		setGroupName(activeGroup.name);
 		setGroupNotice(activeGroup.notice);
 		setGroupMode(activeGroup.mode);
 		setGroupMembers(activeGroup.memberIds);
-		setDeleteGroupOpen(false);
-		setSettingsError(null);
-	}, [activeGroupId]);
+		setGroupAdminBotId(activeGroup.adminBotId ?? activeGroup.memberIds[0] ?? "");
+		if (switchedGroup) {
+			setGroupSaved(false);
+			setDeleteGroupOpen(false);
+			setSettingsError(null);
+		}
+	}, [activeGroup, activeGroupId]);
+
+	useEffect(() => {
+		if (groupMembers.length === 0) {
+			setGroupAdminBotId("");
+			return;
+		}
+		if (!groupMembers.includes(groupAdminBotId)) {
+			const chiefMember = bots.find(b => b.isMain && groupMembers.includes(b.id))?.id;
+			setGroupAdminBotId(chiefMember ?? groupMembers[0] ?? "");
+		}
+	}, [groupMembers, groupAdminBotId, bots]);
 
 	const handleRemoteConnect = async (event: FormEvent) => {
 		event.preventDefault();
@@ -263,8 +319,8 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 		}
 	};
 
-	const handleSaveBot = async () => {
-		if (!activeBot || !botName.trim() || botSaving) return;
+	const handleSaveBot = async (): Promise<boolean> => {
+		if (!activeBot || !botName.trim() || botSaving) return false;
 		setBotSaving(true);
 		setSettingsError(null);
 		try {
@@ -290,27 +346,54 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 					: {}),
 				instructions: botInstructions,
 			});
-			syncedBotRef.current = updated;
+			if (updated) {
+				syncedBotRef.current = updated;
+				setBotName(updated.name);
+				setBotRole(updated.role ?? "");
+				const nextModel = updated.model ?? "";
+				if (!nextModel || modelOptions.some(opt => opt.id === nextModel)) {
+					setBotModel(nextModel);
+					setBotCustomModel("");
+				} else {
+					setBotModel("__custom__");
+					setBotCustomModel(nextModel);
+				}
+			}
 			setBotSaved(true);
-			setTimeout(() => setBotSaved(false), 1500);
+			if (botSavedTimerRef.current !== null) window.clearTimeout(botSavedTimerRef.current);
+			botSavedTimerRef.current = window.setTimeout(() => setBotSaved(false), 1500);
+			return true;
 		} catch (err) {
 			setSettingsError(botErrorMessage(err));
+			return false;
 		} finally {
 			setBotSaving(false);
 		}
 	};
 
 	const handleSaveGroup = async () => {
-		if (!activeGroup || !groupName.trim() || groupSaving) return;
+		if (!activeGroup || !groupName.trim() || groupMembers.length === 0 || groupSaving) return;
 		setGroupSaving(true);
 		setSettingsError(null);
 		try {
-			await updateGroup(activeGroup.id, {
+			const updated = await updateGroup(activeGroup.id, {
 				name: groupName.trim(),
 				notice: groupNotice.trim(),
 				mode: groupMode,
 				memberIds: groupMembers,
+				adminBotId: groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null,
 			});
+			if (updated) {
+				syncedGroupRef.current = updated;
+				setGroupName(updated.name);
+				setGroupNotice(updated.notice);
+				setGroupMode(updated.mode);
+				setGroupMembers(updated.memberIds);
+				setGroupAdminBotId(updated.adminBotId ?? updated.memberIds[0] ?? "");
+			}
+			setGroupSaved(true);
+			if (groupSavedTimerRef.current !== null) window.clearTimeout(groupSavedTimerRef.current);
+			groupSavedTimerRef.current = window.setTimeout(() => setGroupSaved(false), 1500);
 		} catch (err) {
 			setSettingsError(botErrorMessage(err));
 		} finally {
@@ -326,7 +409,11 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 
 	return (
 		<div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3">
-			<BotActionError message={settingsError} onDismiss={() => setSettingsError(null)} />
+			{settingsError && (
+				<div className="sticky top-0 z-10 bg-(--omp-panel-bg) pb-1">
+					<BotActionError message={settingsError} onDismiss={() => setSettingsError(null)} />
+				</div>
+			)}
 			{/* Always reachable Host / Execution Mode section */}
 			<section className="omp-bot-card p-3">
 				<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.hostSettings")}</h3>
@@ -390,7 +477,11 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 						)}
 						<div className="mt-2.5 flex items-center gap-2">
 							{dockerStatus?.running ? (
-								<Button size="sm" variant="secondary" onClick={() => void stopLocalDocker()}>
+								<Button
+									size="sm"
+									variant="secondary"
+									onClick={() => void stopLocalDocker().catch(err => setSettingsError(botErrorMessage(err)))}
+								>
 									{t("bots.dockerStop")}
 								</Button>
 							) : (
@@ -398,7 +489,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 									size="sm"
 									variant="primary"
 									disabled={dockerStarting || (dockerStatus !== null && !dockerStatus.available)}
-									onClick={() => void startLocalDocker()}
+									onClick={() => void startLocalDocker().catch(err => setSettingsError(botErrorMessage(err)))}
 								>
 									{dockerStarting && <Spinner size="sm" className="mr-1.5" />}
 									{t("bots.dockerStart")}
@@ -479,8 +570,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 													<button
 														type="button"
 														aria-label={t("common.delete")}
+														title={t("common.delete")}
 														disabled={pairingBusy}
-														onClick={() => void removeSavedRemoteHost(item.id)}
+														onClick={() => setRemoveHostTarget({ id: item.id, name: item.name })}
 														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error)"
 													>
 														<Trash2 size={12} />
@@ -520,7 +612,13 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 												if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
 													void navigator.clipboard.writeText(activePairingCode).then(() => {
 														setCopiedPairingCode(true);
-														setTimeout(() => setCopiedPairingCode(false), 1800);
+														if (copiedPairingTimerRef.current !== null) {
+															window.clearTimeout(copiedPairingTimerRef.current);
+														}
+														copiedPairingTimerRef.current = window.setTimeout(
+															() => setCopiedPairingCode(false),
+															1800,
+														);
 													});
 												}
 											}}
@@ -653,7 +751,14 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			{/* Active Bot Settings */}
 			{activeBot && (
 				<section className="omp-bot-card p-3">
-					<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.botProfileSettings")}</h3>
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.botProfileSettings")}</h3>
+						{isDirty && (
+							<span className="rounded-full bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+								{t("bots.unsavedChanges")}
+							</span>
+						)}
+					</div>
 					<div className="mt-2.5 flex flex-col gap-2.5">
 						<div className="flex items-center gap-2.5">
 							<BotAvatar
@@ -939,17 +1044,19 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 						</div>
 
 						<div className="flex items-center justify-between gap-2 pt-1">
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								disabled={Boolean(activeBot.isMain)}
-								onClick={() => setDeleteBotOpen(true)}
-								className="text-(--omp-error)"
-							>
-								<Trash2 size={12} className="mr-1" />
-								{t("bots.delete")}
-							</Button>
+							<span title={activeBot.isMain ? t("bots.chiefCannotDelete") : undefined} className="inline-flex">
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={Boolean(activeBot.isMain)}
+									onClick={() => setDeleteBotOpen(true)}
+									className="text-(--omp-error)"
+								>
+									<Trash2 size={12} className="mr-1" />
+									{t("bots.delete")}
+								</Button>
+							</span>
 							<Button
 								type="button"
 								size="sm"
@@ -968,29 +1075,54 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			{/* Active Group Settings */}
 			{activeGroup && (
 				<section className="omp-bot-card p-3">
-					<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.groupSettings")}</h3>
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.groupSettings")}</h3>
+						{groupIsDirty && (
+							<span className="rounded-full bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+								{t("bots.unsavedChanges")}
+							</span>
+						)}
+					</div>
 					<div className="mt-2.5 flex flex-col gap-2.5">
 						<label className="flex flex-col gap-1 text-omp-xxs">
-							<span className="text-[var(--omp-muted)]">{t("bots.groupName")}</span>
+							<span className="text-(--omp-muted)">{t("bots.groupName")}</span>
 							<Input value={groupName} onChange={event => setGroupName(event.target.value)} />
 						</label>
 						<label className="flex flex-col gap-1 text-omp-xxs">
-							<span className="text-[var(--omp-muted)]">{t("bots.groupDescription")}</span>
+							<span className="text-(--omp-muted)">{t("bots.groupDescription")}</span>
 							<TextArea rows={2} value={groupNotice} onChange={event => setGroupNotice(event.target.value)} />
 						</label>
 						<label className="flex flex-col gap-1 text-omp-xxs">
-							<span className="text-[var(--omp-muted)]">{t("bots.dispatchMode")}</span>
+							<span className="text-(--omp-muted)">{t("bots.dispatchMode")}</span>
 							<select
 								value={groupMode}
 								onChange={event => setGroupMode(event.target.value as "admin" | "everyone")}
-								className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs text-[var(--omp-text)]"
+								className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
 							>
 								<option value="admin">{t("bots.dispatchMode.admin")}</option>
 								<option value="everyone">{t("bots.dispatchMode.everyone")}</option>
 							</select>
 						</label>
+						{groupMode === "admin" && groupMembers.length > 0 && (
+							<label className="flex flex-col gap-1 text-omp-xxs">
+								<span className="text-(--omp-muted)">{t("bots.groupCoordinator")}</span>
+								<select
+									value={groupAdminBotId}
+									onChange={event => setGroupAdminBotId(event.target.value)}
+									className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+								>
+									{bots
+										.filter(b => groupMembers.includes(b.id))
+										.map(bot => (
+											<option key={bot.id} value={bot.id}>
+												{bot.name}
+											</option>
+										))}
+								</select>
+							</label>
+						)}
 						<div className="flex flex-col gap-1">
-							<span className="text-omp-xxs text-[var(--omp-muted)]">{t("bots.groupMembers")}</span>
+							<span className="text-omp-xxs text-(--omp-muted)">{t("bots.groupMembers")}</span>
 							<div className="flex flex-wrap gap-1">
 								{bots.map(bot => {
 									const included = groupMembers.includes(bot.id);
@@ -1007,7 +1139,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 												"rounded-full border px-2 py-0.5 text-omp-xxs",
 												included
 													? "border-(--omp-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
-													: "border-[var(--omp-border)] text-[var(--omp-muted)]",
+													: "border-(--omp-border) text-(--omp-muted)",
 											)}
 										>
 											{bot.name}
@@ -1015,6 +1147,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 									);
 								})}
 							</div>
+							{groupMembers.length === 0 && (
+								<div className="text-omp-xxs text-(--omp-warning)">{t("bots.groupMinMembers")}</div>
+							)}
 						</div>
 						<div className="flex items-center justify-between gap-2 pt-1">
 							<Button
@@ -1031,9 +1166,10 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 								type="button"
 								size="sm"
 								variant="primary"
-								disabled={groupSaving || !groupName.trim()}
+								disabled={groupSaving || !groupName.trim() || groupMembers.length === 0}
 								onClick={() => void handleSaveGroup()}
 							>
+								{groupSaved && <Check size={12} className="mr-1" />}
 								{t("common.save")}
 							</Button>
 						</div>
@@ -1044,11 +1180,20 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			{activeBot && (
 				<ConfirmDialog
 					open={deleteBotOpen}
-					onCancel={() => setDeleteBotOpen(false)}
+					busy={deletingBot}
+					onCancel={() => {
+						if (!deletingBot) setDeleteBotOpen(false);
+					}}
 					onConfirm={() => {
-						setDeleteBotOpen(false);
+						setDeletingBot(true);
 						setSettingsError(null);
-						void deleteBot(activeBot.id).catch(err => setSettingsError(botErrorMessage(err)));
+						void deleteBot(activeBot.id)
+							.then(() => setDeleteBotOpen(false))
+							.catch(err => {
+								setDeleteBotOpen(false);
+								setSettingsError(botErrorMessage(err));
+							})
+							.finally(() => setDeletingBot(false));
 					}}
 					title={t("bots.deleteNamed", { name: activeBot.name })}
 					message={t("bots.deleteConfirm", { name: activeBot.name })}
@@ -1060,14 +1205,49 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 			{activeGroup && (
 				<ConfirmDialog
 					open={deleteGroupOpen}
-					onCancel={() => setDeleteGroupOpen(false)}
+					busy={deletingGroup}
+					onCancel={() => {
+						if (!deletingGroup) setDeleteGroupOpen(false);
+					}}
 					onConfirm={() => {
-						setDeleteGroupOpen(false);
+						setDeletingGroup(true);
 						setSettingsError(null);
-						void deleteGroup(activeGroup.id).catch(err => setSettingsError(botErrorMessage(err)));
+						void deleteGroup(activeGroup.id)
+							.then(() => setDeleteGroupOpen(false))
+							.catch(err => {
+								setDeleteGroupOpen(false);
+								setSettingsError(botErrorMessage(err));
+							})
+							.finally(() => setDeletingGroup(false));
 					}}
 					title={t("bots.deleteGroup")}
 					message={t("bots.deleteGroupConfirm", { name: activeGroup.name })}
+					confirmLabel={t("common.delete")}
+					cancelLabel={t("common.cancel")}
+				/>
+			)}
+
+			{removeHostTarget && (
+				<ConfirmDialog
+					open
+					busy={removingHost}
+					onCancel={() => {
+						if (!removingHost) setRemoveHostTarget(null);
+					}}
+					onConfirm={() => {
+						const targetId = removeHostTarget.id;
+						setRemovingHost(true);
+						setSettingsError(null);
+						void removeSavedRemoteHost(targetId)
+							.then(() => setRemoveHostTarget(null))
+							.catch(err => {
+								setRemoveHostTarget(null);
+								setSettingsError(botErrorMessage(err));
+							})
+							.finally(() => setRemovingHost(false));
+					}}
+					title={t("common.delete")}
+					message={t("bots.removeSavedHostConfirm", { name: removeHostTarget.name })}
 					confirmLabel={t("common.delete")}
 					cancelLabel={t("common.cancel")}
 				/>
@@ -1081,6 +1261,7 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 					size="lg"
 				>
 					<div className="flex flex-col gap-3">
+						{settingsError && <BotActionError message={settingsError} onDismiss={() => setSettingsError(null)} />}
 						<div className="flex flex-wrap items-center justify-between gap-2">
 							<div className="omp-segmented omp-bot-surface-subtle inline-flex items-center gap-0.5 p-0.5 text-omp-xs">
 								<button
@@ -1107,7 +1288,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 									<span>{t("bots.prompt.previewTab")}</span>
 								</button>
 							</div>
-							<span className="text-omp-xxs tabular-nums text-(--omp-dim)">{botInstructions.length} chars</span>
+							<span className="text-omp-xxs tabular-nums text-(--omp-dim)">
+								{t("bots.prompt.charCount", { count: botInstructions.length })}
+							</span>
 						</div>
 
 						{promptEditorTab === "edit" ? (
@@ -1164,7 +1347,9 @@ export function BotSettingsPanel({ activeBot, activeGroup }: BotSettingsPanelPro
 								variant="primary"
 								disabled={botSaving || !botName.trim()}
 								onClick={() => {
-									void handleSaveBot().then(() => setPromptEditorOpen(false));
+									void handleSaveBot().then(ok => {
+										if (ok) setPromptEditorOpen(false);
+									});
 								}}
 							>
 								<Check size={12} className="mr-1" />

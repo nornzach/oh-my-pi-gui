@@ -86,6 +86,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { tabSignalPresentation } from "../../lib/tab-signal";
 import { pickWorkspaceDirectory } from "../../lib/workspace-dirs";
 import { useAgentPagesStore } from "../../stores/agent-pages";
+import { computeBotTotalAttention, useBotHostStore } from "../../stores/bot-host";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useSessionStore } from "../../stores/session";
 import { DEFAULT_FOLDER, folderMembership, tabFolderKey, useSessionFolders } from "../../stores/session-folders";
@@ -386,6 +387,7 @@ export function Sidebar() {
 	const openSessionPicker = useUiStore(s => s.openSessionPicker);
 	const pendingSkillReviews = usePendingSkillReviews();
 	const pendingTaskReviews = useSchedulerStore(state => state.snapshot?.reviewCount ?? 0);
+	const botAttentionCount = useBotHostStore(computeBotTotalAttention);
 	const unreadNotices = useUnreadNoticeCount();
 
 	useEffect(() => {
@@ -1319,7 +1321,8 @@ export function Sidebar() {
 			id: "bots",
 			icon: BotBrandLogo,
 			label: t("bots.title"),
-			title: t("bots.subtitle"),
+			title: botAttentionCount > 0 ? t("bots.unreadHint", { count: botAttentionCount }) : t("bots.subtitle"),
+			badge: botAttentionCount,
 			onClick: () => useUiStore.getState().openBots(),
 		},
 		{

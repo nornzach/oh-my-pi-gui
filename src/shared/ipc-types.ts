@@ -179,6 +179,8 @@ export const IPC_EVENTS = {
 	BROWSER_KEY: "browser:key",
 	/** Local zero-Docker bot runtime live event stream. */
 	BOT_EVENT: "bots:event",
+	/** Open the Bots window at a specific bot or group (notification click). */
+	BOT_OPEN_TARGET: "bots:open-target",
 	/** Live SSH remote Bot Host deployment progress updates. */
 	BOT_DEPLOY_PROGRESS: "bots:deploy-progress",
 } as const;
@@ -382,6 +384,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_LOAD_MESSAGES: "bots:local-load-messages",
 	BOTS_LOCAL_RESET_SESSION: "bots:local-reset-session",
 	BOTS_LOCAL_CREATE_ROUTINE: "bots:local-create-routine",
+	BOTS_LOCAL_UPDATE_ROUTINE: "bots:local-update-routine",
 	BOTS_LOCAL_DELETE_ROUTINE: "bots:local-delete-routine",
 	BOTS_LOCAL_TOGGLE_ROUTINE: "bots:local-toggle-routine",
 	BOTS_LOCAL_RUN_ROUTINE: "bots:local-run-routine",
@@ -394,6 +397,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_RELEASE: "bots:local-release",
 	BOTS_LOCAL_LIST_FILES: "bots:local-list-files",
 	BOTS_LOCAL_READ_FILE: "bots:local-read-file",
+	BOTS_LOCAL_READ_FILE_BYTES: "bots:local-read-file-bytes",
 	BOTS_LOCAL_WRITE_FILE: "bots:local-write-file",
 	BOTS_LOCAL_RUN_TERMINAL: "bots:local-run-terminal",
 	BOTS_LOCAL_CREATE_GROUP: "bots:local-create-group",
@@ -401,6 +405,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
+	BOTS_LOCAL_MARK_READ: "bots:local-mark-read",
 	BOTS_LOCAL_CONNECTORS_SEARCH: "bots:local-connectors-search",
 	BOTS_LOCAL_CONNECTOR_ACTION: "bots:local-connector-action",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
@@ -842,9 +847,18 @@ export interface IpcStatsUrlResult {
 	unavailable?: boolean;
 }
 
+export interface BotOpenTarget {
+	kind: "bot" | "group";
+	id: string;
+}
+
 export interface IpcNotifyPayload {
 	title: string;
 	body?: string;
+	/** Optional cross-window dedupe key (suppresses duplicate OS notifications across windows). */
+	dedupeKey?: string;
+	/** Optional Bots target to focus when the user clicks the OS notification. */
+	route?: BotOpenTarget;
 }
 
 export interface IpcPrefsGetPayload {
@@ -1442,6 +1456,10 @@ export interface OmpApi {
 		loadMessages(botId: string): Promise<BotMessage[]>;
 		resetSession(botId: string): Promise<void>;
 		createRoutine(input: CreateRoutineInput): Promise<BotRoutine>;
+		updateRoutine?(
+			routineId: string,
+			patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled">>,
+		): Promise<BotRoutine>;
 		deleteRoutine(routineId: string): Promise<void>;
 		toggleRoutine(routineId: string): Promise<BotRoutine>;
 		runRoutine(routineId: string): Promise<BotRun>;
@@ -1454,13 +1472,16 @@ export interface OmpApi {
 		release(botId: string): Promise<BotComputer>;
 		listFiles(botId: string, path?: string): Promise<BotFileEntry[]>;
 		readFile(botId: string, path: string): Promise<string>;
-		writeFile(botId: string, path: string, content: string): Promise<void>;
+		readFileBytes?(botId: string, path: string): Promise<Uint8Array>;
+		writeFile(botId: string, path: string, content: string | Uint8Array | ArrayBuffer): Promise<void>;
 		runTerminal(botId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
 		createGroup(input: CreateGroupInput): Promise<BotGroup>;
 		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
 		deleteGroup(groupId: string): Promise<void>;
 		sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage>;
 		loadGroupMessages(groupId: string): Promise<BotGroupMessage[]>;
+		markRead(targetKey: string, readAt?: number): Promise<void>;
+		onOpenTarget?(callback: (target: BotOpenTarget) => void): () => void;
 		searchConnectors(query?: string, options?: { refresh?: boolean; botId?: string }): Promise<BotConnectorSnapshot>;
 		runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult>;
 		dockerStatus(): Promise<LocalDockerStatus>;
@@ -1889,7 +1910,7 @@ export interface OmpApi {
 		clipboardRead(): Promise<string>;
 		/** Write a finished recording blob to the user-picked path. */
 		recorderSave(path: string, data: ArrayBuffer): Promise<{ ok: boolean; error?: string }>;
-		notify(title: string, body?: string): void;
+		notify(title: string, body?: string, options?: { dedupeKey?: string; route?: BotOpenTarget }): void;
 	};
 	themes: {
 		list(): Promise<IpcCustomThemes>;

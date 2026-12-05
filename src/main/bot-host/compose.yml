@@ -15,6 +15,12 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:7800/health'); if (!r.ok) process.exit(1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
     networks:
       omp-bot:
         aliases:
@@ -38,7 +44,9 @@ services:
       - "${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
     volumes:
       - bot-host-data:/data
-    depends_on: [supervisor]
+    depends_on:
+      supervisor:
+        condition: service_healthy
     restart: unless-stopped
     networks: [omp-bot]
 

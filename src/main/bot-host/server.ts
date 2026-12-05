@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
-import { nextFireAfter } from "../../shared/schedule";
+import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type {
 	BotActMode,
 	BotApprovalMode,
@@ -26,6 +26,7 @@ import {
 
 interface EventSocket {
 	unsubscribe?: () => void;
+	pingTimer?: NodeJS.Timeout;
 	botId?: string;
 	vnc?: boolean;
 	readOnly?: boolean;
@@ -524,9 +525,22 @@ export class BotHostServer {
 						return;
 					}
 					socket.data.unsubscribe = this.#runtime.events.subscribe(event => socket.send(JSON.stringify(event)));
+					const pingTimer = setInterval(() => {
+						try {
+							socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+						} catch {
+							// socket closing
+						}
+					}, 25_000);
+					pingTimer.unref?.();
+					socket.data.pingTimer = pingTimer;
 				},
 				close: socket => {
 					this.#vncSockets.delete(socket);
+					if (socket.data.pingTimer) {
+						clearInterval(socket.data.pingTimer);
+						socket.data.pingTimer = undefined;
+					}
 					socket.data.unsubscribe?.();
 					socket.data.remote?.close();
 				},
@@ -625,9 +639,23 @@ export class BotHostServer {
 					toolSteps: this.#store.listToolSteps(),
 					delegations: this.#store.listDelegations(),
 					computers,
+					targetSummaries: this.#store.listTargetSummaries(),
 					workspaceSettings: this.#store.getWorkspaceSettings(),
 					pairingCode: this.#code,
 				});
+			}
+			if (route.length === 1 && route[0] === "read" && request.method === "POST") {
+				const body = await readLimitedJson<Record<string, unknown>>(request);
+				if (
+					!isPlainRecord(body) ||
+					typeof body.targetKey !== "string" ||
+					!/^(?:bot|group):[\w-]+$/.test(body.targetKey.trim())
+				) {
+					return error("Valid targetKey is required.", 400);
+				}
+				const readAt = typeof body.readAt === "number" && Number.isFinite(body.readAt) ? body.readAt : undefined;
+				this.#runtime.markRead(body.targetKey, readAt);
+				return json({ ok: true });
 			}
 			if (route.length === 1 && route[0] === "workspace-settings") {
 				if (request.method === "GET") return json({ settings: this.#store.getWorkspaceSettings() });
@@ -693,11 +721,23 @@ export class BotHostServer {
 					if (request.method === "GET") return json({ routines: this.#store.listRoutines(botId) });
 					if (request.method === "POST") {
 						const body = await readLimitedJson<Omit<CreateRoutineInput, "botId">>(request);
-						if (!body || typeof body.name !== "string" || typeof body.prompt !== "string" || !body.schedule)
+						if (
+							!isPlainRecord(body) ||
+							typeof body.name !== "string" ||
+							!body.name.trim() ||
+							typeof body.prompt !== "string" ||
+							!body.prompt.trim() ||
+							!body.schedule
+						) {
 							return error("Routine name, prompt, and schedule are required.");
-						const nextRunAt = body.enabled === false ? null : nextFireAfter(body.schedule, Date.now());
-						if (body.enabled !== false && nextRunAt === null) return error("Invalid schedule.");
-						const routine = this.#store.createRoutine({ ...body, botId }, nextRunAt);
+						}
+						const enabled = body.enabled !== false;
+						const check = validateRoutineSchedule(body.schedule, Date.now(), enabled);
+						if (!check.ok) return error(check.error, 400);
+						const routine = this.#store.createRoutine(
+							{ ...body, name: body.name.trim(), prompt: body.prompt.trim(), schedule: check.schedule, botId },
+							check.nextRunAt,
+						);
 						this.#runtime.events.emit({ type: "routine.updated", routine });
 						this.#audit(routine.botId, "routine.create", routine.name);
 						return json({ routine }, 201);
@@ -775,6 +815,36 @@ export class BotHostServer {
 			if (route[0] === "routines" && route[1]) {
 				const routine = this.#store.getRoutine(route[1]);
 				if (!routine) return error("Routine not found.", 404);
+				if (route.length === 2 && request.method === "PATCH") {
+					const body = await readLimitedJson<Record<string, unknown>>(request);
+					if (!isPlainRecord(body)) return error("Invalid routine update.", 400);
+					const nextEnabled = typeof body.enabled === "boolean" ? body.enabled : routine.enabled;
+					const scheduleChanged = body.schedule !== undefined;
+					const enabledChanged = typeof body.enabled === "boolean" && body.enabled !== routine.enabled;
+					const rawSchedule = scheduleChanged ? body.schedule : routine.schedule;
+					const shouldRecomputeNext =
+						scheduleChanged || enabledChanged || (nextEnabled && routine.nextRunAt === null);
+					let nextSchedule = routine.schedule;
+					let nextRunAt = routine.nextRunAt;
+					if (scheduleChanged || shouldRecomputeNext) {
+						const check = validateRoutineSchedule(rawSchedule, Date.now(), nextEnabled);
+						if (!check.ok) return error(check.error, 400);
+						nextSchedule = check.schedule;
+						nextRunAt = check.nextRunAt;
+					}
+					const updated = this.#store.updateRoutine(routine.id, {
+						...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+						...(typeof body.prompt === "string" && body.prompt.trim() ? { prompt: body.prompt.trim() } : {}),
+						...(scheduleChanged ? { schedule: nextSchedule } : {}),
+						...(typeof body.enabled === "boolean" ? { enabled: nextEnabled } : {}),
+						...(shouldRecomputeNext ? { nextRunAt } : {}),
+					});
+					if (updated) {
+						this.#runtime.events.emit({ type: "routine.updated", routine: updated });
+						this.#audit(updated.botId, "routine.update", updated.name);
+					}
+					return json({ routine: updated });
+				}
 				if (route.length === 2 && request.method === "DELETE") {
 					this.#store.deleteRoutine(routine.id);
 					this.#runtime.events.emit({ type: "routine.deleted", botId: routine.botId, routineId: routine.id });
@@ -792,9 +862,15 @@ export class BotHostServer {
 					return json({ run }, 201);
 				}
 				if (route[2] === "pause" && request.method === "POST") {
+					const nextEnabled = !routine.enabled;
+					let nextRunAt: number | null = null;
+					if (nextEnabled) {
+						nextRunAt = nextFireAfter(routine.schedule, Date.now());
+						if (nextRunAt === null) return error("Invalid or expired schedule.", 400);
+					}
 					const updated = this.#store.updateRoutine(routine.id, {
-						enabled: !routine.enabled,
-						nextRunAt: routine.enabled ? null : nextFireAfter(routine.schedule, Date.now()),
+						enabled: nextEnabled,
+						nextRunAt,
 					});
 					if (updated) {
 						this.#runtime.events.emit({ type: "routine.updated", routine: updated });

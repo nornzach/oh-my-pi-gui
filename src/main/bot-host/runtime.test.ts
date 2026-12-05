@@ -195,15 +195,16 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function fixture(): Promise<Fixture> {
+async function fixture(options?: { maxRunRetries?: number; retryBaseDelayMs?: number }): Promise<Fixture> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bot-runtime-"));
 	const store = new SqliteBotStore(path.join(dir, "bot.db"));
 	const supervisor = new FakeSupervisor();
 	const events = new BotEventBus();
 	const emitted: BotEvent[] = [];
 	const unsubscribe = events.subscribe(event => emitted.push(event));
-	const runtime = new BotRuntime(store, supervisor as unknown as SupervisorClient, events);
+	const runtime = new BotRuntime(store, supervisor as unknown as SupervisorClient, events, options);
 	cleanups.push(async () => {
+		runtime.dispose();
 		unsubscribe();
 		store.close();
 		await fs.rm(dir, { recursive: true, force: true });
@@ -976,5 +977,178 @@ describe("BotRuntime", () => {
 		await expect(runtime.deleteBot(chief.id)).rejects.toThrow(/primary Chief bot cannot be deleted/i);
 		await runtime.deleteBot(sub.id);
 		expect(store.getBot(sub.id)).toBeNull();
+	});
+
+	test("automatically retries transient session disconnects and emits retry metadata", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({ retryBaseDelayMs: 5 });
+
+		const bot = store.createBot({ name: "Retry Bot" });
+		const firstGate = Promise.withResolvers<void>();
+		supervisor.gates.push(firstGate.promise);
+		const run = await runtime.sendMessage(bot.id, "ping");
+		await waitFor(() => supervisor.sessions.length === 1);
+		// Simulate transient session disconnect on first attempt; second attempt succeeds automatically.
+		supervisor.sessions[0]!.close();
+		firstGate.resolve();
+
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+		expect(supervisor.sessions.length).toBe(2);
+		expect(
+			emitted.some(
+				e =>
+					e.type === "run.updated" &&
+					e.run.id === run.id &&
+					e.run.retryAttempt === 1 &&
+					e.run.retryMaxAttempts === 3,
+			),
+		).toBe(true);
+		expect(store.listAudit(bot.id).some(entry => entry.action === "run.retry")).toBe(true);
+	});
+
+	test("cancels sleeping retry on takeover, persists targetSummaries read cursors, and fails orphaned tool steps", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({ retryBaseDelayMs: 5_000 });
+		const bot = store.createBot({ name: "Takeover Retry Bot" });
+		const firstGate = Promise.withResolvers<void>();
+		supervisor.gates.push(firstGate.promise);
+
+		const run = await runtime.sendMessage(bot.id, "ping");
+		await waitFor(() => supervisor.sessions.length === 1);
+		// Emit an in-flight tool start and then kill the session without ending the tool step.
+		supervisor.sessions[0]!.emit({
+			type: "tool_execution_start",
+			toolCallId: "tool-orphan-1",
+			toolName: "bash",
+			args: { command: "echo hi" },
+		});
+		await waitFor(() => store.listToolStepsForRun(run.id).length === 1);
+		supervisor.sessions[0]!.close();
+		firstGate.resolve();
+
+		// Tool step was created during attempt 1, so Layer 2 side-effect guard refuses replay and settles tool step as failed!
+		await waitFor(() => store.getRun(run.id)?.state === "failed");
+		expect(store.listToolStepsForRun(run.id)[0]?.state).toBe("failed");
+		expect(supervisor.sessions.length).toBe(1);
+
+		// Now verify sleeping retry (without side effects) is cancelled immediately by takeover.
+		const secondGate = Promise.withResolvers<void>();
+		supervisor.gates.push(secondGate.promise);
+		const run2 = await runtime.sendMessage(bot.id, "retry sleep");
+		await waitFor(() => supervisor.sessions.length === 2);
+		supervisor.sessions[1]!.close();
+		secondGate.resolve();
+		await waitFor(() =>
+			emitted.some(e => e.type === "run.updated" && e.run.id === run2.id && e.run.retryAttempt === 1),
+		);
+		await runtime.takeover(bot.id);
+		await waitFor(() => store.getRun(run2.id)?.state === "cancelled");
+		expect(supervisor.sessions.length).toBe(2);
+
+		// Verify read_cursors and listTargetSummaries.
+		await Bun.sleep(5);
+		store.addMessage(bot.id, "assistant", "Summary ready", run2.id, { source: "chat" });
+		const before = store.listTargetSummaries()[`bot:${bot.id}`];
+		expect(before?.unreadCount).toBeGreaterThanOrEqual(1);
+		expect(before?.lastPreview).toBe("Summary ready");
+		runtime.markRead(`bot:${bot.id}`);
+		expect(store.listTargetSummaries()[`bot:${bot.id}`]?.unreadCount).toBe(0);
+	});
+
+	test("sendGroupMessage routes @mention directly to named member and @everyone to all members", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const chief = store.createBot({ name: "Chief" });
+		const ops = store.createBot({ name: "Ops" });
+		const design = store.createBot({ name: "Design" });
+		const group = store.createGroup({
+			name: "Squad",
+			memberIds: [chief.id, ops.id, design.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+
+		// Explicit @Ops mention in admin mode must wake Ops directly, not Chief!
+		await runtime.sendGroupMessage(group.id, "@Ops please check latency");
+		await waitFor(() => {
+			const groupRuns = store.listRuns().filter(r => r.groupId === group.id);
+			return groupRuns.length === 1 && groupRuns.every(r => r.state === "succeeded");
+		});
+		const afterMentionRuns = store.listRuns().filter(r => r.groupId === group.id);
+		expect(afterMentionRuns.map(r => r.botId)).toEqual([ops.id]);
+
+		// @everyone must wake all 3 group members even in admin mode!
+		await runtime.sendGroupMessage(group.id, "@everyone sync now");
+		await waitFor(() => {
+			const groupRuns = store.listRuns().filter(r => r.groupId === group.id);
+			return groupRuns.length === 4 && groupRuns.every(r => r.state === "succeeded");
+		});
+		const everyoneRuns = store
+			.listRuns()
+			.filter(r => r.groupId === group.id && !afterMentionRuns.some(prev => prev.id === r.id));
+		expect(new Set(everyoneRuns.map(r => r.botId))).toEqual(new Set([chief.id, ops.id, design.id]));
+
+		// CJK @mention + multi-bot attachment staging into all targeted containers.
+		const cnHelper = store.createBot({ name: "小助手" });
+		const cnGroup = store.createGroup({
+			name: "CN Squad",
+			memberIds: [chief.id, cnHelper.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		const fileCountBefore = supervisor.fileWrites.length;
+		await runtime.sendGroupMessage(cnGroup.id, "@all，请查看附件", [
+			{
+				id: "att-grp-1",
+				kind: "file",
+				name: "spec.txt",
+				mimeType: "text/plain",
+				size: 5,
+				data: Buffer.from("hello").toString("base64"),
+				previewUrl: "blob:http://localhost/ephemeral",
+			},
+		]);
+		await waitFor(() => {
+			const runs = store.listRuns().filter(r => r.groupId === cnGroup.id);
+			return runs.length === 2 && runs.every(r => r.state === "succeeded");
+		});
+		const stagedBotIds = new Set(supervisor.fileWrites.slice(fileCountBefore).map(w => w.botId));
+		expect(stagedBotIds).toEqual(new Set([chief.id, cnHelper.id]));
+		const persistedGroupMsg = store.listGroupMessages(cnGroup.id).find(m => m.senderKind === "user");
+		expect(persistedGroupMsg?.attachments?.[0]?.previewUrl).toBeUndefined();
+	});
+
+	test("delegated worker run retries on transient disconnect and resetSession clears persisted messages", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({ retryBaseDelayMs: 5 });
+		const chief = store.createBot({ name: "Chief" });
+		const worker = store.createBot({ name: "Worker" });
+
+		const chiefGate = Promise.withResolvers<void>();
+		const workerGate = Promise.withResolvers<void>();
+		supervisor.gates.push(chiefGate.promise, workerGate.promise);
+
+		const parentRun = await runtime.sendMessage(chief.id, "orchestrate worker");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const chiefSession = supervisor.sessions[0]!;
+		chiefSession.emit({
+			type: "host_tool_call",
+			id: "del-retry-1",
+			toolName: "delegate_work",
+			arguments: { to: worker.name, goal: "Run health check" },
+		});
+
+		// Wait for worker attempt 1 prompt, then simulate transient disconnect: worker itself did NOT delegate children, so retry MUST fire!
+		await waitFor(() => supervisor.prompts.length === 2);
+		supervisor.sessions[1]!.close();
+		workerGate.resolve();
+
+		await waitFor(() => store.listDelegations()[0]?.state === "done");
+		expect(supervisor.sessions.length).toBe(3);
+		expect(store.listMessages(worker.id).length).toBeGreaterThan(0);
+
+		chiefGate.resolve();
+		await waitFor(() => store.getRun(parentRun.id)?.state === "succeeded");
+
+		// Reset session must wipe persisted messages from SQLite so they do not resurrect on reload.
+		await runtime.resetSession(worker.id);
+		expect(store.listMessages(worker.id)).toEqual([]);
+		expect(emitted.some(e => e.type === "bot.updated" && e.bot.id === worker.id)).toBe(true);
 	});
 });

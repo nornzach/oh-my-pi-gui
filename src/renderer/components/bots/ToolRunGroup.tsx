@@ -34,6 +34,7 @@ export function WorkingDots({ className }: { className?: string }) {
 export interface ToolRunGroupProps {
 	steps: BotToolStep[];
 	defaultExpanded?: boolean;
+	embedded?: boolean;
 }
 
 function formatDurationMs(startedAt: number, endedAt: number | null, now?: number): string | null {
@@ -107,7 +108,7 @@ function summarizeArgs(args: Record<string, unknown>): string {
 	return Object.keys(args).slice(0, 3).join(", ");
 }
 
-export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupProps) {
+export function ToolRunGroup({ steps, defaultExpanded = false, embedded = false }: ToolRunGroupProps) {
 	const t = useT();
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const runningStep = steps.find(step => step.state === "running");
@@ -133,26 +134,83 @@ export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupPro
 			: t("bots.toolsCompleted", { count: doneCount });
 	const runningElapsed = runningStep ? formatDurationMs(runningStep.startedAt, null, liveNow) : null;
 
+	const stepList = (
+		<div
+			className={cx(
+				embedded
+					? "divide-y divide-(--omp-border-muted)/70"
+					: "mt-1.5 ml-3 divide-y divide-(--omp-border-muted)/60 border-l border-(--omp-border-muted) pl-3",
+			)}
+		>
+			{steps.map(step => {
+				const duration = formatDurationMs(
+					step.startedAt,
+					step.endedAt,
+					step.state === "running" ? liveNow : undefined,
+				);
+				const argSummary = summarizeArgs(step.args);
+				return (
+					<div key={step.id} className="py-1.5 first:pt-0.5 last:pb-0.5">
+						<div className="flex items-center justify-between gap-2">
+							<div className="flex min-w-0 items-center gap-1.5">
+								{step.state === "running" ? (
+									<WorkingDots />
+								) : step.state === "failed" ? (
+									<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
+								) : (
+									<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
+								)}
+								<ToolGlyph toolName={step.toolName} args={step.args} />
+								<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">{step.toolName}</span>
+								{argSummary && <span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>}
+							</div>
+							{duration && (
+								<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
+									{duration}
+								</span>
+							)}
+						</div>
+						{step.outputPreview && (
+							<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
+								{step.outputPreview}
+							</pre>
+						)}
+					</div>
+				);
+			})}
+		</div>
+	);
+
+	if (embedded) {
+		return <div className="text-omp-xs">{stepList}</div>;
+	}
+
 	return (
-		<div className="omp-bot-surface-subtle my-1 text-omp-xs">
+		<div className="my-0.5 text-omp-xs">
 			<button
 				type="button"
 				aria-expanded={expanded}
 				onClick={() => setExpanded(prev => !prev)}
-				className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-(--omp-text-secondary) hover:text-(--omp-text)"
+				className={cx(
+					"inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-left transition-colors duration-150",
+					runningStep
+						? "border-(--omp-accent)/30 bg-(--omp-accent-dim)/60 text-(--omp-text)"
+						: failedCount > 0
+							? "border-(--omp-error)/30 bg-(--omp-error-dim)/60 text-(--omp-text-secondary) hover:text-(--omp-text)"
+							: "border-(--omp-border-muted) bg-transparent text-(--omp-muted) hover:border-(--omp-border) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+				)}
 			>
 				{runningStep ? (
 					<WorkingDots />
 				) : failedCount > 0 ? (
-					<AlertCircle size={13} className="shrink-0 text-(--omp-error)" />
+					<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
 				) : (
-					<CheckCircle2 size={13} className="shrink-0 text-(--omp-success)" />
+					<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
 				)}
-				<ToolGlyph
-					toolName={runningStep?.toolName ?? steps[steps.length - 1]?.toolName ?? ""}
-					args={runningStep?.args ?? steps[steps.length - 1]?.args}
-				/>
-				<span className="min-w-0 flex-1 truncate font-medium">{headline}</span>
+				{!runningStep && (
+					<ToolGlyph toolName={steps[steps.length - 1]?.toolName ?? ""} args={steps[steps.length - 1]?.args} />
+				)}
+				<span className="min-w-0 truncate font-medium">{headline}</span>
 				{runningElapsed ? (
 					<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-accent)">
 						{runningElapsed}
@@ -163,54 +221,11 @@ export function ToolRunGroup({ steps, defaultExpanded = false }: ToolRunGroupPro
 					</span>
 				)}
 				<ChevronRight
-					size={13}
-					className={cx("omp-disclosure-chevron shrink-0 text-(--omp-muted)", expanded && "rotate-90")}
+					size={12}
+					className={cx("omp-disclosure-chevron shrink-0 text-(--omp-dim)", expanded && "rotate-90")}
 				/>
 			</button>
-			<Collapse open={expanded}>
-				<div className="divide-y divide-(--omp-border-muted) border-t border-(--omp-border-muted) px-3 py-1">
-					{steps.map(step => {
-						const duration = formatDurationMs(
-							step.startedAt,
-							step.endedAt,
-							step.state === "running" ? liveNow : undefined,
-						);
-						const argSummary = summarizeArgs(step.args);
-						return (
-							<div key={step.id} className="py-1.5">
-								<div className="flex items-center justify-between gap-2">
-									<div className="flex min-w-0 items-center gap-1.5">
-										{step.state === "running" ? (
-											<WorkingDots />
-										) : step.state === "failed" ? (
-											<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
-										) : (
-											<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
-										)}
-										<ToolGlyph toolName={step.toolName} args={step.args} />
-										<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">
-											{step.toolName}
-										</span>
-										{argSummary && (
-											<span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>
-										)}
-									</div>
-									{duration && (
-										<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
-											{duration}
-										</span>
-									)}
-								</div>
-								{step.outputPreview && (
-									<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg bg-(--omp-input-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
-										{step.outputPreview}
-									</pre>
-								)}
-							</div>
-						);
-					})}
-				</div>
-			</Collapse>
+			<Collapse open={expanded}>{stepList}</Collapse>
 		</div>
 	);
 }

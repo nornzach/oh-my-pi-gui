@@ -120,7 +120,7 @@ function persist(entries: InputHistoryEntry[]): void {
 	// (rather than in record) also keeps earlier session secrets out of the
 	// payload when a later benign input triggers a persist.
 	const safe = entries.filter(entry => !shouldSkipHistory(entry.prompt));
-	void window.omp.prefs.set(PREFS_KEY, safe).catch(() => {});
+	void window.omp?.prefs?.set?.(PREFS_KEY, safe)?.catch(() => {});
 }
 
 function parseStored(raw: unknown): InputHistoryEntry[] {

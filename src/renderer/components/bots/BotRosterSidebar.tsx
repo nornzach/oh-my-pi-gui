@@ -1,63 +1,33 @@
-import { AlertTriangle, ChevronLeft, ChevronRight, Cloud, Container, Cpu, Plus, Search } from "lucide-react";
-import { useMemo, useState } from "react";
-import type { BotApproval, BotComputer, BotHostMode, BotMessage, BotProfile } from "../../../shared/bot-protocol";
+import { AlertTriangle, ChevronLeft, ChevronRight, Cloud, Container, Cpu, Plus, Search, Settings2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { type BotPreviewInput, summarizeBotMessagePreview } from "../../../shared/bot-message-preview";
+import type { BotApproval, BotComputer, BotHostMode, BotProfile, BotRun } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { BotAvatar, type BotAvatarState, RoomAvatar } from "./avatar/BotAvatar";
+import { formatBotExactDateTime, formatBotRosterTime } from "./bot-time";
 import { WorkingDots } from "./ToolRunGroup";
 
 export interface BotRosterSidebarProps {
 	onOpenCreateBot: () => void;
 	onOpenCreateGroup: () => void;
 	onOpenSettings: () => void;
+	onEditTarget?: (target: { kind: "bot" | "group"; id: string }) => void;
 }
 
 type AttentionTier = 1 | 2 | 3 | 4 | 5 | 6;
 
-const PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
-
-function stripMarkdownPreview(raw: string): string {
-	return raw
-		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-		.replace(/`{1,3}([^`]+)`{1,3}/g, "$1")
-		.replace(/[*_~]+([^*_~]+)[*_~]+/g, "$1")
-		.replace(/^#+\s*/gm, "")
-		.replace(/^>\s*/gm, "")
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
-function latestPreviewText(list: BotMessage[] | undefined): string | null {
+function latestPreviewText(list: BotPreviewInput[] | undefined): string | null {
 	if (!list || list.length === 0) return null;
 	for (let i = list.length - 1; i >= 0; i -= 1) {
 		const msg = list[i];
 		if (!msg) continue;
-		const content = msg.content?.trim();
-		if (content) {
-			if (msg.role === "assistant" && PUNCTUATION_ONLY_RE.test(content)) continue;
-			const clean = stripMarkdownPreview(content);
-			if (clean) return clean;
-		}
-		if (msg.attachments && msg.attachments.length > 0) {
-			const first = msg.attachments[0]!;
-			return msg.attachments.length > 1 ? `[${first.name} +${msg.attachments.length - 1}]` : `[${first.name}]`;
-		}
+		const preview = summarizeBotMessagePreview(msg);
+		if (preview) return preview;
 	}
 	return null;
-}
-
-function formatShortTime(ts: number): string {
-	const d = new Date(ts);
-	const now = new Date();
-	const sameDay =
-		d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-	if (sameDay) {
-		return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-	}
-	return d.toLocaleDateString([], { month: "numeric", day: "numeric" });
 }
 
 function computeBotAttention(
@@ -66,10 +36,11 @@ function computeBotAttention(
 	pendingApprovals: number,
 	unreadCount: number,
 	activeWorking: boolean,
+	hasFailedRun: boolean,
 ): { tier: AttentionTier; avatarState: BotAvatarState } {
 	if (computer?.controlState === "waiting_human") return { tier: 1, avatarState: "waiting" };
 	if (pendingApprovals > 0) return { tier: 2, avatarState: "waiting" };
-	if (bot.status === "error") return { tier: 3, avatarState: "error" };
+	if (bot.status === "error" || hasFailedRun) return { tier: 3, avatarState: "error" };
 	if (activeWorking || bot.status === "provisioning") {
 		return { tier: 4, avatarState: "working" };
 	}
@@ -83,7 +54,12 @@ function ModeIcon({ mode }: { mode: BotHostMode }) {
 	return <Cpu size={12} className="shrink-0 text-(--omp-success)" />;
 }
 
-export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSettings }: BotRosterSidebarProps) {
+export function BotRosterSidebar({
+	onOpenCreateBot,
+	onOpenCreateGroup,
+	onOpenSettings,
+	onEditTarget,
+}: BotRosterSidebarProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -97,21 +73,85 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 	const workingPhrases = useBotHostStore(s => s.workingPhrases);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const unreadCounts = useBotHostStore(s => s.unreadCounts);
+	const failedAttention = useBotHostStore(s => s.failedAttention);
+	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
+	const targetSummaries = useBotHostStore(s => s.targetSummaries);
 	const activeTarget = useBotHostStore(s => s.activeTarget);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 
 	const [collapsed, setCollapsed] = useState(false);
 	const [query, setQuery] = useState("");
+	const [now, setNow] = useState(() => Date.now());
+	const searchInputRef = useRef<HTMLInputElement>(null);
+
+	useEffect(() => {
+		const timer = setInterval(() => setNow(Date.now()), 60_000);
+		return () => clearInterval(timer);
+	}, []);
+
+	useEffect(() => {
+		const onFocusSearch = () => {
+			setCollapsed(false);
+			requestAnimationFrame(() => {
+				searchInputRef.current?.focus();
+				searchInputRef.current?.select();
+			});
+		};
+		window.addEventListener("omp:bots-focus-search", onFocusSearch);
+		return () => window.removeEventListener("omp:bots-focus-search", onFocusSearch);
+	}, []);
+
+	const timeLabels = useMemo(
+		() => ({
+			today: t("bots.today"),
+			yesterday: t("bots.yesterday"),
+			justNow: t("bots.justNow"),
+			minutesAgo: (count: number) => t("bots.minutesAgo", { count }),
+		}),
+		[t],
+	);
 
 	const pendingApprovalsByBot = useMemo(() => {
 		const counts = new Map<string, number>();
 		for (const item of approvals as BotApproval[]) {
-			if (item.state === "pending") {
+			if (item.state === "pending" && !item.groupId) {
 				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
 			}
 		}
 		return counts;
 	}, [approvals]);
+
+	const pendingApprovalsByGroup = useMemo(() => {
+		const counts = new Map<string, number>();
+		for (const item of approvals as BotApproval[]) {
+			if (item.state === "pending" && item.groupId) {
+				counts.set(item.groupId, (counts.get(item.groupId) ?? 0) + 1);
+			}
+		}
+		return counts;
+	}, [approvals]);
+
+	const latestRunAtByBot = useMemo(() => {
+		const map = new Map<string, number>();
+		for (const run of runs) {
+			if (run.groupId) continue;
+			const ts = run.endedAt ?? run.startedAt ?? run.createdAt;
+			const prev = map.get(run.botId) ?? 0;
+			if (ts > prev) map.set(run.botId, ts);
+		}
+		return map;
+	}, [runs]);
+
+	const latestRunAtByGroup = useMemo(() => {
+		const map = new Map<string, number>();
+		for (const run of runs) {
+			if (!run.groupId) continue;
+			const ts = run.endedAt ?? run.startedAt ?? run.createdAt;
+			const prev = map.get(run.groupId) ?? 0;
+			if (ts > prev) map.set(run.groupId, ts);
+		}
+		return map;
+	}, [runs]);
 
 	const activeRunBotIds = useMemo(() => {
 		const set = new Set<string>();
@@ -120,6 +160,74 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 		}
 		return set;
 	}, [runs]);
+
+	const activeRunGroupIds = useMemo(() => {
+		const set = new Set<string>();
+		for (const run of runs) {
+			if (run.state === "running" && run.groupId) set.add(run.groupId);
+		}
+		return set;
+	}, [runs]);
+
+	const failedRunByBot = useMemo(() => {
+		const latestByBot = new Map<string, BotRun>();
+		for (const run of runs) {
+			if (run.groupId || run.state === "skipped_overlap") continue;
+			const ts = run.endedAt ?? run.createdAt;
+			const prev = latestByBot.get(run.botId);
+			if (!prev || ts > (prev.endedAt ?? prev.createdAt)) {
+				latestByBot.set(run.botId, run);
+			}
+		}
+		const failed = new Map<string, BotRun>();
+		for (const [botId, latest] of latestByBot) {
+			if (latest.state !== "failed" || dismissedFailedRunIds[latest.id]) continue;
+			const failedAt = latest.endedAt ?? latest.createdAt;
+			const msgs = messagesByBot[botId] ?? [];
+			const newerAssistant = [...msgs].reverse().find(m => m.role === "assistant" && m.runId !== latest.id);
+			if (newerAssistant && newerAssistant.createdAt > failedAt) continue;
+			failed.set(botId, latest);
+		}
+		return failed;
+	}, [runs, messagesByBot, dismissedFailedRunIds]);
+
+	const failedRunByGroup = useMemo(() => {
+		const runsByGroup = new Map<string, BotRun[]>();
+		for (const run of runs) {
+			if (!run.groupId || run.state === "skipped_overlap") continue;
+			const list = runsByGroup.get(run.groupId) ?? [];
+			list.push(run);
+			runsByGroup.set(run.groupId, list);
+		}
+		const failed = new Map<string, BotRun>();
+		for (const [groupId, list] of runsByGroup) {
+			const gMsgs = groupMessagesById[groupId] ?? [];
+			const latestUser = [...gMsgs].reverse().find(m => m.senderKind === "user");
+			const turnStart = latestUser?.createdAt ?? 0;
+			const latestByBot = new Map<string, BotRun>();
+			for (const run of list) {
+				if (turnStart > 0 && run.createdAt < turnStart) continue;
+				const prev = latestByBot.get(run.botId);
+				if (!prev || (run.endedAt ?? run.createdAt) > (prev.endedAt ?? prev.createdAt)) {
+					latestByBot.set(run.botId, run);
+				}
+			}
+			let latestFailed: BotRun | null = null;
+			for (const run of latestByBot.values()) {
+				if (run.state !== "failed" || dismissedFailedRunIds[run.id]) continue;
+				const failedAt = run.endedAt ?? run.createdAt;
+				const newerReply = [...gMsgs]
+					.reverse()
+					.find(m => m.senderKind === "bot" && m.senderBotId === run.botId && m.runId !== run.id);
+				if (newerReply && newerReply.createdAt > failedAt) continue;
+				if (!latestFailed || failedAt > (latestFailed.endedAt ?? latestFailed.createdAt)) {
+					latestFailed = run;
+				}
+			}
+			if (latestFailed) failed.set(groupId, latestFailed);
+		}
+		return failed;
+	}, [runs, groupMessagesById, dismissedFailedRunIds]);
 
 	const botsById = useMemo(() => {
 		const map = new Map<string, BotProfile>();
@@ -141,15 +249,96 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 	const subBots = useMemo(() => {
 		const needle = query.trim().toLowerCase();
 		const rest = rawChiefBot ? bots.filter(b => b.id !== rawChiefBot.id) : bots;
-		if (!needle) return rest;
-		return rest.filter(b => b.name.toLowerCase().includes(needle) || (b.role ?? "").toLowerCase().includes(needle));
-	}, [bots, rawChiefBot, query]);
+		const filtered = !needle
+			? rest
+			: rest.filter(b => b.name.toLowerCase().includes(needle) || (b.role ?? "").toLowerCase().includes(needle));
+		return [...filtered].sort((a, b) => {
+			const aPending = pendingApprovalsByBot.get(a.id) ?? 0;
+			const bPending = pendingApprovalsByBot.get(b.id) ?? 0;
+			const aUnread = unreadCounts[`bot:${a.id}`] ?? 0;
+			const bUnread = unreadCounts[`bot:${b.id}`] ?? 0;
+			const aWorking = activeRunBotIds.has(a.id) || a.status === "provisioning";
+			const bWorking = activeRunBotIds.has(b.id) || b.status === "provisioning";
+			const aFailed = Boolean(failedRunByBot.get(a.id) || failedAttention[`bot:${a.id}`]);
+			const bFailed = Boolean(failedRunByBot.get(b.id) || failedAttention[`bot:${b.id}`]);
+			const aTier = computeBotAttention(a, computers[a.id], aPending, aUnread, aWorking, aFailed).tier;
+			const bTier = computeBotAttention(b, computers[b.id], bPending, bUnread, bWorking, bFailed).tier;
+			if (aTier !== bTier) return aTier - bTier;
+			const aMsgs = messagesByBot[a.id];
+			const bMsgs = messagesByBot[b.id];
+			const aActivity = Math.max(
+				aMsgs && aMsgs.length > 0 ? (aMsgs[aMsgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`bot:${a.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByBot.get(a.id) ?? 0,
+			);
+			const bActivity = Math.max(
+				bMsgs && bMsgs.length > 0 ? (bMsgs[bMsgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`bot:${b.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByBot.get(b.id) ?? 0,
+			);
+			if (aActivity !== bActivity) return bActivity - aActivity;
+			return b.updatedAt - a.updatedAt;
+		});
+	}, [
+		bots,
+		rawChiefBot,
+		query,
+		pendingApprovalsByBot,
+		unreadCounts,
+		activeRunBotIds,
+		failedRunByBot,
+		failedAttention,
+		targetSummaries,
+		computers,
+		messagesByBot,
+		latestRunAtByBot,
+	]);
 
 	const filteredGroups = useMemo(() => {
 		const needle = query.trim().toLowerCase();
-		if (!needle) return groups;
-		return groups.filter(g => g.name.toLowerCase().includes(needle) || g.notice.toLowerCase().includes(needle));
-	}, [groups, query]);
+		const filtered = !needle
+			? groups
+			: groups.filter(g => g.name.toLowerCase().includes(needle) || g.notice.toLowerCase().includes(needle));
+		return [...filtered].sort((a, b) => {
+			const aPending = pendingApprovalsByGroup.get(a.id) ?? 0;
+			const bPending = pendingApprovalsByGroup.get(b.id) ?? 0;
+			if (aPending > 0 !== bPending > 0) return aPending > 0 ? -1 : 1;
+			const aFailed = Boolean(failedRunByGroup.get(a.id) || failedAttention[`group:${a.id}`]);
+			const bFailed = Boolean(failedRunByGroup.get(b.id) || failedAttention[`group:${b.id}`]);
+			if (aFailed !== bFailed) return aFailed ? -1 : 1;
+			const aWorking = activeRunGroupIds.has(a.id);
+			const bWorking = activeRunGroupIds.has(b.id);
+			if (aWorking !== bWorking) return aWorking ? -1 : 1;
+			const aUnread = unreadCounts[`group:${a.id}`] ?? 0;
+			const bUnread = unreadCounts[`group:${b.id}`] ?? 0;
+			if (aUnread > 0 !== bUnread > 0) return aUnread > 0 ? -1 : 1;
+			const aMsgs = groupMessagesById[a.id];
+			const bMsgs = groupMessagesById[b.id];
+			const aActivity = Math.max(
+				aMsgs && aMsgs.length > 0 ? (aMsgs[aMsgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`group:${a.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByGroup.get(a.id) ?? 0,
+			);
+			const bActivity = Math.max(
+				bMsgs && bMsgs.length > 0 ? (bMsgs[bMsgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`group:${b.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByGroup.get(b.id) ?? 0,
+			);
+			if (aActivity !== bActivity) return bActivity - aActivity;
+			return b.updatedAt - a.updatedAt;
+		});
+	}, [
+		groups,
+		query,
+		pendingApprovalsByGroup,
+		failedRunByGroup,
+		failedAttention,
+		activeRunGroupIds,
+		unreadCounts,
+		groupMessagesById,
+		targetSummaries,
+		latestRunAtByGroup,
+	]);
 
 	const modeLabel =
 		hostMode === "local-docker"
@@ -160,14 +349,30 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 
 	const renderBotRow = (bot: BotProfile, tierKind: "chief" | "sub") => {
 		const selected = activeTarget?.kind === "bot" && activeTarget.id === bot.id;
-		const unread = unreadCounts[`bot:${bot.id}`] ?? 0;
+		const targetKey = `bot:${bot.id}`;
+		const unread = unreadCounts[targetKey] ?? 0;
 		const pendingCount = pendingApprovalsByBot.get(bot.id) ?? 0;
 		const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
-		const { tier, avatarState } = computeBotAttention(bot, computers[bot.id], pendingCount, unread, working);
+		const failedRun = failedRunByBot.get(bot.id);
+		const hasFailed = Boolean(failedRun || failedAttention[targetKey]);
+		const { tier, avatarState } = computeBotAttention(
+			bot,
+			computers[bot.id],
+			pendingCount,
+			unread,
+			working,
+			hasFailed,
+		);
 		const phrase = workingPhrases[bot.id];
 		const botMsgs = messagesByBot[bot.id];
-		const lastSnippet = latestPreviewText(botMsgs);
-		const lastMsgAt = botMsgs && botMsgs.length > 0 ? botMsgs[botMsgs.length - 1]?.createdAt : undefined;
+		const summary = targetSummaries[targetKey];
+		const lastSnippet = latestPreviewText(botMsgs) ?? summary?.lastPreview ?? null;
+		const lastMsgAt =
+			Math.max(
+				botMsgs && botMsgs.length > 0 ? (botMsgs[botMsgs.length - 1]?.createdAt ?? 0) : 0,
+				summary?.lastMessageAt ?? 0,
+				latestRunAtByBot.get(bot.id) ?? 0,
+			) || undefined;
 
 		if (collapsed) {
 			return (
@@ -195,8 +400,12 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 					{(pendingCount > 0 || unread > 0 || tier <= 3) && (
 						<span
 							className={cx(
-								"absolute top-1.5 right-1.5 size-2 rounded-full",
-								tier <= 3 ? "bg-(--omp-error)" : "bg-(--omp-accent)",
+								"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
+								tier === 1 || tier === 3
+									? "bg-(--omp-error)"
+									: tier === 2 || pendingCount > 0
+										? "bg-(--omp-warning)"
+										: "bg-(--omp-accent)",
 							)}
 						/>
 					)}
@@ -204,79 +413,117 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 			);
 		}
 
+		const errorSubtitle = !working ? failedRun?.error || null : null;
 		const subtitle = working
 			? (displayPrefs.showToolSteps ? phrase : undefined) || t("bots.thinking")
-			: lastSnippet || bot.role || t("bots.idle");
+			: errorSubtitle || lastSnippet || bot.role || t("bots.idle");
 		const isChief = tierKind === "chief";
 
 		return (
-			<button
-				key={bot.id}
-				type="button"
-				aria-current={selected ? "page" : undefined}
-				onClick={() => setActiveTarget({ kind: "bot", id: bot.id })}
-				className={cx(
-					"omp-bot-row flex w-full items-center text-left",
-					isChief ? "gap-3 px-2.5 py-2.5" : "gap-2.5 px-2 py-2",
-					selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
-				)}
-			>
-				<BotAvatar
-					botId={bot.id}
-					color={bot.avatarColor}
-					interactive={selected}
-					shape={bot.avatarShape}
-					size={isChief ? 40 : 32}
-					state={avatarState}
-					still={!working}
-				/>
-				<div className="min-w-0 flex-1">
-					<div className="flex items-center justify-between gap-1.5">
-						<div className="flex min-w-0 items-center gap-1.5">
-							<span
-								className={cx(
-									"truncate text-(--omp-text)",
-									isChief ? "text-omp-sm font-semibold" : "text-omp-xs font-medium",
-								)}
-							>
-								{bot.name}
-							</span>
-							{isChief && bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
-								<span className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
-									{t("bots.chiefBadge")}
+			<div key={bot.id} className="group/row relative">
+				<button
+					type="button"
+					aria-current={selected ? "page" : undefined}
+					onClick={() => setActiveTarget({ kind: "bot", id: bot.id })}
+					className={cx(
+						"omp-bot-row flex w-full items-center text-left",
+						isChief ? "gap-3 px-2.5 py-2.5" : "gap-2.5 px-2 py-2",
+						onEditTarget && "pr-7",
+						selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
+					)}
+				>
+					<BotAvatar
+						botId={bot.id}
+						color={bot.avatarColor}
+						interactive={selected}
+						shape={bot.avatarShape}
+						size={isChief ? 40 : 32}
+						state={avatarState}
+						still={!working}
+					/>
+					<div className="min-w-0 flex-1">
+						<div className="flex items-center justify-between gap-1.5">
+							<div className="flex min-w-0 items-center gap-1.5">
+								<span
+									className={cx(
+										"truncate text-(--omp-text)",
+										isChief ? "text-omp-sm font-semibold" : "text-omp-xs font-medium",
+									)}
+								>
+									{bot.name}
 								</span>
-							)}
+								{isChief && bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
+									<span className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
+										{t("bots.chiefBadge")}
+									</span>
+								)}
+							</div>
+							{lastMsgAt ? (
+								<span
+									title={formatBotExactDateTime(lastMsgAt)}
+									className={cx(
+										"shrink-0 text-omp-xxs tabular-nums",
+										unread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
+									)}
+								>
+									{formatBotRosterTime(lastMsgAt, now, timeLabels)}
+								</span>
+							) : null}
 						</div>
-						{tier === 1 || tier === 3 ? (
-							<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
-						) : pendingCount > 0 ? (
-							<span className="shrink-0 rounded-full bg-(--omp-warning)/20 px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
-								{pendingCount}
-							</span>
-						) : unread > 0 ? (
-							<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-white">
-								{unread}
-							</span>
-						) : lastMsgAt ? (
-							<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-								{formatShortTime(lastMsgAt)}
-							</span>
-						) : null}
+						<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
+							<div className="flex min-w-0 items-center gap-1.5">
+								{working && <WorkingDots />}
+								<span
+									className={cx(
+										"truncate",
+										errorSubtitle
+											? "font-medium text-(--omp-error)"
+											: unread > 0 && "font-medium text-(--omp-text)",
+									)}
+								>
+									{subtitle}
+								</span>
+							</div>
+							{tier === 1 || tier === 3 ? (
+								<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+							) : pendingCount > 0 ? (
+								<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+									{pendingCount}
+								</span>
+							) : unread > 0 ? (
+								<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
+									{unread}
+								</span>
+							) : null}
+						</div>
 					</div>
-					<div className="mt-0.5 flex items-center gap-1.5 text-omp-xxs text-(--omp-muted)">
-						{working && <WorkingDots />}
-						<span className="truncate">{subtitle}</span>
-					</div>
-				</div>
-			</button>
+				</button>
+				{onEditTarget && (
+					<button
+						type="button"
+						aria-label={t("bots.settings")}
+						title={t("bots.settings")}
+						onClick={event => {
+							event.stopPropagation();
+							onEditTarget({ kind: "bot", id: bot.id });
+						}}
+						className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
+					>
+						<Settings2 size={12} />
+					</button>
+				)}
+			</div>
 		);
 	};
+
+	const hasSearchQuery = query.trim().length > 0;
+	const searchEmpty = hasSearchQuery && !chiefBot && subBots.length === 0 && filteredGroups.length === 0;
 
 	return (
 		<aside
 			aria-label={t("bots.rosterLabel")}
 			className={cx(
-				"omp-bot-sidebar flex h-full shrink-0 flex-col transition-[width] duration-200 ease-out",
+				"omp-bot-sidebar flex h-full shrink-0 flex-col overflow-hidden transition-[width] duration-(--omp-motion-med) ease-out",
 				collapsed ? "w-[68px]" : "w-[264px]",
 			)}
 		>
@@ -330,7 +577,9 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 					<div className="relative flex items-center">
 						<Search size={13} className="pointer-events-none absolute left-2.5 text-(--omp-dim)" />
 						<input
+							ref={searchInputRef}
 							type="search"
+							data-bot-roster-search=""
 							value={query}
 							onChange={event => setQuery(event.target.value)}
 							placeholder={t("bots.searchPlaceholder")}
@@ -343,6 +592,18 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 
 			{/* Hierarchical conversation roster: Chief (Tier 1) -> Specialist Sub-Bots (Tier 2) -> Group Chats */}
 			<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2.5 py-1.5">
+				{searchEmpty && !collapsed && (
+					<div className="rounded-xl border border-dashed border-(--omp-border) px-3 py-6 text-center text-omp-xs text-(--omp-muted)">
+						<p>{t("bots.searchEmpty")}</p>
+						<button
+							type="button"
+							onClick={() => setQuery("")}
+							className="mt-2 text-omp-xxs font-medium text-(--omp-accent) hover:underline"
+						>
+							{t("common.reset")}
+						</button>
+					</div>
+				)}
 				{/* Tier 1: Primary Chief Orchestrator (pinned top, clean hairline divider below) */}
 				{chiefBot && (
 					<div className={cx(!collapsed && "border-b border-(--omp-border-muted)/70 pb-3")}>
@@ -386,10 +647,10 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 						)}
 					>
 						{subBots.map(bot => renderBotRow(bot, "sub"))}
-						{bots.length === 0 && !collapsed && (
+						{bots.length === 0 && !collapsed && !hasSearchQuery && (
 							<div className="rounded-xl border border-dashed border-(--omp-border) p-3.5 text-center text-omp-xs text-(--omp-muted)">
 								<p>{t("bots.empty")}</p>
-								<Button className="mt-2.5" size="sm" variant="primary" onClick={onOpenCreateBot}>
+								<Button className="mt-2.5" size="sm" variant="secondary" onClick={onOpenCreateBot}>
 									<Plus size={13} className="mr-1" />
 									{t("bots.create")}
 								</Button>
@@ -417,12 +678,31 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 					<div className="flex flex-col gap-0.5">
 						{filteredGroups.map(group => {
 							const selected = activeTarget?.kind === "group" && activeTarget.id === group.id;
-							const unread = unreadCounts[`group:${group.id}`] ?? 0;
+							const targetKey = `group:${group.id}`;
+							const unread = unreadCounts[targetKey] ?? 0;
 							const memberBots = group.memberIds
 								.map(id => botsById.get(id))
 								.filter((b): b is BotProfile => Boolean(b));
 							const gMsgs = groupMessagesById[group.id];
+							const summary = targetSummaries[targetKey];
 							const lastGroupMsg = gMsgs && gMsgs.length > 0 ? gMsgs[gMsgs.length - 1] : undefined;
+							const lastGroupAt =
+								Math.max(
+									lastGroupMsg?.createdAt ?? 0,
+									summary?.lastMessageAt ?? 0,
+									latestRunAtByGroup.get(group.id) ?? 0,
+								) || undefined;
+							const groupPending = pendingApprovalsByGroup.get(group.id) ?? 0;
+							const groupWorking = activeRunGroupIds.has(group.id);
+							const groupFailedRun = failedRunByGroup.get(group.id);
+							const groupErrorText = !groupWorking ? groupFailedRun?.error || null : null;
+							const hasGroupFailed = Boolean(groupFailedRun || failedAttention[targetKey]);
+							const groupSnippet = latestPreviewText(gMsgs) ?? summary?.lastPreview ?? null;
+							const groupSubtitle = groupWorking
+								? t("bots.thinking")
+								: groupErrorText ||
+									groupSnippet ||
+									t("bots.groupMemberCount", { count: group.memberIds.length });
 							if (collapsed) {
 								return (
 									<button
@@ -438,45 +718,94 @@ export function BotRosterSidebar({ onOpenCreateBot, onOpenCreateGroup, onOpenSet
 										)}
 									>
 										<RoomAvatar members={memberBots} size={32} />
-										{unread > 0 && (
-											<span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-(--omp-accent)" />
+										{(hasGroupFailed || groupPending > 0 || unread > 0) && (
+											<span
+												className={cx(
+													"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
+													hasGroupFailed
+														? "bg-(--omp-error)"
+														: groupPending > 0
+															? "bg-(--omp-warning)"
+															: "bg-(--omp-accent)",
+												)}
+											/>
 										)}
 									</button>
 								);
 							}
 							return (
-								<button
-									key={group.id}
-									type="button"
-									aria-current={selected ? "page" : undefined}
-									onClick={() => setActiveTarget({ kind: "group", id: group.id })}
-									className={cx(
-										"omp-bot-row flex w-full items-center gap-3 px-2.5 py-2.5 text-left",
-										selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
+								<div key={group.id} className="group/row relative">
+									<button
+										type="button"
+										aria-current={selected ? "page" : undefined}
+										onClick={() => setActiveTarget({ kind: "group", id: group.id })}
+										className={cx(
+											"omp-bot-row flex w-full items-center gap-3 px-2.5 py-2.5 text-left",
+											onEditTarget && "pr-7",
+											selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
+										)}
+									>
+										<RoomAvatar members={memberBots} size={34} />
+										<div className="min-w-0 flex-1">
+											<div className="flex items-center justify-between gap-1.5">
+												<span className="truncate text-omp-sm font-medium text-(--omp-text)">
+													{group.name}
+												</span>
+												{lastGroupAt ? (
+													<span
+														title={formatBotExactDateTime(lastGroupAt)}
+														className={cx(
+															"shrink-0 text-omp-xxs tabular-nums",
+															unread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
+														)}
+													>
+														{formatBotRosterTime(lastGroupAt, now, timeLabels)}
+													</span>
+												) : null}
+											</div>
+											<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
+												<div className="flex min-w-0 items-center gap-1.5">
+													{groupWorking && <WorkingDots />}
+													<span
+														className={cx(
+															"truncate",
+															groupErrorText
+																? "font-medium text-(--omp-error)"
+																: unread > 0 && "font-medium text-(--omp-text)",
+														)}
+													>
+														{groupSubtitle}
+													</span>
+												</div>
+												{hasGroupFailed ? (
+													<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+												) : groupPending > 0 ? (
+													<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+														{groupPending}
+													</span>
+												) : unread > 0 ? (
+													<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
+														{unread}
+													</span>
+												) : null}
+											</div>
+										</div>
+									</button>
+									{onEditTarget && (
+										<button
+											type="button"
+											aria-label={t("bots.groupSettings")}
+											title={t("bots.groupSettings")}
+											onClick={event => {
+												event.stopPropagation();
+												onEditTarget({ kind: "group", id: group.id });
+											}}
+											className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
+										>
+											<Settings2 size={12} />
+										</button>
 									)}
-								>
-									<RoomAvatar members={memberBots} size={34} />
-									<div className="min-w-0 flex-1">
-										<div className="flex items-center justify-between gap-1.5">
-											<span className="truncate text-omp-sm font-medium text-(--omp-text)">
-												{group.name}
-											</span>
-											{unread > 0 ? (
-												<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-white">
-													{unread}
-												</span>
-											) : lastGroupMsg ? (
-												<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-													{formatShortTime(lastGroupMsg.createdAt)}
-												</span>
-											) : null}
-										</div>
-										<div className="mt-0.5 truncate text-omp-xxs text-(--omp-muted)">
-											{(lastGroupMsg?.content ? stripMarkdownPreview(lastGroupMsg.content) : "") ||
-												t("bots.groupMemberCount", { count: group.memberIds.length })}
-										</div>
-									</div>
-								</button>
+								</div>
 							);
 						})}
 					</div>

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { BotConnectorSnapshot } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { Button, Spinner } from "../common";
 import { BotConnectorRow } from "./BotConnectorCard";
 
@@ -52,6 +53,21 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		[botId, onSummaryChange, t],
 	);
 
+	// Prefetch connector summary count once per bot so the composer status dot lights up without opening the popover.
+	useEffect(() => {
+		const searchFn = window.omp?.bots?.searchConnectors;
+		if (!searchFn) return;
+		let cancelled = false;
+		void searchFn("", { botId })
+			.then(snap => {
+				if (!cancelled) onSummaryChange?.(snap.connectedCount + snap.installedPluginCount);
+			})
+			.catch(() => undefined);
+		return () => {
+			cancelled = true;
+		};
+	}, [botId, onSummaryChange]);
+
 	useEffect(() => {
 		if (!open) return;
 		const timer = setTimeout(
@@ -67,7 +83,9 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		if (!open) return;
 		searchInputRef.current?.focus();
 		const onKeyDown = (event: KeyboardEvent) => {
+			if (isImeKeyEvent(event)) return;
 			if (event.key === "Escape") {
+				event.preventDefault();
 				event.stopPropagation();
 				onClose();
 			}
@@ -132,7 +150,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 			role="dialog"
 			aria-label={t("bots.connectors.popoverTitle")}
 			data-bot-connector-popover=""
-			className="omp-bot-card omp-msg-enter absolute bottom-full left-0 z-30 mb-2 flex max-h-[420px] w-[420px] max-w-[calc(100vw-32px)] flex-col overflow-hidden bg-(--omp-bg-elevated) shadow-(--omp-shadow-lg)"
+			className="omp-bot-card omp-msg-enter absolute bottom-full left-0 z-30 mb-2 flex max-h-[420px] w-[min(420px,100%)] flex-col overflow-hidden bg-(--omp-bg-elevated) shadow-(--omp-shadow-lg)"
 		>
 			{/* Header */}
 			<div className="flex items-center justify-between gap-2 border-b border-(--omp-border-muted) px-3 py-2.5">
@@ -141,7 +159,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 					<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
 						{t("bots.connectors.popoverTitle")}
 					</span>
-					<span className="shrink-0 rounded-full bg-(--omp-input-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-muted)">
+					<span className="shrink-0 rounded-full bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-muted)">
 						{t("bots.connectors.sharedBadge")}
 					</span>
 				</div>

@@ -19,8 +19,9 @@ if (role === "supervisor") {
 	);
 	const events = new BotEventBus();
 	const runtime = new BotRuntime(store, supervisor, events);
-	const scheduler = new RoutineScheduler(store, routine => {
-		void runtime.runRoutine(routine).catch(error => {
+	const scheduler = new RoutineScheduler(store, (routine, scheduledFor) => {
+		void runtime.runRoutine(routine, scheduledFor).catch(error => {
+			store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "skipped");
 			events.emit({ type: "log", botId: routine.botId, level: "error", message: String(error) });
 		});
 	});
@@ -33,6 +34,7 @@ if (role === "supervisor") {
 	const shutdown = () => {
 		scheduler.stop();
 		server.stop();
+		runtime.dispose();
 		store.close();
 		process.exit(0);
 	};

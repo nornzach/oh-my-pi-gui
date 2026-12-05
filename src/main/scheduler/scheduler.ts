@@ -89,7 +89,7 @@ export class Scheduler {
 	#nextFire = new Map<string, number | null>();
 	#queue: TaskRun[] = [];
 	#live = new Map<string, LiveRun>();
-	#retryTimers = new Map<string, NodeJS.Timeout>();
+	#retryTimers = new Map<string, { taskId: string; timer: NodeJS.Timeout }>();
 	#clockTimer: NodeJS.Timeout | null = null;
 	#heartbeatTimer: NodeJS.Timeout | null = null;
 	#sweepTimer: NodeJS.Timeout | null = null;
@@ -147,7 +147,7 @@ export class Scheduler {
 		for (const timer of [this.#clockTimer, this.#heartbeatTimer, this.#sweepTimer]) {
 			if (timer) clearTimeout(timer);
 		}
-		for (const timer of this.#retryTimers.values()) clearTimeout(timer);
+		for (const entry of this.#retryTimers.values()) clearTimeout(entry.timer);
 		this.#retryTimers.clear();
 		for (const queued of this.#queue)
 			this.#save({ ...queued, state: "cancelled", cancelReason: "app_quit", endedAt: this.#deps.now() });
@@ -281,6 +281,7 @@ export class Scheduler {
 		const state: TaskState = enabled ? "active" : "paused";
 		const task: StoredTask = { ...existing, state, disabledReason: undefined, updatedAt: this.#deps.now() };
 		this.#deps.store.saveTask(task);
+		if (!enabled) this.#clearRetryTimersForTask(id);
 		this.#reschedule(task);
 		this.#changed();
 		return { ok: true, task: this.#present(task) };
@@ -295,6 +296,7 @@ export class Scheduler {
 			disabledReason: undefined,
 			updatedAt: this.#deps.now(),
 		});
+		this.#clearRetryTimersForTask(id);
 		this.#nextFire.delete(id);
 		this.#queue = this.#queue.filter(run => {
 			if (run.taskId !== id) return true;
@@ -655,24 +657,36 @@ export class Scheduler {
 		this.#changed();
 	}
 
+	#clearRetryTimersForTask(taskId: string): void {
+		for (const [runId, entry] of this.#retryTimers) {
+			if (entry.taskId !== taskId) continue;
+			clearTimeout(entry.timer);
+			this.#retryTimers.delete(runId);
+		}
+	}
+
 	#afterRun(task: StoredTask, run: TaskRun): void {
 		const history = this.#deps.store.listRuns({ taskId: task.id, limit: 20 });
-		if (run.error?.kind === "transient" && run.trigger !== "retry" && task.state === "active") {
+		const willRetry = run.error?.kind === "transient" && run.trigger !== "retry" && task.state === "active";
+		if (willRetry) {
 			const timer = setTimeout(() => {
 				this.#retryTimers.delete(run.id);
 				const current = this.#deps.store.getTask(task.id);
 				if (current && current.state === "active" && !this.#paused) this.#fire(current, "retry", null, run.id);
 			}, TRANSIENT_RETRY_DELAY_MS);
-			this.#retryTimers.set(run.id, timer);
+			this.#retryTimers.set(run.id, { taskId: task.id, timer });
 		}
 		if (run.error?.kind === "auth") this.#deps.notify({ kind: "auth", task: this.#present(task), run });
 		const failureStreak = streakOf(history, isFailureState);
 		const configStreak = streakOf(history, state => state === "blocked_config");
-		if (task.state === "active" && (failureStreak >= FAILURE_STREAK || configStreak >= FAILURE_STREAK)) {
+		const shouldDisableForFailures = isFailureState(run.state) && failureStreak >= FAILURE_STREAK && !willRetry;
+		const shouldDisableForConfig = run.state === "blocked_config" && configStreak >= FAILURE_STREAK;
+		if (task.state === "active" && (shouldDisableForFailures || shouldDisableForConfig)) {
+			this.#clearRetryTimersForTask(task.id);
 			const disabled: StoredTask = {
 				...task,
 				state: "disabled",
-				disabledReason: failureStreak >= FAILURE_STREAK ? "failure_streak" : "blocked_config",
+				disabledReason: shouldDisableForFailures ? "failure_streak" : "blocked_config",
 				updatedAt: this.#deps.now(),
 			};
 			this.#deps.store.saveTask(disabled);

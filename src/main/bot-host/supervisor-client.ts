@@ -95,17 +95,47 @@ export class SupervisorClient {
 		this.#token = token;
 	}
 
-	async #request(path: string, init?: RequestInit): Promise<Response> {
-		const response = await fetch(`${this.#baseUrl}${path}`, {
-			...init,
-			headers: {
-				authorization: `Bearer ${this.#token}`,
-				...(typeof init?.body === "string" ? { "content-type": "application/json" } : {}),
-				...(init?.headers ?? {}),
-			},
-		});
-		if (!response.ok) throw new Error(`Supervisor ${response.status}: ${await response.text()}`);
-		return response;
+	async #request(path: string, init?: RequestInit, timeoutMs = 180_000): Promise<Response> {
+		const method = (init?.method ?? "GET").toUpperCase();
+		const maxAttempts = method === "GET" ? 2 : 1;
+		let lastError: unknown;
+		for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+			let response: Response;
+			try {
+				const signal = init?.signal ?? AbortSignal.timeout(timeoutMs);
+				response = await fetch(`${this.#baseUrl}${path}`, {
+					...init,
+					signal,
+					headers: {
+						authorization: `Bearer ${this.#token}`,
+						...(typeof init?.body === "string" ? { "content-type": "application/json" } : {}),
+						...(init?.headers ?? {}),
+					},
+				});
+			} catch (error) {
+				lastError = error;
+				if (!init?.signal?.aborted && attempt + 1 < maxAttempts) {
+					await new Promise(resolve => setTimeout(resolve, 400));
+					continue;
+				}
+				throw error;
+			}
+			if (!response.ok) {
+				const text = await response.text();
+				const err = new Error(`Supervisor ${response.status}: ${text}`);
+				if (
+					attempt + 1 < maxAttempts &&
+					(response.status === 502 || response.status === 503 || response.status === 504)
+				) {
+					lastError = err;
+					await new Promise(resolve => setTimeout(resolve, 400));
+					continue;
+				}
+				throw err;
+			}
+			return response;
+		}
+		throw lastError;
 	}
 
 	async createContainer(bot: BotProfile): Promise<SupervisorContainer> {
@@ -289,6 +319,7 @@ export class SupervisorClient {
 		socket.addEventListener(
 			"close",
 			() => {
+				opened.reject(new Error("Supervisor exec socket closed before opening"));
 				reassembler.clear();
 				onClose();
 			},

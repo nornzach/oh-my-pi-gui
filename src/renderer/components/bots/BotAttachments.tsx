@@ -1,5 +1,7 @@
-import { FileText, Film, Image as ImageIcon, X } from "lucide-react";
+import { ExternalLink, FileText, Film, Image as ImageIcon, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { BotAttachment, BotAttachmentKind } from "../../../shared/bot-protocol";
+import { useT } from "../../lib/i18n";
 import { ZoomableImage } from "../common/ImageViewer";
 
 const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v|ogv)$/i;
@@ -28,6 +30,22 @@ function fileToDataUrl(file: File): Promise<string> {
 	reader.onerror = () => deferred.reject(new Error("Failed to read file."));
 	reader.readAsDataURL(file);
 	return deferred.promise;
+}
+
+function revokeBlobUrl(url: string | undefined): void {
+	if (!url?.startsWith("blob:")) return;
+	if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			// ignore revoke failure
+		}
+	}
+}
+
+export function revokeAttachmentBlobUrls(attachments?: BotAttachment[]): void {
+	if (!attachments) return;
+	for (const att of attachments) revokeBlobUrl(att.previewUrl);
 }
 
 /**
@@ -96,6 +114,7 @@ export function BotAttachmentTray({
 	attachments: BotAttachment[];
 	onRemove: (id: string) => void;
 }) {
+	const t = useT();
 	if (attachments.length === 0) return null;
 	return (
 		<div
@@ -126,8 +145,11 @@ export function BotAttachmentTray({
 					</div>
 					<button
 						type="button"
-						aria-label={`Remove ${att.name}`}
-						onClick={() => onRemove(att.id)}
+						aria-label={t("bots.removeAttachment", { name: att.name })}
+						onClick={() => {
+							revokeBlobUrl(att.previewUrl);
+							onRemove(att.id);
+						}}
 						className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
 					>
 						<X size={11} />
@@ -138,63 +160,190 @@ export function BotAttachmentTray({
 	);
 }
 
+function BotImageAttachment({ attachment }: { attachment: BotAttachment }) {
+	const t = useT();
+	const [resolvedUrl, setResolvedUrl] = useState<string | null>(attachment.previewUrl ?? null);
+
+	useEffect(() => {
+		if (attachment.previewUrl) {
+			setResolvedUrl(attachment.previewUrl);
+			return;
+		}
+		if (!attachment.path || typeof window === "undefined" || !window.omp?.fs?.readImage) {
+			setResolvedUrl(null);
+			return;
+		}
+		let cancelled = false;
+		void window.omp.fs
+			.readImage(attachment.path)
+			.then(res => {
+				if (!cancelled && res?.ok && res.dataUrl) {
+					setResolvedUrl(res.dataUrl);
+				}
+			})
+			.catch(() => {
+				// fallback to file chip below
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [attachment.previewUrl, attachment.path]);
+
+	if (resolvedUrl) {
+		return (
+			<div className="overflow-hidden rounded-xl border border-(--omp-border-muted)/70">
+				<ZoomableImage src={resolvedUrl} alt={attachment.name} className="max-h-48 max-w-[240px] object-cover" />
+			</div>
+		);
+	}
+
+	return <BotFileAttachmentPill attachment={attachment} openLabel={t("bots.openFile")} />;
+}
+
+function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
+	const t = useT();
+	const inlinePreview =
+		attachment.previewUrl && !(attachment.previewUrl.startsWith("blob:") && attachment.path)
+			? attachment.previewUrl
+			: null;
+	const [diskVideoUrl, setDiskVideoUrl] = useState<string | null>(null);
+	const [fallbackAttempted, setFallbackAttempted] = useState(false);
+	const shouldLoadFromDisk = Boolean(attachment.path && (!inlinePreview || fallbackAttempted));
+
+	useEffect(() => {
+		if (!shouldLoadFromDisk || !attachment.path || typeof window === "undefined" || !window.omp?.fs?.openVideo) {
+			setDiskVideoUrl(null);
+			return;
+		}
+		let cancelled = false;
+		let openedUrl: string | null = null;
+		void window.omp.fs
+			.openVideo(attachment.path)
+			.then(res => {
+				if (cancelled) {
+					if (res?.url) void window.omp?.fs?.releaseVideo?.(res.url);
+					return;
+				}
+				if (res?.url) {
+					openedUrl = res.url;
+					setDiskVideoUrl(res.url);
+				}
+			})
+			.catch(() => {
+				// fallback to clickable chip footer
+			});
+		return () => {
+			cancelled = true;
+			if (openedUrl) void window.omp?.fs?.releaseVideo?.(openedUrl);
+		};
+	}, [attachment.path, shouldLoadFromDisk]);
+
+	const activeVideoUrl = diskVideoUrl ?? (fallbackAttempted ? null : inlinePreview);
+
+	const openLocalPath = () => {
+		if (!attachment.path) return;
+		void window.omp?.system?.openPath?.(attachment.path);
+	};
+
+	return (
+		<div className="omp-bot-surface-subtle flex flex-col gap-1.5 overflow-hidden rounded-xl p-2 text-omp-xs">
+			{activeVideoUrl && (
+				<video
+					src={activeVideoUrl}
+					controls
+					preload="metadata"
+					onError={() => {
+						if (!fallbackAttempted && attachment.path && activeVideoUrl === inlinePreview) {
+							setFallbackAttempted(true);
+						}
+					}}
+					className="max-h-52 max-w-[320px] rounded-lg bg-black/80"
+				/>
+			)}
+			<div className="flex items-center justify-between gap-2 px-0.5">
+				<div className="flex min-w-0 items-center gap-2">
+					<Film size={13} className="shrink-0 text-(--omp-accent)" />
+					<span className="truncate font-medium text-(--omp-text)">{attachment.name}</span>
+					<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(attachment.size)}</span>
+				</div>
+				{attachment.path && (
+					<button
+						type="button"
+						onClick={openLocalPath}
+						title={t("bots.openFile")}
+						aria-label={t("bots.openFile")}
+						className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						<ExternalLink size={11} />
+					</button>
+				)}
+			</div>
+		</div>
+	);
+}
+
+function BotFileAttachmentPill({ attachment, openLabel }: { attachment: BotAttachment; openLabel: string }) {
+	const canOpen = Boolean(attachment.path && typeof window !== "undefined" && window.omp?.system?.openPath);
+	const icon =
+		attachment.kind === "image" ? (
+			<ImageIcon size={13} className="shrink-0 text-(--omp-accent)" />
+		) : (
+			<FileText size={13} className="shrink-0 text-(--omp-accent)" />
+		);
+
+	if (canOpen) {
+		return (
+			<button
+				type="button"
+				onClick={() => {
+					if (attachment.path) void window.omp?.system?.openPath?.(attachment.path);
+				}}
+				title={`${openLabel}: ${attachment.path || attachment.name}`}
+				className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-omp-xs transition-colors hover:border-(--omp-accent)/60 hover:bg-(--omp-selected-bg)"
+			>
+				{icon}
+				<span className="truncate font-medium text-(--omp-text)">{attachment.name}</span>
+				<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(attachment.size)}</span>
+				<ExternalLink size={11} className="shrink-0 text-(--omp-dim)" />
+			</button>
+		);
+	}
+
+	return (
+		<div
+			className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-omp-xs"
+			title={attachment.path || attachment.name}
+		>
+			{icon}
+			<span className="truncate font-medium text-(--omp-text)">{attachment.name}</span>
+			<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(attachment.size)}</span>
+		</div>
+	);
+}
+
 export function BotMessageAttachments({ attachments }: { attachments?: BotAttachment[] }) {
+	const t = useT();
 	if (!attachments || attachments.length === 0) return null;
-	const images = attachments.filter(a => a.kind === "image" && a.previewUrl);
+	const images = attachments.filter(a => a.kind === "image");
 	const videos = attachments.filter(a => a.kind === "video");
-	const files = attachments.filter(a => a.kind === "file" || (a.kind === "image" && !a.previewUrl));
+	const files = attachments.filter(a => a.kind === "file");
 
 	return (
 		<div className="flex flex-col gap-2" data-bot-message-attachments="">
 			{images.length > 0 && (
 				<div className="flex flex-wrap gap-2">
 					{images.map(img => (
-						<div key={img.id} className="overflow-hidden rounded-xl border border-(--omp-border-muted)/70">
-							<ZoomableImage
-								src={img.previewUrl!}
-								alt={img.name}
-								className="max-h-48 max-w-[240px] object-cover"
-							/>
-						</div>
+						<BotImageAttachment key={img.id} attachment={img} />
 					))}
 				</div>
 			)}
 			{videos.map(vid => (
-				<div
-					key={vid.id}
-					className="omp-bot-surface-subtle flex flex-col gap-1.5 overflow-hidden rounded-xl p-2 text-omp-xs"
-				>
-					{vid.previewUrl && (
-						<video
-							src={vid.previewUrl}
-							controls
-							preload="metadata"
-							className="max-h-52 max-w-[320px] rounded-lg bg-black/80"
-						/>
-					)}
-					<div className="flex items-center gap-2 px-0.5">
-						<Film size={13} className="shrink-0 text-(--omp-accent)" />
-						<span className="truncate font-medium text-(--omp-text)">{vid.name}</span>
-						<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(vid.size)}</span>
-					</div>
-				</div>
+				<BotVideoAttachment key={vid.id} attachment={vid} />
 			))}
 			{files.length > 0 && (
 				<div className="flex flex-wrap gap-1.5">
 					{files.map(file => (
-						<div
-							key={file.id}
-							className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-omp-xs"
-							title={file.path || file.name}
-						>
-							{file.kind === "image" ? (
-								<ImageIcon size={13} className="shrink-0 text-(--omp-accent)" />
-							) : (
-								<FileText size={13} className="shrink-0 text-(--omp-accent)" />
-							)}
-							<span className="truncate font-medium text-(--omp-text)">{file.name}</span>
-							<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(file.size)}</span>
-						</div>
+						<BotFileAttachmentPill key={file.id} attachment={file} openLabel={t("bots.openFile")} />
 					))}
 				</div>
 			)}

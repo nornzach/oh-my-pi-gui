@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import { defaultChiefInstructions } from "../../shared/bot-presets";
-import type { BotAttachment } from "../../shared/bot-protocol";
+import type { BotAttachment, BotTargetSummary } from "../../shared/bot-protocol";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 import type {
@@ -564,6 +565,10 @@ export class BotStore {
 				key TEXT PRIMARY KEY,
 				value TEXT NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS read_cursors (
+				target_key TEXT PRIMARY KEY,
+				last_read_at INTEGER NOT NULL
+			);
 		`);
 		this.#ensureColumn("bots", "role", "TEXT");
 		this.#ensureColumn("bots", "is_main", "INTEGER DEFAULT 0");
@@ -593,6 +598,9 @@ export class BotStore {
 		this.#ensureColumn("messages", "sender_bot_id", "TEXT");
 		this.#ensureColumn("messages", "work_ref", "TEXT");
 		this.#ensureColumn("messages", "view_card_json", "TEXT");
+		this.#ensureColumn("routine_executions", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("routine_executions", "run_id", "TEXT");
+		this.#ensureColumn("routine_executions", "updated_at", "INTEGER");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
 		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
 		if (!this.getSetting("migration.inherit_default_v1")) {
@@ -866,6 +874,7 @@ export class BotStore {
 		this.#db.query("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
 		this.#db.query("DELETE FROM bot_memory WHERE scope = 'bot' AND scope_id = ?").run(id);
 		this.#db.query("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
+		this.#db.query("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 		this.#db.query("DELETE FROM bots WHERE id = ?").run(id);
 		for (const group of this.listGroups()) {
 			if (!group.memberIds.includes(id)) continue;
@@ -917,7 +926,97 @@ export class BotStore {
 				attachments ? JSON.stringify(attachments) : null,
 				message.createdAt,
 			);
+		if (role === "user") {
+			this.markTargetRead(`bot:${botId}`, message.createdAt);
+		}
 		return message;
+	}
+
+	clearMessages(botId: string): void {
+		this.#db.query("DELETE FROM messages WHERE bot_id = ?").run(botId);
+		this.markTargetRead(`bot:${botId}`, Date.now());
+	}
+
+	markTargetRead(targetKey: string, readAt = Date.now()): void {
+		this.#db
+			.query(
+				`INSERT INTO read_cursors(target_key, last_read_at) VALUES (?, ?)
+				ON CONFLICT(target_key) DO UPDATE SET last_read_at = MAX(read_cursors.last_read_at, excluded.last_read_at)`,
+			)
+			.run(targetKey, readAt);
+	}
+
+	listTargetSummaries(): Record<string, BotTargetSummary> {
+		const cursorRows = this.#db.query("SELECT target_key, last_read_at FROM read_cursors").all() as Array<{
+			target_key: string;
+			last_read_at: number;
+		}>;
+		const cursors = new Map<string, number>();
+		for (const row of cursorRows) cursors.set(row.target_key, row.last_read_at);
+
+		const summaries: Record<string, BotTargetSummary> = {};
+		const botMsgStmt = this.#db.query(
+			"SELECT * FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		for (const bot of this.listBots()) {
+			const key = `bot:${bot.id}`;
+			const lastReadAt = cursors.get(key) ?? null;
+			const rows = (botMsgStmt.all(bot.id) as MessageRow[]).map(messageFromRow);
+			let lastMessageAt: number | null = null;
+			let lastPreview: string | null = null;
+			let latestUserAt = 0;
+			for (const msg of rows) {
+				if (msg.role === "user" && msg.createdAt > latestUserAt) {
+					latestUserAt = msg.createdAt;
+				}
+				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
+					lastMessageAt = msg.createdAt;
+					lastPreview = summarizeBotMessagePreview(msg, 120);
+				}
+			}
+			let unreadCount = 0;
+			for (const msg of rows) {
+				if (msg.role !== "assistant" || isHiddenBotStubMessage(msg)) continue;
+				if (lastReadAt !== null) {
+					if (msg.createdAt > lastReadAt) unreadCount += 1;
+				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
+					unreadCount += 1;
+				}
+			}
+			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
+		}
+
+		const groupMsgStmt = this.#db.query(
+			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		for (const group of this.listGroups()) {
+			const key = `group:${group.id}`;
+			const lastReadAt = cursors.get(key) ?? null;
+			const rows = (groupMsgStmt.all(group.id) as GroupMessageRow[]).map(groupMessageFromRow);
+			let lastMessageAt: number | null = null;
+			let lastPreview: string | null = null;
+			let latestUserAt = 0;
+			for (const msg of rows) {
+				if (msg.senderKind === "user" && msg.createdAt > latestUserAt) {
+					latestUserAt = msg.createdAt;
+				}
+				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
+					lastMessageAt = msg.createdAt;
+					lastPreview = summarizeBotMessagePreview(msg, 120);
+				}
+			}
+			let unreadCount = 0;
+			for (const msg of rows) {
+				if (msg.senderKind !== "bot" || isHiddenBotStubMessage(msg)) continue;
+				if (lastReadAt !== null) {
+					if (msg.createdAt > lastReadAt) unreadCount += 1;
+				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
+					unreadCount += 1;
+				}
+			}
+			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
+		}
+		return summaries;
 	}
 
 	listMessages(botId: string, limit = 200): BotMessage[] {
@@ -973,12 +1072,19 @@ export class BotStore {
 					.query("SELECT * FROM routines WHERE bot_id = ? ORDER BY created_at ASC")
 					.all(botId) as RoutineRow[])
 			: (this.#db.query("SELECT * FROM routines ORDER BY created_at ASC").all() as RoutineRow[]);
-		return rows.map(routineFromRow);
+		return rows.map(row => {
+			const routine = routineFromRow(row);
+			const consecutiveFailures = this.getRoutineConsecutiveFailures(routine.id);
+			return consecutiveFailures > 0 ? { ...routine, consecutiveFailures } : routine;
+		});
 	}
 
 	getRoutine(id: string): BotRoutine | null {
 		const row = this.#db.query("SELECT * FROM routines WHERE id = ?").get(id) as RoutineRow | null;
-		return row ? routineFromRow(row) : null;
+		if (!row) return null;
+		const routine = routineFromRow(row);
+		const consecutiveFailures = this.getRoutineConsecutiveFailures(routine.id);
+		return consecutiveFailures > 0 ? { ...routine, consecutiveFailures } : routine;
 	}
 
 	updateRoutine(
@@ -1343,6 +1449,23 @@ export class BotStore {
 		return { ...toolStepFromRow(row), state, outputPreview, endedAt };
 	}
 
+	failRunningToolStepsForRun(runId: string, endedAt = Date.now()): BotToolStep[] {
+		const rows = this.#db
+			.query("SELECT * FROM tool_steps WHERE run_id = ? AND state = 'running' ORDER BY started_at ASC")
+			.all(runId) as ToolStepRow[];
+		if (rows.length === 0) return [];
+		this.#db
+			.query("UPDATE tool_steps SET state = 'failed', ended_at = ? WHERE run_id = ? AND state = 'running'")
+			.run(endedAt, runId);
+		return rows.map(row => ({ ...toolStepFromRow(row), state: "failed", endedAt }));
+	}
+
+	listToolStepsForRun(runId: string): BotToolStep[] {
+		return (
+			this.#db.query("SELECT * FROM tool_steps WHERE run_id = ? ORDER BY started_at ASC").all(runId) as ToolStepRow[]
+		).map(toolStepFromRow);
+	}
+
 	listToolSteps(botId?: string, limit = 300): BotToolStep[] {
 		const rows = botId
 			? (this.#db
@@ -1430,6 +1553,7 @@ export class BotStore {
 
 	deleteGroup(id: string): void {
 		this.#db.query("DELETE FROM group_messages WHERE group_id = ?").run(id);
+		this.#db.query("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
 		this.#db.query("DELETE FROM groups WHERE id = ?").run(id);
 	}
 
@@ -1472,18 +1596,34 @@ export class BotStore {
 				cleanAttachments ? JSON.stringify(cleanAttachments) : null,
 				message.createdAt,
 			);
+		if (senderKind === "user") {
+			this.markTargetRead(`group:${groupId}`, message.createdAt);
+		}
 		return message;
 	}
 
 	listGroupMessages(groupId?: string, limit = 250): BotGroupMessage[] {
-		const rows = groupId
-			? (this.#db
-					.query("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC")
-					.all(groupId) as GroupMessageRow[])
-			: (this.#db
-					.query("SELECT * FROM group_messages ORDER BY created_at ASC, rowid ASC")
-					.all() as GroupMessageRow[]);
-		return rows.slice(-limit).map(groupMessageFromRow);
+		if (groupId) {
+			const rows = this.#db
+				.query("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC")
+				.all(groupId) as GroupMessageRow[];
+			return rows.slice(-limit).map(groupMessageFromRow);
+		}
+		const groups = this.listGroups();
+		if (groups.length === 0) return [];
+		const perGroupLimit = Math.max(30, Math.min(limit, Math.floor(limit / groups.length)));
+		const stmt = this.#db.query(
+			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+		);
+		const collected: BotGroupMessage[] = [];
+		for (const group of groups) {
+			const rows = stmt.all(group.id, perGroupLimit) as GroupMessageRow[];
+			for (let i = rows.length - 1; i >= 0; i -= 1) {
+				collected.push(groupMessageFromRow(rows[i]!));
+			}
+		}
+		collected.sort((a, b) => a.createdAt - b.createdAt);
+		return collected;
 	}
 
 	createDelegation(fromBotId: string, toBotId: string, goal: string, summary?: string | null): BotDelegation {
@@ -1593,6 +1733,36 @@ export class BotStore {
 			)
 			.get(botId, sinceMs) as { cnt: number };
 		return row.cnt;
+	}
+
+	getRoutineConsecutiveFailures(routineId: string): number {
+		const row = this.#db
+			.query(
+				"SELECT consecutive_failures FROM routine_executions WHERE routine_id = ? AND status IN ('succeeded', 'failed') ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+			)
+			.get(routineId) as { consecutive_failures: number } | null;
+		return row?.consecutive_failures ?? 0;
+	}
+
+	recordRoutineOutcome(
+		routineId: string,
+		botId: string,
+		scheduledFor: number,
+		outcome: "succeeded" | "failed",
+		runId: string,
+		now = Date.now(),
+	): number {
+		const key = `${routineId}:${scheduledFor}`;
+		const prevFailures = this.getRoutineConsecutiveFailures(routineId);
+		const nextFailures = outcome === "succeeded" ? 0 : prevFailures + 1;
+		this.#db
+			.query(
+				`INSERT INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(occurrence_key) DO UPDATE SET run_id = excluded.run_id, status = excluded.status, consecutive_failures = excluded.consecutive_failures, updated_at = excluded.updated_at`,
+			)
+			.run(key, routineId, botId, scheduledFor, runId, outcome, nextFailures, now, now);
+		return nextFailures;
 	}
 
 	failStaleToolStepsAndDelegations(now = Date.now()): void {

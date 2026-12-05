@@ -250,7 +250,7 @@ export function BotConnectorRow({ item: initialItem, compact = false, onMutated 
 				<div className="min-w-0 flex-1">
 					<div className="flex flex-wrap items-center gap-1.5">
 						<span className="truncate text-omp-xs font-semibold text-(--omp-text)">{item.name}</span>
-						<span className="rounded bg-(--omp-input-bg) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted)">
+						<span className="rounded bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted)">
 							{isMcp
 								? `MCP${item.transport ? ` · ${item.transport.toUpperCase()}` : ""}`
 								: item.marketplace || "OMP"}

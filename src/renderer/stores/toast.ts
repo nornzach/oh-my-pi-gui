@@ -15,6 +15,8 @@ export interface Toast {
 	message: string;
 	expiresAt: number;
 	count: number;
+	/** Optional click handler to jump to the toast's target (e.g. a Bot chat). */
+	onClick?: () => void;
 	/** Set when dismissal began; the entry lingers for the exit animation. */
 	exitingAt?: number;
 }
@@ -25,6 +27,8 @@ export interface ToastInput {
 	message: string;
 	/** Auto-dismiss delay in ms (default 5000). */
 	durationMs?: number;
+	/** Optional click handler; clicking the toast invokes it and dismisses the toast. */
+	onClick?: () => void;
 }
 
 interface ToastStore {
@@ -61,7 +65,12 @@ export const useToastStore = create<ToastStore>()(set => ({
 			if (duplicateIndex >= 0) {
 				const duplicate = state.toasts[duplicateIndex];
 				resultId = duplicate.id;
-				const merged: Toast = { ...duplicate, count: duplicate.count + 1, expiresAt };
+				const merged: Toast = {
+					...duplicate,
+					count: duplicate.count + 1,
+					expiresAt,
+					...(toast.onClick ? { onClick: toast.onClick } : {}),
+				};
 				return {
 					toasts: [...state.toasts.slice(0, duplicateIndex), ...state.toasts.slice(duplicateIndex + 1), merged],
 				};
@@ -73,6 +82,7 @@ export const useToastStore = create<ToastStore>()(set => ({
 				message,
 				expiresAt,
 				count: 1,
+				...(toast.onClick ? { onClick: toast.onClick } : {}),
 			};
 			resultId = entry.id;
 			return { toasts: [...state.toasts, entry].slice(-8) };

@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
@@ -19,15 +19,35 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 	const [notice, setNotice] = useState("");
 	const [mode, setMode] = useState<"admin" | "everyone">("admin");
 	const [memberIds, setMemberIds] = useState<string[]>([]);
+	const [adminBotId, setAdminBotId] = useState<string>("");
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const wasOpenRef = useRef(false);
 
 	useEffect(() => {
-		if (!open) return;
-		if (memberIds.length === 0 && bots.length > 0) {
-			setMemberIds(bots.slice(0, 3).map(b => b.id));
+		if (open && !wasOpenRef.current) {
+			const defaults = bots.slice(0, 3).map(b => b.id);
+			const defaultAdmin = bots.find(b => b.isMain && defaults.includes(b.id))?.id ?? defaults[0] ?? "";
+			setName("");
+			setNotice("");
+			setMode("admin");
+			setMemberIds(defaults);
+			setAdminBotId(defaultAdmin);
+			setError(null);
 		}
-	}, [open, bots, memberIds.length]);
+		wasOpenRef.current = open;
+	}, [open, bots]);
+
+	useEffect(() => {
+		if (memberIds.length === 0) {
+			setAdminBotId("");
+			return;
+		}
+		if (!memberIds.includes(adminBotId)) {
+			const chiefMember = bots.find(b => b.isMain && memberIds.includes(b.id))?.id;
+			setAdminBotId(chiefMember ?? memberIds[0] ?? "");
+		}
+	}, [memberIds, adminBotId, bots]);
 
 	const memberBots = useMemo(() => bots.filter(b => memberIds.includes(b.id)), [bots, memberIds]);
 
@@ -37,7 +57,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
-		if (!name.trim() || submitting) return;
+		if (!name.trim() || memberIds.length === 0 || submitting) return;
 		setSubmitting(true);
 		setError(null);
 		try {
@@ -46,6 +66,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 				notice: notice.trim() || undefined,
 				memberIds,
 				mode,
+				adminBotId: mode === "admin" ? adminBotId || memberIds[0] || null : null,
 			});
 			setName("");
 			setNotice("");
@@ -93,16 +114,33 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 				</label>
 
 				<label className="flex flex-col gap-1 text-omp-xs">
-					<span className="font-medium text-[var(--omp-text-secondary)]">{t("bots.dispatchMode")}</span>
+					<span className="font-medium text-(--omp-text-secondary)">{t("bots.dispatchMode")}</span>
 					<select
 						value={mode}
 						onChange={event => setMode(event.target.value as "admin" | "everyone")}
-						className="h-8 rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] px-2.5 text-omp-xs text-[var(--omp-text)]"
+						className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2.5 text-omp-xs text-(--omp-text)"
 					>
 						<option value="admin">{t("bots.dispatchMode.admin")}</option>
 						<option value="everyone">{t("bots.dispatchMode.everyone")}</option>
 					</select>
 				</label>
+
+				{mode === "admin" && memberBots.length > 0 && (
+					<label className="flex flex-col gap-1 text-omp-xs">
+						<span className="font-medium text-(--omp-text-secondary)">{t("bots.groupCoordinator")}</span>
+						<select
+							value={adminBotId}
+							onChange={event => setAdminBotId(event.target.value)}
+							className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2.5 text-omp-xs text-(--omp-text)"
+						>
+							{memberBots.map(bot => (
+								<option key={bot.id} value={bot.id}>
+									{bot.name}
+								</option>
+							))}
+						</select>
+					</label>
+				)}
 
 				<div>
 					<div className="mb-1.5 text-omp-xs font-medium text-[var(--omp-text-secondary)]">
@@ -144,6 +182,10 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 					</div>
 				</div>
 
+				{memberIds.length === 0 && (
+					<div className="text-omp-xxs text-(--omp-warning)">{t("bots.groupMinMembers")}</div>
+				)}
+
 				{error && (
 					<div className="rounded-lg border border-(--omp-error)/40 bg-(--omp-error-dim) px-3 py-2 text-omp-xs text-(--omp-error)">
 						{error}
@@ -154,7 +196,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 					<Button type="button" variant="secondary" onClick={onClose}>
 						{t("common.cancel")}
 					</Button>
-					<Button type="submit" variant="primary" disabled={!name.trim() || submitting}>
+					<Button type="submit" variant="primary" disabled={!name.trim() || memberIds.length === 0 || submitting}>
 						{t("bots.createGroup")}
 					</Button>
 				</div>

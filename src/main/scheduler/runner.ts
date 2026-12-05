@@ -475,7 +475,13 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			roundReport = null;
 			reportCalls = 0;
 			try {
-				end = await promptAndWait(sidecar, message, deadline - deps.now(), input.signal);
+				end = await promptAndWait(
+					sidecar,
+					message,
+					deadline - deps.now(),
+					input.signal,
+					config.tools === "read_only" || (config.tools === "workspace" && worktree !== null),
+				);
 			} catch (error) {
 				// A later round that runs out of time leaves the earlier rounds' report standing.
 				if (!(error instanceof RunStop && error.state === "timed_out" && round > 1 && report)) throw error;
@@ -512,7 +518,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			const facts = end.error ?? { message: TASK_RUN_FAILURE.failed };
 			throw new RunStop("failed", facts.message, classifyRunError(facts));
 		} else if (end?.kind === "result" && end.status === "aborted") {
-			throw new RunStop("failed", "The agent aborted the run");
+			throw new RunStop("failed", "The agent aborted the run", input.signal.aborted ? "other" : "transient");
 		}
 
 		if (!report) {
@@ -546,10 +552,8 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		await settleWorktree();
 		return finish("succeeded");
 	} catch (error) {
-		const stop =
-			error instanceof RunStop
-				? error
-				: new RunStop("failed", error instanceof Error ? error.message : String(error), "other");
+		const message = error instanceof Error ? error.message : String(error);
+		const stop = error instanceof RunStop ? error : new RunStop("failed", message, classifyRunError({ message }));
 		if (sidecar && (stop.state === "timed_out" || stop.state === "cancelled" || stop.state === "failed")) {
 			await collect().catch(() => {});
 			await settleWorktree().catch(() => {});
@@ -608,6 +612,7 @@ function promptAndWait(
 	message: string,
 	timeoutMs: number,
 	signal: AbortSignal,
+	allowMidRunRetry = false,
 ): Promise<PromptEnd> {
 	const client = sidecar.rpcClient;
 	if (!client) return Promise.reject(new RunStop("failed", "The agent is not connected", "transient"));
@@ -688,9 +693,8 @@ function promptAndWait(
 	function onStatus(payload: SidecarStatusPayload) {
 		if (payload.status === "ready") return;
 		cleanup();
-		reject(
-			new RunStop("failed", payload.message ?? "The agent stopped unexpectedly", sawTurn ? "other" : "transient"),
-		);
+		const retryKind = !sawTurn || allowMidRunRetry ? "transient" : "other";
+		reject(new RunStop("failed", payload.message ?? "The agent stopped unexpectedly", retryKind));
 	}
 
 	function onAbort() {

@@ -479,4 +479,492 @@ describe("BotWindow", () => {
 		expect(document.querySelector("[data-bot-thinking]")).toBeNull();
 		expect(document.body.textContent).toContain("Sidecar exited (1)");
 	});
+
+	it("shows date dividers, visible timestamps, live retry status, and one-click Retry for failed runs", async () => {
+		const bot = makeBot({ id: "bot-1", name: "Chief" });
+		const sendMessage = vi.fn(async () => {});
+		const yesterday = new Date(2026, 11, 4, 15, 10, 0).getTime();
+		const today = new Date(2026, 11, 5, 9, 20, 0).getTime();
+		useBotHostStore.setState({
+			bots: [bot],
+			activeBotId: "bot-1",
+			activeTarget: { kind: "bot", id: "bot-1" },
+			sendMessage,
+			messages: {
+				"bot-1": [
+					{
+						id: "m-old",
+						botId: "bot-1",
+						runId: null,
+						role: "user",
+						content: "Yesterday check",
+						createdAt: yesterday,
+					},
+					{
+						id: "m-today",
+						botId: "bot-1",
+						runId: null,
+						role: "user",
+						content: "Retry this prompt",
+						createdAt: today,
+					},
+				],
+			},
+			runs: [
+				{
+					...makeRun("run-retry", "running", today + 1000),
+					retryAttempt: 2,
+					retryMaxAttempts: 3,
+					retryReason: "503 Service Unavailable",
+				},
+			],
+		});
+		await mount();
+
+		expect(document.querySelectorAll("[data-bot-date-divider]").length).toBe(2);
+		expect(document.querySelector("[data-bot-thinking]")?.textContent).toContain("2/3");
+
+		await act(async () => {
+			useBotHostStore.setState({
+				runs: [
+					{
+						...makeRun("run-retry", "failed", today + 1000),
+						endedAt: today + 5000,
+						error: "503 Service Unavailable",
+					},
+				],
+			});
+		});
+
+		const retryButton = document.querySelector<HTMLButtonElement>('[role="alert"] button');
+		expect(retryButton).not.toBeNull();
+		expect(retryButton?.textContent).toContain("Retry");
+		await click(retryButton);
+		expect(sendMessage).toHaveBeenCalledWith("bot-1", "Retry this prompt");
+	});
+
+	it("preserves unsent composer draft on Retry, retries failed routines via runRoutine, keeps date dividers monotonic, and supports GroupChatPanel multi-bot retry + Stop", async () => {
+		const chief = makeBot({ id: "bot-1", name: "Chief", isMain: true });
+		const ops = makeBot({ id: "bot-2", name: "Ops" });
+		const sendMessage = vi.fn(async () => {});
+		const runRoutine = vi.fn(async () => {});
+		const sendGroupMessage = vi.fn(async () => {});
+		const cancelRun = vi.fn(async () => {});
+		const day1Late = new Date(2026, 11, 4, 23, 55, 0).getTime();
+		const day2Early = new Date(2026, 11, 5, 0, 5, 0).getTime();
+		const day1OutOfOrder = new Date(2026, 11, 4, 23, 58, 0).getTime();
+
+		useBotHostStore.setState({
+			bots: [chief, ops],
+			activeBotId: "bot-1",
+			activeTarget: { kind: "bot", id: "bot-1" },
+			sendMessage,
+			runRoutine,
+			sendGroupMessage,
+			cancelRun,
+			messages: {
+				"bot-1": [
+					{
+						id: "m-1",
+						botId: "bot-1",
+						runId: "r-old",
+						role: "user",
+						source: "chat",
+						content: "Late night check",
+						createdAt: day1Late,
+					},
+					{
+						id: "m-2",
+						botId: "bot-1",
+						runId: "r-old",
+						role: "assistant",
+						source: "chat",
+						content: "Past midnight reply",
+						createdAt: day2Early,
+					},
+					{
+						// Out-of-order earlier timestamp after midnight must NOT create a backward 3rd date divider.
+						id: "m-3",
+						botId: "bot-1",
+						runId: "run-chat-fail",
+						role: "user",
+						source: "chat",
+						content: "Original failed prompt",
+						createdAt: day1OutOfOrder,
+					},
+				],
+			},
+			runs: [
+				{
+					...makeRun("run-chat-fail", "failed", day2Early + 1000),
+					endedAt: day2Early + 2000,
+					error: "502 Bad Gateway",
+				},
+			],
+		});
+		await mount();
+
+		// Monotonic date dividers: exactly 2 (Dec 4 + Dec 5), never jumping backwards.
+		expect(document.querySelectorAll("[data-bot-date-divider]").length).toBe(2);
+
+		// Type an unsent draft in the composer, then click Retry -> draft MUST remain intact!
+		const composer = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Chief…"]');
+		await typeInto(composer, "In-progress draft");
+		const retryBtn = document.querySelector<HTMLButtonElement>('[role="alert"] button');
+		await click(retryBtn);
+		expect(sendMessage).toHaveBeenCalledWith("bot-1", "Original failed prompt");
+		expect(composer?.value).toBe("In-progress draft");
+
+		// When the latest failed run is a routine, Retry calls runRoutine(routineId) instead of sendMessage.
+		await act(async () => {
+			useBotHostStore.setState({
+				runs: [
+					{
+						...makeRun("run-routine-fail", "failed", day2Early + 10_000),
+						routineId: "routine-99",
+						trigger: "routine",
+						endedAt: day2Early + 11_000,
+						error: "Routine API timeout",
+					},
+				],
+			});
+		});
+		const routineRetryBtn = document.querySelector<HTMLButtonElement>('[role="alert"] button');
+		await click(routineRetryBtn);
+		expect(runRoutine).toHaveBeenCalledWith("routine-99");
+
+		// Switch to GroupChatPanel: Bot 1 succeeded, Bot 2 failed -> failure alert stays visible & targeted retry @mentions Ops!
+		await act(async () => {
+			useBotHostStore.setState({
+				groups: [
+					{
+						id: "grp-ops",
+						name: "Ops War Room",
+						notice: "",
+						memberIds: ["bot-1", "bot-2"],
+						adminBotId: "bot-1",
+						mode: "everyone",
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+				groupMessages: {
+					"grp-ops": [
+						{
+							id: "gm-u1",
+							groupId: "grp-ops",
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "Check cluster",
+							mentions: [],
+							intent: "visible",
+							createdAt: day2Early + 20_000,
+						},
+						{
+							id: "gm-b1",
+							groupId: "grp-ops",
+							runId: "gr-ok",
+							senderKind: "bot",
+							senderBotId: "bot-1",
+							content: "Chief ok",
+							mentions: [],
+							intent: "visible",
+							createdAt: day2Early + 22_000,
+						},
+					],
+				},
+				runs: [
+					{
+						...makeRun("gr-fail", "failed", day2Early + 20_500),
+						botId: "bot-2",
+						groupId: "grp-ops",
+						endedAt: day2Early + 21_000,
+						error: "Ops upstream reset",
+					},
+					{
+						...makeRun("gr-ok", "succeeded", day2Early + 20_500),
+						botId: "bot-1",
+						groupId: "grp-ops",
+						endedAt: day2Early + 22_000,
+					},
+				],
+				activeTarget: { kind: "group", id: "grp-ops" },
+			});
+		});
+
+		const groupAlert = document.querySelector('[role="alert"]');
+		expect(groupAlert?.textContent).toContain("Ops");
+		expect(groupAlert?.textContent).toContain("Ops upstream reset");
+		const groupComposer = document.querySelector<HTMLTextAreaElement>("section textarea");
+		await typeInto(groupComposer, "Keep my group draft");
+		await click(groupAlert?.querySelector<HTMLButtonElement>("button") ?? null);
+		expect(sendGroupMessage).toHaveBeenCalledWith("grp-ops", "@Ops Check cluster");
+		expect(groupComposer?.value).toBe("Keep my group draft");
+
+		// GroupChatPanel Stop button cancels active group runs.
+		await act(async () => {
+			useBotHostStore.setState({
+				runs: [
+					{
+						...makeRun("gr-running", "running", day2Early + 30_000),
+						botId: "bot-2",
+						groupId: "grp-ops",
+					},
+				],
+			});
+		});
+		const stopBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Stop run"]');
+		expect(stopBtn).not.toBeNull();
+		await click(stopBtn);
+		expect(cancelRun).toHaveBeenCalledWith("gr-running");
+	});
+
+	it("preserves unsent drafts across target switches, handles Escape/Cmd+K, waiting_human banner, dismissible failure, GroupChat @mention keyboard nav, and Routines structured edit", async () => {
+		const bot1 = makeBot({ id: "bot-1", name: "Chief", isMain: true });
+		const bot2 = makeBot({ id: "bot-2", name: "Ops", role: "SRE" });
+		const group = {
+			id: "grp-1",
+			name: "Incident Room",
+			notice: "",
+			memberIds: ["bot-1", "bot-2"],
+			adminBotId: "bot-1",
+			mode: "admin" as const,
+			workDir: null,
+			createdAt: Date.now(),
+			updatedAt: Date.now(),
+		};
+		const routine = makeRoutine({ id: "routine-edit", botId: "bot-1", name: "Hourly Digest", prompt: "Check logs" });
+		const manualRoutineRun: BotRun = {
+			...makeRun("run-manual-1", "succeeded", Date.now() - 10_000),
+			botId: "bot-1",
+			routineId: routine.id,
+			trigger: "manual",
+			endedAt: Date.now() - 5_000,
+		};
+		const sendMessage = vi.fn(async () => {});
+		const sendGroupMessage = vi.fn(async () => {});
+		const updateRoutine = vi.fn(async () => ({ ...routine, name: "Renamed Digest" }));
+		const createRoutine = vi.fn(async () => routine);
+
+		seedBot(bot1);
+		useBotHostStore.setState({
+			bots: [bot1, bot2],
+			groups: [group],
+			activeBotId: bot1.id,
+			activeTarget: { kind: "bot", id: bot1.id },
+			routines: [routine],
+			runs: [
+				manualRoutineRun,
+				{
+					...makeRun("run-fail-dismiss", "failed", Date.now() - 1_000),
+					botId: "bot-1",
+					endedAt: Date.now() - 500,
+					error: "Dismissible upstream error",
+				},
+			],
+			messages: {
+				"bot-1": [
+					{
+						id: "m-user-1",
+						botId: "bot-1",
+						role: "user",
+						content: "Inspect prod metrics",
+						runId: null,
+						createdAt: Date.now() - 2_000,
+					},
+					{
+						id: "m-asst-1",
+						botId: "bot-1",
+						role: "assistant",
+						content: "All services nominal",
+						runId: null,
+						createdAt: Date.now() - 1_500,
+					},
+				],
+			},
+			computers: {
+				"bot-1": {
+					botId: "bot-1",
+					state: "running",
+					containerId: "c1",
+					ip: "127.0.0.1",
+					takeover: false,
+					controlState: "waiting_human",
+					helpReason: "2FA prompt requires input",
+				},
+			},
+			sendMessage,
+			sendGroupMessage,
+			updateRoutine,
+			createRoutine,
+			loadMessages: vi.fn(async () => {}),
+			loadGroupMessages: vi.fn(async () => {}),
+		});
+
+		await mount(<BotWindow />);
+
+		// 1. waiting_human sticky banner renders with reason & CTA
+		const waitingBanner = document.querySelector("[data-bot-control-banner]");
+		expect(waitingBanner?.textContent).toContain("2FA prompt requires input");
+
+		// 2. Dismiss failed run alert via Close button clears the alert
+		const alertBox = document.querySelector('[role="alert"]');
+		expect(alertBox?.textContent).toContain("Dismissible upstream error");
+		const dismissBtn = alertBox?.querySelector<HTMLButtonElement>('button[aria-label="Close"]') ?? null;
+		expect(dismissBtn).not.toBeNull();
+		await click(dismissBtn);
+		expect(document.querySelector('[role="alert"]')).toBeNull();
+
+		// 3. Message quote action injects blockquote into composer and preserves across bot switch
+		const quoteBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Quote in reply"]');
+		expect(quoteBtn).not.toBeNull();
+		await click(quoteBtn);
+		const composer = document.querySelector<HTMLTextAreaElement>("section textarea");
+		expect(composer?.value).toContain("> ");
+
+		await act(async () => {
+			useBotHostStore.getState().setActiveTarget({ kind: "bot", id: "bot-2" });
+		});
+		const bot2Composer = document.querySelector<HTMLTextAreaElement>("section textarea");
+		expect(bot2Composer?.value).toBe("");
+		await typeInto(bot2Composer, "Ops draft text");
+
+		await act(async () => {
+			useBotHostStore.getState().setActiveTarget({ kind: "bot", id: "bot-1" });
+		});
+		expect(useBotHostStore.getState().draftsByTarget["bot:bot-1"]?.text).toContain("> ");
+		expect(useBotHostStore.getState().draftsByTarget["bot:bot-2"]?.text).toBe("Ops draft text");
+		const restoredComposer = document.querySelector<HTMLTextAreaElement>("section textarea");
+		expect(restoredComposer?.value || restoredComposer?.defaultValue).toContain("> ");
+
+		// 4. Open Routines drawer, verify manual routine run is counted, open Edit modal, and Escape closes drawer
+		await click(button("Routines"));
+		expect(document.body.textContent).toContain("1 runs");
+		const editBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Edit routine"]');
+		expect(editBtn).not.toBeNull();
+		await click(editBtn);
+		const nameInput = document.querySelector<HTMLInputElement>("#routine-edit-name");
+		expect(nameInput?.value).toBe("Hourly Digest");
+		await act(async () => {
+			const form = nameInput?.closest("form");
+			form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateRoutine).toHaveBeenCalledWith(
+			"routine-edit",
+			expect.objectContaining({ name: "Hourly Digest", prompt: "Check logs" }),
+		);
+
+		// Press Escape to close the open drawer
+		expect(document.querySelector(".omp-bot-drawer-shell")?.getAttribute("data-open")).toBe("true");
+		await act(async () => {
+			const escEvent = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+			window.dispatchEvent(escEvent);
+		});
+		expect(document.querySelector(".omp-bot-drawer-shell")?.getAttribute("data-open")).toBe("false");
+
+		// 5. GroupChat @mention popover keyboard selection (ArrowDown + Enter inserts mention without sending)
+		await act(async () => {
+			useBotHostStore.getState().setActiveTarget({ kind: "group", id: "grp-1" });
+		});
+		const groupComposer = document.querySelector<HTMLTextAreaElement>("section textarea")!;
+		Object.defineProperty(groupComposer, "selectionStart", { configurable: true, value: 1 });
+		await typeInto(groupComposer, "@");
+		const listbox = document.querySelector('[role="listbox"]');
+		expect(listbox).not.toBeNull();
+		const getComposerKeyDown = () => {
+			const rec = groupComposer as unknown as Record<string, unknown>;
+			const key = Object.getOwnPropertyNames(rec).find(k => k.startsWith("__reactProps$"));
+			return key ? (rec[key] as { onKeyDown?: (event: object) => void } | undefined)?.onKeyDown : undefined;
+		};
+		await act(async () => {
+			getComposerKeyDown()?.({
+				key: "ArrowDown",
+				shiftKey: false,
+				nativeEvent: { key: "ArrowDown", isComposing: false },
+				preventDefault: () => {},
+			});
+		});
+		await act(async () => {
+			getComposerKeyDown()?.({
+				key: "Enter",
+				shiftKey: false,
+				nativeEvent: { key: "Enter", isComposing: false },
+				preventDefault: () => {},
+			});
+		});
+		expect(sendGroupMessage).not.toHaveBeenCalled();
+		expect(useBotHostStore.getState().draftsByTarget["group:grp-1"]?.text).toBe("@Chief ");
+	});
+
+	it("preserves midnight 00:30 schedule and custom interval schedules when editing routines", async () => {
+		const bot1 = makeBot({ id: "bot-1", name: "Chief", isMain: true });
+		const updateRoutine = vi.fn(async () => null);
+		const midnightRoutine: BotRoutine = {
+			id: "routine-midnight",
+			botId: "bot-1",
+			name: "Midnight Audit",
+			prompt: "Audit midnight logs",
+			schedule: { kind: "cron", expr: "30 0 * * *", tz: "UTC" },
+			enabled: true,
+			nextRunAt: Date.now() + 3_600_000,
+			createdAt: Date.now() - 10_000,
+			updatedAt: Date.now() - 10_000,
+		};
+		const customIntervalRoutine: BotRoutine = {
+			id: "routine-5m",
+			botId: "bot-1",
+			name: "5m Pulse",
+			prompt: "Ping edge",
+			schedule: { kind: "interval", everyMs: 300_000, anchor: Date.now() },
+			enabled: true,
+			nextRunAt: Date.now() + 300_000,
+			createdAt: Date.now() - 10_000,
+			updatedAt: Date.now() - 10_000,
+		};
+
+		seedBot(bot1);
+		useBotHostStore.setState({
+			bots: [bot1],
+			activeBotId: bot1.id,
+			activeTarget: { kind: "bot", id: bot1.id },
+			routines: [midnightRoutine, customIntervalRoutine],
+			updateRoutine,
+			loadMessages: vi.fn(async () => {}),
+		});
+
+		await mount(<BotWindow />);
+		await click(button("Routines"));
+
+		// Routines sort by soonest nextRunAt: editBtns[0] is "5m Pulse" (+5m), editBtns[1] is "Midnight Audit" (+1h).
+		const editBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit routine"]'));
+		expect(editBtns).toHaveLength(2);
+
+		// 1. Custom 5m interval routine defaults to "keep" preset and omits schedule when only name/prompt are submitted.
+		await click(editBtns[0] ?? null);
+		const nameInput = document.querySelector<HTMLInputElement>("#routine-edit-name");
+		expect(nameInput?.value).toBe("5m Pulse");
+		await act(async () => {
+			nameInput?.closest("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateRoutine).toHaveBeenLastCalledWith("routine-5m", {
+			name: "5m Pulse",
+			prompt: "Ping edge",
+		});
+
+		// 2. Midnight 00:30 routine loads time input as "00:30" (NOT "09:30") and preserves hour 0 + UTC tz when edited to 00:45.
+		await click(editBtns[1] ?? null);
+		const timeInput = document.querySelector<HTMLInputElement>('input[type="time"]');
+		expect(timeInput?.value).toBe("00:30");
+		await typeInto(timeInput, "00:45");
+		await act(async () => {
+			timeInput?.closest("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateRoutine).toHaveBeenLastCalledWith("routine-midnight", {
+			name: "Midnight Audit",
+			prompt: "Audit midnight logs",
+			schedule: { kind: "cron", expr: "45 0 * * *", tz: "UTC" },
+		});
+	});
 });

@@ -24,9 +24,11 @@ const FLIP_MARGIN = 44;
 export function TranscriptQuoteAction({
 	transcriptRef,
 	tabId,
+	onQuote,
 }: {
 	transcriptRef: RefObject<HTMLElement | null>;
-	tabId: string | null | undefined;
+	tabId?: string | null;
+	onQuote?: (quote: string) => void;
 }) {
 	const t = useT();
 	const [anchor, setAnchor] = useState<Anchor | null>(null);
@@ -129,6 +131,10 @@ export function TranscriptQuoteAction({
 		setAnchor(null);
 		if (!text) return;
 		selection.removeAllRanges();
+		if (onQuote) {
+			onQuote(text);
+			return;
+		}
 		window.dispatchEvent(
 			new CustomEvent("omp:quote-composer", { detail: { quote: text, tabId: tabId ?? undefined } }),
 		);
