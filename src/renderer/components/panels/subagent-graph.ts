@@ -16,7 +16,7 @@ export * from "../../stores/subagent-graph";
 
 import type { AgentMessage, SubagentSnapshot } from "../../../shared/rpc-types";
 import { formatCost, formatTokens } from "../../lib/format";
-import { assignmentHeadline } from "../../lib/session-title";
+import { assignmentHeadline, isStepScaffoldingHeading } from "../../lib/session-title";
 import type { BadgeVariant } from "../common";
 
 /**
@@ -153,8 +153,14 @@ export interface SubagentDagLayout {
 export function subagentPrimaryLabel(agent: SubagentSnapshot, maxLength = 60): string {
 	// `description` is the sidecar's tiny-model UI label. `assignment` is the
 	// complete delegated prompt with its markdown scaffolding, which belongs in
-	// the transcript: a compact heading gets only its gist.
-	const text = agent.description?.trim() || assignmentHeadline(agent.assignment ?? agent.task ?? "") || agent.agent;
+	// the transcript: a compact heading gets only its gist. Bare sequential-step
+	// scaffolding (`Step 1`, `Step 1 of 3`) is ignored in favor of real content
+	// or the handle the spawning agent assigned (`agent.id`).
+	const description = agent.description?.trim() ?? "";
+	const usableDescription = description && !isStepScaffoldingHeading(description) ? description : "";
+	const headline = assignmentHeadline(agent.assignment ?? agent.task ?? "");
+	const usableHeadline = headline && !isStepScaffoldingHeading(headline) ? headline : "";
+	const text = usableDescription || usableHeadline || agent.id.trim() || agent.agent;
 	return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
 }
 

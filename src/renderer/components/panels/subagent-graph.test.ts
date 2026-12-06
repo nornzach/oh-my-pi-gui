@@ -100,4 +100,26 @@ describe("subagent list projection", () => {
 		};
 		expect(subagentPrimaryLabel(agent)).toBe("Stop retrying on a 4xx");
 	});
+
+	it("never labels sequential task step subagents as Step 1 (#105)", () => {
+		const stepped = {
+			...snapshot("running", 1),
+			id: "auth-audit",
+			assignment: "## Step 1\nInspect auth middleware\n\n## Step 2\nWrite regression tests",
+		};
+		expect(subagentPrimaryLabel(stepped)).toBe("Inspect auth middleware");
+
+		const steppedWithScaffoldingDescription = {
+			...stepped,
+			description: "Step 1",
+		};
+		expect(subagentPrimaryLabel(steppedWithScaffoldingDescription)).toBe("Inspect auth middleware");
+
+		const bareWithAssignedId = {
+			...snapshot("running", 1),
+			id: "auth-audit",
+			assignment: "## Step 1",
+		};
+		expect(subagentPrimaryLabel(bareWithAssignedId)).toBe("auth-audit");
+	});
 });
