@@ -2500,6 +2500,73 @@ export const ru: Record<string, string> = {
 	"settings.gui.group.conversation": "Диалог и код",
 	"settings.gui.group.workspace": "Рабочая область и навигация",
 	"settings.gui.group.notifications": "Уведомления и подтверждения",
+	"settings.gui.group.transfer": "Резервная копия и перенос",
+	"settings.transfer.title": "Экспорт и импорт настроек",
+	"settings.transfer.description":
+		"Сохраните настройки интерфейса, сочетания клавиш, темы, глобальные настройки Agent, учётные данные и окружение в один JSON-файл для переноса между компьютерами.",
+	"settings.transfer.exportButton": "Экспорт JSON…",
+	"settings.transfer.importButton": "Импорт JSON…",
+	"settings.transfer.exportModalTitle": "Экспорт настроек в JSON",
+	"settings.transfer.exportModalIntro": "Выберите разделы для включения в экспортируемый JSON-файл.",
+	"settings.transfer.exportConfirm": "Экспортировать",
+	"settings.transfer.exportSuccessTitle": "Настройки экспортированы",
+	"settings.transfer.exportSuccess": "Файл настроек JSON сохранён.",
+	"settings.transfer.exportFailed": "Не удалось экспортировать настройки",
+	"settings.transfer.exportSealedWarning":
+		"{count} учётных записей, зашифрованных системой, не удалось экспортировать; войдите заново на новом устройстве.",
+	"settings.transfer.credentialsWarning":
+		"Экспортируемый JSON-файл будет содержать открытые API-ключи, токены OAuth и данные models.yml. Храните его в надёжном месте и не публикуйте.",
+	"settings.transfer.importModalTitle": "Импорт настроек из JSON",
+	"settings.transfer.importConfirm": "Импортировать выбранное",
+	"settings.transfer.importFailed": "Не удалось импортировать настройки",
+	"settings.transfer.crossPlatformNotice":
+		"Файл создан на {source}, импорт выполняется на {target}. Совместимые настройки будут импортированы сразу; пути и сочетания клавиш будут преобразованы по возможности, а неподдерживаемые элементы пропущены и показаны в отчёте.",
+	"settings.transfer.itemCount": "{count} эл.",
+	"settings.transfer.category.gui": "Внешний вид и настройки GUI",
+	"settings.transfer.category.guiDesc":
+		"Тема, язык, шрифты, разметка, ширина чата, параметры боковой панели, уведомления и прокси.",
+	"settings.transfer.category.keymapsAndThemes": "Сочетания клавиш и пользовательские темы",
+	"settings.transfer.category.keymapsAndThemesDesc":
+		"Пользовательские привязки, отключённые сочетания и JSON-файлы тем GUI.",
+	"settings.transfer.category.agentSettings": "Глобальные настройки Agent",
+	"settings.transfer.category.agentSettingsDesc":
+		"Ваши глобальные переопределения config.yml (модели по умолчанию, задачи, рассуждения, сжатие, инструменты).",
+	"settings.transfer.category.credentials": "Учётные данные и свои провайдеры",
+	"settings.transfer.category.credentialsDesc":
+		"Сохранённые API-ключи, токены OAuth, провайдеры models.yml и конфиденциальные настройки Agent.",
+	"settings.transfer.category.environment": "MCP, SSH и локальные пути",
+	"settings.transfer.category.environmentDesc":
+		"Пользовательские серверы MCP, хосты SSH, проекты, профили запуска и доверенные каталоги Plugins.",
+	"settings.transfer.resultModalTitle": "Импорт завершён",
+	"settings.transfer.resultImportedHeading": "Импортировано элементов: {count}",
+	"settings.transfer.resultNoneImported": "Ни один элемент не был импортирован.",
+	"settings.transfer.resultConvertedHeading": "Автоматически преобразовано ({count})",
+	"settings.transfer.resultSkippedHeading": "Пропущено / не импортировано ({count})",
+	"settings.transfer.resultWarningsHeading": "Примечания ({count})",
+	"settings.transfer.restartRequiredHint": "Для применения части настроек требуется перезапуск Agent.",
+	"settings.transfer.restartNow": "Перезапустить Agent",
+	"settings.transfer.done": "Готово",
+	"settings.transfer.reason.pathMissing": "Путь не существует на этом компьютере: {path}",
+	"settings.transfer.reason.pathPlatformIncompatible": "Путь или параметр с {source} не поддерживается на {target}.",
+	"settings.transfer.reason.pathRelocated": "Путь внутри домашнего каталога перенесён на текущий компьютер.",
+	"settings.transfer.reason.shortcutConverted": "Модификатор клавиш преобразован для {target}.",
+	"settings.transfer.reason.shortcutInvalid": "Недопустимый формат сочетания клавиш.",
+	"settings.transfer.reason.shortcutMetaCtrlUnsupported":
+		"Комбинацию Ctrl+Cmd нельзя безопасно перенести на {target}.",
+	"settings.transfer.reason.shortcutUnknownAction": "Это действие не существует в текущей версии.",
+	"settings.transfer.reason.shortcutConflict": "Конфликт с существующим сочетанием ({other}).",
+	"settings.transfer.reason.settingUnknown": "Эта настройка отсутствует в текущей версии.",
+	"settings.transfer.reason.settingRejected": "Отклонено проверкой Agent: {detail}",
+	"settings.transfer.reason.proxyUnsupported":
+		"Неподдерживаемая схема прокси (поддерживаются только http:// и https://).",
+	"settings.transfer.reason.credentialsSealed":
+		"{count} зашифрованных системой учётных записей не попали в экспорт; войдите заново на этом устройстве.",
+	"settings.transfer.reason.modelsInvalidYaml": "Некорректный YAML в models.yml: {detail}",
+	"settings.transfer.reason.sshKeyMissing": "SSH-хост импортирован, но файл приватного ключа не найден: {path}",
+	"settings.transfer.reason.mcpCommandMissing": "Локальный исполняемый файл MCP не найден на этом компьютере: {path}",
+	"settings.transfer.reason.themeInvalid": "Некорректная пользовательская тема: {detail}",
+	"settings.transfer.reason.invalidValue": "Некорректный формат значения.",
+	"settings.transfer.reason.invalidValueDetail": "Некорректное значение: {detail}",
 	"settings.gui.proxy": "HTTP-прокси",
 	"settings.gui.proxyDesc":
 		"Запросы агента к провайдеру (OAuth, потоковая передача, расход) направляются через этот прокси. Поддерживаются только HTTP- и HTTPS-прокси, SOCKS не подойдёт: укажите HTTP-порт прокси-клиента. Пустое поле позволяет использовать системный прокси. Локальные и частные адреса (localhost, 127.*, 10.*, 172.16–31.*, 192.168.*) всегда подключаются напрямую. Настройка применяется после перезапуска агента; если агент простаивает, он перезапустится автоматически.",

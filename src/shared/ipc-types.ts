@@ -93,6 +93,13 @@ import type {
 	TaskRun,
 	TaskSaveResult,
 } from "./scheduler-types";
+import type {
+	SettingsTransferExportRequest,
+	SettingsTransferExportResult,
+	SettingsTransferImportApplyRequest,
+	SettingsTransferMainApplyResult,
+	SettingsTransferPreview,
+} from "./settings-transfer";
 
 // ============================================================================
 // IPC Channels (main → renderer events)
@@ -280,6 +287,12 @@ export const IPC_COMMANDS = {
 	/** Set GUI preferences */
 	PREFS_SET: "prefs:set",
 	PREFS_UPDATE_LAUNCH_PROFILE: "prefs:update-launch-profile",
+	/** Export portable settings JSON bundle via native Save dialog (#104). */
+	SETTINGS_EXPORT: "settings:export",
+	/** Pick and validate a settings JSON bundle via native Open dialog (#104). */
+	SETTINGS_IMPORT_PICK: "settings:import-pick",
+	/** Apply selected categories of a previously previewed settings bundle (#104). */
+	SETTINGS_IMPORT_APPLY: "settings:import-apply",
 	/** Whether the system-wide show/hide shortcut is registered (→ IpcWindowToggleStatus) */
 	PREFS_WINDOW_TOGGLE_STATUS: "prefs:window-toggle-status",
 	/** The keyboard layout a window read, by physical key code (renderer → main) */
@@ -1969,6 +1982,11 @@ export interface OmpApi {
 		/** Report the keyboard layout in use: code → the character its key types unshifted. */
 		setKeyboardLayout(layout: Record<string, string>): Promise<void>;
 		updateLaunchProfile(cwd: string, patch: Partial<LaunchProfile>): Promise<LaunchProfile>;
+	};
+	settingsTransfer: {
+		export(request: SettingsTransferExportRequest): Promise<SettingsTransferExportResult>;
+		pickImport(): Promise<SettingsTransferPreview | null>;
+		applyImport(request: SettingsTransferImportApplyRequest): Promise<SettingsTransferMainApplyResult>;
 	};
 	sidecar: {
 		restart(payload?: IpcSidecarRestartPayload): Promise<void>;

@@ -222,6 +222,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "confirmSessionDelete delete drop confirm session 删除 确认 会话 удалить подтверждение ลบ",
 	},
 	{
+		id: "settingsTransfer",
+		labelKey: "settings.transfer.title",
+		aliases:
+			"settingsTransfer sync export import backup json migrate transfer 同步 导出 导入 备份 迁移 экспорт импорт синхронизация นำเข้า ส่งออก ซิงค์",
+	},
+	{
 		id: "notifications",
 		labelKey: "settings.gui.notifications",
 		aliases: "notifications notify focused focus 通知 聚焦 前台 уведомления фокус",

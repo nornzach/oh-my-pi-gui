@@ -84,7 +84,7 @@ import {
 	useRuntimeTabId,
 	withSessionRuntime,
 } from "../../stores/session-runtime-context";
-import { type PendingRestart, usePendingRestarts } from "../../stores/settings-restart";
+import { notePendingRestart, type PendingRestart, usePendingRestarts } from "../../stores/settings-restart";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
@@ -102,6 +102,7 @@ import { AdvancedTab } from "./pages/AdvancedTab";
 import { CapabilitiesHome, type CapabilityTarget } from "./pages/CapabilitiesHome";
 import { SchemaTabContent } from "./pages/SchemaTabContent";
 import { SecuritySettingsPage } from "./SecuritySettingsPage";
+import { SettingsTransferSection } from "./SettingsTransferSection";
 import { ShortcutsSettingsPage } from "./ShortcutsSettingsPage";
 import { SkillsSettingsPage } from "./SkillsSettingsPage";
 import { SshSettingsPage } from "./SshSettingsPage";
@@ -1758,7 +1759,7 @@ export function SettingsWindow() {
 
 														{window.omp?.platform === "darwin" && (
 															<div className="pt-3">
-																<ConfigEditorSetting />
+																<ConfigEditorSetting key={reloadToken} />
 															</div>
 														)}
 													</div>
@@ -1801,6 +1802,42 @@ export function SettingsWindow() {
 															/>
 														</div>
 													</div>
+												</Section>
+
+												{/* 5. Settings Backup & Transfer (#104) */}
+												<Section title={t("settings.gui.group.transfer")}>
+													<SettingsTransferSection
+														onImported={(appliedGuiPrefs, restartRequired) => {
+															if (typeof appliedGuiPrefs.proxyUrl === "string") {
+																setSavedProxy(appliedGuiPrefs.proxyUrl);
+																setProxyDraft(null);
+															}
+															if (typeof appliedGuiPrefs.proxyDirect === "boolean") {
+																setProxyDirect(appliedGuiPrefs.proxyDirect);
+															}
+															if (typeof appliedGuiPrefs.codeLineNumbers === "boolean") {
+																setCodeLineNumbers(appliedGuiPrefs.codeLineNumbers);
+															}
+															const runtime = focusedSessionRuntime();
+															if (restartRequired && runtime?.tabId) {
+																notePendingRestart(runtime.tabId, {
+																	path: "settingsTransfer",
+																	label: t("settings.transfer.title"),
+																});
+															}
+															setReloadToken(token => token + 1);
+														}}
+														onRestartAgent={async () => {
+															const runtime = focusedSessionRuntime();
+															const sessionFile = useSessionStore.getState().sessionFile;
+															await window.omp.sidecar.restart({
+																tabId: runtime?.tabId,
+																sessionPath: sessionFile ?? undefined,
+															});
+														}}
+														rpc={tabRpc}
+														schema={schema}
+													/>
 												</Section>
 											</>
 										)}

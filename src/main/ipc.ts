@@ -1,6 +1,7 @@
 /**
  * Registers all IPC handlers and wires sidecar events to renderer windows.
  */
+import { randomUUID } from "node:crypto";
 import { type Dirent, existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -82,12 +83,29 @@ import { parseLaunchProfile } from "../shared/launch-profile";
 import type { DroppedProxy } from "../shared/proxy";
 import type { RpcCommand, RpcSessionState } from "../shared/rpc-types";
 import { isSessionOutputPath } from "../shared/session-output";
+import {
+	countBundleItems,
+	MAX_SETTINGS_BUNDLE_BYTES,
+	parseSettingsTransferBundle,
+	type SettingsTransferBundle,
+	type SettingsTransferExportRequest,
+	type SettingsTransferExportResult,
+	type SettingsTransferImportApplyRequest,
+	type SettingsTransferPreview,
+} from "../shared/settings-transfer";
+import { agentDir } from "./agent-paths";
 import { requestQuit } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
 import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
 import type { ConversationIndex } from "./conversation-index";
-import { type CustomThemesWatcher, deleteCustomTheme, readCustomThemes, saveCustomTheme } from "./custom-themes";
+import {
+	type CustomThemesWatcher,
+	customThemesDir,
+	deleteCustomTheme,
+	readCustomThemes,
+	saveCustomTheme,
+} from "./custom-themes";
 import { ensureDefaultWorkspace } from "./default-workspace";
 import { readDocumentPreview } from "./document-preview";
 import { openInExternalEditor, openMacConfigEditor } from "./editor";
@@ -115,6 +133,7 @@ import { runtimeLogPath, writeRuntimeLog } from "./runtime-log";
 import type { SchedulerHost } from "./scheduler/host";
 import type { SessionIndex } from "./session-index";
 import { resolveSessionOutputPath } from "./session-output-paths";
+import { applySettingsTransferBundle, buildSettingsTransferBundle, writeTextAtomically } from "./settings-transfer";
 import { resolveEditorCommand } from "./shell-env";
 import { applyWindowToggle, updateKeyboardLayout, windowToggleStatus } from "./shortcuts";
 import type { SidecarManager } from "./sidecar";
@@ -1443,6 +1462,113 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		prefsStore.set("launchProfiles", profiles);
 		sidecarPool.refreshSpare();
 		return profile;
+	});
+
+	// Settings Export / Import (#104)
+	const stagedSettingsImports = new Map<string, { bundle: SettingsTransferBundle; createdAt: number }>();
+	const settingsTransferEnv = () => ({
+		prefsStore: {
+			get: (key: string) => prefsStore.get(key),
+			set: (key: string, value: unknown) => prefsStore.set(key, value),
+			store: prefsStore.store as Record<string, unknown>,
+		},
+		agentDir: agentDir(),
+		customThemesDir: customThemesDir(),
+		platform: process.platform,
+		homeDir: os.homedir(),
+		appVersion: app.getVersion(),
+	});
+
+	ipcMain.handle(
+		IPC_COMMANDS.SETTINGS_EXPORT,
+		async (event, request: SettingsTransferExportRequest): Promise<SettingsTransferExportResult> => {
+			const win = BrowserWindow.fromWebContents(event.sender);
+			if (!win) throw new Error("No window");
+			if (!request || !Array.isArray(request.categories)) {
+				throw new Error("Invalid export request");
+			}
+			const { bundle, counts, sealedCredentialsCount } = await buildSettingsTransferBundle(
+				settingsTransferEnv(),
+				request,
+			);
+			const dateStamp = new Date().toISOString().slice(0, 10);
+			const dialogResult = await dialog.showSaveDialog(win, {
+				defaultPath: `omp-settings-${dateStamp}.json`,
+				filters: [{ name: "JSON", extensions: ["json"] }],
+			});
+			if (dialogResult.canceled || !dialogResult.filePath) {
+				return { cancelled: true, counts, sealedCredentialsCount };
+			}
+			const text = `${JSON.stringify(bundle, null, 2)}\n`;
+			await writeTextAtomically(dialogResult.filePath, text, 0o600);
+			return { filePath: dialogResult.filePath, counts, sealedCredentialsCount };
+		},
+	);
+
+	ipcMain.handle(IPC_COMMANDS.SETTINGS_IMPORT_PICK, async (event): Promise<SettingsTransferPreview | null> => {
+		const win = BrowserWindow.fromWebContents(event.sender);
+		if (!win) return null;
+		const dialogResult = await dialog.showOpenDialog(win, {
+			properties: ["openFile"],
+			filters: [{ name: "JSON", extensions: ["json"] }],
+		});
+		const filePath = dialogResult.canceled ? undefined : dialogResult.filePaths[0];
+		if (!filePath) return null;
+		const stats = await fsp.stat(filePath);
+		if (!stats.isFile()) throw new Error("Selected path is not a file");
+		if (stats.size > MAX_SETTINGS_BUNDLE_BYTES) {
+			throw new Error(
+				`Settings file exceeds maximum size (${Math.round(MAX_SETTINGS_BUNDLE_BYTES / (1024 * 1024))} MB)`,
+			);
+		}
+		const rawText = await fsp.readFile(filePath, "utf8");
+		const bundle = parseSettingsTransferBundle(rawText);
+		const previewId = randomUUID();
+		stagedSettingsImports.set(previewId, { bundle, createdAt: Date.now() });
+		while (stagedSettingsImports.size > 8) {
+			const oldest = stagedSettingsImports.keys().next().value;
+			if (oldest) stagedSettingsImports.delete(oldest);
+			else break;
+		}
+		return {
+			previewId,
+			filePath,
+			fileName: path.basename(filePath),
+			schemaVersion: bundle.schemaVersion,
+			exportedAt: bundle.exportedAt,
+			appVersion: bundle.appVersion,
+			sourcePlatform: bundle.sourcePlatform,
+			targetPlatform: process.platform,
+			crossPlatform: bundle.sourcePlatform !== "unknown" && bundle.sourcePlatform !== process.platform,
+			counts: countBundleItems(bundle),
+			sealedCredentialsCount: bundle.credentials?.sealedCount ?? 0,
+		};
+	});
+
+	ipcMain.handle(IPC_COMMANDS.SETTINGS_IMPORT_APPLY, async (_event, request: SettingsTransferImportApplyRequest) => {
+		if (!request || typeof request.previewId !== "string" || !Array.isArray(request.categories)) {
+			throw new Error("Invalid import request");
+		}
+		const staged = stagedSettingsImports.get(request.previewId);
+		if (!staged) throw new Error("Import preview expired. Please pick the settings file again.");
+		const result = await applySettingsTransferBundle(settingsTransferEnv(), staged.bundle, request.categories);
+		stagedSettingsImports.delete(request.previewId);
+		if (
+			"proxyUrl" in result.appliedGuiPrefs ||
+			"proxyDirect" in result.appliedGuiPrefs ||
+			result.restartRequired ||
+			result.importedCounts.credentials > 0 ||
+			result.importedCounts.environment > 0
+		) {
+			sidecarPool.refreshSpare();
+		}
+		if (isLanguage(result.appliedGuiPrefs.language)) {
+			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
+			for (const window of BrowserWindow.getAllWindows()) {
+				window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, result.appliedGuiPrefs.language);
+			}
+		}
+		return result;
 	});
 
 	// Sidecar control

@@ -442,6 +442,12 @@ const api: OmpApi = {
 		updateLaunchProfile: (cwd, patch) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_UPDATE_LAUNCH_PROFILE, { cwd, patch }),
 	},
 
+	settingsTransfer: {
+		export: request => ipcRenderer.invoke(IPC_COMMANDS.SETTINGS_EXPORT, request),
+		pickImport: () => ipcRenderer.invoke(IPC_COMMANDS.SETTINGS_IMPORT_PICK),
+		applyImport: request => ipcRenderer.invoke(IPC_COMMANDS.SETTINGS_IMPORT_APPLY, request),
+	},
+
 	sidecar: {
 		restart: (payload?: IpcSidecarRestartPayload) => ipcRenderer.invoke(IPC_COMMANDS.SIDECAR_RESTART, payload),
 		selectProject: () => ipcRenderer.invoke(IPC_COMMANDS.SIDECAR_SELECT_PROJECT),
