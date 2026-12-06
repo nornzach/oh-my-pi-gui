@@ -749,6 +749,10 @@
 	max-width: min(84%, 42rem);
 }
 
+.omp-transcript-editorial .omp-user-bubble.omp-transcript-content[data-editing="true"] {
+	width: 100%;
+}
+
 .omp-transcript-editorial .omp-user-bubble {
 	border: 1px solid color-mix(in srgb, var(--omp-transcript-user-border) 82%, transparent);
 	border-radius: 18px 18px 6px 18px;

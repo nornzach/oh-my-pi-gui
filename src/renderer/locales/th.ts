@@ -4703,6 +4703,8 @@ export const th: Record<string, string> = {
 	"advisor.status.no_model": "ไม่มีโมเดล",
 	"chat.editFromHere": "แก้ไขและส่งใหม่จากตรงนี้",
 	"chat.editFromHereBusy": "หยุดการตอบปัจจุบันเพื่อแก้ไขจากตรงนี้",
+	"chat.editMessageLabel": "แก้ไขข้อความ",
+	"chat.editSend": "ส่ง",
 
 	// Overview drawer tab
 	"overview.context.title": "บริบท",

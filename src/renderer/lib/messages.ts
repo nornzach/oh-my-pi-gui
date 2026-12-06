@@ -6,8 +6,12 @@ import type {
 	RpcSessionTreeResult,
 } from "../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession, resetRetryPending } from "../hooks/use-rpc-events";
+import type { ComposerStore } from "../stores/composer";
+import { useInputHistoryStore } from "../stores/input-history";
 import { useMessagesStore } from "../stores/messages";
-import { useSessionStore } from "../stores/session";
+import { type SessionStore, useSessionStore } from "../stores/session";
+import { sessionRuntime, sessionRuntimeStore } from "../stores/session-runtime-context";
+import { preserveComposerDraftAcrossSessionChange } from "../stores/tab-runtime";
 import { useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { translate } from "./i18n";
@@ -52,6 +56,16 @@ export function messageText(message: AgentMessage): string {
 		.trim();
 }
 
+/** Raw user-message text for inline editing, keeping interior formatting intact. */
+export function editableMessageText(message: AgentMessage): string {
+	if (typeof message.content === "string") return message.content;
+	if (!Array.isArray(message.content)) return "";
+	return message.content
+		.filter(part => part.type === "text")
+		.map(part => (part.type === "text" ? part.text : ""))
+		.join("\n");
+}
+
 function messagePreview(message: AgentMessage): string {
 	const text = messageText(message).replace(/\s+/g, " ").trim();
 	return text.length > 200 ? `${text.slice(0, 199)}…` : text;
@@ -94,16 +108,62 @@ export async function abortActiveTurn(
 	return rpc.abort();
 }
 
+/**
+ * Write restored draft text into a tab's composer and preserve it if the branch's
+ * `TAB_STATUS` session-change push arrives afterwards and replaces the runtime.
+ */
+function fillComposerAfterBranch(
+	tabId: string | null | undefined,
+	text: string,
+	originSessionId: string | null,
+	images?: ImageContent[],
+): void {
+	const hasImages = Boolean(images && images.length > 0);
+	if (tabId) {
+		const liveSessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null;
+		if (originSessionId && liveSessionId === originSessionId) {
+			preserveComposerDraftAcrossSessionChange(tabId, {
+				text,
+				...(hasImages ? { images } : {}),
+				fromSessionId: originSessionId,
+			});
+		}
+		const composer = sessionRuntimeStore<ComposerStore>(tabId, "composer");
+		if (composer) {
+			composer.getState().setDraft(text);
+			if (hasImages && images) {
+				composer.getState().setImages(
+					images.map(content => ({
+						content,
+						preview: `data:${content.mimeType};base64,${content.data}`,
+					})),
+				);
+			}
+		}
+	}
+	const detail: { text: string; images?: ImageContent[]; replaceImages?: boolean; tabId?: string | null } = { text };
+	if (hasImages) {
+		detail.images = images;
+		detail.replaceImages = true;
+	}
+	if (tabId !== undefined) detail.tabId = tabId;
+	window.dispatchEvent(new CustomEvent("omp:fill-composer", { detail }));
+}
+
 /** Branch from a user entry, restoring its draft and refreshing the session. */
 export async function branchSessionFromEntry(entryId: string): Promise<"branched" | "cancelled"> {
+	const tabId = useTabsStore.getState().activeTabId;
+	const originSessionId = tabId
+		? (sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null)
+		: useSessionStore.getState().sessionId;
 	const response = await window.omp.rpc.branch(entryId);
 	if (!response.success) throw new Error(response.error);
 	const data = response.data as { cancelled?: boolean; text?: string } | undefined;
 	if (data?.cancelled) return "cancelled";
 	if (data?.text !== undefined) {
-		window.dispatchEvent(new CustomEvent("omp:fill-composer", { detail: { text: data.text } }));
+		fillComposerAfterBranch(tabId, data.text, originSessionId);
 	}
-	await hydrateSession();
+	await (tabId ? hydrateTabSession(tabId) : hydrateSession());
 	return "branched";
 }
 
@@ -194,6 +254,9 @@ export async function editFromMessage(
 	if (useSessionStore.getState().switchPending !== null) {
 		throw new Error("The active session changed while preparing the branch");
 	}
+	const originSessionId = tabId
+		? (sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null)
+		: useSessionStore.getState().sessionId;
 	// The bubble may sit in a split pane that is not the focused tab, so the
 	// branch, the composer fill, and the reload all address its own tab.
 	const response = await rpc.branch(await resolveMessageEntryId(message, rpc), true);
@@ -201,10 +264,79 @@ export async function editFromMessage(
 	const data = response.data as { cancelled?: boolean; text?: string } | undefined;
 	if (data?.cancelled) return "cancelled";
 	if (data?.text !== undefined) {
-		window.dispatchEvent(new CustomEvent("omp:fill-composer", { detail: { text: data.text, tabId } }));
+		fillComposerAfterBranch(tabId, data.text, originSessionId);
 	}
 	await (tabId ? hydrateTabSession(tabId) : hydrateSession());
 	return "branched";
+}
+
+/**
+ * Fork/rewind the session to just before a user message and immediately submit
+ * the edited text (and preserved image attachments) on the new branch. Used by
+ * inline chat-bubble editing so clicking Edit never forks until Send (#103).
+ */
+export async function resendEditedMessage(
+	message: AgentMessage,
+	editedText: string,
+	images: ImageContent[] = [],
+	rpc: Pick<TabRpc, "getSessionTree" | "branch" | "prompt"> = window.omp.rpc,
+	tabId = useTabsStore.getState().activeTabId,
+): Promise<"sent" | "cancelled"> {
+	if (editedText.trim().length === 0 && images.length === 0) {
+		throw new Error("Edited message cannot be empty");
+	}
+	if (useSessionStore.getState().switchPending !== null) {
+		throw new Error("The active session changed while preparing the branch");
+	}
+	const originSession = tabId
+		? sessionRuntimeStore<SessionStore>(tabId, "session")?.getState()
+		: useSessionStore.getState();
+	const originSessionId = originSession?.sessionId ?? null;
+	const originCwd = originSession?.cwd ?? "";
+
+	const entryId = await resolveMessageEntryId(message, rpc);
+	const branchResponse = await rpc.branch(entryId, true);
+	if (!branchResponse.success) throw new Error(branchResponse.error);
+	const branchData = branchResponse.data as { cancelled?: boolean; text?: string } | undefined;
+	if (branchData?.cancelled) return "cancelled";
+
+	const liveSession = (tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null) ?? useSessionStore;
+	liveSession.getState().pinTranscriptToBottom();
+
+	const sendPostBranchPrompt = async (): Promise<RpcResponse> => {
+		// After `branch`, `TAB_STATUS` can replace the tab runtime at any moment.
+		// Route through `commandForTab` when a tab runtime exists so the post-branch
+		// prompt is not falsely rejected by the retiring runtime's session-id guard.
+		if (
+			tabId &&
+			sessionRuntime(tabId) &&
+			typeof window !== "undefined" &&
+			typeof window.omp?.rpc?.commandForTab === "function"
+		) {
+			return window.omp.rpc.commandForTab(tabId, {
+				type: "prompt",
+				message: editedText,
+				...(images.length > 0 ? { images } : {}),
+			});
+		}
+		return rpc.prompt(editedText, images.length > 0 ? images : undefined);
+	};
+
+	try {
+		const promptResponse = await sendPostBranchPrompt();
+		if (!promptResponse.success) {
+			throw new Error(promptResponse.error);
+		}
+	} catch (cause) {
+		// The session already branched; preserve the user's edited prompt in the
+		// composer so they can retry without retyping.
+		fillComposerAfterBranch(tabId, editedText, originSessionId, images);
+		await (tabId ? hydrateTabSession(tabId) : hydrateSession()).catch(() => {});
+		throw cause;
+	}
+	if (editedText.trim()) useInputHistoryStore.getState().record(editedText, originCwd);
+	await (tabId ? hydrateTabSession(tabId) : hydrateSession()).catch(() => {});
+	return "sent";
 }
 
 /** One queued steer/follow-up message pulled back by the dequeue RPC. */

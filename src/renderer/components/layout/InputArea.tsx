@@ -778,6 +778,7 @@ export function InputArea() {
 				event as CustomEvent<{
 					text?: string;
 					images?: ImageContent[];
+					replaceImages?: boolean;
 					prepend?: boolean;
 					clearPastes?: boolean;
 					tabId?: string;
@@ -787,22 +788,25 @@ export function InputArea() {
 			const next = detail?.text;
 			const restoredImages = detail?.images ?? [];
 			if (!next && restoredImages.length === 0) return;
+			// Target the tab's current live composer store rather than a render-time
+			// setter closure, which can lag behind an in-place replaceTabRuntime()
+			// during a session branch or switch.
+			const liveComposer =
+				(runtimeTabId ? sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer") : null) ?? useComposerStore;
 			// The editor dialog writes back fully-inline text — consume the blobs.
-			if (detail?.clearPastes) dropReferencedPastes(useComposerStore.getState().draft);
+			if (detail?.clearPastes) dropReferencedPastes(liveComposer.getState().draft);
 			// prepend (dequeue restore): queued text goes ahead of any draft, TUI-style;
 			// otherwise replace (starter cards, history recall).
-			setText(current => {
+			liveComposer.getState().setDraft(current => {
 				if (!next) return current;
 				return detail?.prepend && current.trim() ? `${next}\n\n${current}` : next;
 			});
 			if (restoredImages.length > 0) {
-				setImages(current => [
-					...current,
-					...restoredImages.map(content => ({
-						content,
-						preview: `data:${content.mimeType};base64,${content.data}`,
-					})),
-				]);
+				const mapped = restoredImages.map(content => ({
+					content,
+					preview: `data:${content.mimeType};base64,${content.data}`,
+				}));
+				liveComposer.getState().setImages(current => (detail?.replaceImages ? mapped : [...current, ...mapped]));
 			}
 			requestAnimationFrame(() => {
 				const el = textareaRef.current;
@@ -813,13 +817,7 @@ export function InputArea() {
 		};
 		window.addEventListener("omp:fill-composer", fillComposer);
 		return () => window.removeEventListener("omp:fill-composer", fillComposer);
-	}, [
-		// prepend (dequeue restore): queued text goes ahead of any draft, TUI-style;
-		// otherwise replace (starter cards, history recall).
-		setText,
-		setImages,
-		runtimeTabId,
-	]);
+	}, [runtimeTabId]);
 
 	// A transcript excerpt quoted from the selection action (#54): it goes in at
 	// the caret, so a reply can quote several passages and answer each in turn.

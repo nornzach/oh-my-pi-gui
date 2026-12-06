@@ -4724,6 +4724,8 @@ export const zh: Record<string, string> = {
 	"advisor.status.no_model": "无可用模型",
 	"chat.editFromHere": "从这里编辑并重发",
 	"chat.editFromHereBusy": "停止当前回复后才能从这里编辑",
+	"chat.editMessageLabel": "编辑消息",
+	"chat.editSend": "发送",
 
 	// Overview drawer tab
 	"overview.context.title": "上下文",

@@ -2,11 +2,12 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
-import type { AgentMessage } from "../../../shared/rpc-types";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentMessage, ImageContent } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
+import { useToastStore } from "../../stores/toast";
 import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
 
@@ -681,5 +682,179 @@ describe("MessageBubble ended replies", () => {
 
 		await act(async () => root.unmount());
 		useMessagesStore.setState({ messages: [], liveMessages: [] });
+	});
+
+	it("edits a user bubble inline and forks only when Send is clicked (#103)", async () => {
+		const image: ImageContent = { type: "image", data: "YWJj", mimeType: "image/png" };
+		const branch = vi.fn(async () => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "original prompt", cancelled: false },
+		}));
+		const prompt = vi.fn(async () => ({
+			type: "response" as const,
+			command: "prompt",
+			success: true as const,
+			data: {},
+		}));
+		const getState = vi.fn(async () => ({
+			type: "response" as const,
+			command: "get_state",
+			success: true as const,
+			data: {},
+		}));
+		const getTranscript = vi.fn(async () => ({
+			type: "response" as const,
+			command: "get_transcript",
+			success: true as const,
+			data: { messages: [] },
+		}));
+		(window as unknown as { omp?: unknown }).omp = {
+			rpc: { branch, prompt, getState, getTranscript, getSessionTree: vi.fn() },
+		};
+
+		const userMessage: AgentMessage = {
+			role: "user",
+			entryId: "user-edit-entry",
+			content: [{ type: "text", text: "original prompt" }, image],
+			timestamp: "2026-08-06T00:00:00.000Z",
+		};
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as never);
+
+		const reactProps = (element: Element): Record<string, (...args: unknown[]) => void> => {
+			const key = Object.keys(element).find(name => name.startsWith("__reactProps$"));
+			return key
+				? ((element as unknown as Record<string, unknown>)[key] as Record<string, (...args: unknown[]) => void>)
+				: {};
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={userMessage} />
+					</I18nProvider>,
+				);
+			});
+
+			// Clicking the pencil icon opens inline editing without forking.
+			const editButton = host.querySelector('button[aria-label="Edit and resend from here"]');
+			expect(editButton).not.toBeNull();
+			await act(async () => {
+				reactProps(editButton!).onClick?.();
+			});
+
+			expect(branch).not.toHaveBeenCalled();
+			const textarea = host.querySelector("textarea");
+			expect(textarea).not.toBeNull();
+			const textareaFields = textarea as unknown as { value?: string; defaultValue?: string };
+			expect(textareaFields.value || textareaFields.defaultValue).toBe("original prompt");
+
+			// Pressing Escape cancels editing, prevents default (so turn abort never fires), and never forks.
+			const preventDefault = vi.fn();
+			const stopPropagation = vi.fn();
+			await act(async () => {
+				reactProps(textarea!).onKeyDown?.({ key: "Escape", preventDefault, stopPropagation });
+			});
+			expect(preventDefault).toHaveBeenCalledTimes(1);
+			expect(stopPropagation).toHaveBeenCalledTimes(1);
+			expect(host.querySelector("textarea")).toBeNull();
+			expect(branch).not.toHaveBeenCalled();
+
+			// Re-open, edit text, verify Alt+Enter does not submit, then click Send -> forks and sends edited text + images.
+			const editButtonAgain = host.querySelector('button[aria-label="Edit and resend from here"]');
+			await act(async () => {
+				reactProps(editButtonAgain!).onClick?.();
+			});
+			const editor = host.querySelector("textarea")!;
+			await act(async () => {
+				reactProps(editor).onChange?.({ target: { value: "updated prompt" } });
+			});
+			const altEnterPrevent = vi.fn();
+			await act(async () => {
+				reactProps(editor).onKeyDown?.({ key: "Enter", altKey: true, preventDefault: altEnterPrevent });
+			});
+			expect(altEnterPrevent).not.toHaveBeenCalled();
+			expect(branch).not.toHaveBeenCalled();
+			const sendButton = [...host.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "Send");
+			expect(sendButton).not.toBeNull();
+			await act(async () => {
+				reactProps(sendButton!).onClick?.();
+			});
+
+			expect(branch).toHaveBeenCalledWith("user-edit-entry", true);
+			expect(prompt).toHaveBeenCalledWith("updated prompt", [image]);
+			expect(host.querySelector("textarea")).toBeNull();
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			delete (window as unknown as { omp?: unknown }).omp;
+			useToastStore.setState({ toasts: [] });
+		}
+	});
+
+	it("keeps the inline editor and edited text open when branch fails (#103)", async () => {
+		const branch = vi.fn(async () => ({
+			type: "response" as const,
+			command: "branch",
+			success: false as const,
+			error: "Compaction in progress",
+		}));
+		const prompt = vi.fn();
+		(window as unknown as { omp?: unknown }).omp = {
+			rpc: { branch, prompt, getSessionTree: vi.fn() },
+		};
+
+		const userMessage: AgentMessage = {
+			role: "user",
+			entryId: "user-edit-fail",
+			content: "first version",
+			timestamp: "2026-08-06T00:00:00.000Z",
+		};
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as never);
+
+		const reactProps = (element: Element): Record<string, (...args: unknown[]) => void> => {
+			const key = Object.keys(element).find(name => name.startsWith("__reactProps$"));
+			return key
+				? ((element as unknown as Record<string, unknown>)[key] as Record<string, (...args: unknown[]) => void>)
+				: {};
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={userMessage} />
+					</I18nProvider>,
+				);
+			});
+
+			await act(async () => {
+				reactProps(host.querySelector('button[aria-label="Edit and resend from here"]')!).onClick?.();
+			});
+			await act(async () => {
+				reactProps(host.querySelector("textarea")!).onChange?.({ target: { value: "keep this edit" } });
+			});
+			const sendButton = [...host.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "Send")!;
+			await act(async () => {
+				reactProps(sendButton).onClick?.();
+			});
+
+			expect(branch).toHaveBeenCalledTimes(1);
+			expect(prompt).not.toHaveBeenCalled();
+			const textarea = host.querySelector("textarea");
+			expect(textarea).not.toBeNull();
+			expect((textarea as unknown as { value: string }).value).toBe("keep this edit");
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			delete (window as unknown as { omp?: unknown }).omp;
+			useToastStore.setState({ toasts: [] });
+		}
 	});
 });

@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RpcSessionTreeNode } from "../../shared/rpc-types";
+import type { ImageContent, RpcSessionTreeNode } from "../../shared/rpc-types";
+import type { ComposerStore } from "../stores/composer";
 import { useMessagesStore } from "../stores/messages";
-import { useSessionStore } from "../stores/session";
+import { type SessionStore, useSessionStore } from "../stores/session";
+import { deleteSessionRuntime, sessionRuntimeStore } from "../stores/session-runtime-context";
+import { clearPendingComposerFill, createTabRuntime, replaceTabRuntime } from "../stores/tab-runtime";
 import { useTabsStore } from "../stores/tabs";
 import {
 	abortActiveTurn,
+	editableMessageText,
 	editFromMessage,
 	forkSessionFromEntryInNewTab,
 	forkSessionFromMessageInNewTab,
+	resendEditedMessage,
 	restoreQueuedMessages,
 	splitReaction,
 } from "./messages";
@@ -62,6 +67,8 @@ function installWindow(messages: Array<{ text: string; mode: "steer" | "followUp
 
 afterEach(() => {
 	delete (globalThis as Record<string, unknown>).window;
+	clearPendingComposerFill("pane-tab");
+	deleteSessionRuntime("pane-tab");
 	useMessagesStore.getState().reset();
 	useSessionStore.getState().reset();
 	useTabsStore.getState().reset();
@@ -292,6 +299,130 @@ describe("editFromMessage", () => {
 				{ branch, getSessionTree: vi.fn() },
 			),
 		).rejects.toThrow("Agent is busy");
+	});
+
+	it("preserves the restored draft when TAB_STATUS replaces the tab runtime after branch (#103)", async () => {
+		installWindow([]);
+		createTabRuntime("pane-tab");
+		sessionRuntimeStore<SessionStore>("pane-tab", "session")!.setState({ sessionId: "session-before-branch" });
+		const branch = vi.fn(async (_entryId: string) => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "keep my prompt", cancelled: false },
+		}));
+
+		const result = await editFromMessage(
+			{ role: "user", content: "keep my prompt", timestamp: 1, entryId: "user-entry" },
+			{ branch, getSessionTree: vi.fn() },
+			"pane-tab",
+		);
+		expect(result).toBe("branched");
+		expect(sessionRuntimeStore<ComposerStore>("pane-tab", "composer")!.getState().draft).toBe("keep my prompt");
+
+		// Simulate late TAB_STATUS reporting the branched sessionId and rebuilding the runtime.
+		replaceTabRuntime("pane-tab");
+		expect(sessionRuntimeStore<ComposerStore>("pane-tab", "composer")!.getState().draft).toBe("keep my prompt");
+	});
+});
+
+describe("resendEditedMessage", () => {
+	it("extracts raw editable text without stripping indentation", () => {
+		expect(editableMessageText({ role: "user", content: "  line 1\n  line 2", timestamp: 1 })).toBe(
+			"  line 1\n  line 2",
+		);
+	});
+
+	it("branches and immediately sends the edited text with preserved images", async () => {
+		installWindow([]);
+		const image: ImageContent = { type: "image", data: "YWJj", mimeType: "image/png" };
+		const branch = vi.fn(async (_entryId: string, _interrupt?: boolean) => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "original", cancelled: false },
+		}));
+		const prompt = vi.fn(async (_message: string, _images?: ImageContent[]) => ({
+			type: "response" as const,
+			command: "prompt",
+			success: true as const,
+			data: {},
+		}));
+
+		const result = await resendEditedMessage(
+			{ role: "user", content: [{ type: "text", text: "original" }, image], timestamp: 1, entryId: "user-entry" },
+			"revised prompt",
+			[image],
+			{ branch, prompt, getSessionTree: vi.fn() },
+			"pane-tab",
+		);
+
+		expect(result).toBe("sent");
+		expect(branch).toHaveBeenCalledWith("user-entry", true);
+		expect(prompt).toHaveBeenCalledWith("revised prompt", [image]);
+		expect(branch.mock.invocationCallOrder[0]).toBeLessThan(prompt.mock.invocationCallOrder[0]);
+	});
+
+	it("stops without prompting when a hook cancels the branch", async () => {
+		installWindow([]);
+		const branch = vi.fn(async () => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "", cancelled: true },
+		}));
+		const prompt = vi.fn();
+
+		const result = await resendEditedMessage(
+			{ role: "user", content: "original", timestamp: 1, entryId: "user-entry" },
+			"revised",
+			[],
+			{ branch, prompt, getSessionTree: vi.fn() },
+			"pane-tab",
+		);
+
+		expect(result).toBe("cancelled");
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("preserves the edited prompt in the composer across runtime replacement when prompt fails", async () => {
+		const harness = installWindow([]);
+		createTabRuntime("pane-tab");
+		sessionRuntimeStore<SessionStore>("pane-tab", "session")!.setState({ sessionId: "session-before" });
+		const image: ImageContent = { type: "image", data: "YWJj", mimeType: "image/png" };
+		const branch = vi.fn(async () => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "original", cancelled: false },
+		}));
+		const prompt = vi.fn(async () => ({
+			type: "response" as const,
+			command: "prompt",
+			success: false as const,
+			error: "Sidecar rejected prompt",
+		}));
+
+		await expect(
+			resendEditedMessage(
+				{ role: "user", content: "original", timestamp: 1, entryId: "user-entry" },
+				"carefully edited prompt",
+				[image],
+				{ branch, prompt, getSessionTree: vi.fn() },
+				"pane-tab",
+			),
+		).rejects.toThrow("Sidecar rejected prompt");
+
+		expect(harness.fillDetail()).toEqual({
+			text: "carefully edited prompt",
+			images: [image],
+			replaceImages: true,
+			tabId: "pane-tab",
+		});
+		replaceTabRuntime("pane-tab");
+		const composer = sessionRuntimeStore<ComposerStore>("pane-tab", "composer")!.getState();
+		expect(composer.draft).toBe("carefully edited prompt");
+		expect(composer.images).toHaveLength(1);
 	});
 });
 

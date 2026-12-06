@@ -64,7 +64,7 @@ import {
 	useRuntimeTabId,
 } from "./session-runtime-context";
 import { SUBAGENT_SUBSCRIPTION_LEVEL } from "./subagents";
-import { ensureTabRuntime, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
+import { clearPendingComposerFill, ensureTabRuntime, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
 import { toast } from "./toast";
 import { useUiStore } from "./ui";
 
@@ -959,6 +959,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				};
 			});
 			closedTabIds.add(id);
+			clearPendingComposerFill(id);
 			releaseTabPastes(id);
 			useAtomRefsStore.getState().clearForTab(id);
 			deleteSessionRuntime(id);

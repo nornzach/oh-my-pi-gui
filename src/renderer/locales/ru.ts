@@ -4667,6 +4667,8 @@ export const ru: Record<string, string> = {
 	"advisor.status.no_model": "нет модели",
 	"chat.editFromHere": "Изменить и отправить заново отсюда",
 	"chat.editFromHereBusy": "Останови текущий ответ, чтобы изменить отсюда",
+	"chat.editMessageLabel": "Редактировать сообщение",
+	"chat.editSend": "Отправить",
 
 	// Overview drawer tab
 	"overview.context.title": "Контекст",

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
+import type { ImageContent, RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
 import { dropUnreferencedPastes, expandPasteMarkers } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
 import { type ComposerStore, createComposerStore } from "./composer";
@@ -184,13 +184,57 @@ export function useTabRuntime(tabId: string | null): SessionRuntime | null {
 	return tabId ? ensureTabRuntime(tabId) : null;
 }
 
-/** Replace stale session state, retaining unsent input only across a process restart. */
+export interface PendingComposerFill {
+	text: string;
+	images?: ImageContent[];
+	/** Apply only when the replaced runtime still belonged to this pre-branch session. */
+	fromSessionId?: string | null;
+}
+
+const pendingComposerFills = new Map<string, PendingComposerFill>();
+
+/**
+ * Keep a restored draft alive across an in-place session replacement (such as
+ * `branch`, whose `session_info_update` → `TAB_STATUS` can arrive right after
+ * the RPC reply and rebuild the tab runtime with a fresh empty composer).
+ */
+export function preserveComposerDraftAcrossSessionChange(tabId: string, fill: PendingComposerFill): void {
+	pendingComposerFills.set(tabId, fill);
+}
+
+/** Discard any stashed branch draft for a closed or manually reset tab. */
+export function clearPendingComposerFill(tabId: string): void {
+	pendingComposerFills.delete(tabId);
+}
+
+/** Replace stale session state, retaining unsent input across restarts and staged branch restores. */
 export function replaceTabRuntime(tabId: string): SessionRuntime {
 	const recovering = sessionRuntime(tabId)?.recovering;
+	const previousSessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null;
 	const composer = recovering ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null;
+	const pendingFill = pendingComposerFills.get(tabId);
+	if (pendingFill) pendingComposerFills.delete(tabId);
 	if (!recovering) releaseTabPastes(tabId);
 	deleteSessionRuntime(tabId);
-	const runtime = createTabRuntime(tabId, composer ?? undefined);
+	const nextComposer = composer ?? createComposerStore();
+	if (
+		!composer &&
+		pendingFill &&
+		(pendingFill.fromSessionId === undefined || pendingFill.fromSessionId === previousSessionId)
+	) {
+		nextComposer.setState({
+			draft: pendingFill.text,
+			...(pendingFill.images && pendingFill.images.length > 0
+				? {
+						images: pendingFill.images.map(content => ({
+							content,
+							preview: `data:${content.mimeType};base64,${content.data}`,
+						})),
+					}
+				: {}),
+		});
+	}
+	const runtime = createTabRuntime(tabId, nextComposer);
 	runtime.recovering = recovering;
 	return runtime;
 }

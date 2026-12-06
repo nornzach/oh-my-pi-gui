@@ -4832,6 +4832,8 @@ export const en: Record<string, string> = {
 	"advisor.status.no_model": "no model",
 	"chat.editFromHere": "Edit and resend from here",
 	"chat.editFromHereBusy": "Stop the current response to edit from here",
+	"chat.editMessageLabel": "Edit message",
+	"chat.editSend": "Send",
 
 	// Overview drawer tab
 	"overview.context.title": "Context",

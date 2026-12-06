@@ -16,13 +16,13 @@ import {
 	Terminal,
 	Trash2,
 } from "lucide-react";
-import type { MouseEvent, ReactNode } from "react";
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AgentMessage, ImageContent, MessageContent, ToolCallContent } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
 import { DiffView, parseDiff } from "../../lib/diff";
-import { describeProviderError, isCyberPolicyError } from "../../lib/errors";
+import { describeError, describeProviderError, isCyberPolicyError } from "../../lib/errors";
 import {
 	basename,
 	copyText,
@@ -35,8 +35,15 @@ import {
 	resultText,
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
+import { onEscape } from "../../lib/keymap";
 import { MarkdownRenderer } from "../../lib/markdown";
-import { editFromMessage, forkSessionFromMessageInNewTab, isRenderableMessageText } from "../../lib/messages";
+import {
+	editableMessageText,
+	forkSessionFromMessageInNewTab,
+	isRenderableMessageText,
+	resendEditedMessage,
+} from "../../lib/messages";
 import { extractModelMentions, type ModelMentionChip } from "../../lib/model-mentions";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -47,6 +54,7 @@ import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { toolEntryKey, useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
+import { Button } from "../common/Button";
 import { Collapse, CollapseButton } from "../common/Collapse";
 import { CopyButton } from "../common/CopyButton";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
@@ -625,6 +633,103 @@ function ClampedAssignment({ children }: { children: ReactNode }) {
 	);
 }
 
+interface UserMessageEditorProps {
+	initialText: string;
+	hasImages: boolean;
+	submitting: boolean;
+	disabled: boolean;
+	onCancel: () => void;
+	onSubmit: (draft: string) => void;
+}
+
+function resizeEditTextarea(el: HTMLTextAreaElement | null): void {
+	if (!el || !Number.isFinite(el.scrollHeight) || el.scrollHeight <= 0) return;
+	el.style.height = "auto";
+	el.style.height = `${Math.min(el.scrollHeight, 320)}px`;
+}
+
+/** Inline editor shown inside a user chat bubble; forks and resends only on Send (#103). */
+function UserMessageEditor({
+	initialText,
+	hasImages,
+	submitting,
+	disabled,
+	onCancel,
+	onSubmit,
+}: UserMessageEditorProps) {
+	const t = useT();
+	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
+	const [draft, setDraft] = useState(initialText);
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+	useEffect(() => {
+		const el = textareaRef.current;
+		if (!el) return;
+		el.focus?.();
+		el.setSelectionRange?.(el.value.length, el.value.length);
+	}, []);
+
+	useLayoutEffect(() => {
+		resizeEditTextarea(textareaRef.current);
+	}, []);
+
+	const canSend = !submitting && !disabled && (draft.trim().length > 0 || hasImages);
+	const sendKey = shiftEnterToSend ? "Shift+Enter" : "Enter";
+
+	const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+		if (
+			onEscape(event, () => {
+				if (!submitting) onCancel();
+			})
+		) {
+			event.stopPropagation();
+			return;
+		}
+		if (isImeKeyEvent(event)) return;
+		if (event.key === "Enter") {
+			const shouldSend =
+				!event.altKey && (event.metaKey || event.ctrlKey || (shiftEnterToSend ? event.shiftKey : !event.shiftKey));
+			if (shouldSend) {
+				event.preventDefault();
+				if (canSend) onSubmit(draft);
+			}
+		}
+	};
+
+	return (
+		<div className="flex flex-col gap-2">
+			<textarea
+				ref={textareaRef}
+				aria-label={t("chat.editMessageLabel")}
+				className="w-full resize-none overflow-y-auto rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-2 text-omp-xl leading-[1.6] text-[var(--omp-text)] outline-none focus:ring-1 focus:ring-[var(--omp-accent)]"
+				disabled={submitting}
+				onChange={event => {
+					setDraft(event.target.value);
+					resizeEditTextarea(event.currentTarget);
+				}}
+				onKeyDown={handleKeyDown}
+				rows={2}
+				value={draft}
+			/>
+			<div className="flex items-center justify-end gap-1.5">
+				<Button disabled={submitting} onClick={onCancel} size="sm" variant="ghost">
+					{t("common.cancel")}
+				</Button>
+				<Button
+					disabled={!canSend}
+					loading={submitting}
+					onClick={() => onSubmit(draft)}
+					size="sm"
+					title={t("input.send", { sendKey })}
+					variant="primary"
+				>
+					{t("chat.editSend")}
+				</Button>
+			</div>
+		</div>
+	);
+}
+
 /**
  * One finalized message. User messages sit right-aligned; assistant messages
  * render text, thinking, images, and tool cards. Standalone toolResult messages
@@ -644,9 +749,18 @@ export const MessageBubble = memo(function MessageBubble({
 	const tabId = useRuntimeTabId();
 	const [copied, setCopied] = useState(false);
 	const [branching, setBranching] = useState(false);
+	const [editing, setEditing] = useState(false);
 	const switchPending = useSessionStore(state => state.switchPending !== null);
 	// A subagent page: copy stays, edit and branch would act on the main session.
 	const readOnly = useReadOnlyTranscript();
+	const messageKey = `${message.entryId ?? ""}:${message.timestamp ?? ""}`;
+	const prevMessageKeyRef = useRef(messageKey);
+	useEffect(() => {
+		if (prevMessageKeyRef.current !== messageKey) {
+			prevMessageKeyRef.current = messageKey;
+			setEditing(false);
+		}
+	}, [messageKey]);
 	if (message.role === "bashExecution" || message.role === "pythonExecution") {
 		return <ExecutionBubble message={message} />;
 	}
@@ -727,14 +841,28 @@ export const MessageBubble = memo(function MessageBubble({
 		}
 	};
 
-	const handleEdit = async () => {
+	const handleEdit = () => {
+		if (branching || switchPending) return;
+		setEditing(true);
+	};
+
+	const handleCancelEdit = () => {
+		if (branching) return;
+		setEditing(false);
+	};
+
+	const handleSubmitEdit = async (draft: string, images: ImageContent[]) => {
 		if (branching || switchPending) return;
 		setBranching(true);
 		try {
-			const result = await editFromMessage(message, rpc, tabId);
-			if (result === "cancelled") toast({ variant: "info", message: t("branchPicker.cancelled") });
+			const result = await resendEditedMessage(message, draft, images, rpc, tabId);
+			if (result === "cancelled") {
+				toast({ variant: "info", message: t("branchPicker.cancelled") });
+				return;
+			}
+			setEditing(false);
 		} catch (cause) {
-			toast({ variant: "error", title: t("branchPicker.failed"), message: String(cause) });
+			toast({ variant: "error", title: t("branchPicker.failed"), message: describeError(cause) });
 		} finally {
 			setBranching(false);
 		}
@@ -761,6 +889,7 @@ export const MessageBubble = memo(function MessageBubble({
 					</div>
 				)}
 				<div
+					data-editing={editing ? "true" : undefined}
 					className="omp-transcript-content omp-user-bubble relative rounded-xl border border-[var(--omp-user-msg-border)] bg-[var(--omp-user-msg-bg)] px-3.5 py-3"
 					style={{ boxShadow: "var(--omp-shadow-sm)" }}
 				>
@@ -782,7 +911,7 @@ export const MessageBubble = memo(function MessageBubble({
 									{t("chat.steering")}
 								</div>
 							)}
-							{userMentions.chips.length > 0 && (
+							{!editing && userMentions.chips.length > 0 && (
 								<div className="mb-1.5 flex flex-wrap items-center gap-1.5">
 									{userMentions.chips.map((chip, chipIndex) => (
 										<span
@@ -798,61 +927,75 @@ export const MessageBubble = memo(function MessageBubble({
 									))}
 								</div>
 							)}
-							{(userMentions.files.length > 0 || userImages.length > 0) && (
+							{((!editing && userMentions.files.length > 0) || userImages.length > 0) && (
 								<div className="mb-1.5 flex flex-wrap items-start gap-2" data-message-attachments>
-									{userMentions.files.map(path => (
-										<FileAttachmentCard key={path} path={path} />
-									))}
+									{!editing && userMentions.files.map(path => <FileAttachmentCard key={path} path={path} />)}
 									{userImages.map((image, index) => (
 										<InlineImage key={index} image={image} />
 									))}
 								</div>
 							)}
-							{readOnly ? <ClampedAssignment>{userBlocks}</ClampedAssignment> : userBlocks}
+							{editing ? (
+								<UserMessageEditor
+									key={messageKey}
+									disabled={switchPending}
+									hasImages={userImages.length > 0}
+									initialText={editableMessageText(message)}
+									onCancel={handleCancelEdit}
+									onSubmit={draft => void handleSubmitEdit(draft, userImages)}
+									submitting={branching}
+								/>
+							) : readOnly ? (
+								<ClampedAssignment>{userBlocks}</ClampedAssignment>
+							) : (
+								userBlocks
+							)}
 						</div>
 					</div>
 				</div>
-				<div className="mt-1 flex items-center justify-end gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)]">
-					{timestamp && (
-						<span title={exactTimestamp} className="me-1 font-mono text-omp-xxs text-[var(--omp-dim)]">
-							{timestamp}
-						</span>
-					)}
-					<div className="omp-user-bubble-actions flex items-center gap-0.5">
-						<button
-							type="button"
-							onClick={handleCopy}
-							title={t("chat.copyMessage")}
-							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
-						>
-							{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
-						</button>
-						{!isSteering && !readOnly && (
+				{!editing && (
+					<div className="mt-1 flex items-center justify-end gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)]">
+						{timestamp && (
+							<span title={exactTimestamp} className="me-1 font-mono text-omp-xxs text-[var(--omp-dim)]">
+								{timestamp}
+							</span>
+						)}
+						<div className="omp-user-bubble-actions flex items-center gap-0.5">
 							<button
 								type="button"
-								onClick={() => void handleEdit()}
-								disabled={branching || switchPending}
-								aria-label={t("chat.editFromHere")}
-								title={t("chat.editFromHere")}
-								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
+								onClick={handleCopy}
+								title={t("chat.copyMessage")}
+								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 							>
-								<Pencil size={13} />
+								{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
 							</button>
-						)}
-						{!readOnly && (
-							<button
-								type="button"
-								onClick={() => void handleBranch()}
-								disabled={branching || switchPending}
-								aria-label={t("chat.branchFromHere")}
-								title={t("chat.branchFromHere")}
-								className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
-							>
-								<GitBranch size={13} />
-							</button>
-						)}
+							{!isSteering && !readOnly && (
+								<button
+									type="button"
+									onClick={handleEdit}
+									disabled={branching || switchPending}
+									aria-label={t("chat.editFromHere")}
+									title={t("chat.editFromHere")}
+									className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
+								>
+									<Pencil size={13} />
+								</button>
+							)}
+							{!readOnly && (
+								<button
+									type="button"
+									onClick={() => void handleBranch()}
+									disabled={branching || switchPending}
+									aria-label={t("chat.branchFromHere")}
+									title={t("chat.branchFromHere")}
+									className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-wait disabled:opacity-50"
+								>
+									<GitBranch size={13} />
+								</button>
+							)}
+						</div>
 					</div>
-				</div>
+				)}
 			</div>
 		);
 	}
