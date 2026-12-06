@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-07
+
+### Added
+
+- **Single-JSON Settings Export & Cross-Platform Import (#104)**:
+  - Added **Settings Backup & Transfer** under `Settings → General` with Export / Import modals and 4-locale coverage (`en`, `zh`, `ru`, `th`).
+  - Exports GUI preferences, keyboard shortcuts, custom GUI themes, Core global `config.yml` overrides, credentials & custom providers (unsealed `agent.db` credentials, `models.yml`, secret Core settings — default-checked with a plaintext-credentials warning and `0o600` atomic file permissions), and local environment config (`mcp.json`, `ssh.json`, workspaces, launch profiles, trusted plugin catalogs, macOS `configEditor`).
+  - Import preview detects cross-platform transfers (e.g., macOS ↔ Windows ↔ Linux), automatically converts home-relative paths and `⌘` ↔ `Ctrl` shortcuts where possible, validates numeric/schema bounds and shortcut conflicts, skips unsupported or missing entries, and presents a detailed summary modal of imported, converted, skipped (with exact reasons), and warning items.
+- **Inline Chat Message Editing (#103)**:
+  - Clicking **Edit** on a user message bubble now opens an inline editor with **Cancel** (`Esc`) and **Send** (`Enter` / `Shift+Enter`, ignoring `Alt+Enter`) buttons instead of immediately forking or moving text to the bottom composer.
+  - Branching/forking happens only when you submit the edited message, preserving attached images and keeping edits intact if branching fails.
+- **Sidebar Session Model Badge Toggle (#102)**:
+  - Added a **Show model badge on sessions** toggle under `Settings → General` (enabled by default), allowing users to hide model badges in the sidebar session list for extra title space while restoring fork-trigger badges when hidden.
+
+### Fixed
+
+- **Sequential Task Steps Subagent Naming (#105)**: Stopped subagent sidebar rows, graph cards, and headers from displaying bare sequential-step scaffolding (`Step 1`, `Step 1 of N`, or `Complete assignment thoroughly:`), falling back to actual task content or the assigned subagent handle.
+- **Branch Draft Preservation (#103)**: Fixed a race where an in-place `replaceTabRuntime()` triggered by `branch` cleared the restored draft/images in the composer, and prevented duplicate image insertion on prompt-failure fallback.
+
 ## [1.4.0] - 2026-12-06
 
 ### Added
