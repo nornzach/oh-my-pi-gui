@@ -2504,6 +2504,9 @@ export const en: Record<string, string> = {
 	"settings.gui.sidebarQuotas": "Quotas in the sidebar",
 	"settings.gui.sidebarQuotasDesc":
 		"Show how much of each provider's quota is used, above Settings: a ring per time window. Appears once a signed-in provider reports quotas.",
+	"settings.gui.sidebarSessionModel": "Model name in the session list",
+	"settings.gui.sidebarSessionModelDesc":
+		"Show the last used model badge beside each session title in the sidebar. Turn off to give session titles more room.",
 	"settings.gui.transcriptDetail": "Conversation detail",
 	"settings.gui.transcript.compact": "Compact (recommended)",
 	"settings.gui.transcript.compactDesc":

@@ -232,6 +232,8 @@ interface UiStore {
 	autoCollapseProcess: boolean;
 	/** Provider quotas above the sidebar footer (Settings → GUI, default off). */
 	sidebarQuotas: boolean;
+	/** Model badge beside each session title in the sidebar (Settings → GUI, default on). */
+	sidebarSessionModel: boolean;
 	/** Ask before deleting a single session from the sidebar or with `/delete` (`/drop`). */
 	confirmSessionDelete: boolean;
 	/** Transcript density: compact folds reasoning/tools; full shows every step. */
@@ -387,6 +389,7 @@ interface UiStore {
 	setThinkingExpanded: (enabled: boolean) => void;
 	setAutoCollapseProcess: (enabled: boolean) => void;
 	setSidebarQuotas: (enabled: boolean) => void;
+	setSidebarSessionModel: (enabled: boolean) => void;
 	setTranscriptDetail: (detail: TranscriptDetail) => void;
 	setChatWidth: (width: ChatWidth) => void;
 	setTabWidth: (width: TabWidth) => void;
@@ -454,6 +457,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	thinkingExpanded: false,
 	autoCollapseProcess: false,
 	sidebarQuotas: false,
+	sidebarSessionModel: true,
 	confirmSessionDelete: true,
 	transcriptDetail: "compact",
 	chatWidth: readPrepaintChatWidth(),
@@ -758,6 +762,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setThinkingExpanded: enabled => set({ thinkingExpanded: enabled }),
 	setAutoCollapseProcess: enabled => set({ autoCollapseProcess: enabled }),
 	setSidebarQuotas: enabled => set({ sidebarQuotas: enabled }),
+	setSidebarSessionModel: enabled => set({ sidebarSessionModel: enabled }),
 	setTranscriptDetail: detail => set({ transcriptDetail: detail }),
 	setChatWidth: width => set({ chatWidth: width }),
 	setTabWidth: width => set({ tabWidth: width }),

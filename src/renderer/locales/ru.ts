@@ -2452,6 +2452,9 @@ export const ru: Record<string, string> = {
 	"settings.gui.sidebarQuotas": "Квоты в боковой панели",
 	"settings.gui.sidebarQuotasDesc":
 		"Показывать над «Настройками», сколько квоты каждого провайдера использовано: по кольцу на каждое окно времени. Появляется, когда провайдер, в который выполнен вход, сообщает квоты.",
+	"settings.gui.sidebarSessionModel": "Название модели в списке сеансов",
+	"settings.gui.sidebarSessionModelDesc":
+		"Показывать значок последней модели рядом с названием каждого сеанса в боковой панели. Отключите, чтобы оставить больше места для названий.",
 	"settings.gui.transcriptDetail": "Подробность переписки",
 	"settings.gui.transcript.compact": "Компактно (рекомендуется)",
 	"settings.gui.transcript.compactDesc":

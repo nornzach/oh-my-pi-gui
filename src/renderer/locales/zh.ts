@@ -2438,6 +2438,9 @@ export const zh: Record<string, string> = {
 	"settings.gui.sidebarQuotas": "侧边栏显示配额",
 	"settings.gui.sidebarQuotasDesc":
 		"在“设置”上方显示各提供商的配额用量，每个时间窗口一个圆环。已登录的提供商报告配额后才会出现。",
+	"settings.gui.sidebarSessionModel": "会话列表显示模型名称",
+	"settings.gui.sidebarSessionModelDesc":
+		"在侧边栏每条会话名称右侧显示最近使用的模型标签。关闭后可为会话名称留出更多空间。",
 	"settings.gui.transcriptDetail": "会话过程显示",
 	"settings.gui.transcript.compact": "精简（推荐）",
 	"settings.gui.transcript.compactDesc": "仅展示正文和结果摘要；思考与工具步骤合并为一个可展开的“过程”框。",

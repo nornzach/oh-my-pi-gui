@@ -376,6 +376,7 @@ export function SettingsWindow() {
 	const thinkingExpanded = useUiStore(state => state.thinkingExpanded);
 	const autoCollapseProcess = useUiStore(state => state.autoCollapseProcess);
 	const sidebarQuotas = useUiStore(state => state.sidebarQuotas);
+	const sidebarSessionModel = useUiStore(state => state.sidebarSessionModel);
 	const confirmSessionDelete = useUiStore(state => state.confirmSessionDelete);
 	const transcriptDetail = useUiStore(state => state.transcriptDetail);
 	const chatWidth = useUiStore(state => state.chatWidth);
@@ -654,6 +655,9 @@ export function SettingsWindow() {
 	};
 	const applySidebarQuotas = (next: boolean) => {
 		return saveGuiPreference("sidebarQuotas", next, () => useUiStore.getState().setSidebarQuotas(next));
+	};
+	const applySidebarSessionModel = (next: boolean) => {
+		return saveGuiPreference("sidebarSessionModel", next, () => useUiStore.getState().setSidebarSessionModel(next));
 	};
 	const applyTranscriptDetail = (next: typeof transcriptDetail) => {
 		void saveGuiPreference("transcriptDetail", next, () => setTranscriptDetail(next));
@@ -1739,6 +1743,15 @@ export function SettingsWindow() {
 																	description={t("settings.gui.sidebarQuotasDesc")}
 																	label={t("settings.gui.sidebarQuotas")}
 																	onChange={applySidebarQuotas}
+																/>
+															</div>
+															<div id="setting-gui-sidebarSessionModel" className="scroll-mt-4">
+																<Toggle
+																	className="omp-settings-row"
+																	checked={sidebarSessionModel}
+																	description={t("settings.gui.sidebarSessionModelDesc")}
+																	label={t("settings.gui.sidebarSessionModel")}
+																	onChange={applySidebarSessionModel}
 																/>
 															</div>
 														</div>

@@ -203,6 +203,7 @@ export function Sidebar() {
 	const [addToFolders, setAddToFolders] = useState<FolderPicker | null>(null);
 	const keymapOverrides = useEffectiveKeymapOverrides();
 	const workspacePage = useUiStore(activeWorkspacePage);
+	const sidebarSessionModel = useUiStore(s => s.sidebarSessionModel);
 	// The chords bound to each action, as the user configured them (none when turned off).
 	const actionChords = useMemo(() => {
 		const chords = new Map<string, string[]>();
@@ -1141,16 +1142,20 @@ export function Sidebar() {
 						title={title}
 					/>
 				)}
-				{!renaming && spec.depth > 0 && !session.subagent && session.forkTrigger && !session.model && (
-					<span
-						data-fork-trigger={session.forkTrigger}
-						title={t(`sessionFork.trigger.${session.forkTrigger}`)}
-						className="ml-1 max-w-[60px] shrink-0 truncate rounded border border-(--omp-border-muted) px-1 py-0.25 text-omp-xxs font-medium leading-tight text-(--omp-dim)"
-					>
-						{t(`sessionFork.trigger.${session.forkTrigger}`)}
-					</span>
-				)}
-				{!renaming && session.model && (
+				{!renaming &&
+					spec.depth > 0 &&
+					!session.subagent &&
+					session.forkTrigger &&
+					!(sidebarSessionModel && session.model) && (
+						<span
+							data-fork-trigger={session.forkTrigger}
+							title={t(`sessionFork.trigger.${session.forkTrigger}`)}
+							className="ml-1 max-w-[60px] shrink-0 truncate rounded border border-(--omp-border-muted) px-1 py-0.25 text-omp-xxs font-medium leading-tight text-(--omp-dim)"
+						>
+							{t(`sessionFork.trigger.${session.forkTrigger}`)}
+						</span>
+					)}
+				{!renaming && sidebarSessionModel && session.model && (
 					<span
 						className="omp-session-model-badge ml-1.5 max-w-[84px] shrink-0"
 						title={t("sidebar.lastModel", { model: session.model })}

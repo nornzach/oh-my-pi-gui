@@ -216,6 +216,7 @@ afterEach(async () => {
 		usageOpen: false,
 		providersOpen: false,
 		statsDashboardOpen: false,
+		sidebarSessionModel: true,
 	});
 });
 
@@ -1484,5 +1485,34 @@ describe("Sidebar session hierarchy", () => {
 		]);
 		expect(rows[0]?.getAttribute("aria-expanded")).toBe("true");
 		expect(rows[1]?.getAttribute("data-active")).toBe("true");
+	});
+
+	it("shows model badges by default and hides them when sidebarSessionModel is turned off (#102)", async () => {
+		const parent = session("/work/alpha/parent.jsonl", "/work/alpha", {
+			id: "parent-id",
+			title: "Main session",
+			model: "anthropic/claude-sonnet-4",
+		});
+		const child = session("/work/alpha/fork.jsonl", "/work/alpha", {
+			id: "fork-id",
+			title: "Forked session",
+			parentSessionPath: "/work/alpha/parent.jsonl",
+			forkTrigger: "fork",
+			model: "anthropic/claude-sonnet-4",
+		});
+		installMockOmp([parent, child]);
+		seedStores();
+		useSessionStore.setState({ sessionId: "fork-id" });
+		await mount(<Sidebar />);
+
+		expect(document.querySelectorAll(".omp-session-model-badge").length).toBe(2);
+		expect(document.querySelector('[data-fork-trigger="fork"]')).toBeNull();
+
+		await act(async () => {
+			useUiStore.getState().setSidebarSessionModel(false);
+		});
+
+		expect(document.querySelectorAll(".omp-session-model-badge").length).toBe(0);
+		expect(document.querySelector('[data-fork-trigger="fork"]')).not.toBeNull();
 	});
 });

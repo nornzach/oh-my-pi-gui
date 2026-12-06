@@ -2446,6 +2446,8 @@ export const th: Record<string, string> = {
 	"settings.gui.sidebarQuotas": "โควตาในแถบด้านข้าง",
 	"settings.gui.sidebarQuotasDesc":
 		"แสดงว่าโควตาของผู้ให้บริการแต่ละรายถูกใช้ไปเท่าไร เหนือหน้าการตั้งค่า: วงแหวนหนึ่งวงต่อช่วงเวลา จะปรากฏเมื่อผู้ให้บริการที่ล็อกอินอยู่รายงานค่าโควตา",
+	"settings.gui.sidebarSessionModel": "แสดงชื่อโมเดลในรายการเซสชัน",
+	"settings.gui.sidebarSessionModelDesc": "แสดงป้ายโมเดลที่ใช้ล่าสุดข้างชื่อเซสชันในแถบด้านข้าง ปิดเพื่อเพิ่มพื้นที่ให้ชื่อเซสชัน",
 	"settings.gui.transcriptDetail": "รายละเอียดบทสนทนา",
 	"settings.gui.transcript.compact": "กระชับ (แนะนำ)",
 	"settings.gui.transcript.compactDesc":

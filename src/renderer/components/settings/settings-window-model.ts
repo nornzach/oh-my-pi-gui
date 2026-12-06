@@ -212,6 +212,11 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "sidebarQuotas quota usage limit sidebar 配额 用量 侧边栏 квоты",
 	},
 	{
+		id: "sidebarSessionModel",
+		labelKey: "settings.gui.sidebarSessionModel",
+		aliases: "sidebarSessionModel sidebar session model badge name 侧边栏 会话列表 模型名称 模型 标签 модель โมเดล",
+	},
+	{
 		id: "confirmSessionDelete",
 		labelKey: "settings.gui.confirmSessionDelete",
 		aliases: "confirmSessionDelete delete drop confirm session 删除 确认 会话 удалить подтверждение ลบ",

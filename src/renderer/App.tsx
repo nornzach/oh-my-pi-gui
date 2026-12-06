@@ -301,6 +301,7 @@ export function App() {
 				"thinkingExpanded",
 				"autoCollapseProcess",
 				"sidebarQuotas",
+				"sidebarSessionModel",
 				"confirmSessionDelete",
 				"transcriptDetail",
 				"chatWidth",
@@ -377,6 +378,9 @@ export function App() {
 				}
 				if (typeof prefs.sidebarQuotas === "boolean" && !changedPreferences.has("sidebarQuotas")) {
 					useUiStore.setState({ sidebarQuotas: prefs.sidebarQuotas });
+				}
+				if (typeof prefs.sidebarSessionModel === "boolean" && !changedPreferences.has("sidebarSessionModel")) {
+					useUiStore.setState({ sidebarSessionModel: prefs.sidebarSessionModel });
 				}
 				if (
 					(prefs.transcriptDetail === "compact" || prefs.transcriptDetail === "full") &&
