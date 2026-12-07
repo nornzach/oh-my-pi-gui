@@ -1,6 +1,7 @@
 import { app } from "electron";
 import Store from "electron-store";
 import { isLanguage, type Language, languageFromLocale } from "../shared/languages";
+import { KO_MAIN_TEXT } from "./native-ko";
 import { RU_MAIN_TEXT } from "./native-ru";
 import { TH_MAIN_TEXT } from "./native-th";
 
@@ -109,7 +110,7 @@ export type MainTextKey =
 	| "updates.openInstallerFailed"
 	| "updates.unsupportedArchitecture";
 
-const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ru" | "th">, string>> = {
+const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ko" | "ru" | "th">, string>> = {
 	"browser.back": { en: "Back", zh: "后退" },
 	"browser.copyImage": { en: "Copy Image", zh: "复制图片" },
 	"browser.copyImageAddress": { en: "Copy Image Address", zh: "复制图片地址" },
@@ -269,9 +270,11 @@ export function getMainLanguage(): MainLanguage {
 	return languageFromLocale(app.getLocale());
 }
 
-/** ru/th live in native-*.ts tables; en/zh are columns of TEXT. */
+/** ko/ru/th live in native-*.ts tables; en/zh are columns of TEXT. */
 function textFor(language: MainLanguage, key: MainTextKey): string {
 	switch (language) {
+		case "ko":
+			return KO_MAIN_TEXT[key];
 		case "ru":
 			return RU_MAIN_TEXT[key];
 		case "th":

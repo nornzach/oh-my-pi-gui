@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { isLanguage, type Language, languageDetails, languageFromLocale } from "../../shared/languages";
 import { en } from "../locales/en";
+import { ko } from "../locales/ko";
 import { ru } from "../locales/ru";
 import { th } from "../locales/th";
 import { zh } from "../locales/zh";
@@ -8,7 +9,7 @@ import { zh } from "../locales/zh";
 export type Locale = Record<string, string>;
 export type Lang = Language;
 
-const LOCALES: Record<Lang, Locale> = { en, ru, th, zh };
+const LOCALES: Record<Lang, Locale> = { en, ko, ru, th, zh };
 const LANG_KEY = "omp.lang";
 
 export function localizedLabels(key: string): string[] {

@@ -23,3 +23,18 @@ describe("Russian language preference", () => {
 		expect(text.match(/\$&/g)).toHaveLength(2);
 	});
 });
+
+describe("Korean language preference", () => {
+	it("detects Korean from the system unless a language was explicitly saved", () => {
+		vi.stubGlobal("navigator", { language: "ko-KR" });
+		vi.stubGlobal("localStorage", { getItem: () => null });
+		expect(getCurrentLanguage()).toBe("ko");
+		vi.stubGlobal("localStorage", { getItem: () => "en" });
+		expect(getCurrentLanguage()).toBe("en");
+	});
+	it("uses Korean when explicitly selected on an English system", () => {
+		vi.stubGlobal("localStorage", { getItem: () => "ko" });
+		expect(getCurrentLanguage()).toBe("ko");
+		expect(translate("common.save")).toBe("저장");
+	});
+});

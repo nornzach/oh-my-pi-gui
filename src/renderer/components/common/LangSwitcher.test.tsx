@@ -122,7 +122,7 @@ describe("LangSwitcher", () => {
 		});
 		await flush();
 		const choices = [...document.querySelectorAll('[role="menuitem"]')];
-		expect(choices.map(choice => choice.textContent)).toEqual(["English✓", "Русский", "中文", "ไทย"]);
+		expect(choices.map(choice => choice.textContent)).toEqual(["English✓", "Русский", "中文", "ไทย", "한국어"]);
 		await act(async () => {
 			choices[1].dispatchEvent(new Event("click", { bubbles: true }));
 		});
@@ -144,6 +144,7 @@ describe("LangSwitcher", () => {
 		["zh", "中文"],
 		["ru", "Русский"],
 		["th", "ไทย"],
+		["ko", "한국어"],
 	])("rehydrates the persisted language %s", async (language, label) => {
 		// I18nProvider reads the LANG_KEY at mount; install a stub store first.
 		const store: Record<string, string> = { "omp.lang": language };

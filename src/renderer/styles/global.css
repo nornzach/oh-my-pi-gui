@@ -38,6 +38,11 @@
 	--radius-3xl: 1.625rem;
 }
 
+:root[lang="ko"] {
+	--font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+	--font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+}
+
 /* Shared semantic aliases follow every named theme and system mode. Keeping
    literal colors here would leak the default palette into custom transcripts. */
 :root {
