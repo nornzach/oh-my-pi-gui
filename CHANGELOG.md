@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-08
+
+### Added
+
+- **Korean Interface Localization ([#107](https://github.com/nornzach/oh-my-pi-gui/pull/107), thanks [@Miibaru](https://github.com/Miibaru))**:
+  - Added full Korean (`ko`) desktop UI localization, Core settings schema translations, native menu labels, Korean CJK font fallback (`Apple SD Gothic Neo`, `Malgun Gothic`), and dynamic language validation in settings transfer.
+- **Core v19.4.9 Upgrade & Upstream Feature Compatibility**:
+  - Bundled OMP Core 19.4.9 (`151816b9ffce30ee9f34c10abd5dcb5b52ae10a4`) with 5-locale (`en`, `zh`, `ru`, `th`, `ko`) coverage across all 695 bundled settings and options.
+  - Wired `input.continueShortcuts` and the RPC `resume` command in the composer so configured continue shortcuts (default `.` / `c`) resume the agent without sending a literal message when submitted alone without attachments.
+  - Added `extension` async job labels and live `completionPercent` progress indicators in `/jobs`.
+  - Handled `Usage.tokensMissing` in per-turn usage rows and surfaced `SessionStats.tokensMissingCalls` in `Session Info`.
+- **Deep Link Message Anchors ([#106](https://github.com/nornzach/oh-my-pi-gui/issues/106))**:
+  - Supported `omp://session/<id>?message=<entry-id>` deep links across cold launches, active windows, and cross-window session owner handoffs to scroll to and highlight the target transcript entry without changing chat mode.
+
+### Fixed
+
+- **Subagent Naming & `Untitled` Sidebar Rows ([#105](https://github.com/nornzach/oh-my-pi-gui/issues/105))**:
+  - Extended subagent transcript head scanning up to 1 MB when large `session_init` prompts exceed 32 KB, added `session_init` task and `title_change` fallbacks, and displayed distinct short subagent handles ahead of verbose summaries consistently for both live and on-disk rows.
+- **Sidebar Hover Signal-Dot Alignment**:
+  - Moved `.omp-signal-light` into `@layer components` and vertically centered session row icons so Tailwind `group-hover:hidden` hides the pulsing running dot cleanly instead of overlapping the expand chevron.
+- **Windows Native Build Parity & Sidecar Crash Visibility ([#108](https://github.com/nornzach/oh-my-pi-gui/issues/108))**:
+  - Switched Windows release CI to cross-build `pi_natives.win32-x64.node` via the canonical Bazel `win32-x64` pipeline on Ubuntu 22.04 instead of a separate Windows Cargo `ci` build.
+  - Surfaced a 10-second warning toast with the exit reason and `~/.omp/logs/` path whenever the bundled sidecar recovers from an unexpected crash.
+
 ## [1.4.1] - 2026-12-07
 
 ### Added

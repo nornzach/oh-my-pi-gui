@@ -26,9 +26,9 @@ Keep the conversation, code changes, and agent activity in one place. Review a d
 
 Built on [omp](https://github.com/can1357/oh-my-pi), this Electron desktop app bundles its own agent: **users of the DMG, NSIS, and portable packages do not need to install omp, Bun, or Node separately.** It complements the TUI and shares the usual `~/.omp` configuration and sessions.
 
-[Features](#en-features) · [What's new in 1.4.1](#en-recent) · [Gallery](#en-gallery) · [Install](#en-install) · [Shortcuts](#en-shortcuts) · [Themes](#en-themes) · [Development](#en-development) · [Help](#en-help) · [Releasing](#en-release)
+[Features](#en-features) · [What's new in 1.4.2](#en-recent) · [Gallery](#en-gallery) · [Install](#en-install) · [Shortcuts](#en-shortcuts) · [Themes](#en-themes) · [Development](#en-development) · [Help](#en-help) · [Releasing](#en-release)
 
-> **v1.4.1** bundles OMP Core 19.4.4. The gallery screenshots are from v1.1.0. [Core source](https://github.com/nornzach/oh-my-pi/commit/731cbae481f220f2e768daa5e926694054f208ec) · [Downloads and release notes](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1)
+> **v1.4.2** bundles OMP Core 19.4.9. The gallery screenshots are from v1.1.0. [Core source](https://github.com/nornzach/oh-my-pi/commit/151816b9ffce30ee9f34c10abd5dcb5b52ae10a4) · [Downloads and release notes](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2)
 
 <img src="docs/screenshots/en/01-conversation.png" alt="English omp GUI conversation in the synthetic aurora-web project" width="100%">
 
@@ -67,9 +67,9 @@ The distinctive part is not just a chat window: it is being able to **separate p
 Model requests still go to the providers you configure. The bundled agent removes the separate runtime install, not the need to configure credentials, project dependencies, external Git/OpenSSH/MCP tools, or optional services. Only connect tools and services you trust.
 
 <a id="en-recent"></a>
-### What's new in 1.4.1
+### What's new in 1.4.2
 
-Bundles OMP Core 19.4.4 and adds **single-JSON Settings Export & Cross-Platform Import** (`Settings → General`, with automatic macOS ↔ Windows/Linux path and shortcut conversion plus per-item validation reporting, #104), **inline user-message editing** that forks only on Send and preserves branch drafts across runtime replacement (#103), a **Show model badge on sessions** toggle in `Settings → General` enabled by default (#102), and meaningful **sequential task-step subagent naming** instead of bare `Step 1` headings (#105).
+Bundles OMP Core 19.4.9 with **Korean interface localization** (#107, thanks `@Miibaru`) across all 5 languages and 695 settings, **upstream compatibility** for `input.continueShortcuts` (`resume`), extension background jobs + progress percentages, and missing-token usage reporting, **`omp://session/<id>?message=<entry-id>` deep link anchors** (#106), **subagent handle naming & >32 KB `session_init` indexing** (#105), a **sidebar hover signal-dot alignment fix**, and **canonical Bazel Windows native builds + sidecar crash recovery toasts** (#108).
 
 ![Three accessibility checks handed off for review, with nested session folders on the left and the live task and agent list on the right](docs/screenshots/en/21-activity.png)
 
@@ -189,23 +189,23 @@ Talk to the agent, share a session over a relay, and work through a debug sessio
 <a id="en-install"></a>
 ### Install & start
 
-**Download omp v1.4.1 for your platform.** [Release notes and all downloads](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1)
+**Download omp v1.4.2 for your platform.** [Release notes and all downloads](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2)
 
-| Mac | v1.4.1 download |
+| Mac | v1.4.2 download |
 |---|---|
-| Apple Silicon | [omp-1.4.1-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-arm64.dmg) |
-| Intel | [omp-1.4.1.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1.dmg) |
+| Apple Silicon | [omp-1.4.2-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-arm64.dmg) |
+| Intel | [omp-1.4.2.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2.dmg) |
 
-| Windows x64 | v1.4.1 download |
+| Windows x64 | v1.4.2 download |
 |---|---|
-| Installer | [omp-1.4.1-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-setup.exe) |
-| Portable | [omp-1.4.1-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-portable.exe) |
+| Installer | [omp-1.4.2-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-setup.exe) |
+| Portable | [omp-1.4.2-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-portable.exe) |
 
-| Linux x64 | v1.4.1 download |
+| Linux x64 | v1.4.2 download |
 |---|---|
-| AppImage | [omp-1.4.1.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1.AppImage) |
-| Debian/Ubuntu | [omp_1.4.1_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp_1.4.1_amd64.deb) |
-| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1) |
+| AppImage | [omp-1.4.2.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2.AppImage) |
+| Debian/Ubuntu | [omp_1.4.2_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp_1.4.2_amd64.deb) |
+| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2) |
 
 Open the DMG and drag **omp** into **Applications**. The app and bundled macOS sidecar are ad-hoc signed but not notarized. If macOS blocks the first launch, use **right-click → Open**, or **System Settings → Privacy & Security → Open Anyway**, after confirming the download's source.
 
@@ -398,9 +398,9 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 
 这是基于 [omp](https://github.com/can1357/oh-my-pi) 的 Electron 桌面应用，内置 Agent 二进制：**通过 DMG、NSIS 或便携版安装的用户无需另装 omp、Bun 或 Node。** GUI 与 TUI 互补，共享常规的 `~/.omp` 配置与会话。
 
-[功能全览](#zh-features) · [1.4.1 更新内容](#zh-recent) · [界面导览](#zh-gallery) · [安装](#zh-install) · [快捷键](#zh-shortcuts) · [主题](#zh-themes) · [开发](#zh-development) · [常见问题](#zh-help) · [发布](#zh-release)
+[功能全览](#zh-features) · [1.4.2 更新内容](#zh-recent) · [界面导览](#zh-gallery) · [安装](#zh-install) · [快捷键](#zh-shortcuts) · [主题](#zh-themes) · [开发](#zh-development) · [常见问题](#zh-help) · [发布](#zh-release)
 
-> **v1.4.1** 内置 OMP Core 19.4.4。界面导览截图取自 v1.1.0。[Core 源码](https://github.com/nornzach/oh-my-pi/commit/731cbae481f220f2e768daa5e926694054f208ec) · [下载与发布说明](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1)
+> **v1.4.2** 内置 OMP Core 19.4.9。界面导览截图取自 v1.1.0。[Core 源码](https://github.com/nornzach/oh-my-pi/commit/151816b9ffce30ee9f34c10abd5dcb5b52ae10a4) · [下载与发布说明](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2)
 
 <img src="docs/screenshots/zh/01-conversation.png" alt="中文 omp GUI 中的合成 aurora-web 项目对话" width="100%">
 
@@ -439,9 +439,9 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 模型请求仍会发送到你配置的 Provider。内置 Agent 省去了单独安装运行时的步骤，但不替你配置凭据、项目依赖、外部 Git/OpenSSH/MCP 工具或可选服务。请只连接你信任的工具与服务。
 
 <a id="zh-recent"></a>
-### 1.4.1 更新内容
+### 1.4.2 更新内容
 
-内置 OMP Core 19.4.4，新增 **设置单文件 JSON 导入 / 导出**（「设置 → 通用」，支持含凭据与本地环境的跨平台迁移、macOS ↔ Windows/Linux 路径与快捷键自动转换及逐项导入报告，#104）、**聊天消息气泡内联编辑**（仅在点击发送时分叉，保留图片并修复分支后草稿被清空竞态，#103）、侧边栏 **会话列表显示模型名称** 开关（默认开启可关闭，#102），以及修复顺序任务子代理标题仅显示 `Step 1` 的问题（#105）。
+内置 OMP Core 19.4.9，新增 **韩语界面本地化**（#107，感谢 `@Miibaru`）并覆盖全部 5 种语言与 695 项 Core 设置；适配上游 `input.continueShortcuts`（`resume` 继续快捷键）、扩展后台作业与进度百分比显示、无 Token 计数用量标记；支持 `omp://session/<id>?message=<entry-id>` **深链接消息锚点跳转**（#106）；修复大 `session_init` 子代理标题显示 `Untitled` 及句柄展示（#105）、侧边栏悬停运行绿/蓝点错位，并升级 Windows 原生构建至标准 Bazel 交叉编译流程与 sidecar 崩溃恢复提示（#108）。
 
 ![无障碍审查交接：左侧是分层会话文件夹，中间列出三项验证结果，右侧同步展示待办和子代理进度](docs/screenshots/zh/21-activity.png)
 
@@ -561,23 +561,23 @@ Releases belong only to [`nornzach/oh-my-pi-gui`](https://github.com/nornzach/oh
 <a id="zh-install"></a>
 ### 安装与开始使用
 
-**按平台下载 omp v1.4.1。** [发布说明与全部下载](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1)
+**按平台下载 omp v1.4.2。** [发布说明与全部下载](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2)
 
-| Mac | v1.4.1 下载 |
+| Mac | v1.4.2 下载 |
 |---|---|
-| Apple Silicon | [omp-1.4.1-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-arm64.dmg) |
-| Intel | [omp-1.4.1.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1.dmg) |
+| Apple Silicon | [omp-1.4.2-arm64.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-arm64.dmg) |
+| Intel | [omp-1.4.2.dmg](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2.dmg) |
 
-| Windows x64 | v1.4.1 下载 |
+| Windows x64 | v1.4.2 下载 |
 |---|---|
-| 安装程序 | [omp-1.4.1-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-setup.exe) |
-| 便携版 | [omp-1.4.1-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1-portable.exe) |
+| 安装程序 | [omp-1.4.2-setup.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-setup.exe) |
+| 便携版 | [omp-1.4.2-portable.exe](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2-portable.exe) |
 
-| Linux x64 | v1.4.1 下载 |
+| Linux x64 | v1.4.2 下载 |
 |---|---|
-| AppImage | [omp-1.4.1.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp-1.4.1.AppImage) |
-| Debian/Ubuntu | [omp_1.4.1_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.1/omp_1.4.1_amd64.deb) |
-| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.1) |
+| AppImage | [omp-1.4.2.AppImage](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp-1.4.2.AppImage) |
+| Debian/Ubuntu | [omp_1.4.2_amd64.deb](https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.4.2/omp_1.4.2_amd64.deb) |
+| Fedora | [RPM](https://github.com/nornzach/oh-my-pi-gui/releases/tag/v1.4.2) |
 
 打开 DMG，把 **omp** 拖入**应用程序**。应用与内置 macOS sidecar 均采用 ad-hoc 签名，未经公证。如果 macOS 拦截首次启动，请先确认下载来源，再使用**右键 → 打开**，或**系统设置 → 隐私与安全性 → 仍要打开**。
 
