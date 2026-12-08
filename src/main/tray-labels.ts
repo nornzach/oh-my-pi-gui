@@ -9,6 +9,7 @@ import type { TrayQuota, TrayQuotaLimit, TrayState } from "../shared/ipc-types";
 import { type Language, languageDetails } from "../shared/languages";
 import { quotaPercentText, remainingQuotaFraction } from "../shared/quotas";
 import { truncateMiddle } from "../shared/text";
+import { KO_TRAY_TEXT } from "./native-ko";
 import { RU_TRAY_TEXT } from "./native-ru";
 import { TH_TRAY_TEXT } from "./native-th";
 
@@ -54,6 +55,8 @@ export type TrayLabelKey = keyof typeof TRAY_LABELS;
 
 export function t(lang: TrayLang, key: TrayLabelKey): string {
 	switch (lang) {
+		case "ko":
+			return KO_TRAY_TEXT[key];
 		case "ru":
 			return RU_TRAY_TEXT[key];
 		case "th":

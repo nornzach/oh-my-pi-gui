@@ -1,4 +1,6 @@
 import type { Language } from "../../../shared/languages";
+import { KO_GROUP_TITLES, KO_SETTINGS } from "./schema-ko";
+import { KO_SCHEMA_OPTION_TEXT } from "./schema-option-ko";
 import { RU_SCHEMA_OPTION_TEXT } from "./schema-option-ru";
 import { TH_SCHEMA_OPTION_TEXT } from "./schema-option-th";
 import { ZH_SCHEMA_OPTION_TEXT } from "./schema-option-zh";
@@ -8,6 +10,7 @@ import { ZH_GROUP_TITLES, ZH_SETTINGS } from "./schema-zh";
 
 export const schemaTranslations = {
 	en: undefined,
+	ko: { settings: KO_SETTINGS, groups: KO_GROUP_TITLES, options: KO_SCHEMA_OPTION_TEXT },
 	ru: { settings: RU_SETTINGS, groups: RU_GROUP_TITLES, options: RU_SCHEMA_OPTION_TEXT },
 	th: { settings: TH_SETTINGS, groups: TH_GROUP_TITLES, options: TH_SCHEMA_OPTION_TEXT },
 	zh: { settings: ZH_SETTINGS, groups: ZH_GROUP_TITLES, options: ZH_SCHEMA_OPTION_TEXT },

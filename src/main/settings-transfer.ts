@@ -520,7 +520,7 @@ const GUI_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
 
 const GUI_ENUM_KEYS: Record<string, ReadonlySet<string>> = {
 	theme: new Set(["light", "dark", "system"]),
-	language: new Set(["en", "zh", "ru", "th"]),
+	language: new Set(["en", "zh", "ru", "th", "ko"]),
 	chatWidth: new Set(["standard", "wide", "full"]),
 	transcriptDetail: new Set(["compact", "full"]),
 	linkOpenMode: new Set(["panel", "external"]),
