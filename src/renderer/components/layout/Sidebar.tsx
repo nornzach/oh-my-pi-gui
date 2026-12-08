@@ -72,7 +72,7 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { compileKeymap, KEYMAP_ACTIONS, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
 import { shortModelId } from "../../lib/session-search";
-import { sessionDisplayTitle } from "../../lib/session-title";
+import { sessionDisplayTitle, subagentHandlePrefix } from "../../lib/session-title";
 import {
 	buildSessionTree,
 	isSubagentSession,
@@ -184,10 +184,22 @@ function modifiedAt(session: SessionInfo): number {
 	return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-function SidebarRowTitle({ className, title }: { className?: string; title: string }) {
+function SidebarRowTitle({ className, prefix, title }: { className?: string; prefix?: string | null; title: string }) {
+	if (!prefix) {
+		return (
+			<span className={cx("omp-sidebar-title min-w-0 flex-1 truncate", className)} title={title}>
+				{title}
+			</span>
+		);
+	}
+	const fullTitle = `${prefix} — ${title}`;
 	return (
-		<span className={cx("omp-sidebar-title min-w-0 flex-1 truncate", className)} title={title}>
-			{title}
+		<span
+			className={cx("omp-sidebar-title flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden", className)}
+			title={fullTitle}
+		>
+			<span className="max-w-[55%] shrink-0 truncate font-medium">{prefix}</span>
+			<span className="min-w-0 flex-1 truncate text-[var(--omp-dim)]">{title}</span>
 		</span>
 	);
 }
@@ -1058,7 +1070,7 @@ export function Sidebar() {
 					</>
 				)}
 				{/* The status slot lines titles up under the group icon; idle rows leave it empty. */}
-				<span data-sidebar-session-icon className="mr-2 flex w-4 shrink-0 justify-center">
+				<span data-sidebar-session-icon className="mr-2 flex w-4 shrink-0 items-center justify-center">
 					{disclosure && !selecting && (
 						// The sidebar has no free column for a chevron: the signal slot
 						// shows it while the row is hovered or focused (plan/24 §3.1),
@@ -1139,6 +1151,7 @@ export function Sidebar() {
 							"text-omp-md leading-5",
 							active ? "text-[var(--omp-text)]" : "text-[var(--omp-text-secondary)]",
 						)}
+						prefix={session.subagent ? subagentHandlePrefix(session.subagentHandle, title) : null}
 						title={title}
 					/>
 				)}

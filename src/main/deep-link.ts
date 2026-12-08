@@ -9,6 +9,39 @@ import { launchArguments, launchFolder, parseLaunchArgv } from "./launch-argv";
 import type { SpawnWindow, WindowManager } from "./window";
 
 const PROTOCOL = "omp";
+/** Valid session JSONL entry id characters for `?message=<entry-id>` deep links. */
+const MESSAGE_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+
+/**
+ * Parse an `omp://` deep link into a renderer payload.
+ * Supports `omp://new`, `omp://session/<id>`, and `omp://session/<id>?message=<entry-id>`.
+ * Malformed or empty `message` parameters are ignored so session-only navigation still succeeds.
+ */
+export function parseDeepLinkUrl(url: string): DeepLinkPayload | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol.toLowerCase() !== `${PROTOCOL}:`) return null;
+
+	// new URL puts the first segment of a scheme:// URL into hostname, not
+	// pathname: omp://new → host "new", omp://session/<id> → host "session" +
+	// path "/<id>". (Hostname case is preserved for non-special schemes.)
+	const host = parsed.hostname.toLowerCase();
+	if (host === "new") {
+		return { action: "new-session" };
+	}
+	if (host === "session") {
+		const sessionId = parsed.pathname.replace(/^\/+|\/+$/g, "");
+		if (!sessionId) return null;
+		const rawMessage = parsed.searchParams.get("message")?.trim() ?? "";
+		const messageId = rawMessage && MESSAGE_ID_RE.test(rawMessage) ? rawMessage : undefined;
+		return messageId ? { action: "switch-session", sessionId, messageId } : { action: "switch-session", sessionId };
+	}
+	return null;
+}
 
 /**
  * macOS delivers the launch URL while the app is still starting, and `setupDeepLinks`
@@ -82,32 +115,13 @@ export function handleOpenPath(path: string, windowManager: WindowManager, spawn
 }
 
 function handleDeepLink(url: string, windowManager: WindowManager, spawnWindow: SpawnWindow): void {
-	let parsed: URL;
-	try {
-		parsed = new URL(url);
-	} catch {
-		return;
-	}
+	const payload = parseDeepLinkUrl(url);
+	if (!payload) return;
 
 	const win = windowManager.getMainWindow() ?? spawnWindow();
 	if (!win) return;
 	win.show();
 	win.focus();
-
-	// new URL puts the first segment of a scheme:// URL into hostname, not
-	// pathname: omp://new → host "new", omp://session/<id> → host "session" +
-	// path "/<id>". (Hostname case is preserved for non-special schemes.)
-	let payload: DeepLinkPayload | null = null;
-	const host = parsed.hostname.toLowerCase();
-	if (host === "new") {
-		payload = { action: "new-session" };
-	} else if (host === "session") {
-		const sessionId = parsed.pathname.replace(/^\/+|\/+$/g, "");
-		if (sessionId) {
-			payload = { action: "switch-session", sessionId };
-		}
-	}
-	if (!payload) return;
 
 	// Cold start: the renderer only subscribes after load — hold the link until
 	// then, otherwise it is silently dropped.

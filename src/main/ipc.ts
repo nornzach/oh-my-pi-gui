@@ -1031,9 +1031,21 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// file; resolves true because the session ends up foregrounded either way.
 	ipcMain.handle(IPC_COMMANDS.SESSION_OPEN_NEW_WINDOW, async (event, payload: IpcSessionOpenNewWindowPayload) => {
 		const sessionPath = typeof payload?.sessionPath === "string" ? payload.sessionPath : undefined;
+		const messageId =
+			typeof payload?.messageId === "string" && payload.messageId.trim() ? payload.messageId.trim() : undefined;
 		if (sessionPath) {
 			const owner = deps.sidecarPool.sessionOwner(sessionPath);
-			if (owner && deps.windowManager.focusWindowById(owner.winId, owner.tabId, payload.folderId)) return true;
+			if (
+				owner &&
+				deps.windowManager.focusWindowById(
+					owner.winId,
+					owner.tabId,
+					payload.folderId,
+					messageId ? { sessionPath, messageId } : undefined,
+				)
+			) {
+				return true;
+			}
 		}
 		const callerCwd = cwdFor(deps, event) ?? deps.initialCwd();
 		const cwd = typeof payload?.cwd === "string" && payload.cwd.length > 0 ? payload.cwd : callerCwd;

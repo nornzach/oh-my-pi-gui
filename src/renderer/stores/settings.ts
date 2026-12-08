@@ -56,6 +56,8 @@ export interface SettingsStore {
 	usageRefreshInterval: UsageRefreshInterval;
 	/** Agent `secrets.enabled` setting: `auto`, `on`, or `off` secret obfuscation mode. */
 	secretsMode: SecretsMode;
+	/** Agent `input.continueShortcuts` setting: texts that submitted alone send `resume` instead of a prompt. */
+	continueShortcuts: string[];
 	/** True once `syncDisplaySettings()` has completed at least once for this runtime. */
 	displaySettingsHydrated: boolean;
 	setFromState: (state: RpcSessionState) => void;
@@ -109,6 +111,8 @@ const initialState = {
 	usageRefreshInterval: "5m" as UsageRefreshInterval,
 	// Schema default (secrets.enabled): auto.
 	secretsMode: "auto" as SecretsMode,
+	// Schema default (input.continueShortcuts): `.` and `c`.
+	continueShortcuts: [".", "c"],
 	displaySettingsHydrated: false,
 };
 
@@ -203,6 +207,7 @@ const RUNTIME_MODE_SYNC_PATHS = [
 	"interruptMode",
 	"usage.refreshInterval",
 	"secrets.enabled",
+	"input.continueShortcuts",
 ] as const;
 
 /**
@@ -259,6 +264,10 @@ async function syncDisplaySettings(
 			} else if (typeof secretsEnabled === "boolean") {
 				partial.secretsMode = secretsEnabled ? "on" : "off";
 			}
+			const continueShortcuts = values?.["input.continueShortcuts"];
+			if (Array.isArray(continueShortcuts) && continueShortcuts.every(item => typeof item === "string")) {
+				partial.continueShortcuts = continueShortcuts;
+			}
 			if (Object.keys(partial).length > 0) set({ ...partial, displaySettingsHydrated: true });
 			else set({ displaySettingsHydrated: true });
 		} else {
@@ -314,6 +323,9 @@ export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 					interruptMode: state.interruptMode,
 					autoCompaction: state.autoCompactionEnabled,
 					autoRetry: state.autoRetryEnabled,
+					...(Array.isArray(state.continueShortcuts)
+						? { continueShortcuts: [...state.continueShortcuts] }
+						: undefined),
 				});
 				void syncApproval();
 				void syncDisplay();

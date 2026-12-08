@@ -2056,3 +2056,40 @@ describe("subagent subscription", () => {
 		expect(new Set(levels)).toEqual(new Set(["progress"]));
 	});
 });
+
+describe("sidecar crash recovery visibility (#108)", () => {
+	it("surfaces a warning toast with the crash reason once an unexpectedly crashed sidecar restarts", async () => {
+		const { emitTabStatus } = installTabRoutedMockOmp();
+		seedReadyTab("t-crash");
+		useToastStore.setState({ toasts: [] });
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		await act(async () => {
+			emitTabStatus(
+				{
+					status: "restarting",
+					cwd: "/alpha",
+					message: "Exit code 3221226505 — memory allocation of 530000000 bytes failed",
+					restart: { attempt: 1, maxAttempts: 3 },
+				},
+				"t-crash",
+			);
+		});
+		await act(async () => {
+			emitTabStatus({ status: "starting", cwd: "/alpha" }, "t-crash");
+			emitTabStatus({ status: "ready", cwd: "/alpha" }, "t-crash");
+		});
+		await flush();
+
+		const toasts = useToastStore.getState().toasts;
+		expect(
+			toasts.some(
+				item =>
+					item.variant === "warning" &&
+					item.message?.includes("Exit code 3221226505") &&
+					item.message?.includes("~/.omp/logs/"),
+			),
+		).toBe(true);
+	});
+});

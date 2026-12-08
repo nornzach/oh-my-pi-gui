@@ -143,4 +143,29 @@ describe("SessionAgentsScope", () => {
 		});
 		expect(agentRows()).toEqual(["Essay Rain", "Essay Field"]);
 	});
+
+	it("shows a distinct short subagent handle ahead of a verbose description (#105)", async () => {
+		createTabRuntime("t1");
+		sessionRuntimeStore<MessagesStore>("t1", "messages")!.setState({
+			messages: [user("run parity"), task("c1")],
+		});
+		sessionRuntimeStore<SubagentsStore>("t1", "subagents")!
+			.getState()
+			.setSnapshots([
+				{
+					id: "parity2",
+					index: 0,
+					agent: "task",
+					description: "Re-run the parity suite headless to verify",
+					status: "running",
+					lastUpdate: 1,
+					parentToolCallId: "c1",
+				},
+			]);
+		await mount("t1", "/sessions/parity.jsonl");
+
+		const rows = container.querySelectorAll(".omp-sidebar-agent-row");
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.textContent).toBe("parity2Re-run the parity suite headless to verify");
+	});
 });

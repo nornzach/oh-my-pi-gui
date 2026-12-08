@@ -37,6 +37,7 @@ export function readUsage(message: UsageSource): MessageUsage | null {
 	const usage = message.usage;
 	if (usage == null || typeof usage !== "object") return null;
 	const record = usage as Record<string, unknown>;
+	if (record.tokensMissing === true) return null;
 	const read = (key: string): number => {
 		const value = record[key];
 		return typeof value === "number" && Number.isFinite(value) ? value : 0;

@@ -159,12 +159,24 @@ export function planComposerSubmit(input: {
 	message: string;
 	wireMessage?: string;
 	images: ImageContent[];
+	hasAttachments?: boolean;
 	isStreaming: boolean;
 	mode: ComposerSendMode;
 	commands: AvailableCommand[];
-	rpc?: Pick<TabRpc, "compact" | "followUp" | "prompt" | "steer">;
+	continueShortcuts?: readonly string[];
+	rpc?: Pick<TabRpc, "compact" | "followUp" | "prompt" | "steer"> & Partial<Pick<TabRpc, "resume">>;
 }): ComposerSubmit {
-	const { message, wireMessage = message, images, isStreaming, mode, commands, rpc = window.omp.rpc } = input;
+	const {
+		message,
+		wireMessage = message,
+		images,
+		hasAttachments = false,
+		isStreaming,
+		mode,
+		commands,
+		continueShortcuts,
+		rpc = window.omp.rpc,
+	} = input;
 	const shortcut = parseComposerMode(message);
 	if (shortcut?.mode === "btw") {
 		return shortcut.body
@@ -193,6 +205,21 @@ export function planComposerSubmit(input: {
 	}
 	const guiHandled = isSlashCommand ? runGuiOnlyBuiltin(message, commands) : undefined;
 	if (guiHandled !== undefined) return { kind: guiHandled ? "handled" : "blocked" };
+	// Continue shortcuts (`input.continueShortcuts`, default `.` / `c`) resume
+	// the agent without sending a message when submitted alone without
+	// attachments, interrupting a running turn (except explicit follow-up queue).
+	const trimmed = message.trim();
+	const resume = rpc.resume;
+	if (
+		!isSlashCommand &&
+		!hasAttachments &&
+		images.length === 0 &&
+		mode !== "followUp" &&
+		resume &&
+		continueShortcuts?.includes(trimmed)
+	) {
+		return { kind: "send", request: () => resume() };
+	}
 	if (!isSlashCommand && isStreaming) {
 		return {
 			kind: "send",

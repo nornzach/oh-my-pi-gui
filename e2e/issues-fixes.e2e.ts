@@ -75,6 +75,7 @@ test.beforeEach(async () => {
 		OMP_BUNDLED_OMP: fixture,
 		OMP_GUI_TEST_RECORD: record,
 		...(test.info().title.startsWith("Model recovery:") && { OMP_GUI_TEST_NO_DEFAULT_MODEL: "1" }),
+		...(test.info().title.startsWith("#106") && { OMP_GUI_TEST_FOLDER_GATE: "1" }),
 		OMP_GUI_TEST_STATS_BINARY: path.resolve("resources/omp"),
 	};
 	Reflect.deleteProperty(env, "ELECTRON_RUN_AS_NODE");
@@ -1067,4 +1068,175 @@ test("composer height and typography can be adjusted independently and survive r
 	await settings.getByRole("group", { name: "Composer text size" }).getByTitle("Reset (100%)").click();
 	await page.keyboard.press("Escape");
 	await expect.poll(metrics).toEqual(baseline);
+});
+
+test("#105 completed subagent with >32KB session_init shows handle and summary instead of Untitled", async () => {
+	const project = path.join(profile, "project");
+	const sessionsDir = path.join(profile, "agent", "sessions", "proj");
+	const parentFile = path.join(sessionsDir, "parent-105.jsonl");
+	const artifactsDir = path.join(sessionsDir, "parent-105");
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await fs.writeFile(
+		path.join(artifactsDir, "parity2.jsonl"),
+		`${[
+			JSON.stringify({ type: "title", title: "" }),
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "sub-parity2",
+				timestamp: "2026-12-07T10:00:02.000Z",
+				cwd: project,
+			}),
+			JSON.stringify({
+				type: "session_init",
+				systemPrompt: "x".repeat(48 * 1024),
+				task: "Re-run parity suite headless",
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "su1",
+				timestamp: "2026-12-07T10:00:03.000Z",
+				message: { role: "user", content: "Complete assignment thoroughly:\n\nRe-run the parity suite headless" },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "sa1",
+				timestamp: "2026-12-07T10:00:04.000Z",
+				message: { role: "assistant", stopReason: "aborted", content: [] },
+			}),
+		].join("\n")}\n`,
+	);
+	await fs.writeFile(
+		parentFile,
+		`${[
+			JSON.stringify({ type: "title", title: "Main Parity Run" }),
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "parent-105",
+				timestamp: "2026-12-07T10:00:00.000Z",
+				cwd: project,
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "u1",
+				timestamp: "2026-12-07T10:00:01.000Z",
+				message: { role: "user", content: "Run parity" },
+			}),
+		].join("\n")}\n`,
+	);
+
+	const parentRow = page.locator(".omp-sidebar-session-row", { hasText: "Main Parity Run" });
+	await expect(parentRow).toBeVisible();
+	const signalDot = parentRow.locator(".omp-signal-light");
+	const expandBtn = parentRow.getByRole("button", { name: "Show sessions started from this one" });
+	await expect(signalDot).toBeVisible();
+	await parentRow.hover();
+	await expect(expandBtn).toBeVisible();
+	// Hovering swaps the signal dot out for the chevron cleanly (no overlap/misalignment).
+	await expect(signalDot).toBeHidden();
+	await expandBtn.click();
+
+	const childRow = page.locator(".omp-sidebar-session-row[data-session-depth='1']").first();
+	await expect(childRow).toBeVisible();
+	await expect(childRow).toContainText("parity2");
+	await expect(childRow).toContainText("Re-run the parity suite headless");
+	await expect(childRow).not.toContainText("Untitled");
+	expect(errors).toEqual([]);
+});
+
+test("#106 omp://session/<id>?message=<entry-id> opens session and reveals the target message", async () => {
+	const project = path.join(profile, "project");
+	const sessionsDir = path.join(profile, "agent", "sessions", "proj");
+	await fs.mkdir(sessionsDir, { recursive: true });
+	const sessionId = "deep-link-106";
+	const sessionFile = path.join(sessionsDir, `${sessionId}.jsonl`);
+	const lines = [
+		JSON.stringify({ type: "title", title: "Deep Link Target" }),
+		JSON.stringify({
+			type: "session",
+			version: 3,
+			id: sessionId,
+			timestamp: "2026-12-07T11:00:00.000Z",
+			cwd: project,
+		}),
+	];
+	for (let i = 1; i <= 30; i++) {
+		lines.push(
+			JSON.stringify({
+				type: "message",
+				id: `entry-user-${i}`,
+				timestamp: new Date(Date.parse("2026-12-07T11:00:00.000Z") + i * 2000).toISOString(),
+				message: { role: "user", content: `Prompt number ${i} ${"padding ".repeat(20)}` },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: `entry-asst-${i}`,
+				timestamp: new Date(Date.parse("2026-12-07T11:00:00.000Z") + i * 2000 + 1000).toISOString(),
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: `Answer number ${i} ${"details ".repeat(20)}` }],
+				},
+			}),
+		);
+	}
+	await fs.writeFile(sessionFile, `${lines.join("\n")}\n`);
+	// Wait until SessionIndex sees the newly written file.
+	await expect
+		.poll(async () => (await page.evaluate(() => window.omp.sessions.list("global"))).some(s => s.id === sessionId))
+		.toBe(true);
+
+	// Deliver a real macOS/Electron open-url deep link into the main process.
+	await app!.evaluate(({ app }, url) => {
+		app.emit("open-url", { preventDefault() {} } as Electron.Event, url);
+	}, `omp://session/${sessionId}?message=entry-user-3`);
+
+	await expect(page.getByText("Prompt number 3", { exact: false }).first()).toBeVisible();
+	expect(errors).toEqual([]);
+});
+
+test("#108 sidecar crash recovery surfaces a warning toast with crash reason and log path", async () => {
+	const activeId = await page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.tabId);
+	expect(activeId).toBeTruthy();
+
+	await app!.evaluate(
+		({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, payload.event),
+		{
+			channel: IPC_EVENTS.SIDECAR_STATUS,
+			event: {
+				tabId: activeId,
+				payload: {
+					status: "restarting",
+					cwd: path.join(profile, "project"),
+					message: "Exit code 3221226505 — memory allocation of 530000000 bytes failed",
+					restart: { attempt: 1, maxAttempts: 3 },
+				},
+			},
+		},
+	);
+	await app!.evaluate(
+		({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, payload.event),
+		{
+			channel: IPC_EVENTS.SIDECAR_STATUS,
+			event: {
+				tabId: activeId,
+				payload: { status: "starting", cwd: path.join(profile, "project") },
+			},
+		},
+	);
+	await app!.evaluate(
+		({ BrowserWindow }, payload) => BrowserWindow.getAllWindows()[0].webContents.send(payload.channel, payload.event),
+		{
+			channel: IPC_EVENTS.SIDECAR_STATUS,
+			event: {
+				tabId: activeId,
+				payload: { status: "ready", cwd: path.join(profile, "project") },
+			},
+		},
+	);
+
+	await expect(page.getByText("Agent restarted after crash", { exact: true })).toBeVisible();
+	await expect(page.getByText("Exit code 3221226505", { exact: false })).toBeVisible();
+	await expect(page.getByText("~/.omp/logs/", { exact: false })).toBeVisible();
+	expect(errors).toEqual([]);
 });

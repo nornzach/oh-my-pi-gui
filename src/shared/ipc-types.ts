@@ -545,12 +545,16 @@ export type MenuAction =
 	| "switch-project";
 
 /** Action forwarded to the renderer for an omp:// deep link. */
-export type DeepLinkPayload = { action: "new-session" } | { action: "switch-session"; sessionId: string };
+export type DeepLinkPayload =
+	| { action: "new-session" }
+	| { action: "switch-session"; sessionId: string; messageId?: string };
 
 /** Optional payload carried alongside a MenuAction (approval mode / project cwd). */
 export interface MenuActionPayload {
 	tabId?: string;
 	folderId?: string;
+	sessionPath?: string;
+	messageId?: string;
 	approvalMode?: "always-ask" | "always-ask-cached" | "write" | "yolo";
 	cwd?: string;
 }
@@ -1080,6 +1084,7 @@ export interface IpcSessionOpenNewWindowPayload {
 	sessionPath?: string;
 	folderId?: string;
 	cwd?: string;
+	messageId?: string;
 }
 
 // ============================================================================
@@ -1433,6 +1438,8 @@ export interface SessionInfo {
 	continuationOf?: string;
 	/** A subagent's transcript, found in a session's artifact directory. */
 	subagent?: boolean;
+	/** Short handle allocated to a subagent (e.g. `parity2` from `parity2.jsonl`). */
+	subagentHandle?: string;
 	/** Last-used `provider/model` from the session's final assistant reply, when available. */
 	model?: string;
 	firstMessage: string;
@@ -1568,6 +1575,7 @@ export interface OmpApi {
 		followUp(message: string, images?: ImageContent[]): Promise<RpcResponse>;
 		abort(): Promise<RpcResponse>;
 		abortCompaction(): Promise<RpcResponse>;
+		resume(): Promise<RpcResponse>;
 		abortAndPrompt(message: string): Promise<RpcResponse>;
 		newSession(parentSession?: string): Promise<RpcResponse>;
 		dropSession(): Promise<RpcResponse>;

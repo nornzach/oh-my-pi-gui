@@ -11,7 +11,7 @@
  */
 import { mkdirSync } from "node:fs";
 import { type FileHandle, open, readdir, rm, stat } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import type { SessionForkTrigger, SessionInfo, SessionKind } from "../shared/ipc-types";
 import { agentDir } from "./agent-paths";
@@ -22,6 +22,15 @@ const TAIL_BYTES = 32 * 1024;
 const HEAD_BYTES = 32 * 1024;
 /** Longest session header line read; imported sessions can carry kilobytes of metadata. */
 const MAX_HEADER_BYTES = 1024 * 1024;
+/** Forward-scan ceiling when `session_init` pushes the first user message past HEAD_BYTES. */
+const MAX_FIRST_MESSAGE_SCAN_BYTES = 1024 * 1024;
+const TIMESTAMP_SESSION_STEM_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+_[0-9a-f-]+$/i;
+
+function extractSubagentHandle(filePath: string): string | undefined {
+	const stem = basename(filePath, ".jsonl").trim();
+	if (!stem || TIMESTAMP_SESSION_STEM_RE.test(stem)) return undefined;
+	return stem;
+}
 const MAX_PARSE_CACHE_ENTRIES = 4096;
 /** Per-file cap for full-content search reads; larger sessions match on this prefix. */
 const SEARCH_READ_BYTES = 8 * 1024 * 1024;
@@ -150,6 +159,7 @@ interface TailParseResult {
 	hasStatusEntry: boolean;
 	messageCount: number;
 	model?: string;
+	title?: string;
 	lastActivityMs: number | null;
 }
 
@@ -228,8 +238,14 @@ export class SessionIndex {
 				// an id. The on-disk parent is what the sidebar nests under, and it
 				// is still there after a restart.
 				if (!record || !entry.parentFile) return record;
+				const subagentHandle = extractSubagentHandle(entry.path);
 				return {
-					info: { ...record.info, parentSessionPath: entry.parentFile, subagent: true },
+					info: {
+						...record.info,
+						parentSessionPath: entry.parentFile,
+						subagent: true,
+						...(subagentHandle ? { subagentHandle } : {}),
+					},
 					modifiedMs: record.modifiedMs,
 					mtimeMs: record.mtimeMs,
 				};
@@ -571,7 +587,13 @@ export class SessionIndex {
 				}
 			}
 			const model = tail.model ?? this.#parseHeadModel(headText);
-			const firstMessage = this.#parseFirstMessage(headText);
+			let firstMessage = this.#parseFirstMessage(headText);
+			if (!firstMessage && size > headBuf.length) {
+				firstMessage = await this.#scanFirstMessage(fh, size, headBuf.length);
+			}
+			if (!firstMessage) {
+				firstMessage = this.#parseSessionInitTask(headText);
+			}
 
 			const id = header?.id ?? filePath.split("/").pop()?.replace(".jsonl", "") ?? "unknown";
 			// Mirror Core's session-listing.ts: when no conversation entry carries a
@@ -590,8 +612,8 @@ export class SessionIndex {
 				path: filePath,
 				id,
 				// `||` not `??`: an empty title slot (auto-title never ran) is
-				// missing data, so fall back to the header line's title.
-				title: title || header?.title || null,
+				// missing data, so fall back to a persisted `title_change` or header title.
+				title: title || tail.title || header?.title || null,
 				cwd: header?.cwd ?? "",
 				created: new Date(createdMs).toISOString(),
 				modified: new Date(modifiedMs).toISOString(),
@@ -627,20 +649,64 @@ export class SessionIndex {
 
 	#parseFirstMessage(head: string): string {
 		for (const line of head.split("\n")) {
+			const extracted = this.#extractUserMessageFromLine(line);
+			if (extracted) return extracted;
+		}
+		return "";
+	}
+
+	#extractUserMessageFromLine(line: string): string {
+		const trimmed = line.trim();
+		if (trimmed.charCodeAt(0) !== 123 || !trimmed.includes('"user"')) return "";
+		try {
+			const entry = JSON.parse(trimmed) as { type?: string; message?: { role?: string; content?: unknown } };
+			if (entry.type !== "message" || entry.message?.role !== "user") return "";
+			const content = entry.message.content;
+			if (typeof content === "string") return content.slice(0, 200);
+			if (Array.isArray(content)) {
+				const textPart = (content as Array<{ type?: string; text?: string }>).find(part => part.type === "text");
+				if (textPart?.text) return textPart.text.slice(0, 200);
+			}
+		} catch {
+			// Truncated JSON line at chunk boundary.
+		}
+		return "";
+	}
+
+	#parseSessionInitTask(text: string): string {
+		for (const line of text.split("\n")) {
+			const trimmed = line.trim();
+			if (trimmed.charCodeAt(0) !== 123 || !trimmed.includes('"session_init"')) continue;
 			try {
-				const entry = JSON.parse(line) as { type?: string; message?: { role?: string; content?: unknown } };
-				if (entry.type !== "message" || entry.message?.role !== "user") continue;
-				const content = entry.message.content;
-				if (typeof content === "string") return content.slice(0, 200);
-				if (Array.isArray(content)) {
-					const textPart = (content as Array<{ type?: string; text?: string }>).find(part => part.type === "text");
-					if (textPart?.text) return textPart.text.slice(0, 200);
+				const entry = JSON.parse(trimmed) as { type?: string; task?: unknown };
+				if (entry.type === "session_init" && typeof entry.task === "string" && entry.task.trim()) {
+					return entry.task.slice(0, 200);
 				}
 			} catch {
-				// The final head chunk may contain a partial JSON line.
+				// Truncated session_init line.
 			}
 		}
 		return "";
+	}
+
+	/**
+	 * Progressively widens the head read up to MAX_FIRST_MESSAGE_SCAN_BYTES when
+	 * a large leading record (most commonly a subagent's `session_init` carrying
+	 * its full system prompt) pushes the first user message past HEAD_BYTES.
+	 */
+	async #scanFirstMessage(fh: FileHandle, size: number, initialWindow: number): Promise<string> {
+		const limit = Math.min(size, MAX_FIRST_MESSAGE_SCAN_BYTES);
+		let sessionInitTask = "";
+		for (let window = initialWindow * 4; ; window *= 4) {
+			const readLen = Math.min(limit, window);
+			const buf = Buffer.alloc(readLen);
+			await fh.read(buf, 0, readLen, 0);
+			const text = buf.toString("utf-8");
+			const msg = this.#parseFirstMessage(text);
+			if (msg) return msg;
+			if (!sessionInitTask) sessionInitTask = this.#parseSessionInitTask(text);
+			if (readLen >= limit) return sessionInitTask;
+		}
 	}
 
 	#parseHeadModel(head: string): string | undefined {
@@ -714,6 +780,7 @@ export class SessionIndex {
 		let messageCount = 0;
 		let lastEntry: Record<string, unknown> | null = null;
 		let model: string | undefined;
+		let title: string | undefined;
 		let lastActivityMs: number | null = null;
 
 		for (const line of lines) {
@@ -725,6 +792,9 @@ export class SessionIndex {
 				// or branching a completed session never clobbers its status.
 				if (isStatusBearingEntry(entry)) {
 					lastEntry = entry;
+				}
+				if (entry.type === "title_change" && typeof entry.title === "string" && entry.title.trim()) {
+					title = entry.title.trim();
 				}
 				if (entry.type === "message") {
 					messageCount++;
@@ -741,7 +811,7 @@ export class SessionIndex {
 		}
 
 		const status: SessionStatus = lastEntry ? this.#statusFromEntry(lastEntry) : "unknown";
-		return { status, hasStatusEntry: lastEntry !== null, messageCount, model, lastActivityMs };
+		return { status, hasStatusEntry: lastEntry !== null, messageCount, model, title, lastActivityMs };
 	}
 
 	/**

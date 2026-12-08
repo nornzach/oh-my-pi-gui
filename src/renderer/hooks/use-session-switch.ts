@@ -38,6 +38,7 @@ import { type SessionTab, useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { useToolsStore } from "../stores/tools";
+import { useTranscriptFocusStore } from "../stores/transcript-focus";
 import { useUiStore } from "../stores/ui";
 import { hydrateSession, hydrateTabSession } from "./use-rpc-events";
 
@@ -144,6 +145,11 @@ export async function routeToSessionOwner(owner: IpcSessionOwner, sessionPath: s
 	if (tabsStore.tabs.some(tab => tab.id === owner.tabId)) {
 		await tabsStore.switchTab(owner.tabId);
 		return true;
+	}
+	const pendingFocus = useTranscriptFocusStore.getState().target;
+	if (pendingFocus && pendingFocus.sessionPath === sessionPath) {
+		useTranscriptFocusStore.getState().settle(pendingFocus.nonce);
+		return window.omp.sessions.openInNewWindow({ sessionPath, messageId: pendingFocus.entryId });
 	}
 	return window.omp.sessions.openInNewWindow({ sessionPath });
 }

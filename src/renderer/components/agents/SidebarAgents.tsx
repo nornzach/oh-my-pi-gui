@@ -14,6 +14,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { subagentHandlePrefix } from "../../lib/session-title";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import { useSessionStore } from "../../stores/session";
 import { SessionRuntimeProvider, sessionRuntime } from "../../stores/session-runtime-context";
@@ -258,19 +259,21 @@ function SidebarAgentRow({
 	// The session's signal dot sits at 16 px; each level's dot 14 px further in.
 	const parentDot = 16 + (level - 1) * INDENT + offset;
 	const title = subagentPrimaryLabel(row.agent);
+	const handlePrefix = subagentHandlePrefix(row.agent.id, title);
+	const fullTitle = handlePrefix ? `${handlePrefix} — ${title}` : title;
 	const state = activityLabel(row.agent);
 	return (
 		<button
 			{...hover}
 			aria-current={selected ? "page" : undefined}
-			aria-label={t("agents.sidebar.rowLabel", { title, state })}
+			aria-label={t("agents.sidebar.rowLabel", { title: fullTitle, state })}
 			className={cx(
 				"omp-sidebar-agent-row omp-color-fade relative flex h-7 w-full items-center rounded-lg pr-2 text-left",
 				selected ? "bg-[var(--omp-selected-bg)]" : "hover:bg-[var(--omp-sidebar-item-hover)]",
 			)}
 			onClick={event => useAgentPagesStore.getState().open(tabId, row.agent.id, { beside: event.altKey })}
 			style={{ paddingLeft: 8 + level * INDENT + offset }}
-			title={title}
+			title={fullTitle}
 			type="button"
 		>
 			<span aria-hidden className="omp-sidebar-agent-elbow" style={{ left: parentDot - 1 }} />
@@ -285,15 +288,31 @@ function SidebarAgentRow({
 			<span aria-hidden className="mr-2 flex w-4 shrink-0 justify-center">
 				<AgentSignal activity={row.activity} />
 			</span>
-			<span
-				className={cx(
-					"min-w-0 flex-1 truncate text-omp-sm",
-					row.activity === "working" && !row.context
-						? "text-[var(--omp-text-secondary)]"
-						: "text-[var(--omp-muted)]",
+			<span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-omp-sm">
+				{handlePrefix && (
+					<span
+						className={cx(
+							"max-w-[55%] shrink-0 truncate font-medium",
+							row.activity === "working" && !row.context
+								? "text-[var(--omp-text)]"
+								: "text-[var(--omp-text-secondary)]",
+						)}
+					>
+						{handlePrefix}
+					</span>
 				)}
-			>
-				{title}
+				<span
+					className={cx(
+						"min-w-0 flex-1 truncate",
+						handlePrefix
+							? "text-[var(--omp-dim)]"
+							: row.activity === "working" && !row.context
+								? "text-[var(--omp-text-secondary)]"
+								: "text-[var(--omp-muted)]",
+					)}
+				>
+					{title}
+				</span>
 			</span>
 			{row.activity === "failed" && (
 				<span className="ml-2 shrink-0 text-omp-xs text-[var(--omp-error)]">{state}</span>

@@ -25,6 +25,7 @@ interface MockOmp {
 		compact: Mock<() => Promise<RpcResponse>>;
 		steer: Mock<(message: string, images?: unknown[]) => Promise<RpcResponse>>;
 		followUp: Mock<(message: string, images?: unknown[]) => Promise<RpcResponse>>;
+		resume: Mock<() => Promise<RpcResponse>>;
 		dropSession: Mock<() => Promise<RpcResponse>>;
 		guidedGoal: Mock<(initial?: string) => Promise<RpcResponse>>;
 		setAgentsPaused: Mock<(enabled: boolean) => Promise<RpcResponse>>;
@@ -47,6 +48,7 @@ function installMockOmp(): MockOmp {
 			compact: vi.fn(async () => ({ ...success({}), command: "compact" })),
 			steer: vi.fn(async () => success({})),
 			followUp: vi.fn(async () => success({})),
+			resume: vi.fn(async () => success({})),
 			dropSession: vi.fn(async () => success({ cancelled: false })),
 			guidedGoal: vi.fn(async () => success({ started: true })),
 			setAgentsPaused: vi.fn(async enabled => success({ paused: enabled, pausedAt: enabled ? 123 : undefined })),
@@ -545,6 +547,47 @@ describe("planComposerSubmit GUI-only routing", () => {
 		});
 		expect(gitSubmit.kind).toBe("handled");
 		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+	});
+
+	it("routes configured continue shortcuts to resume unless attached or queued as follow-up", async () => {
+		const omp = installMockOmp();
+		const resumeIdle = planComposerSubmit({
+			message: ".",
+			images: [],
+			isStreaming: false,
+			mode: "steer",
+			commands: [],
+			continueShortcuts: [".", "c"],
+		});
+		expect(resumeIdle.kind).toBe("send");
+		if (resumeIdle.kind === "send") await resumeIdle.request();
+		expect(omp.rpc.resume).toHaveBeenCalledTimes(1);
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+
+		// Follow-up mode or attachments send a normal message instead of resuming.
+		const followUp = planComposerSubmit({
+			message: "c",
+			images: [],
+			isStreaming: true,
+			mode: "followUp",
+			commands: [],
+			continueShortcuts: [".", "c"],
+		});
+		if (followUp.kind === "send") await followUp.request();
+		expect(omp.rpc.followUp).toHaveBeenCalledWith("c", []);
+
+		const withFiles = planComposerSubmit({
+			message: ".",
+			images: [],
+			hasAttachments: true,
+			isStreaming: false,
+			mode: "steer",
+			commands: [],
+			continueShortcuts: [".", "c"],
+		});
+		if (withFiles.kind === "send") await withFiles.request();
+		expect(omp.rpc.prompt).toHaveBeenCalledWith(".", []);
+		expect(omp.rpc.resume).toHaveBeenCalledTimes(1);
 	});
 });
 

@@ -29,8 +29,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  native:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -47,13 +47,45 @@ jobs:
         working-directory: oh-my-pi
         run: bun --cwd=packages/gui run check:protocol
 
-      - name: Build native addons from the pinned Core source
+      - name: Cross-build canonical win32-x64 native addon via Bazel
         working-directory: oh-my-pi
         shell: bash
-        env:
-          OMP_NATIVE_CARGO_PROFILE: ci
         run: |
-          bun --cwd=packages/natives run build
+          set -euo pipefail
+          bun scripts/bazel-natives.ts win32-x64 --dest packages/natives/native
+          test -s packages/natives/native/pi_natives.win32-x64.node
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: natives-win32-x64
+          path: oh-my-pi/packages/natives/native/pi_natives.win32-x64.node
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: native
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions/release-source
+          persist-credentials: false
+      - uses: ./.github/actions/release-source
+        with:
+          gui_ref: ${{ inputs.gui_ref || format('refs/tags/{0}', inputs.tag) }}
+          tag: ${{ env.RELEASE_TAG }}
+          monorepo_sha: ${{ inputs.monorepo_sha }}
+          core_repo: ${{ vars.OMP_CORE_REPO || 'nornzach/oh-my-pi' }}
+
+      - name: Verify RPC protocol before packaging
+        working-directory: oh-my-pi
+        run: bun --cwd=packages/gui run check:protocol
+
+      - name: Stage canonical win32-x64 native addon from Bazel build
+        uses: actions/download-artifact@v4
+        with:
+          name: natives-win32-x64
+          path: oh-my-pi/packages/natives/native
 
       - name: Build the bundled Windows sidecar
         working-directory: oh-my-pi

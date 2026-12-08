@@ -2,14 +2,35 @@ import type { SessionInfo } from "../../shared/ipc-types";
 
 /** One display-title contract shared by the sidebar and top tab strip. */
 export function sessionDisplayTitle(
-	session: Pick<SessionInfo, "title" | "firstMessage" | "subagent">,
+	session: Pick<SessionInfo, "title" | "firstMessage" | "subagent" | "subagentHandle">,
 	untitled: string,
 ): string {
 	const title = session.title?.trim() ?? "";
 	const usableTitle = title && !(session.subagent && isStepScaffoldingHeading(title)) ? title : "";
 	const first = session.firstMessage.trim();
 	const fallback = session.subagent ? assignmentHeadline(first) : first;
-	return usableTitle || (session.subagent && isStepScaffoldingHeading(fallback) ? "" : fallback) || untitled;
+	const usableFallback = session.subagent && isStepScaffoldingHeading(fallback) ? "" : fallback;
+	const handleFallback = session.subagent ? (session.subagentHandle?.trim() ?? "") : "";
+	return usableTitle || usableFallback || handleFallback || untitled;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Compact handle prefix for a subagent sidebar row (e.g. `parity2` ahead of a
+ * longer summary). Suppressed when the title is already identical to the handle
+ * or mentions it as a standalone token (avoiding `Rain · Essay Rain`).
+ */
+export function subagentHandlePrefix(handle: string | undefined, title: string): string | null {
+	const trimmed = handle?.trim() ?? "";
+	if (!trimmed) return null;
+	const normalizedTitle = title.trim();
+	if (!normalizedTitle || trimmed.toLowerCase() === normalizedTitle.toLowerCase()) return null;
+	const boundaryRe = new RegExp(`(^|[^a-z0-9_-])${escapeRegExp(trimmed)}([^a-z0-9_-]|$)`, "i");
+	if (boundaryRe.test(normalizedTitle)) return null;
+	return trimmed;
 }
 
 /** Sections of the agent's task format, the ones that say best what a task is first. */

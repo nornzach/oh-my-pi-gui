@@ -728,6 +728,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			}
 		};
 
+		const crashedRestartReasons = new Map<string, string>();
 		const handleStatus = (payload: IpcSidecarStatusPayload, statusTabId: string) => {
 			if (disposed || closedTabFrame(statusTabId)) return;
 			statusVersion++;
@@ -750,11 +751,22 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				if (isFocused()) useUiStore.getState().clearSidecarError();
 			}
 			if (payload.status === "error") {
+				crashedRestartReasons.delete(statusTabId);
 				withSessionRuntime(statusTabId, () => useBtwStore.getState().reset());
 			}
 			withSessionRuntime(statusTabId, () => useSessionStore.getState().setStatus(payload.status, payload.cwd));
 
 			if (payload.status === "ready") {
+				const crashReason = crashedRestartReasons.get(statusTabId);
+				if (crashReason) {
+					crashedRestartReasons.delete(statusTabId);
+					useToastStore.getState().push({
+						variant: "warning",
+						title: translate("sidecar.recoveredTitle"),
+						message: translate("sidecar.recoveredMessage", { reason: crashReason }),
+						durationMs: 10_000,
+					});
+				}
 				if (isFocused()) startHeartbeat();
 				// Frames are active-tab-only; a background tab or a restart can miss
 				// the terminal one. Re-read the shared history whenever the sidecar
@@ -804,6 +816,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					}
 				})();
 			} else if (payload.status === "error" || payload.status === "exited" || payload.status === "restarting") {
+				if (payload.status === "restarting") {
+					crashedRestartReasons.set(statusTabId, payload.message?.trim() || translate("sidecar.exited"));
+				}
 				if (isFocused()) {
 					// The command queue died with the process, so a probe would fail and
 					// overwrite the crash reason with a generic "not responding".

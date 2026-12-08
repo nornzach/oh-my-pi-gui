@@ -214,6 +214,13 @@ export function JobsDialog() {
 					<Badge dot pulse={job.status === "running" && !job.cancellationPending} variant={badgeVariant}>
 						{t(job.cancellationPending ? "jobs.cancelling" : `jobs.status.${job.status}`)}
 					</Badge>
+					{job.status === "running" &&
+					typeof job.completionPercent === "number" &&
+					Number.isFinite(job.completionPercent) ? (
+						<span className="shrink-0 font-mono text-omp-xs tabular-nums text-(--omp-dim)">
+							{Math.round(job.completionPercent)}%
+						</span>
+					) : null}
 					{agentId && agentId !== job.id ? (
 						<span className="min-w-0 truncate font-mono text-omp-xs text-(--omp-dim)">{agentId}</span>
 					) : null}

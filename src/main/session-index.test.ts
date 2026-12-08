@@ -596,4 +596,91 @@ describe("SessionIndex conversation activity ordering (Issue #94)", () => {
 		const sub = list.find(s => s.id === "shared-sub");
 		expect(sub?.parentSessionPath).toBe(parentFile);
 	});
+
+	it("recovers subagent handle, firstMessage past >32KB session_init, and title_change (#105)", async () => {
+		const { index, dir } = await makeIndex();
+		const parent = await writeSession(dir, "parent");
+		const artifacts = parent.slice(0, -".jsonl".length);
+		await fs.mkdir(artifacts, { recursive: true });
+
+		// 1. Subagent whose session_init systemPrompt exceeds HEAD_BYTES (32KB),
+		// with an empty title slot (e.g. cancelled before tiny-model title finished).
+		const largePrompt = "x".repeat(48 * 1024);
+		const parityFile = path.join(artifacts, "parity2.jsonl");
+		await fs.writeFile(
+			parityFile,
+			`${[
+				JSON.stringify({ type: "title", title: "" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "sub-parity2",
+					timestamp: "2026-12-07T00:00:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "session_init", systemPrompt: largePrompt, task: "Re-run parity suite headless" }),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-07T00:00:01.000Z",
+					message: {
+						role: "user",
+						content: "Complete assignment thoroughly:\n\nRe-run the parity suite headless",
+					},
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: "2026-12-07T00:00:02.000Z",
+					message: { role: "assistant", stopReason: "aborted", content: [] },
+				}),
+			].join("\n")}\n`,
+		);
+
+		// 2. Cancelled before any user message was written — falls back to session_init.task.
+		const abortedEarlyFile = path.join(artifacts, "early-cancel.jsonl");
+		await fs.writeFile(
+			abortedEarlyFile,
+			`${[
+				JSON.stringify({ type: "title", title: "" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "sub-early",
+					timestamp: "2026-12-07T00:01:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "session_init", systemPrompt: "short", task: "Check migration script" }),
+			].join("\n")}\n`,
+		);
+
+		// 3. Title written only via title_change entry when title slot remained empty.
+		const titleChangeFile = path.join(artifacts, "renamed-worker.jsonl");
+		await fs.writeFile(
+			titleChangeFile,
+			`${[
+				JSON.stringify({ type: "title", title: "" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "sub-titled",
+					timestamp: "2026-12-07T00:02:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "title_change", title: "Audit login flow", source: "auto" }),
+			].join("\n")}\n`,
+		);
+
+		const list = await index.list("global");
+		const parity = list.find(s => s.id === "sub-parity2");
+		expect(parity?.subagent).toBe(true);
+		expect(parity?.subagentHandle).toBe("parity2");
+		expect(parity?.firstMessage).toContain("Re-run the parity suite headless");
+
+		const early = list.find(s => s.id === "sub-early");
+		expect(early?.subagentHandle).toBe("early-cancel");
+		expect(early?.firstMessage).toBe("Check migration script");
+
+		const titled = list.find(s => s.id === "sub-titled");
+		expect(titled?.subagentHandle).toBe("renamed-worker");
+		expect(titled?.title).toBe("Audit login flow");
+	});
 });

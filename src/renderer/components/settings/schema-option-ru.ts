@@ -1441,4 +1441,19 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"Enter выбирает подсвеченный вариант; при наличии черновика Enter отправляет его и отклоняет ожидающие вызовы.",
 	"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.":
 		"Отвечают только клик, клавиша одобрения (Ctrl+Enter) и Esc; Enter ничего не делает, стрелки остаются в редакторе.",
+	".": ".",
+	c: "c",
+	"Sent as a normal reply while a /guided-goal interview asks questions":
+		"Отправляется как обычный ответ во время вопросов интервью /guided-goal",
+	branches: "ветки",
+	"Hand Off": "Передать родителю",
+	"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.":
+		"Сразу вернуть результат; работающие bash-задачи передаются родительскому агенту вместе с их результатами и уведомлением с именами. Ячейки eval, дочерние агенты и изолированные запуски всё равно удерживают субагента до завершения.",
+	"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them":
+		"Запрещать завершение хода, пока выполняется любая задача: субагенту каждый раз напоминают дождаться задач или отменить их",
+	Lite: "Лёгкий",
+	"Low-latency search with query-relevant highlights as snippets":
+		"Поиск с низкой задержкой и релевантными фрагментами текста",
+	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
+		"Автопоиск со сводками по каждому результату и общим ответом; Exa тарифицирует каждую сводку",
 };

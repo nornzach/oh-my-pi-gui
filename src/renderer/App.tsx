@@ -55,12 +55,13 @@ import { useLearnedSkillsSync } from "./hooks/use-learned-skills";
 import { useOverlayPresence } from "./hooks/use-overlay-presence";
 import { useQuotaPolling } from "./hooks/use-quota-polling";
 import { useRpcEvents } from "./hooks/use-rpc-events";
-import { newSessionNow, requestSessionSwitch } from "./hooks/use-session-switch";
+import { newSessionNow } from "./hooks/use-session-switch";
 import { useSidebarRecency } from "./hooks/use-sidebar-recency";
 import { useTraySync } from "./hooks/use-tray-sync";
 import { useWorkspaceSurfaces } from "./hooks/use-workspace-surfaces";
 import { restartSidecarFromGui, retryFailedTurn, runSessionCommand } from "./lib/command-registry";
 import { validComposerSize } from "./lib/composer-size";
+import { handleDeepLinkAction } from "./lib/deep-link";
 import {
 	hydrateDisplayPreferences,
 	readDisplayPreference,
@@ -108,6 +109,7 @@ import { useTabRuntime } from "./stores/tab-runtime";
 import { cycleTab, moveActiveTab, selectTabAt, useSessionTabs, useTabsStore } from "./stores/tabs";
 import { applyTerminalFontFamily } from "./stores/terminals";
 import { toast } from "./stores/toast";
+import { useTranscriptFocusStore } from "./stores/transcript-focus";
 import { activeWorkspacePage, type PanelTab, useEffectiveKeymapOverrides, useUiStore } from "./stores/ui";
 import { subscribeUpdaterStatus } from "./stores/updater";
 
@@ -482,37 +484,8 @@ export function App() {
 	}, [interfaceFont, codeFont]);
 	useLayoutEffect(() => applyChatWidth(chatWidth), [chatWidth]);
 
-	// Handle omp:// deep links (omp://new → new session; omp://session/<id> → switch).
-	useEffect(() => {
-		const handle = async (link: { action: "new-session" } | { action: "switch-session"; sessionId: string }) => {
-			if (link.action === "new-session") {
-				if (useSessionStore.getState().isStreaming) {
-					toast({ variant: "warning", title: t("deepLink.streaming"), message: t("deepLink.streamingDesc") });
-					return;
-				}
-				try {
-					await newSessionNow();
-				} catch (error) {
-					toast({ variant: "error", title: t("sidebar.openFailed"), message: String(error) });
-				}
-				return;
-			}
-			try {
-				const sessions = await window.omp.sessions.list("global");
-				const target = sessions.find(s => s.id === link.sessionId);
-				if (!target) {
-					toast({ variant: "error", title: t("deepLink.notFound"), message: link.sessionId });
-					return;
-				}
-				// Busy sessions route to the switch dialog (new window vs abort);
-				// idle sessions switch straight through.
-				requestSessionSwitch(target);
-			} catch (error) {
-				toast({ variant: "error", title: t("sidebar.openFailed"), message: String(error) });
-			}
-		};
-		return window.omp.events.onDeepLink(link => void handle(link));
-	}, [t]);
+	// Handle omp:// deep links (omp://new → new session; omp://session/<id>[?message=<entry-id>] → switch + focus).
+	useEffect(() => window.omp.events.onDeepLink(link => void handleDeepLinkAction(link)), []);
 	// Compile shortcuts on preference changes so keydown dispatch is a lookup.
 	// Turned-off shortcuts hold [] and compile to no chord.
 	const keymapOverrides = useEffectiveKeymapOverrides();
@@ -793,6 +766,10 @@ export function App() {
 				const tab = tabs.tabs.find(entry => entry.id === payload.tabId);
 				if (tab) {
 					ui.returnToConversation();
+					const focusPath = tab.sessionPath ?? payload.sessionPath;
+					if (payload.messageId && focusPath) {
+						useTranscriptFocusStore.getState().focus(focusPath, payload.messageId, { silent: true });
+					}
 					if (tab.sessionPath && useSessionFolders.getState().folders.length > 0)
 						await tabs.openTab({ sessionPath: tab.sessionPath, folderId: payload.folderId });
 					else await tabs.switchTab(tab.id);

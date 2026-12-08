@@ -547,6 +547,15 @@ export function SessionInfoDialog() {
 								{ label: t("sessionInfo.cacheRead"), value: formatTokens(stats.tokens.cacheRead) },
 								{ label: t("sessionInfo.cacheWrite"), value: formatTokens(stats.tokens.cacheWrite) },
 								{ label: t("sessionInfo.total"), value: formatTokens(stats.tokens.total) },
+								...(stats.tokensMissingCalls
+									? [
+											{
+												label: t("sessionInfo.tokensMissingCalls"),
+												value: stats.tokensMissingCalls.toLocaleString(getFormattingLocale()),
+												tone: "warning" as const,
+											},
+										]
+									: []),
 							]}
 						/>
 						{cacheRows.length > 0 && <Section title={t("sessionInfo.section.promptCache")} rows={cacheRows} />}

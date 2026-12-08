@@ -77,4 +77,12 @@ describe("UsageRow TTFT and time segments", () => {
 		const html = render({ ...baseMessage, ttft: 350, timestamp: "2026-08-05T14:30:00.000Z" });
 		expect(html).toBe("");
 	});
+
+	it("omits the usage row when tokensMissing is true", () => {
+		const html = render({
+			...baseMessage,
+			usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, tokensMissing: true, cost: { total: 0.01 } },
+		});
+		expect(html).toBe("");
+	});
 });

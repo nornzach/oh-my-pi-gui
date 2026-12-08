@@ -28,6 +28,7 @@ import { useInputHistoryStore } from "../../stores/input-history";
 import { type MessagesStore, useMessagesStore } from "../../stores/messages";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
+import { type SettingsStore, useSettingsStore } from "../../stores/settings";
 import { restoreTabComposer, useTabsStore } from "../../stores/tabs";
 import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -463,13 +464,16 @@ export function useComposerSubmit({
 			// busy, and local-only resolutions rehydrate the transcript.
 			const payload = images.map(image => image.content);
 			const wireMessage = withFileMentions(expandedMessage, files, originCwd);
+			const originSettings = sessionRuntimeStore<SettingsStore>(originTabId, "settings") ?? useSettingsStore;
 			const submit = planComposerSubmit({
 				message: expandedMessage,
 				wireMessage,
 				images: payload,
+				hasAttachments: files.length > 0,
 				isStreaming,
 				mode,
 				commands,
+				continueShortcuts: originSettings.getState().continueShortcuts,
 				rpc,
 			});
 			if (submit.kind === "blocked") return;

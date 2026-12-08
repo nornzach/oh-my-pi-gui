@@ -2447,4 +2447,21 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "子代理间协作消息",
 		description: "允许子代理向同级代理及主代理发送消息。关闭后子代理不获取同级列表，仅通过最终结果回报。",
 	},
+	"input.continueShortcuts": {
+		label: "继续快捷键",
+		description:
+			"单独提交其中任意一项时，直接恢复代理执行而不发送消息（若回合正在运行则会先中断）；未选中的项按普通消息发送。",
+	},
+	relocateForeignReasoning: {
+		label: "向 Claude 保留其他模型的推理内容",
+		description: "切换到 Claude 后，将其他模型推理中的代码块和技术笔记保留在其工具结果中，而不是丢弃这些推理内容。",
+	},
+	"task.pendingJobs": {
+		label: "子代理未完成后台作业处理",
+		description: "子代理结束时如果其启动的后台作业仍在运行，应如何处理。",
+	},
+	"exa.searchMode": {
+		label: "Exa 搜索模式",
+		description: "使用 API 密钥时 Exa 的搜索方式。",
+	},
 };

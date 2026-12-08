@@ -2996,4 +2996,23 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "시작 시 워크트리 생성",
 		description: "새 대화형 세션을 새 연결 워크트리에서 시작할지 설정합니다.",
 	},
+	"input.continueShortcuts": {
+		label: "계속하기 단축 입력",
+		description:
+			"이 중 하나만 정확히 입력해 제출하면 메시지를 보내지 않고 에이전트를 재개하며 실행 중인 턴을 중단합니다. 선택되지 않은 항목은 일반 메시지로 전송됩니다.",
+	},
+	relocateForeignReasoning: {
+		label: "다른 모델의 추론을 Claude로 전달",
+		description:
+			"Claude로 전환한 뒤 다른 모델의 추론에 포함된 코드 블록과 기술 메모를 버리지 않고 해당 도구 결과에 유지합니다.",
+	},
+	"task.pendingJobs": {
+		label: "서브에이전트 진행 중 작업 처리",
+		description:
+			"서브에이전트가 시작한 백그라운드 작업이 아직 실행 중일 때 서브에이전트가 종료되면 어떻게 처리할지 설정합니다.",
+	},
+	"exa.searchMode": {
+		label: "Exa 검색 모드",
+		description: "API 키로 Exa 검색을 수행하는 방식을 설정합니다.",
+	},
 };

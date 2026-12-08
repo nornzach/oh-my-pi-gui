@@ -119,4 +119,20 @@ describe("JobsDialog", () => {
 		expect(order.every(index => index >= 0)).toBe(true);
 		expect([...order].sort((a, b) => a - b)).toEqual(order);
 	});
+
+	it("renders extension jobs and completion percent while running", async () => {
+		const job = {
+			id: "ext-1",
+			type: "extension",
+			status: "running",
+			label: "indexing workspace",
+			completionPercent: 42.4,
+			startTime: 1,
+		} as const;
+		await openWith({ jobs: [job] });
+		const text = document.body.textContent ?? "";
+		expect(text).toContain("extension");
+		expect(text).toContain("42%");
+		expect(text).toContain("indexing workspace");
+	});
 });

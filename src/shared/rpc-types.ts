@@ -36,6 +36,7 @@ export type RpcCommand =
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	| { id?: string; type: "abort_compaction" }
+	| { id?: string; type: "resume" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "new_session"; parentSession?: string }
 	| { id?: string; type: "drop_session" }
@@ -515,7 +516,7 @@ export interface RpcJobWidgetView {
 /** One async background job, as carried by the agent's job snapshot. */
 export interface RpcAsyncJobItem {
 	id: string;
-	type: "bash" | "task" | "eval";
+	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** What the model said the call is for (omp ≥18.15 sidecars); listings lead with it ahead of the command. */
@@ -532,6 +533,8 @@ export interface RpcAsyncJobItem {
 	/** Subagent that owns the job; absent for the viewing agent's own jobs. */
 	ownerId?: string;
 	cancellationPending?: boolean;
+	/** Estimated completion percentage for running task jobs (omp ≥19.4.9 sidecars). */
+	completionPercent?: number;
 	resultPreview?: string;
 	errorPreview?: string;
 	previewTruncated?: boolean;
@@ -1717,6 +1720,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Texts that, submitted alone, are omp's continue shortcut (`resume`) rather than a prompt. */
+	continueShortcuts?: string[];
 	sessionFile?: string | null;
 	cwd: string;
 	sessionId: string;
@@ -2612,6 +2617,8 @@ export interface ModelRoleMetadataResult {
 
 export interface SessionStats {
 	aiu?: { nano: number; unknownCalls: number };
+	/** Calls whose provider reported no token counts: `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	localDirectory?: string;
 	/** Entire journal, including pre-compaction history and sibling branches. */
 	history?: {

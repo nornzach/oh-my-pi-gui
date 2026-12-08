@@ -1377,4 +1377,18 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"按 Enter 选择高亮项；输入框有草稿时按 Enter 发送草稿并拒绝待审批调用。",
 	"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.":
 		"仅点击、批准键（Ctrl+Enter）和 Esc 生效；Enter 不执行操作，方向键留给输入框。",
+	".": ".",
+	c: "c",
+	"Sent as a normal reply while a /guided-goal interview asks questions":
+		"在 /guided-goal 访谈提问期间作为普通回复发送",
+	branches: "分支",
+	"Hand Off": "移交父代理",
+	"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.":
+		"立即返回结果；运行中的 bash 作业移交给父代理，由父代理接收结果及包含作业名称的通知。Eval 单元、子代理和隔离运行中的作业仍会等待结算。",
+	"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them":
+		"只要仍有作业在运行就拒绝结束回合：每次都会提醒子代理等待作业完成或取消作业",
+	Lite: "轻量",
+	"Low-latency search with query-relevant highlights as snippets": "低延迟搜索，以与查询相关的高亮片段作为摘要",
+	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
+		"自动搜索并生成逐条摘要与综合回答；Exa 按每条摘要计费",
 };

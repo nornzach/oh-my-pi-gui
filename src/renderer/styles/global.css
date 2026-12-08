@@ -544,18 +544,22 @@ kbd,
 }
 
 /* Status reads as a small dot, never as a bar: a bar beside a row reads as
-   selection or quotation. Idle rows show nothing at all. */
-.omp-signal-light {
-	display: inline-block;
-	width: 6px;
-	height: 6px;
-	flex: 0 0 6px;
-	border-radius: 9999px;
-	background: currentColor;
-}
+   selection or quotation. Idle rows show nothing at all. Layered under
+   `components` so Tailwind utilities like `group-hover:hidden` can override
+   `display` when the sidebar swaps the signal dot for a disclosure chevron. */
+@layer components {
+	.omp-signal-light {
+		display: inline-block;
+		width: 6px;
+		height: 6px;
+		flex: 0 0 6px;
+		border-radius: 9999px;
+		background: currentColor;
+	}
 
-.omp-signal-light[data-idle] {
-	opacity: 0;
+	.omp-signal-light[data-idle] {
+		opacity: 0;
+	}
 }
 
 /* Live work is the same mark everywhere (see .omp-working-dot): the dot

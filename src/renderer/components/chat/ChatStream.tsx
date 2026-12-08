@@ -690,7 +690,10 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const [foundKey, setFoundKey] = useState<string | null>(null);
 	useEffect(() => {
 		const target = focusTarget;
-		if (!target || target.sessionPath !== sessionFile) return;
+		if (!target) return;
+		const matchesSession =
+			target.sessionPath === sessionFile || (target.sessionId !== undefined && target.sessionId === sessionId);
+		if (!matchesSession) return;
 		if (Date.now() - target.requestedAt > TRANSCRIPT_FOCUS_TTL_MS) {
 			settleFocus(target.nonce);
 			return;
@@ -703,7 +706,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		settleFocus(target.nonce);
 		const found = locateEntryRow(rows, target.entryId);
 		if (!found) {
-			toast({ variant: "info", message: t("search.notOnBranch") });
+			if (!target.silent) toast({ variant: "info", message: t("search.notOnBranch") });
 			return;
 		}
 		const key = rowKeys[found.index] ?? null;
@@ -714,6 +717,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	}, [
 		focusTarget,
 		sessionFile,
+		sessionId,
 		status,
 		switchPending,
 		messages.length,

@@ -1391,4 +1391,19 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"~5K tokens": "약 5K 토큰",
 	"~625 tokens": "약 625 토큰",
 	"~7.5K tokens": "약 7.5K 토큰",
+	".": ".",
+	c: "c",
+	"Sent as a normal reply while a /guided-goal interview asks questions":
+		"/guided-goal 인터뷰가 질문하는 동안에는 일반 답변으로 전송",
+	branches: "분기",
+	"Hand Off": "상위로 넘기기",
+	"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.":
+		"결과를 즉시 반환하고 실행 중인 bash 작업은 상위 에이전트로 넘기며, 상위 에이전트가 결과와 작업 이름이 담긴 알림을 받습니다. eval 셀, 하위 에이전트 및 격리 실행의 작업은 완료될 때까지 서브에이전트를 유지합니다.",
+	"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them":
+		"작업이 하나라도 실행 중이면 모든 턴 종료를 거부하고, 매번 서브에이전트에 작업을 기다리거나 취소하도록 알립니다",
+	Lite: "라이트",
+	"Low-latency search with query-relevant highlights as snippets":
+		"질의와 관련된 핵심 발췌를 스니펫으로 제공하는 저지연 검색",
+	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
+		"결과별 요약과 종합 답변을 제공하는 자동 검색(Exa가 각 요약에 대해 과금)",
 };
