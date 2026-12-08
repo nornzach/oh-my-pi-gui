@@ -170,7 +170,11 @@ export function applyFontFamilies(interfaceFont: string, codeFont: string): void
 	const codeFamily = normalizeFontFamily(codeFont);
 	if (interfaceFamily) {
 		const quoted = `"${interfaceFamily.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-		const stack = `${quoted}, -apple-system, BlinkMacSystemFont, "Inter Variable", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif`;
+		const cjkFallback =
+			document.documentElement.lang === "ko"
+				? '"Apple SD Gothic Neo", "Malgun Gothic"'
+				: '"PingFang SC", "Microsoft YaHei"';
+		const stack = `${quoted}, -apple-system, BlinkMacSystemFont, "Inter Variable", ${cjkFallback}, "Segoe UI", system-ui, sans-serif`;
 		style.setProperty("--font-body", stack);
 		style.setProperty("--font-display", stack);
 	} else {

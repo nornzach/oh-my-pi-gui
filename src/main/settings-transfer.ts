@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isMap, parseDocument } from "yaml";
 import { CONFIG_EDITOR_PREF } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
+import { LANGUAGES } from "../shared/languages";
 import { parseLaunchProfile } from "../shared/launch-profile";
 import { isUnsupportedProxyUrl } from "../shared/proxy";
 import {
@@ -520,7 +521,7 @@ const GUI_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
 
 const GUI_ENUM_KEYS: Record<string, ReadonlySet<string>> = {
 	theme: new Set(["light", "dark", "system"]),
-	language: new Set(["en", "zh", "ru", "th", "ko"]),
+	language: new Set(LANGUAGES.map(language => language.id)),
 	chatWidth: new Set(["standard", "wide", "full"]),
 	transcriptDetail: new Set(["compact", "full"]),
 	linkOpenMode: new Set(["panel", "external"]),
