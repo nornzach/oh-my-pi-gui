@@ -73,6 +73,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"11x16 with extra tracking, black": "넓은 자간 11x16, 검정",
 	"12.5 frames/s": "12.5프레임/초",
 	"120 seconds": "120초",
+	"128K tokens": "128K 토큰",
 	"15 fps": "15 fps",
 	"15 items": "15개 항목",
 	"15 messages": "15개 메시지",
@@ -146,6 +147,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"300 lines": "300줄",
 	"300K tokens": "300K 토큰",
 	"32 tasks": "32개 작업",
+	"32K tokens": "32K 토큰",
 	"4": "4",
 	"4 MB": "4 MB",
 	"4 fps": "4 fps",
@@ -162,6 +164,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"40%": "40%",
 	"400K tokens": "400K 토큰",
 	"4096": "4096",
+	"48K tokens": "48K 토큰",
 	"5": "5",
 	"5 KB": "5 KB",
 	"5 items": "5개 항목",
@@ -191,6 +194,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"600K tokens": "600K 토큰",
 	"64 MB": "64 MB",
 	"64 tasks": "64개 작업",
+	"64K tokens": "64K 토큰",
 	"6x12 cells, black ink, function words dimmed gray.": "6x12 셀, 검정 잉크, 기능어는 흐린 회색으로 표시합니다.",
 	"6x12, dimmed stopwords": "6x12, 불용어 흐리게",
 	"6x6 dense, black": "6x6 고밀도, 검정",
@@ -231,6 +235,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"90%": "90%",
 	"900K tokens": "900K 토큰",
 	"95%": "95%",
+	"96K tokens": "96K 토큰",
 	":exacto": ":exacto",
 	":floor": ":floor",
 	":nitro": ":nitro",
@@ -391,6 +396,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Cherry-picked high-quality providers (only defined for select models)":
 		"엄선된 고품질 제공자 (일부 모델에만 정의됨)",
 	Chevereto: "Chevereto",
+	Chromium: "Chromium",
 	"Chunked retention sliced by turn boundaries": "턴 경계 단위로 분할된 청크 유지",
 	Classic: "클래식",
 	"Classic sweep (default)": "클래식 스윕 (기본값)",
@@ -496,8 +502,6 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"셸 프롬프트 아래에 표시하며 완료된 출력은 터미널 스크롤백에 쌓입니다",
 	"Drop heavy content (tool results + large blocks) in place; recover via artifact":
 		"무거운 콘텐츠(도구 결과 + 대용량 블록)를 제자리에서 제거하고 아티팩트로 복구",
-	"Drop recoverable heavy content in place without an LLM call":
-		"LLM 호출 없이 복구 가능한 무거운 콘텐츠를 제자리에서 제거",
 	Dropbox: "Dropbox",
 	DuckDuckGo: "DuckDuckGo",
 	"Each message is sent on its own": "각 메시지를 단독으로 전송",
@@ -614,6 +618,12 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Google Antigravity (Gemini, Claude, GPT-OSS)": "Google Antigravity (Gemini, Claude, GPT-OSS)",
 	"Google Antigravity is paused: Google's terms do not allow third-party sign-in and Google has suspended accounts that used it (see #18341). Use GEMINI_API_KEY (AI Studio) or google-vertex instead.":
 		"Google Antigravity 일시 중지됨: Google 약관상 서드파티 로그인이 허용되지 않으며 이를 사용한 계정이 정지되었습니다(#18341 참조). 대신 GEMINI_API_KEY (AI Studio) 또는 google-vertex를 사용하세요.",
+	"Google Chrome": "Google Chrome",
+	"Google Chrome Beta": "Google Chrome Beta",
+	"Google Chrome Canary": "Google Chrome Canary",
+	"Google Chrome Dev": "Google Chrome Dev",
+	"Google Chrome when installed, else the first browser found":
+		"Google Chrome이 설치되어 있으면 사용하고, 아니면 처음 찾은 브라우저를 사용",
 	"Google Cloud Storage": "Google Cloud Storage",
 	"Google Drive": "Google Drive",
 	"Google Search grounding via Gemini (uses google-gemini-cli or google-antigravity OAuth)":
@@ -630,7 +640,10 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Hanul: "Hanul",
 	Harmony: "Harmony",
 	"Harper (American female)": "Harper (미국 여성)",
+	"Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest":
+		"@smol 모델이 턴 색인을 훑어 핵심 턴을 원문 그대로 남기고 이를 바탕으로 요약을 작성",
 	"Heart (American female)": "Heart (미국 여성)",
+	Helium: "Helium",
 	Hermes: "Hermes",
 	Hidden: "숨김",
 	"Hide the pinned jump list": "고정된 이동 목록 숨기기",
@@ -921,6 +934,8 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"우선순위: native > trafilatura > lynx > parallel > firecrawl > jina",
 	"Priority: native > trafilatura > lynx > parallel > jina": "우선순위: native > trafilatura > lynx > parallel > jina",
 	"Production Only": "프로덕션 전용",
+	"Progressively compact and elide recoverable heavy content in place without an LLM call":
+		"LLM 호출 없이 복구 가능한 무거운 콘텐츠를 제자리에서 점진적으로 압축하고 생략",
 	ProjFS: "ProjFS",
 	"Project-local Mnemopi bank per cwd basename": "현재 작업 디렉터리 이름별 프로젝트 로컬 Mnemopi 뱅크",
 	Prompt: "프롬프트",
@@ -953,6 +968,8 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Qwen3: "Qwen3",
 	"Qwen3 0.6B": "Qwen3 0.6B",
 	"Qwen3 1.7B": "Qwen3 1.7B",
+	"Rank conversation context against the followup query with Spotlight and progressively trim to budget":
+		"Spotlight로 후속 질문과의 관련성에 따라 컨텍스트의 순위를 매기고 예산에 맞게 점진적으로 줄임",
 	"Re-submit the prompt as a follow-up message (current behavior)": "프롬프트를 후속 메시지로 다시 제출 (현재 동작)",
 	Rebuild: "다시 그리기",
 	"Recommended local model; best speed/quality balance, about 212 MB cached.":
@@ -1048,6 +1065,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Smart when the judge role resolves to a native TypeSafe jev model, else Always":
 		"judge 역할이 네이티브 TypeSafe jev 모델로 해석되면 스마트 모드, 그렇지 않으면 항상 적용",
 	SmolLM: "SmolLM",
+	Smolscan: "Smolscan",
 	Snapcompact: "Snapcompact",
 	"Soft compaction": "소프트 압축",
 	"Soft cosine wave sweeping across the text": "텍스트를 부드럽게 훑고 지나가는 코사인 파동",
@@ -1063,6 +1081,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Spinners at 250 ms, no shimmer, no blink/fade": "250 ms 스피너, 쉬머·깜빡임·페이드 없음",
 	"Spinners at 250 ms, no shimmer, no blink/fade, no setup splash or outro":
 		"250 ms 스피너, 쉬머·깜빡임·페이드 및 시작/종료 화면 없음",
+	Spotlight: "Spotlight",
 	Spruce: "Spruce",
 	"Square cells in black ink; each line repeats on a pale highlight band.":
 		"검정 잉크 정사각형 셀이며 각 줄이 연한 강조 띠 위에 반복됩니다.",

@@ -4,8 +4,8 @@
  */
 import { isAbsolute, resolve } from "node:path";
 import { app } from "electron";
-import { type DeepLinkPayload, IPC_EVENTS } from "../shared/ipc-types";
-import { launchArguments, launchFolder, parseLaunchArgv } from "./launch-argv";
+import type { DeepLinkPayload } from "../shared/ipc-types";
+import { isDeepLink, launchArguments, launchFolder, parseLaunchArgv } from "./launch-argv";
 import type { SpawnWindow, WindowManager } from "./window";
 
 const PROTOCOL = "omp";
@@ -72,6 +72,11 @@ export function startupFolder(): string | undefined {
 	return launchFolder(process.argv, process.defaultApp, PROTOCOL);
 }
 
+/** What to start the app with again: the link it was started with has been opened already. */
+export function relaunchArguments(): string[] {
+	return process.argv.slice(1).filter(arg => !isDeepLink(arg, PROTOCOL));
+}
+
 export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnWindow): void {
 	// Register as default protocol handler (Windows/Linux)
 	if (process.defaultApp && process.argv.length >= 2) {
@@ -84,6 +89,10 @@ export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnW
 	for (const url of beforeSetup.splice(0)) handler(url);
 	fileHandler = path => handleOpenPath(path, windowManager, spawnWindow);
 	for (const path of filesBeforeSetup.splice(0)) fileHandler(path);
+
+	// Windows and Linux start the app with the link as an argument.
+	const launch = parseLaunchArgv(launchArguments(process.argv, process.defaultApp), PROTOCOL);
+	if (launch.kind === "url") handler(launch.url);
 
 	// Windows/Linux (and `open -n` on macOS): the refused second instance hands
 	// over its argv. Only omp:// URLs used to be read, so a workspace path was
@@ -122,15 +131,5 @@ function handleDeepLink(url: string, windowManager: WindowManager, spawnWindow: 
 	if (!win) return;
 	win.show();
 	win.focus();
-
-	// Cold start: the renderer only subscribes after load — hold the link until
-	// then, otherwise it is silently dropped.
-	const link = payload;
-	if (win.webContents.isLoading()) {
-		win.webContents.once("did-finish-load", () => {
-			if (!win.isDestroyed()) win.webContents.send(IPC_EVENTS.DEEP_LINK, link);
-		});
-	} else {
-		win.webContents.send(IPC_EVENTS.DEEP_LINK, link);
-	}
+	windowManager.openDeepLink(win, payload);
 }

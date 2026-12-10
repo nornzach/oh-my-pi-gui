@@ -125,7 +125,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"astEdit.enabled": { label: "AST 편집", description: "구조적 AST 재작성을 위한 ast_edit 도구를 활성화합니다." },
 	"astGrep.enabled": { label: "AST 검색", description: "구조적 AST 검색을 위한 ast_grep 도구를 활성화합니다." },
-	"async.enabled": { label: "비동기 실행", description: "비동기 bash 명령과 백그라운드 작업 실행을 활성화합니다." },
 	"async.maxJobs": {
 		label: "최대 백그라운드 작업 수",
 		description: "동시에 실행할 수 있는 백그라운드 작업의 최대 개수입니다(기본값: 100).",
@@ -138,7 +137,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"async.printWake": {
 		label: "작업 결과 시 출력 모드 재개",
 		description:
-			"출력 모드(-p, --mode json)에서 이 실행의 백그라운드 작업이 활성 상태이면 마지막 프롬프트 이후에도 종료하지 않고, 각 작업 결과로 같은 세션에서 새 턴을 시작합니다. 대기 중인 작업이나 결과가 없으면 종료합니다. 끄면 프롬프트 완료 후 즉시 종료하고 실행 중인 작업을 취소합니다.",
+			"출력 모드(-p, --mode json)에서 마지막 프롬프트 이후에도 관리되는 백그라운드 작업의 결과를 기다리고, 결과가 오면 세션을 깨워 처리합니다. &로 실행해 둔 셸 하위 프로세스는 최종 답변을 지연시키지 않습니다. 끄면 프롬프트를 처리한 뒤 종료하며, 오래 걸리는 bash/eval 호출은 포그라운드에서 실행됩니다.",
 	},
 	"async.widgets": {
 		label: "실시간 작업 위젯",
@@ -202,14 +201,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"bash.patterns 허용 규칙과 일치시킬 때 선행 KEY=VALUE 접두사로 허용할 정확한 환경 변수 이름 목록입니다(와일드카드 불가). 모든 값이 허용되므로 안전한 빌드/테스트 변수만 나열하세요. 실행 동작을 바꾸는 변수(PATH, LD_PRELOAD, BASH_ENV, *_RUNNER, *_WRAPPER)는 임의 명령 실행을 허용할 수 있습니다.",
 	},
-	"bash.autoBackground.enabled": {
-		label: "Bash 자동 백그라운드",
-		description: "오래 실행되는 bash 명령을 자동으로 백그라운드로 전환하고 나중에 결과를 전달합니다.",
-	},
-	"bash.autoBackground.thresholdMs": {
-		label: "Bash 자동 백그라운드 임계값",
-		description: "bash 명령 실행 시간이 이 밀리초를 초과하면 자동으로 백그라운드로 전환합니다(기본값: 60000).",
-	},
 	"bash.direnv": {
 		label: "direnv 자동 불러오기",
 		description:
@@ -230,11 +221,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "Bash 승인 패턴",
 		description:
 			"순서가 있는 bash 명령 승인 규칙입니다. 각 항목은 match와 approval 필드를 가지며 '*' 와일드카드만 지원합니다.",
-	},
-	"bash.reapBackground": {
-		label: "백그라운드 프로세스 정리",
-		description:
-			"에이전트가 중지될 때 bash 호출로 계속 실행 중인 프로세스(`cmd &`, `nohup`)를 알리고, 서비스로 등록되지 않은 `&` 프로세스는 세션 종료 시 종료합니다(RPC 모드에서는 꺼짐).",
 	},
 	"bashInterceptor.enabled": { label: "Bash 인터셉터", description: "전용 도구가 있는 셸 명령을 차단합니다." },
 	"bashInterceptor.patterns": {
@@ -290,6 +276,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "브라우저 릴레이",
 		description:
 			'omp 브라우저 릴레이를 통해 사용자의 Chrome 탭을 제어합니다. 확장 프로그램을 한 번 설치하면(`omp browser-relay install`) Chrome 실행 중 네이티브 호스트가 릴레이를 제공합니다. 브라우저 CDP URL보다 우선하며 PI_BROWSER_RELAY=0 또는 PI_BROWSER_RELAY=1로 재정의할 수 있습니다. 서브에이전트는 open 호출에 app: "relay"를 지정하지 않는 한 건너뜁니다.',
+	},
+	"browser.relayBrowser": {
+		label: "릴레이 대상 브라우저",
+		description:
+			"`omp browser-relay install`이 확장 프로그램을 등록하고 `omp browser-relay chill`이 다시 시작하는 브라우저입니다. 자동은 Google Chrome이 설치되어 있으면 Chrome을, 아니면 처음 찾은 지원 브라우저를 사용합니다. 지정한 브라우저가 설치되어 있지 않으면 다른 브라우저로 대체하지 않고 알립니다.",
 	},
 	"browser.relayUrl": {
 		label: "브라우저 릴레이 URL",
@@ -506,11 +497,16 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"compaction.idleEnabled": {
 		label: "유휴 압축",
-		description: "토큰 수가 임계값을 초과하면 유휴 상태일 때 컨텍스트를 압축합니다.",
+		description:
+			"유휴 상태에서 토큰 수가 임계값을 초과하면 컨텍스트를 압축합니다. 프롬프트 캐시가 필요한 방식은 유휴 타이머에 맞춰, 나머지 방식은 대화를 재개할 때 실행됩니다.",
 	},
 	"compaction.idleThresholdTokens": {
 		label: "유휴 압축 임계값",
 		description: "유휴 압축을 트리거하는 기준 토큰 수입니다.",
+	},
+	"compaction.spotlightTargetTokens": {
+		label: "Spotlight 목표 토큰 수",
+		description: "Spotlight로 컨텍스트를 점진적으로 줄일 때 목표로 하는 토큰 수입니다.",
 	},
 	"compaction.idleTimeoutSeconds": {
 		label: "유휴 압축 지연",
@@ -525,6 +521,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "압축 방식 순서",
 		description:
 			"자동 컨텍스트 유지 관리의 우선 폴백 순서입니다. 사용할 수 없거나 실패한 방식은 다음 선택지로 넘어갑니다.",
+	},
+	"compaction.idleMethodOrder": {
+		label: "유휴 압축 방식 순서",
+		description:
+			"유휴 압축에서 시도할 방식의 순서입니다. Spotlight, 경량 정리, Smolscan, Snapcompact는 프롬프트 캐시가 필요 없어 대화를 재개할 때 실행되고, 서버 압축, 인계, 소프트 압축은 캐시가 유효한 동안 유휴 타이머에 맞춰 실행됩니다.",
 	},
 	"compaction.midTurnEnabled": {
 		label: "턴 중간 압축",
@@ -579,6 +580,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "대안 입력 예측",
 		description:
 			"한 번의 요청으로 가능성이 높은 순서대로 최대 4개의 서로 다른 입력 예측을 요청합니다. 흐린 미리보기는 초안과 일치하는 첫 번째 제안을 표시하며, 삽입 후 ⇥을 다시 눌러 다른 제안을 선택할 수 있습니다. 요청 횟수는 동일하며 출력 토큰만 소량 늘어납니다.",
+	},
+	"composer.predictionTimeoutMs": {
+		label: "입력 예측 시간 제한",
+		description:
+			"입력 예측을 기다리는 최대 시간입니다. 이 시간 안에 도착하지 않은 예측은 표시하지 않습니다. 제공자가 느려 예측이 자주 시간 초과되면 값을 늘리세요.",
 	},
 	"composer.predictions": {
 		label: "입력창 예측",
@@ -646,6 +652,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"자동 도구 문제 보고(xd://report_issue) 기능입니다. 기본으로 켜져 있으며 첫 보고 시 동의를 요청하고, 거부하면 명시적으로 다시 켤 때까지 보고를 중단합니다.",
 	},
+	"dev.perfSampling": {
+		label: "백그라운드 CPU 샘플링",
+		description:
+			"에이전트가 실행되는 동안 임의 간격으로 모든 스레드를 5~20초간 CPU 프로파일링합니다. 데몬이 CPU 핫스팟과 이벤트 루프 지연을 에이전트 디렉터리의 perf/perf.db에 집계합니다.",
+	},
 	"dev.autoqaConsent": {
 		label: "Auto QA 동의 상태",
 		description:
@@ -690,6 +701,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"display.cacheMissMarker": {
 		label: "캐시 미스 표시",
 		description: "요청이 프롬프트 캐시를 놓친(미스한) 어시스턴트 턴 뒤에 구분선을 표시합니다.",
+	},
+	"display.stepSummaries": {
+		label: "단계 요약",
+		description:
+			"도구를 호출한 각 단계의 사용량 행 위에 쉬운 영어 설명을 표시합니다. 읽기 그룹으로 접힌 단계는 별도의 행이 없어 설명이 표시되지 않습니다. 설명마다 tiny 역할 모델에 작은 요청을 보내며, models.offline이 꺼져 있으면 다른 제공자의 모델일 수 있습니다. 요청에는 해당 단계의 텍스트와 도구 호출 및 결과가 포함되지만, 사용자의 요청이나 모델의 사고 과정은 포함되지 않습니다.",
 	},
 	"display.collapseCompacted": {
 		label: "압축된 기록 접기",
@@ -801,14 +817,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description: "파일 편집 시 edit 도구 사용을 요구하고 sed/perl/python을 이용한 편집을 금지합니다.",
 	},
 	"error.notify": { label: "오류 알림", description: "에이전트가 오류로 중지될 때 알림을 표시합니다." },
-	"eval.autoBackground.enabled": {
-		label: "Eval 자동 백그라운드",
-		description: "오래 실행되는 eval 셀을 자동으로 백그라운드로 전환하고 나중에 결과를 전달합니다.",
-	},
-	"eval.autoBackground.thresholdMs": {
-		label: "Eval 자동 백그라운드 임계값",
-		description: "eval 셀 실행 시간이 이 밀리초를 초과하면 자동으로 백그라운드로 전환합니다(기본값: 60000).",
-	},
 	"eval.autoProvision": {
 		label: "Eval 환경 자동 구성",
 		description: "최초 설치 시 관리형 JavaScript eval 패키지 환경을 자동으로 생성합니다.",
@@ -2345,7 +2353,12 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"task.agentIdleTtlMs": {
 		label: "에이전트 유휴 TTL",
 		description:
-			"유휴 서브에이전트가 디스크로 파킹되기 전 메모리에 유지되는 시간(ms)입니다. 파킹된 에이전트는 메시지를 받거나 재개될 때 자동으로 복구됩니다. 0으로 설정하면 종료 전까지 메모리에 계속 유지됩니다.",
+			"유휴 서브에이전트가 디스크로 파킹되기 전 메모리에 유지되는 시간(ms)입니다. 파킹된 에이전트는 메시지를 받거나 재개될 때 자동으로 복구됩니다. 0으로 설정하면 타이머가 꺼지지만 최대 유휴 에이전트 수는 계속 적용됩니다.",
+	},
+	"task.maxIdleAgents": {
+		label: "최대 유휴 에이전트 수",
+		description:
+			"작업을 마친 서브에이전트를 메모리에 동시에 몇 개까지 유지할지 정합니다. 이를 초과하면 가장 오래 유휴 상태였던 서브에이전트부터 유휴 TTL이 지나기 전이라도 바로 디스크로 파킹되며, 메시지를 받거나 재개되면 자동으로 복구됩니다. 0이면 제한이 없습니다.",
 	},
 	"task.agentModelOverrides": {
 		label: "서브에이전트별 모델 재정의",
@@ -2373,7 +2386,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"task.batch": {
 		label: "일괄 작업 호출",
 		description:
-			"task 도구를 일괄 호출 형식으로 전환합니다. 한 번의 호출에 { context, tasks[] }를 전달하여 항목당 하나의 서브에이전트를 실행하며, 항목별 에이전트(기본값은 세션 생성 정책 에이전트), 항목별 격리, 그리고 모든 할당 앞에 붙는 필수 공유 컨텍스트를 지정할 수 있습니다. async.enabled=true이면 각 실행이 일반 유휴/파킹 수명 주기를 따르는 독립 백그라운드 에이전트로 실행되고, 그렇지 않으면 병합된 결과를 기다리며 블록됩니다. 비활성화하면 단일 생성 스키마로 되돌아갑니다.",
+			"task 도구를 일괄 호출 형식으로 전환합니다. 한 번의 호출에 { context, tasks[] }를 전달하여 항목당 하나의 서브에이전트를 실행하며, 항목별 에이전트(기본값은 세션 생성 정책 에이전트), 항목별 격리, 그리고 모든 할당 앞에 붙는 필수 공유 컨텍스트를 지정할 수 있습니다. 논블로킹 에이전트는 작업 ID를, 블로킹 에이전트는 결과를 바로 반환합니다. 비활성화하면 단일 생성 스키마로 되돌아갑니다.",
 	},
 	"task.completionProbe": {
 		label: "서브에이전트 완료도 점검",

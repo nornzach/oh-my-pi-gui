@@ -83,8 +83,9 @@ function switchCancelled(response: RpcResponse): boolean {
 	return (response.data as { cancelled?: unknown } | null | undefined)?.cancelled === true;
 }
 
-/** Event types routed to the EventBatcher. Hoisted: one lookup table for the
- * process, not one allocation per frame. */
+/** Event types routed to the EventBatcher, and the only ones the agent is asked
+ * to send (`set_event_filter`). Hoisted: one lookup table for the process, not
+ * one allocation per frame. */
 const AGENT_EVENT_TYPES: Record<string, true> = {
 	agent_start: true,
 	agent_end: true,
@@ -120,6 +121,11 @@ const AGENT_EVENT_TYPES: Record<string, true> = {
 	scheduled_prompts_update: true,
 	collab_state: true,
 	composer_prediction: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
+	advisor_cost_changed: true,
+	advisor_yielded: true,
+	config_warnings_changed: true,
 };
 
 export interface SidecarOptions {

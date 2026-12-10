@@ -55,6 +55,9 @@ export interface SessionStore {
 	 * message has begun streaming — drives the chat's pending-model indicator
 	 * so a stalled provider request is visibly alive instead of dead air. */
 	awaitingModelSince: number | null;
+	/** The run is parked between turns until these advisors finish reviewing
+	 * (advisor_catchup_start → advisor_catchup_end); empty names the default one. */
+	advisorWait: { advisors: string[]; startedAt: number } | null;
 	/** Live auto-retry window (auto_retry_start → auto_retry_end): drives the
 	 * inline retry row with a live countdown. `startedAt` is the client clock
 	 * at event time so the countdown survives re-renders. */
@@ -118,6 +121,7 @@ const initialState = {
 	isCompacting: false,
 	isBackgroundCompacting: false,
 	awaitingModelSince: null,
+	advisorWait: null,
 	retryInfo: null,
 	compactionInfo: null,
 	manualMaintenance: null,

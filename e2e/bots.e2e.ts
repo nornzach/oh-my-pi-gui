@@ -50,7 +50,8 @@ test("full Bot workflow end-to-end: chat, cancel-unblocks-queue, reset, bot/grou
 	// 1. Switch from Coding workspace into Bots mode via sidebar button
 	await page.getByRole("button", { name: "Bots" }).click();
 	await expect(page.getByText("Chief", { exact: true }).first()).toBeVisible();
-	await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+	// A healthy local host shows only its dot.
+	await expect(page.getByTitle("Connected", { exact: true })).toBeVisible();
 
 	// 2. Send a fast prompt -> proves EventBatcher.flushNow() + persistence delivers reply before 32ms race
 	const chiefComposer = page.getByLabel("Message Chief…");
@@ -66,12 +67,13 @@ test("full Bot workflow end-to-end: chat, cancel-unblocks-queue, reset, bot/grou
 
 	await chiefComposer.fill("second after cancel");
 	await chiefComposer.press("Enter");
-	await expect(page.getByText("1 queued")).toBeVisible();
+	const queued = page.locator("[data-bot-queued-run]");
+	await expect(queued).toContainText("second after cancel");
 	// Live stream stays visible while #2 is queued
 	await expect(page.getByText("Working slow step...")).toBeVisible();
 
 	await page.locator(".omp-bot-composer").getByRole("button", { name: "Stop run" }).click();
-	await expect(page.getByText("1 queued")).toHaveCount(0);
+	await expect(queued).toHaveCount(0);
 	await expect(page.locator('[data-bot-message-role="assistant"]')).toHaveCount(3);
 	await expect(page.locator('[data-bot-message-role="assistant"]').last()).toContainText("Local fixture reply");
 
@@ -161,7 +163,8 @@ test("full Bot workflow end-to-end: chat, cancel-unblocks-queue, reset, bot/grou
 	await expect(inspector).toContainText("Audit trail");
 
 	// 10. Settings drawer: edit Chief role, save, and verify Scheme B SSH Remote Deploy modal
-	await page.getByRole("button", { name: "Settings", exact: true }).click();
+	// Each roster row has a Settings button of its own.
+	await page.locator('button[aria-pressed][aria-label="Settings"]').click();
 	await expect(inspector).toContainText("Host & execution mode");
 	await expect(inspector).toContainText("Bot profile");
 	await inspector.getByRole("button", { name: /Remote/i }).click();

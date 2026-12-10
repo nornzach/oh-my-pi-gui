@@ -17,8 +17,15 @@ import {
 	shell,
 } from "electron";
 import Store from "electron-store";
-import { type CaptionColors, IPC_EVENTS, type RunProgressState, type SessionKind } from "../shared/ipc-types";
+import {
+	type CaptionColors,
+	type DeepLinkPayload,
+	IPC_EVENTS,
+	type RunProgressState,
+	type SessionKind,
+} from "../shared/ipc-types";
 import { confirmDiscardFileDrafts, isQuitting, quitRisk, requestQuit } from "./app-quit";
+import { relaunchArguments } from "./deep-link";
 import { editableContextMenuTemplate } from "./editable-context-menu";
 import { setWindowFileDrafts } from "./file-draft-guard";
 import { getMainLanguage, mainT } from "./i18n";
@@ -75,6 +82,8 @@ export interface WindowRecord {
 	 * main process switches before/after the renderer's boot hydration.
 	 */
 	pendingSessionPath?: string;
+	/** Links the renderer has yet to pull: the one that started the app comes before the renderer listens. */
+	deepLinks: DeepLinkPayload[];
 }
 
 /**
@@ -161,7 +170,13 @@ export class WindowManager {
 			win.maximize();
 		}
 
-		const record: WindowRecord = { win, id: win.webContents.id, cwd, pendingSessionPath: opts.pendingSessionPath };
+		const record: WindowRecord = {
+			win,
+			id: win.webContents.id,
+			cwd,
+			pendingSessionPath: opts.pendingSessionPath,
+			deepLinks: [],
+		};
 		this.#records.set(record.id, record);
 		this.#observeRuntimeFailures(record);
 
@@ -398,7 +413,7 @@ export class WindowManager {
 		if (answer.response !== 0) return;
 		// `requestQuit` carries the approval, so the guard below the restart
 		// prompt never asks a second time about the same running sessions.
-		requestQuit(() => app.relaunch());
+		requestQuit(() => app.relaunch({ args: relaunchArguments() }));
 	}
 
 	#crashRecoveryOffered = new Set<number>();
@@ -421,7 +436,7 @@ export class WindowManager {
 			? await dialog.showMessageBox(options)
 			: await dialog.showMessageBox(win, options);
 		if (answer.response !== 0) return;
-		requestQuit(() => app.relaunch());
+		requestQuit(() => app.relaunch({ args: relaunchArguments() }));
 	}
 
 	recordFor(win: BrowserWindow): WindowRecord | undefined {
@@ -466,6 +481,16 @@ export class WindowManager {
 		const path = record?.pendingSessionPath;
 		if (record) record.pendingSessionPath = undefined;
 		return path;
+	}
+
+	openDeepLink(win: BrowserWindow, link: DeepLinkPayload): void {
+		this.#records.get(win.webContents.id)?.deepLinks.push(link);
+		win.webContents.send(IPC_EVENTS.DEEP_LINK);
+	}
+
+	/** Read-and-clear the links waiting for `win`. */
+	consumeDeepLinks(win: BrowserWindow): DeepLinkPayload[] {
+		return this.#records.get(win.webContents.id)?.deepLinks.splice(0) ?? [];
 	}
 
 	getMainWindow(): BrowserWindow | null {

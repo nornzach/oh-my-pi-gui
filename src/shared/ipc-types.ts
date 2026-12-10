@@ -164,7 +164,7 @@ export const IPC_EVENTS = {
 	STATS_DATA: "stats:data",
 	/** Native application menu action */
 	MENU_ACTION: "menu:action",
-	/** omp:// deep link (new session / switch session) */
+	/** An omp:// link is waiting for the window, which pulls it with DEEP_LINK_CONSUME */
 	DEEP_LINK: "deep-link",
 	/** Renderer → main fire-and-forget tray-state snapshot */
 	TRAY_STATE_PUSH: "tray:state-push",
@@ -341,6 +341,8 @@ export const IPC_COMMANDS = {
 	SESSION_OPEN_NEW_WINDOW: "session:open-new-window",
 	/** Fresh window pulls the session it was opened for (one-shot) */
 	SESSION_CONSUME_PENDING: "session:consume-pending",
+	/** The omp:// links waiting for the calling window, each handed out once */
+	DEEP_LINK_CONSUME: "deep-link:consume",
 	/** Spawn a tab (own sidecar) bound to the calling window */
 	SPAWN_TAB: "tab:spawn",
 	/** Close a tab: release its sidecar; last tab leaves the window tab-less */
@@ -1845,6 +1847,7 @@ export interface OmpApi {
 		onLogBatch(callback: (batch: LogBatch) => void): () => void;
 		onLogLines(callback: (lines: string[]) => void): () => void;
 		onMenuAction(callback: (action: MenuAction, payload?: MenuActionPayload) => void): () => void;
+		/** Links opened before this call reach the callback too. */
 		onDeepLink(callback: (link: DeepLinkPayload) => void): () => void;
 		onUpdaterStatus(callback: (status: UpdateStatus) => void): () => void;
 		onTerminalFrame(callback: (payload: IpcTerminalFramePayload) => void): () => void;

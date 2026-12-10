@@ -246,7 +246,8 @@ test("dismissing task and PR drafts keeps edits; closing catalog settings return
 			await expect(field).toHaveValue("");
 			await field.press("Escape");
 		}
-		await page.getByRole("button", { name: "Plugins", exact: true }).click();
+		await page.getByRole("button", { name: "Show more navigation", exact: true }).click();
+		await page.getByRole("menuitem", { name: /^Plugins/ }).click();
 		const plugins = page.getByRole("region", { name: "Plugins", exact: true });
 		await plugins.getByRole("button", { name: "Manage catalogs" }).first().click();
 		const settings = page.getByRole("dialog", { name: "Settings" });
@@ -289,7 +290,7 @@ test("tabs and sidebar sessions drop onto sidebar folders or the hover-open fold
 		await picker.click();
 		await expect(menu).toBeVisible();
 		await expect(page.getByRole("dialog")).toHaveCount(0);
-		await menu.getByRole("menuitem").first().click({ trial: true });
+		await menu.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
 		const triggerBox = await picker.boundingBox();
 		const menuBox = await menu.boundingBox();
 		expect(Math.abs((menuBox?.x ?? 0) - (triggerBox?.x ?? -20))).toBeLessThan(2);

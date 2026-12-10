@@ -826,6 +826,52 @@ describe("SidecarManager warm spare", () => {
 		}
 	});
 
+	it("asks the agent for advisor and configuration-warning events and passes them on", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-advisors-"));
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import { createInterface } from "node:readline";',
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				'out({ type: "ready", protocolVersion: 2, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576, maxReassembledFrameBytes: 67108864 });',
+				'createInterface({ input: process.stdin }).on("line", line => {',
+				"\tconst command = JSON.parse(line);",
+				'\tout({ type: "response", id: command.id, command: command.type, success: true, data: {} });',
+				'\tif (command.type !== "set_event_filter") return;',
+				"\t// Like the agent, send only what the filter asked for.",
+				'\tfor (const event of [{ type: "advisor_catchup_start", advisors: ["Ada"] }, { type: "advisor_catchup_end" }, { type: "advisor_yielded" }, { type: "advisor_cost_changed" }, { type: "config_warnings_changed" }, { type: "turn_end" }])',
+				"\t\tif (command.events.includes(event.type)) out(event);",
+				"});",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir });
+		const events: Array<{ type: string }> = [];
+		const finished = Promise.withResolvers<void>();
+		sidecar.on("events", (batch: Array<{ type: string }>) => {
+			events.push(...batch);
+			if (batch.some(event => event.type === "turn_end")) finished.resolve();
+		});
+		try {
+			sidecar.start();
+			await finished.promise;
+			expect(events).toEqual([
+				{ type: "advisor_catchup_start", advisors: ["Ada"] },
+				{ type: "advisor_catchup_end" },
+				{ type: "advisor_yielded" },
+				{ type: "advisor_cost_changed" },
+				{ type: "config_warnings_changed" },
+				{ type: "turn_end" },
+			]);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("fails fast with a missing-workspace error when cwd does not exist (issue #97)", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-missing-cwd-"));
 		const binaryPath = path.join(tempDir, "omp");

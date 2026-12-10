@@ -182,6 +182,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		description:
 			"Запросьте до четырех различных прогнозов вместо одного, вероятно, первого. Текст «призрака» показывает, насколько ваш черновик соответствует первому; после вставки одного прогноза нажмите ⇥ снова, чтобы выбрать другой. Один и тот же запрос приводит к появлению нескольких дополнительных токенов вывода.",
 	},
+	"composer.predictionTimeoutMs": {
+		label: "Время ожидания предсказания",
+		description:
+			"Сколько ждать предсказание ввода; если за это время оно не пришло, оно уже не показывается. Увеличьте значение, если у медленного провайдера предсказания часто не успевают.",
+	},
 	"update.auto": {
 		label: "Автоматическое обновление",
 		description:
@@ -287,7 +292,7 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"async.printWake": {
 		label: "Продолжать работу в режиме печати по результату фоновой задачи",
 		description:
-			"В режиме вывода (–p, --mode json), запуск продолжается после последнего запроса, пока активны фоновые задачи текущего запуска, и начинается новый цикл в той же сессии с результатами каждой задачи; выход происходит, когда нет ни одной задачи или результата. Отключено: режим вывода завершается после последних запросов и отменяет запущенные задачи.",
+			"В режиме вывода (-p, --mode json) после последнего запроса ждать результатов управляемых фоновых задач и возобновлять сессию для их обработки. Дочерние процессы оболочки, запущенные через &, не задерживают итоговый ответ. Если выключено, режим вывода завершается после запросов, а долгие вызовы bash/eval остаются на переднем плане.",
 	},
 	"tools.commands": {
 		label: "Команды инструментов",
@@ -308,11 +313,6 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "Уведомления о подключении команд",
 		description:
 			"Показать уведомление при подключении или отключении инструментов MCP или расширений как команды; модель все равно узнает об изменении при следующем запросе.",
-	},
-	"bash.reapBackground": {
-		label: "Завершение фоновых процессов",
-		description:
-			"Напомните агенту о процессах, которые продолжают работать после их остановки (cmd &, nohup), и уничтожьте процессы с символом & в конце сессии, если они не зарегистрированы как сервисы; отключено в режиме RPC.",
 	},
 	"bash.allowedEnvVars": {
 		label: "Bash разрешённые переменные окружения",
@@ -630,6 +630,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"display.cacheMissMarker": {
 		label: "Отметка промаха кеша",
 		description: "Показывать разделитель после хода помощника, если запрос не попал в кеш промптов",
+	},
+	"display.stepSummaries": {
+		label: "Пояснения к шагам",
+		description:
+			"Над строкой расхода каждого шага с вызовом инструментов показывать краткое пояснение на простом английском; у шагов чтения, свёрнутых в группу, своей строки нет, поэтому пояснения не будет. Каждое пояснение — небольшой запрос к модели роли tiny; если models.offline выключен, это может быть модель другого провайдера. В запрос входят текст шага, вызовы инструментов и их результаты, но не ваш запрос и не размышления модели.",
 	},
 	"display.collapseCompacted": {
 		label: "Сворачивать сжатую историю",
@@ -1311,6 +1316,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		description:
 			"Предпочтительный порядок резервных методов автоматического обслуживания контекста; если метод недоступен или завершился с ошибкой, используется следующий.",
 	},
+	"compaction.idleMethodOrder": {
+		label: "Порядок методов сжатия при бездействии",
+		description:
+			"В каком порядке пробовать методы сжатия при бездействии. Spotlight, Shake, Smolscan и Snapcompact не зависят от кеша промптов и выполняются, когда вы возвращаетесь к разговору; сжатие на сервере, Handoff и мягкое сжатие выполняются по таймеру бездействия, пока кеш ещё действителен.",
+	},
 	"compaction.thresholdPercent": {
 		label: "Порог сжатия",
 		description:
@@ -1356,11 +1366,16 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	},
 	"compaction.idleEnabled": {
 		label: "Сжатие при бездействии",
-		description: "Сжимать контекст во время бездействия, если число токенов превышает порог",
+		description:
+			"Сжимать контекст при бездействии, если число токенов превышает порог. Методы, которым нужен кеш промптов, выполняются по таймеру бездействия, остальные — при возвращении к разговору.",
 	},
 	"compaction.idleThresholdTokens": {
 		label: "Порог сжатия при бездействии",
 		description: "Число токенов, выше которого запускается сжатие при бездействии",
+	},
+	"compaction.spotlightTargetTokens": {
+		label: "Целевое число токенов Spotlight",
+		description: "До какого числа токенов Spotlight постепенно сокращает контекст",
 	},
 	"compaction.idleTimeoutSeconds": {
 		label: "Задержка сжатия при бездействии",
@@ -1990,10 +2005,6 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		description:
 			"Максимальный тайм-аут в секундах, который агент может задать для любого инструмента (0 = без ограничений)",
 	},
-	"async.enabled": {
-		label: "Асинхронное выполнение",
-		description: "Включить асинхронные команды bash и выполнение фоновых задач",
-	},
 	"async.widgets": {
 		label: "Живые виджеты задач",
 		description:
@@ -2021,6 +2032,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "Автоматический QA",
 		description:
 			"Автоматическая отправка сообщений о проблемах инструментов (xd://report_issue). По умолчанию включена; перед первой отправкой запрашивается согласие. Отказ отключает отправку, пока её явно не включат снова.",
+	},
+	"dev.perfSampling": {
+		label: "Фоновое профилирование CPU",
+		description:
+			"Во время работы агента через случайные промежутки снимать CPU-профиль всех потоков по 5–20 с; демон собирает горячие точки CPU и задержки цикла событий в perf/perf.db в каталоге агента",
 	},
 	"dev.autoqaPush.endpoint": {
 		label: "Адрес отправки Auto QA",
@@ -2081,10 +2097,6 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		description:
 			"Выполнять буквальные цепочки && для каждой команды; остальные команды используют обычную политику и режим подтверждения bash",
 	},
-	"bash.autoBackground.enabled": {
-		label: "Автоматически запускать Bash в фоне",
-		description: "Автоматически переводить долгие команды bash в фоновый режим и позднее передавать результат",
-	},
 	"bash.gitGuard": {
 		label: "Защита Git",
 		description:
@@ -2135,9 +2147,6 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"shellMinimizer.legacyFilters": {
 		label: "shellMinimizer.legacyFilters",
 	},
-	"bash.autoBackground.thresholdMs": {
-		label: "bash.autoBackground.thresholdMs",
-	},
 	"eval.py": {
 		label: "Среда выполнения Python для eval",
 		description: "Разрешить инструменту eval передавать ячейки Python ядру IPython",
@@ -2159,13 +2168,6 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "Новые агенты Workpool",
 		description:
 			"Создавать нового субагента для каждого элемента workpool вместо повторного использования исполнителей или объединения элементов очереди",
-	},
-	"eval.autoBackground.enabled": {
-		label: "Автоматически запускать eval в фоне",
-		description: "Автоматически переводить долгие ячейки eval в фоновый режим и позднее передавать результат",
-	},
-	"eval.autoBackground.thresholdMs": {
-		label: "eval.autoBackground.thresholdMs",
 	},
 	"python.kernelMode": {
 		label: "Режим ядра Python",
@@ -2228,7 +2230,7 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"task.batch": {
 		label: "Пакетные вызовы задач",
 		description:
-			"Switch the task tool to its batch shape: one call carries { context, tasks[] } вЂ” one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. With async.enabled=true, each spawn runs as an independent background agent with the normal idle/parked lifecycle; otherwise the call blocks for merged results. Disable to restore the flat single-spawn schema.",
+			"Переключает инструмент task в пакетный режим: один вызов содержит { context, tasks[] } — по одному субагенту на элемент, с необязательным агентом для каждого элемента (по умолчанию — агент из политики запуска сессии), изоляцией для каждого элемента и обязательным общим контекстом, который добавляется в начало каждого задания. Неблокирующие агенты возвращают идентификаторы задач, блокирующие — сразу результат. Отключите, чтобы вернуть простую схему с одним запуском.",
 	},
 	"task.structured": {
 		label: "Структурированные результаты задач",
@@ -2271,7 +2273,12 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"task.agentIdleTtlMs": {
 		label: "TTL простоя агента",
 		description:
-			"Как долго бездействующий субагент остаётся в памяти до парковки на диск (мс). При получении сообщения или возобновлении припаркованные агенты автоматически восстанавливаются. Значение 0 оставляет бездействующих агентов в памяти до выхода.",
+			"Как долго бездействующий субагент остаётся в памяти до парковки на диск (мс). При получении сообщения или возобновлении припаркованные агенты автоматически восстанавливаются. 0 отключает таймер, но «Максимум бездействующих агентов» по-прежнему действует.",
+	},
+	"task.maxIdleAgents": {
+		label: "Максимум бездействующих агентов",
+		description:
+			"Сколько завершивших работу субагентов одновременно остаётся в памяти. Сверх этого те, что бездействуют дольше всех, сразу паркуются на диск, не дожидаясь TTL простоя; при получении сообщения или возобновлении они восстанавливаются автоматически. 0 снимает ограничение.",
 	},
 	"task.softRequestBudget": {
 		label: "Мягкий лимит запросов субагента",
@@ -2484,6 +2491,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "Ретранслятор браузера",
 		description:
 			"Управляйте своими вкладками Chrome через ретранслятор браузера omp. Установите расширение один раз (`omp browser-relay install`); сервер ретранслятора запускается автоматически, когда он нужен browser prelude. Имеет приоритет над URL CDP браузера; задайте PI_BROWSER_RELAY=0 или PI_BROWSER_RELAY=1, чтобы переопределить настройку.",
+	},
+	"browser.relayBrowser": {
+		label: "Браузер для ретранслятора",
+		description:
+			"Браузер, в котором `omp browser-relay install` регистрирует расширение и который перезапускает `omp browser-relay chill`. В автоматическом режиме выбирается Google Chrome, если он установлен, иначе первый найденный поддерживаемый браузер; если указанный браузер не установлен, выводится сообщение, и другой вместо него не используется.",
 	},
 	"browser.relayUrl": {
 		label: "URL ретранслятора браузера",

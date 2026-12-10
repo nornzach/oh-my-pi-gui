@@ -12,8 +12,21 @@
  * produces.
  */
 
-export const COMPACTION_METHODS = ["remote", "snapcompact", "handoff", "shake", "soft"] as const;
+/** Every compaction method the agent knows, in its default order (`DEFAULT_COMPACTION_METHOD_ORDER`). */
+export const COMPACTION_METHODS = [
+	"remote",
+	"snapcompact",
+	"handoff",
+	"spotlight",
+	"shake",
+	"smolscan",
+	"soft",
+] as const;
 export type CompactionMethod = (typeof COMPACTION_METHODS)[number];
+
+export function isCompactionMethod(value: unknown): value is CompactionMethod {
+	return typeof value === "string" && (COMPACTION_METHODS as readonly string[]).includes(value);
+}
 
 export const CONTEXT_SETTING_PATHS = {
 	enabled: "compaction.enabled",
@@ -41,7 +54,7 @@ export interface CompactionConfig {
 /** Agent defaults (`context-settings.ts`), used for anything a read did not return. */
 export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
 	enabled: true,
-	methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"],
+	methodOrder: [...COMPACTION_METHODS],
 	keepRecentTokens: 20_000,
 	notesBacked: false,
 	thresholdPercent: -1,
@@ -107,7 +120,7 @@ interface StrategyDefinition {
 export const STRATEGIES: Record<StrategyId, StrategyDefinition> = {
 	// The agent's defaults: provider-native first, then image archive, then summaries.
 	balanced: {
-		methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"],
+		methodOrder: [...COMPACTION_METHODS],
 		keepRecentTokens: 20_000,
 		notesBacked: false,
 	},
@@ -120,6 +133,12 @@ export const STRATEGIES: Record<StrategyId, StrategyDefinition> = {
 
 export const STRATEGY_IDS: readonly StrategyId[] = ["balanced", "preserve", "notes"];
 
+/**
+ * The agent's default order before omp 19.4.11 added Spotlight and Smolscan.
+ * GUI 1.3.0 and older saved it to the config when Balanced was picked.
+ */
+const LEGACY_BALANCED_ORDER: readonly CompactionMethod[] = ["remote", "snapcompact", "handoff", "shake", "soft"];
+
 function sameOrder(left: readonly string[], right: readonly string[]): boolean {
 	return left.length === right.length && left.every((method, index) => method === right[index]);
 }
@@ -129,12 +148,10 @@ export function detectStrategy(config: CompactionConfig): StrategyView {
 	if (config.notesBacked) return "notes";
 	for (const id of ["balanced", "preserve"] as const) {
 		const definition = STRATEGIES[id];
-		if (
-			sameOrder(config.methodOrder, definition.methodOrder) &&
-			config.keepRecentTokens === definition.keepRecentTokens
-		) {
-			return id;
-		}
+		const orderMatches =
+			sameOrder(config.methodOrder, definition.methodOrder) ||
+			(id === "balanced" && sameOrder(config.methodOrder, LEGACY_BALANCED_ORDER));
+		if (orderMatches && config.keepRecentTokens === definition.keepRecentTokens) return id;
 	}
 	return "custom";
 }
@@ -182,9 +199,12 @@ export function expectedMethod(config: CompactionConfig, profile: ModelProfile):
 	return null;
 }
 
-/** Methods that keep the original wording of old history recoverable rather than rewriting it. */
+/** Methods that keep the original wording of old history recoverable: in notes, or in a saved session artifact. */
+const LOSSLESS_METHODS: ReadonlySet<ExpectedMethod> = new Set(["notes", "spotlight", "shake", "smolscan"]);
+
+/** Whether `method` keeps the original wording of old history recoverable rather than rewriting it. */
 export function isLossless(method: ExpectedMethod | null): boolean {
-	return method === "notes" || method === "shake";
+	return method !== null && LOSSLESS_METHODS.has(method);
 }
 
 /** Tokens at which maintenance starts, or `null` when the window is unknown. */
@@ -202,16 +222,12 @@ export function windowCompactionThreshold(config: CompactionConfig, window: numb
 
 // ── Reading settings ────────────────────────────────────────────────────────
 
-function isMethod(value: unknown): value is CompactionMethod {
-	return typeof value === "string" && (COMPACTION_METHODS as readonly string[]).includes(value);
-}
-
 /** Build a config from a `get_settings` values map, falling back per field to the agent default. */
 export function parseCompactionConfig(values: Record<string, unknown> | undefined): CompactionConfig {
 	const defaults = DEFAULT_COMPACTION_CONFIG;
 	if (!values) return { ...defaults, methodOrder: [...defaults.methodOrder] };
 	const order = values[CONTEXT_SETTING_PATHS.methodOrder];
-	const methods = Array.isArray(order) ? order.filter(isMethod) : null;
+	const methods = Array.isArray(order) ? order.filter(isCompactionMethod) : null;
 	const keep = values[CONTEXT_SETTING_PATHS.keepRecentTokens];
 	const percent = values[CONTEXT_SETTING_PATHS.thresholdPercent];
 	const flag = (path: string, fallback: boolean) =>

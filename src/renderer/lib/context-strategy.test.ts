@@ -74,6 +74,11 @@ describe("detectStrategy", () => {
 		expect(detectStrategy(config({ methodOrder: ["handoff", "shake"] }))).toBe("custom");
 	});
 
+	it("still reads the order older versions saved for Balanced as Balanced", () => {
+		const saved = { methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"] as const };
+		expect(detectStrategy(config({ methodOrder: [...saved.methodOrder] }))).toBe("balanced");
+	});
+
 	it("round-trips: applying a strategy's patch yields that strategy", () => {
 		for (const id of ["balanced", "preserve", "notes"] as const) {
 			const values: Record<string, unknown> = {};
@@ -114,11 +119,11 @@ describe("compactionThreshold", () => {
 describe("parseCompactionConfig", () => {
 	it("falls back to the agent default per field and drops unknown methods", () => {
 		const parsed = parseCompactionConfig({
-			"compaction.methodOrder": ["shake", "bogus", "soft"],
+			"compaction.methodOrder": ["spotlight", "bogus", "smolscan"],
 			"compaction.keepRecentTokens": -5,
 			"compaction.enabled": false,
 		});
-		expect(parsed.methodOrder).toEqual(["shake", "soft"]);
+		expect(parsed.methodOrder).toEqual(["spotlight", "smolscan"]);
 		expect(parsed.keepRecentTokens).toBe(DEFAULT_COMPACTION_CONFIG.keepRecentTokens);
 		expect(parsed.enabled).toBe(false);
 		expect(parsed.promotion).toBe(false);

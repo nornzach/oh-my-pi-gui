@@ -38,6 +38,7 @@ export const BUILTIN_PROVIDER_IDS = [
 	"gitlab-duo-agent",
 	"gmi-cloud",
 	"google",
+	"google-ai-ultra",
 	"google-vertex",
 	"groq",
 	"helmcode",

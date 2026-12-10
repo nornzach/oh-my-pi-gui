@@ -291,6 +291,12 @@ export function resultDetails(result: unknown): Record<string, unknown> | undefi
 	return undefined;
 }
 
+/** Files a bash or eval call changed but did not list: the agent caps the list and counts the rest. */
+export function unlistedChangeCount(result: unknown): number {
+	const omitted = resultDetails(result)?.changesOmitted;
+	return typeof omitted === "number" && omitted > 0 ? omitted : 0;
+}
+
 /** Best-effort plain text of a result, unwrapping the `{ content, details }` envelope first. */
 export function resultBodyText(result: unknown): string {
 	return resultText(result);

@@ -46,6 +46,8 @@
 	"contextStrategy.method.handoff",
 	"contextStrategy.method.notes",
 	"contextStrategy.method.shake",
+	"contextStrategy.method.spotlight",
+	"contextStrategy.method.smolscan",
 	"debug.col.id",
 	"debug.meta.exitCode",
 	"diffPanel.mode.repository",

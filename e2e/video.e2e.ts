@@ -12,6 +12,20 @@ test("local MP4 and WebM play and seek inside a restored conversation", async ()
 	const agent = path.join(profile, "agent");
 	await fs.mkdir(userData);
 	await fs.mkdir(agent);
+	// A runnable model keeps the welcome dialog from covering the conversation.
+	await fs.writeFile(
+		path.join(agent, "models.yml"),
+		JSON.stringify({
+			providers: {
+				fixture: {
+					api: "openai-responses",
+					baseUrl: "http://127.0.0.1:1",
+					auth: "none",
+					models: [{ id: "standard" }],
+				},
+			},
+		}),
+	);
 	for (const [extension, codec] of [
 		["mp4", "libx264"],
 		["webm", "libvpx"],

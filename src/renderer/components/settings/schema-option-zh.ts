@@ -574,9 +574,16 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Generate a handoff document and continue from it as the compaction summary":
 		"生成交接文档，并将其作为压缩摘要继续当前会话",
 	"Soft compaction": "软压缩",
+	Spotlight: "Spotlight",
+	"Rank conversation context against the followup query with Spotlight and progressively trim to budget":
+		"用 Spotlight 按与后续提问的相关程度给上下文排序，并逐步精简到预算内",
+	"Progressively compact and elide recoverable heavy content in place without an LLM call":
+		"原地逐步精简和省略可恢复的大块内容；无需调用 LLM",
+	Smolscan: "Smolscan",
+	"Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest":
+		"由 @smol 模型扫描对话轮次，逐字保留关键轮次，并据此生成摘录",
 	"Summarize in place with a compaction model without using server compaction":
 		"使用压缩模型原地总结，不调用服务端压缩",
-	"Drop recoverable heavy content in place without an LLM call": "原地移除可恢复的大块内容；无需调用 LLM",
 	"Disable automatic context maintenance (same behavior as Auto-compact off)":
 		"禁用自动上下文维护（与关闭 Auto-compact 的行为相同）",
 	"Legacy reserve-based threshold": "旧版基于预留量的阈值",
@@ -593,6 +600,11 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Near context limit": "接近上下文上限",
 	"Use percentage-based threshold": "使用基于百分比的阈值",
 	"25K tokens": "25K token",
+	"32K tokens": "32K token",
+	"48K tokens": "48K token",
+	"64K tokens": "64K token",
+	"96K tokens": "96K token",
+	"128K tokens": "128K token",
 	"Quarter of a 200K window": "200K 窗口的四分之一",
 	"50K tokens": "50K token",
 	"Half of a 200K window": "200K 窗口的一半",
@@ -1391,4 +1403,11 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Low-latency search with query-relevant highlights as snippets": "低延迟搜索，以与查询相关的高亮片段作为摘要",
 	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
 		"自动搜索并生成逐条摘要与综合回答；Exa 按每条摘要计费",
+	"Google Chrome when installed, else the first browser found": "优先使用 Google Chrome，未安装时用找到的第一个浏览器",
+	"Google Chrome": "Google Chrome",
+	"Google Chrome Beta": "Google Chrome Beta",
+	"Google Chrome Dev": "Google Chrome Dev",
+	"Google Chrome Canary": "Google Chrome Canary",
+	Chromium: "Chromium",
+	Helium: "Helium",
 };

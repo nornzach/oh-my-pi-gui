@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Core v19.4.11 Upgrade**:
+  - Bundled OMP Core 19.4.11 with 5-locale (`en`, `zh`, `ru`, `th`, `ko`) coverage across all 699 bundled settings and options.
+  - Added the **Spotlight** and **Smolscan** compaction methods to the context strategy menu, compaction summaries, and the status row.
+  - The chat says when a run is waiting for its advisors to finish reviewing, with their names and the elapsed time.
+  - Idle compactions appear in the conversation as one row with the method and the context size before and after.
+
+### Changed
+
+- Bash commands and eval cells that run longer than 60 seconds always move to the background. Core removed the settings for this: Async Execution, Bash Auto-Background, and Eval Auto-Background.
+- Bash and eval cards list at most 32 changed files per call and count the rest.
+
+### Fixed
+
+- Choosing a result in Settings search scrolls to that setting instead of back to the top of its page.
+- **Wait Idle Timeout** and **Live Voice** in Settings are picked from their list of choices instead of typed.
+- Scrolling back down to a fast-streaming reply follows it again.
+- `/tan` shows its background agent's progress.
+- `omp://` links work when they start the app ([#106](https://github.com/nornzach/oh-my-pi-gui/issues/106)).
+- A session of another project opens in a new tab from `omp://` links, the ⌘P picker, and Memory sources instead of not opening.
+
 ## [1.4.2] - 2026-12-08
 
 ### Added

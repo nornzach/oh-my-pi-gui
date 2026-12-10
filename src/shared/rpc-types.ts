@@ -2878,6 +2878,9 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The run is parked between turns until its advisors catch up; the unnamed default advisor is not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: unknown[] }
 	| { type: "todo_reminder"; todos: TodoTask[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }

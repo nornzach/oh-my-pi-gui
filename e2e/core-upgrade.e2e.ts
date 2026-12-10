@@ -67,10 +67,12 @@ test("migrate inherited rules and launch a fresh preset session without changing
 		await composer.fill("@migration-ex");
 		await page.locator("[data-completion-menu]").getByRole("button", { name: "Agents", exact: true }).click();
 		await expect(composer).toHaveValue("@p2p:migration-ex");
-		await composer.press("Alt+ArrowLeft");
-		await expect(composer).toHaveValue("@m:migration-ex");
-		await composer.press("Alt+ArrowLeft");
-		await expect(composer).toHaveValue("@migration-ex");
+		for (const scope of ["@s:", "@m:", "@"]) {
+			// Switching scope reopens the menu, which is what takes the next keystroke.
+			await expect(page.locator("[data-completion-menu]")).toBeVisible();
+			await composer.press("Alt+ArrowLeft");
+			await expect(composer).toHaveValue(`${scope}migration-ex`);
+		}
 		await page
 			.locator("[data-completion-menu]")
 			.getByRole("button", { name: /migration-example\.txt/ })
@@ -164,7 +166,10 @@ test("migrate inherited rules and launch a fresh preset session without changing
 			async () => ((await window.omp.rpc.getState()).data as { sessionFile: string }).sessionFile,
 		);
 		expect((await page.evaluate(() => window.omp.rpc.newSession())).success).toBe(true);
-		const savedModified = (await fs.stat(saved)).mtimeMs;
+		// Reopening a session only records that it was opened.
+		const conversation = async () =>
+			(await fs.readFile(saved, "utf8")).split("\n").filter(line => !line.includes('"session_activation"'));
+		const savedConversation = await conversation();
 		expect(await state()).toMatchObject({ model: { id: "standard" }, thinkingLevel: "low" });
 		expect(await settings()).toMatchObject({ values: { defaultThinkingLevel: "low" } });
 		expect(await settings()).not.toMatchObject({ values: { modelRoles: { smol: "openai/gpt-4o-mini" } } });
@@ -173,7 +178,7 @@ test("migrate inherited rules and launch a fresh preset session without changing
 		await page.evaluate(sessionPath => window.omp.sidecar.restart({ sessionPath }), saved);
 		await expect.poll(settings, { timeout: 45_000 }).toMatchObject(expected);
 		expect(await state()).toMatchObject({ model: { id: "reviewer" }, thinkingLevel: "high", sessionFile: saved });
-		expect((await fs.stat(saved)).mtimeMs).toBe(savedModified);
+		expect(await conversation()).toEqual(savedConversation);
 	} finally {
 		await app.close();
 		await fs.rm(profile, { recursive: true, force: true });

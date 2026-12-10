@@ -209,6 +209,10 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"一次请求最多返回四个不同的输入建议，按可能性排序。淡色预览显示第一个与草稿匹配的建议。插入后再按 ⇥ 可切换其他建议；请求次数不变，只会多生成少量 token。",
 	},
+	"composer.predictionTimeoutMs": {
+		label: "输入预测超时",
+		description: "等待输入预测的最长时间，超时后才返回的预测不再显示。如果提供商较慢、预测经常超时，可以调高。",
+	},
 	"update.auto": { label: "自动更新", description: "在启动时在后台安装 omp 更新；下次启动将运行新版本。" },
 	"pty.notify": { label: "控制台通知", description: "当交互式控制台（bash `pty`）正在等待你输入时发出通知。" },
 	"session.worktreeScope": {
@@ -300,7 +304,7 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"async.printWake": {
 		label: "后台作业完成时唤醒打印模式",
 		description:
-			"打印模式（-p、--mode json）处理完最后一条提示后，如果还有后台作业，则等待并在同一会话中用每个作业的结果开启新回合。没有待处理的作业或结果时退出。关闭后，处理完提示即退出并取消仍在运行的作业。",
+			"打印模式（-p、--mode json）处理完最后一条提示后，继续等待受管理的后台作业，并唤醒会话处理其结果。用 & 留在后台的 shell 子进程不会推迟最终回答。关闭后，处理完提示即退出，耗时较长的 bash/eval 调用也留在前台运行。",
 	},
 	"tools.commands": {
 		label: "工具命令",
@@ -320,11 +324,6 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"tools.commandNotices": {
 		label: "工具命令挂载通知",
 		description: "MCP 或扩展工具作为命令挂载或卸载时显示通知。无论是否通知，模型都会在下一条提示中获知变更。",
-	},
-	"bash.reapBackground": {
-		label: "清理后台进程",
-		description:
-			"代理停止时，提醒它还有由 `cmd &` 或 `nohup` 启动的后台进程。会话结束时终止以 `&` 启动且未注册为服务的进程。RPC 模式下关闭。",
 	},
 	"bash.allowedEnvVars": {
 		label: "Bash允许的环境变量",
@@ -496,6 +495,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"display.cacheMissMarker": {
 		label: "缓存未命中标记",
 		description: "当某轮助手请求丢失（未命中）提示词缓存时，在其上方显示分隔线",
+	},
+	"display.stepSummaries": {
+		label: "步骤摘要",
+		description:
+			"在每个调用工具的步骤的用量行上方，用简明的英文写一句说明；并入读取分组的步骤没有单独的用量行，不会有说明。每条说明都会向 tiny 角色的模型发送一个小请求；除非开启 models.offline，否则可能用到其他提供商。请求包含该步骤的文字、工具调用及其结果，但不包含你的提问和模型的思考过程。",
 	},
 	"display.collapseCompacted": {
 		label: "折叠已压缩历史",
@@ -828,6 +832,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "压缩方法顺序",
 		description: "自动维护上下文时按此顺序尝试；当前方法不可用或失败后会继续下一个。",
 	},
+	"compaction.idleMethodOrder": {
+		label: "空闲压缩方法顺序",
+		description:
+			"空闲压缩时按此顺序尝试。Spotlight、精简、Smolscan 和 Snapcompact 不依赖提示词缓存，会等到你回来继续对话时再运行；服务端压缩、交接和软压缩会趁缓存还有效，在空闲计时结束时运行。",
+	},
 	"compaction.thresholdPercent": {
 		label: "压缩阈值",
 		description: "上下文维护的百分比阈值；设为 Default 使用旧的基于预留的行为",
@@ -848,8 +857,16 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "异步压缩",
 		description: "接近阈值时在后台预先生成压缩结果，达到阈值后立即接入当前会话。",
 	},
-	"compaction.idleEnabled": { label: "空闲压缩", description: "token 数超过阈值时在空闲时压缩上下文" },
+	"compaction.idleEnabled": {
+		label: "空闲压缩",
+		description:
+			"空闲且 token 数超过阈值时压缩上下文。依赖提示词缓存的方法在空闲计时结束时运行，其余方法在你回来继续对话时运行。",
+	},
 	"compaction.idleThresholdTokens": { label: "空闲压缩阈值", description: "触发空闲压缩的 token 数" },
+	"compaction.spotlightTargetTokens": {
+		label: "Spotlight 目标 token 数",
+		description: "Spotlight 压缩时，把上下文逐步精简到这个 token 数以内",
+	},
 	"compaction.idleTimeoutSeconds": { label: "空闲压缩延迟", description: "空闲等待多少秒后开始压缩" },
 	"compaction.supersedeReads": {
 		label: "取代过期读取",
@@ -1063,10 +1080,6 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "逐条审批复合命令",
 		description: "对使用 && 连接的简单命令逐条匹配审批规则；未匹配的命令仍遵循常规 Bash 审批策略。",
 	},
-	"bash.autoBackground.enabled": {
-		label: "Bash 自动后台",
-		description: "自动将长时间运行的 bash 命令转入后台，稍后交付结果",
-	},
 	"bash.patterns": {
 		label: "Bash 审批模式",
 		description: "有序的 bash 命令审批规则。每项含 match 和 approval 字段；仅支持 '*' 通配符。",
@@ -1229,7 +1242,6 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 			"使用带内工具调用时，模型一旦在轮次中开始幻觉编造工具结果便立即停止。禁用则让模型完成生成并丢弃编造的后续内容。",
 	},
 	"tools.maxTimeout": { label: "工具超时上限", description: "Agent 可为任何工具设置的最大超时秒数（0 = 不限制）" },
-	"async.enabled": { label: "异步执行", description: "启用异步 bash 命令和后台任务执行" },
 	"async.widgets": {
 		label: "后台任务实时组件",
 		description:
@@ -1271,6 +1283,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "自动 QA",
 		description:
 			"自动工具问题上报（xd://report_issue）。默认开启；首次上报会征求同意，拒绝则停止上报，直到显式重新启用",
+	},
+	"dev.perfSampling": {
+		label: "后台 CPU 采样",
+		description:
+			"代理运行期间，每隔一段随机时间对所有线程做 5–20 秒的 CPU 采样；守护进程会把 CPU 热点和事件循环卡顿汇总到 agent 目录下的 perf/perf.db",
 	},
 	"dev.autoqaPush.endpoint": {
 		label: "自动 QA 推送端点",
@@ -1319,7 +1336,7 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"task.batch": {
 		label: "批量任务调用",
 		description:
-			"把 task 工具切换为批量形态：一次调用携带 { context, tasks[] }——每项一个子代理，可选按项指定 agent（默认为会话派生策略 agent）、按项隔离，并带有一份前置到每个任务的共享上下文。async.enabled=true 时，每个派生作为独立后台 agent 运行，走正常的 idle/parked 生命周期；否则调用阻塞等待合并结果。禁用则恢复扁平的单次派生 schema。",
+			"把 task 工具切换为批量形态：一次调用携带 { context, tasks[] }——每项一个子代理，可选按项指定 agent（默认为会话派生策略 agent）、按项隔离，并带有一份前置到每个任务的共享上下文。非阻塞 agent 返回作业 ID，阻塞 agent 直接返回结果。禁用则恢复扁平的单次派生 schema。",
 	},
 	"task.enableEffort": {
 		label: "按任务指定强度",
@@ -1340,7 +1357,12 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"task.agentIdleTtlMs": {
 		label: "Agent 空闲 TTL",
 		description:
-			"空闲子代理在内存中保持存活的时长，之后被停泊到磁盘（毫秒）。被停泊的 agent 在收到消息或被恢复时自动唤醒。0 表示空闲 agent 保持存活直到退出。",
+			"空闲子代理在内存中保持存活的时长，之后被停泊到磁盘（毫秒）。被停泊的 agent 在收到消息或被恢复时自动唤醒。0 表示关闭计时，但仍受“最多空闲代理数”限制。",
+	},
+	"task.maxIdleAgents": {
+		label: "最多空闲代理数",
+		description:
+			"内存中最多同时保留多少个已完成的子代理。超出后，空闲最久的会立即停泊到磁盘，不等空闲 TTL 到期；收到消息或被恢复时自动唤醒。0 表示不限制。",
 	},
 	"task.softRequestBudget": {
 		label: "子代理软请求预算",
@@ -1736,18 +1758,6 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description: "回退到 grep/find/pytest 的旧版过滤行为；未设置时由 OMP_MINIMIZER_LEGACY_FILTERS 环境变量决定",
 	},
 	"async.maxJobs": { label: "后台任务数上限", description: "并发运行的后台任务最大数量（默认 100）" },
-	"bash.autoBackground.thresholdMs": {
-		label: "自动后台阈值",
-		description: "bash 命令运行超过此毫秒数后自动转入后台（默认 60000）",
-	},
-	"eval.autoBackground.enabled": {
-		label: "Eval 自动转后台",
-		description: "自动把长时间运行的 eval 单元转入后台，完成后再投递结果。",
-	},
-	"eval.autoBackground.thresholdMs": {
-		label: "Eval 自动后台阈值",
-		description: "eval 单元运行超过此毫秒数后自动转入后台（默认 60000）。",
-	},
 	// 任务
 	"task.disabledAgents": {
 		label: "禁用的子代理",
@@ -1860,6 +1870,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "浏览器中继",
 		description:
 			"通过 omp 浏览器中继控制自己的 Chrome 标签页。只需安装一次扩展（`omp browser-relay install`）；浏览器工具需要时会自动启动中继服务器。它优先于浏览器 CDP URL；可设置 PI_BROWSER_RELAY=0 或 PI_BROWSER_RELAY=1 覆盖。",
+	},
+	"browser.relayBrowser": {
+		label: "浏览器中继使用的浏览器",
+		description:
+			"`omp browser-relay install` 会在这个浏览器中注册扩展，`omp browser-relay chill` 会重启它。“自动”优先用 Google Chrome，未安装时用找到的第一个受支持的浏览器。指定的浏览器没有安装时会提示，不会换成别的。",
 	},
 	"browser.relayUrl": {
 		label: "浏览器中继 URL",

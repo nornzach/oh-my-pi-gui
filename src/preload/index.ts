@@ -240,8 +240,15 @@ const api: OmpApi = {
 			subscribe<{ action: MenuAction } & MenuActionPayload>(IPC_EVENTS.MENU_ACTION, data =>
 				callback(data.action, data),
 			),
-		onDeepLink: (callback: (link: DeepLinkPayload) => void) =>
-			subscribe<DeepLinkPayload>(IPC_EVENTS.DEEP_LINK, callback),
+		onDeepLink: (callback: (link: DeepLinkPayload) => void) => {
+			const pull = async () => {
+				const links: DeepLinkPayload[] = await ipcRenderer.invoke(IPC_COMMANDS.DEEP_LINK_CONSUME);
+				for (const link of links) callback(link);
+			};
+			const unsubscribe = subscribe<undefined>(IPC_EVENTS.DEEP_LINK, () => void pull());
+			void pull();
+			return unsubscribe;
+		},
 		onUpdaterStatus: (callback: (status: UpdateStatus) => void) =>
 			subscribe<UpdateStatus>(IPC_EVENTS.UPDATER_STATUS, callback),
 		onTerminalFrame: (callback: (payload: IpcTerminalFramePayload) => void) =>

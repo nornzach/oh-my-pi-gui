@@ -18,6 +18,7 @@ import {
 	summarizeTurnChanges,
 	tabAwaitsTranscript,
 } from "./ChatStream";
+import { aimedTranscriptEnd } from "./chat-stream-utils";
 
 const at = "2026-08-05T04:00:00.000Z";
 
@@ -300,6 +301,13 @@ describe("virtual transcript identity", () => {
 		expect(isTranscriptAtLiveEdge({ scrollHeight: 1000, scrollTop: 600, clientHeight: 200 })).toBe(false);
 	});
 
+	it("remembers the end a scroll headed for, and none for a scroll that stops short of it", () => {
+		const metrics = { scrollHeight: 1000, scrollTop: 500, clientHeight: 200 };
+		expect(aimedTranscriptEnd(metrics, 120)).toBe(null);
+		expect(aimedTranscriptEnd(metrics, 300)).toBe(800);
+		expect(aimedTranscriptEnd(metrics, Number.POSITIVE_INFINITY)).toBe(800);
+	});
+
 	it("hands the tail back only to a gesture that moved toward it", () => {
 		// A tail-follow write that slips into the same frame as an upward gesture
 		// leaves the viewport at the live edge. Reading that position as intent clears
@@ -578,6 +586,7 @@ describe("summarizeTurnChanges", () => {
 		removes,
 		isError: false,
 		isVirtual: false,
+		isCapped: false,
 		...extra,
 	});
 
@@ -593,8 +602,18 @@ describe("summarizeTurnChanges", () => {
 			],
 			1_000,
 		);
-		expect(summary).toEqual({ files: 2, adds: 6, removes: 5 });
+		expect(summary).toEqual({ files: 2, more: false, adds: 6, removes: 5 });
 		expect(summarizeTurnChanges([edit("src/a.ts", 900, 1, 1)], 1_000)).toBeNull();
+	});
+
+	it("says the run changed more files only when one of its own calls left some out", () => {
+		const capped = { isCapped: true };
+		expect(
+			summarizeTurnChanges([edit("src/a.ts", 900, 1, 0, capped), edit("src/b.ts", 1_000, 1, 0)], 1_000)?.more,
+		).toBe(false);
+		expect(
+			summarizeTurnChanges([edit("src/a.ts", 1_000, 1, 0, capped), edit("src/b.ts", 1_100, 1, 0)], 1_000)?.more,
+		).toBe(true);
 	});
 });
 

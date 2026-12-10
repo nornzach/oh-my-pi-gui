@@ -33,6 +33,7 @@ import {
 	languageFromPath,
 	resultDetails,
 	resultText,
+	unlistedChangeCount,
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -88,7 +89,9 @@ const COMPACTION_METHOD_KEYS: Record<string, string> = {
 	soft: "chat.context.compactionMethod.soft",
 	handoff: "chat.context.compactionMethod.handoff",
 	snapcompact: "chat.context.compactionMethod.snapcompact",
+	spotlight: "chat.context.compactionMethod.spotlight",
 	shake: "chat.context.compactionMethod.shake",
+	smolscan: "chat.context.compactionMethod.smolscan",
 };
 
 function InlineImage({ image }: { image: ImageContent }) {
@@ -357,15 +360,22 @@ function BashFileChangesStrip({ toolCallId }: { toolCallId: string }) {
 	if (!entry || (entry.status !== "done" && entry.status !== "error")) return null;
 	const changes = extractBashFileChanges(entry.result);
 	if (changes.length === 0) return null;
+	const unlisted = unlistedChangeCount(entry.result);
+	const count = changes.length + unlisted;
 	return (
 		<div className="omp-bash-changes-strip">
 			<div className="flex items-center gap-1.5 px-1 text-omp-xs font-medium text-[var(--omp-dim)]">
 				<FileDiff aria-hidden size={12} className="shrink-0" />
-				<span>{t("chat.bashFileChanges", { count: changes.length, plural: changes.length === 1 ? "" : "s" })}</span>
+				<span>{t("chat.bashFileChanges", { count, plural: count === 1 ? "" : "s" })}</span>
 			</div>
 			{changes.map((change, index) => (
 				<BashFileChangeCard key={`${change.path}:${index}`} change={change} />
 			))}
+			{unlisted > 0 && (
+				<div className="px-1 text-omp-xs text-[var(--omp-dim)]">
+					{t("chat.bashFileChanges.unlisted", { count: unlisted })}
+				</div>
+			)}
 		</div>
 	);
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo } from "../../shared/ipc-types";
 import { useSessionStore } from "../stores/session";
+import { useTabsStore } from "../stores/tabs";
 import { useToastStore } from "../stores/toast";
 import { useTranscriptFocusStore } from "../stores/transcript-focus";
 import { useUiStore } from "../stores/ui";
@@ -53,6 +54,7 @@ afterEach(() => {
 	useToastStore.setState({ toasts: [] });
 	useSessionStore.setState({ sessionId: "", isStreaming: false, isCompacting: false, isBackgroundCompacting: false });
 	useUiStore.setState({ sessionSwitchPrompt: null });
+	useTabsStore.getState().reset();
 });
 
 describe("handleDeepLinkAction (#106)", () => {
@@ -111,6 +113,23 @@ describe("handleDeepLinkAction (#106)", () => {
 		});
 		expect(useUiStore.getState().sessionSwitchPrompt?.id).toBe("abc-123");
 		expect(switchSession).not.toHaveBeenCalled();
+	});
+
+	it("starts a new session beside a tab whose agent is still starting", async () => {
+		installWindowMock([]);
+		const openTab = vi.fn(async () => "t1");
+		const { openTab: realOpenTab } = useTabsStore.getState();
+		useTabsStore.setState({
+			tabs: [{ id: "t0", cwd: "/proj", kind: "agent", status: "starting", unreadDone: false }],
+			activeTabId: "t0",
+			openTab,
+		});
+
+		await handleDeepLinkAction({ action: "new-session" });
+		useTabsStore.setState({ openTab: realOpenTab });
+
+		expect(openTab).toHaveBeenCalledWith({ cwd: "/proj", kind: "agent" });
+		expect(useToastStore.getState().toasts).toEqual([]);
 	});
 
 	it("shows a not-found toast and sets no focus when the session id does not exist", async () => {

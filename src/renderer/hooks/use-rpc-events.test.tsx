@@ -1001,6 +1001,34 @@ describe("useRpcEvents awaiting-model marker", () => {
 	});
 });
 
+describe("useRpcEvents advisor wait", () => {
+	it("shows a run parked on its advisors, and never outlives the review or the run", async () => {
+		const { emitBatch } = installMockOmp();
+		await mount(<RpcEventsProbe />);
+		await act(async () => {
+			emitBatch([
+				{ type: "agent_start", sessionId: "s1" },
+				{ type: "turn_start" },
+				{ type: "turn_end" },
+				{ type: "advisor_catchup_start", advisors: ["Ada"] },
+			]);
+		});
+		expect(useSessionStore.getState().advisorWait).toMatchObject({ advisors: ["Ada"] });
+
+		await act(async () => emitBatch([{ type: "advisor_catchup_end" }]));
+		expect(useSessionStore.getState().advisorWait).toBeNull();
+
+		// Stopping the run can end it before the review reports back.
+		await act(async () => {
+			emitBatch([
+				{ type: "advisor_catchup_start", advisors: [] },
+				{ type: "agent_end", messages: [] },
+			]);
+		});
+		expect(useSessionStore.getState().advisorWait).toBeNull();
+	});
+});
+
 describe("useRpcEvents todo lifecycle", () => {
 	it("archives a todo tool result immediately without waiting for agent_end", async () => {
 		const { emitBatch } = installMockOmp();

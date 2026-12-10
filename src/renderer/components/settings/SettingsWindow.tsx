@@ -874,10 +874,15 @@ export function SettingsWindow() {
 		setQuery("");
 		setFocusedSetting(id);
 	};
-	// Each page starts at its own top; search navigation then scrolls to the requested control.
+	// Each page starts at its own top.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: page and query changes reset the scroll container.
 	useLayoutEffect(() => {
 		if (contentRef.current) contentRef.current.scrollTop = 0;
+	}, [tab, query, open]);
+	// Search navigation then scrolls to the requested control, separately: clearing
+	// the request must not send the page back to its top.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the control renders with its page.
+	useLayoutEffect(() => {
 		if (!focusedSetting || query) return;
 		const target = document.getElementById(focusedSetting);
 		if (target) {

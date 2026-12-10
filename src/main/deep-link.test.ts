@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("electron", () => ({
 	app: {
@@ -7,7 +7,7 @@ vi.mock("electron", () => ({
 	},
 }));
 
-import { parseDeepLinkUrl } from "./deep-link";
+import { parseDeepLinkUrl, relaunchArguments } from "./deep-link";
 
 describe("parseDeepLinkUrl (#106)", () => {
 	it("parses omp://new and omp://session/<id> unchanged", () => {
@@ -54,5 +54,17 @@ describe("parseDeepLinkUrl (#106)", () => {
 		expect(parseDeepLinkUrl("omp://unknown/abc")).toBeNull();
 		expect(parseDeepLinkUrl("https://session/abc")).toBeNull();
 		expect(parseDeepLinkUrl("not a url")).toBeNull();
+	});
+});
+
+describe("relaunchArguments", () => {
+	const argv = process.argv;
+	afterEach(() => {
+		process.argv = argv;
+	});
+
+	it("starts the app again without reopening the link it was started with", () => {
+		process.argv = ["/opt/omp/omp", "--no-sandbox", "omp://session/abc-123?message=entry-9", "/workspace"];
+		expect(relaunchArguments()).toEqual(["--no-sandbox", "/workspace"]);
 	});
 });

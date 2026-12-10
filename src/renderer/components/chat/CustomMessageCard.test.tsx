@@ -54,6 +54,46 @@ describe("async-result card", () => {
 	});
 });
 
+describe("idle compaction row", () => {
+	function marker(details: unknown): AgentMessage {
+		return {
+			role: "custom",
+			customType: "idle-compaction-marker",
+			content: "cold-resume compact (shake, fallback from spotlight) · 120K → 48K tokens",
+			details,
+			timestamp: 1,
+		};
+	}
+
+	it("says when the context was compacted, with what, and how much is left", () => {
+		const markup = html(
+			marker({
+				trigger: "cold-resume",
+				method: "shake",
+				fallbackFrom: "spotlight",
+				tokensBefore: 120_000,
+				tokensAfter: 48_000,
+			}),
+		);
+		expect(markup).toContain("Context compacted before resuming");
+		expect(markup).toContain("Shake · 120.0k → 48.0k");
+		expect(markup).toContain("Used Shake after Spotlight fell short.");
+		// The agent's own line would repeat all of it.
+		expect(markup).not.toContain("cold-resume compact");
+	});
+
+	it("keeps the agent's own line when a newer agent reports something this build cannot read", () => {
+		const unreadable = [
+			{ trigger: "cold-resume", method: "telepathy", tokensBefore: 120_000 },
+			{ trigger: "sunrise", method: "shake", tokensBefore: 120_000 },
+			undefined,
+		];
+		for (const details of unreadable) {
+			expect(html(marker(details))).toContain("cold-resume compact (shake, fallback from spotlight)");
+		}
+	});
+});
+
 describe("command output card", () => {
 	it("registers command as a dedicated custom message card type", () => {
 		expect(isCustomMessageCardType("command")).toBe(true);

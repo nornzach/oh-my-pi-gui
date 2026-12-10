@@ -682,6 +682,18 @@ describe("tabs store switch", () => {
 		expect(useSessionStore.getState().awaitingModelSince).toBeGreaterThanOrEqual(returnedAt);
 	});
 
+	it("drops a review wait that ended while its tab was in the background", async () => {
+		seedTabs();
+		// Parked, t0 never receives the advisor_catchup_end that would clear this.
+		useSessionStore.setState({ isStreaming: true, advisorWait: { advisors: ["Ada"], startedAt: 1_000 } });
+		await useTabsStore.getState().switchTab("t1");
+
+		omp.rpc.getState.mockResolvedValue(ok(serverState({ isStreaming: true })));
+		await useTabsStore.getState().switchTab("t0");
+
+		expect(useSessionStore.getState().advisorWait).toBeNull();
+	});
+
 	it("stamps the outgoing tab's chip when it was streaming in the foreground", async () => {
 		seedTabs();
 		useSessionStore.setState({ isStreaming: true });

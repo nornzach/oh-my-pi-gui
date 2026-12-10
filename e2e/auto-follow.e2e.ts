@@ -60,7 +60,8 @@ test("a bottom-pinned transcript rides the stream, and 'jump to latest' re-engag
 			await scroll.hover();
 			await page.mouse.wheel(0, -1500);
 			await expect.poll(jumpOffered).toBe(true);
-			expect(await gap()).toBeGreaterThan(LIVE_EDGE_PX);
+			// The wheel scroll is animated: the control shows on its first frame.
+			await expect.poll(gap).toBeGreaterThan(LIVE_EDGE_PX);
 		};
 		// The fixture streams a chunk every 16ms, so a handful of samples proves
 		// sustained following rather than one lucky frame.

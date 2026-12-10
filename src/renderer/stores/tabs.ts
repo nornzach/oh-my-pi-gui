@@ -157,13 +157,13 @@ function groupsKey(groups: readonly SplitLayout[]): string {
 }
 
 function routeTabView(focusedTabId: string, visibleTabIds: string[], groups: readonly SplitLayout[]): Promise<boolean> {
-	// A parked tab missed the message_end/turn_end that clear its
-	// waiting-for-model marker, so a marker it comes back with counts from
-	// before it was parked. Drop it as the tab is shown again; hydrate re-arms
-	// it from a fresh get_state, or the next turn_start does.
+	// A parked tab missed the message_end/turn_end (or advisor_catchup_end) that
+	// clear its waiting markers, so a marker it comes back with counts from before
+	// it was parked. Drop them as the tab is shown again; hydrate re-arms the
+	// model wait from a fresh get_state, or the next turn_start does.
 	for (const tabId of visibleTabIds) {
 		if (!routedVisibleTabIds.includes(tabId)) {
-			sessionRuntimeStore<SessionStore>(tabId, "session")?.setState({ awaitingModelSince: null });
+			sessionRuntimeStore<SessionStore>(tabId, "session")?.setState({ awaitingModelSince: null, advisorWait: null });
 		}
 	}
 	routedVisibleTabIds = [...visibleTabIds];
@@ -344,6 +344,8 @@ function tabKindOf(state: Pick<TabsStore, "tabs" | "activeTabId">, tabId: string
 export interface TabsStore {
 	tabs: SessionTab[];
 	activeTabId: string | null;
+	/** Whether the window has learned its tabs from main since it loaded. */
+	reconciled: boolean;
 	/** Deprecated compatibility field for older test/setup call sites. Runtime state is no longer bundled. */
 	bundles: Map<unknown, unknown>;
 	/** The window's split pairs. Selecting either tab of one shows both. */
@@ -528,6 +530,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 	return {
 		tabs: [],
 		activeTabId: null,
+		reconciled: false,
 		bundles: new Map(),
 		groups: [],
 		split: null,
@@ -551,6 +554,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			if (!list) {
 				// Pre-tabs main (dev mismatch) or bridge down — the tab strip simply
 				// stays empty and TAB_STATUS pushes rebuild it.
+				set({ reconciled: true });
 				return false;
 			}
 			set(state => {
@@ -629,7 +633,13 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					});
 				}
 				routedGroupsKey = groupsKey(groups);
-				return { tabs, activeTabId, groups, split: splitInFolder(activeTabId, groups, tabs) };
+				return {
+					tabs,
+					activeTabId,
+					groups,
+					split: splitInFolder(activeTabId, groups, tabs),
+					reconciled: true,
+				};
 			});
 			const activeTabId = get().activeTabId;
 			setFocusedSessionRuntime(activeTabId);
@@ -1093,7 +1103,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			requestedFolder = undefined;
 			setFocusedSessionRuntime(null);
 			resetTabRoute();
-			set({ tabs: [], activeTabId: null, bundles: new Map(), groups: [], split: null });
+			set({ tabs: [], activeTabId: null, reconciled: false, bundles: new Map(), groups: [], split: null });
 		},
 	};
 });

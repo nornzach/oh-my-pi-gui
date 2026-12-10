@@ -103,6 +103,45 @@ describe("MessageBubble tool messages", () => {
 		expect(html).toContain("packages/gui/src/first.ts +1");
 	});
 
+	it("counts the changed files a bash call did not list", async () => {
+		const call: AgentMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_codegen", name: "bash", arguments: { command: "bun run codegen" } }],
+			timestamp: "2026-08-12T00:00:00.000Z",
+		};
+		const result = (details: Record<string, unknown>): AgentMessage => ({
+			role: "toolResult",
+			toolCallId: "call_codegen",
+			toolName: "bash",
+			content: [{ type: "text", text: "done" }],
+			details,
+			timestamp: "2026-08-12T00:00:01.000Z",
+		});
+		const changes = ["a.ts", "b.ts"].map(path => ({ tool: "write", args: { path, content: "x" }, inner: {} }));
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		try {
+			useToolsStore.getState().hydrateMessages([call, result({ changes, changesOmitted: 38 })]);
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={call} />
+					</I18nProvider>,
+				);
+			});
+			expect(container.textContent).toContain("Changed 40 files");
+			expect(container.textContent).toContain("38 more not listed");
+
+			await act(async () => useToolsStore.getState().hydrateMessages([call, result({ changes })]));
+			expect(container.textContent).toContain("Changed 2 files");
+			expect(container.textContent).not.toContain("not listed");
+		} finally {
+			await act(async () => root.unmount());
+			container.remove();
+		}
+	});
+
 	it("keeps repeated provider call ids paired with their own historical results", async () => {
 		const firstCall: AgentMessage = {
 			role: "assistant",

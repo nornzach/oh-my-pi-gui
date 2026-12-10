@@ -1062,6 +1062,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return win ? (deps.windowManager.consumePendingSession(win) ?? null) : null;
 	});
 
+	ipcMain.handle(IPC_COMMANDS.DEEP_LINK_CONSUME, event => {
+		const win = BrowserWindow.fromWebContents(event.sender);
+		return win ? deps.windowManager.consumeDeepLinks(win) : [];
+	});
+
 	// ========================================================================
 	// Session tabs — in-window parallel sessions. Each tab owns a pooled
 	// sidecar bound to the CALLING window (no new BrowserWindow); the pool

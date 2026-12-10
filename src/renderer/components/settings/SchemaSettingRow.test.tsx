@@ -94,6 +94,28 @@ afterEach(async () => {
 });
 
 describe("SchemaSettingRow save outcome", () => {
+	it("offers a text setting's listed choices, keeping a configured value that is not among them", async () => {
+		await mount(
+			entry({
+				path: "wait.idleTimeout",
+				type: "string",
+				default: "ladder",
+				options: [
+					{ value: "ladder", label: "Ladder" },
+					{ value: "1m", label: "1 minute" },
+				],
+			}),
+			"2m",
+		);
+
+		const options = [...(container as unknown as Element).querySelectorAll("select option")];
+		expect(options.map(option => [option.getAttribute("value"), option.textContent])).toEqual([
+			["2m", "2m"],
+			["ladder", "Ladder"],
+			["1m", "1 minute"],
+		]);
+	});
+
 	it("says a save outranked by the project's settings is not in effect, instead of Saved", async () => {
 		setSetting.mockResolvedValue({
 			success: true,

@@ -942,7 +942,9 @@ export const en: Record<string, string> = {
 	"contextStrategy.method.remote": "Server compaction",
 	"contextStrategy.method.snapcompact": "Image archive",
 	"contextStrategy.method.handoff": "Handoff",
+	"contextStrategy.method.spotlight": "Spotlight",
 	"contextStrategy.method.shake": "Shake",
+	"contextStrategy.method.smolscan": "Smolscan",
 	"contextStrategy.method.soft": "Summary",
 	"contextStrategy.method.notes": "Notes",
 	"contextStrategy.method.none": "No runnable method",
@@ -952,8 +954,12 @@ export const en: Record<string, string> = {
 		"Old history is printed onto images the model reads back; long tool output is cut to its start and end.",
 	"contextStrategy.method.handoff.desc":
 		"The model writes a handoff document from its full context and continues from it.",
+	"contextStrategy.method.spotlight.desc":
+		"Spotlight ranks old content by how much it matters to what you ask next, and the least relevant is replaced with references. Without Spotlight access, the next method runs instead.",
 	"contextStrategy.method.shake.desc":
 		"Large old tool results are replaced with references the model can re-read on demand.",
+	"contextStrategy.method.smolscan.desc":
+		"The smol-role model marks which old messages to keep word for word; the rest become short stubs that point to a saved copy.",
 	"contextStrategy.method.soft.desc":
 		"A summary replaces old history; details not in the summary are gone from context.",
 	"contextStrategy.method.notes.desc":
@@ -3409,7 +3415,9 @@ export const en: Record<string, string> = {
 	"chat.context.compactionMethod.soft": "Soft compacted",
 	"chat.context.compactionMethod.handoff": "Handed off",
 	"chat.context.compactionMethod.snapcompact": "Snap-compacted",
+	"chat.context.compactionMethod.spotlight": "Trimmed with Spotlight",
 	"chat.context.compactionMethod.shake": "Shaken",
+	"chat.context.compactionMethod.smolscan": "Smolscan digest",
 	"chat.compaction.showEarlier": "Show {count} earlier messages",
 	"chat.context.compactedFrom": "Context compacted from {tokens} tokens",
 	"chat.context.branchSummary": "Branch summary",
@@ -3437,6 +3445,10 @@ export const en: Record<string, string> = {
 	"chat.custom.prompt": "prompt",
 	"chat.custom.handoff": "handoff",
 	"chat.custom.handoffEmpty": "_No handoff content._",
+	"chat.custom.idleCompaction.idleTimer": "Context compacted while idle",
+	"chat.custom.idleCompaction.coldResume": "Context compacted before resuming",
+	"chat.custom.idleCompaction.freed": "{tokens} freed",
+	"chat.custom.idleCompaction.fallback": "Used {method} after {fallbackFrom} fell short.",
 	"chat.custom.ircAuto": "auto",
 	"chat.custom.ircReply": "reply",
 	"chat.custom.commandOutput": "Command output",
@@ -3463,6 +3475,8 @@ export const en: Record<string, string> = {
 	"chat.awaitingModel.slow": "Slow response — the provider or network may be struggling",
 	"chat.awaitingModel.stalled":
 		"Still nothing back — the request times out after about 5 minutes and is retried automatically.",
+	"chat.advisorWait": "Waiting for advisor review",
+	"chat.advisorWait.named": "Waiting for review by {names}",
 	"chat.retry.pending": "Retrying in {seconds}s",
 	"chat.retry.scheduled": "Retrying at {time}",
 	"chat.retry.inflight": "Retrying now…",
@@ -3481,8 +3495,11 @@ export const en: Record<string, string> = {
 	"chat.compaction.reason.overflow": "Context overflow detected, ",
 	"chat.compaction.reason.incomplete": "Response incomplete, ",
 	"chat.compaction.reason.idle": "Idle ",
+	"chat.compaction.action.remote": "Auto server compaction",
 	"chat.compaction.action.handoff": "Auto-handoff",
+	"chat.compaction.action.spotlight": "Auto-spotlight",
 	"chat.compaction.action.shake": "Auto-shake",
+	"chat.compaction.action.smolscan": "Auto-smolscan",
 	"chat.compaction.action.snapcompact": "Auto-snapcompact",
 	"chat.compaction.action.default": "Auto context-full maintenance",
 	"chat.loading.label": "Starting the agent and loading this conversation",
@@ -5281,6 +5298,7 @@ export const en: Record<string, string> = {
 	"sidebar.lastModel": "Last model: {model}",
 	"chat.interruptedBadge": "Interrupted",
 	"chat.bashFileChanges": "Changed {count} file{plural}",
+	"chat.bashFileChanges.unlisted": "{count} more not listed",
 	"chat.commandOutput": "Command output",
 	"context.compactions": "Compacted {count}×",
 	"context.compactionsBadge": "×{count}",

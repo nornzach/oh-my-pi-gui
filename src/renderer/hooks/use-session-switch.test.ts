@@ -136,7 +136,7 @@ function installMockOmp(): MockOmp {
 function seedTabs(): void {
 	useTabsStore.setState({
 		tabs: [
-			{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+			{ kind: "agent", id: "t0", cwd: "/srv", status: "ready", unreadDone: false },
 			{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
 		],
 		activeTabId: "t0",
@@ -448,7 +448,7 @@ describe("switchSessionNow F-OWN owner guard", () => {
 
 	it("opens an agent session in a new agent tab when the active tab is chat", async () => {
 		useTabsStore.setState({
-			tabs: [{ kind: "chat", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false }],
+			tabs: [{ kind: "chat", id: "t0", cwd: "/srv", status: "ready", unreadDone: false }],
 			activeTabId: "t0",
 			bundles: new Map(),
 		});
@@ -512,6 +512,43 @@ describe("switchSessionNow F-OWN owner guard", () => {
 		expect(result).toBe(true);
 		expect(omp.rpc.switchSession).toHaveBeenCalledWith("/sessions/agent.jsonl");
 		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+	});
+});
+
+describe("a session the focused tab cannot become (gui#106)", () => {
+	const elsewhere = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+
+	it("opens in a tab of its own when it belongs to another project", async () => {
+		seedTabs();
+
+		expect(await switchSessionNow(elsewhere)).toBe(true);
+
+		expect(omp.rpc.switchSession).not.toHaveBeenCalled();
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(
+			expect.objectContaining({ cwd: "/other", sessionPath: "/sessions/other.jsonl" }),
+		);
+	});
+
+	it("opens without asking to stop the run it leaves alone", async () => {
+		seedTabs();
+		useSessionStore.setState({ sessionId: "s0", cwd: "/srv", isStreaming: true });
+
+		requestSessionSwitch(elsewhere);
+
+		await vi.waitFor(() =>
+			expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ sessionPath: "/sessions/other.jsonl" })),
+		);
+		expect(useUiStore.getState().sessionSwitchPrompt).toBeNull();
+	});
+
+	it("opens in a tab of its own while the focused tab is still starting", async () => {
+		seedTabs();
+		useTabsStore.setState(state => ({ tabs: state.tabs.map(tab => ({ ...tab, status: "starting" })) }));
+
+		expect(await switchSessionNow(session("/sessions/x.jsonl"))).toBe(true);
+
+		expect(omp.rpc.switchSession).not.toHaveBeenCalled();
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ sessionPath: "/sessions/x.jsonl" }));
 	});
 });
 

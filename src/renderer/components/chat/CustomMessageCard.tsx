@@ -11,6 +11,7 @@
  */
 import {
 	AlertTriangle,
+	Archive,
 	ArrowRightLeft,
 	Check,
 	CheckCircle2,
@@ -18,6 +19,7 @@ import {
 	ChevronRight,
 	Copy,
 	Lightbulb,
+	type LucideIcon,
 	MessagesSquare,
 	SlidersHorizontal,
 	Terminal,
@@ -27,7 +29,17 @@ import {
 import { type ReactNode, useMemo, useState } from "react";
 import type { AgentMessage } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
-import { copyText, cx, formatDuration, formatTimeAgo, headLines, resultDetails, resultText } from "../../lib/format";
+import { isCompactionMethod } from "../../lib/context-strategy";
+import {
+	copyText,
+	cx,
+	formatDuration,
+	formatTimeAgo,
+	formatTokens,
+	headLines,
+	resultDetails,
+	resultText,
+} from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useUiStore } from "../../stores/ui";
@@ -55,6 +67,7 @@ const CARD_TYPES: Record<string, true> = {
 	"irc:autoreply": true,
 	"irc:relay": true,
 	handoff: true,
+	"idle-compaction-marker": true,
 };
 
 /** Whether this customType renders as a dedicated card instead of the generic bubble. */
@@ -86,6 +99,8 @@ export function CustomMessageCard({ message, inProcess = false }: { message: Age
 			return <IrcCard message={message} />;
 		case "handoff":
 			return <HandoffCard message={message} />;
+		case "idle-compaction-marker":
+			return <IdleCompactionRow inProcess={inProcess} message={message} />;
 		default:
 			return null;
 	}
@@ -164,6 +179,7 @@ function CompletionRows({ children, inProcess }: { children: ReactNode; inProces
 
 function CompletionRow({
 	failed,
+	icon,
 	label,
 	meta,
 	hint,
@@ -171,6 +187,7 @@ function CompletionRow({
 	markdown = false,
 }: {
 	failed?: boolean;
+	icon?: LucideIcon;
 	label: string;
 	meta?: string;
 	hint?: string;
@@ -178,7 +195,7 @@ function CompletionRow({
 	markdown?: boolean;
 }) {
 	const [open, setOpen] = useState(false);
-	const Icon = failed === undefined ? Zap : failed ? XCircle : CheckCircle2;
+	const Icon = icon ?? (failed === undefined ? Zap : failed ? XCircle : CheckCircle2);
 	const content = (
 		<>
 			<Icon
@@ -846,6 +863,58 @@ function HandoffCard({ message }: { message: AgentMessage }) {
 			</div>
 			<MarkdownRenderer content={doc || t("chat.custom.handoffEmpty")} />
 		</CardFrame>
+	);
+}
+
+// ---------------------------------------------------------------------------
+// idle-compaction-marker — the agent compacted the context between turns
+// ---------------------------------------------------------------------------
+
+const IDLE_COMPACTION_LABELS: Record<string, string> = {
+	"idle-timer": "chat.custom.idleCompaction.idleTimer",
+	"cold-resume": "chat.custom.idleCompaction.coldResume",
+};
+
+function IdleCompactionRow({ message, inProcess }: { message: AgentMessage; inProcess: boolean }) {
+	const t = useT();
+	const details = resultDetails(message);
+	const labelKey = typeof details?.trigger === "string" ? IDLE_COMPACTION_LABELS[details.trigger] : undefined;
+	const method = details?.method;
+	const before = num(details?.tokensBefore);
+	if (!labelKey || !isCompactionMethod(method) || before === undefined) {
+		// Details this build cannot read: the agent's own one-line summary still can be.
+		return (
+			<CompletionRows inProcess={inProcess}>
+				<CompletionRow icon={Archive} label={resultText(message.content) || t("chat.context.compacted")} />
+			</CompletionRows>
+		);
+	}
+	const methodName = t(`contextStrategy.method.${method}`);
+	const after = num(details?.tokensAfter);
+	const freed = num(details?.tokensFreed);
+	const tokens =
+		after !== undefined && before > 0
+			? `${formatTokens(before)} → ${formatTokens(after)}`
+			: freed
+				? t("chat.custom.idleCompaction.freed", { tokens: formatTokens(freed) })
+				: formatTokens(before);
+	const fallbackFrom = details?.fallbackFrom;
+	return (
+		<CompletionRows inProcess={inProcess}>
+			<CompletionRow
+				hint={
+					isCompactionMethod(fallbackFrom) && fallbackFrom !== method
+						? t("chat.custom.idleCompaction.fallback", {
+								fallbackFrom: t(`contextStrategy.method.${fallbackFrom}`),
+								method: methodName,
+							})
+						: undefined
+				}
+				icon={Archive}
+				label={t(labelKey)}
+				meta={`${methodName} · ${tokens}`}
+			/>
+		</CompletionRows>
 	);
 }
 

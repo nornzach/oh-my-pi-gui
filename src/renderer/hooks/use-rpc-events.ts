@@ -369,7 +369,12 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// TUI parity (#handleAgentStart): a retried run re-enters here,
 							// so the retry row hands over to the live turn. auto_retry_end
 							// can trail by the whole first reply, or never come at all.
-							useSessionStore.setState({ isStreaming: true, awaitingModelSince: Date.now(), retryInfo: null });
+							useSessionStore.setState({
+								isStreaming: true,
+								awaitingModelSince: Date.now(),
+								advisorWait: null,
+								retryInfo: null,
+							});
 							// A new run makes the last guess at the next message moot.
 							retireComposerPrediction(tabId);
 							// A turn makes it a tab the user is working in: sidebar opens
@@ -415,7 +420,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							break;
 						}
 						case "agent_end": {
-							useSessionStore.setState({ isStreaming: false, awaitingModelSince: null });
+							useSessionStore.setState({ isStreaming: false, awaitingModelSince: null, advisorWait: null });
 							notifyOnAgentEnd(tabId, event);
 							toastOnAgentError(tabId, event);
 							// The commit missed rows this run delivered (a retried run reports
@@ -607,6 +612,14 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						case "advisor_cost_changed":
 						case "advisor_yielded": {
 							void refreshAdvisorStatus(tabId);
+							break;
+						}
+						case "advisor_catchup_start": {
+							useSessionStore.setState({ advisorWait: { advisors: event.advisors, startedAt: Date.now() } });
+							break;
+						}
+						case "advisor_catchup_end": {
+							useSessionStore.setState({ advisorWait: null });
 							break;
 						}
 						case "notice": {

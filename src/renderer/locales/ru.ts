@@ -930,7 +930,9 @@ export const ru: Record<string, string> = {
 	"contextStrategy.method.remote": "Сжатие на сервере",
 	"contextStrategy.method.snapcompact": "Архив изображений",
 	"contextStrategy.method.handoff": "Передача контекста",
+	"contextStrategy.method.spotlight": "Spotlight",
 	"contextStrategy.method.shake": "Встряхивание",
+	"contextStrategy.method.smolscan": "Smolscan",
 	"contextStrategy.method.soft": "Сводка",
 	"contextStrategy.method.notes": "Заметки",
 	"contextStrategy.method.none": "Нет доступного метода",
@@ -940,8 +942,12 @@ export const ru: Record<string, string> = {
 		"Старая история выводится на изображения, которые модель затем читает; длинный вывод инструментов обрезается до начала и конца.",
 	"contextStrategy.method.handoff.desc":
 		"Модель создаёт документ передачи контекста на основе всего контекста и продолжает работу с ним.",
+	"contextStrategy.method.spotlight.desc":
+		"Spotlight оценивает, насколько старое содержимое важно для следующего запроса, и наименее важное заменяется ссылками. Без доступа к Spotlight сработает следующий метод.",
 	"contextStrategy.method.shake.desc":
 		"Большие старые результаты инструментов заменяются ссылками, по которым модель может перечитать их при необходимости.",
+	"contextStrategy.method.smolscan.desc":
+		"Модель с ролью smol отмечает, какие старые сообщения оставить дословно; остальные сворачиваются в короткие пометки со ссылкой на сохранённую копию.",
 	"contextStrategy.method.soft.desc":
 		"Сводка заменяет старую историю; детали, не вошедшие в неё, удаляются из контекста.",
 	"contextStrategy.method.notes.desc":
@@ -3282,7 +3288,9 @@ export const ru: Record<string, string> = {
 	"chat.context.compactionMethod.soft": "Мягкое сжатие",
 	"chat.context.compactionMethod.handoff": "Передано другому процессу",
 	"chat.context.compactionMethod.snapcompact": "Сжатие Snap",
+	"chat.context.compactionMethod.spotlight": "Сокращено с помощью Spotlight",
 	"chat.context.compactionMethod.shake": "Встряхивание",
+	"chat.context.compactionMethod.smolscan": "Выжимка Smolscan",
 	"chat.compaction.showEarlier": "Показать предыдущие сообщения: {count}",
 	"chat.context.compactedFrom": "Контекст сжат: до сжатия — {tokens} токенов",
 	"chat.context.branchSummary": "Краткое описание ветки",
@@ -3310,6 +3318,10 @@ export const ru: Record<string, string> = {
 	"chat.custom.prompt": "промпт",
 	"chat.custom.handoff": "передача",
 	"chat.custom.handoffEmpty": "_Нет содержимого передачи._",
+	"chat.custom.idleCompaction.idleTimer": "Контекст сжат во время простоя",
+	"chat.custom.idleCompaction.coldResume": "Контекст сжат перед продолжением",
+	"chat.custom.idleCompaction.freed": "освобождено {tokens}",
+	"chat.custom.idleCompaction.fallback": "Метода «{fallbackFrom}» не хватило, использован «{method}».",
 	"chat.custom.ircAuto": "авто",
 	"chat.custom.ircReply": "ответ",
 	"chat.custom.commandOutput": "Вывод команды",
@@ -3336,6 +3348,8 @@ export const ru: Record<string, string> = {
 	"chat.awaitingModel.slow": "Медленный ответ — возможно, у провайдера или сети проблемы",
 	"chat.awaitingModel.stalled":
 		"Ответа всё ещё нет — время ожидания запроса истечёт примерно через 5 минут, после чего он будет повторён автоматически.",
+	"chat.advisorWait": "Ожидание проверки советником",
+	"chat.advisorWait.named": "Ожидание проверки: {names}",
 	"chat.retry.pending": "Повтор через {seconds} с",
 	"chat.retry.scheduled": "Повтор в {time}",
 	"chat.retry.inflight": "Повтор…",
@@ -3354,8 +3368,11 @@ export const ru: Record<string, string> = {
 	"chat.compaction.reason.overflow": "Обнаружено переполнение контекста, ",
 	"chat.compaction.reason.incomplete": "Ответ не завершён, ",
 	"chat.compaction.reason.idle": "Без активности ",
+	"chat.compaction.action.remote": "Автоматическое сжатие на сервере",
 	"chat.compaction.action.handoff": "Автоматическая передача",
+	"chat.compaction.action.spotlight": "Автоматическое сокращение Spotlight",
 	"chat.compaction.action.shake": "Автоматическое встряхивание",
+	"chat.compaction.action.smolscan": "Автоматическая выжимка Smolscan",
 	"chat.compaction.action.snapcompact": "Автоматическое сжатие Snap",
 	"chat.compaction.action.default": "Автоматическое обслуживание при заполнении контекста",
 	"chat.loading.label": "Запуск агента и загрузка беседы",
@@ -5122,6 +5139,7 @@ export const ru: Record<string, string> = {
 	"sidebar.lastModel": "Последняя модель: {model}",
 	"chat.interruptedBadge": "Прервано",
 	"chat.bashFileChanges": "Изменено файлов: {count}",
+	"chat.bashFileChanges.unlisted": "Не показано файлов: {count}",
 	"chat.commandOutput": "Вывод команды",
 	"context.compactions": "Сжато {count}×",
 	"context.compactionsBadge": "×{count}",

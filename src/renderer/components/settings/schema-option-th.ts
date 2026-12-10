@@ -578,10 +578,17 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Generate a handoff document and continue from it as the compaction summary":
 		"สร้างเอกสารการส่งต่อ และดำเนินการต่อจากนั้นในรูปแบบสรุปการบีบอัด",
 	"Soft compaction": "การบีบอัดแบบนุ่ม",
+	Spotlight: "Spotlight",
+	"Rank conversation context against the followup query with Spotlight and progressively trim to budget":
+		"ใช้ Spotlight จัดอันดับบริบทตามความเกี่ยวข้องกับคำถามถัดไป แล้วค่อย ๆ ตัดทอนให้อยู่ในงบโทเคน",
+	"Progressively compact and elide recoverable heavy content in place without an LLM call":
+		"ค่อย ๆ ย่อและละเนื้อหาขนาดใหญ่ที่กู้คืนได้ในตำแหน่งเดิม โดยไม่ต้องเรียก LLM",
+	Smolscan: "Smolscan",
+	"Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest":
+		"ให้โมเดล @smol ไล่ดูรายการรอบสนทนา เก็บรอบสำคัญไว้คำต่อคำ และสรุปจากรอบเหล่านั้น",
 	"Summarize in place with a compaction model without using server compaction":
 		"สรุปข้อมูลในตำแหน่งโดยใช้โมเดลการประมวลผลแบบ compact โดยไม่ต้องใช้การประมวลผลแบบ server compact",
 	Shake: "Shake",
-	"Drop recoverable heavy content in place without an LLM call": "ปล่อยเนื้อหาหนักที่สามารถกู้คืนได้ไปยังตำแหน่งเดิมโดยไม่ต้องใช้ LLM",
 	"Legacy reserve-based threshold": "มาตรฐานตามแบบเก่าที่ใช้การสำรอง",
 	"Extremely early maintenance": "การบำรุงรักษาในช่วงเวลาที่เร็วมาก",
 	"Very early maintenance": "การบำรุงรักษาในช่วงต้นๆ",
@@ -601,6 +608,11 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Near context limit": "ขีดจำกัดบริบทใกล้เคียง",
 	"Use percentage-based threshold": "ใช้เกณฑ์ขั้นต่ำตามเปอร์เซ็นต์",
 	"25K tokens": "25K ตัวอักษร",
+	"32K tokens": "32K โทเคน",
+	"48K tokens": "48K โทเคน",
+	"64K tokens": "64K โทเคน",
+	"96K tokens": "96K โทเคน",
+	"128K tokens": "128K โทเคน",
 	"1/8 of a 200K window": "1/8 ของหน้าต่างขนาด 200K",
 	"1/4 of a 200K window": "1/4 ของหน้าต่างขนาด 200K",
 	"1/2 of a 200K window": "1/2 ของหน้าต่างขนาด 200K",
@@ -1179,4 +1191,13 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"ค้นหาความหน่วงต่ำพร้อมข้อความไฮไลต์ที่เกี่ยวข้องกับคำค้นเป็นตัวอย่าง",
 	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
 		"ค้นหาอัตโนมัติพร้อมสรุปแต่ละผลลัพธ์และคำตอบสังเคราะห์ โดย Exa คิดค่าบริการตามแต่ละสรุป",
+	"Google Chrome when installed, else the first browser found": "Google Chrome หากติดตั้งไว้ ไม่เช่นนั้นใช้เบราว์เซอร์แรกที่พบ",
+	"Google Chrome": "Google Chrome",
+	"Google Chrome Beta": "Google Chrome Beta",
+	"Google Chrome Dev": "Google Chrome Dev",
+	"Google Chrome Canary": "Google Chrome Canary",
+	Chromium: "Chromium",
+	Helium: "Helium",
+	"5 seconds": "5 วินาที",
+	Brave: "Brave",
 };

@@ -29,7 +29,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { prefillComposer } from "../../lib/command-registry";
 import { DiffView, parseDiff } from "../../lib/diff";
-import { cx, formatClock, formatTimeAgo, resultDetails, resultText } from "../../lib/format";
+import { cx, formatClock, formatTimeAgo, resultDetails, resultText, unlistedChangeCount } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_TEXT_CHARS } from "../../lib/preview";
 import { useSessionStore } from "../../stores/session";
@@ -63,6 +63,8 @@ export interface DiffCandidate {
 	isError: boolean;
 	isContent: boolean;
 	isVirtual: boolean;
+	/** The call behind this edit changed more files than it listed. */
+	isCapped: boolean;
 }
 
 function asString(value: unknown): string | null {
@@ -144,6 +146,7 @@ export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>,
 			const details = resultDetails(entry.result);
 			const changes = details?.changes;
 			if (!Array.isArray(changes)) continue;
+			const isCapped = unlistedChangeCount(entry.result) > 0;
 			for (const [changeIndex, rawChange] of changes.entries()) {
 				const change = asRecord(rawChange);
 				if (!change || (change.tool !== "edit" && change.tool !== "write")) continue;
@@ -171,6 +174,7 @@ export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>,
 					isError: false,
 					isContent,
 					isVirtual: isVirtualPath(file),
+					isCapped,
 				});
 			}
 			continue;
@@ -207,6 +211,7 @@ export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>,
 				isError,
 				isContent,
 				isVirtual: isVirtualPath(file),
+				isCapped: false,
 			});
 		}
 	}

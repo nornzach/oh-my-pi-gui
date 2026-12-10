@@ -348,6 +348,31 @@ describe("SessionIndex conversation activity ordering (Issue #94)", () => {
 		expect(olderAfter?.status).toBe("complete");
 	});
 
+	it("leaves a session where it was when the agent compacts it in the background", async () => {
+		const { index, dir } = await makeIndex();
+		const idleFile = await writeTimedSession(dir, "idle-session", [
+			{ type: "message", timestamp: "2026-01-01T09:59:00.000Z", message: { role: "user", content: "hi" } },
+			{ type: "message", timestamp: "2026-01-01T10:00:00.000Z", message: { role: "assistant", content: "done" } },
+		]);
+		await writeTimedSession(dir, "recent-session", [
+			{ type: "message", timestamp: "2026-01-01T12:00:00.000Z", message: { role: "assistant", content: "recent" } },
+		]);
+		const before = (await index.list("global")).find(info => info.id === "idle-session");
+
+		const marker = { customType: "idle-compaction-marker", content: "idle compact (shake) · 120K → 48K tokens" };
+		await fs.appendFile(
+			idleFile,
+			`${JSON.stringify({ type: "custom_message", timestamp: "2026-01-02T08:00:00.000Z", ...marker, display: true })}\n`,
+		);
+
+		const after = await index.list("global");
+		expect(after.map(info => info.id)).toEqual(["recent-session", "idle-session"]);
+		expect(after.find(info => info.id === "idle-session")).toMatchObject({
+			modified: before?.modified,
+			status: before?.status,
+		});
+	});
+
 	it("updates modified and moves a session to the top when a new message is appended", async () => {
 		const { index, dir } = await makeIndex();
 		const olderMsgTime = "2026-01-01T10:00:00.000Z";

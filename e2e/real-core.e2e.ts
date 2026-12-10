@@ -482,7 +482,8 @@ test("real bundled sidecar persists settings and sessions and serves every stats
 		await expect(composer).toBeHidden();
 		await expect(page.locator(".omp-inspector")).toHaveCount(0);
 		await expect(page.getByRole("dialog")).toHaveCount(0);
-		await page.getByRole("button", { name: "Plugins", exact: true }).click();
+		await page.getByRole("button", { name: "Show more navigation", exact: true }).click();
+		await page.getByRole("menuitem", { name: /^Plugins/ }).click();
 		const pluginsPane = workspacePage.getByRole("region", { name: "Plugins", exact: true });
 		await expect(pluginsPane).toBeVisible();
 		const catalog = pluginsPane.getByRole("combobox", { name: "Catalog", exact: true });

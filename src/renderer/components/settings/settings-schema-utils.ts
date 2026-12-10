@@ -71,7 +71,6 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	"statusLine.leftSegments",
 	"statusLine.rightSegments",
 	"statusLine.segmentOptions",
-	"bash.reapBackground",
 	"extensionRenderers.assistantText",
 	"extensionRenderers.transcriptPresenters",
 	// OSC 7501 status goes to the hosting terminal, which the GUI is not.
@@ -80,8 +79,9 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	"input.bareExitOnEmptySession",
 	"input.bareSlashCommands",
 	// Rendered only by TUI transcript widgets; the GUI renders its own
-	// thinking blocks and subagent rows.
+	// thinking blocks and subagent rows, and captions no steps.
 	"expandThinkingBlocks",
+	"display.stepSummaries",
 	"display.subagentLivePreview",
 	// These invite the agent to emit terminal-graphics output (sixels/inline
 	// images and auto-drawn charts) that the GUI does not render.

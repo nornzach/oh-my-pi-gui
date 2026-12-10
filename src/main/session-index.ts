@@ -44,10 +44,12 @@ const SEARCH_CACHE_BYTES = 64 * 1024 * 1024;
 const SEARCH_BATCH = 16;
 
 /**
- * Core writes `eval-state-context` (packages/coding-agent/src/eval/state.ts);
- * keep the legacy underscored spelling too so older fixtures remain ignored.
+ * Custom messages Core adds on its own account, so they leave a session where it
+ * was in the list: `eval-state-context` (packages/coding-agent/src/eval/state.ts;
+ * the legacy underscored spelling stays so older fixtures remain ignored) and
+ * `idle-compaction-marker`, written when it compacts a session nobody is using.
  */
-const EVAL_STATE_CONTEXT_TYPES = new Set(["eval-state-context", "eval_state_context"]);
+const BOOKKEEPING_MESSAGE_TYPES = new Set(["eval-state-context", "eval_state_context", "idle-compaction-marker"]);
 
 /**
  * Mirrors Core's `CONVERSATION_ENTRY_TYPES` (session-listing.ts): entries that
@@ -60,8 +62,8 @@ const CONVERSATION_ENTRY_TYPES: Record<string, true> = {
 	reset_boundary: true,
 };
 
-function isEvalStateContextType(value: unknown): boolean {
-	return typeof value === "string" && EVAL_STATE_CONTEXT_TYPES.has(value);
+function isBookkeepingMessageType(value: unknown): boolean {
+	return typeof value === "string" && BOOKKEEPING_MESSAGE_TYPES.has(value);
 }
 
 function movesConversation(entry: Record<string, unknown>): boolean {
@@ -72,14 +74,14 @@ function movesConversation(entry: Record<string, unknown>): boolean {
 			: typeof entry.message === "object" && entry.message !== null && "customType" in entry.message
 				? (entry.message as { customType?: unknown }).customType
 				: undefined;
-	return !isEvalStateContextType(customType);
+	return !isBookkeepingMessageType(customType);
 }
 
 function isStatusBearingEntry(entry: Record<string, unknown>): boolean {
 	const t = entry.type;
 	if (t === "message") {
 		const msg = entry.message as { customType?: unknown } | undefined;
-		return !isEvalStateContextType(msg?.customType);
+		return !isBookkeepingMessageType(msg?.customType);
 	}
 	return (
 		t === "agent_end" ||

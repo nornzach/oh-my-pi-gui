@@ -975,6 +975,9 @@ T_{\\text{请求}} = T_{\\text{排队等待}} + T_{\\text{网络传输}} + T_{\\
 				}
 				break;
 			}
+			case "review_foreign_config":
+				ok({ sources: [], kept: 0, skipped: [] });
+				break;
 			default:
 				write({
 					type: "response",

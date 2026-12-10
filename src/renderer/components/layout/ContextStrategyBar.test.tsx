@@ -236,7 +236,11 @@ describe("ContextStrategyBar", () => {
 
 		expect(setSetting.mock.calls).toEqual([
 			["compaction.enabled", true, "runtime"],
-			["compaction.methodOrder", ["remote", "snapcompact", "handoff", "shake", "soft"], "runtime"],
+			[
+				"compaction.methodOrder",
+				["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"],
+				"runtime",
+			],
 		]);
 		expect(container.textContent).not.toContain("Auto-compact off");
 	});

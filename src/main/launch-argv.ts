@@ -16,6 +16,10 @@ export function isExistingDirectory(path: string): boolean {
 	}
 }
 
+export function isDeepLink(arg: string, protocol: string): boolean {
+	return arg.startsWith(`${protocol}://`);
+}
+
 /**
  * A deep link wins over everything; otherwise the first argument naming a real
  * directory is the workspace to open, and anything left means "just raise the
@@ -27,7 +31,7 @@ export function parseLaunchArgv(
 	directoryExists: (path: string) => boolean = isExistingDirectory,
 ): LaunchRequest {
 	for (const arg of argv) {
-		if (arg.startsWith(`${protocol}://`)) return { kind: "url", url: arg };
+		if (isDeepLink(arg, protocol)) return { kind: "url", url: arg };
 	}
 	for (const arg of argv) {
 		if (arg.startsWith("-")) continue;

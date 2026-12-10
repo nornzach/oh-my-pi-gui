@@ -92,7 +92,10 @@ test("a running task keeps both send and stop reachable", async () => {
 	await composer.fill("queued instruction");
 	await page.getByRole("button", { name: "Send (Enter)", exact: true }).click();
 	await expect.poll(async () => (await recorded("steer")).length + (await recorded("follow_up")).length).toBe(1);
+	// With a message queued, stopping asks what becomes of it.
 	await page.getByRole("button", { name: "Abort", exact: true }).click();
+	await page.getByRole("menuitem", { name: "Stop and send queued messages" }).click();
+	await expect(page.getByRole("button", { name: "Abort", exact: true })).toHaveCount(0);
 	await expect(composer).toHaveValue("");
 });
 
@@ -207,11 +210,11 @@ test("math survives history reload and scrolls inside its column in both themes"
 });
 
 test("quoting keeps the draft caret, preserves formula source and excludes the live turn", async () => {
+	const replies = page.locator(".markdown-body").filter({ has: page.locator(".katex-display") });
+	const earlier = await replies.count();
 	await command("fixture math");
-	const markdown = page
-		.locator(".markdown-body")
-		.filter({ has: page.locator(".katex-display") })
-		.last();
+	await expect(replies).toHaveCount(earlier + 1);
+	const markdown = replies.last();
 	const paragraph = markdown.locator("p").first();
 	const input = page.locator("textarea").first();
 	await input.fill("Before. After.");
@@ -230,9 +233,9 @@ test("quoting keeps the draft caret, preserves formula source and excludes the l
 	await quote.click();
 	const expected = "Before.\n\n> 只有统计口径相同时，才有：\n\nAfter.";
 	await expect(input).toHaveValue(expected);
-	expect(await input.evaluate(element => (element as HTMLTextAreaElement).selectionStart)).toBe(
-		expected.indexOf("After."),
-	);
+	await expect
+		.poll(() => input.evaluate(element => (element as HTMLTextAreaElement).selectionStart))
+		.toBe(expected.indexOf("After."));
 	await input.fill("");
 	const formula = markdown.locator(".katex-display").first();
 	const tex = await formula.locator('annotation[encoding="application/x-tex"]').textContent();
@@ -496,6 +499,7 @@ test("settings search opens advanced controls and old refreshes cannot undo a sa
 	await settings.getByRole("button", { name: "Reserve tokens compaction.reserveTokens", exact: true }).click();
 	const input = settings.locator('input[type="number"]').first();
 	await expect(input).toHaveValue("8192");
+	await expect(input).toBeInViewport();
 	await page.evaluate(() => window.omp.rpc.prompt("fixture hold settings"));
 	const before = (await recorded("get_settings")).length;
 	// Main forwards every tab-scoped event wrapped in the tab's envelope, so the

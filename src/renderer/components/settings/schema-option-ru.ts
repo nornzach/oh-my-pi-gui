@@ -680,11 +680,17 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Generate a handoff document and continue from it as the compaction summary":
 		"Создать документ передачи и продолжить, используя его как сводку сжатия",
 	"Soft compaction": "Мягкое сжатие",
+	Spotlight: "Spotlight",
+	"Rank conversation context against the followup query with Spotlight and progressively trim to budget":
+		"Оценить с помощью Spotlight, насколько контекст важен для следующего запроса, и постепенно сократить его до лимита",
+	"Progressively compact and elide recoverable heavy content in place without an LLM call":
+		"Постепенно сжимать и убирать на месте тяжёлое содержимое, которое можно восстановить, без вызова LLM",
+	Smolscan: "Smolscan",
+	"Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest":
+		"Модель @smol просматривает список ходов, дословно отмечает ключевые и составляет выжимку на их основе",
 	"Summarize in place with a compaction model without using server compaction":
 		"Суммировать на месте с помощью модели сжатия без серверного сжатия",
 	Shake: "Shake",
-	"Drop recoverable heavy content in place without an LLM call":
-		"Удалять на месте тяжёлое содержимое, которое можно восстановить, без вызова LLM",
 	"Legacy reserve-based threshold": "Прежний порог с резервом",
 	"Extremely early maintenance": "Крайне раннее обслуживание",
 	"Very early maintenance": "Очень раннее обслуживание",
@@ -709,6 +715,11 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Near context limit": "Почти достигнут лимит контекста",
 	"Use percentage-based threshold": "Использовать процентный порог",
 	"25K tokens": "25 тыс. токенов",
+	"32K tokens": "32 тыс. токенов",
+	"48K tokens": "48 тыс. токенов",
+	"64K tokens": "64 тыс. токенов",
+	"96K tokens": "96 тыс. токенов",
+	"128K tokens": "128 тыс. токенов",
 	"1/8 of a 200K window": "1/8 окна на 200K",
 	"50K tokens": "50 тыс. токенов",
 	"1/4 of a 200K window": "1/4 окна на 200K",
@@ -1456,4 +1467,12 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"Поиск с низкой задержкой и релевантными фрагментами текста",
 	"Auto search with per-result summaries and a synthesized answer; Exa bills each summary":
 		"Автопоиск со сводками по каждому результату и общим ответом; Exa тарифицирует каждую сводку",
+	"Google Chrome when installed, else the first browser found":
+		"Google Chrome, если он установлен, иначе первый найденный браузер",
+	"Google Chrome": "Google Chrome",
+	"Google Chrome Beta": "Google Chrome Beta",
+	"Google Chrome Dev": "Google Chrome Dev",
+	"Google Chrome Canary": "Google Chrome Canary",
+	Chromium: "Chromium",
+	Helium: "Helium",
 };

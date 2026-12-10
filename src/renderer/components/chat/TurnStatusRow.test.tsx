@@ -50,4 +50,37 @@ describe("TurnStatusRow", () => {
 		expect(status?.textContent).toBe("Waiting for model response…");
 		expect(container.textContent).toMatch(/Waiting for the model\s*\d+s/);
 	});
+
+	it("names the advisors a run waits on instead of blaming a slow provider", async () => {
+		const startedAt = Date.now() - 95_000;
+		useSessionStore.setState({
+			advisorWait: { advisors: ["Ada", "Linus", "Grace", "Ken", "Barbara"], startedAt },
+			// A liveness probe arms the model wait while the run is parked.
+			awaitingModelSince: startedAt,
+		});
+		await mount();
+
+		expect(container.querySelector('[role="status"]')?.textContent).toBe(
+			"Waiting for review by Ada, Linus, Grace +2",
+		);
+		expect(container.textContent).toContain("95s");
+		expect(container.textContent).not.toContain("Waiting for the model");
+		expect(container.textContent).not.toContain("times out");
+	});
+
+	it("says a review is running when only the unnamed default advisor is on it", async () => {
+		useSessionStore.setState({ advisorWait: { advisors: [], startedAt: Date.now() } });
+		await mount();
+
+		expect(container.querySelector('[role="status"]')?.textContent).toBe("Waiting for advisor review");
+	});
+
+	it("names the automatic compaction method, and reads one it does not know as plain maintenance", async () => {
+		useSessionStore.setState({ compactionInfo: { reason: "threshold", action: "smolscan" } });
+		await mount();
+		expect(container.textContent).toContain("Auto-smolscan…");
+
+		await act(async () => useSessionStore.setState({ compactionInfo: { reason: "threshold", action: "telepathy" } }));
+		expect(container.textContent).toContain("Auto context-full maintenance…");
+	});
 });

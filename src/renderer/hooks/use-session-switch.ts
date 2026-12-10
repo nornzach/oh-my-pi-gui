@@ -70,6 +70,7 @@ export function resetSessionSurface(closeOverlays = true): void {
 		manualMaintenance: null,
 		cacheWarming: null,
 		awaitingModelSince: null,
+		advisorWait: null,
 		retryInfo: null,
 		compactionInfo: null,
 		compactionCount: 0,
@@ -154,8 +155,22 @@ export async function routeToSessionOwner(owner: IpcSessionOwner, sessionPath: s
 	return window.omp.sessions.openInNewWindow({ sessionPath });
 }
 
+/** The tab a session switch addresses. */
+function focusedTab(): SessionTab | undefined {
+	const { tabs, activeTabId } = useTabsStore.getState();
+	const tabId = focusedSessionRuntime()?.tabId ?? activeTabId;
+	return tabs.find(tab => tab.id === tabId);
+}
+
+/** Whether `tab` can become `session`: its agent has to be up, and refuses a session of another project. */
+function canSwitchInPlace(tab: SessionTab, state: SessionStore, session: SessionInfo): boolean {
+	if (tab.status !== "ready" && tab.status !== "running") return false;
+	return !session.cwd || session.cwd === state.cwd || session.cwd === tab.cwd;
+}
+
 /**
- * Run the switch immediately. The server aborts any in-flight turn
+ * Run the switch immediately, in a new tab when the focused one cannot become
+ * `session`. The server aborts any in-flight turn
  * (`switchSession` → `abort({goalReason:"internal"})`) — this is NOT a
  * parallel session, it replaces the current one. Returns true when the
  * switch went through (false on RPC failure or extension-hook veto).
@@ -180,13 +195,24 @@ export async function switchSessionNow(session: SessionInfo, model?: SessionMode
 	const originStore = runtime ? sessionRuntimeStore<SessionStore>(runtime.tabId, "session")! : useSessionStore;
 	const originSessionId = originStore.getState().sessionId;
 	const originTabId = runtime?.tabId ?? useTabsStore.getState().activeTabId;
+	const originTab = focusedTab();
+	const inPlace = !originTab || canSwitchInPlace(originTab, originStore.getState(), session);
+	// A tab that is still loading its first session has no id to compare yet.
 	const stillCurrent = () =>
-		!runtime || (sessionRuntime(runtime.tabId) === runtime && originStore.getState().sessionId === originSessionId);
+		!runtime ||
+		(sessionRuntime(runtime.tabId) === runtime &&
+			(originSessionId === "" || originStore.getState().sessionId === originSessionId));
 	try {
 		const owner = await window.omp.tabs.getSessionOwner(session.path);
 		if (owner) return await routeToSessionOwner(owner, session.path);
 	} catch {
 		// Pre-check best-effort — the main-process refusal is the backstop.
+	}
+	if (!model && !inPlace) {
+		const tabId = await useTabsStore
+			.getState()
+			.openTab({ cwd: session.cwd, sessionPath: session.path, kind: session.kind ?? "agent" });
+		return tabId !== null;
 	}
 	if (!stillCurrent()) return false;
 	// Cross-kind pre-check: agent and chat sessions never convert (I2). A
@@ -308,8 +334,7 @@ export async function openSessionFromSidebar(session: SessionInfo): Promise<void
 		await switchSessionNow(session);
 		return;
 	}
-	const tabId = focusedSessionRuntime()?.tabId ?? tabs.activeTabId;
-	const tab = tabs.tabs.find(candidate => candidate.id === tabId);
+	const tab = focusedTab();
 	if (tab && canBrowseInPlace(tab, session)) {
 		if (await switchSessionNow(session)) useTabsStore.getState().setBrowsing(tab.id, true);
 		return;
@@ -318,7 +343,7 @@ export async function openSessionFromSidebar(session: SessionInfo): Promise<void
 }
 
 /**
- * Switch to `session` unless the attached session is busy. Streaming /
+ * Switch to `session` unless that replaces a busy one. Streaming /
  * compacting means the switch would abort the run server-side, so ask first
  * via the SessionSwitchDialog (new tab / new window vs abort-and-switch).
  * Idle sessions switch straight through.
@@ -330,7 +355,9 @@ export function requestSessionSwitch(session: SessionInfo): void {
 	}
 	const { isStreaming, isCompacting, isBackgroundCompacting, sessionId } = useSessionStore.getState();
 	if (session.id === sessionId) return;
-	if (isStreaming || isCompacting || isBackgroundCompacting) {
+	const tab = focusedTab();
+	const replaces = !tab || canSwitchInPlace(tab, useSessionStore.getState(), session);
+	if (replaces && (isStreaming || isCompacting || isBackgroundCompacting)) {
 		useUiStore.getState().requestSessionSwitch(session);
 		return;
 	}

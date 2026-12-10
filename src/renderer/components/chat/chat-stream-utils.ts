@@ -53,6 +53,21 @@ export function isTranscriptAtLiveEdge(
 	return metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight < slack;
 }
 
+/** Where the transcript ended when a gesture `distance` pixels long headed for it, or `null` when the gesture
+ * falls short of the end. Scrolling is animated, so a reply streaming quickly moves the end on before the gesture
+ * lands: the reader has come back once they reach where it was, though the live edge is out of reach by then. */
+export function aimedTranscriptEnd(
+	metrics: {
+		scrollHeight: number;
+		scrollTop: number;
+		clientHeight: number;
+	},
+	distance: number,
+): number | null {
+	const end = metrics.scrollHeight - metrics.clientHeight;
+	return metrics.scrollTop + distance >= end - LIVE_EDGE_SLACK_PX ? end : null;
+}
+
 /** Direction of the reader's last viewport gesture: `true` toward the tail, `false`
  * away from it, `null` when the movement was not attributed to a gesture at all (a
  * restored view, a scrollbar press, a touch flick). */
@@ -168,6 +183,8 @@ export type HistoryRow =
 /** What one run changed on disk: distinct files and their line totals. */
 export interface TurnChangeSummary {
 	files: number;
+	/** A call changed more files than it listed, so `files` is a lower bound. */
+	more: boolean;
 	adds: number;
 	removes: number;
 }
@@ -186,19 +203,22 @@ export function summarizeTurnChanges(
 		removes: number;
 		isError: boolean;
 		isVirtual: boolean;
+		isCapped: boolean;
 	}>,
 	sinceMs: number,
 ): TurnChangeSummary | null {
 	const files = new Set<string>();
+	let more = false;
 	let adds = 0;
 	let removes = 0;
 	for (const edit of edits) {
 		if (edit.timestamp < sinceMs || edit.isError || edit.isVirtual) continue;
 		files.add(edit.file);
+		more ||= edit.isCapped;
 		adds += edit.adds;
 		removes += edit.removes;
 	}
-	return files.size > 0 ? { files: files.size, adds, removes } : null;
+	return files.size > 0 ? { files: files.size, more, adds, removes } : null;
 }
 
 /** Virtualized row: finalized history or one of the live streaming rows. */

@@ -45,6 +45,7 @@ import { ReadGroupCard } from "../tools/ReadGroupCard";
 import { ToolCard } from "../tools/ToolCard";
 import { ConversationNavigator } from "./ConversationNavigator";
 import {
+	aimedTranscriptEnd,
 	buildConversationAnchors,
 	buildHistoryRows,
 	buildTranscriptRowKeys,
@@ -55,6 +56,7 @@ import {
 	type HistoryRow,
 	isTranscriptAtLiveEdge,
 	isVisibleTranscriptMessage,
+	LIVE_EDGE_SLACK_PX,
 	locateEntryRow,
 	type MountedTranscriptRow,
 	type Row,
@@ -149,6 +151,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		!hasLiveToolsForStream &&
 		!(Array.isArray(streamingMessage?.content) && streamingMessage.content.some(block => block.type === "toolCall"));
 	const awaitingModelSince = useSessionStore(s => s.awaitingModelSince);
+	const awaitingAdvisors = useSessionStore(s => s.advisorWait !== null);
 	const retryInfo = useSessionStore(s => s.retryInfo);
 	const compactionInfo = useSessionStore(s => s.compactionInfo);
 	const manualMaintenance = useSessionStore(s => s.manualMaintenance);
@@ -179,6 +182,8 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	// And which way they moved it: only a gesture toward the tail may re-engage
 	// following, so a stray tail-follow write cannot masquerade as reader intent.
 	const gestureTowardTailRef = useRef<GestureTowardTail>(null);
+	// Where the transcript ended when the current trip toward the tail set out to reach its end.
+	const aimedEndRef = useRef<number | null>(null);
 	// Stops an in-flight reveal (search hit, find match); any reader gesture calls it.
 	const revealCancelRef = useRef<(() => void) | null>(null);
 
@@ -243,7 +248,8 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 
 	// One status row for every "agent busy but nothing visible" window,
 	// mirroring the TUI's loader line: auto-retry delay/attempt (warning),
-	// auto-compaction maintenance, or waiting on the model's first event.
+	// auto-compaction maintenance, or waiting on the advisors or on the model's
+	// first event.
 	// Priority matches the TUI, whose transient loaders replace the working
 	// loader; tool-execution windows show running tool cards instead.
 	const showStatusRow =
@@ -251,6 +257,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		compactionInfo != null ||
 		manualMaintenance != null ||
 		warmingCache ||
+		(isStreaming && awaitingAdvisors) ||
 		(isStreaming && awaitingModelSince != null && !hasStreamedContent);
 
 	// Pending queue bubbles tail the stream in delivery order (steering
@@ -528,7 +535,9 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 			// that as "the reader came back" re-pins a view they just took.
 			if (looked && looked.index === anchor.index && Math.abs(looked.offset - anchor.offset) < 2) return;
 		}
-		const nextPinned = shouldRePinTranscript(gestureTowardTailRef.current, isTranscriptAtLiveEdge(el));
+		const aimedEnd = aimedEndRef.current;
+		const atTail = isTranscriptAtLiveEdge(el) || (aimedEnd !== null && el.scrollTop >= aimedEnd - LIVE_EDGE_SLACK_PX);
+		const nextPinned = shouldRePinTranscript(gestureTowardTailRef.current, atTail);
 		setPinned(nextPinned);
 		// Reaching the live edge by a tailward gesture hands layout growth back to
 		// the follower until another explicit gesture.
@@ -543,6 +552,14 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		userScrollIntentRef.current = true;
 		gestureAnchorRef.current = null;
 		gestureTowardTailRef.current = towardTail;
+	}, []);
+
+	const headForTail = useCallback((distance: number) => {
+		const el = parentRef.current;
+		if (gestureTowardTailRef.current !== true) aimedEndRef.current = null;
+		gestureTowardTailRef.current = true;
+		// A trip made of several gestures keeps the end it first aimed for; a streaming reply has moved it on since.
+		if (el) aimedEndRef.current ??= aimedTranscriptEnd(el, distance);
 	}, []);
 
 	// A gesture can end without ever producing a scroll delta: a downward flick
@@ -572,13 +589,13 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 				// strand the transcript for good — a wheel that stops a few pixels short of
 				// the edge emits no further scroll event to release the latch, so a pinned
 				// view would stop following with nothing for the reader to act on.
-				gestureTowardTailRef.current = true;
+				headForTail(event.deltaY);
 				return;
 			}
 			beginGesture(false);
 			setPinned(false);
 		},
-		[beginGesture],
+		[beginGesture, headForTail],
 	);
 
 	const handleScrollPointerDown = useCallback(
@@ -596,7 +613,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		(event: React.KeyboardEvent<HTMLDivElement>) => {
 			if (["ArrowDown", "PageDown", "End", " "].includes(event.key)) {
 				revealCancelRef.current?.();
-				gestureTowardTailRef.current = true;
+				headForTail(event.key === "End" ? Number.POSITIVE_INFINITY : 0);
 				return;
 			}
 			if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
@@ -604,7 +621,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 				setPinned(false);
 			}
 		},
-		[beginGesture],
+		[beginGesture, headForTail],
 	);
 
 	const jumpToLatest = useCallback(() => {
@@ -1266,6 +1283,18 @@ const SLOW_RESPONSE_HINT_SECONDS = 30;
  * an informed one — they know it's still alive, why, and that Stop aborts now.
  */
 const STALLED_RESPONSE_HINT_SECONDS = 90;
+/** Advisors the review wait names before it counts the rest, like the TUI's working row. */
+const LISTED_ADVISORS = 3;
+
+/** Labels for the agent's auto-compaction actions; `context-full` and any newer one read as plain maintenance. */
+const COMPACTION_ACTION_KEYS: Record<string, string> = {
+	remote: "chat.compaction.action.remote",
+	handoff: "chat.compaction.action.handoff",
+	spotlight: "chat.compaction.action.spotlight",
+	shake: "chat.compaction.action.shake",
+	smolscan: "chat.compaction.action.smolscan",
+	snapcompact: "chat.compaction.action.snapcompact",
+};
 
 /**
  * Live status row for the windows where the agent is busy but the transcript
@@ -1276,6 +1305,7 @@ const STALLED_RESPONSE_HINT_SECONDS = 90;
  * - compaction: `{reason}{action}…` for auto-maintenance, same reason/action
  *   vocabulary as the TUI loader.
  * - manual maintenance: a compaction or handoff, with its elapsed time and Stop.
+ * - advisors: the run is parked between turns until they finish reviewing.
  * - waiting: between turn_start and the first streamed event. Elapsed time
  *   appears only once the wait is noticeable; past 30s a slow-response hint,
  *   past 90s a stalled hint with Stop.
@@ -1289,6 +1319,7 @@ export function TurnStatusRow() {
 	const manualMaintenance = useSessionStore(s => s.manualMaintenance);
 	const warmingCache = useSessionStore(s => s.cacheWarming !== null && s.cacheWarming.outcome === undefined);
 	const awaitingModelSince = useSessionStore(s => s.awaitingModelSince);
+	const advisorWait = useSessionStore(s => s.advisorWait);
 	const workingMessage = useExtensionUiStore(store => store.workingMessage);
 	// The failed reply already in the transcript, so the retry row never prints its error twice.
 	const shownError = useMessagesStore(s => {
@@ -1368,16 +1399,17 @@ export function TurnStatusRow() {
 	let hint: { text: string; tone: "dim" | "warning"; stop: boolean } | null = null;
 	if (compactionInfo) {
 		const reason = compactionInfo.reason === "threshold" ? "" : t(`chat.compaction.reason.${compactionInfo.reason}`);
-		const actionKey =
-			compactionInfo.action === "handoff"
-				? "chat.compaction.action.handoff"
-				: compactionInfo.action === "shake"
-					? "chat.compaction.action.shake"
-					: compactionInfo.action === "snapcompact"
-						? "chat.compaction.action.snapcompact"
-						: "chat.compaction.action.default";
-		label = `${reason}${t(actionKey)}…`;
+		label = `${reason}${t(COMPACTION_ACTION_KEYS[compactionInfo.action] ?? "chat.compaction.action.default")}…`;
 		announcement = label;
+	} else if (advisorWait) {
+		const elapsedSeconds = Math.max(0, Math.floor((now - advisorWait.startedAt) / 1000));
+		const listed = advisorWait.advisors.slice(0, LISTED_ADVISORS).join(", ");
+		const unlisted = advisorWait.advisors.length - LISTED_ADVISORS;
+		label = listed
+			? t("chat.advisorWait.named", { names: unlisted > 0 ? `${listed} +${unlisted}` : listed })
+			: t("chat.advisorWait");
+		announcement = label;
+		if (elapsedSeconds >= ELAPSED_VISIBLE_SECONDS) elapsed = t("time.secondsShort", { count: elapsedSeconds });
 	} else if (awaitingModelSince != null) {
 		const elapsedSeconds = Math.max(0, Math.floor((now - awaitingModelSince) / 1000));
 		label = workingMessage ? sanitizeToolText(workingMessage) : t("chat.awaitingModel");
@@ -1442,7 +1474,10 @@ function TurnChangesRow({ summary }: { summary: TurnChangeSummary }) {
 			>
 				<FileDiff aria-hidden size={14} className="shrink-0 text-[var(--omp-dim)]" />
 				<span className="truncate font-medium text-[var(--omp-text)]">
-					{t("chat.turnChanges.files", { count: summary.files, plural: summary.files === 1 ? "" : "s" })}
+					{t("chat.turnChanges.files", {
+						count: summary.more ? `${summary.files}+` : summary.files,
+						plural: summary.files === 1 && !summary.more ? "" : "s",
+					})}
 				</span>
 				{summary.adds + summary.removes > 0 && <DiffStat adds={summary.adds} removes={summary.removes} />}
 				<span className="ms-1 flex shrink-0 items-center gap-0.5 text-[var(--omp-muted)] group-hover/changes:text-[var(--omp-text)]">

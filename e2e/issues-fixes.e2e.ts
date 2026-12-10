@@ -337,6 +337,8 @@ async function verifyCopyOption(form: Locator) {
 	);
 	const draft = form.getByPlaceholder(/custom|own|other/i);
 	const option = form.getByRole("button", { name: "Blue environment" });
+	// Hovering waits out the form's entrance, so the coordinates below hold.
+	await option.hover();
 	const word = await option.evaluate(element => {
 		const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -532,6 +534,18 @@ test("#71 the Token Meter reports live throughput and closes on Escape", async (
 async function rendererEvents() {
 	if (!app) throw new Error("Electron app is unavailable");
 	const application = app;
+	// Opening the session replaces the transcript with the sidecar's, which lacks these events: let it finish.
+	let reads = 0;
+	await expect
+		.poll(
+			async () => {
+				const before = reads;
+				reads = (await recorded("get_transcript")).length;
+				return reads > 0 && reads === before;
+			},
+			{ intervals: [500] },
+		)
+		.toBe(true);
 	const tabId = await page.evaluate(async () => (await window.omp.tabs.list()).find(tab => tab.active)?.tabId);
 	return (events: AgentSessionEvent[]) =>
 		application.evaluate(

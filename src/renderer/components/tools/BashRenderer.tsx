@@ -17,9 +17,9 @@ import type { ToolRendererProps } from "./ToolCard";
  *     timeoutDisabled?, wallTimeMs?, exitCode?, timedOut?, terminalId?,
  *     async?: { state, jobId } }
  * The text body carries the combined stdout/stderr stream plus LLM-facing
- * trailer notices (background / truncation / exit code / wall time / raw
- * artifact). Like the TUI, strip those notices and re-state them from
- * `details` as a stats line instead.
+ * notices (background / truncation / exit code / wall time / raw artifact).
+ * Like the TUI, strip those notices and re-state them from `details` as a
+ * stats line instead.
  */
 
 interface BashParsed {
@@ -52,23 +52,35 @@ function formatMinimized(minimized: Record<string, unknown> | undefined): string
 }
 
 /**
- * Trailer notices the agent appends to the text body. Matched by anchored
- * regex rather than the exact mirror strings: the `details` block decides
- * WHETHER a notice exists (only strip when the wire carries the field), the
- * pattern tolerates rewording on the agent side. Wire append order (bash.ts
- * + enforceInlineByteCap + wrappedExecute): wall time first, then
- * intermediate notices (timeout clamp, pty, truncation), then the exit-code
- * line, then — when the inline byte cap spills — the
- * `[raw output: local://N.log]` (or legacy artifact://N) footer, and finally wrappedExecute's
- * `[Showing …]` limit line OUTERMOST. Strip in reverse wire order so each
- * end-anchored match sees the real end of the text.
+ * The notices the agent (tools/details/bash.ts) adds to the text body. Only a
+ * notice `details` vouches for is stripped, so a lookalike the command printed
+ * stays. Wire order: output, then `[took …]` and other mid-body notices, then
+ * `[exit code N]` (which shaped output leads with instead), then the byte cap's
+ * `[raw output: …]` footer, and wrappedExecute's `[Showing …]` line OUTERMOST.
+ * Sessions saved before the bracketed wording carry the sentence forms.
  */
-const BACKGROUND_NOTICE_RE = /\n?Backgrounded as job [^\n]*; result will be delivered automatically\.\s*$/;
-const EXIT_CODE_NOTICE_RE = /\n?Command exited with code -?\d+\s*$/;
-const WALL_TIME_NOTICE_RE = /\n?Wall time: \d+(?:\.\d+)? seconds/;
+const LEGACY_BACKGROUND_NOTICE_RE = /\n?Backgrounded as job [^\n]*; result will be delivered automatically\.\s*$/;
+const LEGACY_EXIT_CODE_NOTICE_RE = /\n?Command exited with code -?\d+\s*$/;
+const LEGACY_WALL_TIME_NOTICE_RE = /\n?Wall time: \d+(?:\.\d+)? seconds/;
 
-function stripTrailer(text: string, re: RegExp): string {
-	return text.replace(re, "").trimEnd();
+/** Strip `[backgrounded as <job>, …]` (or `[backgrounded as <job> (<reason>), …]`) from the end. */
+function stripBackgroundNotice(text: string, jobId: string): string {
+	const trimmed = text.trimEnd();
+	const lineStart = trimmed.lastIndexOf("\n") + 1;
+	const prefix = `[backgrounded as ${jobId}`;
+	if (trimmed.startsWith(prefix, lineStart) && /[ ,]/.test(trimmed[lineStart + prefix.length] ?? "")) {
+		return trimmed.slice(0, lineStart).trimEnd();
+	}
+	return text.replace(LEGACY_BACKGROUND_NOTICE_RE, "").trimEnd();
+}
+
+/** Remove the last line reading exactly `notice`; undefined when no line does. */
+function stripNoticeLine(text: string, notice: string): string | undefined {
+	const lines = text.split("\n");
+	const index = lines.lastIndexOf(notice);
+	if (index === -1) return undefined;
+	lines.splice(index, 1);
+	return lines.join("\n").trimEnd();
 }
 
 /** Strip the LAST occurrence of a non-terminal notice (wall time). */
@@ -80,7 +92,8 @@ function stripLastOccurrence(text: string, re: RegExp): string {
 	return (text.slice(0, index) + text.slice(index + last[0].length)).trimEnd();
 }
 
-const RAW_ARTIFACT_RE = /\n?\[raw output: ((?:artifact:\/\/\d+)|(?:local:\/\/\d+\.log))\]\s*$/;
+/** The footer naming the raw output's file; `:raw` only tells the agent how to read it. */
+const RAW_ARTIFACT_RE = /\n?\[raw output: ((?:artifact:\/\/\d+)|(?:local:\/\/\d+\.log))(?::raw)?\]\s*$/;
 /** Trailing `[Showing …]` / limits notice line appended by wrappedExecute. */
 const GENERATED_NOTICE_RE =
 	/^\[(?:Showing .+|\d+ (?:matches|results) limit reached\. .+|Some lines truncated to .+)\]$/;
@@ -130,31 +143,43 @@ function parseBashResult(result: unknown, isError: boolean | undefined): BashPar
 			? (meta.truncation as Record<string, unknown>)
 			: undefined;
 
+	const minimized =
+		meta?.minimized != null && typeof meta.minimized === "object"
+			? (meta.minimized as Record<string, unknown>)
+			: undefined;
+
 	// Strip trailer notices only when `details` confirms they were appended;
 	// re-stated below from the structured fields instead. Reverse wire order:
 	// wrappedExecute's notice, then the artifact footer, then the inner
 	// background/exit/wall lines.
 	if (meta) text = stripGeneratedOutputNotice(text);
-	const artifactId =
-		typeof details?.artifactId === "string"
-			? details.artifactId
-			: typeof truncation?.artifactId === "string"
-				? truncation.artifactId
-				: undefined;
-	const candidateArtifact = artifactId ? text.match(RAW_ARTIFACT_RE) : null;
-	const artifactMatch =
-		candidateArtifact && artifactIdFromPath(candidateArtifact[1]) === artifactId ? candidateArtifact : null;
-	if (artifactMatch) {
-		text = text.slice(0, artifactMatch.index).trimEnd();
-	}
+	const artifactId = [details?.artifactId, truncation?.artifactId, minimized?.artifactId].find(
+		(id): id is string => typeof id === "string",
+	);
+	let artifactPath: string | null = null;
+	const stripArtifactFooter = (): void => {
+		const match = artifactId && !artifactPath ? text.match(RAW_ARTIFACT_RE) : null;
+		if (!match || artifactIdFromPath(match[1]) !== artifactId) return;
+		artifactPath = match[1];
+		text = text.slice(0, match.index).trimEnd();
+	};
+	stripArtifactFooter();
 	if (asyncInfo?.state === "running" && backgroundJobId) {
-		text = stripTrailer(text, BACKGROUND_NOTICE_RE);
+		text = stripBackgroundNotice(text, backgroundJobId);
 	}
-	if (exitCode != null) text = stripTrailer(text, EXIT_CODE_NOTICE_RE);
-	if (wallTimeMs != null) text = stripLastOccurrence(text, WALL_TIME_NOTICE_RE);
+	if (exitCode != null) {
+		text = stripNoticeLine(text, `[exit code ${exitCode}]`) ?? text.replace(LEGACY_EXIT_CODE_NOTICE_RE, "").trimEnd();
+	}
+	if (wallTimeMs != null && details?.wallTimeNoticeEmitted !== false) {
+		text =
+			stripNoticeLine(text, `[took ${(wallTimeMs / 1000).toFixed(2)}s]`) ??
+			stripLastOccurrence(text, LEGACY_WALL_TIME_NOTICE_RE);
+	}
+	// The minimizer's footer is part of the output, so the notices above followed it.
+	stripArtifactFooter();
 
 	const stats: string[] = [];
-	if (artifactId && !artifactMatch) stats.push(`Artifact: ${artifactId}`);
+	if (artifactId && !artifactPath) stats.push(`Artifact: ${artifactId}`);
 	if (asyncInfo?.state === "running" && backgroundJobId) stats.push(`Backgrounded: ${backgroundJobId}`);
 	if (wallTimeMs != null) stats.push(`Wall: ${(wallTimeMs / 1000).toFixed(2)}s`);
 	if (timeoutDisabled) stats.push("Timeout: disabled");
@@ -166,17 +191,13 @@ function parseBashResult(result: unknown, isError: boolean | undefined): BashPar
 		);
 	}
 
-	const minimized = formatMinimized(
-		meta?.minimized != null && typeof meta.minimized === "object"
-			? (meta.minimized as Record<string, unknown>)
-			: undefined,
-	);
-	if (minimized) stats.push(`Minimized: ${minimized}`);
+	const minimizedLabel = formatMinimized(minimized);
+	if (minimizedLabel) stats.push(`Minimized: ${minimizedLabel}`);
 	if (isError && exitCode != null) stats.push(`Exit: ${exitCode}`);
 
 	return {
 		output: text.trimEnd(),
-		artifactPath: artifactMatch?.[1] ?? null,
+		artifactPath,
 		exitCode,
 		stats,
 		truncation: truncation ? formatTruncation(truncation) : null,

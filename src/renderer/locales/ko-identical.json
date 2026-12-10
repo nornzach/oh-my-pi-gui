@@ -62,5 +62,7 @@
 	"bots.container.statsCpu",
 	"mcp.platform.darwin",
 	"mcp.platform.linux",
-	"mcp.platform.win32"
+	"mcp.platform.win32",
+	"contextStrategy.method.spotlight",
+	"contextStrategy.method.smolscan"
 ]

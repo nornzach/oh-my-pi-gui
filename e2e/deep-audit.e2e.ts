@@ -221,6 +221,8 @@ async function clickSearchResult(page: Page, pathName: string): Promise<boolean>
 	const exact = page.getByText(pathName, { exact: true });
 	if ((await exact.count()) === 0) return false;
 	await exact.last().click();
+	const row = settingRow(page, pathName);
+	if ((await row.count()) > 0) await expect(row).toBeInViewport();
 	return true;
 }
 
@@ -334,7 +336,10 @@ async function mutateEntry(
 		const select = row.locator("select").first();
 		if (
 			entry.type === "enum" ||
-			(entry.type === "number" && entry.options && entry.options.length > 0 && (await select.count()) > 0)
+			((entry.type === "number" || entry.type === "string") &&
+				entry.options &&
+				entry.options.length > 0 &&
+				(await select.count()) > 0)
 		) {
 			const next = alternateOption(entry, initial);
 			if (next === undefined) return { write: "skipped-no-control", readback: "not-run", restore: "not-run", notes };
@@ -359,7 +364,8 @@ async function mutateEntry(
 				max: element.getAttribute("max"),
 				step: element.getAttribute("step"),
 			}));
-			const next = alternateNumber(metadata);
+			// The only number whose accepted range the schema does not say.
+			const next = entry.path === "hindsight.mentalModelMaxTokens" ? 1024 : alternateNumber(metadata);
 			if (next === undefined) return { write: "skipped-no-control", readback: "not-run", restore: "not-run", notes };
 			await input.fill(String(next));
 			await input.press("Enter");
@@ -382,6 +388,8 @@ async function mutateEntry(
 				if ((await trigger.count()) > 0) {
 					const marker =
 						entry.path === "shellPath" ? "/bin/sh" : `__gui_audit__/${entry.path.replaceAll(".", "_")}`;
+					// The page is still sliding in: settle the scroll first, since scrolling closes the list.
+					await trigger.hover();
 					await trigger.click();
 					const pickerInput = row.locator("input").last();
 					await expect(pickerInput).toBeVisible();
@@ -457,7 +465,9 @@ async function mutateEntry(
 						? [{ match: "echo gui-audit-block", approval: "deny" }]
 						: entry.path === "bashInterceptor.patterns"
 							? [{ pattern: "^echo gui-audit$", tool: "read", message: "GUI audit rule" }]
-							: ["__gui_audit__"];
+							: entry.path === "toolInterceptor.rules"
+								? [{ tools: ["read"], pattern: "gui-audit", message: "GUI audit rule" }]
+								: ["__gui_audit__"];
 				await textarea.fill(JSON.stringify(changed, null, 2));
 				await row.getByRole("button", { name: /Apply|应用/ }).click();
 				const readbackValue = await pollSetting(page, entry.path, changed);
@@ -580,6 +590,8 @@ async function mutateEntry(
 				const trigger = row.getByRole("button", { name: /Add provider|添加提供商/ }).first();
 				if ((await trigger.count()) > 0) {
 					const marker = "__gui_audit_provider__";
+					// The page is still sliding in: settle the scroll first, since scrolling closes the list.
+					await trigger.hover();
 					await trigger.click();
 					const pickerInput = row.locator("input").last();
 					await expect(pickerInput).toBeVisible();
@@ -677,6 +689,20 @@ test("deep GUI audit: settings rows, nested controls, and command discoverabilit
 	const agent = path.join(profile, "agent");
 	await Promise.all([fs.mkdir(project), fs.mkdir(desktop), fs.mkdir(agent)]);
 	await fs.writeFile(path.join(project, "README.md"), "# GUI deep audit\n");
+	// A runnable model keeps the welcome dialog from covering the app.
+	await fs.writeFile(
+		path.join(agent, "models.yml"),
+		JSON.stringify({
+			providers: {
+				fixture: {
+					api: "openai-responses",
+					baseUrl: "http://127.0.0.1:1",
+					auth: "none",
+					models: [{ id: "standard" }],
+				},
+			},
+		}),
+	);
 	const evidence: DeepAuditEvidence = {
 		startedAt: new Date().toISOString(),
 		profile,
@@ -910,7 +936,7 @@ test("deep GUI audit: settings rows, nested controls, and command discoverabilit
 				await button.click();
 				const nestedRows = palette.locator("button[data-palette-index]");
 				expect(await nestedRows.count(), `${name} did not render nested command rows`).toBeGreaterThan(0);
-				await expect(palette.getByRole("textbox").first()).toBeVisible();
+				await expect(palette.getByRole("textbox").first()).toBeFocused();
 				evidence.commands.nestedSurfaces.push({
 					name,
 					status: "opened",

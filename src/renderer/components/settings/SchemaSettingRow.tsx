@@ -533,8 +533,9 @@ function SchemaSettingRow({
 
 		// enum / number / string share a label-left, control-right row.
 		let control: React.ReactNode;
-		if (entry.type === "enum") {
-			const options = entry.options ?? [];
+		const options = entry.options ?? [];
+		// A text setting that lists its choices is picked from them too.
+		if (entry.type === "enum" || (entry.type === "string" && options.length > 0)) {
 			const current = typeof value === "string" ? value : undefined;
 			const hasCurrent = current !== undefined && options.some(option => option.value === current);
 			if (options.length === 0) {

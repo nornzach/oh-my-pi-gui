@@ -485,7 +485,11 @@ export function App() {
 	useLayoutEffect(() => applyChatWidth(chatWidth), [chatWidth]);
 
 	// Handle omp:// deep links (omp://new → new session; omp://session/<id>[?message=<entry-id>] → switch + focus).
-	useEffect(() => window.omp.events.onDeepLink(link => void handleDeepLinkAction(link)), []);
+	// Where one opens depends on the window's tabs, so the link that started the app waits for them.
+	const tabsKnown = useTabsStore(s => s.reconciled);
+	useEffect(() => {
+		if (tabsKnown) return window.omp.events.onDeepLink(link => void handleDeepLinkAction(link));
+	}, [tabsKnown]);
 	// Compile shortcuts on preference changes so keydown dispatch is a lookup.
 	// Turned-off shortcuts hold [] and compile to no chord.
 	const keymapOverrides = useEffectiveKeymapOverrides();
