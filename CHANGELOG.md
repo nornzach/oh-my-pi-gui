@@ -2,10 +2,12 @@
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-10
+
 ### Added
 
 - **Core v19.4.11 Upgrade**:
-  - Bundled OMP Core 19.4.11 with 5-locale (`en`, `zh`, `ru`, `th`, `ko`) coverage across all 699 bundled settings and options.
+  - Bundled OMP Core 19.4.11 (`4673ea2b6468d5fdb194aeb87f26056a63573d88`) with 5-locale (`en`, `zh`, `ru`, `th`, `ko`) coverage across all 699 bundled settings and options.
   - Added the **Spotlight** and **Smolscan** compaction methods to the context strategy menu, compaction summaries, and the status row.
   - The chat says when a run is waiting for its advisors to finish reviewing, with their names and the elapsed time.
   - Idle compactions appear in the conversation as one row with the method and the context size before and after.
