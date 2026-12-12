@@ -12,6 +12,7 @@ import type { SpawnWindow, WindowManager } from "./window";
 function sendMenuAction(windowManager: WindowManager, spawnWindow: SpawnWindow, action: MenuAction): void {
 	const win = windowManager.getTargetWindow();
 	if (win) {
+		windowManager.revealWindow(win);
 		win.webContents.send(IPC_EVENTS.MENU_ACTION, { action });
 		return;
 	}
@@ -107,6 +108,8 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 								// No accelerator: the renderer keymap owns ⌘, so users can remap it.
 								click: () => sendMenuAction(windowManager, spawnWindow, "open-settings"),
 							},
+							{ type: "separator" as const },
+							{ role: "quit" as const },
 						]),
 			],
 		},

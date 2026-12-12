@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [1.4.4] - 2026-12-12
+
+### Added
+
+- **Close Window to System Tray ([#111](https://github.com/nornzach/oh-my-pi-gui/issues/111))**:
+  - Added a **Close window to system tray** toggle under `Settings → General` on Windows and Linux (included in settings backup & transfer and localized across all 5 languages).
+  - Closing the last visible window hides it to the system tray instead of quitting; clicking the tray icon, tray **Show / Hide**, global window toggle, deep links, or relaunching the app restores hidden/minimized windows cleanly.
+  - Added `File → Quit` on Windows and Linux, guarded `autoUpdater.quitAndInstall()` with the active-work and unsaved-drafts confirmation prompts, and prevented minimized/hidden quit events from overwriting saved window bounds.
+
+### Fixed
+
+- **macOS 26+ Daemon Local Network TCC After App Upgrades ([#109](https://github.com/nornzach/oh-my-pi-gui/issues/109))**:
+  - Switched macOS daemon upgrades from in-place `execve` to exit-and-respawn (with parallel unit shutdown and automatic retirement of pre-fix in-place resumed daemons), so upgraded apps always spawn a fresh daemon PID inheriting the new bundle's Local Network TCC responsibility chain.
+  - Bundled OMP Core 19.4.11 + daemon/RPC fixes (`5320c1979b9a454e812c31b2fca79c0c16e26227`).
+- **Large-Session Background Tab Switching Performance ([#110](https://github.com/nornzach/oh-my-pi-gui/issues/110))**:
+  - Added a revision-stamped Core transcript projection cache (`sessionId`, entries reference, length, `leafId`, `bodyRevision`) and self-describing incremental `get_transcript_page` delta fetching (`afterEntryId`, `expectedSessionId`, `expectedBodyRevision`).
+  - Switching back to a background tab now fetches only new committed entries instead of re-fetching the entire transcript, skips redundant store/tool/todo re-hydration when unchanged, and allows paging during streaming and async compaction without falling back to monolithic `get_transcript`.
+
 ## [1.4.3] - 2026-12-10
 
 ### Added

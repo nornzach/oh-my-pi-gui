@@ -222,6 +222,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "confirmSessionDelete delete drop confirm session 删除 确认 会话 удалить подтверждение ลบ",
 	},
 	{
+		id: "closeToTray",
+		labelKey: "settings.gui.closeToTray",
+		aliases:
+			"closeToTray tray minimize close hide background quit 托盘 关闭 最小化 后台 退出 трей свернуть закрыть ถาดระบบ ซ่อน 트레이 닫기",
+	},
+	{
 		id: "settingsTransfer",
 		labelKey: "settings.transfer.title",
 		aliases:

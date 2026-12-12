@@ -1764,7 +1764,11 @@ export interface OmpApi {
 		getSessionTree(): Promise<RpcResponse>;
 		getThemes(): Promise<RpcResponse>;
 		getThemeColors(name: string): Promise<RpcResponse>;
-		getTranscript(): Promise<RpcResponse>;
+		getTranscript(options?: {
+			afterEntryId?: string;
+			expectedSessionId?: string;
+			expectedBodyRevision?: number;
+		}): Promise<RpcResponse>;
 		planApproval(
 			approved: boolean,
 			option?: "execute" | "compact" | "keep_context" | "save",

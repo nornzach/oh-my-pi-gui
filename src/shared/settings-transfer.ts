@@ -46,6 +46,7 @@ export const PORTABLE_GUI_PREF_KEYS = [
 	"notifications",
 	"notificationsWhenFocused",
 	"confirmSessionDelete",
+	"closeToTray",
 	"defaultPanelTab",
 	"tabWidth",
 	"tabRows",

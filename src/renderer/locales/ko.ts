@@ -2435,6 +2435,9 @@ export const ko: Locale = {
 	"settings.gui.confirmSessionDelete": "세션 삭제 전 확인",
 	"settings.gui.confirmSessionDeleteDesc":
 		"사이드바에서 세션을 삭제하거나 /delete (/drop) 명령으로 단일 세션을 삭제하기 전에 확인합니다. 일괄 삭제 및 워크스페이스 삭제는 항상 확인을 요청합니다.",
+	"settings.gui.closeToTray": "창을 닫을 때 시스템 트레이로 숨기기",
+	"settings.gui.closeToTrayDesc":
+		"닫기 버튼을 누르면 앱을 종료하지 않고 마지막 창을 시스템 트레이로 숨깁니다. 완전히 종료하려면 트레이 메뉴의 종료를 사용하세요.",
 	"settings.gui.sidebarQuotas": "사이드바에 할당량 표시",
 	"settings.gui.sidebarQuotasDesc":
 		"설정 위에 각 제공자의 할당량 사용 현황을 시간 구간별 링으로 표시합니다. 로그인한 제공자가 할당량을 보고하면 표시됩니다.",

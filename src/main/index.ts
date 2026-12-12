@@ -10,9 +10,10 @@ import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, sh
 import Store from "electron-store";
 import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
-import { installQuitGuard, requestQuit } from "./app-quit";
+import { installQuitGuard, isQuitting, requestQuit } from "./app-quit";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
+import { isWindowShown, shouldQuitWhenAllWindowsClosed } from "./close-to-tray";
 import { type ConversationIndex, openConversationIndex } from "./conversation-index";
 import { CustomThemesWatcher } from "./custom-themes";
 import { setupDeepLinks, startupFolder } from "./deep-link";
@@ -145,6 +146,8 @@ interface MainPrefs {
 	proxyUrl?: string;
 	/** Opt out of every proxy source, the system proxy included. */
 	proxyDirect?: boolean;
+	/** Hide the last window to the system tray on close instead of quitting (non-macOS, #111). */
+	closeToTray?: boolean;
 	/** One layout per live window, in window order. */
 	tabLayouts?: PersistedTabLayout[];
 	/** Pre-multi-window shape, migrated on the first persist. */
@@ -290,7 +293,7 @@ function spawnWindowWithLayout(layout: PersistedTabLayout): BrowserWindow | null
 	if (!activeCwd) return null;
 	const win = windowManager.createWindow({ cwd: activeCwd });
 	if (sidecarPool.restoreLayout(win, layout) > 0) return win;
-	win.close();
+	win.destroy();
 	return null;
 }
 
@@ -325,7 +328,7 @@ function spawnWindow(cwd?: string, pendingSessionPath?: string, kind?: SessionKi
 		target.placeholder,
 	);
 	if (!sidecar) {
-		win.close();
+		win.destroy();
 		return null;
 	}
 	return win;
@@ -333,7 +336,9 @@ function spawnWindow(cwd?: string, pendingSessionPath?: string, kind?: SessionKi
 
 app.whenReady().then(() => {
 	installMainRuntimeLogging();
-	windowManager = new WindowManager();
+	windowManager = new WindowManager({
+		shouldCloseToTray: () => prefsStore().get("closeToTray") === true,
+	});
 
 	const initialCwd = resolveInitialCwd();
 	const explicitStartupCwd = startupFolder();
@@ -617,20 +622,13 @@ app.whenReady().then(() => {
 	bindWindowToggle(() => {
 		const focused = BrowserWindow.getFocusedWindow();
 		if (focused && !focused.isDestroyed() && windowManager.recordFor(focused)) {
-			if (focused.isVisible()) focused.hide();
-			else {
-				focused.show();
-				focused.focus();
-			}
+			if (isWindowShown(focused)) focused.hide();
+			else windowManager.revealWindow(focused);
 			return;
 		}
-		const win = windowManager.getMainWindow();
-		if (win) {
-			win.show();
-			win.focus();
-			return;
+		if (!windowManager.revealAllHiddenOrTarget()) {
+			spawnWindow();
 		}
-		spawnWindow();
 	});
 	sessionIndex.start();
 	logWatcher.start();
@@ -682,9 +680,15 @@ app.on("activate", () => {
 	}
 });
 
-// Quit on all windows closed (except macOS)
+// Quit on all windows closed (except macOS, or non-macOS with close-to-tray enabled)
 app.on("window-all-closed", () => {
-	if (process.platform !== "darwin") {
+	if (
+		shouldQuitWhenAllWindowsClosed({
+			platform: process.platform,
+			closeToTray: prefsStore().get("closeToTray") === true,
+			quitting: isQuitting(),
+		})
+	) {
 		requestQuit();
 	}
 });

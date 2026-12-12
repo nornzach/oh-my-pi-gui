@@ -19,6 +19,7 @@ import type { UpdateInfo } from "electron-updater";
 import pkg from "electron-updater";
 import type { UpdateErrorCode, UpdateInstallMode, UpdateStatus } from "../shared/ipc-types";
 import { IPC_COMMANDS, IPC_EVENTS } from "../shared/ipc-types";
+import { cancelPendingQuitApproval, requestQuitWithTrigger } from "./app-quit";
 import { mainT } from "./i18n";
 import {
 	hasStableMacSigningIdentity,
@@ -270,6 +271,8 @@ export function setupUpdater(): void {
 		broadcast({ state: "downloaded", version: info.version, mode: "automatic" }),
 	);
 	autoUpdater.on("error", error => {
+		// If quitAndInstall failed internally without quitting, release the quit latch.
+		cancelPendingQuitApproval();
 		// Passive poll failures remain unobtrusive. Explicit IPC actions catch
 		// and rebroadcast the same failure as user-visible.
 		broadcast(failureStatus(error, false));
@@ -328,7 +331,7 @@ export function setupUpdater(): void {
 			}
 			return;
 		}
-		autoUpdater.quitAndInstall();
+		await requestQuitWithTrigger(() => autoUpdater.quitAndInstall());
 	});
 	ipcMain.handle(IPC_COMMANDS.UPDATER_GET_STATUS, () => current);
 	ipcMain.handle(IPC_COMMANDS.UPDATER_VERSION, () => appVersion());

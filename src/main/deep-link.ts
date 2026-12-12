@@ -101,7 +101,7 @@ export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnW
 		const request = parseLaunchArgv(launchArguments(argv, process.defaultApp), PROTOCOL);
 		if (request.kind === "url") handleDeepLink(request.url, windowManager, spawnWindow);
 		else if (request.kind === "path") handleOpenPath(request.path, windowManager, spawnWindow);
-		else windowManager.getTargetWindow()?.focus();
+		else if (!windowManager.revealAllHiddenOrTarget()) spawnWindow();
 	});
 }
 
@@ -129,7 +129,6 @@ function handleDeepLink(url: string, windowManager: WindowManager, spawnWindow: 
 
 	const win = windowManager.getMainWindow() ?? spawnWindow();
 	if (!win) return;
-	win.show();
-	win.focus();
+	windowManager.revealWindow(win);
 	windowManager.openDeepLink(win, payload);
 }

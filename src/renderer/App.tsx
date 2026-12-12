@@ -305,6 +305,7 @@ export function App() {
 				"sidebarQuotas",
 				"sidebarSessionModel",
 				"confirmSessionDelete",
+				"closeToTray",
 				"transcriptDetail",
 				"chatWidth",
 				"tabWidth",
@@ -377,6 +378,9 @@ export function App() {
 				}
 				if (typeof prefs.confirmSessionDelete === "boolean" && !changedPreferences.has("confirmSessionDelete")) {
 					useUiStore.setState({ confirmSessionDelete: prefs.confirmSessionDelete });
+				}
+				if (typeof prefs.closeToTray === "boolean" && !changedPreferences.has("closeToTray")) {
+					useUiStore.setState({ closeToTray: prefs.closeToTray });
 				}
 				if (typeof prefs.sidebarQuotas === "boolean" && !changedPreferences.has("sidebarQuotas")) {
 					useUiStore.setState({ sidebarQuotas: prefs.sidebarQuotas });

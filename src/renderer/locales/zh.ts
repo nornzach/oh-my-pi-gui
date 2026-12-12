@@ -2441,6 +2441,9 @@ export const zh: Record<string, string> = {
 	"settings.gui.confirmSessionDelete": "删除会话前确认",
 	"settings.gui.confirmSessionDeleteDesc":
 		"通过侧栏或 /delete（/drop）删除单个会话前先确认。批量删除或删除整个工作区的会话始终需要确认。",
+	"settings.gui.closeToTray": "关闭窗口时最小化到系统托盘",
+	"settings.gui.closeToTrayDesc":
+		"点击关闭按钮时将最后一个窗口隐藏到系统托盘而非退出程序，可通过托盘菜单中的“退出”完全关闭。",
 	"settings.gui.sidebarQuotas": "侧边栏显示配额",
 	"settings.gui.sidebarQuotasDesc":
 		"在“设置”上方显示各提供商的配额用量，每个时间窗口一个圆环。已登录的提供商报告配额后才会出现。",

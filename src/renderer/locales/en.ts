@@ -2507,6 +2507,9 @@ export const en: Record<string, string> = {
 	"settings.gui.confirmSessionDelete": "Confirm before deleting a session",
 	"settings.gui.confirmSessionDeleteDesc":
 		"Ask before deleting one session from the sidebar or with /delete (/drop). Bulk and workspace deletions always ask for confirmation.",
+	"settings.gui.closeToTray": "Close window to system tray",
+	"settings.gui.closeToTrayDesc":
+		"Clicking the close button hides the last window to the system tray instead of quitting. Use Quit from the tray menu to exit completely.",
 	"settings.gui.sidebarQuotas": "Quotas in the sidebar",
 	"settings.gui.sidebarQuotasDesc":
 		"Show how much of each provider's quota is used, above Settings: a ring per time window. Appears once a signed-in provider reports quotas.",

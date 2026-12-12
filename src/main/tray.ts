@@ -175,8 +175,7 @@ function quotaItems(
 function send(windowManager: WindowManager, action: MenuAction, payload?: MenuActionPayload): void {
 	const win = windowManager.getTargetWindow();
 	if (win) {
-		win.show();
-		win.focus();
+		windowManager.revealWindow(win);
 		win.webContents.send(IPC_EVENTS.MENU_ACTION, { action, ...payload });
 		return;
 	}
@@ -290,10 +289,12 @@ function buildContextMenu(windowManager: WindowManager, state: TrayState | null)
 		{
 			label: t(lang, "showHide"),
 			click: () => {
-				const win = windowManager.getTargetWindow();
-				if (win?.isVisible()) win.hide();
-				else if (win) win.show();
-				else spawnWindowRef?.();
+				const visible = windowManager.getVisibleWindows();
+				if (visible.length > 0) {
+					for (const win of visible) win.hide();
+				} else if (!windowManager.revealAllHiddenOrTarget()) {
+					spawnWindowRef?.();
+				}
 			},
 		},
 		{ type: "separator" },
@@ -337,11 +338,7 @@ export function createTray(windowManager: WindowManager, spawnWindow: SpawnWindo
 	nativeTheme.on("updated", onAppearanceChange);
 
 	tray.on("click", () => {
-		const win = windowManager.getTargetWindow();
-		if (win) {
-			win.show();
-			win.focus();
-		} else {
+		if (!windowManager.revealAllHiddenOrTarget()) {
 			spawnWindowRef?.();
 		}
 	});

@@ -39,7 +39,7 @@ import { ensureTabRuntime } from "../stores/tab-runtime";
 import { useTabsStore } from "../stores/tabs";
 import { useToastStore } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
-import { useToolsStore } from "../stores/tools";
+import { type ToolsStore, useToolsStore } from "../stores/tools";
 import { useUiStore } from "../stores/ui";
 import { hydrateSession, hydrateTabSession, useRpcEvents } from "./use-rpc-events";
 
@@ -1852,6 +1852,347 @@ describe("hydrateSession streaming reconcile (F-HYDRATE)", () => {
 
 		expect(sessionRuntimeStore<MessagesStore>("t-page", "messages")?.getState().messages).toEqual([hydrated]);
 		expect(commandForTab.mock.calls.some(call => call[1]?.type === "get_transcript_page")).toBe(true);
+	});
+
+	it("hydrates an already-loaded tab incrementally via afterEntryId and preserves local-only rows", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-inc");
+		const m1: AgentMessage = { role: "user", entryId: "e1", content: "hello", timestamp: 1 };
+		const localRow: AgentMessage = {
+			role: "user",
+			content: "local note",
+			timestamp: 1.5,
+			localOnly: true,
+			localAfterEntryId: "e1",
+		};
+		const m2: AgentMessage = {
+			role: "assistant",
+			entryId: "e2",
+			content: [{ type: "text", text: "delta reply" }],
+			timestamp: 2,
+		};
+
+		const original = commandForTab.getMockImplementation()!;
+		const pageCommands: Array<{ afterEntryId?: string }> = [];
+		// Initial hydration establishes the session watermark for sess-1.
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				return success({ messages: [m1], totalMessages: 1, sessionId: "sess-1", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+		await hydrateTabSession("t-inc");
+		// Append a local-only row (e.g. local eval notice) after e1.
+		sessionRuntimeStore<MessagesStore>("t-inc", "messages")?.getState().appendMessage(localRow);
+
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({ afterEntryId: command.afterEntryId });
+				return success({
+					messages: [m2],
+					totalMessages: 2,
+					sessionId: "sess-1",
+					bodyRevision: 0,
+					incremental: true,
+					anchorFound: true,
+				});
+			}
+			if (command.type === "get_transcript") throw new Error("unexpected full get_transcript");
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-inc");
+
+		expect(pageCommands).toEqual([{ afterEntryId: "e1" }]);
+		expect(sessionRuntimeStore<MessagesStore>("t-inc", "messages")?.getState().messages).toEqual([m1, localRow, m2]);
+
+		// Re-hydrating again with zero new messages sends afterEntryId="e2" and keeps exact reference.
+		const snapshotBefore = sessionRuntimeStore<MessagesStore>("t-inc", "messages")?.getState().messages;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({ afterEntryId: command.afterEntryId });
+				return success({
+					messages: [],
+					totalMessages: 2,
+					sessionId: "sess-1",
+					bodyRevision: 0,
+					incremental: true,
+					anchorFound: true,
+				});
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-inc");
+
+		expect(pageCommands).toEqual([{ afterEntryId: "e1" }, { afterEntryId: "e2" }]);
+		expect(sessionRuntimeStore<MessagesStore>("t-inc", "messages")?.getState().messages).toBe(snapshotBefore);
+	});
+
+	it("forces a full fetch when session_info_update changes sessionId before hydrateTabSession (fork switch) or when get_state reports a different sessionId", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-switch");
+		const oldMsg: AgentMessage = { role: "user", entryId: "e1", content: "old", timestamp: 1 };
+		const forkedMsg: AgentMessage = { role: "user", entryId: "e1", content: "forked copy", timestamp: 1 };
+		const newMsg: AgentMessage = { role: "user", entryId: "n1", content: "new session", timestamp: 2 };
+
+		const original = commandForTab.getMockImplementation()!;
+		// Initial hydration pins watermark to sess-old.
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({ sessionId: "sess-old", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				return success({ messages: [oldMsg], totalMessages: 1, sessionId: "sess-old", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+		await hydrateTabSession("t-switch");
+
+		// Simulate session_info_update switching sessionStore.sessionId to sess-fork BEFORE hydrateTabSession runs
+		// while messagesStore still holds sess-old's [oldMsg] sharing entryId "e1".
+		sessionRuntimeStore<SessionStore>("t-switch", "session")?.setState({ sessionId: "sess-fork" });
+		const pageCommands: Array<{ afterEntryId?: string }> = [];
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({ sessionId: "sess-fork", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({ afterEntryId: command.afterEntryId });
+				return success({ messages: [forkedMsg], totalMessages: 1, sessionId: "sess-fork", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+		await hydrateTabSession("t-switch");
+		expect(pageCommands).toEqual([{ afterEntryId: undefined }]);
+		expect(sessionRuntimeStore<MessagesStore>("t-switch", "messages")?.getState().messages).toEqual([forkedMsg]);
+
+		// Now simulate an older sidecar that ignores expectedSessionId and returns incremental=true while get_state reports sess-new.
+		pageCommands.length = 0;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({ sessionId: "sess-new", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({ afterEntryId: command.afterEntryId });
+				if (command.afterEntryId) {
+					return success({ messages: [], totalMessages: 1, incremental: true, anchorFound: true });
+				}
+				return success({ messages: [newMsg], totalMessages: 1, sessionId: "sess-new", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-switch");
+
+		expect(pageCommands).toEqual([{ afterEntryId: "e1" }, { afterEntryId: undefined }]);
+		expect(sessionRuntimeStore<MessagesStore>("t-switch", "messages")?.getState().messages).toEqual([newMsg]);
+	});
+
+	it("re-hydrates tools on a 0-delta refresh when live tool events mutated activeTools without committing messages", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-orphan-tool");
+		const m1: AgentMessage = { role: "user", entryId: "e1", content: "hello", timestamp: 1 };
+		const original = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				return command.afterEntryId
+					? success({
+							messages: [],
+							totalMessages: 1,
+							sessionId: "sess-1",
+							bodyRevision: 0,
+							incremental: true,
+							anchorFound: true,
+						})
+					: success({ messages: [m1], totalMessages: 1, sessionId: "sess-1", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-orphan-tool");
+		// Simulate an aborted turn leaving an orphaned live tool card in activeTools without modifying messagesStore.messages.
+		sessionRuntimeStore<ToolsStore>("t-orphan-tool", "tools")
+			?.getState()
+			.applyEvents([
+				{
+					type: "tool_execution_start",
+					toolCallId: "orphan-call",
+					toolName: "read",
+					args: { path: "foo.ts" },
+				},
+			]);
+		expect(sessionRuntimeStore<ToolsStore>("t-orphan-tool", "tools")?.getState().activeTools.has("orphan-call")).toBe(
+			true,
+		);
+
+		// Next 0-delta hydration sees activeTools ref changed and must NOT skip tools.hydrateMessages.
+		await hydrateTabSession("t-orphan-tool");
+		expect(sessionRuntimeStore<ToolsStore>("t-orphan-tool", "tools")?.getState().activeTools.has("orphan-call")).toBe(
+			false,
+		);
+	});
+
+	it("fetches a clean full paged transcript when the trailing turn has strippedToolCalls, then resumes incremental hydration", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-stripped");
+		const oldUser: AgentMessage = { role: "user", entryId: "u0", content: "old", timestamp: 1 };
+		const oldStripped = {
+			role: "assistant",
+			entryId: "a0",
+			content: [{ type: "text", text: "old aborted turn" }],
+			strippedToolCalls: 1,
+			timestamp: 2,
+		} as AgentMessage;
+		const currentUser: AgentMessage = { role: "user", entryId: "u1", content: "run tool", timestamp: 3 };
+		const strippedTail = {
+			role: "assistant",
+			entryId: "a1",
+			content: [{ type: "text", text: "running..." }],
+			strippedToolCalls: 1,
+			timestamp: 4,
+		} as AgentMessage;
+		const restoredAssistant: AgentMessage = {
+			role: "assistant",
+			entryId: "a1",
+			content: [
+				{ type: "text", text: "running..." },
+				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+			],
+			timestamp: 4,
+		};
+		const toolResult: AgentMessage = {
+			role: "toolResult",
+			entryId: "t1",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 5,
+		};
+
+		sessionRuntimeStore<SessionStore>("t-stripped", "session")?.setState({ sessionId: "sess-1", isStreaming: true });
+		sessionRuntimeStore<MessagesStore>("t-stripped", "messages")?.setState({
+			messages: [oldUser, oldStripped, currentUser, strippedTail],
+		});
+
+		const original = commandForTab.getMockImplementation()!;
+		const pageCommands: Array<{ afterEntryId?: string; expectedSessionId?: string; expectedBodyRevision?: number }> =
+			[];
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({
+					afterEntryId: command.afterEntryId,
+					expectedSessionId: command.expectedSessionId,
+					expectedBodyRevision: command.expectedBodyRevision,
+				});
+				return success({
+					messages: [oldUser, oldStripped, currentUser, restoredAssistant, toolResult],
+					totalMessages: 5,
+					sessionId: "sess-1",
+					bodyRevision: 3,
+				});
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-stripped");
+
+		// Trailing strippedToolCalls requests a clean full paged fetch (afterEntryId: undefined).
+		expect(pageCommands).toEqual([
+			{ afterEntryId: undefined, expectedSessionId: undefined, expectedBodyRevision: undefined },
+		]);
+		expect(sessionRuntimeStore<MessagesStore>("t-stripped", "messages")?.getState().messages).toEqual([
+			oldUser,
+			oldStripped,
+			currentUser,
+			restoredAssistant,
+			toolResult,
+		]);
+
+		// Next hydration carries t1 + expectedSessionId + expectedBodyRevision=3 (ignoring historical oldStripped before currentUser).
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-1", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				pageCommands.push({
+					afterEntryId: command.afterEntryId,
+					expectedSessionId: command.expectedSessionId,
+					expectedBodyRevision: command.expectedBodyRevision,
+				});
+				return success({
+					messages: [],
+					totalMessages: 5,
+					sessionId: "sess-1",
+					bodyRevision: 3,
+					incremental: true,
+					anchorFound: true,
+				});
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-stripped");
+		expect(pageCommands).toEqual([
+			{ afterEntryId: undefined, expectedSessionId: undefined, expectedBodyRevision: undefined },
+			{ afterEntryId: "t1", expectedSessionId: "sess-1", expectedBodyRevision: 3 },
+		]);
+	});
+
+	it("does not skip tools hydration on a 0-delta refresh if the prior hydration skipped tools due to event churn", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-churn");
+		const m1: AgentMessage = {
+			role: "assistant",
+			entryId: "a1",
+			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x.ts" } }],
+			timestamp: 1,
+		};
+		const m2: AgentMessage = {
+			role: "toolResult",
+			entryId: "t1",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "done" }],
+			isError: false,
+			timestamp: 2,
+		};
+
+		const original = commandForTab.getMockImplementation()!;
+		let first = true;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") {
+				if (first) {
+					first = false;
+					sessionRuntimeStore<SessionStore>("t-churn", "session")?.setState(s => ({
+						sessionId: "sess-churn",
+						eventVersion: s.eventVersion + 1,
+					}));
+				}
+				return success({ sessionId: "sess-churn", isStreaming: false, todoPhases: [] });
+			}
+			if (command.type === "get_transcript_page") {
+				return command.afterEntryId
+					? success({
+							messages: [],
+							totalMessages: 2,
+							sessionId: "sess-churn",
+							bodyRevision: 1,
+							incremental: true,
+							anchorFound: true,
+						})
+					: success({ messages: [m1, m2], totalMessages: 2, sessionId: "sess-churn", bodyRevision: 1 });
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-churn");
+		expect(sessionRuntimeStore<MessagesStore>("t-churn", "messages")?.getState().messages).toEqual([m1, m2]);
+		expect(sessionRuntimeStore<ToolsStore>("t-churn", "tools")?.getState().activeTools.size).toBe(0);
+
+		await hydrateTabSession("t-churn");
+		expect(sessionRuntimeStore<ToolsStore>("t-churn", "tools")?.getState().activeTools.has("call-1")).toBe(true);
 	});
 
 	it("clears the stale streaming bubble when the hydrated tab has settled", async () => {

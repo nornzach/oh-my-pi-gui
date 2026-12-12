@@ -25,6 +25,7 @@ import {
 	type SessionKind,
 } from "../shared/ipc-types";
 import { confirmDiscardFileDrafts, isQuitting, quitRisk, requestQuit } from "./app-quit";
+import { isWindowShown, shouldHideWindowOnClose, shouldPersistWindowBounds } from "./close-to-tray";
 import { relaunchArguments } from "./deep-link";
 import { editableContextMenuTemplate } from "./editable-context-menu";
 import { setWindowFileDrafts } from "./file-draft-guard";
@@ -96,9 +97,14 @@ export interface WindowRecord {
  */
 export type SpawnWindow = (cwd?: string, pendingSessionPath?: string, kind?: SessionKind) => BrowserWindow | null;
 
+export interface WindowManagerOptions {
+	shouldCloseToTray?: () => boolean;
+}
+
 export class WindowManager {
 	#records = new Map<number, WindowRecord>();
 	#store: Store<StoreSchema>;
+	#shouldCloseToTray: () => boolean;
 	#resourceArchivePath = app.isPackaged ? join(process.resourcesPath, "app.asar") : null;
 	#launchResourceIdentity = this.#readResourceIdentity();
 	#resourceRestartScheduled = false;
@@ -113,8 +119,9 @@ export class WindowManager {
 		return () => this.#windowClosedListeners.delete(listener);
 	}
 
-	constructor() {
+	constructor(options?: WindowManagerOptions) {
 		this.#store = new Store<StoreSchema>({ name: "window-state" });
+		this.#shouldCloseToTray = options?.shouldCloseToTray ?? (() => false);
 	}
 
 	createWindow(opts: { cwd: string; pendingSessionPath?: string }): BrowserWindow {
@@ -200,8 +207,21 @@ export class WindowManager {
 		// and dropped documents must not replace it with arbitrary page content.
 		win.webContents.on("will-navigate", event => event.preventDefault());
 
-		// Persist state on close
+		// Persist state on close, or hide to the system tray on non-macOS when configured (#111).
 		win.on("close", event => {
+			if (
+				shouldHideWindowOnClose({
+					platform: process.platform,
+					closeToTray: this.#shouldCloseToTray(),
+					quitting: isQuitting(),
+					otherVisibleWindowCount: this.getVisibleWindows().filter(other => other !== win).length,
+				})
+			) {
+				this.#persistState(win);
+				event.preventDefault();
+				win.hide();
+				return;
+			}
 			if (!isQuitting() && !confirmDiscardFileDrafts(win)) {
 				event.preventDefault();
 				return;
@@ -502,16 +522,51 @@ export class WindowManager {
 
 	/**
 	 * Window that should receive user-initiated actions (menu/tray): the
-	 * focused window when it's one of ours, else the first live window.
+	 * focused window when it's one of ours, else the first visible window,
+	 * else the first live window (even if hidden/minimized).
 	 */
 	getTargetWindow(): BrowserWindow | null {
 		const focused = BrowserWindow.getFocusedWindow();
 		if (focused && !focused.isDestroyed() && this.#records.has(focused.webContents.id)) return focused;
+		const visible = this.getVisibleWindows()[0];
+		if (visible) return visible;
 		return this.getMainWindow();
 	}
 
 	getAllWindows(): BrowserWindow[] {
 		return [...this.#records.values()].map(r => r.win).filter(w => !w.isDestroyed());
+	}
+
+	/** Live windows currently on screen (visible and not minimized). */
+	getVisibleWindows(): BrowserWindow[] {
+		return this.getAllWindows().filter(win => isWindowShown(win));
+	}
+
+	/** Restore if minimized, show, and focus one window. */
+	revealWindow(win: BrowserWindow): void {
+		if (win.isDestroyed()) return;
+		if (win.isMinimized()) win.restore();
+		win.show();
+		win.focus();
+	}
+
+	/**
+	 * Reveal any hidden/minimized windows (so secondary hidden windows are never
+	 * stranded unreachable from the tray), or focus the target window if all live
+	 * windows are already shown. Returns the focused window, or null if none exist.
+	 */
+	revealAllHiddenOrTarget(): BrowserWindow | null {
+		const hidden = this.getAllWindows().filter(win => !isWindowShown(win));
+		if (hidden.length > 0) {
+			for (const win of hidden) this.revealWindow(win);
+			return hidden[hidden.length - 1] ?? null;
+		}
+		const target = this.getTargetWindow();
+		if (target) {
+			this.revealWindow(target);
+			return target;
+		}
+		return null;
 	}
 
 	/**
@@ -529,7 +584,7 @@ export class WindowManager {
 	}
 
 	#persistState(win: BrowserWindow): void {
-		if (win.isDestroyed()) return;
+		if (!shouldPersistWindowBounds(win)) return;
 		const bounds = win.getBounds();
 		this.#store.set("windowState", {
 			x: bounds.x,

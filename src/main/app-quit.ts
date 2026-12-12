@@ -13,16 +13,41 @@ let asking = false;
 let cleanedUp = false;
 let inventory: () => WindowTabFact[] = () => [];
 let runningTasks: () => number = () => 0;
+let teardownRef: () => void = () => {};
 
 /** True after the user (or a restart prompt) approved the quit. */
 export function isQuitting(): boolean {
 	return approved;
 }
 
+/**
+ * Pick an on-screen parent window for a quit/draft confirmation modal.
+ * If all windows are hidden in the tray or minimized, reveal one first so
+ * Windows/Linux never strands the confirmation dialog parentless behind other apps.
+ */
+function resolveDialogOwner(explicit?: BrowserWindow, preferDirtyDraftWindow = false): BrowserWindow | null {
+	const liveWindows = BrowserWindow.getAllWindows().filter(win => !win.isDestroyed());
+	const dirtyOwner = preferDirtyDraftWindow
+		? (liveWindows.find(win => hasUnsavedFileDrafts(win.webContents.id)) ?? null)
+		: null;
+	const candidate =
+		(explicit && !explicit.isDestroyed() ? explicit : null) ??
+		dirtyOwner ??
+		BrowserWindow.getFocusedWindow() ??
+		liveWindows[0] ??
+		null;
+	if (!candidate) return null;
+	if (candidate.isMinimized()) candidate.restore();
+	if (!candidate.isVisible()) candidate.show();
+	candidate.focus();
+	return candidate;
+}
+
 /** Confirm before closing a window, or every window when quitting the app. */
 export function confirmDiscardFileDrafts(owner?: BrowserWindow): boolean {
 	if (!hasUnsavedFileDrafts(owner?.webContents.id)) return true;
 	const language = getMainLanguage();
+	const target = resolveDialogOwner(owner, !owner);
 	const options: MessageBoxSyncOptions = {
 		type: "warning",
 		buttons: [mainT("quit.discardFiles", language), mainT("quit.keepWorking", language)],
@@ -31,14 +56,82 @@ export function confirmDiscardFileDrafts(owner?: BrowserWindow): boolean {
 		message: mainT("quit.unsavedFiles", language),
 		detail: mainT("quit.unsavedFilesBody", language),
 	};
-	return (owner ? dialog.showMessageBoxSync(owner, options) : dialog.showMessageBoxSync(options)) === 0;
+	const wasAsking = asking;
+	asking = true;
+	try {
+		return (target ? dialog.showMessageBoxSync(target, options) : dialog.showMessageBoxSync(options)) === 0;
+	} finally {
+		asking = wasAsking;
+	}
+}
+
+function runTeardownOnce(): void {
+	if (cleanedUp) return;
+	cleanedUp = true;
+	teardownRef();
+}
+
+/** Roll back an approved quit latch if an external trigger (e.g. autoUpdater) failed before teardown. */
+export function cancelPendingQuitApproval(): void {
+	if (!cleanedUp) approved = false;
 }
 
 export function requestQuit(beforeQuit?: () => void): void {
+	if (approved) return;
 	if (!confirmDiscardFileDrafts()) return;
 	approved = true;
 	beforeQuit?.();
 	app.quit();
+}
+
+/**
+ * Confirm active work and unsaved drafts BEFORE running a custom quit trigger
+ * (such as `autoUpdater.quitAndInstall()`), so the installer never launches
+ * before the user approves quitting. Teardown still runs in `before-quit` once
+ * the trigger actually quits the app; if the trigger throws, approval rolls back.
+ */
+export async function requestQuitWithTrigger(trigger: () => void): Promise<boolean> {
+	if (approved || asking) return false;
+	asking = true;
+	try {
+		const risk = quitRisk();
+		if (quitNeedsConfirmation(risk)) {
+			const language = getMainLanguage();
+			const owner = resolveDialogOwner();
+			const options: MessageBoxOptions = {
+				type: "warning",
+				buttons: [mainT("quit.quitAnyway", language), mainT("quit.keepWorking", language)],
+				defaultId: 1,
+				cancelId: 1,
+				message: mainT("quit.workingTitle", language),
+				detail: [
+					risk.workingTabs > 0
+						? mainT("quit.workingBody", language, {
+								working: risk.workingTabs,
+								total: risk.totalTabs,
+								windows: risk.workingWindows,
+							})
+						: null,
+					risk.runningTasks > 0 ? mainT("quit.runningTasks", language, { count: risk.runningTasks }) : null,
+				]
+					.filter(line => line !== null)
+					.join("\n\n"),
+			};
+			const result = await (owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options));
+			if (result.response !== 0) return false;
+		}
+		if (!confirmDiscardFileDrafts()) return false;
+	} finally {
+		asking = false;
+	}
+	approved = true;
+	try {
+		trigger();
+	} catch (error) {
+		cancelPendingQuitApproval();
+		throw error;
+	}
+	return true;
 }
 
 /** What a quit right now would cost. The resource-change restart quotes it. */
@@ -57,11 +150,10 @@ export function installQuitGuard(
 ): void {
 	inventory = tabInventory;
 	runningTasks = scheduledRuns;
+	teardownRef = teardown;
 	app.on("before-quit", event => {
 		if (approved) {
-			if (cleanedUp) return;
-			cleanedUp = true;
-			teardown();
+			runTeardownOnce();
 			return;
 		}
 		event.preventDefault();
@@ -75,7 +167,7 @@ export function installQuitGuard(
 		}
 		asking = true;
 		const language = getMainLanguage();
-		const owner = BrowserWindow.getFocusedWindow();
+		const owner = resolveDialogOwner();
 		const options: MessageBoxOptions = {
 			type: "warning",
 			buttons: [mainT("quit.quitAnyway", language), mainT("quit.keepWorking", language)],

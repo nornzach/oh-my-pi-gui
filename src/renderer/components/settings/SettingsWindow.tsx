@@ -379,6 +379,7 @@ export function SettingsWindow() {
 	const sidebarQuotas = useUiStore(state => state.sidebarQuotas);
 	const sidebarSessionModel = useUiStore(state => state.sidebarSessionModel);
 	const confirmSessionDelete = useUiStore(state => state.confirmSessionDelete);
+	const closeToTray = useUiStore(state => state.closeToTray);
 	const transcriptDetail = useUiStore(state => state.transcriptDetail);
 	const chatWidth = useUiStore(state => state.chatWidth);
 	const tabWidth = useUiStore(state => state.tabWidth);
@@ -866,7 +867,10 @@ export function SettingsWindow() {
 		const q = query.trim().normalize("NFKC").toLowerCase();
 		if (!q) return [];
 		return GUI_SETTING_SEARCH_ITEMS.filter(
-			item => (item.id !== "configEditor" || window.omp?.platform === "darwin") && matchesGuiSettingSearch(item, q),
+			item =>
+				(item.id !== "configEditor" || window.omp?.platform === "darwin") &&
+				(item.id !== "closeToTray" || window.omp?.platform !== "darwin") &&
+				matchesGuiSettingSearch(item, q),
 		);
 	}, [query]);
 	const locateSetting = (targetTab: string, id: string) => {
@@ -1806,6 +1810,24 @@ export function SettingsWindow() {
 																}
 															/>
 														</div>
+														{window.omp?.platform !== "darwin" && (
+															<div
+																id="setting-gui-closeToTray"
+																className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
+															>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={closeToTray}
+																	description={t("settings.gui.closeToTrayDesc")}
+																	label={t("settings.gui.closeToTray")}
+																	onChange={value =>
+																		void saveGuiPreference("closeToTray", value, () =>
+																			useUiStore.setState({ closeToTray: value }),
+																		)
+																	}
+																/>
+															</div>
+														)}
 													</div>
 												</Section>
 

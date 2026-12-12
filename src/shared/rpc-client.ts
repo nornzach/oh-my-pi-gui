@@ -56,42 +56,175 @@ export function timeoutForCommand(cmd: RpcCommand): number | undefined {
 }
 
 const TRANSCRIPT_PAGE_LIMIT = 256;
+const MAX_STALE_CURSOR_RETRIES = 2;
+
+export interface TranscriptFetchOptions {
+	afterEntryId?: string;
+	expectedSessionId?: string;
+	expectedBodyRevision?: number;
+}
 
 function transcriptPageData(response: RpcResponse): MessagesPage | undefined {
 	if (!response.success || typeof response.data !== "object" || response.data === null) return undefined;
-	const data = response.data as { messages?: unknown; nextCursor?: unknown; totalMessages?: unknown };
+	const data = response.data as {
+		messages?: unknown;
+		nextCursor?: unknown;
+		totalMessages?: unknown;
+		sessionId?: unknown;
+		bodyRevision?: unknown;
+		incremental?: unknown;
+		anchorFound?: unknown;
+	};
 	if (
 		!Array.isArray(data.messages) ||
 		!Number.isSafeInteger(data.totalMessages) ||
 		(data.totalMessages as number) < 0 ||
-		(data.nextCursor !== undefined && typeof data.nextCursor !== "string")
+		(data.nextCursor !== undefined && typeof data.nextCursor !== "string") ||
+		(data.sessionId !== undefined && typeof data.sessionId !== "string") ||
+		(data.bodyRevision !== undefined &&
+			(typeof data.bodyRevision !== "number" ||
+				!Number.isSafeInteger(data.bodyRevision) ||
+				data.bodyRevision < 0)) ||
+		(data.incremental !== undefined && typeof data.incremental !== "boolean") ||
+		(data.anchorFound !== undefined && typeof data.anchorFound !== "boolean")
 	)
 		return undefined;
 	return data as unknown as MessagesPage;
 }
 
-async function fetchTranscript(transport: RpcTransport): Promise<RpcResponse> {
-	const legacy = () => transport({ type: "get_transcript" });
-	let page = await transport({ type: "get_transcript_page", limit: TRANSCRIPT_PAGE_LIMIT });
-	if (!page.success) return legacy();
+/** Entry id of the exact last collected message, so a resume never duplicates an un-id'd tail. */
+function trailingEntryIdOf(messages: readonly MessagesPage["messages"][number][]): string | undefined {
+	const last = messages[messages.length - 1];
+	const id = last?.entryId;
+	return typeof id === "string" && id.length > 0 ? id : undefined;
+}
 
+function messageHasStrippedToolCalls(message: MessagesPage["messages"][number]): boolean {
+	return (
+		message.role === "assistant" &&
+		"strippedToolCalls" in message &&
+		typeof (message as { strippedToolCalls?: unknown }).strippedToolCalls === "number" &&
+		((message as { strippedToolCalls?: number }).strippedToolCalls ?? 0) > 0
+	);
+}
+
+async function fetchTranscript(
+	transport: RpcTransport,
+	options?: TranscriptFetchOptions,
+	allowFullFallback = true,
+): Promise<RpcResponse> {
+	const legacy = () => transport({ type: "get_transcript" });
+	const fallbackFull = () => (allowFullFallback ? fetchTranscript(transport, undefined, false) : legacy());
+	const requestedAnchor = options?.afterEntryId && options.afterEntryId.length > 0 ? options.afterEntryId : undefined;
+	let staleRetries = 0;
+
+	let page = await transport({
+		type: "get_transcript_page",
+		limit: TRANSCRIPT_PAGE_LIMIT,
+		...(requestedAnchor
+			? {
+					afterEntryId: requestedAnchor,
+					...(options?.expectedSessionId ? { expectedSessionId: options.expectedSessionId } : {}),
+					...(options?.expectedBodyRevision !== undefined
+						? { expectedBodyRevision: options.expectedBodyRevision }
+						: {}),
+				}
+			: {}),
+	});
+	if (!page.success) {
+		// Never degrade a transient session_busy into an unbounded monolithic get_transcript frame.
+		if (page.code === "session_busy") return page;
+		return legacy();
+	}
+
+	const firstData = transcriptPageData(page);
+	if (!firstData) return legacy();
+
+	const isIncremental = Boolean(requestedAnchor && firstData.incremental === true && firstData.anchorFound === true);
 	const messages: MessagesPage["messages"] = [];
 	const seenCursors = new Set<string>();
 	let totalMessages: number | undefined;
+	let snapshotSessionId = firstData.sessionId;
+	let snapshotBodyRevision = firstData.bodyRevision;
+	let currentData: MessagesPage | undefined = firstData;
+
 	for (;;) {
-		const data = transcriptPageData(page);
-		if (!data || (totalMessages !== undefined && totalMessages !== data.totalMessages)) return legacy();
-		totalMessages = data.totalMessages;
-		messages.push(...data.messages);
-		const cursor = data.nextCursor;
+		if (
+			!currentData ||
+			(!isIncremental && totalMessages !== undefined && totalMessages !== currentData.totalMessages)
+		) {
+			return legacy();
+		}
+		totalMessages = currentData.totalMessages;
+		if (currentData.sessionId !== undefined) snapshotSessionId = currentData.sessionId;
+		if (currentData.bodyRevision !== undefined) snapshotBodyRevision = currentData.bodyRevision;
+		messages.push(...currentData.messages);
+		const cursor = currentData.nextCursor;
 		if (!cursor) {
+			if (isIncremental) {
+				return {
+					id: page.id,
+					type: "response",
+					command: "get_transcript",
+					success: true,
+					data: {
+						messages,
+						...(snapshotSessionId !== undefined ? { sessionId: snapshotSessionId } : {}),
+						...(snapshotBodyRevision !== undefined ? { bodyRevision: snapshotBodyRevision } : {}),
+						incremental: true,
+						anchorEntryId: requestedAnchor,
+					},
+				};
+			}
 			if (messages.length !== totalMessages) return legacy();
-			return { id: page.id, type: "response", command: "get_transcript", success: true, data: { messages } };
+			return {
+				id: page.id,
+				type: "response",
+				command: "get_transcript",
+				success: true,
+				data: {
+					messages,
+					...(snapshotSessionId !== undefined ? { sessionId: snapshotSessionId } : {}),
+					...(snapshotBodyRevision !== undefined ? { bodyRevision: snapshotBodyRevision } : {}),
+				},
+			};
 		}
 		if (seenCursors.has(cursor)) return legacy();
 		seenCursors.add(cursor);
 		page = await transport({ type: "get_transcript_page", cursor, limit: TRANSCRIPT_PAGE_LIMIT });
-		if (!page.success) return legacy();
+		if (!page.success) {
+			// A live turn can commit a new entry between pages and invalidate the cursor.
+			// Resume incrementally only when no collected message carries strippedToolCalls
+			// (a toolResult commit can retroactively restore toolCall blocks on an earlier
+			// stripped assistant message, which requires a clean full paged fetch).
+			if (page.code === "stale_cursor" && staleRetries < MAX_STALE_CURSOR_RETRIES) {
+				const resumeAnchor = messages.length === 0 ? requestedAnchor : trailingEntryIdOf(messages);
+				if (!resumeAnchor || messages.some(messageHasStrippedToolCalls)) return fallbackFull();
+				staleRetries += 1;
+				seenCursors.clear();
+				totalMessages = undefined;
+				page = await transport({
+					type: "get_transcript_page",
+					limit: TRANSCRIPT_PAGE_LIMIT,
+					afterEntryId: resumeAnchor,
+					...(snapshotSessionId !== undefined ? { expectedSessionId: snapshotSessionId } : {}),
+					...(snapshotBodyRevision !== undefined ? { expectedBodyRevision: snapshotBodyRevision } : {}),
+				});
+				const resumed = transcriptPageData(page);
+				if (!page.success) {
+					if (page.code === "session_busy") return page;
+					return fallbackFull();
+				}
+				if (resumed?.incremental !== true || resumed.anchorFound !== true) {
+					return fallbackFull();
+				}
+				currentData = resumed;
+				continue;
+			}
+			if (page.code === "session_busy") return page;
+			return fallbackFull();
+		}
+		currentData = transcriptPageData(page);
 	}
 }
 
@@ -316,7 +449,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getSessionTree: () => rpcCommand({ type: "get_session_tree" }),
 		getThemes: () => rpcCommand({ type: "get_themes" }),
 		getThemeColors: (name: string) => rpcCommand({ type: "get_theme_colors", name }),
-		getTranscript: () => fetchTranscript(rpcCommand),
+		getTranscript: (options?: TranscriptFetchOptions) => fetchTranscript(rpcCommand, options),
 		planApproval: (
 			approved: boolean,
 			option?: "execute" | "compact" | "keep_context" | "save",

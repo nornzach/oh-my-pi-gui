@@ -1,4 +1,4 @@
-import { createSessionRpcClient } from "../../shared/rpc-client";
+import { createSessionRpcClient, type TranscriptFetchOptions } from "../../shared/rpc-client";
 import type {
 	AgentMessage,
 	ModelInfo,
@@ -287,8 +287,245 @@ export async function syncVibeMode(tabId: string, command: TabCommand, isCurrent
 	}
 }
 
+interface HydrationWatermark {
+	sessionId: string | null;
+	bodyRevision: number | undefined;
+	hydratedMessagesRef: AgentMessage[] | null;
+	hydratedTurnIsLive: boolean;
+	hydratedActiveToolsRef: ToolsStore["activeTools"] | null;
+}
+
 const hydrationVersions = new WeakMap<SessionRuntime, number>();
+const hydrationWatermarks = new WeakMap<SessionRuntime, HydrationWatermark>();
 let legacyHydrationVersion = 0;
+let legacyHydrationWatermark: HydrationWatermark | undefined;
+
+interface TranscriptFetchData {
+	messages?: AgentMessage[];
+	sessionId?: string;
+	bodyRevision?: number;
+	incremental?: boolean;
+	anchorEntryId?: string;
+}
+
+function hasStrippedToolCalls(message: AgentMessage): boolean {
+	return (
+		message.role === "assistant" &&
+		"strippedToolCalls" in message &&
+		typeof (message as { strippedToolCalls?: unknown }).strippedToolCalls === "number" &&
+		((message as { strippedToolCalls?: number }).strippedToolCalls ?? 0) > 0
+	);
+}
+
+/**
+ * Trailing committed entryId usable as an incremental fetch anchor.
+ * Returns undefined when:
+ * - the store needs a full sync (`needsTranscriptSync`),
+ * - any non-local row lacks an `entryId`, or
+ * - the current trailing turn (after the last user/custom prompt) carries
+ *   `strippedToolCalls > 0`, since committing a toolResult retroactively
+ *   restores toolCall blocks on that assistant entry and requires a full
+ *   (cached, paged) read rather than an incremental append.
+ *
+ * Invariant: whenever this returns a string, it is the exact last persisted
+ * message in `messages`, so `delta.length === 0` is strictly equivalent to
+ * "no new committed messages after `beforeMessages`".
+ */
+function incrementalAnchorEntryId(messages: readonly AgentMessage[], needsTranscriptSync: boolean): string | undefined {
+	if (needsTranscriptSync || messages.length === 0) return undefined;
+	let anchor: string | undefined;
+	let seenPromptAfterTail = false;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (!message) continue;
+		if (message.localOnly === true) continue;
+		if (typeof message.entryId !== "string" || message.entryId.length === 0) return undefined;
+		if (!seenPromptAfterTail && hasStrippedToolCalls(message)) return undefined;
+		if (anchor === undefined) anchor = message.entryId;
+		if (message.role === "user" || message.role === "custom") seenPromptAfterTail = true;
+	}
+	return anchor;
+}
+
+function buildTranscriptFetchOptions(
+	beforeMessages: readonly AgentMessage[],
+	needsTranscriptSync: boolean,
+	beforeSessionId: string | null,
+	watermark: HydrationWatermark | undefined,
+): TranscriptFetchOptions | undefined {
+	// Only request an incremental delta when we have verified that `beforeMessages`
+	// itself belongs to `beforeSessionId`. During `switch_session` / `/fork`, Core
+	// emits `session_info_update` (updating `useSessionStore.sessionId`) before
+	// `hydrateTabSession` runs while `messagesStore` still paints the outgoing session.
+	if (!beforeSessionId || watermark?.sessionId !== beforeSessionId) return undefined;
+	const afterEntryId = incrementalAnchorEntryId(beforeMessages, needsTranscriptSync);
+	if (!afterEntryId) return undefined;
+	return {
+		afterEntryId,
+		expectedSessionId: beforeSessionId,
+		...(watermark.bodyRevision !== undefined ? { expectedBodyRevision: watermark.bodyRevision } : {}),
+	};
+}
+
+interface ResolvedTranscript {
+	fetched: AgentMessage[];
+	unchangedIncremental: boolean;
+	sessionId: string | undefined;
+	bodyRevision: number | undefined;
+}
+
+async function resolveHydratedTranscript(params: {
+	data: TranscriptFetchData | undefined;
+	beforeMessages: readonly AgentMessage[];
+	beforeSessionId: string | null;
+	wireSessionId: string | null;
+	fetchFull: () => Promise<RpcResponse>;
+}): Promise<ResolvedTranscript | null> {
+	const { data, beforeMessages, beforeSessionId, wireSessionId, fetchFull } = params;
+	const rawMessages = data?.messages ?? [];
+	if (data?.incremental !== true) {
+		return {
+			fetched: rawMessages,
+			unchangedIncremental: false,
+			sessionId: data?.sessionId,
+			bodyRevision: data?.bodyRevision,
+		};
+	}
+
+	const effectiveSessionId = data.sessionId ?? wireSessionId;
+	// Fail closed: never accept an incremental delta if session identity is unverified or changed.
+	const sessionVerified =
+		effectiveSessionId !== null && beforeSessionId !== null && effectiveSessionId === beforeSessionId;
+	const anchorId = data.anchorEntryId;
+	let anchorIndex = -1;
+	if (sessionVerified && typeof anchorId === "string" && anchorId.length > 0) {
+		for (let index = beforeMessages.length - 1; index >= 0; index -= 1) {
+			if (beforeMessages[index]?.entryId === anchorId) {
+				anchorIndex = index;
+				break;
+			}
+		}
+	}
+	const hasPersistedAfterAnchor =
+		anchorIndex >= 0 && beforeMessages.slice(anchorIndex + 1).some(message => message.localOnly !== true);
+
+	if (!sessionVerified || anchorIndex < 0 || hasPersistedAfterAnchor) {
+		const fullResponse = await fetchFull();
+		if (!fullResponse.success) return null;
+		const fullData = fullResponse.data as TranscriptFetchData | undefined;
+		return {
+			fetched: fullData?.messages ?? [],
+			unchangedIncremental: false,
+			sessionId: fullData?.sessionId,
+			bodyRevision: fullData?.bodyRevision,
+		};
+	}
+
+	// Exclude local-only rows from the persisted base: mergeFetchedTranscript
+	// reinserts all local-only rows from `current`, so keeping them here would duplicate them.
+	const persistedPrefix = beforeMessages.slice(0, anchorIndex + 1).filter(message => message.localOnly !== true);
+	const fetched = rawMessages.length === 0 ? persistedPrefix : [...persistedPrefix, ...rawMessages];
+	return {
+		fetched,
+		unchangedIncremental: rawMessages.length === 0,
+		sessionId: data.sessionId,
+		bodyRevision: data.bodyRevision,
+	};
+}
+
+/** Shared transcript reconciliation for both tab-scoped and legacy hydration. */
+async function applyHydratedTranscript(params: {
+	data: TranscriptFetchData | undefined;
+	beforeMessages: AgentMessage[];
+	beforeLiveMessages: AgentMessage[];
+	beforeSessionId: string | null;
+	beforeEventVersion: number | undefined;
+	wireSessionId: string | null;
+	stateIsStreaming: boolean;
+	stateIsIdle: boolean;
+	watermark: HydrationWatermark | undefined;
+	setWatermark: (next: HydrationWatermark) => void;
+	isStillValid: () => boolean;
+	getEventVersion: () => number | undefined;
+	getMessagesStore: () => MessagesStore | undefined;
+	getToolsStore: () => ToolsStore | undefined;
+	getTodoStore: () => TodoStore | undefined;
+	fetchFull: () => Promise<RpcResponse>;
+}): Promise<void> {
+	const resolved = await resolveHydratedTranscript({
+		data: params.data,
+		beforeMessages: params.beforeMessages,
+		beforeSessionId: params.beforeSessionId,
+		wireSessionId: params.wireSessionId,
+		fetchFull: params.fetchFull,
+	});
+	if (!params.isStillValid() || !resolved) return;
+
+	const { fetched, unchangedIncremental } = resolved;
+	const messagesStore = params.getMessagesStore();
+	const current = messagesStore?.messages ?? [];
+	const currentLiveMessages = messagesStore?.liveMessages ?? [];
+	// Re-evaluate after any fallback fetchFull() await so events arriving in flight
+	// cannot be clobbered by a stale stateIsStreaming snapshot.
+	const eventsUnchanged = params.getEventVersion() === params.beforeEventVersion;
+	const nextSessionId = resolved.sessionId ?? params.wireSessionId ?? params.beforeSessionId;
+	const nextBodyRevision =
+		resolved.bodyRevision !== undefined
+			? resolved.bodyRevision
+			: nextSessionId === params.watermark?.sessionId
+				? params.watermark?.bodyRevision
+				: undefined;
+	const currentToolsRef = params.getToolsStore()?.activeTools ?? null;
+	const alreadyHydratedTools =
+		params.watermark?.sessionId === nextSessionId &&
+		params.watermark?.hydratedMessagesRef === current &&
+		params.watermark?.hydratedTurnIsLive === params.stateIsStreaming &&
+		params.watermark?.hydratedActiveToolsRef === currentToolsRef;
+	const skipHeavyHydration =
+		unchangedIncremental &&
+		current === params.beforeMessages &&
+		params.beforeLiveMessages.length === 0 &&
+		currentLiveMessages.length === 0 &&
+		alreadyHydratedTools;
+
+	if (skipHeavyHydration) {
+		params.setWatermark({
+			sessionId: nextSessionId,
+			bodyRevision: nextBodyRevision,
+			hydratedMessagesRef: params.watermark?.hydratedMessagesRef ?? current,
+			hydratedTurnIsLive: params.stateIsStreaming,
+			hydratedActiveToolsRef: currentToolsRef,
+		});
+		return;
+	}
+
+	if (
+		!unchangedIncremental ||
+		current !== params.beforeMessages ||
+		params.beforeLiveMessages.length > 0 ||
+		currentLiveMessages.length > 0
+	) {
+		messagesStore?.reconcileFetched(mergeFetchedTranscript(fetched, params.beforeMessages, current));
+	}
+	if (eventsUnchanged && params.stateIsIdle && params.getMessagesStore()?.liveMessages === params.beforeLiveMessages) {
+		params.getMessagesStore()?.clearDeliveredLiveMessages();
+	}
+	const latestMessages = params.getMessagesStore()?.messages ?? [];
+	if (eventsUnchanged) {
+		params.getToolsStore()?.hydrateMessages(latestMessages, { turnIsLive: params.stateIsStreaming });
+	}
+	// Only a live tab archives plan changes: a reopened one replays them.
+	params.getTodoStore()?.seedHistory(todoHistoryFromMessages(latestMessages));
+	params.setWatermark({
+		sessionId: nextSessionId,
+		bodyRevision: nextBodyRevision,
+		hydratedMessagesRef: eventsUnchanged ? latestMessages : (params.watermark?.hydratedMessagesRef ?? null),
+		hydratedTurnIsLive: eventsUnchanged ? params.stateIsStreaming : (params.watermark?.hydratedTurnIsLive ?? false),
+		hydratedActiveToolsRef: eventsUnchanged
+			? (params.getToolsStore()?.activeTools ?? null)
+			: (params.watermark?.hydratedActiveToolsRef ?? null),
+	});
+}
 
 export async function hydrateLegacySession(fallbackName?: string, initialState?: RpcResponse): Promise<void> {
 	const version = ++legacyHydrationVersion;
@@ -297,12 +534,21 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 	// focus at apply time. Remember who we fetched for and refuse to write that
 	// snapshot into a pane the user switched to while the RPC was in flight.
 	const originRuntime = focusedSessionRuntime();
-	const beforeMessages = useMessagesStore.getState().messages;
-	const beforeLiveMessages = useMessagesStore.getState().liveMessages;
-	const beforeEventVersion = useSessionStore.getState().eventVersion;
+	const initialMessages = useMessagesStore.getState();
+	const beforeMessages = initialMessages.messages;
+	const beforeLiveMessages = initialMessages.liveMessages;
+	const initialSession = useSessionStore.getState();
+	const beforeSessionId = initialSession.sessionId;
+	const beforeEventVersion = initialSession.eventVersion;
+	const fetchOptions = buildTranscriptFetchOptions(
+		beforeMessages,
+		initialMessages.needsTranscriptSync,
+		beforeSessionId,
+		legacyHydrationWatermark,
+	);
 	const core = Promise.allSettled([
 		initialState ? Promise.resolve(initialState) : activeTabCommand({ type: "get_state" }),
-		createSessionRpcClient(activeTabCommand).getTranscript(),
+		createSessionRpcClient(activeTabCommand).getTranscript(fetchOptions),
 	]);
 	const subagents = useSubagentsStore.getState().refresh({ expect: isCurrent });
 	const secondary = Promise.allSettled([
@@ -317,46 +563,44 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 	if (!isCurrent()) return;
 	const eventsUnchanged = useSessionStore.getState().eventVersion === beforeEventVersion;
 	const focusUnchanged = !originRuntime || focusedSessionRuntime() === originRuntime;
+	const wireState =
+		stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
+			? (stateResult.value.data as RpcSessionState)
+			: null;
 	// `get_state` is the only witness to a live turn. A failed read counts as not
 	// live: a card left spinning never resolves, while a wrongly aborted card is
 	// repaired by the next execution event.
-	const stateIsStreaming =
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		(stateResult.value.data as RpcSessionState | null)?.isStreaming === true;
-	const stateIsIdle =
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		stateResult.value.data != null &&
-		!stateIsStreaming;
-	if (
-		eventsUnchanged &&
-		focusUnchanged &&
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		stateResult.value.data != null
-	) {
-		const wire = stateResult.value.data as RpcSessionState;
-		applySessionState(wire, fallbackName);
-		if (wire.isStreaming && useSessionStore.getState().awaitingModelSince === null) {
+	const stateIsStreaming = wireState?.isStreaming === true;
+	const stateIsIdle = wireState != null && !stateIsStreaming;
+	if (eventsUnchanged && focusUnchanged && wireState != null) {
+		applySessionState(wireState, fallbackName);
+		if (wireState.isStreaming && useSessionStore.getState().awaitingModelSince === null) {
 			useSessionStore.setState({ awaitingModelSince: Date.now() });
 		}
-		if (!wire.isStreaming) useMessagesStore.getState().clearStreaming();
+		if (!wireState.isStreaming) useMessagesStore.getState().clearStreaming();
 		void activeTabCommand({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
 	}
 	if (focusUnchanged && messagesResult.status === "fulfilled" && messagesResult.value.success) {
-		const fetched = (messagesResult.value.data as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
-		const current = useMessagesStore.getState().messages;
-		useMessagesStore.getState().reconcileFetched(mergeFetchedTranscript(fetched, beforeMessages, current));
-		if (eventsUnchanged && stateIsIdle && useMessagesStore.getState().liveMessages === beforeLiveMessages) {
-			useMessagesStore.getState().clearDeliveredLiveMessages();
-		}
-		if (eventsUnchanged)
-			useToolsStore
-				.getState()
-				.hydrateMessages(useMessagesStore.getState().messages, { turnIsLive: stateIsStreaming });
-		// Only a live tab archives plan changes: a reopened one replays them.
-		useTodoStore.getState().seedHistory(todoHistoryFromMessages(useMessagesStore.getState().messages));
+		await applyHydratedTranscript({
+			data: messagesResult.value.data as TranscriptFetchData | undefined,
+			beforeMessages,
+			beforeLiveMessages,
+			beforeSessionId,
+			beforeEventVersion,
+			wireSessionId: wireState?.sessionId ?? null,
+			stateIsStreaming,
+			stateIsIdle,
+			watermark: legacyHydrationWatermark,
+			setWatermark: next => {
+				legacyHydrationWatermark = next;
+			},
+			isStillValid: () => isCurrent() && (!originRuntime || focusedSessionRuntime() === originRuntime),
+			getEventVersion: () => useSessionStore.getState().eventVersion,
+			getMessagesStore: () => useMessagesStore.getState(),
+			getToolsStore: () => useToolsStore.getState(),
+			getTodoStore: () => useTodoStore.getState(),
+			fetchFull: () => createSessionRpcClient(activeTabCommand).getTranscript(),
+		});
 	}
 	await subagents;
 	await secondary;
@@ -406,11 +650,19 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 	const initialMessagesStore = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState();
 	const beforeMessages = initialMessagesStore?.messages ?? [];
 	const beforeLiveMessages = initialMessagesStore?.liveMessages ?? [];
-	const beforeEventVersion = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion;
+	const initialSessionStore = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState();
+	const beforeSessionId = initialSessionStore?.sessionId ?? null;
+	const beforeEventVersion = initialSessionStore?.eventVersion;
+	const fetchOptions = buildTranscriptFetchOptions(
+		beforeMessages,
+		initialMessagesStore?.needsTranscriptSync === true,
+		beforeSessionId,
+		hydrationWatermarks.get(runtime),
+	);
 
 	const coreResult = Promise.allSettled([
 		runtime.command({ type: "get_state" }),
-		createSessionRpcClient(runtime.command).getTranscript(),
+		createSessionRpcClient(runtime.command).getTranscript(fetchOptions),
 	]);
 	const subagentsResult = sessionRuntimeStore<SubagentsStore>(tabId, "subagents")
 		?.getState()
@@ -446,27 +698,18 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 	if (!isCurrent()) return;
 	const eventsUnchanged =
 		sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion === beforeEventVersion;
+	const wireState =
+		stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
+			? (stateResult.value.data as RpcSessionState)
+			: null;
 	// `get_state` is the only witness to a live turn. A failed read counts as not
 	// live: a card left spinning never resolves, while a wrongly aborted card is
 	// repaired by the next execution event.
-	const stateIsStreaming =
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		(stateResult.value.data as RpcSessionState | null)?.isStreaming === true;
-	const stateIsIdle =
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		stateResult.value.data != null &&
-		!stateIsStreaming;
+	const stateIsStreaming = wireState?.isStreaming === true;
+	const stateIsIdle = wireState != null && !stateIsStreaming;
 
-	if (
-		eventsUnchanged &&
-		stateResult.status === "fulfilled" &&
-		stateResult.value.success &&
-		stateResult.value.data != null
-	) {
-		const wire = stateResult.value.data as RpcSessionState;
-		withSessionRuntime(tabId, () => applySessionState(wire, fallbackName));
+	if (eventsUnchanged && wireState != null) {
+		withSessionRuntime(tabId, () => applySessionState(wireState, fallbackName));
 		// Mid-run attach (launch/reconnect/session switch while the agent is
 		// streaming) missed the agent_start that arms the status row — re-arm
 		// it like the TUI's ensureLoadingAnimation on guest attach, unless a
@@ -474,10 +717,10 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 		// is actively streaming the row stays hidden behind StreamingRows.
 		const session = sessionRuntimeStore<SessionStore>(tabId, "session");
 		const messages = sessionRuntimeStore<MessagesStore>(tabId, "messages");
-		if (wire.isStreaming && session?.getState().awaitingModelSince === null) {
+		if (wireState.isStreaming && session?.getState().awaitingModelSince === null) {
 			session.setState({ awaitingModelSince: Date.now() });
 		}
-		if (!wire.isStreaming) {
+		if (!wireState.isStreaming) {
 			// Zombie settle: the run finished while this tab sat in the
 			// background, so its message_end/agent_end never forwarded and the
 			// restored bundle still paints partial assistant content. Clear only
@@ -499,21 +742,26 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 	}
 
 	if (messagesResult.status === "fulfilled" && messagesResult.value.success) {
-		const data = messagesResult.value.data as { messages?: AgentMessage[] } | undefined;
-		const fetched = data?.messages ?? [];
-		const messages = sessionRuntimeStore<MessagesStore>(tabId, "messages");
-		const tools = sessionRuntimeStore<ToolsStore>(tabId, "tools");
-		const current = messages?.getState().messages ?? [];
-		messages?.getState().reconcileFetched(mergeFetchedTranscript(fetched, beforeMessages, current));
-		if (eventsUnchanged && stateIsIdle && messages?.getState().liveMessages === beforeLiveMessages) {
-			messages.getState().clearDeliveredLiveMessages();
-		}
-		if (eventsUnchanged)
-			tools?.getState().hydrateMessages(messages?.getState().messages ?? [], { turnIsLive: stateIsStreaming });
-		// Only a live tab archives plan changes: a reopened one replays them.
-		sessionRuntimeStore<TodoStore>(tabId, "todo")
-			?.getState()
-			.seedHistory(todoHistoryFromMessages(messages?.getState().messages ?? []));
+		await applyHydratedTranscript({
+			data: messagesResult.value.data as TranscriptFetchData | undefined,
+			beforeMessages,
+			beforeLiveMessages,
+			beforeSessionId,
+			beforeEventVersion,
+			wireSessionId: wireState?.sessionId ?? null,
+			stateIsStreaming,
+			stateIsIdle,
+			watermark: hydrationWatermarks.get(runtime),
+			setWatermark: next => {
+				hydrationWatermarks.set(runtime, next);
+			},
+			isStillValid: isCurrent,
+			getEventVersion: () => sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion,
+			getMessagesStore: () => sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState(),
+			getToolsStore: () => sessionRuntimeStore<ToolsStore>(tabId, "tools")?.getState(),
+			getTodoStore: () => sessionRuntimeStore<TodoStore>(tabId, "todo")?.getState(),
+			fetchFull: () => createSessionRpcClient(runtime.command).getTranscript(),
+		});
 	}
 
 	// Subagents and secondary chips do not hold the transcript hostage. Their

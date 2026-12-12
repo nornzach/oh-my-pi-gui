@@ -236,6 +236,8 @@ interface UiStore {
 	sidebarSessionModel: boolean;
 	/** Ask before deleting a single session from the sidebar or with `/delete` (`/drop`). */
 	confirmSessionDelete: boolean;
+	/** Hide the window to the system tray on close instead of quitting (Windows/Linux, #111). */
+	closeToTray: boolean;
 	/** Transcript density: compact folds reasoning/tools; full shows every step. */
 	transcriptDetail: TranscriptDetail;
 	/** Reading-column width for the chat transcript and composer (standard, wide, or fluid full width). */
@@ -459,6 +461,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	sidebarQuotas: false,
 	sidebarSessionModel: true,
 	confirmSessionDelete: true,
+	closeToTray: false,
 	transcriptDetail: "compact",
 	chatWidth: readPrepaintChatWidth(),
 	tabWidth: "default",
