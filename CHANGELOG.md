@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-14
+
+### Added
+
+- **Core v19.6.1 Upgrade & Upstream Capability Integration**:
+  - Bundled OMP Core 19.6.1 (`ae2b0a8fe526e87a827e28f673e3241446740c01`) with full 5-locale (`en`, `zh`, `ru`, `th`, `ko`) UI translations and 4-locale (`zh`, `ru`, `th`, `ko`) Core settings schema coverage across all 448 UI settings.
+  - **Precise Mode (`/precise`)**: Added toggle in Composer Modes, Modes Panel, and slash commands with Core RPC mutual exclusion across Plan, Goal, Vibe, and Loop modes.
+  - **Extension Search-Select Dialog (`SearchSelectDialog`)**: Added searchable, paginated extension picker UI backed by non-blocking background `search_select_query` RPC with IME composition safety.
+  - **Model Presets & Sampling Controls**: Added model preset apply/save/delete flows in Model Roles & Default Model settings, plus per-model sampling controls and provider concurrency limit editors.
+  - **Rich Markdown Directives & Diff Blocks**: Added support for `:::tab`, `:::column`, `:::card`, `:::steps`, `:::stats`, `:::tree`, and diff fence directives with safe streaming segmentation and source-path preservation.
+  - **Folded Wait Runs, `/tan` Dispatch Cards & Video Read Renderer**: Consecutive `wait` tool calls fold into compact summaries with elapsed time and count badges; `/tan` dispatches render dedicated status cards; video reads render playable previews with accurate timestamps.
+  - **`/btw` Image Attachments & Approval Grant Options**: Supported validated image attachments in `/btw` dialogs and branch forwarding, and surfaced scoped approval grant options in `ApprovalDialog`.
+  - **`@chat:` Mention Scope**: Aligned composer `@` mention namespaces with Core's 7 active namespaces, replacing obsolete scopes and adding `@chat:`.
+- **Middle-Click to Close Tabs ([#116](https://github.com/nornzach/oh-my-pi-gui/pull/116), closes [#115](https://github.com/nornzach/oh-my-pi-gui/issues/115), thanks [@Richeir](https://github.com/Richeir))**:
+  - Middle-clicking session tabs in `TabBar` reuses the exact close flow (immediate close when idle, inline confirm when running, worktree cleanup prompt when bound to a worktree, guarded at the single-tab floor) and prevents Chromium's middle-click autoscroll cursor.
+  - Middle-clicking workspace file tabs in `FileTabStrip` triggers the same unsaved-draft-aware close flow (guarded while saving).
+
+### Fixed
+
+- **Closing the Last Tab Resets to a Blank Tab ([#112](https://github.com/nornzach/oh-my-pi-gui/issues/112))**:
+  - Closing the single remaining tab via `⌘W` / `File → Close Tab` resets to a fresh blank tab instead of quitting the app (explicit window close stays on `⇧⌘W` / window close button), with an in-flight lock preventing duplicate blank tabs and full state cleanup across session, composer, modes, and `/btw`.
+- **Bot Host & Local Bot Reliability Hardening ([#114](https://github.com/nornzach/oh-my-pi-gui/issues/114))**:
+  - Hardened transient retry backoff, process/IPC error recovery, supervisor reconnection, and runtime lifecycle handling across `bot-host`, `local-bot`, and bot chat panels.
+- **Multi-Tab, Streaming & Tool Renderer Fixes**:
+  - Fixed stale config snapshot races across tabs, `ProviderLimitsEditor` Escape-on-blur commits, `TaskRenderer` stale partial details masking errors, `VideoReadRenderer` timestamp rounding carry, and `UsageRow` local override/cost formatting edge cases.
+
 ## [1.4.4] - 2026-12-12
 
 ### Added
