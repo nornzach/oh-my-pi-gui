@@ -63,6 +63,7 @@ import {
 	shouldBreakMessageGroup,
 	shouldShowTimeGapDivider,
 } from "./bot-time";
+import { DelegationCard } from "./DelegationCard";
 import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-format";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
@@ -93,10 +94,12 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const targetKey = `group:${group.id}`;
 	const bots = useBotHostStore(s => s.bots);
 	const runs = useBotHostStore(s => s.runs);
+	const delegations = useBotHostStore(s => s.delegations);
 	const toolSteps = useBotHostStore(s => s.toolSteps);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const approvals = useBotHostStore(s => s.approvals);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
+	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
 	const rawMessages = useBotHostStore(s => s.groupMessages[group.id]);
 	const groupMessagesLoaded = useBotHostStore(s => Boolean(s.groupMessagesLoaded[group.id]));
 	const messages = rawMessages ?? [];
@@ -264,8 +267,17 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	}, [runs, group.id, group.memberIds]);
 
 	const activeGroupRuns = useMemo(
-		() => runs.filter(run => run.state === "running" && run.groupId === group.id),
+		() => runs.filter(run => (run.state === "running" || run.state === "queued") && run.groupId === group.id),
 		[runs, group.id],
+	);
+
+	const groupDelegations = useMemo(
+		() =>
+			delegations
+				.filter(d => d.groupId === group.id)
+				.slice(0, 20)
+				.reverse(),
+		[delegations, group.id],
 	);
 
 	const failedGroupRuns = useMemo(() => {
@@ -337,10 +349,16 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		return extras.slice(-5);
 	}, [groupStepsByRun, messages, activeRunByBotId]);
 
-	const groupPendingApprovals = useMemo(
-		() => approvals.filter((item: BotApproval) => item.state === "pending" && item.groupId === group.id),
-		[approvals, group.id],
-	);
+	const groupPendingApprovals = useMemo(() => {
+		const activeDelegationTargetBots = new Set(
+			groupDelegations.filter(d => d.state === "running" || d.state === "waiting").map(d => d.toBotId),
+		);
+		return approvals.filter(
+			(item: BotApproval) =>
+				item.state === "pending" &&
+				(item.groupId === group.id || (!item.groupId && activeDelegationTargetBots.has(item.botId))),
+		);
+	}, [approvals, group.id, groupDelegations]);
 
 	const hasExpiringApproval = useMemo(
 		() => groupPendingApprovals.some(item => typeof item.expiresAt === "number"),
@@ -1163,6 +1181,35 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 									</div>
 								);
 							})}
+
+							{groupDelegations.length > 0 && (
+								<div className="flex flex-col gap-2 pl-[46px]">
+									{groupDelegations.map(delegation => {
+										const pendingSubApproval =
+											delegation.state === "running" || delegation.state === "waiting"
+												? approvals.find(
+														a => a.state === "pending" && !a.groupId && a.botId === delegation.toBotId,
+													)
+												: undefined;
+										return (
+											<DelegationCard
+												key={delegation.id}
+												delegation={delegation}
+												fromBot={botById.get(delegation.fromBotId)}
+												toBot={botById.get(delegation.toBotId)}
+												mode={displayPrefs.delegationDisplay}
+												pendingApproval={pendingSubApproval}
+												onResolveApproval={(id, approved, choice) =>
+													resolveApproval(id, approved, choice).catch(err =>
+														setActionError(botErrorMessage(err)),
+													)
+												}
+												onSelectBot={id => setActiveBotId(id)}
+											/>
+										);
+									})}
+								</div>
+							)}
 
 							{streamingEntries.map(([botId, text]) => {
 								const senderBot = botById.get(botId);

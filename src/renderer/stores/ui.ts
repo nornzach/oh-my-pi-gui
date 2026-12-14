@@ -146,7 +146,7 @@ interface UiStore {
 	/** The theme editor; null when closed. `selection` is the custom theme being changed, null for a new one. */
 	themeEditor: { selection: CustomThemeSelection | null } | null;
 	modesOpen: boolean;
-	modesTab: "vibe" | "goal" | "loop";
+	modesTab: "vibe" | "precise" | "goal" | "loop";
 	agentHubOpen: boolean;
 	agentHubTab: "definitions" | "hub";
 	memoryOpen: boolean;
@@ -244,6 +244,8 @@ interface UiStore {
 	chatWidth: ChatWidth;
 	tabWidth: TabWidth;
 	tabRows: TabRows;
+	/** Reuse/replace the active tab when opening sessions instead of accumulating multiple tabs (#112). */
+	singleTabMode: boolean;
 	/** Where plain left-clicks on http(s) links open: built-in browser panel or system browser (#65). */
 	linkOpenMode: LinkOpenMode;
 	/** Collapse long pasted text (>10 lines or >1000 chars) into `[Paste #N]` markers (#64). */
@@ -306,7 +308,7 @@ interface UiStore {
 	openThemeEditor: (selection?: CustomThemeSelection) => void;
 	/** Closes the theme editor; `backToPicker` returns to the theme picker it was opened from. */
 	closeThemeEditor: (backToPicker?: boolean) => void;
-	openModes: (tab?: "vibe" | "goal" | "loop") => void;
+	openModes: (tab?: "vibe" | "precise" | "goal" | "loop") => void;
 	closeModes: () => void;
 	openAgentHub: (tab?: "definitions" | "hub") => void;
 	/** The Memory window; reopening without a tab keeps the last one. */
@@ -396,6 +398,7 @@ interface UiStore {
 	setChatWidth: (width: ChatWidth) => void;
 	setTabWidth: (width: TabWidth) => void;
 	setTabRows: (rows: TabRows) => void;
+	setSingleTabMode: (enabled: boolean) => void;
 	setLinkOpenMode: (mode: LinkOpenMode) => void;
 	setCollapseLargePastes: (enabled: boolean) => void;
 	setAskInline: (enabled: boolean) => void;
@@ -466,6 +469,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	chatWidth: readPrepaintChatWidth(),
 	tabWidth: "default",
 	tabRows: "single",
+	singleTabMode: false,
 	linkOpenMode: "panel",
 	collapseLargePastes: true,
 	askInline: false,
@@ -770,6 +774,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setChatWidth: width => set({ chatWidth: width }),
 	setTabWidth: width => set({ tabWidth: width }),
 	setTabRows: rows => set({ tabRows: rows }),
+	setSingleTabMode: enabled => set({ singleTabMode: enabled }),
 	setLinkOpenMode: mode => set({ linkOpenMode: mode }),
 	setCollapseLargePastes: enabled => set({ collapseLargePastes: enabled }),
 	setAskInline: enabled => set({ askInline: enabled }),

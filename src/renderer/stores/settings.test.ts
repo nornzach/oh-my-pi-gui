@@ -49,6 +49,30 @@ describe("settings store display sync", () => {
 		expect(state.omitThinking).toBe(true);
 	});
 
+	it("derives showTokenUsage from Core 19.6 display.usage.enabled and display.usage.items", async () => {
+		getSettings.mockResolvedValueOnce(
+			await success({
+				"display.usage.enabled": true,
+				"display.usage.items": ["turn.time", "request.input", "request.output", "request.cost"],
+			}),
+		);
+		await useSettingsStore.getState().syncDisplaySettings();
+		let state = useSettingsStore.getState();
+		expect(state.usageEnabled).toBe(true);
+		expect(state.usageItems).toEqual(["turn.time", "request.input", "request.output", "request.cost"]);
+		expect(state.showTokenUsage).toBe(true);
+
+		getSettings.mockResolvedValueOnce(
+			await success({
+				"display.usage.enabled": false,
+			}),
+		);
+		await useSettingsStore.getState().syncDisplaySettings();
+		state = useSettingsStore.getState();
+		expect(state.usageEnabled).toBe(false);
+		expect(state.showTokenUsage).toBe(false);
+	});
+
 	it("ignores absent and non-boolean values instead of clobbering state", async () => {
 		useSettingsStore.setState({ showTokenUsage: true, titleState: false });
 		getSettings.mockResolvedValueOnce(

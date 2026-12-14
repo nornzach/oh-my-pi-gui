@@ -24,7 +24,13 @@ import {
 	type RunProgressState,
 	type SessionKind,
 } from "../shared/ipc-types";
-import { confirmDiscardFileDrafts, isQuitting, quitRisk, requestQuit } from "./app-quit";
+import {
+	confirmCloseWindowWithRunningWork,
+	confirmDiscardFileDrafts,
+	isQuitting,
+	quitRisk,
+	requestQuit,
+} from "./app-quit";
 import { isWindowShown, shouldHideWindowOnClose, shouldPersistWindowBounds } from "./close-to-tray";
 import { relaunchArguments } from "./deep-link";
 import { editableContextMenuTemplate } from "./editable-context-menu";
@@ -222,7 +228,7 @@ export class WindowManager {
 				win.hide();
 				return;
 			}
-			if (!isQuitting() && !confirmDiscardFileDrafts(win)) {
+			if (!isQuitting() && (!confirmDiscardFileDrafts(win) || !confirmCloseWindowWithRunningWork(win))) {
 				event.preventDefault();
 				return;
 			}

@@ -12,8 +12,9 @@ export interface FileTarget {
 	column?: number;
 }
 
-// `:12`, `:12:5`, `#L12`, `#L12-L20`, `(12,5)`; a path can end in only one.
-const POSITION_SUFFIX = /(?::(\d+)(?::(\d+))?|#L(\d+)(?:-L?\d+)?|\((\d+)(?:,\s*(\d+))?\))$/;
+// `:12`, `:12:5`, `:12-20`, `:108,234`, `:10-15,20`, `#L12`, `#L12-L20`, `(12,5)`; a path can end in only one.
+const POSITION_SUFFIX =
+	/(?::(\d+)(?::(\d+)|(?:[-–]\d+)?(?:,\d+(?:[-–]\d+)?)*)|#L(\d+)(?:-L?\d+)?|\((\d+)(?:,\s*(\d+))?\))$/;
 const WEB_URL = /^https?:\/\/[^\s"'<>`]+$/i;
 /** A bare `name.ext` file name; the extension has a letter so `1.2.3` is a version, not a file. */
 const FILE_NAME = /^[\w@+-][\w.@+-]*\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,10}$/;

@@ -13,13 +13,20 @@
 
 import { json } from "@codemirror/lang-json";
 import { EditorView } from "@codemirror/view";
-import { ExternalLink, Eye, EyeOff } from "lucide-react";
+import { ExternalLink, Eye, EyeOff, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isApprovalRequest } from "../../../shared/approval-prompt";
-import type { ExtensionAskDialogResult, ExtensionUIRequest } from "../../../shared/rpc-types";
+import type { ExtensionAskDialogResult, ExtensionUIRequest, SearchSelectItem } from "../../../shared/rpc-types";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
-import { removeExtensionRequest, useAllPendingRequests, useExtensionUiStore } from "../../stores/extension-ui";
+import { createTabRpc, focusedTabRpc } from "../../lib/tab-rpc";
+import {
+	commandForExtensionRequest,
+	removeExtensionRequest,
+	useAllPendingRequests,
+	useExtensionUiStore,
+} from "../../stores/extension-ui";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Input, Modal, Spinner } from "../common";
@@ -60,7 +67,8 @@ export function useCountdown(request: ExtensionUIRequest | null): number | null 
 						(request.method === "input" ||
 							request.method === "askDialog" ||
 							request.method === "ask" ||
-							request.method === "form")
+							request.method === "form" ||
+							request.method === "searchSelect")
 					? request.timeout
 					: undefined;
 	// Remaining time is derived PER REQUEST at render: a state-only countdown
@@ -164,6 +172,214 @@ function ConfirmDialog({
 					</Button>
 					<Button onClick={() => onConfirm(true)} size="sm" variant="primary">
 						{t("approval.approve")}
+					</Button>
+				</div>
+			</div>
+		</Modal>
+	);
+}
+
+function SearchSelectDialog({
+	request,
+	remaining,
+	onValue,
+	onCancel,
+}: {
+	request: Extract<ExtensionUIRequest, { method: "searchSelect" }>;
+	remaining: number | null;
+	onValue: (value: string) => void;
+	onCancel: () => void;
+}) {
+	const t = useT();
+	const [query, setQuery] = useState("");
+	const [direct, setDirect] = useState<SearchSelectItem[]>([]);
+	const [items, setItems] = useState<SearchSelectItem[]>([]);
+	const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
+	const [loading, setLoading] = useState(true);
+	const [loadingMore, setLoadingMore] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const [selectedIndex, setSelectedIndex] = useState(0);
+	const seqRef = useRef(0);
+	const firstQueryRef = useRef(true);
+
+	const rpc = useMemo(() => {
+		const ownerCommand = commandForExtensionRequest(request.id);
+		return ownerCommand ? createTabRpc(ownerCommand) : focusedTabRpc();
+	}, [request.id]);
+
+	useEffect(() => {
+		const seq = ++seqRef.current;
+		const delay = firstQueryRef.current ? 0 : (request.debounceMs ?? 120);
+		firstQueryRef.current = false;
+		setLoading(true);
+		setLoadingMore(false);
+		setNextCursor(undefined);
+		setError(null);
+		const timer = setTimeout(() => {
+			void rpc
+				.searchSelectQuery(request.id, query)
+				.then(res => {
+					if (seqRef.current !== seq) return;
+					const data = res.data as
+						| { direct?: SearchSelectItem[]; items?: SearchSelectItem[]; next?: string }
+						| undefined;
+					if (!res.success || !data) {
+						setError((!res.success ? res.error : undefined) ?? t("extDialog.searchSelect.failed"));
+						setDirect([]);
+						setItems([]);
+						setNextCursor(undefined);
+						return;
+					}
+					setDirect(data.direct ?? []);
+					setItems(data.items ?? []);
+					setNextCursor(data.next);
+					setSelectedIndex(0);
+				})
+				.catch((err: unknown) => {
+					if (seqRef.current !== seq) return;
+					setError(err instanceof Error ? err.message : t("extDialog.searchSelect.failed"));
+					setDirect([]);
+					setItems([]);
+					setNextCursor(undefined);
+				})
+				.finally(() => {
+					if (seqRef.current === seq) setLoading(false);
+				});
+		}, delay);
+		return () => {
+			clearTimeout(timer);
+			seqRef.current++;
+		};
+	}, [query, request.debounceMs, request.id, rpc, t]);
+
+	const allChoices = useMemo(() => [...direct, ...items], [direct, items]);
+	const safeSelectedIndex = allChoices.length > 0 ? Math.min(selectedIndex, allChoices.length - 1) : -1;
+
+	const handleLoadMore = async () => {
+		if (!nextCursor || loading || loadingMore) return;
+		const seq = seqRef.current;
+		setLoadingMore(true);
+		try {
+			const res = await rpc.searchSelectQuery(request.id, query, nextCursor);
+			if (seqRef.current !== seq) return;
+			const data = res.data as { items?: SearchSelectItem[]; next?: string } | undefined;
+			if (!res.success || !data) {
+				setError((!res.success ? res.error : undefined) ?? t("extDialog.searchSelect.failed"));
+				return;
+			}
+			const existingIds = new Set(items.map(item => item.id));
+			const appended = (data.items ?? []).filter(item => !existingIds.has(item.id));
+			setItems(prev => [...prev, ...appended]);
+			setNextCursor(data.next);
+		} catch (err: unknown) {
+			if (seqRef.current === seq) {
+				setError(err instanceof Error ? err.message : t("extDialog.searchSelect.failed"));
+			}
+		} finally {
+			if (seqRef.current === seq) setLoadingMore(false);
+		}
+	};
+
+	const renderOption = (item: SearchSelectItem, flatIndex: number) => {
+		const active = flatIndex === safeSelectedIndex;
+		return (
+			<button
+				key={item.id}
+				type="button"
+				onMouseEnter={() => setSelectedIndex(flatIndex)}
+				onClick={() => onValue(item.id)}
+				className={`flex w-full flex-col gap-0.5 rounded-md border px-3 py-2 text-left text-omp-xs transition-colors ${
+					active
+						? "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-text)"
+						: "border-(--omp-border-muted) text-(--omp-text) hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg)"
+				}`}
+			>
+				<div className="flex items-center justify-between gap-2">
+					<span className="min-w-0 truncate font-medium">{item.label}</span>
+					{item.hint && <span className="shrink-0 font-mono text-omp-2xs text-(--omp-dim)">{item.hint}</span>}
+				</div>
+				{item.description && (
+					<span className="block whitespace-pre-wrap text-omp-xs text-(--omp-muted)">{item.description}</span>
+				)}
+			</button>
+		);
+	};
+
+	return (
+		<Modal onClose={onCancel} open size="md" title={request.title}>
+			<div
+				className="flex flex-col gap-2.5"
+				onKeyDown={event => {
+					if (isImeKeyEvent(event)) return;
+					if (event.key === "ArrowDown") {
+						event.preventDefault();
+						if (allChoices.length > 0) setSelectedIndex(i => (i + 1) % allChoices.length);
+					} else if (event.key === "ArrowUp") {
+						event.preventDefault();
+						if (allChoices.length > 0) setSelectedIndex(i => (i - 1 + allChoices.length) % allChoices.length);
+					} else if (event.key === "Enter") {
+						if (!(event.target instanceof HTMLInputElement) || loading) return;
+						const choice = safeSelectedIndex >= 0 ? allChoices[safeSelectedIndex] : undefined;
+						if (choice) {
+							event.preventDefault();
+							onValue(choice.id);
+						}
+					}
+				}}
+			>
+				<div className="relative flex items-center">
+					<Search size={13} aria-hidden className="pointer-events-none absolute left-2.5 text-(--omp-dim)" />
+					<Input
+						autoFocus
+						className="pl-8"
+						onChange={event => setQuery(event.target.value)}
+						placeholder={request.placeholder ?? t("extDialog.searchSelect.placeholder")}
+						value={query}
+					/>
+					{loading && <Spinner className="absolute right-2.5" size="sm" />}
+				</div>
+				{error && <div className="text-omp-xs text-(--omp-error)">{error}</div>}
+				<div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+					{direct.length > 0 && (
+						<div className="space-y-1">
+							<div className="px-1 text-omp-2xs font-semibold uppercase tracking-wide text-(--omp-dim)">
+								{t("extDialog.searchSelect.directMatch")}
+							</div>
+							{direct.map((item, idx) => renderOption(item, idx))}
+						</div>
+					)}
+					{items.length > 0 && (
+						<div className="space-y-1">
+							{direct.length > 0 && (
+								<div className="px-1 pt-1 text-omp-2xs font-semibold uppercase tracking-wide text-(--omp-dim)">
+									{t("extDialog.searchSelect.results")}
+								</div>
+							)}
+							{items.map((item, idx) => renderOption(item, direct.length + idx))}
+						</div>
+					)}
+					{!loading && !error && allChoices.length === 0 && (
+						<div className="py-6 text-center text-omp-xs text-(--omp-dim)">
+							{t("extDialog.searchSelect.empty")}
+						</div>
+					)}
+					{nextCursor && (
+						<div className="pt-1 text-center">
+							<Button
+								disabled={loading || loadingMore}
+								onClick={() => void handleLoadMore()}
+								size="sm"
+								variant="ghost"
+							>
+								{loadingMore ? t("common.loading") : t("extDialog.searchSelect.loadMore")}
+							</Button>
+						</div>
+					)}
+				</div>
+				<div className="flex items-center justify-between pt-1">
+					<TimeoutFooter remaining={remaining} />
+					<Button onClick={onCancel} size="sm" variant="ghost">
+						{t("common.cancel")}
 					</Button>
 				</div>
 			</div>
@@ -769,6 +985,16 @@ function ActiveDialog({
 					onDecline={request.declinable ? () => respond({ declined: true }) : undefined}
 					onSubmit={formData => respond({ formData })}
 					sections={request.sections}
+				/>
+			);
+		case "searchSelect":
+			return (
+				<SearchSelectDialog
+					key={request.id}
+					onCancel={cancel}
+					onValue={value => respond({ value })}
+					remaining={remaining}
+					request={request}
 				/>
 			);
 		case "editor":

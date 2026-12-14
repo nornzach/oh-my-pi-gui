@@ -6,12 +6,13 @@
  */
 
 import { ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import type { ModelRoleEntry, ModelRolesResult, ThinkingLevel } from "../../../shared/rpc-types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ActiveModelPreset, ModelRoleEntry, ModelRolesResult, ThinkingLevel } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Section } from "./editors/Section";
@@ -32,18 +33,23 @@ function defaultRoleModelValue(role: ModelRoleEntry | undefined): string {
 export function DefaultModelSetting() {
 	const t = useT();
 	const rpc = useTabRpc();
+	const tabId = useRuntimeTabId();
+	const loadSeq = useRef(0);
 	const sidecarReady = useSessionStore(s => s.status === "ready");
 	const openModelRoles = useUiStore(s => s.openModelRoles);
 	const [defaultRole, setDefaultRole] = useState<ModelRoleEntry | undefined>(undefined);
+	const [activePreset, setActivePreset] = useState<ActiveModelPreset | null>(null);
 	const [busy, setBusy] = useState(false);
 
 	const load = useCallback(async () => {
+		const seq = ++loadSeq.current;
 		if (!sidecarReady) return;
 		try {
 			const res = await rpc.getModelRoles();
-			if (!res.success || !res.data) return;
+			if (loadSeq.current !== seq || !res.success || !res.data) return;
 			const data = res.data as ModelRolesResult;
 			setDefaultRole(data.roles.find(role => role.id === "default"));
+			setActivePreset(data.activeModelPreset ?? null);
 		} catch {
 			// Best-effort read; leave current display value in place.
 		}
@@ -52,8 +58,15 @@ export function DefaultModelSetting() {
 	useEffect(() => {
 		if (!sidecarReady) return;
 		void load();
-		return window.omp.events.onConfigUpdate(() => void load());
-	}, [sidecarReady, load]);
+		const events = typeof window !== "undefined" ? window.omp?.events : undefined;
+		if (!events) return;
+		if (typeof events.onTabConfigUpdate === "function") {
+			return events.onTabConfigUpdate((_frame, frameTabId) => {
+				if (!tabId || frameTabId === tabId) void load();
+			});
+		}
+		return events.onConfigUpdate?.(() => void load());
+	}, [sidecarReady, load, tabId]);
 
 	const candidates = defaultRole?.candidates ?? [];
 	const currentValue = defaultRoleModelValue(defaultRole);
@@ -82,13 +95,20 @@ export function DefaultModelSetting() {
 					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 					return;
 				}
+				const receipt = res.data as { savedToPreset?: string } | undefined;
 				const displayTarget = target && thinkingToSend ? `${target}:${thinkingToSend}` : target;
-				toast({
-					variant: "success",
-					message: displayTarget
-						? t("modelRoles.set", { role: "default", model: displayTarget })
-						: t("modelRoles.cleared", { role: "default" }),
-				});
+				const message = displayTarget
+					? t("modelRoles.set", { role: "default", model: displayTarget })
+					: t("modelRoles.cleared", { role: "default" });
+				if (receipt?.savedToPreset) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+					});
+				} else {
+					toast({ variant: "success", message });
+				}
 				if (droppedLevel && target) {
 					toast({
 						variant: "warning",
@@ -118,8 +138,18 @@ export function DefaultModelSetting() {
 					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 					return;
 				}
+				const receipt = res.data as { savedToPreset?: string } | undefined;
 				const displayTarget = level === "inherit" ? currentValue : `${currentValue}:${level}`;
-				toast({ variant: "success", message: t("modelRoles.set", { role: "default", model: displayTarget }) });
+				const message = t("modelRoles.set", { role: "default", model: displayTarget });
+				if (receipt?.savedToPreset) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+					});
+				} else {
+					toast({ variant: "success", message });
+				}
 				await load();
 			} catch (cause) {
 				toast({ variant: "error", title: t("modelRoles.failed"), message: describeError(cause) });
@@ -137,8 +167,21 @@ export function DefaultModelSetting() {
 				className="flex flex-wrap items-center justify-between gap-4 border-b border-(--omp-border-muted) py-3 last:border-b-0 scroll-mt-4"
 			>
 				<div className="min-w-0 flex-1">
-					<div className="text-omp-md font-medium text-(--omp-text)">{t("settings.defaultModel.label")}</div>
+					<div className="flex flex-wrap items-center gap-2">
+						<span className="text-omp-md font-medium text-(--omp-text)">{t("settings.defaultModel.label")}</span>
+						{activePreset && (
+							<span className="rounded-full border border-(--omp-border-accent) bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
+								{t("modelRoles.presets.activeChip", { preset: activePreset.name })}
+								{activePreset.hasUnsavedEdits ? " •" : ""}
+							</span>
+						)}
+					</div>
 					<div className="mt-0.5 text-omp-xs leading-snug text-(--omp-dim)">{t("settings.defaultModel.desc")}</div>
+					{activePreset?.hasUnsavedEdits && (
+						<div className="mt-1 text-omp-xs text-(--omp-warning)">
+							{t("modelRoles.presets.sessionLocalNote", { preset: activePreset.name })}
+						</div>
+					)}
 				</div>
 				<div className="flex shrink-0 flex-wrap items-center gap-2">
 					<div className="w-64 max-w-full">

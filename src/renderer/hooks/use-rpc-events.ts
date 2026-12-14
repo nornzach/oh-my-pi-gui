@@ -8,6 +8,7 @@ import {
 	isLiveGoalStatus,
 	isTerminalGoalStatus,
 	refreshAdvisorStatus,
+	refreshConfigSnapshot,
 	refreshConfigWarnings,
 	refreshModelState,
 	refreshSessionState,
@@ -486,6 +487,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useSessionStore.setState({
 								isCompacting: true,
 								compactionInfo: { reason: event.reason, action: event.action },
+								pendingColdCompaction: null,
 							});
 							break;
 						}
@@ -493,8 +495,8 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useSessionStore.setState({ isCompacting: false, compactionInfo: null });
 							if (!event.aborted) {
 								void (tabId && sessionRuntime(tabId) ? hydrateTabSession(tabId) : hydrateSession());
-							}
-							if (event.aborted) {
+							} else {
+								void refreshSessionState(tabId);
 								useToastStore
 									.getState()
 									.push({ variant: "warning", message: translate("events.compactionAborted") });
@@ -900,6 +902,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				applyModelInfo(frame.model, tabId);
 				void useSettingsStore.getState().syncDisplaySettings();
 				void useSettingsStore.getState().syncApproval();
+				void refreshConfigSnapshot(tabId);
 			});
 		};
 		const unsubConfig =

@@ -1,5 +1,5 @@
-import { Bot, Check, Wrench, X } from "lucide-react";
-import type { ReactNode } from "react";
+import { Bot, Check, ChevronRight, Wrench, X } from "lucide-react";
+import { type ReactNode, useState } from "react";
 import { describeProviderError } from "../../lib/errors";
 import { basename, cx, formatDuration, formatTokens, headLines, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -120,33 +120,39 @@ function resultCost(row: Record<string, unknown>): number {
 
 function yieldPreview(item: RenderYieldItem, lastTurnLabel: string): string {
 	if (item.data === undefined) return lastTurnLabel;
-	if (typeof item.data === "string") return item.data.replace(/\s+/g, " ").trim();
-	try {
-		return JSON.stringify(item.data) ?? "null";
-	} catch {
-		return String(item.data);
+	let raw: string;
+	if (typeof item.data === "string") {
+		raw = item.data.slice(0, 600).replace(/\s+/g, " ").trim();
+	} else {
+		try {
+			raw = JSON.stringify(item.data) ?? "null";
+		} catch {
+			raw = String(item.data);
+		}
 	}
+	return raw.length > 500 ? `${raw.slice(0, 499)}…` : raw;
 }
 
 /** `yield[label]: preview` lines for typed yield sections (last N). */
 function YieldLines({ value }: { value: unknown }) {
 	const t = useT();
-	const typed: Array<{ item: RenderYieldItem; labels: string[] }> = [];
+	const lastTurnLabel = t("tools.task.yieldLastTurn");
+	const typed: Array<{ item: RenderYieldItem; labels: string[]; preview: string }> = [];
 	for (const item of normalizeYieldData(value)) {
 		const labels = yieldLabels(item.type);
-		if (labels.length > 0) typed.push({ item, labels });
+		if (labels.length > 0) typed.push({ item, labels, preview: yieldPreview(item, lastTurnLabel) });
 	}
 	const visible = typed.slice(-YIELD_CAP);
 	return (
 		<>
-			{visible.map(({ item, labels }, i) => (
+			{visible.map(({ item, labels, preview }, i) => (
 				<div key={i} className="flex gap-1.5 font-mono text-omp-xs leading-[1.5]">
 					<span className="shrink-0 text-[var(--omp-dim)]">└</span>
-					<span className="min-w-0 truncate" title={yieldPreview(item, t("tools.task.yieldLastTurn"))}>
+					<span className="min-w-0 truncate" title={preview}>
 						<span className="text-[var(--omp-dim)]">
 							{t("tools.task.yieldLabel", { suffix: Array.isArray(item.type) ? "+" : "" })}[{labels.join(", ")}]:
 						</span>{" "}
-						<span className="text-[var(--omp-muted)]">{yieldPreview(item, t("tools.task.yieldLastTurn"))}</span>
+						<span className="text-[var(--omp-muted)]">{preview}</span>
 					</span>
 				</div>
 			))}
@@ -668,6 +674,8 @@ export function TaskRenderer({ args, result, isError, isPartial, partialResult }
 	const description =
 		typeof args.i === "string" ? args.i : typeof args.description === "string" ? args.description : "";
 	const taskText = typeof args.task === "string" ? args.task : "";
+	const sharedContext = typeof args.context === "string" ? args.context.trim() : "";
+	const [contextOpen, setContextOpen] = useState(false);
 	// `task.steps` spawns carry ordered steps instead of one task; the child gets them one at a time.
 	const steps = Array.isArray(args.steps)
 		? args.steps.filter((step): step is string => typeof step === "string" && step.trim() !== "")
@@ -681,7 +689,7 @@ export function TaskRenderer({ args, result, isError, isPartial, partialResult }
 	const statusColor = isError ? "var(--omp-error)" : isPartial ? "var(--omp-accent)" : "var(--omp-success)";
 
 	const effective = isPartial && partialResult != null ? partialResult : result;
-	const details = resultDetails(result) ?? resultDetails(partialResult);
+	const details = resultDetails(effective);
 	const text = resultText(effective);
 
 	const results = asArray(details?.results)
@@ -781,6 +789,38 @@ export function TaskRenderer({ args, result, isError, isPartial, partialResult }
 				</span>
 			</div>
 			{description && <div className="text-omp-sm text-[var(--omp-muted)]">{description}</div>}
+			{sharedContext && (
+				<div className="overflow-hidden rounded border border-[var(--omp-border-muted)] bg-[var(--omp-code-bg)]">
+					<button
+						type="button"
+						aria-expanded={contextOpen}
+						onClick={() => setContextOpen(v => !v)}
+						className="flex w-full items-center gap-1.5 px-2 py-1 text-left text-omp-xs text-[var(--omp-muted)] transition-colors hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					>
+						<ChevronRight
+							size={11}
+							aria-hidden
+							className={cx(
+								"shrink-0 text-[var(--omp-dim)] transition-transform duration-150",
+								contextOpen && "rotate-90",
+							)}
+						/>
+						<span className="shrink-0 font-medium text-[var(--omp-text-secondary)]">
+							{t("tools.task.sharedContext")}
+						</span>
+						{!contextOpen && (
+							<span className="min-w-0 flex-1 truncate font-mono text-omp-2xs text-[var(--omp-dim)]">
+								{sharedContext.slice(0, 240).replace(/\s+/g, " ")}
+							</span>
+						)}
+					</button>
+					{contextOpen && (
+						<div className="max-h-48 overflow-auto whitespace-pre-wrap border-t border-[var(--omp-border-muted)] px-2 py-1.5 text-omp-xs leading-[1.45] text-[var(--omp-tool-output)]">
+							{sharedContext}
+						</div>
+					)}
+				</div>
+			)}
 			{taskText && (
 				<div className="max-h-32 overflow-auto whitespace-pre-wrap rounded bg-[var(--omp-code-bg)] px-2 py-1.5 text-omp-sm leading-[1.45] text-[var(--omp-tool-output)]">
 					{taskText}
@@ -843,7 +883,7 @@ export function TaskRenderer({ args, result, isError, isPartial, partialResult }
 				<div className="text-omp-sm text-[var(--omp-dim)]">{t("tools.task.noResults")}</div>
 			)}
 
-			{details == null && text && (
+			{(details == null || (isError && !hasResults)) && text && (
 				<pre
 					className={cx(
 						"max-h-40 overflow-auto whitespace-pre-wrap rounded px-2 py-1.5 font-mono text-omp-sm leading-[1.45]",

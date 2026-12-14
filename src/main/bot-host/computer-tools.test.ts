@@ -81,4 +81,24 @@ describe("ComputerToolExecutor", () => {
 		const poll2 = await executor.execute("bot-1", "computer_exec_status", { processId });
 		expect(JSON.parse(poll2.content[0]?.text ?? "{}")).toMatchObject({ running: false });
 	});
+
+	it("generates valid POSIX sh syntax for Unicode computer_type without '& &&'", async () => {
+		const calls: string[][] = [];
+		const runner: ComputerCommandRunner = {
+			command: async (_botId, args) => {
+				calls.push(args);
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const executor = new ComputerToolExecutor(runner, () => false);
+		const res = await executor.execute("bot-1", "computer_type", { text: "你好世界" });
+		expect(res.isError).toBeUndefined();
+		const typeCmd = calls.find(args => args[0] === "sh" && args[1] === "-c");
+		expect(typeCmd).toBeDefined();
+		const script = typeCmd?.[2] ?? "";
+		expect(script).toContain("setsid xclip");
+		expect(script).not.toContain("& &&");
+		const syntaxCheck = Bun.spawnSync(["sh", "-n", "-c", script]);
+		expect(syntaxCheck.exitCode).toBe(0);
+	});
 });

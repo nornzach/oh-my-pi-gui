@@ -1,15 +1,17 @@
 import { Ban, Check, ChevronRight, Loader2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { cx, durationBetween } from "../../lib/format";
+import { cx, durationBetween, formatDuration } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
 import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
+import { useWaitRun } from "../chat/wait-run";
 import { Collapse, CollapseButton } from "../common/Collapse";
 import { GenericRenderer } from "./GenericRenderer";
 import { getToolRenderer, getToolSummary, maskStreamingToolArgs, maskTerminalArgs } from "./index";
 
 export interface ToolRendererProps {
+	toolCallId?: string;
 	args: Record<string, unknown>;
 	result: unknown;
 	isError?: boolean;
@@ -42,10 +44,16 @@ export type RunningIndicator = "spinner" | "dot";
 export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator = "spinner" }: ToolCardProps) {
 	const t = useT();
 	const entry = useToolsStore(s => s.activeTools.get(toolCallId));
+	const waitRun = useWaitRun(toolName === "wait" ? toolCallId : undefined);
 	const expandAll = useUiStore(s => s.toolsExpandAll);
-	// `ask` cards carry the user's own selections and custom answers; keep them
-	// expanded in the transcript so the Q&A record stays immediately visible (#78).
-	const [expanded, setExpanded] = useState(() => toolName === "ask" || expandAll.expanded);
+	// `ask` cards carry the user's own selections and custom answers; folded `wait`
+	// cards holding absorbed async-notify output also default open so job lines stay visible.
+	const hasWaitReports = Boolean(waitRun && waitRun.reports.length > 0);
+	const [expanded, setExpanded] = useState(() => toolName === "ask" || hasWaitReports || expandAll.expanded);
+
+	useEffect(() => {
+		if (hasWaitReports) setExpanded(true);
+	}, [hasWaitReports]);
 
 	// ⌃O expand/collapse-all: every card snaps to the latest shared target.
 	useEffect(() => {
@@ -59,7 +67,17 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 	const isPartial = status === "running";
 	const isAborted = status === "aborted";
 	const now = useNowTick(isPartial);
-	const duration = entry ? durationBetween(entry.startTime, isPartial ? now : entry.endTime) : null;
+	const earlierMs = waitRun?.earlierMs ?? 0;
+	const duration = (() => {
+		if (entry) {
+			const end = isPartial ? now : entry.endTime;
+			if (end != null) {
+				const totalMs = Math.max(0, end - entry.startTime) + earlierMs;
+				return totalMs > 0 ? formatDuration(totalMs) : durationBetween(entry.startTime, end);
+			}
+		}
+		return earlierMs > 0 ? formatDuration(earlierMs) : null;
+	})();
 	// While args stream in, `args` is still {} — surface the raw partial JSON
 	// (truncated) so a long bash/edit call doesn't sit as an empty card until
 	// message_end.
@@ -129,6 +147,11 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 				<span className="omp-tool-name shrink-0 font-mono text-omp-md font-semibold tracking-tight text-[var(--omp-text)]">
 					{toolName || t("tools.generic.unnamed")}
 				</span>
+				{waitRun && waitRun.waits > 1 && (
+					<span className="shrink-0 rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 font-mono text-omp-2xs tabular-nums text-[var(--omp-muted)]">
+						{t("tools.coordination.waitCount", { count: waitRun.waits })}
+					</span>
+				)}
 				{/* Outside the icon, which the transcript's quiet style hides. */}
 				{(status === "aborted" || isError) && (
 					<span className="sr-only">
@@ -182,6 +205,7 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 						/>
 					) : (
 						<Renderer
+							toolCallId={toolCallId}
 							args={args}
 							result={entry?.result}
 							isError={isError}

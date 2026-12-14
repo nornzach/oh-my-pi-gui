@@ -235,7 +235,7 @@ function TabChip({
 					</span>
 				</span>
 			)}
-			{closable &&
+			{(closable || confirmingClose) &&
 				(confirmingClose ? (
 					<span className="-mr-1 flex shrink-0 items-center gap-0.5">
 						<button

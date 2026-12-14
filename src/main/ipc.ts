@@ -862,6 +862,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		// freely). Refuse BEFORE dispatch — the sidecar would attach for real
 		// and silently diverge the owner's file. The renderer pre-check routes
 		// to the owner; this catches the race.
+		let switchClaimPath: string | null = null;
 		if (cmd.type === "switch_session") {
 			const blocker = sidecarPool.foreignSessionOwner(issuerTabId, cmd.sessionPath);
 			if (blocker) {
@@ -874,6 +875,24 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					code: "session_owned_elsewhere",
 					data: { ownerTabId: blocker.tabId, ownerWinId: blocker.winId },
 				};
+			}
+			if (issuerTabId) {
+				const claimBlocker = sidecarPool.claimSessionPath(cmd.sessionPath, {
+					tabId: issuerTabId,
+					winId: win.webContents.id,
+				});
+				if (claimBlocker) {
+					return {
+						id: _id,
+						type: "response",
+						command: "switch_session",
+						success: false,
+						error: "Session is already open in another tab",
+						code: "session_owned_elsewhere",
+						data: { ownerTabId: claimBlocker.tabId, ownerWinId: claimBlocker.winId },
+					};
+				}
+				switchClaimPath = cmd.sessionPath;
 			}
 		}
 		try {
@@ -912,6 +931,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				code: "rpc_delivery_unknown",
 				error: err instanceof Error ? err.message : String(err),
 			};
+		} finally {
+			if (switchClaimPath && issuerTabId) {
+				sidecarPool.releaseSessionClaim(switchClaimPath, issuerTabId);
+			}
 		}
 	};
 
@@ -1033,27 +1056,57 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		const sessionPath = typeof payload?.sessionPath === "string" ? payload.sessionPath : undefined;
 		const messageId =
 			typeof payload?.messageId === "string" && payload.messageId.trim() ? payload.messageId.trim() : undefined;
-		if (sessionPath) {
-			const owner = deps.sidecarPool.sessionOwner(sessionPath);
-			if (
-				owner &&
-				deps.windowManager.focusWindowById(
-					owner.winId,
-					owner.tabId,
-					payload.folderId,
-					messageId ? { sessionPath, messageId } : undefined,
-				)
-			) {
-				return true;
+		let claimId: string | null = null;
+		try {
+			if (sessionPath) {
+				const owner = deps.sidecarPool.sessionOwner(sessionPath);
+				if (
+					owner &&
+					deps.windowManager.focusWindowById(
+						owner.winId,
+						owner.tabId,
+						payload.folderId,
+						messageId ? { sessionPath, messageId } : undefined,
+					)
+				) {
+					return true;
+				}
+				const pendingId = `win-claim:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+				const blocker = deps.sidecarPool.claimSessionPath(sessionPath, {
+					tabId: pendingId,
+					winId: event.sender.id,
+				});
+				if (blocker) {
+					if (
+						deps.windowManager.focusWindowById(
+							blocker.winId,
+							blocker.tabId,
+							payload.folderId,
+							messageId ? { sessionPath, messageId } : undefined,
+						)
+					) {
+						return true;
+					}
+					return false;
+				}
+				claimId = pendingId;
+			}
+			const callerCwd = cwdFor(deps, event) ?? deps.initialCwd();
+			const cwd = typeof payload?.cwd === "string" && payload.cwd.length > 0 ? payload.cwd : callerCwd;
+			// The new window's sidecar must spawn with the target file's kind, or the
+			// boot-time switch_session hits the agent-side kind guard and the pool
+			// entry would lie about its kind (I1).
+			const kind = sessionPath ? await sessionIndex.kindFor(sessionPath) : undefined;
+			if (claimId && sessionPath) {
+				deps.sidecarPool.releaseSessionClaim(sessionPath, claimId);
+				claimId = null;
+			}
+			return deps.spawnWindow(cwd, sessionPath, kind) !== null;
+		} finally {
+			if (claimId && sessionPath) {
+				deps.sidecarPool.releaseSessionClaim(sessionPath, claimId);
 			}
 		}
-		const callerCwd = cwdFor(deps, event) ?? deps.initialCwd();
-		const cwd = typeof payload?.cwd === "string" && payload.cwd.length > 0 ? payload.cwd : callerCwd;
-		// The new window's sidecar must spawn with the target file's kind, or the
-		// boot-time switch_session hits the agent-side kind guard and the pool
-		// entry would lie about its kind (I1).
-		const kind = sessionPath ? await sessionIndex.kindFor(sessionPath) : undefined;
-		return deps.spawnWindow(cwd, sessionPath, kind) !== null;
 	});
 
 	// The renderer uses the one-shot launch target to reveal its folder on boot.
@@ -1617,13 +1670,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			defaultPath: sidecar.cwd,
 			properties: ["openDirectory", "createDirectory"],
 		});
-		if (result.canceled || !result.filePaths[0]) return null;
+		if (result.canceled || !result.filePaths[0] || win.isDestroyed()) return null;
 
 		const cwd = result.filePaths[0];
 		prefsStore.set("lastProject", cwd);
 		// Per-window project switch: restart only this window's sidecar and keep
 		// the window record in sync (menu "New Window" reads cwd from it).
 		windowManager.setRecordCwd(win, cwd);
+		deps.sidecarPool.resetTabForProjectSwitch(win);
 		sidecar.restart(cwd);
 		return cwd;
 	});
@@ -1643,7 +1697,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		prefsStore.set("lastProject", cwd);
 		const win = BrowserWindow.fromWebContents(event.sender);
-		if (win) windowManager.setRecordCwd(win, cwd);
+		if (win && !win.isDestroyed()) {
+			windowManager.setRecordCwd(win, cwd);
+			deps.sidecarPool.resetTabForProjectSwitch(win);
+		}
 		sidecar.restart(cwd);
 		return true;
 	});

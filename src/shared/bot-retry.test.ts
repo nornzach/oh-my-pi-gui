@@ -7,8 +7,11 @@ import {
 	botRetryDelayMs,
 	botRunErrorFromFrame,
 	cancellableSleep,
+	DEFAULT_BOT_RUN_TIMEOUT_MS,
 	isRetryableBotRunError,
+	resolveBotRunTimeoutMs,
 	summarizeBotRetryReason,
+	wouldCreateWaitCycle,
 } from "./bot-retry";
 
 describe("bot-retry", () => {
@@ -26,7 +29,6 @@ describe("bot-retry", () => {
 			new Error("Request was aborted"),
 			new Error("HTTP2StreamReset: stream stalled"),
 			new Error("Request timed out after 30s"),
-			new Error("Bot run hit its time limit."),
 			new Error("Bot process did not become ready in time."),
 			new Error("Exit code 1 — sidecar crashed"),
 			new Error("Exit code 137 (signal: SIGKILL)"),
@@ -55,6 +57,7 @@ describe("bot-retry", () => {
 			new Error("Normal shutdown"),
 			new Error("Assistant returned empty stop after retry cap; try switching models"),
 			new Error("You are currently controlling this bot's computer."),
+			new Error("Bot run hit its time limit."),
 			new Error("Unexpected local TypeError in renderer"),
 			"",
 		];
@@ -114,5 +117,26 @@ describe("bot-retry", () => {
 		expect(BOT_SIDECAR_RETRY_YAML).toContain("enabled: true");
 		expect(BOT_SIDECAR_RETRY_YAML).not.toContain("maxRetries:");
 		expect(BOT_SIDECAR_RETRY_YAML).not.toContain("baseDelayMs:");
+	});
+
+	it("resolves positive finite run timeouts and falls back to the 6-hour default on invalid values", () => {
+		expect(DEFAULT_BOT_RUN_TIMEOUT_MS).toBe(6 * 60 * 60_000);
+		expect(resolveBotRunTimeoutMs(5_000, "9999")).toBe(5_000);
+		expect(resolveBotRunTimeoutMs(undefined, "45000")).toBe(45_000);
+		expect(resolveBotRunTimeoutMs(undefined, "")).toBe(DEFAULT_BOT_RUN_TIMEOUT_MS);
+		expect(resolveBotRunTimeoutMs(undefined, "0")).toBe(DEFAULT_BOT_RUN_TIMEOUT_MS);
+		expect(resolveBotRunTimeoutMs(undefined, "-10")).toBe(DEFAULT_BOT_RUN_TIMEOUT_MS);
+		expect(resolveBotRunTimeoutMs(undefined, "not-a-number")).toBe(DEFAULT_BOT_RUN_TIMEOUT_MS);
+	});
+
+	it("detects direct and transitive inter-bot wait cycles", () => {
+		const graph = new Map<string, Set<string>>([
+			["chief", new Set(["a", "b"])],
+			["a", new Set(["b"])],
+		]);
+		expect(wouldCreateWaitCycle(graph, "a", "a")).toBe(true);
+		expect(wouldCreateWaitCycle(graph, "b", "a")).toBe(true);
+		expect(wouldCreateWaitCycle(graph, "b", "chief")).toBe(true);
+		expect(wouldCreateWaitCycle(graph, "b", "c")).toBe(false);
 	});
 });

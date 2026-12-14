@@ -590,21 +590,32 @@ export class BotHostServer {
 	async #openVnc(socket: ServerWebSocket<EventSocket>): Promise<void> {
 		try {
 			const computer = await this.#runtime.getComputer(socket.data.botId ?? "");
+			if (!this.#vncSockets.has(socket) || socket.readyState !== 1) return;
 			if (!computer.ip || (!socket.data.readOnly && !computer.takeover))
 				throw new Error("Bot computer is not under user control.");
 			const remote = new WebSocket(`ws://${computer.ip}:6080/websockify`);
 			remote.binaryType = "arraybuffer";
 			socket.data.remote = remote;
 			remote.addEventListener("open", () => {
+				if (!this.#vncSockets.has(socket) || socket.readyState !== 1) {
+					remote.close();
+					return;
+				}
 				for (const queued of socket.data.pendingRemote?.splice(0) ?? []) {
 					remote.send(queued);
 				}
 			});
-			remote.addEventListener("message", event => socket.send(event.data));
-			remote.addEventListener("close", () => socket.close());
-			remote.addEventListener("error", () => socket.close());
+			remote.addEventListener("message", event => {
+				if (socket.readyState === 1) socket.send(event.data);
+			});
+			remote.addEventListener("close", () => {
+				if (socket.readyState === 1) socket.close();
+			});
+			remote.addEventListener("error", () => {
+				if (socket.readyState === 1) socket.close();
+			});
 		} catch {
-			socket.close();
+			if (socket.readyState === 1) socket.close();
 		}
 	}
 
@@ -906,11 +917,26 @@ export class BotHostServer {
 				if (route.length === 1) {
 					if (request.method === "GET") return json({ groups: this.#store.listGroups() });
 					if (request.method === "POST") {
-						const body = await readLimitedJson<CreateGroupInput>(request);
-						if (!body || typeof body.name !== "string" || !Array.isArray(body.memberIds)) {
+						const body = await readLimitedJson<Record<string, unknown>>(request);
+						if (!body || typeof body.name !== "string" || !body.name.trim() || !Array.isArray(body.memberIds)) {
 							return error("Group name and memberIds are required.");
 						}
-						return json({ group: this.#runtime.createGroup(body) }, 201);
+						const memberIds = body.memberIds.filter(
+							(item): item is string => typeof item === "string" && item.trim() !== "",
+						);
+						const input: CreateGroupInput = {
+							name: body.name,
+							memberIds,
+							...(typeof body.notice === "string" ? { notice: body.notice } : {}),
+							...(typeof body.adminBotId === "string" || body.adminBotId === null
+								? { adminBotId: body.adminBotId }
+								: {}),
+							...(body.mode === "admin" || body.mode === "everyone" ? { mode: body.mode } : {}),
+							...(typeof body.workDir === "string" || body.workDir === null ? { workDir: body.workDir } : {}),
+							...(typeof body.section === "string" || body.section === null ? { section: body.section } : {}),
+							...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+						};
+						return json({ group: this.#runtime.createGroup(input) }, 201);
 					}
 				}
 				if (route[1]) {
@@ -919,7 +945,28 @@ export class BotHostServer {
 					if (!group) return error("Group not found.", 404);
 					if (route.length === 2) {
 						if (request.method === "PATCH") {
-							const patch = await readLimitedJson<UpdateGroupInput>(request);
+							const raw = await readLimitedJson<Record<string, unknown>>(request);
+							if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+								return error("Invalid group update payload.");
+							}
+							const patch: UpdateGroupInput = {
+								...(typeof raw.name === "string" ? { name: raw.name } : {}),
+								...(typeof raw.notice === "string" ? { notice: raw.notice } : {}),
+								...(Array.isArray(raw.memberIds)
+									? {
+											memberIds: raw.memberIds.filter(
+												(item): item is string => typeof item === "string" && item.trim() !== "",
+											),
+										}
+									: {}),
+								...(typeof raw.adminBotId === "string" || raw.adminBotId === null
+									? { adminBotId: raw.adminBotId }
+									: {}),
+								...(raw.mode === "admin" || raw.mode === "everyone" ? { mode: raw.mode } : {}),
+								...(typeof raw.workDir === "string" || raw.workDir === null ? { workDir: raw.workDir } : {}),
+								...(typeof raw.section === "string" || raw.section === null ? { section: raw.section } : {}),
+								...(typeof raw.pinned === "boolean" ? { pinned: raw.pinned } : {}),
+							};
 							return json({ group: this.#runtime.updateGroup(groupId, patch) });
 						}
 						if (request.method === "DELETE") {

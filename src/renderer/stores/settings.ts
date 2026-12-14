@@ -32,8 +32,12 @@ export interface SettingsStore {
 	 * thinking visibility on hideThinkingBlock alone.
 	 */
 	omitThinking: boolean;
-	/** Agent `display.showTokenUsage` setting: per-turn usage row on assistant messages. */
+	/** Derived per-turn usage row visibility (from `display.usage.enabled` + `display.usage.items`). */
 	showTokenUsage: boolean;
+	/** Agent `display.usage.enabled` setting (Core 19.6+). */
+	usageEnabled: boolean;
+	/** Agent `display.usage.items` setting (Core 19.6+): selected turn/request metrics. */
+	usageItems: string[];
 	/** Agent `display.collapseCompacted` setting: fold pre-compaction history behind an expander. */
 	collapseCompacted: boolean;
 	/** Agent `tui.titleState` setting: run-state marker in the window title. */
@@ -94,6 +98,8 @@ const initialState = {
 	omitThinking: false,
 	// Schema defaults: usage row off, compaction folded, title/goal chrome on.
 	showTokenUsage: false,
+	usageEnabled: true,
+	usageItems: ["turn.time", "turn.tokens", "turn.cost"],
 	collapseCompacted: true,
 	titleState: true,
 	goalStatusInFooter: true,
@@ -167,7 +173,7 @@ const DISPLAY_BOOL_MAP: Record<
 	| "hideThinkingBlock"
 	| "proseOnlyThinking"
 	| "omitThinking"
-	| "showTokenUsage"
+	| "usageEnabled"
 	| "collapseCompacted"
 	| "titleState"
 	| "goalStatusInFooter"
@@ -181,7 +187,7 @@ const DISPLAY_BOOL_MAP: Record<
 	hideThinkingBlock: "hideThinkingBlock",
 	proseOnlyThinking: "proseOnlyThinking",
 	omitThinking: "omitThinking",
-	"display.showTokenUsage": "showTokenUsage",
+	"display.usage.enabled": "usageEnabled",
 	"display.collapseCompacted": "collapseCompacted",
 	"tui.titleState": "titleState",
 	"goal.statusInFooter": "goalStatusInFooter",
@@ -199,6 +205,9 @@ const DISPLAY_NUM_MAP: Record<string, "pasteMenuThreshold"> = {
 const DISPLAY_NUM_KEYS = Object.keys(DISPLAY_NUM_MAP);
 const PINNED_AGENTS_PATH = "display.pinnedAgents";
 const RUNTIME_MODE_SYNC_PATHS = [
+	"display.usage.items",
+	// Kept for backward compatibility with pre-19.6 sidecars; Core 19.6+ safely ignores unknown paths.
+	"display.showTokenUsage",
 	"compaction.enabled",
 	"compaction.methodOrder",
 	"retry.enabled",
@@ -217,6 +226,7 @@ const RUNTIME_MODE_SYNC_PATHS = [
  */
 async function syncDisplaySettings(
 	set: (partial: Partial<SettingsStore>) => void,
+	get: () => SettingsStore,
 	command: TabCommand,
 	isCurrent: () => boolean,
 ): Promise<void> {
@@ -240,6 +250,21 @@ async function syncDisplaySettings(
 			const pinnedAgents = values?.[PINNED_AGENTS_PATH];
 			if (typeof pinnedAgents === "string" && PINNED_AGENTS_MODES.has(pinnedAgents))
 				partial.pinnedAgents = pinnedAgents as PinnedAgentsMode;
+			const rawUsageItems = values?.["display.usage.items"];
+			if (Array.isArray(rawUsageItems)) {
+				partial.usageItems = rawUsageItems.filter((item): item is string => typeof item === "string");
+			}
+			const effectiveUsageEnabled = typeof partial.usageEnabled === "boolean" ? partial.usageEnabled : undefined;
+			const effectiveUsageItems = partial.usageItems;
+			if (effectiveUsageEnabled !== undefined || effectiveUsageItems !== undefined) {
+				const current = get();
+				const enabled = effectiveUsageEnabled ?? current.usageEnabled;
+				const items = effectiveUsageItems ?? current.usageItems;
+				partial.showTokenUsage = enabled && items.some(item => item.startsWith("request."));
+			} else if (typeof values?.["display.showTokenUsage"] === "boolean") {
+				// Backward compatibility for older sidecars that still emit legacy `display.showTokenUsage`.
+				partial.showTokenUsage = values["display.showTokenUsage"];
+			}
 			const compactionEnabled = values?.["compaction.enabled"];
 			const compactionMethods = values?.["compaction.methodOrder"];
 			if (typeof compactionEnabled === "boolean") {
@@ -282,14 +307,14 @@ async function syncDisplaySettings(
 export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 	let approvalSyncVersion = 0;
 	let displaySyncVersion = 0;
-	return createStore<SettingsStore>()(set => {
+	return createStore<SettingsStore>()((set, get) => {
 		const syncApproval = (): Promise<void> => {
 			const version = ++approvalSyncVersion;
 			return syncApprovalMode(set, command, () => version === approvalSyncVersion);
 		};
 		const syncDisplay = (): Promise<void> => {
 			const version = ++displaySyncVersion;
-			return syncDisplaySettings(set, command, () => version === displaySyncVersion);
+			return syncDisplaySettings(set, get, command, () => version === displaySyncVersion);
 		};
 		const applyApprovalSetting = async (
 			value: ApprovalMode | undefined,

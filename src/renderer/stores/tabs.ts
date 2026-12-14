@@ -139,9 +139,15 @@ let ratioFlushTimer: ReturnType<typeof setTimeout> | null = null;
  * (ULIDs), so tombstones live for the window's lifetime.
  */
 const closedTabIds = new Set<string>();
+const closingTabIds = new Set<string>();
+let pendingRouteTabId: string | null = null;
 
 export function isTabClosed(tabId: string): boolean {
 	return closedTabIds.has(tabId);
+}
+
+export function isTabClosing(tabId: string): boolean {
+	return closingTabIds.has(tabId);
 }
 
 /** Tabs whose full event stream main was last asked to forward. */
@@ -456,10 +462,12 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		const visible = split ? [split.firstTabId, split.secondTabId] : id ? [id] : [];
 		const previouslyVisible = visibleTabIds(state);
 		const focusChanged = id !== state.activeTabId;
+		const needsSettle = focusChanged || (id !== null && pendingRouteTabId === id);
 		const version = ++switchVersion;
 		for (const tabId of visible) ensureTabRuntime(tabId);
 		let stopLive: Promise<RpcResponse> | null = null;
 		if (focusChanged) {
+			pendingRouteTabId = id;
 			if (id) beginTabRoute(state.activeTabId, id);
 			else reconcileTabRoute(null, false);
 			// The outgoing tab leaves the foreground role, so its overlays and live
@@ -481,6 +489,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		if (split && id) pairFocus.set(pairKey(split), id);
 		if (!sameOrder(state.tabs, tabs)) syncTabOrder(tabs);
 		setFocusedSessionRuntime(id);
+		let routeRejected = false;
 		try {
 			if (stopLive) {
 				const stopped = await stopLive;
@@ -490,7 +499,10 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			}
 			if (version !== switchVersion) return;
 			const routed = await routeTabView(id ?? "", visible, groups);
-			if (!routed) throw new Error(`Tab ${id} is no longer available`);
+			if (!routed) {
+				routeRejected = true;
+				throw new Error(`Tab ${id} is no longer available`);
+			}
 		} catch (error) {
 			if (version !== switchVersion) return;
 			// Routing never re-pointed: main still forwards the PREVIOUS tab's
@@ -500,13 +512,14 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			// renderer's pick, re-pointing routing when the failure was
 			// transient — instead of silently diverging.
 			toast({ variant: "error", title: translate("tabs.switchFailed"), message: String(error) });
-			const converged = await get().reconcileTabs();
+			const converged = await reconcileTabsWith(routeRejected && id ? new Set([id]) : undefined);
 			if (version !== switchVersion) return;
 			if (id && converged && get().activeTabId === id) await hydrateTabSession(id);
 			return;
 		}
 		if (version !== switchVersion) return;
-		if (focusChanged) {
+		if (needsSettle) {
+			pendingRouteTabId = null;
 			if (id) settleTabRoute(id);
 			else reconcileTabRoute(null, true);
 		}
@@ -516,7 +529,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		// status here — the newly focused tab, and a partner that just came on
 		// screen beside it. A still-starting sidecar will deliver its normal full
 		// ready event after the route is attached.
-		const hydrate = visible.filter(tabId => (focusChanged && tabId === id) || !previouslyVisible.includes(tabId));
+		const hydrate = visible.filter(tabId => (needsSettle && tabId === id) || !previouslyVisible.includes(tabId));
 		await Promise.all(
 			hydrate.map(async tabId => {
 				const routedTab = get().tabs.find(tab => tab.id === tabId);
@@ -525,6 +538,126 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				await hydrateTabSession(tabId);
 			}),
 		);
+	};
+
+	const reconcileTabsWith = async (dropMissing?: ReadonlySet<string>): Promise<boolean> => {
+		const [list, launchPath] = await Promise.all([
+			window.omp.tabs.list().catch(() => null),
+			window.omp.sessions?.consumePendingOpen?.().catch(() => null),
+		]);
+		if (!list) {
+			// Pre-tabs main (dev mismatch) or bridge down — the tab strip simply
+			// stays empty and TAB_STATUS pushes rebuild it.
+			set({ reconciled: true });
+			return false;
+		}
+		set(state => {
+			const leftovers = new Map(state.tabs.map(tab => [tab.id, tab]));
+			const merged: SessionTab[] = [];
+			for (const info of list) {
+				if (closedTabIds.has(info.tabId) || closingTabIds.has(info.tabId)) {
+					leftovers.delete(info.tabId);
+					continue;
+				}
+				const existing = leftovers.get(info.tabId);
+				leftovers.delete(info.tabId);
+				const sessionChanged =
+					(existing?.sessionId !== undefined &&
+						info.sessionId !== undefined &&
+						existing.sessionId !== info.sessionId) ||
+					(existing?.sessionPath !== undefined &&
+						info.sessionPath !== undefined &&
+						existing.sessionPath !== info.sessionPath);
+				if (sessionChanged) {
+					replaceTabRuntime(info.tabId);
+				}
+				ensureTabRuntime(info.tabId);
+				merged.push({
+					id: info.tabId,
+					folderTabId: info.folderTabId,
+					cwd: info.cwd || existing?.cwd || "",
+					status: info.status,
+					compacting: info.compacting ?? existing?.compacting ?? false,
+					backgroundCompacting: info.backgroundCompacting ?? existing?.backgroundCompacting ?? false,
+					kind: info.kind ?? existing?.kind ?? "agent",
+					placeholder: info.placeholder ?? existing?.placeholder,
+					worktree: info.worktree ?? existing?.worktree,
+					title:
+						info.title === undefined ? (sessionChanged ? undefined : existing?.title) : (info.title ?? undefined),
+					sessionPath: info.sessionPath === undefined ? existing?.sessionPath : (info.sessionPath ?? undefined),
+					sessionId: info.sessionId ?? existing?.sessionId,
+					unreadDone: sessionChanged ? false : (existing?.unreadDone ?? false),
+					attention: sessionChanged
+						? undefined
+						: info.attention === undefined
+							? existing?.attention
+							: (info.attention ?? undefined),
+					pendingSessionPath: existing?.pendingSessionPath,
+					browsing: info.status === "running" ? undefined : existing?.browsing,
+				});
+			}
+			// Keep renderer-known tabs the reply missed (e.g. spawned mid-reply),
+			// except tabs explicitly closed/closing or rejected by main's router.
+			const survivingLeftovers = [...leftovers.values()].filter(
+				tab => !closedTabIds.has(tab.id) && !closingTabIds.has(tab.id) && !dropMissing?.has(tab.id),
+			);
+			const tabs = [...merged, ...survivingLeftovers];
+			const mainActiveTabId = list.find(info => info.active)?.tabId;
+			let activeTabId =
+				state.activeTabId && tabs.some(tab => tab.id === state.activeTabId)
+					? state.activeTabId
+					: mainActiveTabId && tabs.some(tab => tab.id === mainActiveTabId)
+						? mainActiveTabId
+						: (tabs[0]?.id ?? null);
+			const folders = useSessionFolders.getState();
+			if (folders.folders.length > 0) {
+				const launched = launchPath && tabs.find(tab => tab.sessionPath === launchPath);
+				if (launched) folders.select(bindTab(launched, folders.active, false));
+				else if (!state.activeTabId && list[0]?.windowFolderId) folders.select(list[0].windowFolderId);
+				activeTabId = targetTab(tabs, activeTabId);
+			}
+			// Main holds the window's pairs; each pair is reported by both its tabs.
+			const groups: SplitLayout[] = [];
+			for (const info of list) {
+				const group = info.group;
+				if (group?.index !== 0) continue;
+				const partner = list.find(other => other.tabId === group.partnerTabId)?.group;
+				if (partner?.index !== 1 || partner.partnerTabId !== info.tabId || partner.axis !== group.axis) continue;
+				groups.push({
+					axis: group.axis,
+					firstTabId: info.tabId,
+					secondTabId: group.partnerTabId,
+					ratio: clampRatio(group.ratio),
+				});
+			}
+			routedGroupsKey = groupsKey(groups);
+			return {
+				tabs,
+				activeTabId,
+				groups,
+				split: splitInFolder(activeTabId, groups, tabs),
+				reconciled: true,
+			};
+		});
+		const activeTabId = get().activeTabId;
+		setFocusedSessionRuntime(activeTabId);
+		if (activeTabId) {
+			try {
+				const routed = await routeTabView(activeTabId, visibleTabIds(get()), get().groups);
+				reconcileTabRoute(activeTabId, routed);
+				return routed;
+			} catch {
+				reconcileTabRoute(activeTabId, false);
+				return false;
+			}
+		}
+		if (get().tabs.length > 0) {
+			reconcileTabRoute(null, false);
+			const routed = await routeTabView("", [], get().groups).catch(() => false);
+			if (!get().activeTabId) reconcileTabRoute(null, routed);
+			return routed;
+		}
+		return true;
 	};
 
 	return {
@@ -546,121 +679,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			await get().refreshFolderView();
 		},
 
-		reconcileTabs: async () => {
-			const [list, launchPath] = await Promise.all([
-				window.omp.tabs.list().catch(() => null),
-				window.omp.sessions?.consumePendingOpen?.().catch(() => null),
-			]);
-			if (!list) {
-				// Pre-tabs main (dev mismatch) or bridge down — the tab strip simply
-				// stays empty and TAB_STATUS pushes rebuild it.
-				set({ reconciled: true });
-				return false;
-			}
-			set(state => {
-				const leftovers = new Map(state.tabs.map(tab => [tab.id, tab]));
-				const merged: SessionTab[] = list.map(info => {
-					const existing = leftovers.get(info.tabId);
-					leftovers.delete(info.tabId);
-					const sessionChanged =
-						(existing?.sessionId !== undefined &&
-							info.sessionId !== undefined &&
-							existing.sessionId !== info.sessionId) ||
-						(existing?.sessionPath !== undefined &&
-							info.sessionPath !== undefined &&
-							existing.sessionPath !== info.sessionPath);
-					if (sessionChanged) {
-						replaceTabRuntime(info.tabId);
-					}
-					ensureTabRuntime(info.tabId);
-					return {
-						id: info.tabId,
-						folderTabId: info.folderTabId,
-						cwd: info.cwd || existing?.cwd || "",
-						status: info.status,
-						compacting: info.compacting ?? existing?.compacting ?? false,
-						backgroundCompacting: info.backgroundCompacting ?? existing?.backgroundCompacting ?? false,
-						kind: info.kind ?? existing?.kind ?? "agent",
-						placeholder: info.placeholder ?? existing?.placeholder,
-						worktree: info.worktree ?? existing?.worktree,
-						title:
-							info.title === undefined
-								? sessionChanged
-									? undefined
-									: existing?.title
-								: (info.title ?? undefined),
-						sessionPath: info.sessionPath === undefined ? existing?.sessionPath : (info.sessionPath ?? undefined),
-						sessionId: info.sessionId ?? existing?.sessionId,
-						unreadDone: sessionChanged ? false : (existing?.unreadDone ?? false),
-						attention: sessionChanged
-							? undefined
-							: info.attention === undefined
-								? existing?.attention
-								: (info.attention ?? undefined),
-						pendingSessionPath: existing?.pendingSessionPath,
-						browsing: info.status === "running" ? undefined : existing?.browsing,
-					};
-				});
-				// Entries the reply doesn't know (a spawn reply raced this reconcile)
-				// survive appended at the end.
-				const tabs = [...merged, ...leftovers.values()];
-				const mainActiveTabId = list.find(info => info.active)?.tabId;
-				let activeTabId =
-					state.activeTabId && tabs.some(tab => tab.id === state.activeTabId)
-						? state.activeTabId
-						: mainActiveTabId && tabs.some(tab => tab.id === mainActiveTabId)
-							? mainActiveTabId
-							: (tabs[0]?.id ?? null);
-				const folders = useSessionFolders.getState();
-				if (folders.folders.length > 0) {
-					const launched = launchPath && tabs.find(tab => tab.sessionPath === launchPath);
-					if (launched) folders.select(bindTab(launched, folders.active, false));
-					else if (!state.activeTabId && list[0]?.windowFolderId) folders.select(list[0].windowFolderId);
-					activeTabId = targetTab(tabs, activeTabId);
-				}
-				// Main holds the window's pairs; each pair is reported by both its tabs.
-				const groups: SplitLayout[] = [];
-				for (const info of list) {
-					const group = info.group;
-					if (group?.index !== 0) continue;
-					const partner = list.find(other => other.tabId === group.partnerTabId)?.group;
-					if (partner?.index !== 1 || partner.partnerTabId !== info.tabId || partner.axis !== group.axis) continue;
-					groups.push({
-						axis: group.axis,
-						firstTabId: info.tabId,
-						secondTabId: group.partnerTabId,
-						ratio: clampRatio(group.ratio),
-					});
-				}
-				routedGroupsKey = groupsKey(groups);
-				return {
-					tabs,
-					activeTabId,
-					groups,
-					split: splitInFolder(activeTabId, groups, tabs),
-					reconciled: true,
-				};
-			});
-			const activeTabId = get().activeTabId;
-			setFocusedSessionRuntime(activeTabId);
-			if (activeTabId) {
-				try {
-					const routed = await routeTabView(activeTabId, visibleTabIds(get()), get().groups);
-					reconcileTabRoute(activeTabId, routed);
-					return routed;
-				} catch {
-					reconcileTabRoute(activeTabId, false);
-					return false;
-				}
-			}
-			if (get().tabs.length > 0) {
-				reconcileTabRoute(null, false);
-				const routed = await routeTabView("", [], get().groups).catch(() => false);
-				if (!get().activeTabId) reconcileTabRoute(null, routed);
-				return routed;
-			}
-			return true;
-		},
+		reconcileTabs: () => reconcileTabsWith(),
 
 		openTab: async args => {
 			const requestVersion = ++folderVersion;
@@ -677,13 +696,14 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				args?.cwd ??
 				(runtimeCwd || get().tabs.find(tab => tab.id === get().activeTabId)?.cwd || useSessionStore.getState().cwd);
 			const kind = args?.kind ?? "agent";
+			const explicitKind = args?.kind !== undefined || !args?.sessionPath;
 			let result: IpcSpawnTabResult | null;
 			try {
 				result = await window.omp.tabs.spawn({
 					...(args?.preset ? { preset: args.preset } : {}),
 					cwd: args?.work ? undefined : cwd || undefined,
 					sessionPath: args?.sessionPath,
-					kind,
+					...(explicitKind ? { kind } : {}),
 					...(args?.work ? { defaultWorkspace: true } : {}),
 					worktree: args?.worktree,
 				});
@@ -937,46 +957,70 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		},
 
 		closeTab: async id => {
+			if (closingTabIds.has(id) || closedTabIds.has(id)) return;
 			const state = get();
 			const folders = useSessionFolders.getState();
-			if (state.tabs.length <= 1 && folders.folders.length === 0) return;
+			const remaining = state.tabs.filter(tab => !closingTabIds.has(tab.id));
+			if (remaining.length <= 1 && folders.folders.length === 0) return;
 			const index = state.tabs.findIndex(tab => tab.id === id);
 			if (index === -1) return;
-			if (state.split && groupHas(state.split, id)) {
-				// The pair on screen comes apart and the partner keeps the screen.
-				await get().unsplit(partnerOf(state.split, id));
-			} else if (id === state.activeTabId) {
-				// Activate a neighbor BEFORE releasing — main's routing needs a live
-				// target and the window keeps painting a real session. Prefer the
-				// right neighbor (it shifts into the closed slot), else the left.
-				let neighbor: SessionTab | undefined;
-				if (folders.folders.length > 0) {
-					const shown = folderTabs(state.tabs, folders);
-					const shownIndex = shown.findIndex(tab => tab.id === id);
-					neighbor = shown[shownIndex + 1] ?? shown[shownIndex - 1];
-				} else {
-					neighbor = state.tabs[index + 1] ?? state.tabs[index - 1];
-				}
-				await showView(neighbor?.id ?? null, state.groups);
-			}
-			// A pair in the background loses this tab too; main drops it on release.
-			set(current => {
-				const groups = withoutPairsOf(current.groups, [id]);
-				return {
-					tabs: current.tabs.filter(tab => tab.id !== id),
-					groups,
-					split: splitInFolder(current.activeTabId, groups, current.tabs),
-				};
-			});
-			closedTabIds.add(id);
-			clearPendingComposerFill(id);
-			releaseTabPastes(id);
-			useAtomRefsStore.getState().clearForTab(id);
-			deleteSessionRuntime(id);
+			closingTabIds.add(id);
 			try {
-				await window.omp.tabs.close(id);
-			} catch {
-				// Pre-tabs main (dev mismatch) tolerance; the entry is already gone.
+				const liveBeforeSwitch = get();
+				if (liveBeforeSwitch.split && groupHas(liveBeforeSwitch.split, id)) {
+					const partner = partnerOf(liveBeforeSwitch.split, id);
+					if (!closingTabIds.has(partner)) {
+						// The pair on screen comes apart and the partner keeps the screen.
+						await get().unsplit(partner);
+					}
+				} else if (id === liveBeforeSwitch.activeTabId) {
+					// Activate a non-closing neighbor BEFORE releasing — main's routing needs
+					// a live target and the window keeps painting a real session.
+					let neighbor: SessionTab | undefined;
+					if (folders.folders.length > 0) {
+						const shown = folderTabs(liveBeforeSwitch.tabs, folders).filter(
+							tab => tab.id === id || !closingTabIds.has(tab.id),
+						);
+						const shownIndex = shown.findIndex(tab => tab.id === id);
+						neighbor = shown[shownIndex + 1] ?? shown[shownIndex - 1];
+					} else {
+						const liveTabs = liveBeforeSwitch.tabs.filter(tab => tab.id === id || !closingTabIds.has(tab.id));
+						const liveIndex = liveTabs.findIndex(tab => tab.id === id);
+						neighbor = liveTabs[liveIndex + 1] ?? liveTabs[liveIndex - 1];
+					}
+					await showView(neighbor?.id ?? null, liveBeforeSwitch.groups);
+				}
+				// Re-check single-tab floor after async routing so concurrent closes can never empty the window.
+				const latest = get();
+				const latestFolders = useSessionFolders.getState();
+				if (latest.tabs.length <= 1 && latestFolders.folders.length === 0) return;
+				// A pair in the background loses this tab too; main drops it on release.
+				set(current => {
+					const nextTabs = current.tabs.filter(tab => tab.id !== id);
+					const groups = withoutPairsOf(current.groups, [id]);
+					const activeTabId =
+						current.activeTabId === id
+							? (nextTabs.find(tab => !closingTabIds.has(tab.id))?.id ?? nextTabs[0]?.id ?? null)
+							: current.activeTabId;
+					return {
+						tabs: nextTabs,
+						activeTabId,
+						groups,
+						split: splitInFolder(activeTabId, groups, nextTabs),
+					};
+				});
+				closedTabIds.add(id);
+				clearPendingComposerFill(id);
+				releaseTabPastes(id);
+				useAtomRefsStore.getState().clearForTab(id);
+				deleteSessionRuntime(id);
+				try {
+					await window.omp.tabs.close(id);
+				} catch {
+					// Pre-tabs main (dev mismatch) tolerance; the entry is already gone.
+				}
+			} finally {
+				closingTabIds.delete(id);
 			}
 		},
 
@@ -1098,6 +1142,8 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				deleteSessionRuntime(tab.id);
 			}
 			closedTabIds.clear();
+			closingTabIds.clear();
+			pendingRouteTabId = null;
 			routedGroupsKey = "[]";
 			routedFolder = undefined;
 			requestedFolder = undefined;

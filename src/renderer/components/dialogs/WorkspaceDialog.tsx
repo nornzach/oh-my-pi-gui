@@ -8,6 +8,7 @@
 import { Check, Folder, FolderPlus } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSessionList } from "../../hooks/use-session-list";
+import { openNewSessionFromSidebar } from "../../hooks/use-session-switch";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { browsableSessions } from "../../lib/session-tree";
@@ -15,7 +16,6 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { pickWorkspaceDirectory } from "../../lib/workspace-dirs";
 import { useSessionStore } from "../../stores/session";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
-import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { Modal } from "../common";
 
@@ -43,7 +43,6 @@ export function WorkspaceDialog({
 	const workspaceLastUsed = useSidebarPrefs(s => s.workspaceLastUsed);
 	const groupAliases = useSidebarPrefs(s => s.groupAliases);
 	const registeredWorkspaces = useSidebarPrefs(s => s.registeredWorkspaces);
-	const openTab = useTabsStore(s => s.openTab);
 	const rpc = useTabRpc();
 	const [target, setTarget] = useState("");
 	const selectedRow = useRef<HTMLButtonElement>(null);
@@ -123,8 +122,8 @@ export function WorkspaceDialog({
 		if (opening) return;
 		setOpening(true);
 		try {
-			const tabId = await openTab({ cwd: target, kind: "agent", ...(preset ? { preset } : {}) });
-			if (tabId) onClose();
+			const ok = await openNewSessionFromSidebar({ cwd: target, kind: "agent", ...(preset ? { preset } : {}) });
+			if (ok) onClose();
 		} finally {
 			setOpening(false);
 		}

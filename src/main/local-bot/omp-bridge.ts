@@ -51,6 +51,7 @@ export interface OmpBridgeDeps {
 	searchConversations?: (query: string, cwd?: string | null) => Promise<ConversationSearchResponse>;
 	searchSessionContent?: (query: string, paths: string[]) => Promise<string[]>;
 	sessionsDir?: string;
+	seededCatalogsState?: { done: boolean };
 }
 
 interface MarketplaceActionData {
@@ -158,8 +159,10 @@ export class OmpEcosystemBridge {
 			: undefined) ?? []) as RpcMarketplaceInfo[];
 
 		// If the user hasn't opened the Plugins page yet and asks to search plugins, seed core official catalogs once.
-		if (marketplaces.length === 0 && !this.#seededCatalogs && options?.seedIfEmpty !== false) {
+		const alreadySeeded = this.#deps.seededCatalogsState ? this.#deps.seededCatalogsState.done : this.#seededCatalogs;
+		if (marketplaces.length === 0 && !alreadySeeded && options?.seedIfEmpty !== false) {
 			this.#seededCatalogs = true;
+			if (this.#deps.seededCatalogsState) this.#deps.seededCatalogsState.done = true;
 			for (const catalog of AUTO_SEED_CATALOGS) {
 				await this.#deps
 					.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000)

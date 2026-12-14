@@ -736,7 +736,7 @@ export { CUSTOM_PROVIDER_APIS };
 export type CustomProviderApi = (typeof CUSTOM_PROVIDER_APIS)[number];
 
 /** Reasoning/thinking effort levels accepted by models.yml (EffortSchema). */
-export const CUSTOM_MODEL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const CUSTOM_MODEL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 
 export type CustomModelEffort = (typeof CUSTOM_MODEL_EFFORTS)[number];
 
@@ -1717,9 +1717,18 @@ export interface OmpApi {
 		getProviders(forceRefresh?: boolean): Promise<RpcResponse>;
 		setPlanMode(enabled: boolean): Promise<RpcResponse>;
 		getPlanMode(): Promise<RpcResponse>;
+		setPreciseMode(enabled: boolean): Promise<RpcResponse>;
+		getPreciseMode(): Promise<RpcResponse>;
+		cancelPendingColdCompaction(): Promise<RpcResponse>;
+		searchSelectQuery(requestId: string, query: string, cursor?: string): Promise<RpcResponse>;
 		getModelRoles(): Promise<RpcResponse>;
 		setModelRole(role: string, modelId: string | null, thinkingLevel?: ThinkingLevel | "auto"): Promise<RpcResponse>;
 		getModelRoleMetadata(): Promise<RpcResponse>;
+		getModelPresets(): Promise<RpcResponse>;
+		applyModelPreset(name: string): Promise<RpcResponse>;
+		saveModelPreset(name: string): Promise<RpcResponse>;
+		clearModelPreset(): Promise<RpcResponse>;
+		deleteModelPreset(name: string): Promise<RpcResponse>;
 		getAvailableCommands(): Promise<RpcResponse>;
 		getSkills(): Promise<RpcResponse>;
 		getSkillDetail(name: string): Promise<RpcResponse>;
@@ -1788,7 +1797,10 @@ export interface OmpApi {
 			tokenBudget?: number | null;
 			action?: "pause" | "resume" | "drop";
 		}): Promise<RpcResponse>;
-		btw(question: string): Promise<RpcResponse>;
+		btw(
+			question: string,
+			options?: { recordId?: string; inject?: boolean; images?: ImageContent[] },
+		): Promise<RpcResponse>;
 		btwBranch(): Promise<RpcResponse>;
 		tan(work: string): Promise<RpcResponse>;
 		omfg(complaint: string): Promise<RpcResponse>;

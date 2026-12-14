@@ -1,7 +1,7 @@
 import type { Nodes, Parent, Root } from "mdast";
 import { looksLikeFilePath, parseFileTarget, trimAddress } from "./link-targets";
 
-const PATH_TOKEN = /[^\s<>"'\x60()[\]{}，。；：！？、]+/g;
+const PATH_TOKEN = /[^\s<>"'\x60()[\]{}，。；：！？、（）「」『』【】《》〈〉“”‘’—…]+/g;
 const PATH_SHAPE = /(?:[\\/][^\\/]+\.[\w-]{1,16}$|^~?[\\/][^\\/]+[\\/]|^[A-Za-z]:[\\/]|^\.\.?[\\/])/;
 
 /** Use the existing resolved-path renderer for file references in prose. */

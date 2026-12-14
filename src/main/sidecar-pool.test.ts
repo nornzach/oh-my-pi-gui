@@ -125,6 +125,8 @@ function fakeWindow(id: number): FakeWindow {
 		},
 		isDestroyed: () => destroyed,
 		once: (event: string, listener: () => void) => emitter.once(event, listener),
+		off: (event: string, listener: () => void) => emitter.off(event, listener),
+		listenerCount: (event: string) => emitter.listenerCount(event),
 	} as unknown as BrowserWindow;
 	return {
 		win,
@@ -1334,5 +1336,29 @@ describe("SidecarPool warm spare", () => {
 
 		pool.releaseTab("tab-first");
 		expect(spare.disposed).toBe(true);
+	});
+
+	it("removes window closed listeners on releaseTab and blocks concurrent F-OWN claims", () => {
+		const { pool } = fakePool();
+		const fw = fakeWindow(1);
+
+		for (let i = 0; i < 15; i++) {
+			pool.acquire("/repo", fw.win, `tab-${i}`);
+			pool.releaseTab(`tab-${i}`);
+		}
+		expect((fw.win as unknown as { listenerCount: (ev: string) => number }).listenerCount("closed")).toBe(0);
+
+		const claim = pool.claimSessionPath("/repo/shared.jsonl", {
+			winId: fw.win.webContents.id,
+			tabId: "tab-claimer",
+		});
+		expect(claim).toBeNull();
+		expect(pool.acquire("/repo", fw.win, "tab-racer", "/repo/shared.jsonl")).toBeNull();
+
+		pool.releaseSessionClaim("/repo/shared.jsonl", "tab-claimer");
+		const acquired = pool.acquire("/repo", fw.win, "tab-after", "/repo/shared.jsonl");
+		expect(acquired).not.toBeNull();
+		expect(pool.sessionOwner("/repo/shared.jsonl")?.tabId).toBe("tab-after");
+		pool.releaseTab("tab-after");
 	});
 });

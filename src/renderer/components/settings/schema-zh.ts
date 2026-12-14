@@ -2479,4 +2479,29 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "Exa 搜索模式",
 		description: "使用 API 密钥时 Exa 的搜索方式。",
 	},
+	"display.usage.enabled": {
+		label: "用量信息行",
+		description: "在助手回复下方显示用量信息；具体显示项由「用量显示项」控制。",
+	},
+	"display.usage.items": {
+		label: "用量显示项",
+		description: "轮次项在结束本轮的回复下方显示一行；请求项在每次请求下方显示一行。",
+	},
+	"providers.anthropic.dumpRefusals": {
+		label: "保存被拒请求",
+		description:
+			"当 Claude 拒绝请求时，将请求及拒绝前已流式输出的回复保存到 ~/.omp/logs/http-400-requests/（保留 7 天，总计上限 64 MB），错误信息会包含文件路径。",
+	},
+	"providers.webSearchProviderChoice": {
+		label: "模型自选搜索引擎",
+		description: "允许模型每次请求时从网络搜索链中自主选择一个引擎。被选中的引擎不会再回退到搜索链中的其他引擎。",
+	},
+	"mnemopi.denseMinCosine": {
+		label: "向量检索最小余弦相似度",
+		description: "Mnemopi 稠密向量检索的最小余弦相似度阈值。",
+	},
+	modelPreset: {
+		label: "默认模型预设",
+		description: "新建会话自动应用的模型预设名称。",
+	},
 };

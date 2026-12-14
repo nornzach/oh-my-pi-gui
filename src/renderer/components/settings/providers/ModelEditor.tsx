@@ -7,7 +7,7 @@
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { modelApiSupportsKind } from "../../../../shared/custom-provider";
-import type { CustomProviderModelInput } from "../../../../shared/ipc-types";
+import { CUSTOM_MODEL_EFFORTS, type CustomProviderModelInput } from "../../../../shared/ipc-types";
 import { CUSTOM_MODEL_APIS } from "../../../../shared/provider-contract.generated";
 import { useT } from "../../../lib/i18n";
 import { Button } from "../../common";
@@ -348,7 +348,7 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 										{t("providerCfg.form.thinkingEfforts")}
 									</span>
 									<div className="flex flex-wrap gap-2">
-										{(["minimal", "low", "medium", "high", "xhigh", "max"] as const).map(effort => (
+										{CUSTOM_MODEL_EFFORTS.map(effort => (
 											<label key={effort} className="flex items-center gap-1.5">
 												<input
 													type="checkbox"

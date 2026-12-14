@@ -54,7 +54,7 @@ export interface ModesPanelProps {
 	initialTab?: ModesTabId;
 }
 
-export type ModesTabId = "vibe" | "goal" | "loop";
+export type ModesTabId = "vibe" | "precise" | "goal" | "loop";
 
 // ---------------------------------------------------------------------------
 // Data loading
@@ -80,6 +80,9 @@ interface ModeRpc<T> {
 
 const fetchVibeMode = (client: TabRpc): Promise<RpcResponse> => client.getVibeMode();
 const pickVibeMode = (data: unknown): RpcVibeModeState => (data as RpcVibeModeState | undefined) ?? { enabled: false };
+const fetchPreciseMode = (client: TabRpc): Promise<RpcResponse> => client.getPreciseMode();
+const pickPreciseMode = (data: unknown): { enabled: boolean } =>
+	(data as { enabled?: boolean } | undefined)?.enabled === true ? { enabled: true } : { enabled: false };
 const fetchGoal = (client: TabRpc): Promise<RpcResponse> => client.getGoal();
 const pickGoal = (data: unknown): RpcGoalState =>
 	(data as RpcGoalState | undefined) ?? { enabled: false, status: "none" };
@@ -203,7 +206,7 @@ function useModeRpc<T>(
 			} catch (cause) {
 				if (version !== generation.current) return;
 				setError(describeError(cause));
-				toast({ variant: "error", title: t("modesPanel.actionFailed"), message: String(cause) });
+				toast({ variant: "error", title: t("modesPanel.actionFailed"), message: describeError(cause) });
 			} finally {
 				if (version === generation.current) setBusy(false);
 			}
@@ -687,6 +690,52 @@ function LoopTab({ rpc }: { rpc: ModeRpc<RpcLoopModeState> }) {
 // Window
 // ---------------------------------------------------------------------------
 
+function PreciseTab({ rpc }: { rpc: ModeRpc<{ enabled: boolean }> }) {
+	const t = useT();
+	const enabled = rpc.state?.enabled === true;
+	return (
+		<ModeFrame
+			error={rpc.error}
+			loaded={rpc.state !== null}
+			loading={rpc.loading}
+			onRefresh={rpc.refresh}
+			ready={rpc.ready}
+		>
+			<div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+				<div className="flex items-start justify-between gap-4 rounded-lg border border-(--omp-border-muted) bg-(--omp-bg-elevated) p-3.5">
+					<div className="min-w-0 flex-1">
+						<div className="flex items-center gap-2">
+							<span className="text-omp-md font-semibold text-(--omp-text)">
+								{t("modesPanel.precise.toggle")}
+							</span>
+							<Badge variant={enabled ? "info" : "default"}>
+								{enabled ? t("modesPanel.on") : t("modesPanel.off")}
+							</Badge>
+						</div>
+						<p className="mt-1 text-omp-sm text-(--omp-muted)">{t("modesPanel.precise.toggleDesc")}</p>
+					</div>
+					<button
+						aria-checked={enabled}
+						aria-label={t("modesPanel.precise.toggle")}
+						className="shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+						disabled={rpc.busy || rpc.loading || !rpc.ready || rpc.state === null}
+						onClick={() => void rpc.mutate(client => client.setPreciseMode(!enabled))}
+						role="switch"
+						type="button"
+					>
+						<SwitchTrack on={enabled} />
+					</button>
+				</div>
+				{rpc.error && (
+					<div className="rounded-lg border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] px-3 py-2 text-omp-sm text-(--omp-error)">
+						{rpc.error}
+					</div>
+				)}
+			</div>
+		</ModeFrame>
+	);
+}
+
 export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelProps) {
 	const t = useT();
 	const [tab, setTab] = useState<ModesTabId>(initialTab);
@@ -699,7 +748,15 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 		},
 		[tabId],
 	);
+	const confirmPrecise = useCallback(
+		(state: { enabled: boolean }) => {
+			const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
+			session.setState({ preciseModeEnabled: state.enabled });
+		},
+		[tabId],
+	);
 	const vibe = useModeRpc(open, tab === "vibe", fetchVibeMode, pickVibeMode, confirmVibe);
+	const precise = useModeRpc(open, tab === "precise", fetchPreciseMode, pickPreciseMode, confirmPrecise);
 	const goal = useModeRpc(open, tab === "goal", fetchGoal, pickGoal);
 	const loop = useModeRpc(open, tab === "loop", fetchLoopMode, pickLoopMode);
 
@@ -735,6 +792,11 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 				badge: vibe.state?.enabled ? t("modesPanel.on") : undefined,
 			},
 			{
+				id: "precise",
+				label: t("modesPanel.tabs.precise"),
+				badge: precise.state?.enabled ? t("modesPanel.on") : undefined,
+			},
+			{
 				id: "goal",
 				label: t("modesPanel.tabs.goal"),
 				badge: isLiveGoal(goal.state) ? goalStatusLabel(t, goal.state?.status) : undefined,
@@ -746,7 +808,7 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 					loop.state && loop.state.state !== "off" ? t(`modesPanel.loop.state.${loop.state.state}`) : undefined,
 			},
 		],
-		[t, vibe.state, goal.state, loop.state],
+		[t, vibe.state, precise.state, goal.state, loop.state],
 	);
 
 	const handleTabChange = useCallback((id: string) => {
@@ -764,6 +826,7 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 					tabs={tabs}
 				/>
 				{tab === "vibe" && <VibeTab rpc={vibe} />}
+				{tab === "precise" && <PreciseTab rpc={precise} />}
 				{tab === "goal" && <GoalTab rpc={goal} />}
 				{tab === "loop" && <LoopTab rpc={loop} />}
 				<div className="shrink-0 border-t border-(--omp-border-muted) px-4 py-2 text-omp-xs text-(--omp-dim)">

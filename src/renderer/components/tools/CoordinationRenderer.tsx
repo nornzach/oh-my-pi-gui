@@ -14,6 +14,7 @@ import { OutputText } from "../../lib/ansi";
 import { cx, formatDuration, resultDetails, resultText, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_SM } from "../../lib/preview";
+import { useWaitRun } from "../chat/wait-run";
 import type { ToolRendererProps } from "./ToolCard";
 
 type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -314,8 +315,9 @@ function Section({ children }: { children: ReactNode }) {
 }
 
 /** Renderer for the upstream `wait` coordination tool. */
-export function WaitRenderer({ result, isPartial, partialResult }: ToolRendererProps) {
+export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
+	const waitRun = useWaitRun(toolCallId);
 	const effective = isPartial ? partialResult : result;
 	const details = resultDetails(effective);
 	const jobs = asJobs(details?.jobs);
@@ -328,12 +330,18 @@ export function WaitRenderer({ result, isPartial, partialResult }: ToolRendererP
 	const running = jobs.filter(job => job.status === "running" || job.status === "queued").length;
 	const failed = jobs.filter(job => job.status === "failed").length;
 	const Icon = waited ? MessageCircle : running > 0 ? Clock3 : failed > 0 ? CircleAlert : CheckCircle2;
+	const reports = waitRun?.reports ?? [];
 
 	return (
 		<div className="flex flex-col gap-1.5">
 			<div className="flex items-center gap-1.5 font-mono text-omp-sm">
 				<Icon aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={12} />
 				<span className="font-semibold text-[var(--omp-text)]">{t("tools.coordination.wait")}</span>
+				{waitRun && waitRun.waits > 1 && (
+					<span className="rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 text-omp-2xs tabular-nums text-[var(--omp-muted)]">
+						{t("tools.coordination.waitCount", { count: waitRun.waits })}
+					</span>
+				)}
 				{jobs.length > 0 && (
 					<span className="text-omp-xs text-[var(--omp-dim)]">
 						{t("tools.coordination.jobs", { count: jobs.length })}
@@ -348,6 +356,36 @@ export function WaitRenderer({ result, isPartial, partialResult }: ToolRendererP
 					<span className="ml-auto text-omp-xs text-[var(--omp-accent)]">{t("tools.coordination.waiting")}</span>
 				)}
 			</div>
+			{reports.length > 0 && (
+				<Section>
+					<div className="flex flex-col gap-1.5 py-1">
+						{reports.map(report => (
+							<div key={`${report.type}:${report.id}`} className="flex flex-col gap-0.5">
+								<div className="flex items-center gap-1.5 font-mono text-omp-xs text-[var(--omp-dim)]">
+									<span className="font-semibold text-[var(--omp-text)]">
+										{t(report.type === "service" ? "chat.custom.serviceOutput" : "chat.custom.jobOutput")} ·{" "}
+										{shortText(report.id, 120)}
+									</span>
+									{report.omitted > 0 && <span>{t("input.paste.moreLines", { count: report.omitted })}</span>}
+									{report.stopped && (
+										<span className="text-[var(--omp-warning)]">{t("chat.custom.notificationsStopped")}</span>
+									)}
+								</div>
+								{report.lines.length > 0 && (
+									<pre
+										className={cx(
+											"whitespace-pre-wrap break-words rounded border border-[var(--omp-border-muted)] px-2 py-1 font-mono text-omp-xs leading-[1.45] text-[var(--omp-tool-output)]",
+											PREVIEW_SCROLL_SM,
+										)}
+									>
+										<OutputText text={shortText(report.lines.join("\n"), 4_000)} />
+									</pre>
+								)}
+							</div>
+						))}
+					</div>
+				</Section>
+			)}
 			{waited && (
 				<div className="rounded bg-[var(--omp-code-bg)] px-2 py-1.5 text-omp-sm">
 					<div className="flex items-center gap-2 font-mono text-omp-xs text-[var(--omp-dim)]">

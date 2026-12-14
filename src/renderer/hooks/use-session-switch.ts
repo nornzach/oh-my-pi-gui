@@ -23,7 +23,8 @@ import type { IpcSessionOwner, SessionInfo } from "../../shared/ipc-types";
 import { parseModelRestoreFailure, type SessionModelOverride } from "../../shared/model-restore";
 import type { RpcResponse, RpcResponseSuccess } from "../../shared/rpc-types";
 import { translate } from "../lib/i18n";
-import { useComposerStore } from "../stores/composer";
+import { useBtwStore } from "../stores/btw";
+import { type ComposerStore, useComposerStore } from "../stores/composer";
 import { useExtensionUiStore } from "../stores/extension-ui";
 import { useForkHandoffStore } from "../stores/fork-handoff";
 import { useMessagesStore } from "../stores/messages";
@@ -34,7 +35,7 @@ import { useSessionStore } from "../stores/session";
 import { useSessionFolders } from "../stores/session-folders";
 import { useSubagentsStore } from "../stores/subagents";
 import { prunePastesExcept } from "../stores/tab-runtime";
-import { type SessionTab, useTabsStore } from "../stores/tabs";
+import { groupOf, type SessionTab, useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { useToolsStore } from "../stores/tools";
@@ -56,6 +57,7 @@ export function resetSessionSurface(closeOverlays = true): void {
 	useQueueStore.getState().setFromFrame({ steering: [], followUp: [] });
 	useExtensionUiStore.getState().clearAll();
 	usePlanApprovalStore.getState().clearProposal();
+	useBtwStore.getState().reset();
 	if (closeOverlays) {
 		useForkHandoffStore.getState().closeHandoffDialog();
 		useUiStore.getState().closeSessionOverlays();
@@ -79,6 +81,11 @@ export function resetSessionSurface(closeOverlays = true): void {
 		messageCount: 0,
 		queuedMessageCount: 0,
 		planModeEnabled: false,
+		preciseModeEnabled: false,
+		pendingColdCompaction: null,
+		activeModelPreset: null,
+		defaultModelPreset: null,
+		sampling: null,
 		prewalkArmed: false,
 		agentsPaused: false,
 		agentsPausedAt: null,
@@ -168,6 +175,83 @@ function canSwitchInPlace(tab: SessionTab, state: SessionStore, session: Session
 	return !session.cwd || session.cwd === state.cwd || session.cwd === tab.cwd;
 }
 
+/** Serializes single-tab mode replacements so rapid clicks never leak extra tabs. */
+let singleTabChain: Promise<unknown> = Promise.resolve();
+
+function runSerializedInSingleMode<T>(task: () => Promise<T>): Promise<T> {
+	if (!useUiStore.getState().singleTabMode) return task();
+	const next = singleTabChain.then(task, task);
+	singleTabChain = next.then(
+		() => undefined,
+		() => undefined,
+	);
+	return next;
+}
+
+function sessionStateForTab(tab: SessionTab | undefined): SessionStore {
+	return (
+		(tab ? sessionRuntimeStore<SessionStore>(tab.id, "session")?.getState() : undefined) ?? useSessionStore.getState()
+	);
+}
+
+function composerStateForTab(tab: SessionTab | undefined): ComposerStore {
+	return (
+		(tab ? sessionRuntimeStore<ComposerStore>(tab.id, "composer")?.getState() : undefined) ??
+		useComposerStore.getState()
+	);
+}
+
+/** True while replacing `tab` would discard an active turn, compaction, pending switch, or in-flight submit. */
+function isTabBusyForSwitch(tab: SessionTab | undefined, state = sessionStateForTab(tab)): boolean {
+	const composer = composerStateForTab(tab);
+	if (
+		state.isStreaming ||
+		state.isCompacting ||
+		state.isBackgroundCompacting ||
+		state.switchPending !== null ||
+		composer.sending
+	) {
+		return true;
+	}
+	if (!tab) return false;
+	return tab.status === "running" || Boolean(tab.compacting || tab.backgroundCompacting);
+}
+
+/** Shared busy check for dialogs (e.g. ⌘P picker) before switching the focused tab. */
+export function isFocusedTabBusy(): boolean {
+	const tab = focusedTab();
+	return isTabBusyForSwitch(tab, sessionStateForTab(tab));
+}
+
+/**
+ * In single-tab mode, close the replaced non-worktree tab once its replacement
+ * exists IN THIS WINDOW. Re-checks live tab busyness unless `force` (explicit
+ * "Abort & switch" confirmation), and preserves split layouts via `replacePane`.
+ */
+async function replaceTabInSingleMode(
+	originTab: SessionTab | undefined,
+	nextTabId: string | null,
+	options?: { force?: boolean; preExistingTabIds?: ReadonlySet<string> },
+): Promise<void> {
+	if (!useUiStore.getState().singleTabMode) return;
+	if (!originTab || !nextTabId || nextTabId === originTab.id || originTab.worktree) return;
+	// If `openTab` returned a raced F-OWN owner tab that already existed in this
+	// window before `openTab`, treat it as a focus-existing-tab route (never close
+	// `originTab` or tear apart the existing tab's split pair).
+	if (options?.preExistingTabIds?.has(nextTabId)) return;
+	const tabsState = useTabsStore.getState();
+	// Foreign-window F-OWN returns a remote ownerTabId not present in this window.
+	if (!tabsState.tabs.some(tab => tab.id === nextTabId)) return;
+	const liveOrigin = tabsState.tabs.find(tab => tab.id === originTab.id);
+	if (!liveOrigin || liveOrigin.worktree) return;
+	if (!options?.force && isTabBusyForSwitch(liveOrigin)) return;
+	const pair = groupOf(tabsState.groups, liveOrigin.id);
+	if (pair && pair.firstTabId !== nextTabId && pair.secondTabId !== nextTabId) {
+		await tabsState.replacePane(liveOrigin.id, nextTabId);
+	}
+	await useTabsStore.getState().closeTab(liveOrigin.id);
+}
+
 /**
  * Run the switch immediately, in a new tab when the focused one cannot become
  * `session`. The server aborts any in-flight turn
@@ -184,7 +268,19 @@ function canSwitchInPlace(tab: SessionTab, state: SessionStore, session: Session
  * attaches with `session_owned_elsewhere` (handled below), so a failed
  * pre-check is safe to ignore.
  */
-export async function switchSessionNow(session: SessionInfo, model?: SessionModelOverride): Promise<boolean> {
+export async function switchSessionNow(
+	session: SessionInfo,
+	model?: SessionModelOverride,
+	options?: { force?: boolean },
+): Promise<boolean> {
+	return runSerializedInSingleMode(() => switchSessionCore(session, model, options));
+}
+
+async function switchSessionCore(
+	session: SessionInfo,
+	model?: SessionModelOverride,
+	options?: { force?: boolean },
+): Promise<boolean> {
 	if (!model && useSessionFolders.getState().folders.length > 0) {
 		const id = await useTabsStore
 			.getState()
@@ -209,9 +305,11 @@ export async function switchSessionNow(session: SessionInfo, model?: SessionMode
 		// Pre-check best-effort — the main-process refusal is the backstop.
 	}
 	if (!model && !inPlace) {
+		const preExistingTabIds = new Set(useTabsStore.getState().tabs.map(tab => tab.id));
 		const tabId = await useTabsStore
 			.getState()
 			.openTab({ cwd: session.cwd, sessionPath: session.path, kind: session.kind ?? "agent" });
+		await replaceTabInSingleMode(originTab, tabId, { ...options, preExistingTabIds });
 		return tabId !== null;
 	}
 	if (!stillCurrent()) return false;
@@ -223,11 +321,16 @@ export async function switchSessionNow(session: SessionInfo, model?: SessionMode
 	const tabsState = useTabsStore.getState();
 	const activeTab = tabsState.tabs.find(tab => tab.id === originTabId);
 	if (activeTab && activeTab.kind !== fileKind) {
-		const tabId = await tabsState.openTab({ sessionPath: session.path, kind: fileKind });
+		const preExistingTabIds = new Set(tabsState.tabs.map(tab => tab.id));
+		const tabId = await tabsState.openTab({ cwd: session.cwd, sessionPath: session.path, kind: fileKind });
 		if (tabId !== null) {
-			// Explain the surprise: the user clicked expecting an in-place switch,
-			// but kinds never convert — the file opened in its own tab instead.
-			toast({ variant: "info", message: translate("sidebar.openedInNewTab") });
+			if (useUiStore.getState().singleTabMode && !activeTab.worktree) {
+				await replaceTabInSingleMode(activeTab, tabId, { ...options, preExistingTabIds });
+			} else {
+				// Explain the surprise: the user clicked expecting an in-place switch,
+				// but kinds never convert — the file opened in its own tab instead.
+				toast({ variant: "info", message: translate("sidebar.openedInNewTab") });
+			}
 		}
 		return tabId !== null;
 	}
@@ -334,6 +437,10 @@ export async function openSessionFromSidebar(session: SessionInfo): Promise<void
 		await switchSessionNow(session);
 		return;
 	}
+	if (useUiStore.getState().singleTabMode) {
+		await runSerializedInSingleMode(() => requestSessionSwitchInternal(session));
+		return;
+	}
 	const tab = focusedTab();
 	if (tab && canBrowseInPlace(tab, session)) {
 		if (await switchSessionNow(session)) useTabsStore.getState().setBrowsing(tab.id, true);
@@ -343,23 +450,88 @@ export async function openSessionFromSidebar(session: SessionInfo): Promise<void
 }
 
 /**
+ * Start a fresh session from the sidebar. In single-tab mode, reuse or replace
+ * an idle non-worktree tab so only the active session stays open; busy and
+ * worktree tabs still open a separate tab to avoid losing work.
+ */
+export async function openNewSessionFromSidebar(options: {
+	cwd?: string;
+	kind?: "agent" | "chat";
+	work?: boolean;
+	workCwd?: string;
+	preset?: string;
+}): Promise<boolean> {
+	return runSerializedInSingleMode(async () => {
+		const tabs = useTabsStore.getState();
+		const openArgs = {
+			cwd: options.cwd,
+			kind: options.kind,
+			work: options.work,
+			...(options.preset ? { preset: options.preset } : {}),
+		};
+		if (!useUiStore.getState().singleTabMode || useSessionFolders.getState().folders.length > 0) {
+			return (await tabs.openTab(openArgs)) !== null;
+		}
+		const originTab = focusedTab();
+		const state = sessionStateForTab(originTab);
+		if (!originTab || originTab.worktree || isTabBusyForSwitch(originTab, state)) {
+			return (await tabs.openTab(openArgs)) !== null;
+		}
+		const targetKind = options.kind ?? "agent";
+		const targetCwd = options.work ? options.workCwd : options.cwd;
+		const sameWorkspace = options.work
+			? Boolean(targetCwd && (targetCwd === state.cwd || targetCwd === originTab.cwd))
+			: !targetCwd || targetCwd === state.cwd || targetCwd === originTab.cwd;
+		if (!options.preset && originTab.status === "ready" && originTab.kind === targetKind && sameWorkspace) {
+			try {
+				const response = await newSessionNow();
+				if (response.success && (response.data as { cancelled?: boolean } | undefined)?.cancelled) {
+					toast({ variant: "info", message: translate("sidebar.openCancelled") });
+					return false;
+				}
+				useTabsStore.getState().setBrowsing(originTab.id, false);
+				return true;
+			} catch {
+				// Fall through to opening a replacement tab if in-place reset fails.
+			}
+		}
+		const preExistingTabIds = new Set(tabs.tabs.map(tab => tab.id));
+		const nextTabId = await tabs.openTab(openArgs);
+		await replaceTabInSingleMode(originTab, nextTabId, { preExistingTabIds });
+		return nextTabId !== null;
+	});
+}
+
+async function requestSessionSwitchInternal(session: SessionInfo): Promise<boolean> {
+	if (useSessionFolders.getState().folders.length > 0) {
+		return switchSessionCore(session);
+	}
+	const tab = focusedTab();
+	const sessionState = sessionStateForTab(tab);
+	if (session.id === sessionState.sessionId) return false;
+	// If another tab in this window already owns the session, activating it never
+	// aborts the current tab's live run — route straight to switchSessionCore.
+	const ownedElsewhereLocally = useTabsStore
+		.getState()
+		.tabs.some(entry => entry.id !== tab?.id && entry.sessionPath === session.path);
+	if (ownedElsewhereLocally) {
+		return switchSessionCore(session);
+	}
+	const singleTabMode = useUiStore.getState().singleTabMode;
+	const replaces = !tab || canSwitchInPlace(tab, sessionState, session) || (singleTabMode && !tab.worktree);
+	if (replaces && isTabBusyForSwitch(tab, sessionState)) {
+		useUiStore.getState().requestSessionSwitch(session);
+		return false;
+	}
+	return switchSessionCore(session);
+}
+
+/**
  * Switch to `session` unless that replaces a busy one. Streaming /
  * compacting means the switch would abort the run server-side, so ask first
  * via the SessionSwitchDialog (new tab / new window vs abort-and-switch).
  * Idle sessions switch straight through.
  */
 export function requestSessionSwitch(session: SessionInfo): void {
-	if (useSessionFolders.getState().folders.length > 0) {
-		void switchSessionNow(session);
-		return;
-	}
-	const { isStreaming, isCompacting, isBackgroundCompacting, sessionId } = useSessionStore.getState();
-	if (session.id === sessionId) return;
-	const tab = focusedTab();
-	const replaces = !tab || canSwitchInPlace(tab, useSessionStore.getState(), session);
-	if (replaces && (isStreaming || isCompacting || isBackgroundCompacting)) {
-		useUiStore.getState().requestSessionSwitch(session);
-		return;
-	}
-	void switchSessionNow(session);
+	void runSerializedInSingleMode(() => requestSessionSwitchInternal(session));
 }

@@ -9,9 +9,10 @@
  */
 
 import { X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../../lib/i18n";
 import { isImeKeyEvent } from "../../../lib/ime";
+import { useModelStore } from "../../../stores/model";
 import { toast } from "../../../stores/toast";
 import { ModelValueSelect } from "../ModelValueSelect";
 
@@ -26,23 +27,31 @@ export interface ProviderLimitsEditorProps {
 
 function LimitInput({
 	limit,
+	planMaxInFlight,
 	disabled,
 	onCommit,
 }: {
-	limit: number;
+	limit?: number;
+	planMaxInFlight?: number;
 	disabled?: boolean;
-	/** null removes the row (provider becomes unlimited). */
+	/** null removes the row (provider falls back to plan limit or unlimited). */
 	onCommit: (limit: number | null) => void;
 }) {
 	const t = useT();
 	const [draft, setDraft] = useState<string | null>(null);
+	const cancelledRef = useRef(false);
 
 	const commit = () => {
+		if (cancelledRef.current) {
+			cancelledRef.current = false;
+			setDraft(null);
+			return;
+		}
 		if (draft === null) return;
 		const trimmed = draft.trim();
 		setDraft(null);
 		if (trimmed === "") {
-			onCommit(null);
+			if (limit !== undefined) onCommit(null);
 			return;
 		}
 		const num = Number(trimmed);
@@ -50,13 +59,25 @@ function LimitInput({
 			toast({ variant: "warning", message: t("settings.editors.errPositive") });
 			return;
 		}
-		const next = Math.max(1, Math.floor(num));
+		let next = Math.max(1, Math.floor(num));
+		if (planMaxInFlight !== undefined && next > planMaxInFlight) {
+			next = planMaxInFlight;
+			toast({
+				variant: "info",
+				message: t("settings.editors.limitClampedToPlan", { limit: planMaxInFlight }),
+			});
+		}
 		if (next !== limit) onCommit(next);
 	};
 
+	const placeholder =
+		planMaxInFlight !== undefined
+			? t("settings.editors.limitPlanShort", { limit: planMaxInFlight })
+			: t("settings.editors.limitUnlimited");
+
 	return (
 		<input
-			className={`${INPUT_CLASS} w-20 text-right`}
+			className={`${INPUT_CLASS} w-24 text-right`}
 			disabled={disabled}
 			inputMode="numeric"
 			onBlur={commit}
@@ -65,27 +86,52 @@ function LimitInput({
 				if (isImeKeyEvent(event)) return;
 				if (event.key === "Enter") event.currentTarget.blur();
 				if (event.key === "Escape") {
+					event.stopPropagation();
+					cancelledRef.current = true;
 					setDraft(null);
 					event.currentTarget.blur();
 				}
 			}}
-			placeholder={t("settings.editors.limitUnlimited")}
+			placeholder={placeholder}
 			spellCheck={false}
-			value={draft ?? String(limit)}
+			value={draft ?? (limit !== undefined ? String(limit) : "")}
 		/>
 	);
 }
 
 export function ProviderLimitsEditor({ value, onCommit, disabled }: ProviderLimitsEditorProps) {
 	const t = useT();
-	// Only finite positive numbers render as rows; anything else is dropped on
-	// the next commit, mirroring the agent's normalize/validate helpers.
-	const entries = Object.entries(value)
-		.filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]))
-		.sort(([a], [b]) => a.localeCompare(b));
+	const providers = useModelStore(s => s.providers);
+	const refreshProviders = useModelStore(s => s.refreshProviders);
+
+	useEffect(() => {
+		if (providers.length === 0) void refreshProviders().catch(() => {});
+	}, [providers.length, refreshProviders]);
+
+	const planLimits = useMemo(() => {
+		const map = new Map<string, number>();
+		for (const p of providers) {
+			if (typeof p.planMaxInFlight === "number" && p.planMaxInFlight > 0) {
+				map.set(p.id, p.planMaxInFlight);
+			}
+		}
+		return map;
+	}, [providers]);
+
+	// Only finite positive numbers render as configured rows; providers with a
+	// plan-declared cap also render so users see their enforced ceiling even before overriding.
+	const configuredMap = new Map<string, number>();
+	for (const [provider, raw] of Object.entries(value)) {
+		if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+			configuredMap.set(provider, raw);
+		}
+	}
+	const allProviders = [...new Set([...configuredMap.keys(), ...planLimits.keys()])].sort((a, b) =>
+		a.localeCompare(b),
+	);
 
 	const setLimit = (provider: string, limit: number | null) => {
-		const next: Record<string, unknown> = Object.fromEntries(entries);
+		const next: Record<string, unknown> = Object.fromEntries(configuredMap);
 		if (limit === null) {
 			delete next[provider];
 		} else {
@@ -96,30 +142,46 @@ export function ProviderLimitsEditor({ value, onCommit, disabled }: ProviderLimi
 
 	return (
 		<div className="flex w-full flex-col gap-1">
-			{entries.map(([provider, limit]) => (
-				<div className="flex items-center gap-1.5" key={provider}>
-					<span className="min-w-0 flex-1 truncate font-mono text-omp-sm text-(--omp-text)" title={provider}>
-						{provider}
-					</span>
-					<LimitInput disabled={disabled} limit={limit} onCommit={next => setLimit(provider, next)} />
-					{!disabled && (
-						<button
-							aria-label={t("settings.editors.kvRemove")}
-							className="shrink-0 text-(--omp-dim) hover:text-(--omp-error)"
-							onClick={() => setLimit(provider, null)}
-							type="button"
-						>
-							<X size={13} />
-						</button>
-					)}
-				</div>
-			))}
+			{allProviders.map(provider => {
+				const limit = configuredMap.get(provider);
+				const planCap = planLimits.get(provider);
+				return (
+					<div className="flex items-center gap-1.5" key={provider}>
+						<span className="min-w-0 flex-1 truncate font-mono text-omp-sm text-(--omp-text)" title={provider}>
+							{provider}
+						</span>
+						{planCap !== undefined && (
+							<span className="shrink-0 text-omp-xxs text-(--omp-dim)">
+								{t("settings.editors.limitPlanBadge", { limit: planCap })}
+							</span>
+						)}
+						<LimitInput
+							disabled={disabled}
+							limit={limit}
+							planMaxInFlight={planCap}
+							onCommit={next => setLimit(provider, next)}
+						/>
+						{!disabled && limit !== undefined && (
+							<button
+								aria-label={t("settings.editors.kvRemove")}
+								className="shrink-0 text-(--omp-dim) hover:text-(--omp-error)"
+								onClick={() => setLimit(provider, null)}
+								type="button"
+							>
+								<X size={13} />
+							</button>
+						)}
+					</div>
+				);
+			})}
 			{!disabled && (
 				<ModelValueSelect
 					disabled={disabled}
 					kind="provider"
 					onCommit={provider => {
-						if (provider !== "") setLimit(provider, 1);
+						if (provider !== "" && !configuredMap.has(provider)) {
+							setLimit(provider, Math.min(1, planLimits.get(provider) ?? 1));
+						}
 					}}
 					placeholder={t("settings.editors.limitAdd")}
 					value=""

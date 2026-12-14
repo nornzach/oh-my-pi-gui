@@ -673,9 +673,9 @@ app.whenReady().then(() => {
 	statsClient.probe().catch(() => {});
 });
 
-// macOS: re-create window on dock click
+// macOS: reveal hidden windows or re-create a window on dock click
 app.on("activate", () => {
-	if (windowManager && windowManager.getAllWindows().length === 0) {
+	if (windowManager && !windowManager.revealAllHiddenOrTarget()) {
 		spawnWindow();
 	}
 });

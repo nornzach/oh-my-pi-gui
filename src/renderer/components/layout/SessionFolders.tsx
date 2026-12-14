@@ -104,6 +104,9 @@ export function SessionFolderTree() {
 						void tabs.releaseUnreferencedTab(tab.id);
 					}
 				}
+				if (after.folders.length === 0 && useTabsStore.getState().tabs.length === 0) {
+					void useTabsStore.getState().openTab();
+				}
 			});
 		}
 		setEdit(null);

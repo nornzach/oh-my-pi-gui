@@ -351,8 +351,7 @@ export class ComputerToolExecutor {
 			'chk="$(mktemp /tmp/omp-type-chk-XXXXXX)"',
 			'trap \'rm -f "$tmp" "$chk"\' EXIT',
 			'printf \'%s\' "$1" | base64 -d > "$tmp"',
-			'setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 &',
-			'for i in $(seq 1 20); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then break; fi; sleep 0.05; done',
+			'setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 & for i in $(seq 1 20); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then break; fi; sleep 0.05; done',
 			"xdotool key --clearmodifiers ctrl+v",
 			...(pressEnter ? ["xdotool key --clearmodifiers Return"] : []),
 		].join(" && ");

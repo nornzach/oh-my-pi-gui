@@ -159,6 +159,7 @@ export function CommandPalette() {
 	const followUpMode = useSettingsStore(s => s.followUpMode);
 	const interruptMode = useSettingsStore(s => s.interruptMode);
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
+	const preciseModeEnabled = useSessionStore(s => s.preciseModeEnabled);
 	const prewalkArmed = useSessionStore(s => s.prewalkArmed);
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 
@@ -289,6 +290,7 @@ export function CommandPalette() {
 				followUpMode,
 				interruptMode,
 				planModeEnabled,
+				preciseModeEnabled,
 				prewalkArmed,
 				availableCommands,
 				openModelPicker,
@@ -335,6 +337,7 @@ export function CommandPalette() {
 					handoff: () => tabRpc.handoff(),
 					prompt: message => tabRpc.prompt(message),
 					setPlanMode: enabled => tabRpc.setPlanMode(enabled),
+					setPreciseMode: enabled => tabRpc.setPreciseMode(enabled),
 					setPrewalk: enabled => tabRpc.setPrewalk(enabled),
 					exportHtml: path => tabRpc.exportHtml(path),
 					setSessionName: name => tabRpc.setSessionName(name),
@@ -353,6 +356,7 @@ export function CommandPalette() {
 			followUpMode,
 			interruptMode,
 			planModeEnabled,
+			preciseModeEnabled,
 			prewalkArmed,
 			availableCommands,
 			openModelPicker,
@@ -387,6 +391,7 @@ export function CommandPalette() {
 			tabRpc.setSteeringMode,
 			tabRpc.setSessionName,
 			tabRpc.setPlanMode,
+			tabRpc.setPreciseMode,
 			tabRpc.setInterruptMode,
 			tabRpc.setFollowUpMode,
 			tabRpc.setFastMode,

@@ -450,8 +450,10 @@ export class SidecarManager extends EventEmitter {
 			}
 		};
 		this.#rpcClient = new RpcClient(send);
-		// Startup extensions can open a form before ready. Request the representation the GUI renders first.
-		void this.#rpcClient.command({ type: "set_ask_dialog", enabled: true, form: true }).catch(() => {});
+		// Startup extensions can open a form or searchSelect before ready. Request the representations the GUI renders first.
+		void this.#rpcClient
+			.command({ type: "set_ask_dialog", enabled: true, form: true, searchSelect: true })
+			.catch(() => {});
 
 		// Set up event batcher
 		this.#batcher = new EventBatcher(events => {

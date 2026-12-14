@@ -952,9 +952,15 @@ describe("LocalBotRuntime", () => {
 			),
 		);
 
-		// Reset session while the run is sleeping in retry backoff must cancel immediately without a 2nd attempt.
+		// Reset session while the run is sleeping in retry backoff must cancel immediately without a 2nd attempt
+		// and clear stale DM run history so failed/cancelled runs do not resurrect on reload.
 		await runtime.resetSession(chief.id);
-		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("cancelled"));
+		await vi.waitFor(() =>
+			expect(events.some(e => e.type === "run.updated" && e.run.id === run.id && e.run.state === "cancelled")).toBe(
+				true,
+			),
+		);
+		expect(store.getRun(run.id)).toBeNull();
 		expect(attempts).toBe(1);
 	});
 
@@ -1031,5 +1037,349 @@ describe("LocalBotRuntime", () => {
 		const userMsg = store.listMessages(chief.id).find(m => m.role === "user");
 		expect(userMsg?.attachments?.[0]?.path).toBeTruthy();
 		expect(userMsg?.attachments?.[0]?.previewUrl).toBeUndefined();
+	});
+
+	it("pauses parent run timeout while waiting on delegated sub-bots (#114)", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-delegate-timeout-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		let chiefPromptId: string | undefined;
+		let workerPromptCount = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			runTimeoutMs: 140,
+			maxRunRetries: 0,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const prompt = String(cmd.message ?? "");
+					if (prompt.includes("Coordinate slow workers")) {
+						chiefPromptId = cmd.id;
+						sidecar.sendSideChannel = frame => {
+							const record = frame as { type?: string; id?: string };
+							if (record.type === "host_tool_result" && record.id === "del-timeout-1") {
+								sidecar.emit("hostToolCall", {
+									id: "del-timeout-2",
+									toolName: "delegate_work",
+									arguments: { to: "SlowWorker", goal: "Do step 2" },
+								});
+								return;
+							}
+							if (record.type === "host_tool_result" && record.id === "del-timeout-2") {
+								sidecar.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: "Group task completed" }] },
+									},
+								]);
+								sidecar.emit("frame", { type: "prompt_result", id: chiefPromptId, status: "completed" });
+							}
+						};
+						queueMicrotask(() => {
+							sidecar.emit("hostToolCall", {
+								id: "del-timeout-1",
+								toolName: "delegate_work",
+								arguments: { to: "SlowWorker", goal: "Do step 1" },
+							});
+						});
+						return;
+					}
+					workerPromptCount += 1;
+					// Each worker stays within the 140ms budget (90ms), while two sequential
+					// delegations (180ms total) exceed the parent's 140ms wall-clock budget
+					// unless the parent timer pauses during delegate_work.
+					setTimeout(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: `Worker step ${workerPromptCount}` }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					}, 90);
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const worker = runtime.createBot({ name: "SlowWorker", role: "Worker", instructions: "Execute tasks" });
+		const group = runtime.createGroup({
+			name: "Collab",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+
+		await runtime.sendGroupMessage(group.id, "Coordinate slow workers");
+		await vi.waitFor(() => {
+			const groupMessages = store.listGroupMessages(group.id);
+			expect(groupMessages.some(m => m.senderKind === "bot" && m.content === "Group task completed")).toBe(true);
+		});
+
+		expect(workerPromptCount).toBe(2);
+		const runs = store.listRuns().filter(r => r.groupId === group.id);
+		expect(runs.some(r => r.botId === chief.id && r.state === "succeeded")).toBe(true);
+		expect(runs.some(r => r.error?.includes("time limit"))).toBe(false);
+	});
+
+	it("breaks cross-bot wait cycles immediately, wakes multi-ref wait_work on ask_back, and cascades parent cancellation", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults: Array<{ id?: string; isError?: boolean; text?: string }> = [];
+		const sidecarsByCwd = new Map<string, FakeSidecar>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const prompt = String(cmd.message ?? "");
+					if (prompt === "start A") {
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "a-to-b",
+								toolName: "delegate_work",
+								arguments: { to: "BotB", goal: "ask B" },
+							});
+						});
+					} else if (prompt === "start B") {
+						// Wait briefly so A's wait edge A->B is registered, then B tries B->A.
+						setTimeout(() => {
+							sc.emit("hostToolCall", {
+								id: "b-to-a",
+								toolName: "delegate_work",
+								arguments: { to: "BotA", goal: "cycle back" },
+							});
+						}, 40);
+					} else if (prompt.includes("ask B")) {
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "B done" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					} else if (prompt === "multi-ask") {
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "disp-1",
+								toolName: "dispatch_work",
+								arguments: { to: "BotA", goal: "ask-worker" },
+							});
+							sc.emit("hostToolCall", {
+								id: "disp-2",
+								toolName: "dispatch_work",
+								arguments: { to: "BotB", goal: "slow-worker" },
+							});
+						});
+					} else if (prompt.includes("ask-worker")) {
+						setTimeout(() => {
+							sc.emit("hostToolCall", {
+								id: "ask-1",
+								toolName: "ask_back",
+								arguments: { question: "Need input?" },
+							});
+						}, 30);
+					}
+					// slow-worker intentionally stays pending until cancelled by parent cancelRun
+				});
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result") {
+						const text = rec.result?.content?.[0]?.text;
+						toolResults.push({ id: rec.id, isError: rec.isError, text });
+						if (rec.id === "b-to-a") {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "B handled cycle" }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						} else if (rec.id === "a-to-b") {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "A finished" }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						}
+					}
+				};
+				sidecarsByCwd.set(spec.cwd, sidecar);
+				return sidecar;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const botA = runtime.createBot({ name: "BotA", role: "A", instructions: "A" });
+		const botB = runtime.createBot({ name: "BotB", role: "B", instructions: "B" });
+
+		// 1. Cross-request wait cycle: A -> B while B -> A must immediately reject B->A instead of deadlocking.
+		const runA = await runtime.sendMessage(botA.id, "start A");
+		const runB = await runtime.sendMessage(botB.id, "start B");
+		await vi.waitFor(() => {
+			expect(store.getRun(runA.id)?.state).toBe("succeeded");
+			expect(store.getRun(runB.id)?.state).toBe("succeeded");
+		});
+		const cycleRes = toolResults.find(r => r.id === "b-to-a");
+		expect(cycleRes?.isError).toBe(true);
+		expect(cycleRes?.text).toContain("Wait cycle detected");
+
+		// 2. Multi-ref wait_work returns immediately on W1 ask_back without waiting for slow W2,
+		//    and cancelling Chief cascade-cancels both workers.
+		const chiefRun = await runtime.sendMessage(chief.id, "multi-ask");
+		await vi.waitFor(() => {
+			expect(toolResults.some(r => r.id === "disp-1")).toBe(true);
+			expect(toolResults.some(r => r.id === "disp-2")).toBe(true);
+		});
+		const ref1 = (JSON.parse(toolResults.find(r => r.id === "disp-1")!.text!) as { workRef: string }).workRef;
+		const ref2 = (JSON.parse(toolResults.find(r => r.id === "disp-2")!.text!) as { workRef: string }).workRef;
+		const chiefSidecar = [...sidecarsByCwd.values()].find(sc =>
+			sc.commands.some(c => c.type === "prompt" && c.message === "multi-ask"),
+		)!;
+		chiefSidecar.emit("hostToolCall", {
+			id: "wait-both",
+			toolName: "wait_work",
+			arguments: { work_refs: [ref1, ref2] },
+		});
+		await vi.waitFor(() => expect(toolResults.some(r => r.id === "wait-both")).toBe(true));
+		const waitPayload = JSON.parse(toolResults.find(r => r.id === "wait-both")!.text!) as {
+			results: Array<{ workRef: string; state: string; question?: string }>;
+		};
+		expect(waitPayload.results.find(r => r.workRef === ref1)?.state).toBe("waiting");
+		expect(waitPayload.results.find(r => r.workRef === ref1)?.question).toBe("Need input?");
+		expect(waitPayload.results.find(r => r.workRef === ref2)?.state).toBe("running");
+
+		await runtime.cancelRun(chiefRun.id);
+		await vi.waitFor(() => {
+			const dels = store.listDelegations(20).filter(d => d.workRef === ref1 || d.workRef === ref2);
+			expect(dels).toHaveLength(2);
+			expect(dels.every(d => d.state === "cancelled")).toBe(true);
+		});
+	});
+
+	it("isolates group delegation worker runs from group cancellation and deep-cleans deleteGroup", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-group-del-"));
+		const store = new LocalBotStore(path.join(rootDir, "local-bots.db"));
+		const events: BotEvent[] = [];
+		const toolResults: Array<{ id: string; isError?: boolean; text?: string }> = [];
+		let chiefSidecar: FakeSidecar | null = null;
+		let workerRunStarted = false;
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("group-delegate-check")) {
+						chiefSidecar = sc;
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "grp-disp-1",
+								toolName: "dispatch_work",
+								arguments: { to: "Helper", goal: "Do group subtask" },
+							});
+						});
+					} else if (msg.includes("Do group subtask")) {
+						workerRunStarted = true;
+						// Stay running until explicitly cancelled.
+					}
+				});
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = (frame: object) => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.push({ id: rec.id, isError: rec.isError, text: rec.result?.content?.[0]?.text });
+					}
+				};
+				return sidecar;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const helper = runtime.createBot({ name: "Helper", role: "Helper", instructions: "Help" });
+		const group = runtime.createGroup({
+			name: "Design",
+			memberIds: [chief.id, helper.id],
+			adminBotId: chief.id,
+		});
+
+		await runtime.sendGroupMessage(group.id, "group-delegate-check");
+		await vi.waitFor(() => expect(toolResults.some(r => r.id === "grp-disp-1")).toBe(true));
+		await vi.waitFor(() => expect(workerRunStarted).toBe(true));
+
+		const delegation = store.listDelegations(10)[0];
+		expect(delegation?.groupId).toBe(group.id);
+
+		const workerRun = store.listRuns().find(r => r.botId === helper.id);
+		expect(workerRun).toBeDefined();
+		expect(workerRun?.groupId ?? null).toBeNull();
+
+		const chiefGroupRun = store.listRuns().find(r => r.botId === chief.id && r.groupId === group.id);
+		expect(chiefGroupRun?.state).toBe("running");
+
+		// Cancelling the single delegated worker must NOT cancel Chief's group turn.
+		await runtime.cancelRun(workerRun!.id);
+		await vi.waitFor(() => expect(store.getRun(workerRun!.id)?.state).toBe("cancelled"));
+		expect(store.getRun(chiefGroupRun!.id)?.state).toBe("running");
+		expect(chiefSidecar).not.toBeNull();
+
+		// Deleting the group aborts active group runs and wipes group messages/runs/delegations.
+		runtime.deleteGroup(group.id);
+		expect(store.getGroup(group.id)).toBeNull();
+		expect(store.listGroupMessages(group.id)).toEqual([]);
+		expect(store.listRuns().filter(r => r.groupId === group.id)).toEqual([]);
+		expect(store.listDelegations(50).filter(d => d.groupId === group.id)).toEqual([]);
+		expect(events.some(e => e.type === "group.deleted" && e.groupId === group.id)).toBe(true);
 	});
 });

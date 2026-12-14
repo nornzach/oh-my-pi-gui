@@ -19,6 +19,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { CodeBlock as SharedCodeBlock } from "../components/chat/CodeBlock";
+import { DiffFenceBlock, DirectiveBlock, InlineTagPill } from "../components/chat/MarkdownDirectives";
 import { MermaidBlock } from "../components/chat/MermaidBlock";
 import { WireRefChip } from "../components/chat/WireRefChip";
 import { ZoomableImage } from "../components/common/ImageViewer";
@@ -29,6 +30,7 @@ import { saveGuiPreference } from "./display-preferences";
 import { previewFile } from "./file-actions";
 import { useT } from "./i18n";
 import { type FileTarget, isWebUrl, looksLikeFilePath, parseFileTarget } from "./link-targets";
+import { parseDirectiveSegments, rehypeInlineTags, remarkCodeMeta } from "./markdown-directives";
 import { useResolvedPath } from "./path-resolver";
 import { PREVIEW_HEIGHT_LG, PREVIEW_SCROLL_CODE } from "./preview";
 import { rehypeDrivePaths } from "./rehype-drive-paths";
@@ -77,6 +79,7 @@ const REMARK_PLUGINS: Options["remarkPlugins"] = [
 	remarkGfm,
 	remarkAutolinkBoundary,
 	remarkFilePaths,
+	remarkCodeMeta,
 	remarkMath,
 	remarkDollarGuard,
 	remarkWireRefs,
@@ -87,6 +90,7 @@ const REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR: Options["remarkPlugins"] = [
 	remarkGfm,
 	remarkAutolinkBoundary,
 	remarkFilePaths,
+	remarkCodeMeta,
 	[remarkMath, { singleDollarTextMath: false }],
 	[remarkDollarGuard, { singleDollarTextMath: false }],
 	remarkWireRefs,
@@ -157,7 +161,10 @@ const SANITIZE_SCHEMA: SanitizeSchema = {
 		// Value-checked: raw HTML must not smuggle arbitrary classes (compiled
 		// Tailwind utilities like `fixed inset-0` would let model text overlay
 		// the whole app). Spans get no className at all — nothing consumes one.
-		code: [["className", /^language-[a-zA-Z0-9_-]+$/]],
+		code: [
+			["className", /^language-[a-zA-Z0-9_-]+$/],
+			["dataOmpCodeMeta", /^[^<>'"\r\n]{1,300}$/],
+		],
 		img: ["src", "alt", "title"],
 		video: ["src", "title", ["autoPlay", true]],
 		// Value-pinned: only type="checkbox" survives; any other type value is
@@ -194,6 +201,7 @@ const REHYPE_PLUGINS: Options["rehypePlugins"] = [
 	[rehypeSanitize, SANITIZE_SCHEMA],
 	rehypeKatex,
 	rehypeWireRefs,
+	rehypeInlineTags,
 ];
 
 // react-markdown's defaultUrlTransform blanks data:/file: URLs even when the
@@ -480,21 +488,28 @@ const FENCE_LANGUAGE_RE = /(?:^|\s)language-(\S+)/;
 function Pre({ children }: ComponentPropsWithoutRef<"pre">) {
 	const showLineNumbers = useCodeLineNumbers();
 	const streaming = useContext(StreamingContent);
+	const sourcePath = useContext(MarkdownSourcePath);
 	// A mermaid fence swaps the whole block for a diagram with its own chrome —
 	// skip the <pre> wrapper so the diagram is not boxed like code.
 	if (isMermaidCodeElement(children)) return <>{children}</>;
 	// Every other fence renders through the shared CodeBlock: same language
 	// badge, copy button, gutter, and lazy highlighting as the tool cards. The
 	// fence's trailing newline never paints a visible line — strip it.
-	const codeClass =
-		isValidElement<{ className?: unknown }>(children) && typeof children.props.className === "string"
-			? children.props.className
-			: "";
+	const codeProps = isValidElement<{ className?: unknown; "data-omp-code-meta"?: unknown }>(children)
+		? children.props
+		: undefined;
+	const codeClass = typeof codeProps?.className === "string" ? codeProps.className : "";
+	const codeMeta = typeof codeProps?.["data-omp-code-meta"] === "string" ? codeProps["data-omp-code-meta"] : undefined;
 	// Undefined for an unlabeled fence: CodeBlock then shows no language badge.
 	const language = FENCE_LANGUAGE_RE.exec(codeClass)?.[1];
+	const rawCode = textOf(children).replace(/\n$/, "");
+	const langLower = language?.toLowerCase();
+	if (langLower === "diff" || langLower === "patch") {
+		return <DiffFenceBlock code={rawCode} meta={codeMeta} sourcePath={sourcePath} />;
+	}
 	return (
 		<SharedCodeBlock
-			code={textOf(children).replace(/\n$/, "")}
+			code={rawCode}
 			language={language}
 			showLineNumbers={showLineNumbers}
 			onToggleLineNumbers={() => void setCodeLineNumbersPref(!showLineNumbers)}
@@ -762,10 +777,19 @@ function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"
 	);
 }
 
-function MarkdownSpan(props: ComponentPropsWithoutRef<"span"> & { "data-omp-wire-ref"?: string; node?: unknown }) {
-	const { node: _node, "data-omp-wire-ref": wireRefId, ...rest } = props;
+function MarkdownSpan(
+	props: ComponentPropsWithoutRef<"span"> & {
+		"data-omp-wire-ref"?: string;
+		"data-omp-inline-tag"?: string;
+		node?: unknown;
+	},
+) {
+	const { node: _node, "data-omp-wire-ref": wireRefId, "data-omp-inline-tag": inlineTag, ...rest } = props;
 	if (typeof wireRefId === "string" && wireRefId.length > 0) {
 		return <WireRefChip refId={wireRefId} />;
+	}
+	if (typeof inlineTag === "string" && inlineTag.length > 0) {
+		return <InlineTagPill tag={inlineTag} />;
 	}
 	return <span {...rest} />;
 }
@@ -787,9 +811,65 @@ const COMPONENTS: Components = {
 	span: MarkdownSpan,
 };
 
+const MAX_DIRECTIVE_DEPTH = 6;
+
+function MarkdownTree({
+	content,
+	singleDollarTextMath,
+	depth = 0,
+}: {
+	content: string;
+	singleDollarTextMath: boolean;
+	depth?: number;
+}) {
+	const remarkPlugins = singleDollarTextMath ? REMARK_PLUGINS : REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR;
+	const segments =
+		depth < MAX_DIRECTIVE_DEPTH ? parseDirectiveSegments(content) : [{ type: "markdown" as const, content }];
+	if (segments.length === 1 && segments[0]!.type === "markdown") {
+		return (
+			<ReactMarkdown
+				remarkPlugins={remarkPlugins}
+				rehypePlugins={REHYPE_PLUGINS}
+				components={COMPONENTS}
+				urlTransform={URL_TRANSFORM}
+			>
+				{segments[0]!.content}
+			</ReactMarkdown>
+		);
+	}
+	const renderNested = (nestedContent: string, nextDepth: number) => (
+		<MarkdownTree content={nestedContent} singleDollarTextMath={singleDollarTextMath} depth={nextDepth} />
+	);
+	return (
+		<>
+			{segments.map((segment, index) =>
+				segment.type === "markdown" ? (
+					<ReactMarkdown
+						key={`md-${index}`}
+						remarkPlugins={remarkPlugins}
+						rehypePlugins={REHYPE_PLUGINS}
+						components={COMPONENTS}
+						urlTransform={URL_TRANSFORM}
+					>
+						{segment.content}
+					</ReactMarkdown>
+				) : (
+					<DirectiveBlock
+						key={`dir-${index}-${segment.name}-${segment.title}`}
+						segment={segment}
+						depth={depth}
+						renderMarkdown={renderNested}
+					/>
+				),
+			)}
+		</>
+	);
+}
+
 /**
  * Renders markdown content with GFM, a sanitized raw-HTML subset, KaTeX math,
- * and syntax highlighting. Memoized: re-parses only when `content` changes.
+ * omp rich directives (`:::note`, `::::tabs`, `:::steps`, `:::stats`, `:::tree`),
+ * diff fences, and syntax highlighting. Memoized: re-parses only when `content` changes.
  */
 export const MarkdownRenderer = memo(function MarkdownRenderer({
 	content,
@@ -803,14 +883,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
 			<StreamingContent.Provider value={streaming}>
 				<CodeLineNumbersOverride.Provider value={codeLineNumbers}>
 					<MarkdownSourcePath.Provider value={sourcePath}>
-						<ReactMarkdown
-							remarkPlugins={singleDollarTextMath ? REMARK_PLUGINS : REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR}
-							rehypePlugins={REHYPE_PLUGINS}
-							components={COMPONENTS}
-							urlTransform={URL_TRANSFORM}
-						>
-							{content}
-						</ReactMarkdown>
+						<MarkdownTree content={content} singleDollarTextMath={singleDollarTextMath} />
 					</MarkdownSourcePath.Provider>
 				</CodeLineNumbersOverride.Provider>
 			</StreamingContent.Provider>

@@ -310,6 +310,7 @@ export function App() {
 				"chatWidth",
 				"tabWidth",
 				"tabRows",
+				"singleTabMode",
 				"linkOpenMode",
 				"collapseLargePastes",
 				"askInline",
@@ -408,6 +409,9 @@ export function App() {
 				}
 				if ((prefs.tabRows === "single" || prefs.tabRows === "multi") && !changedPreferences.has("tabRows")) {
 					useUiStore.setState({ tabRows: prefs.tabRows });
+				}
+				if (typeof prefs.singleTabMode === "boolean" && !changedPreferences.has("singleTabMode")) {
+					useUiStore.setState({ singleTabMode: prefs.singleTabMode });
 				}
 				if (
 					(prefs.linkOpenMode === "panel" || prefs.linkOpenMode === "external") &&

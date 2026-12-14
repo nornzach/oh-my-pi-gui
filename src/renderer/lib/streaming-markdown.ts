@@ -32,6 +32,44 @@ const LIST_ITEM_RE = /^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]/;
 /** A lone, possibly-still-growing marker token ("-", "2", "2.") — a list
  * continuation candidate that must not yet end the block. */
 const PARTIAL_MARKER_RE = /^(?:[-*+]|\d{1,9}[.)]?)$/;
+const DIRECTIVE_OPENER_RE = /^ {0,3}(:{3,})[ \t]*([A-Za-z][A-Za-z0-9-]*)(?![A-Za-z0-9-])(?=[ \t[]|$)/;
+const DIRECTIVE_CLOSER_RE = /^ {0,3}(:{3,})[ \t]*$/;
+const DIRECTIVE_NAMES = new Set([
+	"note",
+	"info",
+	"tip",
+	"hint",
+	"important",
+	"warning",
+	"warn",
+	"caution",
+	"danger",
+	"error",
+	"insight",
+	"details",
+	"fold",
+	"tabs",
+	"tab",
+	"columns",
+	"column",
+	"cards",
+	"grid",
+	"card",
+	"steps",
+	"timeline",
+	"stats",
+	"metrics",
+	"tree",
+]);
+
+const IMPLICIT_GROUP_MEMBERS = new Set(["tab", "column", "card"]);
+const PARTIAL_DIRECTIVE_OPENER_RE = /^ {0,3}:+(?:[ \t]*[A-Za-z-]*)?$/;
+
+function closedDirectiveIndex(open: readonly number[], colons: number): number {
+	for (let i = open.length - 1; i >= 0; i--) if (open[i] === colons) return i;
+	for (let i = open.length - 1; i >= 0; i--) if (open[i]! < colons) return i;
+	return -1;
+}
 
 /** Approximate visual columns of the line's leading whitespace (tab = 4). */
 function leadingColumns(line: string): number {
@@ -65,6 +103,9 @@ export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegment
 	let offset = 0;
 	let fence: FenceState | null = null;
 	let displayMath: "$$" | "\\]" | null = null;
+	const directiveOpen: number[] = [];
+	let topDirectiveName: string | null = null;
+	let pendingGroup: { memberName: string; boundary: number } | null = null;
 	// Blank lines inside a list block are NOT stable boundaries: an indented
 	// continuation or a further item still belongs to the same <li>, so
 	// promotion defers until a line proves the list ended. Without this,
@@ -81,16 +122,19 @@ export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegment
 		sawFirstLine = false;
 		listColumn = null;
 		pendingBoundary = null;
+		pendingGroup = null;
 	};
 
 	while (offset < text.length) {
 		const newline = text.indexOf("\n", offset);
 		const hasNewline = newline !== -1;
 		const end = hasNewline ? newline + 1 : text.length;
-		const line = text.slice(offset, hasNewline ? newline : text.length);
+		const rawLine = text.slice(offset, hasNewline ? newline : text.length);
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 		const trimmed = line.trim();
 		let closedFence = false;
 		let closedMath = false;
+		let closedDirective = false;
 
 		// A pending list boundary resolves against the FIRST following
 		// non-blank line — even when that line opens a fence or math block,
@@ -103,6 +147,18 @@ export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegment
 				LIST_ITEM_RE.test(line) || PARTIAL_MARKER_RE.test(trimmed) || leadingColumns(line) >= (listColumn ?? 0);
 			if (!continuesList) promote(pendingBoundary);
 			pendingBoundary = null;
+		}
+
+		if (pendingGroup !== null && trimmed.length > 0) {
+			const nextOpener = DIRECTIVE_OPENER_RE.exec(line);
+			const continuesGroup =
+				(nextOpener && nextOpener[2]!.toLowerCase() === pendingGroup.memberName) ||
+				(!hasNewline && PARTIAL_DIRECTIVE_OPENER_RE.test(line));
+			if (nextOpener && nextOpener[2]!.toLowerCase() === pendingGroup.memberName) {
+				pendingGroup = null;
+			} else if (!continuesGroup) {
+				promote(pendingGroup.boundary);
+			}
 		}
 
 		if (fence) {
@@ -130,12 +186,52 @@ export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegment
 			}
 		}
 
-		if (hasNewline && !fence && !displayMath && (closedFence || (closedMath && listColumn === null))) {
-			promote(end);
-		} else if (!fence && !displayMath && !closedFence && !closedMath) {
+		if (!fence && !closedFence && !displayMath && !closedMath) {
+			if (directiveOpen.length > 0) {
+				const closer = DIRECTIVE_CLOSER_RE.exec(line);
+				if (closer) {
+					const at = closedDirectiveIndex(directiveOpen, closer[1]!.length);
+					if (at === 0) {
+						directiveOpen.length = 0;
+						closedDirective = true;
+					} else if (at > 0) {
+						directiveOpen.length = at;
+					}
+				} else {
+					const opener = DIRECTIVE_OPENER_RE.exec(line);
+					if (opener) directiveOpen.push(opener[1]!.length);
+				}
+			} else {
+				const opener = DIRECTIVE_OPENER_RE.exec(line);
+				const name = opener?.[2]?.toLowerCase();
+				if (opener && name && DIRECTIVE_NAMES.has(name)) {
+					directiveOpen.push(opener[1]!.length);
+					topDirectiveName = name;
+				}
+			}
+		}
+
+		const inDirective = directiveOpen.length > 0;
+		if (
+			hasNewline &&
+			!fence &&
+			!displayMath &&
+			!inDirective &&
+			(closedDirective || closedFence || (closedMath && listColumn === null))
+		) {
+			if (closedDirective && topDirectiveName && IMPLICIT_GROUP_MEMBERS.has(topDirectiveName)) {
+				pendingGroup = { memberName: topDirectiveName, boundary: end };
+				topDirectiveName = null;
+			} else {
+				topDirectiveName = null;
+				promote(end);
+			}
+		} else if (!fence && !displayMath && !inDirective && !closedFence && !closedMath && !closedDirective) {
 			if (trimmed.length === 0) {
 				if (hasNewline) {
-					if (listColumn !== null) {
+					if (pendingGroup !== null) {
+						// Blank lines between consecutive `:::tab`/`:::column`/`:::card` siblings stay open.
+					} else if (listColumn !== null) {
 						if (pendingBoundary === null) pendingBoundary = end;
 					} else {
 						promote(end);
@@ -173,7 +269,7 @@ const TABLE_DELIMITER_RE = /^[ \t]{0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \
  * a bare heading marker, a list marker still waiting for text, or a run of
  * `-`/`=` that would briefly turn the paragraph above into a setext heading.
  */
-const UNSETTLED_LINE_RE = /^[ \t]{0,3}(?:#{1,6}|[-*+]|\d{1,9}[.)]?|-+|=+|>)[ \t]*$/;
+const UNSETTLED_LINE_RE = /^[ \t]{0,3}(?:#{1,6}|[-*+]|\d{1,9}[.)]?|-+|=+|>|:+)[ \t]*$/;
 
 /** Collapse inline code spans to same-length filler so their content is never read as markup. */
 function maskInlineCode(line: string): { masked: string; openTick: boolean } {

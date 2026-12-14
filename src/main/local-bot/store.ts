@@ -189,6 +189,7 @@ interface DelegationRow {
 	to_bot_id: string;
 	goal: string;
 	summary: string | null;
+	group_id?: string | null;
 	state: BotDelegation["state"];
 	result: string | null;
 	created_at: number;
@@ -428,6 +429,7 @@ const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	toBotId: row.to_bot_id,
 	goal: row.goal,
 	...(row.summary != null ? { summary: row.summary } : {}),
+	...(row.group_id != null ? { groupId: row.group_id } : {}),
 	state: row.state,
 	result: row.result,
 	createdAt: row.created_at,
@@ -650,6 +652,7 @@ export class LocalBotStore {
 		this.#ensureColumn("routine_proposals", "auto_applied", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("routine_proposals", "previous_routine_json", "TEXT");
 		this.#ensureColumn("delegations", "summary", "TEXT");
+		this.#ensureColumn("delegations", "group_id", "TEXT");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
 		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
 		if (!this.getSetting("migration.inherit_default_v1")) {
@@ -912,6 +915,8 @@ export class LocalBotStore {
 		this.#db.prepare("DELETE FROM routine_executions WHERE bot_id = ?").run(id);
 		this.#db.prepare("DELETE FROM routine_proposals WHERE bot_id = ?").run(id);
 		this.#db.prepare("DELETE FROM routines WHERE bot_id = ?").run(id);
+		this.#db.prepare("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
+		this.#db.prepare("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
 		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 		this.#db.prepare("DELETE FROM bots WHERE id = ?").run(id);
 		for (const group of this.listGroups()) {
@@ -1571,8 +1576,9 @@ export class LocalBotStore {
 		const next: BotGroup = {
 			...current,
 			...patch,
-			name: patch.name !== undefined ? patch.name.trim() || current.name : current.name,
-			notice: patch.notice !== undefined ? patch.notice.trim() : current.notice,
+			id: current.id,
+			name: typeof patch.name === "string" ? patch.name.trim() || current.name : current.name,
+			notice: typeof patch.notice === "string" ? patch.notice.trim() : current.notice,
 			memberIds,
 			updatedAt: Date.now(),
 		};
@@ -1597,6 +1603,11 @@ export class LocalBotStore {
 
 	deleteGroup(id: string): void {
 		this.#db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM tool_steps WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM approvals WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM delegations WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM queued_runs WHERE group_id = ?").run(id);
+		this.#db.prepare("DELETE FROM runs WHERE group_id = ?").run(id);
 		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
 		this.#db.prepare("DELETE FROM groups WHERE id = ?").run(id);
 	}
@@ -1671,11 +1682,18 @@ export class LocalBotStore {
 		return collected;
 	}
 
-	createDelegation(fromBotId: string, toBotId: string, goal: string, summary?: string | null): BotDelegation {
+	createDelegation(
+		fromBotId: string,
+		toBotId: string,
+		goal: string,
+		summary?: string | null,
+		groupId?: string | null,
+	): BotDelegation {
 		const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
 		this.setSetting("delegation.seq", String(nextNum));
 		const now = Date.now();
 		const cleanSummary = summary?.trim() || null;
+		const cleanGroupId = groupId?.trim() || null;
 		const delegation: BotDelegation = {
 			id: randomUUID(),
 			workRef: `W${nextNum}`,
@@ -1683,6 +1701,7 @@ export class LocalBotStore {
 			toBotId,
 			goal,
 			...(cleanSummary ? { summary: cleanSummary } : {}),
+			...(cleanGroupId ? { groupId: cleanGroupId } : {}),
 			state: "queued",
 			result: null,
 			createdAt: now,
@@ -1690,8 +1709,8 @@ export class LocalBotStore {
 		};
 		this.#db
 			.prepare(
-				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, state, result, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, state, result, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				delegation.id,
@@ -1700,6 +1719,7 @@ export class LocalBotStore {
 				delegation.toBotId,
 				delegation.goal,
 				cleanSummary,
+				cleanGroupId,
 				delegation.state,
 				delegation.result,
 				delegation.createdAt,
@@ -1729,7 +1749,16 @@ export class LocalBotStore {
 	}
 
 	clearDelegationsForBot(botId: string): void {
-		this.#db.prepare("DELETE FROM delegations WHERE from_bot_id = ?").run(botId);
+		this.#db.prepare("DELETE FROM delegations WHERE from_bot_id = ? AND group_id IS NULL").run(botId);
+	}
+
+	clearDmRunsForBot(botId: string): void {
+		this.#db
+			.prepare(
+				"DELETE FROM tool_steps WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ? AND group_id IS NULL AND routine_id IS NULL)",
+			)
+			.run(botId);
+		this.#db.prepare("DELETE FROM runs WHERE bot_id = ? AND group_id IS NULL AND routine_id IS NULL").run(botId);
 	}
 
 	getComputer(botId: string, defaultWorkDir: string | null = null): BotComputer {

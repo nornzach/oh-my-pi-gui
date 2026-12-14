@@ -380,8 +380,9 @@ export function botHostToolDefinitions(isMain: boolean): HostToolDefinition[] {
 			parameters: {
 				type: "object",
 				properties: {
-					action: { type: "string", enum: ["overview", "report", "skills"] },
+					action: { type: "string", enum: ["overview", "report", "skills", "edit"] },
 					cwd: { type: "string", description: "Optional project directory for project-scoped memory overview." },
+					edit: { type: "object", description: "Memory edit payload when action is 'edit'." },
 				},
 				required: ["action"],
 			},

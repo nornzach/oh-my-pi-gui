@@ -70,6 +70,20 @@ export function applySessionState(state: RpcSessionState, fallbackName?: string)
 	useTodoStore.getState().setPhases(state.todoPhases);
 }
 
+const sessionRefreshVersions = new WeakMap<SessionRuntime, number>();
+
+function applyNonEventSessionFields(state: RpcSessionState): void {
+	writeUsage(state);
+	useSessionStore.setState({
+		planModeEnabled: state.planModeEnabled ?? false,
+		preciseModeEnabled: state.preciseModeEnabled ?? false,
+		...(state.pendingColdCompaction !== undefined ? { pendingColdCompaction: state.pendingColdCompaction } : {}),
+		...(state.activeModelPreset !== undefined ? { activeModelPreset: state.activeModelPreset } : {}),
+		...(state.defaultModelPreset !== undefined ? { defaultModelPreset: state.defaultModelPreset } : {}),
+		...(state.sampling !== undefined ? { sampling: state.sampling } : {}),
+	});
+}
+
 /**
  * Light re-sync of session state (no transcript/subagent fetch). Used for
  * agent_start: server-side plan-mode exits (plan_approval accept) emit no
@@ -82,11 +96,14 @@ export async function refreshSessionState(tabId = useTabsStore.getState().active
 	// Live tabs may legitimately lack one yet (boot race) — create on demand.
 	const runtime = isTabClosed(tabId) ? sessionRuntime(tabId) : ensureTabRuntime(tabId);
 	if (!runtime) return;
+	const version = (sessionRefreshVersions.get(runtime) ?? 0) + 1;
+	sessionRefreshVersions.set(runtime, version);
 	const sessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId;
 	const eventVersion = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion;
 	try {
 		const res = await runtime.command({ type: "get_state" });
 		if (
+			sessionRefreshVersions.get(runtime) !== version ||
 			sessionRuntime(tabId) !== runtime ||
 			sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId !== sessionId ||
 			!res.success ||
@@ -95,15 +112,42 @@ export async function refreshSessionState(tabId = useTabsStore.getState().active
 			return;
 		const state = res.data as RpcSessionState;
 		// Events that landed during the round trip already updated the stores, so
-		// this snapshot is behind on everything they carry. Usage has no event
-		// carrier, so it stays the freshest reading we have either way.
+		// this snapshot is behind on everything they carry. Usage and config/mode
+		// fields have no event carrier, so apply them even when eventVersion churned.
 		const churned = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion !== eventVersion;
 		withSessionRuntime(tabId, () => {
-			if (churned) writeUsage(state);
+			if (churned) applyNonEventSessionFields(state);
 			else applySessionState(state);
 		});
 	} catch {
 		// Transient — the next heartbeat or hydration retries.
+	}
+}
+
+const configSnapshotVersions = new WeakMap<SessionRuntime, number>();
+
+/** Narrow get_state sync for `config_update`: updates presets, pending compaction, and modes without re-running settings sync or clobbering live streaming state. */
+export async function refreshConfigSnapshot(tabId = useTabsStore.getState().activeTabId): Promise<void> {
+	if (!tabId) return;
+	const runtime = isTabClosed(tabId) ? sessionRuntime(tabId) : ensureTabRuntime(tabId);
+	if (!runtime) return;
+	const version = (configSnapshotVersions.get(runtime) ?? 0) + 1;
+	configSnapshotVersions.set(runtime, version);
+	const sessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId;
+	try {
+		const res = await runtime.command({ type: "get_state" });
+		if (
+			configSnapshotVersions.get(runtime) !== version ||
+			sessionRuntime(tabId) !== runtime ||
+			sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId !== sessionId ||
+			!res.success ||
+			res.data == null
+		)
+			return;
+		const state = res.data as RpcSessionState;
+		withSessionRuntime(tabId, () => applyNonEventSessionFields(state));
+	} catch {
+		// Transient — next config or hydration retries.
 	}
 }
 

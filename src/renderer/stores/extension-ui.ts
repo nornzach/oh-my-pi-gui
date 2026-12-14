@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import type { ExtensionUIRequest } from "../../shared/rpc-types";
+import type { ExtensionUIRequest, RpcCommand, RpcResponse } from "../../shared/rpc-types";
 import type { FormFieldDraft } from "../components/dialogs/FormDialog";
 import {
 	allSessionRuntimes,
@@ -224,6 +224,17 @@ export function useAllPendingRequests(): ExtensionUIRequest[] {
 export function removeExtensionRequest(id: string): void {
 	defaultExtensionUiStore.getState().removeRequest(id);
 	for (const { store } of runtimeExtensionStores()) store.getState().removeRequest(id);
+}
+
+/** Return the owning tab's RPC command sender for a pending extension request, if any. */
+export function commandForExtensionRequest(id: string): ((command: RpcCommand) => Promise<RpcResponse>) | undefined {
+	for (const runtime of allSessionRuntimes()) {
+		const store = runtime.stores.get("extensionUi") as StoreApi<ExtensionUiStore> | undefined;
+		if (store?.getState().pendingRequests.some(request => request.id === id)) {
+			return runtime.command;
+		}
+	}
+	return undefined;
 }
 
 /** Drafts of a pending form, from whichever tab store owns the request. */

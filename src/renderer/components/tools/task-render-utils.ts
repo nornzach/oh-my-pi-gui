@@ -183,7 +183,8 @@ export function extractReviewResult(items: RenderYieldItem[]): ReviewResult | un
 	if (
 		(correctness !== "correct" && correctness !== "incorrect") ||
 		typeof explanation !== "string" ||
-		typeof confidence !== "number"
+		typeof confidence !== "number" ||
+		!Number.isFinite(confidence)
 	) {
 		return undefined;
 	}

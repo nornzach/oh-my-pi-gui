@@ -1,7 +1,9 @@
 import { ArrowDown, ArrowUp, Clock, DollarSign, Zap } from "lucide-react";
 import { useDisplayPreference } from "../../lib/display-preferences";
-import { formatDuration, formatTokens } from "../../lib/format";
+import { formatCost, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useSettingsStore } from "../../stores/settings";
+import { useUiStore } from "../../stores/ui";
 
 /** Below this the rate is nonsense (cached/instant responses yield absurd tok/s). */
 const MIN_DURATION_MS = 100;
@@ -56,10 +58,6 @@ export function readUsage(message: UsageSource): MessageUsage | null {
 	return { input, output, cacheRead, cacheWrite, costTotal };
 }
 
-function formatCost(total: number): string {
-	return `$${total >= 1 ? total.toFixed(2) : total.toPrecision(2)}`;
-}
-
 /** Output tok/s of a turn; null below the duration floor where the rate is nonsense. */
 export function usageTokPerSec(output: number, durationMs: number): number | null {
 	return durationMs > MIN_DURATION_MS && output > 0 ? (output / durationMs) * 1000 : null;
@@ -74,13 +72,19 @@ export function usageTokPerSec(output: number, durationMs: number): number | nul
  */
 export function UsageRow({ message }: { message: UsageSource }) {
 	const t = useT();
-	// Honors the shared `display.showTokenUsage` setting (schema default off) —
-	// previously the GUI ignored it and always rendered usage.
+	// Honor explicit GUI local override first; otherwise follow Core 19.6 `display.usage.enabled` + `display.usage.items`.
 	const showTokenUsage = useDisplayPreference("showTokenUsage");
+	const localOverride = useUiStore(s => s.displayPreferences.showTokenUsage);
+	const usageItems = useSettingsStore(s => s.usageItems);
 	if (!showTokenUsage) return null;
 	if (message.role !== "assistant") return null;
 	const usage = readUsage(message);
 	if (!usage) return null;
+
+	const selected = new Set(usageItems);
+	const useGranularItems =
+		localOverride == null && selected.size > 0 && [...selected].some(item => item.startsWith("request."));
+	const showItem = (item: string) => !useGranularItems || selected.has(item);
 
 	const model = typeof message.model === "string" ? message.model : "";
 	const durationMs = typeof message.duration === "number" && Number.isFinite(message.duration) ? message.duration : 0;
@@ -104,48 +108,64 @@ export function UsageRow({ message }: { message: UsageSource }) {
 			})()
 		: "";
 
+	const showInput = showItem("request.input");
+	const showOutput = showItem("request.output");
+	const showCache = showItem("request.cache") && usage.cacheRead > 0;
+	const showCost = showItem("request.cost") && usage.costTotal !== undefined;
+	const showDuration = showItem("request.duration") && durationMs > 0;
+	const showTtft = showItem("request.ttft") && ttftMs > 0;
+	const showRate = showItem("request.rate") && tokPerSec > 0;
+	const showStamp = showItem("request.stamp") && Boolean(timeText);
+	const hasAnyMetric =
+		showInput || showOutput || showCache || showCost || showDuration || showTtft || showRate || showStamp;
+	if (useGranularItems && !hasAnyMetric) return null;
+
 	return (
 		<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-omp-xs tabular-nums text-[var(--omp-dim)]">
 			{model && <span className="font-mono">{model}</span>}
-			<span
-				className="flex items-center gap-1"
-				title={t("chat.usage.inputTokens", { count: totalInput.toLocaleString() })}
-			>
-				<ArrowUp size={10} />
-				{formatTokens(totalInput)}
-			</span>
-			<span
-				className="flex items-center gap-1"
-				title={t("chat.usage.outputTokens", { count: usage.output.toLocaleString() })}
-			>
-				<ArrowDown size={10} />
-				{formatTokens(usage.output)}
-			</span>
-			{usage.cacheRead > 0 && (
+			{showInput && (
+				<span
+					className="flex items-center gap-1"
+					title={t("chat.usage.inputTokens", { count: totalInput.toLocaleString() })}
+				>
+					<ArrowUp size={10} />
+					{formatTokens(totalInput)}
+				</span>
+			)}
+			{showOutput && (
+				<span
+					className="flex items-center gap-1"
+					title={t("chat.usage.outputTokens", { count: usage.output.toLocaleString() })}
+				>
+					<ArrowDown size={10} />
+					{formatTokens(usage.output)}
+				</span>
+			)}
+			{showCache && (
 				<span title={t("chat.usage.cachedTokens", { count: usage.cacheRead.toLocaleString() })}>
 					{t("chat.usage.cached", { tokens: formatTokens(usage.cacheRead) })}
 				</span>
 			)}
-			{usage.costTotal !== undefined && (
+			{showCost && usage.costTotal !== undefined && (
 				<span className="flex items-center gap-1" title={t("chat.usage.cost")}>
 					<DollarSign size={10} />
 					{formatCost(usage.costTotal)}
 				</span>
 			)}
-			{durationMs > 0 && (
+			{showDuration && (
 				<span className="flex items-center gap-1" title={t("chat.usage.duration")}>
 					<Clock size={10} />
 					{formatDuration(durationMs)}
 				</span>
 			)}
-			{ttftMs > 0 && <span title={t("chat.usage.ttft")}>TTFT {formatDuration(ttftMs)}</span>}
-			{tokPerSec > 0 && (
+			{showTtft && <span title={t("chat.usage.ttft")}>TTFT {formatDuration(ttftMs)}</span>}
+			{showRate && (
 				<span className="flex items-center gap-1" title={t("chat.usage.throughput")}>
 					<Zap size={10} />
 					{tokPerSec.toFixed(1)}/s
 				</span>
 			)}
-			{timeText && <span title={t("chat.usage.time")}>{timeText}</span>}
+			{showStamp && <span title={t("chat.usage.time")}>{timeText}</span>}
 		</div>
 	);
 }

@@ -1,6 +1,6 @@
-import { GitBranch } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { getBtwLatestTurn } from "../../../shared/rpc-types";
+import { GitBranch, ImagePlus, X } from "lucide-react";
+import { type ClipboardEvent, useEffect, useRef, useState } from "react";
+import { getBtwLatestTurn, type ImageContent } from "../../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText, formatClock } from "../../lib/format";
@@ -11,13 +11,19 @@ import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner, TextArea } from "../common";
+import { isInlineImage } from "../layout/input-area-utils";
 import { BtwAnswer } from "../panels/BtwAnswer";
+
+const MAX_BTW_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_BTW_IMAGES = 8;
 
 export function BtwDialog() {
 	const t = useT();
 	const tabId = useRuntimeTabId();
 	const generation = useRef(0);
 	const [draft, setDraft] = useState("");
+	const [images, setImages] = useState<ImageContent[]>([]);
+	const fileInputRef = useRef<HTMLInputElement>(null);
 	const question = useUiStore(state => state.btwRequest);
 	const close = useUiStore(state => state.closeBtw);
 	const records = useBtwStore(state => state.records);
@@ -43,6 +49,7 @@ export function BtwDialog() {
 		setError(null);
 		setBranching(false);
 		setDraft(question ?? "");
+		setImages([]);
 	}, [question, tabId]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: refresh the newly focused tab's store; the tab id is the trigger.
@@ -58,15 +65,74 @@ export function BtwDialog() {
 		if (active) useUiStore.getState().setPanelTab("btw");
 	};
 
+	const readImageFile = (file: File): Promise<ImageContent | null> => {
+		const { promise, resolve } = Promise.withResolvers<ImageContent | null>();
+		if (!file.type.startsWith("image/")) {
+			resolve(null);
+			return promise;
+		}
+		const reader = new FileReader();
+		reader.onload = () => {
+			const dataUrl = typeof reader.result === "string" ? reader.result : "";
+			const comma = dataUrl.indexOf(",");
+			if (comma === -1) {
+				resolve(null);
+				return;
+			}
+			resolve({ type: "image", mimeType: file.type || "image/png", data: dataUrl.slice(comma + 1) });
+		};
+		reader.onerror = () => resolve(null);
+		reader.readAsDataURL(file);
+		return promise;
+	};
+
+	const appendImageFiles = async (files: Iterable<File>): Promise<void> => {
+		const version = generation.current;
+		const loaded: ImageContent[] = [];
+		let remaining = Math.max(0, MAX_BTW_IMAGES - images.length);
+		let rejected = false;
+		for (const file of files) {
+			if (remaining <= 0) {
+				rejected = true;
+				break;
+			}
+			if (!isInlineImage(file) || file.size > MAX_BTW_IMAGE_BYTES) {
+				rejected = true;
+				continue;
+			}
+			const img = await readImageFile(file);
+			if (generation.current !== version) return;
+			if (img) {
+				loaded.push(img);
+				remaining--;
+			} else {
+				rejected = true;
+			}
+		}
+		if (generation.current !== version) return;
+		if (loaded.length > 0) setImages(prev => [...prev, ...loaded]);
+		if (rejected) {
+			toast({ variant: "warning", message: t("btw.imageRejected") });
+		}
+	};
+
+	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+		const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith("image/"));
+		if (files.length === 0) return;
+		event.preventDefault();
+		void appendImageFiles(files);
+	};
+
 	const askNow = async (): Promise<void> => {
 		if (!draft.trim() || busy) return;
 		const version = generation.current;
 		setError(null);
 		try {
-			const started = await ask(draft.trim(), recordId ?? undefined);
+			const started = await ask(draft.trim(), recordId ?? undefined, images.length > 0 ? images : undefined);
 			if (generation.current !== version) return;
 			setRecordId(started.id);
 			setDraft("");
+			setImages([]);
 		} catch (cause) {
 			if (generation.current === version) setError(describeError(cause));
 		}
@@ -167,6 +233,42 @@ export function BtwDialog() {
 							</Button>
 						</div>
 					) : null}
+					{images.length > 0 ? (
+						<div className="mb-2 flex flex-wrap gap-2">
+							{images.map((img, idx) => (
+								<div
+									key={`${img.mimeType}-${idx}`}
+									className="relative overflow-hidden rounded-md border border-(--omp-border-muted)"
+								>
+									<img
+										alt=""
+										className="h-14 w-14 object-cover"
+										src={`data:${img.mimeType};base64,${img.data}`}
+									/>
+									<button
+										aria-label={t("common.remove")}
+										className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white"
+										onClick={() => setImages(prev => prev.filter((_, i) => i !== idx))}
+										type="button"
+									>
+										<X size={10} />
+									</button>
+								</div>
+							))}
+						</div>
+					) : null}
+					<input
+						accept="image/png,image/jpeg,image/webp,image/gif"
+						className="hidden"
+						multiple
+						onChange={event => {
+							const list = event.target.files ? Array.from(event.target.files) : [];
+							event.target.value = "";
+							if (list.length > 0) void appendImageFiles(list);
+						}}
+						ref={fileInputRef}
+						type="file"
+					/>
 					<TextArea
 						aria-label={t("btw.title")}
 						autoGrow
@@ -175,6 +277,7 @@ export function BtwDialog() {
 						onChange={event => {
 							setDraft(event.target.value);
 						}}
+						onPaste={handlePaste}
 						onKeyDown={event => {
 							if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
 								event.preventDefault();
@@ -186,6 +289,15 @@ export function BtwDialog() {
 						value={draft}
 					/>
 					<div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+						<Button
+							aria-label={t("input.attachImage")}
+							disabled={pending || branching || busy}
+							onClick={() => fileInputRef.current?.click()}
+							size="sm"
+							variant="ghost"
+						>
+							<ImagePlus size={13} />
+						</Button>
 						{running ? (
 							<Button onClick={stop} size="sm" variant="secondary">
 								{t("btw.cancel")}

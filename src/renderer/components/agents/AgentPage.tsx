@@ -623,7 +623,10 @@ function AgentBar({
 						<option value="" disabled>
 							{t("input.thinking.failed")}
 						</option>
-						{[...THINKING_LEVEL_VALUES.filter(level => level !== "inherit"), "auto"].map(level => (
+						{[
+							...THINKING_LEVEL_VALUES.filter(level => level !== "inherit" && level !== "persistent"),
+							"auto",
+						].map(level => (
 							<option key={level} value={level}>
 								{t(`input.thinking.name.${level}`)}
 							</option>

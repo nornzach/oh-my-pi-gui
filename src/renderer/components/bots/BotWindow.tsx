@@ -174,7 +174,7 @@ export function BotWindow() {
 				return;
 			}
 			const runningForTarget = activeGroup
-				? runs.filter(r => r.groupId === activeGroup.id && r.state === "running")
+				? runs.filter(r => r.groupId === activeGroup.id && (r.state === "running" || r.state === "queued"))
 				: activeBot
 					? runs.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "running")
 					: [];

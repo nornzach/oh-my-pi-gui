@@ -35,14 +35,11 @@ export interface CompletionItem {
 export const MENTION_SCOPES = [
 	["", "settings.tabs.files"],
 	["m", "stats.models"],
-	["s", "secrets.scope"],
-	["p2p", "dock.agents"],
-	["ses", "debug.sessions"],
+	["chat", "mention.chat"],
 	["git", "Git"],
-	["pr", "PR"],
-	["iss", "mention.issues"],
-	["mcp", "MCP"],
+	["int", "mention.integrations"],
 	["ssh", "SSH"],
+	["s", "secrets.scope"],
 ] as const;
 
 /** Order the `/` menu sections appear in; sources not listed sort last. */

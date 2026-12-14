@@ -3,8 +3,12 @@
  * and `omp://session/<id>?message=<entry-id>`).
  */
 import type { DeepLinkPayload } from "../../shared/ipc-types";
-import { newSessionNow, requestSessionSwitch } from "../hooks/use-session-switch";
-import { useSessionStore } from "../stores/session";
+import {
+	isFocusedTabBusy,
+	newSessionNow,
+	openNewSessionFromSidebar,
+	requestSessionSwitch,
+} from "../hooks/use-session-switch";
 import { useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useTranscriptFocusStore } from "../stores/transcript-focus";
@@ -13,7 +17,7 @@ import { translate } from "./i18n";
 
 export async function handleDeepLinkAction(link: DeepLinkPayload): Promise<void> {
 	if (link.action === "new-session") {
-		if (useSessionStore.getState().isStreaming) {
+		if (isFocusedTabBusy()) {
 			toast({
 				variant: "warning",
 				title: translate("deepLink.streaming"),
@@ -21,11 +25,14 @@ export async function handleDeepLinkAction(link: DeepLinkPayload): Promise<void>
 			});
 			return;
 		}
-		const { tabs, activeTabId, openTab } = useTabsStore.getState();
+		const { tabs, activeTabId } = useTabsStore.getState();
 		const tab = tabs.find(candidate => candidate.id === activeTabId);
 		if (tab && tab.status !== "ready" && tab.status !== "running") {
 			// Its agent takes no commands yet, as when the link started the app.
-			await openTab({ cwd: tab.cwd, kind: tab.kind });
+			await openNewSessionFromSidebar({
+				cwd: tab.worktree ? tab.worktree.baseCwd : tab.cwd,
+				kind: tab.kind,
+			});
 			return;
 		}
 		try {

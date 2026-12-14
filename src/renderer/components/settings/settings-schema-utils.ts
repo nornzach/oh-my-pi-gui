@@ -27,6 +27,11 @@ const CONDITION_EVALUATORS: Record<string, (values: Record<string, unknown>) => 
 	vimModeEnabled: values => values["tui.vimMode"] === true,
 	planAutosaveEnabled: values => values["plan.enabled"] === true && values["plan.autosave"] === true,
 	unexpectedStopDetection: values => values["features.unexpectedStopDetection"] === true,
+	usageLinesShown: values => values["display.usage.enabled"] !== false,
+	requestUsageShown: values =>
+		values["display.usage.enabled"] !== false &&
+		Array.isArray(values["display.usage.items"]) &&
+		values["display.usage.items"].some(item => typeof item === "string" && item.startsWith("request.")),
 };
 
 /**

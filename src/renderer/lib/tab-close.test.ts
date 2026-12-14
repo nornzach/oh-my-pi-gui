@@ -1,12 +1,15 @@
 /**
  * The close-a-tab rules every entry point shares (chip ×, ⌘W, File → Close Tab):
  * work that would die with the tab arms the inline confirm first, a
- * worktree-bound tab detours to the cleanup prompt, the last tab hands the
- * keystroke to the window, and an idle tab closes at once.
+ * worktree-bound tab detours to the cleanup prompt, the last tab resets to a
+ * fresh blank tab without closing the window, and an idle non-last tab closes at once.
  */
 
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { IpcSpawnTabPayload, IpcTabInfo } from "../../shared/ipc-types";
+import type { RpcResponse } from "../../shared/rpc-types";
+import { useComposerStore } from "../stores/composer";
+import { useMessagesStore } from "../stores/messages";
 import { useSessionStore } from "../stores/session";
 import { type SessionTab, useTabsStore } from "../stores/tabs";
 import { useUiStore } from "../stores/ui";
@@ -20,6 +23,21 @@ interface MockOmp {
 		setActive: Mock<(tabId: string) => Promise<boolean>>;
 		setView: Mock<(tabId: string, visibleTabIds: string[], split?: unknown) => Promise<boolean>>;
 	};
+	rpc: {
+		newSession: Mock<() => Promise<RpcResponse>>;
+		getState: Mock<() => Promise<RpcResponse>>;
+		getTranscript: Mock<() => Promise<RpcResponse>>;
+		getSubagents: Mock<() => Promise<RpcResponse>>;
+		getGoal: Mock<() => Promise<RpcResponse>>;
+		getLoopMode: Mock<() => Promise<RpcResponse>>;
+		getVibeMode: Mock<() => Promise<RpcResponse>>;
+		getQueue: Mock<() => Promise<RpcResponse>>;
+		setSubagentSubscription: Mock<(level: string) => Promise<RpcResponse>>;
+	};
+}
+
+function ok(data: unknown): RpcResponse {
+	return { type: "response", command: "test", success: true, data };
 }
 
 function installMockOmp(): MockOmp {
@@ -30,6 +48,31 @@ function installMockOmp(): MockOmp {
 			close: vi.fn(async () => true),
 			setActive: vi.fn(async () => true),
 			setView: vi.fn(async () => true),
+		},
+		rpc: {
+			newSession: vi.fn(async () => ok({ cancelled: false })),
+			getState: vi.fn(async () =>
+				ok({
+					sessionId: "fresh",
+					sessionName: null,
+					sessionFile: null,
+					cwd: "/work/only",
+					isStreaming: false,
+					isCompacting: false,
+					contextUsage: null,
+					messageCount: 0,
+					queuedMessageCount: 0,
+					planModeEnabled: false,
+					todoPhases: [],
+				}),
+			),
+			getTranscript: vi.fn(async () => ok({ messages: [] })),
+			getSubagents: vi.fn(async () => ok({ subagents: [] })),
+			getGoal: vi.fn(async () => ok({ enabled: false })),
+			getLoopMode: vi.fn(async () => ok({ enabled: false, state: "off" })),
+			getVibeMode: vi.fn(async () => ok({ enabled: false })),
+			getQueue: vi.fn(async () => ok({ steering: [], followUp: [] })),
+			setSubagentSubscription: vi.fn(async () => ok({})),
 		},
 	};
 	(globalThis as Record<string, unknown>).window = {
@@ -54,6 +97,8 @@ afterEach(() => {
 	delete (globalThis as Record<string, unknown>).window;
 	useTabsStore.getState().reset();
 	useSessionStore.getState().reset();
+	useMessagesStore.getState().reset();
+	useComposerStore.getState().reset();
 	useUiStore.setState({ armedCloseTab: null, worktreeClosePrompt: null });
 });
 
@@ -84,13 +129,76 @@ describe("tabNeedsCloseConfirm", () => {
 });
 
 describe("closeActiveTab", () => {
-	it("hands ⌘W to the window at the single-tab floor", async () => {
-		useTabsStore.setState({ tabs: [tab("only")], activeTabId: "only" });
+	it("resets the last remaining tab to a blank session instead of closing the window (#112)", async () => {
+		useTabsStore.setState({ tabs: [tab("only", { title: "Existing chat" })], activeTabId: "only" });
+		useSessionStore.setState({ sessionId: "s1", messageCount: 4, cwd: "/work/only" });
 
-		expect(closeActiveTab()).toBe("window");
-		expect(window.close).toHaveBeenCalledTimes(1);
+		expect(closeActiveTab()).toBe("reset");
+		expect(window.close).not.toHaveBeenCalled();
+		await vi.waitFor(() => expect(omp.rpc.newSession).toHaveBeenCalledTimes(1));
 		expect(omp.tabs.close).not.toHaveBeenCalled();
 		expect(useTabsStore.getState().tabs).toHaveLength(1);
+	});
+
+	it("keeps an already blank last tab open without closing the window or churning RPC", () => {
+		useTabsStore.setState({ tabs: [tab("only")], activeTabId: "only" });
+		useSessionStore.setState({ sessionId: "s-blank", messageCount: 0, cwd: "/work/only" });
+
+		expect(closeActiveTab()).toBe("reset");
+		expect(window.close).not.toHaveBeenCalled();
+		expect(omp.rpc.newSession).not.toHaveBeenCalled();
+		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs).toHaveLength(1);
+	});
+
+	it("arms a running last tab on first ⌘W and replaces it with a blank tab on confirm", async () => {
+		useTabsStore.setState({ tabs: [tab("only", { status: "running" })], activeTabId: "only" });
+
+		expect(closeActiveTab()).toBe("armed");
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "only" });
+		expect(window.close).not.toHaveBeenCalled();
+
+		expect(closeActiveTab()).toBe("reset");
+		expect(window.close).not.toHaveBeenCalled();
+		await vi.waitFor(() =>
+			expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/work/only" })),
+		);
+		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("only"));
+		expect(useTabsStore.getState().tabs.map(entry => entry.id)).toEqual(["t9"]);
+	});
+
+	it("routes a worktree last tab to the cleanup prompt instead of closing the window", () => {
+		useTabsStore.setState({
+			tabs: [tab("only", { worktree: { name: "fix", branch: "omp/gui/fix", baseCwd: "/work/base" } })],
+			activeTabId: "only",
+		});
+
+		expect(closeActiveTab()).toBe("worktree-prompt");
+		expect(useUiStore.getState().worktreeClosePrompt).toEqual({ tabId: "only" });
+		expect(window.close).not.toHaveBeenCalled();
+	});
+
+	it("deduplicates rapid ⌘W presses on an asleep last tab so only one blank tab is spawned", async () => {
+		const spawnGate = Promise.withResolvers<{ tabId: string } | null>();
+		omp.tabs.spawn.mockImplementation(() => spawnGate.promise);
+		useTabsStore.setState({ tabs: [tab("only", { status: "asleep" })], activeTabId: "only" });
+
+		expect(closeActiveTab()).toBe("reset");
+		expect(closeActiveTab()).toBe("reset");
+		expect(omp.tabs.spawn).toHaveBeenCalledTimes(1);
+
+		spawnGate.resolve({ tabId: "t9" });
+		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("only"));
+		expect(useTabsStore.getState().tabs.map(entry => entry.id)).toEqual(["t9"]);
+	});
+
+	it("resets a last tab holding a whitespace draft or in-flight submit", async () => {
+		useTabsStore.setState({ tabs: [tab("only")], activeTabId: "only" });
+		useSessionStore.setState({ sessionId: "s-blank", messageCount: 0, cwd: "/work/only" });
+		useComposerStore.setState({ draft: "   " });
+
+		expect(closeActiveTab()).toBe("reset");
+		await vi.waitFor(() => expect(omp.rpc.newSession).toHaveBeenCalledTimes(1));
 	});
 
 	it("arms a live tab on the first press and closes it on the second", async () => {

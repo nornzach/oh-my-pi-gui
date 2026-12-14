@@ -57,7 +57,8 @@ export type RpcCommand =
 	 */
 	| { id?: string; type: "set_event_filter"; events: string[] | null; messageUpdates?: "full" | "delta" }
 	/** Opts the host into upstream's `ask` extension-dialog protocol (`answers` responses). */
-	| { id?: string; type: "set_ask_dialog"; enabled: boolean; form?: boolean }
+	| { id?: string; type: "set_ask_dialog"; enabled: boolean; form?: boolean; searchSelect?: boolean }
+	| { id?: string; type: "search_select_query"; requestId: string; query: string; cursor?: string }
 	| { id?: string; type: "get_subagents" }
 	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
 	| { id?: string; type: "set_model"; provider: string; modelId: string }
@@ -124,6 +125,9 @@ export type RpcCommand =
 	| { id?: string; type: "get_providers"; forceRefresh?: boolean }
 	| { id?: string; type: "set_plan_mode"; enabled: boolean }
 	| { id?: string; type: "get_plan_mode" }
+	| { id?: string; type: "set_precise_mode"; enabled: boolean }
+	| { id?: string; type: "get_precise_mode" }
+	| { id?: string; type: "cancel_pending_cold_compaction" }
 	| { id?: string; type: "get_model_roles" }
 	| {
 			id?: string;
@@ -133,6 +137,11 @@ export type RpcCommand =
 			/** Saved as `modelId`'s `:level` suffix; one of the candidate's `thinkingLevels`. */
 			thinkingLevel?: ThinkingLevel | "auto";
 	  }
+	| { id?: string; type: "get_model_presets" }
+	| { id?: string; type: "apply_model_preset"; name: string }
+	| { id?: string; type: "save_model_preset"; name: string }
+	| { id?: string; type: "clear_model_preset" }
+	| { id?: string; type: "delete_model_preset"; name: string }
 	| { id?: string; type: "get_model_role_metadata" }
 
 	// Domain inspection (read-only)
@@ -209,7 +218,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_scheduled_prompts" }
 	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
 	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
-	| { id?: string; type: "btw"; question: string; recordId?: string }
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
 	| { id?: string; type: "btw_branch" }
 	| { id?: string; type: "btw_cancel"; recordId: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
@@ -1010,6 +1019,7 @@ export interface RpcQueuedMessage {
 	id: string;
 	text: string;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 	editable: boolean;
 	timestamp: number;
 }
@@ -1763,6 +1773,14 @@ export interface RpcSessionState {
 	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
 	scheduledPrompts?: readonly ScheduledPrompt[];
 	planModeEnabled: boolean;
+	/** Whether `/precise` mode is currently enabled. */
+	preciseModeEnabled?: boolean;
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn. */
+	pendingColdCompaction?: PendingColdCompaction | null;
+	/** Active session model preset status, if bound to a preset. */
+	activeModelPreset?: ActiveModelPreset | null;
+	/** Configured default preset name for new sessions (`modelPreset`), if set. */
+	defaultModelPreset?: string | null;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed?: boolean;
 	agentsPaused: boolean;
@@ -1898,6 +1916,23 @@ export type ExtensionUIRequest =
 			title: string;
 			options: string[];
 			optionDetails?: ExtensionUISelectOptionDetail[];
+			initialIndex?: number;
+			selectionMarker?: "radio" | "checkbox";
+			checkedIndices?: number[];
+			markableCount?: number;
+			/** Explicit permission-prompt flag from Core 19.5.1+. */
+			approval?: boolean;
+			timeout?: number;
+	  }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "searchSelect";
+			title: string;
+			noun?: string;
+			placeholder?: string;
+			minQueryLength?: number;
+			debounceMs?: number;
 			timeout?: number;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }
@@ -2232,7 +2267,7 @@ export type SubagentFrame = SubagentLifecycleFrame | SubagentProgressFrame | Sub
 // Shared Value Types
 // ============================================================================
 
-export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /**
  * Extension-UI methods that block until the user responds — the "waiting for
@@ -2242,6 +2277,7 @@ export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "
 export const BLOCKING_UI_METHODS: Record<string, true> = {
 	customView: true,
 	select: true,
+	searchSelect: true,
 	confirm: true,
 	askDialog: true,
 	ask: true,
@@ -2260,6 +2296,7 @@ export const THINKING_LEVEL_VALUES: readonly ThinkingLevel[] = [
 	"high",
 	"xhigh",
 	"max",
+	"persistent",
 ];
 
 /** Runtime narrowing for wire values (thinking_level_changed.configured, get_state). */
@@ -2271,6 +2308,34 @@ export interface ImageContent {
 	type: "image";
 	data: string;
 	mimeType: string;
+}
+
+export interface AudioContent {
+	type: "audio";
+	data: string;
+	mimeType: string;
+}
+
+export interface PendingColdCompaction {
+	readonly method: string;
+	readonly methods: readonly string[];
+	readonly reason: string;
+	readonly targetTokens?: number;
+	readonly contextTokens: number;
+	readonly thresholdTokens: number;
+}
+
+export interface SearchSelectItem {
+	id: string;
+	label: string;
+	description?: string;
+	hint?: string;
+}
+
+export interface SearchSelectQueryResult {
+	direct: SearchSelectItem[];
+	items: SearchSelectItem[];
+	next?: string;
 }
 
 export interface TodoPhase {
@@ -2350,7 +2415,7 @@ export interface AgentMessage {
 	[key: string]: unknown;
 }
 
-export type MessageContent = TextContent | ImageContent | ThinkingContent | ToolCallContent;
+export type MessageContent = TextContent | ImageContent | AudioContent | ThinkingContent | ToolCallContent;
 
 export interface TextContent {
 	type: "text";
@@ -2429,6 +2494,11 @@ export interface LoginProvider {
 // Usage (provider quotas + local session tallies)
 // ============================================================================
 
+export interface UsageModelShare {
+	modelId: string;
+	usedPercentage: number;
+}
+
 export interface UsageLimit {
 	id: string;
 	label: string;
@@ -2440,6 +2510,7 @@ export interface UsageLimit {
 	windowLabel?: string;
 	resetsAt?: number;
 	status?: string;
+	modelUsages?: UsageModelShare[];
 	notes?: string[];
 }
 
@@ -2529,6 +2600,8 @@ export interface ProviderInfo {
 	apiKeyLogin?: boolean;
 	disabled: boolean;
 	baseUrl?: string;
+	/** Provider-declared concurrent request ceiling (auth policy `max-in-flight`), if bounded. */
+	planMaxInFlight?: number;
 	logo?: string;
 	loginGroup?: ProviderLoginGroup;
 	storeCredentialsAs?: string;
@@ -2606,8 +2679,31 @@ export interface ModelRoleEntry extends ModelRoleMetadata {
 	candidates: ModelRoleCandidate[];
 }
 
+export interface ActiveModelPreset {
+	name: string;
+	hasUnsavedEdits: boolean;
+	exists: boolean;
+	warning?: string;
+}
+
+export interface ModelPresetEntry {
+	name: string;
+	modelRoles: Record<string, string | null>;
+	defaultThinkingLevel?: ThinkingLevel | "auto";
+	source: "global" | "project" | "overlay" | "runtime";
+	invalid?: string;
+}
+
+export interface ModelPresetsResult {
+	presets: ModelPresetEntry[];
+	active: ActiveModelPreset | null;
+	defaultPreset: string | null;
+}
+
 export interface ModelRolesResult {
 	roles: ModelRoleEntry[];
+	activeModelPreset?: ActiveModelPreset | null;
+	defaultModelPreset?: string | null;
 }
 
 export interface ModelRoleMetadata {

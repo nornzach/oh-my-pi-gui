@@ -11,6 +11,8 @@
 import { useEffect, useState } from "react";
 import type { RpcGitStatus } from "../../../shared/rpc-types";
 import { useT } from "../../lib/i18n";
+import { replaceWithBlankTab } from "../../lib/tab-close";
+import { useSessionFolders } from "../../stores/session-folders";
 import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -27,18 +29,20 @@ export function WorktreeCloseDialog() {
 
 	const [query, setQuery] = useState<QueryState>({ phase: "loading" });
 	const [busy, setBusy] = useState(false);
+	const promptTabId = prompt?.tabId ?? null;
+	const tabReady = tab?.status === "ready";
 
 	useEffect(() => {
-		if (!prompt) return;
+		if (!promptTabId) return;
 		setQuery({ phase: "loading" });
 		setBusy(false);
-		if (tab?.status !== "ready") {
+		if (!tabReady) {
 			setQuery({ phase: "error" });
 			return;
 		}
 		let cancelled = false;
 		window.omp.rpc
-			.commandForTab(prompt.tabId, { type: "get_git_status" })
+			.commandForTab(promptTabId, { type: "get_git_status" })
 			.then(response => {
 				if (cancelled) return;
 				setQuery(response.success ? { phase: "ready", status: response.data as RpcGitStatus } : { phase: "error" });
@@ -49,7 +53,7 @@ export function WorktreeCloseDialog() {
 		return () => {
 			cancelled = true;
 		};
-	}, [prompt, tab]);
+	}, [promptTabId, tabReady]);
 
 	if (!prompt || !tab?.worktree) return null;
 	const worktree = tab.worktree;
@@ -59,6 +63,11 @@ export function WorktreeCloseDialog() {
 
 	const finish = () => {
 		closePrompt();
+		const tabsState = useTabsStore.getState();
+		if (tabsState.tabs.length <= 1 && useSessionFolders.getState().folders.length === 0) {
+			void replaceWithBlankTab(tab);
+			return;
+		}
 		void closeTab(prompt.tabId);
 	};
 
@@ -84,7 +93,14 @@ export function WorktreeCloseDialog() {
 	};
 
 	return (
-		<Modal open onClose={closePrompt} title={t("worktreeClose.title", { name: worktree.name })} size="sm">
+		<Modal
+			open
+			onClose={() => {
+				if (!busy) closePrompt();
+			}}
+			title={t("worktreeClose.title", { name: worktree.name })}
+			size="sm"
+		>
 			{query.phase === "loading" ? (
 				<div className="flex items-center justify-center gap-2 py-6 text-omp-xs text-(--omp-dim)">
 					<Spinner size="sm" />

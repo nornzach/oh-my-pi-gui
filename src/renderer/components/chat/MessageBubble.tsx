@@ -1,5 +1,6 @@
 import {
 	Archive,
+	ArrowRightLeft,
 	Bot,
 	Check,
 	ChevronRight,
@@ -18,7 +19,13 @@ import {
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { AgentMessage, ImageContent, MessageContent, ToolCallContent } from "../../../shared/rpc-types";
+import type {
+	AgentMessage,
+	AudioContent,
+	ImageContent,
+	MessageContent,
+	ToolCallContent,
+} from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
 import { DiffView, parseDiff } from "../../lib/diff";
@@ -93,6 +100,87 @@ const COMPACTION_METHOD_KEYS: Record<string, string> = {
 	shake: "chat.context.compactionMethod.shake",
 	smolscan: "chat.context.compactionMethod.smolscan",
 };
+
+function InlineVideoAttachment({ filePath }: { filePath: string }) {
+	const tabId = useRuntimeTabId();
+	const [videoUrl, setVideoUrl] = useState<string | null>(null);
+	const [failed, setFailed] = useState(false);
+
+	useEffect(() => {
+		let cancelled = false;
+		let opened: string | null = null;
+		setVideoUrl(null);
+		setFailed(false);
+		const fsApi = typeof window !== "undefined" ? window.omp?.fs : undefined;
+		if (!fsApi?.openVideo) {
+			setFailed(true);
+			return;
+		}
+		fsApi
+			.openVideo(filePath, tabId ?? undefined)
+			.then(result => {
+				opened = result.url;
+				if (cancelled) {
+					if (opened) void fsApi.releaseVideo?.(opened);
+				} else {
+					setVideoUrl(result.url);
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setFailed(true);
+			});
+		return () => {
+			cancelled = true;
+			if (opened) void fsApi.releaseVideo?.(opened);
+		};
+	}, [filePath, tabId]);
+
+	return (
+		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
+			{videoUrl && !failed && (
+				<video
+					controls
+					playsInline
+					preload="metadata"
+					className="max-h-56 max-w-xs rounded"
+					src={videoUrl}
+					onError={() => setFailed(true)}
+				>
+					<track kind="captions" />
+				</video>
+			)}
+			<FileAttachmentCard path={filePath} />
+		</div>
+	);
+}
+
+function InlineAudioAttachment({ audio }: { audio: AudioContent }) {
+	const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
+	useEffect(() => {
+		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+		try {
+			const binary = atob(audio.data);
+			const bytes = new Uint8Array(binary.length);
+			for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+			const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType || "audio/mpeg" }));
+			setBlobUrl(url);
+			return () => {
+				URL.revokeObjectURL(url);
+			};
+		} catch {
+			setBlobUrl(null);
+			return;
+		}
+	}, [audio.data, audio.mimeType]);
+
+	if (!blobUrl) return null;
+	return (
+		<audio controls preload="metadata" className="h-9 max-w-xs rounded-md" src={blobUrl}>
+			<track kind="captions" />
+		</audio>
+	);
+}
 
 function InlineImage({ image }: { image: ImageContent }) {
 	const t = useT();
@@ -229,6 +317,8 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 interface BashFileChange {
 	tool: "edit" | "write";
 	path: string;
+	sourcePath?: string;
+	move?: string;
 	diff?: string;
 	content?: string;
 	op?: string;
@@ -252,18 +342,35 @@ function extractBashFileChanges(result: unknown): BashFileChange[] {
 			record.inner && typeof record.inner === "object" && !Array.isArray(record.inner)
 				? (record.inner as Record<string, unknown>)
 				: {};
+		const rawSourcePath = typeof inner.sourcePath === "string" && inner.sourcePath ? inner.sourcePath : undefined;
+		const innerPath = typeof inner.path === "string" && inner.path ? inner.path : undefined;
+		const move =
+			(typeof inner.move === "string" && inner.move) ||
+			(typeof args.rename === "string" && args.rename) ||
+			(typeof args.move === "string" && args.move) ||
+			(rawSourcePath && innerPath && innerPath !== rawSourcePath ? innerPath : undefined);
+		const sourcePath = rawSourcePath || (move && typeof args.path === "string" && args.path ? args.path : undefined);
 		const path =
+			move ||
 			(typeof args.path === "string" && args.path) ||
-			(typeof inner.path === "string" && inner.path) ||
+			innerPath ||
 			(typeof inner.resolvedPath === "string" && inner.resolvedPath) ||
 			"";
 		if (!path) continue;
 		out.push({
 			tool: record.tool,
 			path,
+			sourcePath,
+			move,
 			diff: typeof inner.diff === "string" && inner.diff ? inner.diff : undefined,
 			content: typeof args.content === "string" ? args.content : undefined,
-			op: typeof inner.op === "string" ? inner.op : typeof args.op === "string" ? args.op : undefined,
+			op: move
+				? "move"
+				: typeof inner.op === "string"
+					? inner.op
+					: typeof args.op === "string"
+						? args.op
+						: undefined,
 			firstChangedLine: typeof inner.firstChangedLine === "number" ? inner.firstChangedLine : undefined,
 		});
 	}
@@ -273,9 +380,11 @@ function extractBashFileChanges(result: unknown): BashFileChange[] {
 function BashFileChangeCard({ change }: { change: BashFileChange }) {
 	const t = useT();
 	const [open, setOpen] = useState(false);
+	const isMove =
+		change.op === "move" || Boolean(change.move) || Boolean(change.sourcePath && change.sourcePath !== change.path);
 	const isDelete = change.op === "delete";
 	const isWrite = change.tool === "write";
-	const Icon = isDelete ? Trash2 : isWrite ? FilePlus2 : Pencil;
+	const Icon = isMove ? ArrowRightLeft : isDelete ? Trash2 : isWrite ? FilePlus2 : Pencil;
 	const stats = change.diff
 		? (() => {
 				const rows = parseDiff(change.diff);
@@ -315,16 +424,34 @@ function BashFileChangeCard({ change }: { change: BashFileChange }) {
 					)}
 					<Icon aria-hidden size={12} className="shrink-0 text-[var(--omp-dim)]" />
 					<span className="shrink-0 font-semibold text-[var(--omp-muted)]">
-						{isDelete ? t("tools.edit.op.delete") : isWrite ? t("tools.edit.op.create") : t("tools.edit.op.edit")}
+						{isMove
+							? t("tools.edit.op.move")
+							: isDelete
+								? t("tools.edit.op.delete")
+								: isWrite
+									? t("tools.edit.op.create")
+									: t("tools.edit.op.edit")}
 					</span>
 				</button>
-				<span className="min-w-0 flex-1 truncate">
-					<PathLink path={change.path} className="truncate text-[var(--omp-text)]">
-						{basename(change.path)}
-						{change.firstChangedLine ? `:${change.firstChangedLine}` : ""}
-					</PathLink>
-					{dirname(change.path) && <span className="ml-1.5 text-[var(--omp-dim)]">{dirname(change.path)}</span>}
-				</span>
+				{isMove && change.sourcePath ? (
+					<span className="flex min-w-0 flex-1 items-center gap-1">
+						<span className="min-w-0 truncate text-[var(--omp-dim)]" title={change.sourcePath}>
+							{change.sourcePath}
+						</span>
+						<span className="shrink-0 text-[var(--omp-dim)]">→</span>
+						<PathLink path={change.path} className="min-w-0 truncate text-[var(--omp-text)]">
+							{change.path}
+						</PathLink>
+					</span>
+				) : (
+					<span className="min-w-0 flex-1 truncate">
+						<PathLink path={change.path} className="truncate text-[var(--omp-text)]">
+							{basename(change.path)}
+							{change.firstChangedLine ? `:${change.firstChangedLine}` : ""}
+						</PathLink>
+						{dirname(change.path) && <span className="ml-1.5 text-[var(--omp-dim)]">{dirname(change.path)}</span>}
+					</span>
+				)}
 				{stats && (stats.added > 0 || stats.removed > 0) && (
 					<span className="shrink-0 tabular-nums text-omp-xxs">
 						{stats.added > 0 && <span className="text-[var(--omp-diff-added)]">+{stats.added}</span>}
@@ -880,6 +1007,8 @@ export const MessageBubble = memo(function MessageBubble({
 
 	if (isUser) {
 		const userImages = userMentions.blocks.filter((block): block is ImageContent => block.type === "image");
+		const userAudios = userMentions.blocks.filter((block): block is AudioContent => block.type === "audio");
+		const isVideoFilePath = (filePath: string) => /\.(?:mp4|mov|webm|m4v|mkv|ogv)$/i.test(filePath);
 		const userBlocks = userMentions.blocks.map((block, i) => {
 			if (block.type === "text" && isRenderableMessageText(block.text)) {
 				return (
@@ -937,11 +1066,23 @@ export const MessageBubble = memo(function MessageBubble({
 									))}
 								</div>
 							)}
-							{((!editing && userMentions.files.length > 0) || userImages.length > 0) && (
+							{((!editing && userMentions.files.length > 0) ||
+								userImages.length > 0 ||
+								userAudios.length > 0) && (
 								<div className="mb-1.5 flex flex-wrap items-start gap-2" data-message-attachments>
-									{!editing && userMentions.files.map(path => <FileAttachmentCard key={path} path={path} />)}
+									{!editing &&
+										userMentions.files.map(filePath =>
+											isVideoFilePath(filePath) ? (
+												<InlineVideoAttachment key={filePath} filePath={filePath} />
+											) : (
+												<FileAttachmentCard key={filePath} path={filePath} />
+											),
+										)}
 									{userImages.map((image, index) => (
 										<InlineImage key={index} image={image} />
+									))}
+									{userAudios.map((audio, index) => (
+										<InlineAudioAttachment key={`audio-${index}`} audio={audio} />
 									))}
 								</div>
 							)}

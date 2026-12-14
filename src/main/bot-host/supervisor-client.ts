@@ -286,8 +286,31 @@ export class SupervisorClient {
 			if (negotiated) onMessage(frame);
 			else pending.push(frame);
 		};
-		socket.addEventListener("open", () => opened.resolve(), { once: true });
-		socket.addEventListener("error", () => opened.reject(new Error("Supervisor exec socket failed")), { once: true });
+		const openTimer = setTimeout(() => {
+			opened.reject(new Error("Supervisor exec socket timed out before opening"));
+			try {
+				socket.close();
+			} catch {
+				// ignore close errors on timed-out socket
+			}
+		}, 30_000);
+		openTimer.unref?.();
+		socket.addEventListener(
+			"open",
+			() => {
+				clearTimeout(openTimer);
+				opened.resolve();
+			},
+			{ once: true },
+		);
+		socket.addEventListener(
+			"error",
+			() => {
+				clearTimeout(openTimer);
+				opened.reject(new Error("Supervisor exec socket failed"));
+			},
+			{ once: true },
+		);
 		socket.addEventListener("message", event => {
 			let frame: unknown;
 			try {
@@ -319,6 +342,7 @@ export class SupervisorClient {
 		socket.addEventListener(
 			"close",
 			() => {
+				clearTimeout(openTimer);
 				opened.reject(new Error("Supervisor exec socket closed before opening"));
 				reassembler.clear();
 				onClose();

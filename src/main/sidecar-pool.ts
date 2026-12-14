@@ -91,6 +91,8 @@ interface PoolEntry {
 	 * this tab owns a ~/.omp/wt checkout.
 	 */
 	worktree?: IpcTabWorktree;
+	/** Cleanup hook registered on `win.once("closed")` so closing a tab does not leak listeners. */
+	onWindowClosed?: () => void;
 	/** Last status this tab's sidecar reported (TAB_STATUS / GET_TABS). */
 	status: SidecarStatus;
 	/** Agent run in flight (agent_start seen, no agent_end yet) — synthesized "running". */
@@ -158,6 +160,8 @@ export class SidecarPool {
 	#groupsByWindow = new Map<number, IpcTabGroup[]>();
 	/** Session file → owning tab/window (F-OWN double-attach guard). */
 	#sessionOwners = new Map<string, IpcSessionOwner>();
+	/** In-flight reservations closing the async TOCTOU window during spawn/switch_session. */
+	#pendingSessionClaims = new Map<string, IpcSessionOwner>();
 	/**
 	 * Pending renderer-facing request id → entry that raised it (F-UI-ORIGIN).
 	 * Registered when a tab forwards an extension_ui / host_tool / host_uri
@@ -279,16 +283,28 @@ export class SidecarPool {
 			// owner before any duplicate attach can slip past the IPC guard. A
 			// deferred tab registers too: it owns that file the moment it exists,
 			// which is what makes "open this session elsewhere" refuse-or-focus.
-			if (sessionPath) this.#registerSessionFile(entry, sessionPath);
+			if (sessionPath) {
+				const existingOwner = this.sessionOwner(sessionPath);
+				if (existingOwner && existingOwner.tabId !== tabId) {
+					this.#entries.delete(entry);
+					this.#byTabId.delete(tabId);
+					sidecar.removeAllListeners();
+					sidecar.dispose();
+					return null;
+				}
+				this.#registerSessionFile(entry, sessionPath);
+			}
 			if (!deferStart && !this.#visibleByWindow.has(entry.winId)) {
 				this.#activeByWindow.set(entry.winId, entry.tabId);
 				this.#visibleByWindow.set(entry.winId, new Set([entry.tabId]));
 				this.#syncFullWiring(entry.winId);
 			}
 
-			win.once("closed", () => {
+			const onWindowClosed = () => {
 				this.#releaseEntry(entry);
-			});
+			};
+			entry.onWindowClosed = onWindowClosed;
+			win.once("closed", onWindowClosed);
 
 			if (!deferStart) this.#ensureStarted(entry);
 			this.#notifyWindowTabsChanged(win);
@@ -647,6 +663,10 @@ export class SidecarPool {
 	 */
 	#releaseEntry(entry: PoolEntry): void {
 		if (!this.#entries.delete(entry)) return;
+		if (entry.onWindowClosed && !entry.win.isDestroyed()) {
+			entry.win.off?.("closed", entry.onWindowClosed);
+		}
+		entry.onWindowClosed = undefined;
 		this.#byTabId.delete(entry.tabId);
 		this.#unregisterSessionFile(entry);
 		// Drop pending request-id routes pointing at the released entry — a
@@ -817,7 +837,30 @@ export class SidecarPool {
 	 * spawning a second sidecar for the same file.
 	 */
 	sessionOwner(sessionPath: string): IpcSessionOwner | null {
-		return this.#sessionOwners.get(sessionPath) ?? null;
+		return this.#sessionOwners.get(sessionPath) ?? this.#pendingSessionClaims.get(sessionPath) ?? null;
+	}
+
+	/** Reserve a session file across async spawn/switch_session checks (F-OWN TOCTOU guard). */
+	claimSessionPath(sessionPath: string, owner: IpcSessionOwner): IpcSessionOwner | null {
+		const existing = this.sessionOwner(sessionPath);
+		if (existing && existing.tabId !== owner.tabId) return existing;
+		this.#pendingSessionClaims.set(sessionPath, owner);
+		return null;
+	}
+
+	/** Release an in-flight session-path reservation owned by `tabId`. */
+	releaseSessionClaim(sessionPath: string, tabId: string): void {
+		if (this.#pendingSessionClaims.get(sessionPath)?.tabId === tabId) {
+			this.#pendingSessionClaims.delete(sessionPath);
+		}
+	}
+
+	/** Clear worktree binding and stale session ownership when switching a tab's workspace. */
+	resetTabForProjectSwitch(win: BrowserWindow): void {
+		const entry = this.entryForWindow(win);
+		if (!entry) return;
+		entry.worktree = undefined;
+		this.#unregisterSessionFile(entry);
 	}
 
 	/**
@@ -844,7 +887,7 @@ export class SidecarPool {
 	 * F-OWN's refuse-or-focus decision point for the switch_session passthrough.
 	 */
 	foreignSessionOwner(tabId: string | null, sessionPath: string): IpcSessionOwner | null {
-		const owner = this.#sessionOwners.get(sessionPath);
+		const owner = this.sessionOwner(sessionPath);
 		if (!owner || owner.tabId === tabId) return null;
 		return owner;
 	}

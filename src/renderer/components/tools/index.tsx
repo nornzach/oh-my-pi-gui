@@ -49,6 +49,7 @@ import {
 	VibeSpawnRenderer,
 	VibeWaitRenderer,
 } from "./VibeRenderer";
+import { VideoReadRenderer } from "./VideoReadRenderer";
 import { WebSearchRenderer } from "./WebSearchRenderer";
 import { WriteRenderer } from "./WriteRenderer";
 
@@ -202,6 +203,7 @@ const REGISTRY: Record<string, ComponentType<ToolRendererProps>> = {
 	ida: IdaRenderer,
 	schedule_task: ScheduleTaskRenderer,
 	manage_scheduled_tasks: ManageTasksRenderer,
+	video_read: VideoReadRenderer,
 };
 
 export function getToolRenderer(name: string): ComponentType<ToolRendererProps> {
@@ -317,6 +319,7 @@ const SUMMARIES: Record<string, (args: Record<string, unknown>, result?: unknown
 	reflect: args => argLine(args, ["topic", "query"]),
 	web_search: args => argLine(args, ["query", "i"]),
 	generate_image: args => argLine(args, ["subject", "prompt"]),
+	video_read: args => [argLine(args, ["action"]), argLine(args, ["video_id"])].filter(Boolean).join(" "),
 	tts: args => argLine(args, ["text"]),
 	resolve: args => argLine(args, ["reason", "label"]),
 	reject: args => argLine(args, ["reason"]),

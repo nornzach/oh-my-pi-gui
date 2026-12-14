@@ -31,7 +31,9 @@ export function SessionSwitchDialog() {
 		try {
 			// New tab owns a pooled sidecar bound to THIS window; the pending
 			// session path is applied once that sidecar first reports ready.
-			const tabId = await useTabsStore.getState().openTab({ cwd: session.cwd, sessionPath: session.path });
+			const tabId = await useTabsStore
+				.getState()
+				.openTab({ cwd: session.cwd, sessionPath: session.path, kind: session.kind ?? "agent" });
 			if (tabId) dismiss();
 		} finally {
 			setBusy(null);
@@ -57,7 +59,7 @@ export function SessionSwitchDialog() {
 		if (!session) return;
 		setBusy("switch");
 		try {
-			if (await switchSessionNow(session)) dismiss();
+			if (await switchSessionNow(session, undefined, { force: true })) dismiss();
 		} finally {
 			setBusy(null);
 		}

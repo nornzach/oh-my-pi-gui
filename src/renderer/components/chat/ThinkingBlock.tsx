@@ -50,6 +50,7 @@ const LEVEL_LABEL: Record<ThinkingLevel, string> = {
 	high: "high",
 	xhigh: "xhigh",
 	max: "max",
+	persistent: "persistent",
 };
 
 /**
@@ -109,8 +110,13 @@ export function ThinkingBlock({
 	const formatted = useMemo(() => formatThinkingForDisplay(displayContent, proseOnly), [displayContent, proseOnly]);
 
 	const resolvedLevel: ThinkingLevel = level ?? storeLevel ?? "medium";
-	// Theme tokens only go up to xhigh; "max" shares its color.
-	const tokenLevel = resolvedLevel === "max" ? "xhigh" : resolvedLevel;
+	// Theme tokens only cover off..xhigh; "max"/"persistent" map to xhigh and "inherit" to medium.
+	const tokenLevel =
+		resolvedLevel === "max" || resolvedLevel === "persistent"
+			? "xhigh"
+			: resolvedLevel === "inherit"
+				? "medium"
+				: resolvedLevel;
 	const explicitDurationMs = thinkingEnded && durationMs > 0 ? durationMs : undefined;
 	const baseDurationMs =
 		typeof completedDurationMs === "number" && Number.isFinite(completedDurationMs) && completedDurationMs > 0

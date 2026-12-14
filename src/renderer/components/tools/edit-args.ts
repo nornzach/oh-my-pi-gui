@@ -1,4 +1,5 @@
-const PATCH_FILE_HEADER = /^(?:\[([^#\r\n]+)#[0-9A-F]{4}\][^\r\n]*|\*{3} (?:Add|Update|Delete) File: (.+))\r?$/gm;
+const PATCH_FILE_HEADER =
+	/^(?:\[([^#\r\n]+)#[0-9A-F]{4}\][^\r\n]*|\*{3} (?:Add|Update|Delete) File: (.+)|@@:open\s+(.+))\r?$/gm;
 
 /** Resolve every file named by structured or freeform edit arguments. */
 export function editArgumentPaths(args: Record<string, unknown>): string[] {
@@ -30,7 +31,7 @@ export function editArgumentPaths(args: Record<string, unknown>): string[] {
 		typeof args.input === "string" ? args.input : typeof args._input === "string" ? args._input : undefined;
 	if (input) {
 		PATCH_FILE_HEADER.lastIndex = 0;
-		for (const match of input.matchAll(PATCH_FILE_HEADER)) add(match[1] ?? match[2]);
+		for (const match of input.matchAll(PATCH_FILE_HEADER)) add((match[1] ?? match[2] ?? match[3])?.trim());
 	}
 
 	return paths;

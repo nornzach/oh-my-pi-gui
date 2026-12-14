@@ -18,7 +18,9 @@ import {
 	ChevronDown,
 	ChevronRight,
 	Copy,
+	GitBranch,
 	Lightbulb,
+	Loader2,
 	type LucideIcon,
 	MessagesSquare,
 	SlidersHorizontal,
@@ -42,6 +44,8 @@ import {
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
+import { useSubagentsStore } from "../../stores/subagents";
+import { useActiveTabKind } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { Badge, type BadgeVariant } from "../common/Badge";
 import {
@@ -52,12 +56,14 @@ import {
 	statusBadgeVariant,
 } from "./command-output";
 import { launchCompletionDaemons } from "./completion-events";
+import { useReadOnlyTranscript } from "./transcript-mode";
 
 /** customTypes with a dedicated card (the TUI dispatch set + local slash command output). */
 const CARD_TYPES: Record<string, true> = {
 	advisor: true,
 	"async-result": true,
 	"async-notify": true,
+	"background-tan-dispatch": true,
 	command: true,
 	"launch-completion": true,
 	"lsp-late-diagnostic": true,
@@ -83,6 +89,8 @@ export function CustomMessageCard({ message, inProcess = false }: { message: Age
 			return <AsyncResultCard inProcess={inProcess} message={message} />;
 		case "async-notify":
 			return <AsyncNotifyCard inProcess={inProcess} message={message} />;
+		case "background-tan-dispatch":
+			return <TanDispatchCard inProcess={inProcess} message={message} />;
 		case "command":
 			return <CommandOutputCard message={message} />;
 		case "launch-completion":
@@ -180,6 +188,7 @@ function CompletionRows({ children, inProcess }: { children: ReactNode; inProces
 function CompletionRow({
 	failed,
 	icon,
+	spinIcon = false,
 	label,
 	meta,
 	hint,
@@ -188,6 +197,7 @@ function CompletionRow({
 }: {
 	failed?: boolean;
 	icon?: LucideIcon;
+	spinIcon?: boolean;
 	label: string;
 	meta?: string;
 	hint?: string;
@@ -202,6 +212,7 @@ function CompletionRow({
 				aria-hidden="true"
 				className={cx(
 					"shrink-0",
+					spinIcon && "animate-spin",
 					failed === undefined
 						? "text-[var(--omp-custom-msg-label)]"
 						: failed
@@ -432,6 +443,86 @@ function taskResultBody(text: string, previewLabel: string): string {
 	}
 	sections.push((envelope[2] ?? "").trim());
 	return sections.filter(Boolean).join("\n\n");
+}
+
+function TanDispatchCard({ message, inProcess }: { message: AgentMessage; inProcess: boolean }) {
+	const t = useT();
+	const tabKind = useActiveTabKind();
+	const readOnly = useReadOnlyTranscript();
+	const details = resultDetails(message);
+	const agentId = str(details?.agentId);
+	const jobId = str(details?.jobId);
+	const work = str(details?.work) ?? resultText(message.content).trim();
+	const liveAgent = useSubagentsStore(s => (agentId ? s.subagents.get(agentId) : undefined));
+	const status = liveAgent?.status;
+	const isLive = status === "running" || status === "started" || status === "pending";
+	const isFailed = status === "failed" || status === "aborted" || status === "cancelled";
+	const isDone = status === "completed" || status === "parked" || status === "idle";
+	const canOpenAgents = Boolean(liveAgent) && readOnly === null && tabKind !== "chat";
+
+	const statusText = isLive
+		? t("chat.custom.tan.running")
+		: isFailed
+			? t("chat.custom.tan.failed")
+			: isDone
+				? t("chat.custom.tan.completed")
+				: t("chat.custom.tan.dispatched");
+	const badgeVariant: BadgeVariant = isLive ? "info" : isFailed ? "error" : isDone ? "success" : "muted";
+	const duration = liveAgent?.progress?.durationMs;
+
+	if (inProcess) {
+		return (
+			<CompletionRows inProcess>
+				<CompletionRow
+					failed={isFailed ? true : isDone ? false : undefined}
+					icon={isLive ? Loader2 : GitBranch}
+					spinIcon={isLive}
+					label={agentId ? `${t("chat.custom.tan.title")} · ${agentId}` : t("chat.custom.tan.title")}
+					meta={[statusText, duration != null && duration > 0 ? formatDuration(duration) : undefined]
+						.filter(Boolean)
+						.join(" · ")}
+					output={work || undefined}
+				/>
+			</CompletionRows>
+		);
+	}
+
+	return (
+		<CardFrame>
+			<div className={HEADER_CLASS}>
+				{isLive ? (
+					<Loader2 size={13} aria-hidden className="shrink-0 animate-spin text-[var(--omp-accent)]" />
+				) : (
+					<GitBranch size={13} aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" />
+				)}
+				<span>{t("chat.custom.tan.title")}</span>
+				{agentId && (
+					<span className="rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 font-mono text-omp-2xs font-medium text-[var(--omp-text)]">
+						{agentId}
+					</span>
+				)}
+				<Badge variant={badgeVariant}>{statusText}</Badge>
+				{duration != null && duration > 0 && (
+					<span className={cx(HEADER_META_CLASS, "tabular-nums")}>{formatDuration(duration)}</span>
+				)}
+				{canOpenAgents && (
+					<button
+						type="button"
+						onClick={() => useUiStore.getState().setPanelTab("agents")}
+						className="ml-auto text-omp-xs font-medium text-[var(--omp-md-link)] hover:underline"
+					>
+						{t("chat.custom.tan.openAgents")}
+					</button>
+				)}
+			</div>
+			{work && <div className="whitespace-pre-wrap text-omp-sm leading-relaxed text-[var(--omp-text)]">{work}</div>}
+			{jobId && (
+				<div className="mt-1.5 font-mono text-omp-2xs text-[var(--omp-dim)]">
+					{t("chat.custom.tan.jobId", { id: jobId })}
+				</div>
+			)}
+		</CardFrame>
+	);
 }
 
 function AsyncNotifyCard({ message, inProcess }: { message: AgentMessage; inProcess: boolean }) {

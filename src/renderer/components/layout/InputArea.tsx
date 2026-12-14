@@ -1,4 +1,5 @@
 import {
+	Archive,
 	ArrowUp,
 	Box,
 	Check,
@@ -119,6 +120,8 @@ export function InputArea() {
 	const isChat = tabKind === "chat";
 	const status = useSessionStore(s => s.status);
 	const isCompacting = useSessionStore(s => s.isCompacting);
+	const pendingColdCompaction = useSessionStore(s => s.pendingColdCompaction);
+	const [cancellingCompaction, setCancellingCompaction] = useState(false);
 	const sessionId = useSessionStore(s => s.sessionId);
 	const runtimeTabIdRef = useRef(runtimeTabId);
 	const sessionIdRef = useRef(sessionId);
@@ -387,6 +390,7 @@ export function InputArea() {
 	const approvalMode = useSettingsStore(s => s.approvalMode);
 	const approvalModeOverridden = useSettingsStore(s => s.approvalModeOverridden);
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
+	const preciseModeEnabled = useSessionStore(s => s.preciseModeEnabled);
 	const prewalkArmed = useSessionStore(s => s.prewalkArmed);
 	const loopActive = useSessionStore(s => s.loopMode?.enabled === true);
 	const vibeModeEnabled = useSessionStore(s => s.vibeModeEnabled);
@@ -394,6 +398,7 @@ export function InputArea() {
 	const runSettingsActive =
 		fastModeActive ||
 		planModeEnabled ||
+		preciseModeEnabled ||
 		prewalkArmed ||
 		loopActive ||
 		vibeModeEnabled ||
@@ -1104,7 +1109,8 @@ export function InputArea() {
 		if (menu?.source === "mention" && !isChat && (e.key === "ArrowRight" || e.key === "ArrowLeft") && e.altKey) {
 			e.preventDefault();
 			const namespace = /^@(\w+):/.exec(text.slice(menu.rangeStart, menu.rangeEnd))?.[1] ?? "";
-			const index = MENTION_SCOPES.findIndex(([scope]) => scope === namespace);
+			const foundIndex = MENTION_SCOPES.findIndex(([scope]) => scope === namespace);
+			const index = foundIndex === -1 ? 0 : foundIndex;
 			const [next] =
 				MENTION_SCOPES[(index + (e.key === "ArrowRight" ? 1 : -1) + MENTION_SCOPES.length) % MENTION_SCOPES.length];
 			switchMentionScope(next);
@@ -1431,11 +1437,13 @@ export function InputArea() {
 										<button
 											key={key}
 											type="button"
-											aria-pressed={
-												scope
-													? text.slice(menu.rangeStart, menu.rangeEnd).startsWith(`@${scope}:`)
-													: text.slice(menu.rangeStart, menu.rangeEnd) === "@"
-											}
+											aria-pressed={(() => {
+												const activeToken = text.slice(menu.rangeStart, menu.rangeEnd);
+												if (scope) return activeToken.startsWith(`@${scope}:`);
+												return !MENTION_SCOPES.some(
+													([other]) => other !== "" && activeToken.startsWith(`@${other}:`),
+												);
+											})()}
 											className="rounded px-2 py-1 text-omp-xs text-(--omp-muted) aria-pressed:bg-(--omp-selected-bg)"
 											onMouseDown={event => event.preventDefault()}
 											onClick={() => switchMentionScope(scope)}
@@ -1581,6 +1589,67 @@ export function InputArea() {
 								onRemove={removePaste}
 								onExpandAll={expandAllPastes}
 							/>
+							{pendingColdCompaction && (
+								<div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+									<div
+										title={
+											[
+												pendingColdCompaction.reason,
+												pendingColdCompaction.targetTokens
+													? t("compaction.pendingTargetTokens", {
+															tokens: pendingColdCompaction.targetTokens.toLocaleString(),
+														})
+													: undefined,
+											]
+												.filter(Boolean)
+												.join(" · ") || undefined
+										}
+										className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_35%,transparent)] bg-[var(--omp-warning-dim)] px-2 py-0.5 text-omp-xs text-[var(--omp-warning)]"
+									>
+										<Archive size={11} aria-hidden className="shrink-0" />
+										<span className="truncate">
+											{t("compaction.pendingChip", { method: pendingColdCompaction.method })}
+										</span>
+										{!collabReadOnly && (
+											<button
+												type="button"
+												disabled={cancellingCompaction}
+												aria-label={t("compaction.cancelPending")}
+												title={t("compaction.cancelPending")}
+												onClick={() => {
+													if (cancellingCompaction) return;
+													setCancellingCompaction(true);
+													void rpc
+														.cancelPendingColdCompaction()
+														.then(res => {
+															if (!res.success) {
+																toast({ variant: "error", message: describeError(res.error) });
+																return;
+															}
+															const targetStore = runtime
+																? (sessionRuntimeStore<SessionStore>(runtime.tabId, "session") ??
+																	useSessionStore)
+																: useSessionStore;
+															targetStore.setState({ pendingColdCompaction: null });
+															const cancelled = (res.data as { cancelled?: boolean } | undefined)
+																?.cancelled;
+															if (cancelled) {
+																toast({ variant: "info", message: t("compaction.cancelledToast") });
+															}
+														})
+														.catch(cause => {
+															toast({ variant: "error", message: describeError(cause) });
+														})
+														.finally(() => setCancellingCompaction(false));
+												}}
+												className="ml-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded hover:bg-[var(--omp-selected-bg)] disabled:opacity-50"
+											>
+												<X size={10} />
+											</button>
+										)}
+									</div>
+								</div>
+							)}
 							<div
 								className="relative"
 								style={

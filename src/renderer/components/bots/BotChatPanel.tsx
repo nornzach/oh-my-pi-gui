@@ -303,7 +303,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	const botDelegations = useMemo(
 		() =>
 			delegations
-				.filter(d => d.fromBotId === bot.id)
+				.filter(d => d.fromBotId === bot.id && !d.groupId)
 				.slice(0, 20)
 				.reverse(),
 		[delegations, bot.id],

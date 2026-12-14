@@ -118,6 +118,7 @@ export interface CommandRegistryContext {
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
 	planModeEnabled: boolean;
+	preciseModeEnabled?: boolean;
 	prewalkArmed: boolean;
 	availableCommands: AvailableCommand[];
 	openModelPicker: () => void;
@@ -139,7 +140,7 @@ export interface CommandRegistryContext {
 	openExtensions: (tab?: "hooks" | "mcp" | "commands") => void;
 	openInventory: (tab?: "plugins" | "marketplaces" | "templates" | "memory") => void;
 	openThemePicker: () => void;
-	openModes: (tab?: "vibe" | "goal" | "loop") => void;
+	openModes: (tab?: "vibe" | "precise" | "goal" | "loop") => void;
 	openAgentHub: (tab?: "definitions" | "hub") => void;
 	openMemory: (tab?: MemoryTabId) => void;
 	openPrCenter: () => void;
@@ -169,6 +170,7 @@ export interface CommandRegistryContext {
 		handoff: () => Promise<unknown>;
 		prompt: (message: string) => Promise<unknown>;
 		setPlanMode: (enabled: boolean) => Promise<RpcResponse>;
+		setPreciseMode?: (enabled: boolean) => Promise<RpcResponse>;
 		setPrewalk: (enabled: boolean) => Promise<RpcResponse>;
 		exportHtml: (path?: string) => Promise<unknown>;
 		setSessionName: (name: string) => Promise<unknown>;
@@ -1391,6 +1393,26 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		affordance: { kind: "window", open: () => ctx.openModes("vibe") },
 	});
 	add({
+		name: "precise",
+		label: t("input.modes.precise"),
+		description: t("input.modes.preciseDesc"),
+		category: "modes",
+		affordance: {
+			kind: "toggle",
+			get: () => ctx.preciseModeEnabled === true,
+			set: e => {
+				if (!ctx.rpc.setPreciseMode) {
+					ctx.openModes("precise");
+					return;
+				}
+				return runSessionCommand(ctx.rpc.setPreciseMode(e), "Precise mode", data => {
+					const d = data as { enabled?: boolean } | undefined;
+					useSessionStore.setState({ preciseModeEnabled: d?.enabled ?? e });
+				});
+			},
+		},
+	});
+	add({
 		name: "goal",
 		label: t("cmd.goal"),
 		description: t("cmd.goal.desc"),
@@ -2122,6 +2144,7 @@ export function buildCurrentCommandMenu(availableCommands: AvailableCommand[]): 
 		followUpMode: settings.followUpMode,
 		interruptMode: settings.interruptMode,
 		planModeEnabled: session.planModeEnabled,
+		preciseModeEnabled: session.preciseModeEnabled,
 		prewalkArmed: session.prewalkArmed,
 		availableCommands,
 		openModelPicker: ui.openModelPicker,
@@ -2177,6 +2200,7 @@ export function buildCurrentCommandMenu(availableCommands: AvailableCommand[]): 
 			handoff: () => rpc.handoff(),
 			prompt: message => rpc.prompt(message),
 			setPlanMode: enabled => rpc.setPlanMode(enabled),
+			setPreciseMode: enabled => rpc.setPreciseMode(enabled),
 			setPrewalk: enabled => rpc.setPrewalk(enabled),
 			exportHtml: path => rpc.exportHtml(path),
 			setSessionName: name => rpc.setSessionName(name),

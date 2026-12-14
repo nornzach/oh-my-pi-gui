@@ -37,11 +37,15 @@ function sessionOption(request: ApprovalSelect): { value: string; subject: strin
 
 /** Grant ("remember") options: every option that is not Approve/Approve Once/session/Deny. */
 function grantOptions(request: ApprovalSelect, sessionValue: string | undefined): string[] {
+	const approveChoice = resolveApprovalChoice(request.options, true);
+	const denyChoice = resolveApprovalChoice(request.options, false);
 	return request.options.filter(
 		option =>
 			option !== APPROVAL_APPROVE &&
 			option !== APPROVAL_APPROVE_ONCE &&
 			option !== APPROVAL_DENY &&
+			option !== approveChoice &&
+			option !== denyChoice &&
 			option !== sessionValue,
 	);
 }

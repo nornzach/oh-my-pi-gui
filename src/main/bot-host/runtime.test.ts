@@ -1151,4 +1151,158 @@ describe("BotRuntime", () => {
 		expect(store.listMessages(worker.id)).toEqual([]);
 		expect(emitted.some(e => e.type === "bot.updated" && e.bot.id === worker.id)).toBe(true);
 	});
+
+	test("pauses parent run timeout while waiting on delegated worker runs (#114)", async () => {
+		const previousTimeout = process.env.OMP_BOT_RUN_TIMEOUT_MS;
+		process.env.OMP_BOT_RUN_TIMEOUT_MS = "140";
+		try {
+			const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+			const chief = store.createBot({ name: "Chief" });
+			const worker = store.createBot({ name: "SlowWorker" });
+
+			const chiefGate = Promise.withResolvers<void>();
+			const workerGate1 = Promise.withResolvers<void>();
+			const workerGate2 = Promise.withResolvers<void>();
+			supervisor.gates.push(chiefGate.promise, workerGate1.promise, workerGate2.promise);
+
+			const parentRun = await runtime.sendMessage(chief.id, "orchestrate slow workers");
+			await waitFor(() => supervisor.prompts.length === 1);
+			const chiefSession = supervisor.sessions[0]!;
+
+			// Two sequential delegations of 90ms each exceed the 140ms parent timeout
+			// while each worker stays well within its own 140ms budget.
+			chiefSession.emit({
+				type: "host_tool_call",
+				id: "del-timeout-1",
+				toolName: "delegate_work",
+				arguments: { to: worker.name, goal: "Run step 1" },
+			});
+			await waitFor(() => supervisor.prompts.length === 2);
+			await new Promise(resolve => setTimeout(resolve, 90));
+			workerGate1.resolve();
+			await waitFor(() => chiefSession.sent.some(f => f.type === "host_tool_result" && f.id === "del-timeout-1"));
+
+			chiefSession.emit({
+				type: "host_tool_call",
+				id: "del-timeout-2",
+				toolName: "delegate_work",
+				arguments: { to: worker.name, goal: "Run step 2" },
+			});
+			await waitFor(() => supervisor.prompts.length === 3);
+			await new Promise(resolve => setTimeout(resolve, 90));
+			workerGate2.resolve();
+			await waitFor(() => chiefSession.sent.some(f => f.type === "host_tool_result" && f.id === "del-timeout-2"));
+
+			chiefGate.resolve();
+			await waitFor(() => store.getRun(parentRun.id)?.state === "succeeded");
+			expect(store.getRun(parentRun.id)?.error).toBeNull();
+		} finally {
+			if (previousTimeout === undefined) delete process.env.OMP_BOT_RUN_TIMEOUT_MS;
+			else process.env.OMP_BOT_RUN_TIMEOUT_MS = previousTimeout;
+		}
+	});
+
+	test("post_to_group writes bot-attributed message without self-triggering, updateBot defers recycle mid-run, and cancelRun cascades to children", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const worker = store.createBot({ name: "Worker" });
+		const group = runtime.createGroup({
+			name: "Ops",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+		});
+
+		const chiefGate = Promise.withResolvers<void>();
+		const workerGate = Promise.withResolvers<void>();
+		supervisor.gates.push(chiefGate.promise, workerGate.promise);
+
+		const parentRun = await runtime.sendMessage(chief.id, "post and delegate");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const chiefSession = supervisor.sessions[0]!;
+
+		// 1. post_to_group must write senderKind="bot" and must NOT enqueue a self-triggering run.
+		chiefSession.emit({
+			type: "host_tool_call",
+			id: "post-1",
+			toolName: "post_to_group",
+			arguments: { group: group.name, content: "Status update from Chief" },
+		});
+		await waitFor(() => chiefSession.sent.some(f => f.type === "host_tool_result" && f.id === "post-1"));
+		const groupMsgs = store.listGroupMessages(group.id);
+		expect(groupMsgs).toHaveLength(1);
+		expect(groupMsgs[0]?.senderKind).toBe("bot");
+		expect(groupMsgs[0]?.senderBotId).toBe(chief.id);
+		expect(store.listRuns().filter(r => r.groupId === group.id)).toHaveLength(0);
+
+		// 2. updateBot mid-run must defer session recycle instead of killing the active run.
+		await runtime.updateBot(chief.id, { role: "Lead Coordinator" });
+		expect(store.getRun(parentRun.id)?.state).toBe("running");
+
+		// 3. Cancelling parent must cascade-cancel active child delegation with state="cancelled".
+		chiefSession.emit({
+			type: "host_tool_call",
+			id: "disp-child",
+			toolName: "dispatch_work",
+			arguments: { to: worker.name, goal: "Long background task" },
+		});
+		await waitFor(() => supervisor.prompts.length === 2);
+		await runtime.cancelRun(parentRun.id);
+		workerGate.resolve();
+		chiefGate.resolve();
+		await waitFor(() => store.listDelegations()[0]?.state === "cancelled");
+		expect(store.listDelegations()[0]?.state).toBe("cancelled");
+	});
+
+	test("group delegation tracks delegation.groupId, writes system handoff card, and isolates worker cancel from group run", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const worker = store.createBot({ name: "Worker" });
+		const group = runtime.createGroup({
+			name: "Release",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+		});
+
+		const chiefGate = Promise.withResolvers<void>();
+		const workerGate = Promise.withResolvers<void>();
+		supervisor.gates.push(chiefGate.promise, workerGate.promise);
+
+		await runtime.sendGroupMessage(group.id, "coordinate release");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const chiefSession = supervisor.sessions[0]!;
+		chiefSession.emit({
+			type: "host_tool_call",
+			id: "grp-disp-remote",
+			toolName: "dispatch_work",
+			arguments: { to: worker.name, goal: "Check build artifacts" },
+		});
+
+		await waitFor(() => supervisor.prompts.length === 2);
+		const delegation = store.listDelegations()[0];
+		expect(delegation?.groupId).toBe(group.id);
+
+		const workerRun = store.listRuns().find(r => r.botId === worker.id);
+		expect(workerRun).toBeDefined();
+		expect(workerRun?.groupId ?? null).toBeNull();
+		const handoffMsg = store.listMessages(worker.id).find(m => m.workRef === delegation!.workRef);
+		expect(handoffMsg?.role).toBe("system");
+		expect(handoffMsg?.source).toBe("handoff");
+
+		const chiefRun = store.listRuns().find(r => r.botId === chief.id && r.groupId === group.id);
+		expect(chiefRun?.state).toBe("running");
+
+		// Cancelling the worker must not cancel Chief's group turn.
+		await runtime.cancelRun(workerRun!.id);
+		workerGate.resolve();
+		await waitFor(() => store.getRun(workerRun!.id)?.state === "cancelled");
+		expect(store.getRun(chiefRun!.id)?.state).toBe("running");
+
+		// Deleting the group wipes group runs, delegations, and messages cleanly.
+		runtime.deleteGroup(group.id);
+		chiefGate.resolve();
+		expect(store.getGroup(group.id)).toBeNull();
+		expect(store.listGroupMessages(group.id)).toEqual([]);
+		expect(store.listRuns().filter(r => r.groupId === group.id)).toEqual([]);
+		expect(store.listDelegations().filter(d => d.groupId === group.id)).toEqual([]);
+	});
 });

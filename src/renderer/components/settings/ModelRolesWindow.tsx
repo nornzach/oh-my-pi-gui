@@ -1,6 +1,6 @@
 /** Model role assignments and eligible candidates are owned by the backend. */
 
-import { ChevronDown, RefreshCw, Search, Tag } from "lucide-react";
+import { ChevronDown, RefreshCw, Save, Search, Tag, Trash2, X } from "lucide-react";
 import {
 	type KeyboardEvent as ReactKeyboardEvent,
 	useCallback,
@@ -10,11 +10,20 @@ import {
 	useRef,
 	useState,
 } from "react";
-import type { ModelRoleCandidate, ModelRoleEntry, ModelRolesResult, ThinkingLevel } from "../../../shared/rpc-types";
+import type {
+	ActiveModelPreset,
+	ModelPresetEntry,
+	ModelPresetsResult,
+	ModelRoleCandidate,
+	ModelRoleEntry,
+	ModelRolesResult,
+	ThinkingLevel,
+} from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
-import { useSessionStore } from "../../stores/session";
+import { type SessionStore, useSessionStore } from "../../stores/session";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AsyncSection, Button, Modal } from "../common";
@@ -345,12 +354,34 @@ export function ModelRolesWindow() {
 	const t = useT();
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 
+	const tabId = useRuntimeTabId();
+	const loadSeq = useRef(0);
 	const [roles, setRoles] = useState<ModelRoleEntry[]>([]);
+	const [presets, setPresets] = useState<ModelPresetEntry[]>([]);
+	const [activePreset, setActivePreset] = useState<ActiveModelPreset | null>(null);
+	const [presetBusy, setPresetBusy] = useState(false);
+	const [saveDraftName, setSaveDraftName] = useState("");
+	const [savingAsNew, setSavingAsNew] = useState(false);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [busyRole, setBusyRole] = useState<string | null>(null);
 
+	const syncSessionPreset = useCallback(
+		(patch: { activeModelPreset?: ActiveModelPreset | null; defaultModelPreset?: string | null }) => {
+			if (patch.activeModelPreset === undefined && patch.defaultModelPreset === undefined) return;
+			const target = tabId
+				? (sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore)
+				: useSessionStore;
+			target.setState({
+				...(patch.activeModelPreset !== undefined ? { activeModelPreset: patch.activeModelPreset } : {}),
+				...(patch.defaultModelPreset !== undefined ? { defaultModelPreset: patch.defaultModelPreset } : {}),
+			});
+		},
+		[tabId],
+	);
+
 	const load = useCallback(async () => {
+		const seq = ++loadSeq.current;
 		setLoading(true);
 		if (!sidecarReady) {
 			// Not connecting is a distinct state from an empty answer: the list keeps
@@ -362,23 +393,48 @@ export function ModelRolesWindow() {
 		try {
 			// The backend owns role metadata and the eligible candidate pool per
 			// role; get_model_roles returns everything the window renders.
-			const res = await tabRpc.getModelRoles();
+			const [res, presetsRes] = await Promise.all([
+				tabRpc.getModelRoles(),
+				typeof tabRpc.getModelPresets === "function" ? tabRpc.getModelPresets().catch(() => null) : null,
+			]);
+			if (loadSeq.current !== seq) return;
 			if (res.success) {
-				setRoles((res.data as ModelRolesResult).roles);
+				const data = res.data as ModelRolesResult;
+				setRoles(data.roles);
+				if (data.activeModelPreset !== undefined) setActivePreset(data.activeModelPreset);
 				setError(null);
 			} else {
 				setError(describeError(res.error));
 			}
+			if (presetsRes?.success && presetsRes.data) {
+				const pData = presetsRes.data as ModelPresetsResult;
+				setPresets(pData.presets ?? []);
+				setActivePreset(pData.active ?? null);
+				syncSessionPreset({
+					activeModelPreset: pData.active ?? null,
+					defaultModelPreset: pData.defaultPreset ?? null,
+				});
+			}
 		} catch (cause) {
+			if (loadSeq.current !== seq) return;
 			setError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (loadSeq.current === seq) setLoading(false);
 		}
-	}, [sidecarReady, t, tabRpc.getModelRoles]);
+	}, [sidecarReady, syncSessionPreset, t, tabRpc]);
 
 	useEffect(() => {
-		if (open) void load();
-	}, [open, load]);
+		if (!open) return;
+		void load();
+		const events = typeof window !== "undefined" ? window.omp?.events : undefined;
+		if (!events) return;
+		if (typeof events.onTabConfigUpdate === "function") {
+			return events.onTabConfigUpdate((_frame, frameTabId) => {
+				if (!tabId || frameTabId === tabId) void load();
+			});
+		}
+		return events.onConfigUpdate?.(() => void load());
+	}, [open, load, tabId]);
 
 	const sections = useMemo(() => {
 		const visible = roles.filter(role => !role.hidden);
@@ -395,17 +451,24 @@ export function ModelRolesWindow() {
 			const res = await tabRpc.setModelRole(role, modelId, thinkingLevel);
 			if (res.success) {
 				// The receipt carries the stored selector, `:level` suffix included.
-				const saved = (res.data as { modelId?: string | null } | undefined)?.modelId ?? modelId;
+				const receipt = res.data as { modelId?: string | null; savedToPreset?: string } | undefined;
+				const saved = receipt?.modelId ?? modelId;
 				const message = saved ? t("modelRoles.set", { role, model: saved }) : t("modelRoles.cleared", { role });
-				toast(
-					droppedLevel && modelId
-						? {
-								variant: "warning",
-								title: message,
-								message: t("modelRoles.levelDropped", { model: modelId, level: levelName(droppedLevel, t) }),
-							}
-						: { variant: "success", message },
-				);
+				if (droppedLevel && modelId) {
+					toast({
+						variant: "warning",
+						title: message,
+						message: t("modelRoles.levelDropped", { model: modelId, level: levelName(droppedLevel, t) }),
+					});
+				} else if (receipt?.savedToPreset) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+					});
+				} else {
+					toast({ variant: "success", message });
+				}
 				await load();
 			} else {
 				toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
@@ -414,6 +477,103 @@ export function ModelRolesWindow() {
 			toast({ variant: "error", title: t("modelRoles.failed"), message: String(cause) });
 		} finally {
 			setBusyRole(null);
+		}
+	};
+
+	const handleSelectPreset = async (name: string) => {
+		if (!sidecarReady || presetBusy) return;
+		setPresetBusy(true);
+		try {
+			const res = name === "" ? await tabRpc.clearModelPreset() : await tabRpc.applyModelPreset(name);
+			if (!res.success) {
+				toast({ variant: "error", title: t("modelRoles.presets.failed"), message: res.error });
+				return;
+			}
+			const data = res.data as
+				| {
+						message?: string;
+						kind?: string;
+						activeModelPreset?: ActiveModelPreset | null;
+						defaultModelPreset?: string | null;
+				  }
+				| undefined;
+			if (data) syncSessionPreset(data);
+			const isWarn = data?.kind && data.kind !== "switched";
+			toast({ variant: isWarn ? "warning" : "success", message: data?.message ?? t("modelRoles.presets.applied") });
+			await load();
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRoles.presets.failed"), message: describeError(cause) });
+		} finally {
+			setPresetBusy(false);
+		}
+	};
+
+	const handleSavePreset = async (name: string) => {
+		const trimmed = name.trim();
+		if (!sidecarReady || presetBusy || !trimmed) return;
+		setPresetBusy(true);
+		try {
+			const res = await tabRpc.saveModelPreset(trimmed);
+			if (!res.success) {
+				toast({ variant: "error", title: t("modelRoles.presets.failed"), message: res.error });
+				return;
+			}
+			const data = res.data as
+				| {
+						message?: string;
+						shadowed?: boolean;
+						activeModelPreset?: ActiveModelPreset | null;
+						defaultModelPreset?: string | null;
+				  }
+				| undefined;
+			if (data) syncSessionPreset(data);
+			toast({
+				variant: data?.shadowed ? "warning" : "success",
+				message: data?.message ?? t("modelRoles.presets.saved", { name: trimmed }),
+			});
+			setSavingAsNew(false);
+			setSaveDraftName("");
+			await load();
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRoles.presets.failed"), message: describeError(cause) });
+		} finally {
+			setPresetBusy(false);
+		}
+	};
+
+	const handleDeletePreset = async (name: string) => {
+		if (!sidecarReady || presetBusy || !name) return;
+		setPresetBusy(true);
+		try {
+			const res = await tabRpc.deleteModelPreset(name);
+			if (!res.success) {
+				toast({ variant: "error", title: t("modelRoles.presets.failed"), message: res.error });
+				return;
+			}
+			const data = res.data as
+				| {
+						result?: string;
+						activeModelPreset?: ActiveModelPreset | null;
+						defaultModelPreset?: string | null;
+				  }
+				| undefined;
+			if (data) syncSessionPreset(data);
+			if (data?.result === "missing") {
+				toast({ variant: "warning", message: t("modelRoles.presets.failed") });
+			} else {
+				toast({
+					variant: data?.result === "project" ? "warning" : "success",
+					message:
+						data?.result === "project"
+							? t("modelRoles.presets.deleteProjectOnly", { name })
+							: t("modelRoles.presets.deleted", { name }),
+				});
+			}
+			await load();
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRoles.presets.failed"), message: describeError(cause) });
+		} finally {
+			setPresetBusy(false);
 		}
 	};
 
@@ -434,6 +594,120 @@ export function ModelRolesWindow() {
 						{t("modelRoles.refresh")}
 					</Button>
 				</div>
+
+				{typeof tabRpc.getModelPresets === "function" && (
+					<div className="flex flex-col gap-2 rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)]/60 p-3">
+						<div className="flex flex-wrap items-center gap-2">
+							<span className="text-omp-xs font-semibold text-[var(--omp-muted)]">
+								{t("modelRoles.presets.label")}
+							</span>
+							<select
+								aria-label={t("modelRoles.presets.label")}
+								className="h-7 min-w-44 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2 text-omp-sm text-[var(--omp-text)] focus:border-[var(--omp-border-accent)] focus:outline-none disabled:opacity-50"
+								disabled={!sidecarReady || presetBusy}
+								onChange={event => void handleSelectPreset(event.target.value)}
+								value={activePreset?.name ?? ""}
+							>
+								<option value="">{t("modelRoles.presets.none")}</option>
+								{presets.map(preset => (
+									<option key={preset.name} value={preset.name}>
+										{preset.name}
+										{preset.source !== "global" ? ` (${preset.source})` : ""}
+									</option>
+								))}
+								{activePreset && !presets.some(p => p.name === activePreset.name) && (
+									<option value={activePreset.name}>{activePreset.name}</option>
+								)}
+							</select>
+							{activePreset && (
+								<Button
+									size="sm"
+									variant="secondary"
+									icon={<Save size={12} />}
+									disabled={!sidecarReady || presetBusy}
+									onClick={() => void handleSavePreset(activePreset.name)}
+								>
+									{t("modelRoles.presets.save")}
+								</Button>
+							)}
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={!sidecarReady || presetBusy}
+								onClick={() => {
+									setSavingAsNew(v => !v);
+									setSaveDraftName(activePreset?.name ? `${activePreset.name}-copy` : "");
+								}}
+							>
+								{t("modelRoles.presets.saveAs")}
+							</Button>
+							{activePreset && (
+								<Button
+									size="sm"
+									variant="ghost"
+									icon={<X size={12} />}
+									disabled={!sidecarReady || presetBusy}
+									onClick={() => void handleSelectPreset("")}
+									title={t("modelRoles.presets.clear")}
+								>
+									{t("modelRoles.presets.clear")}
+								</Button>
+							)}
+							{activePreset && presets.some(p => p.name === activePreset.name && p.source === "global") && (
+								<Button
+									size="sm"
+									variant="ghost"
+									icon={<Trash2 size={12} />}
+									disabled={!sidecarReady || presetBusy}
+									onClick={() => void handleDeletePreset(activePreset.name)}
+									title={t("modelRoles.presets.delete")}
+								/>
+							)}
+						</div>
+						{savingAsNew && (
+							<div className="flex items-center gap-2">
+								<input
+									aria-label={t("modelRoles.presets.namePlaceholder")}
+									className="h-7 min-w-0 flex-1 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2 text-omp-sm text-[var(--omp-text)] focus:border-[var(--omp-border-accent)] focus:outline-none"
+									onChange={event => setSaveDraftName(event.target.value)}
+									onKeyDown={event => {
+										if (event.key === "Enter" && saveDraftName.trim()) {
+											event.preventDefault();
+											void handleSavePreset(saveDraftName);
+										} else if (event.key === "Escape") {
+											setSavingAsNew(false);
+										}
+									}}
+									placeholder={t("modelRoles.presets.namePlaceholder")}
+									value={saveDraftName}
+								/>
+								<Button
+									size="sm"
+									disabled={!saveDraftName.trim() || presetBusy}
+									onClick={() => void handleSavePreset(saveDraftName)}
+								>
+									{t("modelRoles.presets.save")}
+								</Button>
+							</div>
+						)}
+						{activePreset?.hasUnsavedEdits && (
+							<div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--omp-warning)_10%,transparent)] px-2.5 py-1.5 text-omp-xs text-[var(--omp-text)]">
+								<span>
+									{activePreset.warning ||
+										t("modelRoles.presets.unsavedBanner", { preset: activePreset.name })}
+								</span>
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={presetBusy}
+									onClick={() => void handleSavePreset(activePreset.name)}
+								>
+									{t("modelRoles.presets.save")}
+								</Button>
+							</div>
+						)}
+					</div>
+				)}
 
 				<AsyncSection
 					className="py-8"

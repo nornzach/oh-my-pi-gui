@@ -29,6 +29,7 @@ import { useUiStore } from "../stores/ui";
 import {
 	dropSessionNow,
 	newSessionNow,
+	openNewSessionFromSidebar,
 	openSessionFromSidebar,
 	requestSessionSwitch,
 	switchSessionNow,
@@ -82,6 +83,9 @@ interface MockOmp {
 	tabs: {
 		getSessionOwner: Mock<(sessionPath: string) => Promise<IpcSessionOwner | null>>;
 		setActive: Mock<(tabId: string) => Promise<boolean>>;
+		setView: Mock<(tabId: string, visibleTabIds: string[], split?: unknown) => Promise<boolean>>;
+		list: Mock<() => Promise<unknown[]>>;
+		close: Mock<(tabId: string) => Promise<boolean>>;
 		spawn: Mock<
 			(payload: { cwd?: string; sessionPath?: string; kind?: "chat" | "agent" }) => Promise<{ tabId: string } | null>
 		>;
@@ -109,6 +113,9 @@ function installMockOmp(): MockOmp {
 		tabs: {
 			getSessionOwner: vi.fn(async () => null),
 			setActive: vi.fn(async () => true),
+			setView: vi.fn(async () => true),
+			list: vi.fn(async () => []),
+			close: vi.fn(async () => true),
 			spawn: vi.fn(async () => ({ tabId: "t-spawned" })),
 		},
 		sessions: {
@@ -156,6 +163,7 @@ function resetAll(): void {
 	useToolsStore.getState().reset();
 	usePlanApprovalStore.getState().clearProposal();
 	useUiStore.getState().closeSessionOverlays();
+	useUiStore.setState({ singleTabMode: false });
 	useForkHandoffStore.getState().closeHandoffDialog();
 	useToastStore.setState({ toasts: [] });
 }
@@ -613,5 +621,167 @@ describe("openSessionFromSidebar (gui#29)", () => {
 
 		expect(omp.rpc.switchSession).not.toHaveBeenCalled();
 		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ sessionPath: "/sessions/a.jsonl" }));
+	});
+});
+
+describe("singleTabMode (#112)", () => {
+	function seedSingleTab(overrides: Partial<{ cwd: string; kind: "agent" | "chat"; worktree: boolean }> = {}): void {
+		const cwd = overrides.cwd ?? "/srv";
+		useUiStore.setState({ singleTabMode: true });
+		useTabsStore.setState({
+			tabs: [
+				{
+					kind: overrides.kind ?? "agent",
+					id: "t0",
+					cwd,
+					status: "ready",
+					unreadDone: false,
+					...(overrides.worktree ? { worktree: { name: "wt", branch: "omp/gui/wt", baseCwd: "/srv" } } : {}),
+				},
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		useSessionStore.setState({ sessionId: "s0", cwd, messageCount: 4 });
+	}
+
+	it("switches same-workspace sessions in place from the sidebar without creating a new tab", async () => {
+		seedSingleTab();
+
+		await openSessionFromSidebar(session("/sessions/a.jsonl"));
+
+		expect(omp.rpc.switchSession).toHaveBeenCalledWith("/sessions/a.jsonl");
+		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0"]);
+	});
+
+	it("replaces the current idle tab when opening a cross-workspace session so only one tab remains", async () => {
+		seedSingleTab({ cwd: "/srv" });
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+
+		await openSessionFromSidebar(other);
+
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(
+			expect.objectContaining({ cwd: "/other", sessionPath: "/sessions/other.jsonl", kind: "agent" }),
+		);
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-spawned"]);
+		expect(useTabsStore.getState().activeTabId).toBe("t-spawned");
+	});
+
+	it("replaces the current idle tab when switching across agent and chat kinds", async () => {
+		seedSingleTab({ cwd: "/srv", kind: "agent" });
+		const chatSession = { ...session("/sessions/chat.jsonl"), kind: "chat" as const };
+
+		await openSessionFromSidebar(chatSession);
+
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(
+			expect.objectContaining({ sessionPath: "/sessions/chat.jsonl", kind: "chat" }),
+		);
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-spawned"]);
+	});
+
+	it("asks for confirmation instead of silently replacing a busy tab even across workspaces", async () => {
+		seedSingleTab({ cwd: "/srv" });
+		useSessionStore.setState({ isStreaming: true });
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+		const request = vi.spyOn(useUiStore.getState(), "requestSessionSwitch");
+		try {
+			await openSessionFromSidebar(other);
+			expect(request).toHaveBeenCalledWith(other);
+			expect(omp.tabs.spawn).not.toHaveBeenCalled();
+			expect(omp.tabs.close).not.toHaveBeenCalled();
+		} finally {
+			request.mockRestore();
+		}
+	});
+
+	it("never silently closes a worktree tab when opening another project's session", async () => {
+		seedSingleTab({ cwd: "/srv-wt", worktree: true });
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+
+		await openSessionFromSidebar(other);
+
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/other" }));
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0", "t-spawned"]);
+	});
+
+	it("reuses or replaces the idle tab when starting a new session from the sidebar", async () => {
+		seedSingleTab({ cwd: "/srv" });
+
+		await openNewSessionFromSidebar({ cwd: "/srv" });
+		expect(omp.rpc.newSession).toHaveBeenCalledTimes(1);
+		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+
+		// Already in default Work workspace reuses in-place without spawning a new sidecar.
+		await openNewSessionFromSidebar({ kind: "agent", work: true, workCwd: "/srv" });
+		expect(omp.rpc.newSession).toHaveBeenCalledTimes(2);
+		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+
+		await openNewSessionFromSidebar({ cwd: "/other" });
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/other" }));
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-spawned"]);
+	});
+
+	it("serializes rapid cross-workspace clicks in single-tab mode so only one tab remains", async () => {
+		seedSingleTab({ cwd: "/srv" });
+		let seq = 0;
+		omp.tabs.spawn.mockImplementation(async () => ({ tabId: `t-rapid-${++seq}` }));
+		const s1 = { ...session("/sessions/one.jsonl"), cwd: "/one" };
+		const s2 = { ...session("/sessions/two.jsonl"), cwd: "/two" };
+
+		await Promise.all([openSessionFromSidebar(s1), openSessionFromSidebar(s2)]);
+
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-rapid-2"]);
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+		expect(omp.tabs.close).toHaveBeenCalledWith("t-rapid-1");
+	});
+
+	it("preserves split layout via replacePane on cross-workspace single-tab switch", async () => {
+		useUiStore.setState({ singleTabMode: true });
+		const pair = { firstTabId: "t0", secondTabId: "t1", axis: "columns" as const, ratio: 0.5 };
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/srv", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			groups: [pair],
+			split: pair,
+			bundles: new Map(),
+		});
+		useSessionStore.setState({ sessionId: "s0", cwd: "/srv", messageCount: 2 });
+
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+		await openSessionFromSidebar(other);
+
+		const state = useTabsStore.getState();
+		expect(state.tabs.map(t => t.id)).toEqual(["t-spawned", "t1"]);
+		expect(state.split).toEqual({ firstTabId: "t-spawned", secondTabId: "t1", axis: "columns", ratio: 0.5 });
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+	});
+
+	it("does not close a local tab when a cross-workspace open routes to a foreign window", async () => {
+		useUiStore.setState({ singleTabMode: true });
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/srv", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		useSessionStore.setState({ sessionId: "s0", cwd: "/srv", messageCount: 2 });
+		omp.tabs.getSessionOwner.mockResolvedValue({ tabId: "remote-tab", winId: 99 });
+
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
+		await openSessionFromSidebar(other);
+
+		expect(omp.sessions.openInNewWindow).toHaveBeenCalledWith({ sessionPath: "/sessions/other.jsonl" });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0", "t1"]);
 	});
 });

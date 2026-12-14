@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { SessionInfo } from "../../../shared/ipc-types";
-import { requestSessionSwitch, switchSessionNow } from "../../hooks/use-session-switch";
+import { isFocusedTabBusy, requestSessionSwitch, switchSessionNow } from "../../hooks/use-session-switch";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -197,8 +197,7 @@ export function SessionPickerDialog() {
 		if (switching !== null) return;
 		// Busy sessions route to the switch dialog (new window vs abort) — close
 		// the picker first so it doesn't sit behind the modal.
-		const { isStreaming, isCompacting, isBackgroundCompacting } = useSessionStore.getState();
-		if (isStreaming || isCompacting || isBackgroundCompacting) {
+		if (isFocusedTabBusy()) {
 			close();
 			requestSessionSwitch(session);
 			return;

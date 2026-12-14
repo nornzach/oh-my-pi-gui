@@ -3028,4 +3028,30 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "Exa 검색 모드",
 		description: "API 키로 Exa 검색을 수행하는 방식을 설정합니다.",
 	},
+	"display.usage.enabled": {
+		label: "사용량 표시줄",
+		description: "어시스턴트 응답 아래에 사용량을 표시합니다. 표시할 항목은 '사용량 항목'에서 선택합니다.",
+	},
+	"display.usage.items": {
+		label: "사용량 항목",
+		description: "턴 항목은 턴을 마치는 응답 아래에 한 줄로 표시되고, 요청 항목은 각 요청 아래에 한 줄로 표시됩니다.",
+	},
+	"providers.anthropic.dumpRefusals": {
+		label: "거부된 요청 저장",
+		description:
+			"Claude가 요청을 거부하면 요청 내용과 거부 전에 스트리밍된 응답을 ~/.omp/logs/http-400-requests/에 저장합니다(7일 보관, 총 64 MB 제한). 오류 메시지에 파일 경로가 표시됩니다.",
+	},
+	"providers.webSearchProviderChoice": {
+		label: "모델이 검색 엔진 선택",
+		description:
+			"요청마다 모델이 웹 검색 체인에서 엔진 하나를 직접 선택하도록 허용합니다. 선택된 엔진은 체인의 나머지 엔진으로 폴백하지 않습니다.",
+	},
+	"mnemopi.denseMinCosine": {
+		label: "밀집 검색 최소 코사인 유사도",
+		description: "Mnemopi 밀집 벡터 검색의 최소 코사인 유사도 임곗값입니다.",
+	},
+	modelPreset: {
+		label: "기본 모델 프리셋",
+		description: "새 세션에 자동으로 적용할 모델 프리셋 이름입니다.",
+	},
 };

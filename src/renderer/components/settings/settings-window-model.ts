@@ -207,6 +207,11 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "tabWidth tabRows tab tabs width rows wrap 页签 标签页 宽度 多行 вкладки ширина",
 	},
 	{
+		id: "singleTabMode",
+		labelKey: "settings.gui.singleTabMode",
+		aliases: "singleTabMode single tab mode reuse replace session 单标签页 单标签 复用 вкладка режим",
+	},
+	{
 		id: "sidebarQuotas",
 		labelKey: "settings.gui.sidebarQuotas",
 		aliases: "sidebarQuotas quota usage limit sidebar 配额 用量 侧边栏 квоты",

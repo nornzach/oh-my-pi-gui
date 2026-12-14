@@ -775,19 +775,56 @@ function applyBootstrapSnapshot(
 	for (const [key, runId] of Object.entries(state.failedAttention)) {
 		if (isValidKey(key)) nextFailedAttention[key] = runId;
 	}
+	const nextRuns = data.runs ?? [];
+	const runningDmBots = new Set(nextRuns.filter(r => r.state === "running" && !r.groupId).map(r => r.botId));
+	const runningGroupBots = new Set(
+		nextRuns.filter(r => r.state === "running" && r.groupId).map(r => `${r.groupId}:${r.botId}`),
+	);
+	const nextStreaming: Record<string, string> = {};
+	for (const [botId, text] of Object.entries(state.streaming)) {
+		if (runningDmBots.has(botId)) nextStreaming[botId] = text;
+	}
+	const nextGroupStreaming: Record<string, Record<string, string>> = {};
+	for (const [groupId, byBot] of Object.entries(state.groupStreaming)) {
+		if (!groupIdSet.has(groupId)) continue;
+		const kept: Record<string, string> = {};
+		for (const [botId, text] of Object.entries(byBot)) {
+			if (runningGroupBots.has(`${groupId}:${botId}`)) kept[botId] = text;
+		}
+		if (Object.keys(kept).length > 0) nextGroupStreaming[groupId] = kept;
+	}
+	const nextWorkingPhrases: Record<string, string> = {};
+	for (const [botId, phrase] of Object.entries(state.workingPhrases)) {
+		if (runningDmBots.has(botId)) nextWorkingPhrases[botId] = phrase;
+	}
+	const nextRunIds = new Set(nextRuns.map(r => r.id));
+	const nextToolSteps: Record<string, BotToolStep[]> = {};
+	for (const [runId, steps] of Object.entries(state.toolSteps)) {
+		if (nextRunIds.has(runId)) nextToolSteps[runId] = steps;
+	}
+	for (const [runId, steps] of Object.entries(incomingSteps)) {
+		nextToolSteps[runId] = steps;
+	}
+	const nextComputers: Record<string, BotComputer> = {};
+	for (const [botId, computer] of Object.entries(data.computers ?? state.computers)) {
+		if (botIdSet.has(botId)) nextComputers[botId] = computer;
+	}
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		bots,
 		routines: data.routines ?? [],
 		routineProposals: data.routineProposals ?? [],
-		runs: data.runs ?? [],
+		runs: nextRuns,
 		approvals: data.approvals ?? [],
 		audit: data.audit ?? [],
 		groups,
 		delegations: data.delegations ?? [],
-		toolSteps: Object.keys(incomingSteps).length > 0 ? { ...state.toolSteps, ...incomingSteps } : state.toolSteps,
+		toolSteps: nextToolSteps,
 		groupMessages: Object.keys(incomingGroupMessages).length > 0 ? mergedGroupMessages : state.groupMessages,
-		computers: data.computers ? { ...state.computers, ...data.computers } : state.computers,
+		computers: nextComputers,
+		streaming: nextStreaming,
+		groupStreaming: nextGroupStreaming,
+		workingPhrases: nextWorkingPhrases,
 		targetSummaries: Object.keys(nextSummaries).length > 0 ? nextSummaries : state.targetSummaries,
 		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
 		...(typeof data.pairingCode === "string" && data.pairingCode ? { activePairingCode: data.pairingCode } : {}),
@@ -1039,6 +1076,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextFiles[event.botId];
 					const nextStreaming = { ...state.streaming };
 					delete nextStreaming[event.botId];
+					const nextGroupStreaming: Record<string, Record<string, string>> = {};
+					for (const [groupId, byBot] of Object.entries(state.groupStreaming)) {
+						const copy = { ...byBot };
+						delete copy[event.botId];
+						if (Object.keys(copy).length > 0) nextGroupStreaming[groupId] = copy;
+					}
+					const nextContainerStats = { ...state.containerStats };
+					delete nextContainerStats[event.botId];
 					const nextPhrases = { ...state.workingPhrases };
 					delete nextPhrases[event.botId];
 					const nextUnread = { ...state.unreadCounts };
@@ -1081,6 +1126,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						computers: nextComputers,
 						filesCache: nextFiles,
 						streaming: nextStreaming,
+						groupStreaming: nextGroupStreaming,
+						containerStats: nextContainerStats,
 						workingPhrases: nextPhrases,
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
@@ -1091,6 +1138,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						toolSteps: nextToolSteps,
 						runs: state.runs.filter(r => r.botId !== event.botId),
 						delegations: state.delegations.filter(d => d.fromBotId !== event.botId && d.toBotId !== event.botId),
+						groups: state.groups.map(g => {
+							if (!g.memberIds.includes(event.botId)) return g;
+							const memberIds = g.memberIds.filter(id => id !== event.botId);
+							return {
+								...g,
+								memberIds,
+								adminBotId: g.adminBotId === event.botId ? (memberIds[0] ?? null) : g.adminBotId,
+							};
+						}),
 						routines: state.routines.filter(r => r.botId !== event.botId),
 						routineProposals: state.routineProposals.filter(p => p.botId !== event.botId),
 						approvals: state.approvals.filter(a => a.botId !== event.botId),
@@ -1468,6 +1524,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const groups = state.groups.filter(g => g.id !== event.groupId);
 					const nextGroupMessages = { ...state.groupMessages };
 					delete nextGroupMessages[event.groupId];
+					const nextGroupStreaming = { ...state.groupStreaming };
+					delete nextGroupStreaming[event.groupId];
+					const removedRunIds = new Set(state.runs.filter(r => r.groupId === event.groupId).map(r => r.id));
+					const nextToolSteps: Record<string, BotToolStep[]> = {};
+					for (const [runId, steps] of Object.entries(state.toolSteps)) {
+						if (removedRunIds.has(runId)) continue;
+						const kept = steps.filter(step => step.groupId !== event.groupId);
+						if (kept.length > 0) nextToolSteps[runId] = kept;
+					}
 					const nextUnread = { ...state.unreadCounts };
 					delete nextUnread[`group:${event.groupId}`];
 					const nextFailedAttention = { ...state.failedAttention };
@@ -1489,6 +1554,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					return {
 						groups,
 						groupMessages: nextGroupMessages,
+						groupStreaming: nextGroupStreaming,
+						runs: state.runs.filter(r => r.groupId !== event.groupId),
+						approvals: state.approvals.filter(a => a.groupId !== event.groupId),
+						delegations: state.delegations.filter(d => d.groupId !== event.groupId),
+						toolSteps: nextToolSteps,
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
 						targetSummaries: nextSummaries,
@@ -1745,6 +1815,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			if (mode === "local-docker") {
+				closeSocket();
 				teardownLocalSubscription();
 				set({ ...emptyTransient, hostMode: "local-docker", error: null });
 				const status = await get().refreshDockerStatus();
@@ -1753,7 +1824,6 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					await get().connect(status.hostUrl, status.pairingCode, "local-docker");
 					return;
 				}
-				closeSocket();
 				set({
 					...emptyTransient,
 					connection: null,
@@ -1763,6 +1833,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 				return;
 			}
+			closeSocket();
 			teardownLocalSubscription();
 			set({ ...emptyTransient, hostMode: "remote", error: null });
 			const stored = await readSecureConnection();
@@ -1771,7 +1842,6 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				set({ connection: stored, connectionState: "connecting", connected: false });
 				await connectSocket();
 			} else {
-				closeSocket();
 				set({
 					...emptyTransient,
 					connection: null,

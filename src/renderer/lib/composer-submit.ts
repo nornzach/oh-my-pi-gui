@@ -14,7 +14,7 @@ import { toast } from "../stores/toast";
 import { buildCurrentCommandMenu, type CommandAffordance } from "./command-registry";
 import { translate } from "./i18n";
 import { parseComposerMode } from "./input-modes";
-import type { TabRpc } from "./tab-rpc";
+import { focusedTabRpc, type TabRpc } from "./tab-rpc";
 
 export type ComposerSendMode = "prompt" | "steer" | "followUp";
 
@@ -40,6 +40,7 @@ const GUI_NATIVE_SLASH_COMMANDS = new Set([
 	"keybindings",
 	"hooks",
 	"modes",
+	"precise",
 	"model-compare",
 	"compare",
 	"benchmark",
@@ -151,6 +152,16 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 	if (!item) {
 		toast({ variant: "warning", message: translate("unavailable.tuiOnly") });
 		return false;
+	}
+	if (name === "precise" && args) {
+		void Promise.resolve(
+			item.affordance.kind === "toggle" && !item.affordance.get() ? item.affordance.set(true) : undefined,
+		)
+			.then(() => focusedTabRpc().prompt(args))
+			.catch(cause => {
+				toast({ variant: "error", title: translate("palette.failed"), message: String(cause) });
+			});
+		return true;
 	}
 	return runGuiAffordance(item.affordance, args);
 }

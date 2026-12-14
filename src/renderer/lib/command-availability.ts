@@ -14,6 +14,7 @@ import type { SessionKind } from "../../shared/ipc-types";
  */
 export const CHAT_DEAD_COMMANDS: ReadonlySet<string> = new Set([
 	"plan",
+	"precise",
 	"goal",
 	"loop",
 	"vibe",

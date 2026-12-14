@@ -18,7 +18,9 @@ import {
 	botRunErrorFromFrame,
 	cancellableSleep,
 	isRetryableBotRunError,
+	resolveBotRunTimeoutMs,
 	summarizeBotRetryReason,
+	wouldCreateWaitCycle,
 } from "../../shared/bot-retry";
 import {
 	classifyBotActionRisk,
@@ -131,6 +133,11 @@ const AUTO_APPROVE_REMOTE_HOST_TOOLS = new Set([
 	"dispatch_work",
 	"wait_work",
 	"cancel_work",
+	"create_bot",
+	"update_bot",
+	"create_group",
+	"post_to_group",
+	"stop_bot",
 	"computer_screenshot",
 	"computer_exec_status",
 ]);
@@ -156,9 +163,10 @@ interface ActiveRun {
 	runId: string;
 	promptId: string;
 	pending: PendingPrompt;
-	source: "chat" | "routine" | "manual";
+	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
+	workRef?: string | null;
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -170,9 +178,10 @@ interface QueuedRun {
 	run: BotRun;
 	prompt: string;
 	images?: ImageContent[];
-	source: "chat" | "routine" | "manual";
+	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
+	workRef?: string | null;
 	scheduledFor?: number | null;
 	depth: number;
 	rootKey: string;
@@ -189,6 +198,8 @@ interface BotSession {
 interface RemoteDelegationEntry {
 	id: string;
 	workRef: string;
+	fromBotId: string;
+	fromRunId: string;
 	toBotId: string;
 	toBotName: string;
 	runId: string;
@@ -420,6 +431,7 @@ function remoteTeamHostToolDefinitions(isMain = false): HostToolDefinition[] {
 				properties: {
 					group: { type: "string" },
 					content: { type: "string" },
+					intent: { type: "string", enum: ["visible", "request"] },
 				},
 				required: ["group", "content"],
 			},
@@ -458,8 +470,14 @@ export class BotRuntime {
 	readonly #lastAssistantTexts = new Map<string, string>();
 	readonly #streamedTexts = new Map<string, string>();
 	readonly #activeDelegations = new Map<string, RemoteDelegationEntry>();
+	readonly #delegationByWorkerRunId = new Map<string, RemoteDelegationEntry>();
 	readonly #delegationsByRequestId = new Map<string, Promise<RemoteDelegationEntry>>();
 	readonly #rootDelegationCounts = new Map<string, number>();
+	readonly #rootActiveRuns = new Map<string, number>();
+	readonly #delegatedRuns = new Set<string>();
+	readonly #waitingOnBots = new Map<string, Map<string, number>>();
+	readonly #activeGroupTurnsByGroup = new Map<string, Set<string>>();
+	readonly #cancelledGroupTurns = new Set<string>();
 	readonly #staleSessions = new Set<string>();
 	readonly #resolvingProposals = new Set<string>();
 	readonly #currentRunIdByBot = new Map<string, string>();
@@ -517,7 +535,13 @@ export class BotRuntime {
 			updated.containerProfile !== previous.containerProfile ||
 			updated.containerCpus !== previous.containerCpus ||
 			updated.containerMemoryMb !== previous.containerMemoryMb;
-		if (affectsRuntime) this.#closeSession(botId);
+		if (affectsRuntime) {
+			if (this.#running.has(botId) || this.#activeRuns.has(botId)) {
+				this.#staleSessions.add(botId);
+			} else {
+				this.#closeSession(botId);
+			}
+		}
 		if (affectsContainer) {
 			const existing = this.#store.getComputer(botId);
 			const nextComputer: BotComputer = { ...existing, restartRequired: true };
@@ -531,6 +555,10 @@ export class BotRuntime {
 
 	dispose(): void {
 		this.#disposed = true;
+		for (const turns of this.#activeGroupTurnsByGroup.values()) {
+			for (const turnId of turns) this.#cancelledGroupTurns.add(turnId);
+		}
+		this.#activeGroupTurnsByGroup.clear();
 		for (const timer of this.#abortGraceTimers.values()) clearTimeout(timer);
 		this.#abortGraceTimers.clear();
 		for (const waiter of this.#approvalWaiters.values()) {
@@ -550,6 +578,12 @@ export class BotRuntime {
 		for (const botId of [...this.#sessions.keys()]) {
 			this.#closeSession(botId);
 		}
+		this.#activeDelegations.clear();
+		this.#delegationByWorkerRunId.clear();
+		this.#delegationsByRequestId.clear();
+		this.#waitingOnBots.clear();
+		this.#delegatedRuns.clear();
+		this.#rootActiveRuns.clear();
 		this.#vncTickets.clear();
 		this.#watchVncTickets.clear();
 	}
@@ -564,11 +598,13 @@ export class BotRuntime {
 	}
 
 	async resetSession(botId: string): Promise<void> {
+		await this.#cancelDelegationsForBot(botId);
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
 		this.#closeSession(botId);
 		this.#store.clearMessages(botId);
 		this.#store.clearDelegationsForBot(botId);
+		this.#store.clearDmRunsForBot(botId);
 		await this.#supervisor.command(botId, ["rm", "-rf", "/data/.omp/agent/sessions"]).catch(() => undefined);
 		const bot = this.#store.getBot(botId);
 		if (bot) this.#events.emit({ type: "bot.updated", bot });
@@ -576,8 +612,7 @@ export class BotRuntime {
 	}
 
 	async reconcile(): Promise<void> {
-		for (const run of this.#store.listRuns()) {
-			if (run.state !== "queued" && run.state !== "running") continue;
+		for (const run of this.#store.listActiveRuns()) {
 			const failed = this.#store.updateRun(run.id, {
 				state: "failed",
 				endedAt: Date.now(),
@@ -599,6 +634,8 @@ export class BotRuntime {
 		if (bot?.isMain && this.#store.listBots().filter(item => item.isMain).length <= 1) {
 			throw new Error("The primary Chief bot cannot be deleted.");
 		}
+		const affectedGroups = this.#store.listGroups().filter(g => g.memberIds.includes(botId));
+		await this.#cancelDelegationsForBot(botId);
 		const running =
 			this.#activeRuns.get(botId)?.runId ??
 			this.#currentRunIdByBot.get(botId) ??
@@ -614,6 +651,10 @@ export class BotRuntime {
 		this.#recordAudit(botId, "bot.delete", "info", bot?.name ?? null);
 		this.#store.deleteBot(botId);
 		this.#events.emit({ type: "bot.deleted", botId });
+		for (const group of affectedGroups) {
+			const updated = this.#store.getGroup(group.id);
+			if (updated) this.#events.emit({ type: "group.updated", group: updated });
+		}
 	}
 
 	async #stageRemoteAttachments(
@@ -748,11 +789,21 @@ export class BotRuntime {
 					run.botId,
 					queue.filter(item => item.run.id !== runId),
 				);
-				removed?.reject?.(new Error("Run cancelled."));
+				if (removed) {
+					this.#markWorkerDelegationCancelled(runId);
+					this.#decrementRootRuns(removed.rootKey);
+					removed.reject?.(new Error("Run cancelled."));
+				}
 			}
 		} else {
 			this.#cancelledRuns.add(runId);
 		}
+		if (run.groupId && !this.#delegationByWorkerRunId.has(runId)) {
+			this.#cancelGroupTurns(run.groupId);
+			this.#cancelQueuedForGroup(run.groupId, runId);
+		}
+		this.#markWorkerDelegationCancelled(runId);
+		await this.#cancelChildDelegations(runId);
 		const active = this.#activeRuns.get(run.botId);
 		if (active?.runId === runId) {
 			this.#sessions.get(run.botId)?.session.send({ type: "abort" });
@@ -1324,21 +1375,25 @@ export class BotRuntime {
 		}
 	}
 
-	async #waitForContainerReady(bot: BotProfile, container: SupervisorContainer): Promise<void> {
+	async #waitForContainerReady(bot: BotProfile, container: SupervisorContainer, runId?: string): Promise<void> {
 		if (container.state !== "running") throw new Error(`Bot computer is ${container.state}.`);
+		const isAborted = () => this.#disposed || (runId !== undefined && this.#cancelledRuns.has(runId));
 		const profile = container.profile ?? bot.containerProfile ?? "desktop";
 		if (profile === "headless") {
 			for (let attempt = 0; attempt < 20; attempt++) {
+				if (isAborted()) throw new Error("Run cancelled.");
 				const probe = await this.#supervisor
 					.command(bot.id, ["sh", "-c", "test -f /tmp/omp-headless-ready || test -d /data/workspace"])
 					.catch(() => null);
 				if (probe?.exitCode === 0) return;
+				if (isAborted()) throw new Error("Run cancelled.");
 				if (attempt === 19) throw new Error("Bot headless container did not become ready.");
 				await Bun.sleep(250);
 			}
 			return;
 		}
 		for (let attempt = 0; attempt < 60; attempt++) {
+			if (isAborted()) throw new Error("Run cancelled.");
 			const probe = await this.#supervisor
 				.command(bot.id, [
 					"sh",
@@ -1347,12 +1402,13 @@ export class BotRuntime {
 				])
 				.catch(() => null);
 			if (probe?.exitCode === 0) return;
+			if (isAborted()) throw new Error("Run cancelled.");
 			if (attempt === 59) throw new Error("Bot desktop did not become ready.");
 			await Bun.sleep(500);
 		}
 	}
 
-	async #ensureComputer(bot: BotProfile): Promise<SupervisorContainer> {
+	async #ensureComputer(bot: BotProfile, runId?: string): Promise<SupervisorContainer> {
 		let container: SupervisorContainer | null = null;
 		try {
 			container = await this.#supervisor.getContainer(bot.id);
@@ -1364,7 +1420,7 @@ export class BotRuntime {
 		}
 		if (!container || container.state === "missing") container = await this.#supervisor.createContainer(bot);
 		else if (container.state === "stopped") container = await this.#supervisor.startContainer(bot.id);
-		await this.#waitForContainerReady(bot, container);
+		await this.#waitForContainerReady(bot, container, runId);
 		const computer = this.#syncComputer(bot, container);
 		this.#events.emit({ type: "computer.updated", computer });
 		return container;
@@ -1383,6 +1439,17 @@ export class BotRuntime {
 	}
 
 	deleteGroup(groupId: string): void {
+		this.#cancelGroupTurns(groupId);
+		this.#cancelQueuedForGroup(groupId);
+		for (const [botId, active] of [...this.#activeRuns.entries()]) {
+			if (active.groupId === groupId) {
+				this.#cancelledRuns.add(active.runId);
+				this.#denyPendingApprovals(active.runId);
+				this.#sessions.get(botId)?.session.send({ type: "abort" });
+				active.pending.reject(new Error("Run cancelled."));
+				void this.#cancelChildDelegations(active.runId);
+			}
+		}
 		this.#store.deleteGroup(groupId);
 		this.#events.emit({ type: "group.deleted", groupId });
 	}
@@ -1421,59 +1488,90 @@ export class BotRuntime {
 			staged.persisted,
 		);
 		this.#events.emit({ type: "group.message.created", message: userMsg });
-		const history = this.#store
-			.listGroupMessages(groupId)
-			.slice(-12)
-			.map(m => {
-				const name = m.senderKind === "user" ? "User" : (allBots.find(b => b.id === m.senderBotId)?.name ?? "Bot");
-				const attSummary = m.attachments?.length
-					? ` [Attachments: ${m.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
-					: "";
-				return `[${name}]: ${m.content}${attSummary}`;
-			})
-			.join("\n");
-		const prompt = `Group "${group.name}". Recent messages:\n${history}${staged.promptSuffix}\n\nRespond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.`;
+		const buildPrompt = () => {
+			const latestBots = this.#store.listBots();
+			const history = this.#store
+				.listGroupMessages(groupId)
+				.slice(-12)
+				.map(m => {
+					const name =
+						m.senderKind === "user" ? "User" : (latestBots.find(b => b.id === m.senderBotId)?.name ?? "Bot");
+					const attSummary = m.attachments?.length
+						? ` [Attachments: ${m.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
+						: "";
+					return `[${name}]: ${m.content}${attSummary}`;
+				})
+				.join("\n");
+			return `Group "${group.name}". Recent messages:\n${history}${staged.promptSuffix}\n\nRespond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.`;
+		};
+		const turnId = randomUUID();
+		let groupTurns = this.#activeGroupTurnsByGroup.get(groupId);
+		if (!groupTurns) {
+			groupTurns = new Set();
+			this.#activeGroupTurnsByGroup.set(groupId, groupTurns);
+		}
+		groupTurns.add(turnId);
 		void (async () => {
-			for (const target of targets) {
-				try {
-					const replyWaiter = Promise.withResolvers<string>();
-					const run = await this.#enqueue(
-						target.id,
-						prompt,
-						"message",
-						null,
-						"queue",
-						"chat",
-						null,
-						groupId,
-						replyWaiter.resolve,
-						replyWaiter.reject,
-						undefined,
-						{ images: staged.images },
-					);
-					const reply = await replyWaiter.promise;
-					if (reply.trim() && !isPassReply(reply)) {
+			try {
+				for (const target of targets) {
+					if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+					try {
+						const replyWaiter = Promise.withResolvers<string>();
+						const run = await this.#enqueue(
+							target.id,
+							buildPrompt(),
+							"message",
+							null,
+							"queue",
+							"chat",
+							null,
+							groupId,
+							replyWaiter.resolve,
+							replyWaiter.reject,
+							undefined,
+							{ images: staged.images },
+						);
+						const reply = await replyWaiter.promise;
+						if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+						if (reply.trim() && !isPassReply(reply)) {
+							const msg = this.#store.addGroupMessage(
+								groupId,
+								"bot",
+								target.id,
+								reply.trim(),
+								[],
+								"visible",
+								run.id,
+							);
+							this.#events.emit({ type: "group.message.created", message: msg });
+						}
+					} catch (err) {
+						const message = err instanceof Error ? err.message : String(err);
+						if (
+							this.#disposed ||
+							this.#cancelledGroupTurns.has(turnId) ||
+							!this.#store.getGroup(groupId) ||
+							/\brun cancelled\b/i.test(message)
+						) {
+							return;
+						}
 						const msg = this.#store.addGroupMessage(
 							groupId,
-							"bot",
+							"system",
 							target.id,
-							reply.trim(),
+							`${target.name}: ${message}`,
 							[],
 							"visible",
-							run.id,
 						);
 						this.#events.emit({ type: "group.message.created", message: msg });
 					}
-				} catch (err) {
-					const msg = this.#store.addGroupMessage(
-						groupId,
-						"system",
-						target.id,
-						`${target.name}: ${err instanceof Error ? err.message : String(err)}`,
-						[],
-						"visible",
-					);
-					this.#events.emit({ type: "group.message.created", message: msg });
+				}
+			} finally {
+				this.#cancelledGroupTurns.delete(turnId);
+				const activeSet = this.#activeGroupTurnsByGroup.get(groupId);
+				if (activeSet) {
+					activeSet.delete(turnId);
+					if (activeSet.size === 0) this.#activeGroupTurnsByGroup.delete(groupId);
 				}
 			}
 		})();
@@ -1486,7 +1584,7 @@ export class BotRuntime {
 		trigger: BotRun["trigger"],
 		routineId: string | null,
 		overlap: "queue" | "skip",
-		source: "chat" | "routine" | "manual" = trigger === "routine"
+		source: "chat" | "routine" | "manual" | "handoff" = trigger === "routine"
 			? "routine"
 			: trigger === "manual"
 				? "manual"
@@ -1501,6 +1599,7 @@ export class BotRuntime {
 			attachments?: BotAttachment[];
 			images?: ImageContent[];
 			scheduledFor?: number | null;
+			workRef?: string | null;
 		},
 	): Promise<BotRun> {
 		const bot = this.#store.getBot(botId);
@@ -1519,7 +1618,7 @@ export class BotRuntime {
 			resolve?.("");
 			return skipped ?? run;
 		}
-		if (!groupId) {
+		if (!groupId && source !== "handoff") {
 			const message = this.#store.addMessage(botId, "user", extra?.displayContent ?? prompt, run.id, {
 				source,
 				routineName,
@@ -1537,6 +1636,7 @@ export class BotRuntime {
 			source,
 			routineName,
 			groupId,
+			workRef: extra?.workRef ?? null,
 			scheduledFor: extra?.scheduledFor ?? null,
 			depth: lineage?.depth ?? 0,
 			rootKey,
@@ -1545,6 +1645,7 @@ export class BotRuntime {
 			reject,
 		});
 		this.#queues.set(botId, queue);
+		this.#incrementRootRuns(rootKey);
 		if (!this.#running.has(botId)) void this.#drain(botId);
 		return run;
 	}
@@ -1558,18 +1659,34 @@ export class BotRuntime {
 		}
 		let bot = this.#store.getBot(botId);
 		if (!bot) {
+			this.#markWorkerDelegationCancelled(next.run.id, false);
+			this.#decrementRootRuns(next.rootKey);
 			next.reject?.(new Error("Bot not found."));
+			return;
+		}
+		if (this.#store.getComputer(botId).takeover) {
+			const failed = this.#store.updateRun(next.run.id, {
+				state: "failed",
+				endedAt: Date.now(),
+				error: "A person is controlling this bot's computer.",
+			});
+			if (failed) {
+				this.#cleanupTerminalRun(failed);
+				this.#events.emit({ type: "run.updated", run: failed });
+			}
+			this.#decrementRootRuns(next.rootKey);
+			next.reject?.(new Error("A person is controlling this bot's computer."));
+			if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
 			return;
 		}
 		this.#running.add(botId);
 		this.#currentRunIdByBot.set(botId, next.run.id);
 		let current = this.#store.updateRun(next.run.id, { state: "running", startedAt: Date.now() });
 		if (current) this.#events.emit({ type: "run.updated", run: current });
-		const delegationsBefore = this.#rootDelegationCounts.get(next.rootKey) ?? 0;
 		try {
 			for (let attempt = 0; ; attempt += 1) {
 				try {
-					await this.#ensureComputer(bot);
+					await this.#ensureComputer(bot, next.run.id);
 					if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
 					await this.#execute(bot, next.run.id, next.prompt, next);
 					break;
@@ -1581,7 +1698,7 @@ export class BotRuntime {
 					const hadAssistantMessage =
 						!next.groupId &&
 						this.#store.listMessages(botId, 20).some(m => m.runId === next.run.id && m.role === "assistant");
-					const hadDelegation = (this.#rootDelegationCounts.get(next.rootKey) ?? 0) > delegationsBefore;
+					const hadDelegation = this.#delegatedRuns.has(next.run.id);
 					this.#failRunningToolSteps(next.run.id);
 					this.#closeSession(botId);
 					this.#streamedTexts.delete(next.run.id);
@@ -1704,18 +1821,14 @@ export class BotRuntime {
 			this.#currentRunIdByBot.delete(botId);
 			this.#activeRuns.delete(botId);
 			this.#cancelledRuns.delete(next.run.id);
+			this.#delegatedRuns.delete(next.run.id);
+			this.#decrementRootRuns(next.rootKey);
 			this.#completedMessages.delete(next.run.id);
 			this.#lastAssistantTexts.delete(next.run.id);
 			this.#streamedTexts.delete(next.run.id);
 			if (!this.#disposed) {
 				if (current?.state !== "succeeded") {
 					this.#failRunningToolSteps(next.run.id);
-				}
-				if (next.depth === 0) {
-					this.#rootDelegationCounts.delete(next.rootKey);
-					for (const key of this.#delegationsByRequestId.keys()) {
-						if (key.startsWith(`${next.rootKey}:`)) this.#delegationsByRequestId.delete(key);
-					}
 				}
 				if (current) {
 					this.#cleanupTerminalRun(current);
@@ -1749,6 +1862,7 @@ export class BotRuntime {
 			() => ready.reject(new Error("Bot did not start in time.")),
 			90_000,
 		);
+		readyTimer.unref?.();
 		let opened: ExecSession | null = null;
 		let session: ExecSession;
 		const routineToken = randomBytes(32).toString("base64url");
@@ -1821,7 +1935,7 @@ export class BotRuntime {
 		const done = Promise.withResolvers<void>();
 		done.promise.catch(() => {});
 		let settled = false;
-		let remainingMs = Number(process.env.OMP_BOT_RUN_TIMEOUT_MS ?? 6 * 60 * 60_000);
+		let remainingMs = resolveBotRunTimeoutMs();
 		let timerStartedAt = Date.now();
 		let timer: NodeJS.Timeout | null = null;
 		let pendingApprovalCount = 0;
@@ -1838,6 +1952,7 @@ export class BotRuntime {
 			clearRunTimer();
 			timerStartedAt = Date.now();
 			timer = setTimeout(() => finish(new Error("Bot run hit its time limit.")), Math.max(1, remainingMs));
+			timer.unref?.();
 		};
 
 		const pauseTimeout = () => {
@@ -1860,7 +1975,6 @@ export class BotRuntime {
 			if (error) done.reject(error);
 			else done.resolve();
 		};
-		armRunTimer();
 		const pending: PendingPrompt = {
 			resolve: () => finish(),
 			reject: error => finish(error),
@@ -1884,6 +1998,7 @@ export class BotRuntime {
 			if (settled || this.#disposed || this.#cancelledRuns.has(runId)) {
 				throw new Error("Run cancelled.");
 			}
+			armRunTimer();
 			session.send({
 				type: "prompt",
 				id: promptId,
@@ -2136,6 +2251,8 @@ export class BotRuntime {
 	#cancelQueued(botId: string): void {
 		for (const item of this.#queues.get(botId) ?? []) {
 			this.#cancelledRuns.delete(item.run.id);
+			this.#markWorkerDelegationCancelled(item.run.id);
+			this.#decrementRootRuns(item.rootKey);
 			const cancelled = this.#store.updateRun(item.run.id, { state: "cancelled", endedAt: Date.now() });
 			if (cancelled) {
 				this.#cleanupTerminalRun(cancelled);
@@ -2144,6 +2261,101 @@ export class BotRuntime {
 			item.reject?.(new Error("Run cancelled."));
 		}
 		this.#queues.delete(botId);
+	}
+
+	#cancelGroupTurns(groupId: string): void {
+		const turns = this.#activeGroupTurnsByGroup.get(groupId);
+		if (!turns) return;
+		for (const turnId of turns) this.#cancelledGroupTurns.add(turnId);
+	}
+
+	#cancelQueuedForGroup(groupId: string, exceptRunId?: string): void {
+		for (const [botId, queue] of this.#queues) {
+			const remaining: QueuedRun[] = [];
+			for (const item of queue) {
+				if (item.groupId === groupId && item.run.id !== exceptRunId) {
+					this.#cancelledRuns.delete(item.run.id);
+					this.#markWorkerDelegationCancelled(item.run.id);
+					this.#decrementRootRuns(item.rootKey);
+					const cancelled = this.#store.updateRun(item.run.id, { state: "cancelled", endedAt: Date.now() });
+					if (cancelled) {
+						this.#cleanupTerminalRun(cancelled);
+						this.#events.emit({ type: "run.updated", run: cancelled });
+					}
+					item.reject?.(new Error("Run cancelled."));
+				} else {
+					remaining.push(item);
+				}
+			}
+			if (remaining.length > 0) this.#queues.set(botId, remaining);
+			else this.#queues.delete(botId);
+		}
+	}
+
+	#incrementRootRuns(rootKey: string): void {
+		this.#rootActiveRuns.set(rootKey, (this.#rootActiveRuns.get(rootKey) ?? 0) + 1);
+	}
+
+	#decrementRootRuns(rootKey: string): void {
+		const remaining = (this.#rootActiveRuns.get(rootKey) ?? 1) - 1;
+		if (remaining > 0) {
+			this.#rootActiveRuns.set(rootKey, remaining);
+			return;
+		}
+		this.#rootActiveRuns.delete(rootKey);
+		this.#rootDelegationCounts.delete(rootKey);
+		for (const key of this.#delegationsByRequestId.keys()) {
+			if (key.startsWith(`${rootKey}:`)) this.#delegationsByRequestId.delete(key);
+		}
+	}
+
+	#addWaitEdge(fromBotId: string, toBotId: string): void {
+		let targets = this.#waitingOnBots.get(fromBotId);
+		if (!targets) {
+			targets = new Map();
+			this.#waitingOnBots.set(fromBotId, targets);
+		}
+		targets.set(toBotId, (targets.get(toBotId) ?? 0) + 1);
+	}
+
+	#removeWaitEdge(fromBotId: string, toBotId: string): void {
+		const targets = this.#waitingOnBots.get(fromBotId);
+		if (!targets) return;
+		const next = (targets.get(toBotId) ?? 1) - 1;
+		if (next > 0) targets.set(toBotId, next);
+		else targets.delete(toBotId);
+		if (targets.size === 0) this.#waitingOnBots.delete(fromBotId);
+	}
+
+	#markWorkerDelegationCancelled(runId: string, emitEvent = true): void {
+		const workerDelegation = this.#delegationByWorkerRunId.get(runId);
+		if (!workerDelegation || workerDelegation.cancelled) return;
+		workerDelegation.cancelled = true;
+		if (emitEvent && !this.#disposed) {
+			const cancelledDel = this.#store.updateDelegation(workerDelegation.id, {
+				state: "cancelled",
+				result: "Cancelled",
+			});
+			if (cancelledDel) this.#events.emit({ type: "delegation.updated", delegation: cancelledDel });
+		}
+	}
+
+	async #cancelChildDelegations(parentRunId: string): Promise<void> {
+		const children = [...this.#activeDelegations.values()].filter(entry => entry.fromRunId === parentRunId);
+		for (const child of children) {
+			this.#markWorkerDelegationCancelled(child.runId);
+			await this.cancelRun(child.runId);
+		}
+	}
+
+	async #cancelDelegationsForBot(botId: string): Promise<void> {
+		const related = [...this.#activeDelegations.values()].filter(
+			entry => entry.fromBotId === botId || entry.toBotId === botId,
+		);
+		for (const entry of related) {
+			this.#markWorkerDelegationCancelled(entry.runId);
+			await this.cancelRun(entry.runId);
+		}
 	}
 
 	#recordAudit(
@@ -2217,6 +2429,7 @@ export class BotRuntime {
 		bot: BotProfile,
 		active: ActiveRun,
 		args: Record<string, unknown>,
+		mode: "sync" | "async" = "sync",
 	): Promise<RemoteDelegationEntry> {
 		const requestId = typeof args.request_id === "string" ? args.request_id.trim() : "";
 		const reqKey = requestId ? `${active.rootKey}:${bot.id}:${requestId}` : "";
@@ -2246,18 +2459,35 @@ export class BotRuntime {
 			if (active.ancestors.includes(target.id)) {
 				throw new Error(`Wait cycle detected: ${target.name} is already an active ancestor in this request.`);
 			}
+			if (mode === "sync" && wouldCreateWaitCycle(this.#waitingOnBots, bot.id, target.id)) {
+				throw new Error(`Wait cycle detected: ${target.name} is already waiting on ${bot.name}.`);
+			}
 			const count = (this.#rootDelegationCounts.get(active.rootKey) ?? 0) + 1;
 			if (count > MAX_REMOTE_DELEGATIONS_PER_ROOT) {
 				throw new Error("Delegation budget exhausted for this request.");
 			}
 			this.#rootDelegationCounts.set(active.rootKey, count);
+			this.#delegatedRuns.add(active.runId);
 
 			const summary = typeof args.summary === "string" ? args.summary.trim().slice(0, 120) : undefined;
-			const delegation = this.#store.createDelegation(bot.id, target.id, goal, summary);
+			const delegation = this.#store.createDelegation(bot.id, target.id, goal, summary, active.groupId);
 			createdDelegationId = delegation.id;
 			this.#events.emit({ type: "delegation.updated", delegation });
 			const running = this.#store.updateDelegation(delegation.id, { state: "running" });
 			if (running) this.#events.emit({ type: "delegation.updated", delegation: running });
+
+			const incomingTaskMsg = this.#store.addMessage(
+				target.id,
+				"system",
+				summary ? `${summary}\n\n${goal}` : goal,
+				null,
+				{
+					source: "handoff",
+					senderBotId: bot.id,
+					workRef: delegation.workRef,
+				},
+			);
+			this.#events.emit({ type: "message.created", message: incomingTaskMsg });
 
 			const waiter = Promise.withResolvers<string>();
 			waiter.promise.catch(() => {});
@@ -2268,7 +2498,7 @@ export class BotRuntime {
 				"message",
 				null,
 				"queue",
-				"chat",
+				"handoff",
 				null,
 				null,
 				waiter.resolve,
@@ -2278,19 +2508,29 @@ export class BotRuntime {
 					rootKey: active.rootKey,
 					ancestors: [...active.ancestors, target.id],
 				},
+				{ workRef: delegation.workRef },
 			);
 			const entry: RemoteDelegationEntry = {
 				id: delegation.id,
 				workRef: delegation.workRef,
+				fromBotId: bot.id,
+				fromRunId: active.runId,
 				toBotId: target.id,
 				toBotName: target.name,
 				runId: run.id,
 				promise: Promise.resolve(""),
 				cancelled: false,
 			};
+			let settled = false;
 			const tracked = waiter.promise.then(
 				result => {
-					if (!entry.cancelled) {
+					settled = true;
+					if (
+						!entry.cancelled &&
+						!this.#disposed &&
+						this.#store.getBot(entry.fromBotId) &&
+						this.#store.getBot(entry.toBotId)
+					) {
 						const done = this.#store.updateDelegation(delegation.id, {
 							state: "done",
 							result: result.slice(0, 4000),
@@ -2298,10 +2538,17 @@ export class BotRuntime {
 						if (done) this.#events.emit({ type: "delegation.updated", delegation: done });
 					}
 					this.#activeDelegations.delete(entry.workRef);
+					this.#delegationByWorkerRunId.delete(run.id);
 					return result;
 				},
 				err => {
-					if (!entry.cancelled) {
+					settled = true;
+					if (
+						!entry.cancelled &&
+						!this.#disposed &&
+						this.#store.getBot(entry.fromBotId) &&
+						this.#store.getBot(entry.toBotId)
+					) {
 						const failed = this.#store.updateDelegation(delegation.id, {
 							state: "failed",
 							result: err instanceof Error ? err.message : String(err),
@@ -2309,12 +2556,20 @@ export class BotRuntime {
 						if (failed) this.#events.emit({ type: "delegation.updated", delegation: failed });
 					}
 					this.#activeDelegations.delete(entry.workRef);
+					this.#delegationByWorkerRunId.delete(run.id);
 					throw err;
 				},
 			);
 			tracked.catch(() => {});
 			entry.promise = tracked;
-			this.#activeDelegations.set(entry.workRef, entry);
+			if (!settled) {
+				this.#activeDelegations.set(entry.workRef, entry);
+				this.#delegationByWorkerRunId.set(run.id, entry);
+			}
+			if (this.#disposed || this.#cancelledRuns.has(active.runId)) {
+				this.#markWorkerDelegationCancelled(run.id);
+				void this.cancelRun(run.id);
+			}
 			init.resolve(entry);
 			return entry;
 		} catch (error) {
@@ -2384,12 +2639,20 @@ export class BotRuntime {
 				return "The view card is displayed on screen.";
 			}
 			case "delegate_work": {
-				const entry = await this.#startDelegation(bot, active, args);
-				const result = await entry.promise;
-				return `[#${entry.workRef} from ${entry.toBotName}]: ${result || "(completed with empty response)"}`;
+				active.pending.pauseTimeout();
+				let entry: RemoteDelegationEntry | undefined;
+				try {
+					entry = await this.#startDelegation(bot, active, args, "sync");
+					this.#addWaitEdge(bot.id, entry.toBotId);
+					const result = await entry.promise;
+					return `[#${entry.workRef} from ${entry.toBotName}]: ${result || "(completed with empty response)"}`;
+				} finally {
+					if (entry) this.#removeWaitEdge(bot.id, entry.toBotId);
+					active.pending.resumeTimeout();
+				}
 			}
 			case "dispatch_work": {
-				const entry = await this.#startDelegation(bot, active, args);
+				const entry = await this.#startDelegation(bot, active, args, "async");
 				return JSON.stringify({
 					workRef: entry.workRef,
 					delegationId: entry.id,
@@ -2402,29 +2665,46 @@ export class BotRuntime {
 					.filter((item): item is string => typeof item === "string")
 					.map(r => r.trim().replace(/^#/, ""));
 				if (refs.length === 0) throw new Error("work_refs must contain at least one work reference.");
-				const results = await Promise.all(
-					refs.map(async ref => {
-						const entry = this.#activeDelegations.get(ref);
-						if (!entry) {
-							const stored = this.#store.listDelegations(200).find(d => d.workRef === ref);
-							return stored
-								? { workRef: stored.workRef, state: stored.state, result: stored.result ?? "" }
-								: { workRef: ref, state: "missing", result: "Delegation not found." };
-						}
-						try {
-							const result = await entry.promise;
-							return { workRef: entry.workRef, to: entry.toBotName, state: "done", result };
-						} catch (error) {
-							return {
-								workRef: entry.workRef,
-								to: entry.toBotName,
-								state: entry.cancelled ? "cancelled" : "failed",
-								result: error instanceof Error ? error.message : String(error),
-							};
-						}
-					}),
-				);
-				return JSON.stringify({ results });
+				active.pending.pauseTimeout();
+				const waitTargets = new Set<string>();
+				try {
+					const results = await Promise.all(
+						refs.map(async ref => {
+							const entry = this.#activeDelegations.get(ref);
+							if (!entry) {
+								const stored = this.#store.listDelegations(200).find(d => d.workRef === ref);
+								return stored
+									? { workRef: stored.workRef, state: stored.state, result: stored.result ?? "" }
+									: { workRef: ref, state: "missing", result: "Delegation not found." };
+							}
+							if (wouldCreateWaitCycle(this.#waitingOnBots, bot.id, entry.toBotId)) {
+								return {
+									workRef: entry.workRef,
+									to: entry.toBotName,
+									state: "failed",
+									result: `Wait cycle detected: ${entry.toBotName} is already waiting on ${bot.name}.`,
+								};
+							}
+							this.#addWaitEdge(bot.id, entry.toBotId);
+							waitTargets.add(entry.toBotId);
+							try {
+								const result = await entry.promise;
+								return { workRef: entry.workRef, to: entry.toBotName, state: "done", result };
+							} catch (error) {
+								return {
+									workRef: entry.workRef,
+									to: entry.toBotName,
+									state: entry.cancelled ? "cancelled" : "failed",
+									result: error instanceof Error ? error.message : String(error),
+								};
+							}
+						}),
+					);
+					return JSON.stringify({ results });
+				} finally {
+					for (const targetBotId of waitTargets) this.#removeWaitEdge(bot.id, targetBotId);
+					active.pending.resumeTimeout();
+				}
 			}
 			case "cancel_work": {
 				const ref = typeof args.work_ref === "string" ? args.work_ref.trim().replace(/^#/, "") : "";
@@ -2492,7 +2772,16 @@ export class BotRuntime {
 					.listGroups()
 					.find(g => g.id === ref || g.name.toLowerCase() === ref.toLowerCase());
 				if (!group) throw new Error(`Group "${ref}" not found.`);
-				await this.sendGroupMessage(group.id, content);
+				const msg = this.#store.addGroupMessage(
+					group.id,
+					"bot",
+					bot.id,
+					content,
+					[],
+					args.intent === "request" ? "call" : "visible",
+					active.runId,
+				);
+				this.#events.emit({ type: "group.message.created", message: msg });
 				return `Posted to group ${group.name}.`;
 			}
 			case "stop_bot": {
@@ -2517,10 +2806,14 @@ export class BotRuntime {
 	): Promise<void> {
 		const session = this.#sessions.get(bot.id)?.session;
 		if (!session) return;
+		const isCurrentRun = () =>
+			!this.#disposed &&
+			this.#sessions.get(bot.id)?.session === session &&
+			this.#activeRuns.get(bot.id)?.runId === active.runId;
 		try {
 			if (this.#computerTools.canHandle(toolName)) {
 				if (bot.computerEnabled === false) {
-					if (this.#sessions.get(bot.id)?.session !== session) return;
+					if (!isCurrentRun()) return;
 					session.send({
 						type: "host_tool_result",
 						id: requestId,
@@ -2537,7 +2830,7 @@ export class BotRuntime {
 					JSON.stringify(args).slice(0, 400),
 					active.runId,
 				);
-				if (this.#sessions.get(bot.id)?.session !== session) return;
+				if (!isCurrentRun()) return;
 				session.send({
 					type: "host_tool_result",
 					id: requestId,
@@ -2548,7 +2841,7 @@ export class BotRuntime {
 			}
 			const teamText = await this.#executeTeamHostTool(bot, active, toolName, args);
 			if (teamText !== null) {
-				if (this.#sessions.get(bot.id)?.session !== session) return;
+				if (!isCurrentRun()) return;
 				session.send({
 					type: "host_tool_result",
 					id: requestId,
@@ -2556,7 +2849,7 @@ export class BotRuntime {
 				});
 				return;
 			}
-			if (this.#sessions.get(bot.id)?.session !== session) return;
+			if (!isCurrentRun()) return;
 			session.send({
 				type: "host_tool_result",
 				id: requestId,
@@ -2564,7 +2857,7 @@ export class BotRuntime {
 				isError: true,
 			});
 		} catch (error) {
-			if (this.#sessions.get(bot.id)?.session !== session) return;
+			if (!isCurrentRun()) return;
 			session.send({
 				type: "host_tool_result",
 				id: requestId,

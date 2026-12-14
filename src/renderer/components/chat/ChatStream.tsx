@@ -75,6 +75,7 @@ import { TranscriptLoading } from "./TranscriptLoading";
 import { TranscriptQuoteAction } from "./TranscriptQuoteAction";
 import { findRangesInRow, findTranscriptMatches, paintFindHighlights } from "./transcript-find";
 import { useReadOnlyTranscript } from "./transcript-mode";
+import { foldWaitRuns, WaitRunContext } from "./wait-run";
 
 // TanStack's end check needs one CSS pixel for fractional scrollTop rounding.
 // User intent is enforced separately by switching away from end anchoring.
@@ -189,8 +190,16 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 
 	const lastCompactionIndex = displayMessages.findLastIndex(message => message.role === "compactionSummary");
 	const hiddenCount = collapseCompacted && !preCompactionOpen && lastCompactionIndex > 0 ? lastCompactionIndex : 0;
-	const historyRows = useMemo<HistoryRow[]>(() => {
+	const {
+		messages: foldedMessages,
+		waitRuns,
+		foldedEntryIds,
+	} = useMemo(() => {
 		const visible = hiddenCount > 0 ? displayMessages.slice(hiddenCount) : displayMessages;
+		return foldWaitRuns(visible);
+	}, [displayMessages, hiddenCount]);
+	const historyRows = useMemo<HistoryRow[]>(() => {
+		const visible = foldedMessages;
 		const todos = readOnly ? undefined : new Set(failedTodos);
 		if (transcriptDetail === "compact") return buildHistoryRows(visible, "compact", processExpansion, todos);
 		if (!autoCollapseProcess) return groupReadRows(buildHistoryRows(visible, "full", processExpansion, todos));
@@ -207,8 +216,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 			...groupReadRows(buildHistoryRows(visible.slice(start), "full", processExpansion, todos)),
 		];
 	}, [
-		displayMessages,
-		hiddenCount,
+		foldedMessages,
 		transcriptDetail,
 		processExpansion,
 		failedTodos,
@@ -721,7 +729,8 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 			return;
 		}
 		settleFocus(target.nonce);
-		const found = locateEntryRow(rows, target.entryId);
+		const resolvedEntryId = foldedEntryIds.get(target.entryId) ?? target.entryId;
+		const found = locateEntryRow(rows, resolvedEntryId);
 		if (!found) {
 			if (!target.silent) toast({ variant: "info", message: t("search.notOnBranch") });
 			return;
@@ -739,6 +748,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		switchPending,
 		messages.length,
 		hiddenCount,
+		foldedEntryIds,
 		displayMessages,
 		rows,
 		rowKeys,
@@ -924,77 +934,79 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 							</div>
 						</div>
 					)}
-					<div
-						ref={canvasRef}
-						className="omp-transcript-canvas"
-						style={{ height: totalSize, position: "relative", width: "100%" }}
-					>
-						{virtualizer.getVirtualItems().map(item => {
-							const row = rows[item.index];
-							if (!row) return null;
-							const rowKey = rowKeys[item.index] ?? String(item.key);
-							return (
-								<div
-									key={item.key}
-									data-index={item.index}
-									data-row-key={rowKey}
-									data-transcript-kind={row.kind}
-									className={rowKey === foundKey ? "omp-row-found" : undefined}
-									ref={virtualizer.measureElement}
-									style={{
-										position: "absolute",
-										top: 0,
-										left: 0,
-										width: "100%",
-										transform: `translateY(${item.start}px)`,
-									}}
-								>
-									<div className="omp-transcript-row w-full">
-										{row.kind === "message" ? (
-											<MessageBubble
-												message={row.message}
-												intermediate={row.intermediate}
-												reaction={row.reaction}
-												repeats={row.repeats}
-												runningIndicator="dot"
-											/>
-										) : row.kind === "readGroup" ? (
-											<ReadGroupCard entries={row.entries} runningIndicator="dot" usage={row.usage} />
-										) : row.kind === "process" ? (
-											<ProcessGroup
-												expanded={processExpansion.get(rowKey) ?? false}
-												onExpandedChange={expanded => updateProcessExpanded(rowKey, expanded)}
-												row={row}
-											/>
-										) : row.kind === "streaming" ? (
-											<StreamingRows
-												expanded={processExpansion.get(rowKey) ?? false}
-												onExpandedChange={expanded => updateProcessExpanded(rowKey, expanded)}
-											/>
-										) : row.kind === "queued" ? (
-											<QueuedMessageBubble item={row.item} lane={row.lane} />
-										) : row.kind === "turnChanges" ? (
-											<TurnChangesRow summary={row.summary} />
-										) : row.kind === "expander" ? (
-											<button
-												type="button"
-												onClick={() => setPreCompactionOpen(true)}
-												className="omp-history-expander omp-pressable ml-(--omp-editorial-inset) mr-(--omp-editorial-edge) my-2 flex items-center gap-2 rounded-lg border border-[var(--omp-border)] px-3 py-1.5 text-omp-sm font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-bg-tertiary)] hover:text-[var(--omp-text)]"
-											>
-												{t("chat.compaction.showEarlier", { count: row.count })}
-											</button>
-										) : (
-											<TurnStatusRow />
-										)}
+					<WaitRunContext.Provider value={waitRuns}>
+						<div
+							ref={canvasRef}
+							className="omp-transcript-canvas"
+							style={{ height: totalSize, position: "relative", width: "100%" }}
+						>
+							{virtualizer.getVirtualItems().map(item => {
+								const row = rows[item.index];
+								if (!row) return null;
+								const rowKey = rowKeys[item.index] ?? String(item.key);
+								return (
+									<div
+										key={item.key}
+										data-index={item.index}
+										data-row-key={rowKey}
+										data-transcript-kind={row.kind}
+										className={rowKey === foundKey ? "omp-row-found" : undefined}
+										ref={virtualizer.measureElement}
+										style={{
+											position: "absolute",
+											top: 0,
+											left: 0,
+											width: "100%",
+											transform: `translateY(${item.start}px)`,
+										}}
+									>
+										<div className="omp-transcript-row w-full">
+											{row.kind === "message" ? (
+												<MessageBubble
+													message={row.message}
+													intermediate={row.intermediate}
+													reaction={row.reaction}
+													repeats={row.repeats}
+													runningIndicator="dot"
+												/>
+											) : row.kind === "readGroup" ? (
+												<ReadGroupCard entries={row.entries} runningIndicator="dot" usage={row.usage} />
+											) : row.kind === "process" ? (
+												<ProcessGroup
+													expanded={processExpansion.get(rowKey) ?? false}
+													onExpandedChange={expanded => updateProcessExpanded(rowKey, expanded)}
+													row={row}
+												/>
+											) : row.kind === "streaming" ? (
+												<StreamingRows
+													expanded={processExpansion.get(rowKey) ?? false}
+													onExpandedChange={expanded => updateProcessExpanded(rowKey, expanded)}
+												/>
+											) : row.kind === "queued" ? (
+												<QueuedMessageBubble item={row.item} lane={row.lane} />
+											) : row.kind === "turnChanges" ? (
+												<TurnChangesRow summary={row.summary} />
+											) : row.kind === "expander" ? (
+												<button
+													type="button"
+													onClick={() => setPreCompactionOpen(true)}
+													className="omp-history-expander omp-pressable ml-(--omp-editorial-inset) mr-(--omp-editorial-edge) my-2 flex items-center gap-2 rounded-lg border border-[var(--omp-border)] px-3 py-1.5 text-omp-sm font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-bg-tertiary)] hover:text-[var(--omp-text)]"
+												>
+													{t("chat.compaction.showEarlier", { count: row.count })}
+												</button>
+											) : (
+												<TurnStatusRow />
+											)}
+										</div>
 									</div>
-								</div>
-							);
-						})}
-					</div>
-					<div className="omp-composer-shell" ref={footerRef}>
-						<InlineAskCard />
-						{footer}
-					</div>
+								);
+							})}
+						</div>
+						<div className="omp-composer-shell" ref={footerRef}>
+							<InlineAskCard />
+							{footer}
+						</div>
+					</WaitRunContext.Provider>
 				</div>
 				<button
 					type="button"

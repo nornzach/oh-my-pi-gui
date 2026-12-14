@@ -22,6 +22,7 @@ export const BUILTIN_PROVIDER_IDS = [
 	"cloudflare-workers-ai",
 	"commandcode",
 	"coralbricks",
+	"coralbricks-subscription",
 	"coreweave",
 	"cursor",
 	"deepinfra",

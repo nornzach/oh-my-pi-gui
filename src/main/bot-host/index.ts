@@ -19,17 +19,27 @@ if (role === "supervisor") {
 	);
 	const events = new BotEventBus();
 	const runtime = new BotRuntime(store, supervisor, events);
-	const scheduler = new RoutineScheduler(store, (routine, scheduledFor) => {
-		void runtime.runRoutine(routine, scheduledFor).catch(error => {
-			store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "skipped");
-			events.emit({ type: "log", botId: routine.botId, level: "error", message: String(error) });
-		});
-	});
+	const scheduler = new RoutineScheduler(
+		store,
+		(routine, scheduledFor) => {
+			void runtime.runRoutine(routine, scheduledFor).catch(error => {
+				store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "skipped");
+				events.emit({ type: "log", botId: routine.botId, level: "error", message: String(error) });
+			});
+		},
+		events,
+	);
 	const server = new BotHostServer(store, runtime);
-	server.start(Number(process.env.OMP_BOT_PORT ?? 8080));
-	scheduler.start();
-	void runtime.reconcile();
-	console.log(`[bot-host] ready; pairing code ${server.pairing.code}`);
+	void runtime
+		.reconcile()
+		.catch(error => {
+			console.error("[bot-host] reconcile failed:", error);
+		})
+		.finally(() => {
+			server.start(Number(process.env.OMP_BOT_PORT ?? 8080));
+			scheduler.start();
+			console.log(`[bot-host] ready; pairing code ${server.pairing.code}`);
+		});
 
 	const shutdown = () => {
 		scheduler.stop();

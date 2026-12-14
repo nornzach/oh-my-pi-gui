@@ -271,6 +271,7 @@ export async function hotApplyImportedGuiPrefs(
 		"sidebarSessionModel",
 		"confirmSessionDelete",
 		"closeToTray",
+		"singleTabMode",
 		"collapseLargePastes",
 		"askInline",
 		"chatImagePopup",

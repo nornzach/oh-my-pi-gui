@@ -322,6 +322,7 @@ export interface BotDelegation {
 	toBotId: string;
 	goal: string;
 	summary?: string | null;
+	groupId?: string | null;
 	state: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 	result: string | null;
 	createdAt: number;

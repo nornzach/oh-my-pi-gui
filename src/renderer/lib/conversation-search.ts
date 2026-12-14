@@ -8,6 +8,7 @@ import { requestSessionSwitch } from "../hooks/use-session-switch";
 import { useSessionFolders } from "../stores/session-folders";
 import { useTabsStore } from "../stores/tabs";
 import { useTranscriptFocusStore } from "../stores/transcript-focus";
+import { useUiStore } from "../stores/ui";
 
 /** Snippet match delimiters written by the main-process index. */
 const MARK_OPEN = "\u0001";
@@ -79,12 +80,12 @@ export function openConversationHit(
 	options: { newTab: boolean; currentCwd: string | null; folderId?: string },
 ): void {
 	useTranscriptFocusStore.getState().focus(result.path, hit.entryId);
-	if (
-		useSessionFolders.getState().folders.length > 0 ||
-		options.newTab ||
-		!options.currentCwd ||
-		options.currentCwd !== result.cwd
-	) {
+	const folderMode = useSessionFolders.getState().folders.length > 0;
+	if (!folderMode && !options.newTab && useUiStore.getState().singleTabMode) {
+		requestSessionSwitch(sessionInfoFor(result));
+		return;
+	}
+	if (folderMode || options.newTab || !options.currentCwd || options.currentCwd !== result.cwd) {
 		void useTabsStore.getState().openTab({
 			cwd: result.cwd || undefined,
 			sessionPath: result.path,

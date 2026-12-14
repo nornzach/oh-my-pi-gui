@@ -137,6 +137,34 @@ function LimitRow({
 					color={remainingQuotaColor(remaining)}
 				/>
 			)}
+			{(() => {
+				const validShares = (limit.modelUsages ?? [])
+					.filter(
+						share =>
+							typeof share.usedPercentage === "number" &&
+							Number.isFinite(share.usedPercentage) &&
+							share.usedPercentage >= 0,
+					)
+					.sort((a, b) => b.usedPercentage - a.usedPercentage);
+				const totalPct = validShares.reduce((sum, share) => sum + share.usedPercentage, 0);
+				if (validShares.length === 0 || totalPct <= 0) return null;
+				return (
+					<div className="mt-1 flex flex-col gap-1 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)]/60 px-2.5 py-1.5">
+						<span className="text-omp-xxs font-medium text-[var(--omp-dim)]">{t("usage.modelSharesTitle")}</span>
+						{validShares.map((share, idx) => (
+							<div
+								key={`${share.modelId}-${idx}`}
+								className="flex items-center justify-between gap-2 text-omp-xs"
+							>
+								<span className="min-w-0 truncate font-mono text-[var(--omp-muted)]">{share.modelId}</span>
+								<span className="shrink-0 font-mono tabular-nums text-[var(--omp-text)]">
+									{Number(share.usedPercentage.toFixed(1))}%
+								</span>
+							</div>
+						))}
+					</div>
+				);
+			})()}
 			{countdown && <span className="text-omp-xs text-[var(--omp-dim)]">{countdown}</span>}
 			{limit.notes && limit.notes.length > 0 && (
 				<div className="flex flex-col gap-0.5">

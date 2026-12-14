@@ -17,7 +17,9 @@ export type ApprovalSelect = Extract<ExtensionUIRequest, { method: "select" }>;
 export type ApprovalConfirm = Extract<ExtensionUIRequest, { method: "confirm" }>;
 
 export function isApprovalRequest(request: ExtensionUIRequest): request is ApprovalSelect {
-	if (request.method !== "select" || !request.title.startsWith(APPROVAL_TITLE_PREFIX)) return false;
+	if (request.method !== "select") return false;
+	if (request.approval === true) return true;
+	if (!request.title.startsWith(APPROVAL_TITLE_PREFIX)) return false;
 	const { options } = request;
 	// Grants shift "Approve" to "Approve Once" alongside scope grants; either label plus a "Deny" tail is an approval.
 	return (

@@ -65,6 +65,30 @@ export function confirmDiscardFileDrafts(owner?: BrowserWindow): boolean {
 	}
 }
 
+/** Confirm before closing a single window that still owns running agent turns. */
+export function confirmCloseWindowWithRunningWork(owner: BrowserWindow): boolean {
+	if (approved || asking || owner.isDestroyed()) return true;
+	const winTabs = inventory().filter(tab => tab.windowId === owner.webContents.id);
+	const working = winTabs.filter(tab => tab.inFlight).length;
+	if (working === 0) return true;
+	const language = getMainLanguage();
+	const target = resolveDialogOwner(owner, false);
+	const options: MessageBoxSyncOptions = {
+		type: "warning",
+		buttons: [mainT("quit.quitAnyway", language), mainT("quit.keepWorking", language)],
+		defaultId: 1,
+		cancelId: 1,
+		message: mainT("quit.workingTitle", language),
+		detail: mainT("quit.workingBody", language, { working, total: winTabs.length, windows: 1 }),
+	};
+	asking = true;
+	try {
+		return (target ? dialog.showMessageBoxSync(target, options) : dialog.showMessageBoxSync(options)) === 0;
+	} finally {
+		asking = false;
+	}
+}
+
 function runTeardownOnce(): void {
 	if (cleanedUp) return;
 	cleanedUp = true;

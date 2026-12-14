@@ -12,6 +12,7 @@ import { Check, ChevronDown, ChevronRight, SlidersHorizontal } from "lucide-reac
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { RpcResponse, RpcSessionState } from "../../../shared/rpc-types";
+import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { loopLimitText, parseLoopLimit } from "../../lib/loop-mode";
@@ -35,6 +36,7 @@ export function ComposerModes() {
 	const rpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
+	const preciseModeEnabled = useSessionStore(s => s.preciseModeEnabled);
 	const goalActive = useSessionStore(s => s.goalState?.status === "active" || !!s.goal);
 	const goalObjective = useSessionStore(s => s.goal?.objective ?? null);
 	const loopMode = useSessionStore(s => s.loopMode);
@@ -60,6 +62,7 @@ export function ComposerModes() {
 	const loopArgs = loopLimit ? loopLimitText(t, loopLimit) : t("modesPanel.loop.noLimit");
 	const activeModeLabels = [
 		planModeEnabled ? t("input.plan.label") : null,
+		preciseModeEnabled ? t("modesPanel.tabs.precise") : null,
 		prewalkArmed ? t("cmd.prewalk") : null,
 		goalStatusInFooter && goalActive ? t("modesPanel.tabs.goal") : null,
 		loopActive ? t("modesPanel.tabs.loop") : null,
@@ -99,7 +102,10 @@ export function ComposerModes() {
 		};
 	}, [menuOpen]);
 
-	const update = async (action: () => Promise<RpcResponse>, mode: "settings" | "plan" | "prewalk" = "settings") => {
+	const update = async (
+		action: () => Promise<RpcResponse>,
+		mode: "settings" | "plan" | "precise" | "prewalk" = "settings",
+	) => {
 		if (pending) return;
 		const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
 		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings") ?? useSettingsStore;
@@ -113,6 +119,10 @@ export function ComposerModes() {
 				if (session.getState().sessionId === originSession) session.setState({ planModeEnabled: plan.enabled });
 				return;
 			}
+			if (mode === "precise" && typeof plan?.enabled === "boolean") {
+				if (session.getState().sessionId === originSession) session.setState({ preciseModeEnabled: plan.enabled });
+				return;
+			}
 			if (mode === "prewalk" && typeof plan?.enabled === "boolean") {
 				if (session.getState().sessionId === originSession) session.setState({ prewalkArmed: plan.enabled });
 				return;
@@ -122,15 +132,19 @@ export function ComposerModes() {
 			if (session.getState().sessionId !== originSession) return;
 			const state = current.data as RpcSessionState;
 			settings.getState().setFromState(state);
-			session.setState({ planModeEnabled: state.planModeEnabled });
+			session.setState({
+				planModeEnabled: state.planModeEnabled,
+				preciseModeEnabled: state.preciseModeEnabled ?? false,
+			});
 		} catch (cause) {
-			toast({ variant: "error", title: t("modesPanel.actionFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("modesPanel.actionFailed"), message: describeError(cause) });
 		} finally {
 			setPending(false);
 		}
 	};
 
 	const togglePlan = () => void update(() => rpc.setPlanMode(!planModeEnabled), "plan");
+	const togglePrecise = () => void update(() => rpc.setPreciseMode(!preciseModeEnabled), "precise");
 
 	const select = (action: () => void) => {
 		setMenuOpen(false);
@@ -178,6 +192,13 @@ export function ComposerModes() {
 								title={t("input.plan.title")}
 								checked={planModeEnabled}
 								onSelect={() => select(togglePlan)}
+							/>
+							<ModeRow
+								label={t("modesPanel.tabs.precise")}
+								description={t("input.modes.preciseDesc")}
+								title={t("modesPanel.precise.toggleDesc")}
+								checked={preciseModeEnabled}
+								onSelect={() => select(togglePrecise)}
 							/>
 							{goalStatusInFooter && (
 								<ModeRow

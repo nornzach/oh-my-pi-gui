@@ -64,7 +64,7 @@ import { createPortal } from "react-dom";
 import type { SessionInfo } from "../../../shared/ipc-types";
 import { useAwaitingConfirmation } from "../../hooks/use-awaiting-confirmation";
 import { useSessionList } from "../../hooks/use-session-list";
-import { dropSessionNow, openSessionFromSidebar } from "../../hooks/use-session-switch";
+import { dropSessionNow, openNewSessionFromSidebar, openSessionFromSidebar } from "../../hooks/use-session-switch";
 import { useViewportWidth } from "../../hooks/use-viewport-width";
 import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -297,7 +297,6 @@ export function Sidebar() {
 	const [sessionMenu, setSessionMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
 	// Workspace display alias rename (group header inline input).
 	const [projectSettings, setProjectSettings] = useState<WorkspaceGroup | null>(null);
-	const openTab = useTabsStore(s => s.openTab);
 	const tabs = useTabsStore(s => s.tabs);
 	const activeTabId = useTabsStore(s => s.activeTabId);
 	const activeTab = tabs.find(tab => tab.id === activeTabId);
@@ -665,11 +664,11 @@ export function Sidebar() {
 	};
 	const startNew = () => {
 		useUiStore.getState().returnToConversation();
-		void openTab({ kind: "agent", work: true });
+		void openNewSessionFromSidebar({ kind: "agent", work: true, workCwd: defaultWorkspace ?? undefined });
 	};
 	const startProjectSession = (projectCwd: string) => {
 		useUiStore.getState().returnToConversation();
-		void openTab({ cwd: projectCwd });
+		void openNewSessionFromSidebar({ cwd: projectCwd });
 	};
 
 	// Explicit parallel action: open this session in a NEW window with its own

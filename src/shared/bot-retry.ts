@@ -1,6 +1,47 @@
 export const BOT_RUN_MAX_RETRIES = 3;
 export const BOT_RUN_RETRY_BASE_MS = 2_000;
 export const BOT_RUN_RETRY_MAX_MS = 15_000;
+export const DEFAULT_BOT_RUN_TIMEOUT_MS = 6 * 60 * 60_000;
+
+export function resolveBotRunTimeoutMs(overrideMs?: number, envRaw?: string): number {
+	if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
+		return overrideMs;
+	}
+	const raw = envRaw ?? (typeof process !== "undefined" ? process.env.OMP_BOT_RUN_TIMEOUT_MS : undefined);
+	if (typeof raw === "string" && raw.trim() !== "") {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	return DEFAULT_BOT_RUN_TIMEOUT_MS;
+}
+
+/**
+ * Returns true when adding a wait edge `fromBotId -> toBotId` would create a
+ * cycle in the active inter-bot wait-for graph (deadlock across branches or
+ * concurrent requests).
+ */
+export function wouldCreateWaitCycle(
+	waitGraph: ReadonlyMap<string, ReadonlySet<string> | ReadonlyMap<string, number>>,
+	fromBotId: string,
+	toBotId: string,
+): boolean {
+	if (fromBotId === toBotId) return true;
+	const visited = new Set<string>();
+	const stack = [toBotId];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (current === fromBotId) return true;
+		if (visited.has(current)) continue;
+		visited.add(current);
+		const edges = waitGraph.get(current);
+		if (!edges) continue;
+		const targets = edges instanceof Map ? edges.keys() : edges;
+		for (const next of targets) {
+			if (!visited.has(next)) stack.push(next);
+		}
+	}
+	return false;
+}
 
 /**
  * Ensure sidecar auto-retry is always enabled for Bots without downgrading Core's
@@ -127,7 +168,7 @@ const RETRYABLE_PATTERNS: RegExp[] = [
 	/\bunexpected eof\b/i,
 	/\bterminated\b/i,
 	/\bstream (closed|ended|interrupted|error|stall(ed)?)\b/i,
-	/\btimed out\b|\btimeout\b|\bhit its time limit\b/i,
+	/\btimed out\b|\btimeout\b/i,
 	/\bdid not (become ready|start) in time\b/i,
 	/\bbot desktop did not become ready\b/i,
 	/\bbroken pipe\b/i,

@@ -1480,6 +1480,62 @@ describe("tab runtime lifecycle guards", () => {
 		});
 		expect(useTabsStore.getState().activeTabId).toBe("t0");
 	});
+
+	it("preserves the single-tab floor across rapid concurrent closeTab calls (2->0 race)", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		const closeGate = Promise.withResolvers<boolean>();
+		omp.tabs.close.mockImplementationOnce(() => closeGate.promise);
+
+		const p0 = useTabsStore.getState().closeTab("t0");
+		const p1 = useTabsStore.getState().closeTab("t1");
+		closeGate.resolve(true);
+		await Promise.all([p0, p1]);
+
+		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t1"]);
+		expect(useTabsStore.getState().activeTabId).toBe("t1");
+		expect(omp.tabs.close).toHaveBeenCalledTimes(1);
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+	});
+
+	it("settles tab routing when a same-focus showView supersedes an in-flight focus change", async () => {
+		seedTabs("t0");
+		const firstRoute = Promise.withResolvers<boolean>();
+		const secondRoute = Promise.withResolvers<boolean>();
+		omp.tabs.setActive
+			.mockImplementationOnce(() => firstRoute.promise)
+			.mockImplementationOnce(() => secondRoute.promise);
+
+		// Start switching focus t0 -> t1 (begins routing, acceptsActiveTabEvents becomes false).
+		const switchPromise = useTabsStore.getState().switchTab("t1");
+		expect(acceptsActiveTabEvents()).toBe(false);
+
+		// While t0 -> t1 route is still in flight, a same-focus refreshFolderView supersedes switchVersion.
+		const refreshPromise = useTabsStore.getState().refreshFolderView();
+		firstRoute.resolve(true);
+		secondRoute.resolve(true);
+		await Promise.all([switchPromise, refreshPromise]);
+
+		expect(useTabsStore.getState().activeTabId).toBe("t1");
+		expect(acceptsActiveTabEvents()).toBe(true);
+	});
+
+	it("does not let reconcileTabs resurrect a closed or closing tab", async () => {
+		seedTabs("t0");
+		await useTabsStore.getState().closeTab("t1");
+		// Main replies with a stale snapshot that still includes the closed tab t1.
+		omp.tabs.list.mockResolvedValue([tabInfo("t0", "/alpha"), tabInfo("t1", "/beta"), tabInfo("t2", "/gamma")]);
+
+		await useTabsStore.getState().reconcileTabs();
+
+		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t0", "t2"]);
+	});
 });
 
 function messageText(message: AgentMessage): string {

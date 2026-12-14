@@ -2,8 +2,10 @@ import type { VirtualItem } from "@tanstack/react-virtual";
 import { createStore } from "zustand/vanilla";
 import type { DroppedProxy } from "../../shared/proxy";
 import type {
+	ActiveModelPreset,
 	CacheWarmingContext,
 	ContextUsage,
+	PendingColdCompaction,
 	RpcAdvisorStatus,
 	RpcCollabState,
 	RpcLoopModeState,
@@ -82,6 +84,14 @@ export interface SessionStore {
 	messageCount: number;
 	queuedMessageCount: number;
 	planModeEnabled: boolean;
+	/** Whether `/precise` mode is currently enabled. */
+	preciseModeEnabled: boolean;
+	/** Deferred cold-resume or model-switch compaction queued for the next turn. */
+	pendingColdCompaction: PendingColdCompaction | null;
+	/** Active session model preset status, if bound to a preset. */
+	activeModelPreset: ActiveModelPreset | null;
+	/** Configured default preset name for new sessions (`modelPreset`), if set. */
+	defaultModelPreset: string | null;
 	/** Whether a prewalk model switch is armed and waiting for the first edit/write. */
 	prewalkArmed: boolean;
 	agentsPaused: boolean;
@@ -134,6 +144,10 @@ const initialState = {
 	messageCount: 0,
 	queuedMessageCount: 0,
 	planModeEnabled: false,
+	preciseModeEnabled: false,
+	pendingColdCompaction: null as PendingColdCompaction | null,
+	activeModelPreset: null as ActiveModelPreset | null,
+	defaultModelPreset: null as string | null,
 	prewalkArmed: false,
 	agentsPaused: false,
 	agentsPausedAt: null,
@@ -154,37 +168,64 @@ export const createSessionStore = () =>
 		saveTranscriptView: transcriptView => set({ transcriptView }),
 		pinTranscriptToBottom: () => set(state => ({ transcriptPinNonce: state.transcriptPinNonce + 1 })),
 		setFromState: state =>
-			set(current => ({
-				sessionId: state.sessionId,
-				collab: state.collab ?? null,
-				// Sessions whose auto-title never ran carry an empty title slot on
-				// disk; normalize "" to null so the TitleBar falls through to the
-				// session-list title/first message instead of rendering blank.
-				sessionName: state.sessionName || null,
-				sessionFile: state.sessionFile ?? null,
-				cwd: state.cwd,
-				isStreaming: state.isStreaming,
-				isCompacting: state.isCompacting,
-				isBackgroundCompacting: state.isBackgroundCompacting === true,
-				...(state.isBackgroundCompacting && !current.manualMaintenance
-					? { manualMaintenance: { kind: "handoff", startedAt: Date.now() } }
-					: current.isBackgroundCompacting && !state.isBackgroundCompacting
-						? { manualMaintenance: null }
-						: {}),
-				// The status row keys off compactionInfo alone; a missed
-				// auto_compaction_end must not leave it up once the agent reports idle.
-				...(state.isCompacting ? {} : { compactionInfo: null }),
-				contextUsage: state.contextUsage ?? null,
-				compactionCount: state.compactionCount ?? current.compactionCount,
-				...(state.scheduledPrompts !== undefined ? { scheduledPrompts: [...state.scheduledPrompts] } : {}),
-				messageCount: state.messageCount,
-				queuedMessageCount: state.queuedMessageCount,
-				planModeEnabled: state.planModeEnabled ?? false,
-				prewalkArmed: state.prewalkArmed ?? false,
-				agentsPaused: state.agentsPaused ?? false,
-				agentsPausedAt: state.agentsPausedAt ?? null,
-				...(state.sampling !== undefined ? { sampling: state.sampling } : {}),
-			})),
+			set(current => {
+				const sessionChanged = current.sessionId !== "" && current.sessionId !== state.sessionId;
+				return {
+					sessionId: state.sessionId,
+					collab: state.collab ?? null,
+					// Sessions whose auto-title never ran carry an empty title slot on
+					// disk; normalize "" to null so the TitleBar falls through to the
+					// session-list title/first message instead of rendering blank.
+					sessionName: state.sessionName || null,
+					sessionFile: state.sessionFile ?? null,
+					cwd: state.cwd,
+					isStreaming: state.isStreaming,
+					isCompacting: state.isCompacting,
+					isBackgroundCompacting: state.isBackgroundCompacting === true,
+					...(state.isBackgroundCompacting && !current.manualMaintenance
+						? { manualMaintenance: { kind: "handoff", startedAt: Date.now() } }
+						: current.isBackgroundCompacting && !state.isBackgroundCompacting
+							? { manualMaintenance: null }
+							: {}),
+					// The status row keys off compactionInfo alone; a missed
+					// auto_compaction_end must not leave it up once the agent reports idle.
+					...(state.isCompacting ? {} : { compactionInfo: null }),
+					contextUsage: state.contextUsage ?? null,
+					compactionCount: state.compactionCount ?? (sessionChanged ? 0 : current.compactionCount),
+					...(state.scheduledPrompts !== undefined
+						? { scheduledPrompts: [...state.scheduledPrompts] }
+						: sessionChanged
+							? { scheduledPrompts: [] }
+							: {}),
+					messageCount: state.messageCount,
+					queuedMessageCount: state.queuedMessageCount,
+					planModeEnabled: state.planModeEnabled ?? false,
+					preciseModeEnabled: state.preciseModeEnabled ?? false,
+					...(state.pendingColdCompaction !== undefined
+						? { pendingColdCompaction: state.pendingColdCompaction }
+						: sessionChanged
+							? { pendingColdCompaction: null }
+							: {}),
+					...(state.activeModelPreset !== undefined
+						? { activeModelPreset: state.activeModelPreset }
+						: sessionChanged
+							? { activeModelPreset: null }
+							: {}),
+					...(state.defaultModelPreset !== undefined
+						? { defaultModelPreset: state.defaultModelPreset }
+						: sessionChanged
+							? { defaultModelPreset: null }
+							: {}),
+					prewalkArmed: state.prewalkArmed ?? false,
+					agentsPaused: state.agentsPaused ?? false,
+					agentsPausedAt: state.agentsPausedAt ?? null,
+					...(state.sampling !== undefined
+						? { sampling: state.sampling }
+						: sessionChanged
+							? { sampling: null }
+							: {}),
+				};
+			}),
 		setStatus: (status, cwd) => set({ status, cwd }),
 		reset: () => set(initialState),
 	}));

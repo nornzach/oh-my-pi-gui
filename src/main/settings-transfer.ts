@@ -515,6 +515,7 @@ const GUI_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
 	"notificationsWhenFocused",
 	"confirmSessionDelete",
 	"closeToTray",
+	"singleTabMode",
 	"sidebarQuotas",
 	"sidebarSessionModel",
 	"proxyDirect",
