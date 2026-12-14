@@ -27,6 +27,15 @@ function FileTab({
 	const name = basename(tab.path);
 	return (
 		<div
+			onMouseDown={event => {
+				if (event.button === 1) event.preventDefault();
+			}}
+			onAuxClick={event => {
+				if (event.button !== 1 || saving) return;
+				event.preventDefault();
+				event.stopPropagation();
+				onClose();
+			}}
 			className={cx(
 				"group/file-tab flex h-9 shrink-0 items-center gap-0.5 border-r border-(--omp-border-muted) pr-1.5",
 				active ? "bg-(--omp-selected-bg) text-(--omp-text)" : "text-(--omp-muted) hover:bg-(--omp-selected-bg)",

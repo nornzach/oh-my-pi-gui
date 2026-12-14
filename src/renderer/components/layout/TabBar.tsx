@@ -167,6 +167,18 @@ function TabChip({
 			data-tab-unit={paired ? undefined : ""}
 			{...dropProps}
 			onClick={select}
+			onMouseDown={event => {
+				// Prevent Chromium's middle-click autoscroll cursor while closing a tab.
+				if (event.button === 1) event.preventDefault();
+			}}
+			onAuxClick={event => {
+				if (event.button !== 1 || !closable) return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (confirmingClose) return;
+				if (closeNeedsConfirm) onArmClose();
+				else onConfirmClose();
+			}}
 			onContextMenu={onContextMenu}
 			onDragStart={(event: ReactDragEvent<HTMLDivElement>) => {
 				event.dataTransfer.effectAllowed = "move";

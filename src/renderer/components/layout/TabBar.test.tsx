@@ -861,6 +861,112 @@ describe("TabBar close confirm", () => {
 		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t0", "t1"]);
 		expect(useUiStore.getState().worktreeClosePrompt).toEqual({ tabId: "t1" });
 	});
+
+	it("middle-clicking an idle tab closes it immediately", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		await fire(chips()[1]!, "onAuxClick", { button: 1 });
+		expect(omp.tabs.close).toHaveBeenCalledWith("t1");
+		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t0"]);
+	});
+
+	it("middle-clicking a running tab arms the inline confirm without closing immediately", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "running", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		await fire(chips()[0]!, "onAuxClick", { button: 1 });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t0" });
+
+		// A second middle-click while armed leaves it armed and does not force-close.
+		await fire(chips()[0]!, "onAuxClick", { button: 1 });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t0" });
+	});
+
+	it("middle-clicking an idle worktree tab opens the cleanup prompt without closing", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{
+					kind: "agent",
+					id: "t1",
+					cwd: "/wt/gui-fix-deadbeef",
+					status: "ready",
+					unreadDone: false,
+					worktree: { name: "fix", branch: "omp/gui/fix", baseCwd: "/alpha" },
+				},
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		await fire(chips()[1]!, "onAuxClick", { button: 1 });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t0", "t1"]);
+		expect(useUiStore.getState().worktreeClosePrompt).toEqual({ tabId: "t1" });
+	});
+
+	it("middle-clicking the single remaining tab or right-clicking via auxclick does not close", async () => {
+		useTabsStore.setState({
+			tabs: [{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false }],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		await fire(chips()[0]!, "onAuxClick", { button: 1 });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await flush();
+
+		await fire(chips()[1]!, "onAuxClick", { button: 2 });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+	});
+
+	it("middle mouse down prevents default autoscroll while primary mouse down does not", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		const middlePreventDefault = vi.fn();
+		await fire(chips()[0]!, "onMouseDown", { button: 1, preventDefault: middlePreventDefault });
+		expect(middlePreventDefault).toHaveBeenCalledTimes(1);
+
+		const primaryPreventDefault = vi.fn();
+		await fire(chips()[0]!, "onMouseDown", { button: 0, preventDefault: primaryPreventDefault });
+		expect(primaryPreventDefault).not.toHaveBeenCalled();
+	});
 });
 
 describe("TabBar chip labels (F-HYDRATE)", () => {
