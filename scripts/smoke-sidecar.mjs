@@ -1,7 +1,9 @@
 // Verify RPC liveness after model discovery and a settings round-trip.
 // Pass the packaged sidecar path, or omit it to probe the adjacent Core source.
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachNdjsonParser } from "../src/main/rpc-bridge.ts";
 
@@ -20,10 +22,32 @@ const spawnCmd = exe ? resolve(exe) : "bun";
 const spawnArgs = exe ? ["--mode", "rpc-ui"] : [CLI, "--mode", "rpc-ui"];
 console.log(`probing: ${spawnCmd} ${spawnArgs.join(" ")}`);
 
+// Isolate the daemon runtime dir per probe so back-to-back DMG/ZIP smokes
+// never collide on the runner's default ~/.omp daemon socket or keep a
+// mounted DMG busy during its idle-exit grace window.
+const ownsDaemonDir = !process.env.OMP_DAEMON_DIR;
+const smokeDaemonDir = ownsDaemonDir ? mkdtempSync(join(tmpdir(), "omp-smoke-daemon-")) : process.env.OMP_DAEMON_DIR;
+const childEnv = {
+	...process.env,
+	OMP_DAEMON_DIR: smokeDaemonDir,
+	OMP_DAEMON_IDLE_GRACE_MS: process.env.OMP_DAEMON_IDLE_GRACE_MS ?? "50",
+	PI_RPC_EMIT_TITLE: "1",
+	PI_NO_PTY: "1",
+	PI_NOTIFICATIONS: "off",
+};
+delete childEnv.OMP_DAEMON_TCP;
+
+const cleanupDaemonDir = () => {
+	if (!ownsDaemonDir) return;
+	try {
+		rmSync(smokeDaemonDir, { recursive: true, force: true });
+	} catch {}
+};
+
 const child = spawn(spawnCmd, spawnArgs, {
 	cwd: CWD,
 	stdio: ["pipe", "pipe", "pipe"],
-	env: { ...process.env, PI_RPC_EMIT_TITLE: "1", PI_NO_PTY: "1", PI_NOTIFICATIONS: "off" },
+	env: childEnv,
 });
 
 const pending = new Map();
@@ -67,6 +91,7 @@ child.on("exit", code => {
 	if (finished) return;
 	console.log(`SIDECAR_EXIT code=${code} readyDone=${readyDone} — aborting`);
 	clearTimeout(hardKill);
+	cleanupDaemonDir();
 	process.exit(code || 3);
 });
 
@@ -131,6 +156,17 @@ child.on("exit", code => {
 	process.exitCode = pass ? 0 : 1;
 	finished = true;
 	clearTimeout(hardKill);
+	const exited = new Promise(res => {
+		if (child.exitCode !== null || child.signalCode !== null) res();
+		else child.once("exit", res);
+	});
 	child.kill("SIGTERM");
-	setTimeout(() => child.kill("SIGKILL"), 1500);
+	const forceKill = setTimeout(() => child.kill("SIGKILL"), 1500);
+	forceKill.unref();
+	await exited;
+	clearTimeout(forceKill);
+	// Let any isolated daemon finish its 50ms idle-exit grace so mounted DMGs
+	// detach cleanly without "Resource busy".
+	if (ownsDaemonDir) await new Promise(res => setTimeout(res, 250));
+	cleanupDaemonDir();
 })();
