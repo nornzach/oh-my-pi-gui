@@ -179,6 +179,87 @@ function treeLineX(depth: number): number {
 	return 1 + Math.min(depth, 6) * 14;
 }
 
+const GROUP_SESSION_LIMIT = 6;
+
+interface SectionSlice {
+	visible: readonly SessionRowSpec[];
+	hiddenCount: number;
+	expandable: boolean;
+	expanded: boolean;
+}
+
+/**
+ * Fold long sections past {@link GROUP_SESSION_LIMIT} top-level sessions while keeping
+ * split-pair frames, expanded child trees, and the active session unit intact.
+ */
+function sliceSectionSpecs(
+	specs: readonly SessionRowSpec[],
+	activeSessionId: string | null,
+	isExpanded: boolean,
+): SectionSlice {
+	const units: { specs: SessionRowSpec[]; rootCount: number; isActive: boolean }[] = [];
+	let index = 0;
+	while (index < specs.length) {
+		const current = specs[index];
+		if (!current) break;
+		const unitSpecs: SessionRowSpec[] = [];
+		if (current.frame) {
+			const frame = current.frame;
+			while (index < specs.length && specs[index]?.frame === frame) {
+				unitSpecs.push(specs[index] as SessionRowSpec);
+				index++;
+			}
+		} else {
+			unitSpecs.push(current);
+			index++;
+			while (index < specs.length && (specs[index]?.depth ?? 0) > 0 && !specs[index]?.frame) {
+				unitSpecs.push(specs[index] as SessionRowSpec);
+				index++;
+			}
+		}
+		const rootCount = unitSpecs.filter(spec => spec.depth === 0).length;
+		const isActive = unitSpecs.some(spec => spec.session.id === activeSessionId || spec.holdsActive);
+		units.push({ specs: unitSpecs, rootCount, isActive });
+	}
+
+	const totalRoots = units.reduce((sum, unit) => sum + unit.rootCount, 0);
+	if (totalRoots <= GROUP_SESSION_LIMIT) {
+		return { visible: specs, hiddenCount: 0, expandable: false, expanded: false };
+	}
+	if (isExpanded) {
+		return { visible: specs, hiddenCount: 0, expandable: true, expanded: true };
+	}
+
+	const visible: SessionRowSpec[] = [];
+	let shownRoots = 0;
+	let splitIndex = 0;
+	for (; splitIndex < units.length; splitIndex++) {
+		const unit = units[splitIndex];
+		if (!unit) break;
+		if (splitIndex > 0 && shownRoots + unit.rootCount > GROUP_SESSION_LIMIT) break;
+		visible.push(...unit.specs);
+		shownRoots += unit.rootCount;
+	}
+
+	let hiddenCount = 0;
+	for (let rest = splitIndex; rest < units.length; rest++) {
+		const unit = units[rest];
+		if (!unit) continue;
+		if (unit.isActive) {
+			visible.push(...unit.specs);
+		} else {
+			hiddenCount += unit.rootCount;
+		}
+	}
+
+	return {
+		visible,
+		hiddenCount,
+		expandable: hiddenCount > 0,
+		expanded: false,
+	};
+}
+
 function modifiedAt(session: SessionInfo): number {
 	const timestamp = Date.parse(session.modified);
 	return Number.isFinite(timestamp) ? timestamp : 0;
@@ -277,6 +358,7 @@ export function Sidebar() {
 	const [selection, setSelection] = useState<ReadonlySet<string> | null>(null);
 	const selectionAnchor = useRef<string | null>(null);
 	const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+	const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
 	// A session's family (its subagent sessions, forks and continuations) stays
 	// folded until you open it, so the list reads as main sessions. The family
 	// holding the session on screen opens by itself, keeping that row in view.
@@ -619,9 +701,18 @@ export function Sidebar() {
 	// Rows in the order they are drawn: what "select all" and a ⇧-click range cover.
 	// Within a section a pair's rows are drawn together, and a ⇧-click range follows that.
 	const visibleSessions = [
-		...groups.flatMap(group => (isCollapsedGroup(group.cwd) ? [] : rowsOf(group.sessions))),
-		...(projectlessCollapsed ? [] : rowsOf(projectlessSessions)),
-		...(archivedCollapsed ? [] : rowsOf(archivedSessions)),
+		...groups.flatMap(group =>
+			isCollapsedGroup(group.cwd)
+				? []
+				: sliceSectionSpecs(rowsOf(group.sessions), sessionId, expandedSections[group.cwd] === true).visible,
+		),
+		...(projectlessCollapsed
+			? []
+			: sliceSectionSpecs(rowsOf(projectlessSessions), sessionId, expandedSections.__projectless__ === true)
+					.visible),
+		...(archivedCollapsed
+			? []
+			: sliceSectionSpecs(rowsOf(archivedSessions), sessionId, expandedSections.__archived__ === true).visible),
 	].map(spec => spec.session);
 	const selectedSessions = selection ? sessions.filter(session => selection.has(session.path)) : [];
 	const bulkLabel =
@@ -905,15 +996,19 @@ export function Sidebar() {
 	};
 
 	/** One section's rows. Child sessions sit under their parent; a pair's rows share a frame. */
-	const renderSessionRows = (list: readonly SessionInfo[]) => {
-		const specs = rowsOf(list);
+	const renderSessionRows = (sectionId: string, list: readonly SessionInfo[]) => {
+		const { visible, hiddenCount, expandable, expanded } = sliceSectionSpecs(
+			rowsOf(list),
+			sessionId,
+			expandedSections[sectionId] === true,
+		);
 		const rows: ReactNode[] = [];
-		for (let index = 0; index < specs.length; index++) {
-			const spec = specs[index];
+		for (let index = 0; index < visible.length; index++) {
+			const spec = visible[index];
 			if (!spec) continue;
 			if (spec.frame && spec.pair) {
 				const framed: SessionRowSpec[] = [];
-				while (specs[index]?.frame === spec.frame) framed.push(specs[index++] as SessionRowSpec);
+				while (visible[index]?.frame === spec.frame) framed.push(visible[index++] as SessionRowSpec);
 				index--;
 				rows.push(
 					<div
@@ -928,6 +1023,23 @@ export function Sidebar() {
 				continue;
 			}
 			rows.push(renderSessionRow(spec));
+		}
+		if (expandable) {
+			rows.push(
+				<button
+					key="__show_toggle__"
+					type="button"
+					data-sidebar-show-more={!expanded ? sectionId : undefined}
+					data-sidebar-show-less={expanded ? sectionId : undefined}
+					onClick={() => setExpandedSections(prev => ({ ...prev, [sectionId]: !expanded }))}
+					className="omp-color-fade flex h-[28px] w-full cursor-pointer items-center rounded-lg px-2 text-left text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]"
+				>
+					<span aria-hidden className="mr-2 w-4 shrink-0" />
+					<span className="min-w-0 flex-1 truncate">
+						{expanded ? t("sidebar.sessions.showLess") : t("sidebar.sessions.showMore", { count: hiddenCount })}
+					</span>
+				</button>,
+			);
 		}
 		return rows;
 	};
@@ -1756,7 +1868,7 @@ export function Sidebar() {
 								{!groupCollapsed && (
 									<div className="omp-sidebar-group" data-session-group={group.cwd} data-state="expanded">
 										<div className="omp-sidebar-group-content space-y-px">
-											{renderSessionRows(group.sessions)}
+											{renderSessionRows(group.cwd, group.sessions)}
 										</div>
 									</div>
 								)}
@@ -1776,7 +1888,7 @@ export function Sidebar() {
 							{!projectlessCollapsed && (
 								<div className="omp-sidebar-group" data-session-group="__projectless__" data-state="expanded">
 									<div className="omp-sidebar-group-content space-y-px">
-										{renderSessionRows(projectlessSessions)}
+										{renderSessionRows("__projectless__", projectlessSessions)}
 									</div>
 								</div>
 							)}
@@ -1795,7 +1907,7 @@ export function Sidebar() {
 							{!archivedCollapsed && (
 								<div className="omp-sidebar-group" data-session-group="__archived__" data-state="expanded">
 									<div className="omp-sidebar-group-content space-y-px">
-										{renderSessionRows(archivedSessions)}
+										{renderSessionRows("__archived__", archivedSessions)}
 									</div>
 								</div>
 							)}

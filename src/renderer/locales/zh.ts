@@ -1032,6 +1032,8 @@ export const zh: Record<string, string> = {
 	"sidebar.subsessions.collapse": "收起由此会话派生的会话",
 	"sidebar.subsessions.count": "由此会话派生的 {count} 个会话",
 	"sidebar.subsessions.countWithAgents": "由此会话派生的 {count} 个代理和会话",
+	"sidebar.sessions.showMore": "显示另外 {count} 条",
+	"sidebar.sessions.showLess": "收起",
 	"sidebar.archived": "已归档",
 	"sidebar.archiveFailed": "未能保存归档列表。",
 	"sidebar.menu.archive": "归档",

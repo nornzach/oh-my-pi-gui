@@ -1053,6 +1053,8 @@ export const ru: Record<string, string> = {
 	"sidebar.subsessions.collapse": "Скрыть сессии, начатые отсюда",
 	"sidebar.subsessions.count": "Сессий, начатых отсюда: {count}",
 	"sidebar.subsessions.countWithAgents": "Агентов и сессий, начатых отсюда: {count}",
+	"sidebar.sessions.showMore": "Показать ещё {count}",
+	"sidebar.sessions.showLess": "Свернуть",
 	"sidebar.archived": "Архив",
 	"sidebar.archiveFailed": "Не удалось сохранить список архива.",
 	"sidebar.menu.archive": "Архивировать",

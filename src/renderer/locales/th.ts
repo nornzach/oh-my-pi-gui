@@ -1034,6 +1034,8 @@ export const th: Record<string, string> = {
 	"sidebar.subsessions.collapse": "ซ่อนเซสชันที่เริ่มจากเซสชันนี้",
 	"sidebar.subsessions.count": "เริ่มจากเซสชันนี้ {count} เซสชัน",
 	"sidebar.subsessions.countWithAgents": "Agent และเซสชัน {count} รายการที่เริ่มจากเซสชันนี้",
+	"sidebar.sessions.showMore": "แสดงอีก {count} รายการ",
+	"sidebar.sessions.showLess": "แสดงน้อยลง",
 	"sidebar.archived": "จัดเก็บแล้ว",
 	"sidebar.archiveFailed": "บันทึกรายการที่จัดเก็บไม่สำเร็จ",
 	"sidebar.menu.archive": "จัดเก็บ",
