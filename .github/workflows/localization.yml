@@ -22,5 +22,6 @@ jobs:
           bun-version: "1.3.14"
       - run: bun install --frozen-lockfile
       - run: bun run check:types
-      - run: bunx vitest run --maxWorkers=2
+      - run: bunx vitest run --exclude 'src/main/bot-host/**' --maxWorkers=2
+      - run: bun test src/main/bot-host
       - run: bun run build
