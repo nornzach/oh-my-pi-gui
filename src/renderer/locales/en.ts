@@ -1064,6 +1064,8 @@ export const en: Record<string, string> = {
 	"sidebar.subsessions.collapse": "Hide sessions started from this one",
 	"sidebar.subsessions.count": "{count} session{plural} started from this one",
 	"sidebar.subsessions.countWithAgents": "{count} agents and sessions started from this one",
+	"sidebar.sessions.showMore": "Show {count} more",
+	"sidebar.sessions.showLess": "Show less",
 	"sidebar.archived": "Archived",
 	"sidebar.archiveFailed": "Could not save the archive list.",
 	"sidebar.menu.archive": "Archive",

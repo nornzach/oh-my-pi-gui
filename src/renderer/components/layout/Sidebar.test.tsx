@@ -1516,3 +1516,74 @@ describe("Sidebar session hierarchy", () => {
 		expect(document.querySelector('[data-fork-trigger="fork"]')).not.toBeNull();
 	});
 });
+
+describe("Sidebar per-section session folding", () => {
+	function makeAlphaSessions(count: number): SessionInfo[] {
+		return Array.from({ length: count }, (_, index) =>
+			session(`/work/alpha/s-${index + 1}.jsonl`, "/work/alpha", {
+				id: `id-${index + 1}`,
+				title: `Session ${index + 1}`,
+				modified: new Date(Date.UTC(2026, 0, 1, 12, count - index)).toISOString(),
+			}),
+		);
+	}
+
+	it("renders all 6 sessions without a show-more button when at the limit", async () => {
+		installMockOmp(makeAlphaSessions(6));
+		seedStores();
+		await mount(<Sidebar />);
+
+		const group = document.querySelector('[data-session-group="/work/alpha"]');
+		expect(group?.querySelectorAll(".omp-sidebar-session-row").length).toBe(6);
+		expect(group?.querySelector("[data-sidebar-show-more]")).toBeNull();
+		expect(group?.querySelector("[data-sidebar-show-less]")).toBeNull();
+	});
+
+	it("folds sessions past 6 behind Show {count} more and toggles expand/collapse", async () => {
+		installMockOmp(makeAlphaSessions(9));
+		seedStores();
+		await mount(<Sidebar />);
+
+		const groupSelector = '[data-session-group="/work/alpha"]';
+		expect(document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`).length).toBe(6);
+		const showMore = document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`);
+		expect(showMore?.textContent?.trim()).toBe("Show 3 more");
+
+		await fire(showMore as unknown as Element, "onClick");
+		expect(document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`).length).toBe(9);
+		expect(document.querySelector(`${groupSelector} [data-sidebar-show-more]`)).toBeNull();
+
+		const showLess = document.querySelector(`${groupSelector} [data-sidebar-show-less="/work/alpha"]`);
+		expect(showLess?.textContent?.trim()).toBe("Show less");
+
+		await fire(showLess as unknown as Element, "onClick");
+		expect(document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`).length).toBe(6);
+		expect(
+			document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`)?.textContent?.trim(),
+		).toBe("Show 3 more");
+	});
+
+	it("keeps an active overflow session visible while folding the remaining overflow sessions", async () => {
+		installMockOmp(makeAlphaSessions(9));
+		seedStores();
+		useSessionStore.setState({ sessionId: "id-9" });
+		await mount(<Sidebar />);
+
+		const groupSelector = '[data-session-group="/work/alpha"]';
+		const titles = [...document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row .omp-sidebar-title`)].map(
+			element => element.textContent,
+		);
+		expect(titles).toEqual([
+			"Session 1",
+			"Session 2",
+			"Session 3",
+			"Session 4",
+			"Session 5",
+			"Session 6",
+			"Session 9",
+		]);
+		expect(
+			document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`)?.textContent?.trim(),
+		).toBe("Show 2 more");
+	});
+});

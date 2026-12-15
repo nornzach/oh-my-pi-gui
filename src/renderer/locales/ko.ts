@@ -1048,6 +1048,8 @@ export const ko: Locale = {
 	"sidebar.subsessions.collapse": "이 세션에서 시작된 세션 숨기기",
 	"sidebar.subsessions.count": "이 세션에서 시작된 세션 {count}개",
 	"sidebar.subsessions.countWithAgents": "이 세션에서 시작된 에이전트 및 세션 {count}개",
+	"sidebar.sessions.showMore": "{count}개 더 보기",
+	"sidebar.sessions.showLess": "간략히 보기",
 	"sidebar.archived": "보관됨",
 	"sidebar.archiveFailed": "보관 목록을 저장할 수 없습니다.",
 	"sidebar.menu.archive": "보관",
