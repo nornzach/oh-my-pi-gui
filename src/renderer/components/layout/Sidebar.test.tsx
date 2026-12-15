@@ -1586,4 +1586,51 @@ describe("Sidebar per-section session folding", () => {
 			document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`)?.textContent?.trim(),
 		).toBe("Show 2 more");
 	});
+
+	it("keeps bulk-selected overflow sessions visible when collapsing and sets aria-expanded", async () => {
+		installMockOmp(makeAlphaSessions(9));
+		seedStores();
+		await mount(<Sidebar />);
+
+		const groupSelector = '[data-session-group="/work/alpha"]';
+		const showMore = document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`);
+		expect(showMore?.getAttribute("aria-expanded")).toBe("false");
+
+		await fire(showMore as unknown as Element, "onClick");
+		const showLess = document.querySelector(`${groupSelector} [data-sidebar-show-less="/work/alpha"]`);
+		expect(showLess?.getAttribute("aria-expanded")).toBe("true");
+
+		// Select Session 8 in bulk-selection mode, then collapse the section.
+		const rows = [...document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`)];
+		await fire(rows[7] as unknown as Element, "onClick", { metaKey: true });
+		await fire(showLess as unknown as Element, "onClick");
+
+		const titles = [...document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row .omp-sidebar-title`)].map(
+			element => element.textContent,
+		);
+		expect(titles).toEqual([
+			"Session 1",
+			"Session 2",
+			"Session 3",
+			"Session 4",
+			"Session 5",
+			"Session 6",
+			"Session 8",
+		]);
+		expect(
+			document.querySelector(`${groupSelector} [data-sidebar-show-more="/work/alpha"]`)?.textContent?.trim(),
+		).toBe("Show 2 more");
+	});
+
+	it("omits Show less when the only overflow session is already pinned visible", async () => {
+		installMockOmp(makeAlphaSessions(7));
+		seedStores();
+		useSessionStore.setState({ sessionId: "id-7" });
+		await mount(<Sidebar />);
+
+		const groupSelector = '[data-session-group="/work/alpha"]';
+		expect(document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`).length).toBe(7);
+		expect(document.querySelector(`${groupSelector} [data-sidebar-show-more]`)).toBeNull();
+		expect(document.querySelector(`${groupSelector} [data-sidebar-show-less]`)).toBeNull();
+	});
 });

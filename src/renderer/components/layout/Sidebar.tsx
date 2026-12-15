@@ -9,6 +9,7 @@ import {
 	CheckCheck,
 	ChevronDown,
 	ChevronRight,
+	ChevronUp,
 	ClockArrowDown,
 	Coins,
 	Columns2,
@@ -190,14 +191,14 @@ interface SectionSlice {
 
 /**
  * Fold long sections past {@link GROUP_SESSION_LIMIT} top-level sessions while keeping
- * split-pair frames, expanded child trees, and the active session unit intact.
+ * split-pair frames, expanded child trees, and any pinned (active/selected/editing) unit intact.
  */
 function sliceSectionSpecs(
 	specs: readonly SessionRowSpec[],
-	activeSessionId: string | null,
+	keepVisible: (spec: SessionRowSpec) => boolean,
 	isExpanded: boolean,
 ): SectionSlice {
-	const units: { specs: SessionRowSpec[]; rootCount: number; isActive: boolean }[] = [];
+	const units: { specs: SessionRowSpec[]; rootCount: number; pinned: boolean }[] = [];
 	let index = 0;
 	while (index < specs.length) {
 		const current = specs[index];
@@ -218,26 +219,23 @@ function sliceSectionSpecs(
 			}
 		}
 		const rootCount = unitSpecs.filter(spec => spec.depth === 0).length;
-		const isActive = unitSpecs.some(spec => spec.session.id === activeSessionId || spec.holdsActive);
-		units.push({ specs: unitSpecs, rootCount, isActive });
+		const pinned = unitSpecs.some(keepVisible);
+		units.push({ specs: unitSpecs, rootCount, pinned });
 	}
 
 	const totalRoots = units.reduce((sum, unit) => sum + unit.rootCount, 0);
 	if (totalRoots <= GROUP_SESSION_LIMIT) {
 		return { visible: specs, hiddenCount: 0, expandable: false, expanded: false };
 	}
-	if (isExpanded) {
-		return { visible: specs, hiddenCount: 0, expandable: true, expanded: true };
-	}
 
-	const visible: SessionRowSpec[] = [];
+	const collapsedVisible: SessionRowSpec[] = [];
 	let shownRoots = 0;
 	let splitIndex = 0;
 	for (; splitIndex < units.length; splitIndex++) {
 		const unit = units[splitIndex];
 		if (!unit) break;
 		if (splitIndex > 0 && shownRoots + unit.rootCount > GROUP_SESSION_LIMIT) break;
-		visible.push(...unit.specs);
+		collapsedVisible.push(...unit.specs);
 		shownRoots += unit.rootCount;
 	}
 
@@ -245,17 +243,24 @@ function sliceSectionSpecs(
 	for (let rest = splitIndex; rest < units.length; rest++) {
 		const unit = units[rest];
 		if (!unit) continue;
-		if (unit.isActive) {
-			visible.push(...unit.specs);
+		if (unit.pinned) {
+			collapsedVisible.push(...unit.specs);
 		} else {
 			hiddenCount += unit.rootCount;
 		}
 	}
 
+	if (hiddenCount === 0) {
+		return { visible: specs, hiddenCount: 0, expandable: false, expanded: false };
+	}
+	if (isExpanded) {
+		return { visible: specs, hiddenCount: 0, expandable: true, expanded: true };
+	}
+
 	return {
-		visible,
+		visible: collapsedVisible,
 		hiddenCount,
-		expandable: hiddenCount > 0,
+		expandable: true,
 		expanded: false,
 	};
 }
@@ -698,21 +703,28 @@ export function Sidebar() {
 		}
 		return specs;
 	};
+	const keepOverflowRowVisible = (spec: SessionRowSpec) =>
+		spec.session.id === sessionId ||
+		spec.holdsActive ||
+		selection?.has(spec.session.path) === true ||
+		renamingSessionPath === spec.session.path ||
+		(pendingDelete?.kind === "session" && pendingDelete.session.path === spec.session.path);
+
+	const sectionSlices = new Map<string, SectionSlice>();
+	const sliceSection = (sectionId: string, list: readonly SessionInfo[]): SectionSlice => {
+		const cached = sectionSlices.get(sectionId);
+		if (cached) return cached;
+		const slice = sliceSectionSpecs(rowsOf(list), keepOverflowRowVisible, expandedSections[sectionId] === true);
+		sectionSlices.set(sectionId, slice);
+		return slice;
+	};
+
 	// Rows in the order they are drawn: what "select all" and a ⇧-click range cover.
 	// Within a section a pair's rows are drawn together, and a ⇧-click range follows that.
 	const visibleSessions = [
-		...groups.flatMap(group =>
-			isCollapsedGroup(group.cwd)
-				? []
-				: sliceSectionSpecs(rowsOf(group.sessions), sessionId, expandedSections[group.cwd] === true).visible,
-		),
-		...(projectlessCollapsed
-			? []
-			: sliceSectionSpecs(rowsOf(projectlessSessions), sessionId, expandedSections.__projectless__ === true)
-					.visible),
-		...(archivedCollapsed
-			? []
-			: sliceSectionSpecs(rowsOf(archivedSessions), sessionId, expandedSections.__archived__ === true).visible),
+		...groups.flatMap(group => (isCollapsedGroup(group.cwd) ? [] : sliceSection(group.cwd, group.sessions).visible)),
+		...(projectlessCollapsed ? [] : sliceSection("__projectless__", projectlessSessions).visible),
+		...(archivedCollapsed ? [] : sliceSection("__archived__", archivedSessions).visible),
 	].map(spec => spec.session);
 	const selectedSessions = selection ? sessions.filter(session => selection.has(session.path)) : [];
 	const bulkLabel =
@@ -997,11 +1009,7 @@ export function Sidebar() {
 
 	/** One section's rows. Child sessions sit under their parent; a pair's rows share a frame. */
 	const renderSessionRows = (sectionId: string, list: readonly SessionInfo[]) => {
-		const { visible, hiddenCount, expandable, expanded } = sliceSectionSpecs(
-			rowsOf(list),
-			sessionId,
-			expandedSections[sectionId] === true,
-		);
+		const { visible, hiddenCount, expandable, expanded } = sliceSection(sectionId, list);
 		const rows: ReactNode[] = [];
 		for (let index = 0; index < visible.length; index++) {
 			const spec = visible[index];
@@ -1029,12 +1037,15 @@ export function Sidebar() {
 				<button
 					key="__show_toggle__"
 					type="button"
+					aria-expanded={expanded}
 					data-sidebar-show-more={!expanded ? sectionId : undefined}
 					data-sidebar-show-less={expanded ? sectionId : undefined}
 					onClick={() => setExpandedSections(prev => ({ ...prev, [sectionId]: !expanded }))}
-					className="omp-color-fade flex h-[28px] w-full cursor-pointer items-center rounded-lg px-2 text-left text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]"
+					className="omp-color-fade flex h-[28px] w-full cursor-pointer select-none items-center rounded-lg px-2 text-left text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]"
 				>
-					<span aria-hidden className="mr-2 w-4 shrink-0" />
+					<span aria-hidden className="mr-2 flex w-4 shrink-0 items-center justify-center">
+						{expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+					</span>
 					<span className="min-w-0 flex-1 truncate">
 						{expanded ? t("sidebar.sessions.showLess") : t("sidebar.sessions.showMore", { count: hiddenCount })}
 					</span>
