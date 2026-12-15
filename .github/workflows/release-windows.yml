@@ -10,20 +10,48 @@ name: Release Windows builds
 # recorded in that GUI revision's sidecar-source.json.
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to attach artifacts to (e.g. v1.3.0)"
+        required: true
+        type: string
+      gui_ref:
+        description: "GUI checkout ref (default: the tag)"
+        required: false
+        type: string
+      monorepo_sha:
+        description: "Monorepo commit override (default: sidecar-source.json pin)"
+        required: false
+        type: string
+      force_rebuild_natives:
+        description: "Bypass verified native addon cache and rebuild from source"
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag to attach artifacts to (e.g. v1.3.0)"
         required: true
+        type: string
       gui_ref:
         description: "GUI checkout ref (default: the tag; use main to backfill an old tag)"
         required: false
+        type: string
       monorepo_sha:
         description: "Monorepo commit override (default: sidecar-source.json pin)"
         required: false
+        type: string
+      force_rebuild_natives:
+        description: "Bypass verified native addon cache and rebuild from source"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: read
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}
@@ -34,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: .github/actions/release-source
+          sparse-checkout: .github/actions
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
@@ -47,13 +75,63 @@ jobs:
         working-directory: oh-my-pi
         run: bun --cwd=packages/gui run check:protocol
 
+      - name: Record Bazel host toolchain identity
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_rel=$(lsb_release -rs 2>/dev/null || echo ubuntu)
+          printf 'value=ubuntu-%s | %s | bazel-win32-x64\n' "$os_rel" "$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore verified win32-x64 native addon cache
+        id: native-cache
+        uses: ./.github/actions/native-cache-restore
+        with:
+          target: win32-x64
+          addon_filename: pi_natives.win32-x64.node
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          extra: bazel=win32-x64
+          force_rebuild: ${{ inputs.force_rebuild_natives == true && 'true' || 'false' }}
+          gh_token: ${{ github.token }}
+
       - name: Cross-build canonical win32-x64 native addon via Bazel
+        if: steps.native-cache.outputs.hit != 'true'
         working-directory: oh-my-pi
         shell: bash
         run: |
           set -euo pipefail
           bun scripts/bazel-natives.ts win32-x64 --dest packages/natives/native
-          test -s packages/natives/native/pi_natives.win32-x64.node
+          addon="packages/natives/native/pi_natives.win32-x64.node"
+          test -s "$addon"
+          mkdir -p ../.native-cache
+          cp "$addon" ../.native-cache/pi_natives.win32-x64.node
+          bun packages/gui/scripts/native-cache.ts write-provenance \
+            ../.native-cache/pi_natives.win32-x64.node \
+            ../.native-cache/provenance.json \
+            win32-x64 \
+            "${{ steps.native-cache.outputs.input_key }}" \
+            "${{ steps.native-cache.outputs.core_sha }}" \
+            "${{ steps.toolchain.outputs.value }}" \
+            pi_natives.win32-x64.node
+
+      - name: Save win32-x64 native addon to GitHub Actions cache
+        if: steps.native-cache.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .native-cache
+          key: ${{ steps.native-cache.outputs.artifact_name }}-${{ steps.native-cache.outputs.input_key }}
+
+      - name: Save win32-x64 native addon as cross-tag reusable artifact
+        if: steps.native-cache.outputs.hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.native-cache.outputs.artifact_name }}
+          path: .native-cache
+          compression-level: 0
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
@@ -68,7 +146,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: .github/actions/release-source
+          sparse-checkout: .github/actions
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
@@ -184,6 +262,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
-          files=(omp-*-setup.exe omp-*-setup.exe.blockmap omp-*-portable.exe latest.yml)
-          printf 'uploading: %s\n' "${files[@]}"
-          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          payloads=(omp-*-setup.exe omp-*-setup.exe.blockmap omp-*-portable.exe)
+          printf 'uploading payloads: %s\n' "${payloads[@]}"
+          gh release upload "$RELEASE_TAG" "${payloads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" latest.yml --repo "$GITHUB_REPOSITORY" --clobber

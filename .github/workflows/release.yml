@@ -1,0 +1,259 @@
+name: Release desktop builds
+
+# Push a version tag (`vX.Y.Z` or `vX.Y.Z-rc.1`) to run the complete desktop
+# release hands-free on GitHub Actions:
+#   1. Validate tag ↔ package.json ↔ sidecar-source.json (and verify Core SHA on GitHub).
+#   2. Create a private Draft Release with notes extracted from CHANGELOG.md.
+#   3. Build, smoke-test, and upload macOS (arm64 + x64), Windows (x64), and
+#      Linux (x64) in parallel, reusing SHA-256 verified native addon caches
+#      when Core native inputs and toolchains are unchanged.
+#   4. Verify all 17 expected assets and all 3 updater feeds (`latest-mac.yml`,
+#      `latest.yml`, `latest-linux.yml`).
+#   5. Publish the verified draft as `latest` (or prerelease for `-` tags).
+#      If any platform or verification gate fails, the draft stays private and
+#      the previous `latest` release remains untouched.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v1.5.1)"
+        required: true
+        type: string
+      auto_publish:
+        description: "Publish draft as latest once all 17 assets pass verification"
+        required: false
+        type: boolean
+        default: true
+      force_rebuild_natives:
+        description: "Bypass verified native addon cache and rebuild from source"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      core_repo: ${{ steps.verify.outputs.core_repo }}
+      core_sha: ${{ steps.verify.outputs.core_sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      auto_publish: ${{ steps.meta.outputs.auto_publish }}
+    steps:
+      - name: Resolve release parameters
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_AUTO_PUBLISH: ${{ inputs.auto_publish }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $tag (expected vX.Y.Z)"
+            exit 1
+          fi
+          version="${tag#v}"
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+          auto_publish="true"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_AUTO_PUBLISH" == "false" ]]; then
+            auto_publish="false"
+          fi
+          printf 'tag=%s\nversion=%s\nis_prerelease=%s\nauto_publish=%s\n' \
+            "$tag" "$version" "$is_prerelease" "$auto_publish" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          path: tooling
+          sparse-checkout: scripts/extract-release-notes.ts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          path: tag-source
+          sparse-checkout: |
+            package.json
+            sidecar-source.json
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Verify version, Core pin, and create draft release
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          EXPECTED_CORE_REPO: ${{ vars.OMP_CORE_REPO || 'nornzach/oh-my-pi' }}
+        run: |
+          set -euo pipefail
+          pkg_version=$(jq -er '.version' tag-source/package.json | tr -d '\r')
+          if [[ "$pkg_version" != "$VERSION" ]]; then
+            echo "::error::Tag $TAG does not match package.json version $pkg_version"
+            exit 1
+          fi
+
+          core_repo=$(jq -er '.repo' tag-source/sidecar-source.json | tr -d '\r')
+          core_sha=$(jq -er '.commit' tag-source/sidecar-source.json | tr -d '\r')
+          if [[ "$core_repo" != "$EXPECTED_CORE_REPO" ]]; then
+            echo "::error::Unexpected sidecar-source.json repo: $core_repo (expected $EXPECTED_CORE_REPO)"
+            exit 1
+          fi
+          if [[ ! "$core_sha" =~ ^[a-fA-F0-9]{40}$ ]]; then
+            echo "::error::Expected full 40-char Core SHA in sidecar-source.json, got: $core_sha"
+            exit 1
+          fi
+          resolved_sha=$(gh api "repos/${core_repo}/commits/${core_sha}" --jq '.sha')
+          if [[ "$resolved_sha" != "$core_sha" ]]; then
+            echo "::error::Core commit $core_sha could not be resolved on ${core_repo}"
+            exit 1
+          fi
+          printf 'core_repo=%s\ncore_sha=%s\n' "$core_repo" "$core_sha" >> "$GITHUB_OUTPUT"
+
+          bun tooling/scripts/extract-release-notes.ts "$VERSION" tag-source/CHANGELOG.md tag-source/sidecar-source.json release-notes.md "$GITHUB_REPOSITORY"
+
+          if existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft 2>/dev/null); then
+            is_draft=$(printf '%s' "$existing" | jq -r '.isDraft')
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release $TAG is already published. Use individual release-*.yml workflows for an explicit backfill."
+              exit 1
+            fi
+            echo "Reusing existing draft release $TAG"
+          else
+            extra_args=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --verify-tag \
+              --draft \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes-file release-notes.md \
+              "${extra_args[@]}"
+          fi
+
+  macos:
+    needs: prepare
+    uses: ./.github/workflows/release-macos.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      gui_ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      force_rebuild_natives: ${{ inputs.force_rebuild_natives == true }}
+
+  windows:
+    needs: prepare
+    uses: ./.github/workflows/release-windows.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      gui_ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      force_rebuild_natives: ${{ inputs.force_rebuild_natives == true }}
+
+  linux:
+    needs: prepare
+    uses: ./.github/workflows/release-linux.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      gui_ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      force_rebuild_natives: ${{ inputs.force_rebuild_natives == true }}
+
+  publish:
+    needs: [prepare, macos, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/verify-release-draft.ts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Verify all 17 draft release assets and 3 updater feeds
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p feeds
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets' > assets.json
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'latest*.yml' --dir feeds --clobber
+          bun scripts/verify-release-draft.ts "$VERSION" assets.json feeds
+
+      - name: Publish verified release and check public updater feeds
+        if: needs.prepare.outputs.auto_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
+            latest_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')
+            if [[ "$latest_tag" != "$TAG" ]]; then
+              echo "::error::Expected /releases/latest to be $TAG, got $latest_tag"
+              exit 1
+            fi
+          fi
+          for feed in latest-mac.yml latest.yml latest-linux.yml; do
+            code=$(curl -sIL --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${feed}")
+            echo "${feed} -> HTTP ${code}"
+            if [[ "$code" != "200" ]]; then
+              echo "::error::Public updater feed ${feed} returned HTTP ${code}"
+              exit 1
+            fi
+          done
+
+      - name: Write release summary
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CORE_REPO: ${{ needs.prepare.outputs.core_repo }}
+          CORE_SHA: ${{ needs.prepare.outputs.core_sha }}
+          AUTO_PUBLISH: ${{ needs.prepare.outputs.auto_publish }}
+        run: |
+          {
+            echo "## Desktop Release \`${TAG}\`"
+            echo ""
+            echo "- **Status:** $([[ "$AUTO_PUBLISH" == "true" ]] && echo "Published" || echo "Verified Draft")"
+            echo "- **Core pin:** \`${CORE_REPO}@${CORE_SHA}\`"
+            echo "- **Release URL:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- **Verified assets:** $(jq 'length' assets.json) files (macOS arm64/x64, Windows x64, Linux x64 + 3 updater feeds)"
+          } >> "$GITHUB_STEP_SUMMARY"

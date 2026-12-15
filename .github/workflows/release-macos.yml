@@ -1,23 +1,51 @@
 name: Release macOS builds
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to attach artifacts to
+        required: true
+        type: string
+      gui_ref:
+        description: "GUI checkout ref (default: the tag)"
+        required: false
+        type: string
+      monorepo_sha:
+        description: Full Core SHA override for an authorized backfill
+        required: false
+        type: string
+      force_rebuild_natives:
+        description: Bypass verified native addon cache and rebuild from source
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag to attach artifacts to
         required: true
+        type: string
       gui_ref:
         description: GUI checkout override for an authorized backfill
         required: false
+        type: string
       monorepo_sha:
         description: Full Core SHA override for an authorized backfill
         required: false
+        type: string
+      force_rebuild_natives:
+        description: Bypass verified native addon cache and rebuild from source
+        required: false
+        type: boolean
+        default: false
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -39,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: .github/actions/release-source
+          sparse-checkout: .github/actions
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
@@ -50,15 +78,74 @@ jobs:
       - name: Verify RPC protocol before native build
         working-directory: oh-my-pi
         run: bun --cwd=packages/gui run check:protocol
-      - name: Build native addons and the matching sidecar
+
+      - name: Record macOS native toolchain identity
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          rustc_ver=$(rustc --version 2>/dev/null || echo none)
+          macos_ver=$(sw_vers -productVersion 2>/dev/null || echo unknown)
+          sdk_ver=$(xcrun --show-sdk-version 2>/dev/null || echo unknown)
+          printf 'value=%s | macos=%s | sdk=%s | machine=%s | profile=ci\n' \
+            "$rustc_ver" "$macos_ver" "$sdk_ver" "$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore verified native addon cache
+        id: native-cache
+        uses: ./.github/actions/native-cache-restore
+        with:
+          target: darwin-${{ matrix.arch }}
+          addon_filename: pi_natives.darwin-${{ matrix.arch }}.node
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          extra: profile=ci
+          force_rebuild: ${{ inputs.force_rebuild_natives == true && 'true' || 'false' }}
+          gh_token: ${{ github.token }}
+
+      - name: Build native addons from pinned Core source
+        if: steps.native-cache.outputs.hit != 'true'
         working-directory: oh-my-pi
         env:
           OMP_NATIVE_CARGO_PROFILE: ci
         run: |
-          test "$(uname -m)" = '${{ matrix.machine }}'
+          set -euo pipefail
           bun --cwd=packages/natives run build
-          cd packages/gui
-          bun scripts/build-bundled-omp.ts --out "$PWD/resources/${{ matrix.sidecar }}"
+          addon="packages/natives/native/pi_natives.darwin-${{ matrix.arch }}.node"
+          test -s "$addon"
+          mkdir -p ../.native-cache
+          cp "$addon" "../.native-cache/pi_natives.darwin-${{ matrix.arch }}.node"
+          bun packages/gui/scripts/native-cache.ts write-provenance \
+            "../.native-cache/pi_natives.darwin-${{ matrix.arch }}.node" \
+            "../.native-cache/provenance.json" \
+            "darwin-${{ matrix.arch }}" \
+            "${{ steps.native-cache.outputs.input_key }}" \
+            "${{ steps.native-cache.outputs.core_sha }}" \
+            "${{ steps.toolchain.outputs.value }}" \
+            "pi_natives.darwin-${{ matrix.arch }}.node"
+
+      - name: Save native addon to GitHub Actions cache
+        if: steps.native-cache.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .native-cache
+          key: ${{ steps.native-cache.outputs.artifact_name }}-${{ steps.native-cache.outputs.input_key }}
+
+      - name: Save native addon as cross-tag reusable artifact
+        if: steps.native-cache.outputs.hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.native-cache.outputs.artifact_name }}
+          path: .native-cache
+          compression-level: 0
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Build the matching macOS sidecar
+        working-directory: oh-my-pi/packages/gui
+        run: bun scripts/build-bundled-omp.ts --out "$PWD/resources/${{ matrix.sidecar }}"
+
       - name: Package and verify the installed app
         working-directory: oh-my-pi/packages/gui
         run: |
@@ -123,4 +210,5 @@ jobs:
         run: |
           mkdir assets
           bun scripts/merge-mac-feeds.ts "${RELEASE_TAG#v}" builds/mac-arm64 builds/mac-x64 assets/latest-mac.yml
-          gh release upload "$RELEASE_TAG" builds/mac-*/*.dmg builds/mac-*/*.zip builds/mac-*/*.blockmap assets/latest-mac.yml --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" builds/mac-*/*.dmg builds/mac-*/*.zip builds/mac-*/*.blockmap --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" assets/latest-mac.yml --repo "$GITHUB_REPOSITORY" --clobber

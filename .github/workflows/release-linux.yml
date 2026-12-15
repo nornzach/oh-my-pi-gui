@@ -7,20 +7,48 @@ name: Release Linux builds
 # in that GUI revision's sidecar-source.json.
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to attach artifacts to (e.g. v1.3.0)"
+        required: true
+        type: string
+      gui_ref:
+        description: "GUI checkout ref (default: the tag)"
+        required: false
+        type: string
+      monorepo_sha:
+        description: "Monorepo commit override (default: sidecar-source.json pin)"
+        required: false
+        type: string
+      force_rebuild_natives:
+        description: "Bypass verified native addon cache and rebuild from source"
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag to attach artifacts to (e.g. v1.3.0)"
         required: true
+        type: string
       gui_ref:
         description: "GUI checkout ref (default: the tag; use main to backfill an old tag)"
         required: false
+        type: string
       monorepo_sha:
         description: "Monorepo commit override (default: sidecar-source.json pin)"
         required: false
+        type: string
+      force_rebuild_natives:
+        description: "Bypass verified native addon cache and rebuild from source"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: read
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}
@@ -31,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: .github/actions/release-source
+          sparse-checkout: .github/actions
           persist-credentials: false
       - uses: ./.github/actions/release-source
         with:
@@ -44,12 +72,50 @@ jobs:
         working-directory: oh-my-pi
         run: bun --cwd=packages/gui run check:protocol
 
+      - name: Record Bazel host toolchain identity
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_rel=$(lsb_release -rs 2>/dev/null || echo ubuntu)
+          printf 'value=ubuntu-%s | %s | bazel-linux-x64\n' "$os_rel" "$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore verified linux-x64 native addon cache
+        id: native-cache
+        uses: ./.github/actions/native-cache-restore
+        with:
+          target: linux-x64
+          addon_filename: pi_natives.linux-x64.node
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          extra: bazel=linux-x64
+          force_rebuild: ${{ inputs.force_rebuild_natives == true && 'true' || 'false' }}
+          gh_token: ${{ github.token }}
+
       - name: Build native addons from the pinned Core source
+        if: steps.native-cache.outputs.hit != 'true'
         working-directory: oh-my-pi
         shell: bash
         run: |
           set -euo pipefail
           bun scripts/bazel-natives.ts linux-x64 --dest packages/natives/native
+          addon="packages/natives/native/pi_natives.linux-x64.node"
+          test -s "$addon"
+          mkdir -p ../.native-cache
+          cp "$addon" ../.native-cache/pi_natives.linux-x64.node
+          bun packages/gui/scripts/native-cache.ts write-provenance \
+            ../.native-cache/pi_natives.linux-x64.node \
+            ../.native-cache/provenance.json \
+            linux-x64 \
+            "${{ steps.native-cache.outputs.input_key }}" \
+            "${{ steps.native-cache.outputs.core_sha }}" \
+            "${{ steps.toolchain.outputs.value }}" \
+            pi_natives.linux-x64.node
+
+      - name: Verify GLIBC_2.17 symbol-version gate
+        working-directory: oh-my-pi
+        shell: bash
+        run: |
+          set -euo pipefail
           addon="packages/natives/native/pi_natives.linux-x64.node"
           required=$(readelf --version-info "$addon" | awk '/Name: GLIBC_[0-9]/{for (field = 1; field < NF; field++) if ($field == "Name:") print $(field+1)}' | sort -V | tail -1)
           test -n "$required"
@@ -57,6 +123,25 @@ jobs:
             echo "::error::$addon requires $required (maximum GLIBC_2.17)"
             exit 1
           fi
+
+      - name: Save linux-x64 native addon to GitHub Actions cache
+        if: steps.native-cache.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .native-cache
+          key: ${{ steps.native-cache.outputs.artifact_name }}-${{ steps.native-cache.outputs.input_key }}
+
+      - name: Save linux-x64 native addon as cross-tag reusable artifact
+        if: steps.native-cache.outputs.hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.native-cache.outputs.artifact_name }}
+          path: .native-cache
+          compression-level: 0
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Build the bundled Linux sidecar
         working-directory: oh-my-pi
@@ -90,6 +175,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
-          files=(omp-*.AppImage omp-*.AppImage.blockmap omp-*.deb omp_*.deb omp-*.rpm omp_*.rpm latest-linux.yml)
-          printf 'uploading: %s\n' "${files[@]}"
-          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          payloads=(omp-*.AppImage omp-*.AppImage.blockmap omp-*.deb omp_*.deb omp-*.rpm omp_*.rpm)
+          printf 'uploading payloads: %s\n' "${payloads[@]}"
+          gh release upload "$RELEASE_TAG" "${payloads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" latest-linux.yml --repo "$GITHUB_REPOSITORY" --clobber

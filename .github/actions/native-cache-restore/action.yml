@@ -1,0 +1,124 @@
+name: Restore verified native addon cache
+description: Compute strict native build input hash and restore a SHA-256 verified pi_natives addon when inputs match
+inputs:
+  core_dir:
+    description: Path to checked-out Core monorepo
+    default: oh-my-pi
+  gui_dir:
+    description: Path to checked-out GUI directory
+    default: oh-my-pi/packages/gui
+  target:
+    description: Target identifier (e.g. darwin-arm64, darwin-x64, win32-x64, linux-x64)
+    required: true
+  addon_filename:
+    description: Expected native addon filename (e.g. pi_natives.darwin-arm64.node)
+    required: true
+  toolchain:
+    description: Toolchain and host SDK identity string
+    required: true
+  extra:
+    description: Extra build flags/profile identity string
+    default: ""
+  cache_dir:
+    description: Local staging directory for cached addon and provenance.json
+    default: .native-cache
+  force_rebuild:
+    description: Bypass cache and force a clean native build
+    default: "false"
+  gh_token:
+    description: GitHub token with actions:read for cross-tag artifact cache lookup
+    required: true
+outputs:
+  hit:
+    description: "'true' when a verified native addon was staged into packages/natives/native"
+    value: ${{ steps.verify.outputs.hit }}
+  core_sha:
+    description: Resolved Core commit SHA
+    value: ${{ steps.key.outputs.core_sha }}
+  input_key:
+    description: Full SHA-256 native build input key
+    value: ${{ steps.key.outputs.input_key }}
+  artifact_name:
+    description: Artifact name for storing/restoring this native cache entry
+    value: ${{ steps.key.outputs.artifact_name }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        CORE_DIR: ${{ inputs.core_dir }}
+        GUI_DIR: ${{ inputs.gui_dir }}
+        TARGET: ${{ inputs.target }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        EXTRA: ${{ inputs.extra }}
+      run: |
+        set -euo pipefail
+        meta=$(bun "$GUI_DIR/scripts/native-cache.ts" key "$CORE_DIR" "$TARGET" "$TOOLCHAIN" "$EXTRA")
+        core_sha=$(printf '%s' "$meta" | jq -er '.coreSha')
+        input_key=$(printf '%s' "$meta" | jq -er '.inputKey')
+        artifact_name=$(printf '%s' "$meta" | jq -er '.artifactName')
+        printf 'core_sha=%s\ninput_key=%s\nartifact_name=%s\n' "$core_sha" "$input_key" "$artifact_name" >> "$GITHUB_OUTPUT"
+        echo "Native cache key: $artifact_name ($input_key)"
+
+    - id: gha-cache
+      if: inputs.force_rebuild != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.cache_dir }}
+        key: ${{ steps.key.outputs.artifact_name }}-${{ steps.key.outputs.input_key }}
+
+    - name: Fallback to cross-tag verified workflow artifact cache
+      if: inputs.force_rebuild != 'true' && steps.gha-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh_token }}
+        ARTIFACT_NAME: ${{ steps.key.outputs.artifact_name }}
+        CACHE_DIR: ${{ inputs.cache_dir }}
+      run: |
+        set -euo pipefail
+        artifact_id=$(
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=10" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | first | .id // empty' \
+            2>/dev/null || true
+        )
+        if [[ -z "$artifact_id" ]]; then
+          echo "No reusable workflow artifact found for $ARTIFACT_NAME"
+          exit 0
+        fi
+        echo "Downloading reusable native cache artifact $ARTIFACT_NAME (id=$artifact_id)"
+        tmp_zip=$(mktemp)
+        trap 'rm -f "$tmp_zip"' EXIT
+        if gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$tmp_zip"; then
+          rm -rf "$CACHE_DIR"
+          mkdir -p "$CACHE_DIR"
+          unzip -q -o "$tmp_zip" -d "$CACHE_DIR" || rm -rf "$CACHE_DIR"
+        else
+          echo "Artifact download failed; falling back to clean build"
+        fi
+
+    - id: verify
+      shell: bash
+      env:
+        CORE_DIR: ${{ inputs.core_dir }}
+        GUI_DIR: ${{ inputs.gui_dir }}
+        CACHE_DIR: ${{ inputs.cache_dir }}
+        TARGET: ${{ inputs.target }}
+        INPUT_KEY: ${{ steps.key.outputs.input_key }}
+        ADDON_FILENAME: ${{ inputs.addon_filename }}
+        FORCE_REBUILD: ${{ inputs.force_rebuild }}
+      run: |
+        set -euo pipefail
+        if [[ "$FORCE_REBUILD" == "true" ]]; then
+          echo "force_rebuild=true; rebuilding native addon from source"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ -f "$CACHE_DIR/$ADDON_FILENAME" ]] && bun "$GUI_DIR/scripts/native-cache.ts" verify "$CACHE_DIR" "$TARGET" "$INPUT_KEY" "$ADDON_FILENAME"; then
+          mkdir -p "$CORE_DIR/packages/natives/native"
+          cp "$CACHE_DIR/$ADDON_FILENAME" "$CORE_DIR/packages/natives/native/$ADDON_FILENAME"
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf "$CACHE_DIR"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
