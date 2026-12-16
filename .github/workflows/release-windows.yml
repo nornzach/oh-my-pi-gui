@@ -128,6 +128,7 @@ jobs:
         with:
           name: ${{ steps.native-cache.outputs.artifact_name }}
           path: .native-cache
+          include-hidden-files: true
           compression-level: 0
           overwrite: true
           retention-days: 90
