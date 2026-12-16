@@ -1604,6 +1604,8 @@ export interface OmpApi {
 		fresh(): Promise<RpcResponse>;
 		shakeContext(mode: "elide" | "images" | "thinking"): Promise<RpcResponse>;
 		reloadPlugins(): Promise<RpcResponse>;
+		reload(options?: { keep?: boolean; tree?: boolean }): Promise<RpcResponse>;
+		btwSteer(recordId: string): Promise<RpcResponse>;
 		setForceTool(payload: { tool: string } | { clear: true }): Promise<RpcResponse>;
 		getForceTool(): Promise<RpcResponse>;
 		listForeignSessions(source: "claude" | "codex"): Promise<RpcResponse>;

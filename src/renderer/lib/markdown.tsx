@@ -1,4 +1,4 @@
-import { ImageOff } from "lucide-react";
+import { Bot, Check, GitCommitHorizontal, ImageOff, SquareTerminal } from "lucide-react";
 import {
 	type ComponentPropsWithoutRef,
 	createContext,
@@ -24,10 +24,13 @@ import { MermaidBlock } from "../components/chat/MermaidBlock";
 import { WireRefChip } from "../components/chat/WireRefChip";
 import { ZoomableImage } from "../components/common/ImageViewer";
 import { FileLink, PathCode, WebLink } from "../components/common/Links";
+import { useAgentPagesStore } from "../stores/agent-pages";
 import { useRuntimeTabId } from "../stores/session-runtime-context";
+import { useSubagentsStore } from "../stores/subagents";
 import { useUiStore } from "../stores/ui";
 import { saveGuiPreference } from "./display-preferences";
 import { previewFile } from "./file-actions";
+import { copyText } from "./format";
 import { useT } from "./i18n";
 import { type FileTarget, isWebUrl, looksLikeFilePath, parseFileTarget } from "./link-targets";
 import { parseDirectiveSegments, rehypeInlineTags, remarkCodeMeta } from "./markdown-directives";
@@ -271,9 +274,11 @@ function MarkdownFileLink({ target, children }: { target: FileTarget; children: 
 function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 	if (!href || href.startsWith("#")) {
 		return (
-			<a href={href} className={LINK_CLASS}>
-				{children}
-			</a>
+			<InsideLink.Provider value={true}>
+				<a href={href} className={LINK_CLASS}>
+					{children}
+				</a>
+			</InsideLink.Provider>
 		);
 	}
 	const fileTarget = fileTargetFromHref(href);
@@ -402,8 +407,87 @@ const INLINE_CODE_CLASS =
 	"px-1.5 py-[0.08em] rounded-[5px] border border-[color-mix(in_srgb,var(--omp-border)_70%,transparent)] bg-[var(--omp-code-bg)] text-[var(--omp-md-code)] font-mono text-[0.87em]";
 const LINKED_CODE_CLASS =
 	"px-1.5 py-[0.08em] rounded-[5px] border border-[color-mix(in_srgb,var(--omp-md-link)_25%,transparent)] bg-[var(--omp-code-bg)] text-[var(--omp-md-link)] font-mono text-[0.87em] underline decoration-dotted decoration-[var(--omp-md-link-url)] underline-offset-2 hover:decoration-solid";
+const STRUCTURED_CHIP_CLASS =
+	"inline-flex items-center gap-1 px-1.5 py-[0.08em] rounded-[5px] border border-[color-mix(in_srgb,var(--omp-border)_80%,transparent)] bg-[var(--omp-code-bg)] text-[var(--omp-text-secondary)] font-mono text-[0.85em] align-baseline";
 
-/** Inline code; a whole web address or a path that exists on disk becomes a link. */
+const COMMIT_HASH_RE = /^(?:[0-9a-f]{7,12}|[0-9a-f]{40})$/;
+const AGENT_OR_PROC_URI_RE = /^(agent|proc):\/\/([^\s/]+(?:\/[^\s]+)?)$/i;
+
+/** True for standard abbreviated (7-12 char) or full (40 char) lowercase hex git commit SHAs. */
+export function isInlineCommitHash(text: string): boolean {
+	return COMMIT_HASH_RE.test(text) && /[a-f]/.test(text) && /[0-9]/.test(text);
+}
+
+/** Parse `agent://<id>` or `proc://<id>` inline code chips. */
+export function parseProtocolChip(text: string): { scheme: "agent" | "proc"; target: string } | null {
+	const match = AGENT_OR_PROC_URI_RE.exec(text);
+	if (!match) return null;
+	const scheme = match[1]!.toLowerCase() === "agent" ? "agent" : "proc";
+	return { scheme, target: match[2]! };
+}
+
+function AgentProtocolChip({ text, target }: { text: string; target: string }) {
+	const t = useT();
+	const tabId = useRuntimeTabId();
+	const subagentId = target.split(/[/?#]/)[0];
+	const knownSubagent = useSubagentsStore(state => (subagentId ? state.subagents.has(subagentId) : false));
+	const content = (
+		<>
+			<Bot aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={11} />
+			<span>{text}</span>
+		</>
+	);
+	if (knownSubagent && subagentId) {
+		return (
+			<button
+				type="button"
+				data-omp-chip="agent"
+				title={t("chat.custom.tan.openAgents")}
+				onClick={() => {
+					if (tabId) useAgentPagesStore.getState().open(tabId, subagentId);
+					else useUiStore.getState().setPanelTab("agents");
+				}}
+				className={`${STRUCTURED_CHIP_CLASS} cursor-pointer hover:border-[var(--omp-border-accent)] hover:text-[var(--omp-text)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)`}
+			>
+				{content}
+			</button>
+		);
+	}
+	return (
+		<code data-omp-chip="agent" className={STRUCTURED_CHIP_CLASS}>
+			{content}
+		</code>
+	);
+}
+
+function CommitHashChip({ hash }: { hash: string }) {
+	const [copied, setCopied] = useState(false);
+	const handleCopy = () => {
+		void copyText(hash).then(ok => {
+			if (!ok) return;
+			setCopied(true);
+			window.setTimeout(() => setCopied(false), 1500);
+		});
+	};
+	return (
+		<button
+			type="button"
+			data-omp-chip="commit"
+			title={hash}
+			onClick={handleCopy}
+			className={`${STRUCTURED_CHIP_CLASS} cursor-pointer hover:border-[var(--omp-border-accent)] hover:text-[var(--omp-text)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)`}
+		>
+			{copied ? (
+				<Check aria-hidden className="shrink-0 text-[var(--omp-success)]" size={11} />
+			) : (
+				<GitCommitHorizontal aria-hidden className="shrink-0 text-[var(--omp-dim)]" size={11} />
+			)}
+			<span>{hash.length > 12 ? hash.slice(0, 7) : hash}</span>
+		</button>
+	);
+}
+
+/** Inline code; a whole web address, commit hash, protocol URI, or a path that exists on disk becomes a chip/link. */
 function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 	const insideLink = useContext(InsideLink);
 	const text = textOf(children);
@@ -416,6 +500,21 @@ function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 				</code>
 			</WebLink>
 		);
+	}
+	const protocolChip = !insideLink ? parseProtocolChip(text) : null;
+	if (protocolChip) {
+		if (protocolChip.scheme === "agent") {
+			return <AgentProtocolChip text={text} target={protocolChip.target} />;
+		}
+		return (
+			<code {...props} data-omp-chip="proc" className={STRUCTURED_CHIP_CLASS}>
+				<SquareTerminal aria-hidden className="shrink-0 text-[var(--omp-dim)]" size={11} />
+				<span>{text}</span>
+			</code>
+		);
+	}
+	if (!insideLink && isInlineCommitHash(text)) {
+		return <CommitHashChip hash={text} />;
 	}
 	if (!insideLink && looksLikeFilePath(text)) {
 		return (

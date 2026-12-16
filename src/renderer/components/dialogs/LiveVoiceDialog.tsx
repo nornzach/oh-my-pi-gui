@@ -6,14 +6,16 @@ import type {
 	RpcLiveStartResult,
 	SettingsSchemaResult,
 } from "../../../shared/rpc-types";
+import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
-import { useT } from "../../lib/i18n";
+import { useLang, useT } from "../../lib/i18n";
 import { INITIAL_LIVE_STATE, type LiveViewState, reduceLiveFrame } from "../../lib/live-state";
 import { acceptsActiveTabEvents } from "../../lib/tab-routing";
-import { useTabCommand } from "../../stores/session-runtime-context";
+import { useRuntimeTabId, useTabCommand } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner } from "../common";
+import { schemaOptionText } from "../settings/schema-localization";
 
 type LiveAction =
 	| { kind: "frame"; frame: RpcLiveFrame }
@@ -28,34 +30,88 @@ function liveReducer(state: LiveViewState, action: LiveAction): LiveViewState {
 
 export function LiveVoiceDialog() {
 	const t = useT();
+	const { lang: language } = useLang();
 	const command = useTabCommand();
+	const tabId = useRuntimeTabId();
 	const generation = useRef(0);
 	const transcriptEnd = useRef<HTMLDivElement>(null);
 	const open = useUiStore(state => state.liveOpen);
 	const closeStore = useUiStore(state => state.closeLive);
 	const [state, dispatch] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 	const [busy, setBusy] = useState(false);
+	const [loadingAudio, setLoadingAudio] = useState(false);
 	const [voice, setVoice] = useState("");
 	const [voices, setVoices] = useState<Array<{ value: string; label: string }>>([]);
+	const [inputDevice, setInputDevice] = useState("");
+	const [inputDevices, setInputDevices] = useState<Array<{ value: string; label: string }>>([]);
+	const [outputDevice, setOutputDevice] = useState("");
+	const [outputDevices, setOutputDevices] = useState<Array<{ value: string; label: string }>>([]);
+	const [echoCancellation, setEchoCancellation] = useState(true);
+	const [noiseSuppression, setNoiseSuppression] = useState(true);
+	const [autoGain, setAutoGain] = useState(true);
+	const [savingAudio, setSavingAudio] = useState(false);
 	useEffect(() => {
 		if (!open) return;
 		let active = true;
+		setLoadingAudio(true);
 		setVoice("");
 		setVoices([]);
+		setInputDevice("");
+		setInputDevices([]);
+		setOutputDevice("");
+		setOutputDevices([]);
+		setEchoCancellation(true);
+		setNoiseSuppression(true);
+		setAutoGain(true);
 		void command({ type: "get_settings_schema" })
 			.then(result => {
 				if (!active || !result.success) return;
 				const entries = (result.data as SettingsSchemaResult).entries;
-				const setting = entries.find(entry => entry.path === "live.voice");
-				const custom = entries.find(entry => entry.path === "live.endpoint")?.value;
+				const byPath = new Map(entries.map(entry => [entry.path, entry]));
+				const setting = byPath.get("live.voice");
+				const custom = byPath.get("live.endpoint")?.value;
 				setVoices(custom ? [] : (setting?.options ?? []));
 				setVoice(typeof setting?.value === "string" ? setting.value : "");
+				const inputEntry = byPath.get("live.inputDevice");
+				setInputDevices(inputEntry?.options ?? []);
+				setInputDevice(typeof inputEntry?.value === "string" ? inputEntry.value : "");
+				const outputEntry = byPath.get("live.outputDevice");
+				setOutputDevices(outputEntry?.options ?? []);
+				setOutputDevice(typeof outputEntry?.value === "string" ? outputEntry.value : "");
+				const echoEntry = byPath.get("live.echoCancellation");
+				if (typeof echoEntry?.value === "boolean") setEchoCancellation(echoEntry.value);
+				const noiseEntry = byPath.get("live.noiseSuppression");
+				if (typeof noiseEntry?.value === "boolean") setNoiseSuppression(noiseEntry.value);
+				const agcEntry = byPath.get("live.autoGain");
+				if (typeof agcEntry?.value === "boolean") setAutoGain(agcEntry.value);
 			})
-			.catch(() => {});
+			.catch(() => {})
+			.finally(() => {
+				if (active) setLoadingAudio(false);
+			});
 		return () => {
 			active = false;
 		};
 	}, [open, command]);
+
+	const updateAudioSetting = useCallback(
+		async (path: string, value: string | boolean | undefined, revert: () => void) => {
+			setSavingAudio(true);
+			try {
+				const res = await command({ type: "set_setting", path, value });
+				if (!res.success) {
+					revert();
+					toast({ variant: "error", message: res.error });
+				}
+			} catch (cause) {
+				revert();
+				toast({ variant: "error", message: describeError(cause) });
+			} finally {
+				setSavingAudio(false);
+			}
+		},
+		[command],
+	);
 
 	useEffect(() => {
 		if (!open) return;
@@ -63,14 +119,19 @@ export function LiveVoiceDialog() {
 		generation.current++;
 		dispatch({ kind: "reset" });
 		const unsubscribe = window.omp.events.onLiveFrame(frame => {
-			if (!cancelled && acceptsActiveTabEvents()) dispatch({ kind: "frame", frame });
+			if (!cancelled && acceptsActiveTabEvents()) {
+				dispatch({ kind: "frame", frame });
+				if (frame.type === "live_end") {
+					void (tabId ? hydrateTabSession(tabId) : hydrateSession()).catch(() => {});
+				}
+			}
 		});
 		return () => {
 			cancelled = true;
 			generation.current++;
 			unsubscribe();
 		};
-	}, [open]);
+	}, [open, tabId]);
 
 	const lastEntry = state.transcript.at(-1);
 	useEffect(() => {
@@ -120,16 +181,20 @@ export function LiveVoiceDialog() {
 	}, [busy, closeStore, run, state.active]);
 
 	const connecting = busy && state.phase === "connecting";
+	const audioDisabled = busy || savingAudio || loadingAudio;
 	const phaseLabel = !state.active && !busy && !state.error ? t("live.ready") : t(`live.phase.${state.phase}`);
+	const deviceOptionLabel = (option: { value: string; label: string }) =>
+		option.value === "" ? schemaOptionText(language, option.label || "System default") : option.label;
+	const systemDefaultLabel = schemaOptionText(language, "System default");
 	return (
 		<Modal onClose={() => void close()} open={open} size="md" title={t("live.title")}>
 			<div className="space-y-4">
 				<div className="flex items-center justify-center gap-2 py-2 text-omp-md font-medium text-(--omp-text)">
 					{connecting ? <Spinner size="sm" /> : null}
 					<span>{phaseLabel}</span>
-					{state.active && state.voice ? (
+					{state.active ? (
 						<span className="text-omp-xs font-normal text-(--omp-dim)">
-							· {t("live.voice", { voice: state.voice })}
+							· {t("live.voice", { voice: state.voice || t("live.accountVoice") })}
 						</span>
 					) : null}
 				</div>
@@ -137,7 +202,11 @@ export function LiveVoiceDialog() {
 					<Level label={t("live.input")} value={state.inputLevel} />
 					<Level label={t("live.output")} value={state.outputLevel} />
 				</div>
-				<div className="max-h-64 min-h-24 space-y-2 overflow-y-auto rounded-lg border border-(--omp-border-muted) bg-transparent p-3 text-omp-md">
+				<div
+					role="log"
+					aria-live="polite"
+					className="max-h-56 min-h-24 space-y-2 overflow-y-auto rounded-lg border border-(--omp-border-muted) bg-transparent p-3 text-omp-md"
+				>
 					{state.transcript.length > 0 ? (
 						state.transcript.map(entry => (
 							<div key={`${entry.role}:${entry.turn}`}>
@@ -156,44 +225,170 @@ export function LiveVoiceDialog() {
 					)}
 					<div ref={transcriptEnd} />
 				</div>
-				{state.error ? <div className="text-omp-md text-(--omp-error)">{state.error}</div> : null}
-				<div className="flex justify-end gap-2">
-					{!state.active && (
-						<label className="mr-auto flex items-center gap-2">
-							{t("speech.voiceLabel")}
-							{voices.length ? (
-								<select value={voice} onChange={event => setVoice(event.target.value)}>
-									<option value="">{t("common.defaultParenthesized")}</option>
-									{voice && !voices.some(option => option.value === voice) && <option>{voice}</option>}
-									{voices.map(option => (
+				{!state.active && (
+					<div className="space-y-2.5 rounded-lg border border-(--omp-border-muted) bg-transparent p-3 text-omp-xs">
+						<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+							<label className="flex flex-col gap-1 text-(--omp-dim)">
+								<span>{t("speech.voiceLabel")}</span>
+								{voices.length ? (
+									<select
+										className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+										disabled={audioDisabled}
+										value={voice}
+										onChange={event => {
+											const next = event.target.value;
+											const prev = voice;
+											setVoice(next);
+											void updateAudioSetting("live.voice", next, () => setVoice(prev));
+										}}
+									>
+										<option value="">{t("live.accountVoice")}</option>
+										{voice && !voices.some(option => option.value === voice) && <option>{voice}</option>}
+										{voices.map(option => (
+											<option key={option.value} value={option.value}>
+												{schemaOptionText(language, option.label)}
+											</option>
+										))}
+									</select>
+								) : (
+									<input
+										className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+										disabled={audioDisabled}
+										value={voice}
+										onChange={event => setVoice(event.target.value)}
+										onBlur={() => void updateAudioSetting("live.voice", voice.trim(), () => {})}
+										placeholder={t("live.accountVoice")}
+									/>
+								)}
+							</label>
+							<label className="flex flex-col gap-1 text-(--omp-dim)">
+								<span>{t("live.inputDevice")}</span>
+								<select
+									className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+									disabled={audioDisabled}
+									value={inputDevice}
+									onChange={event => {
+										const next = event.target.value;
+										const prev = inputDevice;
+										setInputDevice(next);
+										void updateAudioSetting("live.inputDevice", next || undefined, () =>
+											setInputDevice(prev),
+										);
+									}}
+								>
+									{!inputDevices.some(option => option.value === "") && (
+										<option value="">{systemDefaultLabel}</option>
+									)}
+									{inputDevice && !inputDevices.some(option => option.value === inputDevice) && (
+										<option value={inputDevice}>{inputDevice}</option>
+									)}
+									{inputDevices.map(option => (
 										<option key={option.value} value={option.value}>
-											{option.label}
+											{deviceOptionLabel(option)}
 										</option>
 									))}
 								</select>
-							) : (
+							</label>
+							<label className="flex flex-col gap-1 text-(--omp-dim)">
+								<span>{t("live.outputDevice")}</span>
+								<select
+									className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+									disabled={audioDisabled}
+									value={outputDevice}
+									onChange={event => {
+										const next = event.target.value;
+										const prev = outputDevice;
+										setOutputDevice(next);
+										void updateAudioSetting("live.outputDevice", next || undefined, () =>
+											setOutputDevice(prev),
+										);
+									}}
+								>
+									{!outputDevices.some(option => option.value === "") && (
+										<option value="">{systemDefaultLabel}</option>
+									)}
+									{outputDevice && !outputDevices.some(option => option.value === outputDevice) && (
+										<option value={outputDevice}>{outputDevice}</option>
+									)}
+									{outputDevices.map(option => (
+										<option key={option.value} value={option.value}>
+											{deviceOptionLabel(option)}
+										</option>
+									))}
+								</select>
+							</label>
+						</div>
+						<div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-(--omp-text-secondary)">
+							<label
+								className={`inline-flex items-center gap-1.5 ${audioDisabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}
+							>
 								<input
-									className="w-28"
-									value={voice}
-									onChange={event => setVoice(event.target.value)}
-									placeholder={t("common.defaultParenthesized")}
+									type="checkbox"
+									checked={echoCancellation}
+									disabled={audioDisabled}
+									onChange={event => {
+										const next = event.target.checked;
+										setEchoCancellation(next);
+										void updateAudioSetting("live.echoCancellation", next, () => setEchoCancellation(!next));
+									}}
 								/>
-							)}
-						</label>
-					)}
+								<span>{t("live.echoCancellation")}</span>
+							</label>
+							<label
+								className={`inline-flex items-center gap-1.5 ${audioDisabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}
+							>
+								<input
+									type="checkbox"
+									checked={noiseSuppression}
+									disabled={audioDisabled}
+									onChange={event => {
+										const next = event.target.checked;
+										setNoiseSuppression(next);
+										void updateAudioSetting("live.noiseSuppression", next, () => setNoiseSuppression(!next));
+									}}
+								/>
+								<span>{t("live.noiseSuppression")}</span>
+							</label>
+							<label
+								className={`inline-flex items-center gap-1.5 ${audioDisabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}
+							>
+								<input
+									type="checkbox"
+									checked={autoGain}
+									disabled={audioDisabled}
+									onChange={event => {
+										const next = event.target.checked;
+										setAutoGain(next);
+										void updateAudioSetting("live.autoGain", next, () => setAutoGain(!next));
+									}}
+								/>
+								<span>{t("live.autoGain")}</span>
+							</label>
+						</div>
+					</div>
+				)}
+				{state.error ? <div className="text-omp-md text-(--omp-error)">{state.error}</div> : null}
+				<div className="flex flex-wrap items-center justify-end gap-2">
 					{!state.active && (
-						<Button disabled={busy} loading={busy} onClick={() => void run("live_start", voice ? { voice } : {})}>
+						<Button
+							disabled={busy || savingAudio}
+							loading={busy}
+							onClick={() => void run("live_start", voice ? { voice } : {})}
+							variant="primary"
+						>
 							{t("live.start")}
 						</Button>
 					)}
-					<Button
-						disabled={!state.active || busy}
-						onClick={() => void run("live_mute", { muted: !state.muted })}
-						variant="secondary"
-					>
-						{state.muted ? <Mic size={14} /> : <MicOff size={14} />}
-						{state.muted ? t("live.unmute") : t("live.mute")}
-					</Button>
+					{state.active && (
+						<Button
+							disabled={busy}
+							onClick={() => void run("live_mute", { muted: !state.muted })}
+							variant="secondary"
+						>
+							{state.muted ? <Mic size={14} /> : <MicOff size={14} />}
+							{state.muted ? t("live.unmute") : t("live.mute")}
+						</Button>
+					)}
 					<Button disabled={busy && !state.active} onClick={() => void close()} variant="danger">
 						<PhoneOff size={14} /> {state.active ? t("live.end") : t("common.close")}
 					</Button>
@@ -209,6 +404,11 @@ function Level({ label, value }: { label: string; value: number }) {
 		<div className="grid grid-cols-[5rem_1fr_2.5rem] items-center gap-2 text-omp-xs">
 			<span className="text-(--omp-dim)">{label}</span>
 			<div
+				role="progressbar"
+				aria-label={label}
+				aria-valuemin={0}
+				aria-valuemax={100}
+				aria-valuenow={percent}
 				className="h-2 overflow-hidden rounded-full bg-(--omp-bg-primary)" // surface-ok: level meter track
 			>
 				<div className="h-full bg-(--omp-accent) transition-[width] duration-75" style={{ width: `${percent}%` }} />

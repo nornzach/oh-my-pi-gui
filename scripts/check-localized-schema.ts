@@ -58,7 +58,10 @@ try {
 				missing.add(`${language}:label:${entry.path}`);
 			if (entry.description && !translated?.description) missing.add(`${language}:description:${entry.path}`);
 			if (entry.group && !locale.groups[entry.group]) missing.add(`${language}:group:${entry.group}`);
+			const runtimeDeviceSetting = entry.path === "live.inputDevice" || entry.path === "live.outputDevice";
 			for (const option of entry.options ?? []) {
+				// Non-empty options on live.{input,output}Device are OS hardware device names.
+				if (runtimeDeviceSetting && option.value !== "") continue;
 				for (const text of [option.label, option.description]) {
 					if (text && !locale.options[text]) missing.add(`${language}:option:${text}`);
 				}

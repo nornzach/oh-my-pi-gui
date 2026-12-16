@@ -1509,11 +1509,6 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"当保存的 Codex 重置将在此小时数内过期、且任一聊天窗口（5 小时或每周）有可恢复的有效用量时，自动将其用掉（0 表示禁用过期挽救）。",
 	},
-	"provider.appendOnlyContext": {
-		label: "仅追加上下文",
-		description:
-			"缓存系统提示词 + 工具规格并保持仅追加的消息日志，使提供商前缀缓存（DeepSeek、Xiaomi/SGLang、Anthropic）以最大比率命中。Auto 对已知支持前缀缓存的提供商启用。",
-	},
 	"exa.enabled": { label: "Exa", description: "所有 Exa 搜索工具的总开关" },
 	"exa.enableSearch": { label: "Exa 搜索", description: "启用 Exa 基础搜索、深度搜索、代码搜索和抓取工具" },
 	"exa.searchDelayMs": {
@@ -2503,5 +2498,50 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	modelPreset: {
 		label: "默认模型预设",
 		description: "新建会话自动应用的模型预设名称。",
+	},
+	"composer.bar": {
+		label: "输入框状态栏",
+		description:
+			"原生输入框状态栏（Tern）在模型、推理强度和发送按钮旁显示的项目。文件夹、分支与 PR 位于前面，费用位于最后；其余项目按此顺序从左到右排列，宽度不足时优先隐藏末尾项。",
+	},
+	"images.evictionStep": {
+		label: "图片淘汰步长",
+		description:
+			"当对话中的图片数量（或体积）超过提供商上限时，按上限的该百分比分步淘汰最早的图片。步长越大，一次清理越多但改写缓存提示词的频率越低；设为 0 则仅淘汰超出部分，每新增一张超限图片都会打断提示词缓存。",
+	},
+	"providers.geminiStreamToolArguments": {
+		label: "Gemini 流式输出工具参数",
+		description:
+			"在生成时流式传输 Gemini 3+ 的工具调用参数（Vertex AI、Google AI Ultra）。长调用可实时看到进度，但出现格式错误的概率明显更高。",
+	},
+	"live.inputDevice": {
+		label: "实时语音麦克风",
+		description: "本机实时语音会话使用的麦克风设备 ID；留空表示使用系统默认设备。",
+	},
+	"live.outputDevice": {
+		label: "实时语音扬声器",
+		description: "本机实时语音会话使用的扬声器设备 ID；留空表示使用系统默认设备。",
+	},
+	"live.echoCancellation": {
+		label: "实时语音回声消除",
+		description: "从本机麦克风拾音中消除通话自身声音，不使用耳机也能外放通话。",
+	},
+	"live.noiseSuppression": {
+		label: "实时语音降噪",
+		description: "在实时语音通话中抑制本机麦克风的持续背景噪声。",
+	},
+	"live.autoGain": {
+		label: "实时语音自动增益",
+		description: "在实时语音通话中自动平衡本机麦克风音量。",
+	},
+	"context.applyToolChangesImmediately": {
+		label: "立即应用工具变更",
+		description:
+			"启用、禁用或连接工具及 MCP 服务器时立即向模型生效。每次变更都会改写提示词缓存前缀，导致下一次请求按全额输入计费（打断缓存）。关闭后在缓存未过期时暂存变更并告知模型变化，留待下次刷新、压缩或 /reload 生效；缓存不过期的模型始终立即生效。",
+	},
+	"computer.agentCursor": {
+		label: "桌面代理光标",
+		description:
+			"在代理指向、点击与拖拽的位置显示独立动画光标（不会移动你的系统鼠标，且对截图隐藏）。于下次桌面会话生效。",
 	},
 };

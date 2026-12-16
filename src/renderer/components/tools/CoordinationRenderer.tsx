@@ -1,5 +1,6 @@
 import {
 	Ban,
+	Bot,
 	CheckCircle2,
 	CircleAlert,
 	CircleX,
@@ -14,6 +15,10 @@ import { OutputText } from "../../lib/ansi";
 import { cx, formatDuration, resultDetails, resultText, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_SM } from "../../lib/preview";
+import { useAgentPagesStore } from "../../stores/agent-pages";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { useSubagentsStore } from "../../stores/subagents";
+import { useUiStore } from "../../stores/ui";
 import { useWaitRun } from "../chat/wait-run";
 import type { ToolRendererProps } from "./ToolCard";
 
@@ -21,6 +26,7 @@ type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 interface JobRow {
 	id: string;
+	agentUrlId?: string;
 	type?: string;
 	status: JobStatus;
 	label?: string;
@@ -84,6 +90,7 @@ function asJob(value: unknown): JobRow | undefined {
 		return undefined;
 	return {
 		id: row.id,
+		agentUrlId: asString(row.agentUrlId),
 		type: asString(row.type),
 		status,
 		label: asString(row.label),
@@ -187,12 +194,21 @@ function shortText(value: string | undefined, max = 240): string {
 	return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
-function JobRowView({ job, t }: { job: JobRow; t: (key: string, params?: Record<string, string | number>) => string }) {
-	return (
-		<div className="flex min-w-0 items-center gap-2 py-1 font-mono text-omp-sm">
+function JobRowView({
+	job,
+	t,
+	onOpenAgent,
+}: {
+	job: JobRow;
+	t: (key: string, params?: Record<string, string | number>) => string;
+	onOpenAgent?: (agentId: string) => void;
+}) {
+	const inner = (
+		<>
 			<span className="shrink-0" style={{ color: statusColor(job.status) }}>
 				<StatusIcon status={job.status} />
 			</span>
+			{onOpenAgent && <Bot aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={12} />}
 			<span className="shrink-0 font-semibold text-[var(--omp-text)]">{shortText(job.id, 120)}</span>
 			{job.type && <span className="shrink-0 text-omp-xs text-[var(--omp-dim)]">{shortText(job.type, 80)}</span>}
 			{job.label && (
@@ -213,8 +229,22 @@ function JobRowView({ job, t }: { job: JobRow; t: (key: string, params?: Record<
 					{t("tools.coordination.exit", { code: job.exitCode })}
 				</span>
 			)}
-		</div>
+		</>
 	);
+	if (onOpenAgent) {
+		const targetAgentId = job.agentUrlId ?? job.id;
+		return (
+			<button
+				type="button"
+				title={t("chat.custom.tan.openAgents")}
+				onClick={() => onOpenAgent(targetAgentId)}
+				className="omp-pressable flex w-full min-w-0 cursor-pointer items-center gap-2 rounded px-1 py-1 text-left font-mono text-omp-sm hover:bg-[var(--omp-selected-bg)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)"
+			>
+				{inner}
+			</button>
+		);
+	}
+	return <div className="flex min-w-0 items-center gap-2 py-1 font-mono text-omp-sm">{inner}</div>;
 }
 
 function JobPreview({ job }: { job: JobRow }) {
@@ -236,19 +266,24 @@ function JobPreview({ job }: { job: JobRow }) {
 function AgentRowView({
 	agent,
 	t,
+	onOpenAgent,
 }: {
 	agent: AgentRow;
 	t: (key: string, params?: Record<string, string | number>) => string;
+	onOpenAgent?: (agentId: string) => void;
 }) {
-	return (
-		<div className="flex min-w-0 items-center gap-2 py-1 font-mono text-omp-sm">
+	const inner = (
+		<>
 			<span
 				className="h-1.5 w-1.5 shrink-0 rounded-full"
 				style={{ background: agent.live ? "var(--omp-accent)" : "var(--omp-warning)" }}
 			/>
+			{onOpenAgent && <Bot aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={12} />}
 			<span className="shrink-0 font-semibold text-[var(--omp-text)]">{shortText(agent.id, 120)}</span>
 			{agent.activity && (
-				<span className="min-w-0 flex-1 truncate text-[var(--omp-muted)]">{shortText(agent.activity)}</span>
+				<span className="min-w-0 flex-1 truncate text-[var(--omp-muted)]" title={shortText(agent.activity, 240)}>
+					{shortText(agent.activity)}
+				</span>
 			)}
 			<span
 				className="shrink-0 text-omp-xs"
@@ -261,8 +296,21 @@ function AgentRowView({
 					{formatDuration(agent.ageMs)}
 				</span>
 			)}
-		</div>
+		</>
 	);
+	if (onOpenAgent) {
+		return (
+			<button
+				type="button"
+				title={t("chat.custom.tan.openAgents")}
+				onClick={() => onOpenAgent(agent.id)}
+				className="omp-pressable flex w-full min-w-0 cursor-pointer items-center gap-2 rounded px-1 py-1 text-left font-mono text-omp-sm hover:bg-[var(--omp-selected-bg)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)"
+			>
+				{inner}
+			</button>
+		);
+	}
+	return <div className="flex min-w-0 items-center gap-2 py-1 font-mono text-omp-sm">{inner}</div>;
 }
 
 function DaemonRowView({
@@ -317,9 +365,12 @@ function Section({ children }: { children: ReactNode }) {
 /** Renderer for the upstream `wait` coordination tool. */
 export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
+	const tabId = useRuntimeTabId();
+	const subagents = useSubagentsStore(state => state.subagents);
 	const waitRun = useWaitRun(toolCallId);
 	const effective = isPartial ? partialResult : result;
 	const details = resultDetails(effective);
+	const expired = details?.expired === true;
 	const jobs = asJobs(details?.jobs);
 	const agents = asAgents(details?.agents);
 	const waited = asMessage(details?.waited);
@@ -329,8 +380,38 @@ export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: T
 	const text = shortText(resultText(effective));
 	const running = jobs.filter(job => job.status === "running" || job.status === "queued").length;
 	const failed = jobs.filter(job => job.status === "failed").length;
-	const Icon = waited ? MessageCircle : running > 0 ? Clock3 : failed > 0 ? CircleAlert : CheckCircle2;
+	const Icon = expired
+		? Clock3
+		: waited
+			? MessageCircle
+			: running > 0
+				? Clock3
+				: failed > 0
+					? CircleAlert
+					: CheckCircle2;
 	const reports = waitRun?.reports ?? [];
+	const openSubagent = (agentId: string) => {
+		if (tabId) {
+			useAgentPagesStore.getState().open(tabId, agentId);
+		} else {
+			useUiStore.getState().setPanelTab("agents");
+		}
+	};
+	const isSubagentJob = (job: JobRow): boolean => {
+		const targetId = job.agentUrlId ?? job.id;
+		return job.type === "task" || Boolean(job.agentUrlId) || subagents.has(targetId);
+	};
+
+	if (expired && !isPartial && reports.length === 0 && jobs.length === 0 && agents.length === 0) {
+		return (
+			<div className="flex items-center gap-1.5 font-mono text-omp-xs text-[var(--omp-dim)]">
+				<Clock3 aria-hidden className="shrink-0" size={12} />
+				<span className="line-through">{t("tools.coordination.wait")}</span>
+				<span>·</span>
+				<span>{t("tools.coordination.waitExpired")}</span>
+			</div>
+		);
+	}
 
 	return (
 		<div className="flex flex-col gap-1.5">
@@ -338,7 +419,7 @@ export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: T
 				<Icon aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={12} />
 				<span className="font-semibold text-[var(--omp-text)]">{t("tools.coordination.wait")}</span>
 				{waitRun && waitRun.waits > 1 && (
-					<span className="rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 text-omp-2xs tabular-nums text-[var(--omp-muted)]">
+					<span className="rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 text-omp-xxs tabular-nums text-[var(--omp-muted)]">
 						{t("tools.coordination.waitCount", { count: waitRun.waits })}
 					</span>
 				)}
@@ -405,7 +486,7 @@ export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: T
 				<Section>
 					{jobs.map(job => (
 						<div key={job.id}>
-							<JobRowView job={job} t={t} />
+							<JobRowView job={job} onOpenAgent={isSubagentJob(job) ? openSubagent : undefined} t={t} />
 							<JobPreview job={job} />
 						</div>
 					))}
@@ -414,7 +495,7 @@ export function WaitRenderer({ toolCallId, result, isPartial, partialResult }: T
 			{agents.length > 0 && (
 				<Section>
 					{agents.map(agent => (
-						<AgentRowView agent={agent} key={agent.id} t={t} />
+						<AgentRowView agent={agent} key={agent.id} onOpenAgent={openSubagent} t={t} />
 					))}
 				</Section>
 			)}

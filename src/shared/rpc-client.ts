@@ -38,6 +38,9 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 	export_html: 120_000,
 	handoff: 660_000,
 	reload_plugins: 120_000,
+	reload: 120_000,
+	btw_inject: 60_000,
+	btw_steer: 60_000,
 	plan_approval: 660_000,
 	switch_leaf: 660_000,
 	login: 660_000,
@@ -273,6 +276,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		fresh: () => rpcCommand({ type: "fresh" }),
 		shakeContext: (mode: "elide" | "images" | "thinking") => rpcCommand({ type: "shake_context", mode }),
 		reloadPlugins: () => rpcCommand({ type: "reload_plugins" }),
+		reload: (options?: { keep?: boolean; tree?: boolean }) => rpcCommand({ type: "reload", ...options }),
+		btwSteer: (recordId: string) => rpcCommand({ type: "btw_steer", recordId }),
 		setForceTool: (payload: { tool: string } | { clear: true }) => rpcCommand({ type: "set_force_tool", ...payload }),
 		getForceTool: () => rpcCommand({ type: "get_force_tool" }),
 		listForeignSessions: (source: "claude" | "codex") =>

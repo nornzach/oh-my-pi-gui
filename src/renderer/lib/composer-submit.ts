@@ -11,7 +11,7 @@
 import type { AvailableCommand, ImageContent, RpcResponse } from "../../shared/rpc-types";
 import { hydrateSession } from "../hooks/use-rpc-events";
 import { toast } from "../stores/toast";
-import { buildCurrentCommandMenu, type CommandAffordance } from "./command-registry";
+import { buildCurrentCommandMenu, type CommandAffordance, reloadFromGui } from "./command-registry";
 import { translate } from "./i18n";
 import { parseComposerMode } from "./input-modes";
 import { focusedTabRpc, type TabRpc } from "./tab-rpc";
@@ -57,6 +57,9 @@ const GUI_NATIVE_SLASH_COMMANDS = new Set([
 	"secrets",
 	"auto-compact",
 	"auto-retry",
+	"reload",
+	"refresh",
+	"reload-plugins",
 ]);
 
 export type ComposerSubmit =
@@ -96,8 +99,14 @@ function runGuiAffordance(affordance: CommandAffordance, args?: string): boolean
 			const lowerArgs = args?.trim().toLowerCase();
 			const match = lowerArgs
 				? affordance.items.find(sub => {
-						const tail = sub.label.trim().toLowerCase().split(/\s+/).at(-1);
-						return tail === lowerArgs || sub.label.trim().toLowerCase() === lowerArgs;
+						const nameTail = sub.name.trim().toLowerCase().split(/\s+/).at(-1);
+						const labelTail = sub.label.trim().toLowerCase().split(/\s+/).at(-1);
+						return (
+							nameTail === lowerArgs ||
+							labelTail === lowerArgs ||
+							sub.name.trim().toLowerCase() === lowerArgs ||
+							sub.label.trim().toLowerCase() === lowerArgs
+						);
 					})
 				: affordance.items[0];
 			if (match) {
@@ -152,6 +161,23 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 	if (!item) {
 		toast({ variant: "warning", message: translate("unavailable.tuiOnly") });
 		return false;
+	}
+	if (name === "reload" || name === "refresh" || name === "reload-plugins") {
+		const tokens = args ? args.toLowerCase().split(/\s+/).filter(Boolean) : [];
+		let keep = false;
+		let tree = false;
+		for (const token of tokens) {
+			if (token === "keep") keep = true;
+			else if (token === "tree") tree = true;
+			else if (token !== "now") {
+				toast({ variant: "warning", message: translate("reload.usage") });
+				return false;
+			}
+		}
+		void reloadFromGui(hydrateSession, keep || tree ? { keep, tree } : undefined).catch(cause => {
+			toast({ variant: "error", title: translate("cmd.reload"), message: String(cause) });
+		});
+		return true;
 	}
 	if (name === "precise" && args) {
 		void Promise.resolve(

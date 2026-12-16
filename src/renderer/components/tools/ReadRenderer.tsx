@@ -1,4 +1,5 @@
-import { FileText } from "lucide-react";
+import { Code2, FileText, Image as ImageIcon } from "lucide-react";
+import { useState } from "react";
 import {
 	basename,
 	dirname,
@@ -39,8 +40,27 @@ function stripReadSelector(path: string): string {
 	return index > 1 ? path.slice(0, index) : path;
 }
 
+const MAX_SVG_PREVIEW_CHARS = 256 * 1024;
+const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*<svg(?=[\s>])/i;
+const SVG_END_RE = /<\/svg\s*>/i;
+const SVG_XMLNS_RE = /<svg\b[^>]*\bxmlns\s*=/i;
+
+/** Build a script-safe `<img>` data URL when a full `.svg` text read contains complete `<svg>…</svg>` markup. */
+export function svgPreviewDataUrl(path: string, text: string): string | null {
+	if (!/\.svg$/i.test(path)) return null;
+	if (!text || text.length > MAX_SVG_PREVIEW_CHARS) return null;
+	const trimmed = text.trim();
+	if (!SVG_START_RE.test(trimmed) || !SVG_END_RE.test(trimmed)) return null;
+	const normalized = SVG_XMLNS_RE.test(trimmed)
+		? trimmed
+		: trimmed.replace(/<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+}
+
 export function ReadRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
+	const [showSvgSourceFor, setShowSvgSourceFor] = useState<string | null>(null);
+	const [failedSvgUrl, setFailedSvgUrl] = useState<string | null>(null);
 	const path = typeof args.path === "string" ? args.path : "";
 	if (path.startsWith("mr://"))
 		return (
@@ -72,6 +92,14 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 	const display = details.displayContent;
 	const image = extractImageDataUrl(effective);
 	const rawText = display?.text ?? resultText(effective);
+	const isRangedRead =
+		(display?.startLine !== undefined && display.startLine > 1) ||
+		args.offset !== undefined ||
+		args.limit !== undefined ||
+		stripReadSelector(path) !== path;
+	const svgUrl = !image && !isError && !isPartial && !isRangedRead ? svgPreviewDataUrl(basePath, rawText) : null;
+	const canShowSvgDrawing = Boolean(svgUrl) && failedSvgUrl !== svgUrl;
+	const showSvgSource = Boolean(svgUrl) && showSvgSourceFor === svgUrl;
 	const { head, omitted } = headLines(rawText, READ_PREVIEW_LINES);
 
 	return (
@@ -82,12 +110,29 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 					<span className="text-[var(--omp-text)]">{basename(basePath)}</span>
 					<span className="text-[var(--omp-dim)]"> {dirname(basePath)}</span>
 				</PathLink>
+				{canShowSvgDrawing && svgUrl && (
+					<button
+						type="button"
+						onClick={() => setShowSvgSourceFor(prev => (prev === svgUrl ? null : svgUrl))}
+						className="omp-pressable ml-auto inline-flex shrink-0 items-center gap-1 rounded border border-[var(--omp-border-muted)] px-1.5 py-0.5 font-sans text-omp-xs text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					>
+						{showSvgSource ? <ImageIcon aria-hidden size={11} /> : <Code2 aria-hidden size={11} />}
+						<span>{showSvgSource ? t("tools.read.viewDrawing") : t("tools.read.viewSource")}</span>
+					</button>
+				)}
 			</div>
 			{image ? (
 				<ZoomableImage
 					src={image}
 					alt={path || t("tools.image.alt")}
 					className={`${PREVIEW_HEIGHT_LG} rounded-md border border-[var(--omp-border-muted)] object-contain`}
+				/>
+			) : canShowSvgDrawing && svgUrl && !showSvgSource ? (
+				<ZoomableImage
+					src={svgUrl}
+					alt={basename(basePath) || t("tools.image.alt")}
+					onError={() => setFailedSvgUrl(svgUrl)}
+					className={`${PREVIEW_HEIGHT_LG} rounded-md border border-[var(--omp-border-muted)] bg-white/95 object-contain p-2`} // surface-ok: light canvas so dark-stroke SVGs stay visible on dark themes
 				/>
 			) : isError ? (
 				<div

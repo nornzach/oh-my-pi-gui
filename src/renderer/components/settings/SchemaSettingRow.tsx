@@ -534,9 +534,16 @@ function SchemaSettingRow({
 		// enum / number / string share a label-left, control-right row.
 		let control: React.ReactNode;
 		const options = entry.options ?? [];
-		// A text setting that lists its choices is picked from them too.
-		if (entry.type === "enum" || (entry.type === "string" && options.length > 0)) {
-			const current = typeof value === "string" ? value : undefined;
+		// A text or numeric setting that lists its choices is picked from them too.
+		if (entry.type === "enum" || ((entry.type === "string" || entry.type === "number") && options.length > 0)) {
+			const isNumberChoice = entry.type === "number";
+			const current =
+				typeof value === "string"
+					? value
+					: isNumberChoice && typeof value === "number" && Number.isFinite(value)
+						? String(value)
+						: undefined;
+			const allowsEmptyOption = options.some(option => option.value === "") || entry.default === "";
 			const hasCurrent = current !== undefined && options.some(option => option.value === current);
 			if (options.length === 0) {
 				control = (
@@ -552,15 +559,30 @@ function SchemaSettingRow({
 			} else {
 				control = (
 					<select
+						aria-label={label}
 						className={SELECT_CLASS}
 						disabled={saving}
 						onChange={event => {
-							if (event.target.value !== "") void commit(event.target.value);
+							const next = event.target.value;
+							if (next === "" && !allowsEmptyOption) return;
+							if (next === "" && entry.default === undefined) {
+								void commit(undefined);
+								return;
+							}
+							if (isNumberChoice) {
+								const parsed = Number(next);
+								if (Number.isFinite(parsed)) void commit(parsed);
+								return;
+							}
+							void commit(next);
 						}}
 						value={current ?? ""}
 					>
-						{current === undefined && <option value="">{t("common.unset")}</option>}
-						{!hasCurrent && current !== undefined && <option value={current}>{current}</option>}
+						{!allowsEmptyOption && current === undefined && <option value="">{t("common.unset")}</option>}
+						{allowsEmptyOption && !options.some(option => option.value === "") && (
+							<option value="">{t("settings.defaultOption")}</option>
+						)}
+						{!hasCurrent && current !== undefined && current !== "" && <option value={current}>{current}</option>}
 						{options.map(option => (
 							<option
 								key={option.value}
@@ -680,7 +702,8 @@ function SchemaSettingRow({
 	const displayValue = (current: unknown): string => {
 		if (entry.secret) return "••••••";
 		if (typeof current === "boolean") return t(current ? "settings.effect.on" : "settings.effect.off");
-		const option = entry.options?.find(candidate => candidate.value === current);
+		const optionKey = typeof current === "number" ? String(current) : current;
+		const option = entry.options?.find(candidate => candidate.value === optionKey);
 		if (option) return schemaOptionText(lang, option.label);
 		const text = typeof current === "string" ? current : JSON.stringify(current);
 		return text === undefined || text === ""

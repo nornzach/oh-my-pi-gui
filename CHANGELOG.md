@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
+### Added
+
+- **Core v19.7.0+ Upgrade & Full Upstream Capability Parity**:
+  - Bundled OMP Core 19.7.0+ (`8cca0ef2a1e1beb878109453f5ea996c644d92d0`) with 5-locale (`en`, `zh`, `ru`, `th`, `ko`) UI localization and 4-locale (`zh`, `ru`, `th`, `ko`) Core settings schema coverage across all 710 bundled settings and options.
+  - **`/reload` Command (`keep` & `tree` modes)**: Replaced `/reload-plugins` with `/reload` (`reload now`, `reload keep`, `reload tree`, `/reload keep tree`, and `/refresh` / `/reload-plugins` aliases) with serialized head-fold reporting, agent discovery refresh, subagent reload summaries, and automatic fallback to `reload_plugins` on older sidecars.
+  - **Live Voice (`/live`) Parity**: Added pre-call microphone/speaker selectors, echo cancellation, noise suppression, and auto-gain toggles persisted via `set_setting`, account-default voice support, automatic transcript hydration on call end, and dedicated `live-transcript` and `live-delegation` chat cards.
+  - **Friendly Provider Labels**: Surfaced human-friendly catalog provider names (`Amazon Bedrock`, `SingularityAPI Lanes`, etc.) across `ModelPicker` (group headers + search) and `ProviderConfigDialog` / `ProviderConfigRow`.
+  - **Expired `wait` Folding & Subagent Click-Through**: Folded consecutive expired waits without absorbing subsequent `async-notify` frames, styled expired waits neutrally with strikethrough, and enabled clicking subagent job/agent rows (resolving `agentUrlId`) to jump directly to the subagent view.
+  - **SVG Drawing Previews**: Rendered complete `.svg` reads (≤256 KiB) as safe `<img>` previews over a light canvas with a one-click toggle to raw XML source and automatic source fallback on decode errors.
+  - **Batched File-Changes Summary Card**: Automatically collapsed `bash` / `eval` edits touching 10 or more files into an expandable summary card displaying total files, common directory prefix, and aggregate `+added / -removed` counts.
+  - **`/btw` Steer & Copy Conversation**: Added **Steer with this** (`btw_steer`, synced across dialog and drawer via `BtwStore`, with multi-turn support and deferred-extension/session-switch guards) and **Copy conversation** for multi-turn side questions.
+  - **Ask Form Unchosen Option Notes**: Displayed `unchosen` notes keyed by Core's `name` field with a muted badge and preserved multiline formatting.
+  - **Markdown Commit SHA & Protocol Chips**: Styled standard git commit hashes (click-to-copy full SHA) and `agent://` / `proc://` URIs as inline chips, with clickable `agent://` chips jumping directly to known subagents.
+  - **Extension Select Dialog Icons**: Mapped Core's symbolic `optionDetails.icon` identifiers to Lucide icons in `SelectDialog`.
+- **Auto-Fold Long Session Lists per Section ([#117](https://github.com/nornzach/oh-my-pi-gui/pull/117))**:
+  - Automatically folded long project session lists per sidebar section with a clean expand/collapse toggle while keeping active, selected, or inline-editing overflow sessions visible.
+- **Hands-Free Automated Desktop Release Pipeline**:
+  - Added tag-triggered cross-platform GitHub Actions release orchestration (`.github/workflows/release.yml`) with SHA-256 verified cross-tag native addon caching, automated 17-asset + 3-feed verification, and safe atomic promotion to `latest`.
+
+### Fixed
+
+- **Settings Schema Controls**: Allowed clearing string dropdowns back to `""` / `undefined` (avoiding phantom reset buttons on default audio devices) and enabled preset dropdown selection for numeric choice settings (`images.evictionStep`).
+- **Native Audio Device Enumeration**: Made input and output audio device probing fail independently so a single-direction host error does not blank both device lists.
+
 ## [1.5.0] - 2026-12-14
 
 ### Added

@@ -17,7 +17,7 @@
  */
 
 import { ChevronDown, ChevronRight, CloudDownload, Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { customProviderNeedsApiKey, modelApiSupportsKind } from "../../../shared/custom-provider";
 import type {
 	CustomProviderApi,
@@ -32,6 +32,7 @@ import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useModelStore } from "../../stores/model";
+import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { Button, Input, Modal, Spinner } from "../common";
 import { FieldError, FieldLabel } from "./providers/FormFields";
@@ -917,8 +918,16 @@ function viewFor(editProvider: CustomProviderView | "new" | null): View {
 
 export function ProviderConfigDialog({ open, onClose, editProvider = null }: ProviderConfigDialogProps) {
 	const t = useT();
+	const catalogProviders = useModelStore(state => state.providers);
 	const refreshProviders = useModelStore(state => state.refreshProviders);
 	const activeModel = useModelStore(state => state.model);
+	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const displayNameById = useMemo(
+		() =>
+			new Map(catalogProviders.filter(item => item.name?.trim()).map(item => [item.id, item.name.trim()] as const)),
+		[catalogProviders],
+	);
+	const friendlyProviderLabel = (id: string): string => displayNameById.get(id) ?? id;
 	const [view, setView] = useState<View>(() => viewFor(editProvider));
 	// Decided while rendering, not in an effect: a form mounted on the last request's
 	// view keeps that provider's fields under this one's title, and saves them over it.
@@ -981,8 +990,12 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	};
 
 	useEffect(() => {
-		if (open) void load();
-	}, [open, load]);
+		if (!open) return;
+		void load();
+		if (sidecarReady && useModelStore.getState().providers.length === 0) {
+			void refreshProviders().catch(() => {});
+		}
+	}, [open, load, refreshProviders, sidecarReady]);
 
 	const handleClose = () => {
 		setPendingDelete(null);
@@ -1003,7 +1016,10 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 					message: describeError(cause),
 				});
 			}
-			toast({ variant: "success", message: t("providerCfg.toast.deleted", { id: pendingDelete.id }) });
+			toast({
+				variant: "success",
+				message: t("providerCfg.toast.deleted", { id: friendlyProviderLabel(pendingDelete.id) }),
+			});
 			setPendingDelete(null);
 			// Deleted from its own edit form: the form has nothing left to show.
 			if (view.kind === "form") {
@@ -1025,7 +1041,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	const title =
 		view.kind === "form"
 			? view.editing
-				? t("providerCfg.title.edit", { id: view.editing.id })
+				? t("providerCfg.title.edit", { id: friendlyProviderLabel(view.editing.id) })
 				: t("providerCfg.title.add")
 			: t("providerCfg.title.list");
 
@@ -1166,6 +1182,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 											<ProviderConfigRow
 												key={provider.id}
 												provider={provider}
+												displayName={displayNameById.get(provider.id)}
 												onEdit={p => setView({ kind: "form", editing: p })}
 												onDelete={setPendingDelete}
 												t={t}
@@ -1181,7 +1198,12 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 										</span>
 										<div className="flex flex-col gap-2">
 											{builtin.map(provider => (
-												<ProviderConfigRow key={provider.id} provider={provider} t={t} />
+												<ProviderConfigRow
+													key={provider.id}
+													provider={provider}
+													displayName={displayNameById.get(provider.id)}
+													t={t}
+												/>
 											))}
 										</div>
 										<span className="text-omp-sm text-(--omp-dim)">{t("providerCfg.list.builtinNote")}</span>
@@ -1200,7 +1222,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 				title={t("providerCfg.delete.title")}
 			>
 				<p className="text-omp-lg leading-relaxed text-(--omp-muted)">
-					{t("providerCfg.delete.body", { id: pendingDelete?.id ?? "" })}
+					{t("providerCfg.delete.body", { id: pendingDelete ? friendlyProviderLabel(pendingDelete.id) : "" })}
 				</p>
 				{/* Deleting the provider the session runs on leaves the composer on a
 					model that no longer exists; say so before, not after the next send. */}

@@ -194,6 +194,7 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
 	mcp: Server,
 	marketplace: Store,
 	plugins: Puzzle,
+	reload: RefreshCcw,
 	"reload-plugins": RefreshCcw,
 	memory: Brain,
 	security: Shield,

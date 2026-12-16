@@ -1,6 +1,6 @@
-import { Ban, Check, ChevronRight, Loader2, X } from "lucide-react";
+import { Ban, Check, ChevronRight, Clock3, Loader2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { cx, durationBetween, formatDuration } from "../../lib/format";
+import { cx, durationBetween, formatDuration, resultDetails } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
 import { useToolsStore } from "../../stores/tools";
@@ -66,6 +66,8 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 	const isError = Boolean(entry?.isError);
 	const isPartial = status === "running";
 	const isAborted = status === "aborted";
+	const isWaitExpired =
+		toolName === "wait" && !isPartial && !isError && !isAborted && resultDetails(entry?.result)?.expired === true;
 	const now = useNowTick(isPartial);
 	const earlierMs = waitRun?.earlierMs ?? 0;
 	const duration = (() => {
@@ -93,18 +95,22 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 			? "var(--omp-tool-rail-error)"
 			: status === "aborted"
 				? "var(--omp-warning)"
-				: status === "done"
-					? "var(--omp-tool-rail-done)"
-					: "var(--omp-tool-rail-running)";
+				: isWaitExpired
+					? "var(--omp-border-muted)"
+					: status === "done"
+						? "var(--omp-tool-rail-done)"
+						: "var(--omp-tool-rail-running)";
 
 	const statusBg =
 		status === "error" || isError
 			? "var(--omp-tool-error-bg)"
 			: status === "aborted"
 				? "var(--omp-warning-dim)"
-				: status === "done"
-					? "var(--omp-tool-success-bg)"
-					: "var(--omp-tool-pending-bg)";
+				: isWaitExpired
+					? "transparent"
+					: status === "done"
+						? "var(--omp-tool-success-bg)"
+						: "var(--omp-tool-pending-bg)";
 
 	return (
 		<div
@@ -141,14 +147,26 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 					<Ban size={12} className="omp-tool-status-icon shrink-0 text-[var(--omp-warning)]" />
 				) : isError ? (
 					<X size={12} className="omp-tool-status-icon shrink-0 text-[var(--omp-error)]" />
+				) : isWaitExpired ? (
+					<Clock3 size={12} className="omp-tool-status-icon shrink-0 text-[var(--omp-dim)]" />
 				) : (
 					<Check size={12} className="omp-tool-status-icon shrink-0 text-[var(--omp-success)]" />
 				)}
-				<span className="omp-tool-name shrink-0 font-mono text-omp-md font-semibold tracking-tight text-[var(--omp-text)]">
+				<span
+					className={cx(
+						"omp-tool-name shrink-0 font-mono text-omp-md font-semibold tracking-tight",
+						isWaitExpired ? "line-through text-[var(--omp-dim)]" : "text-[var(--omp-text)]",
+					)}
+				>
 					{toolName || t("tools.generic.unnamed")}
 				</span>
+				{isWaitExpired && (
+					<span className="shrink-0 rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 font-mono text-omp-xxs text-[var(--omp-dim)]">
+						{t("tools.coordination.expired")}
+					</span>
+				)}
 				{waitRun && waitRun.waits > 1 && (
-					<span className="shrink-0 rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 font-mono text-omp-2xs tabular-nums text-[var(--omp-muted)]">
+					<span className="shrink-0 rounded bg-[var(--omp-selected-bg)] px-1.5 py-0.5 font-mono text-omp-xxs tabular-nums text-[var(--omp-muted)]">
 						{t("tools.coordination.waitCount", { count: waitRun.waits })}
 					</span>
 				)}

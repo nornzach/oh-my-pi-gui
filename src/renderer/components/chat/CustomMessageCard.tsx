@@ -23,8 +23,10 @@ import {
 	Loader2,
 	type LucideIcon,
 	MessagesSquare,
+	Mic,
 	SlidersHorizontal,
 	Terminal,
+	Volume2,
 	XCircle,
 	Zap,
 } from "lucide-react";
@@ -74,6 +76,8 @@ const CARD_TYPES: Record<string, true> = {
 	"irc:relay": true,
 	handoff: true,
 	"idle-compaction-marker": true,
+	"live-transcript": true,
+	"live-delegation": true,
 };
 
 /** Whether this customType renders as a dedicated card instead of the generic bubble. */
@@ -109,6 +113,10 @@ export function CustomMessageCard({ message, inProcess = false }: { message: Age
 			return <HandoffCard message={message} />;
 		case "idle-compaction-marker":
 			return <IdleCompactionRow inProcess={inProcess} message={message} />;
+		case "live-transcript":
+			return <LiveTranscriptCard message={message} />;
+		case "live-delegation":
+			return <LiveDelegationCard message={message} />;
 		default:
 			return null;
 	}
@@ -1331,6 +1339,108 @@ function CommandOutputCard({ message }: { message: AgentMessage }) {
 					</div>
 				</div>
 				{renderBody()}
+			</div>
+		</div>
+	);
+}
+
+// ---------------------------------------------------------------------------
+// live-transcript & live-delegation — /live voice turns and delegations
+// ---------------------------------------------------------------------------
+
+function LiveTranscriptCard({ message }: { message: AgentMessage }) {
+	const t = useT();
+	const role = message.details === "user" || message.details === "assistant" ? message.details : "assistant";
+	const text = (typeof message.content === "string" ? message.content : resultText(message.content)).trim();
+	if (!text) return null;
+	const isUser = role === "user";
+	return (
+		<div className="omp-custom-turn ps-(--omp-editorial-inset) pe-(--omp-editorial-edge) py-1.5">
+			<div className={cx("omp-transcript-content flex", isUser ? "justify-end" : "justify-start")}>
+				<div
+					className={cx(
+						"max-w-[82%] rounded-2xl border px-3.5 py-2 text-omp-md leading-relaxed italic",
+						isUser
+							? "border-[var(--omp-user-msg-border)] bg-[var(--omp-user-msg-bg)] text-[var(--omp-text)]"
+							: "border-[var(--omp-border-muted)] bg-[var(--omp-custom-msg-bg)] text-[var(--omp-text-secondary)]",
+					)}
+				>
+					<div
+						className={cx(
+							"mb-0.5 flex items-center gap-1.5 text-omp-xxs font-semibold not-italic",
+							isUser ? "text-[var(--omp-custom-msg-label)]" : "text-[var(--omp-dim)]",
+						)}
+					>
+						{isUser ? <Mic aria-hidden="true" size={11} /> : <Volume2 aria-hidden="true" size={11} />}
+						<span>{isUser ? t("live.transcript.user") : t("live.transcript.assistant")}</span>
+					</div>
+					<div className="break-words whitespace-pre-wrap">{text}</div>
+				</div>
+			</div>
+		</div>
+	);
+}
+
+interface LiveDelegationTurn {
+	role?: string;
+	text?: string;
+}
+
+function LiveDelegationCard({ message }: { message: AgentMessage }) {
+	const t = useT();
+	const [open, setOpen] = useState(false);
+	const details = resultDetails(message);
+	const text = (typeof message.content === "string" ? message.content : resultText(message.content)).trim();
+	const whileBusy = details?.whileBusy === true;
+	const conversation = Array.isArray(details?.conversation)
+		? (details.conversation as LiveDelegationTurn[]).filter(
+				turn => typeof turn?.text === "string" && turn.text.trim().length > 0,
+			)
+		: [];
+	if (!text && conversation.length === 0) return null;
+	return (
+		<div className="omp-custom-turn ps-(--omp-editorial-inset) pe-(--omp-editorial-edge) py-2">
+			<div className="omp-transcript-content rounded-xl border border-[var(--omp-border-muted)] bg-[var(--omp-custom-msg-bg)] px-3.5 py-2.5 text-omp-sm text-[var(--omp-muted)]">
+				<div className="flex flex-wrap items-center gap-2">
+					<Mic aria-hidden="true" className="shrink-0 text-[var(--omp-dim)]" size={12} />
+					<span className="font-semibold text-[var(--omp-text-secondary)]">{t("live.delegation.label")}</span>
+					{whileBusy && <Badge variant="warning">{t("live.delegation.whileBusy")}</Badge>}
+					{conversation.length > 0 && (
+						<button
+							type="button"
+							aria-expanded={open}
+							onClick={() => setOpen(value => !value)}
+							className="omp-pressable ml-auto inline-flex items-center gap-1 text-omp-xs font-medium text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
+						>
+							{open ? (
+								<ChevronDown aria-hidden="true" size={12} />
+							) : (
+								<ChevronRight aria-hidden="true" size={12} />
+							)}
+							<span>
+								{t("live.delegation.turns", {
+									count: conversation.length,
+									plural: conversation.length === 1 ? "" : "s",
+								})}
+							</span>
+						</button>
+					)}
+				</div>
+				{text && <div className="mt-1 break-words whitespace-pre-wrap italic text-[var(--omp-muted)]">{text}</div>}
+				{open && conversation.length > 0 && (
+					<div className="mt-2 space-y-1.5 border-t border-[var(--omp-border-muted)] pt-2 text-omp-xs">
+						{conversation.map((turn, index) => (
+							<div key={`${turn.role ?? "turn"}-${index}`} className="flex gap-2">
+								<span className="shrink-0 font-semibold text-[var(--omp-dim)]">
+									{turn.role === "user" ? t("live.you") : t("live.assistant")}:
+								</span>
+								<span className="min-w-0 break-words whitespace-pre-wrap text-[var(--omp-text-secondary)]">
+									{turn.text}
+								</span>
+							</div>
+						))}
+					</div>
+				)}
 			</div>
 		</div>
 	);

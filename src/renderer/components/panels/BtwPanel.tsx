@@ -5,9 +5,15 @@
  * remains the inline surface for a single question. Both read the same per-tab
  * store, so a question started in either place appears in both.
  */
-import { GitBranch, Plus } from "lucide-react";
+import { CornerDownRight, GitBranch, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { type BtwHistoryTurn, getBtwCopyText, getBtwLatestTurn, getBtwTurns } from "../../../shared/rpc-types";
+import {
+	type BtwHistoryRecord,
+	type BtwHistoryTurn,
+	getBtwCopyText,
+	getBtwLatestTurn,
+	getBtwTurns,
+} from "../../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText, cx, formatClock } from "../../lib/format";
@@ -32,6 +38,13 @@ function statusVariant(status: BtwHistoryTurn["status"]): BadgeVariant {
 	return status === "error" ? "error" : "warning";
 }
 
+function formatBtwConversationText(record: BtwHistoryRecord): string {
+	return getBtwTurns(record)
+		.filter(turn => turn.answer.trim().length > 0)
+		.map(turn => `Q: ${turn.question.trim()}\n\nA: ${turn.answer.trim()}`)
+		.join("\n\n---\n\n");
+}
+
 export function BtwPanel() {
 	const t = useT();
 	const tabId = useRuntimeTabId();
@@ -46,13 +59,24 @@ export function BtwPanel() {
 	const ask = useBtwStore(state => state.ask);
 	const cancel = useBtwStore(state => state.cancel);
 	const branch = useBtwStore(state => state.branch);
+	const steer = useBtwStore(state => state.steer);
+	const steeredKeys = useBtwStore(state => state.steeredKeys);
 	const [draft, setDraft] = useState("");
 	const [askError, setAskError] = useState<string | null>(null);
 	const [branching, setBranching] = useState(false);
+	const [steering, setSteering] = useState(false);
+	const generationRef = useRef(0);
 	const threadRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	/** Follow a streaming answer until the reader scrolls away. */
 	const followRef = useRef(true);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: tab switches invalidate in-flight panel steer updates.
+	useEffect(() => {
+		generationRef.current++;
+		setSteering(false);
+		setBranching(false);
+	}, [tabId]);
 
 	useEffect(() => {
 		void refresh();
@@ -64,6 +88,11 @@ export function BtwPanel() {
 	const runningRecord = records.find(candidate => getBtwLatestTurn(candidate).status === "running");
 	const busy = pending || runningRecord !== undefined;
 	const copyTextValue = record ? getBtwCopyText(record) : undefined;
+	const conversationText = record ? formatBtwConversationText(record) : "";
+	const turnCount = record ? getBtwTurns(record).length : 0;
+	const steerKey = record && latest ? `${record.id}:${latest.createdAt}` : null;
+	const alreadySteered = steerKey !== null && steeredKeys.has(steerKey);
+	const canSteer = record !== null && latest?.status !== "running" && conversationText.length > 0 && !alreadySteered;
 	const branchable = selectedId !== null && branchableId === selectedId && latest?.status === "complete";
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: re-pin the reader as the streaming answer grows while following.
@@ -106,6 +135,36 @@ export function BtwPanel() {
 			return;
 		}
 		toast({ variant: "success", message: t("btw.copied") });
+	};
+
+	const copyConversation = async (): Promise<void> => {
+		if (!conversationText) return;
+		if (!(await copyText(conversationText))) {
+			toast({ variant: "error", message: t("btw.copyFailed") });
+			return;
+		}
+		toast({ variant: "success", message: t("btw.copiedConversation") });
+	};
+
+	const steerIntoChat = async (): Promise<void> => {
+		if (!record || !steerKey || !canSteer || steering) return;
+		const version = generationRef.current;
+		setSteering(true);
+		try {
+			const res = await steer(record.id);
+			if (version !== generationRef.current) return;
+			if (res.sent) {
+				toast({ variant: "success", message: t("btw.steered") });
+			} else {
+				toast({ variant: "info", message: res.reason || t("btw.steerFailed") });
+			}
+		} catch (cause) {
+			if (version === generationRef.current) {
+				toast({ variant: "error", title: t("btw.steerFailed"), message: describeError(cause) });
+			}
+		} finally {
+			if (version === generationRef.current) setSteering(false);
+		}
 	};
 
 	const branchIntoChat = async (): Promise<void> => {
@@ -254,24 +313,45 @@ export function BtwPanel() {
 			</div>
 
 			{record ? (
-				<div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-(--omp-border-muted) px-3 py-2">
+				<div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-(--omp-border-muted) px-3 py-2">
 					{running ? (
 						<Button onClick={stop} size="sm" variant="secondary">
 							{t("btw.cancel")}
 						</Button>
 					) : null}
-					<Button disabled={!copyTextValue} onClick={() => void copy()} size="sm" variant="secondary">
+					<Button disabled={!copyTextValue} onClick={() => void copy()} size="sm" variant="ghost">
 						{t("btw.copy")}
 					</Button>
-					<Button
-						disabled={!branchable || branching}
-						onClick={() => void branchIntoChat()}
-						size="sm"
-						variant="secondary"
-					>
-						{branching ? <Spinner size="sm" /> : <GitBranch size={13} />}
-						{t("btw.branch")}
-					</Button>
+					{turnCount > 1 && (
+						<Button
+							disabled={!conversationText}
+							onClick={() => void copyConversation()}
+							size="sm"
+							variant="ghost"
+						>
+							{t("btw.copyConversation")}
+						</Button>
+					)}
+					<div className="ml-auto flex flex-wrap items-center gap-1.5">
+						<Button
+							disabled={!canSteer || steering}
+							onClick={() => void steerIntoChat()}
+							size="sm"
+							variant="secondary"
+						>
+							{steering ? <Spinner size="sm" /> : <CornerDownRight size={13} />}
+							{alreadySteered ? t("btw.steeredShort") : t("btw.steer")}
+						</Button>
+						<Button
+							disabled={!branchable || branching}
+							onClick={() => void branchIntoChat()}
+							size="sm"
+							variant="secondary"
+						>
+							{branching ? <Spinner size="sm" /> : <GitBranch size={13} />}
+							{t("btw.branch")}
+						</Button>
+					</div>
 				</div>
 			) : null}
 
@@ -308,7 +388,13 @@ export function BtwPanel() {
 					value={draft}
 				/>
 				<div className="mt-2 flex items-center justify-end">
-					<Button disabled={!draft.trim() || busy} loading={pending} onClick={() => void submit()} size="sm">
+					<Button
+						disabled={!draft.trim() || busy}
+						loading={pending}
+						onClick={() => void submit()}
+						size="sm"
+						variant="primary"
+					>
 						{selectedId ? t("btw.followUp") : t("btw.ask")}
 					</Button>
 				</div>

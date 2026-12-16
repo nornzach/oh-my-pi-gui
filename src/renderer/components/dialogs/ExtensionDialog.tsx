@@ -13,7 +13,39 @@
 
 import { json } from "@codemirror/lang-json";
 import { EditorView } from "@codemirror/view";
-import { ExternalLink, Eye, EyeOff, Search } from "lucide-react";
+import {
+	AlertTriangle,
+	Bot,
+	Bug,
+	Check,
+	Clock,
+	Code2,
+	Copy,
+	ExternalLink,
+	Eye,
+	EyeOff,
+	FileText,
+	Flame,
+	Folder,
+	Gauge,
+	GitBranch,
+	Globe,
+	Info,
+	Link,
+	Lock,
+	type LucideIcon,
+	Pencil,
+	RefreshCw,
+	Search,
+	Settings,
+	Shield,
+	Sparkles,
+	Tag,
+	Terminal,
+	Trash2,
+	Wrench,
+	Zap,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isApprovalRequest } from "../../../shared/approval-prompt";
 import type { ExtensionAskDialogResult, ExtensionUIRequest, SearchSelectItem } from "../../../shared/rpc-types";
@@ -103,6 +135,60 @@ export function TimeoutFooter({ remaining }: { remaining: number | null }) {
 	);
 }
 
+/** Maps Core `ExtensionUISelectOption.icon` symbolic names to Lucide icons. */
+const SELECT_OPTION_ICONS: Record<string, LucideIcon> = {
+	alert: AlertTriangle,
+	bot: Bot,
+	bug: Bug,
+	check: Check,
+	clock: Clock,
+	code: Code2,
+	copy: Copy,
+	eye: Eye,
+	"eye-off": EyeOff,
+	file: FileText,
+	flame: Flame,
+	folder: Folder,
+	gauge: Gauge,
+	"git-branch": GitBranch,
+	globe: Globe,
+	info: Info,
+	link: Link,
+	lock: Lock,
+	pen: Pencil,
+	pencil: Pencil,
+	refresh: RefreshCw,
+	search: Search,
+	settings: Settings,
+	shield: Shield,
+	sparkles: Sparkles,
+	tag: Tag,
+	terminal: Terminal,
+	trash: Trash2,
+	warning: AlertTriangle,
+	wrench: Wrench,
+	zap: Zap,
+};
+
+const ASCII_ICON_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+function SelectOptionIcon({ icon }: { icon: string | undefined }) {
+	if (!icon) return null;
+	const trimmed = icon.trim();
+	if (!trimmed) return null;
+	const Icon = SELECT_OPTION_ICONS[trimmed.toLowerCase()];
+	if (Icon) {
+		return <Icon aria-hidden="true" className="shrink-0 text-(--omp-dim)" size={13} />;
+	}
+	// Core contract: unknown symbolic icon names are omitted rather than printed as English tokens.
+	if (ASCII_ICON_NAME_RE.test(trimmed)) return null;
+	return (
+		<span aria-hidden="true" className="shrink-0 text-omp-sm text-(--omp-dim)">
+			{trimmed}
+		</span>
+	);
+}
+
 function SelectDialog({
 	request,
 	remaining,
@@ -126,6 +212,7 @@ function SelectDialog({
 						type="button"
 					>
 						<span className="w-4 shrink-0 text-omp-xs text-(--omp-dim)">{index + 1}</span>
+						<SelectOptionIcon icon={request.optionDetails?.[index]?.icon} />
 						<span className="min-w-0 break-words">
 							<span className="block">{option}</span>
 							{request.optionDetails?.[index]?.description && (

@@ -75,11 +75,15 @@ function isWaitingPollDetails(details: Record<string, unknown> | undefined): boo
 	return details.jobs.every(job => asRecord(job)?.status === "running");
 }
 
+function isExpiredWaitDetails(details: Record<string, unknown> | undefined): boolean {
+	return details?.expired === true;
+}
+
 function isOpenWaitResult(result: AgentMessage | undefined): boolean {
 	if (!result || result.isError === true) return false;
 	const details = resultDetails(result);
 	if (!details) return false;
-	return details.interrupted === true || isWaitingPollDetails(details);
+	return details.interrupted === true || isExpiredWaitDetails(details) || isWaitingPollDetails(details);
 }
 
 function extractNotifyReports(message: AgentMessage): WaitRunReport[] {
@@ -205,8 +209,14 @@ export function foldWaitRuns(messages: readonly AgentMessage[]): FoldedWaitStrea
 			continue;
 		}
 
-		// `async-notify` joins the open wait card instead of creating its own row.
-		if (openWait && message.role === "custom" && message.customType === "async-notify") {
+		// `async-notify` joins the open wait card instead of creating its own row,
+		// except when the open wait already expired (notifications belong to the next wait).
+		if (
+			openWait &&
+			message.role === "custom" &&
+			message.customType === "async-notify" &&
+			!isExpiredWaitDetails(resultDetails(openWait.result))
+		) {
 			const reports = extractNotifyReports(message);
 			const prev: WaitRun | undefined = openWait.run;
 			openWait.run = {
@@ -236,7 +246,11 @@ export function foldWaitRuns(messages: readonly AgentMessage[]): FoldedWaitStrea
 					};
 					carriedEntryIds = [...openWait.absorbedEntryIds];
 					if (openWait.message.entryId) carriedEntryIds.push(openWait.message.entryId);
-				} else if (isWaitingPollDetails(prevDetails)) {
+				} else if (
+					isWaitingPollDetails(prevDetails) ||
+					prevDetails?.interrupted === true ||
+					isExpiredWaitDetails(prevDetails)
+				) {
 					displacedIndices.add(openWait.outIndex);
 					carriedRun = {
 						waits: 2,

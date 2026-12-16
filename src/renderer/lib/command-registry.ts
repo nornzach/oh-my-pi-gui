@@ -26,6 +26,7 @@ import type { SessionKind } from "../../shared/ipc-types";
 import type {
 	AvailableCommand,
 	CopyTarget,
+	RpcReloadResult,
 	RpcResponse,
 	RpcTerminalCliSubcommand,
 	RpcTuiSurface,
@@ -1289,11 +1290,37 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		},
 	});
 	add({
-		name: "reload-plugins",
-		label: t("cmd.reloadPlugins"),
-		description: t("cmd.reloadPlugins.desc"),
+		name: "reload",
+		aliases: ["refresh", "reload-plugins"],
+		label: t("cmd.reload"),
+		description: t("cmd.reload.desc"),
 		category: "extensions",
-		affordance: { kind: "action", run: () => reloadPluginsFromGui(ctx.hydrateSession) },
+		affordance: {
+			kind: "submenu",
+			items: [
+				{
+					name: "reload now",
+					label: t("cmd.reload.now"),
+					description: t("cmd.reload.now.desc"),
+					category: "extensions",
+					affordance: { kind: "action", run: () => reloadFromGui(ctx.hydrateSession) },
+				},
+				{
+					name: "reload keep",
+					label: t("cmd.reload.keep"),
+					description: t("cmd.reload.keep.desc"),
+					category: "extensions",
+					affordance: { kind: "action", run: () => reloadFromGui(ctx.hydrateSession, { keep: true }) },
+				},
+				{
+					name: "reload tree",
+					label: t("cmd.reload.tree"),
+					description: t("cmd.reload.tree.desc"),
+					category: "extensions",
+					affordance: { kind: "action", run: () => reloadFromGui(ctx.hydrateSession, { tree: true }) },
+				},
+			],
+		},
 	});
 	add({
 		name: "memory",
@@ -1932,25 +1959,53 @@ async function freshProviderStateFromGui(): Promise<void> {
 	toast({ variant: "success", message: translate("fresh.success") });
 }
 
-/** /reload-plugins: reload plugin state via the reload_plugins RPC, toast the
- *  post-reload counts, and rehydrate so the extensions inventory refreshes. */
-async function reloadPluginsFromGui(hydrate: () => Promise<void>): Promise<void> {
+/** /reload [keep] [tree]: reload extensions, skills, prompts, themes, and
+ *  context via the reload RPC (falling back to reload_plugins on pre-19.7.0
+ *  sidecars), toast the post-reload summary, and rehydrate inventory. */
+export async function reloadFromGui(
+	hydrate: () => Promise<void>,
+	options?: { keep?: boolean; tree?: boolean },
+): Promise<void> {
 	const runtime = focusedSessionRuntime();
 	const rpc = runtime ? createTabRpc(runtime.command) : window.omp.rpc;
-	const response = await rpc.reloadPlugins();
+	let response = typeof rpc.reload === "function" ? await rpc.reload(options) : await rpc.reloadPlugins();
+	if (
+		!response.success &&
+		typeof rpc.reload === "function" &&
+		typeof rpc.reloadPlugins === "function" &&
+		/unknown command/i.test(response.error ?? "")
+	) {
+		response = await rpc.reloadPlugins();
+	}
 	if (!response.success) {
-		toast({ variant: "error", title: translate("cmd.reloadPlugins"), message: response.error });
+		toast({ variant: "error", title: translate("cmd.reload"), message: response.error });
 		return;
 	}
-	const counts = (response.data as { plugins?: number; skills?: number; commands?: number } | undefined) ?? {};
-	toast({
-		variant: "success",
-		title: translate("cmd.reloadPlugins"),
-		message: translate("reloadPlugins.success", {
-			plugins: counts.plugins ?? 0,
-			skills: counts.skills ?? 0,
-			commands: counts.commands ?? 0,
+	const data = (response.data as Partial<RpcReloadResult> | undefined) ?? {};
+	const parts: string[] = [
+		translate("reloadPlugins.success", {
+			plugins: data.plugins ?? 0,
+			skills: data.skills ?? 0,
+			commands: data.commands ?? 0,
 		}),
+	];
+	if (options?.keep) {
+		parts.push(translate(data.headChangeHeld ? "reload.headPending" : "reload.headKept"));
+	} else if (data.headChangeHeld) {
+		parts.push(translate("reload.headPending"));
+	}
+	if (data.subagents && (data.subagents.reloaded > 0 || data.subagents.failed.length > 0)) {
+		parts.push(
+			translate("reload.subagents", {
+				reloaded: data.subagents.reloaded,
+				skipped: data.subagents.failed.length,
+			}),
+		);
+	}
+	toast({
+		variant: data.subagents && data.subagents.failed.length > 0 ? "warning" : "success",
+		title: translate("cmd.reload"),
+		message: parts.join(" "),
 	});
 	await hydrate();
 }

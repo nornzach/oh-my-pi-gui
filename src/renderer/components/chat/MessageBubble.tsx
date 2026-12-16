@@ -18,7 +18,7 @@ import {
 	Trash2,
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
 	AgentMessage,
 	AudioContent,
@@ -481,14 +481,122 @@ function BashFileChangeCard({ change }: { change: BashFileChange }) {
 	);
 }
 
+const BATCHED_FILE_CHANGES_THRESHOLD = 10;
+
+export function commonDirectoryPrefix(paths: readonly string[]): string {
+	if (paths.length === 0) return "";
+	const dirs = paths.map(filePath => dirname(filePath.replace(/\\/g, "/")));
+	if (dirs.some(dir => !dir)) return "";
+	const allPosixRooted = dirs.every(dir => dir.startsWith("/"));
+	const anyPosixRooted = dirs.some(dir => dir.startsWith("/"));
+	if (anyPosixRooted && !allPosixRooted) return "";
+	const first = dirs[0]!.split("/").filter(Boolean);
+	let sharedLen = first.length;
+	for (let i = 1; i < dirs.length; i++) {
+		const segments = dirs[i]!.split("/").filter(Boolean);
+		sharedLen = Math.min(sharedLen, segments.length);
+		for (let j = 0; j < sharedLen; j++) {
+			if (first[j] !== segments[j]) {
+				sharedLen = j;
+				break;
+			}
+		}
+		if (sharedLen === 0) return "";
+	}
+	const joined = first.slice(0, sharedLen).join("/");
+	if (!joined) return "";
+	if (allPosixRooted) return `/${joined}`;
+	if (/^[A-Za-z]:$/.test(joined)) return `${joined}/`;
+	return joined;
+}
+
+function aggregateDiffCounts(changes: readonly BashFileChange[]): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	for (const change of changes) {
+		if (!change.diff) continue;
+		for (const row of parseDiff(change.diff)) {
+			if (row.type === "add") added += 1;
+			else if (row.type === "remove") removed += 1;
+		}
+	}
+	return { added, removed };
+}
+
 function BashFileChangesStrip({ toolCallId }: { toolCallId: string }) {
 	const t = useT();
+	const [batchExpanded, setBatchExpanded] = useState(false);
 	const entry = useToolsStore(s => s.activeTools.get(toolCallId));
-	if (!entry || (entry.status !== "done" && entry.status !== "error")) return null;
-	const changes = extractBashFileChanges(entry.result);
+	const settledResult = entry && (entry.status === "done" || entry.status === "error") ? entry.result : undefined;
+	const changes = useMemo(() => (settledResult ? extractBashFileChanges(settledResult) : []), [settledResult]);
+	const isBatched = changes.length >= BATCHED_FILE_CHANGES_THRESHOLD;
+	const commonDir = useMemo(
+		() => (isBatched ? commonDirectoryPrefix(changes.map(change => change.path)) : ""),
+		[changes, isBatched],
+	);
+	const totals = useMemo(
+		() => (isBatched ? aggregateDiffCounts(changes) : { added: 0, removed: 0 }),
+		[changes, isBatched],
+	);
 	if (changes.length === 0) return null;
-	const unlisted = unlistedChangeCount(entry.result);
+	const unlisted = unlistedChangeCount(settledResult);
 	const count = changes.length + unlisted;
+	if (isBatched) {
+		return (
+			<div className="omp-bash-changes-strip">
+				<div className="overflow-hidden rounded-lg border border-[var(--omp-border-muted)]">
+					<button
+						type="button"
+						aria-expanded={batchExpanded}
+						onClick={() => setBatchExpanded(value => !value)}
+						className="omp-pressable flex w-full min-w-0 cursor-pointer items-center gap-2 px-2.5 py-2 text-left font-mono text-omp-xs transition-colors hover:bg-[var(--omp-selected-bg)]/50 focus-visible:outline-2 focus-visible:outline-(--omp-accent)"
+					>
+						<ChevronRight
+							aria-hidden
+							size={12}
+							className={cx(
+								"omp-disclosure-chevron shrink-0 text-[var(--omp-dim)]",
+								batchExpanded && "rotate-90",
+							)}
+						/>
+						<FileDiff aria-hidden size={12} className="shrink-0 text-[var(--omp-dim)]" />
+						<span className="shrink-0 font-semibold text-[var(--omp-text)]">
+							{t("chat.bashFileChanges", { count, plural: count === 1 ? "" : "s" })}
+						</span>
+						{commonDir && (
+							<span className="min-w-0 flex-1 truncate text-[var(--omp-dim)]" title={commonDir}>
+								{t("chat.bashFileChanges.inDir", { dir: commonDir })}
+							</span>
+						)}
+						{!commonDir && <span className="flex-1" />}
+						{(totals.added > 0 || totals.removed > 0) && (
+							<span className="shrink-0 tabular-nums text-omp-xxs">
+								{totals.added > 0 && <span className="text-[var(--omp-diff-added)]">+{totals.added}</span>}
+								{totals.added > 0 && totals.removed > 0 && (
+									<span className="mx-0.5 text-[var(--omp-dim)]">/</span>
+								)}
+								{totals.removed > 0 && (
+									<span className="text-[var(--omp-diff-removed)]">-{totals.removed}</span>
+								)}
+							</span>
+						)}
+					</button>
+					<Collapse open={batchExpanded}>
+						<div className="space-y-1.5 border-t border-[var(--omp-border-muted)]/70 p-2">
+							{changes.map((change, index) => (
+								<BashFileChangeCard key={`${change.path}:${index}`} change={change} />
+							))}
+							{unlisted > 0 && (
+								<div className="px-1 text-omp-xs text-[var(--omp-dim)]">
+									{t("chat.bashFileChanges.unlisted", { count: unlisted })}
+								</div>
+							)}
+						</div>
+					</Collapse>
+				</div>
+			</div>
+		);
+	}
 	return (
 		<div className="omp-bash-changes-strip">
 			<div className="flex items-center gap-1.5 px-1 text-omp-xs font-medium text-[var(--omp-dim)]">

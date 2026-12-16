@@ -1,6 +1,6 @@
-import { GitBranch, ImagePlus, X } from "lucide-react";
+import { CornerDownRight, GitBranch, ImagePlus, X } from "lucide-react";
 import { type ClipboardEvent, useEffect, useRef, useState } from "react";
-import { getBtwLatestTurn, type ImageContent } from "../../../shared/rpc-types";
+import { getBtwCopyText, getBtwLatestTurn, getBtwTurns, type ImageContent } from "../../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText, formatClock } from "../../lib/format";
@@ -32,9 +32,12 @@ export function BtwDialog() {
 	const ask = useBtwStore(state => state.ask);
 	const cancel = useBtwStore(state => state.cancel);
 	const branch = useBtwStore(state => state.branch);
+	const steer = useBtwStore(state => state.steer);
+	const steeredKeys = useBtwStore(state => state.steeredKeys);
 	const [recordId, setRecordId] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [branching, setBranching] = useState(false);
+	const [steering, setSteering] = useState(false);
 
 	const record = recordId ? (records.find(candidate => candidate.id === recordId) ?? null) : null;
 	const latest = record ? getBtwLatestTurn(record) : null;
@@ -48,6 +51,7 @@ export function BtwDialog() {
 		setRecordId(null);
 		setError(null);
 		setBranching(false);
+		setSteering(false);
 		setDraft(question ?? "");
 		setImages([]);
 	}, [question, tabId]);
@@ -139,6 +143,15 @@ export function BtwDialog() {
 	};
 
 	const answerText = latest?.answer ?? "";
+	const copyTextValue = record ? (getBtwCopyText(record) ?? "") : "";
+	const turns = record ? getBtwTurns(record) : [];
+	const conversationText = turns
+		.filter(turn => turn.answer.trim().length > 0)
+		.map(turn => `Q: ${turn.question.trim()}\n\nA: ${turn.answer.trim()}`)
+		.join("\n\n---\n\n");
+	const steerKey = record && latest ? `${record.id}:${latest.createdAt}` : null;
+	const alreadySteered = steerKey !== null && steeredKeys.has(steerKey);
+	const canSteer = record !== null && latest?.status !== "running" && conversationText.length > 0 && !alreadySteered;
 	const canBranch = recordId !== null && branchableId === recordId && latest?.status === "complete";
 
 	const stop = (): void => {
@@ -147,12 +160,42 @@ export function BtwDialog() {
 	};
 
 	const copyAnswer = async (): Promise<void> => {
-		if (!answerText.trim()) return;
-		if (!(await copyText(answerText))) {
+		if (!copyTextValue.trim()) return;
+		if (!(await copyText(copyTextValue))) {
 			toast({ variant: "error", message: t("btw.copyFailed") });
 			return;
 		}
 		toast({ variant: "success", message: t("btw.copied") });
+	};
+
+	const copyConversation = async (): Promise<void> => {
+		if (!conversationText) return;
+		if (!(await copyText(conversationText))) {
+			toast({ variant: "error", message: t("btw.copyFailed") });
+			return;
+		}
+		toast({ variant: "success", message: t("btw.copiedConversation") });
+	};
+
+	const steerNow = async (): Promise<void> => {
+		if (!record || !steerKey || !canSteer || steering) return;
+		const version = generation.current;
+		setSteering(true);
+		try {
+			const res = await steer(record.id);
+			if (version !== generation.current) return;
+			if (res.sent) {
+				toast({ variant: "success", message: t("btw.steered") });
+			} else {
+				toast({ variant: "info", message: res.reason || t("btw.steerFailed") });
+			}
+		} catch (cause) {
+			if (version === generation.current) {
+				toast({ variant: "error", title: t("btw.steerFailed"), message: describeError(cause) });
+			}
+		} finally {
+			if (version === generation.current) setSteering(false);
+		}
 	};
 
 	const branchNow = async (): Promise<void> => {
@@ -288,7 +331,7 @@ export function BtwDialog() {
 						rows={2}
 						value={draft}
 					/>
-					<div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+					<div className="mt-2 flex flex-wrap items-center gap-1.5">
 						<Button
 							aria-label={t("input.attachImage")}
 							disabled={pending || branching || busy}
@@ -298,27 +341,54 @@ export function BtwDialog() {
 						>
 							<ImagePlus size={13} />
 						</Button>
-						{running ? (
-							<Button onClick={stop} size="sm" variant="secondary">
-								{t("btw.cancel")}
-							</Button>
-						) : (
-							<Button
-								disabled={!draft.trim() || pending || branching || busy}
-								loading={pending}
-								onClick={() => void askNow()}
-								size="sm"
-							>
-								{recordId ? t("btw.followUp") : t("btw.ask")}
-							</Button>
-						)}
-						<Button disabled={!answerText.trim()} onClick={() => void copyAnswer()} size="sm" variant="secondary">
+						<Button disabled={!copyTextValue.trim()} onClick={() => void copyAnswer()} size="sm" variant="ghost">
 							{t("btw.copy")}
 						</Button>
-						<Button disabled={!canBranch || branching} onClick={() => void branchNow()} size="sm">
-							{branching ? <Spinner size="sm" /> : <GitBranch size={13} />}
-							{t("btw.branch")}
-						</Button>
+						{turns.length > 1 && (
+							<Button
+								disabled={!conversationText}
+								onClick={() => void copyConversation()}
+								size="sm"
+								variant="ghost"
+							>
+								{t("btw.copyConversation")}
+							</Button>
+						)}
+						<div className="ml-auto flex flex-wrap items-center gap-1.5">
+							<Button
+								disabled={!canSteer || steering}
+								onClick={() => void steerNow()}
+								size="sm"
+								variant="secondary"
+							>
+								{steering ? <Spinner size="sm" /> : <CornerDownRight size={13} />}
+								{alreadySteered ? t("btw.steeredShort") : t("btw.steer")}
+							</Button>
+							<Button
+								disabled={!canBranch || branching}
+								onClick={() => void branchNow()}
+								size="sm"
+								variant="secondary"
+							>
+								{branching ? <Spinner size="sm" /> : <GitBranch size={13} />}
+								{t("btw.branch")}
+							</Button>
+							{running ? (
+								<Button onClick={stop} size="sm" variant="secondary">
+									{t("btw.cancel")}
+								</Button>
+							) : (
+								<Button
+									disabled={!draft.trim() || pending || branching || busy}
+									loading={pending}
+									onClick={() => void askNow()}
+									size="sm"
+									variant="primary"
+								>
+									{recordId ? t("btw.followUp") : t("btw.ask")}
+								</Button>
+							)}
+						</div>
 					</div>
 				</div>
 			</div>

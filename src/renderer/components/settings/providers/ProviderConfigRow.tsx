@@ -11,20 +11,26 @@ type TFn = (key: string, params?: Record<string, string | number>) => string;
 
 export function ProviderConfigRow({
 	provider,
+	displayName,
 	onEdit,
 	onDelete,
 	t,
 }: {
 	provider: CustomProviderView;
+	displayName?: string;
 	onEdit?: (provider: CustomProviderView) => void;
 	onDelete?: (provider: CustomProviderView) => void;
 	t: TFn;
 }) {
+	const primaryLabel = displayName && displayName !== provider.id ? displayName : provider.id;
 	return (
 		<div className="flex items-center gap-3 rounded-lg border border-(--omp-border-muted) bg-transparent px-3 py-2.5">
 			<div className="flex min-w-0 flex-1 flex-col gap-0.5">
 				<div className="flex items-center gap-2">
-					<span className="truncate text-omp-lg font-medium text-(--omp-text)">{provider.id}</span>
+					<span className="truncate text-omp-lg font-medium text-(--omp-text)">{primaryLabel}</span>
+					{displayName && displayName !== provider.id && (
+						<span className="shrink-0 font-mono text-omp-xs text-(--omp-dim)">{provider.id}</span>
+					)}
 					<Badge variant="info">{provider.api}</Badge>
 					{provider.type && <Badge variant="muted">{provider.type}</Badge>}
 					{provider.builtin && <Badge variant="muted">{t("providerCfg.list.builtin")}</Badge>}

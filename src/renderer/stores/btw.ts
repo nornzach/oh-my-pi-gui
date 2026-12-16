@@ -16,6 +16,7 @@ import {
 	type RpcBtwFrame,
 } from "../../shared/rpc-types";
 import { describeError } from "../lib/errors";
+import { translate } from "../lib/i18n";
 import { activeTabCommand, createScopedStoreHook, type TabCommand } from "./session-runtime-context";
 
 export interface BtwStore {
@@ -24,6 +25,8 @@ export interface BtwStore {
 	selectedId: string | null;
 	/** Record completed in this process; `btw_branch` only promotes that one. */
 	branchableId: string | null;
+	/** Turn keys (`${recordId}:${latestCreatedAt}`) already steered into the main conversation. */
+	steeredKeys: ReadonlySet<string>;
 	/** A `btw` request is starting (the answer streams after it resolves). */
 	pending: boolean;
 	loading: boolean;
@@ -35,6 +38,8 @@ export interface BtwStore {
 	branch: () => Promise<{ cancelled?: boolean }>;
 	/** Send topic `recordId`'s steering prompt to the main session; false when the session refused it. */
 	inject: (recordId: string) => Promise<{ sent: boolean; reason?: string }>;
+	/** Send the full completed `/btw` conversation of `recordId` as a steer prompt into the main session. */
+	steer: (recordId: string) => Promise<{ sent: boolean; reason?: string }>;
 	applyFrame: (frame: RpcBtwFrame) => void;
 	reset: () => void;
 }
@@ -82,6 +87,7 @@ const INITIAL = {
 	records: [] as BtwHistoryRecord[],
 	selectedId: null as string | null,
 	branchableId: null as string | null,
+	steeredKeys: new Set<string>() as ReadonlySet<string>,
 	pending: false,
 	loading: false,
 	error: null as string | null,
@@ -180,6 +186,27 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			if (!response.success) throw new Error(response.error);
 			return (response.data ?? { sent: false }) as { sent: boolean; reason?: string };
 		},
+		steer: async recordId => {
+			const record = get().records.find(candidate => candidate.id === recordId);
+			const latest = record ? getBtwLatestTurn(record) : null;
+			const steerKey = record && latest ? `${record.id}:${latest.createdAt}` : null;
+			const response = await command({ type: "btw_steer", recordId });
+			if (!response.success) {
+				if (/unknown command/i.test(response.error ?? "")) {
+					return { sent: false, reason: translate("btw.steerUnsupported") };
+				}
+				throw new Error(response.error);
+			}
+			const data = (response.data ?? { sent: false }) as { sent: boolean; reason?: string };
+			if (data.sent && steerKey) {
+				set(state => {
+					const next = new Set(state.steeredKeys);
+					next.add(steerKey);
+					return { steeredKeys: next };
+				});
+			}
+			return data;
+		},
 		applyFrame: frame => {
 			if (frame.type === "btw_delta") {
 				set(state => {
@@ -208,7 +235,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 		},
 		reset: () => {
 			refreshVersion += 1;
-			set({ ...INITIAL });
+			set({ ...INITIAL, steeredKeys: new Set() });
 		},
 	}));
 }

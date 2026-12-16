@@ -89,4 +89,29 @@ describe("foldWaitRuns", () => {
 		expect(folded.foldedEntryIds.get("e-w1")).toBe("e-w2");
 		expect(folded.foldedEntryIds.get("e-n1")).toBe("e-w2");
 	});
+
+	it("folds consecutive expired waits without absorbing async-notify into an expired wait", () => {
+		const messages: AgentMessage[] = [
+			waitCall("w1", 1_000),
+			waitResult("w1", { expired: true, durationMs: 3_000 }, 4_000),
+			waitCall("w2", 4_100),
+			waitResult("w2", { durationMs: 1_000, jobs: [{ id: "j1", status: "completed" }] }, 5_100),
+		];
+		const folded = foldWaitRuns(messages);
+		const assistantWaitIds = folded.messages
+			.filter(m => m.role === "assistant")
+			.flatMap(m => (Array.isArray(m.content) ? m.content : []))
+			.filter(b => b.type === "toolCall")
+			.map(b => b.id);
+		expect(assistantWaitIds).toEqual(["w2"]);
+		expect(folded.waitRuns.get("w2")).toEqual({ waits: 2, earlierMs: 3_000, reports: [] });
+
+		// An async-notify after an expired wait stays separate rather than being swallowed into the expired card.
+		const withNotify = foldWaitRuns([
+			waitCall("w1", 1_000),
+			waitResult("w1", { expired: true, durationMs: 3_000 }, 4_000),
+			asyncNotify([{ type: "job", id: "j1", lines: ["done"] }], 4_050),
+		]);
+		expect(withNotify.messages.some(m => m.customType === "async-notify")).toBe(true);
+	});
 });

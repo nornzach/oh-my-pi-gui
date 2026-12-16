@@ -182,6 +182,7 @@ export type RpcCommand =
 	| { id?: string; type: "fresh" }
 	| { id?: string; type: "shake_context"; mode: "elide" | "images" | "thinking" }
 	| { id?: string; type: "reload_plugins" }
+	| { id?: string; type: "reload"; keep?: boolean; tree?: boolean }
 	| { id?: string; type: "set_force_tool"; tool?: string; clear?: boolean }
 	| { id?: string; type: "get_force_tool" }
 	| { id?: string; type: "get_session_tree" }
@@ -222,6 +223,7 @@ export type RpcCommand =
 	| { id?: string; type: "btw_branch" }
 	| { id?: string; type: "btw_cancel"; recordId: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
+	| { id?: string; type: "btw_steer"; recordId: string }
 	| { id?: string; type: "get_btw_history" }
 	// Composer predictions (omp 19): alternatives arrive as `composer_prediction` events
 	| { id?: string; type: "composer_prediction_request" }
@@ -468,6 +470,13 @@ export interface RpcReloadPluginsResult {
 	plugins: number;
 	skills: number;
 	commands: number;
+}
+
+/** Result of reload (/reload [tree] [keep]): post-reload counts and head-fold status. */
+export interface RpcReloadResult extends RpcReloadPluginsResult {
+	changed: boolean;
+	headChangeHeld: boolean;
+	subagents?: { reloaded: number; changed: number; failed: string[] };
 }
 
 /** Result of set_force_tool / get_force_tool: the pending forced tool, or null. */
@@ -982,7 +991,7 @@ export type RpcBtwFrame = RpcBtwDeltaFrame | RpcBtwRecordFrame;
 export const BTW_FRAME_TYPES: ReadonlySet<string> = new Set<RpcBtwFrame["type"]>(["btw_delta", "btw_record"]);
 
 export interface RpcLiveStartResult {
-	voice: string;
+	voice?: string;
 }
 
 export interface RpcLiveMuteResult {
@@ -1900,6 +1909,7 @@ export interface ExtensionSwipeCard {
 
 export interface ExtensionUISelectOptionDetail {
 	description?: string;
+	icon?: string;
 }
 
 export type ExtensionUIRequest =

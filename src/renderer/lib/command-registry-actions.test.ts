@@ -93,6 +93,7 @@ beforeEach(() => {
 		setPrewalk: vi.fn(async () => ok({ enabled: true })),
 		fresh: vi.fn(async () => ok({})),
 		shakeContext: vi.fn(async () => ok({ removed: "Shook 2 tool results (~1200 tokens freed)." })),
+		reload: vi.fn(async () => ok({ plugins: 3, skills: 5, commands: 42, changed: true, headChangeHeld: false })),
 		reloadPlugins: vi.fn(async () => ok({ plugins: 3, skills: 5, commands: 42 })),
 		dropSession: vi.fn(async () => ok({ cancelled: true })),
 	};
@@ -207,11 +208,11 @@ describe("one-shot action wiring", () => {
 		expect(lastToast()?.variant).toBe("warning");
 	});
 
-	it("reload-plugins toasts the counts and rehydrates the inventory", async () => {
-		const affordance = wired("reload-plugins");
+	it("reload now toasts the counts and rehydrates the inventory", async () => {
+		const affordance = wired("reload now");
 		if (affordance.kind !== "action") throw new Error("expected action");
 		await affordance.run();
-		expect(rpc.reloadPlugins).toHaveBeenCalled();
+		expect(rpc.reload).toHaveBeenCalledWith(undefined);
 		expect(lastToast()?.variant).toBe("success");
 		expect(lastToast()?.message).toContain("3");
 		expect(lastToast()?.message).toContain("5");
@@ -219,14 +220,57 @@ describe("one-shot action wiring", () => {
 		expect(hydrateSession).toHaveBeenCalled();
 	});
 
-	it("reload-plugins failure toasts the error and skips the rehydrate", async () => {
-		rpc.reloadPlugins.mockResolvedValueOnce({
+	it("reload keep forwards keep: true and reports held changes; reload tree reports subagent counts", async () => {
+		rpc.reload.mockResolvedValueOnce(
+			ok({ plugins: 3, skills: 5, commands: 42, changed: false, headChangeHeld: true }),
+		);
+		const keep = wired("reload keep");
+		if (keep.kind !== "action") throw new Error("expected action");
+		await keep.run();
+		expect(rpc.reload).toHaveBeenCalledWith({ keep: true });
+		expect(lastToast()?.message).toContain("next turn");
+
+		rpc.reload.mockResolvedValueOnce(
+			ok({
+				plugins: 3,
+				skills: 5,
+				commands: 42,
+				changed: true,
+				headChangeHeld: false,
+				subagents: { reloaded: 2, changed: 1, failed: ["a3"] },
+			}),
+		);
+		const tree = wired("reload tree");
+		if (tree.kind !== "action") throw new Error("expected action");
+		await tree.run();
+		expect(rpc.reload).toHaveBeenCalledWith({ tree: true });
+		expect(lastToast()?.variant).toBe("warning");
+		expect(lastToast()?.message).toContain("2 reloaded, 1 skipped");
+	});
+
+	it("reload falls back to reload_plugins on older pre-19.7.0 sidecars", async () => {
+		rpc.reload.mockResolvedValueOnce({
 			type: "response",
-			command: "reload_plugins",
+			command: "reload",
+			success: false,
+			error: "Unknown command: reload",
+		});
+		const affordance = wired("reload now");
+		if (affordance.kind !== "action") throw new Error("expected action");
+		await affordance.run();
+		expect(rpc.reloadPlugins).toHaveBeenCalledTimes(1);
+		expect(lastToast()?.variant).toBe("success");
+		expect(hydrateSession).toHaveBeenCalled();
+	});
+
+	it("reload failure toasts the error and skips the rehydrate", async () => {
+		rpc.reload.mockResolvedValueOnce({
+			type: "response",
+			command: "reload",
 			success: false,
 			error: "boom",
 		});
-		const affordance = wired("reload-plugins");
+		const affordance = wired("reload now");
 		if (affordance.kind !== "action") throw new Error("expected action");
 		await affordance.run();
 		expect(lastToast()?.variant).toBe("error");

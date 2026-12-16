@@ -84,13 +84,19 @@ function AskWaiting() {
 	);
 }
 
+interface AskFormNote {
+	option?: string;
+	text: string;
+	unchosen?: boolean;
+}
+
 interface AskFormRow {
 	name: string;
 	question: string;
 	field: AskFormField | undefined;
 	/** Submitted text; undefined until the form is answered. */
 	answer: string | undefined;
-	notes: string[];
+	notes: AskFormNote[];
 }
 
 function parseJsonAnswersFromText(text: string): Record<string, unknown> | undefined {
@@ -117,18 +123,23 @@ function formatDataValue(value: unknown): string {
 	return "";
 }
 
-function notesByField(details: Record<string, unknown> | undefined): Map<string, string[]> {
-	const map = new Map<string, string[]>();
+function notesByField(details: Record<string, unknown> | undefined): Map<string, AskFormNote[]> {
+	const map = new Map<string, AskFormNote[]>();
 	for (const item of asArray(details?.notes)) {
 		const record = asRecord(item);
-		const field = asString(record?.field) ?? "";
+		// Core OptionNote uses `name` to match the form field; fall back to `field` for legacy/test payloads.
+		const field = asString(record?.name) ?? asString(record?.field) ?? "";
 		const text = asString(record?.text)?.trim();
 		if (!text) continue;
 		const option = asString(record?.option)?.trim();
-		const formatted = option ? `${option}: ${text}` : text;
+		const note: AskFormNote = {
+			...(option ? { option } : {}),
+			text,
+			...(record?.unchosen === true ? { unchosen: true } : {}),
+		};
 		const existing = map.get(field);
-		if (existing) existing.push(formatted);
-		else map.set(field, [formatted]);
+		if (existing) existing.push(note);
+		else map.set(field, [note]);
 	}
 	return map;
 }
@@ -254,8 +265,21 @@ function AskFormCall({ args, result, isPartial, isError }: ToolRendererProps) {
 							</div>
 						)}
 						{notes.map((note, noteIndex) => (
-							<div className="pl-5 whitespace-pre-wrap text-omp-xs text-(--omp-muted)" key={noteIndex}>
-								{sanitizeToolText(note)}
+							<div className="pl-5 text-omp-xs text-(--omp-muted)" key={noteIndex}>
+								{(note.option || note.unchosen) && (
+									<span className="font-medium text-(--omp-text-secondary)">
+										{note.option && <span>{sanitizeToolText(note.option)}</span>}
+										{note.unchosen && (
+											<span
+												className={`${note.option ? "ml-1 " : ""}rounded bg-(--omp-selected-bg) px-1 py-px text-omp-xxs font-normal text-(--omp-dim)`}
+											>
+												{t("tools.ask.unchosenNote")}
+											</span>
+										)}
+										<span>: </span>
+									</span>
+								)}
+								<span className="whitespace-pre-wrap">{sanitizeToolText(note.text)}</span>
 							</div>
 						))}
 					</section>

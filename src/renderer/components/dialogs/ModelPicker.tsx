@@ -91,6 +91,7 @@ export function ModelPicker() {
 	const open = useUiStore(state => state.modelPickerOpen);
 	const close = useUiStore(state => state.closeModelPicker);
 	const availableModels = useModelStore(state => state.availableModels);
+	const catalogProviders = useModelStore(state => state.providers);
 	const current = useModelStore(state => state.model);
 	const fastModeEnabled = useModelStore(state => state.fastModeEnabled);
 	const fastModeUltrafast = useModelStore(state => state.fastModeUltrafast);
@@ -103,6 +104,7 @@ export function ModelPicker() {
 			? "slow"
 			: "standard";
 	const refreshAvailableModels = useModelStore(state => state.refreshAvailableModels);
+	const refreshProviders = useModelStore(state => state.refreshProviders);
 	const openProviders = useUiStore(state => state.openProviders);
 	const openModelRoles = useUiStore(state => state.openModelRoles);
 	const openModelCompare = useUiStore(state => state.openModelCompare);
@@ -201,9 +203,16 @@ export function ModelPicker() {
 				setLoading(false);
 				return;
 			}
+			const knownProviderIds = new Set(useModelStore.getState().providers.map(item => item.id));
+			const needsProviderRefresh =
+				forceRefresh ||
+				knownProviderIds.size === 0 ||
+				useModelStore.getState().availableModels.some(model => !knownProviderIds.has(model.provider));
 			const [providersResult, modelsResult] = await Promise.allSettled([
 				tabRpc.getLoginProviders(),
-				refreshAvailableModels(forceRefresh),
+				needsProviderRefresh
+					? refreshProviders(forceRefresh).catch(() => refreshAvailableModels(forceRefresh))
+					: refreshAvailableModels(forceRefresh),
 			]);
 			if (version !== requestVersion.current) return;
 			setLoading(false);
@@ -223,7 +232,7 @@ export function ModelPicker() {
 			};
 			setError(failedCopy ?? reason(providersResult) ?? reason(modelsResult) ?? t("modelPicker.notResponding"));
 		},
-		[refreshAvailableModels, sidecarReady, t, tabRpc],
+		[refreshAvailableModels, refreshProviders, sidecarReady, t, tabRpc],
 	);
 
 	useEffect(() => {
@@ -273,6 +282,17 @@ export function ModelPicker() {
 		return map;
 	}, [providers]);
 
+	const providerLabelById = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const provider of catalogProviders) {
+			if (provider.name?.trim()) map.set(provider.id, provider.name.trim());
+		}
+		for (const [key, login] of authByProvider) {
+			if (!map.has(key) && login.name?.trim()) map.set(key, login.name.trim());
+		}
+		return map;
+	}, [authByProvider, catalogProviders]);
+
 	const parsedQuery = useMemo(() => parseModelPickerQuery(query), [query]);
 
 	const groups = useMemo(() => {
@@ -282,10 +302,12 @@ export function ModelPicker() {
 			if (wantedSpeed === "fast" && !model.serviceTiers?.includes("priority")) return false;
 			if (wantedSpeed === "ultrafast" && !model.serviceTiers?.includes("ultrafast")) return false;
 			if (wantedSpeed === "slow" && !model.serviceTiers?.includes("flex")) return false;
+			const providerLabel = providerLabelById.get(model.provider);
 			return (
 				q.length === 0 ||
 				model.id.toLowerCase().includes(q) ||
 				model.provider.toLowerCase().includes(q) ||
+				providerLabel?.toLowerCase().includes(q) ||
 				model.name?.toLowerCase().includes(q) ||
 				model.description?.toLowerCase().includes(q)
 			);
@@ -296,8 +318,10 @@ export function ModelPicker() {
 			list.push(model);
 			map.set(model.provider, list);
 		}
-		return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
-	}, [availableModels, parsedQuery]);
+		return [...map.entries()].sort(([a], [b]) =>
+			(providerLabelById.get(a) ?? a).localeCompare(providerLabelById.get(b) ?? b),
+		);
+	}, [availableModels, parsedQuery, providerLabelById]);
 
 	const searching = parsedQuery.filter.length > 0 || parsedQuery.speed !== null;
 	const openProviderSet = useMemo(
@@ -516,10 +540,11 @@ export function ModelPicker() {
 					) : (
 						groups.map(([provider, models]) => {
 							const auth = authByProvider.get(provider);
+							const providerLabel = providerLabelById.get(provider) ?? provider;
 							const expanded = openProviderSet.has(provider);
 							const groupId = `${listboxId}-group-${provider}`;
 							return (
-								<section aria-label={provider} className="mb-1" key={provider} role="group">
+								<section aria-label={providerLabel} className="mb-1" key={provider} role="group">
 									<div className="flex items-center gap-1 px-1 pt-1">
 										<button
 											aria-controls={expanded ? groupId : undefined}
@@ -531,6 +556,7 @@ export function ModelPicker() {
 												inputRef.current?.focus();
 											}}
 											tabIndex={-1}
+											title={providerLabel !== provider ? `${providerLabel} (${provider})` : provider}
 											type="button"
 										>
 											<ChevronRight
@@ -543,8 +569,13 @@ export function ModelPicker() {
 											/>
 											<Cpu className="shrink-0 text-(--omp-dim)" size={10} />
 											<span className="truncate text-omp-xxs font-semibold text-(--omp-dim)">
-												{provider}
+												{providerLabel}
 											</span>
+											{searching && providerLabel !== provider && (
+												<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)/75">
+													{provider}
+												</span>
+											)}
 											{auth && (
 												<Badge
 													variant={auth.authenticated ? "success" : auth.available ? "warning" : "muted"}

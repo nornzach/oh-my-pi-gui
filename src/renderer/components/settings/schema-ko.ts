@@ -1725,11 +1725,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "텍스트 전용 사고 요약",
 		description: "사고 요약에서 코드 블록을 생략하고 말줄임표로 대체합니다.",
 	},
-	"provider.appendOnlyContext": {
-		label: "추가 전용 컨텍스트",
-		description:
-			"시스템 프롬프트와 도구 명세를 캐시하고 추가 전용 메시지 로그를 유지하여 제공자 접두사 캐시(DeepSeek, Xiaomi/SGLang, Anthropic)의 적중률을 극대화합니다. Auto는 알려진 접두사 캐시 제공자에 대해 자동으로 활성화합니다.",
-	},
 	"providers.anthropic.cacheKeepalive": {
 		label: "Anthropic 캐시 유지",
 		description:
@@ -3053,5 +3048,50 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	modelPreset: {
 		label: "기본 모델 프리셋",
 		description: "새 세션에 자동으로 적용할 모델 프리셋 이름입니다.",
+	},
+	"composer.bar": {
+		label: "입력창 상태 바",
+		description:
+			"네이티브 입력창 바(Tern)에서 모델, 추론 강도, 전송 옆에 표시할 항목입니다. 폴더, 브랜치, PR은 앞쪽에, 비용은 뒤쪽에 고정되며 나머지는 이 순서대로 왼쪽에서 오른쪽으로 표시되고 공간이 좁으면 뒤쪽 항목부터 숨겨집니다.",
+	},
+	"images.evictionStep": {
+		label: "이미지 축출 단계",
+		description:
+			"대화에 제공자 한도를 초과하는 이미지(또는 바이트)가 쌓이면 한도의 이 백분율 단위로 가장 오래된 이미지를 제거합니다. 단계가 클수록 한 번에 더 많이 비우지만 프롬프트 캐시를 덜 자주 깨뜨립니다. 0은 초과분만 정확히 제거하여 새 이미지마다 캐시가 깨집니다.",
+	},
+	"providers.geminiStreamToolArguments": {
+		label: "Gemini 도구 인수 스트리밍",
+		description:
+			"Gemini 3+ 도구 호출 인수를 생성되는 대로 스트리밍합니다(Vertex AI, Google AI Ultra). 긴 호출의 진행 상황을 볼 수 있지만 형식 오류가 훨씬 더 자주 발생할 수 있습니다.",
+	},
+	"live.inputDevice": {
+		label: "라이브 마이크",
+		description: "이 기기의 라이브 음성 세션에 사용할 마이크 장치 ID입니다. 비워 두면 시스템 기본값을 사용합니다.",
+	},
+	"live.outputDevice": {
+		label: "라이브 스피커",
+		description: "이 기기의 라이브 음성 세션에 사용할 스피커 장치 ID입니다. 비워 두면 시스템 기본값을 사용합니다.",
+	},
+	"live.echoCancellation": {
+		label: "라이브 에코 제거",
+		description: "이 기기의 마이크 입력에서 통화 음성을 제거하여 헤드폰 없이 스피커로 통화할 수 있게 합니다.",
+	},
+	"live.noiseSuppression": {
+		label: "라이브 소음 억제",
+		description: "라이브 통화 중 이 기기 마이크의 지속적인 배경 소음을 억제합니다.",
+	},
+	"live.autoGain": {
+		label: "라이브 자동 게인",
+		description: "라이브 통화 중 이 기기 마이크의 음량을 자동으로 균일하게 맞춥니다.",
+	},
+	"context.applyToolChangesImmediately": {
+		label: "도구 변경 사항 즉시 적용",
+		description:
+			"도구 및 MCP 서버의 활성화, 비활성화, 연결 변경을 모델에 즉시 반영합니다. 변경할 때마다 캐시된 프롬프트 접두사가 다시 작성되어 다음 요청에서 전체 입력 비용이 발생합니다(캐시 무효화). 끄면 캐시가 유효한 동안 변경을 보류하고 모델에 알림만 전달하며, 다음 새로 고침·압축 또는 /reload 시 적용됩니다.",
+	},
+	"computer.agentCursor": {
+		label: "컴퓨터 에이전트 커서",
+		description:
+			"에이전트가 가리키고 클릭하고 드래그하는 위치에 별도의 애니메이션 커서를 표시합니다(사용자 마우스 포인터는 움직이지 않으며 스크린샷에서 숨겨집니다). 다음 데스크톱 세션부터 적용됩니다.",
 	},
 };
