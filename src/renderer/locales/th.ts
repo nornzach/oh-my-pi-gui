@@ -2456,6 +2456,16 @@ export const th: Record<string, string> = {
 	"settings.gui.closeToTray": "ซ่อนหน้าต่างไปยังถาดระบบเมื่อปิด",
 	"settings.gui.closeToTrayDesc":
 		"การคลิกปุ่มปิดจะซ่อนหน้าต่างสุดท้ายไปยังถาดระบบแทนการออกจากแอป ใช้เมนูออกในถาดระบบเพื่อปิดแอปโดยสมบูรณ์",
+	"settings.gui.hardwareAcceleration": "การเร่งความเร็วด้วยฮาร์ดแวร์",
+	"settings.gui.hardwareAccelerationActive": "เปิดใช้งาน",
+	"settings.gui.hardwareAccelerationFallback": "การเรนเดอร์ด้วยซอฟต์แวร์",
+	"settings.gui.hardwareAccelerationActiveDesc": "กำลังใช้การเรนเดอร์ผ่าน GPU เพื่อให้ภาพลื่นไหลและลดการใช้ CPU",
+	"settings.gui.hardwareAccelerationSwitchDesc": "ถูกปิดใช้งานสำหรับการเปิดครั้งนี้ด้วยแฟล็ก --disable-gpu",
+	"settings.gui.hardwareAccelerationTemporaryDesc":
+		"กำลังใช้การเรนเดอร์ด้วยซอฟต์แวร์ชั่วคราวหลังโปรเซสกราฟิกหยุดทำงาน การรีสตาร์ทครั้งถัดไปจะลองเปิดฮาร์ดแวร์อีกครั้งโดยอัตโนมัติ",
+	"settings.gui.hardwareAccelerationStickyDesc":
+		"กำลังใช้การเรนเดอร์ด้วยซอฟต์แวร์หลังกราฟิกขัดข้องติดต่อกัน {crashes} ครั้ง โปรดอัปเดตไดรเวอร์การ์ดจอแล้วเปิดใช้งานใหม่อีกครั้ง",
+	"settings.gui.hardwareAccelerationReenable": "เปิดใช้งานใหม่และรีสตาร์ท",
 	"settings.gui.sidebarQuotas": "โควตาในแถบด้านข้าง",
 	"settings.gui.sidebarQuotasDesc":
 		"แสดงว่าโควตาของผู้ให้บริการแต่ละรายถูกใช้ไปเท่าไร เหนือหน้าการตั้งค่า: วงแหวนหนึ่งวงต่อช่วงเวลา จะปรากฏเมื่อผู้ให้บริการที่ล็อกอินอยู่รายงานค่าโควตา",

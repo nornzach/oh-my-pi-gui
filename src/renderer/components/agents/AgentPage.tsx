@@ -137,7 +137,10 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 	const refresh = useSubagentsStore(state => state.refresh);
 	useEffect(() => {
 		if (!parentStreaming) return;
-		const timer = window.setInterval(() => void refresh(), ROSTER_POLL_MS);
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			void refresh();
+		}, ROSTER_POLL_MS);
 		return () => window.clearInterval(timer);
 	}, [parentStreaming, refresh]);
 

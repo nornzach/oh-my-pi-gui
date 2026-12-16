@@ -785,6 +785,7 @@ class TabBrowser {
 	 */
 	#layout(): void {
 		if (this.win.isDestroyed()) return;
+		if (this.#pages.size === 0 && !this.#cover) return;
 		const [windowWidth = 0, windowHeight = 0] = this.win.getContentSize();
 		const corner = { x: windowWidth - 1, y: windowHeight - 1 };
 		const panelSize = this.#pageSize;

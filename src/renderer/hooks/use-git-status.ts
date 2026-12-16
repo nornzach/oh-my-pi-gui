@@ -5,11 +5,10 @@ import { useSessionStore } from "../stores/session";
 import { useTabsStore } from "../stores/tabs";
 
 /**
- * Live git state for the status footer's git segment (plan/20): polls the
- * ACTIVE tab's sidecar `get_git_status` every 2.5s (porcelain is ~10-30ms),
- * resets on tab/cwd change (no stale cross-tab flash), and refetches on the
- * streaming true→false edge — a finished run likely touched files. Background
- * tabs are never polled: the footer only renders active context.
+ * Live git state for the status footer's git segment (plan/20): refreshes on
+ * tab/cwd change, route settle, window focus/visibility restore, and the
+ * streaming true→false edge; polls every 2.5s ONLY while actively streaming
+ * and the window is visible (zero idle/background `git status` subprocesses).
  */
 export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => void } {
 	const activeTabId = useTabsStore(s => s.activeTabId);
@@ -23,6 +22,7 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 		void cwd;
 		let cancelled = false;
 		const refresh = async () => {
+			if (typeof document !== "undefined" && document.hidden) return;
 			if (!acceptsActiveTabEvents()) return;
 			const requestTabId = useTabsStore.getState().activeTabId;
 			try {
@@ -38,11 +38,17 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 		setStatus(null);
 		void refresh();
 		const unsubscribeRoute = onActiveTabRouteSettled(() => void refresh());
-		const timer = window.setInterval(() => void refresh(), 2500);
+		const onFocus = () => void refresh();
+		const onVisibility = () => {
+			if (!document.hidden) void refresh();
+		};
+		window.addEventListener("focus", onFocus);
+		if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
 		return () => {
 			cancelled = true;
 			unsubscribeRoute();
-			window.clearInterval(timer);
+			window.removeEventListener("focus", onFocus);
+			if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
 		};
 	}, [activeTabId, cwd]);
 
@@ -50,6 +56,12 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 	useEffect(() => {
 		if (wasStreaming.current && !isStreaming) refreshRef.current();
 		wasStreaming.current = isStreaming;
+		if (!isStreaming) return;
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			refreshRef.current();
+		}, 2500);
+		return () => window.clearInterval(timer);
 	}, [isStreaming]);
 
 	return { status, refresh: () => refreshRef.current() };

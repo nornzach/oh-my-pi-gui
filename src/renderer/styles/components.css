@@ -68,21 +68,10 @@
  * Thinking block live state
  * ------------------------------------------------------------------------- */
 .omp-thinking-shimmer {
-	color: var(--omp-muted);
+	color: var(--omp-text);
 	font-weight: 500;
-	background: linear-gradient(
-		90deg,
-		var(--omp-muted) 0%,
-		var(--omp-muted) 40%,
-		var(--omp-text) 50%,
-		var(--omp-muted) 60%,
-		var(--omp-muted) 100%
-	);
-	background-size: 250% 100%;
-	-webkit-background-clip: text;
-	background-clip: text;
-	-webkit-text-fill-color: transparent;
-	animation: omp-shimmer 2.2s linear infinite; /* motion-ok: live reasoning label sweep */
+	will-change: opacity;
+	animation: omp-shimmer-pulse 2s ease-in-out infinite; /* motion-ok: live reasoning label pulse */
 }
 
 /* ---------------------------------------------------------------------------
@@ -370,8 +359,7 @@
 @media (prefers-reduced-motion: reduce) {
 	.omp-thinking-shimmer {
 		animation: none;
-		background: none;
-		-webkit-text-fill-color: currentColor;
+		opacity: 1;
 	}
 	.omp-streaming [data-omp-caret]::after {
 		animation: none;
@@ -554,9 +542,7 @@
 	z-index: 1;
 	height: 18px;
 	pointer-events: none;
-	background: color-mix(in srgb, var(--omp-bg) 65%, transparent);
-	backdrop-filter: blur(3px);
-	mask-image: linear-gradient(to bottom, transparent, black);
+	background: linear-gradient(to bottom, transparent, var(--omp-bg-primary));
 }
 
 .omp-conversation-nav {
@@ -1027,6 +1013,7 @@
 	inset: 28%;
 	border-radius: inherit;
 	background: var(--omp-accent);
+	will-change: transform, opacity;
 	animation: omp-beacon-core 1.6s ease-in-out infinite; /* motion-ok: waiting signal */
 }
 
@@ -1037,7 +1024,7 @@
 	padding: 1.5px;
 	border-radius: inherit;
 	background: conic-gradient(
-		from var(--omp-loading-angle),
+		from 0deg,
 		transparent 0 45%,
 		color-mix(in srgb, var(--omp-accent) 60%, transparent) 80%,
 		var(--omp-accent)
@@ -1047,6 +1034,7 @@
 		linear-gradient(#000 0 0);
 	-webkit-mask-composite: xor;
 	mask-composite: exclude;
+	will-change: transform;
 	animation: omp-loading-orbit 1.1s linear infinite; /* motion-ok: agent working */
 }
 
@@ -1062,8 +1050,8 @@
 	}
 }
 
-/* While the agent works, the composer border carries a slow accent arc: the
-   place the user is looking acknowledges the run without moving anything. */
+/* While the agent works, the composer border carries a soft breathing accent
+   ring using compositor-only opacity so the large box never repaints (#120). */
 .omp-composer-box {
 	position: relative;
 }
@@ -1072,46 +1060,45 @@
 	content: "";
 	position: absolute;
 	inset: 0;
-	padding: 2px;
+	border: 2px solid color-mix(in srgb, var(--omp-accent) 72%, transparent);
 	border-radius: inherit;
-	background: conic-gradient(
-		from var(--omp-loading-angle),
-		transparent 0 40%,
-		color-mix(in srgb, var(--omp-accent) 45%, transparent) 80%,
-		var(--omp-accent)
-	);
-	-webkit-mask:
-		linear-gradient(#000 0 0) content-box,
-		linear-gradient(#000 0 0);
-	-webkit-mask-composite: xor;
-	mask-composite: exclude;
 	opacity: 0;
 	pointer-events: none;
 	transition: opacity var(--omp-motion-med) var(--omp-ease);
 }
 
 .omp-composer-box[data-working="true"]::after {
-	opacity: 1;
-	animation: omp-loading-orbit 3.2s linear infinite; /* motion-ok: agent working */
+	will-change: opacity;
+	animation: omp-working-border-pulse 2.4s ease-in-out infinite; /* motion-ok: agent working */
 }
 
-@media (prefers-reduced-motion: reduce) {
-	.omp-working-dot::after,
-	.omp-composer-box[data-working="true"]::after {
-		animation: none;
+@keyframes omp-working-border-pulse {
+	0%,
+	100% {
+		opacity: 0.22;
+	}
+	50% {
+		opacity: 0.85;
 	}
 }
 
-/* A tab whose agent is starting: the logo inside a slowly orbiting arc. */
-@property --omp-loading-angle {
-	syntax: "<angle>";
-	inherits: false;
-	initial-value: 0deg;
+@media (prefers-reduced-motion: reduce) {
+	.omp-working-dot::before,
+	.omp-working-dot::after,
+	.omp-loading-mark::after {
+		animation: none;
+	}
+	.omp-composer-box[data-working="true"]::after {
+		animation: none;
+		opacity: 0.65;
+	}
 }
 
+/* Pure compositor rotation — avoids @property <angle> per-frame main-thread
+   repaints on circular orbiting rings (#120). */
 @keyframes omp-loading-orbit {
 	to {
-		--omp-loading-angle: 360deg;
+		transform: rotate(360deg);
 	}
 }
 
@@ -1131,11 +1118,11 @@
 .omp-loading-mark::after {
 	content: "";
 	position: absolute;
-	inset: -7px;
+	inset: -10px;
 	padding: 2.5px;
-	border-radius: 28px;
+	border-radius: 9999px;
 	background: conic-gradient(
-		from var(--omp-loading-angle),
+		from 0deg,
 		transparent 0 62%,
 		color-mix(in srgb, var(--omp-accent) 55%, transparent) 88%,
 		var(--omp-accent)
@@ -1145,6 +1132,8 @@
 		linear-gradient(#000 0 0);
 	-webkit-mask-composite: xor;
 	mask-composite: exclude;
+	pointer-events: none;
+	will-change: transform;
 	animation: omp-loading-orbit 1.8s linear infinite; /* motion-ok: agent starting */
 }
 
@@ -2536,7 +2525,8 @@
 /* Windows and Linux compositors re-blur every pixel under the overlay on each
    frame, and the cost grows with the window: on a 4K window the whole app
    stalled while a dialog was open (#52). There the backdrop only dims. */
-:root:is([data-platform="win32"], [data-platform="linux"]) :is(.omp-dialog-overlay, .omp-drop-overlay) {
+:root:is([data-platform="win32"], [data-platform="linux"], [data-software-rendering="true"])
+	:is(.omp-dialog-overlay, .omp-drop-overlay) {
 	backdrop-filter: none;
 }
 
@@ -2747,7 +2737,7 @@
 	backdrop-filter: blur(14px);
 }
 
-:root:is([data-platform="win32"], [data-platform="linux"]) .omp-view-popover {
+:root:is([data-platform="win32"], [data-platform="linux"], [data-software-rendering="true"]) .omp-view-popover {
 	background: var(--omp-bg-elevated);
 	backdrop-filter: none;
 }

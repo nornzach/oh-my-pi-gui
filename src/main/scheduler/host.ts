@@ -115,10 +115,12 @@ export class SchedulerHost {
 		});
 	}
 
+	#onPowerWake = () => this.scheduler.wake();
+
 	start(): void {
 		this.#registerIpc();
-		powerMonitor.on("resume", () => this.scheduler.wake());
-		powerMonitor.on("unlock-screen", () => this.scheduler.wake());
+		powerMonitor.on("resume", this.#onPowerWake);
+		powerMonitor.on("unlock-screen", this.#onPowerWake);
 		this.scheduler.start();
 		this.#pushSnapshot();
 	}
@@ -127,9 +129,27 @@ export class SchedulerHost {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		powerMonitor.off("resume", this.#onPowerWake);
+		powerMonitor.off("unlock-screen", this.#onPowerWake);
 		if (this.#snapshotTimer) clearTimeout(this.#snapshotTimer);
-		void this.scheduler.stop();
+		const hadLiveRuns = this.scheduler.liveRunCount > 0;
+		const stopping = this.scheduler.stop();
 		for (const sidecar of [...this.#runSidecars]) sidecar.dispose();
+		if (hadLiveRuns) {
+			void stopping.finally(() => {
+				try {
+					this.#store.close();
+				} catch {
+					// Already closed or quitting.
+				}
+			});
+		} else {
+			try {
+				this.#store.close();
+			} catch {
+				// Already closed or quitting.
+			}
+		}
 	}
 
 	/** Run sessions stay out of the sidebar; they open from the Tasks window. */

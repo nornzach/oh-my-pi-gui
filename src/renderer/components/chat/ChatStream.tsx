@@ -25,6 +25,7 @@ import { cx, formatClock, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { messageTimestampMs } from "../../lib/message-identity";
 import { abortActiveTurn, isRenderableMessageText, messageText } from "../../lib/messages";
+import { useNowTick } from "../../lib/now-tick";
 import { collapsibleReadTarget, groupReadRows, type ReadGroupEntry } from "../../lib/read-group";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useExtensionUiStore } from "../../stores/extension-ui";
@@ -1013,7 +1014,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 					onClick={jumpToLatest}
 					aria-label={t("chat.jumpToLatest")}
 					className={cx(
-						"absolute bottom-5 left-1/2 flex h-9 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] px-4 text-omp-md font-medium text-[var(--omp-text)] shadow-[var(--omp-shadow-md)] transition-all duration-200 ease-out hover:-translate-y-0.5 hover:bg-[var(--omp-selected-bg)] active:scale-[0.97]",
+						"absolute bottom-5 left-1/2 flex h-9 -translate-x-1/2 items-center gap-2 rounded-full border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] px-4 text-omp-md font-medium text-[var(--omp-text)] shadow-[var(--omp-shadow-md)] transition-[transform,opacity,background-color] duration-200 ease-out hover:-translate-y-0.5 hover:bg-[var(--omp-selected-bg)] active:scale-[0.97]",
 						pinned
 							? "pointer-events-none translate-y-6 scale-95 opacity-0"
 							: "translate-y-0 scale-100 opacity-100",
@@ -1094,7 +1095,7 @@ export function StreamingRows({
 	onExpandedChange: (expanded: boolean) => void;
 }) {
 	const streamingMessage = useMessagesStore(s => s.streamingMessage);
-	const streamingThinking = useMessagesStore(s => s.streamingThinking);
+	const hasThinking = useMessagesStore(s => isRenderableMessageText(s.streamingThinking));
 	const streamingThinkingStartedAt = useMessagesStore(s => s.streamingThinkingStartedAt);
 	const streamingThinkingCompletedMs = useMessagesStore(s => s.streamingThinkingCompletedMs);
 	const streamingThinkingDurationMs = useMessagesStore(s => s.streamingThinkingDurationMs);
@@ -1130,7 +1131,6 @@ export function StreamingRows({
 		liveTools.push({ id, entry });
 	}
 
-	const hasThinking = isRenderableMessageText(streamingThinking);
 	const hasTools = toolCalls.length + liveTools.length > 0;
 	const compact = transcriptDetail === "compact" || (autoCollapseProcess && hasText && !hasTools);
 	const compactChrome = compact ? !hasText : !hasText && !hasThinking;
@@ -1338,13 +1338,7 @@ export function TurnStatusRow() {
 		const last = s.liveMessages.at(-1) ?? s.messages.at(-1);
 		return last?.role === "assistant" && typeof last.errorMessage === "string" ? last.errorMessage : null;
 	});
-	const now = Date.now();
-	// 1s ticking clock shared by the countdown/elapsed variants.
-	const [, setNowTick] = useState(0);
-	useEffect(() => {
-		const interval = setInterval(() => setNowTick(tick => tick + 1), 1000);
-		return () => clearInterval(interval);
-	}, []);
+	const now = useNowTick(true);
 	const stop = () => void abortActiveTurn(rpc, tabId);
 
 	if (retryInfo) {

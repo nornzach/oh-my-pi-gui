@@ -48,6 +48,7 @@ import {
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { GpuFallbackStatus } from "../../../shared/ipc-types";
 import {
 	flagsToCommandLine,
 	type LaunchProfile,
@@ -415,6 +416,8 @@ export function SettingsWindow() {
 	const [launchDrafts, setLaunchDrafts] = useState<Partial<Record<LaunchTextField, string>>>({});
 	const [launchRestarting, setLaunchRestarting] = useState(false);
 	const [codeLineNumbers, setCodeLineNumbers] = useState(false);
+	const [gpuStatus, setGpuStatus] = useState<GpuFallbackStatus | null>(null);
+	const [gpuReenabling, setGpuReenabling] = useState(false);
 	const cwd = useSessionStore(state => state.cwd);
 	// Never restart out from under a model run, compaction, or foreground
 	// composer execution. Bash/eval pending bubbles are the live execution
@@ -511,6 +514,20 @@ export function SettingsWindow() {
 			cancelled = true;
 		};
 	}, [open, reloadToken, sidecarReady, t, tabRpc]);
+
+	useEffect(() => {
+		if (!open) return;
+		let cancelled = false;
+		void window.omp?.system
+			?.gpuStatus?.()
+			.then(status => {
+				if (!cancelled) setGpuStatus(status);
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [open]);
 
 	useEffect(() => {
 		if (!open || sidecarReady) return;
@@ -874,9 +891,10 @@ export function SettingsWindow() {
 			item =>
 				(item.id !== "configEditor" || window.omp?.platform === "darwin") &&
 				(item.id !== "closeToTray" || window.omp?.platform !== "darwin") &&
+				(item.id !== "hardwareAcceleration" || gpuStatus !== null) &&
 				matchesGuiSettingSearch(item, q),
 		);
-	}, [query]);
+	}, [query, gpuStatus]);
 	const locateSetting = (targetTab: string, id: string) => {
 		setTab(targetTab);
 		setQuery("");
@@ -901,7 +919,7 @@ export function SettingsWindow() {
 			});
 			setFocusedSetting(null);
 		}
-	}, [tab, query, open, focusedSetting]);
+	}, [tab, query, open, focusedSetting, gpuStatus]);
 
 	// Focus management for the fullscreen dialog: initial focus, Tab trap, restore.
 	const dialogRef = useRef<HTMLDivElement>(null);
@@ -1839,6 +1857,69 @@ export function SettingsWindow() {
 																		)
 																	}
 																/>
+															</div>
+														)}
+														{gpuStatus && (
+															<div
+																id="setting-gui-hardwareAcceleration"
+																className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
+															>
+																<div className="omp-settings-row flex items-start justify-between gap-4 py-1">
+																	<div className="min-w-0 flex-1 space-y-1">
+																		<div className="flex flex-wrap items-center gap-2">
+																			<span className="text-omp-sm font-medium text-(--omp-text)">
+																				{t("settings.gui.hardwareAcceleration")}
+																			</span>
+																			<span
+																				className={cx(
+																					"inline-flex items-center rounded-full border px-2 py-0.5 text-omp-xs font-medium",
+																					gpuStatus.hardwareAcceleration
+																						? "border-(--omp-success)/35 text-(--omp-success)"
+																						: "border-(--omp-warning)/45 text-(--omp-warning)",
+																				)}
+																			>
+																				{gpuStatus.hardwareAcceleration
+																					? t("settings.gui.hardwareAccelerationActive")
+																					: t("settings.gui.hardwareAccelerationFallback")}
+																			</span>
+																		</div>
+																		<p className="text-omp-xs leading-relaxed text-(--omp-muted)">
+																			{gpuStatus.hardwareAcceleration
+																				? t("settings.gui.hardwareAccelerationActiveDesc")
+																				: gpuStatus.disabledBy === "switch"
+																					? t("settings.gui.hardwareAccelerationSwitchDesc")
+																					: gpuStatus.sticky
+																						? t("settings.gui.hardwareAccelerationStickyDesc", {
+																								crashes: gpuStatus.crashes,
+																							})
+																						: t("settings.gui.hardwareAccelerationTemporaryDesc")}
+																		</p>
+																	</div>
+																	{!gpuStatus.hardwareAcceleration &&
+																		gpuStatus.disabledBy === "marker" && (
+																			<Button
+																				className="shrink-0"
+																				disabled={gpuReenabling}
+																				onClick={() => {
+																					setGpuReenabling(true);
+																					void window.omp.system
+																						.reenableGpu()
+																						.catch(() => {})
+																						.finally(() => setGpuReenabling(false));
+																				}}
+																				size="sm"
+																				variant="secondary"
+																			>
+																				<RotateCw
+																					className={cx(
+																						"h-3.5 w-3.5",
+																						gpuReenabling && "animate-spin",
+																					)}
+																				/>
+																				{t("settings.gui.hardwareAccelerationReenable")}
+																			</Button>
+																		)}
+																</div>
 															</div>
 														)}
 													</div>

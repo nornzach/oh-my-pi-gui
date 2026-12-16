@@ -63,15 +63,18 @@ export interface LoginShellEnv {
 const PROBE_FAILED: LoginShellEnv = { env: {}, path: null, editor: null };
 
 let cached: LoginShellEnv | undefined;
+let inFlight: Promise<LoginShellEnv> | undefined;
 
 /** Test seam: drop the cached probe so a stubbed SHELL/HOME takes effect. */
 export function resetLoginShellEnvCache(): void {
 	cached = undefined;
+	inFlight = undefined;
 }
 
 /** Probe `$SHELL -ilc 'env'` once and cache; on failure every field is empty. */
 export function resolveLoginShellEnv(): Promise<LoginShellEnv> {
 	if (cached) return Promise.resolve(cached);
+	if (inFlight) return inFlight;
 	// Windows has no login-shell probe. Keep the inherited environment and add
 	// the well-known per-user tool directories through fallbackBinDirs().
 	if (process.platform === "win32") {
@@ -79,8 +82,10 @@ export function resolveLoginShellEnv(): Promise<LoginShellEnv> {
 		return Promise.resolve(PROBE_FAILED);
 	}
 	const { promise, resolve } = Promise.withResolvers<LoginShellEnv>();
+	inFlight = promise;
 	const finish = (env: LoginShellEnv) => {
 		cached = env;
+		inFlight = undefined;
 		resolve(env);
 	};
 	const shell = process.env.SHELL || "/bin/zsh";

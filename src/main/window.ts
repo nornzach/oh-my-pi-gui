@@ -25,6 +25,7 @@ import {
 	type SessionKind,
 } from "../shared/ipc-types";
 import {
+	approveSystemShutdown,
 	confirmCloseWindowWithRunningWork,
 	confirmDiscardFileDrafts,
 	isQuitting,
@@ -35,10 +36,12 @@ import { isWindowShown, shouldHideWindowOnClose, shouldPersistWindowBounds } fro
 import { relaunchArguments } from "./deep-link";
 import { editableContextMenuTemplate } from "./editable-context-menu";
 import { setWindowFileDrafts } from "./file-draft-guard";
+import { markGpuShutdownInProgress } from "./gpu-fallback";
 import { getMainLanguage, mainT } from "./i18n";
 import {
 	type ApplicationResourceIdentity,
 	applicationResourcesChanged,
+	isRendererProcessCrash,
 	type RendererFailure,
 	shouldReloadRenderer,
 	shouldRestartForChangedResources,
@@ -105,12 +108,15 @@ export type SpawnWindow = (cwd?: string, pendingSessionPath?: string, kind?: Ses
 
 export interface WindowManagerOptions {
 	shouldCloseToTray?: () => boolean;
+	/** Called right before a window closes or hides (e.g. flush debounced tab layouts while the window is still live). */
+	onBeforeWindowClose?: () => void;
 }
 
 export class WindowManager {
 	#records = new Map<number, WindowRecord>();
 	#store: Store<StoreSchema>;
 	#shouldCloseToTray: () => boolean;
+	#onBeforeWindowClose: () => void;
 	#resourceArchivePath = app.isPackaged ? join(process.resourcesPath, "app.asar") : null;
 	#launchResourceIdentity = this.#readResourceIdentity();
 	#resourceRestartScheduled = false;
@@ -128,6 +134,7 @@ export class WindowManager {
 	constructor(options?: WindowManagerOptions) {
 		this.#store = new Store<StoreSchema>({ name: "window-state" });
 		this.#shouldCloseToTray = options?.shouldCloseToTray ?? (() => false);
+		this.#onBeforeWindowClose = options?.onBeforeWindowClose ?? (() => {});
 	}
 
 	createWindow(opts: { cwd: string; pendingSessionPath?: string }): BrowserWindow {
@@ -199,8 +206,26 @@ export class WindowManager {
 			win.show();
 		});
 
-		win.on("enter-full-screen", () => win.webContents.send(IPC_EVENTS.WINDOW_FULLSCREEN, true));
-		win.on("leave-full-screen", () => win.webContents.send(IPC_EVENTS.WINDOW_FULLSCREEN, false));
+		win.on("enter-full-screen", () => {
+			if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+				win.webContents.send(IPC_EVENTS.WINDOW_FULLSCREEN, true);
+			}
+		});
+		win.on("leave-full-screen", () => {
+			if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+				win.webContents.send(IPC_EVENTS.WINDOW_FULLSCREEN, false);
+			}
+		});
+		// Windows OS shutdown/logoff uses BrowserWindow `session-end` rather than
+		// powerMonitor("shutdown") (which is macOS/Linux only in Electron).
+		// Intentionally do NOT latch on `query-session-end`, which fires before
+		// shutdown is committed and can be cancelled by the user.
+		if (process.platform === "win32") {
+			win.on("session-end", () => {
+				markGpuShutdownInProgress();
+				approveSystemShutdown();
+			});
+		}
 
 		// Open external links in browser. Scheme-checked: renderer surfaces
 		// (OSC 8 anchors, target=_blank) must not be able to launch arbitrary
@@ -224,6 +249,7 @@ export class WindowManager {
 				})
 			) {
 				this.#persistState(win);
+				this.#onBeforeWindowClose();
 				event.preventDefault();
 				win.hide();
 				return;
@@ -233,10 +259,12 @@ export class WindowManager {
 				return;
 			}
 			this.#persistState(win);
+			this.#onBeforeWindowClose();
 		});
 
 		win.on("closed", () => {
 			setWindowFileDrafts(record.id, false);
+			this.#crashRecoveryOffered.delete(record.id);
 			this.#records.delete(record.id);
 			for (const listener of this.#windowClosedListeners) listener(record);
 		});
@@ -312,7 +340,8 @@ export class WindowManager {
 
 		win.webContents.on("render-process-gone", (_event, details) => {
 			const now = Date.now();
-			const shouldReload = shouldReloadRenderer(details.reason, lastRendererRecoveryAt, now);
+			const isCrash = isRendererProcessCrash(details);
+			const shouldReload = shouldReloadRenderer(details.reason, lastRendererRecoveryAt, now, details.exitCode);
 			const resourcesChanged = this.#resourcesChangedSinceLaunch();
 			if (shouldReload && !resourcesChanged) lastRendererRecoveryAt = now;
 			writeRuntimeLog(
@@ -329,8 +358,9 @@ export class WindowManager {
 				},
 				context(),
 			);
-			// The window closed along with its renderer: nothing to recover.
-			if (win.isDestroyed()) return;
+			// The window closed, app is quitting, or the OS terminated the renderer
+			// during shutdown/logoff — never reload or pop up a crash dialog (#119).
+			if (win.isDestroyed() || isQuitting() || !isCrash) return;
 			if (this.#restartForChangedResources(record, { kind: "process-gone", reloadable: shouldReload })) return;
 			if (shouldReload) {
 				queueMicrotask(() => {
@@ -461,7 +491,11 @@ export class WindowManager {
 		const answer = win.isDestroyed()
 			? await dialog.showMessageBox(options)
 			: await dialog.showMessageBox(win, options);
-		if (answer.response !== 0) return;
+		if (answer.response !== 0) {
+			// Bypass close-to-tray and unsaved-draft prompts for an already-dead renderer.
+			if (!win.isDestroyed()) win.destroy();
+			return;
+		}
 		requestQuit(() => app.relaunch({ args: relaunchArguments() }));
 	}
 

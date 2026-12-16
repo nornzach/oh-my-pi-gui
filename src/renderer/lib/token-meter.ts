@@ -7,7 +7,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentMessage } from "../../shared/rpc-types";
 import { readUsage, usageTokPerSec } from "../components/chat/UsageRow";
-import { useMessagesStore } from "../stores/messages";
+import { type MessagesStore, useMessagesStore } from "../stores/messages";
+import { sessionRuntimeStore, useRuntimeTabId } from "../stores/session-runtime-context";
 import { SpeedTracker } from "./thinking";
 
 export const TOKEN_METER_WINDOW_MS = 60_000;
@@ -71,8 +72,8 @@ export function lastTurnFacts(messages: readonly AgentMessage[]): TurnFacts {
 
 /** Live char/s gauge over the streaming buffers, with a rolling 60 s series. */
 export function useLiveThroughput(active: boolean): ThroughputSample {
-	const text = useMessagesStore(state => state.streamingText);
-	const thinking = useMessagesStore(state => state.streamingThinking);
+	const tabId = useRuntimeTabId();
+	const messagesStore = sessionRuntimeStore<MessagesStore>(tabId, "messages") ?? useMessagesStore;
 	const trackerRef = useRef<SpeedTracker | null>(null);
 	if (trackerRef.current === null) trackerRef.current = new SpeedTracker();
 	const lastRef = useRef<{ len: number; time: number } | null>(null);
@@ -80,24 +81,25 @@ export function useLiveThroughput(active: boolean): ThroughputSample {
 	const [, setTick] = useState(0);
 
 	useEffect(() => {
-		if (!active) {
-			lastRef.current = null;
-			return;
-		}
-		const length = text.length + thinking.length;
-		const now = performance.now();
-		const last = lastRef.current;
-		if (last !== null && length < last.len) trackerRef.current?.reset();
-		if (last !== null && length > last.len && now > last.time) {
-			trackerRef.current?.observe(((length - last.len) / (now - last.time)) * 1000, now);
-		}
-		lastRef.current = { len: length, time: now };
-	}, [text, thinking, active]);
-
-	useEffect(() => {
+		lastRef.current = null;
+		trackerRef.current?.reset();
+		samplesRef.current = [];
 		if (!active) return;
+		const observeCurrent = (now: number) => {
+			const state = messagesStore.getState();
+			const length = state.streamingText.length + state.streamingThinking.length;
+			const last = lastRef.current;
+			if (last !== null && length < last.len) trackerRef.current?.reset();
+			if (last !== null && length > last.len && now > last.time) {
+				trackerRef.current?.observe(((length - last.len) / (now - last.time)) * 1000, now);
+			}
+			lastRef.current = { len: length, time: now };
+		};
+		observeCurrent(performance.now());
 		const timer = setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
 			const now = performance.now();
+			observeCurrent(now);
 			samplesRef.current.push({ time: now, rate: trackerRef.current?.getSpeed(now) ?? 0 });
 			// A panel left open through a long run must not accumulate every tick.
 			const cutoff = now - TOKEN_METER_WINDOW_MS;
@@ -105,7 +107,7 @@ export function useLiveThroughput(active: boolean): ThroughputSample {
 			setTick(value => value + 1);
 		}, TOKEN_METER_TICK_MS);
 		return () => clearInterval(timer);
-	}, [active]);
+	}, [active, messagesStore]);
 
 	const { history, peak, average } = summarizeHistory(samplesRef.current, performance.now());
 	return { rate: active ? (trackerRef.current?.getSpeed() ?? 0) : 0, history, peak, average };

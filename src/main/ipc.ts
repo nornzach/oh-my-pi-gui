@@ -94,7 +94,7 @@ import {
 	type SettingsTransferPreview,
 } from "../shared/settings-transfer";
 import { agentDir } from "./agent-paths";
-import { requestQuit } from "./app-quit";
+import { requestQuit, requestQuitWithTrigger } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
 import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
@@ -106,12 +106,19 @@ import {
 	readCustomThemes,
 	saveCustomTheme,
 } from "./custom-themes";
+import { relaunchArguments } from "./deep-link";
 import { ensureDefaultWorkspace } from "./default-workspace";
 import { readDocumentPreview } from "./document-preview";
 import { openInExternalEditor, openMacConfigEditor } from "./editor";
 import { setWindowFileDrafts } from "./file-draft-guard";
 import { readImageFile } from "./fs-image";
 import { VIDEO_SCHEME, VideoFiles } from "./fs-video";
+import {
+	clearGpuFallbackMarker,
+	filterGpuRelaunchArgs,
+	getGpuFallbackStatus,
+	markGpuShutdownInProgress,
+} from "./gpu-fallback";
 import { mainT } from "./i18n";
 import type { LocalDockerManager } from "./local-bot/docker-manager";
 import type { LocalBotRuntime } from "./local-bot/runtime";
@@ -681,11 +688,34 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		deps.remoteDeployer?.cancel();
 	});
 
+	// Track last applied progress aggregate so redundant pushes don't churn OS dock/taskbar APIs.
+	let lastAppliedProgress: RunProgressState | null = null;
+	const applyRunProgressAggregate = () => {
+		const next = aggregateProgress([...progressStates.values()]);
+		if (next === lastAppliedProgress) return;
+		lastAppliedProgress = next;
+		windowManager.setRunProgress(next);
+	};
+
+	const applyTrayStateAggregate = (preferred?: TrayState) => {
+		const values = [...trayStates.values()];
+		if (values.length === 0) {
+			if (preferred) setTrayState({ ...preferred, status: "idle" });
+			return;
+		}
+		const base = preferred ?? values[values.length - 1];
+		if (!base) return;
+		setTrayState({ ...base, status: aggregateTrayStatus(values) });
+	};
+
 	// Drop a closed window's tray/progress snapshot so the aggregate reflects
-	// only live windows (and re-render the tray with the new aggregate).
+	// only live windows (and re-render the tray/dock with the new aggregate).
 	windowManager.subscribeWindowClosed(record => {
-		trayStates.delete(record.id);
-		progressStates.delete(record.id);
+		const removedTray = trayStates.get(record.id);
+		const hadTray = trayStates.delete(record.id);
+		const hadProgress = progressStates.delete(record.id);
+		if (hadTray) applyTrayStateAggregate(trayStates.size === 0 ? removedTray : undefined);
+		if (hadProgress) applyRunProgressAggregate();
 		benchmarkRunners.get(record.id)?.abort();
 		benchmarkRunners.delete(record.id);
 	});
@@ -713,9 +743,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return false;
 	};
 
-	// Session index changes
+	// Session index changes — skip hidden/minimized windows (renderer refreshes on visibilitychange).
 	sessionIndex.onChange = () => {
-		broadcast(windowManager, IPC_EVENTS.SESSIONS_CHANGED, undefined);
+		broadcastVisible(windowManager, IPC_EVENTS.SESSIONS_CHANGED, undefined);
 	};
 
 	// Log lines (batched by LogWatcher)
@@ -763,7 +793,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 
 	logWatcher.onLines = lines => {
-		broadcast(windowManager, IPC_EVENTS.LOG_LINE, { lines, nextSequence: logWatcher.getSnapshot().nextSequence });
+		broadcastVisible(windowManager, IPC_EVENTS.LOG_LINE, { lines, nextSequence: logWatcher.nextSequence });
 	};
 
 	// ========================================================================
@@ -810,8 +840,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		const winId = BrowserWindow.fromWebContents(event.sender)?.webContents.id;
 		if (winId === undefined) return;
 		trayStates.set(winId, state);
-		const aggregate = aggregateTrayStatus([...trayStates.values()]);
-		setTrayState({ ...state, status: aggregate });
+		applyTrayStateAggregate(state);
 	});
 
 	// Run-progress (terminal.showProgress): aggregate per-window the same way —
@@ -820,7 +849,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		const winId = BrowserWindow.fromWebContents(event.sender)?.webContents.id;
 		if (winId === undefined) return;
 		progressStates.set(winId, state);
-		windowManager.setRunProgress(aggregateProgress([...progressStates.values()]));
+		applyRunProgressAggregate();
 	});
 
 	ipcMain.handle(
@@ -1338,6 +1367,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		chrome: process.versions.chrome ?? "?",
 		node: process.versions.node ?? "?",
 	}));
+	ipcMain.handle(IPC_COMMANDS.SYSTEM_GPU_STATUS, () => getGpuFallbackStatus());
+	ipcMain.handle(IPC_COMMANDS.SYSTEM_GPU_REENABLE, async () => {
+		const restarted = await requestQuitWithTrigger(() => {
+			clearGpuFallbackMarker();
+			markGpuShutdownInProgress();
+			app.relaunch({ args: filterGpuRelaunchArgs(relaunchArguments(), "disable-gpu") });
+			app.quit();
+		});
+		return { restarted };
+	});
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_OPEN_EXTERNAL, async (_event, url: string) => {
 		if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
 			await shell.openExternal(url);
@@ -1494,7 +1533,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (payload.key === "language" && isLanguage(payload.value)) {
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			for (const window of BrowserWindow.getAllWindows()) {
-				window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, payload.value);
+				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+					window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, payload.value);
+				}
 			}
 		}
 		// Saved shortcuts: menu accelerators and the system-wide show/hide shortcut
@@ -1505,7 +1546,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			// Not the saving window: it already holds the newer state, and a reload
 			// racing its next save would flash the older one back.
 			for (const window of BrowserWindow.getAllWindows()) {
-				if (window.webContents !== event.sender) window.webContents.send(IPC_EVENTS.KEYMAP_CHANGED);
+				if (window.webContents !== event.sender && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+					window.webContents.send(IPC_EVENTS.KEYMAP_CHANGED);
+				}
 			}
 		}
 	});
@@ -1972,7 +2015,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 function broadcast(windowManager: WindowManager, channel: string, data: unknown): void {
 	for (const win of windowManager.getAllWindows()) {
-		if (!win.isDestroyed()) {
+		if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+			win.webContents.send(channel, data);
+		}
+	}
+}
+
+function broadcastVisible(windowManager: WindowManager, channel: string, data: unknown): void {
+	for (const win of windowManager.getAllWindows()) {
+		if (!win.isDestroyed() && !win.webContents.isDestroyed() && win.isVisible() && !win.isMinimized()) {
 			win.webContents.send(channel, data);
 		}
 	}

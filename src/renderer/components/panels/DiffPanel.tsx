@@ -614,13 +614,15 @@ const MODES: { id: DiffScope; icon: LucideIcon }[] = [
 	{ id: "artifacts", icon: Package },
 ];
 
+const EMPTY_TOOLS: ReadonlyMap<string, ToolEntry> = new Map();
+
 export function DiffPanel() {
 	const t = useT();
-	const activeTools = useToolsStore(state => state.activeTools);
 	const [split, setSplit] = useState(false);
 	// Store-owned so the transcript's "Review" link can open a specific scope.
 	const mode = useUiStore(state => state.diffScope);
 	const setMode = useUiStore(state => state.setDiffScope);
+	const activeTools = useToolsStore(state => (mode === "repository" ? EMPTY_TOOLS : state.activeTools));
 	const [scopeMenu, setScopeMenu] = useState<ContextMenuAnchor | null>(null);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const cwd = useSessionStore(state => state.cwd);

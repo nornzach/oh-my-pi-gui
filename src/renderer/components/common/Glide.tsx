@@ -27,6 +27,7 @@ export interface GlideProps {
 export function Glide({ activeKey, selector, variant }: GlideProps) {
 	const markRef = useRef<HTMLSpanElement>(null);
 	const lastKey = useRef<string | null>(null);
+	const lastBox = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
 	const placeRef = useRef<(slide: boolean) => void>(() => {});
 
 	placeRef.current = (slide: boolean) => {
@@ -36,20 +37,31 @@ export function Glide({ activeKey, selector, variant }: GlideProps) {
 		const target = activeKey === null ? null : container.querySelector<HTMLElement>(selector);
 		const box = target?.getBoundingClientRect();
 		if (!target || !box || box.width === 0 || box.height === 0) {
+			lastBox.current = null;
 			container.removeAttribute("data-glide-ready");
 			mark.hidden = true;
 			return;
 		}
 		const origin = container.getBoundingClientRect();
+		const x = box.left - origin.left - container.clientLeft + container.scrollLeft;
+		const y = box.top - origin.top - container.clientTop + container.scrollTop;
+		const w = box.width;
+		const h = box.height;
 		const wasHidden = mark.hidden || !container.hasAttribute("data-glide-ready");
+		const prev = lastBox.current;
+		// Skip style mutations and synchronous reflow when geometry is unchanged.
+		if (!wasHidden && prev && prev.x === x && prev.y === y && prev.w === w && prev.h === h) {
+			return;
+		}
+		lastBox.current = { x, y, w, h };
 		// A mark that was not on screen has nowhere to slide from: it appears in place.
 		const animate = slide && !wasHidden;
 		if (!animate) mark.style.transitionDuration = "0s";
 		mark.hidden = false;
-		mark.style.setProperty("--glide-x", `${box.left - origin.left - container.clientLeft + container.scrollLeft}px`);
-		mark.style.setProperty("--glide-y", `${box.top - origin.top - container.clientTop + container.scrollTop}px`);
-		mark.style.setProperty("--glide-w", `${box.width}px`);
-		mark.style.setProperty("--glide-h", `${box.height}px`);
+		mark.style.setProperty("--glide-x", `${x}px`);
+		mark.style.setProperty("--glide-y", `${y}px`);
+		mark.style.setProperty("--glide-w", `${w}px`);
+		mark.style.setProperty("--glide-h", `${h}px`);
 		if (!animate) {
 			// Commit the jump before transitions come back on.
 			mark.getBoundingClientRect();

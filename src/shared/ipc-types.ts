@@ -258,6 +258,10 @@ export const IPC_COMMANDS = {
 	RECORDER_SAVE: "recorder:save",
 	/** Open external URL */
 	SYSTEM_INFO: "system:info",
+	/** Current hardware acceleration / GPU fallback state (#119). */
+	SYSTEM_GPU_STATUS: "system:gpu-status",
+	/** Clear any GPU fallback marker and restart with hardware acceleration (#119). */
+	SYSTEM_GPU_REENABLE: "system:gpu-reenable",
 	SYSTEM_OPEN_EXTERNAL: "system:open-external",
 	SYSTEM_FETCH_REMOTE_IMAGE: "system:fetch-remote-image",
 	/** Open a file path in the system editor (relative resolves against the workspace) */
@@ -447,6 +451,12 @@ export type RuntimeErrorSource =
 	| "renderer-unresponsive"
 	| "application-resources"
 	| "child-process"
+	| "gpu-fallback"
+	| "sidecar-restart"
+	| "scheduler"
+	| "conversation-index"
+	| "local-bots"
+	| "main-process"
 	| "main-uncaught"
 	| "main-unhandled-rejection"
 	| "unknown";
@@ -1456,6 +1466,16 @@ export interface LogBatch {
 	nextSequence: number;
 }
 
+/** Hardware acceleration status and crash-fallback state (#119). */
+export interface GpuFallbackStatus {
+	hardwareAcceleration: boolean;
+	disabledBy: "none" | "switch" | "marker";
+	sticky: boolean;
+	crashes: number;
+	lastCrashAt: string | null;
+	lastCrashReason: string | null;
+}
+
 /** Versions/environment the feedback dialog attaches to bug reports. */
 export interface SystemInfo {
 	appVersion: string;
@@ -1975,6 +1995,8 @@ export interface OmpApi {
 	};
 	system: {
 		info(): Promise<SystemInfo>;
+		gpuStatus(): Promise<GpuFallbackStatus>;
+		reenableGpu(): Promise<{ restarted: boolean }>;
 		openExternal(url: string): Promise<void>;
 		fetchRemoteImage(url: string): Promise<string | null>;
 		/** Open a file in the system editor; relative paths resolve against the workspace. */

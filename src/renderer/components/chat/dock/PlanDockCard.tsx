@@ -243,7 +243,10 @@ export function PlanDockCard() {
 	// …and poll quietly while the planning turn streams so edits surface live.
 	useEffect(() => {
 		if (!isStreaming || !planModeEnabled) return;
-		const timer = setInterval(() => void load({ quiet: true }), POLL_STREAMING_MS);
+		const timer = setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			void load({ quiet: true });
+		}, POLL_STREAMING_MS);
 		return () => clearInterval(timer);
 	}, [isStreaming, planModeEnabled, load]);
 

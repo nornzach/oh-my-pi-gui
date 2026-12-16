@@ -5,8 +5,9 @@
  * transcript on its way — never a lone spinner on a blank page.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { translate, useT } from "../../lib/i18n";
+import { useNowTick } from "../../lib/now-tick";
 import { PiLogo } from "../common";
 
 /** Below this the wait is not worth a clock. */
@@ -26,11 +27,7 @@ function formatElapsed(ms: number): string {
 export function TranscriptLoading() {
 	const t = useT();
 	const [startedAt] = useState(() => Date.now());
-	const [now, setNow] = useState(startedAt);
-	useEffect(() => {
-		const interval = setInterval(() => setNow(Date.now()), 1000);
-		return () => clearInterval(interval);
-	}, []);
+	const now = useNowTick(true);
 	const elapsedMs = Math.max(0, now - startedAt);
 	const slow = elapsedMs >= SLOW_HINT_MS;
 

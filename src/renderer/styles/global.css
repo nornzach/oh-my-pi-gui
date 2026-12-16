@@ -429,12 +429,22 @@ kbd,
 	}
 }
 
-@keyframes omp-shimmer {
+@keyframes omp-shimmer-pulse {
+	0%,
+	100% {
+		opacity: 0.52;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+
+@keyframes omp-skeleton-sweep {
 	from {
-		background-position: 200% 0;
+		transform: translateX(-100%);
 	}
 	to {
-		background-position: -200% 0;
+		transform: translateX(100%);
 	}
 }
 
@@ -532,15 +542,19 @@ kbd,
 }
 
 .omp-skeleton {
+	position: relative;
+	overflow: hidden;
 	border-radius: var(--radius-md);
-	background: linear-gradient(
-		100deg,
-		var(--omp-bg-tertiary) 40%,
-		var(--omp-bg-elevated) 50%,
-		var(--omp-bg-tertiary) 60%
-	);
-	background-size: 200% 100%;
-	animation: omp-shimmer 1.4s linear infinite; /* motion-ok: loading placeholder sweep */
+	background: var(--omp-bg-tertiary);
+}
+
+.omp-skeleton::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background: linear-gradient(100deg, transparent 20%, var(--omp-bg-elevated) 50%, transparent 80%);
+	will-change: transform;
+	animation: omp-skeleton-sweep 1.4s linear infinite; /* motion-ok: loading placeholder sweep */
 }
 
 /* Status reads as a small dot, never as a bar: a bar beside a row reads as
@@ -576,6 +590,7 @@ kbd,
 	inset: 0;
 	border-radius: inherit;
 	background: currentColor;
+	will-change: transform, opacity;
 	animation: omp-beacon-core 1.6s ease-in-out infinite; /* motion-ok: slow semantic status signal */
 }
 
@@ -586,7 +601,7 @@ kbd,
 	padding: 1.25px;
 	border-radius: 9999px;
 	background: conic-gradient(
-		from var(--omp-loading-angle),
+		from 0deg,
 		transparent 0 45%,
 		color-mix(in srgb, currentColor 60%, transparent) 80%,
 		currentColor
@@ -597,31 +612,22 @@ kbd,
 	-webkit-mask-composite: xor;
 	mask-composite: exclude;
 	pointer-events: none;
+	will-change: transform;
 	animation: omp-loading-orbit 1.1s linear infinite; /* motion-ok: agent working */
 }
 
 .omp-indeterminate-progress {
 	width: 30%;
+	will-change: transform;
 	animation: omp-indeterminate-progress 1.1s cubic-bezier(0.65, 0, 0.35, 1) infinite; /* motion-ok: switching progress */
 }
 
-/* Live work labels ("Thinking", "Running 2 commands") carry a slow light
-   sweep across the glyphs instead of a spinner or a colored label. */
+/* Live work labels ("Thinking", "Running 2 commands") carry a soft
+   compositor-only opacity breath instead of a repainting background sweep (#120). */
 .omp-shimmer-text {
-	color: var(--omp-muted);
-	background: linear-gradient(
-		90deg,
-		var(--omp-muted) 0%,
-		var(--omp-muted) 40%,
-		var(--omp-text) 50%,
-		var(--omp-muted) 60%,
-		var(--omp-muted) 100%
-	);
-	background-size: 250% 100%;
-	-webkit-background-clip: text;
-	background-clip: text;
-	-webkit-text-fill-color: transparent;
-	animation: omp-shimmer 2.2s linear infinite; /* motion-ok: live work label sweep */
+	color: var(--omp-text);
+	will-change: opacity;
+	animation: omp-shimmer-pulse 2s ease-in-out infinite; /* motion-ok: live work label pulse */
 }
 
 .omp-progress-width {
@@ -1277,8 +1283,14 @@ kbd,
 		transition-delay: 0ms !important;
 	}
 
-	.omp-signal-light--active::after {
+	.omp-signal-light--active::before,
+	.omp-signal-light--active::after,
+	.omp-skeleton::after {
 		animation: none;
+	}
+
+	.omp-skeleton::after {
+		opacity: 0;
 	}
 
 	.omp-indeterminate-progress {
@@ -1289,9 +1301,17 @@ kbd,
 
 	.omp-shimmer-text {
 		animation: none;
-		background: none;
-		-webkit-text-fill-color: currentColor;
+		opacity: 1;
 	}
+}
+
+/* Pause all CSS animations (including Tailwind .animate-spin / .animate-pulse)
+   while the window is hidden, minimized, or in the tray so background windows
+   burn zero compositor/CPU frames (#120). */
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+	animation-play-state: paused !important;
 }
 
 :root[data-theme="light"] {

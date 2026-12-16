@@ -17,6 +17,7 @@ export function ReasoningGauge({ reported, live = true }: { reported: number; li
 		let previous: typeof latest.current | null = null;
 		let baseline: typeof latest.current | null = null;
 		const sampleText = () => {
+			if (typeof document !== "undefined" && document.hidden) return;
 			if (previous === latest.current) return;
 			previous = latest.current;
 			const { reported: tokens, time } = previous;

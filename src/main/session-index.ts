@@ -167,6 +167,7 @@ interface TailParseResult {
 
 export class SessionIndex {
 	#watcher: FSWatcher | null = null;
+	#notifyTimer: NodeJS.Timeout | null = null;
 	#parseCache = new StampedLru<CachedSessionParse>(MAX_PARSE_CACHE_ENTRIES);
 	#textCache = new StampedLru<string>(SEARCH_CACHE_BYTES, text => text.length);
 	#sessionsDir: string;
@@ -200,14 +201,13 @@ export class SessionIndex {
 		}
 		this.#watcher = watch(this.#sessionsDir, {
 			persistent: true,
-			ignoreInitial: false,
+			ignoreInitial: true,
 			depth: 1,
 			ignored: (path, stats) => {
 				const parts = relative(root, path).split(sep);
 				if (parts.length < 2) return false;
 				return parts.length > 2 || !path.endsWith(".jsonl") || stats?.isDirectory() === true;
 			},
-			awaitWriteFinish: { stabilityThreshold: 300, pollInterval: 100 },
 		});
 
 		// add/change/unlink all mean the same thing here: this one file's cached
@@ -218,6 +218,10 @@ export class SessionIndex {
 	}
 
 	stop(): void {
+		if (this.#notifyTimer) {
+			clearTimeout(this.#notifyTimer);
+			this.#notifyTimer = null;
+		}
 		this.#watcher?.close();
 		this.#watcher = null;
 		this.#parseCache.clear();
@@ -864,6 +868,11 @@ export class SessionIndex {
 	}
 
 	#notifyChange(): void {
-		this.onChange?.();
+		if (this.#notifyTimer) clearTimeout(this.#notifyTimer);
+		this.#notifyTimer = setTimeout(() => {
+			this.#notifyTimer = null;
+			this.onChange?.();
+		}, 200);
+		this.#notifyTimer.unref?.();
 	}
 }

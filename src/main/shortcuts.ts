@@ -17,13 +17,26 @@ import {
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF, type NativeChordId, nativeAccelerator } from "../shared/hotkeys";
 import type { IpcWindowToggleStatus } from "../shared/ipc-types";
 
-// electron-store re-reads the file on every get, so this sees the IPC handler's writes.
-const prefs = new Store<Record<string, unknown>>({ name: "prefs" });
+// Lazy electron-store getters so --user-data-dir and app.setName("omp") take effect first.
+let prefsStore: Store<Record<string, unknown>> | null = null;
+function getPrefs(): Store<Record<string, unknown>> {
+	prefsStore ??= new Store<Record<string, unknown>>({ name: "prefs" });
+	return prefsStore;
+}
 const mac = process.platform === "darwin";
 // The layout the renderer last reported, kept so the first registration at
 // startup already lands on the right key.
-const layoutStore = new Store<{ layout?: Record<string, string> }>({ name: "keyboard-layout" });
-setKeyboardLayout(storedLayout());
+let layoutStoreRef: Store<{ layout?: Record<string, string> }> | null = null;
+let layoutHydrated = false;
+function getLayoutStore(): Store<{ layout?: Record<string, string> }> {
+	layoutStoreRef ??= new Store<{ layout?: Record<string, string> }>({ name: "keyboard-layout" });
+	return layoutStoreRef;
+}
+function ensureStoredLayoutLoaded(): void {
+	if (layoutHydrated) return;
+	layoutHydrated = true;
+	setKeyboardLayout(storedLayout());
+}
 
 let toggleHandler: (() => void) | null = null;
 let registeredAccelerator: string | undefined;
@@ -31,11 +44,13 @@ let status: IpcWindowToggleStatus = { registered: false };
 
 /** Accelerator for a native shortcut under the saved prefs; undefined when turned off. */
 export function nativeShortcut(id: NativeChordId): string | undefined {
+	const prefs = getPrefs();
 	return nativeAccelerator(id, prefs.get(KEYMAP_OVERRIDES_PREF), prefs.get(KEYMAP_DISABLED_PREF), mac);
 }
 
 /** Install the show/hide handler and register it under the saved shortcut. */
 export function bindWindowToggle(handler: () => void): void {
+	ensureStoredLayoutLoaded();
 	toggleHandler = handler;
 	applyWindowToggle();
 }
@@ -74,15 +89,16 @@ export function windowToggleStatus(): IpcWindowToggleStatus {
  */
 export function updateKeyboardLayout(raw: unknown): void {
 	if (!raw || typeof raw !== "object") return;
+	ensureStoredLayoutLoaded();
 	const layout = keyboardLayoutFrom(Object.entries(raw));
 	if (sameLayout(layout, keyboardLayout())) return;
 	setKeyboardLayout(layout);
-	layoutStore.set("layout", layout);
+	getLayoutStore().set("layout", layout);
 	if (toggleHandler) applyWindowToggle();
 }
 
 function storedLayout(): KeyboardLayout {
-	const raw = layoutStore.get("layout");
+	const raw = getLayoutStore().get("layout");
 	return raw && typeof raw === "object" ? keyboardLayoutFrom(Object.entries(raw)) : {};
 }
 

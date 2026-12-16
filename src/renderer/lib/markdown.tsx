@@ -490,6 +490,7 @@ function CommitHashChip({ hash }: { hash: string }) {
 /** Inline code; a whole web address, commit hash, protocol URI, or a path that exists on disk becomes a chip/link. */
 function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 	const insideLink = useContext(InsideLink);
+	const streaming = useContext(StreamingContent);
 	const text = textOf(children);
 	const pathText = useMarkdownFilePath(text);
 	if (!insideLink && isWebUrl(text)) {
@@ -516,7 +517,7 @@ function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 	if (!insideLink && isInlineCommitHash(text)) {
 		return <CommitHashChip hash={text} />;
 	}
-	if (!insideLink && looksLikeFilePath(text)) {
+	if (!insideLink && !streaming && looksLikeFilePath(text)) {
 		return (
 			<PathCode text={pathText} plainClassName={INLINE_CODE_CLASS} linkClassName={LINKED_CODE_CLASS}>
 				{children}

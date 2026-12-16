@@ -15,10 +15,11 @@ import {
 	Terminal,
 	Wrench,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { BotToolStep } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useNowTick } from "../../lib/now-tick";
 import { Collapse } from "../common/Collapse";
 
 export function WorkingDots({ className }: { className?: string }) {
@@ -112,15 +113,7 @@ export function ToolRunGroup({ steps, defaultExpanded = false, embedded = false 
 	const t = useT();
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const runningStep = steps.find(step => step.state === "running");
-	const runningStepId = runningStep?.id;
-	const [liveNow, setLiveNow] = useState(() => Date.now());
-
-	useEffect(() => {
-		if (!runningStepId) return;
-		setLiveNow(Date.now());
-		const timer = setInterval(() => setLiveNow(Date.now()), 250);
-		return () => clearInterval(timer);
-	}, [runningStepId]);
+	const liveNow = useNowTick(Boolean(runningStep));
 
 	if (steps.length === 0) return null;
 

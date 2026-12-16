@@ -127,9 +127,9 @@ export class Scheduler {
 			const since = Math.max(lastAlive ?? task.updatedAt, task.updatedAt, store.lastScheduledFor(task.id) ?? 0);
 			this.#nextFire.set(task.id, this.#catchUp(task, since, now));
 		}
-		this.#beat();
-		this.#heartbeatTimer = setInterval(() => this.#beat(), HEARTBEAT_MS);
+		this.#syncHeartbeatTimer();
 		this.#sweepTimer = setInterval(() => void this.sweep(), SWEEP_MS);
+		this.#sweepTimer.unref?.();
 		void this.sweep();
 		this.#arm();
 		this.#deps.onChange();
@@ -310,6 +310,7 @@ export class Scheduler {
 				entry.controller.abort();
 			}
 		}
+		this.#arm();
 		this.#changed();
 	}
 
@@ -337,6 +338,7 @@ export class Scheduler {
 		if (queuedIndex !== -1) {
 			const [run] = this.#queue.splice(queuedIndex, 1);
 			this.#save({ ...run, state: "cancelled", cancelReason: "user", endedAt: this.#deps.now() });
+			this.#syncHeartbeatTimer();
 			this.#changed();
 			return true;
 		}
@@ -440,15 +442,43 @@ export class Scheduler {
 		if (this.#clockTimer) clearTimeout(this.#clockTimer);
 		this.#clockTimer = null;
 		if (this.#stopping) return;
+		this.#syncHeartbeatTimer();
 		const now = this.#deps.now();
 		let earliest: number | null = null;
 		for (const next of this.#nextFire.values()) {
 			if (next !== null && (earliest === null || next < earliest)) earliest = next;
 		}
+		// No active scheduled tasks → stay completely idle until a task is scheduled.
+		if (earliest === null) return;
 		// Paused, a due slot stays due: waiting the full period keeps the clock from spinning on it.
-		const delay =
-			earliest === null || this.#paused ? MAX_TIMER_MS : Math.max(0, Math.min(MAX_TIMER_MS, earliest - now));
+		const delay = this.#paused ? MAX_TIMER_MS : Math.max(0, Math.min(MAX_TIMER_MS, earliest - now));
 		this.#clockTimer = setTimeout(() => this.#tick(), delay);
+		this.#clockTimer.unref?.();
+	}
+
+	#hasScheduledActivity(): boolean {
+		if (this.#live.size > 0 || this.#queue.length > 0) return true;
+		for (const next of this.#nextFire.values()) {
+			if (next !== null) return true;
+		}
+		return false;
+	}
+
+	#syncHeartbeatTimer(): void {
+		if (!this.#started || this.#stopping) return;
+		if (this.#hasScheduledActivity()) {
+			if (!this.#heartbeatTimer) {
+				this.#beat();
+				this.#heartbeatTimer = setInterval(() => this.#beat(), HEARTBEAT_MS);
+				this.#heartbeatTimer.unref?.();
+			}
+		} else {
+			if (this.#heartbeatTimer) {
+				clearInterval(this.#heartbeatTimer);
+				this.#heartbeatTimer = null;
+			}
+			this.#heartbeatAt = null;
+		}
 	}
 
 	#tick(): void {
@@ -537,6 +567,7 @@ export class Scheduler {
 		this.#save(run);
 		this.#queue.push(run);
 		this.#drain();
+		this.#syncHeartbeatTimer();
 		this.#changed();
 		return run;
 	}
@@ -654,6 +685,7 @@ export class Scheduler {
 		const task = this.#deps.store.getTask(run.taskId);
 		if (task && !this.#stopping) this.#afterRun(task, run);
 		this.#drain();
+		this.#syncHeartbeatTimer();
 		this.#changed();
 	}
 
@@ -691,6 +723,7 @@ export class Scheduler {
 			};
 			this.#deps.store.saveTask(disabled);
 			this.#nextFire.delete(task.id);
+			this.#arm();
 			this.#deps.notify({ kind: "disabled", task: this.#present(disabled), run });
 			return;
 		}

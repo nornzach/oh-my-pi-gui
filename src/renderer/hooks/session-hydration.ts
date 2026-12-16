@@ -99,7 +99,7 @@ export async function refreshSessionState(tabId = useTabsStore.getState().active
 	const version = (sessionRefreshVersions.get(runtime) ?? 0) + 1;
 	sessionRefreshVersions.set(runtime, version);
 	const sessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId;
-	const eventVersion = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion;
+	const eventVersion = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion();
 	try {
 		const res = await runtime.command({ type: "get_state" });
 		if (
@@ -114,7 +114,8 @@ export async function refreshSessionState(tabId = useTabsStore.getState().active
 		// Events that landed during the round trip already updated the stores, so
 		// this snapshot is behind on everything they carry. Usage and config/mode
 		// fields have no event carrier, so apply them even when eventVersion churned.
-		const churned = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion !== eventVersion;
+		const churned =
+			sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion() !== eventVersion;
 		withSessionRuntime(tabId, () => {
 			if (churned) applyNonEventSessionFields(state);
 			else applySessionState(state);
@@ -274,12 +275,13 @@ export function isLiveGoal(state: { enabled?: boolean; status?: string } | null 
 /** Fetch the live goal state (get_goal) into the session store; clears when no goal is live. */
 export async function syncGoal(tabId: string, command: TabCommand, isCurrent: HydrationGuard): Promise<void> {
 	const before = withSessionRuntime(tabId, () => useSessionStore.getState());
+	const beforeEventVersion = before.getEventVersion();
 	try {
 		const res = await command({ type: "get_goal" });
 		if (!isCurrent() || !res.success) return;
 		const current = withSessionRuntime(tabId, () => useSessionStore.getState());
 		if (
-			current.eventVersion !== before.eventVersion ||
+			current.getEventVersion() !== beforeEventVersion ||
 			current.goal !== before.goal ||
 			current.goalState !== before.goalState
 		)
@@ -583,7 +585,7 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 	const beforeLiveMessages = initialMessages.liveMessages;
 	const initialSession = useSessionStore.getState();
 	const beforeSessionId = initialSession.sessionId;
-	const beforeEventVersion = initialSession.eventVersion;
+	const beforeEventVersion = initialSession.getEventVersion();
 	const fetchOptions = buildTranscriptFetchOptions(
 		beforeMessages,
 		initialMessages.needsTranscriptSync,
@@ -605,7 +607,7 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 	]);
 	const [stateResult, messagesResult] = await core;
 	if (!isCurrent()) return;
-	const eventsUnchanged = useSessionStore.getState().eventVersion === beforeEventVersion;
+	const eventsUnchanged = useSessionStore.getState().getEventVersion() === beforeEventVersion;
 	const focusUnchanged = !originRuntime || focusedSessionRuntime() === originRuntime;
 	const wireState =
 		stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
@@ -639,7 +641,7 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 				legacyHydrationWatermark = next;
 			},
 			isStillValid: () => isCurrent() && (!originRuntime || focusedSessionRuntime() === originRuntime),
-			getEventVersion: () => useSessionStore.getState().eventVersion,
+			getEventVersion: () => useSessionStore.getState().getEventVersion(),
 			getMessagesStore: () => useMessagesStore.getState(),
 			getToolsStore: () => useToolsStore.getState(),
 			getTodoStore: () => useTodoStore.getState(),
@@ -673,7 +675,7 @@ export function repairStaleRunState(
 	eventVersionAtProbe: number | undefined,
 ): void {
 	const session = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState();
-	if (!session || session.eventVersion !== eventVersionAtProbe) return;
+	if (!session || session.getEventVersion() !== eventVersionAtProbe) return;
 	const streamingAgrees = session.isStreaming === (state.isStreaming === true);
 	// A lost auto_compaction_end leaves the maintenance row up on an idle tab.
 	const compactingAgrees = state.isCompacting === true || (!session.isCompacting && session.compactionInfo == null);
@@ -696,7 +698,7 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 	const beforeLiveMessages = initialMessagesStore?.liveMessages ?? [];
 	const initialSessionStore = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState();
 	const beforeSessionId = initialSessionStore?.sessionId ?? null;
-	const beforeEventVersion = initialSessionStore?.eventVersion;
+	const beforeEventVersion = initialSessionStore?.getEventVersion();
 	const fetchOptions = buildTranscriptFetchOptions(
 		beforeMessages,
 		initialMessagesStore?.needsTranscriptSync === true,
@@ -741,7 +743,7 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 	const [stateResult, messagesResult] = await coreResult;
 	if (!isCurrent()) return;
 	const eventsUnchanged =
-		sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion === beforeEventVersion;
+		sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion() === beforeEventVersion;
 	const wireState =
 		stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
 			? (stateResult.value.data as RpcSessionState)
@@ -800,7 +802,7 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 				hydrationWatermarks.set(runtime, next);
 			},
 			isStillValid: isCurrent,
-			getEventVersion: () => sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().eventVersion,
+			getEventVersion: () => sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion(),
 			getMessagesStore: () => sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState(),
 			getToolsStore: () => sessionRuntimeStore<ToolsStore>(tabId, "tools")?.getState(),
 			getTodoStore: () => sessionRuntimeStore<TodoStore>(tabId, "todo")?.getState(),

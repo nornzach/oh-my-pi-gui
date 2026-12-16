@@ -6,20 +6,35 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { app, BrowserWindow, desktopCapturer, nativeImage, protocol, session, shell, webContents } from "electron";
+import {
+	app,
+	BrowserWindow,
+	desktopCapturer,
+	nativeImage,
+	powerMonitor,
+	protocol,
+	session,
+	shell,
+	webContents,
+} from "electron";
 import Store from "electron-store";
 import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
-import { installQuitGuard, isQuitting, requestQuit } from "./app-quit";
+import { approveSystemShutdown, installQuitGuard, isQuitting, requestQuit } from "./app-quit";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
 import { isWindowShown, shouldQuitWhenAllWindowsClosed } from "./close-to-tray";
 import { type ConversationIndex, openConversationIndex } from "./conversation-index";
 import { CustomThemesWatcher } from "./custom-themes";
-import { setupDeepLinks, startupFolder } from "./deep-link";
+import { relaunchArguments, setupDeepLinks, startupFolder } from "./deep-link";
 import { ensureDefaultWorkspace } from "./default-workspace";
 import { VIDEO_SCHEME } from "./fs-video";
-import { applyGpuFallbackIfNeeded, handleGpuProcessGone } from "./gpu-fallback";
+import {
+	applyGpuFallbackIfNeeded,
+	handleGpuProcessGone,
+	markGpuShutdownInProgress,
+	scheduleGpuHealthyCleanup,
+} from "./gpu-fallback";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
 import { LocalDockerManager } from "./local-bot/docker-manager";
@@ -53,33 +68,36 @@ if (userDataDirectory) {
 	app.setPath("userData", directory);
 }
 
-protocol.registerSchemesAsPrivileged([
-	{ scheme: VIDEO_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
-]);
-
-// Software-rendering escape hatch (must precede whenReady): a crashed GPU
-// process leaves every window black — the marker relaunches without it.
-applyGpuFallbackIfNeeded();
-
-// Avoid macOS Keychain password prompts ("omp Safe Storage") on ad-hoc signed builds.
-// Bot Host credentials use a dedicated 0600 AES-256-GCM key file instead of Keychain.
-if (process.platform === "darwin") {
-	app.commandLine.appendSwitch("use-mock-keychain");
-}
-
-// Single instance lock
+// Single instance lock MUST precede GPU marker evaluation and app startup so a
+// second instance never mutates gpu-fallback.json or opens duplicate databases.
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-	app.quit();
+	app.exit(0);
 }
 
-// App identity: the dev run shows "Electron" + the default atom icon in the
-// dock otherwise. Packaged builds get both from the bundle via electron-builder.
-app.setName("omp");
-{
-	const dockIcon = join(app.getAppPath(), "resources", "icon.png");
-	if (process.platform === "darwin" && existsSync(dockIcon)) {
-		app.dock?.setIcon(nativeImage.createFromPath(dockIcon));
+if (gotLock) {
+	protocol.registerSchemesAsPrivileged([
+		{ scheme: VIDEO_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
+	]);
+
+	// Software-rendering escape hatch (must precede whenReady): a crashed GPU
+	// process leaves every window black — the marker relaunches without it.
+	applyGpuFallbackIfNeeded();
+
+	// Avoid macOS Keychain password prompts ("omp Safe Storage") on ad-hoc signed builds.
+	// Bot Host credentials use a dedicated 0600 AES-256-GCM key file instead of Keychain.
+	if (process.platform === "darwin") {
+		app.commandLine.appendSwitch("use-mock-keychain");
+	}
+
+	// App identity: the dev run shows "Electron" + the default atom icon in the
+	// dock otherwise. Packaged builds get both from the bundle via electron-builder.
+	app.setName("omp");
+	{
+		const dockIcon = join(app.getAppPath(), "resources", "icon.png");
+		if (process.platform === "darwin" && existsSync(dockIcon)) {
+			app.dock?.setIcon(nativeImage.createFromPath(dockIcon));
+		}
 	}
 }
 
@@ -253,8 +271,45 @@ function installMainRuntimeLogging(): void {
 				name: details.name ?? null,
 			},
 		});
-		handleGpuProcessGone(details);
+		handleGpuProcessGone(details, {
+			shuttingDown: isQuitting(),
+			onBeforeRelaunch: runMainTeardown,
+			relaunchArgs: relaunchArguments,
+		});
 	});
+	app.on("will-quit", () => {
+		markGpuShutdownInProgress();
+	});
+	powerMonitor.on("shutdown", () => {
+		markGpuShutdownInProgress();
+		approveSystemShutdown();
+	});
+}
+
+let persistTabLayoutsTimer: NodeJS.Timeout | null = null;
+let mainTeardownDone = false;
+
+function runMainTeardown(): void {
+	if (mainTeardownDone) return;
+	mainTeardownDone = true;
+	markGpuShutdownInProgress();
+	if (persistTabLayoutsTimer !== null) {
+		clearTimeout(persistTabLayoutsTimer);
+		persistTabLayoutsTimer = null;
+		if (windowManager && sidecarPool) persistTabLayoutsNow();
+	}
+	localBotRuntime?.dispose();
+	localBotStore?.close();
+	schedulerHost?.dispose();
+	statsServer?.kill();
+	sidecarPool?.disposeAll();
+	browserHost?.disposeAll();
+	sessionIndex?.stop();
+	logWatcher?.stop();
+	memoryWatcher?.stop();
+	customThemesWatcher?.stop();
+	conversationIndex?.close();
+	destroyTray();
 }
 
 /**
@@ -273,7 +328,7 @@ function readSavedTabLayouts(): PersistedTabLayout[] {
  * every window close, so a window the user closed for good never comes back and
  * a secondary window's tabs are no longer dropped on the floor.
  */
-function persistTabLayouts(): void {
+function persistTabLayoutsNow(): void {
 	const layouts: PersistedTabLayout[] = [];
 	for (const win of windowManager.getAllWindows()) {
 		const layout = sidecarPool.tabLayoutForWindow(win);
@@ -284,7 +339,31 @@ function persistTabLayouts(): void {
 	if (layouts.length === 0) return;
 	const store = prefsStore();
 	store.set("tabLayouts", layouts);
-	store.delete("tabLayout");
+	if (store.has("tabLayout")) store.delete("tabLayout");
+}
+
+function flushPendingTabLayouts(): void {
+	if (persistTabLayoutsTimer === null) return;
+	clearTimeout(persistTabLayoutsTimer);
+	persistTabLayoutsTimer = null;
+	if (windowManager && sidecarPool) persistTabLayoutsNow();
+}
+
+function persistTabLayouts(immediate = false): void {
+	if (immediate) {
+		if (persistTabLayoutsTimer !== null) {
+			clearTimeout(persistTabLayoutsTimer);
+			persistTabLayoutsTimer = null;
+		}
+		persistTabLayoutsNow();
+		return;
+	}
+	if (persistTabLayoutsTimer !== null) return;
+	persistTabLayoutsTimer = setTimeout(() => {
+		persistTabLayoutsTimer = null;
+		if (windowManager && sidecarPool) persistTabLayoutsNow();
+	}, 200);
+	persistTabLayoutsTimer.unref?.();
 }
 
 /** Reopen one saved window: its tabs in order, at the layout's active cwd. */
@@ -334,382 +413,377 @@ function spawnWindow(cwd?: string, pendingSessionPath?: string, kind?: SessionKi
 	return win;
 }
 
-app.whenReady().then(() => {
-	installMainRuntimeLogging();
-	windowManager = new WindowManager({
-		shouldCloseToTray: () => prefsStore().get("closeToTray") === true,
-	});
+if (gotLock) {
+	app.whenReady().then(() => {
+		installMainRuntimeLogging();
+		scheduleGpuHealthyCleanup();
+		windowManager = new WindowManager({
+			shouldCloseToTray: () => prefsStore().get("closeToTray") === true,
+			onBeforeWindowClose: flushPendingTabLayouts,
+		});
 
-	const initialCwd = resolveInitialCwd();
-	const explicitStartupCwd = startupFolder();
-	const bundledOmp = resolveBundledOmp();
-	const sourceCli = resolveSourceCli();
-	// Finder-launched omp has no terminal, and a sidecar that dies before
-	// it can write its own log only speaks through stderr — land the tail
-	// in gui-runtime.jsonl so it is readable after the fact.
-	const reportSidecarFailure: SidecarOptions["reportFailure"] = report => {
-		writeRuntimeLog(
-			{
-				source: "sidecar-restart",
-				message: report.reason,
-				details: { attempt: report.attempt, maxAttempts: report.maxAttempts, stderr: report.stderr },
+		const initialCwd = resolveInitialCwd();
+		const explicitStartupCwd = startupFolder();
+		const bundledOmp = resolveBundledOmp();
+		const sourceCli = resolveSourceCli();
+		// Finder-launched omp has no terminal, and a sidecar that dies before
+		// it can write its own log only speaks through stderr — land the tail
+		// in gui-runtime.jsonl so it is readable after the fact.
+		const reportSidecarFailure: SidecarOptions["reportFailure"] = report => {
+			writeRuntimeLog(
+				{
+					source: "sidecar-restart",
+					message: report.reason,
+					details: { attempt: report.attempt, maxAttempts: report.maxAttempts, stderr: report.stderr },
+				},
+				{ cwd: report.cwd },
+			);
+		};
+		sidecarPool = new SidecarPool((cwd, kind, fresh, preset) => {
+			const sc = new SidecarManager({
+				binaryPath: bundledOmp ?? "",
+				packaged: app.isPackaged,
+				sourceCli: sourceCli ?? undefined,
+				cwd,
+				kind,
+				fresh,
+				preset,
+				proxyEnv: resolveProxyEnvForSpawn,
+				shellEnv: shellSpawnEnv,
+				reportFailure: reportSidecarFailure,
+			});
+			// Ready-health-check applies to every pooled sidecar, not just the first.
+			sc.on("status", ({ status }) => {
+				if (status !== "ready") return;
+				const client = sc.rpcClient;
+				if (!client) return;
+				client
+					.command({ type: "get_state" })
+					.then(res => {
+						if (!res.success) sc.markUnhealthy(`Health check failed: ${res.error ?? "unknown"}`);
+					})
+					.catch(err => {
+						sc.markUnhealthy(`Health check timed out: ${err instanceof Error ? err.message : String(err)}`);
+					});
+			});
+			return sc;
+		});
+		sidecarPool.onWindowTabsChanged = () => persistTabLayouts();
+		// Keep one idle agent warm in the workspace being used, so the next tab
+		// opened there switches onto its session instead of cold-starting (gui#29).
+		sidecarPool.warmSpareDelayMs = WARM_SPARE_DELAY_MS;
+		// Agent tabs browse in their own side panel: each sidecar that comes up
+		// serves a relay for it, and its pages outlive sidecar restarts.
+		const host = new BrowserHost();
+		browserHost = host;
+		sidecarPool.uiResponder = (sidecar, request) => schedulerHost?.answerToolPrompt(sidecar, request) ?? false;
+		sidecarPool.sidecarLifecycle = {
+			ready: tab => {
+				if (tab.kind === "agent") void host.link(tab);
+				schedulerHost?.tabReady(tab);
 			},
-			{ cwd: report.cwd },
+			down: tabId => {
+				host.unlink(tabId);
+			},
+			released: tabId => host.release(tabId),
+		};
+		// A closed window's tabs have to leave the saved session with it, or the next
+		// launch resurrects a window the user deliberately shut.
+		windowManager.subscribeWindowClosed(() => persistTabLayouts(true));
+		sessionIndex = new SessionIndex(undefined, initialCwd);
+		// Scheduled tasks run in their own sidecars, outside the tab pool: no window,
+		// a fresh session, and argv the task's tool policy fixes (plan/23 §3).
+		try {
+			schedulerHost = new SchedulerHost({
+				dbPath: join(app.getPath("userData"), "scheduler.db"),
+				createRunSidecar: spec =>
+					new SidecarManager({
+						binaryPath: bundledOmp ?? "",
+						packaged: app.isPackaged,
+						sourceCli: sourceCli ?? undefined,
+						cwd: spec.cwd,
+						kind: "agent",
+						fresh: true,
+						runPolicy: { flags: spec.flags, deny: spec.deny },
+						proxyEnv: resolveProxyEnvForSpawn,
+						shellEnv: shellSpawnEnv,
+						reportFailure: reportSidecarFailure,
+					}),
+				deleteSession: sessionPath => sessionIndex.deleteSession(sessionPath),
+				windowManager,
+				spawnWindow,
+				log: (message, details) => writeRuntimeLog({ source: "scheduler", message, details }),
+			});
+		} catch (error) {
+			// A damaged or newer scheduler.db leaves tasks off; the rest of the app runs.
+			writeRuntimeLog({ source: "scheduler", ...errorMessage(error) });
+			schedulerHost = null;
+		}
+		statsClient = new StatsClient();
+		// Built-in stats dashboard: spawned from the SAME bundled binary. No
+		// external `omp stats` process is required (closed loop).
+		if (bundledOmp) {
+			statsServer = new StatsServerManager(bundledOmp);
+			statsServer.on("ready", (port: number) => {
+				statsClient.port = port;
+			});
+			statsServer.on("exit", () => {
+				statsClient.port = 0;
+			});
+			statsServer.start();
+		}
+		logWatcher = new LogWatcher();
+		memoryWatcher = new MemoryWatcher();
+		customThemesWatcher = new CustomThemesWatcher();
+		conversationIndex = openConversationIndex(
+			join(app.getPath("userData"), "conversation-index.db"),
+			sessionIndex.sessionsDir,
+			error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }),
 		);
-	};
-	sidecarPool = new SidecarPool((cwd, kind, fresh, preset) => {
-		const sc = new SidecarManager({
-			binaryPath: bundledOmp ?? "",
-			packaged: app.isPackaged,
-			sourceCli: sourceCli ?? undefined,
-			cwd,
-			kind,
-			fresh,
-			preset,
-			proxyEnv: resolveProxyEnvForSpawn,
-			shellEnv: shellSpawnEnv,
-			reportFailure: reportSidecarFailure,
-		});
-		// Ready-health-check applies to every pooled sidecar, not just the first.
-		sc.on("status", ({ status }) => {
-			if (status !== "ready") return;
-			const client = sc.rpcClient;
-			if (!client) return;
-			client
-				.command({ type: "get_state" })
-				.then(res => {
-					if (!res.success) sc.markUnhealthy(`Health check failed: ${res.error ?? "unknown"}`);
-				})
-				.catch(err => {
-					sc.markUnhealthy(`Health check timed out: ${err instanceof Error ? err.message : String(err)}`);
-				});
-		});
-		return sc;
-	});
-	sidecarPool.onWindowTabsChanged = () => persistTabLayouts();
-	// Keep one idle agent warm in the workspace being used, so the next tab
-	// opened there switches onto its session instead of cold-starting (gui#29).
-	sidecarPool.warmSpareDelayMs = WARM_SPARE_DELAY_MS;
-	// Agent tabs browse in their own side panel: each sidecar that comes up
-	// serves a relay for it, and its pages outlive sidecar restarts.
-	const host = new BrowserHost();
-	browserHost = host;
-	sidecarPool.uiResponder = (sidecar, request) => schedulerHost?.answerToolPrompt(sidecar, request) ?? false;
-	sidecarPool.sidecarLifecycle = {
-		ready: tab => {
-			if (tab.kind === "agent") void host.link(tab);
-			schedulerHost?.tabReady(tab);
-		},
-		down: tabId => {
-			host.unlink(tabId);
-		},
-		released: tabId => host.release(tabId),
-	};
-	// A closed window's tabs have to leave the saved session with it, or the next
-	// launch resurrects a window the user deliberately shut.
-	windowManager.subscribeWindowClosed(() => persistTabLayouts());
-	sessionIndex = new SessionIndex(undefined, initialCwd);
-	// Scheduled tasks run in their own sidecars, outside the tab pool: no window,
-	// a fresh session, and argv the task's tool policy fixes (plan/23 §3).
-	try {
-		schedulerHost = new SchedulerHost({
-			dbPath: join(app.getPath("userData"), "scheduler.db"),
-			createRunSidecar: spec =>
-				new SidecarManager({
-					binaryPath: bundledOmp ?? "",
-					packaged: app.isPackaged,
-					sourceCli: sourceCli ?? undefined,
-					cwd: spec.cwd,
-					kind: "agent",
-					fresh: true,
-					runPolicy: { flags: spec.flags, deny: spec.deny },
-					proxyEnv: resolveProxyEnvForSpawn,
-					shellEnv: shellSpawnEnv,
-					reportFailure: reportSidecarFailure,
-				}),
-			deleteSession: sessionPath => sessionIndex.deleteSession(sessionPath),
-			windowManager,
-			spawnWindow,
-			log: (message, details) => writeRuntimeLog({ source: "scheduler", message, details }),
-		});
-	} catch (error) {
-		// A damaged or newer scheduler.db leaves tasks off; the rest of the app runs.
-		writeRuntimeLog({ source: "scheduler", ...errorMessage(error) });
-		schedulerHost = null;
-	}
-	statsClient = new StatsClient();
-	// Built-in stats dashboard: spawned from the SAME bundled binary. No
-	// external `omp stats` process is required (closed loop).
-	if (bundledOmp) {
-		statsServer = new StatsServerManager(bundledOmp);
-		statsServer.on("ready", (port: number) => {
-			statsClient.port = port;
-		});
-		statsServer.on("exit", () => {
-			statsClient.port = 0;
-		});
-		statsServer.start();
-	}
-	logWatcher = new LogWatcher();
-	memoryWatcher = new MemoryWatcher();
-	customThemesWatcher = new CustomThemesWatcher();
-	conversationIndex = openConversationIndex(
-		join(app.getPath("userData"), "conversation-index.db"),
-		sessionIndex.sessionsDir,
-		error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }),
-	);
 
-	let localDocker: LocalDockerManager | null = null;
-	let remoteDeployer: SshBotDeployer | null = null;
-	try {
-		const userData = app.getPath("userData");
-		localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
-		localBotRuntime = new LocalBotRuntime({
-			store: localBotStore,
-			workRoot: join(userData, "bot-workspaces"),
-			sessionRoot: join(userData, "bot-sessions"),
-			memoryRoot: join(userData, "bot-memory"),
-			createSidecar: spec =>
-				new SidecarManager({
-					binaryPath: bundledOmp ?? "",
-					packaged: app.isPackaged,
-					sourceCli: sourceCli ?? undefined,
-					cwd: spec.cwd,
-					kind: "agent",
-					fresh: spec.fresh,
-					runPolicy: {
-						flags: spec.flags,
-						deny: {
-							names: {
-								"--config": true,
-								"--session-dir": true,
-								"--approval-mode": true,
-								"--append-system-prompt": true,
-								"--system-prompt": true,
-								"--continue": true,
-								"--yolo": true,
-								"--auto-approve": true,
-								...(spec.flags.includes("--model") ? { "--model": true } : {}),
-							},
-							withValue: {
-								"--config": true,
-								"--session-dir": true,
-								"--approval-mode": true,
-								"--append-system-prompt": true,
-								"--system-prompt": true,
-								...(spec.flags.includes("--model") ? { "--model": true } : {}),
+		let localDocker: LocalDockerManager | null = null;
+		let remoteDeployer: SshBotDeployer | null = null;
+		try {
+			const userData = app.getPath("userData");
+			localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
+			localBotRuntime = new LocalBotRuntime({
+				store: localBotStore,
+				workRoot: join(userData, "bot-workspaces"),
+				sessionRoot: join(userData, "bot-sessions"),
+				memoryRoot: join(userData, "bot-memory"),
+				createSidecar: spec =>
+					new SidecarManager({
+						binaryPath: bundledOmp ?? "",
+						packaged: app.isPackaged,
+						sourceCli: sourceCli ?? undefined,
+						cwd: spec.cwd,
+						kind: "agent",
+						fresh: spec.fresh,
+						runPolicy: {
+							flags: spec.flags,
+							deny: {
+								names: {
+									"--config": true,
+									"--session-dir": true,
+									"--approval-mode": true,
+									"--append-system-prompt": true,
+									"--system-prompt": true,
+									"--continue": true,
+									"--yolo": true,
+									"--auto-approve": true,
+									...(spec.flags.includes("--model") ? { "--model": true } : {}),
+								},
+								withValue: {
+									"--config": true,
+									"--session-dir": true,
+									"--approval-mode": true,
+									"--append-system-prompt": true,
+									"--system-prompt": true,
+									...(spec.flags.includes("--model") ? { "--model": true } : {}),
+								},
 							},
 						},
+						proxyEnv: resolveProxyEnvForSpawn,
+						shellEnv: shellSpawnEnv,
+						reportFailure: reportSidecarFailure,
+					}),
+				emit: event => {
+					for (const win of windowManager.getAllWindows()) {
+						if (!win.isDestroyed()) {
+							win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+						}
+					}
+				},
+				ompEcosystem: {
+					runGuiRpc: async (command, timeoutMs) => {
+						for (const win of windowManager.getAllWindows()) {
+							if (win.isDestroyed()) continue;
+							const sc = sidecarPool.sidecarForWindow(win);
+							if (sc && sc.status === "ready" && sc.rpcClient) {
+								return await sc.rpcClient.command(command, timeoutMs);
+							}
+						}
+						return null;
 					},
-					proxyEnv: resolveProxyEnvForSpawn,
-					shellEnv: shellSpawnEnv,
-					reportFailure: reportSidecarFailure,
-				}),
-			emit: event => {
-				for (const win of windowManager.getAllWindows()) {
-					if (!win.isDestroyed()) {
-						win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
-					}
-				}
-			},
-			ompEcosystem: {
-				runGuiRpc: async (command, timeoutMs) => {
+					reloadGuiSidecars: async () => {
+						const seen = new Set<SidecarManager>();
+						const tasks: Array<Promise<unknown>> = [];
+						for (const win of windowManager.getAllWindows()) {
+							if (win.isDestroyed()) continue;
+							const sc = sidecarPool.sidecarForWindow(win);
+							if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
+								seen.add(sc);
+								tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+							}
+						}
+						await Promise.all(tasks);
+					},
+					fetchStats: async (endpoint, params) => {
+						if (!statsClient.port && statsServer) {
+							statsServer.ensureRunning();
+						}
+						return await statsClient.fetch(endpoint, params);
+					},
+					listSessions: scope => sessionIndex.list(scope ?? "global"),
+					searchConversations: (query, cwd) => {
+						if (!conversationIndex) {
+							return Promise.resolve({ results: [], indexed: 0, indexing: null, unavailable: true });
+						}
+						return conversationIndex.searchFresh(query, { cwd: cwd ?? null });
+					},
+					searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
+					sessionsDir: sessionIndex.sessionsDir,
+					openExternalUrl: url => {
+						void shell.openExternal(url).catch(() => {});
+					},
+				},
+			});
+			localBotRuntime.init();
+			const composeCandidate = [
+				join(process.resourcesPath, "bot-host", "compose.yml"),
+				join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),
+				join(process.cwd(), "src", "main", "bot-host", "compose.yml"),
+				join(process.cwd(), "packages", "gui", "src", "main", "bot-host", "compose.yml"),
+			].find(candidate => existsSync(candidate));
+			localDocker = new LocalDockerManager(
+				userData,
+				composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
+			);
+			const installerCandidate = [
+				join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+				join(app.getAppPath(), "scripts", "install-bot-host.sh"),
+				join(process.cwd(), "scripts", "install-bot-host.sh"),
+				join(process.cwd(), "packages", "gui", "scripts", "install-bot-host.sh"),
+			].find(candidate => existsSync(candidate));
+			remoteDeployer = new SshBotDeployer({
+				installerScriptPath: installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+				onProgress: progress => {
 					for (const win of windowManager.getAllWindows()) {
-						if (win.isDestroyed()) continue;
-						const sc = sidecarPool.sidecarForWindow(win);
-						if (sc && sc.status === "ready" && sc.rpcClient) {
-							return await sc.rpcClient.command(command, timeoutMs);
+						if (!win.isDestroyed()) {
+							win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
 						}
 					}
-					return null;
 				},
-				reloadGuiSidecars: async () => {
-					const seen = new Set<SidecarManager>();
-					const tasks: Array<Promise<unknown>> = [];
-					for (const win of windowManager.getAllWindows()) {
-						if (win.isDestroyed()) continue;
-						const sc = sidecarPool.sidecarForWindow(win);
-						if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
-							seen.add(sc);
-							tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
-						}
-					}
-					await Promise.all(tasks);
-				},
-				fetchStats: async (endpoint, params) => {
-					if (!statsClient.port && statsServer) {
-						statsServer.ensureRunning();
-					}
-					return await statsClient.fetch(endpoint, params);
-				},
-				listSessions: scope => sessionIndex.list(scope ?? "global"),
-				searchConversations: (query, cwd) => {
-					if (!conversationIndex) {
-						return Promise.resolve({ results: [], indexed: 0, indexing: null, unavailable: true });
-					}
-					return conversationIndex.searchFresh(query, { cwd: cwd ?? null });
-				},
-				searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
-				sessionsDir: sessionIndex.sessionsDir,
-				openExternalUrl: url => {
-					void shell.openExternal(url).catch(() => {});
-				},
-			},
-		});
-		localBotRuntime.init();
-		const composeCandidate = [
-			join(process.resourcesPath, "bot-host", "compose.yml"),
-			join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),
-			join(process.cwd(), "src", "main", "bot-host", "compose.yml"),
-			join(process.cwd(), "packages", "gui", "src", "main", "bot-host", "compose.yml"),
-		].find(candidate => existsSync(candidate));
-		localDocker = new LocalDockerManager(
-			userData,
-			composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
-		);
-		const installerCandidate = [
-			join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
-			join(app.getAppPath(), "scripts", "install-bot-host.sh"),
-			join(process.cwd(), "scripts", "install-bot-host.sh"),
-			join(process.cwd(), "packages", "gui", "scripts", "install-bot-host.sh"),
-		].find(candidate => existsSync(candidate));
-		remoteDeployer = new SshBotDeployer({
-			installerScriptPath: installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
-			onProgress: progress => {
-				for (const win of windowManager.getAllWindows()) {
-					if (!win.isDestroyed()) {
-						win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
-					}
-				}
-			},
-		});
-	} catch (error) {
-		writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
-		localBotRuntime = null;
-		localBotStore?.close();
-		localBotStore = null;
-	}
-
-	// Register all handlers and sidecar listeners before loading the renderer.
-	registerIpcHandlers({
-		sidecarPool,
-		browserHost: host,
-		sessionIndex,
-		statsClient,
-		statsRestart: () => statsServer?.ensureRunning() ?? "exhausted",
-		logWatcher,
-		memoryWatcher,
-		customThemesWatcher,
-		conversationIndex,
-		windowManager,
-		benchmarkBinaryPath: bundledOmp,
-		benchmarkEnv: async () =>
-			dropUnsupportedProxies({ ...process.env, ...(await shellSpawnEnv()), ...(await resolveProxyEnvForSpawn()) }),
-		proxyWarnings: async () => (await resolveProxy()).dropped,
-		spawnWindow,
-		initialCwd: resolveInitialCwd,
-		schedulerHost,
-		localBots: localBotRuntime,
-		localDocker,
-		remoteDeployer,
-		ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
-	});
-	schedulerHost?.start();
-
-	// System-wide show/hide (⇧⌘O unless the user changed or turned it off in
-	// Settings → Keyboard shortcuts): toggle the focused window, else show the
-	// most recent, else spawn one (multi-window decision tree).
-	bindWindowToggle(() => {
-		const focused = BrowserWindow.getFocusedWindow();
-		if (focused && !focused.isDestroyed() && windowManager.recordFor(focused)) {
-			if (isWindowShown(focused)) focused.hide();
-			else windowManager.revealWindow(focused);
-			return;
+			});
+		} catch (error) {
+			writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+			localBotRuntime = null;
+			localBotStore?.close();
+			localBotStore = null;
 		}
-		if (!windowManager.revealAllHiddenOrTarget()) {
+
+		// Register all handlers and sidecar listeners before loading the renderer.
+		registerIpcHandlers({
+			sidecarPool,
+			browserHost: host,
+			sessionIndex,
+			statsClient,
+			statsRestart: () => statsServer?.ensureRunning() ?? "exhausted",
+			logWatcher,
+			memoryWatcher,
+			customThemesWatcher,
+			conversationIndex,
+			windowManager,
+			benchmarkBinaryPath: bundledOmp,
+			benchmarkEnv: async () =>
+				dropUnsupportedProxies({
+					...process.env,
+					...(await shellSpawnEnv()),
+					...(await resolveProxyEnvForSpawn()),
+				}),
+			proxyWarnings: async () => (await resolveProxy()).dropped,
+			spawnWindow,
+			initialCwd: resolveInitialCwd,
+			schedulerHost,
+			localBots: localBotRuntime,
+			localDocker,
+			remoteDeployer,
+			ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
+		});
+		schedulerHost?.start();
+
+		// System-wide show/hide (⇧⌘O unless the user changed or turned it off in
+		// Settings → Keyboard shortcuts): toggle the focused window, else show the
+		// most recent, else spawn one (multi-window decision tree).
+		bindWindowToggle(() => {
+			const focused = BrowserWindow.getFocusedWindow();
+			if (focused && !focused.isDestroyed() && windowManager.recordFor(focused)) {
+				if (isWindowShown(focused)) focused.hide();
+				else windowManager.revealWindow(focused);
+				return;
+			}
+			if (!windowManager.revealAllHiddenOrTarget()) {
+				spawnWindow();
+			}
+		});
+		sessionIndex.start();
+		logWatcher.start();
+		memoryWatcher.start();
+		void customThemesWatcher.start();
+		// /record: renderer getDisplayMedia resolves to the window that asked, so a
+		// recording always captures the window the user is looking at (no picker).
+		void ensureSessionBypassesPrivateNetworks();
+		session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+			void desktopCapturer.getSources({ types: ["window"] }).then(
+				sources => {
+					const contents = request.frame ? webContents.fromFrame(request.frame) : null;
+					const owner = contents ? BrowserWindow.fromWebContents(contents) : null;
+					const source = sources.find(entry => entry.name === owner?.getTitle()) ?? sources[0];
+					callback(source ? { video: source } : {});
+				},
+				() => callback({}),
+			);
+		});
+		// Read sessions into the search index in the background; searches top it up.
+		conversationIndex
+			?.refresh()
+			.catch(error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }));
+		// Read before the first window restores: every tab change rewrites the store,
+		// so a later read would only see the just-restored primary window.
+		const savedLayouts = readSavedTabLayouts();
+		spawnWindow(explicitStartupCwd);
+		// A bare launch restores the saved session in full. The window above carries
+		// layout[0]; these are the secondary windows whose tabs used to be dropped at
+		// relaunch. An argv cwd is an explicit "open this", not a restore.
+		if (!explicitStartupCwd) {
+			for (const layout of savedLayouts.slice(1)) spawnWindowWithLayout(layout);
+		}
+
+		// Tray, menu, deep links, updater
+		createTray(windowManager, spawnWindow);
+		createMenu(windowManager, spawnWindow, host);
+		setupDeepLinks(windowManager, spawnWindow);
+		setupUpdater();
+
+		// Probe stats server (non-blocking)
+		statsClient.probe().catch(() => {});
+	});
+
+	// macOS: reveal hidden windows or re-create a window on dock click
+	app.on("activate", () => {
+		if (windowManager && !windowManager.revealAllHiddenOrTarget()) {
 			spawnWindow();
 		}
 	});
-	sessionIndex.start();
-	logWatcher.start();
-	memoryWatcher.start();
-	void customThemesWatcher.start();
-	// /record: renderer getDisplayMedia resolves to the window that asked, so a
-	// recording always captures the window the user is looking at (no picker).
-	void ensureSessionBypassesPrivateNetworks();
-	session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
-		void desktopCapturer.getSources({ types: ["window"] }).then(
-			sources => {
-				const contents = request.frame ? webContents.fromFrame(request.frame) : null;
-				const owner = contents ? BrowserWindow.fromWebContents(contents) : null;
-				const source = sources.find(entry => entry.name === owner?.getTitle()) ?? sources[0];
-				callback(source ? { video: source } : {});
-			},
-			() => callback({}),
-		);
+
+	// Quit on all windows closed (except macOS, or non-macOS with close-to-tray enabled)
+	app.on("window-all-closed", () => {
+		if (
+			shouldQuitWhenAllWindowsClosed({
+				platform: process.platform,
+				closeToTray: prefsStore().get("closeToTray") === true,
+				quitting: isQuitting(),
+			})
+		) {
+			requestQuit();
+		}
 	});
-	// Read sessions into the search index in the background; searches top it up.
-	conversationIndex
-		?.refresh()
-		.catch(error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }));
-	// Read before the first window restores: every tab change rewrites the store,
-	// so a later read would only see the just-restored primary window.
-	const savedLayouts = readSavedTabLayouts();
-	spawnWindow(explicitStartupCwd);
-	// A bare launch restores the saved session in full. The window above carries
-	// layout[0]; these are the secondary windows whose tabs used to be dropped at
-	// relaunch. An argv cwd is an explicit "open this", not a restore.
-	if (!explicitStartupCwd) {
-		for (const layout of savedLayouts.slice(1)) spawnWindowWithLayout(layout);
-	}
 
-	// Tray, menu, deep links, updater
-	createTray(windowManager, spawnWindow);
-	createMenu(windowManager, spawnWindow, host);
-	setupDeepLinks(windowManager, spawnWindow);
-	setupUpdater();
-
-	// Probe stats server (non-blocking)
-	statsClient.probe().catch(() => {});
-});
-
-// macOS: reveal hidden windows or re-create a window on dock click
-app.on("activate", () => {
-	if (windowManager && !windowManager.revealAllHiddenOrTarget()) {
-		spawnWindow();
-	}
-});
-
-// Quit on all windows closed (except macOS, or non-macOS with close-to-tray enabled)
-app.on("window-all-closed", () => {
-	if (
-		shouldQuitWhenAllWindowsClosed({
-			platform: process.platform,
-			closeToTray: prefsStore().get("closeToTray") === true,
-			quitting: isQuitting(),
-		})
-	) {
-		requestQuit();
-	}
-});
-
-// Cleanup on quit, behind the "sessions are still working" confirmation: ⌘Q
-// used to SIGTERM every live agent run without a word.
-installQuitGuard(
-	() => (sidecarPool ? sidecarPool.tabInventory() : []),
-	() => {
-		localBotRuntime?.dispose();
-		localBotStore?.close();
-		schedulerHost?.dispose();
-		statsServer?.kill();
-		sidecarPool?.disposeAll();
-		browserHost?.disposeAll();
-		sessionIndex?.stop();
-		logWatcher?.stop();
-		memoryWatcher?.stop();
-		customThemesWatcher?.stop();
-		conversationIndex?.close();
-		destroyTray();
-	},
-	() => schedulerHost?.scheduler.liveRunCount ?? 0,
-);
+	// Cleanup on quit, behind the "sessions are still working" confirmation: ⌘Q
+	// used to SIGTERM every live agent run without a word.
+	installQuitGuard(
+		() => (sidecarPool ? sidecarPool.tabInventory() : []),
+		runMainTeardown,
+		() => schedulerHost?.scheduler.liveRunCount ?? 0,
+	);
+}

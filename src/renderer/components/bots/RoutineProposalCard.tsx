@@ -1,8 +1,9 @@
 import { Check, Clock3, RotateCcw, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { BotRoutineProposal } from "../../../shared/bot-protocol";
 import { nextFireAfter } from "../../../shared/schedule";
 import { useT } from "../../lib/i18n";
+import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { scheduleLabel, untilLabel } from "../tasks/task-format";
@@ -29,11 +30,7 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 		proposal.action !== "run_now" &&
 		(proposal.action === "create" ? Boolean(proposal.resultRoutineId) : Boolean(proposal.previousRoutine));
 
-	const [now, setNow] = useState(() => Date.now());
-	useEffect(() => {
-		const timer = setInterval(() => setNow(Date.now()), 60_000);
-		return () => clearInterval(timer);
-	}, []);
+	const now = useMinuteTick(true);
 	const nextRunAt =
 		proposal.schedule && proposal.enabled
 			? nextFireAfter(proposal.schedule, pending ? Math.max(proposal.createdAt, now) : proposal.createdAt)

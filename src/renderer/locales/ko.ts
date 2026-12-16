@@ -2442,6 +2442,18 @@ export const ko: Locale = {
 	"settings.gui.closeToTray": "창을 닫을 때 시스템 트레이로 숨기기",
 	"settings.gui.closeToTrayDesc":
 		"닫기 버튼을 누르면 앱을 종료하지 않고 마지막 창을 시스템 트레이로 숨깁니다. 완전히 종료하려면 트레이 메뉴의 종료를 사용하세요.",
+	"settings.gui.hardwareAcceleration": "하드웨어 가속",
+	"settings.gui.hardwareAccelerationActive": "사용 중",
+	"settings.gui.hardwareAccelerationFallback": "소프트웨어 렌더링",
+	"settings.gui.hardwareAccelerationActiveDesc":
+		"부드러운 화면 렌더링과 낮은 CPU 사용량을 위해 GPU 합성이 활성화되어 있습니다.",
+	"settings.gui.hardwareAccelerationSwitchDesc":
+		"이번 실행에서는 --disable-gpu 명령줄 플래그로 인해 비활성화되었습니다.",
+	"settings.gui.hardwareAccelerationTemporaryDesc":
+		"그래픽 프로세스 충돌 후 임시로 소프트웨어 렌더링을 사용 중입니다. 다음 재시작 시 하드웨어 가속을 자동으로 다시 시도합니다.",
+	"settings.gui.hardwareAccelerationStickyDesc":
+		"연속 {crashes}회 그래픽 충돌이 발생해 소프트웨어 렌더링을 사용 중입니다. 그래픽 드라이버를 업데이트한 뒤 하드웨어 가속을 다시 켜세요.",
+	"settings.gui.hardwareAccelerationReenable": "다시 켜고 재시작",
 	"settings.gui.sidebarQuotas": "사이드바에 할당량 표시",
 	"settings.gui.sidebarQuotasDesc":
 		"설정 위에 각 제공자의 할당량 사용 현황을 시간 구간별 링으로 표시합니다. 로그인한 제공자가 할당량을 보고하면 표시됩니다.",

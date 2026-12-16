@@ -262,10 +262,14 @@ const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ko" | "ru" | "th">
 	},
 };
 
-const prefs = new Store<{ language?: MainLanguage }>({ name: "prefs" });
+let prefsStore: Store<{ language?: MainLanguage }> | null = null;
+function getPrefs(): Store<{ language?: MainLanguage }> {
+	prefsStore ??= new Store<{ language?: MainLanguage }>({ name: "prefs" });
+	return prefsStore;
+}
 
 export function getMainLanguage(): MainLanguage {
-	const stored = prefs.get("language");
+	const stored = getPrefs().get("language");
 	if (isLanguage(stored)) return stored;
 	return languageFromLocale(app.getLocale());
 }

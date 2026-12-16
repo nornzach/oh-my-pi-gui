@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { WINDOWS_SHUTDOWN_EXIT_CODE } from "./gpu-fallback";
 import {
 	type ApplicationResourceIdentity,
 	applicationResourcesChanged,
+	isRendererProcessCrash,
 	RENDERER_RECOVERY_COOLDOWN_MS,
 	shouldReloadRenderer,
 	shouldRestartForChangedResources,
@@ -20,9 +22,16 @@ describe("renderer crash recovery", () => {
 		expect(shouldReloadRenderer("oom", 0, RENDERER_RECOVERY_COOLDOWN_MS)).toBe(true);
 	});
 
-	it("does not reload clean exits or repeat a crash loop inside the cooldown", () => {
+	it("does not reload clean exits, OS shutdown kills, or repeat a crash loop inside the cooldown", () => {
 		expect(shouldReloadRenderer("clean-exit", 0, RENDERER_RECOVERY_COOLDOWN_MS)).toBe(false);
+		expect(shouldReloadRenderer("killed", 0, RENDERER_RECOVERY_COOLDOWN_MS)).toBe(false);
+		expect(shouldReloadRenderer("abnormal-exit", 0, RENDERER_RECOVERY_COOLDOWN_MS, WINDOWS_SHUTDOWN_EXIT_CODE)).toBe(
+			false,
+		);
 		expect(shouldReloadRenderer("crashed", 10_000, 10_001)).toBe(false);
+		expect(isRendererProcessCrash({ reason: "clean-exit" })).toBe(false);
+		expect(isRendererProcessCrash({ reason: "killed", exitCode: WINDOWS_SHUTDOWN_EXIT_CODE })).toBe(false);
+		expect(isRendererProcessCrash({ reason: "crashed", exitCode: -1 })).toBe(true);
 	});
 
 	it("restarts instead of reloading when the packaged resource archive changed", () => {

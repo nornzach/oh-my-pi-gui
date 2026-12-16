@@ -2448,6 +2448,16 @@ export const zh: Record<string, string> = {
 	"settings.gui.closeToTray": "关闭窗口时最小化到系统托盘",
 	"settings.gui.closeToTrayDesc":
 		"点击关闭按钮时将最后一个窗口隐藏到系统托盘而非退出程序，可通过托盘菜单中的“退出”完全关闭。",
+	"settings.gui.hardwareAcceleration": "硬件加速",
+	"settings.gui.hardwareAccelerationActive": "已启用",
+	"settings.gui.hardwareAccelerationFallback": "软件渲染",
+	"settings.gui.hardwareAccelerationActiveDesc": "GPU 合成渲染已开启，画面更流畅且 CPU 占用更低。",
+	"settings.gui.hardwareAccelerationSwitchDesc": "本次启动已通过 --disable-gpu 命令行参数禁用硬件加速。",
+	"settings.gui.hardwareAccelerationTemporaryDesc":
+		"图形进程异常退出后已临时切换为软件渲染，下次重启时将自动重试硬件加速。",
+	"settings.gui.hardwareAccelerationStickyDesc":
+		"连续发生 {crashes} 次图形进程崩溃后已锁定为软件渲染。更新显卡驱动后可重新启用硬件加速。",
+	"settings.gui.hardwareAccelerationReenable": "重新启用并重启",
 	"settings.gui.sidebarQuotas": "侧边栏显示配额",
 	"settings.gui.sidebarQuotasDesc":
 		"在“设置”上方显示各提供商的配额用量，每个时间窗口一个圆环。已登录的提供商报告配额后才会出现。",

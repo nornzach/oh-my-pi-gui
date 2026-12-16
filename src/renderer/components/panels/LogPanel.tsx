@@ -69,7 +69,21 @@ export function LogPanel() {
 	useEffect(() => {
 		const unsubscribe = window.omp.events.onLogBatch(applyBatch);
 		void reload();
-		return unsubscribe;
+		if (typeof document === "undefined") return unsubscribe;
+		let wasHidden = document.hidden;
+		const onVisibility = () => {
+			if (document.hidden) {
+				wasHidden = true;
+			} else if (wasHidden) {
+				wasHidden = false;
+				void reload();
+			}
+		};
+		document.addEventListener("visibilitychange", onVisibility);
+		return () => {
+			unsubscribe();
+			document.removeEventListener("visibilitychange", onVisibility);
+		};
 	}, [applyBatch, reload]);
 
 	const filtered = useMemo(() => {

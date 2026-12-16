@@ -356,7 +356,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 	const moveTab = useTabsStore(s => s.moveTab);
 	const tabWidth = useUiStore(s => s.tabWidth);
 	const tabRows = useUiStore(s => s.tabRows);
-	const liveDraft = useComposerStore(s => s.draft);
+	const hasLiveDraft = useComposerStore(s => s.draft.trim().length > 0);
 	const liveAttachmentCount = useComposerStore(s => s.images.length + s.files.length);
 	const liveMessageCount = useSessionStore(s => s.messageCount);
 	const liveStreaming = useSessionStore(s => s.isStreaming);
@@ -500,7 +500,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					liveMessageCount === 0 &&
 					liveRenderedMessages === 0 &&
 					liveQueuedMessages === 0 &&
-					liveDraft.trim().length === 0 &&
+					!hasLiveDraft &&
 					liveAttachmentCount === 0
 				);
 			}
@@ -532,7 +532,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 		activeTabId,
 		closeTab,
 		liveCompacting,
-		liveDraft,
+		hasLiveDraft,
 		liveAttachmentCount,
 		liveMessageCount,
 		liveQueuedMessages,

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-16
+
+### Added
+
+- **Hardware Acceleration Status & One-Click Recovery ([#119](https://github.com/nornzach/oh-my-pi-gui/issues/119))**:
+  - Added a searchable **Hardware acceleration** status row under `Settings → General` (localized across `en`, `zh`, `ru`, `th`, `ko`) showing whether GPU compositing or software rendering is active, with a one-click **Re-enable & restart** action when fallback mode is active.
+
+### Fixed
+
+- **Prevent Windows Shutdown from Permanently Disabling Hardware Acceleration ([#119](https://github.com/nornzach/oh-my-pi-gui/issues/119))**:
+  - Ignored OS shutdown/logoff process exits (`reason: "killed"`, `clean-exit`, and Windows `DBG_TERMINATE_PROCESS` `0x40010004`) in both GPU fallback and renderer crash recovery, and hooked `session-end` (Windows), `powerMonitor("shutdown")` (macOS/Linux), and `will-quit` so OS shutdown approves teardown cleanly without writing markers or popping crash modals.
+  - Added automatic self-healing for existing false-positive shutdown markers, corrupt markers, and 7-day expired markers on startup so previously affected users recover hardware acceleration automatically upon updating.
+  - Changed single real GPU crashes to a temporary one-launch fallback (`active: false` on recovery boot, auto-cleared after 30s of healthy GPU operation on the next launch), staying sticky only after 3 consecutive crashes, and prevented `--enable-gpu` relaunch loops and second-instance marker mutations.
+- **Eliminate High CPU Usage While Agents Work & In Background Windows ([#120](https://github.com/nornzach/oh-my-pi-gui/issues/120))**:
+  - Replaced main-thread repainting `@property --omp-loading-angle` and `background-position` shimmer animations across `.omp-working-dot`, `.omp-signal-light--active`, `.omp-loading-mark`, `.omp-composer-box[data-working="true"]`, `.omp-shimmer-text`, `.omp-thinking-shimmer`, and `.omp-skeleton` with pure GPU-compositor `transform` / `opacity` animations.
+  - Replaced the per-frame `backdrop-filter: blur(3px)` edge strip over live-streaming transcripts with a pure gradient fade, disabled remaining blurs under software rendering (`data-software-rendering="true"`), and paused all CSS animations (including Tailwind `.animate-spin` / `.animate-pulse`) whenever the window is hidden or minimized (`data-window-hidden="true"`).
+  - Eliminated hot-path renderer CPU churn and forced reflows: made session `eventVersion` non-reactive (preventing ~1,800/s subscriber evaluations during streaming), consolidated all `useSessionList` callers onto a shared visibility-aware cache, isolated `TitleBar` / `TabBar` / `StreamingRows` / `DiffPanel` / `TokenMeter` subscriptions, skipped streaming partial-path disk probes and duplicate `CodeBlock` highlighting, gated `BrowserPanel`'s `MutationObserver` and cached `Glide` geometry, coalesced auto-scrolls into `rAF`, paused shared `useNowTick`/`useMinuteTick` and polling intervals while hidden, and restricted `useGitStatus` polling to active visible streaming turns.
+  - Reduced main-process background IO/IPC overhead: eliminated `LogWatcher` idle-file `stat` loops and ring-buffer clones, removed `SessionIndex` 100ms `awaitWriteFinish` polling in favor of trailing debounce + visible-window broadcasts, batched local-bot `text_delta` frames, debounced `persistTabLayouts` (flushing before close), deduplicated concurrent login-shell probes, and silenced idle 30s SQLite heartbeats in `Scheduler` when no tasks are active.
+
 ## [1.6.0] - 2026-12-16
 
 ### Added

@@ -77,7 +77,10 @@ export function AgentRoster() {
 	useEffect(() => {
 		void refresh();
 		if (!isStreaming) return;
-		const timer = window.setInterval(() => void refresh(), POLL_MS);
+		const timer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			void refresh();
+		}, POLL_MS);
 		return () => window.clearInterval(timer);
 	}, [isStreaming, refresh]);
 

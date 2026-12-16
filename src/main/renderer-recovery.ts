@@ -1,6 +1,20 @@
 import type { RenderProcessGoneDetails } from "electron";
+import { WINDOWS_SHUTDOWN_EXIT_CODE } from "./gpu-fallback";
 
 export const RENDERER_RECOVERY_COOLDOWN_MS = 30_000;
+
+/**
+ * True when a renderer exit indicates a genuine crash rather than normal
+ * shutdown/OS termination (`clean-exit`, `killed`, or Windows `DBG_TERMINATE_PROCESS`).
+ */
+export function isRendererProcessCrash(details: {
+	reason: RenderProcessGoneDetails["reason"];
+	exitCode?: number | null;
+}): boolean {
+	if (details.reason === "clean-exit" || details.reason === "killed") return false;
+	if (details.exitCode === WINDOWS_SHUTDOWN_EXIT_CODE) return false;
+	return true;
+}
 
 export interface ApplicationResourceIdentity {
 	device: number;
@@ -33,8 +47,9 @@ export function shouldReloadRenderer(
 	reason: RenderProcessGoneDetails["reason"],
 	lastRecoveryAt: number,
 	now: number,
+	exitCode?: number | null,
 ): boolean {
-	return reason !== "clean-exit" && now - lastRecoveryAt >= RENDERER_RECOVERY_COOLDOWN_MS;
+	return isRendererProcessCrash({ reason, exitCode }) && now - lastRecoveryAt >= RENDERER_RECOVERY_COOLDOWN_MS;
 }
 
 /**

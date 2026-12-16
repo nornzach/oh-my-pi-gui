@@ -22,6 +22,7 @@ import { basename, cx, formatCost, formatDuration, formatPercent, formatTokens }
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
+import { useNowTick } from "../../lib/now-tick";
 import { isRecording, subscribeRecording, toggleRecording } from "../../lib/recording";
 import { accessLocalDirectory } from "../../lib/session-directory";
 import { sessionDisplayTitle } from "../../lib/session-title";
@@ -35,7 +36,7 @@ import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runti
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { useActiveTabKind } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
-import { useToolsStore } from "../../stores/tools";
+import { type ToolsStore, useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
 import { AgentCrumbs, AgentTitleFacts, AgentTitleStatus } from "../agents/AgentTitle";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuItem } from "../common/ContextMenu";
@@ -73,7 +74,20 @@ export function TitleBar() {
 	const awaitingModelSince = useSessionStore(s => s.awaitingModelSince);
 	const messages = useMessagesStore(s => s.messages);
 	const streamingMessage = useMessagesStore(s => s.streamingMessage);
-	const tools = useToolsStore(s => s.activeTools);
+	// Subscribe only to tool start/end transitions (ignoring 16ms streamingArgs/partialResult churn).
+	const toolsTimingKey = useToolsStore(s => {
+		let key = `${s.activeTools.size}`;
+		for (const tool of s.activeTools.values()) {
+			key += `|${tool.startTime}:${tool.endTime ?? ""}`;
+		}
+		return key;
+	});
+	const hasRunningTool = useToolsStore(s => {
+		for (const tool of s.activeTools.values()) {
+			if (tool.endTime === null) return true;
+		}
+		return false;
+	});
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
 	const toggleSidebar = useUiStore(s => s.toggleSidebar);
 	const panelVisible = useUiStore(s => s.panelVisible);
@@ -102,7 +116,7 @@ export function TitleBar() {
 	const meterButtonRef = useRef<HTMLButtonElement | null>(null);
 	const [draft, setDraft] = useState("");
 	const [stats, setStats] = useState<SessionStats | null>(null);
-	const [now, setNow] = useState(() => Date.now());
+	const now = useNowTick(isStreaming || hasRunningTool);
 	const nameInputRef = useRef<HTMLInputElement>(null);
 	const statsMessageCount = messages.length;
 	// A settled transcript append and a fresh sidecar snapshot are the two things
@@ -164,14 +178,6 @@ export function TitleBar() {
 		};
 	}, [sessionId, statsTrigger, status, tabRpc.getSessionStats, tabId, isCompacting]);
 
-	const hasRunningTool = [...tools.values()].some(tool => tool.endTime === null);
-	useEffect(() => {
-		setNow(Date.now());
-		if (!isStreaming && !hasRunningTool) return;
-		const timer = window.setInterval(() => setNow(Date.now()), 1000);
-		return () => window.clearInterval(timer);
-	}, [hasRunningTool, isStreaming]);
-
 	const current = sessions.find(s => s.id === sessionId);
 	// Same display-title contract as the tab strip and sidebar: an explicit name,
 	// then the generated title, then the first prompt — so the header never says
@@ -181,10 +187,12 @@ export function TitleBar() {
 	const modelCost = useModelStore(state => state.model?.cost);
 	const cacheHit = sessionCacheHitPercent(visibleStats);
 	const usedTokens = visibleStats ? (visibleStats.history?.totalTokens ?? visibleStats.tokens.total) : 0;
+	void toolsTimingKey;
+	const toolsStore = sessionRuntimeStore<ToolsStore>(tabId, "tools") ?? useToolsStore;
 	const executionDuration = sessionExecutionDurationMs({
 		messages,
 		streamingMessage,
-		tools,
+		tools: toolsStore.getState().activeTools,
 		awaitingModelSince,
 		isStreaming,
 		now,

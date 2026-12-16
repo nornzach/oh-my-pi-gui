@@ -359,7 +359,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				useToolsStore.getState().applyEvents(events);
 
 				for (const event of events) {
-					useSessionStore.setState(state => ({ eventVersion: state.eventVersion + 1 }));
+					useSessionStore.getState().bumpEventVersion(1);
 					switch (event.type) {
 						case "collab_state":
 							useSessionStore.setState({ collab: event.state });
@@ -701,13 +701,13 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		const startHeartbeat = () => {
 			if (heartbeat) return;
 			heartbeat = setInterval(() => {
-				if (probing) return;
+				if (probing || (typeof document !== "undefined" && document.hidden)) return;
 				if (!acceptsActiveTabEvents()) return;
 				if (useSessionStore.getState().status !== "ready") return;
 				probing = true;
 				const probeTabId = useTabsStore.getState().activeTabId;
 				const probeEventVersion = probeTabId
-					? sessionRuntimeStore<SessionStore>(probeTabId, "session")?.getState().eventVersion
+					? sessionRuntimeStore<SessionStore>(probeTabId, "session")?.getState().getEventVersion()
 					: undefined;
 				void window.omp.rpc
 					.getState()

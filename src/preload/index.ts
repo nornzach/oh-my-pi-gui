@@ -12,6 +12,7 @@ import type {
 	CustomProviderInput,
 	CustomProviderView,
 	DeepLinkPayload,
+	GpuFallbackStatus,
 	IpcActiveTabEnvelope,
 	IpcBenchmarkRunOptions,
 	IpcBenchmarkRunResult,
@@ -398,6 +399,8 @@ const api: OmpApi = {
 
 	system: {
 		info: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_INFO) as Promise<SystemInfo>,
+		gpuStatus: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_GPU_STATUS) as Promise<GpuFallbackStatus>,
+		reenableGpu: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_GPU_REENABLE) as Promise<{ restarted: boolean }>,
 		openExternal: (url: string) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_EXTERNAL, url),
 		fetchRemoteImage: (url: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_FETCH_REMOTE_IMAGE, url) as Promise<string | null>,

@@ -203,7 +203,9 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 function broadcast(status: UpdateStatus): void {
 	current = status;
 	for (const win of BrowserWindow.getAllWindows()) {
-		win.webContents.send(IPC_EVENTS.UPDATER_STATUS, status);
+		if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+			win.webContents.send(IPC_EVENTS.UPDATER_STATUS, status);
+		}
 	}
 }
 

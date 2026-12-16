@@ -233,6 +233,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 			"closeToTray tray minimize close hide background quit 托盘 关闭 最小化 后台 退出 трей свернуть закрыть ถาดระบบ ซ่อน 트레이 닫기",
 	},
 	{
+		id: "hardwareAcceleration",
+		labelKey: "settings.gui.hardwareAcceleration",
+		aliases:
+			"hardwareAcceleration gpu software rendering swiftshader fallback acceleration graphics 硬件加速 显卡 软件渲染 图形加速 аппаратное ускорение программный рендеринг ฮาร์ดแวร์ ซอฟต์แวร์ 하드웨어 가속 소프트웨어",
+	},
+	{
 		id: "settingsTransfer",
 		labelKey: "settings.transfer.title",
 		aliases:

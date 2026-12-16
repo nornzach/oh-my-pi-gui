@@ -48,6 +48,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 	// The caret rides the end of the last rendered line, inside whatever block
 	// (paragraph, list item, table cell, code) is growing.
 	useLayoutEffect(() => {
+		void text;
 		tailLength.current = segments.tail.length;
 		const root = rootRef.current;
 		if (!root) return;
@@ -56,7 +57,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 			if (marked !== target) marked.removeAttribute("data-omp-caret");
 		}
 		target?.setAttribute("data-omp-caret", "");
-	});
+	}, [text, segments.tail.length]);
 
 	if (!content) return null;
 

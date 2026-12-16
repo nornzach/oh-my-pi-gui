@@ -40,6 +40,10 @@ export interface SessionStore {
 	setSwitchPending: (pending: { fromId: string; toId: string } | null) => void;
 	/** Live event revision; a delayed snapshot cannot overwrite a newer lifecycle transition. */
 	eventVersion: number;
+	/** Imperative event revision reader (combines non-reactive bumps + legacy eventVersion writes). */
+	getEventVersion: () => number;
+	/** Advance event revision without notifying React subscribers (hot-path streaming batches). */
+	bumpEventVersion: (delta?: number) => void;
 	transcriptView: TranscriptView | null;
 	saveTranscriptView: (view: TranscriptView) => void;
 	/** Bumped when the transcript must snap back to the live edge (the user just
@@ -161,9 +165,14 @@ const initialState = {
 	sampling: null as RpcSamplingState | null,
 };
 
-export const createSessionStore = () =>
-	createStore<SessionStore>()(set => ({
+export const createSessionStore = () => {
+	let liveEventVersion = 0;
+	return createStore<SessionStore>()((set, get) => ({
 		...initialState,
+		getEventVersion: () => liveEventVersion + get().eventVersion,
+		bumpEventVersion: (delta = 1) => {
+			liveEventVersion += delta;
+		},
 		setSwitchPending: switchPending => set({ switchPending }),
 		saveTranscriptView: transcriptView => set({ transcriptView }),
 		pinTranscriptToBottom: () => set(state => ({ transcriptPinNonce: state.transcriptPinNonce + 1 })),
@@ -227,8 +236,12 @@ export const createSessionStore = () =>
 				};
 			}),
 		setStatus: (status, cwd) => set({ status, cwd }),
-		reset: () => set(initialState),
+		reset: () => {
+			liveEventVersion = 0;
+			set(initialState);
+		},
 	}));
+};
 
 const defaultSessionStore = createSessionStore();
 export const useSessionStore = createScopedStoreHook("session", defaultSessionStore);

@@ -32,10 +32,20 @@ function intersects(a: DOMRect, b: DOMRect): boolean {
 	return a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
+function isNonOverlayStreamMutation(record: MutationRecord): boolean {
+	const node = record.target instanceof Element ? record.target : record.target.parentElement;
+	if (!node) return false;
+	return Boolean(node.closest(".omp-transcript-scroll, .omp-terminal-viewport"));
+}
+
 /** True while an overlay (dialog, menu, popover) covers part of `ref`. */
-function useOcclusion(ref: RefObject<HTMLElement | null>): boolean {
+function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boolean {
 	const [occluded, setOccluded] = useState(false);
 	useEffect(() => {
+		if (!enabled) {
+			setOccluded(false);
+			return;
+		}
 		let frame = 0;
 		const check = (): void => {
 			frame = 0;
@@ -58,7 +68,16 @@ function useOcclusion(ref: RefObject<HTMLElement | null>): boolean {
 		const schedule = (): void => {
 			if (!frame) frame = requestAnimationFrame(check);
 		};
-		const observer = new MutationObserver(schedule);
+		const observer = new MutationObserver(records => {
+			// Skip high-frequency transcript/terminal streaming mutations so we don't
+			// force layout across the document at 60fps while the agent streams.
+			for (const record of records) {
+				if (!isNonOverlayStreamMutation(record)) {
+					schedule();
+					return;
+				}
+			}
+		});
 		observer.observe(document.body, {
 			childList: true,
 			subtree: true,
@@ -72,7 +91,7 @@ function useOcclusion(ref: RefObject<HTMLElement | null>): boolean {
 			window.removeEventListener("resize", schedule);
 			if (frame) cancelAnimationFrame(frame);
 		};
-	}, [ref]);
+	}, [ref, enabled]);
 	return occluded;
 }
 
@@ -159,7 +178,7 @@ export function BrowserPanel() {
 	const [editing, setEditing] = useState(false);
 	/** "+" was pressed: the next address opens a new page instead of navigating the shown one. */
 	const [pendingNew, setPendingNew] = useState(false);
-	const occluded = useOcclusion(viewportRef);
+	const occluded = useOcclusion(viewportRef, activePage !== null);
 	/** The live page is hidden behind a still because an overlay covers it. */
 	const [still, setStill] = useState<{ image: string | null } | null>(null);
 	const findRef = useRef<HTMLInputElement>(null);
@@ -229,7 +248,9 @@ export function BrowserPanel() {
 			return;
 		}
 		let sent = "";
+		let raf = 0;
 		const report = (): void => {
+			raf = 0;
 			const rect = element.getBoundingClientRect();
 			const bounds = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
 			const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
@@ -237,18 +258,22 @@ export function BrowserPanel() {
 			sent = key;
 			window.omp.browser.setViewport({ tabId, bounds });
 		};
+		const scheduleReport = (): void => {
+			if (!raf) raf = requestAnimationFrame(report);
+		};
 		report();
-		const observer = new ResizeObserver(report);
+		const observer = new ResizeObserver(scheduleReport);
 		observer.observe(element);
 		// Moves without a size change: window resizes and the drawer's slide-in.
-		window.addEventListener("resize", report);
-		window.addEventListener("animationend", report);
-		window.addEventListener("transitionend", report);
+		window.addEventListener("resize", scheduleReport);
+		window.addEventListener("animationend", scheduleReport);
+		window.addEventListener("transitionend", scheduleReport);
 		return () => {
+			if (raf) cancelAnimationFrame(raf);
 			observer.disconnect();
-			window.removeEventListener("resize", report);
-			window.removeEventListener("animationend", report);
-			window.removeEventListener("transitionend", report);
+			window.removeEventListener("resize", scheduleReport);
+			window.removeEventListener("animationend", scheduleReport);
+			window.removeEventListener("transitionend", scheduleReport);
 			window.omp.browser.setViewport({ tabId, bounds: null });
 		};
 	}, [tabId, showLive]);

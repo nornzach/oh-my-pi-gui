@@ -58,6 +58,7 @@ export class LogWatcher {
 		this.#watchDirectory();
 		// Safety net only — fs.watch drives the hot path.
 		this.#pollTimer = setInterval(() => this.#poll(), FALLBACK_POLL_MS);
+		this.#pollTimer.unref?.();
 	}
 
 	stop(): void {
@@ -85,17 +86,21 @@ export class LogWatcher {
 		return [...this.#buffer];
 	}
 
+	get nextSequence(): number {
+		return this.#sequence;
+	}
+
 	getSnapshot(): LogBatch {
 		return { lines: this.getBuffer(), nextSequence: this.#sequence };
 	}
 
-	async #discoverFiles(): Promise<void> {
+	async #discoverFiles(includeIdle = false): Promise<void> {
 		try {
 			const entries = await readdir(this.#logsDir);
 			for (const entry of entries) {
 				if (entry.startsWith("omp.") && entry.endsWith(".log")) {
 					const fullPath = join(this.#logsDir, entry);
-					if (!this.#files.has(fullPath)) {
+					if (!this.#files.has(fullPath) && (includeIdle || !this.#idle.has(fullPath))) {
 						await this.#watchFile(fullPath);
 					}
 				}
@@ -181,9 +186,11 @@ export class LogWatcher {
 
 	#poll(): void {
 		if (!this.#running) return;
-		this.#discoverFiles();
+		const hadDirWatcher = this.#dirWatcher !== null;
+		if (!hadDirWatcher) this.#watchDirectory();
+		void this.#discoverFiles(!hadDirWatcher || !this.#dirWatcher);
 		for (const file of this.#files.values()) {
-			this.#readNewContent(file);
+			void this.#readNewContent(file);
 		}
 	}
 

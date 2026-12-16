@@ -284,6 +284,37 @@ export function App() {
 	const { lang, setLang } = useLang();
 	const t = useT();
 
+	// Pause infinite CSS animations while the window is hidden/minimized (#120),
+	// and mark software-rendering mode so blur filters are disabled on CPU compositors.
+	useEffect(() => {
+		const syncVisibility = () => {
+			if (document.hidden) {
+				document.documentElement.dataset.windowHidden = "true";
+			} else {
+				delete document.documentElement.dataset.windowHidden;
+			}
+		};
+		syncVisibility();
+		document.addEventListener("visibilitychange", syncVisibility);
+		let cancelled = false;
+		void window.omp?.system
+			?.gpuStatus?.()
+			.then(status => {
+				if (cancelled) return;
+				if (status && !status.hardwareAcceleration) {
+					document.documentElement.dataset.softwareRendering = "true";
+				} else {
+					delete document.documentElement.dataset.softwareRendering;
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+			document.removeEventListener("visibilitychange", syncVisibility);
+			delete document.documentElement.dataset.windowHidden;
+		};
+	}, []);
+
 	// Seed theme/font preferences from persisted prefs once at boot.
 	useEffect(() => {
 		let cancelled = false;

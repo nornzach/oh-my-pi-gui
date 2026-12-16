@@ -77,31 +77,27 @@ export function CodeBlock({
 	const label = showLanguage && language ? lang : null;
 	const [copied, setCopied] = useState(false);
 	const tokenize = highlight && !highlightedHtml && Boolean(code) && (code?.length ?? 0) <= HIGHLIGHT_CHAR_CAP;
-	const [hlHtml, setHlHtml] = useState<string | null>(() => {
-		if (!tokenize || !code) return null;
+	const [hljsReady, setHljsReady] = useState(() => getLoadedHljs() !== null);
+
+	useEffect(() => {
+		if (!tokenize || hljsReady) return;
+		let cancelled = false;
+		void loadHljs().then(() => {
+			if (!cancelled) setHljsReady(true);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [tokenize, hljsReady]);
+
+	const hlHtml = useMemo(() => {
+		if (!tokenize || !code || !hljsReady) return null;
 		const hljs = getLoadedHljs();
 		if (!hljs) return null;
 		return lang !== "plaintext" && hljs.getLanguage(lang)
 			? hljs.highlight(code, { language: lang }).value
 			: hljs.highlightAuto(code).value;
-	});
-
-	useEffect(() => {
-		if (!tokenize || !code) return;
-
-		let cancelled = false;
-		void loadHljs().then(hljs => {
-			if (cancelled) return;
-			setHlHtml(
-				lang !== "plaintext" && hljs.getLanguage(lang)
-					? hljs.highlight(code, { language: lang }).value
-					: hljs.highlightAuto(code).value,
-			);
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [code, lang, tokenize]);
+	}, [code, lang, tokenize, hljsReady]);
 
 	// Final rendered HTML: pre-highlighted input, lazy hljs output, or escaped
 	// plain code — with optional pattern matches wrapped in <mark>. Pattern

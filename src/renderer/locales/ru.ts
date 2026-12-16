@@ -2462,6 +2462,17 @@ export const ru: Record<string, string> = {
 	"settings.gui.closeToTray": "Сворачивать в системный трей при закрытии",
 	"settings.gui.closeToTrayDesc":
 		"Нажатие кнопки закрытия скрывает последнее окно в системный трей вместо выхода. Для полного выхода выберите «Выход» в меню трея.",
+	"settings.gui.hardwareAcceleration": "Аппаратное ускорение",
+	"settings.gui.hardwareAccelerationActive": "Включено",
+	"settings.gui.hardwareAccelerationFallback": "Программный рендеринг",
+	"settings.gui.hardwareAccelerationActiveDesc":
+		"Композиция на GPU активна для более плавной отрисовки и меньшей нагрузки на CPU.",
+	"settings.gui.hardwareAccelerationSwitchDesc": "Отключено для этого запуска флагом командной строки --disable-gpu.",
+	"settings.gui.hardwareAccelerationTemporaryDesc":
+		"Временно используется программный рендеринг после сбоя графического процесса. При следующем перезапуске аппаратное ускорение будет включено снова.",
+	"settings.gui.hardwareAccelerationStickyDesc":
+		"Используется программный рендеринг после {crashes} последовательных сбоев графики. Обновите драйверы видеокарты и включите аппаратное ускорение снова.",
+	"settings.gui.hardwareAccelerationReenable": "Включить и перезапустить",
 	"settings.gui.sidebarQuotas": "Квоты в боковой панели",
 	"settings.gui.sidebarQuotasDesc":
 		"Показывать над «Настройками», сколько квоты каждого провайдера использовано: по кольцу на каждое окно времени. Появляется, когда провайдер, в который выполнен вход, сообщает квоты.",

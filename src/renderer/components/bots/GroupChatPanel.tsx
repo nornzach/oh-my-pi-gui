@@ -378,13 +378,31 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const lastTailVisibleAtRef = useRef<number>(
 		visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]!.createdAt : 0,
 	);
+	const scrollRafRef = useRef(0);
 	const scrollToBottom = useCallback(() => {
-		const el = scrollContainerRef.current;
-		if (!el) return;
-		el.scrollTop = el.scrollHeight;
-		pinnedToBottomRef.current = true;
-		setShowJumpToLatest(false);
-		setUnseenBelowCount(0);
+		const run = () => {
+			scrollRafRef.current = 0;
+			const el = scrollContainerRef.current;
+			if (!el) return;
+			el.scrollTop = el.scrollHeight;
+			pinnedToBottomRef.current = true;
+			setShowJumpToLatest(false);
+			setUnseenBelowCount(0);
+		};
+		if (typeof requestAnimationFrame !== "function") {
+			run();
+			return;
+		}
+		if (scrollRafRef.current) return;
+		scrollRafRef.current = requestAnimationFrame(run);
+	}, []);
+	useEffect(() => {
+		return () => {
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+		};
 	}, []);
 
 	const handleScroll = () => {

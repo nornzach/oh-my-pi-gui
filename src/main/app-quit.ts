@@ -109,6 +109,16 @@ export function requestQuit(beforeQuit?: () => void): void {
 }
 
 /**
+ * Approve an OS-initiated shutdown/logoff without popping modals or cancelling
+ * `before-quit`, running teardown once so background processes close cleanly.
+ */
+export function approveSystemShutdown(): void {
+	approved = true;
+	runTeardownOnce();
+	app.quit();
+}
+
+/**
  * Confirm active work and unsaved drafts BEFORE running a custom quit trigger
  * (such as `autoUpdater.quitAndInstall()`), so the installer never launches
  * before the user approves quitting. Teardown still runs in `before-quit` once
@@ -142,9 +152,9 @@ export async function requestQuitWithTrigger(trigger: () => void): Promise<boole
 					.join("\n\n"),
 			};
 			const result = await (owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options));
-			if (result.response !== 0) return false;
+			if (approved || result.response !== 0) return false;
 		}
-		if (!confirmDiscardFileDrafts()) return false;
+		if (approved || !confirmDiscardFileDrafts()) return false;
 	} finally {
 		asking = false;
 	}

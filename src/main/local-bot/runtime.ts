@@ -625,6 +625,7 @@ export class LocalBotRuntime {
 	startScheduler(): void {
 		if (this.#schedulerTimer) return;
 		this.#schedulerTimer = setInterval(() => this.tickScheduler(), SCHEDULER_TICK_MS);
+		this.#schedulerTimer.unref?.();
 	}
 
 	sweepIdleSidecars(now = Date.now()): number {
@@ -2274,6 +2275,28 @@ export class LocalBotRuntime {
 		armRunTimeout();
 
 		const onEvents = (events: AgentSessionEvent[]) => {
+			let batchedDelta = "";
+			const flushDelta = () => {
+				if (!batchedDelta) return;
+				const delta = batchedDelta;
+				batchedDelta = "";
+				if (queued.groupId) {
+					this.#emit({
+						type: "group.delta",
+						groupId: queued.groupId,
+						botId: bot.id,
+						runId: queued.run.id,
+						delta,
+					});
+				} else {
+					this.#emit({
+						type: "message.delta",
+						botId: bot.id,
+						runId: queued.run.id,
+						delta,
+					});
+				}
+			};
 			for (const event of events) {
 				if (
 					event.type === "message_update" &&
@@ -2281,23 +2304,9 @@ export class LocalBotRuntime {
 					typeof event.assistantMessageEvent.delta === "string"
 				) {
 					streamedText += event.assistantMessageEvent.delta;
-					if (queued.groupId) {
-						this.#emit({
-							type: "group.delta",
-							groupId: queued.groupId,
-							botId: bot.id,
-							runId: queued.run.id,
-							delta: event.assistantMessageEvent.delta,
-						});
-					} else {
-						this.#emit({
-							type: "message.delta",
-							botId: bot.id,
-							runId: queued.run.id,
-							delta: event.assistantMessageEvent.delta,
-						});
-					}
+					batchedDelta += event.assistantMessageEvent.delta;
 				} else if (event.type === "message_end" && event.message.role === "assistant") {
+					flushDelta();
 					const stopReason = event.message.stopReason;
 					streamedText = "";
 					if (stopReason === "error" || stopReason === "aborted") {
@@ -2319,6 +2328,7 @@ export class LocalBotRuntime {
 						}
 					}
 				} else if (event.type === "tool_execution_start") {
+					flushDelta();
 					const safeArgs = redactSensitiveToolArgs(event.toolName, event.args);
 					const step = this.#store.createToolStep(bot.id, queued.run.id, event.toolName, safeArgs, queued.groupId);
 					toolIds.set(event.toolCallId, step.id);
@@ -2333,6 +2343,7 @@ export class LocalBotRuntime {
 					});
 					this.#recordAudit(bot.id, event.toolName, "info", JSON.stringify(safeArgs).slice(0, 400), queued.run.id);
 				} else if (event.type === "auto_retry_start") {
+					flushDelta();
 					streamedText = "";
 					if (!retryPausedTimeout) {
 						retryPausedTimeout = true;
@@ -2359,6 +2370,7 @@ export class LocalBotRuntime {
 						queued.run.id,
 					);
 				} else if (event.type === "auto_retry_end") {
+					flushDelta();
 					if (retryPausedTimeout) {
 						retryPausedTimeout = false;
 						resumeRunTimeout();
@@ -2381,6 +2393,7 @@ export class LocalBotRuntime {
 						});
 					}
 				} else if (event.type === "tool_execution_end") {
+					flushDelta();
 					const stepId = toolIds.get(event.toolCallId) ?? event.toolCallId;
 					const preview = formatToolPreview(event.result);
 					const ok = event.isError !== true;
@@ -2397,6 +2410,7 @@ export class LocalBotRuntime {
 					});
 				}
 			}
+			flushDelta();
 		};
 
 		const onUi = (request: ExtensionUIRequest) => {

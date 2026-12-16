@@ -21,6 +21,7 @@ export interface MessagesSnapshot {
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
 	streamingThinkingActive: boolean;
+	streamingReasoningTokens?: number;
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
@@ -44,6 +45,8 @@ export interface MessagesStore {
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
 	streamingThinkingActive: boolean;
+	/** Incremental provider-reported reasoning tokens, kept separate so `streamingMessage` stays referentially stable. */
+	streamingReasoningTokens: number | undefined;
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
@@ -86,6 +89,7 @@ const initialState = {
 	streamingThinkingCompletedMs: 0,
 	streamingThinkingDurationMs: null as number | null,
 	streamingThinkingActive: false,
+	streamingReasoningTokens: undefined as number | undefined,
 	totalMessages: 0,
 	nextCursor: undefined as string | undefined,
 	isLoadingPage: false,
@@ -280,6 +284,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
 				streamingThinkingActive,
+				streamingReasoningTokens,
 				needsTranscriptSync,
 			} = state;
 			for (const event of events) {
@@ -294,17 +299,14 @@ export const createMessagesStore = () =>
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
 						streamingThinkingActive = false;
+						streamingReasoningTokens = reportedReasoningTokens(event.message.usage);
 						break;
 					case "message_update": {
 						const update = event.assistantMessageEvent;
 						const usage = update.partial?.usage ?? ("usage" in event.message ? event.message.usage : undefined);
 						const reported = reportedReasoningTokens(usage);
-						if (
-							streamingMessage &&
-							reported !== undefined &&
-							reported !== reportedReasoningTokens(streamingMessage.usage)
-						) {
-							streamingMessage = { ...streamingMessage, usage };
+						if (streamingMessage && reported !== undefined && reported !== streamingReasoningTokens) {
+							streamingReasoningTokens = reported;
 						}
 						if (update.type === "text_delta") {
 							streamingText += update.delta;
@@ -352,6 +354,7 @@ export const createMessagesStore = () =>
 							streamingThinkingCompletedMs = 0;
 							streamingThinkingDurationMs = null;
 							streamingThinkingActive = false;
+							streamingReasoningTokens = undefined;
 						}
 						break;
 					case "agent_end":
@@ -383,6 +386,7 @@ export const createMessagesStore = () =>
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
 						streamingThinkingActive = false;
+						streamingReasoningTokens = undefined;
 						break;
 				}
 			}
@@ -396,6 +400,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs === state.streamingThinkingCompletedMs &&
 				streamingThinkingDurationMs === state.streamingThinkingDurationMs &&
 				streamingThinkingActive === state.streamingThinkingActive &&
+				streamingReasoningTokens === state.streamingReasoningTokens &&
 				needsTranscriptSync === state.needsTranscriptSync
 			)
 				return;
@@ -411,6 +416,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
 				streamingThinkingActive,
+				streamingReasoningTokens,
 				needsTranscriptSync,
 				...(messages !== state.messages ? { totalMessages: messages.length } : {}),
 				...(appended.length > 0 ? { lastAppended: appended } : {}),
@@ -451,6 +457,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs: 0,
 				streamingThinkingDurationMs: null,
 				streamingThinkingActive: false,
+				streamingReasoningTokens: undefined,
 			}),
 		clearDeliveredLiveMessages: () =>
 			set(s => ({
@@ -502,6 +509,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs: state.streamingThinkingCompletedMs,
 				streamingThinkingDurationMs: state.streamingThinkingDurationMs,
 				streamingThinkingActive: state.streamingThinkingActive,
+				streamingReasoningTokens: state.streamingReasoningTokens,
 				totalMessages: state.totalMessages,
 				nextCursor: state.nextCursor,
 				isLoadingPage: state.isLoadingPage,
@@ -523,6 +531,7 @@ export const createMessagesStore = () =>
 				streamingThinkingCompletedMs: snapshot.streamingThinkingCompletedMs ?? 0,
 				streamingThinkingDurationMs: snapshot.streamingThinkingDurationMs ?? null,
 				streamingThinkingActive: snapshot.streamingThinkingActive ?? false,
+				streamingReasoningTokens: snapshot.streamingReasoningTokens,
 				totalMessages: snapshot.totalMessages,
 				nextCursor: snapshot.nextCursor,
 				isLoadingPage: snapshot.isLoadingPage,

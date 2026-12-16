@@ -24,6 +24,7 @@ export function useSubagentStreamPoll(pollMs = STREAM_POLL_MS): void {
 	useEffect(() => {
 		if (!isStreaming || !hasAgents) return;
 		const timer = setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
 			// A poll resolving after a tab/session switch must not paint this
 			// tab's agents over the new foreground session — the guard is
 			// re-checked inside the store AFTER the await, before the write.

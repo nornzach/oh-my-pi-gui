@@ -7,8 +7,8 @@
  */
 
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
 import { translate, useT } from "../../lib/i18n";
+import { useNowTick } from "../../lib/now-tick";
 
 /** Below this the wait is not worth a clock. */
 const ELAPSED_VISIBLE_MS = 5_000;
@@ -45,11 +45,7 @@ export function LongTaskStatus({
 	card,
 }: LongTaskStatusProps) {
 	const t = useT();
-	const [now, setNow] = useState(() => Date.now());
-	useEffect(() => {
-		const interval = setInterval(() => setNow(Date.now()), 1000);
-		return () => clearInterval(interval);
-	}, []);
+	const now = useNowTick(true);
 	const elapsedMs = Math.max(0, now - startedAt);
 	const elapsed = elapsedMs >= ELAPSED_VISIBLE_MS ? formatElapsed(elapsedMs) : null;
 	const hint = slowHint && elapsedMs >= SLOW_HINT_MS ? slowHint : null;

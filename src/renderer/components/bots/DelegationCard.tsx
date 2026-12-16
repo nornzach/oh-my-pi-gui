@@ -16,6 +16,7 @@ import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useMinuteTick } from "../../lib/now-tick";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
 import { formatDelegationSummary } from "./delegation-format";
 
@@ -39,13 +40,9 @@ export function DelegationCard({
 	onSelectBot,
 }: DelegationCardProps) {
 	const t = useT();
-	const [now, setNow] = useState(() => Date.now());
+	const now = useMinuteTick(mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
 	const pendingApprovalId = pendingApproval?.id ?? null;
-	useEffect(() => {
-		const timer = setInterval(() => setNow(Date.now()), 60_000);
-		return () => clearInterval(timer);
-	}, []);
 	useEffect(() => {
 		setResolvingId(prev => (prev && prev !== pendingApprovalId ? null : prev));
 	}, [pendingApprovalId]);

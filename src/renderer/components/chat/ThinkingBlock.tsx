@@ -1,5 +1,5 @@
 import { Brain, ChevronRight } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ThinkingLevel } from "../../../shared/rpc-types";
 import { STREAM_FORMAT_FLUSH_MS, useThrottledText } from "../../hooks/use-throttled-text";
 import { useDisplayPreference } from "../../lib/display-preferences";
@@ -80,7 +80,9 @@ export function ThinkingBlock({
 	// Finalized blocks must not subscribe to the live buffer: every thinking
 	// delta would re-render every mounted history block in the window.
 	const streamingThinking = useMessagesStore(s => (live ? s.streamingThinking : ""));
-	const reported = useMessagesStore(s => (live ? reportedReasoningTokens(s.streamingMessage?.usage) : undefined));
+	const reported = useMessagesStore(s =>
+		live ? (s.streamingReasoningTokens ?? reportedReasoningTokens(s.streamingMessage?.usage)) : undefined,
+	);
 	const streamTime = useMessagesStore(s => (live ? s.streamingMessage?.timestamp : undefined));
 	const streamingTextStarted = useMessagesStore(s => live && isRenderableMessageText(s.streamingText));
 	const storeLevel = useModelStore(s => s.thinkingLevel);
@@ -106,8 +108,11 @@ export function ThinkingBlock({
 	// Formatting, word/line counts, and Markdown parse share the same bounded cadence as reply text.
 	// Previously a long reasoning stream reprocessed its entire growing prefix
 	// on every 16 ms event batch, even while the block was collapsed.
-	const displayContent = useThrottledText(content, live ? STREAM_FORMAT_FLUSH_MS : 0);
-	const formatted = useMemo(() => formatThinkingForDisplay(displayContent, proseOnly), [displayContent, proseOnly]);
+	const displayContent = useThrottledText(hideThinkingBlock ? "" : content, live ? STREAM_FORMAT_FLUSH_MS : 0);
+	const formatted = useMemo(
+		() => (hideThinkingBlock ? "" : formatThinkingForDisplay(displayContent, proseOnly)),
+		[displayContent, hideThinkingBlock, proseOnly],
+	);
 
 	const resolvedLevel: ThinkingLevel = level ?? storeLevel ?? "medium";
 	// Theme tokens only cover off..xhigh; "max"/"persistent" map to xhigh and "inherit" to medium.
@@ -163,14 +168,38 @@ export function ThinkingBlock({
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const follow = useRef(true);
 	const lastScrollTop = useRef(0);
-	useLayoutEffect(() => {
+	const scrollRafRef = useRef(0);
+	useEffect(() => {
 		const body = bodyRef.current;
-		if (!body || !isLive || !open || hideThinkingBlock) follow.current = true;
-		else if (follow.current && formatted) {
-			body.scrollTop = body.scrollHeight;
-			lastScrollTop.current = body.scrollTop;
+		if (!body || !isLive || !open || hideThinkingBlock) {
+			follow.current = true;
+			return;
 		}
+		if (!follow.current || !formatted) return;
+		if (typeof document !== "undefined" && document.hidden) return;
+		const scroll = () => {
+			scrollRafRef.current = 0;
+			const el = bodyRef.current;
+			if (!el || !follow.current) return;
+			const target = Math.max(0, el.scrollHeight - el.clientHeight);
+			el.scrollTop = target;
+			lastScrollTop.current = target;
+		};
+		if (typeof requestAnimationFrame !== "function") {
+			scroll();
+			return;
+		}
+		if (scrollRafRef.current) return;
+		scrollRafRef.current = requestAnimationFrame(scroll);
 	}, [formatted, isLive, open, hideThinkingBlock]);
+	useEffect(() => {
+		return () => {
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+		};
+	}, []);
 	const gauge = isLive
 		? reported !== undefined && <ReasoningGauge key={streamTime} reported={reported} />
 		: messageReasoningTokens !== undefined && <ReasoningGauge live={false} reported={messageReasoningTokens} />;
@@ -179,14 +208,45 @@ export function ThinkingBlock({
 	const [glyphFrame, setGlyphFrame] = useState(0);
 	useEffect(() => {
 		if (!showPulse) return;
+		if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
 		let frame = 0;
-		let timer = setTimeout(function tick() {
-			frame += 1;
-			setGlyphFrame(frame);
-			timer = setTimeout(tick, thinkingGlyphFrameDelay(frame));
-		}, thinkingGlyphFrameDelay(0));
-		return () => clearTimeout(timer);
+		let timer: NodeJS.Timeout | null = null;
+		const arm = () => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			timer = setTimeout(() => {
+				timer = null;
+				if (typeof document !== "undefined" && document.hidden) return;
+				frame += 1;
+				setGlyphFrame(frame);
+				arm();
+			}, thinkingGlyphFrameDelay(frame));
+		};
+		const onVisibility = () => {
+			if (document.hidden) {
+				if (timer !== null) {
+					clearTimeout(timer);
+					timer = null;
+				}
+			} else if (timer === null) {
+				arm();
+			}
+		};
+		arm();
+		if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+		return () => {
+			if (timer !== null) clearTimeout(timer);
+			if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+		};
 	}, [showPulse]);
+
+	const { words, lines } = useMemo(() => {
+		if (compact || hideThinkingBlock || !formatted) return { words: 0, lines: 0 };
+		const trimmed = formatted.trim();
+		return {
+			words: trimmed ? trimmed.split(/\s+/).length : 0,
+			lines: formatted.split("\n").length,
+		};
+	}, [compact, hideThinkingBlock, formatted]);
 
 	if (!content) return null;
 
@@ -215,10 +275,6 @@ export function ThinkingBlock({
 	}
 
 	if (!hasDisplayableThinking(content, formatted)) return null;
-
-	const trimmed = compact ? "" : formatted.trim();
-	const words = trimmed ? trimmed.split(/\s+/).length : 0;
-	const lines = compact ? 0 : formatted.split("\n").length;
 
 	return (
 		<div
