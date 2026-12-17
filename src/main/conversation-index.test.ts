@@ -7,7 +7,14 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConversationIndex, MARK_CLOSE, MARK_OPEN } from "./conversation-index";
+import {
+	buildRegexSnippet,
+	buildSnippet,
+	ConversationIndex,
+	MARK_CLOSE,
+	MARK_OPEN,
+	MAX_REGEX_LENGTH,
+} from "./conversation-index";
 
 let root: string;
 let sessionsDir: string;
@@ -160,5 +167,148 @@ describe("ConversationIndex", () => {
 
 		index = new ConversationIndex(join(root, "index.db"), sessionsDir);
 		expect(index.search("memo").results.map(result => result.sessionId)).toEqual(["s1"]);
+	});
+
+	it("supports case-sensitive search and exact-case snippet highlighting", async () => {
+		await session(
+			"-proj-a-",
+			"a.jsonl",
+			header("s1", "/proj/a") +
+				message("u1", "user", "lowercase omp only", 1000) +
+				message("u2", "user", "compare omp against OMP here", 2000) +
+				message("u3", "user", "short CY and cy check, plus ЙЦ", 3000),
+		);
+		await index.refresh();
+
+		const insensitive = index.search("OMP");
+		expect(insensitive.results[0]?.hits.map(hit => hit.entryId)).toEqual(["u1", "u2"]);
+
+		const sensitive = index.search("OMP", { caseSensitive: true });
+		expect(sensitive.results[0]?.hits.map(hit => hit.entryId)).toEqual(["u2"]);
+		expect(sensitive.results[0]?.hits[0]?.snippet).toBe(`compare omp against ${MARK_OPEN}OMP${MARK_CLOSE} here`);
+
+		// Short (<3 char) ASCII and Unicode terms preserve exact case.
+		expect(index.search("CY", { caseSensitive: true }).results[0]?.hits.map(hit => hit.entryId)).toEqual(["u3"]);
+		expect(index.search("ЙЦ", { caseSensitive: true }).results[0]?.hits.map(hit => hit.entryId)).toEqual(["u3"]);
+		expect(index.search("йц", { caseSensitive: true }).results).toEqual([]);
+	});
+
+	it("supports regex search, multiline anchors, case flag, zero-width safety, and invalid syntax errors", async () => {
+		await session(
+			"-proj-a-",
+			"a.jsonl",
+			header("s1", "/proj/a") +
+				message("u1", "user", "failed with ERR_404 and err_500", 1000) +
+				message("a1", "assistant", "first line\nTODO: fix --timeout=30s", 2000),
+		);
+		await index.refresh();
+
+		const insensitive = index.search("ERR_\\d+", { regex: true });
+		expect(insensitive.results[0]?.hits[0]?.snippet).toBe(
+			`failed with ${MARK_OPEN}ERR_404${MARK_CLOSE} and ${MARK_OPEN}err_500${MARK_CLOSE}`,
+		);
+
+		const sensitive = index.search("ERR_\\d+", { regex: true, caseSensitive: true });
+		expect(sensitive.results[0]?.hits[0]?.snippet).toBe(`failed with ${MARK_OPEN}ERR_404${MARK_CLOSE} and err_500`);
+
+		const multiline = index.search("^TODO:.*--timeout=\\d+s", { regex: true });
+		expect(multiline.results[0]?.hits.map(hit => hit.entryId)).toEqual(["a1"]);
+		expect(multiline.results[0]?.hits[0]?.snippet).toContain(`${MARK_OPEN}TODO: fix --timeout=30s${MARK_CLOSE}`);
+
+		// Invalid regex returns regexError instead of throwing.
+		const invalid = index.search("[unclosed", { regex: true });
+		expect(invalid.results).toEqual([]);
+		expect(invalid.regexError).toBeTruthy();
+
+		// Zero-width-only patterns never loop or flood empty matches.
+		expect(index.search("^", { regex: true }).results).toEqual([]);
+		expect(index.search("zzz*", { regex: true }).results).toEqual([]);
+	});
+
+	it("sorts sessions and per-session hit selection by newest or oldest", async () => {
+		await session(
+			"-proj-a-",
+			"old.jsonl",
+			header("old", "/proj/a") +
+				message("u1", "user", "deploy step 1", 1000) +
+				message("u2", "user", "deploy step 2", 2000) +
+				message("u3", "user", "deploy step 3", 3000) +
+				message("u4", "user", "deploy step 4", 4000),
+		);
+		await session("-proj-a-", "new.jsonl", header("new", "/proj/a") + message("u9", "user", "deploy latest", 9000));
+		await index.refresh();
+
+		const newest = index.search("deploy", { sort: "newest" });
+		expect(newest.results.map(result => result.sessionId)).toEqual(["new", "old"]);
+		expect(newest.results[1]?.hits.map(hit => hit.entryId)).toEqual(["u2", "u3", "u4"]);
+		expect(newest.results[1]?.more).toBe(1);
+
+		const oldest = index.search("deploy", { sort: "oldest" });
+		expect(oldest.results.map(result => result.sessionId)).toEqual(["old", "new"]);
+		expect(oldest.results[0]?.hits.map(hit => hit.entryId)).toEqual(["u1", "u2", "u3"]);
+		expect(oldest.results[0]?.more).toBe(1);
+	});
+
+	it("builds per-path snippets for session picker enrichment", async () => {
+		const fileA = await session(
+			"-proj-a-",
+			"a.jsonl",
+			header("sa", "/proj/a") +
+				message("u1", "user", "older token mention", 1000) +
+				message("a1", "assistant", "newer token explanation", 2000),
+		);
+		const fileB = await session(
+			"-proj-b-",
+			"b.jsonl",
+			header("sb", "/proj/b") + message("u1", "user", "unrelated chat", 1000),
+		);
+		await index.refresh();
+
+		const snippets = index.snippetsForPaths("token", [fileA, fileB]);
+		expect(snippets.get(fileA)).toBe(`newer ${MARK_OPEN}token${MARK_CLOSE} explanation`);
+		expect(snippets.has(fileB)).toBe(false);
+	});
+
+	it("handles Unicode case-folding (Turkish İ), NUL bytes, surrogate pairs, non-global regex, and snippet caps", async () => {
+		await session(
+			"-proj-a-",
+			"unicode.jsonl",
+			header("su", "/proj/a") +
+				message("u1", "user", "İstanbul deployment succeeded", 1000) +
+				message("u2", "user", "exact  spaced  match and foobar", 2000) +
+				message("u3", "user", "x".repeat(4000), 3000),
+		);
+		await index.refresh();
+
+		// Turkish İ must match in case-sensitive FTS5 pre-filter and highlight without offset shift.
+		const turkish = index.search("İstanbul", { caseSensitive: true });
+		expect(turkish.results[0]?.hits.map(hit => hit.entryId)).toEqual(["u1"]);
+		expect(buildSnippet("İstanbul deployment", ["deployment"], false)).toBe(
+			`İstanbul ${MARK_OPEN}deployment${MARK_CLOSE}`,
+		);
+
+		// NUL bytes must never throw SQLite FTS5 syntax errors.
+		expect(() => index.search("abc\0def")).not.toThrow();
+		expect(() => index.snippetsForPaths("abc\0def", ["/proj/a/unicode.jsonl"])).not.toThrow();
+
+		// Regex preserves meaningful leading/trailing spaces and enforces MAX_REGEX_LENGTH.
+		const spaced = index.search(" spaced ", { regex: true });
+		expect(spaced.results[0]?.hits.map(hit => hit.entryId)).toEqual(["u2"]);
+		const tooLong = index.search("a".repeat(MAX_REGEX_LENGTH + 1), { regex: true });
+		expect(tooLong.results).toEqual([]);
+		expect(tooLong.regexError).toBeTruthy();
+
+		// Broad regex snippets are bounded in length (never return an entire 4 KB body).
+		const broad = index.search("x+", { regex: true });
+		expect((broad.results[0]?.hits[0]?.snippet.length ?? 0) < 250).toBe(true);
+
+		// Exported buildRegexSnippet handles non-global RegExp and astral emoji without splitting surrogates.
+		expect(buildRegexSnippet("hello world hello", /hello/)).toBe(`${MARK_OPEN}hello${MARK_CLOSE} world hello`);
+		const emojiSnippet = buildRegexSnippet("😀hello", /^|hello/gm);
+		expect(emojiSnippet).not.toContain("\uFFFD");
+		expect(emojiSnippet).toBe(`😀${MARK_OPEN}hello${MARK_CLOSE}`);
+
+		// Overlapping terms advance by +1 instead of skipping adjacent non-overlapping matches.
+		expect(buildSnippet("aaaaa", ["aaa", "aa"])).toBe(`${MARK_OPEN}aaa${MARK_CLOSE}${MARK_OPEN}aa${MARK_CLOSE}`);
 	});
 });

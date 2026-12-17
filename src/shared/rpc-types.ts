@@ -1932,6 +1932,10 @@ export type ExtensionUIRequest =
 			markableCount?: number;
 			/** Explicit permission-prompt flag from Core 19.5.1+. */
 			approval?: boolean;
+			/** Gated tool call id on tool approvals (Core 19.7.1+). */
+			toolCallId?: string;
+			/** Enclosing eval cell or bash call id when dispatched from one (Core 19.7.1+). */
+			parentToolCallId?: string;
 			timeout?: number;
 	  }
 	| {

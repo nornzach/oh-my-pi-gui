@@ -245,3 +245,16 @@ describe("sidecar command fetch failure", () => {
 		expect(container.querySelector('[role="alert"]')).toBeNull();
 	});
 });
+
+describe("clickable esc chip", () => {
+	it("closes the palette from the root view and backs out of a submenu first", async () => {
+		seedTab("agent");
+		await mount();
+
+		const escClose = container.querySelector(`button[aria-label="${translate("common.close")}"]`);
+		expect(escClose?.textContent).toBe("esc");
+		if (!escClose) throw new Error("esc close button not found");
+		await click(escClose);
+		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+	});
+});

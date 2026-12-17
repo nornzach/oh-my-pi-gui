@@ -223,4 +223,74 @@ describe("ConversationSearchDialog", () => {
 		});
 		expect(search).toHaveBeenCalledTimes(2);
 	});
+
+	it("toggles case sensitivity, regex, and oldest-first sort and persists them", async () => {
+		await type("ERR_\\d+");
+
+		const matchCaseBtn = container.querySelector('button[aria-label="Match case"]');
+		const regexBtn = container.querySelector('button[aria-label="Use regular expression"]');
+		const sortBtn = container.querySelector('button[aria-label="Sort oldest first"]');
+		expect(matchCaseBtn).toBeTruthy();
+		expect(regexBtn).toBeTruthy();
+		expect(sortBtn).toBeTruthy();
+
+		await act(async () => reactProps(matchCaseBtn).onClick?.({}));
+		await act(async () => reactProps(regexBtn).onClick?.({}));
+		await act(async () => reactProps(sortBtn).onClick?.({}));
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(200);
+		});
+
+		expect(search).toHaveBeenLastCalledWith("ERR_\\d+", HERE, {
+			caseSensitive: true,
+			regex: true,
+			sort: "oldest",
+		});
+		// Sort toggle keeps a static accessible name while aria-pressed reflects active state.
+		expect(sortBtn?.getAttribute("aria-label")).toBe("Sort oldest first");
+		expect(sortBtn?.getAttribute("aria-pressed")).toBe("true");
+		expect(storage.get("omp.conversationSearch.caseSensitive")).toBe("1");
+		expect(storage.get("omp.conversationSearch.regex")).toBe("1");
+		expect(storage.get("omp.conversationSearch.sort")).toBe("oldest");
+	});
+
+	it("shows an inline validation state with stripped V8 prefix and handles truncated results", async () => {
+		search.mockResolvedValueOnce(
+			response({ results: [], regexError: "Invalid regular expression: /[foo/: Unterminated character class" }),
+		);
+		const regexBtn = container.querySelector('button[aria-label="Use regular expression"]');
+		await act(async () => reactProps(regexBtn).onClick?.({}));
+		await type("[foo");
+
+		expect(container.textContent).toContain("Invalid regular expression");
+		expect(container.textContent).toContain("Unterminated character class");
+		expect(container.textContent).not.toContain("/[foo/:");
+		expect(container.textContent).not.toContain("Search failed");
+		await press("Enter");
+		expect(openTab).not.toHaveBeenCalled();
+
+		search.mockResolvedValueOnce(response({ truncated: true }));
+		await type("notarize");
+		expect(container.textContent).toContain("Partial results — narrow query");
+	});
+
+	it("does not fire redundant IPC when toggling options on an empty query", async () => {
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(50);
+		});
+		const callsAfterMount = search.mock.calls.length;
+		const matchCaseBtn = container.querySelector('button[aria-label="Match case"]');
+		await act(async () => reactProps(matchCaseBtn).onClick?.({}));
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(200);
+		});
+		expect(search.mock.calls.length).toBe(callsAfterMount);
+	});
+
+	it("closes when clicking the esc chip", async () => {
+		const escBtn = container.querySelector('button[aria-label="Close"]');
+		expect(escBtn?.textContent).toBe("esc");
+		await act(async () => reactProps(escBtn).onClick?.({}));
+		expect(useUiStore.getState().conversationSearchOpen).toBe(false);
+	});
 });

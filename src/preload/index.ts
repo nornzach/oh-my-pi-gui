@@ -8,6 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { BotEvent, RemoteDeployProgress } from "../shared/bot-protocol";
 import type { DocumentPreviewResult } from "../shared/document-preview";
 import type {
+	ConversationSearchQueryOptions,
 	ConversationSearchResponse,
 	CustomProviderInput,
 	CustomProviderView,
@@ -59,6 +60,7 @@ import type {
 	OmpApi,
 	RunProgressState,
 	RuntimeErrorReport,
+	SessionContentMatch,
 	SessionInfo,
 	SystemInfo,
 	TrayState,
@@ -350,11 +352,14 @@ const api: OmpApi = {
 		rename: (sessionPath: string, name: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_RENAME, { sessionPath, name }) as Promise<void>,
 		search: (query: string, scope: "local" | "global") =>
-			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_SEARCH, { query, scope }) as Promise<string[]>,
-		searchConversations: (query: string, cwd?: string | null) =>
+			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_SEARCH, { query, scope }) as Promise<SessionContentMatch[]>,
+		searchConversations: (query: string, cwd?: string | null, options?: ConversationSearchQueryOptions) =>
 			ipcRenderer.invoke(IPC_COMMANDS.CONVERSATIONS_SEARCH, {
 				query,
 				cwd,
+				...(options?.caseSensitive ? { caseSensitive: true } : {}),
+				...(options?.regex ? { regex: true } : {}),
+				...(options?.sort ? { sort: options.sort } : {}),
 			} satisfies IpcConversationSearchPayload) as Promise<ConversationSearchResponse>,
 		openInNewWindow: (payload: IpcSessionOpenNewWindowPayload) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SESSION_OPEN_NEW_WINDOW, payload) as Promise<boolean>,

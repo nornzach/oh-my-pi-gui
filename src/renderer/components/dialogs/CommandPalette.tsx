@@ -22,6 +22,7 @@ import {
 	prefillComposer,
 } from "../../lib/command-registry";
 import { describeError } from "../../lib/errors";
+import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { retryLastTurn as retryLastTurnShared } from "../../lib/messages";
@@ -32,7 +33,7 @@ import { useSettingsStore } from "../../stores/settings";
 import { useActiveTabKind } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { Kbd, Spinner } from "../common";
+import { Kbd, kbdClass, Spinner } from "../common";
 import { DIALOG_OVERLAY_Z, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { commandIcon } from "./command-icons";
 
@@ -651,7 +652,10 @@ export function CommandPalette() {
 					{submenu && (
 						<button
 							type="button"
-							onClick={() => setSubmenu(null)}
+							onClick={() => {
+								setSubmenu(null);
+								requestAnimationFrame(() => inputRef.current?.focus());
+							}}
 							className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-omp-sm font-medium text-(--omp-accent) hover:bg-(--omp-bg-tertiary)"
 						>
 							<X size={11} />
@@ -668,7 +672,25 @@ export function CommandPalette() {
 						value={query}
 					/>
 					{loading && <Spinner size="sm" />}
-					<Kbd>esc</Kbd>
+					<button
+						aria-label={submenu ? t("common.back") : t("common.close")}
+						className={cx(
+							kbdClass("hint"),
+							"cursor-pointer transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+						)}
+						onClick={() => {
+							if (submenu) {
+								setSubmenu(null);
+								requestAnimationFrame(() => inputRef.current?.focus());
+							} else {
+								close();
+							}
+						}}
+						title={submenu ? t("common.back") : t("common.close")}
+						type="button"
+					>
+						esc
+					</button>
 				</div>
 				{commandsError !== null && (
 					<div className="flex items-center gap-2 border-b border-(--omp-border-muted) px-3 py-1.5">

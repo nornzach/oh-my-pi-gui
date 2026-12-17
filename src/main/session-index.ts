@@ -15,6 +15,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import type { SessionForkTrigger, SessionInfo, SessionKind } from "../shared/ipc-types";
 import { agentDir } from "./agent-paths";
+import { buildSnippet, searchTerms } from "./conversation-index";
 import { StampedLru } from "./session-cache";
 
 const TITLE_SLOT_BYTES = 256;
@@ -34,6 +35,8 @@ function extractSubagentHandle(filePath: string): string | undefined {
 const MAX_PARSE_CACHE_ENTRIES = 4096;
 /** Per-file cap for full-content search reads; larger sessions match on this prefix. */
 const SEARCH_READ_BYTES = 8 * 1024 * 1024;
+/** Bounded tail window for fallback snippet extraction so large files stay memory-safe. */
+const SNIPPET_READ_BYTES = 2 * 1024 * 1024;
 /**
  * Total bytes of cached search text. Counted, not entry-counted: one entry can be
  * the full read cap, so an entry-count ceiling alone would allow ~8 MB × entries
@@ -379,6 +382,52 @@ export class SessionIndex {
 		return matches;
 	}
 
+	/**
+	 * Extract a clean one-line highlighted snippet from a matched session file
+	 * when the conversation index did not already supply one (e.g. tool output
+	 * matches, cross-message multi-token queries, or unindexed files).
+	 */
+	async extractContentSnippet(filePath: string, query: string): Promise<string | undefined> {
+		const terms = searchTerms(query);
+		if (terms.length === 0) return undefined;
+		try {
+			const fileStat = await stat(filePath);
+			const fh = await open(filePath, "r");
+			let raw: string;
+			const readOffset = Math.max(0, fileStat.size - SNIPPET_READ_BYTES);
+			try {
+				const length = Math.min(fileStat.size, SNIPPET_READ_BYTES);
+				const buffer = Buffer.alloc(length);
+				const { bytesRead } = await fh.read(buffer, 0, length, readOffset);
+				raw = buffer.toString("utf-8", 0, bytesRead);
+			} finally {
+				await fh.close();
+			}
+			const lines = raw.split("\n");
+			const firstCompleteLine = readOffset > 0 ? 1 : 0;
+			let partialFallback: string | undefined;
+			let inspected = 0;
+			for (let i = lines.length - 1; i >= firstCompleteLine; i--) {
+				const line = lines[i];
+				if (!line || line.length > 200_000) continue;
+				const lineLower = line.toLowerCase();
+				if (!terms.some(term => lineLower.includes(term))) continue;
+				const text = extractEntryText(line);
+				if (!text) continue;
+				const textLower = text.toLowerCase();
+				const matched = terms.filter(term => textLower.includes(term));
+				if (matched.length === 0) continue;
+				if (matched.length === terms.length) return buildSnippet(text, terms);
+				if (partialFallback === undefined) partialFallback = buildSnippet(text, matched);
+				inspected++;
+				if (inspected >= 40) break;
+			}
+			return partialFallback;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** Lowercased session-file text (capped at SEARCH_READ_BYTES), LRU-cached by mtime:size. */
 	async #searchText(filePath: string): Promise<string | null> {
 		try {
@@ -390,8 +439,8 @@ export class SessionIndex {
 			try {
 				const length = Math.min(fileStat.size, SEARCH_READ_BYTES);
 				const buffer = Buffer.alloc(length);
-				await fh.read(buffer, 0, length, 0);
-				const text = buffer.toString("utf-8").toLowerCase();
+				const { bytesRead } = await fh.read(buffer, 0, length, 0);
+				const text = buffer.toString("utf-8", 0, bytesRead).toLowerCase();
 				this.#textCache.set(filePath, signature, text);
 				return text;
 			} finally {
@@ -875,4 +924,61 @@ export class SessionIndex {
 		}, 200);
 		this.#notifyTimer.unref?.();
 	}
+}
+
+/** Extract clean human-readable text from a single session JSONL entry line. */
+function extractEntryText(line: string): string | null {
+	let row: Record<string, unknown>;
+	try {
+		row = JSON.parse(line) as Record<string, unknown>;
+	} catch {
+		return null;
+	}
+	const type = row.type;
+	if (type === "message") {
+		const message = row.message as Record<string, unknown> | undefined;
+		if (!message) return null;
+		return extractContentBlocks(message.content);
+	}
+	if (type === "custom_message") {
+		return extractContentBlocks(row.content);
+	}
+	if (type === "compaction" || type === "branch_summary") {
+		return typeof row.summary === "string" && row.summary.trim() ? row.summary : null;
+	}
+	if (type === "title" || type === "title_change") {
+		return typeof row.title === "string" && row.title.trim() ? row.title : null;
+	}
+	if (type === "session_init") {
+		return typeof row.task === "string" && row.task.trim() ? row.task : null;
+	}
+	return null;
+}
+
+function extractContentBlocks(content: unknown): string | null {
+	if (typeof content === "string") {
+		const trimmed = content.trim();
+		return trimmed || null;
+	}
+	if (Array.isArray(content)) {
+		const parts: string[] = [];
+		for (const part of content) {
+			if (typeof part !== "object" || part === null) continue;
+			const block = part as Record<string, unknown>;
+			if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+				parts.push(block.text);
+			} else if (block.type === "toolCall" && typeof block.name === "string") {
+				const args =
+					block.arguments && typeof block.arguments === "object"
+						? Object.values(block.arguments as Record<string, unknown>)
+								.filter((val): val is string => typeof val === "string" && val.trim().length > 0)
+								.join(" ")
+						: "";
+				parts.push(args ? `${block.name}: ${args}` : block.name);
+			}
+		}
+		const joined = parts.join("\n").trim();
+		return joined || null;
+	}
+	return null;
 }

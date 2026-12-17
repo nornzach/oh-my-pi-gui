@@ -709,3 +709,66 @@ describe("SessionIndex conversation activity ordering (Issue #94)", () => {
 		expect(titled?.title).toBe("Audit login flow");
 	});
 });
+
+describe("SessionIndex content snippets", () => {
+	it("extracts a clean highlighted snippet from matching JSONL entries including tool output", async () => {
+		const { index, dir } = await makeIndex();
+		const projectDir = path.join(dir, "project-x");
+		await fs.mkdir(projectDir, { recursive: true });
+		const file = path.join(projectDir, "tool-hit.jsonl");
+		await fs.writeFile(
+			file,
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "tool-hit",
+					timestamp: "2026-12-07T00:00:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "message", message: { role: "user", content: "Run the migration check" } }),
+				JSON.stringify({
+					type: "message",
+					message: {
+						role: "toolResult",
+						content: [{ type: "text", text: "Error: migration ECONNREFUSED on port 5432" }],
+					},
+				}),
+			].join("\n")}\n`,
+		);
+
+		const snippet = await index.extractContentSnippet(file, "econnrefused");
+		expect(snippet).toBe("Error: migration \u0001ECONNREFUSED\u0002 on port 5432");
+		expect(await index.extractContentSnippet(file, "nonexistent")).toBeUndefined();
+	});
+
+	it("extracts snippets from toolCall arguments and title_change entries", async () => {
+		const { index, dir } = await makeIndex();
+		const projectDir = path.join(dir, "project-x");
+		await fs.mkdir(projectDir, { recursive: true });
+		const file = path.join(projectDir, "tool-call.jsonl");
+		await fs.writeFile(
+			file,
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "tool-call",
+					timestamp: "2026-12-07T00:00:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "title_change", title: "Inspect webpack bundle" }),
+				JSON.stringify({
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", name: "bash", arguments: { command: "bun run check:protocol" } }],
+					},
+				}),
+			].join("\n")}\n`,
+		);
+
+		expect(await index.extractContentSnippet(file, "protocol")).toBe("bash: bun run check:\u0001protocol\u0002");
+		expect(await index.extractContentSnippet(file, "webpack")).toBe("Inspect \u0001webpack\u0002 bundle");
+	});
+});

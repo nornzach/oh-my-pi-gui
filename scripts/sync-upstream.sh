@@ -85,7 +85,8 @@ if [ -f "$native_dir/pi_natives.darwin-arm64.node" ] && ! bun -e '
 	echo "workspace addon refreshed to v$new_version"
 fi
 
-say "5/7 gen:stats (embed stats dashboard)"
+say "5/7 gen:prompts + gen:stats (refresh prompt types & embed stats dashboard)"
+bun run gen:prompts
 bun --cwd=packages/stats run gen:stats
 
 say "6/7 build:omp (rebuild bundled sidecar)"

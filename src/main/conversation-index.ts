@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTick, setTimeout as sleep } from "node:timers/promises";
 import type {
 	ConversationHit,
+	ConversationSearchQueryOptions,
 	ConversationSearchResponse,
 	ConversationSearchResult,
 	SessionKind,
@@ -41,9 +42,23 @@ const SNIPPET_CONTEXT = 60;
 const FRESH_WAIT_MS = 400;
 /** A search within this long of the last pass reuses it instead of re-scanning. */
 const FRESH_MAX_AGE_MS = 2000;
+/** Maximum main-process wall time spent scanning candidate rows for regex or case-sensitive filters. */
+const SCAN_TIME_BUDGET_MS = 600;
+/** Maximum regex query length accepted by ConversationIndex.search. */
+export const MAX_REGEX_LENGTH = 500;
+/** Maximum per-session hit count tracked in streaming scans so one session cannot starve others. */
+const MAX_PER_SESSION_HITS = HITS_PER_SESSION + 99;
+/** Cap on candidate paths enriched in Session Picker snippet lookup. */
+const MAX_SNIPPET_PATHS = 60;
+/** Wall-time budget for Session Picker snippet enrichment. */
+const SNIPPET_TIME_BUDGET_MS = 120;
 /** Snippet match delimiters; the renderer turns them into <mark>. */
 export const MARK_OPEN = "\u0001";
 export const MARK_CLOSE = "\u0002";
+
+export interface ConversationSearchOptions extends ConversationSearchQueryOptions {
+	cwd?: string | null;
+}
 
 interface FileRow {
 	path: string;
@@ -130,39 +145,101 @@ export function parseSessionHead(head: string): SessionHead {
 	return result;
 }
 
-/** Whitespace-separated terms, lowercased and de-duplicated; at most eight. */
-export function searchTerms(query: string): string[] {
-	return [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 8);
+/** Whitespace-separated terms, de-duplicated; at most eight. Lowercased unless `caseSensitive`. */
+export function searchTerms(query: string, caseSensitive = false): string[] {
+	const source = caseSensitive ? query : query.toLowerCase();
+	return [...new Set(source.split(/\s+/).filter(Boolean))].slice(0, 8);
+}
+
+/** Advance `index` by one Unicode code point so surrogate pairs are never split. */
+function nextCodePointIndex(str: string, index: number): number {
+	const codePoint = str.codePointAt(index);
+	return index + (codePoint !== undefined && codePoint > 0xffff ? 2 : 1);
+}
+
+/** Snap a slice start off a UTF-16 low surrogate so astral characters stay intact. */
+function snapWindowStart(str: string, index: number): number {
+	if (index <= 0 || index >= str.length) return index;
+	const code = str.charCodeAt(index);
+	return code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
+}
+
+/** Snap a slice end off a UTF-16 low surrogate so astral characters stay intact. */
+function snapWindowEnd(str: string, index: number): number {
+	if (index <= 0 || index >= str.length) return index;
+	const code = str.charCodeAt(index);
+	return code >= 0xdc00 && code <= 0xdfff ? index + 1 : index;
+}
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
  * The stretch of `body` around its first matching term, every term wrapped in
  * MARK_OPEN/MARK_CLOSE, on one line, with ellipses where text was cut.
  */
-export function buildSnippet(body: string, terms: readonly string[]): string {
+export function buildSnippet(body: string, terms: readonly string[], caseSensitive = false): string {
 	const flat = body.replace(/\s+/g, " ").trim();
-	const lower = flat.toLowerCase();
+	const nonEmptyTerms = [...terms].filter(Boolean);
+	const foldLengthSafe = caseSensitive || flat.toLowerCase().length === flat.length;
+
 	let first = -1;
-	for (const term of terms) {
-		const at = lower.indexOf(term);
-		if (at !== -1 && (first === -1 || at < first)) first = at;
-	}
-	const start = first <= SNIPPET_CONTEXT ? 0 : first - SNIPPET_CONTEXT;
-	const end = Math.min(flat.length, Math.max(first, 0) + SNIPPET_CONTEXT * 2 + 40);
-	const window = flat.slice(start, end);
-	const windowLower = window.toLowerCase();
-	// Mark every occurrence of every term, longest first so overlaps keep the longer one.
-	const marks: Array<[number, number]> = [];
-	for (const term of [...terms].sort((a, b) => b.length - a.length)) {
-		let from = 0;
-		for (;;) {
-			const at = windowLower.indexOf(term, from);
-			if (at === -1) break;
-			const stop = at + term.length;
-			if (!marks.some(([a, b]) => at < b && stop > a)) marks.push([at, stop]);
-			from = stop;
+	if (foldLengthSafe) {
+		const haystack = caseSensitive ? flat : flat.toLowerCase();
+		const normalizedTerms = caseSensitive ? nonEmptyTerms : nonEmptyTerms.map(term => term.toLowerCase());
+		for (const term of normalizedTerms) {
+			const at = haystack.indexOf(term);
+			if (at !== -1 && (first === -1 || at < first)) first = at;
+		}
+	} else {
+		// Case folding changed UTF-16 string length (e.g. Turkish İ -> i\u0307):
+		// match via case-insensitive RegExp so offsets stay exact in `flat`.
+		for (const term of nonEmptyTerms) {
+			const match = new RegExp(escapeRegex(term), "i").exec(flat);
+			if (match && (first === -1 || match.index < first)) first = match.index;
 		}
 	}
+
+	const start = snapWindowStart(flat, first <= SNIPPET_CONTEXT ? 0 : first - SNIPPET_CONTEXT);
+	const end = snapWindowEnd(flat, Math.min(flat.length, Math.max(first, 0) + SNIPPET_CONTEXT * 2 + 40));
+	const window = flat.slice(start, end);
+	const marks: Array<[number, number]> = [];
+	const sortedTerms = [...nonEmptyTerms].sort((a, b) => b.length - a.length);
+
+	if (caseSensitive || window.toLowerCase().length === window.length) {
+		const windowHaystack = caseSensitive ? window : window.toLowerCase();
+		const normalized = caseSensitive ? sortedTerms : sortedTerms.map(term => term.toLowerCase());
+		for (const term of normalized) {
+			let from = 0;
+			for (;;) {
+				const at = windowHaystack.indexOf(term, from);
+				if (at === -1) break;
+				const stop = at + term.length;
+				const overlaps = marks.some(([a, b]) => at < b && stop > a);
+				if (!overlaps) marks.push([at, stop]);
+				from = overlaps ? at + 1 : stop;
+			}
+		}
+	} else {
+		for (const term of sortedTerms) {
+			const re = new RegExp(escapeRegex(term), "gi");
+			for (;;) {
+				const match = re.exec(window);
+				if (!match) break;
+				const len = match[0].length;
+				if (len === 0) {
+					if (re.lastIndex >= window.length) break;
+					re.lastIndex = nextCodePointIndex(window, re.lastIndex);
+					continue;
+				}
+				const at = match.index;
+				const stop = at + len;
+				if (!marks.some(([a, b]) => at < b && stop > a)) marks.push([at, stop]);
+			}
+		}
+	}
+
 	marks.sort((a, b) => a[0] - b[0]);
 	let out = "";
 	let cursor = 0;
@@ -172,6 +249,80 @@ export function buildSnippet(body: string, terms: readonly string[]): string {
 	}
 	out += window.slice(cursor);
 	return `${start > 0 ? "…" : ""}${out}${end < flat.length ? "…" : ""}`;
+}
+
+/**
+ * True when `regex` finds at least one non-empty match in `body`.
+ * Guards zero-width loops with surrogate-safe stepping and optional wall-time deadline.
+ */
+function hasRegexMatch(body: string, regex: RegExp, deadline?: number): boolean {
+	regex.lastIndex = 0;
+	let steps = 0;
+	for (;;) {
+		const match = regex.exec(body);
+		if (!match) return false;
+		if (match[0].length > 0) return true;
+		if (regex.lastIndex >= body.length) return false;
+		regex.lastIndex = nextCodePointIndex(body, regex.lastIndex);
+		steps++;
+		if (deadline !== undefined && (steps & 255) === 0 && performance.now() >= deadline) return false;
+	}
+}
+
+/**
+ * One-line snippet around the first non-empty regex match in `body`, preserving
+ * multiline anchor/lookbehind accuracy before collapsing whitespace.
+ */
+export function buildRegexSnippet(body: string, regex: RegExp): string {
+	regex.lastIndex = 0;
+	const isGlobal = regex.global || regex.sticky;
+	let firstStart = -1;
+	const spans: Array<[number, number]> = [];
+	let winStart = 0;
+	let winEnd = body.length;
+
+	for (;;) {
+		const match = regex.exec(body);
+		if (!match) break;
+		const len = match[0].length;
+		if (len === 0) {
+			if (!isGlobal || regex.lastIndex >= body.length) break;
+			regex.lastIndex = nextCodePointIndex(body, regex.lastIndex);
+			continue;
+		}
+		const a = match.index;
+		const b = a + len;
+		if (firstStart === -1) {
+			firstStart = a;
+			winStart = snapWindowStart(body, firstStart <= SNIPPET_CONTEXT ? 0 : firstStart - SNIPPET_CONTEXT);
+			winEnd = snapWindowEnd(body, Math.min(body.length, firstStart + SNIPPET_CONTEXT * 2 + 40));
+		}
+		if (a >= winEnd) break;
+		if (b > winStart) {
+			spans.push([Math.max(a, winStart), Math.min(b, winEnd)]);
+		}
+		if (!isGlobal) break;
+	}
+
+	if (firstStart === -1) {
+		const flat = body.replace(/\s+/g, " ").trim();
+		const end = snapWindowEnd(flat, Math.min(flat.length, SNIPPET_CONTEXT * 2 + 40));
+		return `${flat.slice(0, end)}${end < flat.length ? "…" : ""}`;
+	}
+
+	let out = "";
+	let cursor = winStart;
+	for (const [a, b] of spans) {
+		if (a < cursor) continue;
+		out += body.slice(cursor, a).replace(/\s+/g, " ");
+		out += MARK_OPEN + body.slice(a, b).replace(/\s+/g, " ") + MARK_CLOSE;
+		cursor = b;
+	}
+	out += body.slice(cursor, winEnd).replace(/\s+/g, " ");
+	const trimmed = out.trim();
+	const prefix = winStart > 0 && body.slice(0, winStart).trim().length > 0 ? "…" : "";
+	const suffix = winEnd < body.length && body.slice(winEnd).trim().length > 0 ? "…" : "";
+	return `${prefix}${trimmed}${suffix}`;
 }
 
 /** FTS5 phrase for one term: quoted, inner quotes doubled. */
@@ -242,11 +393,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	 * Search after catching up with recent writes. A long first pass is not
 	 * waited out: the answer then carries `indexing` progress and the caller asks again.
 	 */
-	async searchFresh(query: string, scope: { cwd?: string | null } = {}): Promise<ConversationSearchResponse> {
+	async searchFresh(query: string, options: ConversationSearchOptions = {}): Promise<ConversationSearchResponse> {
 		// A failed pass still leaves what was indexed before it searchable.
 		const pass = this.refresh({ maxAgeMs: FRESH_MAX_AGE_MS }).catch(() => undefined);
 		await Promise.race([pass, sleep(FRESH_WAIT_MS)]);
-		return this.search(query, scope);
+		return this.search(query, options);
 	}
 
 	/** Bring the index up to date with the sessions folder; concurrent calls share one pass. */
@@ -261,12 +412,222 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 		return this.#refreshing;
 	}
 
-	search(query: string, scope: { cwd?: string | null } = {}): ConversationSearchResponse {
+	search(query: string, options: ConversationSearchOptions = {}): ConversationSearchResponse {
 		const indexed = (this.#db.prepare("SELECT COUNT(*) AS n FROM files").get() as { n: number }).n;
-		const terms = searchTerms(query);
 		const status = { indexed, indexing: this.#progress ? { ...this.#progress } : null };
-		if (terms.length === 0) return { results: [], ...status };
+		if (!query.trim()) return { results: [], ...status };
 
+		const caseSensitive = Boolean(options.caseSensitive);
+		const regexMode = Boolean(options.regex);
+		const oldestFirst = options.sort === "oldest";
+		const orderClause = oldestFirst
+			? "ORDER BY CASE WHEN CAST(ts AS INTEGER) > 0 THEN 0 ELSE 1 END, CAST(ts AS INTEGER) ASC"
+			: "ORDER BY CAST(ts AS INTEGER) DESC";
+
+		type EntryMetaRow = { rowid: number; path: string; entry_id: string; role: string; ts: number | string };
+		type EntryRow = { body: string; path: string; entry_id: string; role: string; ts: number | string };
+		type SessionBucket = { shown: EntryRow[]; total: number };
+		const byPath = new Map<string, SessionBucket>();
+		let truncated = false;
+		let snippetFor: (body: string) => string;
+
+		const recordHit = (row: EntryRow): boolean => {
+			let bucket = byPath.get(row.path);
+			if (!bucket) {
+				if (byPath.size >= MAX_SESSIONS) return false;
+				bucket = { shown: [], total: 0 };
+				byPath.set(row.path, bucket);
+			}
+			if (bucket.total >= MAX_PER_SESSION_HITS) return false;
+			bucket.total += 1;
+			if (bucket.shown.length < HITS_PER_SESSION) {
+				bucket.shown.push(row);
+			}
+			return true;
+		};
+
+		if (regexMode) {
+			if (query.length > MAX_REGEX_LENGTH) {
+				return {
+					results: [],
+					...status,
+					regexError: `Pattern exceeds maximum length of ${MAX_REGEX_LENGTH} characters`,
+				};
+			}
+			let matcher: RegExp;
+			try {
+				matcher = new RegExp(query, caseSensitive ? "gm" : "gim");
+			} catch (err) {
+				return {
+					results: [],
+					...status,
+					regexError: err instanceof Error ? err.message : String(err),
+				};
+			}
+			const where: string[] = [];
+			const params: Array<string | number> = [];
+			if (options.cwd) {
+				where.push("path IN (SELECT path FROM files WHERE cwd = ?)");
+				params.push(options.cwd);
+			}
+			const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+			// Sort lightweight metadata only so SQLite never sorts 20 KB body blobs in temp B-tree;
+			// fetch each body by rowid inside the wall-time budget.
+			const stmt = this.#db.prepare(
+				`SELECT rowid, path, entry_id, role, ts FROM entries ${whereSql} ${orderClause}`,
+			);
+			const bodyStmt = this.#db.prepare("SELECT body FROM entries WHERE rowid = ?");
+			const deadline = performance.now() + SCAN_TIME_BUDGET_MS;
+			let checked = 0;
+			let collected = 0;
+			for (const raw of stmt.iterate(...params)) {
+				const meta = raw as unknown as EntryMetaRow;
+				const existing = byPath.get(meta.path);
+				if ((existing && existing.total >= MAX_PER_SESSION_HITS) || (!existing && byPath.size >= MAX_SESSIONS)) {
+					continue;
+				}
+				const bodyRow = bodyStmt.get(meta.rowid) as { body: string } | undefined;
+				if (bodyRow && hasRegexMatch(bodyRow.body, matcher, deadline)) {
+					if (recordHit({ ...meta, body: bodyRow.body })) {
+						collected++;
+						if (collected >= MAX_ROWS && byPath.size >= MAX_SESSIONS) break;
+					}
+				}
+				checked++;
+				if ((checked & 3) === 0 && performance.now() >= deadline) {
+					truncated = true;
+					break;
+				}
+			}
+			snippetFor = body => buildRegexSnippet(body, matcher);
+		} else {
+			const terms = searchTerms(query.trim(), caseSensitive);
+			if (terms.length === 0) return { results: [], ...status };
+			// Keep original casing for FTS5 trigram MATCH (SQLite folds indexed & query
+			// Unicode consistently, whereas JS .toLowerCase() breaks İ -> i\u0307).
+			// Never send NUL bytes to FTS5 MATCH (SQLite parses MATCH as a C string).
+			const ftsTerms = terms.filter(term => [...term].length >= 3 && !term.includes("\0"));
+			const likeTerms = terms.filter(term => [...term].length < 3 && !term.includes("\0"));
+			const hasNulTerm = terms.some(term => term.includes("\0"));
+			const where: string[] = [];
+			const params: Array<string | number> = [];
+			if (ftsTerms.length > 0) {
+				where.push("entries MATCH ?");
+				params.push(ftsTerms.map(phrase).join(" AND "));
+			}
+			for (const term of likeTerms) {
+				where.push("body LIKE ? ESCAPE '\\'");
+				params.push(likePattern(term));
+			}
+			if (options.cwd) {
+				where.push("path IN (SELECT path FROM files WHERE cwd = ?)");
+				params.push(options.cwd);
+			}
+			const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+
+			if (caseSensitive || hasNulTerm) {
+				const stmt = this.#db.prepare(
+					`SELECT rowid, path, entry_id, role, ts FROM entries ${whereSql} ${orderClause}`,
+				);
+				const bodyStmt = this.#db.prepare("SELECT body FROM entries WHERE rowid = ?");
+				const deadline = performance.now() + SCAN_TIME_BUDGET_MS;
+				let checked = 0;
+				let collected = 0;
+				try {
+					for (const raw of stmt.iterate(...params)) {
+						const meta = raw as unknown as EntryMetaRow;
+						const existing = byPath.get(meta.path);
+						if (
+							(existing && existing.total >= MAX_PER_SESSION_HITS) ||
+							(!existing && byPath.size >= MAX_SESSIONS)
+						) {
+							continue;
+						}
+						const bodyRow = bodyStmt.get(meta.rowid) as { body: string } | undefined;
+						const body = bodyRow?.body;
+						const matches =
+							body !== undefined &&
+							(caseSensitive
+								? terms.every(term => body.includes(term))
+								: terms.every(term => body.toLowerCase().includes(term)));
+						if (matches) {
+							if (recordHit({ ...meta, body })) {
+								collected++;
+								if (collected >= MAX_ROWS && byPath.size >= MAX_SESSIONS) break;
+							}
+						}
+						checked++;
+						if ((checked & 7) === 0 && performance.now() >= deadline) {
+							truncated = true;
+							break;
+						}
+					}
+				} catch {
+					// Malformed FTS5 query — treat as empty match instead of failing IPC.
+				}
+			} else {
+				params.push(MAX_ROWS);
+				try {
+					const rows = this.#db
+						.prepare(`SELECT body, path, entry_id, role, ts FROM entries ${whereSql} ${orderClause} LIMIT ?`)
+						.all(...params) as EntryRow[];
+					for (const row of rows) recordHit(row);
+				} catch {
+					// Malformed FTS5 query — treat as empty match instead of failing IPC.
+				}
+			}
+			snippetFor = body => buildSnippet(body, terms, caseSensitive);
+		}
+
+		const fileQuery = this.#db.prepare("SELECT session_id, cwd, title, kind, modified FROM files WHERE path = ?");
+		const results: ConversationSearchResult[] = [];
+		for (const [path, bucket] of byPath) {
+			if (results.length >= MAX_SESSIONS) break;
+			const file = fileQuery.get(path) as
+				| {
+						session_id: string | null;
+						cwd: string | null;
+						title: string | null;
+						kind: string | null;
+						modified: number;
+				  }
+				| undefined;
+			if (!file) continue;
+			// Build snippets only for the kept HITS_PER_SESSION rows, then sort chronologically.
+			const shown: ConversationHit[] = bucket.shown
+				.map(row => ({
+					entryId: row.entry_id,
+					role: (row.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+					snippet: snippetFor(row.body),
+					timestamp: Number(row.ts) || 0,
+				}))
+				.sort((a, b) => a.timestamp - b.timestamp);
+			results.push({
+				path,
+				sessionId: file.session_id ?? "",
+				cwd: file.cwd ?? "",
+				title: file.title,
+				kind: file.kind === "chat" ? "chat" : undefined,
+				modified: file.modified,
+				hits: shown,
+				more: Math.max(0, bucket.total - shown.length),
+			});
+		}
+		return { results, ...status, ...(truncated ? { truncated: true } : {}) };
+	}
+
+	/**
+	 * Return one highlighted snippet (newest matching spoken message) per session
+	 * path for enriching Session Picker full-content matches. Bounded in path count
+	 * and wall time so 2-character queries never stall the main process.
+	 */
+	snippetsForPaths(query: string, paths: readonly string[]): Map<string, string> {
+		const snippets = new Map<string, string>();
+		const terms = searchTerms(query);
+		if (terms.length === 0 || paths.length === 0) return snippets;
+		if (terms.some(term => term.includes("\0"))) return snippets;
+
+		const cappedPaths = paths.slice(0, MAX_SNIPPET_PATHS);
 		const long = terms.filter(term => [...term].length >= 3);
 		const short = terms.filter(term => [...term].length < 3);
 		const where: string[] = [];
@@ -279,56 +640,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 			where.push("body LIKE ? ESCAPE '\\'");
 			params.push(likePattern(term));
 		}
-		if (scope.cwd) {
-			where.push("path IN (SELECT path FROM files WHERE cwd = ?)");
-			params.push(scope.cwd);
-		}
-		params.push(MAX_ROWS);
-		const rows = this.#db
-			.prepare(
-				`SELECT body, path, entry_id, role, ts FROM entries WHERE ${where.join(" AND ")} ORDER BY CAST(ts AS INTEGER) DESC LIMIT ?`,
-			)
-			.all(...params) as Array<{ body: string; path: string; entry_id: string; role: string; ts: number | string }>;
+		where.push(`path IN (${cappedPaths.map(() => "?").join(", ")})`);
+		params.push(...cappedPaths);
 
-		const byPath = new Map<string, ConversationHit[]>();
-		for (const row of rows) {
-			const hits = byPath.get(row.path) ?? [];
-			hits.push({
-				entryId: row.entry_id,
-				role: row.role === "assistant" ? "assistant" : "user",
-				snippet: buildSnippet(row.body, terms),
-				timestamp: Number(row.ts) || 0,
-			});
-			byPath.set(row.path, hits);
+		const deadline = performance.now() + SNIPPET_TIME_BUDGET_MS;
+		const limitSql = long.length === 0 ? " LIMIT 600" : "";
+		try {
+			const stmt = this.#db.prepare(
+				`SELECT body, path FROM entries WHERE ${where.join(" AND ")} ORDER BY CAST(ts AS INTEGER) DESC${limitSql}`,
+			);
+			let remaining = cappedPaths.length;
+			let checked = 0;
+			for (const raw of stmt.iterate(...params)) {
+				const row = raw as unknown as { body: string; path: string };
+				if (!snippets.has(row.path)) {
+					snippets.set(row.path, buildSnippet(row.body, terms));
+					remaining--;
+					if (remaining <= 0) break;
+				}
+				checked++;
+				if ((checked & 15) === 0 && performance.now() >= deadline) break;
+			}
+		} catch {
+			// Best-effort enrichment: degrade cleanly if SQLite rejects the query.
 		}
-		const fileQuery = this.#db.prepare("SELECT session_id, cwd, title, kind, modified FROM files WHERE path = ?");
-		const results: ConversationSearchResult[] = [];
-		for (const [path, hits] of byPath) {
-			if (results.length >= MAX_SESSIONS) break;
-			const file = fileQuery.get(path) as
-				| {
-						session_id: string | null;
-						cwd: string | null;
-						title: string | null;
-						kind: string | null;
-						modified: number;
-				  }
-				| undefined;
-			if (!file) continue;
-			// Newest hits decided the order; the session reads in conversation order.
-			const shown = hits.slice(0, HITS_PER_SESSION).sort((a, b) => a.timestamp - b.timestamp);
-			results.push({
-				path,
-				sessionId: file.session_id ?? "",
-				cwd: file.cwd ?? "",
-				title: file.title,
-				kind: file.kind === "chat" ? "chat" : undefined,
-				modified: file.modified,
-				hits: shown,
-				more: hits.length - shown.length,
-			});
-		}
-		return { results, ...status };
+		return snippets;
 	}
 
 	async #refresh(): Promise<void> {

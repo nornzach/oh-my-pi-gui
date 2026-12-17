@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-17
+
+### Added
+
+- **Conversation Search Refinements ([#121](https://github.com/nornzach/oh-my-pi-gui/issues/121))**:
+  - Added **Match case** (`Aa`), **Use regular expression** (`.*`), and **Sort oldest first / newest first** toggles to the conversation search dialog (`⇧⌘F`), persisted across sessions and localized across all 5 languages (`en`, `zh`, `ru`, `th`, `ko`).
+  - Added inline regular expression syntax validation (with clean error messages instead of generic search failures), multiline anchor support, Unicode/UTF-16 surrogate-safe snippet highlighting, wall-time scan budget guards with a partial-results footer indicator, and metadata-first SQLite streaming to keep the main process responsive.
+- **Session Picker Full-Text Match Snippets ([#121](https://github.com/nornzach/oh-my-pi-gui/issues/121))**:
+  - Displayed one-line highlighted match snippets underneath full-content-matched rows in the Session Picker (backed by the conversation index with bounded JSONL fallback covering tool output, `toolCall` arguments, and `title_change` entries).
+- **OMP Core v19.7.1+ Sync**:
+  - Bundled OMP Core `19.7.1+` (`2cd01a82e2193911b173e12fc5cb876ff016b16c`), bringing built-in pure-Rust PDF page rendering (`hayro`), `xiaomi-tts` provider contract support, custom live-voice endpoint control actions, batch subagent `wake: "all"`, models catalog ETag caching, and `SelectUiRequest` `toolCallId`/`parentToolCallId` protocol typing.
+
+### Fixed
+
+- **Clickable `esc` Close Chips ([#121](https://github.com/nornzach/oh-my-pi-gui/issues/121))**:
+  - Made the header `esc` chip an interactive button across `SessionPickerDialog`, `ConversationSearchDialog`, `BranchPickerDialog`, and `CommandPalette` (backing out of submenus with proper `Back` labeling and focus restoration in `CommandPalette`).
+- **Search & Picker Dialog Stability & Accessibility**:
+  - Prevented stale in-flight full-text search responses from polluting the Session Picker when backspacing below 2 characters, switching scope, or editing queries during the debounce window.
+  - Hardened `ConversationSearchDialog` keyboard Tab trapping (including multi-folder `<select>`), responsive header wrapping for narrow viewports and longer locales, and toggle button accessibility.
+
 ## [1.6.1] - 2026-12-16
 
 ### Added

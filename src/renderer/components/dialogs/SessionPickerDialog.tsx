@@ -26,6 +26,7 @@ import {
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { SessionInfo } from "../../../shared/ipc-types";
 import { isFocusedTabBusy, requestSessionSwitch, switchSessionNow } from "../../hooks/use-session-switch";
+import { snippetParts } from "../../lib/conversation-search";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -34,7 +35,7 @@ import { mergeContentMatches, rankSessions, type SessionSortMode, shortModelId }
 import { browsableSessions, foldAutomaticForkFamilies } from "../../lib/session-tree";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
-import { Badge, Button, Kbd, Modal, Spinner } from "../common";
+import { Badge, Button, kbdClass, Modal, Spinner } from "../common";
 
 type SessionScope = "local" | "global";
 
@@ -59,7 +60,11 @@ export function SessionPickerDialog() {
 	const [switching, setSwitching] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [activeIndex, setActiveIndex] = useState(0);
-	const [contentPaths, setContentPaths] = useState<ReadonlySet<string>>(new Set());
+	const [contentSearch, setContentSearch] = useState<{
+		query: string;
+		scope: SessionScope;
+		matches: ReadonlyMap<string, string | undefined>;
+	} | null>(null);
 	const [expandedFamilies, setExpandedFamilies] = useState<ReadonlySet<string>>(new Set());
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
@@ -85,7 +90,7 @@ export function SessionPickerDialog() {
 		setError(null);
 		setSwitching(null);
 		setActiveIndex(0);
-		setContentPaths(new Set());
+		setContentSearch(null);
 		setExpandedFamilies(new Set());
 		searchGenerationRef.current++;
 		listsRef.current = {};
@@ -129,25 +134,47 @@ export function SessionPickerDialog() {
 	// Debounced full-transcript content search (main-process grep over the
 	// session files). Best-effort: failures simply yield no content matches.
 	useEffect(() => {
-		const q = query.trim();
-		if (q.length < CONTENT_SEARCH_MIN_QUERY) {
-			setContentPaths(new Set());
-			return;
-		}
 		const generation = ++searchGenerationRef.current;
+		const q = query.trim();
+		setContentSearch(null);
+		if (!open || q.length < CONTENT_SEARCH_MIN_QUERY) {
+			return () => {
+				searchGenerationRef.current++;
+			};
+		}
 		const timer = setTimeout(() => {
 			window.omp.sessions
 				.search(q, scope)
-				.then(paths => {
-					if (searchGenerationRef.current === generation) setContentPaths(new Set(paths));
+				.then(matches => {
+					if (searchGenerationRef.current !== generation) return;
+					const next = new Map<string, string | undefined>();
+					for (const item of matches) {
+						if (typeof item === "string") next.set(item, undefined);
+						else next.set(item.path, item.snippet);
+					}
+					setContentSearch({ query: q, scope, matches: next });
 				})
-				.catch(() => {});
+				.catch(() => {
+					if (searchGenerationRef.current === generation) setContentSearch(null);
+				});
 		}, CONTENT_SEARCH_DEBOUNCE_MS);
-		return () => clearTimeout(timer);
-	}, [query, scope]);
+		return () => {
+			clearTimeout(timer);
+			searchGenerationRef.current++;
+		};
+	}, [open, query, scope]);
+
+	const activeContentMatches = useMemo(() => {
+		const q = query.trim();
+		if (!contentSearch || contentSearch.query !== q || contentSearch.scope !== scope) {
+			return new Map<string, string | undefined>();
+		}
+		return contentSearch.matches;
+	}, [contentSearch, query, scope]);
 
 	const { filtered, contentOnly, foldedByHead } = useMemo(() => {
 		const ranked = rankSessions(sessions, query, sortMode);
+		const contentPaths = new Set(activeContentMatches.keys());
 		const merged = mergeContentMatches(ranked, sessions, contentPaths);
 		const metaPaths = new Set(ranked.map(session => session.path));
 		const only = new Set<string>();
@@ -159,7 +186,7 @@ export function SessionPickerDialog() {
 		}
 		const folded = foldAutomaticForkFamilies(merged, item => item.id === sessionId);
 		return { filtered: folded.roots, contentOnly: only, foldedByHead: folded.foldedByHead };
-	}, [sessions, query, sortMode, contentPaths, sessionId]);
+	}, [sessions, query, sortMode, activeContentMatches, sessionId]);
 
 	const displayRows = useMemo(() => {
 		const rows: { session: SessionInfo; nested: boolean; parentHeadPath?: string; foldedCount: number }[] = [];
@@ -323,7 +350,18 @@ export function SessionPickerDialog() {
 					>
 						<FolderTree size={11} />
 					</button>
-					<Kbd>esc</Kbd>
+					<button
+						aria-label={t("common.close")}
+						className={cx(
+							kbdClass("hint"),
+							"cursor-pointer transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+						)}
+						onClick={close}
+						title={t("common.close")}
+						type="button"
+					>
+						esc
+					</button>
 				</div>
 				<div
 					className="min-h-0 flex-1 overflow-y-auto p-1.5"
@@ -363,6 +401,8 @@ export function SessionPickerDialog() {
 							const isCurrent = session.id === sessionId;
 							const isActive = index === activeIndex;
 							const isExpanded = foldedCount > 0 && expandedFamilies.has(session.path);
+							const isContentOnly = contentOnly.has(session.path);
+							const contentSnippet = isContentOnly ? activeContentMatches.get(session.path) : undefined;
 							const title = session.title ?? session.firstMessage ?? t("sessionPicker.untitled");
 							const expandLabel = isExpanded
 								? t("sessionFork.collapseHistory", { count: foldedCount })
@@ -413,6 +453,19 @@ export function SessionPickerDialog() {
 												{t("sessionPicker.messageCount", { count: session.messageCount })} ·{" "}
 												{formatTimeAgo(session.modified)}
 											</span>
+											{contentSnippet && (
+												<span className="mt-0.5 block truncate text-omp-xxs text-(--omp-dim)">
+													{snippetParts(contentSnippet).map((part, partIndex) =>
+														part.match ? (
+															<mark className="omp-hl" key={partIndex}>
+																{part.text}
+															</mark>
+														) : (
+															<span key={partIndex}>{part.text}</span>
+														),
+													)}
+												</span>
+											)}
 										</span>
 										{session.forkTrigger && (nested || session.forkTrigger !== "linked") && (
 											<Badge className="shrink-0" variant="muted">
@@ -427,7 +480,7 @@ export function SessionPickerDialog() {
 												{shortModelId(session.model)}
 											</span>
 										)}
-										{contentOnly.has(session.path) && (
+										{isContentOnly && (
 											<Badge className="shrink-0" variant="info">
 												{t("sessionPicker.contentMatch")}
 											</Badge>

@@ -8,13 +8,14 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { GitBranch, RotateCw, Search } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { describeError } from "../../lib/errors";
+import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { branchSessionFromEntry } from "../../lib/messages";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { Button, Kbd, Modal, Spinner } from "../common";
+import { Button, kbdClass, Modal, Spinner } from "../common";
 
 interface BranchEntry {
 	entryId: string;
@@ -168,7 +169,18 @@ export function BranchPickerDialog() {
 						ref={inputRef}
 						value={query}
 					/>
-					<Kbd>esc</Kbd>
+					<button
+						aria-label={t("common.close")}
+						className={cx(
+							kbdClass("hint"),
+							"cursor-pointer transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+						)}
+						onClick={close}
+						title={t("common.close")}
+						type="button"
+					>
+						esc
+					</button>
 				</div>
 				<div
 					className="min-h-0 flex-1 overflow-y-auto p-1.5"

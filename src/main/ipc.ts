@@ -70,6 +70,7 @@ import type {
 	IpcStatsFetchPayload,
 	IpcStatsUrlResult,
 	IpcUpdateLaunchProfilePayload,
+	SessionContentMatch,
 } from "../shared/ipc-types";
 import {
 	type CaptionColors,
@@ -1265,25 +1266,62 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	// Full-content search over session files (raw JSONL grep in main, scoped to
-	// the same candidate set the list view would show).
-	ipcMain.handle(IPC_COMMANDS.SESSIONS_SEARCH, async (event, payload: IpcSessionsSearchPayload) => {
-		const scope = payload.scope === "local" ? "local" : "global";
-		const query = typeof payload.query === "string" ? payload.query : "";
-		const candidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
-		return sessionIndex.searchContent(
-			query,
-			candidates.map(info => info.path),
-		);
-	});
+	// the same candidate set the list view would show), enriched with one-line
+	// snippets from the conversation index or matching JSONL entry.
+	ipcMain.handle(
+		IPC_COMMANDS.SESSIONS_SEARCH,
+		async (event, payload: IpcSessionsSearchPayload): Promise<SessionContentMatch[]> => {
+			const scope = payload.scope === "local" ? "local" : "global";
+			const query = typeof payload.query === "string" ? payload.query : "";
+			const candidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
+			const matchedPaths = await sessionIndex.searchContent(
+				query,
+				candidates.map(info => info.path),
+			);
+			if (matchedPaths.length === 0) return [];
+			let snippets = new Map<string, string>();
+			if (deps.conversationIndex) {
+				try {
+					snippets = deps.conversationIndex.snippetsForPaths(query, matchedPaths);
+				} catch {
+					// Best-effort enrichment: keep matched paths even if SQLite lookup fails.
+				}
+			}
+			// Bounded fallback extraction (4 concurrent files, max 15) to avoid memory spikes.
+			const missing = matchedPaths.filter(filePath => !snippets.has(filePath)).slice(0, 15);
+			const fallbackBatch = 4;
+			for (let i = 0; i < missing.length; i += fallbackBatch) {
+				const chunk = missing.slice(i, i + fallbackBatch);
+				const extracted = await Promise.all(
+					chunk.map(
+						async filePath => [filePath, await sessionIndex.extractContentSnippet(filePath, query)] as const,
+					),
+				);
+				for (const [filePath, snippet] of extracted) {
+					if (snippet) snippets.set(filePath, snippet);
+				}
+			}
+			return matchedPaths.map(filePath => {
+				const snippet = snippets.get(filePath);
+				return snippet ? { path: filePath, snippet } : { path: filePath };
+			});
+		},
+	);
 
 	ipcMain.handle(
 		IPC_COMMANDS.CONVERSATIONS_SEARCH,
 		async (_event, payload: IpcConversationSearchPayload): Promise<ConversationSearchResponse> => {
 			const index = deps.conversationIndex;
 			if (!index) return { results: [], indexed: 0, indexing: null, unavailable: true };
-			const query = typeof payload?.query === "string" ? payload.query.slice(0, 200) : "";
+			const rawQuery = typeof payload?.query === "string" ? payload.query : "";
 			const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : null;
-			return index.searchFresh(query, { cwd });
+			const caseSensitive = payload?.caseSensitive === true;
+			const regex = payload?.regex === true;
+			const sort = payload?.sort === "oldest" ? "oldest" : "newest";
+			// Preserve full regex up to MAX_REGEX_LENGTH + 1 so ConversationIndex can
+			// report an explicit length error instead of silently slicing a pattern in half.
+			const query = regex ? rawQuery.slice(0, 501) : rawQuery.slice(0, 200);
+			return index.searchFresh(query, { cwd, caseSensitive, regex, sort });
 		},
 	);
 

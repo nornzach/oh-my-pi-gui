@@ -243,7 +243,7 @@ export const IPC_COMMANDS = {
 	SESSIONS_DELETE: "sessions:delete",
 	/** Rename a saved session without switching the active tab */
 	SESSIONS_RENAME: "sessions:rename",
-	/** Full-content search over session files; returns matching paths */
+	/** Full-content search over session files; returns matching paths with optional snippets */
 	SESSIONS_SEARCH: "sessions:search",
 	/** Message-level search over what was said in sessions (user and assistant text only). */
 	CONVERSATIONS_SEARCH: "conversations:search",
@@ -1137,6 +1137,19 @@ export interface ConversationSearchResult {
 	more: number;
 }
 
+/** Sort order for conversation search results. */
+export type ConversationSearchSort = "newest" | "oldest";
+
+/** Optional modifiers for conversation search queries. */
+export interface ConversationSearchQueryOptions {
+	/** Match case exactly when true; case-insensitive by default. */
+	caseSensitive?: boolean;
+	/** Treat the query as a regular expression when true. */
+	regex?: boolean;
+	/** Order sessions by newest (default) or oldest matching message. */
+	sort?: ConversationSearchSort;
+}
+
 export interface ConversationSearchResponse {
 	results: ConversationSearchResult[];
 	/** Sessions in the index. */
@@ -1145,12 +1158,23 @@ export interface ConversationSearchResponse {
 	indexing: { done: number; total: number } | null;
 	/** The index could not be opened; search is off for this run. */
 	unavailable?: boolean;
+	/** Present when regex mode is active and the pattern is invalid. */
+	regexError?: string;
+	/** True when a regex or case-sensitive scan hit the time budget and stopped early. */
+	truncated?: boolean;
 }
 
-export interface IpcConversationSearchPayload {
+export interface IpcConversationSearchPayload extends ConversationSearchQueryOptions {
 	query: string;
 	/** Limit to one project; omitted or null searches every project. */
 	cwd?: string | null;
+}
+
+/** One session matched by full-content search in the Session Picker. */
+export interface SessionContentMatch {
+	path: string;
+	/** Optional one-line snippet around the match; matches are wrapped in \u0001…\u0002. */
+	snippet?: string;
 }
 
 /**
@@ -1946,9 +1970,13 @@ export interface OmpApi {
 		list(scope: "local" | "global"): Promise<SessionInfo[]>;
 		delete(sessionPath: string): Promise<void>;
 		rename(sessionPath: string, name: string): Promise<void>;
-		search(query: string, scope: "local" | "global"): Promise<string[]>;
+		search(query: string, scope: "local" | "global"): Promise<SessionContentMatch[]>;
 		/** Message-level search over user and assistant text; `cwd` limits it to one project. */
-		searchConversations(query: string, cwd?: string | null): Promise<ConversationSearchResponse>;
+		searchConversations(
+			query: string,
+			cwd?: string | null,
+			options?: ConversationSearchQueryOptions,
+		): Promise<ConversationSearchResponse>;
 		/**
 		 * Open a session (or a fresh project window) in a new parallel window.
 		 * False at the cap. When `sessionPath` is already attached to a tab,
