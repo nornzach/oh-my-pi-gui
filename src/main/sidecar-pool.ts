@@ -576,6 +576,11 @@ export class SidecarPool {
 			this.#requestOwners.set(request.id, entry);
 			forwardToWindow(win, IPC_EVENTS.HOST_URI_REQUEST, { request });
 		});
+		// Side-question / aside frames stay on the light wiring so background tabs
+		// never drop terminal btw_aside updates or btw_aside_restore drafts.
+		sidecar.on("btwFrame", (frame: RpcBtwFrame) => {
+			forwardToWindow(win, IPC_EVENTS.BTW_FRAME, { tabId: entry.tabId, payload: frame });
+		});
 	}
 
 	/**
@@ -614,9 +619,6 @@ export class SidecarPool {
 		});
 		wire("dictationFrame", (frame: RpcDictationFrame) => {
 			forwardActive(IPC_EVENTS.DICTATION_FRAME, frame);
-		});
-		wire("btwFrame", (frame: RpcBtwFrame) => {
-			forwardActive(IPC_EVENTS.BTW_FRAME, frame);
 		});
 		wire("modelCatalogUpdate", (frame: ModelCatalogUpdateFrame) => {
 			forwardActive(IPC_EVENTS.MODEL_CATALOG_UPDATE, frame);

@@ -1191,7 +1191,12 @@ export function ExtensionDialog() {
 			} else if (req.method === "set_editor_text") {
 				window.dispatchEvent(
 					new CustomEvent("omp:fill-composer", {
-						detail: { text: req.text, images: req.images, prepend: req.prepend },
+						detail: {
+							text: req.text,
+							images: req.images,
+							...(req.audios?.length ? { audios: req.audios } : {}),
+							prepend: req.prepend,
+						},
 					}),
 				);
 				removeExtensionRequest(req.id);

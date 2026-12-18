@@ -137,6 +137,7 @@ import {
 } from "./models-config";
 import { PluginCatalog } from "./plugin-catalog";
 import { fetchRemoteImage } from "./remote-image";
+import { RpcPreSendError } from "./rpc-client";
 import { runtimeLogPath, writeRuntimeLog } from "./runtime-log";
 import type { SchedulerHost } from "./scheduler/host";
 import type { SessionIndex } from "./session-index";
@@ -954,6 +955,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			}
 			return response;
 		} catch (err) {
+			if (err instanceof RpcPreSendError) {
+				return {
+					id: _id,
+					type: "response",
+					success: false,
+					code: err.code,
+					error: err.message,
+				};
+			}
 			return {
 				id: _id,
 				type: "response",

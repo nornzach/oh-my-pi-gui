@@ -46,6 +46,7 @@ import {
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
+import { useBtwStore } from "../../stores/btw";
 import { useSubagentsStore } from "../../stores/subagents";
 import { useActiveTabKind } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
@@ -66,6 +67,7 @@ const CARD_TYPES: Record<string, true> = {
 	"async-result": true,
 	"async-notify": true,
 	"background-tan-dispatch": true,
+	"btw-inject": true,
 	command: true,
 	"launch-completion": true,
 	"lsp-late-diagnostic": true,
@@ -95,6 +97,8 @@ export function CustomMessageCard({ message, inProcess = false }: { message: Age
 			return <AsyncNotifyCard inProcess={inProcess} message={message} />;
 		case "background-tan-dispatch":
 			return <TanDispatchCard inProcess={inProcess} message={message} />;
+		case "btw-inject":
+			return <BtwToMainCard message={message} />;
 		case "command":
 			return <CommandOutputCard message={message} />;
 		case "launch-completion":
@@ -1438,6 +1442,57 @@ function LiveDelegationCard({ message }: { message: AgentMessage }) {
 									{turn.text}
 								</span>
 							</div>
+						))}
+					</div>
+				)}
+			</div>
+		</div>
+	);
+}
+
+/**
+ * A steering prompt passed from `/btw` or `steeringTarget: aside` (`BTW_INJECT_MESSAGE_TYPE`):
+ * rendered behind a success-accent left rail as `btw → main`, matching TUI `BtwToMain`.
+ */
+function BtwToMainCard({ message }: { message: AgentMessage }) {
+	const t = useT();
+	const readOnly = useReadOnlyTranscript();
+	const text = (typeof message.content === "string" ? message.content : resultText(message.content)).trim();
+	const shownInAside = useBtwStore(
+		state => readOnly === null && text.length > 0 && state.asides.some(item => item.injectedText?.trim() === text),
+	);
+	const images = Array.isArray(message.content)
+		? message.content.filter(
+				(part): part is { type: "image"; data: string; mimeType: string } =>
+					part !== null &&
+					typeof part === "object" &&
+					part.type === "image" &&
+					typeof part.data === "string" &&
+					typeof part.mimeType === "string",
+			)
+		: [];
+	if (shownInAside || (!text && images.length === 0)) return null;
+	return (
+		<div className="omp-custom-turn ps-(--omp-editorial-inset) pe-(--omp-editorial-edge) py-2">
+			<div className="omp-transcript-content rounded-xl border border-(--omp-border-muted) border-l-2 border-l-(--omp-success) bg-(--omp-custom-msg-bg) px-3.5 py-2.5">
+				<div className="mb-1 flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-accent)">
+					<MessagesSquare aria-hidden="true" size={12} />
+					<span>{t("btw.aside.toMain")}</span>
+				</div>
+				{text && (
+					<div className="text-omp-sm text-(--omp-text-secondary)">
+						<MarkdownRenderer content={text} />
+					</div>
+				)}
+				{images.length > 0 && (
+					<div className="mt-2 flex flex-wrap gap-2">
+						{images.map((image, index) => (
+							<img
+								key={`${image.mimeType}-${index}`}
+								alt={t("btw.aside.attachmentAlt", { index: index + 1 })}
+								className="max-h-32 max-w-48 rounded-lg border border-(--omp-border-muted) object-contain"
+								src={`data:${image.mimeType};base64,${image.data}`}
+							/>
 						))}
 					</div>
 				)}

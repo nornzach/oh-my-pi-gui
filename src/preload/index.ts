@@ -223,6 +223,8 @@ const api: OmpApi = {
 			subscribeTab<IpcSidecarStatusPayload>(IPC_EVENTS.SIDECAR_STATUS, callback),
 		onTabSubagentFrame: (callback: (frame: SubagentFrame, tabId: string) => void) =>
 			subscribeTab<SubagentFrame>(IPC_EVENTS.SUBAGENT_FRAME, callback),
+		onTabBtwFrame: (callback: (frame: RpcBtwFrame, tabId: string) => void) =>
+			subscribeTab<RpcBtwFrame>(IPC_EVENTS.BTW_FRAME, callback),
 		onTabDictationFrame: (callback: (frame: RpcDictationFrame, tabId: string) => void) =>
 			subscribeTab<RpcDictationFrame>(IPC_EVENTS.DICTATION_FRAME, callback),
 		onTabModelCatalogUpdate: (callback: (frame: ModelCatalogUpdateFrame, tabId: string) => void) =>

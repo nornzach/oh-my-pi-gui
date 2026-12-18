@@ -321,4 +321,43 @@ describe("ModelCompare row availability", () => {
 
 		expect(setModel).toHaveBeenCalledWith("unlisted", "unlisted-model");
 	});
+
+	it("renders omp pass included models with struck-through list prices and (included) label", async () => {
+		await mountMatrix();
+		await act(async () => {
+			useModelStore.setState({
+				availableModels: [
+					model({
+						provider: "stencil",
+						id: "neon",
+						name: "Neon",
+						cost: { input: 4, output: 20 },
+						pricingStatus: "included",
+					}),
+				],
+			});
+		});
+		const row = rowFor("neon");
+		expect(row).toBeTruthy();
+		expect(row?.textContent).toContain("$4 / $20");
+		expect(row?.textContent).toContain("(included)");
+		expect(row?.querySelector(".line-through")?.textContent).toContain("$4 / $20");
+
+		// Models with unknown/variable pricing must not render $0/$0 as "free".
+		await act(async () => {
+			useModelStore.setState({
+				availableModels: [
+					model({
+						provider: "custom",
+						id: "mystery-zero",
+						cost: { input: 0, output: 0 },
+						pricingStatus: "unknown",
+					}),
+				],
+			});
+		});
+		const mysteryRow = rowFor("mystery-zero");
+		expect(mysteryRow?.textContent).not.toContain("free");
+		expect(mysteryRow?.textContent).toContain("—");
+	});
 });

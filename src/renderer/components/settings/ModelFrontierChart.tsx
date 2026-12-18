@@ -183,8 +183,13 @@ export function ModelFrontierChart({ rows, onSelectRow }: ModelFrontierChartProp
 							const datum = item.raw as ScatterDatum | undefined;
 							if (!datum) return "";
 							const { point } = datum;
+							const priceLabel = t("modelCompare.frontier.tooltipPrice", {
+								price: formatCost(point.blendedPrice),
+							});
 							const parts = [
-								t("modelCompare.frontier.tooltipPrice", { price: formatCost(point.blendedPrice) }),
+								point.pricingStatus === "included"
+									? `${priceLabel} (${t("modelCompare.included")})`
+									: priceLabel,
 								t("modelCompare.frontier.tooltipInt", { value: Math.round(point.intelligence) }),
 							];
 							if (point.tps && point.tps > 0) {

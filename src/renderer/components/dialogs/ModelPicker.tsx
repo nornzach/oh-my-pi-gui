@@ -6,16 +6,20 @@ import { useTabRpc } from "../../lib/tab-rpc";
  */
 
 import {
+	AtSign,
 	Check,
 	ChevronRight,
 	ClipboardCheck,
 	Cpu,
 	GitCompareArrows,
+	History,
 	Layers,
 	Plus,
 	Search,
+	Star,
 	TestTube2,
 	TriangleAlert,
+	Volume2,
 	Zap,
 } from "lucide-react";
 import {
@@ -30,21 +34,42 @@ import {
 	useState,
 } from "react";
 import { createPortal } from "react-dom";
-import type { LoginProvider, ModelInfo } from "../../../shared/rpc-types";
+import type {
+	LoginProvider,
+	ModelInfo,
+	ModelRoleEntry,
+	RpcModelPickerResult,
+	RpcModelPickerRole,
+	RpcModelPickerRow,
+	ThinkingLevel,
+} from "../../../shared/rpc-types";
 import { applyModelInfo, hydrateTabSession, refreshModelState } from "../../hooks/use-rpc-events";
 import { prefillComposer } from "../../lib/command-registry";
 import { describeProviderError } from "../../lib/errors";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { useModelStore } from "../../stores/model";
+import { IS_MAC } from "../../lib/keymap";
+import {
+	extractPickerRecentRows,
+	hasExplicitDefaultRole,
+	loadRecentModels,
+	MAX_RECENT_MODELS,
+	type RecentModelRef,
+	rememberRecentModel,
+	resolveRecentModels,
+} from "../../lib/recent-models";
+import { type ModelStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
-import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Spinner } from "../common";
+import { formatCost as formatModelRate } from "../settings/ModelCompare";
 
 export type ModelPickerSpeed = "standard" | "fast" | "ultrafast" | "slow";
+
+const DEFAULT_MODEL_SHORTCUT = IS_MAC ? "⌥D" : "Alt+D";
 
 const SPEED_SUFFIX_RE = /^(.*?):(fast|std|standard|ultra|ultrafast|slow|flex)$/i;
 
@@ -118,6 +143,7 @@ export function ModelPicker() {
 	const [query, setQuery] = useState("");
 	const [providers, setProviders] = useState<LoginProvider[]>([]);
 	const [switching, setSwitching] = useState<string | null>(null);
+	const [settingDefault, setSettingDefault] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [activeIndex, setActiveIndex] = useState(0);
@@ -131,8 +157,23 @@ export function ModelPicker() {
 	const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(() => new Set());
 	/** While searching every matching provider is open; these were closed for the current query. */
 	const [searchCollapsed, setSearchCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+	/** Top Recent group starts expanded and stays user-toggleable. */
+	const [recentExpanded, setRecentExpanded] = useState(true);
+	/** Core `get_model_picker` Recent block (`null` when sidecar lacks the command → localStorage fallback). */
+	const [pickerRecentRows, setPickerRecentRows] = useState<RpcModelPickerRow[] | null>(null);
+	/** Role chips per `provider/id` returned by Core `get_model_picker`. */
+	const [rolesByKey, setRolesByKey] = useState<ReadonlyMap<string, RpcModelPickerRole[]>>(() => new Map());
+	/** Fallback recent list in localStorage when running against an older sidecar. */
+	const [fallbackRecent, setFallbackRecent] = useState<RecentModelRef[]>(loadRecentModels);
+	/** Live `@role` quick-role search results from Core `get_model_picker`. */
+	const [roleSearch, setRoleSearch] = useState<{
+		query: string;
+		rows: RpcModelPickerRow[];
+		loading: boolean;
+	} | null>(null);
 
 	const requestVersion = useRef(0);
+	const roleSearchVersion = useRef(0);
 
 	const dismiss = useCallback(() => {
 		if (!useUiStore.getState().modelPickerOpen) return;
@@ -188,6 +229,41 @@ export function ModelPicker() {
 		};
 	}, [close, dismiss, open, tabId]);
 
+	const applyPickerBrowseData = useCallback(
+		(result: RpcModelPickerResult | undefined, fallback: readonly RecentModelRef[]) => {
+			if (!result || !Array.isArray(result.rows)) {
+				setPickerRecentRows(null);
+				setRolesByKey(new Map());
+				return;
+			}
+			setPickerRecentRows(extractPickerRecentRows(result, fallback, MAX_RECENT_MODELS));
+			const nextRoles = new Map<string, RpcModelPickerRole[]>();
+			for (const row of result.rows) {
+				if (row.roles && row.roles.length > 0) {
+					nextRoles.set(`${row.provider}/${row.id}`, row.roles);
+				}
+			}
+			setRolesByKey(nextRoles);
+		},
+		[],
+	);
+
+	const refreshPickerMetadata = useCallback(
+		async (expectedVersion: number) => {
+			if (!sidecarReady || collabGuest || expectedVersion !== requestVersion.current) return;
+			try {
+				const res = await tabRpc.getModelPicker("", 1000);
+				if (expectedVersion !== requestVersion.current) return;
+				if (res.success) {
+					applyPickerBrowseData(res.data as RpcModelPickerResult | undefined, loadRecentModels());
+				}
+			} catch {
+				// Best-effort refresh; keep existing roles/recent rows.
+			}
+		},
+		[applyPickerBrowseData, collabGuest, sidecarReady, tabRpc],
+	);
+
 	/** Login flows are the picker's own concern, but the model list is shared
 	 * catalog state: it commits through the store's generation guard, so a
 	 * `model_catalog_update` that lands mid-read can never be reverted by this
@@ -203,19 +279,27 @@ export function ModelPicker() {
 				setLoading(false);
 				return;
 			}
-			const knownProviderIds = new Set(useModelStore.getState().providers.map(item => item.id));
+			const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
+			const knownProviderIds = new Set(modelStore.getState().providers.map(item => item.id));
 			const needsProviderRefresh =
 				forceRefresh ||
 				knownProviderIds.size === 0 ||
-				useModelStore.getState().availableModels.some(model => !knownProviderIds.has(model.provider));
-			const [providersResult, modelsResult] = await Promise.allSettled([
+				modelStore.getState().availableModels.some(model => !knownProviderIds.has(model.provider));
+			const [providersResult, modelsResult, pickerResult] = await Promise.allSettled([
 				tabRpc.getLoginProviders(),
 				needsProviderRefresh
 					? refreshProviders(forceRefresh).catch(() => refreshAvailableModels(forceRefresh))
 					: refreshAvailableModels(forceRefresh),
+				collabGuest ? Promise.resolve(null) : tabRpc.getModelPicker("", 1000),
 			]);
 			if (version !== requestVersion.current) return;
 			setLoading(false);
+			if (!collabGuest && pickerResult.status === "fulfilled" && pickerResult.value?.success) {
+				applyPickerBrowseData(pickerResult.value.data as RpcModelPickerResult | undefined, loadRecentModels());
+			} else {
+				setPickerRecentRows(null);
+				setRolesByKey(new Map());
+			}
 			const providersOk = providersResult.status === "fulfilled" && providersResult.value.success;
 			if (providersOk) {
 				const data = providersResult.value.data as { providers?: LoginProvider[] } | undefined;
@@ -232,17 +316,21 @@ export function ModelPicker() {
 			};
 			setError(failedCopy ?? reason(providersResult) ?? reason(modelsResult) ?? t("modelPicker.notResponding"));
 		},
-		[refreshAvailableModels, refreshProviders, sidecarReady, t, tabRpc],
+		[applyPickerBrowseData, collabGuest, refreshAvailableModels, refreshProviders, sidecarReady, t, tabId, tabRpc],
 	);
 
 	useEffect(() => {
 		if (!open) return undefined;
 		setQuery("");
 		setSearchCollapsed(new Set());
+		setRoleSearch(null);
+		setSettingDefault(null);
 		setActiveIndex(0);
+		setFallbackRecent(loadRecentModels());
 		// The current model's provider always opens with the picker. Read via
 		// getState so a model switch while open does not re-run this effect.
-		const currentProvider = useModelStore.getState().model?.provider;
+		const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
+		const currentProvider = modelStore.getState().model?.provider;
 		if (currentProvider) {
 			setExpandedProviders(prev => (prev.has(currentProvider) ? prev : new Set(prev).add(currentProvider)));
 		}
@@ -250,8 +338,9 @@ export function ModelPicker() {
 		void load(false);
 		return () => {
 			requestVersion.current++;
+			roleSearchVersion.current++;
 		};
-	}, [open, load]);
+	}, [open, load, tabId]);
 
 	const authByProvider = useMemo(() => {
 		const map = new Map<string, LoginProvider>();
@@ -293,9 +382,59 @@ export function ModelPicker() {
 		return map;
 	}, [authByProvider, catalogProviders]);
 
+	const availableModelsByKey = useMemo(() => {
+		const map = new Map<string, ModelInfo>();
+		for (const model of availableModels) map.set(`${model.provider}/${model.id}`, model);
+		return map;
+	}, [availableModels]);
+
+	const roleQuery = useMemo(() => {
+		if (collabGuest) return null;
+		const trimmed = query.trim();
+		return trimmed.startsWith("@") ? trimmed : null;
+	}, [collabGuest, query]);
+
+	// Live `@` quick-role lookup via Core `get_model_picker`, generation-guarded.
+	useEffect(() => {
+		const version = ++roleSearchVersion.current;
+		if (!open || roleQuery === null || !sidecarReady || collabGuest) {
+			setRoleSearch(null);
+			return () => {
+				roleSearchVersion.current++;
+			};
+		}
+		setRoleSearch(prev => ({ query: roleQuery, rows: prev?.rows ?? [], loading: true }));
+		const timer = window.setTimeout(
+			() => {
+				tabRpc
+					.getModelPicker(roleQuery, 30)
+					.then(res => {
+						if (roleSearchVersion.current !== version) return;
+						const data = res.success ? (res.data as RpcModelPickerResult | undefined) : undefined;
+						setRoleSearch({
+							query: roleQuery,
+							rows: Array.isArray(data?.rows) ? data.rows : [],
+							loading: false,
+						});
+					})
+					.catch(() => {
+						if (roleSearchVersion.current === version) {
+							setRoleSearch({ query: roleQuery, rows: [], loading: false });
+						}
+					});
+			},
+			roleQuery === "@" ? 0 : 60,
+		);
+		return () => {
+			clearTimeout(timer);
+			roleSearchVersion.current++;
+		};
+	}, [collabGuest, open, roleQuery, sidecarReady, tabRpc]);
+
 	const parsedQuery = useMemo(() => parseModelPickerQuery(query), [query]);
 
 	const groups = useMemo(() => {
+		if (roleQuery !== null) return [];
 		const q = parsedQuery.filter.toLowerCase();
 		const wantedSpeed = parsedQuery.speed;
 		const filtered = availableModels.filter(model => {
@@ -321,9 +460,24 @@ export function ModelPicker() {
 		return [...map.entries()].sort(([a], [b]) =>
 			(providerLabelById.get(a) ?? a).localeCompare(providerLabelById.get(b) ?? b),
 		);
-	}, [availableModels, parsedQuery, providerLabelById]);
+	}, [availableModels, parsedQuery, providerLabelById, roleQuery]);
 
-	const searching = parsedQuery.filter.length > 0 || parsedQuery.speed !== null;
+	const searching = roleQuery !== null || parsedQuery.filter.length > 0 || parsedQuery.speed !== null;
+
+	const recentModels = useMemo(() => {
+		if (searching || collabGuest) return [];
+		return resolveRecentModels(availableModels, pickerRecentRows, fallbackRecent, MAX_RECENT_MODELS);
+	}, [availableModels, collabGuest, fallbackRecent, pickerRecentRows, searching]);
+
+	const activeRoleRows = useMemo(() => {
+		if (roleQuery === null || !roleSearch) return [];
+		return roleSearch.rows;
+	}, [roleQuery, roleSearch]);
+	const roleRowsStale =
+		roleQuery !== null &&
+		sidecarReady &&
+		(roleSearch === null || roleSearch.loading || roleSearch.query !== roleQuery);
+
 	const openProviderSet = useMemo(
 		() =>
 			new Set(
@@ -344,16 +498,40 @@ export function ModelPicker() {
 		else setExpandedProviders(toggle);
 	};
 
-	// Flat row order over open groups (group order → in-group order) for keyboard navigation.
-	const flatOptions = useMemo(
-		() =>
-			groups
-				.filter(([provider]) => openProviderSet.has(provider))
-				.flatMap(([provider, models]) =>
-					models.map(model => ({ provider, modelId: model.id, key: `${provider}/${model.id}` })),
-				),
-		[groups, openProviderSet],
-	);
+	// Flat row order over open groups (Recent → provider groups, or `@` quick roles) for keyboard navigation.
+	const flatOptions = useMemo(() => {
+		if (roleQuery !== null) {
+			return activeRoleRows.map(row => ({
+				provider: row.provider,
+				modelId: row.id,
+				key: `role:${row.role ?? `${row.provider}/${row.id}`}`,
+				role: row.role,
+				thinkingLevel: row.thinkingLevel,
+			}));
+		}
+		const recentOpts =
+			recentExpanded && recentModels.length > 0
+				? recentModels.map(({ model }) => ({
+						provider: model.provider,
+						modelId: model.id,
+						key: `recent:${model.provider}/${model.id}`,
+						role: undefined as string | undefined,
+						thinkingLevel: undefined as ThinkingLevel | "auto" | undefined,
+					}))
+				: [];
+		const providerOpts = groups
+			.filter(([provider]) => openProviderSet.has(provider))
+			.flatMap(([provider, models]) =>
+				models.map(model => ({
+					provider,
+					modelId: model.id,
+					key: `${provider}/${model.id}`,
+					role: undefined as string | undefined,
+					thinkingLevel: undefined as ThinkingLevel | "auto" | undefined,
+				})),
+			);
+		return [...recentOpts, ...providerOpts];
+	}, [activeRoleRows, groups, openProviderSet, recentExpanded, recentModels, roleQuery]);
 	const indexByKey = useMemo(() => new Map(flatOptions.map((option, index) => [option.key, index])), [flatOptions]);
 
 	// Clamp the highlight when the visible list shrinks (search, reload).
@@ -371,10 +549,16 @@ export function ModelPicker() {
 		return tokens > 0 && contextWindow > 0 && tokens > contextWindow;
 	};
 
-	const select = async (provider: string, modelId: string, speedOverride?: ModelPickerSpeed | null) => {
+	const select = async (
+		provider: string,
+		modelId: string,
+		speedOverride?: ModelPickerSpeed | null,
+		roleOptions?: { role?: string; thinkingLevel?: ThinkingLevel | "auto" },
+		optionKeyOverride?: string,
+	) => {
 		if (!sidecarReady || switching !== null) return;
-		const key = `${provider}/${modelId}`;
-		const desiredSpeed = speedOverride ?? parsedQuery.speed;
+		const key = optionKeyOverride ?? `${provider}/${modelId}`;
+		const desiredSpeed = speedOverride ?? (roleQuery === null ? parsedQuery.speed : null);
 		setSwitching(key);
 		try {
 			// TUI parity: picking a model whose context window is smaller than the
@@ -390,11 +574,15 @@ export function ModelPicker() {
 				}
 				toast({ variant: "info", message: t("modelPicker.compactedSwitching") });
 			}
-			const response = await tabRpc.setModel(provider, modelId);
+			const response =
+				roleOptions?.role !== undefined || roleOptions?.thinkingLevel !== undefined
+					? await tabRpc.setModel(provider, modelId, roleOptions)
+					: await tabRpc.setModel(provider, modelId);
 			if (!response.success) {
 				toast({ variant: "error", title: t("modelPicker.failed"), message: response.error });
 				return;
 			}
+			setFallbackRecent(rememberRecentModel(provider, modelId));
 			if (desiredSpeed === "slow") {
 				const fastRes = await tabRpc.setFastMode(false);
 				if (!fastRes.success) {
@@ -436,8 +624,89 @@ export function ModelPicker() {
 		}
 	};
 
+	const setAsDefault = async (model: ModelInfo) => {
+		if (!sidecarReady || collabGuest || settingDefault !== null) return;
+		const version = requestVersion.current;
+		const key = `${model.provider}/${model.id}`;
+		setSettingDefault(key);
+		try {
+			// Preserve any compatible saved thinking level on `default` (matching DefaultModelSetting),
+			// and warn explicitly if the target model does not support the previously saved level.
+			let thinkingToSend: ThinkingLevel | "auto" | undefined;
+			let droppedLevel: ThinkingLevel | "auto" | undefined;
+			try {
+				const rolesRes = await tabRpc.getModelRoles();
+				if (rolesRes.success) {
+					const rolesData = rolesRes.data as { roles?: ModelRoleEntry[] } | undefined;
+					const defaultRole = rolesData?.roles?.find(entry => entry.id === "default");
+					const savedLevel = defaultRole?.selected?.thinkingLevel;
+					if (savedLevel && savedLevel !== "inherit") {
+						const candidate = defaultRole.candidates?.find(item => `${item.provider}/${item.id}` === key);
+						if (candidate?.thinkingLevels?.includes(savedLevel)) {
+							thinkingToSend = savedLevel;
+						} else if (candidate) {
+							droppedLevel = savedLevel;
+						}
+					}
+				}
+			} catch {
+				// Best-effort preservation; fall through to bare selector.
+			}
+			const res = await tabRpc.setModelRole("default", key, thinkingToSend);
+			if (!res.success) {
+				toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
+				return;
+			}
+			const receipt = res.data as { savedToPreset?: string } | undefined;
+			const label = model.name || model.id;
+			const message = t("modelPicker.setDefaultSuccess", { model: label });
+			if (receipt?.savedToPreset) {
+				toast({
+					variant: "info",
+					title: message,
+					message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+				});
+			} else {
+				toast({ variant: "success", message });
+			}
+			if (droppedLevel) {
+				toast({
+					variant: "warning",
+					message: t("modelRoles.levelDropped", {
+						model: label,
+						level: t(`input.thinking.name.${droppedLevel}`),
+					}),
+				});
+			}
+			if (version === requestVersion.current) {
+				await refreshPickerMetadata(version);
+			}
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRoles.failed"), message: String(cause) });
+		} finally {
+			setSettingDefault(null);
+		}
+	};
+
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
 		if (isImeKeyEvent(event)) return;
+		if (
+			event.altKey &&
+			!event.ctrlKey &&
+			!event.metaKey &&
+			!event.shiftKey &&
+			(event.code === "KeyD" || event.key.toLowerCase() === "d")
+		) {
+			event.preventDefault();
+			if (collabGuest || roleRowsStale) return;
+			const option = flatOptions[activeIndex];
+			if (!option) return;
+			const target = availableModelsByKey.get(`${option.provider}/${option.modelId}`);
+			if (target && !hasExplicitDefaultRole(rolesByKey.get(`${target.provider}/${target.id}`))) {
+				void setAsDefault(target);
+			}
+			return;
+		}
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
@@ -457,8 +726,19 @@ export function ModelPicker() {
 				break;
 			case "Enter": {
 				event.preventDefault();
+				if (roleRowsStale) return;
 				const option = flatOptions[activeIndex];
-				if (option) void select(option.provider, option.modelId);
+				if (option) {
+					void select(
+						option.provider,
+						option.modelId,
+						null,
+						option.role !== undefined || option.thinkingLevel !== undefined
+							? { role: option.role, thinkingLevel: option.thinkingLevel }
+							: undefined,
+						option.key,
+					);
+				}
 				break;
 			}
 		}
@@ -466,7 +746,234 @@ export function ModelPicker() {
 
 	// role="listbox" only when option rows actually render (loading / error /
 	// empty states are plain status blocks, not listbox children).
-	const showOptions = !error && !loading && groups.length > 0;
+	const hasAnyResults = roleQuery !== null ? activeRoleRows.length > 0 : recentModels.length > 0 || groups.length > 0;
+	const showOptions = !error && !loading && hasAnyResults;
+
+	const renderModelRow = (
+		model: ModelInfo,
+		optionKey: string,
+		options: { showProvider?: boolean; roles?: RpcModelPickerRole[] } = {},
+	) => {
+		const provider = model.provider;
+		const modelKey = `${provider}/${model.id}`;
+		const isCurrent = current?.provider === provider && current.id === model.id;
+		const optionIndex = indexByKey.get(optionKey) ?? 0;
+		const isActive = optionIndex === activeIndex;
+		const over = !isCurrent && isOverContext(model);
+		const speedTiers = modelSpeedTiers(model);
+		const roles = options.roles ?? rolesByKey.get(modelKey);
+		const isExplicitDefault = hasExplicitDefaultRole(roles);
+		const providerLabel = providerLabelById.get(provider) ?? provider;
+		const showSubtitle =
+			options.showProvider || (model.name && model.name !== model.id) || Boolean(model.description);
+		return (
+			<div
+				key={optionKey}
+				aria-selected={isCurrent}
+				data-active={isActive || undefined}
+				data-option-index={optionIndex}
+				id={`${listboxId}-option-${optionIndex}`}
+				onMouseEnter={() => setActiveIndex(optionIndex)}
+				role="option"
+				className={`group/row flex flex-col rounded-md transition-colors ${
+					isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
+				}`}
+			>
+				<div className="flex min-w-0 w-full items-center">
+					<button
+						className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left"
+						disabled={switching !== null || !sidecarReady}
+						title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
+						onMouseDown={event => event.preventDefault()}
+						onClick={() => void select(provider, model.id, undefined, undefined, optionKey)}
+						tabIndex={-1}
+						type="button"
+					>
+						<div className="flex min-w-0 flex-1 flex-col gap-0.5">
+							<div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+								<span
+									className={`min-w-0 truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : over ? "text-(--omp-dim)" : "text-(--omp-text)"}`}
+								>
+									{model.name || model.id}
+								</span>
+								{model.isRecommended && (
+									<Badge className="shrink-0 px-1.5 text-omp-xxs leading-3" variant="success">
+										{t("modelPicker.badge.recommended")}
+									</Badge>
+								)}
+								{model.isNew && (
+									<Badge className="shrink-0 px-1.5 text-omp-xxs leading-3" variant="info">
+										{t("modelPicker.badge.new")}
+									</Badge>
+								)}
+								{model.isBeta && (
+									<Badge className="shrink-0 px-1.5 text-omp-xxs leading-3" variant="warning">
+										{t("modelPicker.badge.beta")}
+									</Badge>
+								)}
+								{model.pricingStatus === "included" && (
+									<span
+										className="inline-flex shrink-0 items-baseline gap-1 text-omp-xxs"
+										title={
+											typeof model.cost?.input === "number" &&
+											typeof model.cost?.output === "number" &&
+											(model.cost.input > 0 || model.cost.output > 0)
+												? `${formatModelRate(model.cost.input)} / ${formatModelRate(model.cost.output)} (${t("modelCompare.included")})`
+												: t("modelCompare.included")
+										}
+									>
+										{typeof model.cost?.input === "number" &&
+											typeof model.cost?.output === "number" &&
+											(model.cost.input > 0 || model.cost.output > 0) && (
+												<span className="tabular-nums line-through text-(--omp-dim)">
+													{formatModelRate(model.cost.input)}/{formatModelRate(model.cost.output)}
+												</span>
+											)}
+										<Badge className="px-1.5 text-omp-xxs leading-3" variant="success">
+											{t("modelCompare.included")}
+										</Badge>
+									</span>
+								)}
+								{model.input?.includes("audio") && (
+									<span
+										className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-omp-xxs text-(--omp-muted)"
+										title={t("modelPicker.badge.audioHint")}
+									>
+										<Volume2 aria-hidden="true" size={10} />
+										<span>{t("modelPicker.badge.audio")}</span>
+									</span>
+								)}
+							</div>
+							{roles && roles.length > 0 && (
+								<div className="flex flex-wrap items-center gap-1">
+									{roles.slice(0, 3).map(roleChip => (
+										<Badge
+											key={roleChip.role}
+											className="shrink-0 px-1.5 text-omp-xxs leading-3"
+											variant={roleChip.auto ? "muted" : "default"}
+										>
+											{roleChip.label}
+										</Badge>
+									))}
+									{roles.length > 3 && (
+										<Badge className="shrink-0 px-1.5 text-omp-xxs leading-3" variant="muted">
+											+{roles.length - 3}
+										</Badge>
+									)}
+								</div>
+							)}
+							{showSubtitle && (
+								<span className="truncate text-omp-xxs text-(--omp-dim)" title={model.description}>
+									{options.showProvider && <span>{providerLabel}</span>}
+									{options.showProvider &&
+										((model.name && model.name !== model.id) || model.description) &&
+										" · "}
+									{/* Only the id is code; the description is prose and stays
+									    in the interface face, which carries CJK text. */}
+									{model.name && model.name !== model.id && <span className="font-mono">{model.id}</span>}
+									{model.name && model.name !== model.id && model.description && " · "}
+									{model.description}
+								</span>
+							)}
+						</div>
+						{model.int != null && Number.isFinite(model.int) && (
+							<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
+								{t("modelPicker.intelligence", { value: Math.round(model.int) })}
+							</span>
+						)}
+						{model.tps != null && Number.isFinite(model.tps) && model.tps > 0 && (
+							<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
+								{t("modelPicker.speed", {
+									value: model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1),
+								})}
+							</span>
+						)}
+						{over && (
+							<span
+								className="flex shrink-0 items-center gap-1 text-(--omp-warning)"
+								title={t("modelPicker.overContextHint", {
+									current: formatTokens(contextUsage?.tokens),
+									limit: formatTokens(model.contextWindow),
+								})}
+							>
+								<TriangleAlert size={12} />
+								<span className="text-omp-xxs font-medium">{t("modelPicker.overContext")}</span>
+							</span>
+						)}
+						{switching === optionKey && <Spinner size="sm" />}
+						{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
+					</button>
+					{!collabGuest &&
+						(isExplicitDefault ? (
+							<span
+								aria-label={t("modelPicker.defaultModel")}
+								className="mr-2 flex size-5 shrink-0 items-center justify-center text-(--omp-accent)"
+								role="img"
+								title={t("modelPicker.defaultModel")}
+							>
+								<Star className="fill-current" size={11} />
+							</span>
+						) : (
+							<button
+								aria-label={t("modelPicker.setAsDefaultLabel", { model: model.name || model.id })}
+								className={cx(
+									"mr-2 flex size-5 shrink-0 items-center justify-center rounded text-(--omp-dim) transition-opacity hover:bg-(--omp-bg-tertiary) hover:text-(--omp-accent) disabled:opacity-45",
+									settingDefault === modelKey
+										? "opacity-100"
+										: "opacity-0 group-hover/row:opacity-100 group-data-[active=true]/row:opacity-100 focus-visible:opacity-100",
+								)}
+								disabled={settingDefault !== null || !sidecarReady}
+								onClick={event => {
+									event.stopPropagation();
+									void setAsDefault(model);
+								}}
+								onMouseDown={event => event.preventDefault()}
+								tabIndex={-1}
+								title={`${t("modelPicker.setAsDefault")} (${DEFAULT_MODEL_SHORTCUT})`}
+								type="button"
+							>
+								{settingDefault === modelKey ? <Spinner size="sm" /> : <Star size={11} />}
+							</button>
+						))}
+				</div>
+				{speedTiers.length > 0 && (
+					<div className="flex flex-wrap items-center gap-1 px-2.5 pb-1.5 pt-0">
+						{speedTiers.map(tier => {
+							const pillActive =
+								parsedQuery.speed === tier ||
+								(parsedQuery.speed === null && isCurrent && currentSpeedTier === tier);
+							return (
+								<button
+									key={tier}
+									type="button"
+									tabIndex={-1}
+									data-speed-pill={tier}
+									disabled={switching !== null || !sidecarReady}
+									onMouseDown={event => event.preventDefault()}
+									onClick={event => {
+										event.stopPropagation();
+										void select(provider, model.id, tier, undefined, optionKey);
+									}}
+									title={t("modelPicker.pickWithSpeed", {
+										model: model.name || model.id,
+										speed: t(`modelPicker.speedTier.${tier}`),
+									})}
+									className={cx(
+										"omp-pressable rounded border px-1.5 py-0.25 text-omp-xxs font-medium transition-colors",
+										pillActive
+											? "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-accent)"
+											: "border-(--omp-border-muted) text-(--omp-dim) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+									)}
+								>
+									{t(`modelPicker.speedTier.${tier}`)}
+								</button>
+							);
+						})}
+					</div>
+				)}
+			</div>
+		);
+	};
 
 	if (!open) return null;
 	return createPortal(
@@ -492,14 +999,15 @@ export function ModelPicker() {
 						onChange={event => {
 							setQuery(event.target.value);
 							setSearchCollapsed(new Set());
+							setActiveIndex(0);
 						}}
 						onKeyDown={onKeyDown}
-						placeholder={t("modelPicker.placeholder")}
+						placeholder={collabGuest ? t("modelPicker.searchLabel") : t("modelPicker.placeholder")}
 						ref={inputRef}
 						role="combobox"
 						value={query}
 					/>
-					{parsedQuery.speed && (
+					{roleQuery === null && parsedQuery.speed && (
 						<Badge variant="info" className="shrink-0 font-mono text-omp-xxs">
 							{(parsedQuery.speed === "fast" || parsedQuery.speed === "ultrafast") && <Zap size={10} />}
 							{t(`modelPicker.speedTier.${parsedQuery.speed}`)}
@@ -531,6 +1039,151 @@ export function ModelPicker() {
 							<Spinner size="sm" />
 							<span className="text-omp-xs text-(--omp-dim)">{t("modelPicker.loading")}</span>
 						</div>
+					) : roleQuery !== null ? (
+						roleRowsStale && activeRoleRows.length === 0 ? (
+							<div className="flex items-center justify-center gap-2 py-10">
+								<Spinner size="sm" />
+								<span className="text-omp-xs text-(--omp-dim)">{t("modelPicker.loading")}</span>
+							</div>
+						) : activeRoleRows.length === 0 ? (
+							<div className="py-10 text-center text-omp-xs text-(--omp-dim)">
+								{t("modelPicker.noMatch", { query })}
+							</div>
+						) : (
+							<section
+								aria-label={t("modelPicker.quickRoles")}
+								className={cx("mb-1 transition-opacity", roleRowsStale && "opacity-60")}
+								role="group"
+							>
+								<div className="flex items-center gap-2 px-2.5 pt-1 pb-1">
+									<AtSign className="shrink-0 text-(--omp-dim)" size={10} />
+									<span className="truncate text-omp-xxs font-semibold text-(--omp-dim)">
+										{t("modelPicker.quickRoles")}
+									</span>
+									<span className="ml-auto text-omp-xxs tabular-nums text-(--omp-dim)">
+										{activeRoleRows.length}
+									</span>
+								</div>
+								<div className="mt-0.5">
+									{activeRoleRows.map(row => {
+										const optionKey = `role:${row.role ?? `${row.provider}/${row.id}`}`;
+										const optionIndex = indexByKey.get(optionKey) ?? 0;
+										const isActive = optionIndex === activeIndex;
+										const modelKey = `${row.provider}/${row.id}`;
+										const targetModel = availableModelsByKey.get(modelKey);
+										const over =
+											!row.current &&
+											(row.overContext === true ||
+												(targetModel !== undefined && isOverContext(targetModel)));
+										const providerLabel = providerLabelById.get(row.provider) ?? row.provider;
+										const roleTag = row.role ? `@${row.role}` : row.name;
+										return (
+											<div
+												key={optionKey}
+												aria-selected={Boolean(row.current)}
+												data-option-index={optionIndex}
+												id={`${listboxId}-option-${optionIndex}`}
+												onMouseEnter={() => setActiveIndex(optionIndex)}
+												role="option"
+												className={cx(
+													"flex flex-col rounded-md transition-colors",
+													isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)",
+												)}
+											>
+												<button
+													className="flex min-w-0 w-full items-center gap-2 px-2.5 py-1.5 text-left"
+													disabled={switching !== null || !sidecarReady || roleRowsStale}
+													onClick={() =>
+														void select(
+															row.provider,
+															row.id,
+															null,
+															{
+																role: row.role,
+																thinkingLevel: row.thinkingLevel,
+															},
+															optionKey,
+														)
+													}
+													onMouseDown={event => event.preventDefault()}
+													tabIndex={-1}
+													title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
+													type="button"
+												>
+													<div className="flex min-w-0 flex-1 flex-col gap-0.5">
+														<div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+															<Badge
+																className="shrink-0 px-1.5 font-mono text-omp-xxs leading-3"
+																variant="info"
+															>
+																{roleTag}
+															</Badge>
+															<span
+																className={cx(
+																	"min-w-0 truncate text-omp-xs",
+																	row.current
+																		? "font-semibold text-(--omp-accent)"
+																		: over
+																			? "text-(--omp-dim)"
+																			: "text-(--omp-text)",
+																)}
+															>
+																{row.name || row.id}
+															</span>
+															{row.thinkingLevel && (
+																<Badge
+																	className="shrink-0 px-1.5 text-omp-xxs leading-3"
+																	variant="muted"
+																>
+																	{t(`input.thinking.name.${row.thinkingLevel}`)}
+																</Badge>
+															)}
+															{targetModel?.pricingStatus === "included" && (
+																<Badge
+																	className="shrink-0 px-1.5 text-omp-xxs leading-3"
+																	variant="success"
+																>
+																	{t("modelCompare.included")}
+																</Badge>
+															)}
+															{targetModel?.input?.includes("audio") && (
+																<span
+																	role="img"
+																	aria-label={t("modelPicker.badge.audioHint")}
+																	className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+																	title={t("modelPicker.badge.audioHint")}
+																>
+																	<Volume2 aria-hidden="true" size={10} />
+																</span>
+															)}
+														</div>
+														<span className="truncate text-omp-xxs text-(--omp-dim)">
+															{providerLabel} · <span className="font-mono">{row.id}</span>
+														</span>
+													</div>
+													{over && (
+														<span
+															className="flex shrink-0 items-center gap-1 text-(--omp-warning)"
+															title={t("modelPicker.overContextHint", {
+																current: formatTokens(contextUsage?.tokens),
+																limit: formatTokens(targetModel?.contextWindow),
+															})}
+														>
+															<TriangleAlert size={12} />
+															<span className="text-omp-xxs font-medium">
+																{t("modelPicker.overContext")}
+															</span>
+														</span>
+													)}
+													{switching === optionKey && <Spinner size="sm" />}
+													{row.current && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
+												</button>
+											</div>
+										);
+									})}
+								</div>
+							</section>
+						)
 					) : availableModels.length === 0 ? (
 						<div className="py-10 text-center text-omp-xs text-(--omp-dim)">{t("modelPicker.empty")}</div>
 					) : groups.length === 0 ? (
@@ -538,230 +1191,131 @@ export function ModelPicker() {
 							{t("modelPicker.noMatch", { query })}
 						</div>
 					) : (
-						groups.map(([provider, models]) => {
-							const auth = authByProvider.get(provider);
-							const providerLabel = providerLabelById.get(provider) ?? provider;
-							const expanded = openProviderSet.has(provider);
-							const groupId = `${listboxId}-group-${provider}`;
-							return (
-								<section aria-label={providerLabel} className="mb-1" key={provider} role="group">
+						<>
+							{recentModels.length > 0 && (
+								<section aria-label={t("modelPicker.recent")} className="mb-1" role="group">
 									<div className="flex items-center gap-1 px-1 pt-1">
 										<button
-											aria-controls={expanded ? groupId : undefined}
-											aria-expanded={expanded}
+											aria-controls={recentExpanded ? `${listboxId}-group-recent` : undefined}
+											aria-expanded={recentExpanded}
 											className="omp-pressable flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-(--omp-bg-tertiary)"
-											onMouseDown={event => event.preventDefault()}
 											onClick={() => {
-												toggleProvider(provider);
+												setRecentExpanded(prev => !prev);
 												inputRef.current?.focus();
 											}}
+											onMouseDown={event => event.preventDefault()}
 											tabIndex={-1}
-											title={providerLabel !== provider ? `${providerLabel} (${provider})` : provider}
 											type="button"
 										>
 											<ChevronRight
 												aria-hidden="true"
 												className={cx(
 													"omp-disclosure-chevron shrink-0 text-(--omp-dim)",
-													expanded && "rotate-90",
+													recentExpanded && "rotate-90",
 												)}
 												size={12}
 											/>
-											<Cpu className="shrink-0 text-(--omp-dim)" size={10} />
+											<History className="shrink-0 text-(--omp-dim)" size={10} />
 											<span className="truncate text-omp-xxs font-semibold text-(--omp-dim)">
-												{providerLabel}
+												{t("modelPicker.recent")}
 											</span>
-											{searching && providerLabel !== provider && (
-												<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)/75">
-													{provider}
-												</span>
-											)}
-											{auth && (
-												<Badge
-													variant={auth.authenticated ? "success" : auth.available ? "warning" : "muted"}
-												>
-													{auth.authenticated
-														? t("modelPicker.auth.authenticated")
-														: auth.available
-															? t("modelPicker.auth.notSignedIn")
-															: t("modelPicker.auth.unavailable")}
-												</Badge>
-											)}
-											{!expanded && current?.provider === provider && (
-												<Check aria-hidden="true" className="shrink-0 text-(--omp-accent)" size={11} />
-											)}
 											<span className="ml-auto text-omp-xxs tabular-nums text-(--omp-dim)">
-												{models.length}
+												{recentModels.length}
 											</span>
 										</button>
-										{auth?.available && !auth.authenticated && (
-											<button
-												type="button"
-												className="rounded px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-selected-bg)"
-												onClick={() => {
-													close();
-													openProviders();
-												}}
-											>
-												{t("providers.login")}
-											</button>
-										)}
 									</div>
-									{expanded && (
-										<div className="mt-0.5" id={groupId}>
-											{models.map(model => {
-												const isCurrent = current?.provider === provider && current.id === model.id;
-												const key = `${provider}/${model.id}`;
-												const optionIndex = indexByKey.get(key) ?? 0;
-												const isActive = optionIndex === activeIndex;
-												const over = !isCurrent && isOverContext(model);
-												const speedTiers = modelSpeedTiers(model);
-												return (
-													<div
-														key={key}
-														aria-selected={isCurrent}
-														data-option-index={optionIndex}
-														id={`${listboxId}-option-${optionIndex}`}
-														onMouseEnter={() => setActiveIndex(optionIndex)}
-														role="option"
-														className={`flex flex-col rounded-md transition-colors ${
-															isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
-														}`}
-													>
-														<button
-															className="flex min-w-0 w-full items-center gap-2 px-2.5 py-1.5 text-left"
-															disabled={switching !== null || !sidecarReady}
-															title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
-															onMouseDown={event => event.preventDefault()}
-															onClick={() => void select(provider, model.id)}
-															tabIndex={-1}
-															type="button"
-														>
-															<div className="flex min-w-0 flex-1 flex-col gap-0.5">
-																<div className="flex min-w-0 items-center gap-1.5">
-																	<span
-																		className={`truncate text-omp-xs ${isCurrent ? "font-semibold text-(--omp-accent)" : over ? "text-(--omp-dim)" : "text-(--omp-text)"}`}
-																	>
-																		{model.name || model.id}
-																	</span>
-																	{model.isRecommended && (
-																		<Badge
-																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
-																			variant="success"
-																		>
-																			{t("modelPicker.badge.recommended")}
-																		</Badge>
-																	)}
-																	{model.isNew && (
-																		<Badge
-																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
-																			variant="info"
-																		>
-																			{t("modelPicker.badge.new")}
-																		</Badge>
-																	)}
-																	{model.isBeta && (
-																		<Badge
-																			className="shrink-0 px-1.5 text-omp-xxs leading-3"
-																			variant="warning"
-																		>
-																			{t("modelPicker.badge.beta")}
-																		</Badge>
-																	)}
-																</div>
-																{((model.name && model.name !== model.id) || model.description) && (
-																	<span
-																		className="truncate text-omp-xxs text-(--omp-dim)"
-																		title={model.description}
-																	>
-																		{/* Only the id is code; the description is prose and stays
-																		    in the interface face, which carries CJK text. */}
-																		{model.name && model.name !== model.id && (
-																			<span className="font-mono">{model.id}</span>
-																		)}
-																		{model.name &&
-																			model.name !== model.id &&
-																			model.description &&
-																			" · "}
-																		{model.description}
-																	</span>
-																)}
-															</div>
-															{model.int != null && Number.isFinite(model.int) && (
-																<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-																	{t("modelPicker.intelligence", { value: Math.round(model.int) })}
-																</span>
-															)}
-															{model.tps != null && Number.isFinite(model.tps) && model.tps > 0 && (
-																<span className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
-																	{t("modelPicker.speed", {
-																		value:
-																			model.tps >= 10 ? Math.round(model.tps) : model.tps.toFixed(1),
-																	})}
-																</span>
-															)}
-															{over && (
-																<span
-																	className="flex shrink-0 items-center gap-1 text-(--omp-warning)"
-																	title={t("modelPicker.overContextHint", {
-																		current: formatTokens(contextUsage?.tokens),
-																		limit: formatTokens(model.contextWindow),
-																	})}
-																>
-																	<TriangleAlert size={12} />
-																	<span className="text-omp-xxs font-medium">
-																		{t("modelPicker.overContext")}
-																	</span>
-																</span>
-															)}
-															{switching === key && <Spinner size="sm" />}
-															{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
-														</button>
-														{speedTiers.length > 0 && (
-															<div className="flex flex-wrap items-center gap-1 px-2.5 pb-1.5 pt-0">
-																{speedTiers.map(tier => {
-																	const pillActive =
-																		parsedQuery.speed === tier ||
-																		(parsedQuery.speed === null &&
-																			isCurrent &&
-																			currentSpeedTier === tier);
-																	return (
-																		<button
-																			key={tier}
-																			type="button"
-																			tabIndex={-1}
-																			data-speed-pill={tier}
-																			disabled={switching !== null || !sidecarReady}
-																			onMouseDown={event => event.preventDefault()}
-																			onClick={event => {
-																				event.stopPropagation();
-																				void select(provider, model.id, tier);
-																			}}
-																			title={t("modelPicker.pickWithSpeed", {
-																				model: model.name || model.id,
-																				speed: t(`modelPicker.speedTier.${tier}`),
-																			})}
-																			className={cx(
-																				"omp-pressable rounded border px-1.5 py-0.25 text-omp-xxs font-medium transition-colors",
-																				pillActive
-																					? "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-accent)"
-																					: "border-(--omp-border-muted) text-(--omp-dim) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
-																			)}
-																		>
-																			{t(`modelPicker.speedTier.${tier}`)}
-																		</button>
-																	);
-																})}
-															</div>
-														)}
-													</div>
-												);
-											})}
+									{recentExpanded && (
+										<div className="mt-0.5" id={`${listboxId}-group-recent`}>
+											{recentModels.map(({ model, roles }) =>
+												renderModelRow(model, `recent:${model.provider}/${model.id}`, {
+													showProvider: true,
+													roles,
+												}),
+											)}
 										</div>
 									)}
 								</section>
-							);
-						})
+							)}
+							{groups.map(([provider, models]) => {
+								const auth = authByProvider.get(provider);
+								const providerLabel = providerLabelById.get(provider) ?? provider;
+								const expanded = openProviderSet.has(provider);
+								const groupId = `${listboxId}-group-${provider}`;
+								return (
+									<section aria-label={providerLabel} className="mb-1" key={provider} role="group">
+										<div className="flex items-center gap-1 px-1 pt-1">
+											<button
+												aria-controls={expanded ? groupId : undefined}
+												aria-expanded={expanded}
+												className="omp-pressable flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-(--omp-bg-tertiary)"
+												onMouseDown={event => event.preventDefault()}
+												onClick={() => {
+													toggleProvider(provider);
+													inputRef.current?.focus();
+												}}
+												tabIndex={-1}
+												title={providerLabel !== provider ? `${providerLabel} (${provider})` : provider}
+												type="button"
+											>
+												<ChevronRight
+													aria-hidden="true"
+													className={cx(
+														"omp-disclosure-chevron shrink-0 text-(--omp-dim)",
+														expanded && "rotate-90",
+													)}
+													size={12}
+												/>
+												<Cpu className="shrink-0 text-(--omp-dim)" size={10} />
+												<span className="truncate text-omp-xxs font-semibold text-(--omp-dim)">
+													{providerLabel}
+												</span>
+												{searching && providerLabel !== provider && (
+													<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)/75">
+														{provider}
+													</span>
+												)}
+												{auth && (
+													<Badge
+														variant={
+															auth.authenticated ? "success" : auth.available ? "warning" : "muted"
+														}
+													>
+														{auth.authenticated
+															? t("modelPicker.auth.authenticated")
+															: auth.available
+																? t("modelPicker.auth.notSignedIn")
+																: t("modelPicker.auth.unavailable")}
+													</Badge>
+												)}
+												{!expanded && current?.provider === provider && (
+													<Check aria-hidden="true" className="shrink-0 text-(--omp-accent)" size={11} />
+												)}
+												<span className="ml-auto text-omp-xxs tabular-nums text-(--omp-dim)">
+													{models.length}
+												</span>
+											</button>
+											{auth?.available && !auth.authenticated && (
+												<button
+													type="button"
+													className="rounded px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-selected-bg)"
+													onClick={() => {
+														close();
+														openProviders();
+													}}
+												>
+													{t("providers.login")}
+												</button>
+											)}
+										</div>
+										{expanded && (
+											<div className="mt-0.5" id={groupId}>
+												{models.map(model => renderModelRow(model, `${provider}/${model.id}`))}
+											</div>
+										)}
+									</section>
+								);
+							})}
+						</>
 					)}
 				</div>
 				<div className="flex shrink-0 flex-wrap items-center gap-1 border-t border-(--omp-border-muted) px-3 py-2">
@@ -820,6 +1374,14 @@ export function ModelPicker() {
 						<TestTube2 aria-hidden size={13} />
 						{t("cmd.benchmark")}
 					</button>
+					{!collabGuest && (
+						<span className="ml-auto hidden items-center gap-1 text-omp-xxs text-(--omp-dim) sm:inline-flex">
+							<kbd className="rounded border border-(--omp-border-muted) px-1 py-px font-mono text-omp-xxs">
+								{DEFAULT_MODEL_SHORTCUT}
+							</kbd>
+							<span>{t("modelPicker.defaultShortcut")}</span>
+						</span>
+					)}
 				</div>
 			</div>
 		</div>,

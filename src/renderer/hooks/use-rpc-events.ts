@@ -24,6 +24,7 @@ import { useEffect } from "react";
 import type { IpcSidecarStatusPayload } from "../../shared/ipc-types";
 import {
 	type AgentSessionEvent,
+	type AudioContent,
 	BLOCKING_UI_METHODS,
 	type CommandOutputFrame,
 	type ConfigUpdateFrame,
@@ -32,6 +33,7 @@ import {
 	isThinkingLevel,
 	type ModelCatalogUpdateFrame,
 	type PromptResultFrame,
+	type RpcBtwFrame,
 	type RpcSessionState,
 	type SessionInfoUpdateFrame,
 	type SubagentFrame,
@@ -47,7 +49,7 @@ import { formatClock } from "../lib/format";
 import { translate } from "../lib/i18n";
 import { normalizeLoopUpdate } from "../lib/loop-mode";
 import { acceptsActiveTabEvents } from "../lib/tab-routing";
-import { useBtwStore } from "../stores/btw";
+import { type BtwStore, useBtwStore } from "../stores/btw";
 import { useExtensionUiStore } from "../stores/extension-ui";
 import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
@@ -244,9 +246,20 @@ function returnUnsentPrompt(tabId: string, frame: PromptResultFrame): void {
 			.join("\n")
 			.trim();
 		const images = blocks.filter((block): block is ImageContent => block.type === "image");
-		if (!text && images.length === 0) return;
+		const audios = blocks.filter((block): block is AudioContent => block.type === "audio");
+		if (!text && images.length === 0 && audios.length === 0) return;
 		// prepend: whatever the user typed since sending stays after the restored text.
-		window.dispatchEvent(new CustomEvent("omp:fill-composer", { detail: { text, images, prepend: true, tabId } }));
+		window.dispatchEvent(
+			new CustomEvent("omp:fill-composer", {
+				detail: {
+					text,
+					images,
+					...(audios.length > 0 ? { audios } : {}),
+					prepend: true,
+					tabId,
+				},
+			}),
+		);
 	});
 	useToastStore.getState().push({
 		variant: "error",
@@ -376,8 +389,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 								advisorWait: null,
 								retryInfo: null,
 							});
-							// A new run makes the last guess at the next message moot.
+							// A new run makes the last guess at the next message moot, and retires settled aside cards.
 							retireComposerPrediction(tabId);
+							useBtwStore.getState().clearSettledAsides();
 							// A turn makes it a tab the user is working in: sidebar opens
 							// stop switching it in place (gui#29). Main's running status can
 							// miss a turn whose start and end arrive in one batch.
@@ -986,12 +1000,24 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			void maybeNotify("ask", sessionName, body, sessionRuntime(tabId)?.command ?? activeTabCommand);
 		});
 
-		// Side-question frames carry no tab id: the preload forwards them only for
-		// the active tab, so the focused runtime's store is the target.
+		// Side-question & aside frames route per-tab when `onTabBtwFrame` is available
+		// so split panes and background tabs never drop streaming aside cards or restores.
+		// Target the tab's own runtime store directly (never falling back to the focused
+		// tab's runtime if a background tab hasn't mounted its runtime yet).
+		const handleBtw = (frame: RpcBtwFrame, tabId: string) => {
+			if (closedTabFrame(tabId)) return;
+			if (tabId) {
+				sessionRuntimeStore<BtwStore>(tabId, "btw")?.getState().applyFrame(frame);
+				return;
+			}
+			useBtwStore.getState().applyFrame(frame);
+		};
 		const unsubBtw =
-			typeof window.omp.events.onBtwFrame === "function"
-				? window.omp.events.onBtwFrame(frame => useBtwStore.getState().applyFrame(frame))
-				: () => {};
+			typeof window.omp.events.onTabBtwFrame === "function"
+				? window.omp.events.onTabBtwFrame(handleBtw)
+				: typeof window.omp.events.onBtwFrame === "function"
+					? window.omp.events.onBtwFrame(frame => handleBtw(frame, focusedTabId()))
+					: () => {};
 
 		return () => {
 			disposed = true;

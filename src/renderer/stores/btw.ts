@@ -13,6 +13,7 @@ import {
 	type BtwHistoryTurn,
 	getBtwLatestTurn,
 	type ImageContent,
+	type RpcBtwAsideState,
 	type RpcBtwFrame,
 } from "../../shared/rpc-types";
 import { describeError } from "../lib/errors";
@@ -27,6 +28,10 @@ export interface BtwStore {
 	branchableId: string | null;
 	/** Turn keys (`${recordId}:${latestCreatedAt}`) already steered into the main conversation. */
 	steeredKeys: ReadonlySet<string>;
+	/** Active/recent mid-turn aside cards (`steeringTarget: aside`). */
+	asides: RpcBtwAsideState[];
+	/** Unjudged aside messages returned to the composer when main stopped/errored. */
+	pendingRestores: ReadonlyArray<{ text: string; images?: ImageContent[] }>;
 	/** A `btw` request is starting (the answer streams after it resolves). */
 	pending: boolean;
 	loading: boolean;
@@ -40,6 +45,9 @@ export interface BtwStore {
 	inject: (recordId: string) => Promise<{ sent: boolean; reason?: string }>;
 	/** Send the full completed `/btw` conversation of `recordId` as a steer prompt into the main session. */
 	steer: (recordId: string) => Promise<{ sent: boolean; reason?: string }>;
+	dismissAside: (asideId: string) => void;
+	clearSettledAsides: () => void;
+	consumePendingRestores: () => ReadonlyArray<{ text: string; images?: ImageContent[] }>;
 	applyFrame: (frame: RpcBtwFrame) => void;
 	reset: () => void;
 }
@@ -88,6 +96,8 @@ const INITIAL = {
 	selectedId: null as string | null,
 	branchableId: null as string | null,
 	steeredKeys: new Set<string>() as ReadonlySet<string>,
+	asides: [] as RpcBtwAsideState[],
+	pendingRestores: [] as ReadonlyArray<{ text: string; images?: ImageContent[] }>,
 	pending: false,
 	loading: false,
 	error: null as string | null,
@@ -207,7 +217,49 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			}
 			return data;
 		},
+		dismissAside: asideId =>
+			set(state => ({
+				asides: state.asides.filter(item => item.id !== asideId),
+			})),
+		clearSettledAsides: () =>
+			set(state => {
+				const remaining = state.asides.filter(item => item.status === "running");
+				return remaining.length === state.asides.length ? state : { asides: remaining };
+			}),
+		consumePendingRestores: () => {
+			const current = get().pendingRestores;
+			if (current.length === 0) return current;
+			set({ pendingRestores: [] });
+			return current;
+		},
 		applyFrame: frame => {
+			if (frame.type === "btw_aside") {
+				set(state => {
+					const index = state.asides.findIndex(item => item.id === frame.aside.id);
+					if (index === -1) return { asides: [...state.asides, frame.aside] };
+					const asides = state.asides.slice();
+					asides[index] = frame.aside;
+					return { asides };
+				});
+				return;
+			}
+			if (frame.type === "btw_aside_delta") {
+				set(state => {
+					const index = state.asides.findIndex(item => item.id === frame.asideId);
+					if (index === -1) return state;
+					const existing = state.asides[index]!;
+					if (existing.status !== "running") return state;
+					const asides = state.asides.slice();
+					asides[index] = { ...existing, answer: existing.answer + frame.delta };
+					return { asides };
+				});
+				return;
+			}
+			if (frame.type === "btw_aside_restore") {
+				if (frame.messages.length === 0) return;
+				set(state => ({ pendingRestores: [...state.pendingRestores, ...frame.messages] }));
+				return;
+			}
 			if (frame.type === "btw_delta") {
 				set(state => {
 					const index = state.records.findIndex(record => record.id === frame.recordId);
@@ -227,15 +279,26 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			}
 			const record = frame.record;
 			const latest = getBtwLatestTurn(record);
-			set(state => ({
-				records: upsertRecord(state.records, record),
-				branchableId:
-					latest.status === "complete" ? record.id : state.branchableId === record.id ? null : state.branchableId,
-			}));
+			set(state => {
+				const isAsideRecord = frame.branchable === false || state.asides.some(item => item.recordId === record.id);
+				const branchableId = isAsideRecord
+					? state.branchableId === record.id
+						? null
+						: state.branchableId
+					: latest.status === "complete"
+						? record.id
+						: latest.status === "running" || state.branchableId === record.id
+							? null
+							: state.branchableId;
+				return {
+					records: upsertRecord(state.records, record),
+					branchableId,
+				};
+			});
 		},
 		reset: () => {
 			refreshVersion += 1;
-			set({ ...INITIAL, steeredKeys: new Set() });
+			set({ ...INITIAL, steeredKeys: new Set(), asides: [], pendingRestores: [] });
 		},
 	}));
 }

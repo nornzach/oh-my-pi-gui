@@ -29,6 +29,7 @@ interface BrandMarkSpec {
 }
 
 const BRAND_MARK_RULES: ReadonlyArray<{ match: readonly string[]; mark: BrandMarkSpec }> = [
+	{ match: ["stencil"], mark: { monogram: "ST", accent: "#0ea5e9" } },
 	{ match: ["anthropic", "claude"], mark: { monogram: "A", accent: "#d97706" } },
 	{ match: ["openai", "codex"], mark: { monogram: "O", accent: "#10b981" } },
 	{ match: ["google", "gemini", "vertex"], mark: { monogram: "G", accent: "#3b82f6" } },

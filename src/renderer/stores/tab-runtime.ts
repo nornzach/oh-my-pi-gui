@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from "react";
-import type { ImageContent, RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
+import type { AudioContent, ImageContent, RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
 import { dropUnreferencedPastes, expandPasteMarkers } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
-import { type ComposerStore, createComposerStore } from "./composer";
+import { audioContentToComposerAudio, type ComposerStore, createComposerStore } from "./composer";
 import { createExtensionUiStore } from "./extension-ui";
 import { createMessagesStore } from "./messages";
 import { createModelStore } from "./model";
@@ -187,6 +187,7 @@ export function useTabRuntime(tabId: string | null): SessionRuntime | null {
 export interface PendingComposerFill {
 	text: string;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 	/** Apply only when the replaced runtime still belonged to this pre-branch session. */
 	fromSessionId?: string | null;
 }
@@ -230,6 +231,11 @@ export function replaceTabRuntime(tabId: string): SessionRuntime {
 							content,
 							preview: `data:${content.mimeType};base64,${content.data}`,
 						})),
+					}
+				: {}),
+			...(pendingFill.audios && pendingFill.audios.length > 0
+				? {
+						audios: pendingFill.audios.map((content, index) => audioContentToComposerAudio(content, index)),
 					}
 				: {}),
 		});

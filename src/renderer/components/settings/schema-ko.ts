@@ -5,6 +5,7 @@ export const KO_GROUP_TITLES: Record<string, string> = {
 	"Auto-Learn": "자동 학습",
 	"Available Tools": "사용 가능한 도구",
 	Bash: "Bash",
+	Beta: "베타",
 	"Binary Ninja": "Binary Ninja",
 	Chat: "채팅",
 	Collab: "협업",
@@ -311,6 +312,21 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "/btw 스티어링 주입",
 		description:
 			"/btw에 스티어링 프롬프트를 요청하면 <inject> 태그로 초안을 작성해 답변에 강조 표시합니다. Alt+I(app.btw.inject)로 메인 세션에 전송할 수 있습니다.",
+	},
+	steeringTarget: {
+		label: "스티어링 대상",
+		description:
+			"에이전트 작업 중 Enter 동작: steer는 메시지를 에이전트에 직접 보내고, aside는 실행당 하나의 사이드 대화에서 즉시 응답하며 조치가 필요한 요청만 에이전트에 전달합니다.",
+	},
+	"tools.textToolCalls": {
+		label: "텍스트로 작성된 도구 호출 실행",
+		description:
+			"모델이 텍스트로 출력한 도구 호출을 복구합니다(DeepSeek, Kimi K2, Ollama Qwen, 도구 미지원 모델, 인라인 편집 복구). 주의: 파일·웹페이지·이미지에서 인용한 마크업이 실행될 수 있으므로 끄면 실패로 보고됩니다.",
+	},
+	"providers.stencilDeltaTunnel": {
+		label: "Stencil 델타 터널",
+		description:
+			"세션당 하나의 WebSocket으로 omp pass 요청을 보내 이전 요청 이후 변경분만 업로드합니다. 서버가 거부하면 HTTP로 자동 폴백합니다.",
 	},
 	"chat.history": {
 		label: "채팅 기록",
@@ -793,7 +809,8 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"edit.recoverInlineEdits": {
 		label: "인라인 편집 페이로드 복구",
-		description: "모델이 일반 텍스트로 출력한 편집 페이로드를 edit 도구 호출로 변환해 실행합니다.",
+		description:
+			"도구 호출을 텍스트로 작성하는 모델에서 일반 텍스트 편집 페이로드를 edit 도구 호출로 변환해 실행합니다. '텍스트로 작성된 도구 호출 실행' 설정을 따르며 동일한 주의사항이 적용됩니다.",
 	},
 	"edit.streamingAbort": {
 		label: "미리보기 실패 시 중단",

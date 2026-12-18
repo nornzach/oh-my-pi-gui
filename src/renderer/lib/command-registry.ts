@@ -118,6 +118,7 @@ export interface CommandRegistryContext {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	steeringTarget?: "steer" | "aside";
 	planModeEnabled: boolean;
 	preciseModeEnabled?: boolean;
 	prewalkArmed: boolean;
@@ -352,9 +353,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		toast({ variant: "success", message: t(enabled ? "advisor.enabled" : "advisor.disabled") });
 	};
 
-	/** Launch an omp CLI surface (`omp git`, `omp cleanse`) in a revealed terminal of this tab. */
-	const runCliInTerminal = async (subcommand: RpcTerminalCliSubcommand): Promise<void> => {
-		const res = await boundRpc.command({ type: "terminal_run_cli", subcommand });
+	/** Launch an omp CLI surface (`omp git`, `omp cleanse`, `omp wrapped`) in a revealed terminal of this tab. */
+	const runCliInTerminal = async (subcommand: RpcTerminalCliSubcommand, args?: string[]): Promise<void> => {
+		const res = await boundRpc.command({
+			type: "terminal_run_cli",
+			subcommand,
+			...(args?.length ? { args } : {}),
+		});
 		if (!res.success) throw new Error(res.error);
 	};
 
@@ -1000,6 +1005,25 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		},
 	});
 	add({
+		name: "aside",
+		label: t("cmd.aside"),
+		description: t("cmd.aside.desc"),
+		category: "context",
+		aliases: ["steering-target"],
+		affordance: {
+			kind: "toggle",
+			get: () => ctx.steeringTarget === "aside",
+			set: e => {
+				const next = e ? "aside" : "steer";
+				return runSessionCommand(boundRpc.setSetting("steeringTarget", next, "runtime"), t("cmd.aside"), data =>
+					useSettingsStore
+						.getState()
+						.update({ steeringTarget: (data as { value?: "steer" | "aside" } | undefined)?.value ?? next }),
+				);
+			},
+		},
+	});
+	add({
 		name: "fresh",
 		label: t("cmd.fresh"),
 		description: t("cmd.fresh.desc"),
@@ -1115,6 +1139,19 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		description: t("cmd.cleanse.desc"),
 		category: "tools",
 		affordance: { kind: "action", run: () => runCliInTerminal("cleanse") },
+	});
+	add({
+		name: "wrapped",
+		label: t("cmd.wrapped"),
+		description: t("cmd.wrapped.desc"),
+		category: "tools",
+		affordance: {
+			kind: "action",
+			run: args => {
+				const trimmed = args?.trim();
+				return runCliInTerminal("wrapped", trimmed ? trimmed.split(/\s+/) : undefined);
+			},
+		},
 	});
 
 	// ═══════════════════════════════════════════════════════════════════
@@ -2198,6 +2235,7 @@ export function buildCurrentCommandMenu(availableCommands: AvailableCommand[]): 
 		steeringMode: settings.steeringMode,
 		followUpMode: settings.followUpMode,
 		interruptMode: settings.interruptMode,
+		steeringTarget: settings.steeringTarget,
 		planModeEnabled: session.planModeEnabled,
 		preciseModeEnabled: session.preciseModeEnabled,
 		prewalkArmed: session.prewalkArmed,

@@ -60,6 +60,7 @@ import {
 	MessageSquare,
 	MessageSquarePlus,
 	MessageSquareWarning,
+	MessagesSquare,
 	Minimize2,
 	Monitor,
 	Network,
@@ -173,6 +174,7 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
 	shake: Vibrate,
 	"auto-compact": Shrink,
 	"auto-retry": RotateCw,
+	aside: MessagesSquare,
 	"extended-context": Maximize2,
 	// tools
 	tools: Wrench,
@@ -219,6 +221,7 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
 	theme: Palette,
 	settings: Settings,
 	stats: ChartColumn,
+	wrapped: Sparkles,
 	trace: Activity,
 	feedback: MessageSquareWarning,
 	jobs: ListOrdered,

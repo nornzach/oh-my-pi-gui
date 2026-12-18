@@ -244,7 +244,52 @@ describe("createBtwStore", () => {
 
 		store.getState().select("topic-1");
 		store.getState().reset();
-		expect(store.getState()).toMatchObject({ records: [], selectedId: null, error: null, pending: false });
+		expect(store.getState()).toMatchObject({
+			records: [],
+			selectedId: null,
+			error: null,
+			pending: false,
+			asides: [],
+			pendingRestores: [],
+		});
+	});
+
+	it("tracks streaming aside cards, deltas, settle clearing, and restore frames", () => {
+		const store = createBtwStore(transport(cmd => ok(cmd.type)));
+		store.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "a-1", question: "Check logs", answer: "", status: "running" },
+		});
+		store.getState().applyFrame({ type: "btw_aside_delta", asideId: "a-1", delta: "Looking" });
+		store.getState().applyFrame({ type: "btw_aside_delta", asideId: "a-1", delta: " now" });
+		expect(store.getState().asides[0]?.answer).toBe("Looking now");
+
+		store.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "a-1", question: "Check logs", answer: "Looking now", status: "complete", delivery: "sent" },
+		});
+		store.getState().applyFrame({
+			type: "btw_aside_restore",
+			messages: [{ text: "Retry me" }],
+		});
+		expect(store.getState().consumePendingRestores()).toEqual([{ text: "Retry me" }]);
+		expect(store.getState().pendingRestores).toEqual([]);
+
+		store.getState().clearSettledAsides();
+		expect(store.getState().asides).toEqual([]);
+	});
+
+	it("does not pollute branchableId when an aside btw_record completes", () => {
+		const store = createBtwStore(transport(cmd => ok(cmd.type)));
+		store.getState().applyFrame({ type: "btw_record", record: record({ id: "explicit-1", status: "complete" }) });
+		expect(store.getState().branchableId).toBe("explicit-1");
+
+		store.getState().applyFrame({
+			type: "btw_record",
+			record: record({ id: "aside-rec-1", status: "complete" }),
+			branchable: false,
+		});
+		expect(store.getState().branchableId).toBe("explicit-1");
 	});
 });
 

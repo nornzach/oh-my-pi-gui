@@ -1,12 +1,13 @@
 import type {
 	AgentMessage,
+	AudioContent,
 	ImageContent,
 	RpcResponse,
 	RpcSessionTreeNode,
 	RpcSessionTreeResult,
 } from "../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession, resetRetryPending } from "../hooks/use-rpc-events";
-import type { ComposerStore } from "../stores/composer";
+import { audioContentToComposerAudio, type ComposerStore } from "../stores/composer";
 import { useInputHistoryStore } from "../stores/input-history";
 import { useMessagesStore } from "../stores/messages";
 import { type SessionStore, useSessionStore } from "../stores/session";
@@ -81,12 +82,27 @@ export async function retryLastTurn(onEmpty: () => void): Promise<void> {
 	const { messages } = useMessagesStore.getState();
 	const lastUser = [...messages].reverse().find(message => message.role === "user");
 	const text = lastUser ? messageText(lastUser) : "";
-	if (!text) {
+	const blocks = Array.isArray(lastUser?.content) ? lastUser.content : [];
+	const images = blocks.filter((block): block is ImageContent => block.type === "image");
+	const audios = blocks.filter((block): block is AudioContent => block.type === "audio");
+	if (!text && images.length === 0 && audios.length === 0) {
 		onEmpty();
 		return;
 	}
 	const streaming = useSessionStore.getState().isStreaming;
-	const response = streaming ? await window.omp.rpc.abortAndPrompt(text) : await window.omp.rpc.prompt(text);
+	const hasImages = images.length > 0;
+	const hasAudios = audios.length > 0;
+	const response = streaming
+		? hasAudios
+			? await window.omp.rpc.abortAndPrompt(text, hasImages ? images : undefined, audios)
+			: hasImages
+				? await window.omp.rpc.abortAndPrompt(text, images)
+				: await window.omp.rpc.abortAndPrompt(text)
+		: hasAudios
+			? await window.omp.rpc.prompt(text, hasImages ? images : undefined, undefined, audios)
+			: hasImages
+				? await window.omp.rpc.prompt(text, images)
+				: await window.omp.rpc.prompt(text);
 	if (!response.success) throw new Error(response.error);
 }
 
@@ -117,14 +133,17 @@ function fillComposerAfterBranch(
 	text: string,
 	originSessionId: string | null,
 	images?: ImageContent[],
+	audios?: AudioContent[],
 ): void {
 	const hasImages = Boolean(images && images.length > 0);
+	const hasAudios = Boolean(audios && audios.length > 0);
 	if (tabId) {
 		const liveSessionId = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null;
 		if (originSessionId && liveSessionId === originSessionId) {
 			preserveComposerDraftAcrossSessionChange(tabId, {
 				text,
 				...(hasImages ? { images } : {}),
+				...(hasAudios ? { audios } : {}),
 				fromSessionId: originSessionId,
 			});
 		}
@@ -139,12 +158,26 @@ function fillComposerAfterBranch(
 					})),
 				);
 			}
+			if (hasAudios && audios) {
+				composer.getState().setAudios(audios.map((content, index) => audioContentToComposerAudio(content, index)));
+			}
 		}
 	}
-	const detail: { text: string; images?: ImageContent[]; replaceImages?: boolean; tabId?: string | null } = { text };
+	const detail: {
+		text: string;
+		images?: ImageContent[];
+		replaceImages?: boolean;
+		audios?: AudioContent[];
+		replaceAudios?: boolean;
+		tabId?: string | null;
+	} = { text };
 	if (hasImages) {
 		detail.images = images;
 		detail.replaceImages = true;
+	}
+	if (hasAudios) {
+		detail.audios = audios;
+		detail.replaceAudios = true;
 	}
 	if (tabId !== undefined) detail.tabId = tabId;
 	window.dispatchEvent(new CustomEvent("omp:fill-composer", { detail }));
@@ -281,8 +314,9 @@ export async function resendEditedMessage(
 	images: ImageContent[] = [],
 	rpc: Pick<TabRpc, "getSessionTree" | "branch" | "prompt"> = window.omp.rpc,
 	tabId = useTabsStore.getState().activeTabId,
+	audios: AudioContent[] = [],
 ): Promise<"sent" | "cancelled"> {
-	if (editedText.trim().length === 0 && images.length === 0) {
+	if (editedText.trim().length === 0 && images.length === 0 && audios.length === 0) {
 		throw new Error("Edited message cannot be empty");
 	}
 	if (useSessionStore.getState().switchPending !== null) {
@@ -317,9 +351,12 @@ export async function resendEditedMessage(
 				type: "prompt",
 				message: editedText,
 				...(images.length > 0 ? { images } : {}),
+				...(audios.length > 0 ? { audios } : {}),
 			});
 		}
-		return rpc.prompt(editedText, images.length > 0 ? images : undefined);
+		return audios.length > 0
+			? rpc.prompt(editedText, images.length > 0 ? images : undefined, undefined, audios)
+			: rpc.prompt(editedText, images.length > 0 ? images : undefined);
 	};
 
 	try {
@@ -330,7 +367,7 @@ export async function resendEditedMessage(
 	} catch (cause) {
 		// The session already branched; preserve the user's edited prompt in the
 		// composer so they can retry without retyping.
-		fillComposerAfterBranch(tabId, editedText, originSessionId, images);
+		fillComposerAfterBranch(tabId, editedText, originSessionId, images, audios);
 		await (tabId ? hydrateTabSession(tabId) : hydrateSession()).catch(() => {});
 		throw cause;
 	}
@@ -343,6 +380,7 @@ export async function resendEditedMessage(
 interface DequeuedMessage {
 	text: string;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 	mode: "steer" | "followUp";
 }
 
@@ -369,15 +407,24 @@ export async function restoreQueuedMessages(onEmpty: () => void): Promise<void> 
 	// re-queue below fails; InputArea owns the "omp:fill-composer" listener.
 	window.dispatchEvent(
 		new CustomEvent("omp:fill-composer", {
-			detail: { text: restored.text, images: restored.images, prepend: true },
+			detail: {
+				text: restored.text,
+				images: restored.images,
+				...(restored.audios?.length ? { audios: restored.audios } : {}),
+				prepend: true,
+			},
 		}),
 	);
 	// Re-queue sequentially through each message's original delivery lane.
 	for (const queued of messages.slice(0, -1)) {
 		const requeue =
 			queued.mode === "steer"
-				? await window.omp.rpc.steer(queued.text, queued.images)
-				: await window.omp.rpc.followUp(queued.text, queued.images);
+				? queued.audios?.length
+					? await window.omp.rpc.steer(queued.text, queued.images, queued.audios)
+					: await window.omp.rpc.steer(queued.text, queued.images)
+				: queued.audios?.length
+					? await window.omp.rpc.followUp(queued.text, queued.images, queued.audios)
+					: await window.omp.rpc.followUp(queued.text, queued.images);
 		if (!requeue.success) throw new Error(requeue.error);
 	}
 }

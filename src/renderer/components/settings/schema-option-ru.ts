@@ -1,6 +1,8 @@
 // Russian labels/descriptions for backend enum values.
 export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Detailed: "Подробно",
+	steer: "Направить агенту (Steer)",
+	aside: "Боковой ответ (Aside)",
 	Concise: "Кратко",
 	Ladder: "Поэтапно",
 	"Active Model Only": "Только текущая модель",

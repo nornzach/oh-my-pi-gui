@@ -184,11 +184,13 @@ function ProviderReportCard({
 	providerName,
 	t,
 	now,
+	onOpenResets,
 }: {
 	report: UsageReport;
 	providerName: string;
 	t: (k: string, p?: Record<string, string | number>) => string;
 	now: number;
+	onOpenResets?: () => void;
 }) {
 	const plan = report.metadata?.subscriptionPlan;
 	const subscriptionPlan = typeof plan === "string" ? plan.trim() : "";
@@ -201,12 +203,20 @@ function ProviderReportCard({
 					{report.account && <span className="text-omp-sm text-[var(--omp-muted)]">{report.account}</span>}
 				</div>
 				{report.resetCreditsAvailable !== undefined && report.resetCreditsAvailable > 0 && (
-					<Badge variant="info">
-						{t("usage.resetsAvailable", {
-							count: report.resetCreditsAvailable,
-							plural: report.resetCreditsAvailable === 1 ? "" : "s",
-						})}
-					</Badge>
+					<button
+						type="button"
+						onClick={onOpenResets}
+						disabled={!onOpenResets}
+						title={t("usage.redeemReset")}
+						className="omp-pressable rounded-full disabled:cursor-default"
+					>
+						<Badge variant="info">
+							{t("usage.resetsAvailable", {
+								count: report.resetCreditsAvailable,
+								plural: report.resetCreditsAvailable === 1 ? "" : "s",
+							})}
+						</Badge>
+					</button>
 				)}
 			</div>
 			{report.notes && report.notes.length > 0 && (
@@ -322,6 +332,9 @@ export function UsageWindow() {
 	const now = useNowTick(open);
 	const catalogProviders = useModelStore(s => s.providers);
 	const refreshProviders = useModelStore(s => s.refreshProviders);
+	const modelPricingStatus = useModelStore(s => s.model?.pricingStatus);
+	const resetsSectionRef = useRef<HTMLDivElement | null>(null);
+	const resetsSeqRef = useRef(0);
 	// Reports name providers by id ("openai-codex"); the rest of the app shows names.
 	const providerName = (id: string) => catalogProviders.find(provider => provider.id === id)?.name ?? id;
 
@@ -361,18 +374,22 @@ export function UsageWindow() {
 	/** Banked usage resets across provider accounts (TUI /usage reset selector). */
 	const loadResets = useCallback(async () => {
 		if (!sidecarReady) return;
+		const seq = ++resetsSeqRef.current;
 		setResetsLoading(true);
 		try {
 			const res = await tabRpc.command({ type: "list_reset_credits" });
+			if (resetsSeqRef.current !== seq) return;
 			if (res.success) {
 				setResets((res.data as { accounts?: RpcResetCreditAccount[] } | undefined)?.accounts ?? []);
 			} else {
 				toast({ variant: "error", title: t("usage.redeemReset"), message: res.error });
 			}
 		} catch (cause) {
-			toast({ variant: "error", title: t("usage.redeemReset"), message: String(cause) });
+			if (resetsSeqRef.current === seq) {
+				toast({ variant: "error", title: t("usage.redeemReset"), message: String(cause) });
+			}
 		} finally {
-			setResetsLoading(false);
+			if (resetsSeqRef.current === seq) setResetsLoading(false);
 		}
 	}, [sidecarReady, tabRpc, t]);
 
@@ -419,9 +436,15 @@ export function UsageWindow() {
 		const owner = `${tabId}/${sessionId}`;
 		if (shownOwnerRef.current === owner) return;
 		shownOwnerRef.current = owner;
+		resetsSeqRef.current += 1;
 		setReports(null);
 		setSession(null);
 		setError(null);
+		setResets(null);
+		setResetsOpen(false);
+		setResetsLoading(false);
+		setRedeemingKey(null);
+		setPendingRedeem(null);
 	}, [tabId, sessionId]);
 
 	// Opening the window and moving to another tab behind it are the two moments
@@ -488,7 +511,10 @@ export function UsageWindow() {
 				{
 					icon: Coins,
 					label: t("usage.cost"),
-					value: formatCost(session.cost, session.cost === 0 || session.cost >= 1 ? 2 : 4),
+					value:
+						modelPricingStatus === "included"
+							? t("modelCompare.included")
+							: formatCost(session.cost, session.cost === 0 || session.cost >= 1 ? 2 : 4),
 				},
 			]
 		: [];
@@ -515,7 +541,7 @@ export function UsageWindow() {
 									onClick={() => {
 										const next = !resetsOpen;
 										setResetsOpen(next);
-										if (next && resets === null) void loadResets();
+										if (next && resets === null && !resetsLoading) void loadResets();
 									}}
 									disabled={!sidecarReady}
 								>
@@ -537,7 +563,10 @@ export function UsageWindow() {
 					</div>
 
 					{resetsOpen && resetsAvailable && (
-						<div className="rounded-lg border border-[var(--omp-border-muted)] px-3 py-1.5">
+						<div
+							ref={resetsSectionRef}
+							className="rounded-lg border border-[var(--omp-border-muted)] px-3 py-1.5"
+						>
 							{resetsLoading && resets === null ? (
 								<div className="flex items-center justify-center py-3">
 									<Spinner />
@@ -592,6 +621,28 @@ export function UsageWindow() {
 									providerName={providerName(report.provider)}
 									t={t}
 									now={now}
+									onOpenResets={
+										sidecarReady
+											? () => {
+													const wasOpen = resetsOpen;
+													setResetsOpen(true);
+													if (resets === null && !resetsLoading) void loadResets();
+													if (wasOpen) {
+														resetsSectionRef.current?.scrollIntoView?.({
+															behavior: "smooth",
+															block: "nearest",
+														});
+													} else {
+														requestAnimationFrame(() =>
+															resetsSectionRef.current?.scrollIntoView?.({
+																behavior: "smooth",
+																block: "nearest",
+															}),
+														);
+													}
+												}
+											: undefined
+									}
 								/>
 							))}
 						</div>

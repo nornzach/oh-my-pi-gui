@@ -185,6 +185,7 @@ export function TitleBar() {
 	const displayName = sessionName || (current ? sessionDisplayTitle(current, "") : "") || t("sidebar.newSession");
 	const visibleStats = stats?.sessionId === sessionId ? stats : null;
 	const modelCost = useModelStore(state => state.model?.cost);
+	const modelPricingStatus = useModelStore(state => state.model?.pricingStatus);
 	const cacheHit = sessionCacheHitPercent(visibleStats);
 	const usedTokens = visibleStats ? (visibleStats.history?.totalTokens ?? visibleStats.tokens.total) : 0;
 	void toolsTimingKey;
@@ -199,15 +200,22 @@ export function TitleBar() {
 	});
 
 	const usedCost = visibleStats ? (visibleStats.history?.cost ?? visibleStats.cost) : 0;
+	const isIncludedPlan = modelPricingStatus === "included";
 	const advisorCost = advisorStatus?.cost ?? 0;
 	const metricParts = [
 		usedTokens > 0 ? t("titlebar.metric.tokensShort", { count: formatTokens(usedTokens) }) : null,
-		usedCost > 0 ? formatCost(usedCost, usedCost < 1 ? 3 : 2) : null,
+		isIncludedPlan
+			? usedTokens > 0 || usedCost > 0
+				? t("modelCompare.included")
+				: null
+			: usedCost > 0
+				? formatCost(usedCost, usedCost < 1 ? 3 : 2)
+				: null,
 		executionDuration > 0 ? formatDuration(executionDuration) : null,
 	].filter((part): part is string => part !== null);
 	const metricsTitle = [
 		`${t(visibleStats?.history ? "titlebar.metric.historyTokens" : "titlebar.metric.tokens")}: ${visibleStats ? formatTokens(usedTokens) : "—"}`,
-		`${t(visibleStats?.history ? "titlebar.metric.historyCost" : "titlebar.metric.cost")}: ${visibleStats ? formatCost(usedCost, 4) : "—"}`,
+		`${t(visibleStats?.history ? "titlebar.metric.historyCost" : "titlebar.metric.cost")}: ${isIncludedPlan ? t("modelCompare.included") : visibleStats ? formatCost(usedCost, 4) : "—"}`,
 		advisorCost > 0 ? `${t("advisor.badge.cost")}: ${formatCost(advisorCost, 4)}` : null,
 		`${t("titlebar.metric.cacheHit")}: ${formatPercent(cacheHit, 0)}`,
 		`${t("titlebar.metric.duration")}: ${formatDuration(executionDuration)}`,
@@ -558,6 +566,7 @@ export function TitleBar() {
 					anchor={meterAnchor}
 					anchorRef={meterButtonRef}
 					cost={modelCost}
+					pricingStatus={modelPricingStatus}
 					isStreaming={isStreaming}
 					messages={messages}
 					onClose={() => setMeterAnchor(null)}

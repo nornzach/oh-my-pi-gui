@@ -20,7 +20,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * read defensively below and degrade to "—" when unavailable.
  */
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, ScatterChart, Search, Table2 } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, ScatterChart, Search, Table2, Volume2 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
@@ -69,6 +69,8 @@ export interface Row {
 	contextWindow: number | null;
 	costIn: number | null;
 	costOut: number | null;
+	pricingStatus: ModelInfo["pricingStatus"];
+	supportsAudio: boolean;
 	intelligence: number | null;
 	tps: number | null;
 	roles: ModelRoleEntry[];
@@ -133,6 +135,8 @@ export function buildModelRows(input: {
 			contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : null,
 			costIn: typeof model.cost?.input === "number" ? model.cost.input : null,
 			costOut: typeof model.cost?.output === "number" ? model.cost.output : null,
+			pricingStatus: model.pricingStatus,
+			supportsAudio: Boolean(model.input?.includes("audio")),
 			intelligence: typeof model.int === "number" && Number.isFinite(model.int) ? model.int : null,
 			tps: typeof model.tps === "number" && Number.isFinite(model.tps) ? model.tps : null,
 			roles: input.roles?.filter(role => role.model === key) ?? [],
@@ -160,7 +164,18 @@ const COMPARATORS: Record<SortKey, (a: Row, b: Row, dir: 1 | -1) => number> = {
 	provider: (a, b, dir) => a.provider.localeCompare(b.provider) * dir || a.id.localeCompare(b.id),
 	model: (a, b, dir) => a.id.localeCompare(b.id) * dir || a.provider.localeCompare(b.provider),
 	context: (a, b, dir) => cmpNumber(a.contextWindow, b.contextWindow, dir),
-	cost: (a, b, dir) => cmpNumber(a.costIn, b.costIn, dir) || cmpNumber(a.costOut, b.costOut, dir),
+	cost: (a, b, dir) => {
+		const effInA = a.pricingStatus === "included" ? 0 : a.costIn;
+		const effInB = b.pricingStatus === "included" ? 0 : b.costIn;
+		const effOutA = a.pricingStatus === "included" ? 0 : a.costOut;
+		const effOutB = b.pricingStatus === "included" ? 0 : b.costOut;
+		return (
+			cmpNumber(effInA, effInB, dir) ||
+			cmpNumber(effOutA, effOutB, dir) ||
+			cmpNumber(a.costIn, b.costIn, dir) ||
+			cmpNumber(a.costOut, b.costOut, dir)
+		);
+	},
 	quota: (a, b, dir) => cmpNumber(a.quota?.fraction ?? null, b.quota?.fraction ?? null, dir),
 	roles: (a, b, dir) => cmpNumber(a.roles.length, b.roles.length, dir),
 };
@@ -458,6 +473,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 				name: row.name,
 				costIn: row.costIn,
 				costOut: row.costOut,
+				pricingStatus: row.pricingStatus,
 				intelligence: row.intelligence,
 				tps: row.tps,
 				hasRole: row.roles.length > 0,
@@ -601,6 +617,16 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 														{t("modelCompare.current")}
 													</Badge>
 												)}
+												{row.supportsAudio && (
+													<span
+														role="img"
+														aria-label={t("modelPicker.badge.audioHint")}
+														className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+														title={t("modelPicker.badge.audioHint")}
+													>
+														<Volume2 aria-hidden="true" size={11} />
+													</span>
+												)}
 											</div>
 											{row.name && <span className="truncate text-omp-xs text-(--omp-dim)">{row.name}</span>}
 										</div>
@@ -613,9 +639,25 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 										)}
 									</td>
 									<td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
-										{row.costIn !== null && row.costOut !== null ? (
-											row.costIn === 0 && row.costOut === 0 ? (
+										{row.pricingStatus === "included" ? (
+											<span className="inline-flex items-baseline justify-end gap-1.5">
+												{row.costIn !== null &&
+													row.costOut !== null &&
+													(row.costIn > 0 || row.costOut > 0) && (
+														<span className="line-through text-(--omp-dim)">
+															{formatCost(row.costIn)} / {formatCost(row.costOut)}
+														</span>
+													)}
+												<span className="text-(--omp-success)">({t("modelCompare.included")})</span>
+											</span>
+										) : row.costIn !== null && row.costOut !== null ? (
+											row.costIn === 0 &&
+											row.costOut === 0 &&
+											row.pricingStatus !== "unknown" &&
+											row.pricingStatus !== "variable" ? (
 												<span className="text-(--omp-success)">{t("modelCompare.free")}</span>
+											) : row.costIn === 0 && row.costOut === 0 ? (
+												<span className="text-(--omp-dim)">—</span>
 											) : (
 												<span className="text-(--omp-text)">
 													{formatCost(row.costIn)}

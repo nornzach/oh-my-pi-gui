@@ -1,6 +1,8 @@
 /** Simplified Chinese text for backend-provided settings enum labels and descriptions. */
 export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Detailed: "详细",
+	steer: "直接引导（Steer）",
+	aside: "侧边答复（Aside）",
 	Concise: "精简",
 	Ladder: "逐级等待",
 	"Active Model Only": "仅用当前模型",

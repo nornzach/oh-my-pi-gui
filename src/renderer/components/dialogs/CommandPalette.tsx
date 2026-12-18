@@ -159,6 +159,7 @@ export function CommandPalette() {
 	const steeringMode = useSettingsStore(s => s.steeringMode);
 	const followUpMode = useSettingsStore(s => s.followUpMode);
 	const interruptMode = useSettingsStore(s => s.interruptMode);
+	const steeringTarget = useSettingsStore(s => s.steeringTarget);
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
 	const preciseModeEnabled = useSessionStore(s => s.preciseModeEnabled);
 	const prewalkArmed = useSessionStore(s => s.prewalkArmed);
@@ -290,6 +291,7 @@ export function CommandPalette() {
 				steeringMode,
 				followUpMode,
 				interruptMode,
+				steeringTarget,
 				planModeEnabled,
 				preciseModeEnabled,
 				prewalkArmed,
@@ -356,6 +358,7 @@ export function CommandPalette() {
 			steeringMode,
 			followUpMode,
 			interruptMode,
+			steeringTarget,
 			planModeEnabled,
 			preciseModeEnabled,
 			prewalkArmed,

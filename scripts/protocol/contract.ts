@@ -1,4 +1,10 @@
 /** Compile-time, directional wire contracts; never imported by the application. */
+
+import type {
+	RpcModelPickerResult as CoreRpcModelPickerResult,
+	RpcModelPickerRole as CoreRpcModelPickerRole,
+	RpcModelPickerRow as CoreRpcModelPickerRow,
+} from "../../../coding-agent/src/modes/rpc/rpc-model-picker";
 import type * as Core from "../../../coding-agent/src/modes/rpc/rpc-types";
 import type { SessionStats } from "../../../coding-agent/src/session/agent-session";
 import type { AgentSessionEvent as CoreAgentSessionEvent } from "../../../coding-agent/src/session/agent-session-events";
@@ -124,3 +130,12 @@ export type RpcSessionOAuthAccountsResult = Accepts<
 	Gui.RpcSessionOAuthAccountsResult,
 	Wire<Core.RpcSessionOAuthAccountsResult>
 >;
+export type RpcBtwRecordFrame = Accepts<Gui.RpcBtwRecordFrame, Wire<Core.RpcBtwRecordFrame>>;
+export type RpcBtwAsideState = Accepts<Gui.RpcBtwAsideState, Wire<Core.RpcBtwAsideState>>;
+export type RpcBtwAsideFrame = Accepts<Gui.RpcBtwAsideFrame, Wire<Core.RpcBtwAsideFrame>>;
+export type RpcBtwAsideDeltaFrame = Accepts<Gui.RpcBtwAsideDeltaFrame, Wire<Core.RpcBtwAsideDeltaFrame>>;
+export type RpcBtwAsideRestoreFrame = Accepts<Gui.RpcBtwAsideRestoreFrame, Wire<Core.RpcBtwAsideRestoreFrame>>;
+export type RpcUsageReport = Accepts<Gui.UsageReport, Wire<Core.RpcUsageReport>>;
+export type RpcModelPickerRole = Accepts<Gui.RpcModelPickerRole, Wire<CoreRpcModelPickerRole>>;
+export type RpcModelPickerRow = Accepts<Gui.RpcModelPickerRow, Wire<CoreRpcModelPickerRow>>;
+export type RpcModelPickerResult = Accepts<Gui.RpcModelPickerResult, Wire<CoreRpcModelPickerResult>>;

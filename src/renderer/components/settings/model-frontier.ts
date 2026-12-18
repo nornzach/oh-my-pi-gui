@@ -13,6 +13,7 @@ export interface FrontierRowInput {
 	name: string | null;
 	costIn: number | null;
 	costOut: number | null;
+	pricingStatus?: "fixed" | "free" | "included" | "variable" | "unknown";
 	intelligence: number | null;
 	tps: number | null;
 	hasRole: boolean;
@@ -28,6 +29,7 @@ export interface FrontierPoint {
 	label: string;
 	/** Blended 3:1 price per 1M tokens ($/M). Strictly positive for log-scale plotting. */
 	blendedPrice: number;
+	pricingStatus?: "fixed" | "free" | "included" | "variable" | "unknown";
 	intelligence: number;
 	tps: number | null;
 	hasRole: boolean;
@@ -73,6 +75,7 @@ export function buildFrontierData(rows: readonly FrontierRowInput[]): FrontierMo
 			id: row.id,
 			label: row.name ?? row.id,
 			blendedPrice: price,
+			...(row.pricingStatus ? { pricingStatus: row.pricingStatus } : {}),
 			intelligence,
 			tps: row.tps,
 			hasRole: row.hasRole,

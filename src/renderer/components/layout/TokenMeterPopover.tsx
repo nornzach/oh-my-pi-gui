@@ -7,8 +7,8 @@
 import { X, Zap } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { AgentMessage, ModelCost, SessionStats } from "../../../shared/rpc-types";
-import { formatCost, formatDuration, formatPercent, formatTokens } from "../../lib/format";
+import type { AgentMessage, ModelCost, ModelInfo, SessionStats } from "../../../shared/rpc-types";
+import { cx, formatCost, formatDuration, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { onEscape } from "../../lib/keymap";
 import {
@@ -54,6 +54,7 @@ export function TokenMeterPopover({
 	anchor,
 	anchorRef,
 	cost,
+	pricingStatus,
 	onClose,
 }: {
 	stats: SessionStats | null;
@@ -64,6 +65,8 @@ export function TokenMeterPopover({
 	anchorRef?: RefObject<HTMLElement | null>;
 	/** The live model's rate card, for the peak/off-peak tariff row. */
 	cost?: ModelCost;
+	/** Catalog pricing classification (`included` for subscription plans like omp pass). */
+	pricingStatus?: ModelInfo["pricingStatus"];
 	onClose: () => void;
 }) {
 	const t = useT();
@@ -188,13 +191,37 @@ export function TokenMeterPopover({
 				<Fact label={t("tokenMeter.consumed")} value={consumed !== undefined ? formatTokens(consumed) : "—"} />
 				<Fact
 					label={t("tokenMeter.effective")}
-					value={perMillion !== null ? `${formatCost(perMillion, 2)}/1M` : "—"}
+					value={
+						perMillion !== null
+							? pricingStatus === "included"
+								? t("modelCompare.included")
+								: `${formatCost(perMillion, 2)}/1M`
+							: "—"
+					}
 				/>
 			</div>
 
 			<div className="mt-3 grid grid-cols-2 gap-x-4 border-t border-(--omp-border-muted) pt-3">
-				<Fact label={t("tokenMeter.totalCost")} value={totalCost !== null ? formatCost(totalCost, 4) : "—"} />
-				<Fact label={t("tokenMeter.lastTurnCost")} value={turn.cost !== null ? formatCost(turn.cost, 4) : "—"} />
+				<Fact
+					label={t("tokenMeter.totalCost")}
+					value={
+						totalCost !== null
+							? pricingStatus === "included"
+								? t("modelCompare.included")
+								: formatCost(totalCost, 4)
+							: "—"
+					}
+				/>
+				<Fact
+					label={t("tokenMeter.lastTurnCost")}
+					value={
+						turn.cost !== null
+							? pricingStatus === "included"
+								? t("modelCompare.included")
+								: formatCost(turn.cost, 4)
+							: "—"
+					}
+				/>
 			</div>
 			{(period || hasDatedRates) && (
 				<div className="mt-3 border-t border-(--omp-border-muted) pt-3" data-tariff>
@@ -202,6 +229,9 @@ export function TokenMeterPopover({
 						<span className="font-semibold text-(--omp-text)">
 							{t(tariffLabel)}
 							{multiplier !== 1 && <span className="ml-1 font-mono text-(--omp-accent)">×{multiplier}</span>}
+							{pricingStatus === "included" && (
+								<span className="ml-1.5 font-normal text-(--omp-success)">({t("modelCompare.included")})</span>
+							)}
 						</span>
 						{nextChange !== undefined && (
 							<span className="tabular-nums text-(--omp-dim)">
@@ -209,7 +239,12 @@ export function TokenMeterPopover({
 							</span>
 						)}
 					</div>
-					<div className="mt-1 font-mono text-omp-xs tabular-nums text-(--omp-dim)">
+					<div
+						className={cx(
+							"mt-1 font-mono text-omp-xs tabular-nums text-(--omp-dim)",
+							pricingStatus === "included" && "line-through",
+						)}
+					>
 						{formatCost(rates.input * multiplier, 2)} {t("tokenMeter.rateIn")} ·{" "}
 						{formatCost(rates.output * multiplier, 2)} {t("tokenMeter.rateOut")} /1M
 					</div>

@@ -1,6 +1,7 @@
 import type { OmpApi } from "./ipc-types";
 import type { SessionModelOverride } from "./model-restore";
 import type {
+	AudioContent,
 	DiscoverProviderModelsParams,
 	ImageContent,
 	MessagesPage,
@@ -39,6 +40,7 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 	handoff: 660_000,
 	reload_plugins: 120_000,
 	reload: 120_000,
+	btw_aside: 60_000,
 	btw_inject: 60_000,
 	btw_steer: 60_000,
 	plan_approval: 660_000,
@@ -58,6 +60,12 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 };
 
 export function timeoutForCommand(cmd: RpcCommand): number | undefined {
+	if (
+		(cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "abort_and_prompt") &&
+		cmd.audios?.length
+	) {
+		return 30_000;
+	}
 	return RPC_COMMAND_TIMEOUTS[cmd.type];
 }
 
@@ -240,14 +248,26 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 	return {
 		command: rpcCommand,
 		getState: () => rpcCommand({ type: "get_state" }),
-		prompt: (message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp") =>
-			rpcCommand({ type: "prompt", message, images, streamingBehavior }),
-		steer: (message: string, images?: ImageContent[]) => rpcCommand({ type: "steer", message, images }),
-		followUp: (message: string, images?: ImageContent[]) => rpcCommand({ type: "follow_up", message, images }),
+		prompt: (
+			message: string,
+			images?: ImageContent[],
+			streamingBehavior?: "steer" | "followUp",
+			audios?: AudioContent[],
+		) => rpcCommand({ type: "prompt", message, images, ...(audios?.length ? { audios } : {}), streamingBehavior }),
+		steer: (message: string, images?: ImageContent[], audios?: AudioContent[]) =>
+			rpcCommand({ type: "steer", message, images, ...(audios?.length ? { audios } : {}) }),
+		followUp: (message: string, images?: ImageContent[], audios?: AudioContent[]) =>
+			rpcCommand({ type: "follow_up", message, images, ...(audios?.length ? { audios } : {}) }),
 		abort: () => rpcCommand({ type: "abort" }),
 		abortCompaction: () => rpcCommand({ type: "abort_compaction" }),
 		resume: () => rpcCommand({ type: "resume" }),
-		abortAndPrompt: (message: string) => rpcCommand({ type: "abort_and_prompt", message }),
+		abortAndPrompt: (message: string, images?: ImageContent[], audios?: AudioContent[]) =>
+			rpcCommand({
+				type: "abort_and_prompt",
+				message,
+				...(images?.length ? { images } : {}),
+				...(audios?.length ? { audios } : {}),
+			}),
 		newSession: (parentSession?: string) => rpcCommand({ type: "new_session", parentSession }),
 		dropSession: () => rpcCommand({ type: "drop_session" }),
 		switchSession: (sessionPath: string, model?: SessionModelOverride) =>
@@ -264,7 +284,24 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		queueMove: (queueId: string, toIndex: number, toLane?: "steering" | "followUp") =>
 			rpcCommand({ type: "queue_move", queueId, toIndex, toLane }),
 		queueClear: (lane?: "steering" | "followUp") => rpcCommand({ type: "queue_clear", lane }),
-		setModel: (provider: string, modelId: string) => rpcCommand({ type: "set_model", provider, modelId }),
+		setModel: (
+			provider: string,
+			modelId: string,
+			options?: { thinkingLevel?: ThinkingLevel | "auto"; role?: string },
+		) =>
+			rpcCommand({
+				type: "set_model",
+				provider,
+				modelId,
+				...(options?.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
+				...(options?.role !== undefined ? { role: options.role } : {}),
+			}),
+		getModelPicker: (query?: string, limit?: number) =>
+			rpcCommand({
+				type: "get_model_picker",
+				...(query !== undefined ? { query } : {}),
+				...(limit !== undefined ? { limit } : {}),
+			}),
 		cycleModel: (direction?: "forward" | "backward") => rpcCommand({ type: "cycle_model", direction }),
 		retry: () => rpcCommand({ type: "retry" }),
 		clearContext: () => rpcCommand({ type: "clear_context" }),
@@ -278,6 +315,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		reloadPlugins: () => rpcCommand({ type: "reload_plugins" }),
 		reload: (options?: { keep?: boolean; tree?: boolean }) => rpcCommand({ type: "reload", ...options }),
 		btwSteer: (recordId: string) => rpcCommand({ type: "btw_steer", recordId }),
+		btwAside: (question: string, images?: ImageContent[]) =>
+			rpcCommand({ type: "btw_aside", question, ...(images?.length ? { images } : {}) }),
 		setForceTool: (payload: { tool: string } | { clear: true }) => rpcCommand({ type: "set_force_tool", ...payload }),
 		getForceTool: () => rpcCommand({ type: "get_force_tool" }),
 		listForeignSessions: (source: "claude" | "codex") =>

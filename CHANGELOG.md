@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-18
+
+### Added
+
+- **Model Picker Recent Models, Role Badges & Default Model Shortcut ([#122](https://github.com/nornzach/oh-my-pi-gui/issues/122))**:
+  - Added a top **Recent** section and `@role` quick-role search (`get_model_picker` RPC with localStorage fallback) in `ModelPicker`, displaying role badges (`default`, `smol`, `slow`, `plan`, etc.) inline on model rows.
+  - Added one-click **Set as default model** star actions and a cross-platform `Alt+D` / `⌥D` keyboard shortcut (handling macOS `Option+D` composed keys cleanly) with footer shortcut hints.
+- **OMP Core v19.8.1+ Sync (`steeringTarget: aside`, `omp pass`, Audio Input & `/wrapped`)**:
+  - Bundled OMP Core `19.8.1+` (`2b6c6d390acec98f02d5c2cd4097068c6422e509`), including 4-locale settings schema coverage (`zh`, `ru`, `th`, `ko`) and 5-locale UI localization (`en`, `zh`, `ru`, `th`, `ko`).
+  - **Mid-Run Aside Conversations (`steeringTarget: aside`)**: Added a live streaming **`Steer ↔ Aside`** toggle pill in the composer bar, `/aside [on|off|aside|steer]` (and `/steering-target` alias) command/palette support, an anchored `InlineAsideDock` above the composer with `<inject>` preview, **Copy**, and **Open in Side Questions (`/btw`)** actions, dedicated `btw → main` transcript cards, and background-tab `btwFrame` persistence so aside cards and unjudged restores never drop when switching tabs.
+  - **End-to-End WAV/MP3 Inline Audio Attachments**: Added file-picker, drag-and-drop, and clipboard paste support for WAV/MP3 clips (20 MiB per file / 24 MiB aggregate budget), CSP-safe revocable `blob:` `<audio controls>` preview cards in the composer, Audio capability badges in `ModelPicker` and `ModelCompare`, and full audio preservation across `prompt`/`steer`/`follow_up`/`abort_and_prompt`, inline Edit & Resend, Retry, `Alt+Up` dequeue, Stop & Restore Queue, yield-queue (`->`/`=>`), and prompt-refusal recovery.
+  - **`omp pass` / Stencil Integration**: Pinned Stencil first among unauthenticated login providers, surfaced `subscriptionPlan` badges and clickable `N resets available` buttons in `UsageWindow`, added `(included)` pricing indicators with struck-through list prices across `ModelPicker`, `ModelCompare`, `ModelFrontierChart`, `TitleBar`, `TokenMeterPopover`, and `UsageWindow`, and added Stencil `ultrafast` service-tier support.
+  - **`/wrapped` Command**: Added `/wrapped` to the slash menu and Command Palette to launch `omp wrapped` (including interactive animated GIF export) in the tab terminal.
+
+### Fixed
+
+- **RPC Transport & Sidecar Hardening**:
+  - Added strict server-side `sanitizeRpcAudios` validation (stripping untrusted `sourcePath` and enforcing count/size limits), 64 MiB pre-send fail-fast framing in Electron main (`rpc_payload_too_large` instead of 8s `rpc_delivery_unknown` stalls), extended 30s timeouts for audio prompts, and cleanup guards around `RpcClient.fire()` in `LocalBotRuntime` and `SchedulerRunner`.
+  - Fixed `RpcBtwController` multi-turn follow-up cancellation to patch the latest turn without corrupting Turn 0 or leaking `BtwHistoryStore` locks, prevented background-tab `btwFrame` leakage before runtime mount, and ensured chat-tab `steeringTarget: aside` controls and `/wrapped` availability stay consistent.
+
 ## [1.6.2] - 2026-12-17
 
 ### Added

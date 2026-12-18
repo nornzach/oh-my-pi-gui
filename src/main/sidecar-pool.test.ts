@@ -1361,4 +1361,31 @@ describe("SidecarPool warm spare", () => {
 		expect(pool.sessionOwner("/repo/shared.jsonl")?.tabId).toBe("tab-after");
 		pool.releaseTab("tab-after");
 	});
+
+	it("forwards btwFrame events from background tabs so aside cards and restores are never dropped", () => {
+		const { pool, sidecars } = fakePool();
+		const fw = fakeWindow(1);
+
+		pool.acquire("/repo", fw.win, "tab-a");
+		pool.acquire("/repo", fw.win, "tab-b");
+		// Switch visibility to tab-b so tab-a's full wiring is detached.
+		pool.setActiveTab(fw.win, "tab-b");
+
+		const bgSidecar = sidecars[0];
+		const restoreFrame = {
+			type: "btw_aside_restore",
+			messages: [{ text: "unanswered draft" }],
+		};
+		bgSidecar?.emit("btwFrame", restoreFrame);
+
+		const btwEvents = fw.sentTo(IPC_EVENTS.BTW_FRAME);
+		expect(btwEvents).toEqual([
+			{
+				channel: IPC_EVENTS.BTW_FRAME,
+				data: { tabId: "tab-a", payload: restoreFrame },
+			},
+		]);
+		pool.releaseTab("tab-a");
+		pool.releaseTab("tab-b");
+	});
 });

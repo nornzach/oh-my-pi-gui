@@ -33,6 +33,7 @@ import { sessionDisplayTitle } from "../lib/session-title";
 import { beginTabRoute, reconcileTabRoute, resetTabRoute, settleTabRoute } from "../lib/tab-routing";
 import { useAtomRefsStore } from "./atom-refs";
 import {
+	type ComposerAudio,
 	type ComposerFile,
 	type ComposerImage,
 	type ComposerStore,
@@ -948,6 +949,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				session?.queuedMessageCount ||
 				composer?.draft ||
 				composer?.images.length ||
+				composer?.audios.length ||
 				composer?.files.length ||
 				composer?.sending
 			)
@@ -1228,11 +1230,13 @@ export function restoreTabComposer(
 	images: ComposerImage[],
 	originComposer?: StoreApi<ComposerStore>,
 	files: ComposerFile[] = [],
+	audios: ComposerAudio[] = [],
 ): void {
 	if (!tabId) return;
 	const restore = (current: ComposerStore) => ({
 		draft: draft && current.draft ? `${draft}\n${current.draft}` : draft || current.draft,
 		images: [...images, ...current.images],
+		audios: [...audios, ...current.audios],
 		files: mergeComposerFiles(files, current.files),
 	});
 	const session = sessionRuntimeStore<SessionStore>(tabId, "session");

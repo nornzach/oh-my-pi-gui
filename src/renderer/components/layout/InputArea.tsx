@@ -5,25 +5,34 @@ import {
 	Check,
 	ChevronDown,
 	Clock,
+	CornerDownRight,
 	History,
 	KeyRound,
 	ListEnd,
 	Loader2,
 	Lock,
+	MessagesSquare,
 	Mic,
 	Paperclip,
 	Plus,
 	SlidersHorizontal,
 	Square,
 	SquarePen,
+	Volume2,
 	Wrench,
 	X,
 	Zap,
 } from "lucide-react";
 import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
-import type { AvailableCommand, ImageContent, RpcSaveSecretResult, ScheduledPrompt } from "../../../shared/rpc-types";
+import type {
+	AudioContent,
+	AvailableCommand,
+	ImageContent,
+	RpcSaveSecretResult,
+	ScheduledPrompt,
+} from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
@@ -58,13 +67,20 @@ import { insertQuote } from "../../lib/quote-selection";
 import { detectPastedSecretCandidates, maskSecretPreview, type PastedSecretCandidate } from "../../lib/secret-detect";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useAtomRefsStore } from "../../stores/atom-refs";
-import { type ComposerImage, type ComposerStore, composerFileKey, useComposerStore } from "../../stores/composer";
+import {
+	audioContentToComposerAudio,
+	type ComposerAudio,
+	type ComposerImage,
+	type ComposerStore,
+	composerFileKey,
+	useComposerStore,
+} from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { type ModelSpeed, useModelStore } from "../../stores/model";
 import { useQueueStore } from "../../stores/queue";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId, useSessionRuntime } from "../../stores/session-runtime-context";
-import { useSettingsStore } from "../../stores/settings";
+import { type SettingsStore, useSettingsStore } from "../../stores/settings";
 import { restoreTabComposer, useActiveTabKind, useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -83,7 +99,19 @@ import { ContextStrategyBar } from "./ContextStrategyBar";
 import { CurrentWorkspaceControl } from "./CurrentWorkspaceControl";
 import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
-import { fileToImage, listMentionFiles, mentionFileCache } from "./input-area-utils";
+import {
+	AudioTooLargeError,
+	audioBase64ToBytes,
+	fileToAudio,
+	fileToImage,
+	isAudioFilePath,
+	isInlineAudio,
+	listMentionFiles,
+	MAX_INLINE_AUDIO_BYTES,
+	MAX_TOTAL_INLINE_AUDIO_BYTES,
+	mentionFileCache,
+	stageInlineAudios,
+} from "./input-area-utils";
 import { ThinkingControl } from "./ThinkingControl";
 import {
 	applyCompletion,
@@ -105,6 +133,66 @@ const MENTION_FS_DEBOUNCE_MS = 150;
  * the agent streams. While it streams Enter steers the turn and ⌘Enter (⌃Enter
  * off macOS) queues a follow-up, which holding the modifier previews.
  */
+/** Composer preview card for a staged inline WAV/MP3 clip using a CSP-safe revocable Blob URL. */
+const ComposerAudioCard = memo(function ComposerAudioCard({
+	audio,
+	disabled,
+	onRemove,
+}: {
+	audio: ComposerAudio;
+	disabled: boolean;
+	onRemove: () => void;
+}) {
+	const t = useT();
+	const [blobUrl, setBlobUrl] = useState<string | null>(null);
+	const formatLabel = audio.content.mimeType === "audio/wav" ? "WAV" : "MP3";
+
+	useEffect(() => {
+		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+		try {
+			const bytes = audioBase64ToBytes(audio.content.data);
+			const url = URL.createObjectURL(new Blob([bytes], { type: audio.content.mimeType || "audio/mpeg" }));
+			setBlobUrl(url);
+			return () => {
+				URL.revokeObjectURL(url);
+			};
+		} catch {
+			setBlobUrl(null);
+			return;
+		}
+	}, [audio.content.data, audio.content.mimeType]);
+
+	return (
+		<div
+			data-audio-attachment
+			className="flex max-w-full shrink-0 flex-col gap-1.5 rounded-lg border border-(--omp-border-muted) px-2.5 py-2"
+		>
+			<div className="flex items-center gap-1.5">
+				<Volume2 aria-hidden="true" size={13} className="shrink-0 text-(--omp-accent)" />
+				<span className="max-w-36 truncate text-omp-xs font-medium text-(--omp-text)" title={audio.name}>
+					{audio.name}
+				</span>
+				<span className="shrink-0 rounded border border-(--omp-border-muted) px-1 py-px font-mono text-omp-xxs text-(--omp-muted)">
+					{formatLabel}
+				</span>
+				<button
+					type="button"
+					disabled={disabled}
+					aria-label={t("input.removeAttachment")}
+					title={t("input.removeAttachment")}
+					onClick={onRemove}
+					className="omp-pressable ml-auto grid size-5 shrink-0 place-items-center rounded-full text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
+				>
+					<X size={11} />
+				</button>
+			</div>
+			<audio controls preload="metadata" className="h-7 w-52 max-w-full" src={blobUrl ?? undefined}>
+				<track kind="captions" />
+			</audio>
+		</div>
+	);
+});
+
 export function InputArea() {
 	const { attachFiles, readOnly: collabReadOnly } = useComposerFiles();
 	const isStreaming = useSessionStore(s => s.isStreaming);
@@ -141,6 +229,8 @@ export function InputArea() {
 	const modelPickerOpen = useUiStore(s => s.modelPickerOpen) && runtimeTabId === activeTabId;
 	/** Agent `stt.enabled` setting: microphone dictation button in the composer. */
 	const sttEnabled = useSettingsStore(s => s.sttEnabled);
+	const steeringTarget = useSettingsStore(s => s.steeringTarget);
+	const collabGuest = useSessionStore(s => s.collab?.role === "guest");
 	/** Agent `paste.largeMenuThreshold` setting: line count that triggers the paste menu. */
 	const pasteMenuThreshold = useDisplayPreference("pasteMenuThreshold");
 	const collapseLargePastes = useUiStore(s => s.collapseLargePastes);
@@ -200,6 +290,8 @@ export function InputArea() {
 	const images = useComposerStore(s => s.images);
 	const [annotating, setAnnotating] = useState<ComposerImage | null>(null);
 	const setImages = useComposerStore(s => s.setImages);
+	const audios = useComposerStore(s => s.audios);
+	const setAudios = useComposerStore(s => s.setAudios);
 	const attachedFiles = useComposerStore(s => s.files);
 	const removeFile = useComposerStore(s => s.removeFile);
 	const [menu, setMenu] = useState<CompletionMenu | null>(null);
@@ -225,6 +317,8 @@ export function InputArea() {
 	const [addMenu, setAddMenu] = useState<ContextMenuAnchor | null>(null);
 	const [stopMenu, setStopMenu] = useState<ContextMenuAnchor | null>(null);
 	const queueActionPending = useRef(false);
+	const steeringTargetSeqRef = useRef(0);
+	const steeringTargetBaselineRef = useRef<"steer" | "aside" | null>(null);
 	const stopWithQueue = async (restore: boolean) => {
 		if (queueActionPending.current) return;
 		queueActionPending.current = true;
@@ -233,14 +327,16 @@ export function InputArea() {
 			const response = await rpc.command({ type: restore ? "abort_and_restore_queue" : "abort_and_deliver_queue" });
 			if (!response.success) throw new Error(response.error);
 			if (restore) {
-				type Entry = { text: string; images?: ImageContent[] };
+				type Entry = { text: string; images?: ImageContent[]; audios?: AudioContent[] };
 				const data = response.data as {
 					steering: Entry[];
 					followUp: Entry[];
 					truncated?: boolean;
 					imagesDropped?: boolean;
+					audiosDropped?: boolean;
 				};
 				const entries = [...data.steering, ...data.followUp];
+				const restoredAudios = entries.flatMap(entry => entry.audios ?? []);
 				restoreTabComposer(
 					runtimeTabId,
 					sessionId,
@@ -251,8 +347,13 @@ export function InputArea() {
 							preview: `data:${content.mimeType};base64,${content.data}`,
 						})),
 					),
+					undefined,
+					[],
+					restoredAudios.map((content, index) => audioContentToComposerAudio(content, index)),
 				);
-				if (data.truncated || data.imagesDropped) toast({ variant: "warning", message: t("parity.queueLimited") });
+				if (data.truncated || data.imagesDropped || data.audiosDropped) {
+					toast({ variant: "warning", message: t("parity.queueLimited") });
+				}
 			}
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
@@ -400,6 +501,7 @@ export function InputArea() {
 		planModeEnabled ||
 		preciseModeEnabled ||
 		prewalkArmed ||
+		steeringTarget === "aside" ||
 		loopActive ||
 		vibeModeEnabled ||
 		goalActive ||
@@ -527,7 +629,7 @@ export function InputArea() {
 			requestAnimationFrame(() => textareaRef.current?.focus());
 			return;
 		}
-		const hasAttachments = images.length > 0 || attachedFiles.length > 0;
+		const hasAttachments = images.length > 0 || audios.length > 0 || attachedFiles.length > 0;
 		setScheduleSubmitting(true);
 		try {
 			const response = await rpc.schedulePrompt({ text: promptText, when: trimmedWhen });
@@ -617,6 +719,7 @@ export function InputArea() {
 		!menu &&
 		!pasteMenu &&
 		!images.length &&
+		!audios.length &&
 		!attachedFiles.length &&
 		!text.includes("\n");
 	const matchingPredictions = canSuggest
@@ -784,6 +887,8 @@ export function InputArea() {
 					text?: string;
 					images?: ImageContent[];
 					replaceImages?: boolean;
+					audios?: AudioContent[];
+					replaceAudios?: boolean;
 					prepend?: boolean;
 					clearPastes?: boolean;
 					tabId?: string;
@@ -792,7 +897,8 @@ export function InputArea() {
 			if ((detail?.tabId ?? useTabsStore.getState().activeTabId) !== runtimeTabId) return;
 			const next = detail?.text;
 			const restoredImages = detail?.images ?? [];
-			if (!next && restoredImages.length === 0) return;
+			const restoredAudios = detail?.audios ?? [];
+			if (!next && restoredImages.length === 0 && restoredAudios.length === 0) return;
 			// Target the tab's current live composer store rather than a render-time
 			// setter closure, which can lag behind an in-place replaceTabRuntime()
 			// during a session branch or switch.
@@ -812,6 +918,12 @@ export function InputArea() {
 					preview: `data:${content.mimeType};base64,${content.data}`,
 				}));
 				liveComposer.getState().setImages(current => (detail?.replaceImages ? mapped : [...current, ...mapped]));
+			}
+			if (restoredAudios.length > 0) {
+				const mappedAudios = restoredAudios.map((content, index) => audioContentToComposerAudio(content, index));
+				liveComposer
+					.getState()
+					.setAudios(current => (detail?.replaceAudios ? mappedAudios : [...current, ...mappedAudios]));
 			}
 			requestAnimationFrame(() => {
 				const el = textareaRef.current;
@@ -1207,10 +1319,38 @@ export function InputArea() {
 	};
 
 	const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-		const files = Array.from(e.clipboardData.files).filter(f => f.type.startsWith("image/"));
-		if (files.length > 0) {
+		const incomingFiles = Array.from(e.clipboardData.files);
+		const pastedImages = incomingFiles.filter(f => f.type.startsWith("image/"));
+		const pastedAudios = incomingFiles.filter(f => isInlineAudio(f));
+		if (pastedImages.length > 0 || pastedAudios.length > 0) {
 			e.preventDefault();
-			void Promise.all(files.map(fileToImage)).then(pasted => setImages(prev => [...prev, ...pasted]));
+			if (pastedImages.length > 0) {
+				void Promise.all(pastedImages.map(fileToImage)).then(pasted => setImages(prev => [...prev, ...pasted]));
+			}
+			if (pastedAudios.length > 0) {
+				void Promise.allSettled(pastedAudios.map(fileToAudio)).then(results => {
+					const fulfilled = results.flatMap(result => (result.status === "fulfilled" ? [result.value] : []));
+					const rejected = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+					const hadTooLargeFile = rejected.some(reason => reason instanceof AudioTooLargeError);
+					const hadOtherError = rejected.some(reason => !(reason instanceof AudioTooLargeError));
+					let exceededTotalLimit = false;
+					if (fulfilled.length > 0) {
+						setAudios(prev => {
+							const staged = stageInlineAudios(prev, fulfilled);
+							exceededTotalLimit = staged.exceededTotalLimit;
+							return staged.added.length > 0 ? [...prev, ...staged.added] : prev;
+						});
+					}
+					if (hadTooLargeFile || exceededTotalLimit) {
+						const maxMb = Math.round(
+							(exceededTotalLimit && !hadTooLargeFile ? MAX_TOTAL_INLINE_AUDIO_BYTES : MAX_INLINE_AUDIO_BYTES) /
+								(1024 * 1024),
+						);
+						toast({ variant: "warning", message: t("input.audioTooLarge", { maxMb }) });
+					}
+					if (hadOtherError) toast({ variant: "warning", message: t("input.attachmentFailed") });
+				});
+			}
 			return;
 		}
 		// Large TEXT paste (TUI editor.ts:1996-2044 parity): sanitize, then collapse
@@ -1235,7 +1375,7 @@ export function InputArea() {
 		insertPasteBlob(content);
 	};
 
-	const hasDraft = text.trim().length > 0 || images.length > 0 || attachedFiles.length > 0;
+	const hasDraft = text.trim().length > 0 || images.length > 0 || audios.length > 0 || attachedFiles.length > 0;
 	/** Holding the follow-up modifier over a running turn turns the next send into a follow-up. */
 	const followUpHeld = useFollowUpModifierHeld(isStreaming && hasDraft);
 
@@ -1534,7 +1674,7 @@ export function InputArea() {
 									</button>
 								</div>
 							)}
-							{(images.length > 0 || attachedFiles.length > 0) && (
+							{(images.length > 0 || audios.length > 0 || attachedFiles.length > 0) && (
 								<div className="mb-3 flex flex-wrap items-start gap-2" data-composer-attachments>
 									{images.map((image, index) => (
 										<div key={index} className="group relative max-w-full shrink-0">
@@ -1569,6 +1709,16 @@ export function InputArea() {
 												<X size={11} />
 											</button>
 										</div>
+									))}
+									{audios.map((audio, index) => (
+										<ComposerAudioCard
+											key={`${audio.name}-${index}`}
+											audio={audio}
+											disabled={collabReadOnly}
+											onRemove={() =>
+												setAudios(previous => previous.filter((_, itemIndex) => itemIndex !== index))
+											}
+										/>
 									))}
 									{attachedFiles.map(file => (
 										<FileAttachmentCard
@@ -1714,7 +1864,9 @@ export function InputArea() {
 											: status !== "ready"
 												? t("input.placeholder.connecting")
 												: isStreaming
-													? t("input.placeholder.streaming", { chord: FOLLOW_UP_CHORD })
+													? steeringTarget === "aside" && !collabGuest
+														? t("input.placeholder.streamingAside", { chord: FOLLOW_UP_CHORD })
+														: t("input.placeholder.streaming", { chord: FOLLOW_UP_CHORD })
 													: isChat
 														? t("input.placeholder.chat")
 														: t("input.placeholder.idle")
@@ -2038,6 +2190,69 @@ export function InputArea() {
 										{t("input.followUpHint")}
 									</span>
 								)}
+								{isStreaming && !collabReadOnly && !collabGuest && !followUpHeld && (
+									<button
+										type="button"
+										disabled={!routeReady || status !== "ready"}
+										aria-pressed={steeringTarget === "aside"}
+										data-steering-target-pill={steeringTarget}
+										title={t("input.steeringTarget.toggleHint")}
+										onClick={() => {
+											const seq = ++steeringTargetSeqRef.current;
+											const settingsStore =
+												(runtimeTabId
+													? sessionRuntimeStore<SettingsStore>(runtimeTabId, "settings")
+													: null) ?? useSettingsStore;
+											const current = settingsStore.getState().steeringTarget;
+											if (steeringTargetBaselineRef.current === null) {
+												steeringTargetBaselineRef.current = current;
+											}
+											const next = current === "aside" ? "steer" : "aside";
+											settingsStore.getState().update({ steeringTarget: next });
+											void rpc
+												.setSetting("steeringTarget", next, "runtime")
+												.then(res => {
+													if (steeringTargetSeqRef.current !== seq) return;
+													const baseline = steeringTargetBaselineRef.current ?? current;
+													steeringTargetBaselineRef.current = null;
+													if (!res.success) {
+														settingsStore.getState().update({ steeringTarget: baseline });
+														toast({
+															variant: "error",
+															title: t("settings.saveFailed"),
+															message: res.error,
+														});
+													}
+												})
+												.catch(cause => {
+													if (steeringTargetSeqRef.current !== seq) return;
+													const baseline = steeringTargetBaselineRef.current ?? current;
+													steeringTargetBaselineRef.current = null;
+													settingsStore.getState().update({ steeringTarget: baseline });
+													toast({
+														variant: "error",
+														title: t("settings.saveFailed"),
+														message: describeError(cause),
+													});
+												});
+										}}
+										className={cx(
+											"omp-pressable omp-fade-in flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-omp-xs font-medium disabled:opacity-40",
+											steeringTarget === "aside"
+												? "border-(--omp-border-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
+												: "border-(--omp-border-muted) text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+										)}
+									>
+										{steeringTarget === "aside" ? (
+											<MessagesSquare aria-hidden size={12} />
+										) : (
+											<CornerDownRight aria-hidden size={12} />
+										)}
+										<span>
+											{steeringTarget === "aside" ? t("input.aside.label") : t("input.steer.label")}
+										</span>
+									</button>
+								)}
 								{!collabReadOnly && (
 									<>
 										<button
@@ -2155,7 +2370,18 @@ export function InputArea() {
 										aria-label={followUpHeld ? t("input.sendFollowUp") : t("input.send", { sendKey })}
 										title={
 											isStreaming
-												? t("input.sendStreaming", { chord: FOLLOW_UP_CHORD, sendKey })
+												? steeringTarget === "aside" &&
+													!collabGuest &&
+													audios.length === 0 &&
+													!attachedFiles.some(
+														file =>
+															isAudioFilePath(file.name) ||
+															(file.path ? isAudioFilePath(file.path) : false),
+													) &&
+													!/^[/$!?]/.test(text.trimStart()) &&
+													parseQueueShorthand(text) === undefined
+													? t("input.sendAside", { chord: FOLLOW_UP_CHORD, sendKey })
+													: t("input.sendStreaming", { chord: FOLLOW_UP_CHORD, sendKey })
 												: t("input.send", { sendKey })
 										}
 										className={cx("omp-send-button", followUpHeld && "omp-send-button--follow-up")}
@@ -2234,15 +2460,17 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 	const toggleFastMode = useModelStore(s => s.toggleFastMode);
 	const setModelSpeed = useModelStore(s => s.setModelSpeed);
 	const [menu, setMenu] = useState<ContextMenuAnchor | null>(null);
-	const chatGpt = model?.api === "openai-codex-responses" || model?.provider === "openai-codex";
+	const tiers = model?.serviceTiers;
+	const multiSpeed =
+		model?.api === "openai-codex-responses" ||
+		model?.provider === "openai-codex" ||
+		Boolean(tiers?.includes("ultrafast")) ||
+		(model?.provider === "stencil" && Array.isArray(tiers) && tiers.length > 0);
+	const fastUnavailable = Array.isArray(tiers) && !tiers.includes("priority");
 	const selected: ModelSpeed = active ? (ultrafast ? "ultrafast" : "fast") : "standard";
 	const speeds: ModelSpeed[] = supportsUltrafast ? ["standard", "fast", "ultrafast"] : ["standard", "fast"];
 	const options = speeds.map(id => {
-		const tiers = model?.serviceTiers;
-		const disabled =
-			id === "ultrafast"
-				? !tiers?.includes("ultrafast")
-				: id === "fast" && !!tiers?.length && !tiers.includes("priority");
+		const disabled = id === "ultrafast" ? !tiers?.includes("ultrafast") : id === "fast" && fastUnavailable;
 		return {
 			id,
 			label: t(`input.speed.${id}`),
@@ -2252,7 +2480,7 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 			onSelect: () => void setModelSpeed(id),
 		};
 	});
-	if (chatGpt && menuItem) {
+	if (multiSpeed && menuItem) {
 		return (
 			<div role="group" aria-label={t("input.speed.title")} className="flex flex-wrap gap-0.5 px-1 py-0.5">
 				{options.map(item => (
@@ -2275,16 +2503,18 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 			</div>
 		);
 	}
+	const toggleDisabled = !multiSpeed && !enabled && fastUnavailable;
 	return (
 		<>
 			<button
 				type="button"
 				role={menuItem ? "menuitem" : undefined}
-				aria-pressed={chatGpt ? undefined : enabled}
-				aria-haspopup={chatGpt ? "menu" : undefined}
-				aria-expanded={chatGpt ? menu !== null : undefined}
+				disabled={toggleDisabled}
+				aria-pressed={multiSpeed ? undefined : enabled}
+				aria-haspopup={multiSpeed ? "menu" : undefined}
+				aria-expanded={multiSpeed ? menu !== null : undefined}
 				onClick={event => {
-					if (!chatGpt) {
+					if (!multiSpeed) {
 						void toggleFastMode();
 						return;
 					}
@@ -2292,23 +2522,25 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 					setMenu(menu ? null : { x: rect.left, y: rect.top - 6 });
 				}}
 				title={
-					chatGpt
-						? t("input.speed.title")
-						: `${enabled ? t("input.fast.on") : t("input.fast.off")}${active ? t("input.fast.active") : ""}`
+					toggleDisabled
+						? t("input.speed.unavailable")
+						: multiSpeed
+							? t("input.speed.title")
+							: `${enabled ? t("input.fast.on") : t("input.fast.off")}${active ? t("input.fast.active") : ""}`
 				}
 				className={cx(
-					"omp-pressable flex h-8 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium hover:bg-[var(--omp-selected-bg)]",
+					"omp-pressable flex h-8 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium hover:bg-[var(--omp-selected-bg)] disabled:opacity-40",
 					menuItem && "w-full",
-					enabled ? "text-[var(--omp-accent)]" : "text-[var(--omp-muted)]",
+					(multiSpeed ? active : enabled) ? "text-[var(--omp-accent)]" : "text-[var(--omp-muted)]",
 				)}
 			>
 				<Zap size={14} fill={active ? "currentColor" : "none"} />
 				<span className="omp-composer-control-label">
-					{chatGpt ? t(`input.speed.${selected}`) : t("input.fast.label")}
+					{multiSpeed ? t(`input.speed.${selected}`) : t("input.fast.label")}
 				</span>
-				{chatGpt && <ChevronDown aria-hidden size={11} />}
+				{multiSpeed && <ChevronDown aria-hidden size={11} />}
 			</button>
-			{chatGpt && menu && (
+			{multiSpeed && menu && (
 				<ContextMenu x={menu.x} y={menu.y} placement="above" items={options} onClose={() => setMenu(null)} />
 			)}
 		</>

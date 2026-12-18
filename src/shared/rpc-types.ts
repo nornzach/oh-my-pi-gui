@@ -20,9 +20,16 @@ export interface RpcChatConfig {
 
 export type RpcCommand =
 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			audios?: AudioContent[];
+			streamingBehavior?: "steer" | "followUp";
+	  }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
 	| { id?: string; type: "abort" }
 	| {
 			id?: string;
@@ -37,7 +44,7 @@ export type RpcCommand =
 	| { id?: string; type: "set_subagent_selection"; subagentId: string; field: "model" | "effort"; value: string }
 	| { id?: string; type: "abort_compaction" }
 	| { id?: string; type: "resume" }
-	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[]; audios?: AudioContent[] }
 	| { id?: string; type: "new_session"; parentSession?: string }
 	| { id?: string; type: "drop_session" }
 	| { id?: string; type: "get_state" }
@@ -61,9 +68,17 @@ export type RpcCommand =
 	| { id?: string; type: "search_select_query"; requestId: string; query: string; cursor?: string }
 	| { id?: string; type: "get_subagents" }
 	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
-	| { id?: string; type: "set_model"; provider: string; modelId: string }
+	| {
+			id?: string;
+			type: "set_model";
+			provider: string;
+			modelId: string;
+			thinkingLevel?: ThinkingLevel | "auto";
+			role?: string;
+	  }
 	| { id?: string; type: "cycle_model"; direction?: "forward" | "backward" }
 	| { id?: string; type: "get_available_models"; forceRefresh?: boolean }
+	| { id?: string; type: "get_model_picker"; query?: string; limit?: number }
 	| ({ id?: string; type: "discover_provider_models" } & DiscoverProviderModelsParams)
 	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel | "auto" }
 	| { id?: string; type: "cycle_thinking_level" }
@@ -220,6 +235,7 @@ export type RpcCommand =
 	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
 	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_branch" }
 	| { id?: string; type: "btw_cancel"; recordId: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
@@ -764,7 +780,7 @@ export interface RpcDictationStartResult {
 
 /** One sidecar-hosted terminal. */
 /** omp subcommands `terminal_run_cli` launches in a revealed terminal (each brings its own terminal UI). */
-export type RpcTerminalCliSubcommand = "git" | "cleanse";
+export type RpcTerminalCliSubcommand = "git" | "cleanse" | "wrapped";
 
 /** TUI-only screens `tui_open` hosts in a terminal. */
 export type RpcTuiSurface = "advisor_config";
@@ -984,11 +1000,57 @@ export interface RpcBtwDeltaFrame {
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
 	record: BtwHistoryRecord;
+	inject?: string;
+	branchable?: boolean;
 }
 
-export type RpcBtwFrame = RpcBtwDeltaFrame | RpcBtwRecordFrame;
+export type RpcBtwAsideStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
+export type RpcBtwAsideDelivery = "sending" | "sent" | "failed";
+export type RpcBtwAsideHandBack = "agent" | "editor";
 
-export const BTW_FRAME_TYPES: ReadonlySet<string> = new Set<RpcBtwFrame["type"]>(["btw_delta", "btw_record"]);
+export interface RpcBtwAsideState {
+	id: string;
+	recordId?: string;
+	question: string;
+	images?: ImageContent[];
+	answer: string;
+	status: RpcBtwAsideStatus;
+	error?: string;
+	delivery?: RpcBtwAsideDelivery;
+	handBack?: RpcBtwAsideHandBack;
+	injectedText?: string;
+}
+
+export interface RpcBtwAsideFrame {
+	type: "btw_aside";
+	aside: RpcBtwAsideState;
+}
+
+export interface RpcBtwAsideDeltaFrame {
+	type: "btw_aside_delta";
+	asideId: string;
+	delta: string;
+}
+
+export interface RpcBtwAsideRestoreFrame {
+	type: "btw_aside_restore";
+	messages: readonly { text: string; images?: ImageContent[] }[];
+}
+
+export type RpcBtwFrame =
+	| RpcBtwDeltaFrame
+	| RpcBtwRecordFrame
+	| RpcBtwAsideFrame
+	| RpcBtwAsideDeltaFrame
+	| RpcBtwAsideRestoreFrame;
+
+export const BTW_FRAME_TYPES: ReadonlySet<string> = new Set<RpcBtwFrame["type"]>([
+	"btw_delta",
+	"btw_record",
+	"btw_aside",
+	"btw_aside_delta",
+	"btw_aside_restore",
+]);
 
 export interface RpcLiveStartResult {
 	voice?: string;
@@ -1724,6 +1786,8 @@ export interface ModelInfo {
 	/** Below the catalog these are reported only for models with a rate card. */
 	maxTokens?: number | null;
 	cost?: ModelCost;
+	/** Catalog pricing classification (`included` for subscription plans such as omp pass). */
+	pricingStatus?: "fixed" | "free" | "included" | "variable" | "unknown";
 	/** Wire API the model speaks (`openai-responses`, `anthropic-messages`, …); present on `get_state`. */
 	api?: string;
 	serviceTiers?: readonly string[];
@@ -1747,6 +1811,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Where messages sent while the agent works go (`steer` or `aside`). */
+	steeringTarget?: "steer" | "aside";
 	/** Texts that, submitted alone, are omp's continue shortcut (`resume`) rather than a prompt. */
 	continueShortcuts?: string[];
 	sessionFile?: string | null;
@@ -2031,6 +2097,7 @@ export type ExtensionUIRequest =
 			sessionId?: string;
 			text: string;
 			images?: ImageContent[];
+			audios?: AudioContent[];
 			prepend?: boolean;
 	  }
 	| {
@@ -2652,6 +2719,43 @@ export interface ProvidersResult {
 export interface ModelCatalogUpdateFrame extends AvailableModelsResult {
 	type: "model_catalog_update";
 	providers: ProviderInfo[];
+}
+
+/** A role held by a model row returned from `get_model_picker`. */
+export interface RpcModelPickerRole {
+	role: string;
+	/** The role's display tag. */
+	label: string;
+	/** Auto-selected: the role has no explicitly configured model. */
+	auto?: boolean;
+}
+
+/** One row returned by `get_model_picker` (model browsing or `@` quick roles). */
+export interface RpcModelPickerRow {
+	provider: string;
+	id: string;
+	name: string;
+	/** The quick role this row applies (`@` search); passed back to `set_model`. */
+	role?: string;
+	/** Visible roles the model holds, built-in order first. */
+	roles?: RpcModelPickerRole[];
+	/** Steps of the model's thinking slider, low to high; absent when it has no effort to pick. */
+	thinking?: Array<ThinkingLevel | "auto">;
+	/** Model rows: the session's level as this model would run it. Quick-role rows: the role's explicit level. */
+	thinkingLevel?: ThinkingLevel | "auto";
+	/** The session's context exceeds the model's window. */
+	overContext?: boolean;
+	/** The session runs this row: its model, or under `@` its active quick role. */
+	current?: boolean;
+}
+
+/** `get_model_picker` response payload from Core. */
+export interface RpcModelPickerResult {
+	rows: RpcModelPickerRow[];
+	/** Leading rows in the Recent block (role-held + MRU); 0 when there is no such split. */
+	recent: number;
+	/** Matching rows before the limit. */
+	total: number;
 }
 
 // ============================================================================

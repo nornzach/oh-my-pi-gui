@@ -67,6 +67,7 @@ import {
 	tabAwaitsTranscript,
 } from "./chat-stream-utils";
 import { ExecutionGroup } from "./ExecutionGroup";
+import { InlineAsideDock } from "./InlineAsideDock";
 import { InlineAskCard } from "./InlineAskCard";
 import { MessageBubble } from "./MessageBubble";
 import { StreamingText } from "./StreamingText";
@@ -1004,6 +1005,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 							})}
 						</div>
 						<div className="omp-composer-shell" ref={footerRef}>
+							<InlineAsideDock />
 							<InlineAskCard />
 							{footer}
 						</div>

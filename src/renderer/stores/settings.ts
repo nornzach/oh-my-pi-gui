@@ -20,6 +20,8 @@ export interface SettingsStore {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Where messages sent while the agent works go (`steer` or `aside`). */
+	steeringTarget: "steer" | "aside";
 	autoCompaction: boolean;
 	autoRetry: boolean;
 	/** Agent `hideThinkingBlock` setting: suppress the reasoning block entirely. */
@@ -76,7 +78,13 @@ export interface SettingsStore {
 		partial: Partial<
 			Pick<
 				SettingsStore,
-				"approvalMode" | "steeringMode" | "followUpMode" | "interruptMode" | "autoCompaction" | "autoRetry"
+				| "approvalMode"
+				| "steeringMode"
+				| "followUpMode"
+				| "interruptMode"
+				| "steeringTarget"
+				| "autoCompaction"
+				| "autoRetry"
 			>
 		>,
 	) => void;
@@ -90,6 +98,7 @@ const initialState = {
 	steeringMode: "one-at-a-time" as const,
 	followUpMode: "one-at-a-time" as const,
 	interruptMode: "immediate" as const,
+	steeringTarget: "steer" as const,
 	autoCompaction: true,
 	autoRetry: true,
 	// Schema defaults (settings-schema.ts): blocks shown, prose-only elision on.
@@ -214,6 +223,7 @@ const RUNTIME_MODE_SYNC_PATHS = [
 	"steeringMode",
 	"followUpMode",
 	"interruptMode",
+	"steeringTarget",
 	"usage.refreshInterval",
 	"secrets.enabled",
 	"input.continueShortcuts",
@@ -279,6 +289,8 @@ async function syncDisplaySettings(
 			if (followUpMode === "all" || followUpMode === "one-at-a-time") partial.followUpMode = followUpMode;
 			const interruptMode = values?.interruptMode;
 			if (interruptMode === "immediate" || interruptMode === "wait") partial.interruptMode = interruptMode;
+			const steeringTarget = values?.steeringTarget;
+			if (steeringTarget === "steer" || steeringTarget === "aside") partial.steeringTarget = steeringTarget;
 			const usageRefreshInterval = values?.["usage.refreshInterval"];
 			if (typeof usageRefreshInterval === "string" && USAGE_REFRESH_INTERVALS.has(usageRefreshInterval)) {
 				partial.usageRefreshInterval = usageRefreshInterval as UsageRefreshInterval;
@@ -346,6 +358,9 @@ export const createSettingsStore = (command: TabCommand = activeTabCommand) => {
 					steeringMode: state.steeringMode,
 					followUpMode: state.followUpMode,
 					interruptMode: state.interruptMode,
+					...(state.steeringTarget === "steer" || state.steeringTarget === "aside"
+						? { steeringTarget: state.steeringTarget }
+						: undefined),
 					autoCompaction: state.autoCompactionEnabled,
 					autoRetry: state.autoRetryEnabled,
 					...(Array.isArray(state.continueShortcuts)

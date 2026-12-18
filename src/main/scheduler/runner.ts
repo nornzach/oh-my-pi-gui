@@ -706,7 +706,12 @@ function promptAndWait(
 	sidecar.on("sessionSettled", onSettled);
 	sidecar.on("events", onEvents);
 	signal.addEventListener("abort", onAbort, { once: true });
-	promptId = client.fire({ type: "prompt", message });
+	try {
+		promptId = client.fire({ type: "prompt", message });
+	} catch (cause) {
+		cleanup();
+		reject(new RunStop("failed", cause instanceof Error ? cause.message : String(cause), "other"));
+	}
 	return promise;
 }
 

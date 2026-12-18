@@ -8,7 +8,7 @@
  * reflects the mutation.
  */
 
-import type { AvailableCommand, ImageContent, RpcResponse } from "../../shared/rpc-types";
+import type { AudioContent, AvailableCommand, ImageContent, RpcResponse } from "../../shared/rpc-types";
 import { hydrateSession } from "../hooks/use-rpc-events";
 import { toast } from "../stores/toast";
 import { buildCurrentCommandMenu, type CommandAffordance, reloadFromGui } from "./command-registry";
@@ -57,6 +57,9 @@ const GUI_NATIVE_SLASH_COMMANDS = new Set([
 	"secrets",
 	"auto-compact",
 	"auto-retry",
+	"aside",
+	"steering-target",
+	"wrapped",
 	"reload",
 	"refresh",
 	"reload-plugins",
@@ -67,6 +70,14 @@ export type ComposerSubmit =
 	| { kind: "blocked" }
 	/** A nonempty `?` draft goes to the session's side-question history. */
 	| { kind: "btw"; question: string }
+	/** Mid-run `steeringTarget: aside` message: answered in the run's side conversation, falling back to steer. */
+	| {
+			kind: "aside";
+			question: string;
+			images: ImageContent[];
+			request: () => Promise<RpcResponse>;
+			fallbackSteer: () => Promise<RpcResponse>;
+	  }
 	/** Exact `/clear` — native clear_context RPC path (lib/messages.clearSessionContext). */
 	| { kind: "clear" }
 	/** A GUI-native command opened/executed its affordance synchronously. */
@@ -85,9 +96,34 @@ function runGuiAffordance(affordance: CommandAffordance, args?: string): boolean
 		case "action":
 			void Promise.resolve(affordance.run(args)).catch(reportFailure);
 			return true;
-		case "toggle":
-			void Promise.resolve(affordance.set(!affordance.get())).catch(reportFailure);
+		case "toggle": {
+			const normalized = args?.trim().toLowerCase();
+			let nextValue: boolean;
+			if (!normalized) {
+				nextValue = !affordance.get();
+			} else if (
+				normalized === "on" ||
+				normalized === "true" ||
+				normalized === "1" ||
+				normalized === "enable" ||
+				normalized === "enabled"
+			) {
+				nextValue = true;
+			} else if (
+				normalized === "off" ||
+				normalized === "false" ||
+				normalized === "0" ||
+				normalized === "disable" ||
+				normalized === "disabled"
+			) {
+				nextValue = false;
+			} else {
+				toast({ variant: "warning", message: translate("input.toggleInvalidArg", { value: args?.trim() ?? "" }) });
+				return false;
+			}
+			void Promise.resolve(affordance.set(nextValue)).catch(reportFailure);
 			return true;
+		}
 		case "picker":
 		case "window":
 			affordance.open();
@@ -189,6 +225,11 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 			});
 		return true;
 	}
+	if ((name === "aside" || name === "steering-target") && args) {
+		const normalized = args.trim().toLowerCase();
+		const mapped = normalized === "aside" ? "on" : normalized === "steer" ? "off" : args;
+		return runGuiAffordance(item.affordance, mapped);
+	}
 	return runGuiAffordance(item.affordance, args);
 }
 
@@ -196,24 +237,32 @@ export function planComposerSubmit(input: {
 	message: string;
 	wireMessage?: string;
 	images: ImageContent[];
+	audios?: AudioContent[];
+	hasAudio?: boolean;
 	hasAttachments?: boolean;
 	isStreaming: boolean;
 	mode: ComposerSendMode;
 	commands: AvailableCommand[];
 	continueShortcuts?: readonly string[];
-	rpc?: Pick<TabRpc, "compact" | "followUp" | "prompt" | "steer"> & Partial<Pick<TabRpc, "resume">>;
+	steeringTarget?: "steer" | "aside";
+	rpc?: Pick<TabRpc, "compact" | "followUp" | "prompt" | "steer"> & Partial<Pick<TabRpc, "resume" | "btwAside">>;
 }): ComposerSubmit {
 	const {
 		message,
 		wireMessage = message,
 		images,
+		audios,
+		hasAudio = false,
 		hasAttachments = false,
 		isStreaming,
 		mode,
 		commands,
 		continueShortcuts,
+		steeringTarget = "steer",
 		rpc = window.omp.rpc,
 	} = input;
+	const hasAudioPayload = Boolean(audios && audios.length > 0);
+	const audioAttached = hasAudio || hasAudioPayload;
 	const shortcut = parseComposerMode(message);
 	if (shortcut?.mode === "btw") {
 		return shortcut.body
@@ -250,6 +299,7 @@ export function planComposerSubmit(input: {
 	if (
 		!isSlashCommand &&
 		!hasAttachments &&
+		!audioAttached &&
 		images.length === 0 &&
 		mode !== "followUp" &&
 		resume &&
@@ -258,12 +308,34 @@ export function planComposerSubmit(input: {
 		return { kind: "send", request: () => resume() };
 	}
 	if (!isSlashCommand && isStreaming) {
+		if (mode !== "followUp" && steeringTarget === "aside" && !audioAttached && rpc.btwAside) {
+			const btwAside = rpc.btwAside;
+			return {
+				kind: "aside",
+				question: wireMessage,
+				images,
+				request: () => btwAside(wireMessage, images),
+				fallbackSteer: () =>
+					hasAudioPayload ? rpc.steer(wireMessage, images, audios) : rpc.steer(wireMessage, images),
+			};
+		}
 		return {
 			kind: "send",
-			request: () => (mode === "followUp" ? rpc.followUp(wireMessage, images) : rpc.steer(wireMessage, images)),
+			request: () =>
+				mode === "followUp"
+					? hasAudioPayload
+						? rpc.followUp(wireMessage, images, audios)
+						: rpc.followUp(wireMessage, images)
+					: hasAudioPayload
+						? rpc.steer(wireMessage, images, audios)
+						: rpc.steer(wireMessage, images),
 		};
 	}
-	return { kind: "send", request: () => rpc.prompt(wireMessage, images) };
+	return {
+		kind: "send",
+		request: () =>
+			hasAudioPayload ? rpc.prompt(wireMessage, images, undefined, audios) : rpc.prompt(wireMessage, images),
+	};
 }
 
 /** Post-success settle: rehydrate after local-only slash commands. */

@@ -337,7 +337,11 @@ describe("InputArea side-question shortcut", () => {
 		await pressEnter(findTextarea());
 		await flush();
 
-		expect(command).toHaveBeenCalledWith("t0", { type: "btw", question: "Check this @source.ts" }, 120_000);
+		expect(command).toHaveBeenCalledWith(
+			"t0",
+			{ type: "btw", question: "Check this @source.ts", images: [image.content] },
+			120_000,
+		);
 		expect(useComposerStore.getState().draft).toBe("? Check this");
 		expect(useComposerStore.getState().files).toEqual([file]);
 		expect(useComposerStore.getState().images).toEqual([image]);
@@ -1278,5 +1282,102 @@ describe("InputArea overlay layering", () => {
 
 		await act(async () => dockRoot.unmount());
 		dockHost.remove();
+	});
+
+	it("opens the 3-tier speed menu for Stencil Max pass models with ultrafast and disables fast on empty serviceTiers", async () => {
+		await mount();
+		const setFastMode = vi.fn(async () => ok({ enabled: true, active: true, ultrafast: true }));
+		window.omp.rpc.setFastMode = setFastMode;
+		await act(async () => {
+			useModelStore.setState({
+				model: {
+					provider: "stencil",
+					id: "openai/gpt-6.3-astra",
+					api: "openai-responses",
+					serviceTiers: ["priority", "ultrafast"],
+				},
+				fastModeEnabled: false,
+				fastModeActive: false,
+				fastModeUltrafast: false,
+				fastModeUltrafastSupported: true,
+			});
+		});
+		const speedTrigger = document.querySelector(
+			'button[aria-haspopup="menu"][title="Response speed"]',
+		) as unknown as TestElement | null;
+		expect(speedTrigger).not.toBeNull();
+		if (!speedTrigger) return;
+		await click(speedTrigger);
+		const ultrafastOption = buttonWithText("Ultrafast");
+		expect(ultrafastOption).toBeDefined();
+		if (ultrafastOption) {
+			await click(ultrafastOption);
+			await flush();
+			expect(setFastMode).toHaveBeenCalledExactlyOnceWith(true, true);
+		}
+
+		// Empty serviceTiers (non-Max Stencil account) disables the 2-state fast toggle.
+		await act(async () => {
+			useModelStore.setState({
+				model: {
+					provider: "stencil",
+					id: "anthropic/claude-5.5",
+					api: "anthropic-messages",
+					serviceTiers: [],
+				},
+				fastModeEnabled: false,
+				fastModeActive: false,
+				fastModeUltrafast: false,
+				fastModeUltrafastSupported: true,
+			});
+		});
+		const disabledFastBtn = Array.from(document.body.querySelectorAll("button")).find(
+			btn => btn.textContent?.trim() === "Fast" && btn.hasAttribute("disabled"),
+		);
+		expect(disabledFastBtn).toBeDefined();
+	});
+
+	it("renders a live Steer ↔ Aside toggle pill while streaming and playable WAV/MP3 audio attachment cards", async () => {
+		await mount();
+		const setSetting = vi.fn(async () => ok({ value: "aside" }));
+		window.omp.rpc.setSetting = setSetting;
+		await act(async () => {
+			useSessionStore.setState({ isStreaming: true });
+			useSettingsStore.setState({ steeringTarget: "steer" });
+		});
+
+		const pill = document.querySelector('button[data-steering-target-pill="steer"]') as unknown as TestElement | null;
+		expect(pill).not.toBeNull();
+		if (!pill) return;
+		await click(pill);
+		await flush();
+		expect(setSetting).toHaveBeenCalledWith("steeringTarget", "aside", "runtime");
+		expect(document.querySelector('button[data-steering-target-pill="aside"]')).not.toBeNull();
+		expect(document.querySelector('button[data-steering-target-pill="aside"]')?.textContent).toContain("Aside");
+		expect(findTextarea().getAttribute("placeholder")).toContain("Ask aside");
+
+		// Audio attachment card renders filename, WAV badge, and CSP-safe blob: <audio controls> player.
+		const revokeSpy = vi.spyOn(URL, "revokeObjectURL");
+		await act(async () => {
+			useComposerStore.setState({
+				audios: [
+					{
+						name: "voice-note.wav",
+						content: { type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+					},
+				],
+			});
+		});
+		const audioCard = document.querySelector("[data-audio-attachment]");
+		expect(audioCard).not.toBeNull();
+		expect(audioCard?.textContent).toContain("voice-note.wav");
+		expect(audioCard?.textContent).toContain("WAV");
+		const audioSrc = audioCard?.querySelector("audio")?.getAttribute("src") ?? "";
+		expect(audioSrc.startsWith("blob:")).toBe(true);
+		await act(async () => {
+			useComposerStore.setState({ audios: [] });
+		});
+		expect(revokeSpy).toHaveBeenCalledWith(audioSrc);
+		revokeSpy.mockRestore();
 	});
 });

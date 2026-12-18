@@ -1,5 +1,7 @@
 export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"0": "0",
+	steer: "직접 스티어링 (Steer)",
+	aside: "사이드 응답 (Aside)",
 	"0 KB": "0 KB",
 	"0 lines": "0줄",
 	"0 steps": "0단계",

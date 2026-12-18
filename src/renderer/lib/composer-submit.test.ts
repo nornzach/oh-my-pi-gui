@@ -11,6 +11,7 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { AvailableCommand, RpcResponse } from "../../shared/rpc-types";
 import { useSessionStore } from "../stores/session";
+import { useSettingsStore } from "../stores/settings";
 import { useToastStore } from "../stores/toast";
 import { useUiStore } from "../stores/ui";
 import { planComposerSubmit, settleComposerResponse } from "./composer-submit";
@@ -36,6 +37,7 @@ interface MockOmp {
 		getTranscript: Mock<() => Promise<RpcResponse>>;
 		getSubagents: Mock<() => Promise<RpcResponse>>;
 		setSubagentSubscription: Mock<(level: string) => Promise<RpcResponse>>;
+		setSetting: Mock<(key: string, value: unknown, scope?: string) => Promise<RpcResponse>>;
 	};
 	app: { quit: Mock<() => void> };
 	sessions: { consumePendingOpen: Mock<() => Promise<unknown>> };
@@ -73,6 +75,7 @@ function installMockOmp(): MockOmp {
 			getTranscript: vi.fn(async () => success({ messages: [] })),
 			getSubagents: vi.fn(async () => success({ subagents: [] })),
 			setSubagentSubscription: vi.fn(async () => success({})),
+			setSetting: vi.fn(async (_key: string, value: unknown) => success({ value })),
 		},
 		sessions: { consumePendingOpen: vi.fn(async () => null) },
 		app: { quit: vi.fn() },
@@ -248,6 +251,70 @@ describe("planComposerSubmit", () => {
 		if (followUpSubmit.kind !== "send") throw new Error("expected send");
 		await followUpSubmit.request();
 		expect(omp.rpc.followUp).toHaveBeenCalledWith("again", []);
+	});
+
+	it("routes mid-stream plain messages to aside when steeringTarget is aside, except followUp", async () => {
+		const omp = installMockOmp();
+		const btwAside = vi.fn(async () => ({ type: "response" as const, command: "btw_aside", success: true as const }));
+		const asideSubmit = planComposerSubmit({
+			message: "quick question",
+			images: [],
+			isStreaming: true,
+			mode: "steer",
+			steeringTarget: "aside",
+			commands: [],
+			rpc: { ...omp.rpc, btwAside },
+		});
+		expect(asideSubmit.kind).toBe("aside");
+		if (asideSubmit.kind !== "aside") return;
+		await asideSubmit.request();
+		expect(btwAside).toHaveBeenCalledWith("quick question", []);
+
+		// Explicit follow-up queue still goes to followUp even when steeringTarget is aside.
+		const followUpSubmit = planComposerSubmit({
+			message: "after this",
+			images: [],
+			isStreaming: true,
+			mode: "followUp",
+			steeringTarget: "aside",
+			commands: [],
+			rpc: { ...omp.rpc, btwAside },
+		});
+		expect(followUpSubmit.kind).toBe("send");
+		if (followUpSubmit.kind !== "send") return;
+		await followUpSubmit.request();
+		expect(omp.rpc.followUp).toHaveBeenCalledWith("after this", []);
+
+		// Attached audio bypasses aside (side turns cannot hear audio) and forwards audios to steer/prompt.
+		const audio = { type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" };
+		const audioSteerSubmit = planComposerSubmit({
+			message: "listen to this",
+			images: [],
+			audios: [audio],
+			isStreaming: true,
+			mode: "steer",
+			steeringTarget: "aside",
+			commands: [],
+			rpc: { ...omp.rpc, btwAside },
+		});
+		expect(audioSteerSubmit.kind).toBe("send");
+		if (audioSteerSubmit.kind !== "send") return;
+		await audioSteerSubmit.request();
+		expect(omp.rpc.steer).toHaveBeenCalledWith("listen to this", [], [audio]);
+
+		const audioPromptSubmit = planComposerSubmit({
+			message: "transcribe",
+			images: [],
+			audios: [audio],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+			rpc: { ...omp.rpc, btwAside },
+		});
+		expect(audioPromptSubmit.kind).toBe("send");
+		if (audioPromptSubmit.kind !== "send") return;
+		await audioPromptSubmit.request();
+		expect(omp.rpc.prompt).toHaveBeenCalledWith("transcribe", [], undefined, [audio]);
 	});
 
 	it("routes exact /clear to the native clear path when idle — never to the model", () => {
@@ -588,6 +655,64 @@ describe("planComposerSubmit GUI-only routing", () => {
 		if (withFiles.kind === "send") await withFiles.request();
 		expect(omp.rpc.prompt).toHaveBeenCalledWith(".", []);
 		expect(omp.rpc.resume).toHaveBeenCalledTimes(1);
+	});
+
+	it("handles /aside on|off|invalid and /steering-target alias without leaking to LLM", async () => {
+		const omp = installMockOmp();
+		useSettingsStore.setState({ steeringTarget: "aside" });
+
+		// `/aside on` must stay "aside" (not flip to "steer").
+		const onSubmit = planComposerSubmit({
+			message: "/aside on",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(onSubmit.kind).toBe("handled");
+		await Promise.resolve();
+		expect(omp.rpc.setSetting).toHaveBeenCalledWith("steeringTarget", "aside", "runtime");
+
+		// `/aside off` sets "steer".
+		omp.rpc.setSetting.mockClear();
+		const offSubmit = planComposerSubmit({
+			message: "/aside off",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(offSubmit.kind).toBe("handled");
+		await Promise.resolve();
+		expect(omp.rpc.setSetting).toHaveBeenCalledWith("steeringTarget", "steer", "runtime");
+
+		// Invalid arg warns and blocks without flipping or leaking to prompt.
+		omp.rpc.setSetting.mockClear();
+		const badSubmit = planComposerSubmit({
+			message: "/aside bogus",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(badSubmit.kind).toBe("blocked");
+		expect(omp.rpc.setSetting).not.toHaveBeenCalled();
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+
+		// `/steering-target` alias is intercepted instead of sent to the model.
+		useSettingsStore.setState({ steeringTarget: "steer" });
+		const aliasSubmit = planComposerSubmit({
+			message: "/steering-target",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(aliasSubmit.kind).toBe("handled");
+		await Promise.resolve();
+		expect(omp.rpc.setSetting).toHaveBeenCalledWith("steeringTarget", "aside", "runtime");
+		expect(omp.rpc.prompt).not.toHaveBeenCalled();
+		useSettingsStore.setState({ steeringTarget: "steer" });
 	});
 });
 

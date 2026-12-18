@@ -43,6 +43,7 @@ import type { PluginEffects } from "./plugin-effects";
 import type { DroppedProxy } from "./proxy";
 import type {
 	AgentSessionEvent,
+	AudioContent,
 	AvailableCommand,
 	CommandOutputFrame,
 	ConfigUpdateFrame,
@@ -1616,13 +1617,18 @@ export interface OmpApi {
 		command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
 		commandForTab(tabId: string, cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
 		getState(): Promise<RpcResponse>;
-		prompt(message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp"): Promise<RpcResponse>;
-		steer(message: string, images?: ImageContent[]): Promise<RpcResponse>;
-		followUp(message: string, images?: ImageContent[]): Promise<RpcResponse>;
+		prompt(
+			message: string,
+			images?: ImageContent[],
+			streamingBehavior?: "steer" | "followUp",
+			audios?: AudioContent[],
+		): Promise<RpcResponse>;
+		steer(message: string, images?: ImageContent[], audios?: AudioContent[]): Promise<RpcResponse>;
+		followUp(message: string, images?: ImageContent[], audios?: AudioContent[]): Promise<RpcResponse>;
 		abort(): Promise<RpcResponse>;
 		abortCompaction(): Promise<RpcResponse>;
 		resume(): Promise<RpcResponse>;
-		abortAndPrompt(message: string): Promise<RpcResponse>;
+		abortAndPrompt(message: string, images?: ImageContent[], audios?: AudioContent[]): Promise<RpcResponse>;
 		newSession(parentSession?: string): Promise<RpcResponse>;
 		dropSession(): Promise<RpcResponse>;
 		switchSession(sessionPath: string, model?: SessionModelOverride): Promise<RpcResponse>;
@@ -1636,7 +1642,12 @@ export interface OmpApi {
 		queueRemove(queueId: string): Promise<RpcResponse>;
 		queueMove(queueId: string, toIndex: number, toLane?: "steering" | "followUp"): Promise<RpcResponse>;
 		queueClear(lane?: "steering" | "followUp"): Promise<RpcResponse>;
-		setModel(provider: string, modelId: string): Promise<RpcResponse>;
+		setModel(
+			provider: string,
+			modelId: string,
+			options?: { thinkingLevel?: ThinkingLevel | "auto"; role?: string },
+		): Promise<RpcResponse>;
+		getModelPicker(query?: string, limit?: number): Promise<RpcResponse>;
 		cycleModel(direction?: "forward" | "backward"): Promise<RpcResponse>;
 		retry(): Promise<RpcResponse>;
 		clearContext(): Promise<RpcResponse>;
@@ -1650,6 +1661,7 @@ export interface OmpApi {
 		reloadPlugins(): Promise<RpcResponse>;
 		reload(options?: { keep?: boolean; tree?: boolean }): Promise<RpcResponse>;
 		btwSteer(recordId: string): Promise<RpcResponse>;
+		btwAside(question: string, images?: ImageContent[]): Promise<RpcResponse>;
 		setForceTool(payload: { tool: string } | { clear: true }): Promise<RpcResponse>;
 		getForceTool(): Promise<RpcResponse>;
 		listForeignSessions(source: "claude" | "codex"): Promise<RpcResponse>;
@@ -1896,6 +1908,7 @@ export interface OmpApi {
 		onTabBatch(callback: (events: AgentSessionEvent[], tabId: string) => void): () => void;
 		onTabSidecarStatus(callback: (status: IpcSidecarStatusPayload, tabId: string) => void): () => void;
 		onTabSubagentFrame(callback: (frame: SubagentFrame, tabId: string) => void): () => void;
+		onTabBtwFrame(callback: (frame: RpcBtwFrame, tabId: string) => void): () => void;
 		onTabDictationFrame(callback: (frame: RpcDictationFrame, tabId: string) => void): () => void;
 		onTabModelCatalogUpdate(callback: (frame: ModelCatalogUpdateFrame, tabId: string) => void): () => void;
 		onTabCommandsUpdate(callback: (commands: AvailableCommand[], tabId: string) => void): () => void;

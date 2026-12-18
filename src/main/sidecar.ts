@@ -41,10 +41,12 @@ import { bundledOmpFilename, isUsableBundledOmp } from "./bundled-omp-path";
 import { EventBatcher } from "./event-batcher";
 import { dropUnsupportedProxies } from "./proxy-env";
 import { attachNdjsonParser, supportsRpcProtocolV2 } from "./rpc-bridge";
-import { RpcClient } from "./rpc-client";
+import { RpcClient, RpcPreSendError } from "./rpc-client";
 
 const MAX_RESTART_ATTEMPTS = 3;
 const RESTART_DELAYS = [1000, 2000, 4000];
+/** Matches Core `MAX_RPC_REASSEMBLED_BYTES` (64 MiB) so oversized frames fail fast before hitting stdin. */
+const MAX_RPC_STDIN_BYTES = 64 * 1024 * 1024;
 
 /**
  * Budget for a warm spare's `switch_session` (gui#29). Loading a large
@@ -445,8 +447,12 @@ export class SidecarManager extends EventEmitter {
 
 		// Set up RPC client with stdin writer
 		const send = (frame: object) => {
+			const line = `${JSON.stringify(frame)}\n`;
+			if (Buffer.byteLength(line, "utf8") > MAX_RPC_STDIN_BYTES) {
+				throw new RpcPreSendError("RPC command exceeds 64 MiB transport limit");
+			}
 			if (child.stdin?.writable) {
-				child.stdin.write(`${JSON.stringify(frame)}\n`);
+				child.stdin.write(line);
 			}
 		};
 		this.#rpcClient = new RpcClient(send);

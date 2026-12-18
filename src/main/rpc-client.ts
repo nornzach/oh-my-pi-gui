@@ -6,6 +6,17 @@ import type { RpcCommand, RpcResponse } from "../shared/rpc-types";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 
+/** Raised when a command fails validation/framing before reaching sidecar stdin. */
+export class RpcPreSendError extends Error {
+	readonly code: string;
+
+	constructor(message: string, code = "rpc_payload_too_large") {
+		super(message);
+		this.name = "RpcPreSendError";
+		this.code = code;
+	}
+}
+
 interface PendingRequest {
 	resolve: (response: RpcResponse) => void;
 	reject: (error: Error) => void;
@@ -35,7 +46,13 @@ export class RpcClient {
 		}, timeout);
 
 		this.#pending.set(id, { resolve, reject, timer });
-		this.#send({ ...cmd, id });
+		try {
+			this.#send({ ...cmd, id });
+		} catch (err) {
+			clearTimeout(timer);
+			this.#pending.delete(id);
+			throw err;
+		}
 		return promise;
 	}
 

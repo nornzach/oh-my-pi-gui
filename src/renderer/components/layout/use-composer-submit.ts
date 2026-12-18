@@ -23,7 +23,13 @@ import { dropReferencedPastes, expandPasteMarkers } from "../../lib/paste-blobs"
 import { parseQueueShorthand, splitQueuedMessages } from "../../lib/queue-input";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { type BtwStore, useBtwStore } from "../../stores/btw";
-import { type ComposerFile, type ComposerImage, type ComposerStore, useComposerStore } from "../../stores/composer";
+import {
+	type ComposerAudio,
+	type ComposerFile,
+	type ComposerImage,
+	type ComposerStore,
+	useComposerStore,
+} from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { type MessagesStore, useMessagesStore } from "../../stores/messages";
 import { type SessionStore, useSessionStore } from "../../stores/session";
@@ -32,7 +38,7 @@ import { type SettingsStore, useSettingsStore } from "../../stores/settings";
 import { restoreTabComposer, useTabsStore } from "../../stores/tabs";
 import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { appendMentions, droppedFileMention } from "./input-area-utils";
+import { appendMentions, droppedFileMention, isAudioFilePath } from "./input-area-utils";
 
 /** Mirror Core's `parseScheduleCommand`: `/schedule [list | cancel <id|all> | <when> <prompt…>]`. */
 function parseScheduleArgs(
@@ -90,11 +96,35 @@ export function useComposerSubmit({
 	const activeTabId = useTabsStore(state => state.activeTabId);
 	const runtimeTabId = contextTabId ?? activeTabId;
 	const connectingToast = useRef<number | null>(null);
+	const pendingRestores = useBtwStore(state => state.pendingRestores);
 	useEffect(() => {
 		if (status !== "ready" || connectingToast.current === null) return;
 		useToastStore.getState().dismiss(connectingToast.current);
 		connectingToast.current = null;
 	}, [status]);
+	useEffect(() => {
+		if (pendingRestores.length === 0) return;
+		const btwStore = (runtimeTabId ? sessionRuntimeStore<BtwStore>(runtimeTabId, "btw") : null) ?? useBtwStore;
+		const restored = btwStore.getState().consumePendingRestores();
+		if (restored.length === 0) return;
+		const restoredText = restored
+			.map(item => item.text.trim())
+			.filter(Boolean)
+			.join("\n\n");
+		const restoredImages: ComposerImage[] = restored.flatMap(item =>
+			(item.images ?? []).map(content => ({
+				content,
+				preview: `data:${content.mimeType};base64,${content.data}`,
+			})),
+		);
+		if (restoredText) {
+			setText(current => (current.trim() ? `${restoredText}\n\n${current}` : restoredText));
+		}
+		if (restoredImages.length > 0) {
+			setImages(current => [...restoredImages, ...current]);
+		}
+		toast({ variant: "info", message: t("btw.aside.restoredToEditor") });
+	}, [pendingRestores, runtimeTabId, setImages, setText, t]);
 	const send = useCallback(
 		// `overrideText` sends a freshly computed value (voice dictation submit
 		// trigger) instead of the rendered `text` state, which lags a setText.
@@ -106,8 +136,14 @@ export function useComposerSubmit({
 			const originTabId = runtimeTabId;
 			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
 			const originComposer = sessionRuntimeStore<ComposerStore>(originTabId, "composer") ?? useComposerStore;
-			const { files, sending: inFlight, submissionUncertain } = originComposer.getState();
-			if (inFlight || submissionUncertain || (!message && images.length === 0 && files.length === 0)) return;
+			const { files, audios, sending: inFlight, submissionUncertain } = originComposer.getState();
+			if (
+				inFlight ||
+				submissionUncertain ||
+				(!message && images.length === 0 && audios.length === 0 && files.length === 0)
+			) {
+				return;
+			}
 			if (status !== "ready") {
 				connectingToast.current = toast({ variant: "warning", message: t("input.agentConnecting") });
 				return;
@@ -125,7 +161,12 @@ export function useComposerSubmit({
 					? sessionRuntimeStore<ComposerStore>(originTabId, "composer") === originComposer
 					: useTabsStore.getState().activeTabId === originTabId &&
 						useSessionStore.getState().sessionId === originSessionId;
-			const restoreDraft = (draft: string, attachments: ComposerImage[], localFiles?: ComposerFile[]) =>
+			const restoreDraft = (
+				draft: string,
+				attachments: ComposerImage[],
+				localFiles?: ComposerFile[],
+				audioAttachments?: ComposerAudio[],
+			) =>
 				restoreTabComposer(
 					originTabId,
 					originSessionId,
@@ -133,6 +174,7 @@ export function useComposerSubmit({
 					attachments,
 					originSession ? originComposer : undefined,
 					localFiles,
+					audioAttachments,
 				);
 
 			let uncertain = false;
@@ -164,6 +206,9 @@ export function useComposerSubmit({
 			const parsed = parseComposerMode(expandedMessage);
 			if (parsed?.mode === "bash" && parsed.body) {
 				const previousImages = images;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
 				setText("");
 				setImages([]);
 				setMenu(null);
@@ -215,6 +260,9 @@ export function useComposerSubmit({
 			// today and the GUI tracks no kernel state to source it from.
 			if (parsed?.mode === "python" && parsed.body) {
 				const previousImages = images;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
 				setText("");
 				setImages([]);
 				setMenu(null);
@@ -266,13 +314,18 @@ export function useComposerSubmit({
 			const queueBody = parseQueueShorthand(expandedMessage);
 			if (queueBody !== undefined) {
 				const payload = images.map(image => image.content);
+				const audioPayload = audios.map(audio => audio.content);
 				const items = splitQueuedMessages(queueBody);
 				// With no text, a queued attachment still gets a single item.
-				if (items.length === 0 && payload.length === 0 && files.length === 0) {
+				if (items.length === 0 && payload.length === 0 && audioPayload.length === 0 && files.length === 0) {
 					toast({ variant: "warning", message: t("input.queue.usage") });
 					return;
 				}
 				const previousImages = images;
+				const previousAudios = audios;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
 				const dispatchItems = items.length > 0 ? items : [""];
 				if (dispatchItems.some(item => isGuiOnlyBuiltinCommand(item, commands))) {
 					toast({ variant: "warning", message: t("input.queue.guiCommand") });
@@ -280,7 +333,7 @@ export function useComposerSubmit({
 				}
 				setText("");
 				setImages([]);
-				originComposer.setState({ files: [] });
+				originComposer.setState({ audios: [], files: [] });
 				setMenu(null);
 				const startImmediately = !isStreaming && queuedMessageCount === 0;
 				// session.followUp throws on extension-command text (agent-session.ts:5508-5510),
@@ -300,15 +353,22 @@ export function useComposerSubmit({
 							const item =
 								index === dispatchItems.length - 1 ? withFileMentions(draftItem, files, originCwd) : draftItem;
 							const itemImages = index === 0 ? payload : undefined;
+							const itemAudios = index === 0 && audioPayload.length > 0 ? audioPayload : undefined;
 							const isExtensionCommand =
 								item.startsWith("/") && extensionCommandNames.has(/^\/([a-z0-9-]+)/i.exec(item)?.[1] ?? "");
 							deliveryPending = true;
 							const response =
 								startImmediately && index === 0
-									? await rpc.prompt(item, itemImages, "followUp")
+									? itemAudios
+										? await rpc.prompt(item, itemImages, "followUp", itemAudios)
+										: await rpc.prompt(item, itemImages, "followUp")
 									: isExtensionCommand
-										? await rpc.prompt(item, itemImages)
-										: await rpc.followUp(item, itemImages);
+										? itemAudios
+											? await rpc.prompt(item, itemImages, undefined, itemAudios)
+											: await rpc.prompt(item, itemImages)
+										: itemAudios
+											? await rpc.followUp(item, itemImages, itemAudios)
+											: await rpc.followUp(item, itemImages);
 							deliveryPending = false;
 							if (!response.success) {
 								if (response.code === "rpc_delivery_unknown") markUncertain();
@@ -324,7 +384,7 @@ export function useComposerSubmit({
 					} catch (error) {
 						if (deliveryPending) markUncertain();
 						if (sent === 0) {
-							restoreDraft(message, previousImages, files);
+							restoreDraft(message, previousImages, files, previousAudios);
 						} else {
 							// Partial failure: restore the remainder in the exact shorthand
 							// shape the parser can consume again. Continuation indentation
@@ -359,7 +419,10 @@ export function useComposerSubmit({
 			if (scheduleMatch) {
 				const parsedSchedule = parseScheduleArgs(scheduleMatch[1] ?? "");
 				const previousImages = images;
-				const hasAttachments = previousImages.length > 0 || files.length > 0;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
+				const hasAttachments = previousImages.length > 0 || audios.length > 0 || files.length > 0;
 				// Scheduled prompts carry text only: keep any composer attachments intact.
 				setText("");
 				setMenu(null);
@@ -463,38 +526,93 @@ export function useComposerSubmit({
 			// while streaming), session-replacing commands are blocked while
 			// busy, and local-only resolutions rehydrate the transcript.
 			const payload = images.map(image => image.content);
+			const audioPayload = audios.map(audio => audio.content);
+			const hasAudioAttachment =
+				audioPayload.length > 0 || files.some(file => isAudioFilePath(file.path ?? file.name));
 			const wireMessage = withFileMentions(expandedMessage, files, originCwd);
 			const originSettings = sessionRuntimeStore<SettingsStore>(originTabId, "settings") ?? useSettingsStore;
+			const isCollabGuest = (originSession ?? useSessionStore).getState().collab?.role === "guest";
 			const submit = planComposerSubmit({
 				message: expandedMessage,
 				wireMessage,
 				images: payload,
+				audios: audioPayload,
+				hasAudio: hasAudioAttachment,
 				hasAttachments: files.length > 0,
 				isStreaming,
 				mode,
 				commands,
 				continueShortcuts: originSettings.getState().continueShortcuts,
+				steeringTarget: isCollabGuest ? "steer" : originSettings.getState().steeringTarget,
 				rpc,
 			});
 			if (submit.kind === "blocked") return;
 			if (submit.kind === "btw") {
 				const originBtw = sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore;
+				const previousImages = images;
 				setText("");
-				// The BTW RPC accepts text; preserve images for the next main-conversation send.
+				setImages([]);
 				originComposer.setState({ files: [] });
 				setMenu(null);
 				setSending(true);
 				useUiStore.getState().setPanelTab("btw");
 				void originBtw
 					.getState()
-					.ask(submit.question)
+					.ask(submit.question, undefined, payload.length > 0 ? payload : undefined)
 					.then(() => {
 						useInputHistoryStore.getState().record(historyMessage, originCwd);
 						dropReferencedPastes(message);
 					})
 					.catch(error => {
-						restoreDraft(message, [], files);
+						restoreDraft(message, previousImages, files);
 						toast({ variant: "error", title: t("btw.title"), message: describeError(error) });
+					})
+					.finally(() => {
+						if (originStillActive()) setSending(false);
+					});
+				return;
+			}
+			if (submit.kind === "aside") {
+				const previousImages = images;
+				setText("");
+				setImages([]);
+				originComposer.setState({ files: [] });
+				setMenu(null);
+				setSending(true);
+				void submit
+					.request()
+					.then(async response => {
+						const data = response.success ? (response.data as { accepted?: boolean } | undefined) : undefined;
+						if (response.success && data?.accepted === true) {
+							useInputHistoryStore.getState().record(historyMessage, originCwd);
+							dropReferencedPastes(message);
+							return;
+						}
+						// Sidecar declined aside (e.g. another /btw running, main went idle, or pre-19.8 sidecar): fall back to normal steer.
+						if (response.success || /unknown command/i.test(response.error ?? "")) {
+							if (!originStillActive()) {
+								restoreDraft(message, previousImages, files);
+								return;
+							}
+							const steerRes = await submit.fallbackSteer();
+							if (!steerRes.success) {
+								if (steerRes.code === "rpc_delivery_unknown") markUncertain();
+								restoreDraft(message, previousImages, files);
+								showSendError(t("input.sendFailed"), steerRes.error);
+								return;
+							}
+							useInputHistoryStore.getState().record(historyMessage, originCwd);
+							dropReferencedPastes(message);
+							return;
+						}
+						if (response.code === "rpc_delivery_unknown") markUncertain();
+						restoreDraft(message, previousImages, files);
+						showSendError(t("input.sendFailed"), response.error);
+					})
+					.catch(error => {
+						markUncertain();
+						restoreDraft(message, previousImages, files);
+						showSendError(t("input.sendFailed"), describeError(error));
 					})
 					.finally(() => {
 						if (originStillActive()) setSending(false);
@@ -513,6 +631,9 @@ export function useComposerSubmit({
 			// is restored when the server refuses (busy).
 			if (submit.kind === "clear") {
 				const previousImages = images;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
 				setText("");
 				setImages([]);
 				setMenu(null);
@@ -528,6 +649,9 @@ export function useComposerSubmit({
 			}
 			if (submit.kind === "compact") {
 				const previousImages = images;
+				if (!isStreaming) {
+					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+				}
 				setText("");
 				setImages([]);
 				setMenu(null);
@@ -563,11 +687,19 @@ export function useComposerSubmit({
 				return;
 			}
 			const previousImages = images;
+			const previousAudios = audios;
+			if (!isStreaming) {
+				(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
+			}
 			const optimisticMessage: AgentMessage | undefined =
 				!isStreaming && !expandedMessage.startsWith("/")
 					? {
 							role: "user",
-							content: [{ type: "text", text: wireMessage }, ...payload],
+							content: [
+								...(wireMessage ? [{ type: "text" as const, text: wireMessage }] : []),
+								...payload,
+								...audioPayload,
+							],
 							timestamp: Date.now(),
 							optimistic: true,
 							optimisticAfterEntryId:
@@ -580,7 +712,7 @@ export function useComposerSubmit({
 			(originSession ?? useSessionStore).getState().pinTranscriptToBottom();
 			setText("");
 			setImages([]);
-			originComposer.setState({ files: [] });
+			originComposer.setState({ files: [], audios: [] });
 			setMenu(null);
 			setSending(true);
 			let accepted = false;
@@ -590,7 +722,7 @@ export function useComposerSubmit({
 			setTimeout(() => {
 				if (!originStillActive()) {
 					if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
-					restoreDraft(message, previousImages, files);
+					restoreDraft(message, previousImages, files, previousAudios);
 					return;
 				}
 				if (expandedMessage.startsWith("/")) {
@@ -602,7 +734,7 @@ export function useComposerSubmit({
 						if (!response.success) {
 							if (response.code === "rpc_delivery_unknown") markUncertain();
 							if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
-							restoreDraft(message, previousImages, files);
+							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.sendFailed"), response.error);
 							return;
 						}
@@ -619,7 +751,7 @@ export function useComposerSubmit({
 						}
 						markUncertain();
 						if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
-						restoreDraft(message, previousImages, files);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), describeError(error));
 					})
 					.finally(() => {

@@ -132,6 +132,7 @@ export const CUSTOM_PROVIDER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"typesafe",
 ] as const;
 
@@ -150,6 +151,7 @@ export const CUSTOM_MODEL_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"stencil-systemone",
 	"typesafe",
 	"openai-images",
 	"openrouter-images",
@@ -197,6 +199,7 @@ export const MODEL_API_KINDS: Readonly<Record<string, readonly string[] | null>>
 	"workers-ai-systemone": ["judge"],
 	"liquid-systemone": ["judge"],
 	"nace-systemone": ["judge"],
+	"stencil-systemone": ["judge"],
 	typesafe: ["judge"],
 	"openai-images": ["image"],
 	"openrouter-images": ["image"],

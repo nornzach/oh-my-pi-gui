@@ -8,12 +8,26 @@
  * or an updater.
  */
 import { createStore } from "zustand/vanilla";
-import type { ImageContent } from "../../shared/rpc-types";
+import type { AudioContent, ImageContent } from "../../shared/rpc-types";
 import { createScopedStoreHook } from "./session-runtime-context";
 
 export interface ComposerImage {
 	content: ImageContent;
 	preview: string;
+}
+
+export interface ComposerAudio {
+	name: string;
+	content: AudioContent;
+}
+
+/** Build a staged composer audio entry from a wire/transcript `AudioContent` block. */
+export function audioContentToComposerAudio(content: AudioContent, index = 0): ComposerAudio {
+	const ext = content.mimeType === "audio/wav" ? "wav" : "mp3";
+	return {
+		name: index > 0 ? `audio-${index + 1}.${ext}` : `audio.${ext}`,
+		content,
+	};
 }
 
 export interface ComposerFile {
@@ -37,11 +51,13 @@ export interface ComposerStore {
 	setSubmissionUncertain: (value: boolean) => void;
 	setReadOnly: (value: boolean) => void;
 	images: ComposerImage[];
+	audios: ComposerAudio[];
 	files: ComposerFile[];
 	/** Replace the draft, or compute the next value from the current one
 	 * (React setState parity — InputArea's updater-form call sites unchanged). */
 	setDraft: (next: string | ((current: string) => string)) => void;
 	setImages: (next: ComposerImage[] | ((current: ComposerImage[]) => ComposerImage[])) => void;
+	setAudios: (next: ComposerAudio[] | ((current: ComposerAudio[]) => ComposerAudio[])) => void;
 	addFiles: (files: ComposerFile[]) => void;
 	removeFile: (key: string) => void;
 	/**
@@ -67,11 +83,14 @@ export const createComposerStore = () =>
 		setSubmissionUncertain: submissionUncertain => set({ submissionUncertain }),
 		setReadOnly: readOnly => set({ readOnly }),
 		images: [],
+		audios: [],
 		files: [],
 		setDraft: next =>
 			set(state => (state.readOnly ? state : { draft: typeof next === "function" ? next(state.draft) : next })),
 		setImages: next =>
 			set(state => (state.readOnly ? state : { images: typeof next === "function" ? next(state.images) : next })),
+		setAudios: next =>
+			set(state => (state.readOnly ? state : { audios: typeof next === "function" ? next(state.audios) : next })),
 		addFiles: files => set(state => (state.readOnly ? state : { files: mergeComposerFiles(state.files, files) })),
 		removeFile: key =>
 			set(state => (state.readOnly ? state : { files: state.files.filter(file => composerFileKey(file) !== key) })),
@@ -83,6 +102,7 @@ export const createComposerStore = () =>
 			set({
 				draft: "",
 				images: [],
+				audios: [],
 				files: [],
 				sending: false,
 				submissionUncertain: false,

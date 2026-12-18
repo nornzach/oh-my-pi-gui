@@ -48,6 +48,7 @@ export function ComposerModes() {
 	const autoRetry = useSettingsStore(s => s.autoRetry);
 	const steeringMode = useSettingsStore(s => s.steeringMode);
 	const interruptMode = useSettingsStore(s => s.interruptMode);
+	const steeringTarget = useSettingsStore(s => s.steeringTarget);
 	const openModelRoles = useUiStore(s => s.openModelRoles);
 	const openModes = useUiStore(s => s.openModes);
 
@@ -64,6 +65,7 @@ export function ComposerModes() {
 		planModeEnabled ? t("input.plan.label") : null,
 		preciseModeEnabled ? t("modesPanel.tabs.precise") : null,
 		prewalkArmed ? t("cmd.prewalk") : null,
+		steeringTarget === "aside" ? t("btw.aside.label") : null,
 		goalStatusInFooter && goalActive ? t("modesPanel.tabs.goal") : null,
 		loopActive ? t("modesPanel.tabs.loop") : null,
 		vibeModeEnabled ? t("modesPanel.tabs.vibe") : null,
@@ -259,6 +261,14 @@ export function ComposerModes() {
 								label={t("cmd.prewalk")}
 								checked={prewalkArmed}
 								onToggle={() => void update(() => rpc.setPrewalk(!prewalkArmed), "prewalk")}
+							/>
+							<MoreRow
+								label={t("input.more.steeringAside")}
+								checked={steeringTarget === "aside"}
+								onToggle={() => {
+									const next = steeringTarget === "aside" ? "steer" : "aside";
+									void update(() => rpc.setSetting("steeringTarget", next, "runtime"));
+								}}
 							/>
 							<MoreRow
 								label={t("input.more.steeringAll")}

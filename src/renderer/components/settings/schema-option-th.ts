@@ -1,5 +1,7 @@
 export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Detailed: "ละเอียด",
+	steer: "สั่งงานโดยตรง (Steer)",
+	aside: "ตอบด้านข้าง (Aside)",
 	Concise: "ย่อ",
 	Ladder: "เพิ่มเวลาทีละขั้น",
 	"Active Model Only": "เฉพาะโมเดลปัจจุบัน",

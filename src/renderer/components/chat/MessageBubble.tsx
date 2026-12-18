@@ -68,6 +68,7 @@ import { CopyButton } from "../common/CopyButton";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
 import { TechnicalDetails } from "../common/TechnicalDetails";
+import { audioBase64ToBytes } from "../layout/input-area-utils";
 import { PathLink } from "../tools/PathLink";
 import { type RunningIndicator, ToolCard } from "../tools/ToolCard";
 import { CodeBlock } from "./CodeBlock";
@@ -160,9 +161,7 @@ function InlineAudioAttachment({ audio }: { audio: AudioContent }) {
 	useEffect(() => {
 		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
 		try {
-			const binary = atob(audio.data);
-			const bytes = new Uint8Array(binary.length);
-			for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+			const bytes = audioBase64ToBytes(audio.data);
 			const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType || "audio/mpeg" }));
 			setBlobUrl(url);
 			return () => {
@@ -880,7 +879,7 @@ function ClampedAssignment({ children }: { children: ReactNode }) {
 
 interface UserMessageEditorProps {
 	initialText: string;
-	hasImages: boolean;
+	hasAttachments: boolean;
 	submitting: boolean;
 	disabled: boolean;
 	onCancel: () => void;
@@ -896,7 +895,7 @@ function resizeEditTextarea(el: HTMLTextAreaElement | null): void {
 /** Inline editor shown inside a user chat bubble; forks and resends only on Send (#103). */
 function UserMessageEditor({
 	initialText,
-	hasImages,
+	hasAttachments,
 	submitting,
 	disabled,
 	onCancel,
@@ -918,7 +917,7 @@ function UserMessageEditor({
 		resizeEditTextarea(textareaRef.current);
 	}, []);
 
-	const canSend = !submitting && !disabled && (draft.trim().length > 0 || hasImages);
+	const canSend = !submitting && !disabled && (draft.trim().length > 0 || hasAttachments);
 	const sendKey = shiftEnterToSend ? "Shift+Enter" : "Enter";
 
 	const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1096,11 +1095,11 @@ export const MessageBubble = memo(function MessageBubble({
 		setEditing(false);
 	};
 
-	const handleSubmitEdit = async (draft: string, images: ImageContent[]) => {
+	const handleSubmitEdit = async (draft: string, images: ImageContent[], audios: AudioContent[] = []) => {
 		if (branching || switchPending) return;
 		setBranching(true);
 		try {
-			const result = await resendEditedMessage(message, draft, images, rpc, tabId);
+			const result = await resendEditedMessage(message, draft, images, rpc, tabId, audios);
 			if (result === "cancelled") {
 				toast({ variant: "info", message: t("branchPicker.cancelled") });
 				return;
@@ -1198,10 +1197,10 @@ export const MessageBubble = memo(function MessageBubble({
 								<UserMessageEditor
 									key={messageKey}
 									disabled={switchPending}
-									hasImages={userImages.length > 0}
+									hasAttachments={userImages.length > 0 || userAudios.length > 0}
 									initialText={editableMessageText(message)}
 									onCancel={handleCancelEdit}
-									onSubmit={draft => void handleSubmitEdit(draft, userImages)}
+									onSubmit={draft => void handleSubmitEdit(draft, userImages, userAudios)}
 									submitting={branching}
 								/>
 							) : readOnly ? (

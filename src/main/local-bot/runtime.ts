@@ -2609,11 +2609,18 @@ export class LocalBotRuntime {
 		sidecar.on("hostToolCall", onHostTool);
 		sidecar.on("frame", onFrame);
 		sidecar.on("status", onStatus);
-		promptId = client.fire({
-			type: "prompt",
-			message: queued.prompt,
-			...(queued.images && queued.images.length > 0 ? { images: queued.images } : {}),
-		});
+		try {
+			promptId = client.fire({
+				type: "prompt",
+				message: queued.prompt,
+				...(queued.images && queued.images.length > 0 ? { images: queued.images } : {}),
+			});
+		} catch (cause) {
+			finish(
+				undefined,
+				new BotRunError(cause instanceof Error ? cause.message : String(cause), { retryable: false }),
+			);
+		}
 		return await done.promise;
 	}
 
