@@ -72,3 +72,25 @@ it("rejects non-UTF-8 and oversized files", async () => {
 	await fs.truncate(file, 2_000_001);
 	expect(await openWorkspaceEdit(project, "file.bin")).toEqual({ ok: false, reason: "tooLarge" });
 });
+
+it("allows direct session-local files while blocking workspace directory symlink pivots into sessionLocalRoot", async () => {
+	const sessionLocal = path.join(temp, "session-local");
+	await fs.mkdir(sessionLocal);
+	const planFile = path.join(sessionLocal, "PLAN.md");
+	await fs.writeFile(planFile, "# Plan\n");
+
+	// Direct path inside sessionLocalRoot is allowed.
+	expect(await openWorkspaceEdit(project, planFile, sessionLocal)).toMatchObject({
+		ok: true,
+		content: "# Plan\n",
+	});
+
+	if (process.platform !== "win32") {
+		// Directory symlink inside an untrusted workspace pivoting into sessionLocalRoot must be blocked.
+		await fs.symlink(sessionLocal, path.join(project, "pivot"));
+		expect(await openWorkspaceEdit(project, "pivot/PLAN.md", sessionLocal)).toEqual({
+			ok: false,
+			reason: "outside",
+		});
+	}
+});

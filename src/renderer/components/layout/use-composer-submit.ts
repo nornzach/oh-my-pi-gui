@@ -127,30 +127,36 @@ export function useComposerSubmit({
 	}, [pendingRestores, runtimeTabId, setImages, setText, t]);
 	const send = useCallback(
 		// `overrideText` sends a freshly computed value (voice dictation submit
-		// trigger) instead of the rendered `text` state, which lags a setText.
-		// While a turn runs, `mode` steers it (Enter) or queues a follow-up behind
-		// it (⌘Enter); an idle session starts a turn either way.
-		(overrideText?: string, mode: ComposerSendMode = "steer") => {
+		// trigger or Quick Launcher) instead of the rendered `text` state.
+		// `options.isolated` sends `overrideText` on its own without sweeping up
+		// or clearing the composer's existing draft/attachments.
+		// Returns `true` if the submission was accepted/dispatched, `false` if blocked.
+		(overrideText?: string, mode: ComposerSendMode = "steer", options?: { isolated?: boolean }): boolean => {
+			const isolated = options?.isolated === true;
 			const message = (overrideText ?? text).trim();
-			if (sending || !routeReady || !runtimeTabId) return;
+			if (sending || !routeReady || !runtimeTabId) return false;
 			const originTabId = runtimeTabId;
 			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
 			const originComposer = sessionRuntimeStore<ComposerStore>(originTabId, "composer") ?? useComposerStore;
-			const { files, audios, sending: inFlight, submissionUncertain } = originComposer.getState();
+			const composerState = originComposer.getState();
+			const files = isolated ? [] : composerState.files;
+			const audios = isolated ? [] : composerState.audios;
+			const activeImages = isolated ? [] : images;
+			const { sending: inFlight, submissionUncertain } = composerState;
 			if (
 				inFlight ||
 				submissionUncertain ||
-				(!message && images.length === 0 && audios.length === 0 && files.length === 0)
+				(!message && activeImages.length === 0 && audios.length === 0 && files.length === 0)
 			) {
-				return;
+				return false;
 			}
 			if (status !== "ready") {
 				connectingToast.current = toast({ variant: "warning", message: t("input.agentConnecting") });
-				return;
+				return false;
 			}
 			if ((originSession?.getState() ?? useSessionStore.getState()).collab?.readOnly) {
 				toast({ variant: "warning", message: t("collab.readOnlyInput") });
-				return;
+				return false;
 			}
 
 			const originMessages = sessionRuntimeStore<MessagesStore>(originTabId, "messages") ?? useMessagesStore;
@@ -161,12 +167,33 @@ export function useComposerSubmit({
 					? sessionRuntimeStore<ComposerStore>(originTabId, "composer") === originComposer
 					: useTabsStore.getState().activeTabId === originTabId &&
 						useSessionStore.getState().sessionId === originSessionId;
+			const clearComposerOnSend = () => {
+				if (isolated) return;
+				setText("");
+				setImages([]);
+				originComposer.setState({ files: [], audios: [] });
+				setMenu(null);
+			};
 			const restoreDraft = (
 				draft: string,
 				attachments: ComposerImage[],
 				localFiles?: ComposerFile[],
 				audioAttachments?: ComposerAudio[],
-			) =>
+			) => {
+				if (isolated) {
+					// Write directly to the origin tab's composer store so a failed Quick Launcher
+					// prompt is preserved even if the user switched tabs and unmounted InputArea.
+					if (originSession) {
+						originComposer.getState().setDraft(current => (current.trim() ? `${draft}\n\n${current}` : draft));
+					} else {
+						window.dispatchEvent(
+							new CustomEvent("omp:fill-composer", {
+								detail: { text: draft, prepend: true, tabId: originTabId },
+							}),
+						);
+					}
+					return;
+				}
 				restoreTabComposer(
 					originTabId,
 					originSessionId,
@@ -176,6 +203,7 @@ export function useComposerSubmit({
 					localFiles,
 					audioAttachments,
 				);
+			};
 
 			let uncertain = false;
 			const showSendError = (title: string, message: string) =>
@@ -205,13 +233,11 @@ export function useComposerSubmit({
 			// never ran.
 			const parsed = parseComposerMode(expandedMessage);
 			if (parsed?.mode === "bash" && parsed.body) {
-				const previousImages = images;
+				const previousImages = activeImages;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
-				setText("");
-				setImages([]);
-				setMenu(null);
+				clearComposerOnSend();
 				setSending(true);
 				let accepted = false;
 				const pending: AgentMessage = {
@@ -251,7 +277,7 @@ export function useComposerSubmit({
 					.finally(() => {
 						if (originStillActive()) setSending(false);
 					});
-				return;
+				return true;
 			}
 
 			// `$ code` → python mode (TUI parity): run through the eval RPC, showing a
@@ -259,13 +285,11 @@ export function useComposerSubmit({
 			// lands. Language is left to the sidecar — interactive eval is python-only
 			// today and the GUI tracks no kernel state to source it from.
 			if (parsed?.mode === "python" && parsed.body) {
-				const previousImages = images;
+				const previousImages = activeImages;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
-				setText("");
-				setImages([]);
-				setMenu(null);
+				clearComposerOnSend();
 				setSending(true);
 				let accepted = false;
 				const pending: AgentMessage = {
@@ -304,7 +328,7 @@ export function useComposerSubmit({
 					.finally(() => {
 						if (originStillActive()) setSending(false);
 					});
-				return;
+				return true;
 			}
 
 			// `->` / `=>` yield-queue shorthand (TUI #queueForYield parity): split an
@@ -313,15 +337,15 @@ export function useComposerSubmit({
 			// images ride on the first item only.
 			const queueBody = parseQueueShorthand(expandedMessage);
 			if (queueBody !== undefined) {
-				const payload = images.map(image => image.content);
+				const payload = activeImages.map(image => image.content);
 				const audioPayload = audios.map(audio => audio.content);
 				const items = splitQueuedMessages(queueBody);
 				// With no text, a queued attachment still gets a single item.
 				if (items.length === 0 && payload.length === 0 && audioPayload.length === 0 && files.length === 0) {
 					toast({ variant: "warning", message: t("input.queue.usage") });
-					return;
+					return false;
 				}
-				const previousImages = images;
+				const previousImages = activeImages;
 				const previousAudios = audios;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
@@ -329,12 +353,9 @@ export function useComposerSubmit({
 				const dispatchItems = items.length > 0 ? items : [""];
 				if (dispatchItems.some(item => isGuiOnlyBuiltinCommand(item, commands))) {
 					toast({ variant: "warning", message: t("input.queue.guiCommand") });
-					return;
+					return false;
 				}
-				setText("");
-				setImages([]);
-				originComposer.setState({ audios: [], files: [] });
-				setMenu(null);
+				clearComposerOnSend();
 				const startImmediately = !isStreaming && queuedMessageCount === 0;
 				// session.followUp throws on extension-command text (agent-session.ts:5508-5510),
 				// so those items go through prompt, whose slash chain executes them.
@@ -411,21 +432,23 @@ export function useComposerSubmit({
 						if (originStillActive()) setSending(false);
 					}
 				})();
-				return;
+				return true;
 			}
 
 			// Native `/schedule`: list, cancel, or schedule a prompt for later delivery.
 			const scheduleMatch = /^\/schedule(?:\s+([\s\S]*))?$/i.exec(expandedMessage);
 			if (scheduleMatch) {
 				const parsedSchedule = parseScheduleArgs(scheduleMatch[1] ?? "");
-				const previousImages = images;
+				const previousImages = activeImages;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
 				const hasAttachments = previousImages.length > 0 || audios.length > 0 || files.length > 0;
 				// Scheduled prompts carry text only: keep any composer attachments intact.
-				setText("");
-				setMenu(null);
+				if (!isolated) {
+					setText("");
+					setMenu(null);
+				}
 				setSending(true);
 				void (async () => {
 					try {
@@ -518,14 +541,14 @@ export function useComposerSubmit({
 						if (originStillActive()) setSending(false);
 					}
 				})();
-				return;
+				return true;
 			}
 
 			// Routing/guarding/hydration policy lives in lib/composer-submit:
 			// slash commands always go through prompt (server parses them even
 			// while streaming), session-replacing commands are blocked while
 			// busy, and local-only resolutions rehydrate the transcript.
-			const payload = images.map(image => image.content);
+			const payload = activeImages.map(image => image.content);
 			const audioPayload = audios.map(audio => audio.content);
 			const hasAudioAttachment =
 				audioPayload.length > 0 || files.some(file => isAudioFilePath(file.path ?? file.name));
@@ -546,14 +569,11 @@ export function useComposerSubmit({
 				steeringTarget: isCollabGuest ? "steer" : originSettings.getState().steeringTarget,
 				rpc,
 			});
-			if (submit.kind === "blocked") return;
+			if (submit.kind === "blocked") return false;
 			if (submit.kind === "btw") {
 				const originBtw = sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore;
-				const previousImages = images;
-				setText("");
-				setImages([]);
-				originComposer.setState({ files: [] });
-				setMenu(null);
+				const previousImages = activeImages;
+				clearComposerOnSend();
 				setSending(true);
 				useUiStore.getState().setPanelTab("btw");
 				void originBtw
@@ -570,14 +590,11 @@ export function useComposerSubmit({
 					.finally(() => {
 						if (originStillActive()) setSending(false);
 					});
-				return;
+				return true;
 			}
 			if (submit.kind === "aside") {
-				const previousImages = images;
-				setText("");
-				setImages([]);
-				originComposer.setState({ files: [] });
-				setMenu(null);
+				const previousImages = activeImages;
+				clearComposerOnSend();
 				setSending(true);
 				void submit
 					.request()
@@ -617,26 +634,22 @@ export function useComposerSubmit({
 					.finally(() => {
 						if (originStillActive()) setSending(false);
 					});
-				return;
+				return true;
 			}
 			if (submit.kind === "handled") {
 				useInputHistoryStore.getState().record(expandedMessage, originCwd);
-				setText("");
-				setImages([]);
-				setMenu(null);
+				clearComposerOnSend();
 				dropReferencedPastes(message);
-				return;
+				return true;
 			}
 			// Native /clear: drop context in place via clear_context RPC; the draft
 			// is restored when the server refuses (busy).
 			if (submit.kind === "clear") {
-				const previousImages = images;
+				const previousImages = activeImages;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
-				setText("");
-				setImages([]);
-				setMenu(null);
+				clearComposerOnSend();
 				void clearSessionContext(rpc, () => hydrateTabSession(originTabId)).then(cleared => {
 					if (cleared) {
 						useInputHistoryStore.getState().record(expandedMessage, originCwd);
@@ -645,16 +658,14 @@ export function useComposerSubmit({
 					}
 					restoreDraft(message, previousImages);
 				});
-				return;
+				return true;
 			}
 			if (submit.kind === "compact") {
-				const previousImages = images;
+				const previousImages = activeImages;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
-				setText("");
-				setImages([]);
-				setMenu(null);
+				clearComposerOnSend();
 				setSending(true);
 				void submit
 					.request()
@@ -684,9 +695,9 @@ export function useComposerSubmit({
 					.finally(() => {
 						if (originStillActive()) setSending(false);
 					});
-				return;
+				return true;
 			}
-			const previousImages = images;
+			const previousImages = activeImages;
 			const previousAudios = audios;
 			if (!isStreaming) {
 				(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
@@ -710,10 +721,7 @@ export function useComposerSubmit({
 			// Sending owns the live edge: pull the transcript back to the bottom even
 			// when the user had scrolled up through history before pressing Enter.
 			(originSession ?? useSessionStore).getState().pinTranscriptToBottom();
-			setText("");
-			setImages([]);
-			originComposer.setState({ files: [], audios: [] });
-			setMenu(null);
+			clearComposerOnSend();
 			setSending(true);
 			let accepted = false;
 			// Let React commit the cleared draft before contextBridge serializes the
@@ -758,6 +766,7 @@ export function useComposerSubmit({
 						if (originStillActive()) setSending(false);
 					});
 			}, 0);
+			return true;
 		},
 		[
 			text,

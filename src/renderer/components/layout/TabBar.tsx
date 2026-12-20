@@ -13,12 +13,15 @@
  */
 
 import {
+	AtSign,
 	Check,
 	ChevronDown,
 	Columns2,
+	Copy,
 	FolderPlus,
 	GitBranch,
 	GitBranchPlus,
+	Link2,
 	MessageCircle,
 	MessageCirclePlus,
 	MoreHorizontal,
@@ -48,6 +51,7 @@ import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { actionChords, KEYMAP_ACTION_BY_ID, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
+import { copySessionId, copySessionLink, insertSessionReference } from "../../lib/session-reference";
 import { sessionHasContent } from "../../lib/session-title";
 import { scrollStripOnWheel } from "../../lib/strip-scroll";
 import { type LiveTabRuntime, performTabClose, tabNeedsCloseConfirm } from "../../lib/tab-close";
@@ -844,15 +848,57 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 							void splitTab(target.id, entry.placement);
 						},
 					}));
-					items.unshift({
-						id: "tab-add-folder",
-						label: t("folders.add"),
-						icon: FolderPlus,
-						onSelect: () => {
-							setFolderPicker({ anchor: tabMenu.anchor, source: { tabId: target.id } });
-							setTabMenu(null);
+					const indexedSession =
+						(target.sessionPath ? sessionsByPath.get(target.sessionPath) : undefined) ??
+						(target.sessionId ? sessionsById.get(target.sessionId) : undefined);
+					const targetSessionId = target.sessionId ?? indexedSession?.id ?? null;
+					const referenceItems: ContextMenuItem[] = targetSessionId
+						? [
+								{
+									id: "tab-copy-session-id",
+									label: t("sessionRef.copyId"),
+									icon: Copy,
+									onSelect: () => {
+										setTabMenu(null);
+										void copySessionId(targetSessionId);
+									},
+								},
+								...(target.id !== activeTabId
+									? [
+											{
+												id: "tab-insert-session-ref",
+												label: t("sessionRef.insertInComposer"),
+												icon: AtSign,
+												onSelect: () => {
+													setTabMenu(null);
+													insertSessionReference(targetSessionId);
+												},
+											},
+										]
+									: []),
+								{
+									id: "tab-copy-session-link",
+									label: t("sessionRef.copyLink"),
+									icon: Link2,
+									onSelect: () => {
+										setTabMenu(null);
+										void copySessionLink(targetSessionId);
+									},
+								},
+							]
+						: [];
+					items.unshift(
+						{
+							id: "tab-add-folder",
+							label: t("folders.add"),
+							icon: FolderPlus,
+							onSelect: () => {
+								setFolderPicker({ anchor: tabMenu.anchor, source: { tabId: target.id } });
+								setTabMenu(null);
+							},
 						},
-					});
+						...referenceItems,
+					);
 					items.push({
 						id: "split-with",
 						label: t("tabs.menu.splitWith"),

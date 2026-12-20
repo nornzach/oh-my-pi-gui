@@ -420,6 +420,13 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_REVEAL_PATH, path) as Promise<IpcOpenPathResult>,
 		showSaveDialog: (defaultPath?: string, filters?: { name: string; extensions: string[] }[]) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_SAVE_DIALOG, defaultPath, filters),
+		saveTextFile: (options: {
+			defaultPath: string;
+			filters?: { name: string; extensions: string[] }[];
+			content: string;
+		}) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_SAVE_TEXT_FILE, options),
+		exportPdf: (options: { defaultPath: string; html: string }) =>
+			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_EXPORT_PDF, options),
 		showOpenDialog: (filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_DIALOG, filters, options),
 		clipboardRead: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_CLIPBOARD_READ),
@@ -568,6 +575,12 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.FS_OPEN_EDIT, payload) as Promise<IpcFsEditResult>,
 		saveEdit: (payload: IpcFsSaveEditPayload) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_SAVE_EDIT, payload) as Promise<IpcFsEditResult>,
+		createEntry: (payload: { path: string; kind: "file" | "directory"; tabId?: string }) =>
+			ipcRenderer.invoke(IPC_COMMANDS.FS_CREATE_ENTRY, payload),
+		renameEntry: (payload: { fromPath: string; toPath: string; tabId?: string }) =>
+			ipcRenderer.invoke(IPC_COMMANDS.FS_RENAME_ENTRY, payload),
+		deleteEntry: (payload: { path: string; tabId?: string }) =>
+			ipcRenderer.invoke(IPC_COMMANDS.FS_DELETE_ENTRY, payload),
 		list: (path?: string, maxDepth?: number, maxEntries?: number, tabId?: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_LIST, { path, maxDepth, maxEntries, tabId }) as Promise<IpcFsListResult>,
 		read: (path: string, maxBytes?: number, tabId?: string) =>
@@ -601,6 +614,57 @@ const api: OmpApi = {
 				text: string | null;
 				error?: string;
 			}>,
+	},
+
+	git: {
+		status: (tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.GIT_STATUS, { tabId }),
+		stage: (paths?: string[], tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.GIT_STAGE, { paths, tabId }),
+		unstage: (paths?: string[], tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.GIT_UNSTAGE, { paths, tabId }),
+		discard: (targetPath: string, untracked?: boolean, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_DISCARD, { targetPath, untracked, tabId }),
+		commit: (message: string, amend?: boolean, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_COMMIT, { message, amend, tabId }),
+		checkout: (branch: string, create?: boolean, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_CHECKOUT, { branch, create, tabId }),
+		stash: (action: "push" | "pop" | "drop", options?: { message?: string; ref?: string }, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_STASH, { action, options, tabId }),
+		sync: (action: "fetch" | "pull" | "push", tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_SYNC, { action, tabId }),
+		revertPatch: (patch: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.GIT_REVERT_PATCH, { patch, tabId }),
+	},
+
+	templates: {
+		list: (tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.TEMPLATES_LIST, { tabId }),
+		save: (payload: Parameters<OmpApi["templates"]["save"]>[0], tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.TEMPLATES_SAVE, { payload, tabId }),
+		remove: (scope: "user" | "project", name: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.TEMPLATES_DELETE, { scope, name, tabId }),
+	},
+
+	pr: {
+		comments: (prNumber: number, tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.PR_COMMENTS, { prNumber, tabId }),
+		review: (prNumber: number, action: "approve" | "request-changes" | "comment", body: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.PR_REVIEW, { prNumber, action, body, tabId }),
+		merge: (prNumber: number, method: "merge" | "squash" | "rebase", tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.PR_MERGE, { prNumber, method, tabId }),
+	},
+
+	checkpoints: {
+		capture: (sessionKey: string, options: { label: string; entryId?: string; paths?: string[] }, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.CHECKPOINT_CAPTURE, { sessionKey, options, tabId }),
+		bindEntry: (sessionKey: string, checkpointId: string, entryId: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.CHECKPOINT_BIND_ENTRY, { sessionKey, checkpointId, entryId, tabId }),
+		list: (sessionKey: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.CHECKPOINT_LIST, { sessionKey, tabId }),
+		restore: (sessionKey: string, checkpointId: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.CHECKPOINT_RESTORE, { sessionKey, checkpointId, tabId }),
+	},
+
+	quickLauncher: {
+		toggle: () => ipcRenderer.invoke(IPC_COMMANDS.QUICK_LAUNCHER_TOGGLE),
+		submit: (payload: { prompt: string; cwd?: string; autoSend?: boolean }) =>
+			ipcRenderer.invoke(IPC_COMMANDS.QUICK_LAUNCHER_SUBMIT, payload),
 	},
 };
 

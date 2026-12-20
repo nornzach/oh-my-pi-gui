@@ -2234,10 +2234,33 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"恢复模型以纯文本写出的工具调用（如 DeepSeek、Kimi K2、Ollama 上的 Qwen、无原生工具调用能力的模型及行内编辑恢复）。注意：此类恢复不完全可靠，模型复述自文件、网页或图片中的调用标记可能被误执行；关闭后这些调用将报告为失败。",
 	},
-	"providers.stencilDeltaTunnel": {
-		label: "Stencil 增量隧道",
+	"providers.deltaTunnel": {
+		label: "增量隧道",
 		description:
-			"为每个会话通过单一 WebSocket 发送 omp pass 请求，仅上传相对上次请求的增量变化；若服务端拒绝则自动回退到 HTTP。",
+			"为每个会话通过单一 WebSocket 发送 omp pass 和 auth-gateway 请求，仅上传相对上次请求的增量变化；若服务端拒绝则自动回退到 HTTP。",
+	},
+	"task.capEffortAtParent": {
+		label: "以父代理思考深度为上限",
+		description:
+			"限制子代理的思考深度不超过其父会话（含自动级别、effort 提示、后续调整及恢复后）；关闭则允许子代理按自身配置深度运行。用户显式标注的 ^model:level 不受此限制。",
+	},
+	"task.promptCacheFanout": {
+		label: "共享子代理提示词缓存头",
+		description:
+			"在 OpenAI GPT-5.6+ 上同时启动多个子代理时，由首个子代理写入共享系统提示词缓存，其余子代理等待其首段输出后再命中读取。",
+	},
+	"live.provider": {
+		label: "实时语音服务商",
+		description: "运行实时语音通话的服务商；设置 live.endpoint 时将被其覆盖。",
+	},
+	"live.idleStopMinutes": {
+		label: "实时通话空闲自动结束（分钟）",
+		description: "无语音输入且无代理活动达到该分钟数后自动结束 /live 通话以停止计费；设为 0 则不自动结束。",
+	},
+	"mcp.namespaceThreshold": {
+		label: "MCP 命名空间阈值",
+		description:
+			"当单个 MCP 服务器的工具数超过此阈值时，将其折叠为单一命名空间（eval 全局对象与 mcp-<server> 命令）并按前缀分组；设为 0 禁用。",
 	},
 	"hindsight.globalScope": {
 		label: "Hindsight 全局作用域",

@@ -8,7 +8,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * forwarded "/session info" text command.
  */
 
-import { Copy, FolderOpen, Gauge, Pin, PinOff, RotateCcw, Sliders } from "lucide-react";
+import { Copy, FolderOpen, Gauge, Link2, Pin, PinOff, RotateCcw, Sliders } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
 	RpcSamplingState,
@@ -22,6 +22,7 @@ import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib
 import { useT } from "../../lib/i18n";
 import { promptCacheRows } from "../../lib/prompt-cache";
 import { accessLocalDirectory } from "../../lib/session-directory";
+import { copySessionFilePath, copySessionId, copySessionLink } from "../../lib/session-reference";
 import { type ModelStore, useModelStore } from "../../stores/model";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -86,6 +87,8 @@ export function SessionInfoDialog() {
 	const [oauthAccounts, setOauthAccounts] = useState<RpcSessionOAuthAccountsResult | null>(null);
 	const [pinBusy, setPinBusy] = useState(false);
 	const [slowBusy, setSlowBusy] = useState(false);
+	const [warmingMode, setWarmingMode] = useState<"" | "off" | "streaming" | "idle">("");
+	const [warmingBusy, setWarmingBusy] = useState(false);
 	const [samplingDraft, setSamplingDraft] = useState<{ temperature: string; topP: string; topK: string }>({
 		temperature: "",
 		topP: "",
@@ -93,6 +96,8 @@ export function SessionInfoDialog() {
 	});
 	const [samplingBusy, setSamplingBusy] = useState<"temperature" | "topP" | "topK" | null>(null);
 	const reloadGenRef = useRef(0);
+	const activeTabRef = useRef(tabId);
+	activeTabRef.current = tabId;
 	const prevSamplingRef = useRef<RpcSamplingState | null | undefined>(undefined);
 
 	useEffect(() => {
@@ -127,16 +132,19 @@ export function SessionInfoDialog() {
 		if (!sidecarReady) {
 			setStats(null);
 			setOauthAccounts(null);
+			setWarmingMode("");
 			setError(t("common.notConnected"));
 			return;
 		}
 		setLoading(true);
 		setError(null);
+		setWarmingMode("");
 		try {
-			const [response, accountsResponse, stateResponse] = await Promise.all([
+			const [response, accountsResponse, stateResponse, settingsResponse] = await Promise.all([
 				tabRpc.getSessionStats(),
 				tabRpc.getSessionOAuthAccounts().catch(() => null),
 				tabRpc.getState().catch(() => null),
+				tabRpc.getSettings(["providers.cacheWarming"]).catch(() => null),
 			]);
 			if (reloadGenRef.current !== gen) return;
 			if (response.success) setStats(response.data as SessionStats);
@@ -150,6 +158,16 @@ export function SessionInfoDialog() {
 				if (originSession && liveState.sampling !== undefined) {
 					originSession.setState({ sampling: liveState.sampling });
 				}
+			}
+			const rawWarming = settingsResponse?.success
+				? (settingsResponse.data as { values?: Record<string, unknown> } | undefined)?.values?.[
+						"providers.cacheWarming"
+					]
+				: undefined;
+			if (rawWarming === "off" || rawWarming === "streaming" || rawWarming === "idle") {
+				setWarmingMode(rawWarming);
+			} else {
+				setWarmingMode("");
 			}
 		} catch (cause) {
 			if (reloadGenRef.current === gen) setError(describeError(cause));
@@ -242,11 +260,13 @@ export function SessionInfoDialog() {
 			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
 			if (nextState && originSession && originSession.getState().sessionId === originSessionId) {
 				originSession.setState({ sampling: nextState });
-				const nextValue = nextState[parameter];
-				setSamplingDraft(prev => ({
-					...prev,
-					[parameter]: nextValue !== undefined ? String(nextValue) : "",
-				}));
+				if (activeTabRef.current === originTabId) {
+					const nextValue = nextState[parameter];
+					setSamplingDraft(prev => ({
+						...prev,
+						[parameter]: nextValue !== undefined ? String(nextValue) : "",
+					}));
+				}
 			}
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionInfo.sampling.title"), message: describeError(cause) });
@@ -258,8 +278,39 @@ export function SessionInfoDialog() {
 	useEffect(() => {
 		if (!open) return;
 		setStats(null);
+		setWarmingMode("");
+		// Reset and reload whenever the active session or tab changes.
+		void sessionId;
+		void tabId;
 		void reload();
-	}, [open, reload]);
+	}, [open, reload, sessionId, tabId]);
+
+	const updateCacheWarming = async (mode: "off" | "streaming" | "idle") => {
+		if (warmingBusy || !sidecarReady) return;
+		const originTabId = tabId;
+		const originSessionId = sessionId;
+		setWarmingBusy(true);
+		try {
+			const res = await tabRpc.setCacheWarming(mode);
+			if (!res.success) {
+				toast({ variant: "error", message: res.error });
+				return;
+			}
+			const applied = (res.data as { mode?: "off" | "streaming" | "idle" } | undefined)?.mode ?? mode;
+			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
+			if (
+				activeTabRef.current === originTabId &&
+				(!originSession || originSession.getState().sessionId === originSessionId)
+			) {
+				setWarmingMode(applied);
+			}
+			toast({ variant: "success", message: t("sessionInfo.cacheWarming.updated", { mode: applied }) });
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
+		} finally {
+			setWarmingBusy(false);
+		}
+	};
 
 	const contextView = stats?.contextUsage ? contextUsageView(stats.contextUsage) : null;
 	const handleArtifactFolder = async (action: "open" | "copy") => {
@@ -333,16 +384,62 @@ export function SessionInfoDialog() {
 								</div>
 							</section>
 						)}
-						<Section
-							title={t("sessionInfo.section.session")}
-							rows={[
-								{ label: t("sessionInfo.sessionId"), value: stats.sessionId },
-								...(stats.sessionFile
-									? [{ label: t("sessionInfo.file"), value: basename(stats.sessionFile) }]
-									: []),
-							]}
-						/>
-						{(slowModeSupported || (oauthAccounts && oauthAccounts.accounts.length > 0)) && (
+						<section>
+							<h3 className="mb-1 text-omp-xxs font-semibold text-(--omp-dim)">
+								{t("sessionInfo.section.session")}
+							</h3>
+							<div className="overflow-hidden rounded-md border border-(--omp-border-muted)">
+								<div className="flex items-center gap-2 border-b border-(--omp-border-muted) px-2.5 py-1.5 last:border-b-0">
+									<span className="shrink-0 text-omp-sm text-(--omp-muted)">{t("sessionInfo.sessionId")}</span>
+									<span
+										className="min-w-0 flex-1 truncate text-right font-mono text-omp-sm font-medium tabular-nums text-(--omp-text)"
+										title={stats.sessionId}
+									>
+										{stats.sessionId}
+									</span>
+									{stats.sessionId && (
+										<div className="flex shrink-0 items-center gap-0.5">
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label={t("sessionRef.copyId")}
+												title={t("sessionRef.copyId")}
+												icon={<Copy size={13} />}
+												onClick={() => void copySessionId(stats.sessionId)}
+											/>
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label={t("sessionRef.copyLink")}
+												title={t("sessionRef.copyLink")}
+												icon={<Link2 size={13} />}
+												onClick={() => void copySessionLink(stats.sessionId)}
+											/>
+										</div>
+									)}
+								</div>
+								{stats.sessionFile && (
+									<div className="flex items-center gap-2 border-b border-(--omp-border-muted) px-2.5 py-1.5 last:border-b-0">
+										<span className="shrink-0 text-omp-sm text-(--omp-muted)">{t("sessionInfo.file")}</span>
+										<span
+											className="min-w-0 flex-1 truncate text-right font-mono text-omp-sm font-medium tabular-nums text-(--omp-text)"
+											title={stats.sessionFile}
+										>
+											{basename(stats.sessionFile)}
+										</span>
+										<Button
+											size="sm"
+											variant="ghost"
+											aria-label={t("sessionRef.copyFilePath")}
+											title={t("sessionRef.copyFilePath")}
+											icon={<Copy size={13} />}
+											onClick={() => void copySessionFilePath(stats.sessionFile!)}
+										/>
+									</div>
+								)}
+							</div>
+						</section>
+						{(sidecarReady || slowModeSupported || (oauthAccounts && oauthAccounts.accounts.length > 0)) && (
 							<section>
 								<h3 className="mb-1 text-omp-xxs font-semibold text-(--omp-dim)">
 									{t("sessionInfo.section.runtime")}
@@ -372,6 +469,35 @@ export function SessionInfoDialog() {
 											>
 												{slowModeEnabled ? t("common.on") : t("common.off")}
 											</Button>
+										</div>
+									)}
+									{sidecarReady && (
+										<div className="flex items-center justify-between gap-2 px-2.5 py-2">
+											<div className="min-w-0">
+												<div className="text-omp-sm text-(--omp-text)">
+													{t("sessionInfo.cacheWarming.label")}
+												</div>
+												<p className="text-omp-xs text-(--omp-dim)">{t("sessionInfo.cacheWarming.desc")}</p>
+											</div>
+											<select
+												aria-label={t("sessionInfo.cacheWarming.label")}
+												disabled={warmingBusy}
+												value={warmingMode}
+												onChange={event => {
+													const next = event.target.value;
+													if (next === "off" || next === "streaming" || next === "idle") {
+														void updateCacheWarming(next);
+													}
+												}}
+												className="h-7 rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:opacity-50"
+											>
+												<option value="" disabled>
+													{t("sessionInfo.cacheWarming.default")}
+												</option>
+												<option value="off">{t("common.off")}</option>
+												<option value="streaming">{t("sessionInfo.cacheWarming.streaming")}</option>
+												<option value="idle">{t("sessionInfo.cacheWarming.idle")}</option>
+											</select>
 										</div>
 									)}
 									{oauthAccounts && oauthAccounts.accounts.length > 0 && (

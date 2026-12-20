@@ -56,6 +56,8 @@ export interface SettingsStore {
 	pasteMenuThreshold: number;
 	/** Agent `emojiAutocomplete` setting: `:name:`/emoticon completion and expansion in the composer. */
 	emojiAutocomplete: boolean;
+	/** Agent `spelling.autocomplete` setting: word-completion engine (`off` disables `predict_word`). */
+	spellingAutocomplete: string;
 	/** Agent `display.pinnedAgents` setting: the dock Agents card is hidden, a summary, or the full list. */
 	pinnedAgents: PinnedAgentsMode;
 	/** Agent `usage.refreshInterval` setting: background quota poll cadence (`off` disables polling). */
@@ -120,6 +122,8 @@ const initialState = {
 	pasteMenuThreshold: 100,
 	// Schema default (settings-schema.ts emojiAutocomplete): on.
 	emojiAutocomplete: true,
+	// Schema default (modes/settings.ts spelling.autocomplete): auto.
+	spellingAutocomplete: "auto",
 	// Schema default (settings.ts display.pinnedAgents): summary card.
 	pinnedAgents: "collapsed" as PinnedAgentsMode,
 	// Schema default (model-settings.ts usage.refreshInterval): 5 minutes.
@@ -227,6 +231,7 @@ const RUNTIME_MODE_SYNC_PATHS = [
 	"usage.refreshInterval",
 	"secrets.enabled",
 	"input.continueShortcuts",
+	"spelling.autocomplete",
 ] as const;
 
 /**
@@ -304,6 +309,12 @@ async function syncDisplaySettings(
 			const continueShortcuts = values?.["input.continueShortcuts"];
 			if (Array.isArray(continueShortcuts) && continueShortcuts.every(item => typeof item === "string")) {
 				partial.continueShortcuts = continueShortcuts;
+			}
+			const spellingAutocomplete = values?.["spelling.autocomplete"];
+			if (typeof spellingAutocomplete === "string") {
+				partial.spellingAutocomplete = spellingAutocomplete;
+			} else if (typeof spellingAutocomplete === "boolean") {
+				partial.spellingAutocomplete = spellingAutocomplete ? "auto" : "off";
 			}
 			if (Object.keys(partial).length > 0) set({ ...partial, displaySettingsHydrated: true });
 			else set({ displaySettingsHydrated: true });

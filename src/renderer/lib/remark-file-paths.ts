@@ -1,10 +1,12 @@
 import type { Nodes, Parent, Root } from "mdast";
 import { looksLikeFilePath, parseFileTarget, trimAddress } from "./link-targets";
+import { parseSessionLinkUrl } from "./session-reference";
 
 const PATH_TOKEN = /[^\s<>"'\x60()[\]{}，。；：！？、（）「」『』【】《》〈〉“”‘’—…]+/g;
 const PATH_SHAPE = /(?:[\\/][^\\/]+\.[\w-]{1,16}$|^~?[\\/][^\\/]+[\\/]|^[A-Za-z]:[\\/]|^\.\.?[\\/])/;
+const INTERNAL_CHIP_URI_RE = /^(?:git|pr|mr|issue|skill|memory|rule):\/\/[^\s/]+(?:\/[^\s]*)?$/i;
 
-/** Use the existing resolved-path renderer for file references in prose. */
+/** Use the existing resolved-path / protocol-chip renderers for file and internal-URL references in prose. */
 export function remarkFilePaths() {
 	return (tree: Root) => {
 		const visit = (parent: Parent) => {
@@ -22,9 +24,11 @@ export function remarkFilePaths() {
 				let offset = 0;
 				for (const match of node.value.matchAll(PATH_TOKEN)) {
 					const token = trimAddress(match[0]);
+					const isStructuredRef = parseSessionLinkUrl(token) !== null || INTERNAL_CHIP_URI_RE.test(token);
 					if (
-						(!/^(?:local|artifact):\/\//i.test(token) && !PATH_SHAPE.test(parseFileTarget(token).path)) ||
-						!looksLikeFilePath(token)
+						!isStructuredRef &&
+						((!/^(?:local|artifact):\/\//i.test(token) && !PATH_SHAPE.test(parseFileTarget(token).path)) ||
+							!looksLikeFilePath(token))
 					)
 						continue;
 					if (match.index > offset) children.push({ type: "text", value: node.value.slice(offset, match.index) });

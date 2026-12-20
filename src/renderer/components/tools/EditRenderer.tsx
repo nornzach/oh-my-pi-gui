@@ -1,13 +1,183 @@
-import { ArrowRightLeft, Circle, FilePlus2, Pencil, Trash2 } from "lucide-react";
+import { ArrowRightLeft, Circle, FilePlus2, Pencil, Trash2, Undo2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { DiffView } from "../../lib/diff";
+import { describeError } from "../../lib/errors";
 import { basename, cx, dirname, headLines } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
+import { useSessionStore } from "../../stores/session";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { toast } from "../../stores/toast";
 import { CodeBlock } from "../chat/CodeBlock";
+import { useReadOnlyTranscript } from "../chat/transcript-mode";
+import { ConfirmDialog } from "../common/ConfirmDialog";
 import { editArgumentPaths } from "./edit-args";
 import { PathLink } from "./PathLink";
 import { resultBodyText, resultDetails } from "./result";
 import type { ToolRendererProps } from "./ToolCard";
+
+const NUMBERED_DIFF_ROW_RE = /^([+\- ])(\d+)\|(.*)$/;
+const HUNK_HEADER_RE = /^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@/;
+const TRUNCATED_DIFF_RE = /^[ \t]*(?:…|\.{3})\s*\(truncated\)/m;
+const MAX_REVERTED_CACHE = 200;
+const revertedEdits = new Set<string>();
+
+function rememberRevertedEdit(key: string): void {
+	revertedEdits.delete(key);
+	revertedEdits.add(key);
+	while (revertedEdits.size > MAX_REVERTED_CACHE) {
+		const oldest = revertedEdits.values().next().value;
+		if (oldest === undefined) break;
+		revertedEdits.delete(oldest);
+	}
+}
+
+function quoteGitDiffPath(prefix: "a/" | "b/", relPath: string): string {
+	const joined = `${prefix}${relPath}`;
+	if (/[\s"\\]/.test(joined) || /[^\x20-\x7e]/.test(joined)) {
+		return `"${joined.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+	}
+	return joined;
+}
+
+/**
+ * Convert either a standard unified diff or Core's numbered diff wire format
+ * (`-12|old`, `+12|new`, ` 11|ctx`) into a git-applyable unified patch.
+ * Tracks cumulative line deltas across hunks so multi-hunk reverses target
+ * the exact post-edit coordinates, and handles create/delete headers properly.
+ */
+export function buildUnifiedRevertPatch(
+	diff: string,
+	filePath: string,
+	cwd: string,
+	op?: EditOp,
+	moveTo?: string,
+): string | null {
+	const trimmed = diff.trim();
+	if (!trimmed || !filePath || moveTo || TRUNCATED_DIFF_RE.test(diff)) return null;
+	let relPath = filePath.replace(/\\/g, "/");
+	const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+	if (normCwd) {
+		const isWinDrive = /^[a-zA-Z]:\//.test(normCwd);
+		const prefixMatch = isWinDrive
+			? relPath.toLowerCase().startsWith(`${normCwd.toLowerCase()}/`)
+			: relPath.startsWith(`${normCwd}/`);
+		if (prefixMatch) relPath = relPath.slice(normCwd.length + 1);
+	}
+	relPath = relPath.replace(/^\.\/+/, "");
+	if (!relPath || relPath.startsWith("/") || /^[a-zA-Z]:/.test(relPath)) return null;
+
+	const lines = diff.split("\n");
+	// Only treat `--- ` / `+++ ` as file headers if they appear BEFORE the first hunk.
+	let hasHeaderMinus = false;
+	let hasHeaderPlus = false;
+	for (const line of lines) {
+		if (HUNK_HEADER_RE.test(line) || NUMBERED_DIFF_ROW_RE.test(line)) break;
+		if (line.startsWith("--- ")) hasHeaderMinus = true;
+		if (line.startsWith("+++ ")) hasHeaderPlus = true;
+	}
+	if (hasHeaderMinus && hasHeaderPlus) {
+		return diff.endsWith("\n") ? diff : `${diff}\n`;
+	}
+
+	const isNumbered = lines.some(line => NUMBERED_DIFF_ROW_RE.test(line));
+	const fromHeader = op === "create" ? "--- /dev/null" : `--- ${quoteGitDiffPath("a/", relPath)}`;
+	const toHeader = op === "delete" ? "+++ /dev/null" : `+++ ${quoteGitDiffPath("b/", relPath)}`;
+
+	if (!isNumbered) {
+		if (!lines.some(line => HUNK_HEADER_RE.test(line))) return null;
+		return `${fromHeader}\n${toHeader}\n${diff.endsWith("\n") ? diff : `${diff}\n`}`;
+	}
+
+	// Group contiguous numbered rows into unified hunks, splitting on gaps or line jumps.
+	type Row = { prefix: "+" | "-" | " "; num: number; text: string };
+	const hunks: Row[][] = [];
+	let current: Row[] = [];
+	let expectedOld: number | null = null;
+	let expectedNew: number | null = null;
+	const flush = () => {
+		if (current.length > 0) {
+			hunks.push(current);
+			current = [];
+			expectedOld = null;
+			expectedNew = null;
+		}
+	};
+	for (const line of lines) {
+		const m = NUMBERED_DIFF_ROW_RE.exec(line);
+		if (!m) {
+			flush();
+			continue;
+		}
+		const prefix = m[1] as "+" | "-" | " ";
+		const num = Number(m[2]);
+		const text = m[3] ?? "";
+		if (current.length > 0) {
+			if ((prefix === " " || prefix === "-") && expectedOld !== null && num !== expectedOld) {
+				flush();
+			} else if (prefix === "+" && expectedNew !== null && num !== expectedNew) {
+				flush();
+			}
+		}
+		current.push({ prefix, num, text });
+		if (prefix === " ") {
+			expectedOld = num + 1;
+			if (expectedNew !== null) expectedNew += 1;
+		} else if (prefix === "-") {
+			expectedOld = num + 1;
+		} else {
+			expectedNew = num + 1;
+		}
+	}
+	flush();
+	const changeHunks = hunks.filter(hunk => hunk.some(row => row.prefix === "+" || row.prefix === "-"));
+	if (changeHunks.length === 0) return null;
+
+	const out: string[] = [fromHeader, toHeader];
+	let cumulativeDelta = 0;
+	for (const hunk of changeHunks) {
+		let oldCount = 0;
+		let newCount = 0;
+		let oldStart: number | null = null;
+		let explicitNewStart: number | null = null;
+		for (const row of hunk) {
+			if (row.prefix === " " || row.prefix === "-") {
+				oldCount++;
+				if (oldStart === null) oldStart = row.num;
+			}
+			if (row.prefix === " " || row.prefix === "+") {
+				newCount++;
+				if (row.prefix === "+" && explicitNewStart === null) explicitNewStart = row.num;
+			}
+		}
+		// Context rows carry OLD-file line numbers; derive post-edit start with cumulativeDelta.
+		// Per unified diff conventions:
+		// - Create / insert at top of 0-byte file (`oldCount === 0` at new line 1) uses oStart = 0.
+		// - Mid-file zero-context insert (`oldCount === 0`, `explicitNewStart > 1`) uses the preceding old line.
+		// - Delete / pure delete from line 1 (`newCount === 0` at old line 1) uses nStart = 0.
+		// - Mid-file zero-context delete (`newCount === 0`, `oldStart > 1`) uses the preceding new line.
+		const oStart =
+			op === "create"
+				? 0
+				: oldCount === 0
+					? Math.max(0, (explicitNewStart ?? 1) - cumulativeDelta - 1)
+					: (oldStart ?? Math.max(1, (explicitNewStart ?? 1) - cumulativeDelta));
+		const nStart =
+			op === "delete"
+				? 0
+				: newCount === 0
+					? Math.max(0, (oldStart ?? 1) + cumulativeDelta - 1)
+					: oldStart !== null
+						? Math.max(1, oldStart + cumulativeDelta)
+						: (explicitNewStart ?? 1);
+		out.push(`@@ -${oStart},${oldCount} +${nStart},${newCount} @@`);
+		for (const row of hunk) {
+			out.push(`${row.prefix}${row.text}`);
+		}
+		cumulativeDelta += newCount - oldCount;
+	}
+	return `${out.join("\n")}\n`;
+}
 
 type EditOp = "create" | "delete" | "update";
 
@@ -89,10 +259,65 @@ interface EditHeaderProps {
 	/** Diff whose +added/-removed stats ride the header; omitted when absent. */
 	diff?: string;
 	isError?: boolean;
+	/** Allow one-click patch revert for finalized edits. */
+	canRevert?: boolean;
+	/** Tool-call identity scoping revert state so identical repeated edits remain revertible. */
+	toolCallId?: string;
 }
 
-function EditHeader({ op, title, path, moveTo, firstChangedLine, diff, isError }: EditHeaderProps) {
+function EditHeader({
+	op,
+	title,
+	path,
+	moveTo,
+	firstChangedLine,
+	diff,
+	isError,
+	canRevert,
+	toolCallId,
+}: EditHeaderProps) {
 	const t = useT();
+	const cwd = useSessionStore(s => s.cwd);
+	const sessionId = useSessionStore(s => s.sessionId);
+	const tabId = useRuntimeTabId();
+	const readOnly = useReadOnlyTranscript();
+	const editKey = `${tabId ?? ""}\0${sessionId ?? ""}\0${toolCallId ?? ""}\0${path}`;
+	const [reverting, setReverting] = useState(false);
+	const [reverted, setReverted] = useState(() => revertedEdits.has(editKey));
+	const [confirmOpen, setConfirmOpen] = useState(false);
+	const revertPatch = useMemo(
+		() =>
+			canRevert && !readOnly && !isError && !moveTo && diff && path
+				? buildUnifiedRevertPatch(diff, path, cwd, op, moveTo)
+				: null,
+		[canRevert, readOnly, isError, moveTo, diff, path, cwd, op],
+	);
+	const hasRevert = revertPatch !== null && typeof window.omp?.git?.revertPatch === "function";
+
+	const handleRevert = async () => {
+		setConfirmOpen(false);
+		if (!revertPatch || !path || reverting || reverted) return;
+		setReverting(true);
+		try {
+			const res = await window.omp.git.revertPatch(revertPatch, tabId ?? undefined);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("tools.edit.revertFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			rememberRevertedEdit(editKey);
+			setReverted(true);
+			toast({ variant: "success", message: t("tools.edit.reverted", { file: basename(path) }) });
+		} catch (cause) {
+			toast({ variant: "error", title: t("tools.edit.revertFailed"), message: describeError(cause) });
+		} finally {
+			setReverting(false);
+		}
+	};
+
 	const Icon = op === "delete" ? Trash2 : op === "create" ? FilePlus2 : title != null ? ArrowRightLeft : Pencil;
 	const label =
 		title ??
@@ -137,12 +362,42 @@ function EditHeader({ op, title, path, moveTo, firstChangedLine, diff, isError }
 					<span className="text-[var(--omp-dim)]">]</span>
 				</span>
 			)}
+			{hasRevert && (
+				<>
+					<button
+						className="ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-sans text-omp-xxs text-[var(--omp-dim)] transition-colors hover:bg-[var(--omp-bg-tertiary)] hover:text-[var(--omp-text)] disabled:opacity-50"
+						disabled={reverting || reverted}
+						onClick={() => setConfirmOpen(true)}
+						title={t("tools.edit.revertHint")}
+						type="button"
+					>
+						<Undo2 size={11} />
+						<span>{t(reverted ? "tools.edit.revertedShort" : "tools.edit.revert")}</span>
+					</button>
+					<ConfirmDialog
+						confirmLabel={t("tools.edit.revert")}
+						message={t("tools.edit.revertHint")}
+						onCancel={() => setConfirmOpen(false)}
+						onConfirm={() => void handleRevert()}
+						open={confirmOpen}
+						title={`${t("tools.edit.revert")} ${basename(path)}`}
+					/>
+				</>
+			)}
 		</div>
 	);
 }
 
 /** One file of a multi-file edit result: header + diff, or an inline op row. */
-function PerFileEditBlock({ file }: { file: EditPerFileResult }) {
+function PerFileEditBlock({
+	file,
+	canRevert,
+	toolCallId,
+}: {
+	file: EditPerFileResult;
+	canRevert?: boolean;
+	toolCallId?: string;
+}) {
 	const t = useT();
 	const displayPath = file.sourcePath ?? file.path;
 
@@ -185,6 +440,8 @@ function PerFileEditBlock({ file }: { file: EditPerFileResult }) {
 				moveTo={file.move}
 				firstChangedLine={file.firstChangedLine}
 				diff={file.diff}
+				canRevert={canRevert}
+				toolCallId={toolCallId}
 			/>
 			<DiffView diff={file.diff} filePath={displayPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
 		</div>
@@ -198,7 +455,7 @@ function PerFileEditBlock({ file }: { file: EditPerFileResult }) {
  * (edits[] pairs, patch diff, apply_patch input, legacy old/new strings)
  * while streaming or for history entries without details.
  */
-export function EditRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
+export function EditRenderer({ toolCallId, args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
 	const details = resultDetails(result) ?? resultDetails(partialResult);
 	const perFileResults = asPerFileResults(details?.perFileResults);
@@ -227,7 +484,12 @@ export function EditRenderer({ args, result, isError, isPartial, partialResult }
 		return (
 			<div className="flex flex-col gap-3">
 				{perFileResults.map((file, index) => (
-					<PerFileEditBlock key={`${index}:${file.path}`} file={file} />
+					<PerFileEditBlock
+						key={`${index}:${file.path}`}
+						file={file}
+						canRevert={!isPartial}
+						toolCallId={toolCallId ? `${toolCallId}:${index}` : undefined}
+					/>
 				))}
 				{remaining > 0 && isPartial && (
 					<div className="flex items-center gap-1.5 text-omp-sm text-[var(--omp-dim)]">
@@ -282,6 +544,8 @@ export function EditRenderer({ args, result, isError, isPartial, partialResult }
 						moveTo={rename}
 						firstChangedLine={firstChangedLine}
 						diff={detailDiff}
+						canRevert={!isPartial}
+						toolCallId={toolCallId}
 					/>
 					<DiffView diff={detailDiff} filePath={rawPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
 				</div>

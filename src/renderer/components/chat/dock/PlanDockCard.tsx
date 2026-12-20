@@ -12,16 +12,18 @@
  * against the session cwd; when the configured path is absent the main
  * process falls back to the newest `*plan.md` in the local root.
  *
- * Structured plan approval (the TUI's `xd://propose` popup with its three
- * execute options) is NOT installed by the RPC host — approve / request
- * changes here send prompt/steer messages instead, and the footer says so.
+ * Structured plan approval is handled by PlanApprovalDialog when the agent
+ * calls `exit_plan_mode`; approve / request changes here also let users send
+ * prompt/steer feedback directly, and the Edit button opens the plan file in
+ * the workspace editor.
  */
 
-import { CheckCircle2, Circle, ClipboardList, FileWarning, MessageSquare, RefreshCw, Send } from "lucide-react";
+import { CheckCircle2, Circle, ClipboardList, FileWarning, MessageSquare, Pencil, RefreshCw, Send } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PlanModeState } from "../../../../shared/rpc-types";
 import { useTabGuard } from "../../../hooks/use-tab-guard";
 import { describeError } from "../../../lib/errors";
+import { previewFile } from "../../../lib/file-actions";
 import { cx } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
 import { MarkdownRenderer } from "../../../lib/markdown";
@@ -345,6 +347,17 @@ export function PlanDockCard() {
 		<DockCard
 			actions={
 				<span className="flex shrink-0 items-center gap-1.5">
+					{planFile && (
+						<button
+							aria-label={t("planPanel.editFile")}
+							className="omp-pressable text-(--omp-dim) transition-colors hover:text-(--omp-text)"
+							onClick={() => previewFile(planFile)}
+							title={t("planPanel.editFile")}
+							type="button"
+						>
+							<Pencil size={12} />
+						</button>
+					)}
 					<button
 						aria-label={t("planPanel.refresh")}
 						className={cx(

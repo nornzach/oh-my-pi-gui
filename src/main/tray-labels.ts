@@ -20,6 +20,7 @@ export type TrayApprovalMode = TrayState["approvalMode"];
 /** Tray-label strings, translated in main (the renderer reports the language). */
 export const TRAY_LABELS = {
 	showHide: { zh: "显示 / 隐藏", en: "Show / Hide" },
+	quickAsk: { zh: "快速提问…", en: "Quick Ask…" },
 	quit: { zh: "退出", en: "Quit" },
 	newSession: { zh: "新建会话", en: "New Session" },
 	openProject: { zh: "打开项目…", en: "Open Project…" },

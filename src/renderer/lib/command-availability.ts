@@ -27,7 +27,6 @@ export const CHAT_DEAD_COMMANDS: ReadonlySet<string> = new Set([
 	// Chat tabs hide the terminal panel, so a CLI surface opened there would
 	// spawn a process with no way to see or drive it.
 	"cleanse",
-	"wrapped",
 	// /seance launches a task agent against the saved transcript — tool-free
 	// chat sessions cannot run it.
 	"seance",

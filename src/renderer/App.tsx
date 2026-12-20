@@ -16,6 +16,7 @@ import { ComposerEditorDialog } from "./components/dialogs/ComposerEditorDialog"
 import { ContextReportDialog } from "./components/dialogs/ContextReportDialog";
 import { CopySelectorDialog } from "./components/dialogs/CopySelectorDialog";
 import { DebugConsoleDialog } from "./components/dialogs/DebugConsoleDialog";
+import { ExportSessionDialog } from "./components/dialogs/ExportSessionDialog";
 import { ExtensionDialog } from "./components/dialogs/ExtensionDialog";
 import { FirstRunOnboardingDialog } from "./components/dialogs/FirstRunOnboardingDialog";
 import { ForceToolDialog } from "./components/dialogs/ForceToolDialog";
@@ -68,7 +69,6 @@ import {
 	setDisplayPreference,
 	useDisplayPreference,
 } from "./lib/display-preferences";
-import { exportSessionHtml } from "./lib/export-session";
 import { useLang, useT } from "./lib/i18n";
 import { isImeKeyEvent } from "./lib/ime";
 import { chordFromEvent, compileKeymap, KEYMAP_ACTION_BY_ID, KEYMAP_ACTIONS, type KeymapActionId } from "./lib/keymap";
@@ -97,13 +97,14 @@ import {
 import { cycleChatWidthPreference, resetFontSizePreference, stepFontSizePreference } from "./lib/view-preferences";
 import { startVoiceAutoSpeak } from "./lib/voice";
 import { computeBotTotalAttention, useBotHostStore } from "./stores/bot-host";
+import type { ComposerStore } from "./stores/composer";
 import { initCustomThemes } from "./stores/custom-themes";
 import { openHandoffDialog } from "./stores/fork-handoff";
 import { useModelStore } from "./stores/model";
 import { useSchedulerStore } from "./stores/scheduler";
 import { useSessionStore } from "./stores/session";
 import { useSessionFolders } from "./stores/session-folders";
-import { SessionRuntimeProvider } from "./stores/session-runtime-context";
+import { SessionRuntimeProvider, sessionRuntimeStore } from "./stores/session-runtime-context";
 import { useSettingsStore } from "./stores/settings";
 import { useTabRuntime } from "./stores/tab-runtime";
 import { cycleTab, moveActiveTab, selectTabAt, useSessionTabs, useTabsStore } from "./stores/tabs";
@@ -864,6 +865,14 @@ export function App() {
 					window.dispatchEvent(new CustomEvent("omp:bots-find", { detail: command }));
 					return;
 				}
+				if (document.activeElement?.closest("[data-terminal-panel]") != null) {
+					window.dispatchEvent(new CustomEvent("omp:terminal-find", { detail: command }));
+					return;
+				}
+				if (document.activeElement?.closest("[data-file-editor]") != null) {
+					window.dispatchEvent(new CustomEvent("omp:editor-find", { detail: command }));
+					return;
+				}
 				const inBrowserPanel = document.activeElement?.closest("[data-browser-panel]") != null;
 				const transcriptFindOpen = document.querySelector("[data-transcript-find]") !== null;
 				if (!inBrowserPanel && (command === "find" || transcriptFindOpen)) ui.requestTranscriptFind(command);
@@ -1007,6 +1016,58 @@ export function App() {
 				ui.openDebug();
 				return;
 			}
+			if (action === "quick-prompt") {
+				const text = payload?.prompt?.trim();
+				if (!text) return;
+				useUiStore.getState().returnToConversation();
+				const autoSubmit = payload?.autoSend === true;
+				const deliverToTab = (targetTabId: string) => {
+					let attempts = 0;
+					const tryDispatch = () => {
+						const hasComposerTextarea = document.querySelector(".omp-composer-box textarea") !== null;
+						if (hasComposerTextarea) {
+							window.dispatchEvent(
+								new CustomEvent("omp:fill-composer", {
+									detail: { text, tabId: targetTabId, autoSubmit },
+								}),
+							);
+							return;
+						}
+						if (attempts < 12) {
+							attempts += 1;
+							requestAnimationFrame(tryDispatch);
+							return;
+						}
+						// Fallback: preserve the prompt directly in the tab's composer store if InputArea still hasn't mounted.
+						const composer = sessionRuntimeStore<ComposerStore>(targetTabId, "composer");
+						composer?.getState().setDraft(current => (current.trim() ? `${text}\n\n${current}` : text));
+					};
+					requestAnimationFrame(tryDispatch);
+				};
+				const routeToActiveOrNewTab = () => {
+					const currentTabId = useTabsStore.getState().activeTabId;
+					if (currentTabId) {
+						deliverToTab(currentTabId);
+					} else {
+						void useTabsStore
+							.getState()
+							.openTab()
+							.then(openedId => {
+								if (openedId) deliverToTab(openedId);
+							});
+					}
+				};
+				if (useTabsStore.getState().reconciled) {
+					routeToActiveOrNewTab();
+				} else {
+					const unsubscribe = useTabsStore.subscribe(state => {
+						if (!state.reconciled) return;
+						unsubscribe();
+						routeToActiveOrNewTab();
+					});
+				}
+				return;
+			}
 			// Menu commands below read or mutate the selected sidecar. Ignore the
 			// short selected-vs-routed gap instead of sending them to the old tab.
 			if (!acceptsActiveTabEvents()) return;
@@ -1045,7 +1106,7 @@ export function App() {
 				} else if (action === "new-session") {
 					await newSessionNow();
 				} else if (action === "export-html") {
-					await exportSessionHtml();
+					useUiStore.getState().openExportSession();
 				} else if (action === "handoff") {
 					openHandoffDialog();
 				}
@@ -1172,6 +1233,7 @@ export function App() {
 			<LiveVoiceDialog />
 			<CopySelectorDialog />
 			<ShareSessionDialog />
+			<ExportSessionDialog />
 			<ForceToolDialog />
 			<SecretsDialog />
 			<HandoffDialog />

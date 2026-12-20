@@ -108,6 +108,7 @@ export const TH_MAIN_TEXT: Record<MainTextKey, string> = {
 };
 export const TH_TRAY_TEXT: Record<TrayLabelKey, string> = {
 	showHide: "แสดง / ซ่อน",
+	quickAsk: "ถามด่วน…",
 	quit: "ออก",
 	newSession: "เซสชันใหม่",
 	openProject: "เปิดโปรเจกต์…",

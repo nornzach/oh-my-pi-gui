@@ -186,10 +186,10 @@ function fillComposerAfterBranch(
 /** Branch from a user entry, restoring its draft and refreshing the session. */
 export async function branchSessionFromEntry(entryId: string): Promise<"branched" | "cancelled"> {
 	const tabId = useTabsStore.getState().activeTabId;
-	const originSessionId = tabId
-		? (sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId ?? null)
-		: useSessionStore.getState().sessionId;
-	const response = await window.omp.rpc.branch(entryId);
+	const sessionStore = tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null;
+	const originSessionId = sessionStore?.getState().sessionId ?? useSessionStore.getState().sessionId;
+	const isStreaming = sessionStore?.getState().isStreaming ?? useSessionStore.getState().isStreaming;
+	const response = isStreaming ? await window.omp.rpc.branch(entryId, true) : await window.omp.rpc.branch(entryId);
 	if (!response.success) throw new Error(response.error);
 	const data = response.data as { cancelled?: boolean; text?: string } | undefined;
 	if (data?.cancelled) return "cancelled";

@@ -250,3 +250,38 @@ describe("session output links", () => {
 		},
 	);
 });
+
+describe("session reference links", () => {
+	it.each(["See session://sess-abc-123.", "Check `session://sess-abc-123?turns=-5`"])(
+		"renders %s as a clickable session chip that resolves the session in-app",
+		async content => {
+			const listSessions = vi.fn(async () => []);
+			ompWindow.omp = {
+				...(ompWindow.omp as Record<string, unknown>),
+				sessions: { list: listSessions },
+			};
+			await render(content);
+			const chip = host.querySelector('button[data-omp-chip="session"]');
+			expect(chip).not.toBeNull();
+			expect(chip?.getAttribute("data-session-id")).toBe("sess-abc-123");
+			await act(async () => click(chip));
+			await settle();
+			expect(listSessions).toHaveBeenCalledWith("global");
+		},
+	);
+
+	it("renders markdown links to omp://session/<id> and session://<id> as in-app session links", async () => {
+		const listSessions = vi.fn(async () => []);
+		ompWindow.omp = {
+			...(ompWindow.omp as Record<string, unknown>),
+			sessions: { list: listSessions },
+		};
+		await render("[previous run](omp://session/sess-xyz?message=entry_9)");
+		const link = host.querySelector('a[data-session-link="sess-xyz"]');
+		expect(link).not.toBeNull();
+		expect(link?.getAttribute("href")).toBe("omp://session/sess-xyz?message=entry_9");
+		await act(async () => click(link));
+		await settle();
+		expect(listSessions).toHaveBeenCalledWith("global");
+	});
+});

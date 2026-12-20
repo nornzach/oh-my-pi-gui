@@ -10,6 +10,7 @@
  * from printing anything twice.
  */
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import { create } from "zustand";
 import type {
@@ -33,9 +34,11 @@ interface TerminalsStore {
 	byTab: Record<string, TabTerminals>;
 	/** The last terminal that asked to be shown: an agent command waiting on the user. */
 	reveal: { tabId: string; terminalId: string; nonce: number } | null;
+	/** Shared font size across all mounted terminal panels. */
+	fontSize: number;
 }
 
-export const useTerminalsStore = create<TerminalsStore>()(() => ({ byTab: {}, reveal: null }));
+export const useTerminalsStore = create<TerminalsStore>()(() => ({ byTab: {}, reveal: null, fontSize: 12 }));
 
 const EMPTY: TabTerminals = { terminals: [], activeId: null };
 
@@ -75,6 +78,7 @@ export function setActiveTerminal(tabId: string, terminalId: string): void {
 export interface TerminalView {
 	readonly term: Terminal;
 	readonly fit: FitAddon;
+	readonly search: SearchAddon;
 	/** xterm's element; the panel moves it in and out of the document. */
 	readonly host: HTMLDivElement;
 	opened: boolean;
@@ -135,13 +139,50 @@ export function applyTerminalFontFamily(fontFamily: string): void {
 	for (const view of views.values()) view.term.options.fontFamily = resolved;
 }
 
+export function getTerminalFontSize(): number {
+	return useTerminalsStore.getState().fontSize;
+}
+
+export function setTerminalFontSize(nextSize: number): number {
+	const clamped = Math.max(9, Math.min(24, Math.round(nextSize)));
+	useTerminalsStore.setState({ fontSize: clamped });
+	for (const view of views.values()) {
+		view.term.options.fontSize = clamped;
+		if (!view.opened || !view.host.isConnected || view.host.clientWidth === 0 || view.host.clientHeight === 0) {
+			continue;
+		}
+		try {
+			view.fit.fit();
+		} catch {
+			// Hidden terminal refits on next reveal.
+		}
+	}
+	return clamped;
+}
+
+/** Extract selected terminal text, or the last `maxLines` non-empty buffer lines when nothing is selected. */
+export function readTerminalQuoteText(tabId: string, terminalId: string, maxLines = 30): string {
+	const view = terminalView(tabId, terminalId);
+	if (!view) return "";
+	const selection = view.term.getSelection().trim();
+	if (selection) return selection;
+	const buffer = view.term.buffer.active;
+	const lines: string[] = [];
+	for (let i = buffer.length - 1; i >= 0 && lines.length < maxLines; i--) {
+		const line = buffer.getLine(i)?.translateToString(true) ?? "";
+		if (lines.length === 0 && !line.trim()) continue;
+		lines.push(line);
+	}
+	return lines.reverse().join("\n").trim();
+}
+
 function createView(tabId: string, info: RpcTerminalInfo): TerminalView {
 	const styles = getComputedStyle(document.documentElement);
 	const term = new Terminal({
 		cols: info.cols,
 		rows: info.rows,
 		fontFamily: styles.getPropertyValue("--font-mono").trim() || "monospace",
-		fontSize: 12,
+		fontSize: useTerminalsStore.getState().fontSize,
 		lineHeight: 1.15,
 		cursorBlink: true,
 		scrollback: 10_000,
@@ -149,11 +190,22 @@ function createView(tabId: string, info: RpcTerminalInfo): TerminalView {
 		linkHandler: terminalLinkHandler,
 	});
 	const fit = new FitAddon();
+	const search = new SearchAddon();
 	term.loadAddon(fit);
+	term.loadAddon(search);
 	registerTerminalLinks(term);
 	const host = document.createElement("div");
 	host.className = "omp-terminal-host";
-	const view: TerminalView = { term, fit, host, opened: false, shownSeq: 0, pending: null, exited: !info.running };
+	const view: TerminalView = {
+		term,
+		fit,
+		search,
+		host,
+		opened: false,
+		shownSeq: 0,
+		pending: null,
+		exited: !info.running,
+	};
 	const { terminalId } = info;
 	const send = (data: string): void => {
 		if (!view.exited) void command(tabId, { type: "terminal_input", terminalId, data }).catch(() => {});

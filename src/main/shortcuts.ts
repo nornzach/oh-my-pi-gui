@@ -39,8 +39,59 @@ function ensureStoredLayoutLoaded(): void {
 }
 
 let toggleHandler: (() => void) | null = null;
+let quickLauncherHandler: (() => void) | null = null;
 let registeredAccelerator: string | undefined;
+let quickLauncherAccelerator: string | undefined;
 let status: IpcWindowToggleStatus = { registered: false };
+
+const QUICK_LAUNCHER_ACCELERATOR = "CommandOrControl+Shift+Space";
+
+/** Normalize an Electron accelerator string so modifier order & CmdOrCtrl aliases compare identically. */
+function canonicalAccelerator(accelerator: string): string {
+	const tokens = accelerator
+		.split("+")
+		.map(part => {
+			const lower = part.trim().toLowerCase();
+			if (lower === "commandorcontrol" || lower === "cmdorctrl") return mac ? "command" : "control";
+			if (lower === "cmd" || lower === "meta" || lower === "super") return "command";
+			if (lower === "ctrl") return "control";
+			if (lower === "option") return "alt";
+			return lower;
+		})
+		.filter(Boolean);
+	const key = tokens.pop() ?? "";
+	return [...new Set(tokens)].sort().concat(key).join("+");
+}
+
+function ensureQuickLauncherRegistered(): void {
+	if (!quickLauncherHandler) return;
+	if (
+		registeredAccelerator &&
+		canonicalAccelerator(registeredAccelerator) === canonicalAccelerator(QUICK_LAUNCHER_ACCELERATOR)
+	) {
+		// User explicitly bound window.toggle to this chord — yield cleanly.
+		quickLauncherAccelerator = undefined;
+		return;
+	}
+	if (quickLauncherAccelerator) return;
+	try {
+		if (globalShortcut.register(QUICK_LAUNCHER_ACCELERATOR, quickLauncherHandler)) {
+			quickLauncherAccelerator = QUICK_LAUNCHER_ACCELERATOR;
+		}
+	} catch {
+		// Another app owns the shortcut; tray & command palette still open the launcher.
+	}
+}
+
+/** Best-effort registration for the floating Quick Launcher shortcut. */
+export function bindQuickLauncher(handler: () => void): void {
+	quickLauncherHandler = handler;
+	if (quickLauncherAccelerator) {
+		globalShortcut.unregister(quickLauncherAccelerator);
+		quickLauncherAccelerator = undefined;
+	}
+	ensureQuickLauncherRegistered();
+}
 
 /** Accelerator for a native shortcut under the saved prefs; undefined when turned off. */
 export function nativeShortcut(id: NativeChordId): string | undefined {
@@ -62,10 +113,15 @@ export function applyWindowToggle(): IpcWindowToggleStatus {
 	const accelerator = nativeShortcut("window.toggle");
 	if (!accelerator || !toggleHandler) {
 		status = { accelerator, registered: false };
+		ensureQuickLauncherRegistered();
 		return status;
 	}
 	// macOS registers by US key position; Windows and Linux already go by the layout's character.
 	const target = mac ? positionalAccelerator(accelerator, keyboardLayout()) : accelerator;
+	if (quickLauncherAccelerator && canonicalAccelerator(target) === canonicalAccelerator(quickLauncherAccelerator)) {
+		globalShortcut.unregister(quickLauncherAccelerator);
+		quickLauncherAccelerator = undefined;
+	}
 	let registered = false;
 	try {
 		registered = globalShortcut.register(target, toggleHandler);
@@ -74,6 +130,7 @@ export function applyWindowToggle(): IpcWindowToggleStatus {
 	}
 	if (registered) registeredAccelerator = target;
 	else console.warn(`[shortcuts] ${accelerator} is held by another app; the window shortcut is inactive`);
+	ensureQuickLauncherRegistered();
 	status = { accelerator, registered };
 	return status;
 }

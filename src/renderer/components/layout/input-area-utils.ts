@@ -78,13 +78,25 @@ export const MAX_MENU_ITEMS = 8;
 export const MAX_MENTION_FILE_ITEMS = 20;
 /** Internal URL schemes always offered in the @ menu, below file results. */
 export const MENTION_SCHEMES = [
+	"session://",
 	"skill://",
 	"memory://",
-	"artifact://",
-	"issue://",
+	"rule://",
+	"git://",
 	"pr://",
 	"mr://",
+	"issue://",
+	"agent://",
+	"proc://",
+	"history://",
 	"local://plan.md",
+	"cfg://",
+	"ssh://",
+	"security://",
+	"vault://",
+	"conflict://",
+	"mcp://",
+	"omp://",
 ];
 
 /**

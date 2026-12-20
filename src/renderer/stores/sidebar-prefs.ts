@@ -22,8 +22,15 @@ interface SidebarPrefsBlob {
 	pinnedNavIds?: string[] | null;
 	archivedSessions?: string[];
 	groupAliases?: Record<string, string>;
+	sessionTags?: Record<string, string[]>;
 	workspaceLastUsed?: Record<string, number>;
 	workspaceSort?: WorkspaceSort;
+}
+
+export const SESSION_TAG_PRESETS = ["bug", "feature", "review", "wip", "important"] as const;
+
+export function normalizeSessionTag(raw: string): string {
+	return raw.trim().toLowerCase().replace(/\s+/g, "-").slice(0, 24);
 }
 
 /** How the Recent section orders workspace groups; pinned groups stay first either way (#55). */
@@ -38,6 +45,7 @@ interface SidebarPrefsStore {
 	/** Session files hidden from the lanes and listed under "Archived". */
 	archivedSessions: string[];
 	groupAliases: Record<string, string>;
+	sessionTags: Record<string, string[]>;
 	workspaceLastUsed: Record<string, number>;
 	workspaceSort: WorkspaceSort;
 	hydrated: boolean;
@@ -47,6 +55,8 @@ interface SidebarPrefsStore {
 	removeWorkspace: (cwd: string) => Promise<void>;
 	toggleGroupPin: (cwd: string) => Promise<void>;
 	toggleSessionPin: (path: string) => Promise<void>;
+	toggleSessionTag: (path: string, tag: string) => Promise<void>;
+	setSessionTags: (path: string, tags: readonly string[]) => Promise<void>;
 	setSessionsArchived: (paths: readonly string[], archived: boolean) => Promise<void>;
 	/** Drop deleted session files from the pinned and archived lists. */
 	forgetSessions: (paths: readonly string[]) => void;
@@ -88,6 +98,24 @@ function touchedMap(
 	return Object.fromEntries(entries.slice(0, limit));
 }
 
+function validTagsMap(value: unknown): Record<string, string[]> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const result: Record<string, string[]> = {};
+	for (const [key, tags] of Object.entries(value)) {
+		if (!key || !Array.isArray(tags)) continue;
+		const clean = [
+			...new Set(
+				tags
+					.filter((t): t is string => typeof t === "string")
+					.map(normalizeSessionTag)
+					.filter(Boolean),
+			),
+		];
+		if (clean.length > 0) result[key] = clean;
+	}
+	return result;
+}
+
 function prefsBlob(state: SidebarPrefsStore): SidebarPrefsBlob {
 	return {
 		registeredWorkspaces: state.registeredWorkspaces,
@@ -96,6 +124,7 @@ function prefsBlob(state: SidebarPrefsStore): SidebarPrefsBlob {
 		...(state.pinnedNavIds !== null ? { pinnedNavIds: state.pinnedNavIds } : {}),
 		archivedSessions: state.archivedSessions,
 		groupAliases: state.groupAliases,
+		sessionTags: state.sessionTags,
 		workspaceLastUsed: state.workspaceLastUsed,
 		workspaceSort: state.workspaceSort,
 	};
@@ -123,6 +152,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 	pinnedNavIds: null,
 	archivedSessions: [],
 	groupAliases: {},
+	sessionTags: {},
 	workspaceLastUsed: {},
 	workspaceSort: "recent",
 	hydrated: false,
@@ -142,6 +172,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 					: null,
 				archivedSessions: Array.isArray(blob?.archivedSessions) ? blob.archivedSessions : [],
 				groupAliases: blob?.groupAliases && typeof blob.groupAliases === "object" ? blob.groupAliases : {},
+				sessionTags: validTagsMap(blob?.sessionTags),
 				workspaceLastUsed: validRecencyMap(blob?.workspaceLastUsed),
 				workspaceSort: blob?.workspaceSort === "name" ? "name" : "recent",
 				hydrated: true,
@@ -199,6 +230,40 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.pinFailed"), message }),
 		}),
 
+	toggleSessionTag: (path, rawTag) => {
+		const tag = normalizeSessionTag(rawTag);
+		if (!path || !tag) return Promise.resolve();
+		return optimisticWrite({
+			store: { getState: get, setState: set },
+			mutate: state => {
+				const existing = state.sessionTags[path] ?? [];
+				const next = existing.includes(tag) ? existing.filter(t => t !== tag) : [...existing, tag];
+				const sessionTags = { ...state.sessionTags };
+				if (next.length > 0) sessionTags[path] = next;
+				else delete sessionTags[path];
+				return { sessionTags };
+			},
+			persist: () => writePrefs(get),
+			onFailure: message => toast({ variant: "error", title: translate("sidebar.tagFailed"), message }),
+		});
+	},
+
+	setSessionTags: (path, rawTags) => {
+		if (!path) return Promise.resolve();
+		const clean = [...new Set(rawTags.map(normalizeSessionTag).filter(Boolean))];
+		return optimisticWrite({
+			store: { getState: get, setState: set },
+			mutate: state => {
+				const sessionTags = { ...state.sessionTags };
+				if (clean.length > 0) sessionTags[path] = clean;
+				else delete sessionTags[path];
+				return { sessionTags };
+			},
+			persist: () => writePrefs(get),
+			onFailure: message => toast({ variant: "error", title: translate("sidebar.tagFailed"), message }),
+		});
+	},
+
 	setSessionsArchived: (paths, archived) =>
 		optimisticWrite({
 			store: { getState: get, setState: set },
@@ -214,28 +279,46 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 	forgetSessions: paths => {
 		const gone = new Set(paths);
 		const state = get();
-		if (!state.pinnedSessions.some(path => gone.has(path)) && !state.archivedSessions.some(path => gone.has(path))) {
+		const hasTagged = paths.some(path => path in state.sessionTags);
+		if (
+			!state.pinnedSessions.some(path => gone.has(path)) &&
+			!state.archivedSessions.some(path => gone.has(path)) &&
+			!hasTagged
+		) {
 			return;
 		}
+		const sessionTags = { ...state.sessionTags };
+		for (const path of gone) delete sessionTags[path];
 		set({
 			pinnedSessions: state.pinnedSessions.filter(path => !gone.has(path)),
 			archivedSessions: state.archivedSessions.filter(path => !gone.has(path)),
+			sessionTags,
 		});
 		persist(get);
 	},
 
 	inheritSessions: heirs => {
 		const state = get();
+		const hasTagHeir = Object.keys(state.sessionTags).some(path => heirs.has(path));
 		if (
 			!state.pinnedSessions.some(path => heirs.has(path)) &&
-			!state.archivedSessions.some(path => heirs.has(path))
+			!state.archivedSessions.some(path => heirs.has(path)) &&
+			!hasTagHeir
 		) {
 			return;
 		}
 		const inherited = (paths: readonly string[]) => [...new Set(paths.map(path => heirs.get(path) ?? path))];
+		const sessionTags = { ...state.sessionTags };
+		for (const [oldPath, newPath] of heirs.entries()) {
+			const moved = sessionTags[oldPath];
+			if (!moved) continue;
+			sessionTags[newPath] = [...new Set([...(sessionTags[newPath] ?? []), ...moved])];
+			delete sessionTags[oldPath];
+		}
 		set({
 			pinnedSessions: inherited(state.pinnedSessions),
 			archivedSessions: inherited(state.archivedSessions),
+			sessionTags,
 		});
 		persist(get);
 	},
@@ -285,6 +368,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 			pinnedNavIds: null,
 			archivedSessions: [],
 			groupAliases: {},
+			sessionTags: {},
 			workspaceLastUsed: {},
 			workspaceSort: "recent",
 			hydrated: false,

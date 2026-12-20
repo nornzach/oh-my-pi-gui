@@ -5,11 +5,13 @@ import { randomUUID } from "node:crypto";
 import { type Dirent, existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	app,
 	BrowserWindow,
 	clipboard,
 	dialog,
+	session as electronSession,
 	ipcMain,
 	Menu,
 	Notification,
@@ -99,6 +101,12 @@ import { requestQuit, requestQuitWithTrigger } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
 import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
+import {
+	bindWorkspaceCheckpointEntry,
+	captureWorkspaceCheckpoint,
+	listWorkspaceCheckpoints,
+	restoreWorkspaceCheckpoint,
+} from "./checkpoints";
 import type { ConversationIndex } from "./conversation-index";
 import {
 	type CustomThemesWatcher,
@@ -114,6 +122,17 @@ import { openInExternalEditor, openMacConfigEditor } from "./editor";
 import { setWindowFileDrafts } from "./file-draft-guard";
 import { readImageFile } from "./fs-image";
 import { VIDEO_SCHEME, VideoFiles } from "./fs-video";
+import {
+	gitCheckoutBranch,
+	gitCommit,
+	gitDiscard,
+	gitRevertPatch,
+	gitStage,
+	gitStash,
+	gitStatusDetailed,
+	gitSync,
+	gitUnstage,
+} from "./git-ops";
 import {
 	clearGpuFallbackMarker,
 	filterGpuRelaunchArgs,
@@ -136,12 +155,20 @@ import {
 	upsertModelsProvider,
 } from "./models-config";
 import { PluginCatalog } from "./plugin-catalog";
+import { getPrComments, mergePr, submitPrReview } from "./pr-ops";
+import { deletePromptTemplate, listPromptTemplates, savePromptTemplate } from "./prompt-templates";
+import {
+	isQuickLauncherWindow,
+	markMainWindowReadyForQuickPrompt,
+	submitQuickLauncherPrompt,
+	toggleQuickLauncher,
+} from "./quick-launcher";
 import { fetchRemoteImage } from "./remote-image";
 import { RpcPreSendError } from "./rpc-client";
 import { runtimeLogPath, writeRuntimeLog } from "./runtime-log";
 import type { SchedulerHost } from "./scheduler/host";
 import type { SessionIndex } from "./session-index";
-import { resolveSessionOutputPath } from "./session-output-paths";
+import { resolveSessionLocalRoot, resolveSessionOutputPath } from "./session-output-paths";
 import { applySettingsTransferBundle, buildSettingsTransferBundle, writeTextAtomically } from "./settings-transfer";
 import { resolveEditorCommand } from "./shell-env";
 import { applyWindowToggle, updateKeyboardLayout, windowToggleStatus } from "./shortcuts";
@@ -156,6 +183,7 @@ import { appVersion } from "./updater";
 import type { SpawnWindow, WindowManager } from "./window";
 import { browseWorkspace, searchWorkspace } from "./workspace-explorer";
 import { openWorkspaceEdit, saveWorkspaceEdit } from "./workspace-file-editor";
+import { createWorkspaceEntry, deleteWorkspaceEntry, renameWorkspaceEntry } from "./workspace-fs-crud";
 import { resolveExistingPath, resolveWithin, toAbsolutePath } from "./workspace-paths";
 
 export interface IpcDeps {
@@ -174,6 +202,8 @@ export interface IpcDeps {
 	windowManager: WindowManager;
 	benchmarkBinaryPath: string | null;
 	benchmarkEnv: () => Promise<NodeJS.ProcessEnv>;
+	/** Resolved GUI proxy env vars for network subprocesses (`git` sync, `gh` CLI). */
+	proxyEnv?: () => Promise<Record<string, string>>;
 	/** Proxies kept from the agent on its next spawn, for the configuration banner. */
 	proxyWarnings: () => Promise<DroppedProxy[]>;
 	/** Spawn a window with its own sidecar (index.ts's pool-backed helper). */
@@ -1265,6 +1295,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// sidecar is tab 0 — main minted its tabId at acquire).
 	ipcMain.handle(IPC_COMMANDS.GET_TABS, event => {
 		const win = BrowserWindow.fromWebContents(event.sender);
+		if (win) markMainWindowReadyForQuickPrompt(win);
 		return win ? deps.sidecarPool.tabsForWindow(win) : [];
 	});
 
@@ -1494,6 +1525,131 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 
 	ipcMain.handle(
+		IPC_COMMANDS.SYSTEM_SAVE_TEXT_FILE,
+		async (
+			event,
+			options: { defaultPath: string; filters?: { name: string; extensions: string[] }[]; content: string },
+		) => {
+			if (!options || typeof options !== "object" || typeof options.content !== "string") {
+				return { saved: false, error: "Invalid file save payload" };
+			}
+			const win = BrowserWindow.fromWebContents(event.sender);
+			if (!win) return { saved: false, error: "No active window" };
+			const result = await dialog.showSaveDialog(win, {
+				defaultPath: typeof options.defaultPath === "string" ? options.defaultPath : "export.txt",
+				filters: Array.isArray(options.filters) ? options.filters : undefined,
+			});
+			if (result.canceled || !result.filePath) return { saved: false };
+			try {
+				await fsp.writeFile(result.filePath, options.content, "utf-8");
+				return { saved: true, path: result.filePath };
+			} catch (cause) {
+				return { saved: false, error: cause instanceof Error ? cause.message : String(cause) };
+			}
+		},
+	);
+
+	const PDF_EXPORT_PARTITION = "omp-pdf-export";
+	const PDF_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`;
+	const activePdfExportPaths = new Set<string>();
+	let pdfPartitionInitialized = false;
+	const normalizePdfPath = (filePath: string): string => {
+		const resolved = path.resolve(filePath);
+		return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+	};
+	const isAllowedPdfUrl = (url: string): boolean => {
+		if (!url.startsWith("file://")) return false;
+		try {
+			return activePdfExportPaths.has(normalizePdfPath(fileURLToPath(url)));
+		} catch {
+			return false;
+		}
+	};
+	const injectPdfCsp = (html: string): string => {
+		const tokenRe = /<!--[\s\S]*?-->|<head(?=\s|\/?>)[^>]*>/gi;
+		let match = tokenRe.exec(html);
+		while (match !== null) {
+			if (!match[0].startsWith("<!--")) {
+				const insertAt = match.index + match[0].length;
+				return `${html.slice(0, insertAt)}\n${PDF_CSP_META}${html.slice(insertAt)}`;
+			}
+			match = tokenRe.exec(html);
+		}
+		return `<!DOCTYPE html><html><head><meta charset="utf-8" />${PDF_CSP_META}</head><body>${html}</body></html>`;
+	};
+
+	ipcMain.handle(IPC_COMMANDS.SYSTEM_EXPORT_PDF, async (event, options: { defaultPath: string; html: string }) => {
+		if (!options || typeof options !== "object" || typeof options.html !== "string") {
+			return { saved: false, error: "Invalid PDF export payload" };
+		}
+		const win = BrowserWindow.fromWebContents(event.sender);
+		if (!win) return { saved: false, error: "No active window" };
+		const result = await dialog.showSaveDialog(win, {
+			defaultPath:
+				typeof options.defaultPath === "string" && options.defaultPath ? options.defaultPath : "session.pdf",
+			filters: [{ name: "PDF", extensions: ["pdf"] }],
+		});
+		if (result.canceled || !result.filePath) return { saved: false };
+
+		let tmpDir: string | null = null;
+		let registeredKey: string | null = null;
+		let pdfWin: BrowserWindow | null = null;
+		try {
+			const hardenedHtml = injectPdfCsp(options.html);
+			tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-pdf-"));
+			const tmpHtml = path.join(tmpDir, "export.html");
+			await fsp.writeFile(tmpHtml, hardenedHtml, "utf-8");
+			const realHtml = await fsp.realpath(tmpHtml).catch(() => tmpHtml);
+			registeredKey = normalizePdfPath(realHtml);
+			activePdfExportPaths.add(registeredKey);
+			const rawKey = normalizePdfPath(tmpHtml);
+			if (rawKey !== registeredKey) activePdfExportPaths.add(rawKey);
+
+			if (!pdfPartitionInitialized) {
+				const pdfSession = electronSession.fromPartition(PDF_EXPORT_PARTITION, { cache: false });
+				pdfSession.webRequest.onBeforeRequest((details, callback) => {
+					callback({ cancel: !isAllowedPdfUrl(details.url) });
+				});
+				pdfPartitionInitialized = true;
+			}
+
+			pdfWin = new BrowserWindow({
+				show: false,
+				focusable: false,
+				skipTaskbar: true,
+				width: 960,
+				height: 1200,
+				webPreferences: {
+					partition: PDF_EXPORT_PARTITION,
+					javascript: false,
+					sandbox: true,
+					contextIsolation: true,
+					nodeIntegration: false,
+				},
+			});
+			pdfWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+			pdfWin.webContents.on("will-navigate", navEvent => {
+				if (!isAllowedPdfUrl(navEvent.url)) navEvent.preventDefault();
+			});
+
+			await pdfWin.loadFile(realHtml);
+			const pdfBuffer = await pdfWin.webContents.printToPDF({
+				printBackground: true,
+				margins: { top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 },
+			});
+			await fsp.writeFile(result.filePath, pdfBuffer);
+			return { saved: true, path: result.filePath };
+		} catch (cause) {
+			return { saved: false, error: cause instanceof Error ? cause.message : String(cause) };
+		} finally {
+			if (registeredKey) activePdfExportPaths.delete(registeredKey);
+			if (tmpDir) activePdfExportPaths.delete(normalizePdfPath(path.join(tmpDir, "export.html")));
+			if (pdfWin && !pdfWin.isDestroyed()) pdfWin.destroy();
+			if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+		}
+	});
+
+	ipcMain.handle(
 		IPC_COMMANDS.SYSTEM_OPEN_DIALOG,
 		async (event, filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) => {
 			const win = BrowserWindow.fromWebContents(event.sender);
@@ -1548,8 +1704,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
 			notification.on("click", () => {
 				const targetWin =
-					(senderWin && !senderWin.isDestroyed() ? senderWin : null) ??
-					BrowserWindow.getAllWindows().find(win => !win.isDestroyed()) ??
+					(senderWin && !senderWin.isDestroyed() && !isQuickLauncherWindow(senderWin) ? senderWin : null) ??
+					windowManager.getTargetWindow() ??
+					BrowserWindow.getAllWindows().find(
+						win => !win.isDestroyed() && !isQuickLauncherWindow(win) && win.isFocusable(),
+					) ??
 					null;
 				if (!targetWin) return;
 				if (targetWin.isMinimized()) targetWin.restore();
@@ -1726,7 +1885,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (isLanguage(result.appliedGuiPrefs.language)) {
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			for (const window of BrowserWindow.getAllWindows()) {
-				window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, result.appliedGuiPrefs.language);
+				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+					window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, result.appliedGuiPrefs.language);
+				}
 			}
 		}
 		return result;
@@ -1910,15 +2071,148 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 	});
 
-	ipcMain.handle(IPC_COMMANDS.FS_OPEN_EDIT, (event, payload: IpcFsEditPayload) =>
-		isSessionOutputPath(payload?.path ?? "")
-			? { ok: false, reason: "readOnly" }
-			: openWorkspaceEdit(cwdFor(deps, event, payload?.tabId), payload?.path),
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_EDIT, async (event, payload: IpcFsEditPayload) => {
+		if (isSessionOutputPath(payload?.path ?? "")) return { ok: false, reason: "readOnly" };
+		const sessionLocalRoot = await resolveSessionLocalRoot(sessionFileFor(deps, event, payload?.tabId));
+		return openWorkspaceEdit(cwdFor(deps, event, payload?.tabId), payload?.path, sessionLocalRoot);
+	});
+	ipcMain.handle(IPC_COMMANDS.FS_SAVE_EDIT, async (event, payload: IpcFsSaveEditPayload) => {
+		if (isSessionOutputPath(payload?.path ?? "")) return { ok: false, reason: "readOnly" };
+		const sessionLocalRoot = await resolveSessionLocalRoot(sessionFileFor(deps, event, payload?.tabId));
+		return saveWorkspaceEdit(
+			cwdFor(deps, event, payload?.tabId),
+			payload?.path,
+			payload?.revision,
+			payload?.content,
+			sessionLocalRoot,
+		);
+	});
+	ipcMain.handle(
+		IPC_COMMANDS.FS_CREATE_ENTRY,
+		(event, payload: { path: string; kind: "file" | "directory"; tabId?: string }) =>
+			createWorkspaceEntry(cwdFor(deps, event, payload?.tabId), payload?.path, payload?.kind),
 	);
-	ipcMain.handle(IPC_COMMANDS.FS_SAVE_EDIT, (event, payload: IpcFsSaveEditPayload) =>
-		isSessionOutputPath(payload?.path ?? "")
-			? { ok: false, reason: "readOnly" }
-			: saveWorkspaceEdit(cwdFor(deps, event, payload?.tabId), payload?.path, payload?.revision, payload?.content),
+	ipcMain.handle(
+		IPC_COMMANDS.FS_RENAME_ENTRY,
+		(event, payload: { fromPath: string; toPath: string; tabId?: string }) =>
+			renameWorkspaceEntry(cwdFor(deps, event, payload?.tabId), payload?.fromPath, payload?.toPath),
+	);
+	ipcMain.handle(IPC_COMMANDS.FS_DELETE_ENTRY, (event, payload: { path: string; tabId?: string }) =>
+		deleteWorkspaceEntry(cwdFor(deps, event, payload?.tabId), payload?.path),
+	);
+
+	// Native Git workspace controls
+	ipcMain.handle(IPC_COMMANDS.GIT_STATUS, (event, payload?: { tabId?: string }) =>
+		gitStatusDetailed(cwdFor(deps, event, payload?.tabId)),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_STAGE, (event, payload?: { paths?: string[]; tabId?: string }) =>
+		gitStage(cwdFor(deps, event, payload?.tabId), payload?.paths),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_UNSTAGE, (event, payload?: { paths?: string[]; tabId?: string }) =>
+		gitUnstage(cwdFor(deps, event, payload?.tabId), payload?.paths),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.GIT_DISCARD,
+		(event, payload: { targetPath: string; untracked?: boolean; tabId?: string }) =>
+			gitDiscard(cwdFor(deps, event, payload?.tabId), payload?.targetPath, payload?.untracked),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_COMMIT, (event, payload: { message: string; amend?: boolean; tabId?: string }) =>
+		gitCommit(cwdFor(deps, event, payload?.tabId), payload?.message, payload?.amend),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_CHECKOUT, (event, payload: { branch: string; create?: boolean; tabId?: string }) =>
+		gitCheckoutBranch(cwdFor(deps, event, payload?.tabId), payload?.branch, payload?.create),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.GIT_STASH,
+		(
+			event,
+			payload: { action: "push" | "pop" | "drop"; options?: { message?: string; ref?: string }; tabId?: string },
+		) => gitStash(cwdFor(deps, event, payload?.tabId), payload?.action, payload?.options),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_SYNC, (event, payload: { action: "fetch" | "pull" | "push"; tabId?: string }) =>
+		gitSync(cwdFor(deps, event, payload?.tabId), payload?.action, deps.proxyEnv),
+	);
+	ipcMain.handle(IPC_COMMANDS.GIT_REVERT_PATCH, (event, payload: { patch: string; tabId?: string }) =>
+		gitRevertPatch(cwdFor(deps, event, payload?.tabId), payload?.patch),
+	);
+
+	// Prompt templates CRUD
+	ipcMain.handle(IPC_COMMANDS.TEMPLATES_LIST, (event, payload?: { tabId?: string }) =>
+		listPromptTemplates(cwdFor(deps, event, payload?.tabId)),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.TEMPLATES_SAVE,
+		(event, payload: { payload: Parameters<typeof savePromptTemplate>[1]; tabId?: string }) =>
+			savePromptTemplate(cwdFor(deps, event, payload?.tabId), payload?.payload),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.TEMPLATES_DELETE,
+		(event, payload: { scope: "user" | "project"; name: string; tabId?: string }) =>
+			deletePromptTemplate(cwdFor(deps, event, payload?.tabId), payload?.scope, payload?.name),
+	);
+
+	// PR comments & review mutations
+	ipcMain.handle(IPC_COMMANDS.PR_COMMENTS, (event, payload: { prNumber: number; tabId?: string }) =>
+		getPrComments(cwdFor(deps, event, payload?.tabId), payload?.prNumber, deps.proxyEnv),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.PR_REVIEW,
+		(
+			event,
+			payload: {
+				prNumber: number;
+				action: "approve" | "request-changes" | "comment";
+				body: string;
+				tabId?: string;
+			},
+		) =>
+			submitPrReview(
+				cwdFor(deps, event, payload?.tabId),
+				payload?.prNumber,
+				payload?.action,
+				payload?.body,
+				deps.proxyEnv,
+			),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.PR_MERGE,
+		(event, payload: { prNumber: number; method: "merge" | "squash" | "rebase"; tabId?: string }) =>
+			mergePr(cwdFor(deps, event, payload?.tabId), payload?.prNumber, payload?.method, deps.proxyEnv),
+	);
+
+	// Workspace file checkpoints
+	ipcMain.handle(
+		IPC_COMMANDS.CHECKPOINT_CAPTURE,
+		(
+			event,
+			payload: {
+				sessionKey: string;
+				options: { label: string; entryId?: string; paths?: string[] };
+				tabId?: string;
+			},
+		) =>
+			captureWorkspaceCheckpoint(cwdFor(deps, event, payload?.tabId), payload?.sessionKey, {
+				...payload?.options,
+				tabId: payload?.tabId,
+			}),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.CHECKPOINT_BIND_ENTRY,
+		(event, payload: { sessionKey: string; checkpointId: string; entryId: string; tabId?: string }) =>
+			bindWorkspaceCheckpointEntry(
+				payload?.sessionKey,
+				payload?.checkpointId,
+				payload?.entryId,
+				cwdFor(deps, event, payload?.tabId),
+			),
+	);
+	ipcMain.handle(IPC_COMMANDS.CHECKPOINT_LIST, (event, payload: { sessionKey: string; tabId?: string }) =>
+		listWorkspaceCheckpoints(payload?.sessionKey, cwdFor(deps, event, payload?.tabId)),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.CHECKPOINT_RESTORE,
+		(event, payload: { sessionKey: string; checkpointId: string; tabId?: string }) =>
+			restoreWorkspaceCheckpoint(payload?.sessionKey, payload?.checkpointId, cwdFor(deps, event, payload?.tabId)),
 	);
 
 	ipcMain.handle(IPC_COMMANDS.FS_READ, async (event, payload: IpcFsReadPayload) => {
@@ -2034,6 +2328,17 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.SIDECAR_PROXY_WARNINGS, () => deps.proxyWarnings());
+
+	ipcMain.handle(IPC_COMMANDS.QUICK_LAUNCHER_TOGGLE, () => {
+		toggleQuickLauncher();
+	});
+
+	ipcMain.handle(
+		IPC_COMMANDS.QUICK_LAUNCHER_SUBMIT,
+		(_event, payload: { prompt: string; cwd?: string; autoSend?: boolean }) => {
+			submitQuickLauncherPrompt(windowManager, deps.spawnWindow, payload);
+		},
+	);
 
 	// External-editor round trip ($VISUAL/$EDITOR, temp file, exit-0 read-back)
 	// for the composer editor dialog. Result shape carries availability +

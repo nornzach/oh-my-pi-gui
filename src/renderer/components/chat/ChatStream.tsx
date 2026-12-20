@@ -28,6 +28,7 @@ import { abortActiveTurn, isRenderableMessageText, messageText } from "../../lib
 import { useNowTick } from "../../lib/now-tick";
 import { collapsibleReadTarget, groupReadRows, type ReadGroupEntry } from "../../lib/read-group";
 import { useTabRpc } from "../../lib/tab-rpc";
+import { ensureSessionLabelsLoaded, useEntryLabelsStore } from "../../stores/entry-labels";
 import { useExtensionUiStore } from "../../stores/extension-ui";
 import { useMessagesStore } from "../../stores/messages";
 import { type QueueLane, useQueuedMessages, useQueueStore } from "../../stores/queue";
@@ -319,8 +320,25 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const parentRef = useRef<HTMLDivElement>(null);
 	const canvasRef = useRef<HTMLDivElement>(null);
 	const footerRef = useRef<HTMLDivElement>(null);
-	const conversationAnchors = useMemo(() => buildConversationAnchors(rows, rowKeys), [rows, rowKeys]);
-	const lastUserRowIndex = conversationAnchors.at(-1)?.rowIndex ?? -1;
+	const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
+	const tabRpc = useTabRpc();
+	const entryLabels = useEntryLabelsStore(state => state.bySession[labelSessionKey]);
+	const sessionReady = useSessionStore(state => state.status) === "ready";
+	useEffect(() => {
+		if (!sessionReady || !sessionId || readOnly) return;
+		ensureSessionLabelsLoaded(labelSessionKey, tabRpc);
+	}, [sessionReady, sessionId, readOnly, labelSessionKey, tabRpc]);
+	const conversationAnchors = useMemo(
+		() => buildConversationAnchors(rows, rowKeys, entryLabels),
+		[rows, rowKeys, entryLabels],
+	);
+	const lastUserRowIndex = useMemo(() => {
+		for (let i = rows.length - 1; i >= 0; i--) {
+			const row = rows[i];
+			if (row?.kind === "message" && row.message.role === "user") return i;
+		}
+		return -1;
+	}, [rows]);
 	const wasStreamingRef = useRef(isStreaming);
 	const foldedForReply = useRef(false);
 	useEffect(() => {
@@ -1328,6 +1346,7 @@ export function TurnStatusRow() {
 	const t = useT();
 	const rpc = useTabRpc();
 	const tabId = useRuntimeTabId();
+	const isStreaming = useSessionStore(s => s.isStreaming);
 	const retryInfo = useSessionStore(s => s.retryInfo);
 	const compactionInfo = useSessionStore(s => s.compactionInfo);
 	const manualMaintenance = useSessionStore(s => s.manualMaintenance);
@@ -1428,6 +1447,9 @@ export function TurnStatusRow() {
 		} else if (elapsedSeconds >= SLOW_RESPONSE_HINT_SECONDS) {
 			hint = { text: t("chat.awaitingModel.slow"), tone: "dim", stop: false };
 		}
+	} else if (workingMessage && isStreaming) {
+		label = sanitizeToolText(workingMessage);
+		announcement = label;
 	} else if (warmingCache) {
 		label = t("sessionInfo.cache.warming.active");
 		announcement = label;

@@ -1,11 +1,12 @@
 import { Bell, BellOff } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { TaskNotice } from "../../../shared/scheduler-types";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { type AppNotification, type AppNotificationTone, useNotificationsStore } from "../../stores/notifications";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useUiStore } from "../../stores/ui";
 import { SwitchTrack } from "../common/SwitchTrack";
@@ -13,15 +14,46 @@ import { SwitchTrack } from "../common/SwitchTrack";
 const PANEL_WIDTH = 360;
 const VIEWPORT_EDGE = 12;
 
-const TONE_DOT: Record<TaskNotice["tone"], string> = {
+const TONE_DOT: Record<TaskNotice["tone"] | AppNotificationTone, string> = {
 	done: "bg-(--omp-success)",
 	review: "bg-(--omp-accent)",
+	info: "bg-(--omp-accent)",
+	warning: "bg-(--omp-warning)",
 	failed: "bg-(--omp-error)",
+	error: "bg-(--omp-error)",
 };
 
-/** Unread notices; the list keeps read ones too, newest first. */
+type UnifiedNotice =
+	| {
+			source: "scheduler";
+			id: string;
+			createdAt: number;
+			read: boolean;
+			tone: TaskNotice["tone"];
+			title: string;
+			body?: string;
+			notice: TaskNotice;
+	  }
+	| {
+			source: "app";
+			id: string;
+			createdAt: number;
+			read: boolean;
+			tone: AppNotificationTone;
+			title: string;
+			body?: string;
+			item: AppNotification;
+	  };
+
+/** Unread notices across both scheduled task runs and app-wide events. */
 export function useUnreadNoticeCount(): number {
-	return useSchedulerStore(state => state.notices.reduce((count, notice) => count + (notice.read ? 0 : 1), 0));
+	const schedulerUnread = useSchedulerStore(state =>
+		state.notices.reduce((count, notice) => count + (notice.read ? 0 : 1), 0),
+	);
+	const appUnread = useNotificationsStore(state =>
+		state.items.reduce((count, item) => count + (item.read ? 0 : 1), 0),
+	);
+	return schedulerUnread + appUnread;
 }
 
 /**
@@ -32,7 +64,33 @@ export function useUnreadNoticeCount(): number {
 export function NotificationBell({ className }: { className: string }) {
 	const t = useT();
 	const notices = useSchedulerStore(state => state.notices);
+	const appNotices = useNotificationsStore(state => state.items);
 	const unread = useUnreadNoticeCount();
+	const unifiedNotices = useMemo<UnifiedNotice[]>(() => {
+		const merged: UnifiedNotice[] = [
+			...notices.map(notice => ({
+				source: "scheduler" as const,
+				id: `sched:${notice.id}`,
+				createdAt: notice.createdAt,
+				read: notice.read,
+				tone: notice.tone,
+				title: notice.title,
+				body: notice.body,
+				notice,
+			})),
+			...appNotices.map(item => ({
+				source: "app" as const,
+				id: `app:${item.id}`,
+				createdAt: item.createdAt,
+				read: item.read,
+				tone: item.tone,
+				title: item.title,
+				body: item.body,
+				item,
+			})),
+		];
+		return merged.sort((a, b) => b.createdAt - a.createdAt);
+	}, [notices, appNotices]);
 	const notifications = useUiStore(state => state.notifications);
 	const notificationsWhenFocused = useUiStore(state => state.notificationsWhenFocused);
 	const setNotifications = useUiStore(state => state.setNotifications);
@@ -125,55 +183,73 @@ export function NotificationBell({ className }: { className: string }) {
 					>
 						<div className="flex items-center justify-between gap-3 border-b border-[var(--omp-border-muted)] px-4 py-2.5">
 							<span className="text-omp-md font-semibold text-[var(--omp-text)]">{t("notices.title")}</span>
-							<button
-								type="button"
-								disabled={unread === 0}
-								onClick={() => useSchedulerStore.getState().markAllNoticesRead()}
-								className="omp-pressable rounded-md px-1.5 py-0.5 text-omp-sm text-[var(--omp-link)] hover:bg-[var(--omp-selected-bg)] disabled:pointer-events-none disabled:text-[var(--omp-dim)]"
-							>
-								{t("notices.markAllRead")}
-							</button>
+							<div className="flex items-center gap-1.5">
+								{appNotices.length > 0 && (
+									<button
+										type="button"
+										onClick={() => useNotificationsStore.getState().clearAll()}
+										className="omp-pressable rounded-md px-1.5 py-0.5 text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+									>
+										{t("notices.clear")}
+									</button>
+								)}
+								<button
+									type="button"
+									disabled={unread === 0}
+									onClick={() => {
+										useSchedulerStore.getState().markAllNoticesRead();
+										useNotificationsStore.getState().markAllRead();
+									}}
+									className="omp-pressable rounded-md px-1.5 py-0.5 text-omp-sm text-[var(--omp-link)] hover:bg-[var(--omp-selected-bg)] disabled:pointer-events-none disabled:text-[var(--omp-dim)]"
+								>
+									{t("notices.markAllRead")}
+								</button>
+							</div>
 						</div>
-						{notices.length === 0 ? (
+						{unifiedNotices.length === 0 ? (
 							<p className="px-4 py-6 text-center text-omp-sm text-[var(--omp-dim)]">{t("notices.empty")}</p>
 						) : (
 							<ul className="min-h-0 overflow-y-auto py-1">
-								{notices.map(notice => (
-									<li key={notice.id}>
+								{unifiedNotices.map(entry => (
+									<li key={entry.id}>
 										<button
 											type="button"
-											data-notice={notice.read ? "read" : "unread"}
+											data-notice={entry.read ? "read" : "unread"}
 											onClick={() => {
 												setOpen(false);
-												useSchedulerStore.getState().openNotice(notice);
+												if (entry.source === "scheduler") {
+													useSchedulerStore.getState().openNotice(entry.notice);
+												} else {
+													useNotificationsStore.getState().openNotification(entry.item);
+												}
 											}}
 											className="omp-pressable flex w-full items-start gap-2.5 px-4 py-2 text-left hover:bg-[var(--omp-selected-bg)]"
 										>
 											<span
 												aria-hidden="true"
-												className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE_DOT[notice.tone])}
+												className={cx("mt-1.5 size-2 shrink-0 rounded-full", TONE_DOT[entry.tone])}
 											/>
 											<span className="min-w-0 flex-1">
 												<span
 													className={cx(
 														"block truncate text-omp-md",
-														notice.read
+														entry.read
 															? "text-[var(--omp-text-secondary)]"
 															: "font-semibold text-[var(--omp-text)]",
 													)}
 												>
-													{notice.title}
+													{entry.title}
 												</span>
-												{notice.body && (
+												{entry.body && (
 													<span className="line-clamp-2 text-omp-sm text-[var(--omp-dim)]">
-														{notice.body}
+														{entry.body}
 													</span>
 												)}
 												<span className="text-omp-xs text-[var(--omp-dim)]">
-													{formatTimeAgo(new Date(notice.createdAt).toISOString())}
+													{formatTimeAgo(new Date(entry.createdAt).toISOString())}
 												</span>
 											</span>
-											{!notice.read && (
+											{!entry.read && (
 												<span
 													role="img"
 													aria-label={t("notices.unreadOne")}

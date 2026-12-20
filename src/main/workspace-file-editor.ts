@@ -19,13 +19,33 @@ function failure(error: unknown): IpcFsEditResult {
 	return { ok: false, reason: "io", detail: error instanceof Error ? error.message : String(error) };
 }
 
-async function editablePath(cwd: string | null, target: string): Promise<string> {
+async function editablePath(cwd: string | null, target: string, sessionLocalRoot?: string | null): Promise<string> {
 	if (!cwd || typeof target !== "string" || !target.trim()) throw new EditError("outside");
 	const resolved = toAbsolutePath(target, cwd);
 	if ("error" in resolved) throw new EditError("outside");
 	const [root, file] = await Promise.all([fs.realpath(cwd), fs.realpath(resolved.path)]);
-	if (!resolveWithin(root, file) || file === root) throw new EditError("outside");
-	return file;
+	if (resolveWithin(root, file) && file !== root) return file;
+	// Allow editing ONLY the calling tab's own session-local directory (e.g. local://PLAN.md),
+	// verifying that the target's parent chain itself lies under `sessionLocalRoot` so a symlink
+	// inside an untrusted workspace cannot pivot into session-local files.
+	if (sessionLocalRoot) {
+		const realLocal = await fs.realpath(sessionLocalRoot).catch(() => null);
+		const lexicalLocal = path.resolve(sessionLocalRoot);
+		const lexicalTarget = path.resolve(resolved.path);
+		if (
+			realLocal &&
+			resolveWithin(realLocal, file) &&
+			file !== realLocal &&
+			(resolveWithin(lexicalLocal, lexicalTarget) || resolveWithin(realLocal, lexicalTarget))
+		) {
+			const realParent = await fs.realpath(path.dirname(resolved.path)).catch(() => null);
+			const leafStat = await fs.lstat(resolved.path).catch(() => null);
+			if (realParent && resolveWithin(realLocal, realParent) && leafStat && !leafStat.isSymbolicLink()) {
+				return file;
+			}
+		}
+	}
+	throw new EditError("outside");
 }
 
 function revisionFor(bytes: Buffer, identity: { dev: number; ino: number }): string {
@@ -75,9 +95,13 @@ async function readSnapshot(file: string) {
 	}
 }
 
-export async function openWorkspaceEdit(cwd: string | null, target: string): Promise<IpcFsEditResult> {
+export async function openWorkspaceEdit(
+	cwd: string | null,
+	target: string,
+	sessionLocalRoot?: string | null,
+): Promise<IpcFsEditResult> {
 	try {
-		const snapshot = await readSnapshot(await editablePath(cwd, target));
+		const snapshot = await readSnapshot(await editablePath(cwd, target, sessionLocalRoot));
 		return { ok: true, content: snapshot.content, revision: snapshot.revision };
 	} catch (error) {
 		return failure(error);
@@ -89,11 +113,12 @@ export async function saveWorkspaceEdit(
 	target: string,
 	revision: string,
 	content: string,
+	sessionLocalRoot?: string | null,
 ): Promise<IpcFsEditResult> {
 	try {
 		if (typeof content !== "string" || /[\u0000\r]/.test(content)) throw new EditError("notText");
 		if (Buffer.byteLength(content) > MAX_EDIT_BYTES) throw new EditError("tooLarge");
-		const file = await editablePath(cwd, target);
+		const file = await editablePath(cwd, target, sessionLocalRoot);
 		if (saving.has(file)) throw new EditError("changed");
 		saving.add(file);
 		const temp = path.join(path.dirname(file), `.omp-edit-${randomUUID()}.tmp`);
@@ -114,7 +139,10 @@ export async function saveWorkspaceEdit(
 			} finally {
 				await handle.close();
 			}
-			if ((await editablePath(cwd, target)) !== file || (await readSnapshot(file)).revision !== revision) {
+			if (
+				(await editablePath(cwd, target, sessionLocalRoot)) !== file ||
+				(await readSnapshot(file)).revision !== revision
+			) {
 				throw new EditError("changed");
 			}
 			await fs.rename(temp, file);

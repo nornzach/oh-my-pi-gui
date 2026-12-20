@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { Bookmark } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { cx, formatShortClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import type { ConversationAnchor } from "./chat-stream-utils";
@@ -12,23 +13,57 @@ interface ConversationNavigatorProps {
 export function ConversationNavigator({ activeIndex, anchors, onNavigate }: ConversationNavigatorProps) {
 	const t = useT();
 	const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+	const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
 	const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
-	// A map earns its place once there is somewhere to jump to and back from.
-	if (anchors.length < 3) return null;
+	const bookmarkCount = anchors.reduce((count, item) => count + (item.label ? 1 : 0), 0);
+	useEffect(() => {
+		if (bookmarkCount === 0 && bookmarkedOnly) setBookmarkedOnly(false);
+	}, [bookmarkCount, bookmarkedOnly]);
+	const visibleAnchors = bookmarkedOnly && bookmarkCount > 0 ? anchors.filter(item => Boolean(item.label)) : anchors;
 
-	const density = anchors.length > 64 ? "is-compact" : anchors.length > 32 ? "is-dense" : undefined;
+	// A map earns its place once there is somewhere to jump to and back from (or once bookmarked).
+	if (anchors.length < 3 && bookmarkCount === 0) return null;
+
+	const density = visibleAnchors.length > 64 ? "is-compact" : visibleAnchors.length > 32 ? "is-dense" : undefined;
+	const activeRow = anchors[activeIndex]?.rowIndex;
+	const hasActiveVisible = visibleAnchors.some((anchor, idx) =>
+		activeRow !== undefined ? anchor.rowIndex === activeRow : idx === activeIndex,
+	);
 	const focusMarker = (index: number) => {
-		const bounded = Math.max(0, Math.min(index, anchors.length - 1));
+		const bounded = Math.max(0, Math.min(index, visibleAnchors.length - 1));
 		buttonsRef.current[bounded]?.focus();
 		setPreviewIndex(bounded);
 	};
 
 	return (
 		<nav className="omp-conversation-nav" aria-label={t("chat.navigator.label")}>
+			{bookmarkCount > 0 && (
+				<button
+					type="button"
+					data-bookmark-filter=""
+					aria-pressed={bookmarkedOnly}
+					title={t("chat.bookmark.filterTitle", { count: bookmarkCount })}
+					aria-label={t("chat.bookmark.filterTitle", { count: bookmarkCount })}
+					onClick={() => {
+						setBookmarkedOnly(prev => !prev);
+						setPreviewIndex(null);
+					}}
+					className={cx(
+						"omp-pressable mb-1.5 flex size-5 items-center justify-center rounded-full border transition-colors",
+						bookmarkedOnly
+							? "border-(--omp-warning) bg-(--omp-warning)/20 text-(--omp-warning)"
+							: "border-(--omp-border-muted) bg-(--omp-bg-elevated) text-(--omp-muted) hover:text-(--omp-warning)",
+					)}
+				>
+					<Bookmark size={10} className={bookmarkedOnly ? "fill-current" : undefined} />
+				</button>
+			)}
 			<div className={cx("omp-conversation-nav-stack", density)}>
-				{anchors.map((anchor, index) => {
+				{visibleAnchors.map((anchor, index) => {
 					const preview = anchor.preview || t("chat.navigator.imagePrompt");
 					const clock = previewIndex === index ? formatShortClock(anchor.timestamp) : "";
+					const isCurrent = activeRow !== undefined ? anchor.rowIndex === activeRow : index === activeIndex;
+					const bookmarked = Boolean(anchor.label);
 					return (
 						<div key={anchor.key} className="omp-conversation-nav-slot">
 							<button
@@ -36,14 +71,19 @@ export function ConversationNavigator({ activeIndex, anchors, onNavigate }: Conv
 									buttonsRef.current[index] = element;
 								}}
 								type="button"
-								aria-current={index === activeIndex ? "location" : undefined}
+								data-bookmarked={bookmarked || undefined}
+								aria-current={isCurrent ? "location" : undefined}
 								aria-label={t("chat.navigator.jumpTo", {
 									current: index + 1,
-									total: anchors.length,
-									preview,
+									total: visibleAnchors.length,
+									preview: anchor.label ? `[${anchor.label}] ${preview}` : preview,
 								})}
-								tabIndex={index === activeIndex ? 0 : -1}
-								className={cx("omp-conversation-nav-marker", index === activeIndex && "is-active")}
+								tabIndex={isCurrent || (!hasActiveVisible && index === 0) ? 0 : -1}
+								className={cx(
+									"omp-conversation-nav-marker",
+									isCurrent && "is-active",
+									bookmarked && "!bg-[var(--omp-warning)] ring-1 ring-[var(--omp-warning)]/60",
+								)}
 								onBlur={() => setPreviewIndex(current => (current === index ? null : current))}
 								onClick={() => onNavigate(anchor.rowIndex)}
 								onFocus={() => setPreviewIndex(index)}
@@ -61,16 +101,24 @@ export function ConversationNavigator({ activeIndex, anchors, onNavigate }: Conv
 										focusMarker(0);
 									} else if (event.key === "End") {
 										event.preventDefault();
-										focusMarker(anchors.length - 1);
+										focusMarker(visibleAnchors.length - 1);
 									}
 								}}
 							/>
 							{previewIndex === index ? (
 								<div role="tooltip" className="omp-conversation-nav-preview">
 									<div className="omp-conversation-nav-preview-kicker">
-										<span>{t("chat.navigator.turn", { current: index + 1, total: anchors.length })}</span>
+										<span>
+											{t("chat.navigator.turn", { current: index + 1, total: visibleAnchors.length })}
+										</span>
 										{clock ? <time>{clock}</time> : null}
 									</div>
+									{anchor.label ? (
+										<div className="mb-1 inline-flex items-center gap-1 rounded bg-(--omp-warning)/15 px-1.5 py-0.5 text-omp-xxs font-semibold text-(--omp-warning)">
+											<Bookmark size={9} className="fill-current" />
+											<span>{anchor.label}</span>
+										</div>
+									) : null}
 									<p>{preview}</p>
 									<span className="omp-conversation-nav-preview-hint">{t("chat.navigator.hint")}</span>
 								</div>

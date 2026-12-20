@@ -6,8 +6,8 @@
  * tab's sidecar via the pr_* RPCs; the store re-probes on open.
  */
 
-import { GitPullRequest, GitPullRequestDraft, Plus, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { GitPullRequest, GitPullRequestDraft, Plus, RefreshCw, Search } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import type { RpcPrListItem } from "../../../shared/rpc-types";
 import { avatarHue, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -69,6 +69,14 @@ export function PrCenterWindow() {
 	const selected = usePrCenterStore(state => state.selected);
 	const error = usePrCenterStore(state => state.error);
 	const [createOpen, setCreateOpen] = useState(false);
+	const [searchQuery, setSearchQuery] = useState("");
+	const filteredList = useMemo(() => {
+		const term = searchQuery.trim().toLowerCase();
+		if (!term) return list;
+		return list.filter(item =>
+			`#${item.number} ${item.title} ${item.authorLogin} ${item.headRefName}`.toLowerCase().includes(term),
+		);
+	}, [list, searchQuery]);
 	const createDisabledReason = !repo
 		? t("prCenter.probing")
 		: !repo.available
@@ -158,6 +166,17 @@ export function PrCenterWindow() {
 					<div className="omp-docked-master-detail flex min-h-0 flex-1">
 						{/* List pane */}
 						<aside className="flex w-[300px] shrink-0 flex-col overflow-y-auto border-r border-(--omp-border-muted) p-2">
+							<div className="mb-2 flex items-center gap-1.5 rounded-md border border-(--omp-border-muted) px-2 py-1">
+								<Search size={12} className="shrink-0 text-(--omp-dim)" />
+								<input
+									aria-label={t("prCenter.searchPlaceholder")}
+									className="min-w-0 flex-1 bg-transparent text-omp-sm text-(--omp-text) outline-none placeholder:text-(--omp-dim)"
+									onChange={e => setSearchQuery(e.target.value)}
+									placeholder={t("prCenter.searchPlaceholder")}
+									type="search"
+									value={searchQuery}
+								/>
+							</div>
 							{error && (
 								<p className="mb-2 rounded-md border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] bg-transparent px-2 py-1.5 text-omp-sm text-(--omp-error)">
 									{error}
@@ -180,12 +199,12 @@ export function PrCenterWindow() {
 								<div className="flex flex-1 items-center justify-center gap-2 text-omp-md text-(--omp-dim)">
 									<Spinner size="sm" /> {t("prCenter.loading")}
 								</div>
-							) : list.length === 0 ? (
+							) : filteredList.length === 0 ? (
 								<div className="flex flex-1 items-center justify-center text-omp-md text-(--omp-dim)">
-									{t("prCenter.empty")}
+									{list.length === 0 ? t("prCenter.empty") : t("prCenter.noMatch")}
 								</div>
 							) : (
-								list.map(item => (
+								filteredList.map(item => (
 									<PrListRow
 										key={item.number}
 										item={item}

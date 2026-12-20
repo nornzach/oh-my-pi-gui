@@ -1,14 +1,66 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { css } from "@codemirror/lang-css";
+import { html } from "@codemirror/lang-html";
+import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { markdown } from "@codemirror/lang-markdown";
+import { python } from "@codemirror/lang-python";
+import { rust } from "@codemirror/lang-rust";
+import { sql } from "@codemirror/lang-sql";
+import { yaml } from "@codemirror/lang-yaml";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import {
+	findNext,
+	findPrevious,
+	highlightSelectionMatches,
+	openSearchPanel,
+	search,
+	searchKeymap,
+} from "@codemirror/search";
+import { Compartment, type Extension } from "@codemirror/state";
 import { drawSelection, EditorView, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
-import { useEffect, useRef } from "react";
+import { tags } from "@lezer/highlight";
+import { RefreshCw, Search, WrapText } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import type { FileEditFailure } from "../../../shared/ipc-types";
 import { describeError } from "../../lib/errors";
+import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { Button } from "../common";
+import { Button, ConfirmDialog } from "../common";
+
+/** Theme-synced syntax highlighting backed by the active theme's `--omp-syntax-*` tokens. */
+const ompSyntaxHighlight = HighlightStyle.define([
+	{ tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: "var(--omp-syntax-comment)" },
+	{
+		tag: [tags.keyword, tags.controlKeyword, tags.definitionKeyword, tags.moduleKeyword, tags.operatorKeyword],
+		color: "var(--omp-syntax-keyword)",
+	},
+	{
+		tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.labelName],
+		color: "var(--omp-syntax-function)",
+	},
+	{ tag: [tags.variableName, tags.propertyName, tags.attributeName], color: "var(--omp-syntax-variable)" },
+	{ tag: [tags.string, tags.special(tags.string), tags.regexp, tags.escape], color: "var(--omp-syntax-string)" },
+	{ tag: [tags.number, tags.integer, tags.float, tags.bool, tags.null, tags.atom], color: "var(--omp-syntax-number)" },
+	{
+		tag: [tags.typeName, tags.className, tags.namespace, tags.tagName, tags.macroName],
+		color: "var(--omp-syntax-type)",
+	},
+	{
+		tag: [tags.operator, tags.arithmeticOperator, tags.logicOperator, tags.compareOperator],
+		color: "var(--omp-syntax-operator)",
+	},
+	{
+		tag: [tags.punctuation, tags.bracket, tags.separator],
+		color: "var(--omp-syntax-punctuation, var(--omp-syntax-operator))",
+	},
+	{ tag: tags.heading, color: "var(--omp-syntax-keyword)", fontWeight: "600" },
+	{ tag: tags.strong, fontWeight: "600" },
+	{ tag: tags.emphasis, fontStyle: "italic" },
+	{ tag: tags.link, color: "var(--omp-link)", textDecoration: "underline" },
+]);
 
 type EditFailure = { reason: FileEditFailure; detail?: string };
 interface FileDraft {
@@ -49,6 +101,25 @@ export function setFileDraft(id: string, draft: FileDraft | null): void {
 	});
 }
 
+function languageExtensionsForPath(filePath: string): Extension[] {
+	const lower = filePath.toLowerCase();
+	if (/\.(?:tsx|mts|cts|ts)$/.test(lower)) {
+		return [javascript({ typescript: true, jsx: lower.endsWith(".tsx") })];
+	}
+	if (/\.(?:jsx|mjs|cjs|js)$/.test(lower)) {
+		return [javascript({ typescript: false, jsx: lower.endsWith(".jsx") })];
+	}
+	if (/\.mdx?$/.test(lower)) return [markdown()];
+	if (/\.jsonc?$/.test(lower)) return [json()];
+	if (/\.pyw?$/.test(lower)) return [python()];
+	if (/\.rs$/.test(lower)) return [rust()];
+	if (/\.(?:css|scss|less)$/.test(lower)) return [css()];
+	if (/\.(?:html?|xhtml|svg|xml)$/.test(lower)) return [html()];
+	if (/\.ya?ml$/.test(lower)) return [yaml()];
+	if (/\.sql$/.test(lower)) return [sql()];
+	return [];
+}
+
 const editorTheme = EditorView.theme({
 	"&": { height: "100%", color: "var(--omp-text)", backgroundColor: "var(--omp-code-bg)" },
 	"&.cm-focused": { outline: "none" },
@@ -63,6 +134,15 @@ const editorTheme = EditorView.theme({
 	},
 	".cm-activeLineGutter": { backgroundColor: "var(--omp-selected-bg)" },
 	".cm-selectionBackground": { backgroundColor: "var(--omp-selected-bg) !important" },
+	".cm-panels": {
+		backgroundColor: "var(--omp-bg-elevated)",
+		color: "var(--omp-text)",
+		borderBottom: "1px solid var(--omp-border-muted)",
+	},
+	".cm-search input, .cm-search button": {
+		fontSize: "var(--text-omp-xs)",
+		borderRadius: "4px",
+	},
 });
 
 export function WorkspaceFileEditor({
@@ -82,13 +162,28 @@ export function WorkspaceFileEditor({
 	const draft = useFileDrafts(s => s.drafts.get(draftId));
 	const host = useRef<HTMLDivElement>(null);
 	const currentView = useRef<EditorView | null>(null);
+	const wrapCompartment = useRef(new Compartment());
+	const [wordWrap, setWordWrap] = useState(false);
+	const [resolvingConflict, setResolvingConflict] = useState(false);
+	const [confirmReload, setConfirmReload] = useState(false);
+	const resolvingRef = useRef(false);
+	resolvingRef.current = resolvingConflict;
+	const activeDraftIdRef = useRef(draftId);
+	activeDraftIdRef.current = draftId;
 	const dirty = !!draft && draft.content !== draft.initial;
-	const save = async () => {
+
+	const save = async (overrideRevision?: string) => {
+		if (!overrideRevision && resolvingRef.current) return;
 		const current = useFileDrafts.getState().drafts.get(draftId);
-		if (!current || current.saving || current.content === current.initial) return;
+		if (!current || current.saving || (!overrideRevision && current.content === current.initial)) return;
 		setFileDraft(draftId, { ...current, saving: true, failure: undefined });
 		const response = await window.omp.fs
-			.saveEdit({ path, tabId: tabId ?? undefined, revision: current.revision, content: current.content })
+			.saveEdit({
+				path,
+				tabId: tabId ?? undefined,
+				revision: overrideRevision ?? current.revision,
+				content: current.content,
+			})
 			.catch((error): { ok: false; reason: "io"; detail: string } => ({
 				ok: false,
 				reason: "io",
@@ -104,6 +199,77 @@ export function WorkspaceFileEditor({
 	};
 	const saveRef = useRef(save);
 	saveRef.current = save;
+
+	const reloadFromDisk = async () => {
+		const currentDraft = useFileDrafts.getState().drafts.get(draftId);
+		if (resolvingConflict || currentDraft?.saving) return;
+		const targetDraftId = draftId;
+		const targetView = currentView.current;
+		setResolvingConflict(true);
+		try {
+			const response = await window.omp.fs.openEdit({ path, tabId: tabId ?? undefined });
+			if (activeDraftIdRef.current !== targetDraftId) return;
+			const latest = useFileDrafts.getState().drafts.get(targetDraftId);
+			if (!latest) return;
+			if (!response.ok) {
+				setFileDraft(targetDraftId, { ...latest, failure: response });
+				return;
+			}
+			if (targetView && currentView.current === targetView) {
+				targetView.dispatch({
+					changes: { from: 0, to: targetView.state.doc.length, insert: response.content },
+				});
+			}
+			setFileDraft(targetDraftId, {
+				...latest,
+				initial: response.content,
+				content: response.content,
+				revision: response.revision,
+				failure: undefined,
+			});
+		} catch (cause) {
+			if (activeDraftIdRef.current !== targetDraftId) return;
+			const latest = useFileDrafts.getState().drafts.get(targetDraftId);
+			if (latest) {
+				setFileDraft(targetDraftId, {
+					...latest,
+					failure: { reason: "io", detail: describeError(cause) },
+				});
+			}
+		} finally {
+			setResolvingConflict(false);
+		}
+	};
+
+	const forceOverwrite = async () => {
+		const currentDraft = useFileDrafts.getState().drafts.get(draftId);
+		if (resolvingConflict || currentDraft?.saving) return;
+		const targetDraftId = draftId;
+		setResolvingConflict(true);
+		try {
+			const fresh = await window.omp.fs.openEdit({ path, tabId: tabId ?? undefined });
+			if (activeDraftIdRef.current !== targetDraftId) return;
+			const latest = useFileDrafts.getState().drafts.get(targetDraftId);
+			if (!latest) return;
+			if (!fresh.ok) {
+				setFileDraft(targetDraftId, { ...latest, failure: fresh });
+				return;
+			}
+			await save(fresh.revision);
+		} catch (cause) {
+			if (activeDraftIdRef.current !== targetDraftId) return;
+			const latest = useFileDrafts.getState().drafts.get(targetDraftId);
+			if (latest) {
+				setFileDraft(targetDraftId, {
+					...latest,
+					failure: { reason: "io", detail: describeError(cause) },
+				});
+			}
+		} finally {
+			setResolvingConflict(false);
+		}
+	};
+
 	const editorLabel = t("filesPanel.editorContent");
 
 	// Mount once for a file. Subsequent store updates must not replace the buffer or reset its undo history.
@@ -112,7 +278,7 @@ export function WorkspaceFileEditor({
 		const element = host.current;
 		const initial = useFileDrafts.getState().drafts.get(draftId);
 		if (!element || !initial) return;
-		const language = /\.mdx?$/i.test(path) ? [markdown()] : /\.json$/i.test(path) ? [json()] : [];
+		const language = languageExtensionsForPath(path);
 		const view = new EditorView({
 			doc: initial.content,
 			selection: initial.cursor,
@@ -121,9 +287,13 @@ export function WorkspaceFileEditor({
 				drawSelection(),
 				lineNumbers(),
 				highlightActiveLineGutter(),
+				syntaxHighlighting(ompSyntaxHighlight, { fallback: true }),
+				search({ top: true }),
+				highlightSelectionMatches(),
+				wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
 				editorTheme,
 				...language,
-				keymap.of([...defaultKeymap, ...historyKeymap]),
+				keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
 				EditorView.contentAttributes.of({ "aria-label": editorLabel, spellcheck: "false", autocapitalize: "off" }),
 				EditorView.updateListener.of(update => {
 					const current = useFileDrafts.getState().drafts.get(draftId);
@@ -165,6 +335,12 @@ export function WorkspaceFileEditor({
 
 	useEffect(() => {
 		const view = currentView.current;
+		if (!view) return;
+		view.dispatch({ effects: wrapCompartment.current.reconfigure(wordWrap ? EditorView.lineWrapping : []) });
+	}, [wordWrap]);
+
+	useEffect(() => {
+		const view = currentView.current;
 		const snapshot = useFileDrafts.getState().drafts.get(draftId);
 		if (!view || !snapshot || !line || line < 1 || snapshot.lastLineRequest === lineRequest) return;
 		const anchor = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
@@ -172,17 +348,104 @@ export function WorkspaceFileEditor({
 		setFileDraft(draftId, { ...snapshot, lastLineRequest: lineRequest });
 	}, [draftId, line, lineRequest]);
 
+	useEffect(() => {
+		const onFind = (event: Event) => {
+			const view = currentView.current;
+			if (!view) return;
+			const cmd = (event as CustomEvent<"find" | "next" | "previous">).detail;
+			if (cmd === "next") findNext(view);
+			else if (cmd === "previous") findPrevious(view);
+			else openSearchPanel(view);
+		};
+		window.addEventListener("omp:editor-find", onFind);
+		return () => window.removeEventListener("omp:editor-find", onFind);
+	}, []);
+
 	if (!draft) return null;
 	return (
-		<div className="flex min-h-0 flex-1 flex-col bg-(--omp-code-bg)" data-file-preview="">
+		<div className="flex min-h-0 flex-1 flex-col bg-(--omp-code-bg)" data-file-editor="" data-file-preview="">
+			<div className="flex shrink-0 items-center justify-end gap-1 border-b border-(--omp-border-muted) px-2 py-1">
+				<button
+					type="button"
+					onClick={() => {
+						if (currentView.current) openSearchPanel(currentView.current);
+					}}
+					aria-label={t("filesPanel.editorFind")}
+					title={t("filesPanel.editorFind")}
+					className="omp-pressable flex h-6 items-center gap-1 rounded px-1.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+				>
+					<Search size={12} />
+					<span>{t("filesPanel.editorFind")}</span>
+				</button>
+				<button
+					type="button"
+					aria-pressed={wordWrap}
+					onClick={() => setWordWrap(value => !value)}
+					aria-label={t("filesPanel.editorWrap")}
+					title={t("filesPanel.editorWrap")}
+					className={cx(
+						"omp-pressable flex h-6 items-center gap-1 rounded px-1.5 text-omp-xxs hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+						wordWrap ? "bg-(--omp-selected-bg) text-(--omp-accent)" : "text-(--omp-muted)",
+					)}
+				>
+					<WrapText size={12} />
+					<span>{t("filesPanel.editorWrap")}</span>
+				</button>
+				<button
+					type="button"
+					disabled={resolvingConflict || draft.saving}
+					onClick={() => {
+						if (draft.content !== draft.initial) setConfirmReload(true);
+						else void reloadFromDisk();
+					}}
+					aria-label={t("filesPanel.editorReload")}
+					title={t("filesPanel.editorReload")}
+					className="omp-pressable flex h-6 items-center gap-1 rounded px-1.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
+				>
+					<RefreshCw size={11} />
+				</button>
+			</div>
+			<ConfirmDialog
+				confirmLabel={t("filesPanel.editorReload")}
+				message={t("filesPanel.discardHint")}
+				onCancel={() => setConfirmReload(false)}
+				onConfirm={() => {
+					setConfirmReload(false);
+					void reloadFromDisk();
+				}}
+				open={confirmReload}
+				title={t("filesPanel.editorReload")}
+			/>
 			{draft.failure && (
-				<p
-					className="shrink-0 border-b border-(--omp-border-muted) px-3 py-2 text-omp-sm text-(--omp-error)"
+				<div
+					className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-(--omp-border-muted) bg-(--omp-error-dim) px-3 py-2 text-omp-sm text-(--omp-error)"
 					role="alert"
 					title={draft.failure.detail}
 				>
-					{t(`filesPanel.editError.${draft.failure.reason}`)}
-				</p>
+					<span className="min-w-0 flex-1">{t(`filesPanel.editError.${draft.failure.reason}`)}</span>
+					{draft.failure.reason === "changed" && (
+						<div className="flex shrink-0 items-center gap-1.5">
+							<Button
+								size="sm"
+								variant="secondary"
+								disabled={draft.saving}
+								loading={resolvingConflict}
+								onClick={() => void reloadFromDisk()}
+							>
+								{t("filesPanel.editorReload")}
+							</Button>
+							<Button
+								size="sm"
+								variant="danger"
+								disabled={draft.saving}
+								loading={resolvingConflict}
+								onClick={() => void forceOverwrite()}
+							>
+								{t("filesPanel.editorOverwrite")}
+							</Button>
+						</div>
+					)}
+				</div>
 			)}
 			<div className="min-h-0 flex-1 overflow-hidden" ref={host} />
 			{(dirty || draft.saving) && (

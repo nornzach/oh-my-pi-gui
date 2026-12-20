@@ -20,6 +20,7 @@ import {
 import { languageDetails } from "../shared/languages";
 import { fullestWindow, quotaLevel, remainingQuotaFraction, splitQuotaRows } from "../shared/quotas";
 import { getMainLanguage } from "./i18n";
+import { toggleQuickLauncher } from "./quick-launcher";
 import { encodePng, type Rgba, ringPixels } from "./quota-icon";
 import {
 	approvalLabel,
@@ -286,6 +287,10 @@ function buildContextMenu(windowManager: WindowManager, state: TrayState | null)
 	// Show / Hide + Quit. Targets the focused window, not the first-created one,
 	// so the toggle acts on the window the user is looking at.
 	template.push(
+		{
+			label: t(lang, "quickAsk"),
+			click: () => toggleQuickLauncher(),
+		},
 		{
 			label: t(lang, "showHide"),
 			click: () => {

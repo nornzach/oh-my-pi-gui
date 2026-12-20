@@ -17,19 +17,21 @@ export function SchemaTabContent({
 	groups,
 	entries,
 	values,
+	scope = "global",
 	onCommitted,
 }: {
 	tabId: string;
 	groups: string[];
 	entries: SettingEntry[];
 	values: Record<string, unknown>;
+	scope?: "global" | "project";
 	onCommitted: (path: string, value: unknown) => void;
 }) {
 	// Drop TUI-only entries and entries whose condition resolves false. Groups
 	// left empty by either filter emit no heading.
 	const visibleEntries = useMemo(
-		() => entries.filter(entry => isSettingVisibleInGui(entry, values)),
-		[entries, values],
+		() => entries.filter(entry => isSettingVisibleInGui(entry, values, scope)),
+		[entries, values, scope],
 	);
 	const { tabEntries, ungrouped, orderedGroups } = useMemo(
 		() => groupSchemaEntries(visibleEntries, tabId, groups),

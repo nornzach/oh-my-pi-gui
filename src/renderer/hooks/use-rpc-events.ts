@@ -23,6 +23,7 @@ export * from "./session-hydration";
 import { useEffect } from "react";
 import type { IpcSidecarStatusPayload } from "../../shared/ipc-types";
 import {
+	type AgentMessage,
 	type AgentSessionEvent,
 	type AudioContent,
 	BLOCKING_UI_METHODS,
@@ -50,9 +51,11 @@ import { translate } from "../lib/i18n";
 import { normalizeLoopUpdate } from "../lib/loop-mode";
 import { acceptsActiveTabEvents } from "../lib/tab-routing";
 import { type BtwStore, useBtwStore } from "../stores/btw";
+import { evaluateSessionCostAlert } from "../stores/cost-alerts";
 import { useExtensionUiStore } from "../stores/extension-ui";
 import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
+import { useNotificationsStore } from "../stores/notifications";
 import { usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
 import { type SessionStore, useSessionStore } from "../stores/session";
@@ -196,8 +199,26 @@ function notifyOnAgentEnd(tabId: string, event: Extract<AgentSessionEvent, { typ
 						error: describeProviderError(last.errorMessage).replace(/\s+/g, " ").slice(0, 120),
 					})
 				: translate("events.notificationError");
+		if (!tabOnScreen(tabId)) {
+			useNotificationsStore.getState().push({
+				kind: "error",
+				tone: "error",
+				title: sessionName,
+				body: message,
+				tabId,
+			});
+		}
 		void maybeNotify("error", sessionName, message, runtime.command);
 		return;
+	}
+	if (!tabOnScreen(tabId)) {
+		useNotificationsStore.getState().push({
+			kind: "turn",
+			tone: "done",
+			title: sessionName,
+			body: translate("events.notificationComplete"),
+			tabId,
+		});
 	}
 	void maybeNotify("completion", sessionName, translate("events.notificationComplete"), runtime.command);
 }
@@ -285,13 +306,27 @@ export function notifyBackgroundSettle(
 	const runtime = sessionRuntime(tabId);
 	if (outcome === "failed") {
 		const message = detail ? detail.replace(/\s+/g, " ").slice(0, 200) : translate("events.notificationError");
-		useToastStore.getState().push({ variant: "error", title: translate("tabs.bg.failed", { tab: label }), message });
+		const title = translate("tabs.bg.failed", { tab: label });
+		useToastStore.getState().push({ variant: "error", title, message });
+		useNotificationsStore.getState().push({
+			kind: "error",
+			tone: "error",
+			title,
+			body: message,
+			tabId,
+		});
 		if (runtime) void maybeNotify("error", label, message, runtime.command);
 		return;
 	}
-	useToastStore
-		.getState()
-		.push({ variant: "success", message: translate("tabs.bg.done", { tab: label }), durationMs: 3000 });
+	const title = translate("tabs.bg.done", { tab: label });
+	useToastStore.getState().push({ variant: "success", message: title, durationMs: 3000 });
+	useNotificationsStore.getState().push({
+		kind: "turn",
+		tone: "done",
+		title,
+		body: translate("events.notificationComplete"),
+		tabId,
+	});
 	if (runtime) void maybeNotify("completion", label, translate("events.notificationComplete"), runtime.command);
 }
 
@@ -343,6 +378,37 @@ function goalPatchFromEvent(
 	return { goal: { objective: goalInfo.objective }, goalState: { status } };
 }
 
+function sumAssistantCost(messages: readonly AgentMessage[]): number {
+	let total = 0;
+	for (const msg of messages) {
+		if (msg.role !== "assistant" || !msg.usage || typeof msg.usage !== "object") continue;
+		const cost = (msg.usage as { cost?: { total?: unknown } }).cost?.total;
+		if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) total += cost;
+	}
+	return total;
+}
+
+function sumStoreAssistantCost(committed: readonly AgentMessage[], live: readonly AgentMessage[]): number {
+	const seenEntryIds = new Set<string>();
+	let total = 0;
+	for (const msg of committed) {
+		if (msg.entryId) seenEntryIds.add(msg.entryId);
+		if (msg.role !== "assistant" || !msg.usage || typeof msg.usage !== "object") continue;
+		const cost = (msg.usage as { cost?: { total?: unknown } }).cost?.total;
+		if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) total += cost;
+	}
+	for (const msg of live) {
+		if (msg.entryId && seenEntryIds.has(msg.entryId)) continue;
+		if (msg.role !== "assistant" || !msg.usage || typeof msg.usage !== "object") continue;
+		const cost = (msg.usage as { cost?: { total?: unknown } }).cost?.total;
+		if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) total += cost;
+	}
+	return total;
+}
+
+const pendingTurnCheckpoints = new Map<string, { sessionKey: string; capture: Promise<{ id: string } | null> }>();
+const preTurnAssistantCost = new Map<string, number>();
+
 /**
  * Subscribes to batched RPC events from the sidecar and dispatches
  * them to the appropriate stores. Call once in App.tsx.
@@ -362,12 +428,28 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				: window.omp.events.onBatch(events => {
 						if (acceptsActiveTabEvents()) reduceEvents(events, focusedTabId());
 					});
+		const unsubscribeClosedTabs = useTabsStore.subscribe((state, previous) => {
+			if (state.tabs === previous.tabs) return;
+			const open = new Set(state.tabs.map(tab => tab.id));
+			for (const tab of previous.tabs) {
+				if (open.has(tab.id)) continue;
+				pendingTurnCheckpoints.delete(tab.id);
+				preTurnAssistantCost.delete(tab.id);
+			}
+		});
 		function reduceEvents(events: AgentSessionEvent[], tabId: string): void {
 			// Incoming session events belong to the target sidecar. Drop them
 			// during an in-place session switch, but never suppress the other pane.
 			if (sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().switchPending) return;
 			if (closedTabFrame(tabId)) return;
 			withSessionRuntime(tabId, () => {
+				// Capture pre-turn spend BEFORE applyEvents mutates liveMessages/messages,
+				// so an agent_start + assistant message_end arriving in the same batch
+				// still computes an accurate turn delta.
+				if (!preTurnAssistantCost.has(tabId) && events.some(event => event.type === "agent_start")) {
+					const beforeState = useMessagesStore.getState();
+					preTurnAssistantCost.set(tabId, sumStoreAssistantCost(beforeState.messages, beforeState.liveMessages));
+				}
 				useMessagesStore.getState().applyEvents(events);
 				useToolsStore.getState().applyEvents(events);
 
@@ -401,6 +483,32 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// re-sync state-derived stores at turn start so the composer
 							// chip / titlebar reflect the server.
 							void refreshSessionState(tabId);
+							// Best-effort workspace checkpoint before the agent edits files.
+							// Preserve an existing pending checkpoint across auto-retries of the same
+							// turn so mid-retry snapshots never overwrite the pre-edit state, and only
+							// read `liveMessages` so Turn N is never bound to Turn N-1's entryId.
+							if (!pendingTurnCheckpoints.has(tabId) && typeof window.omp?.checkpoints?.capture === "function") {
+								const sessionKey = useSessionStore.getState().sessionId || tabId;
+								const liveUser = useMessagesStore.getState().liveMessages.findLast(msg => msg.role === "user");
+								const rawText =
+									typeof liveUser?.content === "string"
+										? liveUser.content
+										: (liveUser?.content ?? []).flatMap(b => (b.type === "text" ? [b.text] : [])).join(" ");
+								const label = rawText.replace(/\s+/g, " ").trim().slice(0, 72) || "Turn";
+								if (sessionKey) {
+									const capture = window.omp.checkpoints
+										.capture(
+											sessionKey,
+											{
+												entryId: liveUser?.entryId,
+												label,
+											},
+											tabId || undefined,
+										)
+										.catch(() => null);
+									pendingTurnCheckpoints.set(tabId, { sessionKey, capture });
+								}
+							}
 							break;
 						}
 						case "turn_start": {
@@ -438,6 +546,43 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useSessionStore.setState({ isStreaming: false, awaitingModelSince: null, advisorWait: null });
 							notifyOnAgentEnd(tabId, event);
 							toastOnAgentError(tabId, event);
+							// Bind the committed user entryId from THIS turn's `event.messages` onto the
+							// turn's pre-edit checkpoint (never falling back to prior committed messages).
+							{
+								const pendingCp = pendingTurnCheckpoints.get(tabId);
+								if (pendingCp) {
+									pendingTurnCheckpoints.delete(tabId);
+									const committedUserId = event.messages?.find(
+										msg => msg.role === "user" && msg.entryId,
+									)?.entryId;
+									if (committedUserId && typeof window.omp?.checkpoints?.bindEntry === "function") {
+										void pendingCp.capture.then(cp => {
+											if (!cp) return;
+											void window.omp.checkpoints
+												.bindEntry(pendingCp.sessionKey, cp.id, committedUserId, tabId || undefined)
+												.catch(() => {});
+										});
+									}
+								}
+							}
+							// Evaluate session & daily spend alerts after the turn settles.
+							{
+								const sessionKey = useSessionStore.getState().sessionId || tabId;
+								const msgState = useMessagesStore.getState();
+								const sessionCost = sumStoreAssistantCost(msgState.messages, msgState.liveMessages);
+								const baselineCost = preTurnAssistantCost.get(tabId) ?? 0;
+								preTurnAssistantCost.delete(tabId);
+								const eventTurnCost = sumAssistantCost(event.messages ?? []);
+								const turnCost = Math.max(eventTurnCost, Math.max(0, sessionCost - baselineCost));
+								if (sessionKey && (sessionCost > 0 || turnCost > 0)) {
+									evaluateSessionCostAlert({
+										sessionKey,
+										sessionCostUsd: Math.max(sessionCost, turnCost),
+										turnCostUsd: turnCost,
+										tabId,
+									});
+								}
+							}
 							// The commit missed rows this run delivered (a retried run reports
 							// only itself): fetch the transcript so they regain entry ids.
 							if (useMessagesStore.getState().needsTranscriptSync) {
@@ -698,6 +843,19 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							});
 							break;
 						}
+						case "rpc_frame_error": {
+							const reason = event.droppedType ? `${event.error} (${event.droppedType})` : event.error;
+							useToastStore.getState().push({
+								variant: "warning",
+								title: translate("events.frameDropped"),
+								message: reason,
+								durationMs: 6000,
+							});
+							if (tabId) {
+								void hydrateTabSession(tabId).catch(() => {});
+							}
+							break;
+						}
 						default:
 							break;
 					}
@@ -765,6 +923,8 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			if (payload.status === "starting") {
 				if (isFocused()) stopHeartbeat();
 				retryPendingTabs.delete(statusTabId);
+				pendingTurnCheckpoints.delete(statusTabId);
+				preTurnAssistantCost.delete(statusTabId);
 				withSessionRuntime(statusTabId, () => {
 					useBtwStore.getState().reset();
 					useMessagesStore.getState().reset();
@@ -781,6 +941,8 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			}
 			if (payload.status === "error") {
 				crashedRestartReasons.delete(statusTabId);
+				pendingTurnCheckpoints.delete(statusTabId);
+				preTurnAssistantCost.delete(statusTabId);
 				withSessionRuntime(statusTabId, () => useBtwStore.getState().reset());
 			}
 			withSessionRuntime(statusTabId, () => useSessionStore.getState().setStatus(payload.status, payload.cwd));
@@ -997,6 +1159,15 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				"title" in request && typeof request.title === "string" && request.title
 					? request.title
 					: "Waiting for input";
+			if (!tabOnScreen(tabId)) {
+				useNotificationsStore.getState().push({
+					kind: "approval",
+					tone: "warning",
+					title: sessionName,
+					body,
+					tabId,
+				});
+			}
 			void maybeNotify("ask", sessionName, body, sessionRuntime(tabId)?.command ?? activeTabCommand);
 		});
 
@@ -1022,6 +1193,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		return () => {
 			disposed = true;
 			stopHeartbeat();
+			unsubscribeClosedTabs();
 			unsubscribe();
 			unsubStatus();
 			unsubSubagent();

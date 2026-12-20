@@ -115,8 +115,11 @@ export function slashCommandItems(commands: AvailableCommand[], query: string, t
 }
 
 /** Completion menu state: the winning provider's items + replace range. */
+const INTERNAL_URL_TOKEN_RE =
+	/(?:^|\s)((?:session|skill|memory|rule|git|pr|mr|issue|agent|proc|history|local|cfg|ssh|security|vault|conflict|mcp|omp):\/\/[^\s]*)$/i;
+
 export interface CompletionMenu {
-	source: "slash-arg" | "github-ref" | "command" | "mention" | "model" | "emoji";
+	source: "slash-arg" | "github-ref" | "command" | "mention" | "internal-url" | "model" | "emoji";
 	rangeStart: number;
 	rangeEnd: number;
 	items: CompletionItem[];
@@ -364,6 +367,38 @@ export function useCompletionMenu({
 						})
 						.catch(() => {});
 				}, 100);
+			return () => {
+				cancelled = true;
+				window.clearTimeout(timer);
+			};
+		}
+
+		// 4b. Bare internal URL scheme completion (`skill://`, `session://`, `git://`, `memory://`, …).
+		const internalUrlMatch = INTERNAL_URL_TOKEN_RE.exec(before);
+		if (internalUrlMatch && !isChat && rpc.getInternalUrlCandidates) {
+			const token = internalUrlMatch[1];
+			timer = window.setTimeout(() => {
+				void rpc
+					.getInternalUrlCandidates(token)
+					.then(result => {
+						if (cancelled) return;
+						if (!result.success || !result.data) {
+							apply(null);
+							return;
+						}
+						const data = result.data as { prefix?: string; items?: CompletionItem[] };
+						const candidates = data.items ?? [];
+						const prefixLen = data.prefix ? data.prefix.length : token.length;
+						apply(
+							candidates.length > 0
+								? { source: "internal-url", rangeStart: cursor - prefixLen, items: candidates }
+								: null,
+						);
+					})
+					.catch(() => {
+						if (!cancelled) apply(null);
+					});
+			}, 100);
 			return () => {
 				cancelled = true;
 				window.clearTimeout(timer);

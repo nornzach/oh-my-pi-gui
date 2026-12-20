@@ -13,10 +13,12 @@ import { isSettingVisibleInGui, matchesSettingSearch } from "../settings-schema-
 function AdvancedTab({
 	entries,
 	values,
+	scope = "global",
 	onCommitted,
 }: {
 	entries: SettingEntry[];
 	values: Record<string, unknown>;
+	scope?: "global" | "project";
 	onCommitted: (path: string, value: unknown) => void;
 }) {
 	const t = useT();
@@ -24,9 +26,10 @@ function AdvancedTab({
 	const advanced = useMemo(
 		() =>
 			entries.filter(
-				entry => (entry.advanced === true || entry.tab === undefined) && isSettingVisibleInGui(entry, values),
+				entry =>
+					(entry.advanced === true || entry.tab === undefined) && isSettingVisibleInGui(entry, values, scope),
 			),
-		[entries, values],
+		[entries, values, scope],
 	);
 	const filtered = useMemo(() => {
 		const q = query.trim().toLowerCase();

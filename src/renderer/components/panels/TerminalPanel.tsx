@@ -1,21 +1,37 @@
 import "@xterm/xterm/css/xterm.css";
-import { Bot, KeyRound, Plus, SquareTerminal, X } from "lucide-react";
+import {
+	Bot,
+	ChevronDown,
+	ChevronUp,
+	Eraser,
+	KeyRound,
+	MessageSquareQuote,
+	Minus,
+	Plus,
+	Search,
+	SquareTerminal,
+	X,
+} from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RpcTerminalInfo } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll";
 import { useTabsStore } from "../../stores/tabs";
 import {
 	closeTerminal,
 	openTerminal,
+	readTerminalQuoteText,
 	setActiveTerminal,
+	setTerminalFontSize,
 	syncTerminals,
 	terminalView,
 	useTabTerminals,
 	useTerminalsStore,
 } from "../../stores/terminals";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button } from "../common";
 import { PanelEmpty } from "./workspace-ui";
@@ -193,8 +209,114 @@ export function TerminalPanel() {
 		};
 	}, [tabId, activeId]);
 
+	const [searchOpen, setSearchOpen] = useState(false);
+	const [searchQuery, setSearchQuery] = useState("");
+	const fontSize = useTerminalsStore(state => state.fontSize);
+	const searchInputRef = useRef<HTMLInputElement>(null);
+	const searchStateRef = useRef({ open: searchOpen, query: searchQuery });
+	searchStateRef.current = { open: searchOpen, query: searchQuery };
+
+	const closeSearch = useCallback(() => {
+		setSearchOpen(false);
+		if (tabId && activeId) {
+			const view = terminalView(tabId, activeId);
+			view?.search.clearDecorations();
+			view?.term.focus();
+		}
+	}, [tabId, activeId]);
+
+	const runSearch = useCallback(
+		(direction: "next" | "prev") => {
+			if (!tabId || !activeId || !searchQuery) return;
+			const view = terminalView(tabId, activeId);
+			if (!view) return;
+			if (direction === "prev") view.search.findPrevious(searchQuery);
+			else view.search.findNext(searchQuery);
+		},
+		[tabId, activeId, searchQuery],
+	);
+
+	// Clear search decorations on the previous terminal when switching terminals or unmounting,
+	// and re-apply an active query to the newly selected terminal.
+	useEffect(() => {
+		if (!tabId || !activeId) return;
+		if (searchStateRef.current.open && searchStateRef.current.query) {
+			terminalView(tabId, activeId)?.search.findNext(searchStateRef.current.query, { incremental: true });
+		}
+		return () => {
+			terminalView(tabId, activeId)?.search.clearDecorations();
+		};
+	}, [tabId, activeId]);
+
+	// Handle Edit -> Find / Find Next / Find Previous routed from the main menu.
+	useEffect(() => {
+		const onTerminalFind = (event: Event) => {
+			if (!active) return;
+			const command = (event as CustomEvent<"find" | "next" | "previous">).detail;
+			if (command === "find") {
+				setSearchOpen(true);
+				requestAnimationFrame(() => searchInputRef.current?.select());
+			} else if (command === "next") {
+				if (searchStateRef.current.open && searchStateRef.current.query) {
+					runSearch("next");
+				} else {
+					setSearchOpen(true);
+					requestAnimationFrame(() => searchInputRef.current?.select());
+				}
+			} else if (command === "previous") {
+				if (searchStateRef.current.open && searchStateRef.current.query) {
+					runSearch("prev");
+				} else {
+					setSearchOpen(true);
+					requestAnimationFrame(() => searchInputRef.current?.select());
+				}
+			}
+		};
+		window.addEventListener("omp:terminal-find", onTerminalFind);
+		return () => window.removeEventListener("omp:terminal-find", onTerminalFind);
+	}, [active, runSearch]);
+
+	const quoteToComposer = useCallback(() => {
+		if (!tabId || !activeId) return;
+		const snippet = readTerminalQuoteText(tabId, activeId);
+		if (!snippet) {
+			toast({ variant: "info", message: t("terminal.quoteEmpty") });
+			return;
+		}
+		let fenceLen = 3;
+		for (const match of snippet.matchAll(/`+/g)) {
+			if (match[0].length >= fenceLen) fenceLen = match[0].length + 1;
+		}
+		const fence = "`".repeat(fenceLen);
+		const block = `${fence}\n${snippet}\n${fence}`;
+		window.dispatchEvent(new CustomEvent("omp:insert-mention", { detail: { rawText: block, tabId } }));
+		toast({ variant: "success", message: t("terminal.quotedToChat"), durationMs: 1500 });
+	}, [tabId, activeId, t]);
+
+	const clearBuffer = useCallback(() => {
+		if (!tabId || !activeId) return;
+		const view = terminalView(tabId, activeId);
+		view?.term.clear();
+		view?.term.focus();
+	}, [tabId, activeId]);
+
+	const changeFontSize = useCallback((delta: number) => {
+		setTerminalFontSize(useTerminalsStore.getState().fontSize + delta);
+	}, []);
+
 	return (
-		<div className="flex h-full flex-col">
+		<div
+			data-terminal-panel=""
+			className="flex h-full flex-col"
+			onKeyDown={event => {
+				if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && active) {
+					event.preventDefault();
+					event.stopPropagation();
+					setSearchOpen(true);
+					requestAnimationFrame(() => searchInputRef.current?.select());
+				}
+			}}
+		>
 			<span className="sr-only">{t("panel.tabs.terminal")}</span>
 			<div
 				onWheel={scrollStripOnWheel}
@@ -220,16 +342,133 @@ export function TerminalPanel() {
 				>
 					<Plus size={15} />
 				</button>
-				<button
-					type="button"
-					aria-label={t("cmd.ssh")}
-					title={t("cmd.ssh")}
-					onClick={() => useUiStore.getState().openSettings("ssh")}
-					className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-				>
-					<KeyRound size={14} />
-				</button>
+				<div className="ml-auto flex shrink-0 items-center gap-0.5">
+					{active && (
+						<>
+							<button
+								type="button"
+								aria-label={t("terminal.search")}
+								title={t("terminal.search")}
+								aria-pressed={searchOpen}
+								onClick={() => {
+									if (searchOpen) {
+										closeSearch();
+									} else {
+										setSearchOpen(true);
+										requestAnimationFrame(() => searchInputRef.current?.focus());
+									}
+								}}
+								className={cx(
+									"omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+									searchOpen ? "bg-(--omp-selected-bg) text-(--omp-accent)" : "text-(--omp-muted)",
+								)}
+							>
+								<Search size={13} />
+							</button>
+							<button
+								type="button"
+								aria-label={t("terminal.quoteToChat")}
+								title={t("terminal.quoteToChat")}
+								onClick={quoteToComposer}
+								className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<MessageSquareQuote size={13} />
+							</button>
+							<button
+								type="button"
+								aria-label={t("terminal.clear")}
+								title={t("terminal.clear")}
+								onClick={clearBuffer}
+								className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<Eraser size={13} />
+							</button>
+							<button
+								type="button"
+								aria-label={t("terminal.fontSmaller")}
+								title={`${t("terminal.fontSmaller")} (${fontSize}px)`}
+								onClick={() => changeFontSize(-1)}
+								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<Minus size={11} />
+							</button>
+							<button
+								type="button"
+								aria-label={t("terminal.fontLarger")}
+								title={`${t("terminal.fontLarger")} (${fontSize}px)`}
+								onClick={() => changeFontSize(1)}
+								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<Plus size={11} />
+							</button>
+						</>
+					)}
+					<button
+						type="button"
+						aria-label={t("cmd.ssh")}
+						title={t("cmd.ssh")}
+						onClick={() => useUiStore.getState().openSettings("ssh")}
+						className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						<KeyRound size={14} />
+					</button>
+				</div>
 			</div>
+			{searchOpen && active && (
+				<div className="flex shrink-0 items-center gap-1.5 border-b border-(--omp-border-muted) bg-(--omp-bg-elevated) px-2.5 py-1">
+					<Search size={12} className="shrink-0 text-(--omp-dim)" />
+					<input
+						ref={searchInputRef}
+						type="text"
+						value={searchQuery}
+						placeholder={t("terminal.searchPlaceholder")}
+						onChange={event => {
+							const value = event.target.value;
+							setSearchQuery(value);
+							if (!tabId || !activeId) return;
+							const view = terminalView(tabId, activeId);
+							if (!view) return;
+							if (value) view.search.findNext(value, { incremental: true });
+							else view.search.clearDecorations();
+						}}
+						onKeyDown={event => {
+							if (isImeKeyEvent(event)) return;
+							if (event.key === "Escape") {
+								event.preventDefault();
+								closeSearch();
+							} else if (event.key === "Enter") {
+								event.preventDefault();
+								runSearch(event.shiftKey ? "prev" : "next");
+							}
+						}}
+						className="min-w-0 flex-1 bg-transparent text-omp-xs text-(--omp-text) outline-none placeholder:text-(--omp-dim)"
+					/>
+					<button
+						type="button"
+						aria-label={t("find.previous")}
+						onClick={() => runSearch("prev")}
+						className="omp-pressable flex size-6 items-center justify-center rounded text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						<ChevronUp size={13} />
+					</button>
+					<button
+						type="button"
+						aria-label={t("find.next")}
+						onClick={() => runSearch("next")}
+						className="omp-pressable flex size-6 items-center justify-center rounded text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						<ChevronDown size={13} />
+					</button>
+					<button
+						type="button"
+						aria-label={t("common.close")}
+						onClick={closeSearch}
+						className="omp-pressable flex size-6 items-center justify-center rounded text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						<X size={13} />
+					</button>
+				</div>
+			)}
 			{active?.kind === "session" && active.running ? (
 				<SessionNotice terminal={active} />
 			) : (

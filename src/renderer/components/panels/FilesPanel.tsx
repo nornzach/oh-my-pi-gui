@@ -13,11 +13,15 @@ import {
 	Eye,
 	EyeOff,
 	File,
+	FilePlus2,
 	FileX,
 	Folder,
 	FolderOpen,
+	FolderPlus,
 	FolderX,
+	Pencil,
 	RefreshCw,
+	Trash2,
 	X,
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -27,11 +31,13 @@ import { isSessionOutputPath } from "../../../shared/session-output";
 import { describeError } from "../../lib/errors";
 import { basename, copyText, formatBytes } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { isSelectAll } from "../../lib/keymap";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { limitFilePreview } from "../../lib/preview";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Spinner } from "../common";
 import { ConfirmDialog } from "../common/ConfirmDialog";
@@ -166,6 +172,16 @@ export function FilesPanel() {
 	const [treeShare, setTreeShare] = useState(32);
 	const [editError, setEditError] = useState<{ id: string; failure: FileEditFailure; detail?: string } | null>(null);
 	const [closingTab, setClosingTab] = useState<WorkspaceFileTab | null>(null);
+	const [creating, setCreating] = useState<"file" | "directory" | null>(null);
+	const [createPath, setCreatePath] = useState("");
+	const [renaming, setRenaming] = useState(false);
+	const [renameSource, setRenameSource] = useState<string | null>(null);
+	const [renamePath, setRenamePath] = useState("");
+	const [deletingPath, setDeletingPath] = useState<string | null>(null);
+	const [fsBusy, setFsBusy] = useState(false);
+	const activeTabIdRef = useRef(tabId);
+	activeTabIdRef.current = tabId;
+	const hasFsCrud = typeof window.omp?.fs?.createEntry === "function";
 	const panelRef = useRef<HTMLDivElement>(null);
 	const resizing = useRef(false);
 
@@ -201,6 +217,168 @@ export function FilesPanel() {
 		if (draft && draft.content !== draft.initial) setClosingTab(tab);
 		else removeTab(tab);
 	}
+
+	// Reset inline CRUD bars and pending delete dialog whenever workspace or tab switches.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset local form state on navigation.
+	useEffect(() => {
+		setRenaming(false);
+		setRenameSource(null);
+	}, [filePreviewPath, tabId]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset creation/deletion state on workspace switch.
+	useEffect(() => {
+		setCreating(null);
+		setDeletingPath(null);
+	}, [cwd, tabId]);
+
+	const startCreate = (kind: "file" | "directory") => {
+		const normalized = treePath?.replace(/\\/g, "/");
+		const parentPrefix = normalized?.includes("/") ? normalized.slice(0, normalized.lastIndexOf("/") + 1) : "";
+		setCreating(kind);
+		setCreatePath(parentPrefix);
+	};
+
+	const submitCreate = async () => {
+		const trimmed = createPath.trim();
+		if (!creating || !trimmed || !window.omp?.fs?.createEntry) {
+			setCreating(null);
+			return;
+		}
+		const originTabId = tabId;
+		setFsBusy(true);
+		try {
+			const result = await window.omp.fs.createEntry({
+				path: trimmed,
+				kind: creating,
+				tabId: originTabId ?? undefined,
+			});
+			if (activeTabIdRef.current !== originTabId) return;
+			if (!result.ok) {
+				toast({
+					variant: "error",
+					title: t("filesPanel.crudFailed"),
+					message: result.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			const kind = creating;
+			setCreating(null);
+			setCreatePath("");
+			refresh();
+			toast({
+				variant: "success",
+				message: t(kind === "file" ? "filesPanel.fileCreated" : "filesPanel.folderCreated"),
+			});
+			if (kind === "file" && result.path) openFilePreview(result.path);
+		} catch (error) {
+			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
+		} finally {
+			setFsBusy(false);
+		}
+	};
+
+	const submitRename = async () => {
+		const target = renamePath.trim();
+		const source = renameSource;
+		if (!source || !target || target === source || !window.omp?.fs?.renameEntry) {
+			setRenaming(false);
+			setRenameSource(null);
+			return;
+		}
+		// Never silently discard unsaved edits when renaming an open dirty file.
+		const currentDraft = activeTab ? useFileDrafts.getState().drafts.get(activeTab.id) : undefined;
+		if (currentDraft && currentDraft.content !== currentDraft.initial) {
+			toast({ variant: "warning", message: t("filesPanel.unsaved") });
+			return;
+		}
+		const originTabId = tabId;
+		const originTab = activeTab;
+		setFsBusy(true);
+		try {
+			const result = await window.omp.fs.renameEntry({
+				fromPath: source,
+				toPath: target,
+				tabId: originTabId ?? undefined,
+			});
+			if (activeTabIdRef.current !== originTabId) return;
+			if (!result.ok) {
+				toast({
+					variant: "error",
+					title: t("filesPanel.crudFailed"),
+					message: result.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			setRenaming(false);
+			setRenameSource(null);
+			if (originTab) removeTab(originTab);
+			refresh();
+			toast({ variant: "success", message: t("filesPanel.renamed") });
+			if (result.path) openFilePreview(result.path);
+		} catch (error) {
+			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
+		} finally {
+			setFsBusy(false);
+		}
+	};
+
+	const confirmDelete = async () => {
+		const target = deletingPath;
+		setDeletingPath(null);
+		if (!target || !window.omp?.fs?.deleteEntry) return;
+		const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+		const winCaseInsensitive = /^[a-z]:\//i.test(normCwd);
+		const normComparable = (p: string): string => {
+			let slash = p.replace(/\\/g, "/").replace(/\/+$/, "");
+			if (normCwd) {
+				const cmpSlash = winCaseInsensitive ? slash.toLowerCase() : slash;
+				const cmpCwd = winCaseInsensitive ? normCwd.toLowerCase() : normCwd;
+				if (cmpSlash === cmpCwd) slash = "";
+				else if (cmpSlash.startsWith(`${cmpCwd}/`)) slash = slash.slice(normCwd.length + 1);
+			}
+			slash = slash.replace(/^\.\//, "");
+			return winCaseInsensitive ? slash.toLowerCase() : slash;
+		};
+		const normalizedTarget = normComparable(target);
+		const matchesDeleted = (tabPath: string): boolean => {
+			const norm = normComparable(tabPath);
+			return norm === normalizedTarget || (normalizedTarget.length > 0 && norm.startsWith(`${normalizedTarget}/`));
+		};
+		const affectedTabs = workspace.tabs.filter(tab => matchesDeleted(tab.path));
+		const drafts = useFileDrafts.getState().drafts;
+		if (
+			affectedTabs.some(tab => {
+				const draft = drafts.get(tab.id);
+				return Boolean(draft && draft.content !== draft.initial);
+			})
+		) {
+			toast({ variant: "warning", message: t("filesPanel.unsaved") });
+			return;
+		}
+		const originTabId = tabId;
+		setFsBusy(true);
+		try {
+			const result = await window.omp.fs.deleteEntry({
+				path: target,
+				tabId: originTabId ?? undefined,
+			});
+			if (activeTabIdRef.current !== originTabId) return;
+			if (!result.ok) {
+				toast({
+					variant: "error",
+					title: t("filesPanel.crudFailed"),
+					message: result.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			for (const tab of affectedTabs) removeTab(tab);
+			refresh();
+			toast({ variant: "success", message: t("filesPanel.deleted") });
+		} catch (error) {
+			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
+		} finally {
+			setFsBusy(false);
+		}
+	};
 
 	const openPreview = useCallback(
 		async (path: string) => {
@@ -461,6 +639,27 @@ export function FilesPanel() {
 					>
 						<AtSign size={14} />
 					</ToolbarIconButton>
+					{hasFsCrud && !isSessionOutputPath(filePreviewPath) && (
+						<>
+							<ToolbarIconButton
+								label={t("filesPanel.rename")}
+								onClick={() => {
+									const source = treePath ?? filePreviewPath;
+									setRenameSource(source);
+									setRenamePath(source);
+									setRenaming(prev => !prev);
+								}}
+							>
+								<Pencil size={13} />
+							</ToolbarIconButton>
+							<ToolbarIconButton
+								label={t("filesPanel.moveToTrash")}
+								onClick={() => setDeletingPath(treePath ?? filePreviewPath)}
+							>
+								<Trash2 size={13} />
+							</ToolbarIconButton>
+						</>
+					)}
 					<PathLink
 						path={filePreviewPath}
 						external
@@ -470,6 +669,37 @@ export function FilesPanel() {
 						<ExternalLinkIcon size={14} />
 					</PathLink>
 				</PanelToolbar>
+				{renaming && (
+					<div className="flex shrink-0 items-center gap-1.5 border-b border-(--omp-border-muted) px-2.5 py-1.5">
+						<input
+							aria-label={t("filesPanel.renamePlaceholder")}
+							autoFocus
+							className="min-w-0 flex-1 rounded border border-(--omp-border) bg-transparent px-2 py-0.5 font-mono text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-accent)"
+							disabled={fsBusy}
+							onChange={e => setRenamePath(e.target.value)}
+							onKeyDown={e => {
+								if (isImeKeyEvent(e)) return;
+								if (e.key === "Enter") {
+									e.preventDefault();
+									void submitRename();
+								} else if (e.key === "Escape") {
+									e.preventDefault();
+									setRenaming(false);
+									setRenameSource(null);
+								}
+							}}
+							placeholder={t("filesPanel.renamePlaceholder")}
+							type="text"
+							value={renamePath}
+						/>
+						<Button disabled={fsBusy} onClick={() => void submitRename()} size="sm">
+							{t("common.save")}
+						</Button>
+						<Button onClick={() => setRenaming(false)} size="sm" variant="ghost">
+							{t("common.cancel")}
+						</Button>
+					</div>
+				)}
 				{!formattedPreview && editStatus && (
 					<p className="shrink-0 px-3 py-2 text-omp-sm text-(--omp-error)" role="alert" title={editStatus.detail}>
 						{t(`filesPanel.editError.${editStatus.failure}`)}
@@ -661,6 +891,16 @@ export function FilesPanel() {
 			<section className="flex min-h-0 min-w-0 flex-col">
 				<PanelToolbar className="gap-1 px-2">
 					<span className="min-w-0 flex-1 truncate text-omp-sm font-medium">{t("filesPanel.title")}</span>
+					{hasFsCrud && (
+						<>
+							<ToolbarIconButton label={t("filesPanel.newFile")} onClick={() => startCreate("file")}>
+								<FilePlus2 size={14} />
+							</ToolbarIconButton>
+							<ToolbarIconButton label={t("filesPanel.newFolder")} onClick={() => startCreate("directory")}>
+								<FolderPlus size={14} />
+							</ToolbarIconButton>
+						</>
+					)}
 					<ToolbarIconButton
 						label={t(showIgnored ? "filesPanel.hideIgnored" : "filesPanel.showIgnored")}
 						pressed={showIgnored}
@@ -675,6 +915,40 @@ export function FilesPanel() {
 						<RefreshCw size={14} />
 					</ToolbarIconButton>
 				</PanelToolbar>
+				{creating && (
+					<div className="flex shrink-0 items-center gap-1 px-2 pb-1.5">
+						<input
+							aria-label={t(
+								creating === "file" ? "filesPanel.newFilePlaceholder" : "filesPanel.newFolderPlaceholder",
+							)}
+							autoFocus
+							className="min-w-0 flex-1 rounded border border-(--omp-border) bg-transparent px-2 py-1 font-mono text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-accent)"
+							disabled={fsBusy}
+							onChange={e => setCreatePath(e.target.value)}
+							onKeyDown={e => {
+								if (isImeKeyEvent(e)) return;
+								if (e.key === "Enter") {
+									e.preventDefault();
+									void submitCreate();
+								} else if (e.key === "Escape") {
+									e.preventDefault();
+									setCreating(null);
+								}
+							}}
+							placeholder={t(
+								creating === "file" ? "filesPanel.newFilePlaceholder" : "filesPanel.newFolderPlaceholder",
+							)}
+							type="text"
+							value={createPath}
+						/>
+						<Button disabled={fsBusy || !createPath.trim()} onClick={() => void submitCreate()} size="sm">
+							{t("filesPanel.create")}
+						</Button>
+						<ToolbarIconButton label={t("common.cancel")} onClick={() => setCreating(null)}>
+							<X size={13} />
+						</ToolbarIconButton>
+					</div>
+				)}
 				<div className="shrink-0 px-2 pb-1.5">
 					<PanelSearch label={t("filesPanel.search")} value={query} onChange={setQuery} />
 				</div>
@@ -711,6 +985,14 @@ export function FilesPanel() {
 					)}
 				</div>
 			</section>
+			<ConfirmDialog
+				confirmLabel={t("filesPanel.moveToTrash")}
+				message={t("filesPanel.moveToTrashHint", { path: deletingPath ?? "" })}
+				onCancel={() => setDeletingPath(null)}
+				onConfirm={() => void confirmDelete()}
+				open={deletingPath !== null}
+				title={t("filesPanel.moveToTrash")}
+			/>
 		</div>
 	);
 }

@@ -1,6 +1,7 @@
 import {
 	Archive,
 	ArrowRightLeft,
+	Bookmark,
 	Bot,
 	Check,
 	ChevronRight,
@@ -16,6 +17,7 @@ import {
 	Square,
 	Terminal,
 	Trash2,
+	X,
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -56,6 +58,7 @@ import { extractModelMentions, type ModelMentionChip } from "../../lib/model-men
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { reportedReasoningTokens } from "../../lib/thinking";
+import { saveEntryLabel, useEntryLabelsStore } from "../../stores/entry-labels";
 import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -994,6 +997,14 @@ export const MessageBubble = memo(function MessageBubble({
 	const [copied, setCopied] = useState(false);
 	const [branching, setBranching] = useState(false);
 	const [editing, setEditing] = useState(false);
+	const [bookmarkEditing, setBookmarkEditing] = useState(false);
+	const [bookmarkDraft, setBookmarkDraft] = useState("");
+	const [bookmarkSaving, setBookmarkSaving] = useState(false);
+	const sessionId = useSessionStore(state => state.sessionId);
+	const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
+	const entryLabel = useEntryLabelsStore(state =>
+		message.entryId ? state.bySession[labelSessionKey]?.[message.entryId] : undefined,
+	);
 	const switchPending = useSessionStore(state => state.switchPending !== null);
 	// A subagent page: copy stays, edit and branch would act on the main session.
 	const readOnly = useReadOnlyTranscript();
@@ -1003,8 +1014,28 @@ export const MessageBubble = memo(function MessageBubble({
 		if (prevMessageKeyRef.current !== messageKey) {
 			prevMessageKeyRef.current = messageKey;
 			setEditing(false);
+			setBookmarkEditing(false);
 		}
 	}, [messageKey]);
+	const openBookmarkEditor = () => {
+		if (!message.entryId || readOnly) return;
+		setBookmarkDraft(entryLabel ?? "");
+		setBookmarkEditing(true);
+	};
+	const commitBookmark = async (value: string | undefined) => {
+		if (!message.entryId || bookmarkSaving) return;
+		setBookmarkSaving(true);
+		try {
+			const ok = await saveEntryLabel(labelSessionKey, message.entryId, value, rpc);
+			if (!ok) {
+				toast({ variant: "error", message: t("chat.bookmark.saveFailed") });
+				return;
+			}
+			setBookmarkEditing(false);
+		} finally {
+			setBookmarkSaving(false);
+		}
+	};
 	if (message.role === "bashExecution" || message.role === "pythonExecution") {
 		return <ExecutionBubble message={message} />;
 	}
@@ -1151,6 +1182,68 @@ export const MessageBubble = memo(function MessageBubble({
 					<div className="omp-user-bubble-layout">
 						<span className="omp-user-bubble-author">{readOnly ? readOnly.authorLabel : t("live.you")}</span>
 						<div className="omp-user-bubble-content">
+							{entryLabel && !bookmarkEditing && (
+								<button
+									type="button"
+									data-entry-bookmark={message.entryId}
+									onClick={openBookmarkEditor}
+									className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-[var(--omp-warning)]/40 bg-[var(--omp-warning)]/10 px-2 py-0.5 text-omp-xxs font-semibold text-[var(--omp-warning)] hover:bg-[var(--omp-warning)]/20"
+								>
+									<Bookmark size={10} className="fill-current" />
+									<span>{entryLabel}</span>
+								</button>
+							)}
+							{bookmarkEditing && message.entryId && (
+								<form
+									className="mb-2 flex items-center gap-1.5"
+									onSubmit={event => {
+										event.preventDefault();
+										void commitBookmark(bookmarkDraft.trim() || t("chat.bookmark.defaultLabel"));
+									}}
+								>
+									<input
+										type="text"
+										autoFocus
+										value={bookmarkDraft}
+										disabled={bookmarkSaving}
+										placeholder={t("chat.bookmark.placeholder")}
+										onChange={event => setBookmarkDraft(event.target.value)}
+										onKeyDown={event => {
+											if (isImeKeyEvent(event)) {
+												if (event.key === "Enter") event.preventDefault();
+												return;
+											}
+											if (event.key === "Escape") {
+												event.preventDefault();
+												setBookmarkEditing(false);
+											}
+										}}
+										className="h-6 min-w-0 flex-1 rounded border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-input-focus-border)"
+									/>
+									<Button size="sm" variant="primary" loading={bookmarkSaving} type="submit">
+										{t("common.save")}
+									</Button>
+									{entryLabel && (
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={bookmarkSaving}
+											onClick={() => void commitBookmark(undefined)}
+											type="button"
+										>
+											{t("chat.bookmark.remove")}
+										</Button>
+									)}
+									<button
+										type="button"
+										aria-label={t("common.cancel")}
+										onClick={() => setBookmarkEditing(false)}
+										className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
+									>
+										<X size={12} />
+									</button>
+								</form>
+							)}
 							{isSteering && (
 								<div className="mb-1.5 flex items-center gap-1.5 text-omp-xs font-semibold text-[var(--omp-custom-msg-label)]">
 									<span className="h-1 w-1 rounded-full bg-current" />
@@ -1237,6 +1330,22 @@ export const MessageBubble = memo(function MessageBubble({
 									className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:opacity-50"
 								>
 									<Pencil size={13} />
+								</button>
+							)}
+							{!readOnly && message.entryId && (
+								<button
+									type="button"
+									onClick={openBookmarkEditor}
+									aria-label={entryLabel ? t("chat.bookmark.edit") : t("chat.bookmark.add")}
+									title={entryLabel ? `${t("chat.bookmark.edit")}: ${entryLabel}` : t("chat.bookmark.add")}
+									className={cx(
+										"omp-pressable flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--omp-selected-bg)]",
+										entryLabel
+											? "text-[var(--omp-warning)]"
+											: "text-[var(--omp-dim)] hover:text-[var(--omp-text)]",
+									)}
+								>
+									<Bookmark size={13} className={entryLabel ? "fill-current" : undefined} />
 								</button>
 							)}
 							{!readOnly && (
@@ -1343,6 +1452,68 @@ export const MessageBubble = memo(function MessageBubble({
 			)}
 		>
 			<div className="omp-transcript-content min-w-0">
+				{entryLabel && !bookmarkEditing && (
+					<button
+						type="button"
+						data-entry-bookmark={message.entryId}
+						onClick={openBookmarkEditor}
+						className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-[var(--omp-warning)]/40 bg-[var(--omp-warning)]/10 px-2 py-0.5 text-omp-xxs font-semibold text-[var(--omp-warning)] hover:bg-[var(--omp-warning)]/20"
+					>
+						<Bookmark size={10} className="fill-current" />
+						<span>{entryLabel}</span>
+					</button>
+				)}
+				{bookmarkEditing && message.entryId && (
+					<form
+						className="mb-2 flex max-w-md items-center gap-1.5"
+						onSubmit={event => {
+							event.preventDefault();
+							void commitBookmark(bookmarkDraft.trim() || t("chat.bookmark.defaultLabel"));
+						}}
+					>
+						<input
+							type="text"
+							autoFocus
+							value={bookmarkDraft}
+							disabled={bookmarkSaving}
+							placeholder={t("chat.bookmark.placeholder")}
+							onChange={event => setBookmarkDraft(event.target.value)}
+							onKeyDown={event => {
+								if (isImeKeyEvent(event)) {
+									if (event.key === "Enter") event.preventDefault();
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									setBookmarkEditing(false);
+								}
+							}}
+							className="h-6 min-w-0 flex-1 rounded border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-input-focus-border)"
+						/>
+						<Button size="sm" variant="primary" loading={bookmarkSaving} type="submit">
+							{t("common.save")}
+						</Button>
+						{entryLabel && (
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={bookmarkSaving}
+								onClick={() => void commitBookmark(undefined)}
+								type="button"
+							>
+								{t("chat.bookmark.remove")}
+							</Button>
+						)}
+						<button
+							type="button"
+							aria-label={t("common.cancel")}
+							onClick={() => setBookmarkEditing(false)}
+							className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
+						>
+							<X size={12} />
+						</button>
+					</form>
+				)}
 				{customLabel && (
 					<div className="mb-2 text-omp-sm font-semibold text-[var(--omp-status-context)]">{customLabel}</div>
 				)}
@@ -1371,6 +1542,22 @@ export const MessageBubble = memo(function MessageBubble({
 							>
 								{copied ? <Check size={13} className="text-[var(--omp-success)]" /> : <Copy size={13} />}
 							</button>
+							{isAssistant && !readOnly && message.entryId && (
+								<button
+									type="button"
+									onClick={openBookmarkEditor}
+									aria-label={entryLabel ? t("chat.bookmark.edit") : t("chat.bookmark.add")}
+									title={entryLabel ? `${t("chat.bookmark.edit")}: ${entryLabel}` : t("chat.bookmark.add")}
+									className={cx(
+										"omp-pressable flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--omp-selected-bg)]",
+										entryLabel
+											? "text-[var(--omp-warning)]"
+											: "text-[var(--omp-dim)] hover:text-[var(--omp-text)]",
+									)}
+								>
+									<Bookmark size={13} className={entryLabel ? "fill-current" : undefined} />
+								</button>
+							)}
 							{isAssistant && !readOnly && (
 								<button
 									type="button"

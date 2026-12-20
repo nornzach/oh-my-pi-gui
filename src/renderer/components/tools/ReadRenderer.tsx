@@ -1,4 +1,4 @@
-import { Code2, FileText, Image as ImageIcon } from "lucide-react";
+import { Code2, FileText, Globe, Image as ImageIcon } from "lucide-react";
 import { useState } from "react";
 import {
 	basename,
@@ -57,6 +57,9 @@ export function svgPreviewDataUrl(path: string, text: string): string | null {
 	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
 }
 
+const INTERNAL_URI_RE =
+	/^(git|pr|mr|issue|agent|session|skill|memory|rule|cfg|vault|ssh|history|conflict|security|mcp|omp):\/\/(.*)$/i;
+
 export function ReadRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
 	const [showSvgSourceFor, setShowSvgSourceFor] = useState<string | null>(null);
@@ -89,6 +92,8 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 	}
 	const structuredPath = details.resolvedPath ?? details.finalUrl ?? details.url;
 	const basePath = typeof structuredPath === "string" && structuredPath ? structuredPath : stripReadSelector(path);
+	const internalUriMatch = INTERNAL_URI_RE.exec(path) ?? INTERNAL_URI_RE.exec(basePath);
+	const isInternalUri = internalUriMatch !== null && !details.resolvedPath;
 	const display = details.displayContent;
 	const image = extractImageDataUrl(effective);
 	const rawText = display?.text ?? resultText(effective);
@@ -97,7 +102,8 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 		args.offset !== undefined ||
 		args.limit !== undefined ||
 		stripReadSelector(path) !== path;
-	const svgUrl = !image && !isError && !isPartial && !isRangedRead ? svgPreviewDataUrl(basePath, rawText) : null;
+	const svgUrl =
+		!image && !isError && !isPartial && !isRangedRead && !isInternalUri ? svgPreviewDataUrl(basePath, rawText) : null;
 	const canShowSvgDrawing = Boolean(svgUrl) && failedSvgUrl !== svgUrl;
 	const showSvgSource = Boolean(svgUrl) && showSvgSourceFor === svgUrl;
 	const { head, omitted } = headLines(rawText, READ_PREVIEW_LINES);
@@ -105,11 +111,25 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 	return (
 		<div className="flex flex-col gap-1.5">
 			<div className="flex items-center gap-1.5 font-mono text-omp-sm">
-				<FileText size={12} className="shrink-0 text-[var(--omp-dim)]" />
-				<PathLink path={basePath} className="truncate">
-					<span className="text-[var(--omp-text)]">{basename(basePath)}</span>
-					<span className="text-[var(--omp-dim)]"> {dirname(basePath)}</span>
-				</PathLink>
+				{isInternalUri ? (
+					<>
+						<Globe size={12} className="shrink-0 text-[var(--omp-accent)]" />
+						<span className="shrink-0 rounded border border-[var(--omp-border-muted)] bg-[var(--omp-code-bg)] px-1 py-0.25 text-omp-xxs font-semibold text-[var(--omp-accent)]">
+							{internalUriMatch[1]!.toLowerCase()}://
+						</span>
+						<span className="truncate text-[var(--omp-text)]" title={path || basePath}>
+							{internalUriMatch[2] || "/"}
+						</span>
+					</>
+				) : (
+					<>
+						<FileText size={12} className="shrink-0 text-[var(--omp-dim)]" />
+						<PathLink path={basePath} className="truncate">
+							<span className="text-[var(--omp-text)]">{basename(basePath)}</span>
+							<span className="text-[var(--omp-dim)]"> {dirname(basePath)}</span>
+						</PathLink>
+					</>
+				)}
 				{canShowSvgDrawing && svgUrl && (
 					<button
 						type="button"

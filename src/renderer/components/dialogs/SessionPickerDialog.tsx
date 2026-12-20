@@ -10,15 +10,18 @@
 
 import {
 	ArrowDownAZ,
+	AtSign,
 	Check,
 	ChevronDown,
 	ChevronRight,
 	Clock,
+	Copy,
 	Folder,
 	FolderTree,
 	GitBranch,
 	Globe,
 	History,
+	Link2,
 	MessageCircle,
 	RotateCw,
 	Search,
@@ -31,11 +34,14 @@ import { describeError } from "../../lib/errors";
 import { basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { copySessionId, copySessionLink, insertSessionReference } from "../../lib/session-reference";
 import { mergeContentMatches, rankSessions, type SessionSortMode, shortModelId } from "../../lib/session-search";
 import { browsableSessions, foldAutomaticForkFamilies } from "../../lib/session-tree";
+import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Button, kbdClass, Modal, Spinner } from "../common";
+import { anchorFromEvent, ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
 
 type SessionScope = "local" | "global";
 
@@ -46,6 +52,7 @@ const CONTENT_SEARCH_MIN_QUERY = 2;
 
 export function SessionPickerDialog() {
 	const t = useT();
+	const tabRpc = useTabRpc();
 	const open = useUiStore(state => state.sessionPickerOpen);
 	const close = useUiStore(state => state.closeSessionPicker);
 	const sessionId = useSessionStore(state => state.sessionId);
@@ -66,6 +73,8 @@ export function SessionPickerDialog() {
 		matches: ReadonlyMap<string, string | undefined>;
 	} | null>(null);
 	const [expandedFamilies, setExpandedFamilies] = useState<ReadonlySet<string>>(new Set());
+	const [heldSessionIds, setHeldSessionIds] = useState<ReadonlySet<string>>(new Set());
+	const [rowMenu, setRowMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const listboxId = useId();
@@ -92,6 +101,8 @@ export function SessionPickerDialog() {
 		setActiveIndex(0);
 		setContentSearch(null);
 		setExpandedFamilies(new Set());
+		setHeldSessionIds(new Set());
+		setRowMenu(null);
 		searchGenerationRef.current++;
 		listsRef.current = {};
 		requestAnimationFrame(() => inputRef.current?.focus());
@@ -113,6 +124,33 @@ export function SessionPickerDialog() {
 			cancelled = true;
 		};
 	}, [attempt, open]);
+
+	useEffect(() => {
+		if (!open || sessions.length === 0 || !window.omp?.rpc || typeof tabRpc.getSessionLease !== "function") return;
+		const ids = sessions
+			.map(item => item.id)
+			.filter((id): id is string => Boolean(id) && id !== sessionId)
+			.slice(0, 120);
+		if (ids.length === 0) {
+			setHeldSessionIds(new Set());
+			return;
+		}
+		let cancelled = false;
+		try {
+			void Promise.resolve(tabRpc.getSessionLease(ids))
+				.then(res => {
+					if (cancelled || !res.success || !res.data) return;
+					const held = (res.data as { held?: string[] }).held;
+					if (Array.isArray(held)) setHeldSessionIds(new Set(held));
+				})
+				.catch(() => {});
+		} catch {
+			// Ignore when RPC bridge is unavailable in unit-test environments.
+		}
+		return () => {
+			cancelled = true;
+		};
+	}, [open, sessions, sessionId, tabRpc]);
 
 	const switchScope = async (target: SessionScope) => {
 		if (target === scope || loading) return;
@@ -415,9 +453,13 @@ export function SessionPickerDialog() {
 									data-nested-branch={nested || undefined}
 									id={`${listboxId}-option-${index}`}
 									onMouseEnter={() => setActiveIndex(index)}
+									onContextMenu={event => {
+										if (!session.id) return;
+										setRowMenu({ anchor: anchorFromEvent(event), session });
+									}}
 									role="option"
 									className={cx(
-										"flex items-center gap-1 rounded-md transition-colors",
+										"group flex items-center gap-1 rounded-md transition-colors",
 										nested && "ml-5",
 										isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)",
 									)}
@@ -485,9 +527,36 @@ export function SessionPickerDialog() {
 												{t("sessionPicker.contentMatch")}
 											</Badge>
 										)}
+										{!isCurrent && session.id && heldSessionIds.has(session.id) && (
+											<Badge className="shrink-0" variant="warning">
+												{t("sessionPicker.inUse")}
+											</Badge>
+										)}
 										{switching === session.path && <Spinner size="sm" />}
 										{isCurrent && <Check className="shrink-0 text-(--omp-accent)" size={13} />}
 									</button>
+									{session.id && (
+										<button
+											type="button"
+											tabIndex={-1}
+											data-copy-session-id={session.id}
+											aria-label={t("sessionRef.copyId")}
+											title={`${t("sessionRef.copyId")} (${session.id})`}
+											onMouseDown={event => event.preventDefault()}
+											onClick={event => {
+												event.stopPropagation();
+												void copySessionId(session.id);
+												inputRef.current?.focus();
+											}}
+											className={cx(
+												"omp-pressable flex shrink-0 items-center justify-center rounded-md p-1 text-(--omp-dim) transition-opacity hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)",
+												foldedCount === 0 && "mr-1.5",
+												isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus:opacity-100",
+											)}
+										>
+											<Copy size={12} />
+										</button>
+									)}
 									{foldedCount > 0 && (
 										<button
 											type="button"
@@ -515,6 +584,46 @@ export function SessionPickerDialog() {
 					)}
 				</div>
 			</div>
+			{rowMenu && (
+				<ContextMenu
+					x={rowMenu.anchor.x}
+					y={rowMenu.anchor.y}
+					onClose={() => setRowMenu(null)}
+					items={[
+						{
+							id: "picker-copy-id",
+							label: t("sessionRef.copyId"),
+							icon: Copy,
+							onSelect: () => {
+								const id = rowMenu.session.id;
+								setRowMenu(null);
+								void copySessionId(id);
+							},
+						},
+						{
+							id: "picker-insert-ref",
+							label: t("sessionRef.insertInComposer"),
+							icon: AtSign,
+							onSelect: () => {
+								const id = rowMenu.session.id;
+								setRowMenu(null);
+								close();
+								insertSessionReference(id);
+							},
+						},
+						{
+							id: "picker-copy-link",
+							label: t("sessionRef.copyLink"),
+							icon: Link2,
+							onSelect: () => {
+								const id = rowMenu.session.id;
+								setRowMenu(null);
+								void copySessionLink(id);
+							},
+						},
+					]}
+				/>
+			)}
 		</Modal>
 	);
 }

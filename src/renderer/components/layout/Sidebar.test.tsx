@@ -561,6 +561,9 @@ describe("Sidebar menus and pinned ordering", () => {
 		for (const expected of [
 			"Open",
 			"Open in new window",
+			"Copy session ID",
+			"Reference in composer",
+			"Copy session link",
 			"Add to folders",
 			"Rename",
 			"Pin to top",
@@ -579,6 +582,50 @@ describe("Sidebar menus and pinned ordering", () => {
 		);
 		await fire(pinItem as Element, "onClick");
 		expect(omp.rpc.setSessionPinned).toHaveBeenCalledWith("/work/alpha/one.jsonl", true);
+	});
+
+	it("copies session ID, copies session link, and inserts a composer reference from the session context menu", async () => {
+		const target = session("/work/alpha/ref.jsonl", "/work/alpha", { id: "sess-ref-123" });
+		installMockOmp([target, ...LIST]);
+		seedStores();
+		const writeText = vi.fn(async () => {});
+		vi.stubGlobal("navigator", { clipboard: { writeText } });
+		const inserted: Array<{ text?: string }> = [];
+		const onInsert = (event: Event) => {
+			inserted.push((event as CustomEvent<{ text?: string }>).detail);
+		};
+		window.addEventListener("omp:insert-mention", onInsert);
+		try {
+			await mount(<Sidebar />);
+			const row = () =>
+				[...document.querySelectorAll('div[role="button"]')].find(el =>
+					(el.textContent ?? "").includes("Session /work/alpha/ref"),
+				);
+
+			await fire(row() as Element, "onContextMenu");
+			const copyIdBtn = [...document.body.querySelectorAll('[role="menu"] button')].find(b =>
+				(b.textContent ?? "").includes("Copy session ID"),
+			);
+			await fire(copyIdBtn as Element, "onClick");
+			expect(writeText).toHaveBeenCalledWith("sess-ref-123");
+
+			await fire(row() as Element, "onContextMenu");
+			const copyLinkBtn = [...document.body.querySelectorAll('[role="menu"] button')].find(b =>
+				(b.textContent ?? "").includes("Copy session link"),
+			);
+			await fire(copyLinkBtn as Element, "onClick");
+			expect(writeText).toHaveBeenCalledWith("omp://session/sess-ref-123");
+
+			await fire(row() as Element, "onContextMenu");
+			const insertBtn = [...document.body.querySelectorAll('[role="menu"] button')].find(b =>
+				(b.textContent ?? "").includes("Reference in composer"),
+			);
+			await fire(insertBtn as Element, "onClick");
+			expect(inserted).toEqual([{ text: "session://sess-ref-123", tabId: undefined }]);
+		} finally {
+			window.removeEventListener("omp:insert-mention", onInsert);
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it("rename and delete stay enabled for idle tasks while another task runs", async () => {

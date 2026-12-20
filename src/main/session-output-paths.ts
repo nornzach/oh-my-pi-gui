@@ -21,6 +21,37 @@ async function shortWindowsLocalRoot(sessionFile: string): Promise<string | null
 	}
 }
 
+/**
+ * Resolve ONLY the calling tab's own `local://` directory (including the Windows
+ * short-root fallback under `os.tmpdir()/omp-local/<id>`), rejecting symlinks on
+ * the root itself so callers can scope file edits strictly to their own session.
+ */
+export async function resolveSessionLocalRoot(
+	sessionFile: string | null,
+	platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+	if (!sessionFile?.endsWith(".jsonl")) return null;
+	const sessionRoot = sessionFile.slice(0, -".jsonl".length);
+	try {
+		const needsShortRoot = platform === "win32" && path.resolve(sessionRoot, "local").length >= 180;
+		const shortRoot = needsShortRoot ? await shortWindowsLocalRoot(sessionFile) : null;
+		if (needsShortRoot && !shortRoot) return null;
+		const physicalRoot = shortRoot ?? sessionRoot;
+		const root = await fs.realpath(physicalRoot);
+		const sessionParent = await fs.realpath(path.dirname(physicalRoot));
+		if (root !== path.join(sessionParent, path.basename(physicalRoot))) return null;
+		if (shortRoot) return root;
+		const localDir = path.join(root, "local");
+		const localStat = await fs.lstat(localDir);
+		if (localStat.isSymbolicLink() || !localStat.isDirectory()) return null;
+		const realLocal = await fs.realpath(localDir);
+		if (!resolveWithin(root, realLocal) || realLocal === root) return null;
+		return realLocal;
+	} catch {
+		return null;
+	}
+}
+
 /** Read-only lookup in the calling tab's session; never accepts a renderer-supplied root. */
 export async function resolveSessionOutputPath(
 	target: string,

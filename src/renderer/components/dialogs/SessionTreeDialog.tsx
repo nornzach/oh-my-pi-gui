@@ -32,6 +32,7 @@ import { cx, formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { branchSessionFromEntry } from "../../lib/messages";
+import { useEntryLabelsStore } from "../../stores/entry-labels";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useTabsStore } from "../../stores/tabs";
@@ -576,6 +577,7 @@ export function SessionTreeDialog() {
 		setLabelDraft("");
 		const previous = model?.entries.find(entry => entry.entryId === entryId)?.label;
 		if (label === previous) return;
+		const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
 		const applyLabel = (value: string | undefined) => {
 			setModel(
 				current =>
@@ -586,6 +588,7 @@ export function SessionTreeDialog() {
 						),
 					},
 			);
+			useEntryLabelsStore.getState().setOne(labelSessionKey, entryId, value);
 		};
 		applyLabel(label);
 		setSavingLabel(true);

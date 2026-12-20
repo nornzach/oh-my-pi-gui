@@ -31,6 +31,8 @@ export interface ConversationAnchor {
 	rowIndex: number;
 	preview: string;
 	timestamp?: number | string;
+	entryId?: string;
+	label?: string;
 }
 
 const CONVERSATION_PREVIEW_LIMIT = 180;
@@ -275,16 +277,25 @@ export function buildTranscriptRowKeys(rows: readonly Row[]): string[] {
 	});
 }
 
-/** One stable minimap anchor per user-authored turn in the rendered row set. */
-export function buildConversationAnchors(rows: readonly Row[], rowKeys: readonly string[]): ConversationAnchor[] {
+/** One stable minimap anchor per user-authored turn (plus any bookmarked assistant message) in the rendered row set. */
+export function buildConversationAnchors(
+	rows: readonly Row[],
+	rowKeys: readonly string[],
+	labels?: Readonly<Record<string, string>>,
+): ConversationAnchor[] {
 	const anchors: ConversationAnchor[] = [];
 	for (const [rowIndex, row] of rows.entries()) {
-		if (row.kind !== "message" || row.message.role !== "user") continue;
+		if (row.kind !== "message") continue;
+		const entryId = row.message.entryId;
+		const label = entryId && labels ? labels[entryId] : undefined;
+		if (row.message.role !== "user" && !label) continue;
 		anchors.push({
 			key: rowKeys[rowIndex] ?? `conversation-${rowIndex}`,
 			rowIndex,
 			preview: conversationPreview(messageText(row.message)),
 			timestamp: row.message.timestamp,
+			...(entryId ? { entryId } : {}),
+			...(label ? { label } : {}),
 		});
 	}
 	return anchors;

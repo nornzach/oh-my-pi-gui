@@ -23,7 +23,7 @@ import {
 	X,
 	Zap,
 } from "lucide-react";
-import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
+import type { ClipboardEvent, CSSProperties, DragEvent, KeyboardEvent } from "react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import type {
@@ -65,6 +65,7 @@ import {
 import { parseQueueShorthand, splitQueuedMessages } from "../../lib/queue-input";
 import { insertQuote } from "../../lib/quote-selection";
 import { detectPastedSecretCandidates, maskSecretPreview, type PastedSecretCandidate } from "../../lib/secret-detect";
+import { hasSessionReferenceDrag, readSessionReferenceDrag, sessionReferenceUrl } from "../../lib/session-reference";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useAtomRefsStore } from "../../stores/atom-refs";
 import {
@@ -246,6 +247,7 @@ export function InputArea() {
 	// drop-in for the old useState pair.
 	const text = useComposerStore(s => s.draft);
 	const setText = useComposerStore(s => s.setDraft);
+	const [sessionDropActive, setSessionDropActive] = useState(false);
 	useEffect(() => {
 		const element = textareaRef.current;
 		if (!element) return;
@@ -758,6 +760,95 @@ export function InputArea() {
 		markPredictionShown();
 		sendPredictionFeedback(rpc, "shown");
 	}, [prediction, predictionShown, markPredictionShown, rpc]);
+	// Inline word completion (`predict_word` / `predict_word_feedback`): fires on
+	// non-empty single-line drafts when post-turn predictions, IME composition, and
+	// completion menus are inactive and `spelling.autocomplete` is enabled.
+	const spellingAutocomplete = useSettingsStore(s => s.spellingAutocomplete);
+	const [isComposing, setIsComposing] = useState(false);
+	const [caretAtEnd, setCaretAtEnd] = useState(true);
+	const [wordPrediction, setWordPrediction] = useState<{ draft: string; suffix: string } | null>(null);
+	const canPredictWord =
+		status === "ready" &&
+		spellingAutocomplete !== "off" &&
+		!isComposing &&
+		caretAtEnd &&
+		!collabReadOnly &&
+		!prediction &&
+		!canCyclePrediction &&
+		!menu &&
+		text.length >= 2 &&
+		!text.includes("\n") &&
+		!/^[/$!?]/.test(text) &&
+		typeof rpc.predictWord === "function";
+	useEffect(() => {
+		if (!canPredictWord) {
+			setWordPrediction(null);
+			return;
+		}
+		let cancelled = false;
+		const draft = text;
+		const timer = window.setTimeout(() => {
+			const el = textareaRef.current;
+			if (el) {
+				if (el.selectionStart !== draft.length || el.selectionEnd !== draft.length) {
+					setWordPrediction(null);
+					return;
+				}
+				const lineHeight = Number.parseFloat(getComputedStyle(el).lineHeight) || 22;
+				if (el.scrollHeight > lineHeight * 1.6) {
+					setWordPrediction(null);
+					return;
+				}
+			}
+			void rpc
+				.predictWord(draft, draft.length)
+				.then(res => {
+					if (cancelled) return;
+					const target = textareaRef.current;
+					if (target && (target.selectionStart !== draft.length || target.selectionEnd !== draft.length)) {
+						setWordPrediction(null);
+						return;
+					}
+					const suffix = res.success ? (res.data as { suffix?: string | null } | undefined)?.suffix : null;
+					setWordPrediction(typeof suffix === "string" && suffix.length > 0 ? { draft, suffix } : null);
+				})
+				.catch(() => {
+					if (!cancelled) setWordPrediction(null);
+				});
+		}, 280);
+		return () => {
+			cancelled = true;
+			window.clearTimeout(timer);
+		};
+	}, [canPredictWord, text, rpc]);
+	const activeWordSuffix =
+		!isComposing && caretAtEnd && wordPrediction && wordPrediction.draft === text ? wordPrediction.suffix : null;
+	const acceptWordPrediction = () => {
+		if (!activeWordSuffix) return;
+		const next = `${text}${activeWordSuffix}`;
+		const base = text;
+		const suffix = activeWordSuffix;
+		setWordPrediction(null);
+		setText(next);
+		if (typeof rpc.predictWordFeedback === "function") {
+			void rpc.predictWordFeedback(base, base.length, suffix, true).catch(() => {});
+		}
+		requestAnimationFrame(() => {
+			const el = textareaRef.current;
+			if (!el) return;
+			el.focus();
+			el.setSelectionRange(next.length, next.length);
+		});
+	};
+	const dismissWordPrediction = () => {
+		if (!activeWordSuffix) return;
+		const base = text;
+		const suffix = activeWordSuffix;
+		setWordPrediction(null);
+		if (typeof rpc.predictWordFeedback === "function") {
+			void rpc.predictWordFeedback(base, base.length, suffix, false).catch(() => {});
+		}
+	};
 	const modeColor =
 		composerMode?.mode === "bash"
 			? "var(--omp-info)"
@@ -867,18 +958,35 @@ export function InputArea() {
 		return () => clearTimeout(timer);
 	}, [text, cwd, routeReady, runtimeTabId]);
 
+	const sendRef = useRef<(overrideText?: string, options?: { isolated?: boolean }) => boolean>(() => false);
+
 	useEffect(() => {
 		const onInsertMention = (event: Event) => {
-			const detail = (event as CustomEvent<{ path?: string; tabId?: string }>).detail;
+			const detail = (event as CustomEvent<{ path?: string; text?: string; rawText?: string; tabId?: string }>)
+				.detail;
 			if ((detail?.tabId ?? useTabsStore.getState().activeTabId) !== runtimeTabId) return;
-			const path = detail?.path;
-			if (!path) return;
-			setText(current => `${current}${current && !current.endsWith(" ") ? " " : ""}@${path} `);
+			const liveComposer =
+				(runtimeTabId ? sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer") : null) ?? useComposerStore;
+			if (typeof detail?.rawText === "string" && detail.rawText.length > 0) {
+				const raw = detail.rawText;
+				liveComposer.getState().setDraft(current => {
+					if (!current) return raw;
+					const sep = raw.includes("\n") || raw.startsWith("```") ? "\n" : /\s$/.test(current) ? "" : " ";
+					return `${current}${sep}${raw}`;
+				});
+				requestAnimationFrame(() => textareaRef.current?.focus());
+				return;
+			}
+			const token = detail?.text ?? (detail?.path ? `@${detail.path}` : null);
+			if (!token) return;
+			liveComposer
+				.getState()
+				.setDraft(current => `${current}${current && !/\s$/.test(current) ? " " : ""}${token} `);
 			requestAnimationFrame(() => textareaRef.current?.focus());
 		};
 		window.addEventListener("omp:insert-mention", onInsertMention);
 		return () => window.removeEventListener("omp:insert-mention", onInsertMention);
-	}, [setText, runtimeTabId]);
+	}, [runtimeTabId]);
 
 	useEffect(() => {
 		const fillComposer = (event: Event) => {
@@ -891,6 +999,7 @@ export function InputArea() {
 					replaceAudios?: boolean;
 					prepend?: boolean;
 					clearPastes?: boolean;
+					autoSubmit?: boolean;
 					tabId?: string;
 				}>
 			).detail;
@@ -904,6 +1013,23 @@ export function InputArea() {
 			// during a session branch or switch.
 			const liveComposer =
 				(runtimeTabId ? sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer") : null) ?? useComposerStore;
+			if (detail?.autoSubmit && next) {
+				const liveSession =
+					(runtimeTabId ? sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState() : null) ??
+					useSessionStore.getState();
+				if (liveSession.status === "ready" && !liveSession.isStreaming && !liveSession.collab?.readOnly) {
+					if (sendRef.current(next, { isolated: true })) return;
+				}
+				// Sidecar busy/connecting or composer in-flight: preserve both any existing draft and the prompt.
+				liveComposer.getState().setDraft(current => (current.trim() ? `${next}\n\n${current}` : next));
+				requestAnimationFrame(() => {
+					const el = textareaRef.current;
+					if (!el) return;
+					el.focus();
+					el.setSelectionRange(next.length, next.length);
+				});
+				return;
+			}
 			// The editor dialog writes back fully-inline text — consume the blobs.
 			if (detail?.clearPastes) dropReferencedPastes(liveComposer.getState().draft);
 			// prepend (dequeue restore): queued text goes ahead of any draft, TUI-style;
@@ -1110,6 +1236,7 @@ export function InputArea() {
 		setMenu,
 		setSending,
 	});
+	sendRef.current = (draft, options) => send(draft, "steer", options);
 
 	// Mic dictation (stt.enabled): words appear while the user speaks and land at the
 	// caret as each phrase ends. Like the TUI composer mic, sending waits until the
@@ -1216,6 +1343,26 @@ export function InputArea() {
 		) {
 			e.preventDefault();
 			acceptPrediction(tabPredictionRank);
+			return;
+		}
+		if (
+			!menu &&
+			activeWordSuffix &&
+			e.currentTarget.selectionStart === text.length &&
+			e.currentTarget.selectionEnd === text.length &&
+			(e.key === "Tab" || e.key === "ArrowRight") &&
+			!e.shiftKey &&
+			!e.altKey &&
+			!e.ctrlKey &&
+			!e.metaKey
+		) {
+			e.preventDefault();
+			acceptWordPrediction();
+			return;
+		}
+		if (!menu && activeWordSuffix && e.key === "Escape") {
+			e.preventDefault();
+			dismissWordPrediction();
 			return;
 		}
 		if (menu?.source === "mention" && !isChat && (e.key === "ArrowRight" || e.key === "ArrowLeft") && e.altKey) {
@@ -1654,9 +1801,34 @@ export function InputArea() {
 						/>
 					)}
 					<div
-						className="omp-composer-box overflow-hidden"
+						className={cx("omp-composer-box overflow-hidden", sessionDropActive && "ring-2 ring-(--omp-accent)")}
 						data-working={isStreaming}
+						data-session-drop={sessionDropActive || undefined}
 						style={modeColor ? { borderColor: modeColor } : undefined}
+						onDragOver={(event: DragEvent<HTMLDivElement>) => {
+							if (collabReadOnly || !hasSessionReferenceDrag(event)) return;
+							event.preventDefault();
+							event.stopPropagation();
+							event.dataTransfer.dropEffect = "copy";
+							if (!sessionDropActive) setSessionDropActive(true);
+						}}
+						onDragLeave={(event: DragEvent<HTMLDivElement>) => {
+							if (!sessionDropActive) return;
+							const related = event.relatedTarget as Node | null;
+							if (related && event.currentTarget.contains(related)) return;
+							setSessionDropActive(false);
+						}}
+						onDrop={(event: DragEvent<HTMLDivElement>) => {
+							setSessionDropActive(false);
+							if (collabReadOnly) return;
+							const droppedSessionId = readSessionReferenceDrag(event);
+							if (!droppedSessionId) return;
+							event.preventDefault();
+							event.stopPropagation();
+							const refToken = sessionReferenceUrl(droppedSessionId);
+							setText(current => `${current}${current && !/\s$/.test(current) ? " " : ""}${refToken} `);
+							requestAnimationFrame(() => textareaRef.current?.focus());
+						}}
 					>
 						<div className="relative px-3.5 pt-2">
 							{submissionUncertain && (
@@ -1821,6 +1993,10 @@ export function InputArea() {
 										acceptedPrediction.current = null;
 										useInputHistoryStore.getState().resetNav();
 										const value = event.target.value;
+										setCaretAtEnd(
+											event.target.selectionStart === value.length &&
+												event.target.selectionEnd === value.length,
+										);
 										// TUI parity (custom-editor.ts:1001-1007): the moment the buffer
 										// becomes exactly the queue prefix, a newline starts the list body.
 										if (value === "->" || value === "=>") {
@@ -1854,8 +2030,28 @@ export function InputArea() {
 											});
 										}
 									}}
+									onCompositionStart={() => setIsComposing(true)}
+									onCompositionEnd={event => {
+										setIsComposing(false);
+										const el = event.currentTarget;
+										setCaretAtEnd(
+											el.selectionStart === el.value.length && el.selectionEnd === el.value.length,
+										);
+									}}
+									onSelect={event => {
+										const el = event.currentTarget;
+										setCaretAtEnd(
+											el.selectionStart === el.value.length && el.selectionEnd === el.value.length,
+										);
+									}}
 									onKeyDown={handleKeyDown}
-									onClick={dismissMenu}
+									onClick={event => {
+										dismissMenu();
+										const el = event.currentTarget;
+										setCaretAtEnd(
+											el.selectionStart === el.value.length && el.selectionEnd === el.value.length,
+										);
+									}}
 									onPaste={handlePaste}
 									rows={1}
 									placeholder={
@@ -1909,6 +2105,18 @@ export function InputArea() {
 											<Kbd className="leading-none">⇥ Tab</Kbd>
 											{matchingPredictions.length > 1 && <ChevronDown size={11} />}
 										</button>
+									</div>
+								)}
+								{!prediction && activeWordSuffix && (
+									<div
+										data-word-prediction=""
+										className="omp-composer-prediction pointer-events-none absolute inset-x-0 top-0 flex h-[1lh] select-none items-center gap-1.5 leading-[1.5] text-(--omp-dim)"
+									>
+										<span aria-hidden="true" className="truncate whitespace-pre">
+											<span className="invisible">{text}</span>
+											{activeWordSuffix}
+										</span>
+										<Kbd className="leading-none">⇥ Tab</Kbd>
 									</div>
 								)}
 								{predictionMenu && prediction && (

@@ -90,6 +90,16 @@ export interface SessionStore {
 	planModeEnabled: boolean;
 	/** Whether `/precise` mode is currently enabled. */
 	preciseModeEnabled: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
+	/** Native speech-to-text dictation can start. */
+	dictationAvailable: boolean;
+	/** The advisor setting is on for this session. */
+	advisorEnabled: boolean;
+	/** Configured advisors and their live runtime statuses. */
+	advisors: Array<{ name: string; status: string; model?: { id: string; provider: string } }>;
 	/** Deferred cold-resume or model-switch compaction queued for the next turn. */
 	pendingColdCompaction: PendingColdCompaction | null;
 	/** Active session model preset status, if bound to a preset. */
@@ -149,6 +159,11 @@ const initialState = {
 	queuedMessageCount: 0,
 	planModeEnabled: false,
 	preciseModeEnabled: false,
+	extendedContextEnabled: false,
+	computerActive: false,
+	dictationAvailable: false,
+	advisorEnabled: false,
+	advisors: [] as Array<{ name: string; status: string; model?: { id: string; provider: string } }>,
 	pendingColdCompaction: null as PendingColdCompaction | null,
 	activeModelPreset: null as ActiveModelPreset | null,
 	defaultModelPreset: null as string | null,
@@ -210,6 +225,11 @@ export const createSessionStore = () => {
 					queuedMessageCount: state.queuedMessageCount,
 					planModeEnabled: state.planModeEnabled ?? false,
 					preciseModeEnabled: state.preciseModeEnabled ?? false,
+					extendedContextEnabled: state.extendedContextEnabled ?? false,
+					computerActive: state.computerActive ?? false,
+					dictationAvailable: state.dictationAvailable ?? false,
+					advisorEnabled: state.advisorEnabled ?? false,
+					advisors: state.advisors ? [...state.advisors] : sessionChanged ? [] : current.advisors,
 					...(state.pendingColdCompaction !== undefined
 						? { pendingColdCompaction: state.pendingColdCompaction }
 						: sessionChanged

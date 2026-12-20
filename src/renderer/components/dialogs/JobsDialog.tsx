@@ -1,5 +1,5 @@
-import { CornerDownRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { CornerDownRight, Square } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type { RpcAsyncJobItem, RpcJobOutput, RpcJobsResult, RpcJobTreeRow } from "../../../shared/rpc-types";
 import { AnsiText } from "../../lib/ansi";
 import { describeError } from "../../lib/errors";
@@ -7,6 +7,7 @@ import { cx, formatClock, formatDuration, sanitizeToolText } from "../../lib/for
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { useTabRpc } from "../../lib/tab-rpc";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Modal, Spinner } from "../common";
 import { JobWidgetCard } from "./JobWidgetCard";
@@ -136,6 +137,7 @@ export function JobsDialog() {
 		setTree(null);
 		setUpdatedAt(null);
 		setError(null);
+		setCancellingIds(new Set());
 		setLoading(true);
 		const refresh = async () => {
 			if (pending || document.visibilityState === "hidden") return;
@@ -167,6 +169,50 @@ export function JobsDialog() {
 			document.removeEventListener("visibilitychange", refresh);
 		};
 	}, [open, rpc]);
+
+	const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
+	const dialogSessionRef = useRef({ open, rpc });
+	dialogSessionRef.current = { open, rpc };
+
+	const handleCancelJob = async (jobId: string) => {
+		if (cancellingIds.has(jobId)) return;
+		const originRpc = rpc;
+		setCancellingIds(prev => {
+			const next = new Set(prev);
+			next.add(jobId);
+			return next;
+		});
+		try {
+			const response = await originRpc.cancelJob(jobId);
+			if (!dialogSessionRef.current.open || dialogSessionRef.current.rpc !== originRpc) return;
+			if (!response.success) throw new Error(response.error);
+			const cancelled = (response.data as { cancelled?: boolean } | undefined)?.cancelled;
+			if (cancelled === false) {
+				toast({ variant: "info", message: t("jobs.stopSkipped") });
+			}
+			const refreshed = await originRpc.getJobs();
+			if (!dialogSessionRef.current.open || dialogSessionRef.current.rpc !== originRpc) return;
+			if (refreshed.success) {
+				const result = refreshed.data as RpcJobsResult;
+				setJobs(result.jobs);
+				setTree(result.tree ?? null);
+				setUpdatedAt(Date.now());
+			}
+		} catch (cause) {
+			if (dialogSessionRef.current.open && dialogSessionRef.current.rpc === originRpc) {
+				setError(describeError(cause));
+			}
+		} finally {
+			if (dialogSessionRef.current.rpc === originRpc) {
+				setCancellingIds(prev => {
+					if (!prev.has(jobId)) return prev;
+					const next = new Set(prev);
+					next.delete(jobId);
+					return next;
+				});
+			}
+		}
+	};
 
 	const isRunning = (job: RpcAsyncJobItem) => job.status === "running" || job.cancellationPending === true;
 	const running = jobs.filter(isRunning);
@@ -229,6 +275,20 @@ export function JobsDialog() {
 							? formatDuration(Math.max(0, (job.endedAt ?? now) - job.startTime))
 							: t("jobs.durationUnavailable")}
 					</span>
+					{job.status === "running" && !job.cancellationPending && (
+						<button
+							type="button"
+							data-cancel-job={job.id}
+							disabled={cancellingIds.has(job.id)}
+							onClick={() => void handleCancelJob(job.id)}
+							title={t("jobs.stop")}
+							aria-label={t("jobs.stop")}
+							className="omp-pressable inline-flex shrink-0 items-center gap-1 rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted) hover:border-(--omp-error) hover:text-(--omp-error) disabled:opacity-50"
+						>
+							<Square size={9} />
+							<span>{t("jobs.stop")}</span>
+						</button>
+					)}
 				</div>
 				{job.intent ? (
 					<div data-job-intent="" className="mt-0.5 break-words text-omp-sm text-(--omp-text)">

@@ -273,6 +273,10 @@ export const IPC_COMMANDS = {
 	SYSTEM_REVEAL_PATH: "system:reveal-path",
 	/** Show save dialog */
 	SYSTEM_SAVE_DIALOG: "system:save-dialog",
+	/** Show save dialog and write UTF-8 text exclusively to the chosen path */
+	SYSTEM_SAVE_TEXT_FILE: "system:save-text-file",
+	/** Show save dialog and render static HTML to a PDF file */
+	SYSTEM_EXPORT_PDF: "system:export-pdf",
 	/** Show open dialog */
 	SYSTEM_OPEN_DIALOG: "system:open-dialog",
 	/** Read clipboard */
@@ -329,6 +333,35 @@ export const IPC_COMMANDS = {
 	FS_EXPLORE: "fs:explore",
 	FS_OPEN_EDIT: "fs:open-edit",
 	FS_SAVE_EDIT: "fs:save-edit",
+	FS_CREATE_ENTRY: "fs:create-entry",
+	FS_RENAME_ENTRY: "fs:rename-entry",
+	FS_DELETE_ENTRY: "fs:delete-entry",
+	/** Native Git workspace controls */
+	GIT_STATUS: "git:status",
+	GIT_STAGE: "git:stage",
+	GIT_UNSTAGE: "git:unstage",
+	GIT_DISCARD: "git:discard",
+	GIT_COMMIT: "git:commit",
+	GIT_CHECKOUT: "git:checkout",
+	GIT_STASH: "git:stash",
+	GIT_SYNC: "git:sync",
+	GIT_REVERT_PATCH: "git:revert-patch",
+	/** Prompt templates CRUD */
+	TEMPLATES_LIST: "templates:list",
+	TEMPLATES_SAVE: "templates:save",
+	TEMPLATES_DELETE: "templates:delete",
+	/** PR comments & review mutations */
+	PR_COMMENTS: "pr:comments",
+	PR_REVIEW: "pr:review",
+	PR_MERGE: "pr:merge",
+	/** Workspace file checkpoints */
+	CHECKPOINT_CAPTURE: "checkpoint:capture",
+	CHECKPOINT_BIND_ENTRY: "checkpoint:bind-entry",
+	CHECKPOINT_LIST: "checkpoint:list",
+	CHECKPOINT_RESTORE: "checkpoint:restore",
+	/** Global floating quick-launcher window */
+	QUICK_LAUNCHER_TOGGLE: "quick-launcher:toggle",
+	QUICK_LAUNCHER_SUBMIT: "quick-launcher:submit",
 	/** Read a workspace file with a byte cap */
 	FS_READ: "fs:read",
 	/** Read the plan-mode document off the RPC bus (with session-local fallback) */
@@ -555,7 +588,8 @@ export type MenuAction =
 	| "cycle-thinking"
 	| "set-approval"
 	| "toggle-language"
-	| "switch-project";
+	| "switch-project"
+	| "quick-prompt";
 
 /** Action forwarded to the renderer for an omp:// deep link. */
 export type DeepLinkPayload =
@@ -570,6 +604,8 @@ export interface MenuActionPayload {
 	messageId?: string;
 	approvalMode?: "always-ask" | "always-ask-cached" | "write" | "yolo";
 	cwd?: string;
+	prompt?: string;
+	autoSend?: boolean;
 }
 
 /** Run-progress state pushed by the renderer (terminal.showProgress): dock badge + window progress bar. */
@@ -1529,6 +1565,101 @@ export interface BotHostCredential {
 	exposureMode?: RemoteExposureMode | null;
 }
 
+export interface IpcFsCrudResult {
+	ok: boolean;
+	path?: string;
+	error?: string;
+}
+
+export interface IpcGitFileEntry {
+	path: string;
+	status: string;
+	oldPath?: string;
+	untracked?: boolean;
+}
+
+export interface IpcGitStashEntry {
+	index: number;
+	ref: string;
+	label: string;
+}
+
+export interface IpcGitStatusDetailed {
+	isRepo: boolean;
+	branch: string;
+	upstream?: string;
+	ahead: number;
+	behind: number;
+	staged: IpcGitFileEntry[];
+	unstaged: IpcGitFileEntry[];
+	branches: string[];
+	stashes: IpcGitStashEntry[];
+	error?: string;
+}
+
+export interface IpcGitOpResult {
+	ok: boolean;
+	output?: string;
+	error?: string;
+}
+
+export interface IpcPromptTemplate {
+	name: string;
+	scope: "user" | "project";
+	path: string;
+	description: string;
+	argumentHint: string;
+	body: string;
+}
+
+export interface IpcPromptTemplateSavePayload {
+	name: string;
+	previousName?: string;
+	scope: "user" | "project";
+	description?: string;
+	argumentHint?: string;
+	body: string;
+}
+
+export interface IpcPrComment {
+	id: string;
+	author: string;
+	body: string;
+	createdAt: string;
+	url?: string;
+}
+
+export interface IpcPrReviewEntry {
+	id: string;
+	author: string;
+	body: string;
+	state: string;
+	submittedAt: string;
+}
+
+export interface IpcPrCommentsResult {
+	ok: boolean;
+	comments: IpcPrComment[];
+	reviews: IpcPrReviewEntry[];
+	state?: string;
+	error?: string;
+}
+
+export interface IpcPrActionResult {
+	ok: boolean;
+	output?: string;
+	error?: string;
+}
+
+export interface IpcCheckpointSummary {
+	id: string;
+	label: string;
+	entryId?: string;
+	createdAt: number;
+	fileCount: number;
+	hasGitTree: boolean;
+}
+
 export interface OmpApi {
 	/** `process.platform`: which window controls sit over the header. */
 	platform: string;
@@ -1747,7 +1878,7 @@ export interface OmpApi {
 		getCopyTargets(): Promise<RpcResponse>;
 		setSessionName(name: string): Promise<RpcResponse>;
 		setEntryLabel(entryId: string, label?: string): Promise<RpcResponse>;
-		handoff(customInstructions?: string): Promise<RpcResponse>;
+		handoff(customInstructions?: string, local?: boolean): Promise<RpcResponse>;
 		getMessages(): Promise<RpcResponse>;
 		getMessagesPage(cursor?: string, limit?: number): Promise<RpcResponse>;
 		getLoginProviders(): Promise<RpcResponse>;
@@ -1760,6 +1891,13 @@ export interface OmpApi {
 		getSettingsSchema(): Promise<RpcResponse>;
 		reviewForeignConfig(choices?: Record<string, "copy" | "symlink" | "skip">): Promise<RpcResponse>;
 		getMentionCandidates(token: string): Promise<RpcResponse>;
+		getInternalUrlCandidates(token: string): Promise<RpcResponse>;
+		cancelJob(jobId: string): Promise<RpcResponse>;
+		setCacheWarming(mode: "off" | "streaming" | "idle"): Promise<RpcResponse>;
+		getSessionLease(sessionIds: string[]): Promise<RpcResponse>;
+		browserHostStop(): Promise<RpcResponse>;
+		predictWord(text: string, cursor: number): Promise<RpcResponse>;
+		predictWordFeedback(text: string, cursor: number, suggestion: string, accepted: boolean): Promise<RpcResponse>;
 		getAtomRefs(): Promise<RpcResponse>;
 		getSecrets(): Promise<RpcResponse>;
 		saveSecret(payload: {
@@ -2047,6 +2185,15 @@ export interface OmpApi {
 		/** Show a file or folder in the system file manager. */
 		revealPath(path: string): Promise<IpcOpenPathResult>;
 		showSaveDialog(defaultPath?: string, filters?: { name: string; extensions: string[] }[]): Promise<string | null>;
+		saveTextFile(options: {
+			defaultPath: string;
+			filters?: { name: string; extensions: string[] }[];
+			content: string;
+		}): Promise<{ saved: boolean; path?: string; error?: string }>;
+		exportPdf(options: {
+			defaultPath: string;
+			html: string;
+		}): Promise<{ saved: boolean; path?: string; error?: string }>;
 		showOpenDialog(
 			filters?: { name: string; extensions: string[] }[],
 			options?: { directory?: boolean },
@@ -2107,6 +2254,9 @@ export interface OmpApi {
 		explore(payload: IpcFsExplorePayload): Promise<IpcFsListResult>;
 		openEdit(payload: IpcFsEditPayload): Promise<IpcFsEditResult>;
 		saveEdit(payload: IpcFsSaveEditPayload): Promise<IpcFsEditResult>;
+		createEntry(payload: { path: string; kind: "file" | "directory"; tabId?: string }): Promise<IpcFsCrudResult>;
+		renameEntry(payload: { fromPath: string; toPath: string; tabId?: string }): Promise<IpcFsCrudResult>;
+		deleteEntry(payload: { path: string; tabId?: string }): Promise<IpcFsCrudResult>;
 		read(path: string, maxBytes?: number, tabId?: string): Promise<IpcFsReadResult>;
 		readPlan(payload: IpcFsReadPlanPayload): Promise<IpcFsReadPlanResult>;
 		readImage(path: string, tabId?: string): Promise<IpcFsReadImageResult>;
@@ -2125,5 +2275,52 @@ export interface OmpApi {
 			text: string | null;
 			error?: string;
 		}>;
+	};
+	git: {
+		status(tabId?: string): Promise<IpcGitStatusDetailed>;
+		stage(paths?: string[], tabId?: string): Promise<IpcGitOpResult>;
+		unstage(paths?: string[], tabId?: string): Promise<IpcGitOpResult>;
+		discard(targetPath: string, untracked?: boolean, tabId?: string): Promise<IpcGitOpResult>;
+		commit(message: string, amend?: boolean, tabId?: string): Promise<IpcGitOpResult>;
+		checkout(branch: string, create?: boolean, tabId?: string): Promise<IpcGitOpResult>;
+		stash(
+			action: "push" | "pop" | "drop",
+			options?: { message?: string; ref?: string },
+			tabId?: string,
+		): Promise<IpcGitOpResult>;
+		sync(action: "fetch" | "pull" | "push", tabId?: string): Promise<IpcGitOpResult>;
+		revertPatch(patch: string, tabId?: string): Promise<IpcGitOpResult>;
+	};
+	templates: {
+		list(tabId?: string): Promise<IpcPromptTemplate[]>;
+		save(
+			payload: IpcPromptTemplateSavePayload,
+			tabId?: string,
+		): Promise<{ ok: boolean; template?: IpcPromptTemplate; error?: string }>;
+		remove(scope: "user" | "project", name: string, tabId?: string): Promise<{ ok: boolean; error?: string }>;
+	};
+	pr: {
+		comments(prNumber: number, tabId?: string): Promise<IpcPrCommentsResult>;
+		review(
+			prNumber: number,
+			action: "approve" | "request-changes" | "comment",
+			body: string,
+			tabId?: string,
+		): Promise<IpcPrActionResult>;
+		merge(prNumber: number, method: "merge" | "squash" | "rebase", tabId?: string): Promise<IpcPrActionResult>;
+	};
+	checkpoints: {
+		capture(
+			sessionKey: string,
+			options: { label: string; entryId?: string; paths?: string[] },
+			tabId?: string,
+		): Promise<IpcCheckpointSummary | null>;
+		bindEntry(sessionKey: string, checkpointId: string, entryId: string, tabId?: string): Promise<boolean>;
+		list(sessionKey: string, tabId?: string): Promise<IpcCheckpointSummary[]>;
+		restore(sessionKey: string, checkpointId: string, tabId?: string): Promise<IpcGitOpResult>;
+	};
+	quickLauncher: {
+		toggle(): Promise<void>;
+		submit(payload: { prompt: string; cwd?: string; autoSend?: boolean }): Promise<void>;
 	};
 }

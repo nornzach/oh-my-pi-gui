@@ -24,6 +24,7 @@ export interface ModelStore {
 	availableThinkingLevels: ThinkingLevel[];
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
+	fastModeSupported: boolean | null;
 	fastModeUltrafast: boolean;
 	fastModeUltrafastSupported: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
@@ -74,6 +75,7 @@ const initialState = {
 	availableThinkingLevels: [] as ThinkingLevel[],
 	fastModeEnabled: false,
 	fastModeActive: false,
+	fastModeSupported: null as boolean | null,
 	fastModeUltrafast: false,
 	fastModeUltrafastSupported: false,
 	slowModeSupported: false,
@@ -130,6 +132,7 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					availableThinkingLevels: state.availableThinkingLevels ?? [],
 					fastModeEnabled: state.fastModeEnabled,
 					fastModeActive: state.fastModeActive,
+					fastModeSupported: typeof state.fastModeSupported === "boolean" ? state.fastModeSupported : null,
 					fastModeUltrafast: state.fastModeUltrafast === true,
 					fastModeUltrafastSupported: typeof state.fastModeUltrafast === "boolean",
 					slowModeSupported: state.slowModeSupported ?? false,

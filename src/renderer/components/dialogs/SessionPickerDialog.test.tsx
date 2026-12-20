@@ -149,4 +149,44 @@ describe("SessionPickerDialog", () => {
 		expect(document.body.textContent).not.toContain("Error: migration ECONNREFUSED on port 5432");
 		expect(document.body.textContent).not.toContain("Database setup");
 	});
+
+	it("copies session ID via the quick row button and references sessions from the row context menu", async () => {
+		const writeText = vi.fn(async () => {});
+		vi.stubGlobal("navigator", { clipboard: { writeText } });
+		const inserted: Array<{ text?: string }> = [];
+		const onInsert = (event: Event) => {
+			inserted.push((event as CustomEvent<{ text?: string }>).detail);
+		};
+		window.addEventListener("omp:insert-mention", onInsert);
+		try {
+			const copyBtn = document.body.querySelector('button[data-copy-session-id="s2"]');
+			expect(copyBtn).not.toBeNull();
+			await act(async () => reactProps(copyBtn).onClick?.({ stopPropagation: () => {} }));
+			expect(writeText).toHaveBeenCalledWith("s2");
+			expect(useUiStore.getState().sessionPickerOpen).toBe(true);
+
+			const option = document.body.querySelectorAll('[role="option"]')[1] ?? null;
+			await act(async () =>
+				reactProps(option).onContextMenu?.({
+					preventDefault: () => {},
+					stopPropagation: () => {},
+					clientX: 40,
+					clientY: 60,
+				}),
+			);
+			const menuButtons = [...document.body.querySelectorAll('[role="menu"] button')];
+			const labels = menuButtons.map(b => (b.textContent ?? "").trim());
+			expect(labels).toContain("Copy session ID");
+			expect(labels).toContain("Reference in composer");
+			expect(labels).toContain("Copy session link");
+
+			const insertItem = menuButtons.find(b => (b.textContent ?? "").includes("Reference in composer"));
+			await act(async () => reactProps(insertItem ?? null).onClick?.({}));
+			expect(inserted).toEqual([{ text: "session://s2", tabId: undefined }]);
+			expect(useUiStore.getState().sessionPickerOpen).toBe(false);
+		} finally {
+			window.removeEventListener("omp:insert-mention", onInsert);
+			vi.unstubAllGlobals();
+		}
+	});
 });

@@ -221,7 +221,6 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
 	theme: Palette,
 	settings: Settings,
 	stats: ChartColumn,
-	wrapped: Sparkles,
 	trace: Activity,
 	feedback: MessageSquareWarning,
 	jobs: ListOrdered,
@@ -233,6 +232,7 @@ const COMMAND_ICONS: Record<string, LucideIcon> = {
 	hub: Bot,
 	prs: GitPullRequest,
 	"scheduled-tasks": CalendarClock,
+	"quick-launcher": Sparkles,
 	extensions: Blocks,
 	// other
 	restart: RefreshCcw,

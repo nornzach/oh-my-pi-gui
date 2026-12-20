@@ -6,23 +6,33 @@
  */
 
 import {
+	Check,
 	CheckCircle2,
 	ChevronDown,
 	ChevronRight,
 	Circle,
 	ExternalLink,
 	GitBranch,
+	GitMerge,
 	GitPullRequestClosed,
 	GitPullRequestDraft,
+	MessageSquare,
 	RefreshCw,
+	Sparkles,
 	XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { IpcPrComment, IpcPrReviewEntry } from "../../../../shared/ipc-types";
 import { DiffView } from "../../../lib/diff";
+import { describeError } from "../../../lib/errors";
+import { formatTimeAgo } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
 import { MarkdownRenderer } from "../../../lib/markdown";
 import { usePrCenterStore } from "../../../stores/pr-center";
-import { Button, Spinner } from "../../common";
+import { useTabsStore } from "../../../stores/tabs";
+import { toast } from "../../../stores/toast";
+import { useUiStore } from "../../../stores/ui";
+import { Badge, Button, ConfirmDialog, Spinner } from "../../common";
 
 const BODY_COLLAPSE_LINES = 12;
 
@@ -78,9 +88,136 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 	const t = useT();
 	const detail = usePrCenterStore(state => state.detail);
 	const detailLoading = usePrCenterStore(state => state.detailLoading);
+	const listState = usePrCenterStore(state => state.listState);
 	const selected = usePrCenterStore(state => state.selected);
 	const error = usePrCenterStore(state => state.error);
+	const activeTabId = useTabsStore(state => state.activeTabId);
 	const [bodyExpanded, setBodyExpanded] = useState(false);
+	const hasPrOps = typeof window.omp?.pr?.comments === "function";
+	const [comments, setComments] = useState<IpcPrComment[]>([]);
+	const [reviews, setReviews] = useState<IpcPrReviewEntry[]>([]);
+	const [prState, setPrState] = useState<string | null>(null);
+	const [commentsLoading, setCommentsLoading] = useState(false);
+	const [reviewBody, setReviewBody] = useState("");
+	const [reviewBusy, setReviewBusy] = useState(false);
+	const reviewBusyRef = useRef(false);
+	const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
+	const [confirmMerge, setConfirmMerge] = useState(false);
+	const commentsReqRef = useRef(0);
+	const selectedPrRef = useRef<number | null>(null);
+	selectedPrRef.current = detail?.number ?? null;
+
+	const loadComments = useCallback(
+		async (prNumber: number) => {
+			if (!hasPrOps) return;
+			const reqId = ++commentsReqRef.current;
+			setCommentsLoading(true);
+			try {
+				const res = await window.omp.pr.comments(prNumber, activeTabId ?? undefined);
+				if (reqId !== commentsReqRef.current || selectedPrRef.current !== prNumber) return;
+				if (res.ok) {
+					setComments(res.comments);
+					setReviews(res.reviews);
+					setPrState(res.state ?? null);
+				}
+			} catch {
+				// Keep existing list on transient gh error.
+			} finally {
+				if (reqId === commentsReqRef.current) setCommentsLoading(false);
+			}
+		},
+		[hasPrOps, activeTabId],
+	);
+
+	useEffect(() => {
+		commentsReqRef.current += 1;
+		setComments([]);
+		setReviews([]);
+		setPrState(null);
+		setCommentsLoading(false);
+		setReviewBody("");
+		setBodyExpanded(false);
+		setConfirmMerge(false);
+		if (detail?.number && hasPrOps) {
+			void loadComments(detail.number);
+		}
+	}, [detail?.number, hasPrOps, loadComments]);
+
+	const handleReviewWithAi = () => {
+		if (!detail) return;
+		const prompt = t("prCenter.reviewWithAiPrompt", {
+			number: String(detail.number),
+			title: detail.title,
+			head: detail.headRefName,
+			base: detail.baseRefName,
+		});
+		const EventCtor = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
+		window.dispatchEvent(
+			new EventCtor("omp:insert-mention", {
+				detail: { rawText: prompt, tabId: activeTabId ?? undefined },
+			}),
+		);
+		useUiStore.getState().returnToConversation();
+	};
+
+	const submitReview = async (action: "approve" | "request-changes" | "comment") => {
+		if (!detail || !hasPrOps || reviewBusyRef.current) return;
+		if ((action === "request-changes" || action === "comment") && !reviewBody.trim()) {
+			toast({ variant: "warning", message: t("prCenter.reviewBodyRequired") });
+			return;
+		}
+		const targetNumber = detail.number;
+		const body = reviewBody;
+		reviewBusyRef.current = true;
+		setReviewBusy(true);
+		try {
+			const res = await window.omp.pr.review(targetNumber, action, body, activeTabId ?? undefined);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("prCenter.reviewFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			if (selectedPrRef.current === targetNumber) setReviewBody("");
+			toast({ variant: "success", message: t("prCenter.reviewSubmitted") });
+			if (selectedPrRef.current === targetNumber) await loadComments(targetNumber);
+			void usePrCenterStore.getState().refresh();
+		} catch (cause) {
+			toast({ variant: "error", title: t("prCenter.reviewFailed"), message: describeError(cause) });
+		} finally {
+			reviewBusyRef.current = false;
+			setReviewBusy(false);
+		}
+	};
+
+	const doMerge = async () => {
+		setConfirmMerge(false);
+		if (!detail || !hasPrOps || reviewBusyRef.current) return;
+		const targetNumber = detail.number;
+		reviewBusyRef.current = true;
+		setReviewBusy(true);
+		try {
+			const res = await window.omp.pr.merge(targetNumber, mergeMethod, activeTabId ?? undefined);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("prCenter.mergeFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			toast({ variant: "success", message: t("prCenter.merged", { number: String(targetNumber) }) });
+			if (selectedPrRef.current === targetNumber) setPrState("MERGED");
+			void usePrCenterStore.getState().refresh();
+		} catch (cause) {
+			toast({ variant: "error", title: t("prCenter.mergeFailed"), message: describeError(cause) });
+		} finally {
+			reviewBusyRef.current = false;
+			setReviewBusy(false);
+		}
+	};
 
 	if (selected === null) {
 		return (
@@ -162,7 +299,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 						</>
 					)}
 				</div>
-				<div className="mt-1 flex items-center gap-2">
+				<div className="mt-1 flex flex-wrap items-center gap-2">
 					<Button variant="secondary" size="sm" onClick={() => void window.omp.system.openExternal(detail.url)}>
 						<ExternalLink size={11} /> {t("prCenter.openInBrowser")}
 					</Button>
@@ -173,6 +310,34 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 					>
 						<GitBranch size={11} /> {t("prCenter.checkout")}
 					</Button>
+					<Button variant="secondary" size="sm" onClick={handleReviewWithAi}>
+						<Sparkles size={11} /> {t("prCenter.reviewWithAi")}
+					</Button>
+					{hasPrOps &&
+						!detail.isDraft &&
+						(listState === "open" ? prState !== "CLOSED" && prState !== "MERGED" : prState === "OPEN") && (
+							<div className="ml-auto flex items-center gap-1">
+								<select
+									aria-label={t("prCenter.mergeMethod")}
+									className="rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1 text-omp-xs text-(--omp-text) outline-none"
+									disabled={reviewBusy}
+									onChange={e => setMergeMethod(e.target.value as "squash" | "merge" | "rebase")}
+									value={mergeMethod}
+								>
+									<option value="squash">{t("prCenter.mergeMethodSquash")}</option>
+									<option value="merge">{t("prCenter.mergeMethodMerge")}</option>
+									<option value="rebase">{t("prCenter.mergeMethodRebase")}</option>
+								</select>
+								<Button
+									disabled={reviewBusy}
+									onClick={() => setConfirmMerge(true)}
+									size="sm"
+									variant="secondary"
+								>
+									<GitMerge size={11} /> {t("prCenter.merge")}
+								</Button>
+							</div>
+						)}
 				</div>
 			</div>
 
@@ -228,6 +393,105 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 					))}
 				</div>
 			</section>
+
+			{/* Discussion & Review */}
+			{hasPrOps && (
+				<section className="flex flex-col gap-2">
+					<div className="flex items-center justify-between">
+						<h3 className="text-omp-sm font-medium text-(--omp-dim)">
+							{t("prCenter.section.discussion", { count: String(reviews.length + comments.length) })}
+						</h3>
+						{commentsLoading && <Spinner size="sm" />}
+					</div>
+					{(reviews.length > 0 || comments.length > 0) && (
+						<div className="flex flex-col gap-2">
+							{reviews.map(review => (
+								<div
+									key={review.id}
+									className="rounded-lg border border-(--omp-border-muted) px-3 py-2 text-omp-sm"
+								>
+									<div className="mb-1 flex flex-wrap items-center gap-2 text-omp-xs text-(--omp-dim)">
+										<span className="font-medium text-(--omp-text)">@{review.author}</span>
+										<Badge
+											variant={
+												review.state === "APPROVED"
+													? "success"
+													: review.state === "CHANGES_REQUESTED"
+														? "error"
+														: "default"
+											}
+										>
+											{review.state.toLowerCase().replace(/_/g, " ")}
+										</Badge>
+										{review.submittedAt && <span>{formatTimeAgo(review.submittedAt)}</span>}
+									</div>
+									{review.body.trim() && <MarkdownRenderer content={review.body} />}
+								</div>
+							))}
+							{comments.map(comment => (
+								<div
+									key={comment.id}
+									className="rounded-lg border border-(--omp-border-muted) px-3 py-2 text-omp-sm"
+								>
+									<div className="mb-1 flex items-center gap-2 text-omp-xs text-(--omp-dim)">
+										<span className="font-medium text-(--omp-text)">@{comment.author}</span>
+										{comment.createdAt && <span>{formatTimeAgo(comment.createdAt)}</span>}
+									</div>
+									<MarkdownRenderer content={comment.body} />
+								</div>
+							))}
+						</div>
+					)}
+					<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) p-3">
+						<textarea
+							aria-label={t("prCenter.reviewPlaceholder")}
+							className="min-h-16 w-full resize-y rounded border border-(--omp-border) bg-transparent p-2 text-omp-sm text-(--omp-text) outline-none focus:border-(--omp-accent)"
+							disabled={reviewBusy}
+							onChange={e => setReviewBody(e.target.value)}
+							placeholder={t("prCenter.reviewPlaceholder")}
+							rows={3}
+							value={reviewBody}
+						/>
+						<div className="flex flex-wrap items-center justify-end gap-1.5">
+							<Button
+								disabled={reviewBusy || !reviewBody.trim()}
+								onClick={() => void submitReview("comment")}
+								size="sm"
+								variant="secondary"
+							>
+								<MessageSquare size={11} /> {t("prCenter.action.comment")}
+							</Button>
+							<Button
+								disabled={reviewBusy || !reviewBody.trim()}
+								onClick={() => void submitReview("request-changes")}
+								size="sm"
+								variant="danger"
+							>
+								<XCircle size={11} /> {t("prCenter.action.requestChanges")}
+							</Button>
+							<Button
+								disabled={reviewBusy}
+								onClick={() => void submitReview("approve")}
+								size="sm"
+								variant="primary"
+							>
+								<Check size={11} /> {t("prCenter.action.approve")}
+							</Button>
+						</div>
+					</div>
+				</section>
+			)}
+			<ConfirmDialog
+				confirmLabel={t("prCenter.merge")}
+				message={t("prCenter.mergeConfirm", {
+					number: String(detail.number),
+					method: mergeMethod,
+				})}
+				onCancel={() => setConfirmMerge(false)}
+				onConfirm={() => void doMerge()}
+				open={confirmMerge}
+				title={t("prCenter.merge")}
+			/>
 		</div>
 	);
 }

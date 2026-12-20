@@ -158,6 +158,7 @@ interface UiStore {
 	contextReportOpen: boolean;
 	activeToolsOpen: boolean;
 	shareSessionOpen: boolean;
+	exportSessionOpen: boolean;
 	jobsOpen: boolean;
 	workspaceDirsOpen: boolean;
 	forceToolOpen: boolean;
@@ -329,6 +330,8 @@ interface UiStore {
 	closeActiveTools: () => void;
 	openShareSession: () => void;
 	closeShareSession: () => void;
+	openExportSession: () => void;
+	closeExportSession: () => void;
 	openJobs: () => void;
 	closeJobs: () => void;
 	openWorkspaceDirs: () => void;
@@ -626,6 +629,9 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	shareSessionOpen: false,
 	openShareSession: () => set({ shareSessionOpen: true }),
 	closeShareSession: () => set({ shareSessionOpen: false }),
+	exportSessionOpen: false,
+	openExportSession: () => set({ exportSessionOpen: true }),
+	closeExportSession: () => set({ exportSessionOpen: false }),
 	jobsOpen: false,
 	openJobs: () => set(workspacePagePatch("jobsOpen")),
 	closeJobs: () => set({ jobsOpen: false }),
@@ -722,6 +728,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 			contextReportOpen: false,
 			activeToolsOpen: false,
 			shareSessionOpen: false,
+			exportSessionOpen: false,
 			jobsOpen: false,
 			workspaceDirsOpen: false,
 			forceToolOpen: false,

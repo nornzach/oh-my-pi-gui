@@ -117,7 +117,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string; sessionPath?: string }
 	| { id?: string; type: "set_entry_label"; entryId: string; label?: string }
-	| { id?: string; type: "handoff"; customInstructions?: string }
+	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 	| { id?: string; type: "get_messages" }
 	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
 	| { id?: string; type: "get_login_providers" }
@@ -129,6 +129,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_settings_schema" }
 	| { id?: string; type: "review_foreign_config"; choices?: Record<string, "copy" | "symlink" | "skip"> }
 	| { id?: string; type: "get_mention_candidates"; token: string }
+	| { id?: string; type: "get_internal_url_candidates"; token: string }
 	| { id?: string; type: "get_atom_refs" }
 	| { id?: string; type: "get_secrets" }
 	| { id?: string; type: "save_secret"; name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }
@@ -186,6 +187,18 @@ export type RpcCommand =
 	| { id?: string; type: "share_session"; snapshotId?: string }
 	| { id?: string; type: "get_jobs" }
 	| { id?: string; type: "inspect_job_output"; jobId: string; streamId?: string }
+	| { id?: string; type: "cancel_job"; jobId: string }
+	| { id?: string; type: "set_cache_warming"; mode: "off" | "streaming" | "idle" }
+	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
+	| { id?: string; type: "predict_word"; text: string; cursor: number }
+	| {
+			id?: string;
+			type: "predict_word_feedback";
+			text: string;
+			cursor: number;
+			suggestion: string;
+			accepted: boolean;
+	  }
 	| { id?: string; type: "set_session_pinned"; sessionId: string; pinned: boolean }
 	| { id?: string; type: "get_chat_config" }
 	| { id?: string; type: "set_chat_config"; config: Partial<RpcChatConfig> }
@@ -780,7 +793,7 @@ export interface RpcDictationStartResult {
 
 /** One sidecar-hosted terminal. */
 /** omp subcommands `terminal_run_cli` launches in a revealed terminal (each brings its own terminal UI). */
-export type RpcTerminalCliSubcommand = "git" | "cleanse" | "wrapped";
+export type RpcTerminalCliSubcommand = "git" | "cleanse";
 
 /** TUI-only screens `tui_open` hosts in a terminal. */
 export type RpcTuiSurface = "advisor_config";
@@ -1790,6 +1803,8 @@ export interface ModelInfo {
 	pricingStatus?: "fixed" | "free" | "included" | "variable" | "unknown";
 	/** Wire API the model speaks (`openai-responses`, `anthropic-messages`, …); present on `get_state`. */
 	api?: string;
+	reasoning?: boolean;
+	thinking?: { efforts?: readonly string[]; requiresEffort?: boolean };
 	serviceTiers?: readonly string[];
 	/** Input modalities; `image` means snapcompact can archive history for this model. */
 	input?: string[];
@@ -1822,6 +1837,14 @@ export interface RpcSessionState {
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
 	fastModeUltrafast?: boolean;
+	/** Turning Fast on for the active model changes its requests. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled?: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive?: boolean;
+	/** Native speech-to-text dictation can start. */
+	dictationAvailable?: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -1830,6 +1853,10 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Effective sampling values and session-scoped overrides (`/sampling`). */
 	sampling?: RpcSamplingState;
+	/** The advisor setting is on for this session. */
+	advisorEnabled?: boolean;
+	/** Configured advisors and their live runtime statuses. */
+	advisors?: Array<{ name: string; status: string; model?: { id: string; provider: string } }>;
 	tokensPerSecond: number | null;
 	autoCompactionEnabled: boolean;
 	autoRetryEnabled: boolean;
@@ -3067,6 +3094,17 @@ export type AgentSessionEvent =
 			toolName: string;
 			args: Record<string, unknown>;
 			partialResult: unknown;
+	  }
+	| {
+			type: "tool_stream_update";
+			toolCallId: string;
+			toolName: string;
+			update?: unknown;
+	  }
+	| {
+			type: "rpc_frame_error";
+			error: string;
+			droppedType?: string;
 	  }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean }
 	| { type: "manual_compaction_start"; mode?: string }

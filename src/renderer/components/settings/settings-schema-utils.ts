@@ -8,41 +8,53 @@ import { GUI_DISPLAY_LEGACY_PATHS } from "../../lib/display-preferences";
 import type { SettingEntry } from "../../../shared/rpc-types";
 import { settingSearchText } from "./schema-localization";
 
+const IS_MACOS = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
 /**
  * Client-evaluable visibility gates, mirroring the TUI's CONDITIONS table
  * (settings-defs.ts). Each key is a `condition` name carried on the schema
- * entry; the predicate reads the current settings values. Gates that depend
- * on terminal capabilities (hasImageProtocol) are intentionally absent:
- * unresolvable conditions keep the entry visible.
+ * entry; the predicate reads the current settings values (and optional scope).
  */
-const CONDITION_EVALUATORS: Record<string, (values: Record<string, unknown>) => boolean> = {
-	composerPredictionsEnabled: values => values["composer.predictions"] === true,
-	advisorEnabled: values => values["advisor.enabled"] === true,
-	hindsightActive: values => values["memory.backend"] === "hindsight",
-	mnemopiActive: values => values["memory.backend"] === "mnemopi",
-	autolearnActive: values => values["autolearn.enabled"] === true,
-	autoThinkingActive: values => values.defaultThinkingLevel === "auto",
-	usageAwareFallbackEnabled: values => values["retry.usageAwareFallback"] === true,
-	planModeEnabled: values => values["plan.enabled"] === true,
-	vimModeEnabled: values => values["tui.vimMode"] === true,
-	planAutosaveEnabled: values => values["plan.enabled"] === true && values["plan.autosave"] === true,
-	unexpectedStopDetection: values => values["features.unexpectedStopDetection"] === true,
-	usageLinesShown: values => values["display.usage.enabled"] !== false,
-	requestUsageShown: values =>
-		values["display.usage.enabled"] !== false &&
-		Array.isArray(values["display.usage.items"]) &&
-		values["display.usage.items"].some(item => typeof item === "string" && item.startsWith("request.")),
-};
+const CONDITION_EVALUATORS: Record<string, (values: Record<string, unknown>, scope?: "global" | "project") => boolean> =
+	{
+		composerPredictionsEnabled: values => values["composer.predictions"] === true,
+		advisorEnabled: values => values["advisor.enabled"] === true,
+		hindsightActive: values => values["memory.backend"] === "hindsight",
+		mnemopiActive: values => values["memory.backend"] === "mnemopi",
+		autolearnActive: values => values["autolearn.enabled"] === true,
+		autoThinkingActive: values => values.defaultThinkingLevel === "auto",
+		usageAwareFallbackEnabled: values => values["retry.usageAwareFallback"] === true,
+		planModeEnabled: values => values["plan.enabled"] === true,
+		vimModeEnabled: values => values["tui.vimMode"] === true,
+		planAutosaveEnabled: values => values["plan.enabled"] === true && values["plan.autosave"] === true,
+		unexpectedStopDetection: values => values["features.unexpectedStopDetection"] === true,
+		usageLinesShown: values => values["display.usage.enabled"] !== false,
+		requestUsageShown: values =>
+			values["display.usage.enabled"] !== false &&
+			Array.isArray(values["display.usage.items"]) &&
+			values["display.usage.items"].some(item => typeof item === "string" && item.startsWith("request.")),
+		macOS: () => IS_MACOS,
+		nativeRendering: () => false,
+		hasImageProtocol: () => false,
+		contextFilesExtraNotProject: (_values, scope) => scope !== "project",
+		lspLocalBinariesNotProject: (_values, scope) => scope !== "project",
+		lspProjectConfigNotProject: (_values, scope) => scope !== "project",
+		lspWorkspaceDiagnosticsNotProject: (_values, scope) => scope !== "project",
+		perCallModelAllowNotProject: (_values, scope) => scope !== "project",
+		restrictedFoldersNotProject: (_values, scope) => scope !== "project",
+		unpausedProvidersNotProject: (_values, scope) => scope !== "project",
+		spotlightEnabled: values => values["spotlight.experiment.enabled"] === true,
+	};
 
 /**
  * Condition-gated visibility (TUI #defToItem parity): an entry is hidden only
  * when its condition names a known, client-evaluable gate that currently
  * resolves false. Unknown gates fail open (visible).
  */
-function isSettingVisible(entry: SettingEntry, values: Record<string, unknown>): boolean {
+function isSettingVisible(entry: SettingEntry, values: Record<string, unknown>, scope?: "global" | "project"): boolean {
 	if (entry.condition === undefined) return true;
 	const evaluate = CONDITION_EVALUATORS[entry.condition];
-	return evaluate === undefined ? true : evaluate(values);
+	return evaluate === undefined ? true : evaluate(values, scope);
 }
 
 /** Terminal display settings and equivalents owned by GUI preferences. */
@@ -63,7 +75,6 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	"tui.spinnerInterval",
 	"colorBlindMode",
 	"spelling.typoDetection",
-	"spelling.autocomplete",
 	"spelling.autocorrect",
 	// Vim mode's indicator is rendered only by the TUI status line. Keeping the
 	// schema row out of the GUI prevents a control that can never affect this
@@ -117,14 +128,22 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	"input.confirmClear",
 	"input.confirmInterrupt",
 	"tools.approvalKeys",
+	// TUI-only stalled request status line delay and terminal large-paste auto-file
+	// threshold (neither is consumed by the Electron GUI renderer).
+	"display.requestStatusDelaySeconds",
+	"paste.autoFileThreshold",
 ]);
 
 export function isSettingSupportedInGui(entry: { path?: string; tuiOnly?: boolean }): boolean {
 	return entry.tuiOnly !== true && !TERMINAL_DISPLAY_SETTINGS.has(entry.path ?? "");
 }
 
-export function isSettingVisibleInGui(entry: SettingEntry, values: Record<string, unknown>): boolean {
-	return isSettingSupportedInGui(entry) && isSettingVisible(entry, values);
+export function isSettingVisibleInGui(
+	entry: SettingEntry,
+	values: Record<string, unknown>,
+	scope?: "global" | "project",
+): boolean {
+	return isSettingSupportedInGui(entry) && isSettingVisible(entry, values, scope);
 }
 
 /**

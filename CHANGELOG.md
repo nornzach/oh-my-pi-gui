@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-21
+
+### Added
+
+- **Session References & Deep-Link Sharing ([#123](https://github.com/nornzach/oh-my-pi-gui/issues/123))**:
+  - Added `session://<id>` and `omp://session/<id>` reference helpers across the Sidebar, Session Picker, Session Info dialog, and Markdown renderer: copy session ID / deep link / file path, insert or drag-and-drop session references straight into the composer, and click inline `session://` chips to jump directly to the referenced session.
+- **OMP Core v19.8.6+ Sync & Upstream Parity**:
+  - Bundled OMP Core `19.8.6+` (`3ece9f70d4a1baf41d859c4fb57c6786c6c6993a`), bringing `task.capEffortAtParent`, `task.promptCacheFanout`, `providers.deltaTunnel`, `subq` / `subq-systemone` provider contract support, Spotlight condition gating (`spotlightEnabled`), 4-locale settings schema translations (`zh`, `ru`, `th`, `ko`), and 5-locale UI localization (`en`, `zh`, `ru`, `th`, `ko`).
+  - Added **Local Handoff** (`handoff.local`) in `HandoffDialog`, **Cache Warming** mode selector (`off` / `streaming` / `idle`) in `SessionInfoDialog`, active **Stop job** controls in `JobsDialog` (including running descendant subagent jobs), subagent thinking-level selectors and quick commands in `AgentPage`, extended-context status indicators, and unified internal URL completion (`local://`, `session://`, `skill://`, `rule://`, `memory://`).
+- **Syntax-Highlighted File Editor & Workspace File CRUD**:
+  - Upgraded `WorkspaceFileEditor` with CodeMirror language highlighting (JS/TS, Python, Rust, HTML, CSS, JSON, Markdown, SQL, YAML), in-editor Find/Replace (`⌘F` / `Ctrl+F`), line-wrap toggle, and external-change conflict resolution (**Reload** / **Overwrite**).
+  - Added workspace file and folder creation, rename, and trash deletion in `FilesPanel` with unsaved-draft protection across relative and absolute tab paths.
+- **Native Git Operations & Per-Edit Revert**:
+  - Added branch switcher, new-branch creation, stage/unstage/discard per file, commit & amend composer, AI `/commit` shortcut, pull/push sync (with proxy env), and stash push/pop in `RepositoryChanges`.
+  - Added one-click **Revert edit** (`git apply -R`) on `EditRenderer` cards for reversible diffs.
+- **Automatic Per-Turn Workspace Checkpoints**:
+  - Added scoped Git-tree and explicit-file workspace checkpoints captured before each turn, bound to the turn's committed `entryId`, and restorable directly from `BranchPickerDialog` (standalone or alongside rewinding a branch).
+- **Floating Quick Launcher (`⇧⌘Space` / `Ctrl+Shift+Space`)**:
+  - Added an always-on-top global Quick Launcher scratchpad (via global shortcut, tray menu, and Command Palette) to fire prompts into the active conversation from any desktop app without switching contexts first.
+- **PR Center Reviews, Discussions & Merge**:
+  - Added PR discussion threads (reviews + comments), **Approve** / **Request changes** / **Comment** review submission, **Squash / Merge / Rebase** controls, and **Review with AI** handoff in `PrDetailPane`.
+- **Multi-Format Session Export (HTML / Markdown / JSON / PDF)**:
+  - Added `ExportSessionDialog` supporting HTML, Markdown, JSON, and print-ready PDF export with optional Thinking and Tool Output filters.
+- **Prompt Templates Studio & Productivity Upgrades**:
+  - Added visual Prompt Template CRUD (user & project scopes, preserving custom YAML frontmatter), template preview, and interactive `{{var}}` / `$1` / `$@` variable fill forms in `InventoryPanel`.
+  - Added terminal search (`⌘F` / `Ctrl+F`), **Quote to Chat**, clear buffer, and font zoom controls in `TerminalPanel`.
+  - Added inline Todo add/delete, progress bar, and cross-phase drag-and-drop in `TodoDockCard`; transcript entry bookmarks (`entry-labels`) synced via `set_entry_label`; sidebar custom session tags & quick filter; configurable session/daily spend and low-quota alerts; and a unified Notification Center in `NotificationBell`.
+
+### Fixed
+
+- **Core RPC Collaboration & Plan Mode Hardening**:
+  - Enforced `session.setCollabReplica` for RPC collaboration guests, guarded `/plan` slash commands and `set_plan_mode` / `plan_approval` / model presets / OAuth account pinning for guests, synchronized guest `cycle_model` `thinkingLevel` from host replies, and reconciled `RpcPlanApprovalController` across `new_session`, `switch_session`, `navigate_tree`, `switch_leaf`, and `handoff` without mutating collab replica journals.
+- **Desktop Security, Filesystem & State Hardening**:
+  - Hardened workspace checkpoints to isolate monorepo subdirectories, preserve pre-existing large untracked files (>2 MiB) on restore, and handle tracked-but-ignored files and glob-character paths (e.g. `[id]`).
+  - Blocked symlink traversal escapes across `workspace-file-editor`, `workspace-fs-crud`, `prompt-templates`, and `gitDiscard` (including `.GIT/config` and symlinks pointing into `.git`).
+  - Fixed global shortcut conflict canonicalization between `window.toggle` and Quick Launcher, cold-start Quick Launcher tab reconciliation and listener leaks, PDF export partition reuse and CSP `<head>` injection, and sequence-safe entry-label rollbacks.
+
 ## [1.6.3] - 2026-12-18
 
 ### Added

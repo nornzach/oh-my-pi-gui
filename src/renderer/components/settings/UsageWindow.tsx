@@ -14,6 +14,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import {
 	ArrowDownToLine,
 	ArrowUpFromLine,
+	BellRing,
 	Coins,
 	Database,
 	History,
@@ -42,6 +43,7 @@ import {
 	QUOTA_RESET_GRACE_MS,
 	remainingQuotaColor,
 } from "../../lib/quota-rows";
+import { useCostAlertsStore } from "../../stores/cost-alerts";
 import { useMessagesStore } from "../../stores/messages";
 import { useModelStore } from "../../stores/model";
 import { publishQuotaReports } from "../../stores/quotas";
@@ -50,6 +52,7 @@ import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runti
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Button, ConfirmDialog, Modal, ProgressBar, Spinner } from "../common";
+import { SwitchTrack } from "../common/SwitchTrack";
 
 /**
  * Whether the row needs a value beside its title: known counts, or the
@@ -669,6 +672,8 @@ export function UsageWindow() {
 							</div>
 						</>
 					)}
+
+					<CostAlertsSection />
 				</div>
 			</Modal>
 			<ConfirmDialog
@@ -686,5 +691,180 @@ export function UsageWindow() {
 				}}
 			/>
 		</>
+	);
+}
+
+function parseOptionalPositiveNumber(raw: string): number | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	const parsed = Number(trimmed);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function CostAlertsSection() {
+	const t = useT();
+	const enabled = useCostAlertsStore(s => s.enabled);
+	const sessionUsdLimit = useCostAlertsStore(s => s.sessionUsdLimit);
+	const dailyUsdLimit = useCostAlertsStore(s => s.dailyUsdLimit);
+	const lowQuotaPercent = useCostAlertsStore(s => s.lowQuotaPercent);
+	const dailySpendUsd = useCostAlertsStore(s => s.dailySpendUsd);
+	const setConfig = useCostAlertsStore(s => s.setConfig);
+
+	const [sessionDraft, setSessionDraft] = useState(sessionUsdLimit === null ? "" : String(sessionUsdLimit));
+	const [dailyDraft, setDailyDraft] = useState(dailyUsdLimit === null ? "" : String(dailyUsdLimit));
+	const [quotaDraft, setQuotaDraft] = useState(lowQuotaPercent === null ? "" : String(lowQuotaPercent));
+	const dirtyRef = useRef({ session: false, daily: false, quota: false });
+	const draftsRef = useRef({ session: sessionDraft, daily: dailyDraft, quota: quotaDraft });
+	draftsRef.current = { session: sessionDraft, daily: dailyDraft, quota: quotaDraft };
+
+	useEffect(() => {
+		const refresh = () => useCostAlertsStore.getState().refreshDailySpend();
+		refresh();
+		window.addEventListener("focus", refresh);
+		return () => {
+			window.removeEventListener("focus", refresh);
+			const dirty = dirtyRef.current;
+			if (!dirty.session && !dirty.daily && !dirty.quota) return;
+			const patch: Partial<{
+				sessionUsdLimit: number | null;
+				dailyUsdLimit: number | null;
+				lowQuotaPercent: number | null;
+			}> = {};
+			if (dirty.session) patch.sessionUsdLimit = parseOptionalPositiveNumber(draftsRef.current.session);
+			if (dirty.daily) patch.dailyUsdLimit = parseOptionalPositiveNumber(draftsRef.current.daily);
+			if (dirty.quota) {
+				const parsed = parseOptionalPositiveNumber(draftsRef.current.quota);
+				patch.lowQuotaPercent = parsed === null ? null : Math.min(100, Math.max(1, parsed));
+			}
+			useCostAlertsStore.getState().setConfig(patch);
+		};
+	}, []);
+	useEffect(() => {
+		dirtyRef.current.session = false;
+		setSessionDraft(sessionUsdLimit === null ? "" : String(sessionUsdLimit));
+	}, [sessionUsdLimit]);
+	useEffect(() => {
+		dirtyRef.current.daily = false;
+		setDailyDraft(dailyUsdLimit === null ? "" : String(dailyUsdLimit));
+	}, [dailyUsdLimit]);
+	useEffect(() => {
+		dirtyRef.current.quota = false;
+		setQuotaDraft(lowQuotaPercent === null ? "" : String(lowQuotaPercent));
+	}, [lowQuotaPercent]);
+
+	const commitSession = () => {
+		dirtyRef.current.session = false;
+		const next = parseOptionalPositiveNumber(sessionDraft);
+		setConfig({ sessionUsdLimit: next });
+		setSessionDraft(next === null ? "" : String(next));
+	};
+	const commitDaily = () => {
+		dirtyRef.current.daily = false;
+		const next = parseOptionalPositiveNumber(dailyDraft);
+		setConfig({ dailyUsdLimit: next });
+		setDailyDraft(next === null ? "" : String(next));
+	};
+	const commitQuota = () => {
+		dirtyRef.current.quota = false;
+		const parsed = parseOptionalPositiveNumber(quotaDraft);
+		const next = parsed === null ? null : Math.min(100, Math.max(1, parsed));
+		setConfig({ lowQuotaPercent: next });
+		setQuotaDraft(next === null ? "" : String(next));
+	};
+
+	return (
+		<div className="rounded-lg border border-[var(--omp-border-muted)] p-3">
+			<div className="mb-2 flex items-center justify-between gap-2">
+				<div className="flex items-center gap-2">
+					<BellRing size={13} className="text-[var(--omp-dim)]" />
+					<span className="text-omp-sm font-semibold text-[var(--omp-text)]">{t("usage.alerts.title")}</span>
+				</div>
+				<button
+					aria-checked={enabled}
+					className="omp-pressable flex items-center gap-2 text-omp-xs text-[var(--omp-muted)]"
+					onClick={() => setConfig({ enabled: !enabled })}
+					role="switch"
+					type="button"
+				>
+					<span>{t(enabled ? "usage.alerts.enabled" : "usage.alerts.disabled")}</span>
+					<SwitchTrack on={enabled} className="scale-90" />
+				</button>
+			</div>
+			<p className="mb-2.5 text-omp-xs text-[var(--omp-dim)]">
+				{t("usage.alerts.todaySpend", { spent: formatCost(dailySpendUsd) })}
+			</p>
+			<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+				<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+					<span>{t("usage.alerts.sessionLimit")}</span>
+					<input
+						className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)] disabled:opacity-50"
+						disabled={!enabled}
+						min="0"
+						onBlur={commitSession}
+						onChange={e => {
+							dirtyRef.current.session = true;
+							setSessionDraft(e.target.value);
+						}}
+						onKeyDown={e => {
+							if (e.key === "Enter") {
+								e.preventDefault();
+								commitSession();
+							}
+						}}
+						placeholder="5.00"
+						step="0.5"
+						type="number"
+						value={sessionDraft}
+					/>
+				</label>
+				<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+					<span>{t("usage.alerts.dailyLimit")}</span>
+					<input
+						className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)] disabled:opacity-50"
+						disabled={!enabled}
+						min="0"
+						onBlur={commitDaily}
+						onChange={e => {
+							dirtyRef.current.daily = true;
+							setDailyDraft(e.target.value);
+						}}
+						onKeyDown={e => {
+							if (e.key === "Enter") {
+								e.preventDefault();
+								commitDaily();
+							}
+						}}
+						placeholder="20.00"
+						step="1"
+						type="number"
+						value={dailyDraft}
+					/>
+				</label>
+				<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+					<span>{t("usage.alerts.lowQuotaPercent")}</span>
+					<input
+						className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)] disabled:opacity-50"
+						disabled={!enabled}
+						max="100"
+						min="1"
+						onBlur={commitQuota}
+						onChange={e => {
+							dirtyRef.current.quota = true;
+							setQuotaDraft(e.target.value);
+						}}
+						onKeyDown={e => {
+							if (e.key === "Enter") {
+								e.preventDefault();
+								commitQuota();
+							}
+						}}
+						placeholder="15"
+						step="5"
+						type="number"
+						value={quotaDraft}
+					/>
+				</label>
+			</div>
+		</div>
 	);
 }

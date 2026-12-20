@@ -2,6 +2,7 @@ import {
 	Archive,
 	ArchiveRestore,
 	ArrowDownAZ,
+	AtSign,
 	BarChart3,
 	Bot,
 	Brain,
@@ -14,6 +15,7 @@ import {
 	Coins,
 	Columns2,
 	Command,
+	Copy,
 	ExternalLink,
 	Folder,
 	FolderMinus,
@@ -22,6 +24,7 @@ import {
 	GitPullRequest,
 	GripVertical,
 	Keyboard,
+	Link2,
 	ListChecks,
 	LoaderCircle,
 	type LucideIcon,
@@ -43,6 +46,7 @@ import {
 	SquareCheck,
 	SquarePen,
 	SquareTerminal,
+	Tag,
 	TextSearch,
 	Trash2,
 	Wrench,
@@ -67,11 +71,17 @@ import { useAwaitingConfirmation } from "../../hooks/use-awaiting-confirmation";
 import { useSessionList } from "../../hooks/use-session-list";
 import { dropSessionNow, openNewSessionFromSidebar, openSessionFromSidebar } from "../../hooks/use-session-switch";
 import { useViewportWidth } from "../../hooks/use-viewport-width";
-import { basename, cx, formatTimeAgo } from "../../lib/format";
+import { avatarHue, basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { compileKeymap, KEYMAP_ACTIONS, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
+import {
+	copySessionId,
+	copySessionLink,
+	insertSessionReference,
+	startSessionReferenceDrag,
+} from "../../lib/session-reference";
 import { shortModelId } from "../../lib/session-search";
 import { sessionDisplayTitle, subagentHandlePrefix } from "../../lib/session-title";
 import {
@@ -92,7 +102,7 @@ import { useSchedulerStore } from "../../stores/scheduler";
 import { useSessionStore } from "../../stores/session";
 import { DEFAULT_FOLDER, folderMembership, tabFolderKey, useSessionFolders } from "../../stores/session-folders";
 import { sessionRuntime } from "../../stores/session-runtime-context";
-import { useSidebarPrefs } from "../../stores/sidebar-prefs";
+import { normalizeSessionTag, SESSION_TAG_PRESETS, useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { usePendingSkillReviews } from "../../stores/skill-review";
 import { type SplitAxis, useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
@@ -382,6 +392,11 @@ export function Sidebar() {
 	const moreMenuRef = useRef<HTMLDivElement>(null);
 	const [groupMenu, setGroupMenu] = useState<{ anchor: ContextMenuAnchor; group: WorkspaceGroup } | null>(null);
 	const [sessionMenu, setSessionMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
+	const [tagMenu, setTagMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
+	const [tagDraft, setTagDraft] = useState("");
+	const tagMenuRef = useRef<HTMLDivElement>(null);
+	const [quickFilter, setQuickFilter] = useState("");
+	const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
 	// Workspace display alias rename (group header inline input).
 	const [projectSettings, setProjectSettings] = useState<WorkspaceGroup | null>(null);
 	const tabs = useTabsStore(s => s.tabs);
@@ -432,10 +447,42 @@ export function Sidebar() {
 	const archivedPaths = useSidebarPrefs(s => s.archivedSessions);
 	const archived = useMemo(() => new Set(archivedPaths), [archivedPaths]);
 	const groupAliases = useSidebarPrefs(s => s.groupAliases);
+	const sessionTags = useSidebarPrefs(s => s.sessionTags);
 	const workspaceLastUsed = useSidebarPrefs(s => s.workspaceLastUsed);
 	const workspaceSort = useSidebarPrefs(s => s.workspaceSort);
 	const setWorkspaceSort = useSidebarPrefs(s => s.setWorkspaceSort);
 	const touchWorkspace = useSidebarPrefs(s => s.touchWorkspace);
+	const allAssignedTags = useMemo(() => {
+		const set = new Set<string>();
+		for (const tags of Object.values(sessionTags)) {
+			for (const tag of tags) set.add(tag);
+		}
+		return [...set].sort((a, b) => a.localeCompare(b));
+	}, [sessionTags]);
+	useEffect(() => {
+		if (!tagMenu) return;
+		const onDown = (event: PointerEvent) => {
+			if (!tagMenuRef.current?.contains(event.target as globalThis.Node | null)) setTagMenu(null);
+		};
+		const onKey = (event: KeyboardEvent) => {
+			if (isImeKeyEvent(event)) return;
+			if (event.key === "Escape") {
+				event.preventDefault();
+				setTagMenu(null);
+			}
+		};
+		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKey, true);
+		return () => {
+			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKey, true);
+		};
+	}, [tagMenu]);
+	useEffect(() => {
+		if (activeTagFilter && !allAssignedTags.includes(activeTagFilter)) {
+			setActiveTagFilter(null);
+		}
+	}, [activeTagFilter, allAssignedTags]);
 	const renameRef = useRef<HTMLInputElement>(null);
 	const {
 		sessions: sessionFiles,
@@ -451,7 +498,7 @@ export function Sidebar() {
 		const open = new Set(openSessionKeys.split("\n"));
 		return listedSessions(sessionFiles, session => open.has(session.path) || open.has(session.id));
 	}, [openSessionKeys, sessionFiles]);
-	const sessions = useMemo(() => {
+	const folderSessions = useMemo(() => {
 		if (folders.length === 0) return allSessions;
 		const membership = folderMembership(folders);
 		return allSessions.filter(session =>
@@ -460,6 +507,19 @@ export function Sidebar() {
 				: membership.get(session.path)?.includes(activeFolder),
 		);
 	}, [activeFolder, allSessions, folders]);
+	const isFilteringSessions = quickFilter.trim().length > 0 || activeTagFilter !== null;
+	const sessions = useMemo(() => {
+		const q = quickFilter.trim().toLowerCase();
+		if (!q && !activeTagFilter) return folderSessions;
+		return folderSessions.filter(session => {
+			const tags = sessionTags[session.path] ?? [];
+			if (activeTagFilter && !tags.includes(activeTagFilter)) return false;
+			if (!q) return true;
+			const haystack =
+				`${session.title ?? ""} ${session.firstMessage ?? ""} ${session.cwd ?? ""} ${session.id ?? ""} ${tags.join(" ")}`.toLowerCase();
+			return haystack.includes(q);
+		});
+	}, [folderSessions, quickFilter, activeTagFilter, sessionTags]);
 	useEffect(() => {
 		setSelection(null);
 		selectionAnchor.current = null;
@@ -558,7 +618,7 @@ export function Sidebar() {
 			list.push(session);
 			byCwd.set(groupCwd, list);
 		}
-		for (const project of activeFolder === DEFAULT_FOLDER ? registeredWorkspaces : []) {
+		for (const project of activeFolder === DEFAULT_FOLDER && !isFilteringSessions ? registeredWorkspaces : []) {
 			if (project !== defaultWorkspace && !byCwd.has(project)) byCwd.set(project, []);
 		}
 		const result: WorkspaceGroup[] = [...byCwd.entries()].map(([groupCwd, groupSessions]) => ({
@@ -590,6 +650,7 @@ export function Sidebar() {
 		defaultWorkspace,
 		familyRoot,
 		groupAliases,
+		isFilteringSessions,
 		pinnedGroups,
 		projectSessions,
 		pinnedSessions,
@@ -598,6 +659,7 @@ export function Sidebar() {
 		workspaceSort,
 	]);
 	function isCollapsedGroup(groupCwd: string): boolean {
+		if (isFilteringSessions) return false;
 		if (groupCwd in collapsed) return collapsed[groupCwd] === true;
 		if (activeFolder !== DEFAULT_FOLDER) return false;
 		// Default: current workspace expanded, others collapsed (Codex-style).
@@ -1121,12 +1183,15 @@ export function Sidebar() {
 			<div
 				key={session.path}
 				role="button"
-				draggable={folders.length > 0 && !renaming}
-				onDragStart={event =>
-					startFolderDrag(event.dataTransfer, {
-						paths: selected ? selectedSessions.map(entry => entry.path) : [session.path],
-					})
-				}
+				draggable={!renaming}
+				onDragStart={event => {
+					if (folders.length > 0) {
+						startFolderDrag(event.dataTransfer, {
+							paths: selected ? selectedSessions.map(entry => entry.path) : [session.path],
+						});
+					}
+					if (session.id) startSessionReferenceDrag(event.dataTransfer, session.id);
+				}}
 				data-pair-key={pair?.key}
 				data-pair-hover={(pair && !inPairFrame && hoveredPair === pair.key) || undefined}
 				onMouseEnter={pair && !inPairFrame ? () => setHoveredPair(pair.key) : undefined}
@@ -1290,6 +1355,26 @@ export function Sidebar() {
 							{t(`sessionFork.trigger.${session.forkTrigger}`)}
 						</span>
 					)}
+				{!renaming && (sessionTags[session.path]?.length ?? 0) > 0 && (
+					<span className="ml-1 flex shrink-0 items-center gap-0.5">
+						{(sessionTags[session.path] ?? []).slice(0, 2).map(tag => (
+							<button
+								key={tag}
+								type="button"
+								tabIndex={-1}
+								onClick={event => {
+									event.stopPropagation();
+									setActiveTagFilter(current => (current === tag ? null : tag));
+								}}
+								title={t("sidebar.tags.filterBy", { tag })}
+								className="max-w-[54px] truncate rounded-full px-1.5 py-0.25 text-omp-xxs leading-tight font-medium text-white"
+								style={{ backgroundColor: `hsl(${avatarHue(tag)} 50% 42%)` }}
+							>
+								{tag}
+							</button>
+						))}
+					</span>
+				)}
 				{!renaming && sidebarSessionModel && session.model && (
 					<span
 						className="omp-session-model-badge ml-1.5 max-w-[84px] shrink-0"
@@ -1794,6 +1879,61 @@ export function Sidebar() {
 					>
 						<ListChecks aria-hidden="true" size={13} />
 					</button>
+				</div>
+
+				<div className="shrink-0 space-y-1 px-2.5 pb-1.5">
+					<div className="flex items-center gap-1.5 rounded-md border border-[var(--omp-border-muted)] px-2 py-0.5 focus-within:border-[var(--omp-accent)]">
+						<Search aria-hidden="true" size={11} className="shrink-0 text-[var(--omp-dim)]" />
+						<input
+							aria-label={t("sidebar.filterPlaceholder")}
+							className="min-w-0 flex-1 bg-transparent text-omp-xs text-[var(--omp-text)] outline-none placeholder:text-[var(--omp-dim)]"
+							onChange={e => setQuickFilter(e.target.value)}
+							placeholder={t("sidebar.filterPlaceholder")}
+							type="text"
+							value={quickFilter}
+						/>
+						{(quickFilter || activeTagFilter) && (
+							<button
+								aria-label={t("sidebar.filterClear")}
+								className="shrink-0 text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
+								onClick={() => {
+									setQuickFilter("");
+									setActiveTagFilter(null);
+								}}
+								type="button"
+							>
+								<X size={11} />
+							</button>
+						)}
+					</div>
+					{allAssignedTags.length > 0 && (
+						<div className="flex flex-wrap items-center gap-1">
+							{allAssignedTags.map(tag => {
+								const activeTag = activeTagFilter === tag;
+								return (
+									<button
+										key={tag}
+										type="button"
+										onClick={() => setActiveTagFilter(current => (current === tag ? null : tag))}
+										className={cx(
+											"inline-flex items-center gap-1 rounded-full border px-1.5 py-0.25 text-omp-xxs font-medium transition-colors",
+											activeTag
+												? "border-transparent text-white"
+												: "border-[var(--omp-border-muted)] text-[var(--omp-muted)] hover:border-[var(--omp-border)] hover:text-[var(--omp-text)]",
+										)}
+										style={activeTag ? { backgroundColor: `hsl(${avatarHue(tag)} 50% 42%)` } : undefined}
+									>
+										<span
+											aria-hidden="true"
+											className="size-1.5 rounded-full"
+											style={{ backgroundColor: activeTag ? "white" : `hsl(${avatarHue(tag)} 55% 48%)` }}
+										/>
+										<span>{tag}</span>
+									</button>
+								);
+							})}
+						</div>
+					)}
 				</div>
 
 				<div className="omp-sidebar-list relative min-h-0 flex-1 overflow-y-auto px-2 pb-3 [overflow-anchor:none]">
@@ -2302,6 +2442,50 @@ export function Sidebar() {
 										void openSessionInNewWindow(sessionMenu.session);
 									},
 								},
+								...(sessionMenu.session.id
+									? [
+											{
+												id: "session-copy-id",
+												label: t("sessionRef.copyId"),
+												icon: Copy,
+												onSelect: () => {
+													const id = sessionMenu.session.id;
+													setSessionMenu(null);
+													void copySessionId(id);
+												},
+											},
+											{
+												id: "session-insert-ref",
+												label: t("sessionRef.insertInComposer"),
+												icon: AtSign,
+												onSelect: () => {
+													const id = sessionMenu.session.id;
+													setSessionMenu(null);
+													insertSessionReference(id);
+												},
+											},
+											{
+												id: "session-copy-link",
+												label: t("sessionRef.copyLink"),
+												icon: Link2,
+												onSelect: () => {
+													const id = sessionMenu.session.id;
+													setSessionMenu(null);
+													void copySessionLink(id);
+												},
+											},
+										]
+									: []),
+								{
+									id: "session-tags",
+									label: t("sidebar.tags.edit"),
+									icon: Tag,
+									onSelect: () => {
+										setTagDraft("");
+										setTagMenu({ anchor: sessionMenu.anchor, session: sessionMenu.session });
+										setSessionMenu(null);
+									},
+								},
 								{
 									id: "session-add-folder",
 									label: t("folders.add"),
@@ -2403,6 +2587,110 @@ export function Sidebar() {
 					);
 				})()}
 
+			{tagMenu &&
+				createPortal(
+					<div
+						ref={tagMenuRef}
+						role="dialog"
+						aria-label={t("sidebar.tags.edit")}
+						className="fixed z-[90] w-56 rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] p-2.5 shadow-[var(--omp-shadow-lg)]"
+						style={{
+							left: Math.max(
+								8,
+								Math.min(tagMenu.anchor.x, (typeof window !== "undefined" ? window.innerWidth : 1024) - 236),
+							),
+							top: Math.max(
+								8,
+								Math.min(tagMenu.anchor.y, (typeof window !== "undefined" ? window.innerHeight : 768) - 240),
+							),
+						}}
+					>
+						<div className="mb-1.5 flex items-center justify-between text-omp-xs font-semibold text-[var(--omp-text)]">
+							<span>{t("sidebar.tags.edit")}</span>
+							<button
+								aria-label={t("common.close")}
+								className="rounded p-0.5 text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
+								onClick={() => setTagMenu(null)}
+								type="button"
+							>
+								<X size={12} />
+							</button>
+						</div>
+						<div className="mb-2 flex flex-wrap gap-1">
+							{[
+								...new Set([
+									...SESSION_TAG_PRESETS,
+									...allAssignedTags,
+									...(sessionTags[tagMenu.session.path] ?? []),
+								]),
+							].map(tag => {
+								const assigned = (sessionTags[tagMenu.session.path] ?? []).includes(tag);
+								return (
+									<button
+										key={tag}
+										type="button"
+										onClick={() =>
+											void useSidebarPrefs.getState().toggleSessionTag(tagMenu.session.path, tag)
+										}
+										className={cx(
+											"inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-omp-xs transition-colors",
+											assigned
+												? "border-transparent text-white"
+												: "border-[var(--omp-border-muted)] text-[var(--omp-muted)] hover:border-[var(--omp-border)] hover:text-[var(--omp-text)]",
+										)}
+										style={assigned ? { backgroundColor: `hsl(${avatarHue(tag)} 50% 42%)` } : undefined}
+									>
+										<span>{tag}</span>
+									</button>
+								);
+							})}
+						</div>
+						<div className="flex items-center gap-1">
+							<input
+								aria-label={t("sidebar.tags.addPlaceholder")}
+								className="min-w-0 flex-1 rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 text-omp-xs text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+								onChange={e => setTagDraft(e.target.value)}
+								onKeyDown={e => {
+									if (isImeKeyEvent(e)) return;
+									if (e.key === "Enter") {
+										e.preventDefault();
+										const normalized = normalizeSessionTag(tagDraft);
+										if (!normalized) return;
+										const existing = useSidebarPrefs.getState().sessionTags[tagMenu.session.path] ?? [];
+										if (!existing.includes(normalized)) {
+											void useSidebarPrefs
+												.getState()
+												.setSessionTags(tagMenu.session.path, [...existing, normalized]);
+										}
+										setTagDraft("");
+									}
+								}}
+								placeholder={t("sidebar.tags.addPlaceholder")}
+								type="text"
+								value={tagDraft}
+							/>
+							<Button
+								disabled={!normalizeSessionTag(tagDraft)}
+								onClick={() => {
+									const normalized = normalizeSessionTag(tagDraft);
+									if (!normalized) return;
+									const existing = useSidebarPrefs.getState().sessionTags[tagMenu.session.path] ?? [];
+									if (!existing.includes(normalized)) {
+										void useSidebarPrefs
+											.getState()
+											.setSessionTags(tagMenu.session.path, [...existing, normalized]);
+									}
+									setTagDraft("");
+								}}
+								size="sm"
+								variant="secondary"
+							>
+								{t("sidebar.tags.add")}
+							</Button>
+						</div>
+					</div>,
+					document.body,
+				)}
 			{addToFolders && <AddToSessionFolders {...addToFolders} onClose={() => setAddToFolders(null)} />}
 			<ConfirmDialog
 				open={pendingDelete?.kind === "group" || pendingDelete?.kind === "selection"}

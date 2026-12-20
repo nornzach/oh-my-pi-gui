@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import type { UsageReport } from "../../shared/rpc-types";
 import { focusedTabRpc, type TabRpc } from "../lib/tab-rpc";
+import { evaluateQuotaAlerts } from "./cost-alerts";
 
 interface QuotaStore {
 	/** Null until the first reading; empty when no provider reports quotas. */
@@ -20,6 +21,7 @@ export const useQuotaStore = create<QuotaStore>()(() => ({ reports: null, fetche
 
 export function publishQuotaReports(reports: UsageReport[]): void {
 	useQuotaStore.setState({ reports, fetchedAt: Date.now() });
+	evaluateQuotaAlerts(reports);
 }
 
 let inFlight: Promise<void> | null = null;

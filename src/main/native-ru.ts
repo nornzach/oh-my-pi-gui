@@ -109,6 +109,7 @@ export const RU_MAIN_TEXT: Record<MainTextKey, string> = {
 };
 export const RU_TRAY_TEXT: Record<TrayLabelKey, string> = {
 	showHide: "Показать / Скрыть",
+	quickAsk: "Быстрый вопрос…",
 	quit: "Выйти",
 	newSession: "Новая сессия",
 	openProject: "Открыть проект…",

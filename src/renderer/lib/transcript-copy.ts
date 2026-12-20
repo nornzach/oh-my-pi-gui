@@ -125,6 +125,13 @@ function formatMessage(message: AgentMessage, lines: string[]): void {
 	if (text) lines.push(`## Message (${message.customType ?? message.command ?? message.role})`, "", text, "");
 }
 
+/** Format a single message as markdown without the document-level `# Session Transcript` header. */
+export function formatMessageMarkdown(message: AgentMessage): string {
+	const lines: string[] = [];
+	formatMessage(message, lines);
+	return lines.join("\n").trim();
+}
+
 /**
  * Render the full display transcript as readable markdown: role headers per
  * message, thinking folded into blockquotes, tool calls as one-line summaries
@@ -195,11 +202,7 @@ export async function copyTodosToClipboard(): Promise<void> {
 	toast({ variant: "success", message: translate("todoCmd.copied", { count }) });
 }
 
-/**
- * /todo export: the GUI preload exposes no fs-write IPC (system/fs only has
- * list/read), so the save-dialog + write flow degrades to clipboard + toast
- * until a write bridge exists.
- */
+/** /todo export: save current phases to a user-selected JSON file, falling back to clipboard when unavailable. */
 export async function exportTodos(): Promise<void> {
 	const phases = currentTodoPhases();
 	const count = taskCount(phases);
@@ -207,7 +210,20 @@ export async function exportTodos(): Promise<void> {
 		toast({ variant: "info", message: translate("todoCmd.empty") });
 		return;
 	}
-	if (!(await copyText(JSON.stringify(phases, null, 2)))) throw new Error(translate("todoCmd.copyFailed"));
+	const payload = `${JSON.stringify(phases, null, 2)}\n`;
+	if (typeof window !== "undefined" && typeof window.omp?.system?.saveTextFile === "function") {
+		const saved = await window.omp.system.saveTextFile({
+			defaultPath: "todos.json",
+			filters: [{ name: "JSON", extensions: ["json"] }],
+			content: payload,
+		});
+		if (saved.error) throw new Error(saved.error);
+		if (saved.saved) {
+			toast({ variant: "success", title: translate("export.sessionExported"), message: saved.path ?? "" });
+		}
+		return;
+	}
+	if (!(await copyText(payload))) throw new Error(translate("todoCmd.copyFailed"));
 	toast({ variant: "success", message: translate("todoCmd.exportCopied", { count }) });
 }
 

@@ -323,10 +323,34 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"모델이 텍스트로 출력한 도구 호출을 복구합니다(DeepSeek, Kimi K2, Ollama Qwen, 도구 미지원 모델, 인라인 편집 복구). 주의: 파일·웹페이지·이미지에서 인용한 마크업이 실행될 수 있으므로 끄면 실패로 보고됩니다.",
 	},
-	"providers.stencilDeltaTunnel": {
-		label: "Stencil 델타 터널",
+	"providers.deltaTunnel": {
+		label: "델타 터널",
 		description:
-			"세션당 하나의 WebSocket으로 omp pass 요청을 보내 이전 요청 이후 변경분만 업로드합니다. 서버가 거부하면 HTTP로 자동 폴백합니다.",
+			"세션당 하나의 WebSocket으로 omp pass 및 auth-gateway 요청을 보내 이전 요청 이후 변경분만 업로드합니다. 서버가 거부하면 HTTP로 자동 폴백합니다.",
+	},
+	"task.capEffortAtParent": {
+		label: "서브에이전트 사고 깊이를 상위 세션으로 제한",
+		description:
+			"서브에이전트가 생성한 상위 세션보다 더 깊게 사고하지 않도록 제한합니다(effort 힌트, 이후 변경 및 재개 포함). 끄면 각 서브에이전트가 자체 설정 깊이로 실행됩니다. 사용자의 ^model:level 태그는 제한되지 않습니다.",
+	},
+	"task.promptCacheFanout": {
+		label: "서브에이전트 프롬프트 캐시 헤더 공유",
+		description:
+			"OpenAI GPT-5.6+에서 함께 시작된 서브에이전트 중 첫 번째가 공유 시스템 프롬프트를 캐시에 기록하고, 나머지는 첫 출력을 기다린 뒤 캐시에서 읽습니다.",
+	},
+	"live.provider": {
+		label: "라이브 음성 공급자",
+		description: "실시간 음성 통화를 실행할 서비스입니다. live.endpoint가 설정되면 해당 값이 우선합니다.",
+	},
+	"live.idleStopMinutes": {
+		label: "라이브 유휴 자동 종료(분)",
+		description:
+			"음성이나 에이전트 작업 없이 지정한 분이 지나면 /live 통화를 자동 종료합니다. 0으로 설정하면 유지됩니다.",
+	},
+	"mcp.namespaceThreshold": {
+		label: "MCP 네임스페이스 임계값",
+		description:
+			"도구 수가 이 임계값을 초과하는 MCP 서버를 하나의 네임스페이스(eval 전역 객체 및 mcp-<server> 명령)로 묶어 공통 접두사별로 정리합니다. 0은 비활성화합니다.",
 	},
 	"chat.history": {
 		label: "채팅 기록",

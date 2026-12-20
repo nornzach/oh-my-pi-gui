@@ -5,21 +5,27 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * rpc.branch(entryId). Follows the ModelPicker overlay pattern.
  */
 
-import { GitBranch, RotateCw, Search } from "lucide-react";
+import { GitBranch, History, RotateCw, Search, Undo2 } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { IpcCheckpointSummary } from "../../../shared/ipc-types";
 import { describeError } from "../../lib/errors";
-import { cx } from "../../lib/format";
+import { cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { branchSessionFromEntry } from "../../lib/messages";
 import { useSessionStore } from "../../stores/session";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { Button, kbdClass, Modal, Spinner } from "../common";
+import { Button, ConfirmDialog, kbdClass, Modal, Spinner } from "../common";
 
 interface BranchEntry {
 	entryId: string;
 	text: string;
+}
+
+interface ScopedCheckpoint extends IpcCheckpointSummary {
+	sessionKey: string;
 }
 
 export function BranchPickerDialog() {
@@ -28,9 +34,15 @@ export function BranchPickerDialog() {
 	const open = useUiStore(state => state.branchPickerOpen);
 	const close = useUiStore(state => state.closeBranchPicker);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const sessionId = useSessionStore(state => state.sessionId);
+	const tabId = useRuntimeTabId();
 
 	const [query, setQuery] = useState("");
 	const [entries, setEntries] = useState<BranchEntry[]>([]);
+	const [checkpoints, setCheckpoints] = useState<ScopedCheckpoint[]>([]);
+	const [restoreWithBranch, setRestoreWithBranch] = useState(false);
+	const [restoringId, setRestoringId] = useState<string | null>(null);
+	const [pendingRestore, setPendingRestore] = useState<ScopedCheckpoint | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [branching, setBranching] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -47,6 +59,8 @@ export function BranchPickerDialog() {
 	useEffect(() => {
 		if (!open) return;
 		setQuery("");
+		setRestoreWithBranch(false);
+		setPendingRestore(null);
 		setLoading(true);
 		setError(null);
 		setBranching(null);
@@ -75,10 +89,36 @@ export function BranchPickerDialog() {
 			.finally(() => {
 				if (!cancelled) setLoading(false);
 			});
+		const keys = Array.from(new Set([sessionId, tabId].filter((k): k is string => Boolean(k))));
+		if (keys.length > 0 && typeof window.omp?.checkpoints?.list === "function") {
+			void Promise.all(
+				keys.map(async key => {
+					const list = await window.omp.checkpoints.list(key, tabId ?? undefined).catch(() => []);
+					return Array.isArray(list) ? list.map(cp => ({ ...cp, sessionKey: key })) : [];
+				}),
+			)
+				.then(groups => {
+					if (cancelled) return;
+					const seen = new Set<string>();
+					const merged: ScopedCheckpoint[] = [];
+					for (const group of groups) {
+						for (const cp of group) {
+							if (seen.has(cp.id)) continue;
+							seen.add(cp.id);
+							merged.push(cp);
+						}
+					}
+					merged.sort((a, b) => b.createdAt - a.createdAt);
+					setCheckpoints(merged);
+				})
+				.catch(() => {});
+		} else {
+			setCheckpoints([]);
+		}
 		return () => {
 			cancelled = true;
 		};
-	}, [attempt, open, sidecarReady, t, tabRpc.getBranchMessages]);
+	}, [attempt, open, sessionId, sidecarReady, t, tabId, tabRpc.getBranchMessages]);
 
 	// Newest first — the RPC returns entries in session order.
 	const filtered = useMemo(() => {
@@ -96,6 +136,35 @@ export function BranchPickerDialog() {
 		listRef.current?.querySelector(`[data-option-index="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
 	}, [activeIndex]);
 
+	const checkpointByEntry = useMemo(() => {
+		const map = new Map<string, ScopedCheckpoint>();
+		for (const cp of checkpoints) {
+			if (cp.entryId) map.set(cp.entryId, cp);
+		}
+		return map;
+	}, [checkpoints]);
+
+	const restoreCheckpoint = async (cp: ScopedCheckpoint) => {
+		if (!cp.sessionKey || !window.omp?.checkpoints?.restore) return;
+		setRestoringId(cp.id);
+		try {
+			const res = await window.omp.checkpoints.restore(cp.sessionKey, cp.id, tabId ?? undefined);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("branchPicker.restoreFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			toast({ variant: "success", message: t("branchPicker.restored", { label: cp.label }) });
+		} catch (cause) {
+			toast({ variant: "error", title: t("branchPicker.restoreFailed"), message: describeError(cause) });
+		} finally {
+			setRestoringId(null);
+		}
+	};
+
 	const select = async (entry: BranchEntry) => {
 		if (!sidecarReady || branching !== null) return;
 		setBranching(entry.entryId);
@@ -104,6 +173,10 @@ export function BranchPickerDialog() {
 			if (result === "cancelled") {
 				toast({ variant: "info", message: t("branchPicker.cancelled") });
 				return;
+			}
+			const matchingCp = restoreWithBranch ? checkpointByEntry.get(entry.entryId) : undefined;
+			if (matchingCp) {
+				await restoreCheckpoint(matchingCp);
 			}
 			close();
 		} catch (cause) {
@@ -237,13 +310,75 @@ export function BranchPickerDialog() {
 										size={13}
 									/>
 									<span className="min-w-0 flex-1 truncate text-omp-xs text-(--omp-text)">{entry.text}</span>
+									{checkpointByEntry.has(entry.entryId) && (
+										<span
+											className="shrink-0 rounded border border-(--omp-border-muted) px-1 py-0.5 text-omp-xxs text-(--omp-dim)"
+											title={t("branchPicker.checkpointAvailable")}
+										>
+											{t("branchPicker.checkpointBadge")}
+										</span>
+									)}
 									{branching === entry.entryId && <Spinner size="sm" />}
 								</button>
 							);
 						})
 					)}
 				</div>
+				{checkpoints.length > 0 && (
+					<div className="border-t border-(--omp-border-muted) px-3 py-2">
+						<div className="mb-1.5 flex items-center justify-between gap-2">
+							<span className="flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-muted)">
+								<History size={12} />
+								{t("branchPicker.checkpointsTitle", { count: checkpoints.length })}
+							</span>
+							{checkpointByEntry.size > 0 && (
+								<label className="flex cursor-pointer items-center gap-1.5 text-omp-xs text-(--omp-dim)">
+									<input
+										checked={restoreWithBranch}
+										onChange={e => setRestoreWithBranch(e.target.checked)}
+										type="checkbox"
+									/>
+									<span>{t("branchPicker.restoreWithBranch")}</span>
+								</label>
+							)}
+						</div>
+						<div className="flex max-h-28 flex-col gap-1 overflow-y-auto">
+							{checkpoints.map(cp => (
+								<div
+									key={cp.id}
+									className="flex items-center gap-2 rounded px-1.5 py-1 text-omp-xs hover:bg-(--omp-bg-tertiary)"
+								>
+									<span className="min-w-0 flex-1 truncate text-(--omp-text)">{cp.label}</span>
+									<span className="shrink-0 text-omp-xxs text-(--omp-dim)">
+										{formatTimeAgo(new Date(cp.createdAt).toISOString())}
+									</span>
+									<button
+										className="inline-flex shrink-0 items-center gap-1 rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs text-(--omp-link) hover:bg-(--omp-selected-bg) disabled:opacity-50"
+										disabled={restoringId !== null}
+										onClick={() => setPendingRestore(cp)}
+										type="button"
+									>
+										<Undo2 size={10} />
+										{t("branchPicker.restoreFiles")}
+									</button>
+								</div>
+							))}
+						</div>
+					</div>
+				)}
 			</div>
+			<ConfirmDialog
+				confirmLabel={t("branchPicker.restoreFiles")}
+				message={t("branchPicker.restoreConfirm", { label: pendingRestore?.label ?? "" })}
+				onCancel={() => setPendingRestore(null)}
+				onConfirm={() => {
+					const target = pendingRestore;
+					setPendingRestore(null);
+					if (target) void restoreCheckpoint(target);
+				}}
+				open={pendingRestore !== null}
+				title={t("branchPicker.restoreFiles")}
+			/>
 		</Modal>
 	);
 }

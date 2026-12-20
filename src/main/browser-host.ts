@@ -965,6 +965,7 @@ class TabBrowser {
 /** Every tab's built-in browser. */
 export class BrowserHost {
 	#tabs = new Map<string, TabBrowser>();
+	#clients = new Map<string, NonNullable<SidecarManager["rpcClient"]>>();
 	/** Chords the app keymap dispatches (the renderer reports them; prefs can remap). */
 	#appChords: ReadonlySet<string> = new Set();
 	/** Bumped whenever a tab's sidecar comes up or goes down, so a stale link attempt drops its result. */
@@ -985,18 +986,25 @@ export class BrowserHost {
 			return;
 		}
 		if (this.#linkGeneration.get(tab.tabId) !== generation || tab.win.isDestroyed()) return;
+		this.#clients.set(tab.tabId, client);
 		this.#ensure(tab.tabId, tab.win).link(info.extensionUrl);
 	}
 
 	/** The tab's sidecar stopped (restart, crash, exit). Its pages stay open for the next one. */
 	unlink(tabId: string): void {
 		this.#bump(tabId);
+		this.#clients.delete(tabId);
 		this.#tabs.get(tabId)?.unlink();
 	}
 
-	/** The tab is gone: close its pages. */
+	/** The tab is gone: close its pages and stop the sidecar's browser relay if still alive. */
 	release(tabId: string): void {
 		this.#linkGeneration.delete(tabId);
+		const client = this.#clients.get(tabId);
+		this.#clients.delete(tabId);
+		if (client) {
+			void client.command({ type: "browser_host_stop" }).catch(() => {});
+		}
 		this.#tabs.get(tabId)?.dispose();
 		this.#tabs.delete(tabId);
 	}
@@ -1068,6 +1076,8 @@ export class BrowserHost {
 
 	disposeAll(): void {
 		for (const tabId of [...this.#tabs.keys()]) this.release(tabId);
+		this.#clients.clear();
+		this.#linkGeneration.clear();
 	}
 
 	#ensure(tabId: string, win: BrowserWindow): TabBrowser {

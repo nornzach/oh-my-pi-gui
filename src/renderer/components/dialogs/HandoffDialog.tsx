@@ -18,6 +18,7 @@ export function HandoffDialog() {
 	const messageCount = useSessionStore(state => state.messageCount);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 	const [instructions, setInstructions] = useState("");
+	const [localMode, setLocalMode] = useState(false);
 	const [running, setRunning] = useState(false);
 	const [stageStartedAt, setStageStartedAt] = useState(0);
 	const [stopping, setStopping] = useState(false);
@@ -32,6 +33,7 @@ export function HandoffDialog() {
 	useEffect(() => {
 		if (!open || activeRpc.current) return;
 		setError(null);
+		setLocalMode(false);
 		requestAnimationFrame(() => textRef.current?.focus());
 	}, [open]);
 
@@ -79,13 +81,22 @@ export function HandoffDialog() {
 		setStageStartedAt(Date.now());
 		try {
 			const trimmed = instructions.trim();
-			const response = await rpc.handoff(trimmed.length > 0 ? trimmed : undefined);
+			const promptArg = !localMode && trimmed.length > 0 ? trimmed : undefined;
+			const response = localMode ? await rpc.handoff(undefined, true) : await rpc.handoff(promptArg);
 			if (!response.success) throw new Error(response.error);
-			// Core returns {} and updates the current session. Never fork or replace
+			const savedPath = localMode
+				? (response.data as { savedPath?: string } | null | undefined)?.savedPath
+				: undefined;
+			// Core returns {} (or { savedPath } for local handoff). Never fork or replace
 			// live transcript state here; manual_compaction_end refreshes it safely.
 			setInstructions("");
+			setLocalMode(false);
 			close();
-			toast({ variant: "success", title: t("handoff.successTitle"), message: t("handoff.success") });
+			toast({
+				variant: "success",
+				title: t("handoff.successTitle"),
+				message: savedPath ? savedPath : t("handoff.success"),
+			});
 		} catch (cause) {
 			if (stopRequested.current && /cancel|abort/i.test(describeError(cause))) {
 				toast({ variant: "info", message: t("handoff.cancelled") });
@@ -109,7 +120,7 @@ export function HandoffDialog() {
 				</div>
 				<TextArea
 					autoGrow
-					disabled={running}
+					disabled={running || localMode}
 					hint={t("handoff.instructionsHint")}
 					label={t("handoff.instructionsLabel")}
 					maxLength={2000}
@@ -119,6 +130,16 @@ export function HandoffDialog() {
 					rows={3}
 					value={instructions}
 				/>
+				<label className="flex cursor-pointer items-center gap-2 text-omp-sm text-(--omp-text-secondary)">
+					<input
+						type="checkbox"
+						checked={localMode}
+						disabled={running}
+						onChange={event => setLocalMode(event.target.checked)}
+						className="h-3.5 w-3.5 accent-(--omp-accent)"
+					/>
+					<span>{t("handoff.localLabel")}</span>
+				</label>
 				{blockedReason !== null && (
 					<div className="rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_35%,transparent)] bg-transparent px-3 py-2 text-omp-sm text-(--omp-warning)">
 						{blockedReason}

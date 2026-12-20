@@ -10,8 +10,16 @@ import type { IpcResolvedPath } from "../shared/ipc-types";
 /** Resolve `rel` against `root`, refusing escapes outside the workspace. */
 export function resolveWithin(root: string, rel: string, paths: path.PlatformPath = path): string | null {
 	const resolved = paths.resolve(root, rel);
-	const rootWithSep = root.endsWith(paths.sep) ? root : root + paths.sep;
-	if (resolved !== root && !resolved.startsWith(rootWithSep)) return null;
+	const normalizedRoot = paths.resolve(root);
+	const rootWithSep = normalizedRoot.endsWith(paths.sep) ? normalizedRoot : normalizedRoot + paths.sep;
+	if (paths.sep === "\\") {
+		const lowerResolved = resolved.toLowerCase();
+		const lowerRoot = normalizedRoot.toLowerCase();
+		const lowerRootWithSep = rootWithSep.toLowerCase();
+		if (lowerResolved !== lowerRoot && !lowerResolved.startsWith(lowerRootWithSep)) return null;
+		return resolved;
+	}
+	if (resolved !== normalizedRoot && !resolved.startsWith(rootWithSep)) return null;
 	return resolved;
 }
 

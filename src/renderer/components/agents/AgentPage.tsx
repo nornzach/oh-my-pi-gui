@@ -23,6 +23,7 @@ import { useNowTick } from "../../lib/now-tick";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { markFailuresSeen, useAgentPagesStore } from "../../stores/agent-pages";
 import type { MessagesStore } from "../../stores/messages";
+import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useSubagentsStore } from "../../stores/subagents";
@@ -316,7 +317,9 @@ function AgentBar({
 	const [message, setMessage] = useState("");
 	const [working, setWorking] = useState(false);
 	const [selection, setSelection] = useState<{ model: string; effort?: string }>();
+	const [selectedKind, setSelectedKind] = useState<string>("");
 	const [modelKinds, setModelKinds] = useState<RpcAgentDefinitionsResult["agents"]>([]);
+	const availableModels = useModelStore(state => state.availableModels);
 	const [changingModel, setChangingModel] = useState(false);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const activity = subagentActivity(agent);
@@ -358,6 +361,7 @@ function AgentBar({
 		try {
 			const response = await rpc.command({ type: "set_subagent_selection", subagentId: agent.id, field, value });
 			if (!response.success) throw new Error(response.error);
+			if (field === "model") setSelectedKind(value);
 			setSelection(response.data as { model: string; effort?: string });
 			await refresh();
 		} catch (cause) {
@@ -598,45 +602,71 @@ function AgentBar({
 					</button>
 				</div>
 			</div>
-			{canChangeSelection && changingModel && (
-				<div className="flex flex-wrap gap-2 border-t border-(--omp-border-muted) px-4 py-2 text-omp-xs">
-					<select
-						aria-label={t("agents.page.modelKind")}
-						className="min-w-0 max-w-full rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
-						disabled={working || !modelKinds.length}
-						onChange={event => void changeSelection("model", event.target.value)}
-						value=""
-					>
-						<option value="" disabled>
-							{t("agents.page.modelKind")}
-						</option>
-						{modelKinds.map(kind => (
-							<option key={kind.name} value={kind.name}>
-								{kind.name} · {kind.effectiveResolved}
-							</option>
-						))}
-					</select>
-					<select
-						aria-label={t("input.thinking.failed")}
-						className="rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
-						disabled={working}
-						onChange={event => void changeSelection("effort", event.target.value)}
-						value={selection?.effort ?? ""}
-					>
-						<option value="" disabled>
-							{t("input.thinking.failed")}
-						</option>
-						{[
-							...THINKING_LEVEL_VALUES.filter(level => level !== "inherit" && level !== "persistent"),
-							"auto",
-						].map(level => (
-							<option key={level} value={level}>
-								{t(`input.thinking.name.${level}`)}
-							</option>
-						))}
-					</select>
-				</div>
-			)}
+			{canChangeSelection &&
+				changingModel &&
+				(() => {
+					const resolvedModelId = selection?.model ?? progress?.resolvedModel ?? "";
+					const activeKind =
+						selectedKind ||
+						modelKinds.find(k => k.name === agent.agent)?.name ||
+						modelKinds.find(k => k.effectiveResolved === resolvedModelId)?.name ||
+						"";
+					const matchedModel = availableModels.find(
+						candidate =>
+							`${candidate.provider}/${candidate.id}` === resolvedModelId || candidate.id === resolvedModelId,
+					);
+					const supportedEfforts =
+						matchedModel?.reasoning === false
+							? ["off"]
+							: Array.from(
+									new Set([
+										...(matchedModel?.thinking?.requiresEffort ? [] : ["off"]),
+										...(matchedModel?.thinking?.efforts && matchedModel.thinking.efforts.length > 0
+											? matchedModel.thinking.efforts
+											: THINKING_LEVEL_VALUES
+										).filter(level => level !== "inherit" && level !== "persistent"),
+										"auto",
+									]),
+								);
+					const activeEffort =
+						selection?.effort && supportedEfforts.includes(selection.effort) ? selection.effort : "";
+					return (
+						<div className="flex flex-wrap gap-2 border-t border-(--omp-border-muted) px-4 py-2 text-omp-xs">
+							<select
+								aria-label={t("agents.page.modelKind")}
+								className="min-w-0 max-w-full rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
+								disabled={working || !modelKinds.length}
+								onChange={event => void changeSelection("model", event.target.value)}
+								value={activeKind}
+							>
+								<option value="" disabled>
+									{t("agents.page.modelKind")}
+								</option>
+								{modelKinds.map(kind => (
+									<option key={kind.name} value={kind.name}>
+										{kind.name} · {kind.effectiveResolved}
+									</option>
+								))}
+							</select>
+							<select
+								aria-label={t("agents.page.thinkingLevel")}
+								className="rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1"
+								disabled={working}
+								onChange={event => void changeSelection("effort", event.target.value)}
+								value={activeEffort}
+							>
+								<option value="" disabled>
+									{t("agents.page.thinkingLevel")}
+								</option>
+								{supportedEfforts.map(level => (
+									<option key={level} value={level}>
+										{t(`input.thinking.name.${level}`)}
+									</option>
+								))}
+							</select>
+						</div>
+					);
+				})()}
 			{menu && (
 				<ContextMenu items={menuItems} onClose={() => setMenu(null)} placement="above" x={menu.x} y={menu.y} />
 			)}

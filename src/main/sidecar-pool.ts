@@ -62,6 +62,7 @@ import {
 	type SidecarStatusPayload,
 	type SubagentFrame,
 } from "../shared/rpc-types";
+import { clearWorkspaceCheckpoints } from "./checkpoints";
 import type { WindowTabFact } from "./quit-guard";
 import type { SidecarManager } from "./sidecar";
 import { nextSnowflake } from "./snowflake";
@@ -677,8 +678,9 @@ export class SidecarPool {
 			if (owner === entry) this.#requestOwners.delete(id);
 		}
 		entry.sidecar.removeAllListeners();
-		entry.sidecar.dispose();
+		clearWorkspaceCheckpoints(entry.tabId);
 		this.sidecarLifecycle?.released(entry.tabId);
+		entry.sidecar.dispose();
 		const visible = this.#visibleByWindow.get(entry.winId);
 		visible?.delete(entry.tabId);
 		// A closed tab dissolves its pair; the partner stays as a single tab.
@@ -1131,8 +1133,8 @@ export class SidecarPool {
 		this.#discardSpare();
 		for (const entry of this.#entries) {
 			entry.sidecar.removeAllListeners();
-			entry.sidecar.dispose();
 			this.sidecarLifecycle?.released(entry.tabId);
+			entry.sidecar.dispose();
 		}
 		this.#entries.clear();
 		this.#byTabId.clear();

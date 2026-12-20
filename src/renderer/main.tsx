@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { RootErrorBoundary } from "./components/common/RootErrorBoundary";
+import { QuickLauncherView } from "./components/layout/QuickLauncherView";
 import { I18nProvider } from "./lib/i18n";
 import { startKeyboardLayoutSync } from "./lib/keyboard-layout";
 import { installGlobalRuntimeErrorHandlers, reportRuntimeError } from "./lib/runtime-errors";
@@ -10,8 +11,11 @@ import "./styles/theme-dark.css";
 import "./styles/theme-light.css";
 import "./styles/components.css";
 
+const isQuickLauncher =
+	typeof window !== "undefined" && new URLSearchParams(window.location.search).get("quickLauncher") === "1";
+
 installGlobalRuntimeErrorHandlers();
-startWindowChrome();
+if (!isQuickLauncher) startWindowChrome();
 startKeyboardLayoutSync();
 
 const container = document.getElementById("root");
@@ -33,8 +37,6 @@ createRoot(container, {
 	},
 }).render(
 	<RootErrorBoundary>
-		<I18nProvider>
-			<App />
-		</I18nProvider>
+		<I18nProvider>{isQuickLauncher ? <QuickLauncherView /> : <App />}</I18nProvider>
 	</RootErrorBoundary>,
 );

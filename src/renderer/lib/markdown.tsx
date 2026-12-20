@@ -1,4 +1,16 @@
-import { Bot, Check, GitCommitHorizontal, ImageOff, SquareTerminal } from "lucide-react";
+import {
+	BookOpen,
+	Bot,
+	Brain,
+	Check,
+	GitBranch,
+	GitCommitHorizontal,
+	GitPullRequest,
+	History,
+	ImageOff,
+	ScrollText,
+	SquareTerminal,
+} from "lucide-react";
 import {
 	type ComponentPropsWithoutRef,
 	createContext,
@@ -23,8 +35,10 @@ import { DiffFenceBlock, DirectiveBlock, InlineTagPill } from "../components/cha
 import { MermaidBlock } from "../components/chat/MermaidBlock";
 import { WireRefChip } from "../components/chat/WireRefChip";
 import { ZoomableImage } from "../components/common/ImageViewer";
+import { showLinkMenu } from "../components/common/LinkMenu";
 import { FileLink, PathCode, WebLink } from "../components/common/Links";
 import { useAgentPagesStore } from "../stores/agent-pages";
+import { usePrCenterStore } from "../stores/pr-center";
 import { useRuntimeTabId } from "../stores/session-runtime-context";
 import { useSubagentsStore } from "../stores/subagents";
 import { useUiStore } from "../stores/ui";
@@ -41,6 +55,7 @@ import { remarkAutolinkBoundary } from "./remark-autolink-boundary";
 import { remarkDollarGuard } from "./remark-dollar-guard";
 import { remarkFilePaths } from "./remark-file-paths";
 import { remarkLatexMath } from "./remark-latex-math";
+import { openSessionReference, parseSessionLinkUrl, type SessionLinkTarget } from "./session-reference";
 import { rehypeWireRefs, remarkWireRefs } from "./wire-refs";
 
 interface MarkdownRendererProps {
@@ -180,7 +195,7 @@ const SANITIZE_SCHEMA: SanitizeSchema = {
 		th: ["align"],
 	},
 	protocols: {
-		href: ["http", "https", "mailto", "file", "local", "artifact"],
+		href: ["http", "https", "mailto", "file", "local", "artifact", "session", "omp"],
 		// data: keeps inline base64 images; file: is resolved to a workspace /
 		// absolute read by the MarkdownImage component (protocol stripped).
 		src: ["http", "https", "data", "file"],
@@ -214,7 +229,8 @@ const REHYPE_PLUGINS: Options["rehypePlugins"] = [
 const URL_TRANSFORM: NonNullable<Options["urlTransform"]> = (url, key, node) => {
 	if (key === "src" && node?.tagName === "img" && /^(data|blob|file):/i.test(url)) return url;
 	if (key === "src" && node?.tagName === "video" && /^file:/i.test(url)) return url;
-	if (key === "href" && node?.tagName === "a" && /^(?:file:|(?:local|artifact):\/\/)/i.test(url)) return url;
+	if (key === "href" && node?.tagName === "a" && /^(?:file:|(?:local|artifact|session|omp):\/\/)/i.test(url))
+		return url;
 	return defaultUrlTransform(url);
 };
 
@@ -271,6 +287,36 @@ function MarkdownFileLink({ target, children }: { target: FileTarget; children: 
 	);
 }
 
+function SessionMarkdownLink({
+	href,
+	target,
+	children,
+}: {
+	href: string;
+	target: SessionLinkTarget;
+	children: ReactNode;
+}) {
+	const t = useT();
+	return (
+		<a
+			href={href}
+			data-session-link={target.sessionId}
+			title={`${href}\n${t("sessionRef.openHint")}`}
+			onClick={event => {
+				event.preventDefault();
+				event.stopPropagation();
+				const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
+				if (selection && !selection.isCollapsed && selection.toString().length > 0) return;
+				void openSessionReference(target);
+			}}
+			onContextMenu={event => showLinkMenu(event, { kind: "session", url: href, ...target })}
+			className={LINK_CLASS}
+		>
+			{children}
+		</a>
+	);
+}
+
 function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 	if (!href || href.startsWith("#")) {
 		return (
@@ -278,6 +324,16 @@ function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 				<a href={href} className={LINK_CLASS}>
 					{children}
 				</a>
+			</InsideLink.Provider>
+		);
+	}
+	const sessionTarget = parseSessionLinkUrl(href);
+	if (sessionTarget) {
+		return (
+			<InsideLink.Provider value={true}>
+				<SessionMarkdownLink href={href} target={sessionTarget}>
+					{children}
+				</SessionMarkdownLink>
 			</InsideLink.Provider>
 		);
 	}
@@ -411,18 +467,20 @@ const STRUCTURED_CHIP_CLASS =
 	"inline-flex items-center gap-1 px-1.5 py-[0.08em] rounded-[5px] border border-[color-mix(in_srgb,var(--omp-border)_80%,transparent)] bg-[var(--omp-code-bg)] text-[var(--omp-text-secondary)] font-mono text-[0.85em] align-baseline";
 
 const COMMIT_HASH_RE = /^(?:[0-9a-f]{7,12}|[0-9a-f]{40})$/;
-const AGENT_OR_PROC_URI_RE = /^(agent|proc):\/\/([^\s/]+(?:\/[^\s]+)?)$/i;
+const PROTOCOL_CHIP_URI_RE = /^(agent|proc|git|pr|mr|issue|skill|memory|rule):\/\/([^\s/]+(?:\/[^\s]*)?)$/i;
+
+export type ProtocolChipScheme = "agent" | "proc" | "git" | "pr" | "mr" | "issue" | "skill" | "memory" | "rule";
 
 /** True for standard abbreviated (7-12 char) or full (40 char) lowercase hex git commit SHAs. */
 export function isInlineCommitHash(text: string): boolean {
 	return COMMIT_HASH_RE.test(text) && /[a-f]/.test(text) && /[0-9]/.test(text);
 }
 
-/** Parse `agent://<id>` or `proc://<id>` inline code chips. */
-export function parseProtocolChip(text: string): { scheme: "agent" | "proc"; target: string } | null {
-	const match = AGENT_OR_PROC_URI_RE.exec(text);
+/** Parse internal protocol URI inline code chips (`agent://`, `proc://`, `git://`, `pr://`, `mr://`, `issue://`, `skill://`, `memory://`, `rule://`). */
+export function parseProtocolChip(text: string): { scheme: ProtocolChipScheme; target: string } | null {
+	const match = PROTOCOL_CHIP_URI_RE.exec(text);
 	if (!match) return null;
-	const scheme = match[1]!.toLowerCase() === "agent" ? "agent" : "proc";
+	const scheme = match[1]!.toLowerCase() as ProtocolChipScheme;
 	return { scheme, target: match[2]! };
 }
 
@@ -457,6 +515,91 @@ function AgentProtocolChip({ text, target }: { text: string; target: string }) {
 		<code data-omp-chip="agent" className={STRUCTURED_CHIP_CLASS}>
 			{content}
 		</code>
+	);
+}
+
+function SessionProtocolChip({ text, target }: { text: string; target: SessionLinkTarget }) {
+	const t = useT();
+	return (
+		<button
+			type="button"
+			data-omp-chip="session"
+			data-session-id={target.sessionId}
+			title={`${text}\n${t("sessionRef.openHint")}`}
+			onClick={event => {
+				event.preventDefault();
+				event.stopPropagation();
+				void openSessionReference(target);
+			}}
+			onContextMenu={event => showLinkMenu(event, { kind: "session", url: text, ...target })}
+			className={`${STRUCTURED_CHIP_CLASS} cursor-pointer hover:border-[var(--omp-border-accent)] hover:text-[var(--omp-text)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)`}
+		>
+			<History aria-hidden className="shrink-0 text-[var(--omp-accent)]" size={11} />
+			<span>{text}</span>
+		</button>
+	);
+}
+
+function InternalUriChip({
+	scheme,
+	target,
+	text,
+}: {
+	scheme: Exclude<ProtocolChipScheme, "agent" | "proc">;
+	target: string;
+	text: string;
+}) {
+	const [copied, setCopied] = useState(false);
+	const Icon =
+		scheme === "git"
+			? GitBranch
+			: scheme === "pr" || scheme === "mr" || scheme === "issue"
+				? GitPullRequest
+				: scheme === "skill"
+					? BookOpen
+					: scheme === "memory"
+						? Brain
+						: ScrollText;
+	const handleClick = () => {
+		const ui = useUiStore.getState();
+		if (scheme === "skill") {
+			ui.openSettings("skills");
+			return;
+		}
+		if (scheme === "memory") {
+			ui.openMemory();
+			return;
+		}
+		if (scheme === "pr") {
+			ui.openPrCenter();
+			const prNumber = Number.parseInt(target.replace(/^#/, "").split("/")[0] ?? "", 10);
+			if (Number.isInteger(prNumber) && prNumber > 0) {
+				void usePrCenterStore.getState().select(prNumber);
+			}
+			return;
+		}
+		void copyText(text).then(ok => {
+			if (!ok) return;
+			setCopied(true);
+			window.setTimeout(() => setCopied(false), 1500);
+		});
+	};
+	return (
+		<button
+			type="button"
+			data-omp-chip={scheme}
+			title={text}
+			onClick={handleClick}
+			onContextMenu={event => showLinkMenu(event, { kind: "url", url: text })}
+			className={`${STRUCTURED_CHIP_CLASS} cursor-pointer hover:border-[var(--omp-border-accent)] hover:text-[var(--omp-text)] focus-visible:outline-2 focus-visible:outline-(--omp-accent)`}
+		>
+			{copied ? (
+				<Check aria-hidden className="shrink-0 text-[var(--omp-success)]" size={11} />
+			) : (
+				<Icon aria-hidden className="shrink-0 text-[var(--omp-accent)]" size={11} />
+			)}
+			<span>{text}</span>
+		</button>
 	);
 }
 
@@ -502,17 +645,24 @@ function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 			</WebLink>
 		);
 	}
+	const sessionTarget = !insideLink ? parseSessionLinkUrl(text) : null;
+	if (sessionTarget) {
+		return <SessionProtocolChip text={text} target={sessionTarget} />;
+	}
 	const protocolChip = !insideLink ? parseProtocolChip(text) : null;
 	if (protocolChip) {
 		if (protocolChip.scheme === "agent") {
 			return <AgentProtocolChip text={text} target={protocolChip.target} />;
 		}
-		return (
-			<code {...props} data-omp-chip="proc" className={STRUCTURED_CHIP_CLASS}>
-				<SquareTerminal aria-hidden className="shrink-0 text-[var(--omp-dim)]" size={11} />
-				<span>{text}</span>
-			</code>
-		);
+		if (protocolChip.scheme === "proc") {
+			return (
+				<code {...props} data-omp-chip="proc" className={STRUCTURED_CHIP_CLASS}>
+					<SquareTerminal aria-hidden className="shrink-0 text-[var(--omp-dim)]" size={11} />
+					<span>{text}</span>
+				</code>
+			);
+		}
+		return <InternalUriChip scheme={protocolChip.scheme} target={protocolChip.target} text={text} />;
 	}
 	if (!insideLink && isInlineCommitHash(text)) {
 		return <CommitHashChip hash={text} />;

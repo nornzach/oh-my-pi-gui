@@ -5,7 +5,7 @@
  * fields and terminals) offers Copy, which the window otherwise lacks. One
  * host renders whichever menu is open.
  */
-import { Copy, ExternalLink, Eye, FolderOpen, Link, PanelRight } from "lucide-react";
+import { AtSign, Copy, ExternalLink, Eye, FolderOpen, History, Link, PanelRight } from "lucide-react";
 import { useEffect } from "react";
 import { create } from "zustand";
 import type { IpcResolvedPath } from "../../../shared/ipc-types";
@@ -16,12 +16,14 @@ import { useT } from "../../lib/i18n";
 import type { FileTarget } from "../../lib/link-targets";
 import { browserPanelAvailable, openLink } from "../../lib/open-link";
 import { resolvePath } from "../../lib/path-resolver";
+import { copySessionId, insertSessionReference, openSessionReference } from "../../lib/session-reference";
 import { toast } from "../../stores/toast";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 
 export type LinkTarget =
 	| { kind: "url"; url: string }
-	| { kind: "path"; target: FileTarget; resolved: IpcResolvedPath | null | undefined };
+	| { kind: "path"; target: FileTarget; resolved: IpcResolvedPath | null | undefined }
+	| { kind: "session"; url: string; sessionId: string; messageId?: string };
 
 interface LinkMenu {
 	x: number;
@@ -111,6 +113,37 @@ export function linkMenuItems(menu: Pick<LinkMenu, "target" | "selection">, t: T
 			icon: Link,
 			onSelect: () => copyWithNotice(target.url, t("links.copiedLink")),
 		});
+	} else if (target?.kind === "session") {
+		items.push(
+			{
+				id: "open-session",
+				label: t("sessionRef.openSession"),
+				icon: History,
+				onSelect: () =>
+					void openSessionReference({
+						sessionId: target.sessionId,
+						...(target.messageId ? { messageId: target.messageId } : {}),
+					}),
+			},
+			{
+				id: "copy-session-id",
+				label: t("sessionRef.copyId"),
+				icon: Copy,
+				onSelect: () => void copySessionId(target.sessionId),
+			},
+			{
+				id: "insert-session-ref",
+				label: t("sessionRef.insertInComposer"),
+				icon: AtSign,
+				onSelect: () => insertSessionReference(target.sessionId),
+			},
+			{
+				id: "copy-link",
+				label: t("links.copyLink"),
+				icon: Link,
+				onSelect: () => copyWithNotice(target.url, t("links.copiedLink")),
+			},
+		);
 	} else if (target?.kind === "path") {
 		const { resolved } = target;
 		const internal = isSessionOutputPath(target.target.path);

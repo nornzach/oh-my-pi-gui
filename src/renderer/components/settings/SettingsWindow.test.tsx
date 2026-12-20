@@ -163,7 +163,6 @@ describe("GUI settings visibility", () => {
 			"display.showTokenUsage",
 			"terminal.showProgress",
 			"spelling.typoDetection",
-			"spelling.autocomplete",
 			"spelling.autocorrect",
 			"tui.vimModeDisplay",
 			"tui.mouse",

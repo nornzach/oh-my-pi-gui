@@ -59,7 +59,6 @@ import { isUnsupportedProxyUrl } from "../../../shared/proxy";
 import type { SettingEntry, SettingsSchemaResult, SidecarStatus } from "../../../shared/rpc-types";
 import { forkSessionFromGui, prefillComposer, retryFailedTurn } from "../../lib/command-registry";
 import { describeError } from "../../lib/errors";
-import { exportSessionHtml } from "../../lib/export-session";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -869,7 +868,7 @@ export function SettingsWindow() {
 		const q = query.trim().toLowerCase();
 		if (!q) return null;
 		const matches = (sidecarReady ? (schema?.entries ?? []) : []).filter(entry => {
-			if (!isSettingVisibleInGui(entry, values)) return false;
+			if (!isSettingVisibleInGui(entry, values, "global")) return false;
 			return matchesSettingSearch(entry, q);
 		});
 		const byTab = new Map<string, SettingEntry[]>();
@@ -1095,7 +1094,7 @@ export function SettingsWindow() {
 					external(() => openHandoffDialog());
 					return;
 				case "export":
-					runAsync(() => exportSessionHtml());
+					external(() => useUiStore.getState().openExportSession());
 					return;
 				case "dump":
 					runAsync(() => dumpTranscriptToClipboard());
@@ -2242,13 +2241,19 @@ export function SettingsWindow() {
 														entries={schema.entries}
 														groups={schemaTab.groups ?? []}
 														onCommitted={handleCommitted}
+														scope="global"
 														tabId={schemaTab.id}
 														values={values}
 													/>
 												</Fragment>
 											))}
 										{loadState === "ready" && sidecarReady && schema && tab === ADVANCED_TAB_ID && (
-											<AdvancedTab entries={schema.entries} onCommitted={handleCommitted} values={values} />
+											<AdvancedTab
+												entries={schema.entries}
+												onCommitted={handleCommitted}
+												scope="global"
+												values={values}
+											/>
 										)}
 									</>
 								) : searchGroups.size === 0 && guiSearchResults.length === 0 ? (

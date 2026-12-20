@@ -16,14 +16,26 @@ import { useTabRpc } from "../../lib/tab-rpc";
  *   <InventoryPanel open={inventoryOpen} onClose={() => setInventoryOpen(false)} />
  */
 
-import { ChevronDown, ChevronRight, FileText, PackageOpen, RefreshCw, Search, Store } from "lucide-react";
+import {
+	ChevronDown,
+	ChevronRight,
+	CornerDownLeft,
+	FileText,
+	PackageOpen,
+	Pencil,
+	Plus,
+	RefreshCw,
+	Search,
+	Store,
+	Trash2,
+} from "lucide-react";
 import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { IpcPromptTemplate } from "../../../shared/ipc-types";
 import type {
 	RpcMarketplacesResult,
 	RpcMemoryReport,
 	RpcPluginInfo,
 	RpcPluginsResult,
-	RpcPromptTemplateInfo,
 	RpcPromptTemplatesResult,
 	RpcResponse,
 } from "../../../shared/rpc-types";
@@ -31,6 +43,7 @@ import { useActiveTabRouteReady } from "../../hooks/use-active-tab-route";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
 import {
 	capturePluginActivationOrigin,
@@ -40,7 +53,8 @@ import {
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
-import { Badge, Button, Modal, Spinner, type TabItem, Tabs } from "../common";
+import { useUiStore } from "../../stores/ui";
+import { Badge, Button, ConfirmDialog, Modal, Spinner, type TabItem, Tabs } from "../common";
 import { SwitchTrack } from "../common/SwitchTrack";
 import { SettingsPageIntro } from "../settings/SettingsPageIntro";
 import { AddMarketplaceForm, MarketplaceCard } from "./inventory/MarketplacesSection";
@@ -254,14 +268,6 @@ function ListToolbar({
 				label={t("invPanel.refresh")}
 				ready={ready}
 			/>
-		</div>
-	);
-}
-
-function Row({ children }: { children: ReactNode }) {
-	return (
-		<div className="flex items-center gap-3 rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5">
-			{children}
 		</div>
 	);
 }
@@ -641,76 +647,544 @@ function MarketplacesTab({
 // Prompt templates tab
 // ============================================================================
 
-function TemplateRow({ template }: { template: RpcPromptTemplateInfo }) {
+interface MergedTemplate {
+	key: string;
+	name: string;
+	source: string;
+	description: string;
+	argumentHint?: string;
+	disk?: IpcPromptTemplate;
+}
+
+export function extractTemplateVariables(body: string): string[] {
+	const found: string[] = [];
+	const seen = new Set<string>();
+	for (const match of body.matchAll(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g)) {
+		const key = match[1];
+		if (key && !seen.has(key)) {
+			seen.add(key);
+			found.push(key);
+		}
+	}
+	for (const match of body.matchAll(/\$([1-9](?!\d)|@)/g)) {
+		const key = `$${match[1]}`;
+		if (!seen.has(key)) {
+			seen.add(key);
+			found.push(key);
+		}
+	}
+	return found;
+}
+
+export function substituteTemplateVariables(body: string, values: Record<string, string>): string {
+	return body.replace(
+		/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$([1-9](?!\d)|@)/g,
+		(match, named?: string, positional?: string) => {
+			const key = named ?? (positional ? `$${positional}` : "");
+			return key && Object.hasOwn(values, key) ? values[key] : match;
+		},
+	);
+}
+
+function TemplateRow({
+	template,
+	onInsert,
+	onEdit,
+	onDelete,
+}: {
+	template: MergedTemplate;
+	onInsert: (text: string) => void;
+	onEdit?: (tpl: IpcPromptTemplate) => void;
+	onDelete?: (tpl: IpcPromptTemplate) => void;
+}) {
+	const t = useT();
+	const [expanded, setExpanded] = useState(false);
+	const [filling, setFilling] = useState(false);
+	const [varValues, setVarValues] = useState<Record<string, string>>({});
+	const body = template.disk?.body ?? "";
+	const variables = useMemo(() => (body ? extractTemplateVariables(body) : []), [body]);
+
+	const closeFilling = () => {
+		setFilling(false);
+		setVarValues({});
+	};
+
+	const handleInsertClick = () => {
+		if (variables.length > 0 && !filling) {
+			setVarValues({});
+			setFilling(true);
+			return;
+		}
+		if (body) {
+			onInsert(variables.length > 0 ? substituteTemplateVariables(body, varValues) : body);
+		} else {
+			onInsert(`/${template.name} `);
+		}
+		closeFilling();
+	};
+
 	return (
-		<Row>
-			<div className="flex min-w-0 flex-1 flex-col gap-0.5">
-				<div className="flex flex-wrap items-center gap-1.5">
-					<span className="text-omp-lg font-medium text-[var(--omp-text)]">{template.name}</span>
-					<Badge variant="default">{template.source}</Badge>
-					{template.argumentHint && (
-						<code className="rounded bg-[var(--omp-code-bg)] px-1.5 py-px font-mono text-omp-xs text-[var(--omp-muted)]">
-							{template.argumentHint}
-						</code>
+		<div className="rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5">
+			<div className="flex items-start gap-2">
+				<div className="flex min-w-0 flex-1 flex-col gap-0.5">
+					<div className="flex flex-wrap items-center gap-1.5">
+						<span className="text-omp-lg font-medium text-[var(--omp-text)]">{template.name}</span>
+						<Badge variant="default">{template.source}</Badge>
+						{template.argumentHint && (
+							<code className="rounded bg-[var(--omp-code-bg)] px-1.5 py-px font-mono text-omp-xs text-[var(--omp-muted)]">
+								{template.argumentHint}
+							</code>
+						)}
+					</div>
+					{template.description && (
+						<div className="text-omp-sm leading-[1.45] text-[var(--omp-dim)]">{template.description}</div>
 					)}
 				</div>
-				{template.description && (
-					<div className="text-omp-sm leading-[1.45] text-[var(--omp-dim)]">{template.description}</div>
-				)}
+				<div className="flex shrink-0 items-center gap-1">
+					<Button icon={<CornerDownLeft size={12} />} onClick={handleInsertClick} size="sm" variant="secondary">
+						{t("invPanel.templates.insert")}
+					</Button>
+					{template.disk && (
+						<>
+							<Button
+								aria-label={t("invPanel.templates.preview")}
+								onClick={() => setExpanded(prev => !prev)}
+								size="sm"
+								variant="ghost"
+							>
+								{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+							</Button>
+							{onEdit && (
+								<Button
+									aria-label={t("invPanel.templates.edit")}
+									onClick={() => onEdit(template.disk!)}
+									size="sm"
+									variant="ghost"
+								>
+									<Pencil size={12} />
+								</Button>
+							)}
+							{onDelete && (
+								<Button
+									aria-label={t("invPanel.templates.delete")}
+									onClick={() => onDelete(template.disk!)}
+									size="sm"
+									variant="ghost"
+								>
+									<Trash2 size={12} />
+								</Button>
+							)}
+						</>
+					)}
+				</div>
 			</div>
-		</Row>
+			{filling && variables.length > 0 && (
+				<div className="mt-2.5 flex flex-col gap-2 border-t border-[var(--omp-border-muted)] pt-2.5">
+					<div className="text-omp-xs font-medium text-[var(--omp-muted)]">{t("invPanel.templates.fillArgs")}</div>
+					<div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+						{variables.map(variable => (
+							<label key={variable} className="flex flex-col gap-0.5 text-omp-xs text-[var(--omp-dim)]">
+								<span className="font-mono">{variable}</span>
+								<input
+									className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+									onChange={e => {
+										const nextVal = e.target.value;
+										setVarValues(prev => {
+											const next = { ...prev };
+											if (nextVal) next[variable] = nextVal;
+											else delete next[variable];
+											return next;
+										});
+									}}
+									onKeyDown={e => {
+										if (isImeKeyEvent(e)) return;
+										if (e.key === "Enter") {
+											e.preventDefault();
+											onInsert(substituteTemplateVariables(body, varValues));
+											closeFilling();
+										}
+									}}
+									type="text"
+									value={varValues[variable] ?? ""}
+								/>
+							</label>
+						))}
+					</div>
+					<div className="flex justify-end gap-1.5">
+						<Button onClick={closeFilling} size="sm" variant="ghost">
+							{t("common.cancel")}
+						</Button>
+						<Button
+							onClick={() => {
+								onInsert(substituteTemplateVariables(body, varValues));
+								closeFilling();
+							}}
+							size="sm"
+							variant="primary"
+						>
+							{t("invPanel.templates.insert")}
+						</Button>
+					</div>
+				</div>
+			)}
+			{expanded && body && (
+				<pre className="mt-2 max-h-48 overflow-auto rounded border border-[var(--omp-border-muted)] bg-[var(--omp-code-bg)] p-2 font-mono text-omp-xs whitespace-pre-wrap text-[var(--omp-muted)]">
+					{body}
+				</pre>
+			)}
+		</div>
 	);
+}
+
+interface TemplateEditorDraft {
+	tabId: string | null;
+	previousName?: string;
+	name: string;
+	scope: "user" | "project";
+	description: string;
+	argumentHint: string;
+	body: string;
 }
 
 function TemplatesTab({
 	resource,
 	visible,
 	externalQuery,
+	onInserted,
 }: {
 	resource: RpcResource<RpcPromptTemplatesResult>;
 	visible: boolean;
 	externalQuery?: string;
+	onInserted?: () => void;
 }) {
 	const t = useT();
+	const activeTabId = useTabsStore(s => s.activeTabId);
 	const [localQuery, setLocalQuery] = useState("");
 	const query = externalQuery ?? localQuery;
+	const hasCrud = typeof window.omp?.templates?.list === "function";
+	const [diskTemplates, setDiskTemplates] = useState<IpcPromptTemplate[]>([]);
+	const [editor, setEditor] = useState<TemplateEditorDraft | null>(null);
+	const [saving, setSaving] = useState(false);
+	const [deleting, setDeleting] = useState<{ template: IpcPromptTemplate; tabId: string | null } | null>(null);
+	const deletingBusyRef = useRef(false);
+
 	useAutoLoad(resource, visible);
-	const templates = useMemo(() => filterTemplates(resource.data?.templates ?? [], query), [resource.data, query]);
-	const total = resource.data?.templates.length ?? 0;
+
+	const diskReqRef = useRef(0);
+
+	const loadDiskTemplates = useCallback(async () => {
+		if (!hasCrud) return;
+		const reqId = ++diskReqRef.current;
+		try {
+			const list = await window.omp.templates.list(activeTabId ?? undefined);
+			if (reqId !== diskReqRef.current) return;
+			if (Array.isArray(list)) setDiskTemplates(list);
+		} catch {
+			// Best-effort alongside RPC discovery.
+		}
+	}, [hasCrud, activeTabId]);
+
+	useEffect(() => {
+		if (visible && hasCrud) void loadDiskTemplates();
+		return () => {
+			diskReqRef.current += 1;
+		};
+	}, [visible, hasCrud, loadDiskTemplates]);
+
+	const allTemplates = useMemo<MergedTemplate[]>(() => {
+		const byKey = new Map<string, MergedTemplate>();
+		for (const disk of diskTemplates) {
+			const source = disk.scope === "project" ? "(project)" : "(user)";
+			const key = `${disk.scope}:${disk.name}`;
+			byKey.set(key, {
+				key,
+				name: disk.name,
+				source,
+				description: disk.description,
+				argumentHint: disk.argumentHint || undefined,
+				disk,
+			});
+		}
+		for (const rpcTpl of resource.data?.templates ?? []) {
+			const inferredScope = rpcTpl.source.includes("project")
+				? "project"
+				: rpcTpl.source.includes("user")
+					? "user"
+					: null;
+			const matchingKey = inferredScope ? `${inferredScope}:${rpcTpl.name}` : null;
+			if (matchingKey && byKey.has(matchingKey)) continue;
+			const key = `${rpcTpl.source}:${rpcTpl.name}`;
+			byKey.set(key, {
+				key,
+				name: rpcTpl.name,
+				source: rpcTpl.source,
+				description: rpcTpl.description,
+				argumentHint: rpcTpl.argumentHint,
+			});
+		}
+		return Array.from(byKey.values());
+	}, [diskTemplates, resource.data]);
+
+	const templates = useMemo(() => {
+		const filteredNames = new Set(
+			filterTemplates(
+				allTemplates.map(tpl => ({
+					name: tpl.name,
+					source: tpl.source,
+					description: tpl.description,
+					argumentHint: tpl.argumentHint,
+				})),
+				query,
+			).map(tpl => `${tpl.source}:${tpl.name}`),
+		);
+		return allTemplates
+			.filter(tpl => filteredNames.has(`${tpl.source}:${tpl.name}`))
+			.sort((a, b) => a.name.localeCompare(b.name));
+	}, [allTemplates, query]);
+	const total = allTemplates.length;
+
+	const insertIntoComposer = (text: string) => {
+		if (!activeTabId) {
+			toast({ variant: "warning", message: t("invPanel.notConnected") });
+			return;
+		}
+		const EventCtor = (typeof window !== "undefined" && window.CustomEvent) || CustomEvent;
+		window.dispatchEvent(
+			new EventCtor("omp:insert-mention", {
+				detail: { rawText: text, tabId: activeTabId },
+			}),
+		);
+		toast({ variant: "success", message: t("invPanel.templates.inserted") });
+		onInserted?.();
+	};
+
+	const saveEditor = async () => {
+		if (!editor || !hasCrud || saving) return;
+		const targetTabId = editor.tabId ?? activeTabId ?? undefined;
+		setSaving(true);
+		try {
+			const res = await window.omp.templates.save(
+				{
+					name: editor.name,
+					previousName: editor.previousName,
+					scope: editor.scope,
+					description: editor.description,
+					argumentHint: editor.argumentHint,
+					body: editor.body,
+				},
+				targetTabId,
+			);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("invPanel.templates.saveFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			setEditor(null);
+			toast({ variant: "success", message: t("invPanel.templates.saved") });
+			await loadDiskTemplates();
+			if (resource.ready) void resource.reload();
+		} catch (cause) {
+			toast({ variant: "error", title: t("invPanel.templates.saveFailed"), message: describeError(cause) });
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	const confirmDelete = async () => {
+		const target = deleting;
+		if (!target || !hasCrud || deletingBusyRef.current) return;
+		deletingBusyRef.current = true;
+		setDeleting(null);
+		try {
+			const res = await window.omp.templates.remove(
+				target.template.scope,
+				target.template.name,
+				target.tabId ?? undefined,
+			);
+			if (!res.ok) {
+				toast({
+					variant: "error",
+					title: t("invPanel.templates.deleteFailed"),
+					message: res.error ?? t("common.unknownError"),
+				});
+				return;
+			}
+			toast({ variant: "success", message: t("invPanel.templates.deleted") });
+			await loadDiskTemplates();
+			if (resource.ready) void resource.reload();
+		} catch (cause) {
+			toast({ variant: "error", title: t("invPanel.templates.deleteFailed"), message: describeError(cause) });
+		} finally {
+			deletingBusyRef.current = false;
+		}
+	};
+
+	const listContent =
+		templates.length === 0 ? (
+			total === 0 ? (
+				<EmptyNote description={t("invPanel.templates.emptyHint")} icon={FileText}>
+					{t("invPanel.templates.empty")}
+				</EmptyNote>
+			) : (
+				<EmptyNote icon={Search}>{t("invPanel.noMatch")}</EmptyNote>
+			)
+		) : (
+			<div className="flex flex-col gap-2">
+				{templates.map(tpl => (
+					<TemplateRow
+						key={tpl.key}
+						onDelete={hasCrud ? disk => setDeleting({ template: disk, tabId: activeTabId }) : undefined}
+						onEdit={
+							hasCrud
+								? disk =>
+										setEditor({
+											tabId: activeTabId,
+											previousName: disk.name,
+											name: disk.name,
+											scope: disk.scope,
+											description: disk.description,
+											argumentHint: disk.argumentHint,
+											body: disk.body,
+										})
+								: undefined
+						}
+						onInsert={insertIntoComposer}
+						template={tpl}
+					/>
+				))}
+			</div>
+		);
+
 	return (
 		<TabPanel visible={visible}>
-			<ListToolbar
-				query={query}
-				onQuery={setLocalQuery}
-				placeholder={t("invPanel.search.templates")}
-				shown={templates.length}
-				total={total}
-				loading={resource.loading}
-				onRefresh={() => void resource.reload()}
-				ready={resource.ready}
-				disabledReason={t("invPanel.notConnected")}
-				t={t}
-				showSearch={externalQuery === undefined}
+			<div className="flex flex-wrap items-center gap-2">
+				<div className="min-w-0 flex-1">
+					<ListToolbar
+						query={query}
+						onQuery={setLocalQuery}
+						placeholder={t("invPanel.search.templates")}
+						shown={templates.length}
+						total={total}
+						loading={resource.loading}
+						onRefresh={() => {
+							void loadDiskTemplates();
+							if (resource.ready) void resource.reload();
+						}}
+						ready={resource.ready || hasCrud}
+						disabledReason={t("invPanel.notConnected")}
+						t={t}
+						showSearch={externalQuery === undefined}
+					/>
+				</div>
+				{hasCrud && (
+					<Button
+						icon={<Plus size={12} />}
+						onClick={() =>
+							setEditor({
+								tabId: activeTabId,
+								name: "",
+								scope: "user",
+								description: "",
+								argumentHint: "",
+								body: "",
+							})
+						}
+						size="sm"
+						variant="primary"
+					>
+						{t("invPanel.templates.new")}
+					</Button>
+				)}
+			</div>
+			{editor && (
+				<div className="flex flex-col gap-2 rounded-lg border border-[var(--omp-border)] p-3">
+					<div className="text-omp-sm font-semibold text-[var(--omp-text)]">
+						{t(editor.previousName ? "invPanel.templates.editTitle" : "invPanel.templates.newTitle")}
+					</div>
+					<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+						<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+							<span>{t("invPanel.templates.fieldName")}</span>
+							<input
+								className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+								onChange={e => setEditor({ ...editor, name: e.target.value })}
+								placeholder="code-review"
+								type="text"
+								value={editor.name}
+							/>
+						</label>
+						<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+							<span>{t("invPanel.templates.fieldScope")}</span>
+							<select
+								className="rounded border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] px-2 py-1 text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+								disabled={Boolean(editor.previousName)}
+								onChange={e =>
+									setEditor({ ...editor, scope: e.target.value === "project" ? "project" : "user" })
+								}
+								value={editor.scope}
+							>
+								<option value="user">{t("invPanel.templates.scopeUser")}</option>
+								<option value="project">{t("invPanel.templates.scopeProject")}</option>
+							</select>
+						</label>
+						<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+							<span>{t("invPanel.templates.fieldDescription")}</span>
+							<input
+								className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+								onChange={e => setEditor({ ...editor, description: e.target.value })}
+								placeholder={t("invPanel.templates.fieldDescriptionPlaceholder")}
+								type="text"
+								value={editor.description}
+							/>
+						</label>
+						<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+							<span>{t("invPanel.templates.fieldArgs")}</span>
+							<input
+								className="rounded border border-[var(--omp-border)] bg-transparent px-2 py-1 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+								onChange={e => setEditor({ ...editor, argumentHint: e.target.value })}
+								placeholder="<file> [focus]"
+								type="text"
+								value={editor.argumentHint}
+							/>
+						</label>
+					</div>
+					<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">
+						<span>{t("invPanel.templates.fieldBody")}</span>
+						<textarea
+							className="min-h-24 rounded border border-[var(--omp-border)] bg-transparent p-2 font-mono text-omp-sm text-[var(--omp-text)] outline-none focus:border-[var(--omp-accent)]"
+							onChange={e => setEditor({ ...editor, body: e.target.value })}
+							placeholder={t("invPanel.templates.fieldBodyPlaceholder")}
+							rows={5}
+							value={editor.body}
+						/>
+					</label>
+					<div className="flex justify-end gap-2">
+						<Button onClick={() => setEditor(null)} size="sm" variant="ghost">
+							{t("common.cancel")}
+						</Button>
+						<Button
+							disabled={saving || !editor.name.trim() || !editor.body.trim()}
+							loading={saving}
+							onClick={() => void saveEditor()}
+							size="sm"
+							variant="primary"
+						>
+							{t("common.save")}
+						</Button>
+					</div>
+				</div>
+			)}
+			{diskTemplates.length > 0 ? listContent : <ResourceGate resource={resource}>{() => listContent}</ResourceGate>}
+			<ConfirmDialog
+				confirmLabel={t("invPanel.templates.delete")}
+				message={t("invPanel.templates.deleteConfirm", { name: deleting?.template.name ?? "" })}
+				onCancel={() => setDeleting(null)}
+				onConfirm={() => void confirmDelete()}
+				open={deleting !== null}
+				title={t("invPanel.templates.delete")}
 			/>
-			<ResourceGate resource={resource}>
-				{() =>
-					templates.length === 0 ? (
-						total === 0 ? (
-							<EmptyNote description={t("invPanel.templates.emptyHint")} icon={FileText}>
-								{t("invPanel.templates.empty")}
-							</EmptyNote>
-						) : (
-							<EmptyNote icon={Search}>{t("invPanel.noMatch")}</EmptyNote>
-						)
-					) : (
-						<div className="flex flex-col gap-2">
-							{templates.map(tpl => (
-								<TemplateRow key={`${tpl.source}:${tpl.name}`} template={tpl} />
-							))}
-						</div>
-					)
-				}
-			</ResourceGate>
 		</TabPanel>
 	);
 }
@@ -857,11 +1331,13 @@ function InventoryContent({
 	initialTab,
 	embedded,
 	query,
+	onClose,
 }: {
 	active: boolean;
 	initialTab: TabId;
 	embedded: boolean;
 	query?: string;
+	onClose?: () => void;
 }) {
 	const tabRpc = useTabRpc();
 	const t = useT();
@@ -921,7 +1397,15 @@ function InventoryContent({
 					visible={active && tab === "plugins"}
 				/>
 				<MarketplacesTab externalQuery={query} resource={marketplaces} visible={active && tab === "marketplaces"} />
-				<TemplatesTab externalQuery={query} resource={templates} visible={active && tab === "templates"} />
+				<TemplatesTab
+					externalQuery={query}
+					onInserted={() => {
+						if (onClose) onClose();
+						useUiStore.getState().returnToConversation();
+					}}
+					resource={templates}
+					visible={active && tab === "templates"}
+				/>
 				<MemoryTab resource={memory} visible={active && tab === "memory"} />
 			</div>
 			<div className="shrink-0 border-t border-(--omp-border-muted) px-4 py-2 text-omp-xs leading-relaxed text-(--omp-dim)">
@@ -954,7 +1438,7 @@ export function InventoryPanel({ open, onClose, initialTab = "plugins" }: Invent
 	const t = useT();
 	return (
 		<Modal dockable bodyClassName="p-0" open={open} onClose={onClose} title={t("invPanel.title")} size="lg">
-			<InventoryContent active={open} embedded={false} initialTab={initialTab} />
+			<InventoryContent active={open} embedded={false} initialTab={initialTab} onClose={onClose} />
 		</Modal>
 	);
 }

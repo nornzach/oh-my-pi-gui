@@ -61,6 +61,34 @@ export function toolEntryKey(call: { id: string }): string {
 	return callEntryKeys.get(call) ?? call.id;
 }
 
+function streamUpdateToPartialResult(toolName: string, update: unknown): unknown {
+	if (update == null || typeof update !== "object") return update;
+	const record = update as Record<string, unknown>;
+	if (toolName === "edit" && Array.isArray(record.files)) {
+		const perFileResults = record.files.flatMap(entry => {
+			if (entry == null || typeof entry !== "object") return [];
+			const file = entry as Record<string, unknown>;
+			if (typeof file.path !== "string") return [];
+			return [
+				{
+					path: file.path,
+					diff: typeof file.diff === "string" ? file.diff : "",
+					...(typeof file.firstChangedLine === "number" ? { firstChangedLine: file.firstChangedLine } : {}),
+					...(file.op === "create" || file.op === "delete" || file.op === "update" ? { op: file.op } : {}),
+					...(typeof file.move === "string" ? { move: file.move } : {}),
+					...(typeof file.error === "string" && file.error.length > 0
+						? { isError: true, errorText: file.error }
+						: {}),
+				},
+			];
+		});
+		if (perFileResults.length > 0) {
+			return { details: { perFileResults } };
+		}
+	}
+	return update;
+}
+
 export const createToolsStore = () => {
 	let nextOccurrenceByCallId = new Map<string, number>();
 	let latestEntryKeyByCallId = new Map<string, string>();
@@ -313,18 +341,32 @@ export const createToolsStore = () => {
 						const key = takeExecutionKey(event.toolCallId, map);
 						latestEntryKeyByCallId.set(event.toolCallId, key);
 						runningEntryKeyByCallId.set(event.toolCallId, key);
+						const prev = map.get(key);
 						map.set(key, {
 							toolName: event.toolName,
-							intent: event.intent ?? map.get(key)?.intent,
+							intent: event.intent ?? prev?.intent,
 							args: event.args,
 							status: "running",
-							partialResult: null,
+							partialResult: prev?.partialResult ?? null,
 							streamingArgs: "",
 							result: null,
 							isError: false,
 							startTime: Date.now(),
 							endTime: null,
 						});
+						break;
+					}
+					case "tool_stream_update": {
+						if (event.update === undefined) break;
+						const key =
+							runningEntryKeyByCallId.get(event.toolCallId) ?? latestEntryKeyByCallId.get(event.toolCallId);
+						const existing = key ? (tools ?? get().activeTools).get(key) : undefined;
+						if (key && existing && (existing.status === "pending" || existing.status === "running")) {
+							writable().set(key, {
+								...existing,
+								partialResult: streamUpdateToPartialResult(event.toolName, event.update),
+							});
+						}
 						break;
 					}
 					case "tool_execution_update": {

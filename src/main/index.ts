@@ -10,6 +10,7 @@ import {
 	app,
 	BrowserWindow,
 	desktopCapturer,
+	globalShortcut,
 	nativeImage,
 	powerMonitor,
 	protocol,
@@ -45,11 +46,12 @@ import { LogWatcher } from "./log-watcher";
 import { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
 import { dropUnsupportedProxies, type ProxyResolution, resolveProxyForSpawn } from "./proxy-env";
+import { destroyQuickLauncher, toggleQuickLauncher } from "./quick-launcher";
 import { writeRuntimeLog } from "./runtime-log";
 import { SchedulerHost } from "./scheduler/host";
 import { SessionIndex } from "./session-index";
 import { shellSpawnEnv } from "./shell-env";
-import { bindWindowToggle } from "./shortcuts";
+import { bindQuickLauncher, bindWindowToggle } from "./shortcuts";
 import { SidecarManager, type SidecarOptions } from "./sidecar";
 import { SidecarPool } from "./sidecar-pool";
 import { StatsClient } from "./stats-client";
@@ -309,6 +311,8 @@ function runMainTeardown(): void {
 	memoryWatcher?.stop();
 	customThemesWatcher?.stop();
 	conversationIndex?.close();
+	destroyQuickLauncher();
+	globalShortcut.unregisterAll();
 	destroyTray();
 }
 
@@ -691,6 +695,7 @@ if (gotLock) {
 					...(await shellSpawnEnv()),
 					...(await resolveProxyEnvForSpawn()),
 				}),
+			proxyEnv: resolveProxyEnvForSpawn,
 			proxyWarnings: async () => (await resolveProxy()).dropped,
 			spawnWindow,
 			initialCwd: resolveInitialCwd,
@@ -714,6 +719,12 @@ if (gotLock) {
 			}
 			if (!windowManager.revealAllHiddenOrTarget()) {
 				spawnWindow();
+			}
+		});
+		bindQuickLauncher(() => toggleQuickLauncher());
+		windowManager.subscribeWindowClosed(() => {
+			if (windowManager.getAllWindows().length === 0) {
+				destroyQuickLauncher();
 			}
 		});
 		sessionIndex.start();
@@ -777,6 +788,11 @@ if (gotLock) {
 		) {
 			requestQuit();
 		}
+	});
+
+	// Release system-wide shortcuts cleanly on exit.
+	app.on("will-quit", () => {
+		globalShortcut.unregisterAll();
 	});
 
 	// Cleanup on quit, behind the "sessions are still working" confirmation: ⌘Q

@@ -111,6 +111,7 @@ export const KO_MAIN_TEXT: Record<MainTextKey, string> = {
 
 export const KO_TRAY_TEXT: Record<TrayLabelKey, string> = {
 	showHide: "표시 / 숨기기",
+	quickAsk: "빠른 질문…",
 	quit: "종료",
 	newSession: "새 세션",
 	openProject: "프로젝트 열기…",

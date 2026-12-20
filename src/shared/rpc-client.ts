@@ -37,7 +37,9 @@ const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
 	clear_model_preset: 30_000,
 	search_select_query: 30_000,
 	export_html: 120_000,
+	branch: 120_000,
 	handoff: 660_000,
+	predict_word: 155_000,
 	reload_plugins: 120_000,
 	reload: 120_000,
 	btw_aside: 60_000,
@@ -419,7 +421,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getCopyTargets: () => rpcCommand({ type: "get_copy_targets" }),
 		setSessionName: (name: string) => rpcCommand({ type: "set_session_name", name }),
 		setEntryLabel: (entryId: string, label?: string) => rpcCommand({ type: "set_entry_label", entryId, label }),
-		handoff: (customInstructions?: string) => rpcCommand({ type: "handoff", customInstructions }),
+		handoff: (customInstructions?: string, local?: boolean) =>
+			rpcCommand({ type: "handoff", customInstructions, ...(local !== undefined ? { local } : {}) }),
 		getMessages: () => rpcCommand({ type: "get_messages" }),
 		getMessagesPage: (cursor?: string, limit?: number) => rpcCommand({ type: "get_messages_page", cursor, limit }),
 		getLoginProviders: () => rpcCommand({ type: "get_login_providers" }),
@@ -433,6 +436,14 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		reviewForeignConfig: (choices?: Record<string, "copy" | "symlink" | "skip">) =>
 			rpcCommand({ type: "review_foreign_config", choices }),
 		getMentionCandidates: (token: string) => rpcCommand({ type: "get_mention_candidates", token }),
+		getInternalUrlCandidates: (token: string) => rpcCommand({ type: "get_internal_url_candidates", token }),
+		cancelJob: (jobId: string) => rpcCommand({ type: "cancel_job", jobId }),
+		setCacheWarming: (mode: "off" | "streaming" | "idle") => rpcCommand({ type: "set_cache_warming", mode }),
+		getSessionLease: (sessionIds: string[]) => rpcCommand({ type: "get_session_lease", sessionIds }),
+		browserHostStop: () => rpcCommand({ type: "browser_host_stop" }),
+		predictWord: (text: string, cursor: number) => rpcCommand({ type: "predict_word", text, cursor }),
+		predictWordFeedback: (text: string, cursor: number, suggestion: string, accepted: boolean) =>
+			rpcCommand({ type: "predict_word_feedback", text, cursor, suggestion, accepted }),
 		getAtomRefs: () => rpcCommand({ type: "get_atom_refs" }),
 		getSecrets: () => rpcCommand({ type: "get_secrets" }),
 		saveSecret: (payload: { name?: string; value: string; ephemeral?: boolean; overwrite?: boolean }) =>

@@ -46,7 +46,6 @@ import { useTodoStore } from "../stores/todo";
 import type { MemoryTabId } from "../stores/ui";
 import { type DockCardId, useUiStore } from "../stores/ui";
 import { isCommandAvailable } from "./command-availability";
-import { exportSessionHtml } from "./export-session";
 import { copyText } from "./format";
 import { translate } from "./i18n";
 import { clearSessionContext, messageText, retryLastTurn as retryLastTurnShared } from "./messages";
@@ -353,7 +352,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		toast({ variant: "success", message: t(enabled ? "advisor.enabled" : "advisor.disabled") });
 	};
 
-	/** Launch an omp CLI surface (`omp git`, `omp cleanse`, `omp wrapped`) in a revealed terminal of this tab. */
+	/** Launch an omp CLI surface (`omp git`, `omp cleanse`) in a revealed terminal of this tab. */
 	const runCliInTerminal = async (subcommand: RpcTerminalCliSubcommand, args?: string[]): Promise<void> => {
 		const res = await boundRpc.command({
 			type: "terminal_run_cli",
@@ -609,9 +608,8 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 					category: "extensions",
 					affordance: { kind: "window", open: ctx.openSessionInfo },
 				},
-				// /session delete + /session pin stay forwarded — need dedicated RPC (P1).
-				sub("session delete", "/session delete"),
-				sub("session pin", "/session pin ", "[account]"),
+				subAction("session delete", () => dropSessionFromGui()),
+				subWindow("session pin", ctx.openSessionInfo),
 				subAction("session unpin", () =>
 					runSessionCommand(boundRpc.setSessionOAuthAccount(null), t("cmd.session.unpin"), data => {
 						const changed = (data as { changed?: boolean } | undefined)?.changed;
@@ -665,7 +663,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.export"),
 		description: t("cmd.export.desc"),
 		category: "session",
-		affordance: { kind: "action", run: () => exportSessionHtml() },
+		affordance: { kind: "window", open: () => useUiStore.getState().openExportSession() },
 	});
 	add({
 		name: "share",
@@ -1045,7 +1043,36 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.extendedContext"),
 		description: t("cmd.extendedContext.desc"),
 		category: "context",
-		affordance: p("/extended-context"),
+		affordance: {
+			kind: "action",
+			run: args => {
+				const arg = (args ?? "").trim().toLowerCase();
+				const targetSessionStore =
+					(runtime ? sessionRuntimeStore<SessionStore>(runtime.tabId, "session") : null) ?? useSessionStore;
+				const session = targetSessionStore.getState();
+				if (arg === "status") {
+					toast({
+						variant: "info",
+						message: t(
+							session.extendedContextEnabled ? "cmd.extendedContext.statusOn" : "cmd.extendedContext.statusOff",
+						),
+					});
+					return;
+				}
+				const next = arg === "on" ? true : arg === "off" ? false : !session.extendedContextEnabled;
+				return runSessionCommand(
+					boundRpc.setSetting("extendedContext", next, "runtime"),
+					t("cmd.extendedContext"),
+					() => {
+						targetSessionStore.setState({ extendedContextEnabled: next });
+						toast({
+							variant: "success",
+							message: t(next ? "cmd.extendedContext.statusOn" : "cmd.extendedContext.statusOff"),
+						});
+					},
+				);
+			},
+		},
 	});
 
 	// ═══════════════════════════════════════════════════════════════════
@@ -1139,19 +1166,6 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		description: t("cmd.cleanse.desc"),
 		category: "tools",
 		affordance: { kind: "action", run: () => runCliInTerminal("cleanse") },
-	});
-	add({
-		name: "wrapped",
-		label: t("cmd.wrapped"),
-		description: t("cmd.wrapped.desc"),
-		category: "tools",
-		affordance: {
-			kind: "action",
-			run: args => {
-				const trimmed = args?.trim();
-				return runCliInTerminal("wrapped", trimmed ? trimmed.split(/\s+/) : undefined);
-			},
-		},
 	});
 
 	// ═══════════════════════════════════════════════════════════════════
@@ -1320,7 +1334,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 					category: "extensions",
 					affordance: { kind: "window", open: () => ctx.openSettings("resources:plugins") },
 				},
-				sub("plugins list", "/plugins list"),
+				subWindow("plugins list", () => ctx.openSettings("resources:plugins")),
 				subAction("plugins enable", args => runPluginEnabled(true, args)),
 				subAction("plugins disable", args => runPluginEnabled(false, args)),
 			],
@@ -1391,17 +1405,18 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		affordance: {
 			kind: "submenu",
 			items: [
+				subWindow("security dashboard", () => ctx.openSettings("security")),
+				subWindow("security scan", () => ctx.openSettings("security")),
+				subWindow("security cancel", () => ctx.openSettings("security")),
+				subWindow("security status", () => ctx.openSettings("security")),
+				subWindow("security scans", () => ctx.openSettings("security")),
 				sub("security plan", "/security plan"),
-				sub("security scan", "/security scan"),
-				sub("security status", "/security status"),
-				sub("security cancel", "/security cancel"),
-				sub("security scans", "/security scans"),
 				sub("security show", "/security show ", "<id>"),
 				sub("security import", "/security import ", "<path>"),
 				sub("security export", "/security export"),
 				sub("security validate", "/security validate ", "<id>"),
 				sub("security compare", "/security compare"),
-				sub("security disposition", "/security disposition"),
+				subWindow("security disposition", () => ctx.openSettings("security")),
 			],
 		},
 	});
@@ -1761,6 +1776,14 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		description: t("cmd.scheduledTasks.desc"),
 		category: "view",
 		affordance: { kind: "window", open: () => useSchedulerStore.getState().openTasks() },
+	});
+	add({
+		name: "quick-launcher",
+		aliases: ["quick"],
+		label: t("cmd.quickLauncher"),
+		description: t("cmd.quickLauncher.desc"),
+		category: "view",
+		affordance: { kind: "action", run: () => void window.omp?.quickLauncher?.toggle() },
 	});
 
 	// ═══════════════════════════════════════════════════════════════════

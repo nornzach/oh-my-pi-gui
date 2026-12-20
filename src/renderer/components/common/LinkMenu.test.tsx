@@ -173,6 +173,41 @@ describe("linkMenuItems for file paths", () => {
 	});
 });
 
+describe("linkMenuItems for session links", () => {
+	it("offers open, copy ID, composer reference, and copy link actions", async () => {
+		const inserted: Array<{ text?: string }> = [];
+		const onInsert = (event: Event) => {
+			inserted.push((event as CustomEvent<{ text?: string }>).detail);
+		};
+		window.addEventListener("omp:insert-mention", onInsert);
+		try {
+			const items = linkMenuItems(
+				{
+					target: { kind: "session", url: "session://sess-7", sessionId: "sess-7" },
+					selection: "",
+				},
+				t,
+			);
+			expect(items.map(item => item.id)).toEqual([
+				"open-session",
+				"copy-session-id",
+				"insert-session-ref",
+				"copy-link",
+			]);
+
+			select(items, "copy-session-id");
+			select(items, "copy-link");
+			select(items, "insert-session-ref");
+			await settle();
+
+			expect(writeText.mock.calls).toEqual([["sess-7"], ["session://sess-7"]]);
+			expect(inserted).toEqual([{ text: "session://sess-7", tabId: undefined }]);
+		} finally {
+			window.removeEventListener("omp:insert-mention", onInsert);
+		}
+	});
+});
+
 describe("selected text", () => {
 	it("puts Copy first and copies the selection, not the link", async () => {
 		const items = linkMenuItems({ target: { kind: "url", url: "https://example.com" }, selection: "the docs" }, t);

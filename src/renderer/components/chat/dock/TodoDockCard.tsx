@@ -12,6 +12,7 @@ import {
 	type DragEndEvent,
 	KeyboardSensor,
 	PointerSensor,
+	useDroppable,
 	useSensor,
 	useSensors,
 } from "@dnd-kit/core";
@@ -32,10 +33,12 @@ import {
 	GripVertical,
 	ListTodo,
 	Pencil,
+	Plus,
+	Trash2,
 	X,
 	XCircle,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TodoPhase, TodoTask } from "../../../../shared/rpc-types";
 import { useT } from "../../../lib/i18n";
 import { isImeKeyEvent } from "../../../lib/ime";
@@ -92,9 +95,10 @@ interface SortableTaskRowProps {
 	task: UiTodoTask;
 	phaseId: string;
 	onPatch: (phaseId: string, taskId: string, patch: Partial<UiTodoTask>) => void;
+	onDelete: (phaseId: string, taskId: string) => void;
 }
 
-const SortableTaskRow = memo(function SortableTaskRow({ task, phaseId, onPatch }: SortableTaskRowProps) {
+const SortableTaskRow = memo(function SortableTaskRow({ task, phaseId, onPatch, onDelete }: SortableTaskRowProps) {
 	const t = useT();
 	const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: task.id });
 	const [editing, setEditing] = useState(false);
@@ -109,6 +113,16 @@ const SortableTaskRow = memo(function SortableTaskRow({ task, phaseId, onPatch }
 			onSelect: () => {
 				setStatusMenu(undefined);
 				onPatch(phaseId, task.id, { status: "abandoned" });
+			},
+		},
+		{
+			danger: true,
+			id: "delete",
+			icon: Trash2,
+			label: t("todoPanel.deleteTask"),
+			onSelect: () => {
+				setStatusMenu(undefined);
+				onDelete(phaseId, task.id);
 			},
 		},
 	];
@@ -231,6 +245,14 @@ const SortableTaskRow = memo(function SortableTaskRow({ task, phaseId, onPatch }
 					>
 						<Pencil size={11} />
 					</button>
+					<button
+						aria-label={t("todoPanel.deleteTask")}
+						className="grid size-6 shrink-0 place-items-center rounded text-(--omp-dim) opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-(--omp-error)"
+						onClick={() => onDelete(phaseId, task.id)}
+						type="button"
+					>
+						<Trash2 size={11} />
+					</button>
 				</>
 			)}
 		</div>
@@ -242,28 +264,58 @@ function PhaseSection({
 	fullPhase,
 	hideHeader,
 	collapsed,
+	allowAdd,
 	onToggle,
 	onPatch,
+	onDelete,
+	onAdd,
 }: {
 	phase: UiTodoPhase;
 	fullPhase?: UiTodoPhase;
 	hideHeader: boolean;
 	collapsed: boolean;
+	allowAdd: boolean;
 	onToggle: () => void;
 	onPatch: (phaseId: string, taskId: string, patch: Partial<UiTodoTask>) => void;
+	onDelete: (phaseId: string, taskId: string) => void;
+	onAdd: (phaseId: string, content: string) => void;
 }) {
 	const t = useT();
+	const [adding, setAdding] = useState(false);
+	const [newTask, setNewTask] = useState("");
+	const committingRef = useRef(false);
+	const { setNodeRef: setHeaderDropRef, isOver: isHeaderOver } = useDroppable({
+		id: `phase:${phase.id}`,
+		disabled: hideHeader,
+	});
+	const { setNodeRef: setEmptyDropRef, isOver: isEmptyOver } = useDroppable({
+		id: `phase-empty:${phase.id}`,
+		disabled: (fullPhase ?? phase).tasks.length > 0,
+	});
 	const countSource = fullPhase ?? phase;
 	const done = countSource.tasks.filter(task => task.status === "completed").length;
 	const total = countSource.tasks.length;
+
+	const commitAdd = () => {
+		if (committingRef.current) return;
+		committingRef.current = true;
+		const content = newTask.trim();
+		setAdding(false);
+		setNewTask("");
+		if (content) onAdd(phase.id, content);
+		queueMicrotask(() => {
+			committingRef.current = false;
+		});
+	};
 
 	return (
 		<section className="mb-2 last:mb-0">
 			{!hideHeader && (
 				<button
 					aria-expanded={!collapsed}
-					className="flex w-full items-start gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-(--omp-bg-tertiary)"
+					className={`flex w-full items-start gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-(--omp-bg-tertiary)${isHeaderOver ? " bg-(--omp-selected-bg)/50" : ""}`}
 					onClick={onToggle}
+					ref={setHeaderDropRef}
 					type="button"
 				>
 					<ChevronRight
@@ -281,13 +333,59 @@ function PhaseSection({
 			)}
 			{(hideHeader || !collapsed) && (
 				<SortableContext items={phase.tasks.map(task => task.id)} strategy={verticalListSortingStrategy}>
-					<div className={hideHeader ? undefined : "ml-2 border-l border-(--omp-border-muted) pl-1.5"}>
+					<div className={hideHeader ? "" : "ml-2 border-l border-(--omp-border-muted) pl-1.5"}>
 						{phase.tasks.map(task => (
-							<SortableTaskRow key={task.id} onPatch={onPatch} phaseId={phase.id} task={task} />
+							<SortableTaskRow
+								key={task.id}
+								onDelete={onDelete}
+								onPatch={onPatch}
+								phaseId={phase.id}
+								task={task}
+							/>
 						))}
 						{total === 0 && (
-							<div className="py-1 text-omp-sm text-(--omp-dim) italic">{t("todoPanel.noTasks")}</div>
+							<div
+								ref={setEmptyDropRef}
+								className={`py-1 text-omp-sm text-(--omp-dim) italic${isEmptyOver ? " rounded bg-(--omp-selected-bg)/40 px-1" : ""}`}
+							>
+								{t("todoPanel.noTasks")}
+							</div>
 						)}
+						{allowAdd &&
+							(adding ? (
+								<div className="mt-1 flex items-center gap-1 px-1">
+									<input
+										aria-label={t("todoPanel.addTaskPlaceholder")}
+										autoFocus
+										className="min-w-0 flex-1 rounded border border-(--omp-border) bg-transparent px-2 py-1 text-omp-sm text-(--omp-text) outline-none focus:border-(--omp-accent)"
+										onBlur={commitAdd}
+										onChange={e => setNewTask(e.target.value)}
+										onKeyDown={e => {
+											if (isImeKeyEvent(e)) return;
+											if (e.key === "Enter") {
+												e.preventDefault();
+												commitAdd();
+											} else if (e.key === "Escape") {
+												e.preventDefault();
+												setAdding(false);
+												setNewTask("");
+											}
+										}}
+										placeholder={t("todoPanel.addTaskPlaceholder")}
+										type="text"
+										value={newTask}
+									/>
+								</div>
+							) : (
+								<button
+									className="mt-0.5 flex items-center gap-1 rounded px-1.5 py-1 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
+									onClick={() => setAdding(true)}
+									type="button"
+								>
+									<Plus size={11} />
+									<span>{t("todoPanel.addTask")}</span>
+								</button>
+							))}
 					</div>
 				</SortableContext>
 			)}
@@ -356,16 +454,99 @@ export function TodoDockCard() {
 		[phases, applyPhases],
 	);
 
+	const addTask = useCallback(
+		(phaseId: string, content: string) => {
+			const id = `task-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+			const next = phases.map(phase =>
+				phase.id !== phaseId
+					? phase
+					: {
+							...phase,
+							tasks: [...phase.tasks, { id, content, status: "pending" as const }],
+						},
+			);
+			applyPhases(next);
+		},
+		[phases, applyPhases],
+	);
+
+	const deleteTask = useCallback(
+		(phaseId: string, taskId: string) => {
+			const next = phases.map(phase =>
+				phase.id !== phaseId
+					? phase
+					: {
+							...phase,
+							tasks: phase.tasks.filter(task => task.id !== taskId),
+						},
+			);
+			applyPhases(next);
+		},
+		[phases, applyPhases],
+	);
+
 	const onDragEnd = useCallback(
 		(event: DragEndEvent) => {
 			const { active, over } = event;
 			if (!over || active.id === over.id) return;
-			const phase = phases.find(p => p.tasks.some(task => task.id === active.id));
-			if (!phase) return;
-			const from = phase.tasks.findIndex(task => task.id === active.id);
-			const to = phase.tasks.findIndex(task => task.id === over.id);
-			if (from < 0 || to < 0) return;
-			applyPhases(phases.map(p => (p.id === phase.id ? { ...p, tasks: arrayMove(p.tasks, from, to) } : p)));
+			const sourcePhase = phases.find(p => p.tasks.some(task => task.id === active.id));
+			if (!sourcePhase) return;
+			const from = sourcePhase.tasks.findIndex(task => task.id === active.id);
+			if (from < 0) return;
+			const overId = String(over.id);
+			if (overId.startsWith("phase:") || overId.startsWith("phase-empty:")) {
+				const targetPhaseId = overId.startsWith("phase-empty:")
+					? overId.slice("phase-empty:".length)
+					: overId.slice("phase:".length);
+				const targetPhase = phases.find(p => p.id === targetPhaseId);
+				if (!targetPhase) return;
+				if (sourcePhase.id === targetPhase.id) {
+					if (from === sourcePhase.tasks.length - 1) return;
+					applyPhases(
+						phases.map(p =>
+							p.id === sourcePhase.id ? { ...p, tasks: arrayMove(p.tasks, from, p.tasks.length - 1) } : p,
+						),
+					);
+					return;
+				}
+				const moved = sourcePhase.tasks[from];
+				if (!moved) return;
+				applyPhases(
+					phases.map(p => {
+						if (p.id === sourcePhase.id) {
+							return { ...p, tasks: p.tasks.filter(task => task.id !== moved.id) };
+						}
+						if (p.id === targetPhase.id) {
+							return { ...p, tasks: [...p.tasks, moved] };
+						}
+						return p;
+					}),
+				);
+				return;
+			}
+			const targetPhase = phases.find(p => p.tasks.some(task => task.id === over.id));
+			if (!targetPhase) return;
+			const to = targetPhase.tasks.findIndex(task => task.id === over.id);
+			if (to < 0) return;
+			if (sourcePhase.id === targetPhase.id) {
+				applyPhases(phases.map(p => (p.id === sourcePhase.id ? { ...p, tasks: arrayMove(p.tasks, from, to) } : p)));
+				return;
+			}
+			const moved = sourcePhase.tasks[from];
+			if (!moved) return;
+			applyPhases(
+				phases.map(p => {
+					if (p.id === sourcePhase.id) {
+						return { ...p, tasks: p.tasks.filter(task => task.id !== moved.id) };
+					}
+					if (p.id === targetPhase.id) {
+						const nextTasks = [...p.tasks];
+						nextTasks.splice(to, 0, moved);
+						return { ...p, tasks: nextTasks };
+					}
+					return p;
+				}),
+			);
 		},
 		[phases, applyPhases],
 	);
@@ -457,10 +638,13 @@ export function TodoDockCard() {
 				<DndContext collisionDetection={closestCenter} onDragEnd={onDragEnd} sensors={sensors}>
 					{displayedPhases.map(phase => (
 						<PhaseSection
+							allowAdd={showFull}
 							collapsed={collapsed.has(phase.id)}
 							fullPhase={phases.find(candidate => candidate.id === phase.id)}
 							hideHeader={phases.length === 1}
 							key={phase.id}
+							onAdd={addTask}
+							onDelete={deleteTask}
 							onPatch={patchTask}
 							onToggle={() => togglePhase(phase.id)}
 							phase={phase}
