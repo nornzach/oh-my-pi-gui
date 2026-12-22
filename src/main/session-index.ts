@@ -967,6 +967,13 @@ function extractContentBlocks(content: unknown): string | null {
 			const block = part as Record<string, unknown>;
 			if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
 				parts.push(block.text);
+			} else if (
+				block.type === "thinking" &&
+				block.narration === true &&
+				typeof block.thinking === "string" &&
+				block.thinking.trim()
+			) {
+				parts.push(block.thinking);
 			} else if (block.type === "toolCall" && typeof block.name === "string") {
 				const args =
 					block.arguments && typeof block.arguments === "object"

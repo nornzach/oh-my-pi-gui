@@ -11,7 +11,7 @@ import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { copyText } from "./format";
 import { translate } from "./i18n";
-import { messageText } from "./messages";
+import { isNarrationThinkingBlock, messageText } from "./messages";
 
 /** Tool-call argument/rendered-result cap so one dump stays paste-friendly. */
 const TOOL_ARGS_CHAR_LIMIT = 600;
@@ -78,6 +78,10 @@ function formatContentBlock(block: MessageContent, lines: string[]): void {
 		case "thinking": {
 			const thinking = block.thinking.trim();
 			if (thinking) {
+				if (isNarrationThinkingBlock(block)) {
+					lines.push(thinking, "");
+					return;
+				}
 				lines.push("> **Thinking**", ">");
 				for (const line of thinking.split("\n")) lines.push(`> ${line}`);
 				lines.push("");

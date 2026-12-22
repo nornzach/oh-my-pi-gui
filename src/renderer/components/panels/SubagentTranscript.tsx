@@ -11,19 +11,10 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { AgentMessage, SubagentSnapshot } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { messageText } from "../../lib/messages";
 import { toast } from "../../stores/toast";
 import { Button, Spinner } from "../common";
 import { registerTranscriptToolCalls } from "./subagent-graph";
-
-function messageText(message: AgentMessage): string {
-	if (typeof message.content === "string") return message.content.trim();
-	if (!Array.isArray(message.content)) return "";
-	return message.content
-		.filter(part => part.type === "text")
-		.map(part => (part.type === "text" ? part.text : ""))
-		.join("\n")
-		.trim();
-}
 
 interface TranscriptState {
 	loading: boolean;

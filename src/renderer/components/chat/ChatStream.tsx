@@ -24,7 +24,7 @@ import { describeError, describeProviderError } from "../../lib/errors";
 import { cx, formatClock, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { messageTimestampMs } from "../../lib/message-identity";
-import { abortActiveTurn, isRenderableMessageText, messageText } from "../../lib/messages";
+import { abortActiveTurn, isReasoningThinkingBlock, isRenderableMessageText, messageText } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import { collapsibleReadTarget, groupReadRows, type ReadGroupEntry } from "../../lib/read-group";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -1063,7 +1063,7 @@ function ProcessGroup({
 	row: Extract<HistoryRow, { kind: "process" }>;
 }) {
 	const only = row.messages.length === 1 ? row.messages[0] : undefined;
-	if (only && Array.isArray(only.content) && only.content.every(block => block.type === "thinking")) {
+	if (only && Array.isArray(only.content) && only.content.every(isReasoningThinkingBlock)) {
 		return <MessageBubble compact message={only} thinkingDisclosure={{ expanded, onExpandedChange }} />;
 	}
 	return (

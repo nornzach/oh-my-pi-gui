@@ -51,6 +51,8 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import {
 	editableMessageText,
 	forkSessionFromMessageInNewTab,
+	isNarrationThinkingBlock,
+	isReasoningThinkingBlock,
 	isRenderableMessageText,
 	resendEditedMessage,
 } from "../../lib/messages";
@@ -1093,8 +1095,9 @@ export const MessageBubble = memo(function MessageBubble({
 
 	const handleCopy = () => {
 		const text = content
-			.filter((block): block is Extract<MessageContent, { type: "text" }> => block.type === "text")
-			.map(block => block.text)
+			.flatMap(block =>
+				block.type === "text" ? [block.text] : isNarrationThinkingBlock(block) ? [block.thinking] : [],
+			)
 			.join("\n\n");
 		void copyText(text).then(ok => {
 			if (!ok) return;
@@ -1393,7 +1396,15 @@ export const MessageBubble = memo(function MessageBubble({
 		sawNonToolBlock = true;
 	};
 	for (const block of content) {
-		if (block.type === "thinking") {
+		if (isNarrationThinkingBlock(block)) {
+			if (!isRenderableMessageText(block.thinking)) continue;
+			flushThinking();
+			blocks.push(<MarkdownRenderer key={blocks.length} content={block.thinking} />);
+			sawNonToolBlock = true;
+			sawReplyContent = true;
+			continue;
+		}
+		if (isReasoningThinkingBlock(block)) {
 			if (isRenderableMessageText(block.thinking)) {
 				thinking.push(block.thinking);
 				if (typeof block.duration === "number" && Number.isFinite(block.duration) && block.duration > 0) {

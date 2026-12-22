@@ -2,7 +2,13 @@
 
 import type { AgentMessage, MessageContent, RpcQueuedMessage } from "../../../shared/rpc-types";
 import { messageIdentity, messageTimestampMs } from "../../lib/message-identity";
-import { isRenderableMessageText, messageText, splitReaction } from "../../lib/messages";
+import {
+	isNarrationThinkingBlock,
+	isReasoningThinkingBlock,
+	isRenderableMessageText,
+	messageText,
+	splitReaction,
+} from "../../lib/messages";
 import type { ReadGroupEntry, ReadGroupUsage } from "../../lib/read-group";
 import type { QueueLane } from "../../stores/queue";
 import { isTodoTool } from "../../stores/todo";
@@ -343,14 +349,28 @@ function splitMessageReaction(message: AgentMessage): { message: AgentMessage; r
 		return split.emoji ? { message: { ...message, content: split.body }, reaction: split.emoji } : { message };
 	}
 	if (!Array.isArray(message.content)) return { message };
-	const index = message.content.findIndex(block => block.type === "text" && block.text.length > 0);
+	const index = message.content.findIndex(
+		block =>
+			(block.type === "text" && block.text.length > 0) ||
+			(isNarrationThinkingBlock(block) && block.thinking.length > 0),
+	);
 	const block = message.content[index];
-	if (block?.type !== "text") return { message };
-	const split = splitReaction(block.text);
-	if (!split.emoji) return { message };
-	const content = message.content.slice();
-	content[index] = { ...block, text: split.body };
-	return { message: { ...message, content }, reaction: split.emoji };
+	if (!block) return { message };
+	if (block.type === "text") {
+		const split = splitReaction(block.text);
+		if (!split.emoji) return { message };
+		const content = message.content.slice();
+		content[index] = { ...block, text: split.body };
+		return { message: { ...message, content }, reaction: split.emoji };
+	}
+	if (isNarrationThinkingBlock(block)) {
+		const split = splitReaction(block.thinking);
+		if (!split.emoji) return { message };
+		const content = message.content.slice();
+		content[index] = { ...block, thinking: split.body };
+		return { message: { ...message, content }, reaction: split.emoji };
+	}
+	return { message };
 }
 
 function messageToolIds(message: AgentMessage): string[] {
@@ -452,7 +472,7 @@ function summarizeProcess(messages: AgentMessage[]): ProcessMeta {
 	for (const message of messages) {
 		failedEvents += launchCompletionFailureCount(message);
 		for (const block of messageContent(message)) {
-			if (block.type === "thinking" && isRenderableMessageText(block.thinking)) thinkingCount++;
+			if (isReasoningThinkingBlock(block) && isRenderableMessageText(block.thinking)) thinkingCount++;
 			if (block.type !== "toolCall") continue;
 			toolCallIds.push(toolEntryKey(block));
 			toolNames.push(block.name);
@@ -555,13 +575,13 @@ export function buildHistoryRows(
 		}
 
 		const thinking = message.content.filter(
-			block => block.type === "thinking" && isRenderableMessageText(block.thinking),
+			block => isReasoningThinkingBlock(block) && isRenderableMessageText(block.thinking),
 		);
 		if (thinking.length > 0) {
 			processMessages.push({ ...message, content: thinking });
 			const coreMessage: AgentMessage = {
 				...message,
-				content: message.content.filter(block => block.type !== "thinking"),
+				content: message.content.filter(block => !isReasoningThinkingBlock(block)),
 			};
 			if (isVisibleTranscriptMessage(coreMessage)) {
 				flushProcess();

@@ -3184,7 +3184,13 @@ export type AssistantMessageEvent =
 	| { type: "text_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
 	| { type: "thinking_start"; contentIndex: number; block?: ThinkingContent; partial?: AgentMessage }
 	| { type: "thinking_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
-	| { type: "thinking_end"; contentIndex: number; block?: ThinkingContent; partial?: AgentMessage }
+	| {
+			type: "thinking_end";
+			contentIndex: number;
+			content?: string;
+			block?: Omit<ThinkingContent, "thinking"> & { thinking?: string };
+			partial?: AgentMessage;
+	  }
 	| { type: "toolcall_delta"; contentIndex: number; delta: string; partial?: AgentMessage }
 	| { type: "toolcall_end"; contentIndex: number; toolCall: ToolCallContent; partial?: AgentMessage };
 

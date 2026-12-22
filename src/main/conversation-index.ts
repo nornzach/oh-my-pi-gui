@@ -23,7 +23,7 @@ import type {
 	SessionKind,
 } from "../shared/ipc-types";
 
-const SCHEMA_VERSION = "1";
+const SCHEMA_VERSION = "2";
 /** Bytes before the read offset that must still match for an append-only read. */
 const TAIL_CHECK_BYTES = 64;
 /** Bytes read per chunk; the main process yields between chunks. */
@@ -103,10 +103,13 @@ export function parseMessageLine(line: string): ParsedMessage | null {
 	if (typeof message.content === "string") body = message.content;
 	else if (Array.isArray(message.content)) {
 		body = message.content
-			.filter(
-				(part): part is { type: "text"; text: string } => part?.type === "text" && typeof part.text === "string",
-			)
-			.map(part => part.text)
+			.flatMap(part => {
+				if (part?.type === "text" && typeof part.text === "string") return [part.text];
+				if (part?.type === "thinking" && part.narration === true && typeof part.thinking === "string") {
+					return [part.thinking];
+				}
+				return [];
+			})
 			.join("\n");
 	} else return null;
 	body = body.trim();

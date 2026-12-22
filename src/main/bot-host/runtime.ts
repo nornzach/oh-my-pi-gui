@@ -91,8 +91,12 @@ function textFromMessage(message: unknown): string {
 	if (!Array.isArray(message.content)) return "";
 	return message.content
 		.flatMap(block => {
-			if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return [];
-			return [block.text];
+			if (!isRecord(block)) return [];
+			if (block.type === "text" && typeof block.text === "string") return [block.text];
+			if (block.type === "thinking" && block.narration === true && typeof block.thinking === "string") {
+				return [block.thinking];
+			}
+			return [];
 		})
 		.join("");
 }
@@ -2081,6 +2085,49 @@ export class BotRuntime {
 					runId: active.runId,
 					delta: frame.assistantMessageEvent.delta,
 				});
+			}
+			return;
+		}
+		if (
+			frame.type === "message_update" &&
+			isRecord(frame.assistantMessageEvent) &&
+			frame.assistantMessageEvent.type === "thinking_end"
+		) {
+			const update = frame.assistantMessageEvent;
+			const blockRec = isRecord(update.block) ? update.block : undefined;
+			const partialContent =
+				isRecord(update.partial) && Array.isArray(update.partial.content) ? update.partial.content : undefined;
+			const contentIndex = typeof update.contentIndex === "number" ? update.contentIndex : -1;
+			const partialBlock =
+				contentIndex >= 0 && isRecord(partialContent?.[contentIndex]) ? partialContent[contentIndex] : undefined;
+			const isNarration =
+				blockRec?.narration === true || (partialBlock?.type === "thinking" && partialBlock.narration === true);
+			const narrationText =
+				typeof update.content === "string"
+					? update.content
+					: partialBlock?.type === "thinking" && typeof partialBlock.thinking === "string"
+						? partialBlock.thinking
+						: "";
+			if (isNarration && narrationText.trim().length > 0 && !PUNCTUATION_ONLY_RE.test(narrationText.trim())) {
+				const prior = this.#streamedTexts.get(active.runId) ?? "";
+				const chunk = prior.length > 0 ? `\n\n${narrationText}` : narrationText;
+				this.#streamedTexts.set(active.runId, prior + chunk);
+				if (active.groupId) {
+					this.#events.emit({
+						type: "group.delta",
+						groupId: active.groupId,
+						botId: bot.id,
+						runId: active.runId,
+						delta: chunk,
+					});
+				} else {
+					this.#events.emit({
+						type: "message.delta",
+						botId: bot.id,
+						runId: active.runId,
+						delta: chunk,
+					});
+				}
 			}
 			return;
 		}

@@ -1,6 +1,7 @@
 import { createStore } from "zustand/vanilla";
 import type { AgentMessage, AgentSessionEvent, MessagesPage } from "../../shared/rpc-types";
 import { isStrippedCopyOf, messageIdentity, sameMessageContent } from "../lib/message-identity";
+import { isRenderableMessageText } from "../lib/messages";
 import { reportedReasoningTokens } from "../lib/thinking";
 import { createScopedStoreHook } from "./session-runtime-context";
 
@@ -16,7 +17,10 @@ export interface MessagesSnapshot {
 	lastAppended: AgentMessage[];
 	streamingMessage: AgentMessage | null;
 	streamingText: string;
+	streamingTextNeedsSeparator?: boolean;
 	streamingThinking: string;
+	streamingThinkingNeedsSeparator?: boolean;
+	streamingThinkingBlockStart?: number | null;
 	streamingThinkingStartedAt: number | null;
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
@@ -40,7 +44,13 @@ export interface MessagesStore {
 	lastAppended: AgentMessage[];
 	streamingMessage: AgentMessage | null;
 	streamingText: string;
+	/** True right after a narration thinking block was promoted into `streamingText`, so a subsequent `text_delta` starts a new paragraph. */
+	streamingTextNeedsSeparator: boolean;
 	streamingThinking: string;
+	/** True right after a thinking block finished so the next thinking block starts a new paragraph. */
+	streamingThinkingNeedsSeparator: boolean;
+	/** Start offset inside `streamingThinking` of the open thinking block (for narration lift on `thinking_end`). */
+	streamingThinkingBlockStart: number | null;
 	streamingThinkingStartedAt: number | null;
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
@@ -84,7 +94,10 @@ const initialState = {
 	lastAppended: [] as AgentMessage[],
 	streamingMessage: null as AgentMessage | null,
 	streamingText: "",
+	streamingTextNeedsSeparator: false,
 	streamingThinking: "",
+	streamingThinkingNeedsSeparator: false,
+	streamingThinkingBlockStart: null as number | null,
 	streamingThinkingStartedAt: null as number | null,
 	streamingThinkingCompletedMs: 0,
 	streamingThinkingDurationMs: null as number | null,
@@ -269,8 +282,12 @@ export function mergeFetchedTranscript(
 	return reinsertLocalRows(merged, current.slice(0, before.length).filter(isLocalOnly));
 }
 
-export const createMessagesStore = () =>
-	createStore<MessagesStore>()((set, get) => ({
+export const createMessagesStore = () => {
+	// Per-store-instance guards for streaming thinking block boundaries and duplicate thinking_end frames.
+	let streamingThinkingContentStart: number | null = null;
+	let lastClosedThinkingIndex: number | null = null;
+
+	return createStore<MessagesStore>()((set, get) => ({
 		...initialState,
 		applyEvents: events => {
 			const state = get();
@@ -279,7 +296,10 @@ export const createMessagesStore = () =>
 				liveMessages,
 				streamingMessage,
 				streamingText,
+				streamingTextNeedsSeparator,
 				streamingThinking,
+				streamingThinkingNeedsSeparator,
+				streamingThinkingBlockStart,
 				streamingThinkingStartedAt,
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
@@ -294,7 +314,12 @@ export const createMessagesStore = () =>
 						if (event.message.role !== "assistant") break;
 						streamingMessage = event.message;
 						streamingText = "";
+						streamingTextNeedsSeparator = false;
 						streamingThinking = "";
+						streamingThinkingNeedsSeparator = false;
+						streamingThinkingBlockStart = null;
+						streamingThinkingContentStart = null;
+						lastClosedThinkingIndex = null;
 						streamingThinkingStartedAt = null;
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
@@ -309,36 +334,95 @@ export const createMessagesStore = () =>
 							streamingReasoningTokens = reported;
 						}
 						if (update.type === "text_delta") {
+							if (update.delta.length > 0 && streamingThinkingActive) {
+								streamingThinkingActive = false;
+								streamingThinkingStartedAt = null;
+								streamingThinkingBlockStart = null;
+								streamingThinkingContentStart = null;
+								streamingThinkingNeedsSeparator = streamingThinking.length > 0;
+							}
+							if (streamingTextNeedsSeparator && streamingText.length > 0 && update.delta.length > 0) {
+								streamingText += "\n\n";
+								streamingTextNeedsSeparator = false;
+							}
 							streamingText += update.delta;
 						} else if (update.type === "thinking_start") {
 							if (!streamingThinkingActive) {
 								streamingThinkingActive = true;
 								streamingThinkingStartedAt = Date.now();
 							}
+							streamingThinkingBlockStart = streamingThinking.length;
+							streamingThinkingContentStart = streamingThinking.length;
+							if (lastClosedThinkingIndex === update.contentIndex) lastClosedThinkingIndex = null;
 						} else if (update.type === "thinking_delta") {
 							if (!streamingThinkingActive) {
 								streamingThinkingActive = true;
 								streamingThinkingStartedAt = Date.now();
+								streamingThinkingBlockStart = streamingThinking.length;
+								streamingThinkingContentStart = streamingThinking.length;
 							} else if (streamingThinkingStartedAt === null) {
 								streamingThinkingStartedAt = Date.now();
 							}
+							if (streamingThinkingBlockStart === null) {
+								streamingThinkingBlockStart = streamingThinking.length;
+								streamingThinkingContentStart = streamingThinking.length;
+							}
+							if (streamingThinkingNeedsSeparator && streamingThinking.length > 0 && update.delta.length > 0) {
+								streamingThinking += "\n\n";
+								streamingThinkingContentStart = streamingThinking.length;
+								streamingThinkingNeedsSeparator = false;
+							}
 							streamingThinking += update.delta;
 						} else if (update.type === "thinking_end") {
+							if (streamingThinkingBlockStart === null && lastClosedThinkingIndex === update.contentIndex) {
+								break;
+							}
+							lastClosedThinkingIndex = update.contentIndex;
 							const partialBlock = Array.isArray(update.partial?.content)
 								? update.partial.content[update.contentIndex]
 								: undefined;
-							const partialDuration = partialBlock?.type === "thinking" ? partialBlock.duration : undefined;
-							const blockDuration = update.block?.duration ?? partialDuration;
-							const elapsed =
-								typeof blockDuration === "number" && Number.isFinite(blockDuration) && blockDuration >= 0
-									? blockDuration
-									: streamingThinkingStartedAt !== null
-										? Math.max(0, Date.now() - streamingThinkingStartedAt)
-										: 0;
-							streamingThinkingCompletedMs += elapsed;
-							streamingThinkingDurationMs = streamingThinkingCompletedMs;
-							streamingThinkingStartedAt = null;
-							streamingThinkingActive = false;
+							const isNarration =
+								update.block?.narration === true ||
+								(partialBlock?.type === "thinking" && partialBlock.narration === true);
+							if (isNarration) {
+								const blockStart = streamingThinkingBlockStart ?? streamingThinking.length;
+								const contentStart = streamingThinkingContentStart ?? blockStart;
+								const priorThinking = streamingThinking.slice(0, blockStart);
+								const streamedSlice = streamingThinking.slice(contentStart);
+								const narrationText =
+									typeof update.content === "string"
+										? update.content
+										: partialBlock?.type === "thinking" && typeof partialBlock.thinking === "string"
+											? partialBlock.thinking
+											: streamedSlice;
+								streamingThinking = priorThinking;
+								streamingThinkingNeedsSeparator = priorThinking.length > 0;
+								if (isRenderableMessageText(narrationText)) {
+									streamingText =
+										streamingText.length > 0 ? `${streamingText}\n\n${narrationText}` : narrationText;
+									streamingTextNeedsSeparator = true;
+								}
+								streamingThinkingStartedAt = null;
+								streamingThinkingActive = false;
+								streamingThinkingBlockStart = null;
+								streamingThinkingContentStart = null;
+							} else {
+								const partialDuration = partialBlock?.type === "thinking" ? partialBlock.duration : undefined;
+								const blockDuration = update.block?.duration ?? partialDuration;
+								const elapsed =
+									typeof blockDuration === "number" && Number.isFinite(blockDuration) && blockDuration >= 0
+										? blockDuration
+										: streamingThinkingStartedAt !== null
+											? Math.max(0, Date.now() - streamingThinkingStartedAt)
+											: 0;
+								streamingThinkingCompletedMs += elapsed;
+								streamingThinkingDurationMs = streamingThinkingCompletedMs;
+								streamingThinkingNeedsSeparator = streamingThinking.length > 0;
+								streamingThinkingStartedAt = null;
+								streamingThinkingActive = false;
+								streamingThinkingBlockStart = null;
+								streamingThinkingContentStart = null;
+							}
 						}
 						break;
 					}
@@ -349,7 +433,12 @@ export const createMessagesStore = () =>
 						if (event.message.role === "assistant") {
 							streamingMessage = null;
 							streamingText = "";
+							streamingTextNeedsSeparator = false;
 							streamingThinking = "";
+							streamingThinkingNeedsSeparator = false;
+							streamingThinkingBlockStart = null;
+							streamingThinkingContentStart = null;
+							lastClosedThinkingIndex = null;
 							streamingThinkingStartedAt = null;
 							streamingThinkingCompletedMs = 0;
 							streamingThinkingDurationMs = null;
@@ -381,7 +470,12 @@ export const createMessagesStore = () =>
 						}
 						streamingMessage = null;
 						streamingText = "";
+						streamingTextNeedsSeparator = false;
 						streamingThinking = "";
+						streamingThinkingNeedsSeparator = false;
+						streamingThinkingBlockStart = null;
+						streamingThinkingContentStart = null;
+						lastClosedThinkingIndex = null;
 						streamingThinkingStartedAt = null;
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
@@ -395,7 +489,10 @@ export const createMessagesStore = () =>
 				liveMessages === state.liveMessages &&
 				streamingMessage === state.streamingMessage &&
 				streamingText === state.streamingText &&
+				streamingTextNeedsSeparator === state.streamingTextNeedsSeparator &&
 				streamingThinking === state.streamingThinking &&
+				streamingThinkingNeedsSeparator === state.streamingThinkingNeedsSeparator &&
+				streamingThinkingBlockStart === state.streamingThinkingBlockStart &&
 				streamingThinkingStartedAt === state.streamingThinkingStartedAt &&
 				streamingThinkingCompletedMs === state.streamingThinkingCompletedMs &&
 				streamingThinkingDurationMs === state.streamingThinkingDurationMs &&
@@ -411,7 +508,10 @@ export const createMessagesStore = () =>
 				liveMessages,
 				streamingMessage,
 				streamingText,
+				streamingTextNeedsSeparator,
 				streamingThinking,
+				streamingThinkingNeedsSeparator,
+				streamingThinkingBlockStart,
 				streamingThinkingStartedAt,
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
@@ -448,17 +548,23 @@ export const createMessagesStore = () =>
 			}),
 		appendLiveMessage: message => set(s => ({ liveMessages: [...s.liveMessages, message] })),
 		removeLiveMessage: message => set(s => ({ liveMessages: s.liveMessages.filter(entry => entry !== message) })),
-		clearStreaming: () =>
+		clearStreaming: () => {
+			streamingThinkingContentStart = null;
+			lastClosedThinkingIndex = null;
 			set({
 				streamingMessage: null,
 				streamingText: "",
+				streamingTextNeedsSeparator: false,
 				streamingThinking: "",
+				streamingThinkingNeedsSeparator: false,
+				streamingThinkingBlockStart: null,
 				streamingThinkingStartedAt: null,
 				streamingThinkingCompletedMs: 0,
 				streamingThinkingDurationMs: null,
 				streamingThinkingActive: false,
 				streamingReasoningTokens: undefined,
-			}),
+			});
+		},
 		clearDeliveredLiveMessages: () =>
 			set(s => ({
 				liveMessages: s.liveMessages.filter(message => isOptimisticUser(message) && !message.optimisticDelivered),
@@ -504,7 +610,10 @@ export const createMessagesStore = () =>
 				lastAppended: state.lastAppended,
 				streamingMessage: state.streamingMessage,
 				streamingText: state.streamingText,
+				streamingTextNeedsSeparator: state.streamingTextNeedsSeparator,
 				streamingThinking: state.streamingThinking,
+				streamingThinkingNeedsSeparator: state.streamingThinkingNeedsSeparator,
+				streamingThinkingBlockStart: state.streamingThinkingBlockStart,
 				streamingThinkingStartedAt: state.streamingThinkingStartedAt,
 				streamingThinkingCompletedMs: state.streamingThinkingCompletedMs,
 				streamingThinkingDurationMs: state.streamingThinkingDurationMs,
@@ -516,6 +625,8 @@ export const createMessagesStore = () =>
 			};
 		},
 		restoreSnapshot: snapshot => {
+			streamingThinkingContentStart = null;
+			lastClosedThinkingIndex = null;
 			if (!snapshot) {
 				get().reset();
 				return;
@@ -526,7 +637,10 @@ export const createMessagesStore = () =>
 				lastAppended: snapshot.lastAppended,
 				streamingMessage: snapshot.streamingMessage,
 				streamingText: snapshot.streamingText,
+				streamingTextNeedsSeparator: snapshot.streamingTextNeedsSeparator ?? false,
 				streamingThinking: snapshot.streamingThinking,
+				streamingThinkingNeedsSeparator: snapshot.streamingThinkingNeedsSeparator ?? false,
+				streamingThinkingBlockStart: snapshot.streamingThinkingBlockStart ?? null,
 				streamingThinkingStartedAt: snapshot.streamingThinkingStartedAt ?? null,
 				streamingThinkingCompletedMs: snapshot.streamingThinkingCompletedMs ?? 0,
 				streamingThinkingDurationMs: snapshot.streamingThinkingDurationMs ?? null,
@@ -537,8 +651,13 @@ export const createMessagesStore = () =>
 				isLoadingPage: snapshot.isLoadingPage,
 			});
 		},
-		reset: () => set(initialState),
+		reset: () => {
+			streamingThinkingContentStart = null;
+			lastClosedThinkingIndex = null;
+			set(initialState);
+		},
 	}));
+};
 
 const defaultMessagesStore = createMessagesStore();
 export const useMessagesStore = createScopedStoreHook("messages", defaultMessagesStore);

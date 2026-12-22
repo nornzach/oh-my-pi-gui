@@ -84,7 +84,9 @@ export function ThinkingBlock({
 		live ? (s.streamingReasoningTokens ?? reportedReasoningTokens(s.streamingMessage?.usage)) : undefined,
 	);
 	const streamTime = useMessagesStore(s => (live ? s.streamingMessage?.timestamp : undefined));
+	const streamingThinkingActive = useMessagesStore(s => live && s.streamingThinkingActive);
 	const streamingTextStarted = useMessagesStore(s => live && isRenderableMessageText(s.streamingText));
+	const thinkingLive = streamingThinkingActive || !streamingTextStarted;
 	const storeLevel = useModelStore(s => s.thinkingLevel);
 	const hideThinkingBlock = useDisplayPreference("hideThinkingBlock");
 	const proseOnly = useDisplayPreference("proseOnlyThinking");
@@ -93,7 +95,7 @@ export function ThinkingBlock({
 	const compact = useUiStore(s => s.transcriptDetail === "compact");
 	const thinkingEnded = typeof durationMs === "number" && Number.isFinite(durationMs);
 	const defaultOpen =
-		live && !streamingTextStarted && !thinkingEnded
+		live && thinkingLive && !thinkingEnded
 			? thinkingExpanded || (!compact && autoCollapseProcess)
 			: thinkingExpanded && !autoCollapseProcess;
 	const [localOpen, setLocalOpen] = useState(defaultOpen);
@@ -104,7 +106,7 @@ export function ThinkingBlock({
 	useEffect(() => setLocalOpen(defaultOpen), [defaultOpen]);
 
 	const content = live ? streamingThinking : (text ?? "");
-	const isLive = live && !streamingTextStarted && !thinkingEnded && content.length > 0;
+	const isLive = live && thinkingLive && !thinkingEnded && content.length > 0;
 	// Formatting, word/line counts, and Markdown parse share the same bounded cadence as reply text.
 	// Previously a long reasoning stream reprocessed its entire growing prefix
 	// on every 16 ms event batch, even while the block was collapsed.

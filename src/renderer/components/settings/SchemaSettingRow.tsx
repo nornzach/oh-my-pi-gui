@@ -24,6 +24,7 @@ import { notePendingRestart, usePendingRestarts } from "../../stores/settings-re
 import { toast } from "../../stores/toast";
 import { Button, Input, TextArea } from "../common";
 import { ArrayChipEditor } from "./editors/ArrayChipEditor";
+import { BashPatternsEditor } from "./editors/BashPatternsEditor";
 import { type EnumerableOption, EnumerableSelect } from "./editors/EnumerableSelect";
 import { ProviderLimitsEditor } from "./editors/ProviderLimitsEditor";
 import { RecordKvEditor } from "./editors/RecordKvEditor";
@@ -369,6 +370,7 @@ function SchemaSettingRow({
 				value !== null &&
 				typeof value === "object" &&
 				!Array.isArray(value);
+			const bashPatterns = entry.path === "bash.patterns";
 			return (
 				<div className="omp-settings-row transition-colors">
 					<div className="flex items-center gap-2">
@@ -401,6 +403,15 @@ function SchemaSettingRow({
 									label: schemaOptionText(lang, option.label),
 								}))}
 								values={value as string[]}
+							/>
+						</div>
+					) : bashPatterns ? (
+						<div className="mt-2">
+							<BashPatternsEditor
+								disabled={saving}
+								onCommit={async next => (await commit(next)) !== "failed"}
+								provenance={savedProvenance ?? entry.provenance}
+								value={value}
 							/>
 						</div>
 					) : providerLimits ? (

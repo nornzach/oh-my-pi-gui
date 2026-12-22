@@ -383,8 +383,12 @@ function textFromMessage(message: unknown): string {
 	if (!Array.isArray(message.content)) return "";
 	return message.content
 		.flatMap(block => {
-			if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return [];
-			return [block.text];
+			if (!isRecord(block)) return [];
+			if (block.type === "text" && typeof block.text === "string") return [block.text];
+			if (block.type === "thinking" && block.narration === true && typeof block.thinking === "string") {
+				return [block.thinking];
+			}
+			return [];
 		})
 		.join("");
 }
@@ -2305,6 +2309,25 @@ export class LocalBotRuntime {
 				) {
 					streamedText += event.assistantMessageEvent.delta;
 					batchedDelta += event.assistantMessageEvent.delta;
+				} else if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_end") {
+					const update = event.assistantMessageEvent;
+					const partialBlock = Array.isArray(update.partial?.content)
+						? update.partial.content[update.contentIndex]
+						: undefined;
+					const isNarration =
+						update.block?.narration === true ||
+						(partialBlock?.type === "thinking" && partialBlock.narration === true);
+					const narrationText =
+						typeof update.content === "string"
+							? update.content
+							: partialBlock?.type === "thinking" && typeof partialBlock.thinking === "string"
+								? partialBlock.thinking
+								: "";
+					if (isNarration && narrationText.trim().length > 0 && !PUNCTUATION_ONLY_RE.test(narrationText.trim())) {
+						const chunk = streamedText.length > 0 ? `\n\n${narrationText}` : narrationText;
+						streamedText += chunk;
+						batchedDelta += chunk;
+					}
 				} else if (event.type === "message_end" && event.message.role === "assistant") {
 					flushDelta();
 					const stopReason = event.message.stopReason;

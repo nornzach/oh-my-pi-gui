@@ -19,6 +19,7 @@ import {
 } from "../../../shared/rpc-types";
 import { copyText, cx, formatCost, formatTokens, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isNarrationThinkingBlock } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { markFailuresSeen, useAgentPagesStore } from "../../stores/agent-pages";
@@ -101,7 +102,13 @@ function transcriptText(messages: readonly AgentMessage[]): string {
 				: Array.isArray(content)
 					? content
 							.map(block =>
-								block.type === "text" ? block.text : block.type === "toolCall" ? `[${block.name}]` : "",
+								block.type === "text"
+									? block.text
+									: isNarrationThinkingBlock(block)
+										? block.thinking
+										: block.type === "toolCall"
+											? `[${block.name}]`
+											: "",
 							)
 							.filter(Boolean)
 							.join("\n")

@@ -9,6 +9,7 @@ import {
 	onFocusedSessionRuntimeChange,
 	onSessionRuntimeListChange,
 } from "./session-runtime-context";
+import { type ToolsStore, useToolsStore } from "./tools";
 
 export interface FormDraftState {
 	fields?: FormFieldDraft[];
@@ -235,6 +236,24 @@ export function commandForExtensionRequest(id: string): ((command: RpcCommand) =
 		}
 	}
 	return undefined;
+}
+
+/** Return the live tool arguments for a pending approval request's tool call, scoped strictly to its owning tab. */
+export function toolArgsForExtensionRequest(
+	requestId: string,
+	toolCallId?: string,
+	expectedToolName?: string,
+): Record<string, unknown> | undefined {
+	if (!toolCallId) return undefined;
+	for (const runtime of allSessionRuntimes()) {
+		const extStore = runtime.stores.get("extensionUi") as StoreApi<ExtensionUiStore> | undefined;
+		if (!extStore?.getState().pendingRequests.some(request => request.id === requestId)) continue;
+		const toolsStore = runtime.stores.get("tools") as StoreApi<ToolsStore> | undefined;
+		const entry = toolsStore?.getState().latestToolEntry(toolCallId);
+		return entry && (!expectedToolName || entry.toolName === expectedToolName) ? entry.args : undefined;
+	}
+	const entry = useToolsStore.getState().latestToolEntry(toolCallId);
+	return entry && (!expectedToolName || entry.toolName === expectedToolName) ? entry.args : undefined;
 }
 
 /** Drafts of a pending form, from whichever tab store owns the request. */

@@ -125,6 +125,13 @@ function extractMessageText(content: unknown): string {
 		if (!rec) continue;
 		if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
 			parts.push(rec.text.trim());
+		} else if (
+			rec.type === "thinking" &&
+			rec.narration === true &&
+			typeof rec.thinking === "string" &&
+			rec.thinking.trim()
+		) {
+			parts.push(rec.thinking.trim());
 		}
 	}
 	return parts.join("\n").trim();

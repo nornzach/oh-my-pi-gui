@@ -995,7 +995,7 @@ function ActiveDialog({
 			);
 		case "select":
 			return isApprovalRequest(request) ? (
-				<ApprovalDialog onRespond={respond} request={request} />
+				<ApprovalDialog key={request.id} onRespond={respond} request={request} />
 			) : (
 				<SelectDialog
 					onCancel={cancel}

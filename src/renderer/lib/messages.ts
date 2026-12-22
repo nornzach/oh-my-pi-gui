@@ -2,9 +2,11 @@ import type {
 	AgentMessage,
 	AudioContent,
 	ImageContent,
+	MessageContent,
 	RpcResponse,
 	RpcSessionTreeNode,
 	RpcSessionTreeResult,
+	ThinkingContent,
 } from "../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession, resetRetryPending } from "../hooks/use-rpc-events";
 import { audioContentToComposerAudio, type ComposerStore } from "../stores/composer";
@@ -46,13 +48,38 @@ export function splitReaction(text: string): { emoji?: string; body: string } {
 	const whitespace = rest.match(NEXT_REACTION_WHITESPACE_RE)?.[0].length ?? 0;
 	return { emoji, body: rest.slice(whitespace) };
 }
-/** Plain-text content of a message (user text lives in text blocks). */
+/** True for an Anthropic progress-update thinking block that presents as assistant prose. */
+export function isNarrationThinkingBlock(block: MessageContent): block is ThinkingContent & { narration: true } {
+	return block.type === "thinking" && block.narration === true;
+}
+
+/** True for an ordinary reasoning thinking block (not user-facing narration). */
+export function isReasoningThinkingBlock(block: MessageContent): block is ThinkingContent & { narration?: false } {
+	return block.type === "thinking" && block.narration !== true;
+}
+
+/**
+ * Display-only projection matching Core `presentNarrationAsAnswer`: rewrites
+ * `thinking` blocks flagged `narration: true` into `text` blocks without
+ * mutating the persisted message (keeping signatures intact for replay).
+ */
+export function presentNarrationAsAnswer(message: AgentMessage): AgentMessage {
+	if (!Array.isArray(message.content) || !message.content.some(isNarrationThinkingBlock)) return message;
+	return {
+		...message,
+		content: message.content.map(block =>
+			isNarrationThinkingBlock(block) ? { type: "text", text: block.thinking } : block,
+		),
+	};
+}
+
+/** Plain-text content of a message (text blocks plus user-facing narration blocks). */
 export function messageText(message: AgentMessage): string {
 	if (typeof message.content === "string") return message.content.trim();
 	if (!Array.isArray(message.content)) return "";
 	return message.content
-		.filter(part => part.type === "text")
-		.map(part => (part.type === "text" ? part.text : ""))
+		.filter(part => part.type === "text" || isNarrationThinkingBlock(part))
+		.map(part => (part.type === "text" ? part.text : isNarrationThinkingBlock(part) ? part.thinking : ""))
 		.join("\n")
 		.trim();
 }

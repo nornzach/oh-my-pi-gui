@@ -10,6 +10,7 @@ import { sessionRuntimeStore } from "../stores/session-runtime-context";
 import { useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { translate } from "./i18n";
+import { isReasoningThinkingBlock } from "./messages";
 import { focusedTabRpc } from "./tab-rpc";
 import { formatMessageMarkdown, formatTranscriptMarkdown } from "./transcript-copy";
 
@@ -55,7 +56,7 @@ function filterMessageBlocks(messages: AgentMessage[], options: SessionExportOpt
 			continue;
 		}
 		const filtered = (message.content as MessageContent[]).filter(block => {
-			if (!includeThinking && block.type === "thinking") return false;
+			if (!includeThinking && isReasoningThinkingBlock(block)) return false;
 			if (!includeTools && block.type === "toolCall") return false;
 			return true;
 		});

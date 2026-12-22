@@ -24,6 +24,8 @@ export interface ToolEntry {
 
 export interface ToolsStore {
 	activeTools: Map<string, ToolEntry>;
+	/** Look up the latest/running entry for a raw provider `toolCallId` (handles reused ids across turns). */
+	latestToolEntry: (callId: string) => ToolEntry | undefined;
 	/**
 	 * Rebuild the map from a transcript. `turnIsLive` marks the trailing
 	 * unanswered calls of the streaming turn as still running; every other
@@ -179,6 +181,11 @@ export const createToolsStore = () => {
 
 	return createStore<ToolsStore>()((set, get) => ({
 		activeTools: new Map(),
+		latestToolEntry: callId => {
+			const map = get().activeTools;
+			const key = runningEntryKeyByCallId.get(callId) ?? latestEntryKeyByCallId.get(callId) ?? callId;
+			return map.get(key);
+		},
 		hydrateMessages: (messages, options) => {
 			const now = Date.now();
 			resetEntryKeyTracking();

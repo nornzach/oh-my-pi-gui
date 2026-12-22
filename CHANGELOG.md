@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-22
+
+### Added
+
+- **Better Bash Auto-Approval & Visual Pattern Editor ([#125](https://github.com/nornzach/oh-my-pi-gui/issues/125))**:
+  - **Save command rules directly from the Bash approval dialog**: Single-command approval prompts now offer allowlist-guided safe pattern suggestions (e.g. `git status *`, `bun test *`, keeping destructive/script-running commands exact-match by default), an editable glob pattern field, and one-click **Always allow** / **Always deny** actions that save directly to `bash.patterns` and resolve the prompt immediately.
+  - **Compound Bash command breakdown**: Compound commands (including Core's `&&` approval breakdown and multi-command shell chains) are split per sub-command with Core-authoritative status badges, per-segment pattern inputs, **Skip / Allow / Deny** toggles, an **Allow all unmatched** shortcut, and an optional one-click checkbox to enable `bash.allowCompoundCommands` for `&&` chains.
+  - **Visual `bash.patterns` Settings editor**: Replaced the raw JSON textarea for `bash.patterns` with an ordered row editor featuring move up/down priority controls, inline pattern and `Allow` / `Prompt` / `Deny` editing, duplicate detection, inline per-rule `env` allowlist editing, read-only higher-layer (`project` / `overlay` / `runtime`) rule visibility so edits never promote project rules into global operator config, and a **Raw JSON** toggle for power users.
+  - Localized all new Bash approval and pattern editor strings across all 5 languages (`en`, `zh`, `ru`, `ko`, `th`).
+
+### Fixed
+
+- **Anthropic Progress Updates (`ThinkingContent.narration`) Render as Assistant Text ([#124](https://github.com/nornzach/oh-my-pi-gui/issues/124))**:
+  - Rendered `thinking` blocks flagged `narration: true` as regular assistant Markdown prose instead of collapsible thinking blocks across finalized messages (including when `hideThinkingBlock` is enabled), compact-mode process folding, emoji reaction lifting, transcript copy, Markdown/HTML/PDF export (preserving narration when thinking is excluded), transcript find, conversation search (`⇧⌘F`, with FTS index schema bump), Session Picker search snippets, subagent transcripts, and bot runtimes—without mutating persisted session messages or thinking signatures.
+  - Promoted streaming `thinking_end` narration blocks into live assistant text immediately when the signature resolves, while keeping subsequent thinking blocks live and preserving multi-block paragraph separation.
+
 ## [1.7.0] - 2026-12-21
 
 ### Added

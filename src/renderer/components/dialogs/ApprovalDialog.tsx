@@ -10,7 +10,7 @@
  */
 
 import { ShieldAlert, ShieldCheck } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
 	APPROVAL_APPROVE,
 	APPROVAL_APPROVE_ONCE,
@@ -19,8 +19,12 @@ import {
 	parseApprovalTitle,
 	resolveApprovalChoice,
 } from "../../../shared/approval-prompt";
+import { parseBashApprovalPrompt } from "../../lib/bash-patterns";
 import { useT } from "../../lib/i18n";
+import { createTabRpc, useTabRpc } from "../../lib/tab-rpc";
+import { commandForExtensionRequest, toolArgsForExtensionRequest } from "../../stores/extension-ui";
 import { Badge, type BadgeVariant, Button, Modal } from "../common";
+import { BashApprovalRules } from "./BashApprovalRules";
 
 const SESSION_OPTION = /^Approve (.+) for this session$/;
 
@@ -93,19 +97,52 @@ export function ApprovalDialog({
 	onRespond: (response: ApprovalResponse) => void;
 }) {
 	const t = useT();
+	const fallbackRpc = useTabRpc();
+	const rpc = useMemo(() => {
+		const ownerCommand = commandForExtensionRequest(request.id);
+		return ownerCommand ? createTabRpc(ownerCommand) : fallbackRpc;
+	}, [fallbackRpc, request.id]);
+	const [savingRule, setSavingRule] = useState(false);
+
 	const { toolName, body } = useMemo(() => {
 		const { toolName: name, body: rest } = parseApprovalTitle(request.title);
 		return { toolName: name || t("approval.unknownTool"), body: rest };
 	}, [request.title, t]);
 
+	const isBash = toolName === "bash";
+	const parsedBash = useMemo(() => {
+		if (!isBash) return null;
+		const args = toolArgsForExtensionRequest(request.id, request.toolCallId, "bash");
+		const fullCommand =
+			typeof args?.command === "string" && args.command.trim().length > 0 ? args.command : undefined;
+		return parseBashApprovalPrompt(body, fullCommand);
+	}, [isBash, request.id, request.toolCallId, body]);
+
 	const tier = tierFor(toolName);
 	const session = sessionOption(request);
 	const grants = grantOptions(request, session?.value);
-	const deny = () => onRespond({ value: resolveApprovalChoice(request.options, false) });
-	const approve = () => onRespond({ value: resolveApprovalChoice(request.options, true) });
+	const hasApproveOption = request.options.some(option => option !== APPROVAL_DENY);
+	const deny = () => {
+		if (savingRule) return;
+		onRespond({ value: resolveApprovalChoice(request.options, false) });
+	};
+	const approve = () => {
+		if (savingRule || !hasApproveOption) return;
+		onRespond({ value: resolveApprovalChoice(request.options, true) });
+	};
+	const decide = (approved: boolean) => {
+		if (approved && !hasApproveOption) return;
+		onRespond({ value: resolveApprovalChoice(request.options, approved) });
+	};
 
 	return (
-		<Modal initialFocus="panel" onClose={deny} open size="md" title={t("approval.title")}>
+		<Modal
+			initialFocus="panel"
+			onClose={deny}
+			open
+			size={parsedBash?.isCompound ? "lg" : "md"}
+			title={t("approval.title")}
+		>
 			<div className="flex flex-col">
 				<div className="flex items-center gap-2.5">
 					<ShieldAlert className="shrink-0 text-(--omp-warning)" size={18} />
@@ -116,7 +153,11 @@ export function ApprovalDialog({
 						{t(tier.key)}
 					</Badge>
 				</div>
-				<div className="mt-3 max-h-[45vh] overflow-y-auto rounded-md border border-(--omp-border-muted) bg-(--omp-code-bg) p-3">
+				<div
+					className={`mt-3 overflow-y-auto rounded-md border border-(--omp-border-muted) bg-(--omp-code-bg) p-3 ${
+						parsedBash?.isCompound ? "max-h-[16vh]" : "max-h-[32vh]"
+					}`}
+				>
 					{body ? (
 						<pre className="font-mono text-omp-sm leading-[1.55] break-words whitespace-pre-wrap text-(--omp-muted)">
 							{body}
@@ -125,12 +166,23 @@ export function ApprovalDialog({
 						<span className="text-omp-sm text-(--omp-dim) italic">{t("approval.noArgs")}</span>
 					)}
 				</div>
+				{parsedBash && parsedBash.segments.length > 0 && (
+					<BashApprovalRules
+						canApprove={hasApproveOption}
+						onDecision={decide}
+						onSavingChange={setSavingRule}
+						parsed={parsedBash}
+						rpc={rpc}
+						saving={savingRule}
+					/>
+				)}
 				{grants.length > 0 && (
 					<div className="mt-3 flex flex-col gap-1.5">
 						<span className="text-omp-xs font-medium text-(--omp-dim)">{t("approval.remember")}</span>
 						{grants.map(option => (
 							<button
-								className="rounded-md border border-(--omp-border-muted) px-3 py-1.5 text-left text-omp-xs text-(--omp-text-secondary) transition-colors hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg)"
+								className="rounded-md border border-(--omp-border-muted) px-3 py-1.5 text-left text-omp-xs text-(--omp-text-secondary) transition-colors hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg) disabled:opacity-50"
+								disabled={savingRule}
 								key={option}
 								onClick={() => onRespond({ value: option })}
 								type="button"
@@ -143,12 +195,13 @@ export function ApprovalDialog({
 				<div className="mt-4 flex items-center justify-between gap-2">
 					<span className="text-omp-xs text-(--omp-dim)">{t("approval.waiting")}</span>
 					<div className="flex gap-2">
-						<Button onClick={deny} size="md" variant="danger">
+						<Button disabled={savingRule} onClick={deny} size="md" variant="danger">
 							{t("approval.deny")}
 						</Button>
 						{session ? (
 							<Button
 								className="max-w-64"
+								disabled={savingRule}
 								onClick={() => onRespond({ value: session.value })}
 								size="md"
 								title={session.value}
@@ -157,9 +210,17 @@ export function ApprovalDialog({
 								<span className="truncate">{t("approval.approveSession", { subject: session.subject })}</span>
 							</Button>
 						) : null}
-						<Button variant="primary" size="md" icon={<ShieldCheck size={13} />} onClick={approve}>
-							{t("approval.approve")}
-						</Button>
+						{hasApproveOption ? (
+							<Button
+								disabled={savingRule}
+								icon={<ShieldCheck size={13} />}
+								onClick={approve}
+								size="md"
+								variant="primary"
+							>
+								{t("approval.approve")}
+							</Button>
+						) : null}
 					</div>
 				</div>
 			</div>
