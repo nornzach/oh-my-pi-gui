@@ -15,7 +15,7 @@ import type { RpcResponse, RpcSessionState } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { loopLimitText, parseLoopLimit } from "../../lib/loop-mode";
+import { loopConditionText, loopLimitText, parseLoopLimit } from "../../lib/loop-mode";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -60,7 +60,10 @@ export function ComposerModes() {
 	const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null);
 
 	const loopLimit = loopMode ? parseLoopLimit(loopMode.limit) : null;
-	const loopArgs = loopLimit ? loopLimitText(t, loopLimit) : t("modesPanel.loop.noLimit");
+	const loopLimitSummary = loopLimit ? loopLimitText(t, loopLimit) : t("modesPanel.loop.noLimit");
+	const loopArgs = loopMode?.condition
+		? `${loopLimitSummary} · ${loopConditionText(loopMode.condition)}`
+		: loopLimitSummary;
 	const activeModeLabels = [
 		planModeEnabled ? t("input.plan.label") : null,
 		preciseModeEnabled ? t("modesPanel.tabs.precise") : null,

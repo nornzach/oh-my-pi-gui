@@ -26,6 +26,8 @@ import { StreamingMarkdown } from "./StreamingText";
 export interface ThinkingBlockProps {
 	/** Finalized thinking text (from a completed message). */
 	text?: string;
+	/** True when `text` contains newline-delimited thinking titles (`thinkingTitles` setting). */
+	titles?: boolean;
 	/** Render the live streamingThinking buffer instead of `text`. */
 	live?: boolean;
 	/** Explicit thinking duration in milliseconds (preferred over startTime/endTime). */
@@ -67,6 +69,7 @@ const LEVEL_LABEL: Record<ThinkingLevel, string> = {
  */
 export function ThinkingBlock({
 	text,
+	titles = false,
 	live = false,
 	durationMs,
 	completedDurationMs,
@@ -80,6 +83,7 @@ export function ThinkingBlock({
 	// Finalized blocks must not subscribe to the live buffer: every thinking
 	// delta would re-render every mounted history block in the window.
 	const streamingThinking = useMessagesStore(s => (live ? s.streamingThinking : ""));
+	const streamingThinkingTitles = useMessagesStore(s => live && s.streamingThinkingTitles);
 	const reported = useMessagesStore(s =>
 		live ? (s.streamingReasoningTokens ?? reportedReasoningTokens(s.streamingMessage?.usage)) : undefined,
 	);
@@ -106,7 +110,16 @@ export function ThinkingBlock({
 	useEffect(() => setLocalOpen(defaultOpen), [defaultOpen]);
 
 	const content = live ? streamingThinking : (text ?? "");
-	const isLive = live && thinkingLive && !thinkingEnded && content.length > 0;
+	const isTitles = live ? streamingThinkingTitles : titles;
+	const latestTitle = useMemo(() => {
+		if (!isTitles || !content) return undefined;
+		const lines = content
+			.split("\n")
+			.map(line => line.trim())
+			.filter(Boolean);
+		return lines.at(-1);
+	}, [isTitles, content]);
+	const isLive = live && thinkingLive && !thinkingEnded && (content.length > 0 || streamingThinkingActive);
 	// Formatting, word/line counts, and Markdown parse share the same bounded cadence as reply text.
 	// Previously a long reasoning stream reprocessed its entire growing prefix
 	// on every 16 ms event batch, even while the block was collapsed.
@@ -115,6 +128,9 @@ export function ThinkingBlock({
 		() => (hideThinkingBlock ? "" : formatThinkingForDisplay(displayContent, proseOnly)),
 		[displayContent, hideThinkingBlock, proseOnly],
 	);
+	// Stay on the live pulse while reasoning is active with empty deltas or before
+	// the first throttled markdown flush lands, preventing a flicker to null.
+	const emptyLivePulse = isLive && (!content || !hasDisplayableThinking(content, formatted));
 
 	const resolvedLevel: ThinkingLevel = level ?? storeLevel ?? "medium";
 	// Theme tokens only cover off..xhigh; "max"/"persistent" map to xhigh and "inherit" to medium.
@@ -164,8 +180,9 @@ export function ThinkingBlock({
 
 	// The hidden pulse mirrors the TUI: only while this block is still
 	// streaming and the model is reasoning right now — once text output starts
-	// or the block finalizes, hidden thinking renders nothing.
-	const showPulse = hideThinkingBlock && isLive;
+	// or the block finalizes, hidden thinking renders nothing. Also shown for
+	// empty thinking deltas (`omitThinking` / Claude 5.6 pre-summary thinking).
+	const showPulse = (hideThinkingBlock || emptyLivePulse) && isLive;
 
 	const bodyRef = useRef<HTMLDivElement>(null);
 	const follow = useRef(true);
@@ -250,9 +267,9 @@ export function ThinkingBlock({
 		};
 	}, [compact, hideThinkingBlock, formatted]);
 
-	if (!content) return null;
+	if (!content && !emptyLivePulse) return null;
 
-	if (hideThinkingBlock) {
+	if (hideThinkingBlock || emptyLivePulse) {
 		if (!showPulse) return null;
 		const glyph = THINKING_GLYPH_FRAMES[glyphFrame % THINKING_GLYPH_FRAMES.length] ?? "…";
 		return (
@@ -262,15 +279,20 @@ export function ThinkingBlock({
 			>
 				<span
 					aria-hidden
-					className="inline-block w-3.5 text-center"
+					className="inline-block w-3.5 shrink-0 text-center"
 					style={{ color: `var(--omp-thinking-${tokenLevel})` }}
 				>
 					{glyph}
 				</span>
-				<span className="font-medium text-[var(--omp-muted)]">{t("chat.thinking.live")}</span>
+				<span className="shrink-0 font-medium text-[var(--omp-muted)]">{t("chat.thinking.live")}</span>
+				{latestTitle && (
+					<span className="omp-thinking-title min-w-0 truncate text-[var(--omp-dim)]">· {latestTitle}</span>
+				)}
 				{gauge}
 				{duration && (
-					<span className="omp-thinking-duration ml-auto tabular-nums text-[var(--omp-dim)]">{duration}</span>
+					<span className="omp-thinking-duration ml-auto shrink-0 tabular-nums text-[var(--omp-dim)]">
+						{duration}
+					</span>
 				)}
 			</div>
 		);
@@ -292,27 +314,43 @@ export function ThinkingBlock({
 			>
 				<ChevronRight
 					aria-hidden
-					className={cx("omp-thinking-chevron omp-disclosure-chevron", open && "rotate-90")}
+					className={cx("omp-thinking-chevron omp-disclosure-chevron shrink-0", open && "rotate-90")}
 					size={12}
 				/>
-				<Brain size={12} className="omp-thinking-brain" style={{ color: `var(--omp-thinking-${tokenLevel})` }} />
+				<Brain
+					size={12}
+					className="omp-thinking-brain shrink-0"
+					style={{ color: `var(--omp-thinking-${tokenLevel})` }}
+				/>
 				{isLive ? (
-					<span className="omp-thinking-state omp-thinking-shimmer font-medium">{t("chat.thinking.live")}</span>
+					<span className="omp-thinking-state omp-thinking-shimmer shrink-0 font-medium">
+						{t("chat.thinking.live")}
+					</span>
 				) : (
-					<span className="omp-thinking-state font-medium" style={{ color: `var(--omp-thinking-${tokenLevel})` }}>
+					<span
+						className="omp-thinking-state shrink-0 font-medium"
+						style={{ color: `var(--omp-thinking-${tokenLevel})` }}
+					>
 						{t("chat.thinking.done")}
 					</span>
 				)}
-				<span className="omp-thinking-level text-[var(--omp-dim)]">{LEVEL_LABEL[resolvedLevel]}</span>
+				{latestTitle && (isLive || !open) && (
+					<span className="omp-thinking-title min-w-0 truncate text-[var(--omp-text-secondary)]">
+						· {latestTitle}
+					</span>
+				)}
+				<span className="omp-thinking-level shrink-0 text-[var(--omp-dim)]">{LEVEL_LABEL[resolvedLevel]}</span>
 				{gauge}
 				{!compact && (
-					<span className="omp-thinking-count tabular-nums text-[var(--omp-dim)]">
+					<span className="omp-thinking-count shrink-0 whitespace-nowrap tabular-nums text-[var(--omp-dim)]">
 						{t("chat.thinking.words", { count: words.toLocaleString(), plural: words === 1 ? "" : "s" })} ·{" "}
 						{t("chat.thinking.lines", { count: lines.toLocaleString(), plural: lines === 1 ? "" : "s" })}
 					</span>
 				)}
 				{duration && (
-					<span className="omp-thinking-duration ml-auto tabular-nums text-[var(--omp-dim)]">{duration}</span>
+					<span className="omp-thinking-duration ml-auto shrink-0 whitespace-nowrap tabular-nums text-[var(--omp-dim)]">
+						{duration}
+					</span>
 				)}
 			</button>
 			<Collapse open={open}>
@@ -326,7 +364,22 @@ export function ThinkingBlock({
 					}}
 					className="omp-thinking-body max-h-64 overflow-y-auto px-3 pb-2 font-mono text-omp-sm leading-[1.45] text-[var(--omp-muted)]"
 				>
-					{isLive ? (
+					{isTitles ? (
+						<ul className="space-y-1 py-0.5">
+							{formatted
+								.split("\n")
+								.map(line => line.trim())
+								.filter(Boolean)
+								.map((line, idx) => (
+									<li key={`${idx}:${line}`} className="flex items-start gap-1.5">
+										<span aria-hidden className="shrink-0 text-[var(--omp-dim)]">
+											·
+										</span>
+										<span className="min-w-0 break-words">{line}</span>
+									</li>
+								))}
+						</ul>
+					) : isLive ? (
 						<StreamingMarkdown content={formatted} throttle={false} />
 					) : (
 						<MarkdownRenderer content={formatted} />

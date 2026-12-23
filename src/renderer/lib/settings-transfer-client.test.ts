@@ -51,6 +51,7 @@ afterEach(() => {
 		keymapDisabled: [],
 		keymapHydrated: false,
 		sidebarSessionModel: true,
+		notificationBadges: true,
 		displayPreferences: {},
 	});
 	vi.restoreAllMocks();
@@ -164,6 +165,7 @@ describe("runSettingsImport", () => {
 			restartRequired: false,
 			appliedGuiPrefs: {
 				sidebarSessionModel: false,
+				notificationBadges: false,
 				displayPreferences: { hideThinkingBlock: true },
 			},
 			appliedWorkspaces: false,
@@ -220,6 +222,7 @@ describe("runSettingsImport", () => {
 		});
 
 		expect(useUiStore.getState().sidebarSessionModel).toBe(false);
+		expect(useUiStore.getState().notificationBadges).toBe(false);
 		expect(useUiStore.getState().displayPreferences).toEqual({
 			hideThinkingBlock: true,
 			showProgress: true,

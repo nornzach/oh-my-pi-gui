@@ -23,8 +23,7 @@ import { useUiStore } from "./ui";
 export type TasksView = "tasks" | "runs" | "review" | "insights";
 
 export type TaskEditorState =
-	| { mode: "create"; initial: TaskDraft }
-	| { mode: "edit"; taskId: string; initial: TaskDraft };
+	{ mode: "create"; initial: TaskDraft } | { mode: "edit"; taskId: string; initial: TaskDraft };
 
 interface SchedulerStore {
 	snapshot: SchedulerSnapshot | null;

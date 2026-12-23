@@ -87,16 +87,7 @@ export interface CommandMenuItem {
 }
 
 export type CommandCategory =
-	| "session"
-	| "model"
-	| "context"
-	| "tools"
-	| "providers"
-	| "extensions"
-	| "modes"
-	| "view"
-	| "workspace"
-	| "other";
+	"session" | "model" | "context" | "tools" | "providers" | "extensions" | "modes" | "view" | "workspace" | "other";
 
 export interface CommandRegistryContext {
 	/**

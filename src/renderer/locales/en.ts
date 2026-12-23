@@ -1921,6 +1921,7 @@ export const en: Record<string, string> = {
 	"modesPanel.loop.promptLabel": "Loop prompt",
 	"modesPanel.loop.noPrompt": "No prompt captured yet — the next message you send becomes the loop prompt.",
 	"modesPanel.loop.limitLabel": "Limit",
+	"modesPanel.loop.conditionLabel": "Condition",
 	"modesPanel.loop.noLimit": "Unbounded",
 	"modesPanel.loop.limitValue.count": "{count} iterations",
 	"modesPanel.loop.limitValue.iterations": "{remaining} of {initial} iterations left",
@@ -2515,6 +2516,9 @@ export const en: Record<string, string> = {
 	"settings.gui.notificationsWhenFocused": "Notify while the window has focus",
 	"settings.gui.notificationsWhenFocusedDesc":
 		"Also notify when you are looking at the omp window. Off, a focused window stays quiet and the transcript already shows the outcome.",
+	"settings.gui.notificationBadges": "Show unread notification badges",
+	"settings.gui.notificationBadgesDesc":
+		"Show red unread badges on the top-right notification bell and sidebar scheduled tasks.",
 	"settings.gui.thinkingExpanded": "Expand reasoning by default",
 	"settings.gui.thinkingExpandedDesc":
 		"Show the model's reasoning trace without clicking each block; blocks can still be collapsed individually.",
@@ -3077,6 +3081,7 @@ export const en: Record<string, string> = {
 
 	// Realtime voice
 	"live.title": "Live Voice",
+	"live.model": "Voice model",
 	"live.phase.connecting": "Connecting…",
 	"live.phase.listening": "Listening",
 	"live.phase.working": "Working",
@@ -4291,6 +4296,8 @@ export const en: Record<string, string> = {
 	"usage.notConnected": "Agent not connected",
 	"usage.valueRemaining": "{value} remaining",
 	"usage.valueUnknown": "Remaining unknown",
+	"usage.valueOverUsed": "{percent} used",
+	"usage.valueDebt": "{amount} debt",
 
 	// Providers window additions
 	"providers.notConnected": "Agent not connected",
@@ -5775,6 +5782,8 @@ export const en: Record<string, string> = {
 	"modelRoles.presets.activeChip": "Preset: {preset}",
 	"modelRoles.presets.sessionLocalNote":
 		'Saved for this session only (bound to preset "{preset}"). Save the preset to persist changes.',
+	"modelRoles.sessionOnlyNote":
+		"Saved for this session only (modelRoleStorage is set to session). Save as a preset to reuse.",
 	"modelRoles.presets.unsavedBanner":
 		'Session overrides differ from preset "{preset}". Save to update the preset or keep session-only.',
 	"usage.modelSharesTitle": "Per-model share",
@@ -5863,6 +5872,8 @@ export const en: Record<string, string> = {
 	"btw.aside.deliveryFailed": "Not passed to the agent",
 	"btw.aside.restoredToEditor": "Unanswered aside message restored to the composer",
 	"btw.aside.openInBtw": "Open in Side Questions",
+	"btw.aside.collapse": "Minimize aside",
+	"btw.aside.expand": "Expand aside",
 
 	// Session references
 	"sessionRef.copyId": "Copy session ID",

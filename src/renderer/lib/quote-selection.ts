@@ -55,6 +55,7 @@ export function rangeQuoteText(range: Range): string {
 	host.style.cssText = "position:fixed;left:-99999px;top:0;width:800px;white-space:normal;pointer-events:none";
 	host.append(fragment);
 	document.body.append(host);
+	// biome-ignore lint/performance/useDomNodeTextContent: innerText is required to preserve Chromium block/line-break layout when quoting rendered Markdown.
 	const text = host.innerText;
 	host.remove();
 	return text;

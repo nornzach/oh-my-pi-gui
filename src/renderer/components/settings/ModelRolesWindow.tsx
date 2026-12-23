@@ -451,23 +451,31 @@ export function ModelRolesWindow() {
 			const res = await tabRpc.setModelRole(role, modelId, thinkingLevel);
 			if (res.success) {
 				// The receipt carries the stored selector, `:level` suffix included.
-				const receipt = res.data as { modelId?: string | null; savedToPreset?: string } | undefined;
+				const receipt = res.data as
+					| { modelId?: string | null; savedToPreset?: string; savedToSession?: boolean }
+					| undefined;
 				const saved = receipt?.modelId ?? modelId;
 				const message = saved ? t("modelRoles.set", { role, model: saved }) : t("modelRoles.cleared", { role });
-				if (droppedLevel && modelId) {
-					toast({
-						variant: "warning",
-						title: message,
-						message: t("modelRoles.levelDropped", { model: modelId, level: levelName(droppedLevel, t) }),
-					});
-				} else if (receipt?.savedToPreset) {
+				if (receipt?.savedToPreset) {
 					toast({
 						variant: "info",
 						title: message,
 						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
 					});
+				} else if (receipt?.savedToSession) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.sessionOnlyNote"),
+					});
 				} else {
 					toast({ variant: "success", message });
+				}
+				if (droppedLevel && modelId) {
+					toast({
+						variant: "warning",
+						message: t("modelRoles.levelDropped", { model: modelId, level: levelName(droppedLevel, t) }),
+					});
 				}
 				await load();
 			} else {

@@ -56,6 +56,10 @@ const BRAND_MARK_RULES: ReadonlyArray<{ match: readonly string[]; mark: BrandMar
 	{ match: ["cursor"], mark: { monogram: "CU", accent: "#475569" } },
 	{ match: ["tavily"], mark: { monogram: "TV", accent: "#2563eb" } },
 	{ match: ["exa"], mark: { monogram: "EX", accent: "#4f46e5" } },
+	{ match: ["sarvam"], mark: { monogram: "SA", accent: "#ea580c" } },
+	{ match: ["neuralwatt"], mark: { monogram: "NW", accent: "#16a34a" } },
+	{ match: ["subq"], mark: { monogram: "SQ", accent: "#0284c7" } },
+	{ match: ["devin"], mark: { monogram: "DV", accent: "#14b8a6" } },
 ];
 
 function fallbackMonogram(label: string): string {

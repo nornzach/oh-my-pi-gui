@@ -1,6 +1,6 @@
 {
   "name": "@oh-my-pi/omp-gui",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "author": "nornzach <287694139+nornzach@users.noreply.github.com>",
   "private": true,
   "type": "module",
@@ -83,7 +83,7 @@
     "zustand": "^5.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.0",
+    "@biomejs/biome": "2.6.11",
     "@playwright/test": "^1.50.0",
     "@tailwindcss/vite": "^4.0.0",
     "@types/bun": "^1.4.3",

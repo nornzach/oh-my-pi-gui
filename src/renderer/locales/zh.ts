@@ -1875,6 +1875,7 @@ export const zh: Record<string, string> = {
 	"modesPanel.loop.promptLabel": "循环提示词",
 	"modesPanel.loop.noPrompt": "尚未捕获提示词——你发送的下一条消息将成为循环提示词。",
 	"modesPanel.loop.limitLabel": "上限",
+	"modesPanel.loop.conditionLabel": "条件",
 	"modesPanel.loop.noLimit": "无限制",
 	"modesPanel.loop.limitValue.count": "{count} 次迭代",
 	"modesPanel.loop.limitValue.iterations": "剩余 {remaining} / 共 {initial} 次",
@@ -2449,6 +2450,8 @@ export const zh: Record<string, string> = {
 	"settings.gui.notificationsWhenFocused": "窗口聚焦时也通知",
 	"settings.gui.notificationsWhenFocusedDesc":
 		"正在查看 omp 窗口时也发出通知。关闭时，聚焦中的窗口保持安静，因为对话里已经显示结果。",
+	"settings.gui.notificationBadges": "显示未读通知红点",
+	"settings.gui.notificationBadgesDesc": "在右上角通知铃铛和左侧定时任务上显示未读红点。关闭后将彻底隐藏红点。",
 	"settings.gui.thinkingExpanded": "默认展开推理内容",
 	"settings.gui.thinkingExpandedDesc": "无需逐条点击即可查看模型的推理过程，仍可单独折叠某一条。",
 	"settings.gui.autoCollapseProcess": "正文开始输出时收起思考与工具步骤",
@@ -2992,6 +2995,7 @@ export const zh: Record<string, string> = {
 
 	// 实时语音
 	"live.title": "实时语音",
+	"live.model": "语音模型",
 	"live.phase.connecting": "正在连接…",
 	"live.phase.listening": "正在聆听",
 	"live.phase.working": "正在处理",
@@ -4191,6 +4195,8 @@ export const zh: Record<string, string> = {
 	"usage.notConnected": "代理未连接",
 	"usage.valueRemaining": "剩余 {value}",
 	"usage.valueUnknown": "剩余额度未知",
+	"usage.valueOverUsed": "已用 {percent}",
+	"usage.valueDebt": "欠费 {amount}",
 
 	// Providers window additions
 	"providers.notConnected": "代理未连接",
@@ -5641,6 +5647,7 @@ export const zh: Record<string, string> = {
 	"modelRoles.presets.failed": "预设更新失败",
 	"modelRoles.presets.activeChip": "预设：{preset}",
 	"modelRoles.presets.sessionLocalNote": "仅保存在当前会话（已绑定预设「{preset}」）。如需持久化请保存预设。",
+	"modelRoles.sessionOnlyNote": "仅保存在当前会话（角色存储模式为仅当前会话）。如需复用请保存为预设。",
 	"modelRoles.presets.unsavedBanner": "当前会话覆盖与预设「{preset}」不一致，可保存以更新预设或仅保留在当前会话。",
 	"usage.modelSharesTitle": "按模型占比",
 	"settings.editors.limitPlanBadge": "套餐上限：{limit}",
@@ -5728,6 +5735,8 @@ export const zh: Record<string, string> = {
 	"btw.aside.deliveryFailed": "未能转交代理",
 	"btw.aside.restoredToEditor": "未处理的侧边消息已放回输入框",
 	"btw.aside.openInBtw": "在侧边提问面板中打开",
+	"btw.aside.collapse": "折叠侧边回答",
+	"btw.aside.expand": "展开侧边回答",
 
 	// 会话引用
 	"sessionRef.copyId": "复制会话 ID",

@@ -136,6 +136,7 @@ function parseBashResult(result: unknown, isError: boolean | undefined): BashPar
 			? (details.async as { state?: unknown; jobId?: unknown })
 			: undefined;
 	const backgroundJobId = typeof asyncInfo?.jobId === "string" ? asyncInfo.jobId : undefined;
+	const liveJobId = typeof details?.job === "string" ? details.job : undefined;
 	const meta =
 		details?.meta != null && typeof details.meta === "object" ? (details.meta as Record<string, unknown>) : undefined;
 	const truncation =
@@ -181,6 +182,7 @@ function parseBashResult(result: unknown, isError: boolean | undefined): BashPar
 	const stats: string[] = [];
 	if (artifactId && !artifactPath) stats.push(`Artifact: ${artifactId}`);
 	if (asyncInfo?.state === "running" && backgroundJobId) stats.push(`Backgrounded: ${backgroundJobId}`);
+	else if (liveJobId) stats.push(`Job: ${liveJobId}`);
 	if (wallTimeMs != null) stats.push(`Wall: ${(wallTimeMs / 1000).toFixed(2)}s`);
 	if (timeoutDisabled) stats.push("Timeout: disabled");
 	if (timeoutSeconds != null) {

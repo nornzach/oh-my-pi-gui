@@ -208,4 +208,41 @@ describe("ThinkingBlock", () => {
 		});
 		expect(container.querySelector(".omp-thinking-pulse")).toBeNull();
 	});
+
+	it("shows a live Thinking pulse during empty thinking deltas and surfaces thinking titles in header", async () => {
+		useMessagesStore.setState({
+			streamingThinking: "",
+			streamingThinkingActive: true,
+			streamingThinkingTitles: false,
+			streamingText: "",
+		});
+		await mount(<ThinkingBlock live />);
+		expect(container.querySelector(".omp-thinking-block--pulse")).not.toBeNull();
+
+		await act(async () => {
+			useMessagesStore.setState({
+				streamingThinking: "Inspecting layout\nChecking theme tokens",
+				streamingThinkingActive: true,
+				streamingThinkingTitles: true,
+			});
+		});
+		expect(container.querySelector(".omp-thinking-title")?.textContent).toContain("Checking theme tokens");
+
+		// Expanding a finalized titles block renders each title on its own list item instead of one run-on line.
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ThinkingBlock
+						text={"Inspecting layout\nChecking theme tokens"}
+						titles
+						disclosure={{ expanded: true, onExpandedChange: () => {} }}
+					/>
+				</I18nProvider>,
+			);
+		});
+		const titleItems = [...container.querySelectorAll(".omp-thinking-body li")].map(el => el.textContent ?? "");
+		expect(titleItems).toHaveLength(2);
+		expect(titleItems[0]).toContain("Inspecting layout");
+		expect(titleItems[1]).toContain("Checking theme tokens");
+	});
 });

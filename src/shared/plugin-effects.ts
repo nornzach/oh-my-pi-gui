@@ -10,8 +10,7 @@ import { normalizeRepoPath } from "./plugin-source";
 import type { RpcMarketplacePluginComponents } from "./rpc-types";
 
 export type PluginMcpServer =
-	| { name: string; kind: "remote"; host: string }
-	| { name: string; kind: "local"; command: string };
+	{ name: string; kind: "remote"; host: string } | { name: string; kind: "local"; command: string };
 
 export interface PluginLspServer {
 	name: string;

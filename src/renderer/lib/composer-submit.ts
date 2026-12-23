@@ -201,7 +201,7 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 	}
 	if (name === "reload" || name === "refresh" || name === "reload-plugins") {
 		const tokens = args ? args.toLowerCase().split(/\s+/).filter(Boolean) : [];
-		let keep = false;
+		let keep = name === "reload-plugins";
 		let tree = false;
 		for (const token of tokens) {
 			if (token === "keep") keep = true;

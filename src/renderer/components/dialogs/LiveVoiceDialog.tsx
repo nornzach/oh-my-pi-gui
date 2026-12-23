@@ -17,10 +17,41 @@ import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner } from "../common";
 import { schemaOptionText } from "../settings/schema-localization";
 
+const GROK_VOICE_MODEL = "xai/grok-voice-3.0";
+/** Voices supported by `xai/grok-voice-3.0` (matches Core `GROK_VOICES`; `"eve"` is the default). */
+const GROK_VOICE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+	"eve",
+	"altair",
+	"ara",
+	"atlas",
+	"aurora",
+	"carina",
+	"castor",
+	"celeste",
+	"cosmo",
+	"helios",
+	"helix",
+	"iris",
+	"kepler",
+	"leo",
+	"liora",
+	"lumen",
+	"luna",
+	"lux",
+	"naksh",
+	"orion",
+	"perseus",
+	"rex",
+	"rigel",
+	"sal",
+	"sirius",
+	"ursa",
+	"zagan",
+	"zenith",
+].map(id => ({ value: id, label: `${id[0].toUpperCase()}${id.slice(1)}` }));
+
 type LiveAction =
-	| { kind: "frame"; frame: RpcLiveFrame }
-	| { kind: "reset" }
-	| { kind: "patch"; patch: Partial<LiveViewState> };
+	{ kind: "frame"; frame: RpcLiveFrame } | { kind: "reset" } | { kind: "patch"; patch: Partial<LiveViewState> };
 
 function liveReducer(state: LiveViewState, action: LiveAction): LiveViewState {
 	if (action.kind === "reset") return INITIAL_LIVE_STATE;
@@ -34,12 +65,17 @@ export function LiveVoiceDialog() {
 	const command = useTabCommand();
 	const tabId = useRuntimeTabId();
 	const generation = useRef(0);
+	const audioGenRef = useRef(0);
 	const transcriptEnd = useRef<HTMLDivElement>(null);
 	const open = useUiStore(state => state.liveOpen);
 	const closeStore = useUiStore(state => state.closeLive);
 	const [state, dispatch] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 	const [busy, setBusy] = useState(false);
 	const [loadingAudio, setLoadingAudio] = useState(false);
+	const [liveModel, setLiveModel] = useState("");
+	const [liveModels, setLiveModels] = useState<Array<{ value: string; label: string; description?: string }>>([]);
+	const [customEndpoint, setCustomEndpoint] = useState(false);
+	const [codexOnly, setCodexOnly] = useState(false);
 	const [voice, setVoice] = useState("");
 	const [voices, setVoices] = useState<Array<{ value: string; label: string }>>([]);
 	const [inputDevice, setInputDevice] = useState("");
@@ -54,6 +90,10 @@ export function LiveVoiceDialog() {
 		if (!open) return;
 		let active = true;
 		setLoadingAudio(true);
+		setLiveModel("");
+		setLiveModels([]);
+		setCustomEndpoint(false);
+		setCodexOnly(false);
 		setVoice("");
 		setVoices([]);
 		setInputDevice("");
@@ -63,13 +103,20 @@ export function LiveVoiceDialog() {
 		setEchoCancellation(true);
 		setNoiseSuppression(true);
 		setAutoGain(true);
+		setSavingAudio(false);
 		void command({ type: "get_settings_schema" })
 			.then(result => {
 				if (!active || !result.success) return;
 				const entries = (result.data as SettingsSchemaResult).entries;
 				const byPath = new Map(entries.map(entry => [entry.path, entry]));
 				const setting = byPath.get("live.voice");
-				const custom = byPath.get("live.endpoint")?.value;
+				const custom = Boolean(byPath.get("live.endpoint")?.value);
+				const isCodexOnly = byPath.get("live.provider")?.value === "codex";
+				const modelSetting = byPath.get("live.model");
+				setCustomEndpoint(custom);
+				setCodexOnly(isCodexOnly);
+				setLiveModels(custom || isCodexOnly ? [] : (modelSetting?.options ?? []));
+				setLiveModel(typeof modelSetting?.value === "string" ? modelSetting.value : "");
 				setVoices(custom ? [] : (setting?.options ?? []));
 				setVoice(typeof setting?.value === "string" ? setting.value : "");
 				const inputEntry = byPath.get("live.inputDevice");
@@ -91,26 +138,75 @@ export function LiveVoiceDialog() {
 			});
 		return () => {
 			active = false;
+			audioGenRef.current += 1;
 		};
 	}, [open, command]);
 
 	const updateAudioSetting = useCallback(
 		async (path: string, value: string | boolean | undefined, revert: () => void) => {
+			const audioGen = audioGenRef.current;
 			setSavingAudio(true);
 			try {
 				const res = await command({ type: "set_setting", path, value });
+				if (audioGen !== audioGenRef.current) return;
 				if (!res.success) {
 					revert();
 					toast({ variant: "error", message: res.error });
 				}
 			} catch (cause) {
+				if (audioGen !== audioGenRef.current) return;
 				revert();
 				toast({ variant: "error", message: describeError(cause) });
 			} finally {
-				setSavingAudio(false);
+				if (audioGen === audioGenRef.current) setSavingAudio(false);
 			}
 		},
 		[command],
+	);
+
+	const updateLiveModel = useCallback(
+		async (nextModel: string) => {
+			const audioGen = audioGenRef.current;
+			const prevModel = liveModel;
+			const prevVoice = voice;
+			const nextVoices =
+				!customEndpoint && !codexOnly && nextModel === GROK_VOICE_MODEL ? GROK_VOICE_OPTIONS : voices;
+			const shouldClearVoice =
+				prevVoice.trim().length > 0 &&
+				nextVoices.length > 0 &&
+				!nextVoices.some(option => option.value.toLowerCase() === prevVoice.trim().toLowerCase());
+			setLiveModel(nextModel);
+			if (shouldClearVoice) setVoice("");
+			setSavingAudio(true);
+			let modelSaved = false;
+			try {
+				const modelRes = await command({ type: "set_setting", path: "live.model", value: nextModel });
+				if (audioGen !== audioGenRef.current) return;
+				if (!modelRes.success) {
+					setLiveModel(prevModel);
+					if (shouldClearVoice) setVoice(prevVoice);
+					toast({ variant: "error", message: modelRes.error });
+					return;
+				}
+				modelSaved = true;
+				if (shouldClearVoice) {
+					const voiceRes = await command({ type: "set_setting", path: "live.voice", value: "" });
+					if (audioGen !== audioGenRef.current) return;
+					if (!voiceRes.success) {
+						setVoice(prevVoice);
+						toast({ variant: "error", message: voiceRes.error });
+					}
+				}
+			} catch (cause) {
+				if (audioGen !== audioGenRef.current) return;
+				if (!modelSaved) setLiveModel(prevModel);
+				if (shouldClearVoice) setVoice(prevVoice);
+				toast({ variant: "error", message: describeError(cause) });
+			} finally {
+				if (audioGen === audioGenRef.current) setSavingAudio(false);
+			}
+		},
+		[command, customEndpoint, codexOnly, liveModel, voice, voices],
 	);
 
 	useEffect(() => {
@@ -183,6 +279,8 @@ export function LiveVoiceDialog() {
 	const connecting = busy && state.phase === "connecting";
 	const audioDisabled = busy || savingAudio || loadingAudio;
 	const phaseLabel = !state.active && !busy && !state.error ? t("live.ready") : t(`live.phase.${state.phase}`);
+	const selectedModelOption = liveModels.find(option => option.value === liveModel);
+	const activeVoices = !customEndpoint && !codexOnly && liveModel === GROK_VOICE_MODEL ? GROK_VOICE_OPTIONS : voices;
 	const deviceOptionLabel = (option: { value: string; label: string }) =>
 		option.value === "" ? schemaOptionText(language, option.label || "System default") : option.label;
 	const systemDefaultLabel = schemaOptionText(language, "System default");
@@ -227,10 +325,37 @@ export function LiveVoiceDialog() {
 				</div>
 				{!state.active && (
 					<div className="space-y-2.5 rounded-lg border border-(--omp-border-muted) bg-transparent p-3 text-omp-xs">
+						{liveModels.length > 0 && (
+							<label className="flex flex-col gap-1 text-(--omp-dim)">
+								<span>{t("live.model")}</span>
+								<select
+									className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
+									disabled={audioDisabled}
+									value={liveModel}
+									onChange={event => {
+										void updateLiveModel(event.target.value);
+									}}
+								>
+									{liveModel && !liveModels.some(option => option.value === liveModel) && (
+										<option value={liveModel}>{liveModel}</option>
+									)}
+									{liveModels.map(option => (
+										<option key={option.value} value={option.value}>
+											{schemaOptionText(language, option.label)}
+										</option>
+									))}
+								</select>
+								{selectedModelOption?.description && (
+									<span className="text-omp-xxs text-(--omp-dim)">
+										{schemaOptionText(language, selectedModelOption.description)}
+									</span>
+								)}
+							</label>
+						)}
 						<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
 							<label className="flex flex-col gap-1 text-(--omp-dim)">
 								<span>{t("speech.voiceLabel")}</span>
-								{voices.length ? (
+								{activeVoices.length ? (
 									<select
 										className="h-7 rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text)"
 										disabled={audioDisabled}
@@ -243,8 +368,10 @@ export function LiveVoiceDialog() {
 										}}
 									>
 										<option value="">{t("live.accountVoice")}</option>
-										{voice && !voices.some(option => option.value === voice) && <option>{voice}</option>}
-										{voices.map(option => (
+										{voice && !activeVoices.some(option => option.value === voice) && (
+											<option value={voice}>{voice}</option>
+										)}
+										{activeVoices.map(option => (
 											<option key={option.value} value={option.value}>
 												{schemaOptionText(language, option.label)}
 											</option>

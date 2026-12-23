@@ -279,4 +279,49 @@ describe("ThinkingControl", () => {
 		});
 		expect(document.body.textContent).toContain("does not support reasoning");
 	});
+
+	it("omits off when get_state.thinkingLevels reports the model cannot disable thinking", async () => {
+		installMockOmp();
+		useModelStore.setState({
+			thinkingLevel: "high",
+			thinkingConfigured: "auto",
+			availableThinkingLevels: ["low", "medium", "high"],
+			thinkingLevels: ["auto", "low", "medium", "high"],
+		});
+		await mount(<ThinkingControl />);
+
+		const trigger = buttonWithMono(labelFor("auto"));
+		if (!trigger) throw new Error("trigger missing");
+		await act(async () => {
+			click(trigger);
+		});
+
+		const options = [...document.body.querySelectorAll('[role="menuitemradio"]')].map(el => el.textContent ?? "");
+		expect(options.some(text => text.includes(labelFor("off")))).toBe(false);
+		expect(options.some(text => text.includes(labelFor("auto")))).toBe(true);
+		expect(options.some(text => text.includes(labelFor("high")))).toBe(true);
+	});
+
+	it("respects session/model ceilings in get_state.thinkingLevels instead of showing uncapped efforts", async () => {
+		installMockOmp();
+		useModelStore.setState({
+			thinkingLevel: "medium",
+			thinkingConfigured: "medium",
+			availableThinkingLevels: ["low", "medium", "high", "xhigh"],
+			thinkingLevels: ["off", "auto", "low", "medium"],
+		});
+		await mount(<ThinkingControl />);
+
+		const trigger = buttonWithMono(labelFor("medium"));
+		if (!trigger) throw new Error("trigger missing");
+		await act(async () => {
+			click(trigger);
+		});
+
+		const options = [...document.body.querySelectorAll('[role="menuitemradio"]')].map(el => el.textContent ?? "");
+		expect(options.some(text => text.includes(labelFor("low")))).toBe(true);
+		expect(options.some(text => text.includes(labelFor("medium")))).toBe(true);
+		expect(options.some(text => text.includes(labelFor("high")))).toBe(false);
+		expect(options.some(text => text.includes(labelFor("xhigh")))).toBe(false);
+	});
 });

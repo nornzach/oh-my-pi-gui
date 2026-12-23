@@ -22,6 +22,8 @@ export interface ModelStore {
 	thinkingConfigured: ThinkingLevel | "auto" | undefined;
 	/** Levels the active model supports; empty = model does not reason. */
 	availableThinkingLevels: ThinkingLevel[];
+	/** Selectors the active model accepts from `get_state.thinkingLevels`; null when omitted by older sidecars. */
+	thinkingLevels: (ThinkingLevel | "auto")[] | null;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
 	fastModeSupported: boolean | null;
@@ -73,6 +75,7 @@ const initialState = {
 	thinkingLevel: undefined as ThinkingLevel | undefined,
 	thinkingConfigured: undefined as ThinkingLevel | "auto" | undefined,
 	availableThinkingLevels: [] as ThinkingLevel[],
+	thinkingLevels: null as (ThinkingLevel | "auto")[] | null,
 	fastModeEnabled: false,
 	fastModeActive: false,
 	fastModeSupported: null as boolean | null,
@@ -91,21 +94,38 @@ const initialState = {
 
 export const createModelStore = (command: TabCommand = activeTabCommand) =>
 	createStore<ModelStore>()((set, get) => {
-		/** Commit one catalog read, dropping anything older than what is already applied. */
-		const applyCatalog = (snapshot: CatalogSnapshot): void => {
-			set(state =>
-				snapshot.generation < state.catalogGeneration
-					? {}
-					: {
-							...(snapshot.models ? { availableModels: snapshot.models } : {}),
-							...(snapshot.providers ? { providers: snapshot.providers } : {}),
-							...(snapshot.discoveryStates ? { discoveryStates: snapshot.discoveryStates } : {}),
-							...(snapshot.refreshPending !== undefined
-								? { catalogRefreshPending: snapshot.refreshPending }
-								: {}),
-							catalogGeneration: snapshot.generation,
-						},
-			);
+		let catalogPushSeq = 0;
+		/** Commit one catalog read or push, dropping stale generations and stale in-flight reads. */
+		const applyCatalog = (
+			snapshot: CatalogSnapshot,
+			source: "push" | { readAtPushSeq: number; forceRefresh: boolean },
+		): void => {
+			set(state => {
+				if (snapshot.generation < state.catalogGeneration) return {};
+				if (source === "push" && snapshot.refreshPending === false) {
+					catalogPushSeq += 1;
+				}
+				const sameGen = snapshot.generation === state.catalogGeneration;
+				if (
+					sameGen &&
+					source !== "push" &&
+					!source.forceRefresh &&
+					snapshot.refreshPending === true &&
+					!state.catalogRefreshPending &&
+					source.readAtPushSeq < catalogPushSeq
+				) {
+					// A settling push (`refreshPending: false`) landed for this generation while the read was in flight;
+					// drop the entire stale pre-settle read snapshot so models/providers/discoveryStates do not regress.
+					return {};
+				}
+				return {
+					...(snapshot.models ? { availableModels: snapshot.models } : {}),
+					...(snapshot.providers ? { providers: snapshot.providers } : {}),
+					...(snapshot.discoveryStates ? { discoveryStates: snapshot.discoveryStates } : {}),
+					...(snapshot.refreshPending !== undefined ? { catalogRefreshPending: snapshot.refreshPending } : {}),
+					catalogGeneration: snapshot.generation,
+				};
+			});
 		};
 		const readCatalog = async (
 			type: "get_available_models" | "get_providers",
@@ -130,6 +150,7 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					thinkingLevel: state.thinkingLevel,
 					thinkingConfigured: state.thinkingConfigured,
 					availableThinkingLevels: state.availableThinkingLevels ?? [],
+					thinkingLevels: Array.isArray(state.thinkingLevels) ? state.thinkingLevels : null,
 					fastModeEnabled: state.fastModeEnabled,
 					fastModeActive: state.fastModeActive,
 					fastModeSupported: typeof state.fastModeSupported === "boolean" ? state.fastModeSupported : null,
@@ -144,34 +165,41 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 			 * through one path: whatever a response actually carried is applied, and
 			 * anything older than the applied generation is dropped. */
 			refreshAvailableModels: async (forceRefresh = false) => {
+				const readAtPushSeq = catalogPushSeq;
 				const snapshot = await readCatalog("get_available_models", forceRefresh);
-				applyCatalog(snapshot);
+				applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
+				const current = get();
 				return {
-					models: snapshot.models ?? [],
-					discoveryStates: snapshot.discoveryStates ?? [],
-					refreshPending: snapshot.refreshPending ?? false,
-					generation: snapshot.generation,
+					models: current.availableModels,
+					discoveryStates: current.discoveryStates,
+					refreshPending: current.catalogRefreshPending,
+					generation: current.catalogGeneration,
 				} satisfies AvailableModelsResult;
 			},
 			refreshProviders: async (forceRefresh = false) => {
+				const readAtPushSeq = catalogPushSeq;
 				const snapshot = await readCatalog("get_providers", forceRefresh);
-				applyCatalog(snapshot);
+				applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
+				const current = get();
 				return {
-					providers: snapshot.providers ?? [],
-					models: snapshot.models ?? [],
-					discoveryStates: snapshot.discoveryStates ?? [],
-					refreshPending: snapshot.refreshPending ?? false,
-					generation: snapshot.generation,
+					providers: current.providers,
+					models: current.availableModels,
+					discoveryStates: current.discoveryStates,
+					refreshPending: current.catalogRefreshPending,
+					generation: current.catalogGeneration,
 				} satisfies ProvidersResult;
 			},
 			applyCatalogUpdate: update =>
-				applyCatalog({
-					models: update.models,
-					providers: update.providers,
-					discoveryStates: update.discoveryStates,
-					refreshPending: update.refreshPending,
-					generation: update.generation,
-				}),
+				applyCatalog(
+					{
+						models: update.models,
+						providers: update.providers,
+						discoveryStates: update.discoveryStates,
+						refreshPending: update.refreshPending,
+						generation: update.generation,
+					},
+					"push",
+				),
 			toggleFastMode: async () => get().setModelSpeed(get().fastModeEnabled ? "standard" : "fast"),
 			setModelSpeed: async speed => {
 				if (speed === "ultrafast" && !get().fastModeUltrafastSupported) return;
@@ -193,7 +221,10 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					toast({ variant: "error", title: translate("model.fastMode"), message: res.error });
 				}
 			},
-			reset: () => set(initialState),
+			reset: () => {
+				catalogPushSeq = 0;
+				set(initialState);
+			},
 		};
 	});
 

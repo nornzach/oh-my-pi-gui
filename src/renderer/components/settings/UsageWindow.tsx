@@ -34,11 +34,12 @@ import type {
 	UsageSessionStats,
 } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
-import { formatClock, formatCost, formatDuration, formatTokens } from "../../lib/format";
+import { cx, formatClock, formatCost, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
 import {
 	limitRemainingFraction,
+	limitUsedFraction,
 	nextQuotaReset,
 	QUOTA_RESET_GRACE_MS,
 	remainingQuotaColor,
@@ -59,6 +60,14 @@ import { SwitchTrack } from "../common/SwitchTrack";
  * unknown state when there is no percentage to display.
  */
 export function limitHasDetail(limit: UsageLimit): boolean {
+	if (
+		typeof limit.remaining === "number" &&
+		Number.isFinite(limit.remaining) &&
+		limit.remaining < 0 &&
+		isDollarUnit(limit.unit)
+	) {
+		return true;
+	}
 	return limitRemainingFraction(limit) === undefined || hasRemainingCount(limit);
 }
 
@@ -88,15 +97,47 @@ function resetCountdown(
 	return t("usage.resetsIn", { time: formatDuration(ms) });
 }
 
+function isDollarUnit(unit: string | undefined): boolean {
+	if (!unit) return false;
+	const lower = unit.toLowerCase();
+	return lower === "$" || lower === "usd" || lower === "dollars" || lower === "dollar";
+}
+
+function resetCreditRowKey(account: RpcResetCreditAccount, index?: number): string {
+	const base = `${account.provider}:${account.target.credentialId}`;
+	if (account.target.creditId) return `${base}:${account.target.creditId}`;
+	if (account.creditLine)
+		return index !== undefined ? `${base}:${account.creditLine}:${index}` : `${base}:${account.creditLine}`;
+	return index !== undefined ? `${base}:${index}` : base;
+}
+
 export function limitValueText(
 	limit: UsageLimit,
 	t: (k: string, p?: Record<string, string | number>) => string,
 ): string {
+	// Overdrawn dollar balances (e.g. negative remaining balance reported by provider).
+	if (
+		typeof limit.remaining === "number" &&
+		Number.isFinite(limit.remaining) &&
+		limit.remaining < 0 &&
+		isDollarUnit(limit.unit)
+	) {
+		return t("usage.valueDebt", { amount: `$${Math.abs(limit.remaining).toFixed(2)}` });
+	}
+	const usedFraction = limitUsedFraction(limit);
 	if (hasRemainingCount(limit) && limit.used !== undefined && limit.limit !== undefined) {
 		const unit = limit.unit && limit.unit !== "unknown" ? ` ${limit.unit}` : "";
+		const maxFractionDigits = limit.unit?.toLowerCase() === "kwh" ? 4 : 2;
+		const fmt = (value: number) =>
+			new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
+		if (usedFraction !== undefined && usedFraction > 1) {
+			return t("usage.valueOverUsed", { percent: `${fmt(limit.used)} / ${fmt(limit.limit)}${unit}` });
+		}
 		const left = limit.status === "exhausted" ? 0 : Math.max(0, limit.limit - limit.used);
-		const fmt = (value: number) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
 		return t("usage.valueRemaining", { value: `${fmt(left)} / ${fmt(limit.limit)}${unit}` });
+	}
+	if (usedFraction !== undefined && usedFraction > 1) {
+		return t("usage.valueOverUsed", { percent: `${Math.round(usedFraction * 100)}%` });
 	}
 	const remaining = limitRemainingFraction(limit);
 	return remaining === undefined
@@ -114,6 +155,13 @@ function LimitRow({
 	now: number;
 }) {
 	const remaining = limitRemainingFraction(limit);
+	const usedFraction = limitUsedFraction(limit);
+	const overLimit = usedFraction !== undefined && usedFraction > 1;
+	const overdrawnDebt =
+		typeof limit.remaining === "number" &&
+		Number.isFinite(limit.remaining) &&
+		limit.remaining < 0 &&
+		isDollarUnit(limit.unit);
 	const countdown = resetCountdown(limit.resetsAt, t, now);
 	return (
 		<div className="flex flex-col gap-1 py-1.5">
@@ -126,7 +174,12 @@ function LimitRow({
 						</Badge>
 					)}
 					{limitHasDetail(limit) && (
-						<span className="font-mono text-omp-sm tabular-nums text-[var(--omp-muted)]">
+						<span
+							className={cx(
+								"font-mono text-omp-sm tabular-nums",
+								overLimit || overdrawnDebt ? "font-medium text-[var(--omp-error)]" : "text-[var(--omp-muted)]",
+							)}
+						>
 							{limitValueText(limit, t)}
 						</span>
 					)}
@@ -134,10 +187,14 @@ function LimitRow({
 			</div>
 			{remaining !== undefined && (
 				<ProgressBar
-					value={remaining}
+					value={overLimit ? 1 : remaining}
 					height={5}
-					valueText={t("usage.valueRemaining", { value: quotaPercentText(remaining) })}
-					color={remainingQuotaColor(remaining)}
+					valueText={
+						overLimit
+							? t("usage.valueOverUsed", { percent: `${Math.round(usedFraction * 100)}%` })
+							: t("usage.valueRemaining", { value: quotaPercentText(remaining) })
+					}
+					color={overLimit ? "var(--omp-error)" : remainingQuotaColor(remaining)}
 				/>
 			)}
 			{(() => {
@@ -270,6 +327,17 @@ function ResetCreditRow({
 						t("usage.resetCounts", { redeemable: account.redeemableCount, available: account.availableCount })}
 					{expires ? ` · ${t("usage.resetExpires", { time: expires })}` : ""}
 				</span>
+				{account.creditLine ? (
+					<span className="truncate font-mono text-omp-xxs text-[var(--omp-muted)]">{account.creditLine}</span>
+				) : account.creditLines?.length ? (
+					<div className="mt-0.5 flex flex-col gap-0.5">
+						{account.creditLines.map((line, idx) => (
+							<span key={`${idx}:${line}`} className="truncate font-mono text-omp-xxs text-[var(--omp-muted)]">
+								{line}
+							</span>
+						))}
+					</div>
+				) : null}
 			</div>
 			<Button size="sm" variant="secondary" disabled={!redeemable || busy} loading={busy} onClick={onRedeem}>
 				{t("usage.redeem")}
@@ -331,7 +399,7 @@ export function UsageWindow() {
 	const [resetsOpen, setResetsOpen] = useState(false);
 	const [resetsLoading, setResetsLoading] = useState(false);
 	const [redeemingKey, setRedeemingKey] = useState<string | null>(null);
-	const [pendingRedeem, setPendingRedeem] = useState<RpcResetCreditAccount | null>(null);
+	const [pendingRedeem, setPendingRedeem] = useState<{ account: RpcResetCreditAccount; key: string } | null>(null);
 	const now = useNowTick(open);
 	const catalogProviders = useModelStore(s => s.providers);
 	const refreshProviders = useModelStore(s => s.refreshProviders);
@@ -398,9 +466,9 @@ export function UsageWindow() {
 
 	/** Spend one banked reset on an account, then re-read quotas and credits. */
 	const redeemReset = useCallback(
-		async (account: RpcResetCreditAccount) => {
+		async (account: RpcResetCreditAccount, rowKey: string) => {
 			setPendingRedeem(null);
-			setRedeemingKey(`${account.provider}:${account.target.credentialId}`);
+			setRedeemingKey(rowKey);
 			try {
 				const res = await tabRpc.command({
 					type: "redeem_reset_credit",
@@ -580,8 +648,8 @@ export function UsageWindow() {
 								</span>
 							) : (
 								<div className="divide-y divide-[var(--omp-border-muted)]">
-									{(resets ?? []).map(account => {
-										const key = `${account.provider}:${account.target.credentialId}`;
+									{(resets ?? []).map((account, index) => {
+										const key = resetCreditRowKey(account, index);
 										return (
 											<ResetCreditRow
 												key={key}
@@ -589,7 +657,7 @@ export function UsageWindow() {
 												t={t}
 												now={now}
 												busy={redeemingKey === key}
-												onRedeem={() => setPendingRedeem(account)}
+												onRedeem={() => setPendingRedeem({ account, key })}
 											/>
 										);
 									})}
@@ -681,13 +749,21 @@ export function UsageWindow() {
 				title={t("usage.redeemReset")}
 				message={
 					pendingRedeem
-						? t("usage.redeemConfirm", { account: `${pendingRedeem.providerLabel} · ${pendingRedeem.label}` })
+						? t("usage.redeemConfirm", {
+								account: [
+									pendingRedeem.account.providerLabel,
+									pendingRedeem.account.label,
+									pendingRedeem.account.creditLine,
+								]
+									.filter(Boolean)
+									.join(" · "),
+							})
 						: ""
 				}
 				confirmLabel={t("usage.redeem")}
 				onCancel={() => setPendingRedeem(null)}
 				onConfirm={() => {
-					if (pendingRedeem) void redeemReset(pendingRedeem);
+					if (pendingRedeem) void redeemReset(pendingRedeem.account, pendingRedeem.key);
 				}}
 			/>
 		</>

@@ -332,6 +332,7 @@ export function App() {
 				"codeFont",
 				"notifications",
 				"notificationsWhenFocused",
+				"notificationBadges",
 				"thinkingExpanded",
 				"autoCollapseProcess",
 				"sidebarQuotas",
@@ -402,6 +403,9 @@ export function App() {
 					!changedPreferences.has("notificationsWhenFocused")
 				) {
 					useUiStore.setState({ notificationsWhenFocused: prefs.notificationsWhenFocused });
+				}
+				if (typeof prefs.notificationBadges === "boolean" && !changedPreferences.has("notificationBadges")) {
+					useUiStore.setState({ notificationBadges: prefs.notificationBadges });
 				}
 				if (typeof prefs.thinkingExpanded === "boolean" && !changedPreferences.has("thinkingExpanded")) {
 					useUiStore.setState({ thinkingExpanded: prefs.thinkingExpanded });

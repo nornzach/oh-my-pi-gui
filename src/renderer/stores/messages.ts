@@ -25,6 +25,7 @@ export interface MessagesSnapshot {
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
 	streamingThinkingActive: boolean;
+	streamingThinkingTitles?: boolean;
 	streamingReasoningTokens?: number;
 	totalMessages: number;
 	nextCursor: string | undefined;
@@ -55,6 +56,8 @@ export interface MessagesStore {
 	streamingThinkingCompletedMs: number;
 	streamingThinkingDurationMs: number | null;
 	streamingThinkingActive: boolean;
+	/** True when the live thinking stream carries newline-delimited titles (`thinkingTitles` setting). */
+	streamingThinkingTitles: boolean;
 	/** Incremental provider-reported reasoning tokens, kept separate so `streamingMessage` stays referentially stable. */
 	streamingReasoningTokens: number | undefined;
 	totalMessages: number;
@@ -102,6 +105,7 @@ const initialState = {
 	streamingThinkingCompletedMs: 0,
 	streamingThinkingDurationMs: null as number | null,
 	streamingThinkingActive: false,
+	streamingThinkingTitles: false,
 	streamingReasoningTokens: undefined as number | undefined,
 	totalMessages: 0,
 	nextCursor: undefined as string | undefined,
@@ -304,6 +308,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
 				streamingThinkingActive,
+				streamingThinkingTitles,
 				streamingReasoningTokens,
 				needsTranscriptSync,
 			} = state;
@@ -324,6 +329,7 @@ export const createMessagesStore = () => {
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
 						streamingThinkingActive = false;
+						streamingThinkingTitles = false;
 						streamingReasoningTokens = reportedReasoningTokens(event.message.usage);
 						break;
 					case "message_update": {
@@ -351,10 +357,25 @@ export const createMessagesStore = () => {
 								streamingThinkingActive = true;
 								streamingThinkingStartedAt = Date.now();
 							}
+							const partialBlock = Array.isArray(update.partial?.content)
+								? update.partial.content[update.contentIndex]
+								: undefined;
+							if (
+								update.block?.titles === true ||
+								(partialBlock?.type === "thinking" && partialBlock.titles === true)
+							) {
+								streamingThinkingTitles = true;
+							}
 							streamingThinkingBlockStart = streamingThinking.length;
 							streamingThinkingContentStart = streamingThinking.length;
 							if (lastClosedThinkingIndex === update.contentIndex) lastClosedThinkingIndex = null;
 						} else if (update.type === "thinking_delta") {
+							const partialBlock = Array.isArray(update.partial?.content)
+								? update.partial.content[update.contentIndex]
+								: undefined;
+							if (partialBlock?.type === "thinking" && partialBlock.titles === true) {
+								streamingThinkingTitles = true;
+							}
 							if (!streamingThinkingActive) {
 								streamingThinkingActive = true;
 								streamingThinkingStartedAt = Date.now();
@@ -443,6 +464,7 @@ export const createMessagesStore = () => {
 							streamingThinkingCompletedMs = 0;
 							streamingThinkingDurationMs = null;
 							streamingThinkingActive = false;
+							streamingThinkingTitles = false;
 							streamingReasoningTokens = undefined;
 						}
 						break;
@@ -480,6 +502,7 @@ export const createMessagesStore = () => {
 						streamingThinkingCompletedMs = 0;
 						streamingThinkingDurationMs = null;
 						streamingThinkingActive = false;
+						streamingThinkingTitles = false;
 						streamingReasoningTokens = undefined;
 						break;
 				}
@@ -497,6 +520,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs === state.streamingThinkingCompletedMs &&
 				streamingThinkingDurationMs === state.streamingThinkingDurationMs &&
 				streamingThinkingActive === state.streamingThinkingActive &&
+				streamingThinkingTitles === state.streamingThinkingTitles &&
 				streamingReasoningTokens === state.streamingReasoningTokens &&
 				needsTranscriptSync === state.needsTranscriptSync
 			)
@@ -516,6 +540,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs,
 				streamingThinkingDurationMs,
 				streamingThinkingActive,
+				streamingThinkingTitles,
 				streamingReasoningTokens,
 				needsTranscriptSync,
 				...(messages !== state.messages ? { totalMessages: messages.length } : {}),
@@ -562,6 +587,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs: 0,
 				streamingThinkingDurationMs: null,
 				streamingThinkingActive: false,
+				streamingThinkingTitles: false,
 				streamingReasoningTokens: undefined,
 			});
 		},
@@ -618,6 +644,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs: state.streamingThinkingCompletedMs,
 				streamingThinkingDurationMs: state.streamingThinkingDurationMs,
 				streamingThinkingActive: state.streamingThinkingActive,
+				streamingThinkingTitles: state.streamingThinkingTitles,
 				streamingReasoningTokens: state.streamingReasoningTokens,
 				totalMessages: state.totalMessages,
 				nextCursor: state.nextCursor,
@@ -645,6 +672,7 @@ export const createMessagesStore = () => {
 				streamingThinkingCompletedMs: snapshot.streamingThinkingCompletedMs ?? 0,
 				streamingThinkingDurationMs: snapshot.streamingThinkingDurationMs ?? null,
 				streamingThinkingActive: snapshot.streamingThinkingActive ?? false,
+				streamingThinkingTitles: snapshot.streamingThinkingTitles ?? false,
 				streamingReasoningTokens: snapshot.streamingReasoningTokens,
 				totalMessages: snapshot.totalMessages,
 				nextCursor: snapshot.nextCursor,

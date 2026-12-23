@@ -22,17 +22,7 @@ export type DirectiveName =
 export type CalloutName = "note" | "tip" | "important" | "warning" | "caution" | "insight";
 
 export type DirectiveKind =
-	| "callout"
-	| "fold"
-	| "tabs"
-	| "tab"
-	| "columns"
-	| "column"
-	| "steps"
-	| "stats"
-	| "tree"
-	| "cards"
-	| "card";
+	"callout" | "fold" | "tabs" | "tab" | "columns" | "column" | "steps" | "stats" | "tree" | "cards" | "card";
 
 export interface DirectiveSpec {
 	readonly kind: DirectiveKind;

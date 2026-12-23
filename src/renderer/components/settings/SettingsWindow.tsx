@@ -365,6 +365,7 @@ export function SettingsWindow() {
 	const setPanelTab = useUiStore(state => state.setPanelTab);
 	const setNotifications = useUiStore(state => state.setNotifications);
 	const setNotificationsWhenFocused = useUiStore(state => state.setNotificationsWhenFocused);
+	const setNotificationBadges = useUiStore(state => state.setNotificationBadges);
 	const setTranscriptDetail = useUiStore(state => state.setTranscriptDetail);
 	const setChatWidth = useUiStore(state => state.setChatWidth);
 	const fontSize = useUiStore(state => state.fontSize);
@@ -374,6 +375,7 @@ export function SettingsWindow() {
 	const panelTab = useUiStore(state => state.panelTab);
 	const notifications = useUiStore(state => state.notifications);
 	const notificationsWhenFocused = useUiStore(state => state.notificationsWhenFocused);
+	const notificationBadges = useUiStore(state => state.notificationBadges);
 	const thinkingExpanded = useUiStore(state => state.thinkingExpanded);
 	const autoCollapseProcess = useUiStore(state => state.autoCollapseProcess);
 	const sidebarQuotas = useUiStore(state => state.sidebarQuotas);
@@ -668,6 +670,9 @@ export function SettingsWindow() {
 	};
 	const applyNotificationsWhenFocused = (next: boolean) => {
 		return saveGuiPreference("notificationsWhenFocused", next, () => setNotificationsWhenFocused(next));
+	};
+	const applyNotificationBadges = (next: boolean) => {
+		return saveGuiPreference("notificationBadges", next, () => setNotificationBadges(next));
 	};
 	const applyThinkingExpanded = (next: boolean) => {
 		return saveGuiPreference("thinkingExpanded", next, () => useUiStore.getState().setThinkingExpanded(next));
@@ -1823,6 +1828,15 @@ export function SettingsWindow() {
 																label={t("settings.gui.notificationsWhenFocused")}
 																onChange={applyNotificationsWhenFocused}
 															/>
+															<div id="setting-gui-notificationBadges" className="scroll-mt-4">
+																<Toggle
+																	className="omp-settings-row"
+																	checked={notificationBadges}
+																	description={t("settings.gui.notificationBadgesDesc")}
+																	label={t("settings.gui.notificationBadges")}
+																	onChange={applyNotificationBadges}
+																/>
+															</div>
 														</div>
 														<div
 															id="setting-gui-confirmSessionDelete"

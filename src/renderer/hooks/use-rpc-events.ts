@@ -747,6 +747,10 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useTodoStore.getState().autoClearCompleted();
 							break;
 						}
+						case "todo_updated": {
+							useTodoStore.getState().setPhases(event.phases);
+							break;
+						}
 						case "thinking_level_changed": {
 							const configured =
 								typeof event.configured === "string" &&
@@ -812,11 +816,14 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useSessionStore.setState(goalPatchFromEvent(event.goal, event.state));
 							break;
 						}
-						case "loop_mode_update": {
+						case "loop_mode_update":
+						case "loop_updated": {
 							// Loop state is passive display too — the composer chip and
 							// footer badge read it from the session store. Reuse the Modes
-							// window's normalizer: frames may arrive flat or nested.
-							const next = normalizeLoopUpdate(event);
+							// window's normalizer: frames may arrive as upstream `loop_updated`
+							// or legacy `loop_mode_update`.
+							const prevPrompt = useSessionStore.getState().loopMode?.prompt;
+							const next = normalizeLoopUpdate(event, prevPrompt);
 							if (next) useSessionStore.setState({ loopMode: next });
 							break;
 						}

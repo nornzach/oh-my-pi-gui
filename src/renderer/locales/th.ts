@@ -1875,6 +1875,7 @@ export const th: Record<string, string> = {
 	"modesPanel.loop.promptLabel": "พรอมต์ของ Loop",
 	"modesPanel.loop.noPrompt": "ยังไม่มีพรอมต์ — ข้อความถัดไปที่คุณส่งจะกลายเป็นพรอมต์ของ loop",
 	"modesPanel.loop.limitLabel": "ขีดจำกัด",
+	"modesPanel.loop.conditionLabel": "เงื่อนไข",
 	"modesPanel.loop.noLimit": "ไม่จำกัด",
 	"modesPanel.loop.limitValue.count": "{count} รอบ",
 	"modesPanel.loop.limitValue.iterations": "เหลืออีก {remaining} จาก {initial} รอบ",
@@ -2456,6 +2457,8 @@ export const th: Record<string, string> = {
 	"settings.gui.notificationsWhenFocused": "แจ้งเตือนแม้ขณะหน้าต่างกำลังโฟกัสอยู่",
 	"settings.gui.notificationsWhenFocusedDesc":
 		"แจ้งเตือนด้วยแม้คุณกำลังดูหน้าต่าง omp อยู่ ถ้าปิด หน้าต่างที่กำลังโฟกัสจะเงียบ และ transcript ก็แสดงผลลัพธ์อยู่แล้ว",
+	"settings.gui.notificationBadges": "แสดงจุดแดงการแจ้งเตือนที่ยังไม่ได้อ่าน",
+	"settings.gui.notificationBadgesDesc": "แสดงจุดแดงยังไม่ได้อ่านบนกระดิ่งแจ้งเตือนมุมขวาบนและงานตามกำหนดเวลาในแถบด้านข้าง",
 	"settings.gui.thinkingExpanded": "ขยาย reasoning ไว้เป็นค่าเริ่มต้น",
 	"settings.gui.thinkingExpandedDesc": "แสดงลำดับ reasoning ของโมเดลทันทีโดยไม่ต้องคลิกทีละบล็อก และยังยุบแต่ละบล็อกแยกได้เหมือนเดิม",
 	"settings.gui.autoCollapseProcess": "ยุบการให้เหตุผลและขั้นตอนการใช้เครื่องมือเมื่อเริ่มแสดงคำตอบ",
@@ -2990,6 +2993,7 @@ export const th: Record<string, string> = {
 
 	// Realtime voice
 	"live.title": "เสียงสด",
+	"live.model": "โมเดลเสียง",
 	"live.phase.connecting": "กำลังเชื่อมต่อ…",
 	"live.phase.listening": "กำลังฟัง",
 	"live.phase.working": "กำลังทำงาน",
@@ -4177,6 +4181,8 @@ export const th: Record<string, string> = {
 	"usage.notConnected": "Agent ไม่ได้เชื่อมต่อ",
 	"usage.valueRemaining": "เหลือ {value}",
 	"usage.valueUnknown": "ไม่ทราบโควตาที่เหลือ",
+	"usage.valueOverUsed": "ใช้ไปแล้ว {percent}",
+	"usage.valueDebt": "ค้างชำระ {amount}",
 
 	// Providers window additions
 	"providers.notConnected": "Agent ไม่ได้เชื่อมต่อ",
@@ -5662,6 +5668,7 @@ export const th: Record<string, string> = {
 	"modelRoles.presets.failed": "อัปเดตพรีเซ็ตไม่สำเร็จ",
 	"modelRoles.presets.activeChip": "พรีเซ็ต: {preset}",
 	"modelRoles.presets.sessionLocalNote": 'บันทึกเฉพาะเซสชันนี้ (ผูกกับพรีเซ็ต "{preset}") บันทึกพรีเซ็ตเพื่อเก็บไว้ถาวร',
+	"modelRoles.sessionOnlyNote": "บันทึกเฉพาะเซสชันนี้ (ตั้งค่าการจัดเก็บบทบาทเป็นเฉพาะเซสชัน) บันทึกเป็นพรีเซ็ตเพื่อใช้งานซ้ำ",
 	"modelRoles.presets.unsavedBanner": 'ค่าแทนที่ในเซสชันต่างจากพรีเซ็ต "{preset}" บันทึกเพื่ออัปเดตพรีเซ็ตหรือใช้เฉพาะเซสชันนี้',
 	"usage.modelSharesTitle": "สัดส่วนตามโมเดล",
 	"settings.editors.limitPlanBadge": "ขีดจำกัดแพ็กเกจ: {limit}",
@@ -5749,6 +5756,8 @@ export const th: Record<string, string> = {
 	"btw.aside.deliveryFailed": "ไม่สามารถส่งต่อให้เอเจนต์ได้",
 	"btw.aside.restoredToEditor": "คืนข้อความด้านข้างที่ยังไม่ได้ตอบกลับไปยังช่องพิมพ์แล้ว",
 	"btw.aside.openInBtw": "เปิดในแผงคำถามด้านข้าง",
+	"btw.aside.collapse": "ย่อคำตอบด้านข้าง",
+	"btw.aside.expand": "ขยายคำตอบด้านข้าง",
 
 	// การอ้างอิงเซสชัน
 	"sessionRef.copyId": "คัดลอกรหัสเซสชัน",

@@ -1543,4 +1543,32 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Faro: "Faro",
 	Arrullo: "Arrullo",
 	"System default": "Системный по умолчанию",
+	"Yolo-Auto": "Yolo-Auto",
+	"Yolo-Auto shut down on 2026-12-18.": "Yolo-Auto закрылся 2026-12-18.",
+	"Save role models and the startup preset in the active profile config":
+		"Сохранять модели ролей и стартовый пресет в активной конфигурации профиля",
+	"Choose project or global roles; save the startup preset globally":
+		"Выбирать проектные или глобальные роли; сохранять стартовый пресет глобально",
+	"Session only": "Только для сессии",
+	"Keep role edits and preset switches in this session without changing config":
+		"Хранить правки ролей и переключения пресетов в этой сессии без изменения конфигурации",
+	"Drop exactly what is over; a cache break per new image or recording":
+		"Удалять ровно излишек; сброс кэша при каждом новом изображении или записи",
+	"Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account":
+		"Codex при входе в OpenAI Codex, иначе Stencil Cloud с аккаунтом Stencil",
+	Codex: "Codex",
+	"GPT-Live through your OpenAI Codex (ChatGPT) login": "GPT-Live через вход OpenAI Codex (ChatGPT)",
+	"Stencil Cloud": "Stencil Cloud",
+	"GPT-Live through Stencil Cloud, billed to your omp pass": "GPT-Live через Stencil Cloud с оплатой по omp pass",
+	"GPT-Live 1.1": "GPT-Live 1.1",
+	"Speaks and listens at once": "Говорит и слушает одновременно",
+	"Grok Voice 3.0": "Grok Voice 3.0",
+	"Takes turns; uses this machine's microphone and speaker, never a remote viewer's":
+		"По очереди; использует микрофон и динамик этой машины, а не удалённого зрителя",
+	Raster: "Raster",
+	"Light arrow with a dark outline": "Светлая стрелка с тёмным контуром",
+	Umbra: "Umbra",
+	"Dark arrow with a light tip and a bright inner edge": "Тёмная стрелка со светлым остриём и яркой внутренней гранью",
+	"whiskers-latest": "whiskers-latest",
+	"whiskers-1.0.0": "whiskers-1.0.0",
 };

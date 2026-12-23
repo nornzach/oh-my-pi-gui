@@ -5,7 +5,18 @@
  * prose stripped of `<inject>` markup, `→ <request>` preview, copy & open-in-`/btw`
  * actions, and delivery / hand-back status notes.
  */
-import { ArrowRight, Check, Copy, Loader2, MessagesSquare, PanelRightOpen, Square, X } from "lucide-react";
+import {
+	ArrowRight,
+	Check,
+	ChevronDown,
+	ChevronRight,
+	Copy,
+	Loader2,
+	MessagesSquare,
+	PanelRightOpen,
+	Square,
+	X,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import type { RpcBtwAsideState } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
@@ -70,11 +81,15 @@ export function splitAsideAnswer(answer: string, streaming = false): { prose: st
 
 function AsideCard({
 	aside,
+	folded,
+	onToggleFold,
 	onDismiss,
 	onCancel,
 	onOpenInBtw,
 }: {
 	aside: RpcBtwAsideState;
+	folded: boolean;
+	onToggleFold: (id: string) => void;
 	onDismiss: (id: string) => void;
 	onCancel: (recordId: string) => void;
 	onOpenInBtw: (recordId: string) => void;
@@ -92,6 +107,7 @@ function AsideCard({
 	const effectiveRequest = aside.injectedText?.trim() || request;
 	const copyable = prose || effectiveRequest || "";
 	const passed = aside.delivery === "sent" && effectiveRequest !== undefined;
+	const hasError = aside.status === "error" && Boolean(aside.error);
 	const statusNote = aside.handBack
 		? aside.handBack === "agent"
 			? { text: t("btw.aside.handBackAgent"), tone: "text-(--omp-dim)" }
@@ -103,24 +119,53 @@ function AsideCard({
 					? { text: t("btw.aside.deliverySent"), tone: "text-(--omp-success)" }
 					: { text: t("btw.aside.deliveryFailed"), tone: "text-(--omp-warning)" }
 			: null;
+	const hasCollapsibleBody = Boolean(prose || hasError || statusNote);
+	const isFolded = hasCollapsibleBody && folded;
 
 	return (
 		<div
 			data-aside-id={aside.id}
 			data-aside-passed={passed || undefined}
+			data-aside-folded={isFolded || undefined}
 			className={cx(
-				"rounded-xl border border-(--omp-border-muted) border-l-2 bg-(--omp-custom-msg-bg) px-3.5 py-2.5 shadow-(--omp-shadow-sm)",
-				passed ? "border-l-(--omp-success)" : "border-l-(--omp-accent)",
+				"rounded-xl border border-(--omp-border-muted) border-l-2 bg-(--omp-custom-msg-bg) px-3.5 py-2 shadow-(--omp-shadow-sm)",
+				hasError ? "border-l-(--omp-error)" : passed ? "border-l-(--omp-success)" : "border-l-(--omp-accent)",
 			)}
 		>
 			<div className="flex items-center gap-1.5">
-				<span className="inline-flex shrink-0 items-center gap-1 text-omp-xs font-semibold text-(--omp-accent)">
+				{hasCollapsibleBody && (
+					<button
+						type="button"
+						aria-expanded={!isFolded}
+						aria-label={isFolded ? t("btw.aside.expand") : t("btw.aside.collapse")}
+						title={isFolded ? t("btw.aside.expand") : t("btw.aside.collapse")}
+						onClick={() => onToggleFold(aside.id)}
+						className="omp-pressable shrink-0 rounded p-0.5 text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					>
+						{isFolded ? (
+							<ChevronRight aria-hidden="true" size={12} />
+						) : (
+							<ChevronDown aria-hidden="true" size={12} />
+						)}
+					</button>
+				)}
+				<span
+					className={cx(
+						"inline-flex shrink-0 items-center gap-1 text-omp-xs font-semibold",
+						hasError ? "text-(--omp-error)" : "text-(--omp-accent)",
+					)}
+				>
 					<MessagesSquare aria-hidden="true" size={12} />
 					{t("btw.aside.label")}
 				</span>
 				<span className="min-w-0 flex-1 truncate text-omp-xs text-(--omp-muted)" title={aside.question}>
 					{aside.question}
 				</span>
+				{isFolded && hasError && (
+					<span className="shrink-0 text-omp-xxs font-medium text-(--omp-error)" title={aside.error}>
+						{t("btw.statusError")}
+					</span>
+				)}
 				{copyable && (
 					<button
 						type="button"
@@ -177,7 +222,7 @@ function AsideCard({
 					</button>
 				)}
 			</div>
-			{prose && (
+			{!isFolded && prose && (
 				<div className="mt-1.5 text-omp-sm text-(--omp-text-secondary)">
 					<MarkdownRenderer content={prose} />
 				</div>
@@ -188,10 +233,8 @@ function AsideCard({
 					<span className="min-w-0 break-words whitespace-pre-wrap">{effectiveRequest}</span>
 				</div>
 			)}
-			{aside.status === "error" && aside.error && (
-				<div className="mt-1.5 text-omp-xs text-(--omp-error)">{aside.error}</div>
-			)}
-			{statusNote && (
+			{!isFolded && hasError && <div className="mt-1.5 text-omp-xs text-(--omp-error)">{aside.error}</div>}
+			{!isFolded && statusNote && (
 				<div aria-live="polite" className={cx("mt-1.5 text-omp-xxs font-medium", statusNote.tone)}>
 					{statusNote.text}
 				</div>
@@ -207,25 +250,58 @@ export function InlineAsideDock() {
 	const dismissAside = useBtwStore(state => state.dismissAside);
 	const cancelAside = useBtwStore(state => state.cancel);
 	const selectRecord = useBtwStore(state => state.select);
+	const [foldOverrides, setFoldOverrides] = useState<Record<string, boolean>>({});
+	// Prune overrides for asides cleared on turn boundaries (`clearSettledAsides`) or store reset.
+	useEffect(() => {
+		setFoldOverrides(prev => {
+			const keys = Object.keys(prev);
+			if (keys.length === 0) return prev;
+			const activeIds = new Set(asides.map(aside => aside.id));
+			let changed = false;
+			const next: Record<string, boolean> = {};
+			for (const id of keys) {
+				if (activeIds.has(id)) next[id] = prev[id];
+				else changed = true;
+			}
+			return changed ? next : prev;
+		});
+	}, [asides]);
+	const toggleFold = (id: string, currentlyFolded: boolean) =>
+		setFoldOverrides(prev => ({ ...prev, [id]: !currentlyFolded }));
 	if (readOnly !== null || asides.length === 0) return null;
+	const latestId = asides.at(-1)?.id;
 	return (
 		<div className="mb-2 flex max-h-64 w-full shrink-0 flex-col gap-2 overflow-y-auto">
-			{asides.map(aside => (
-				<AsideCard
-					key={aside.id}
-					aside={aside}
-					onDismiss={dismissAside}
-					onCancel={recordId =>
-						void cancelAside(recordId).catch(cause =>
-							toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) }),
-						)
-					}
-					onOpenInBtw={recordId => {
-						selectRecord(recordId);
-						useUiStore.getState().setPanelTab("btw");
-					}}
-				/>
-			))}
+			{asides.map(aside => {
+				const defaultFolded = aside.id !== latestId && aside.status !== "running";
+				const folded = foldOverrides[aside.id] ?? defaultFolded;
+				return (
+					<AsideCard
+						key={aside.id}
+						aside={aside}
+						folded={folded}
+						onToggleFold={id => toggleFold(id, folded)}
+						onDismiss={id => {
+							setFoldOverrides(prev => {
+								if (!(id in prev)) return prev;
+								const next = { ...prev };
+								delete next[id];
+								return next;
+							});
+							dismissAside(id);
+						}}
+						onCancel={recordId =>
+							void cancelAside(recordId).catch(cause =>
+								toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) }),
+							)
+						}
+						onOpenInBtw={recordId => {
+							selectRecord(recordId);
+							useUiStore.getState().setPanelTab("btw");
+						}}
+					/>
+				);
+			})}
 		</div>
 	);
 }

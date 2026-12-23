@@ -27,7 +27,7 @@ import { isLiveGoal } from "../../hooks/session-hydration";
 import { describeError } from "../../lib/errors";
 import { formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { loopLimitText, normalizeLoopUpdate, parseLoopLimit } from "../../lib/loop-mode";
+import { loopConditionText, loopLimitText, normalizeLoopUpdate, parseLoopLimit } from "../../lib/loop-mode";
 import { acceptsActiveTabEvents } from "../../lib/tab-routing";
 import { type TabRpc, useTabRpc } from "../../lib/tab-rpc";
 import { type SessionStore, useSessionStore } from "../../stores/session";
@@ -673,6 +673,15 @@ function LoopTab({ rpc }: { rpc: ModeRpc<RpcLoopModeState> }) {
 						</span>
 					</div>
 
+					{state.condition && (
+						<div className="flex flex-wrap items-center gap-2 text-omp-sm text-(--omp-muted)">
+							<SectionLabel>{t("modesPanel.loop.conditionLabel")}</SectionLabel>
+							<code className="min-w-0 break-all rounded bg-(--omp-code-bg) px-2 py-0.5 font-mono text-omp-xs text-(--omp-text)">
+								{loopConditionText(state.condition)}
+							</code>
+						</div>
+					)}
+
 					<Input
 						hint={t("modesPanel.loop.argsHint")}
 						label={t("modesPanel.loop.argsLabel")}
@@ -680,6 +689,11 @@ function LoopTab({ rpc }: { rpc: ModeRpc<RpcLoopModeState> }) {
 						placeholder={t("modesPanel.loop.argsPlaceholder")}
 						value={argsDraft}
 					/>
+					{rpc.error && (
+						<div className="rounded-lg border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] px-3 py-2 text-omp-sm text-(--omp-error)">
+							{rpc.error}
+						</div>
+					)}
 				</div>
 			)}
 		</ModeFrame>
@@ -766,9 +780,13 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 	}, [open, initialTab]);
 
 	// Live updates while open: goal changes re-fetch silently (the event payload
-	// shape is loose), loop frames apply in place.
+	// shape is loose), loop frames apply in place while preserving the captured
+	// prompt across iteration ticks.
 	const syncGoal = goal.sync;
+	const syncLoop = loop.sync;
 	const applyLoop = loop.apply;
+	const loopPromptRef = useRef<string | undefined>(undefined);
+	loopPromptRef.current = loop.state?.prompt;
 	useEffect(() => {
 		if (!open) return;
 		return window.omp.events.onBatch((events: AgentSessionEvent[]) => {
@@ -776,13 +794,18 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 			for (const event of events) {
 				if (event.type === "goal_updated") {
 					syncGoal();
-				} else if (event.type === "loop_mode_update") {
-					const next = normalizeLoopUpdate(event);
-					if (next) applyLoop(next);
+				} else if (event.type === "loop_mode_update" || event.type === "loop_updated") {
+					const prevPrompt = loopPromptRef.current;
+					const next = normalizeLoopUpdate(event, prevPrompt);
+					if (next) {
+						loopPromptRef.current = next.prompt;
+						applyLoop(next);
+					}
+					if (event.type === "loop_updated" && event.loop?.state === "running" && !prevPrompt) syncLoop();
 				}
 			}
 		});
-	}, [open, syncGoal, applyLoop]);
+	}, [open, syncGoal, syncLoop, applyLoop]);
 
 	const tabs: TabItem[] = useMemo(
 		() => [

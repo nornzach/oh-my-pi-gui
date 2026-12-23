@@ -452,9 +452,11 @@ export function hasStreamingTranscriptContent(
 	streamingText: string,
 	streamingThinking: string,
 	activeTools: ReadonlyMap<string, ToolEntry>,
+	streamingThinkingActive = false,
 ): boolean {
 	if (!message) return false;
-	if (isRenderableMessageText(streamingText) || isRenderableMessageText(streamingThinking)) return true;
+	if (isRenderableMessageText(streamingText) || isRenderableMessageText(streamingThinking) || streamingThinkingActive)
+		return true;
 	if (isVisibleTranscriptMessage(message)) return true;
 	const streamStart = messageTimestampMs(message);
 	for (const entry of activeTools.values()) {

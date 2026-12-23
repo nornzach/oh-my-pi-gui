@@ -29,9 +29,19 @@ import { toast } from "../../stores/toast";
 
 type ThinkingSelector = ThinkingLevel | "auto";
 
-/** Menu order: off, auto, then the model's ladder (already ascending). */
-function menuOptions(available: ThinkingLevel[]): ThinkingSelector[] {
-	// Defensive: keep only known levels, never offer a value the model rejected.
+const THINKING_SELECTOR_ORDER: readonly ThinkingSelector[] = [
+	"off",
+	"auto",
+	...THINKING_LEVEL_VALUES.filter(level => level !== "off"),
+];
+
+/** Menu order: off (when supported), auto, then the model's ladder (already ascending). */
+function menuOptions(available: ThinkingLevel[], selectors: (ThinkingLevel | "auto")[] | null): ThinkingSelector[] {
+	if (selectors !== null) {
+		const allowed = new Set<string>(selectors);
+		return THINKING_SELECTOR_ORDER.filter(option => allowed.has(option));
+	}
+	// Legacy sidecar fallback (no `get_state.thinkingLevels`): build from uncapped `available`.
 	const ladder = THINKING_LEVEL_VALUES.filter(level => level !== "off" && available.includes(level));
 	return ["off", "auto", ...ladder];
 }
@@ -44,6 +54,7 @@ export function ThinkingControl() {
 	const thinkingLevel = useModelStore(s => s.thinkingLevel);
 	const configured = useModelStore(s => s.thinkingConfigured);
 	const available = useModelStore(s => s.availableThinkingLevels);
+	const selectors = useModelStore(s => s.thinkingLevels);
 	const [open, setOpen] = useState(false);
 	const { mounted, closing } = useOverlayPresence(open);
 	const triggerRef = useRef<HTMLButtonElement>(null);
@@ -51,7 +62,8 @@ export function ThinkingControl() {
 	const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null);
 
 	const current: ThinkingSelector = configured ?? thinkingLevel ?? "off";
-	const supportsThinking = available.length > 0;
+	const options = menuOptions(available, selectors);
+	const supportsThinking = selectors !== null ? options.length > 0 : available.length > 0;
 
 	// Position the portal menu above the trigger whenever it opens.
 	useLayoutEffect(() => {
@@ -172,7 +184,7 @@ export function ThinkingControl() {
 							)}
 						>
 							{supportsThinking ? (
-								menuOptions(available).map(option => {
+								options.map(option => {
 									const active = option === current;
 									return (
 										<button

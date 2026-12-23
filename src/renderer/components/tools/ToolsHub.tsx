@@ -68,13 +68,7 @@ import { useToolsHubStore } from "../../stores/tools-hub";
 import { type PanelTab, useUiStore } from "../../stores/ui";
 
 type ToolCategoryId =
-	| "models"
-	| "workspace"
-	| "collaboration"
-	| "observability"
-	| "automation"
-	| "extensions"
-	| "system";
+	"models" | "workspace" | "collaboration" | "observability" | "automation" | "extensions" | "system";
 
 interface ToolCategory {
 	id: ToolCategoryId;

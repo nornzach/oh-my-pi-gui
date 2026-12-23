@@ -17,9 +17,11 @@ import {
 	resolveProcessPreset,
 	stepFontSizePreference,
 } from "../../lib/view-preferences";
+import { useNotificationsStore } from "../../stores/notifications";
+import { useSchedulerStore } from "../../stores/scheduler";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
-import { NotificationBell } from "./NotificationBell";
+import { NotificationBell, useSchedulerUnreadNoticeCount, useUnreadNoticeCount } from "./NotificationBell";
 import { ViewControlsPopover } from "./ViewControlsPopover";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -93,6 +95,7 @@ beforeEach(() => {
 		thinkingExpanded: false,
 		notifications: true,
 		notificationsWhenFocused: false,
+		notificationBadges: true,
 		settingsOpen: false,
 		settingsTab: "capabilities",
 		themePickerOpen: false,
@@ -110,6 +113,8 @@ afterEach(() => {
 	mountedContainer = null;
 	document.documentElement.removeAttribute("data-chat-width");
 	document.documentElement.removeAttribute("data-density");
+	useNotificationsStore.getState().reset();
+	useSchedulerStore.setState({ notices: [] });
 });
 
 describe("view-preferences & pre-paint mirrors", () => {
@@ -230,6 +235,11 @@ describe("ViewControlsPopover", () => {
 	});
 });
 
+function NotificationCountProbe({ onCounts }: { onCounts: (counts: { scheduler: number; total: number }) => void }) {
+	onCounts({ scheduler: useSchedulerUnreadNoticeCount(), total: useUnreadNoticeCount() });
+	return <NotificationBell className="h-8 w-8" />;
+}
+
 describe("Contextual chrome controls", () => {
 	it("toggles desktop notification prefs inside NotificationBell popover", async () => {
 		const container = mount(<NotificationBell className="h-8 w-8" />);
@@ -244,6 +254,51 @@ describe("Contextual chrome controls", () => {
 		});
 		expect(useUiStore.getState().notifications).toBe(false);
 		expect(prefsSet).toHaveBeenCalledWith("notifications", false);
+	});
+
+	it("separates scheduler unread count from session completions and hides red badges when notificationBadges is off (#127)", async () => {
+		useNotificationsStore.getState().push({
+			kind: "turn",
+			tone: "done",
+			title: "Session finished",
+		});
+
+		let schedulerUnread = -1;
+		let totalUnread = -1;
+		const container = mount(
+			<NotificationCountProbe
+				onCounts={({ scheduler, total }) => {
+					schedulerUnread = scheduler;
+					totalUnread = total;
+				}}
+			/>,
+		);
+		// Session-completion notices appear on the bell, NOT on sidebar Scheduled Tasks.
+		expect(schedulerUnread).toBe(0);
+		expect(totalUnread).toBe(1);
+		expect(container.querySelector("[data-notification-count]")?.textContent).toBe("1");
+
+		// Turning off desktop notifications leaves the badge switch enabled; toggling it off hides all unread red badges.
+		const bell = container.querySelector<HTMLButtonElement>("[data-notification-bell]");
+		await act(async () => {
+			bell?.click();
+		});
+		const desktopSwitch = document.body.querySelector<HTMLButtonElement>("[data-notices-toggle-desktop]");
+		await act(async () => {
+			desktopSwitch?.click();
+		});
+		expect(useUiStore.getState().notifications).toBe(false);
+
+		const badgesSwitch = document.body.querySelector<HTMLButtonElement>("[data-notices-toggle-badges]");
+		expect(badgesSwitch?.disabled).toBe(false);
+		expect(badgesSwitch?.getAttribute("aria-checked")).toBe("true");
+		await act(async () => {
+			badgesSwitch?.click();
+		});
+
+		expect(useUiStore.getState().notificationBadges).toBe(false);
+		expect(prefsSet).toHaveBeenCalledWith("notificationBadges", false);
+		expect(container.querySelector("[data-notification-count]")).toBeNull();
 	});
 
 	it("renders inline line-numbers toggle on multi-line CodeBlock when callback is provided", async () => {

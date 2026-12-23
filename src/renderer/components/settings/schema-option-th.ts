@@ -1267,4 +1267,32 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Faro: "Faro",
 	Arrullo: "Arrullo",
 	"System default": "ค่าเริ่มต้นของระบบ",
+	"Yolo-Auto": "Yolo-Auto",
+	"Yolo-Auto shut down on 2026-12-18.": "Yolo-Auto ปิดให้บริการเมื่อวันที่ 2026-12-18",
+	"Save role models and the startup preset in the active profile config":
+		"บันทึกโมเดลตามบทบาทและพรีเซ็ตเริ่มต้นในไฟล์กำหนดค่าโปรไฟล์ที่ใช้งานอยู่",
+	"Choose project or global roles; save the startup preset globally":
+		"เลือกบทบาทระดับโปรเจกต์หรือส่วนกลาง และบันทึกพรีเซ็ตเริ่มต้นไว้ในส่วนกลาง",
+	"Session only": "เฉพาะเซสชันนี้",
+	"Keep role edits and preset switches in this session without changing config":
+		"เก็บการแก้ไขบทบาทและการสลับพรีเซ็ตไว้เฉพาะเซสชันนี้โดยไม่แก้ไฟล์กำหนดค่า",
+	"Drop exactly what is over; a cache break per new image or recording":
+		"ลบเฉพาะส่วนที่เกิน โดยแคชจะแตกทุกครั้งที่มีภาพหรือเสียงบันทึกใหม่",
+	"Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account":
+		"ใช้ Codex เมื่อล็อกอิน OpenAI Codex มิฉะนั้นใช้ Stencil Cloud ด้วยบัญชี Stencil",
+	Codex: "Codex",
+	"GPT-Live through your OpenAI Codex (ChatGPT) login": "GPT-Live ผ่านการล็อกอิน OpenAI Codex (ChatGPT)",
+	"Stencil Cloud": "Stencil Cloud",
+	"GPT-Live through Stencil Cloud, billed to your omp pass": "GPT-Live ผ่าน Stencil Cloud โดยคิดค่าบริการจาก omp pass",
+	"GPT-Live 1.1": "GPT-Live 1.1",
+	"Speaks and listens at once": "พูดและฟังได้พร้อมกัน",
+	"Grok Voice 3.0": "Grok Voice 3.0",
+	"Takes turns; uses this machine's microphone and speaker, never a remote viewer's":
+		"สลับกันพูด ใช้ไมโครโฟนและลำโพงของเครื่องนี้เท่านั้น ไม่ใช้ของผู้ชมระยะไกล",
+	Raster: "Raster",
+	"Light arrow with a dark outline": "ลูกศรสีอ่อนพร้อมขอบสีเข้ม",
+	Umbra: "Umbra",
+	"Dark arrow with a light tip and a bright inner edge": "ลูกศรสีเข้มพร้อมปลายสีอ่อนและขอบด้านในสว่าง",
+	"whiskers-latest": "whiskers-latest",
+	"whiskers-1.0.0": "whiskers-1.0.0",
 };

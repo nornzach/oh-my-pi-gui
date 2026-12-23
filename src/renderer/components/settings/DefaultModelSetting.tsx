@@ -95,7 +95,7 @@ export function DefaultModelSetting() {
 					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 					return;
 				}
-				const receipt = res.data as { savedToPreset?: string } | undefined;
+				const receipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
 				const displayTarget = target && thinkingToSend ? `${target}:${thinkingToSend}` : target;
 				const message = displayTarget
 					? t("modelRoles.set", { role: "default", model: displayTarget })
@@ -105,6 +105,12 @@ export function DefaultModelSetting() {
 						variant: "info",
 						title: message,
 						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+					});
+				} else if (receipt?.savedToSession) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.sessionOnlyNote"),
 					});
 				} else {
 					toast({ variant: "success", message });
@@ -138,7 +144,7 @@ export function DefaultModelSetting() {
 					toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 					return;
 				}
-				const receipt = res.data as { savedToPreset?: string } | undefined;
+				const receipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
 				const displayTarget = level === "inherit" ? currentValue : `${currentValue}:${level}`;
 				const message = t("modelRoles.set", { role: "default", model: displayTarget });
 				if (receipt?.savedToPreset) {
@@ -146,6 +152,12 @@ export function DefaultModelSetting() {
 						variant: "info",
 						title: message,
 						message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+					});
+				} else if (receipt?.savedToSession) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.sessionOnlyNote"),
 					});
 				} else {
 					toast({ variant: "success", message });
@@ -203,10 +215,12 @@ export function DefaultModelSetting() {
 							onChange={event => void commitThinking(event.target.value as ThinkingSelector)}
 							className="rounded-lg border border-(--omp-input-border) bg-(--omp-input-bg) px-2 py-1.5 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:opacity-50"
 						>
-							<option value="inherit">{t("modelRoles.thinking.inherit")}</option>
+							{!levelOptions.includes("inherit") && (
+								<option value="inherit">{t("modelRoles.thinking.inherit")}</option>
+							)}
 							{levelOptions.map(level => (
 								<option key={level} value={level}>
-									{t(`input.thinking.name.${level}`)}
+									{level === "inherit" ? t("modelRoles.thinking.inherit") : t(`input.thinking.name.${level}`)}
 								</option>
 							))}
 							{savedLevel !== "inherit" && !levelOptions.includes(savedLevel) && (

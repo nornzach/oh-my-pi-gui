@@ -429,12 +429,25 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 					? await tabRpc.setModelRole(roleId, row.key)
 					: await tabRpc.setModelRole(currentRoleId, null);
 				if (res.success) {
-					toast({
-						variant: "success",
-						message: roleId
-							? t("modelCompare.roleSet", { role: roleId, model: row.key })
-							: t("modelCompare.roleCleared", { role: currentRoleId }),
-					});
+					const receipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
+					const message = roleId
+						? t("modelCompare.roleSet", { role: roleId, model: row.key })
+						: t("modelCompare.roleCleared", { role: currentRoleId });
+					if (receipt?.savedToPreset) {
+						toast({
+							variant: "info",
+							title: message,
+							message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+						});
+					} else if (receipt?.savedToSession) {
+						toast({
+							variant: "info",
+							title: message,
+							message: t("modelRoles.sessionOnlyNote"),
+						});
+					} else {
+						toast({ variant: "success", message });
+					}
 					await reloadRoles();
 				} else {
 					toast({ variant: "error", title: t("modelCompare.roleFailed"), message: res.error });

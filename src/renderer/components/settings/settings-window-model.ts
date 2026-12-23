@@ -250,6 +250,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "notifications notify focused focus 通知 聚焦 前台 уведомления фокус",
 	},
 	{
+		id: "notificationBadges",
+		labelKey: "settings.gui.notificationBadges",
+		aliases:
+			"notificationBadges badge badges dot unread red bell 红点 未读 角标 徽标 通知 铃铛 индикаторы значки точка непрочитанные 배지 점 읽지 않은 จุดแดง แจ้งเตือน ยังไม่ได้อ่าน",
+	},
+	{
 		id: "thinkingExpanded",
 		labelKey: "settings.gui.thinkingExpanded",
 		aliases: "thinkingExpanded reasoning thinking 思考 推理",

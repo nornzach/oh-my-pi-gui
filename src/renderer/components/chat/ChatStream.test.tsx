@@ -262,6 +262,10 @@ describe("streaming transcript visibility", () => {
 		expect(hasStreamingTranscriptContent(shell, ".", "…", new Map())).toBe(false);
 	});
 
+	it("counts active empty thinking deltas (omitThinking / pre-summary) as visible streaming content", () => {
+		expect(hasStreamingTranscriptContent(shell, "", "", new Map(), true)).toBe(true);
+	});
+
 	it("shows a tool-only turn as soon as its live tool starts", () => {
 		expect(
 			hasStreamingTranscriptContent(

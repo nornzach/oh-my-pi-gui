@@ -57,8 +57,7 @@ const SESSION_BIND_TIMEOUT_MS = 60_000;
 
 /** Frames a warm spare holds back until a tab adopts it. */
 type ParkedFrame =
-	| { event: "extensionUi"; frame: ExtensionUIRequest }
-	| { event: "extensionError"; frame: ExtensionErrorFrame };
+	{ event: "extensionUi"; frame: ExtensionUIRequest } | { event: "extensionError"; frame: ExtensionErrorFrame };
 
 /** stderr lines kept per spawn for the crash report. */
 const STDERR_TAIL_LINES = 20;
@@ -113,11 +112,13 @@ const AGENT_EVENT_TYPES: Record<string, true> = {
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
+	todo_updated: true,
 	irc_message: true,
 	notice: true,
 	thinking_level_changed: true,
 	goal_updated: true,
 	loop_mode_update: true,
+	loop_updated: true,
 	plan_proposal: true,
 	queue_update: true,
 	scheduled_prompts_update: true,

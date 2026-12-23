@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-23
+
+### Added
+
+- **In-App Unread Badge Toggle & Scheduled Tasks Badge Isolation ([#127](https://github.com/nornzach/oh-my-pi-gui/issues/127))**:
+  - Added a searchable **In-app unread badges** toggle under `Settings → Notifications` (included in portable settings export/import and localized across all 5 languages) to suppress unread indicator dots on both the top-bar Notification Bell and the sidebar **Scheduled Tasks** entry independently of OS desktop notifications.
+  - Isolated the sidebar **Scheduled Tasks** unread badge (`useSchedulerUnreadNoticeCount`) so regular session-completion notices no longer light up the Scheduled Tasks icon.
+- **OMP Core v19.8.9+ Sync & Upstream Feature Parity**:
+  - Bundled OMP Core `19.8.9+` (`adb8063530ee4d12ccfd577e06d47f57d9edef98`), bringing `fireworks-nexus`, `neuralwatt`, `sarvam`, and `ollama-systemone` provider contract support, updated provider brand marks (`sarvam`, `neuralwatt`, `subq`, `devin`), 724 localized settings & options across all 4 non-English schema maps (`zh`, `ru`, `th`, `ko`), and 5-locale UI localization (`en`, `zh`, `ru`, `th`, `ko`).
+  - **Live Loop & Todo Streaming**: Wired upstream `todo_updated` and `loop_updated` live RPC events, unified Core `RpcLoopController` / `RpcGoalController`, added declarative `set_loop_mode` reconfiguration, and surfaced `--while` / `--until` loop conditions with inline refusal feedback in `ModesPanel` and `ComposerModes`.
+  - **Thinking & Model Controls**: Honored `get_state.thinkingLevels` ceilings and `canTurnThinkingOff` in `ThinkingControl` and collaboration guest commands, added empty-delta live reasoning pulse (`omitThinking` / pre-summary thinking) and structured `thinkingTitles` header/list display in `ThinkingBlock`, and surfaced `modelRoleStorage` (`session` / `project` / `global`) persistence receipts across `ModelRolesWindow`, `DefaultModelSetting`, `ModelPicker`, and `ModelCompare`.
+  - **Usage, Live Voice & Inline Asides**: Enhanced `UsageWindow` with Neuralwatt 4-decimal `kwh` formatting, over-100% usage error bars, overdrawn USD debt formatting, and per-grant reset credit breakdowns with confirmation details; added `live.model` selection (`GPT-Live 1.1` / `Grok Voice 3.0`), model descriptions, and Grok voice picker parity in `LiveVoiceDialog`; added collapsible cards and automatic folding of older completed asides in `InlineAsideDock`; streamed progressive provider catalog discovery via `onCatalogLanded`; and kept cached plugins intact by default on `/reload-plugins`.
+
+### Fixed
+
+- **View & Reading Controls Popover Highlight Alignment ([#128](https://github.com/nornzach/oh-my-pi-gui/issues/128))**:
+  - Divided `Glide` measurements by ancestor CSS scale transforms, snapped subpixel Blink edge rounding within `1.05px`, and re-measured on `.omp-pop-in` / `.omp-scale-in` `animationend` so active Appearance and Reading Width segmented pills align cleanly as soon as the popover opens.
+- **Windows Terminal Spurious Trailing `R` After Git Bash Prompt ([#129](https://github.com/nornzach/oh-my-pi-gui/issues/129))**:
+  - Stripped Windows ConPTY's one-shot startup `ESC[6n]` cursor-position query (including chunk-split and leading DEC private-mode prefixes) inside `RpcTerminalHost` before forwarding output to xterm.js while preserving subsequent in-session DSR queries, preventing Git Bash from echoing an unwanted `R` after `$ `.
+- **RPC Queue, Goal, Catalog & Settings Hardening**:
+  - Wired `dequeue`, `queue_remove`, and `queue_clear` through `promptResults.withdraw()` so removing queued loop prompts restores loop state cleanly; hardened `btw_branch` with session-change lifecycle hooks and `promptResults.abortOpen()`; scoped `guided_goal` async tool rollback by start generation and transcript ID; prevented same-generation stale catalog reads from reverting settled `model_catalog_update` snapshots; deduplicated `"inherit"` in `DefaultModelSetting`; and preserved `innerText` layout line breaks in `quote-selection.ts`.
+
 ## [1.7.1] - 2026-12-22
 
 ### Added

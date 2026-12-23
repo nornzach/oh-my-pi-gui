@@ -657,7 +657,7 @@ export function ModelPicker() {
 				toast({ variant: "error", title: t("modelRoles.failed"), message: res.error });
 				return;
 			}
-			const receipt = res.data as { savedToPreset?: string } | undefined;
+			const receipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
 			const label = model.name || model.id;
 			const message = t("modelPicker.setDefaultSuccess", { model: label });
 			if (receipt?.savedToPreset) {
@@ -665,6 +665,12 @@ export function ModelPicker() {
 					variant: "info",
 					title: message,
 					message: t("modelRoles.presets.sessionLocalNote", { preset: receipt.savedToPreset }),
+				});
+			} else if (receipt?.savedToSession) {
+				toast({
+					variant: "info",
+					title: message,
+					message: t("modelRoles.sessionOnlyNote"),
 				});
 			} else {
 				toast({ variant: "success", message });

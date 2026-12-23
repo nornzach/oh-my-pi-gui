@@ -121,7 +121,7 @@ import { Glide } from "../common/Glide";
 import { InlineConfirm } from "../common/InlineConfirm";
 import { LangSwitcher } from "../common/LangSwitcher";
 import { ProjectSettingsDialog } from "../dialogs/ProjectSettingsDialog";
-import { useUnreadNoticeCount } from "./NotificationBell";
+import { useSchedulerUnreadNoticeCount } from "./NotificationBell";
 import { AddToSessionFolders, type FolderPicker, SessionFolderTree } from "./SessionFolders";
 import { SidebarQuotas } from "./SidebarQuotas";
 
@@ -547,7 +547,8 @@ export function Sidebar() {
 	const pendingSkillReviews = usePendingSkillReviews();
 	const pendingTaskReviews = useSchedulerStore(state => state.snapshot?.reviewCount ?? 0);
 	const botAttentionCount = useBotHostStore(computeBotTotalAttention);
-	const unreadNotices = useUnreadNoticeCount();
+	const notificationBadges = useUiStore(state => state.notificationBadges);
+	const unreadTaskNotices = useSchedulerUnreadNoticeCount();
 
 	useEffect(() => {
 		void window.omp.sidecar
@@ -1597,7 +1598,7 @@ export function Sidebar() {
 			label: t("tasks.title"),
 			title: pendingTaskReviews > 0 ? t("tasks.sidebar.review", { count: pendingTaskReviews }) : undefined,
 			badge: pendingTaskReviews,
-			unread: unreadNotices > 0,
+			unread: notificationBadges && unreadTaskNotices > 0,
 			onClick: () => useSchedulerStore.getState().openTasks(pendingTaskReviews > 0 ? { view: "review" } : undefined),
 		},
 		{
@@ -1713,7 +1714,7 @@ export function Sidebar() {
 				{item.unread && (
 					<span
 						role="img"
-						aria-label={t("notices.unread", { count: unreadNotices })}
+						aria-label={t("notices.unread", { count: unreadTaskNotices })}
 						data-nav-unread=""
 						className="size-2 shrink-0 rounded-full bg-(--omp-error)"
 					/>

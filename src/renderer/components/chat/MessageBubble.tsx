@@ -1375,6 +1375,7 @@ export const MessageBubble = memo(function MessageBubble({
 	let sawNonToolBlock = false;
 	let sawReplyContent = false;
 	let thinking: string[] = [];
+	let thinkingTitles = false;
 	let thinkingDurationMs = 0;
 	let hasThinkingDuration = false;
 	let messageReasoningTokens = reportedReasoningTokens(message.usage);
@@ -1384,6 +1385,7 @@ export const MessageBubble = memo(function MessageBubble({
 			<ThinkingBlock
 				key={blocks.length}
 				text={thinking.join("\n\n")}
+				titles={thinkingTitles || undefined}
 				durationMs={hasThinkingDuration && thinkingDurationMs > 0 ? thinkingDurationMs : undefined}
 				messageReasoningTokens={messageReasoningTokens}
 				disclosure={thinkingDisclosure}
@@ -1391,6 +1393,7 @@ export const MessageBubble = memo(function MessageBubble({
 		);
 		messageReasoningTokens = undefined;
 		thinking = [];
+		thinkingTitles = false;
 		thinkingDurationMs = 0;
 		hasThinkingDuration = false;
 		sawNonToolBlock = true;
@@ -1407,6 +1410,7 @@ export const MessageBubble = memo(function MessageBubble({
 		if (isReasoningThinkingBlock(block)) {
 			if (isRenderableMessageText(block.thinking)) {
 				thinking.push(block.thinking);
+				if (block.titles === true) thinkingTitles = true;
 				if (typeof block.duration === "number" && Number.isFinite(block.duration) && block.duration > 0) {
 					thinkingDurationMs += block.duration;
 					hasThinkingDuration = true;

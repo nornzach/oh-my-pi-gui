@@ -513,6 +513,7 @@ const GUI_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
 	"externalTextFiles",
 	"notifications",
 	"notificationsWhenFocused",
+	"notificationBadges",
 	"confirmSessionDelete",
 	"closeToTray",
 	"singleTabMode",

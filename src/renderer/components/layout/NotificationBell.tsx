@@ -45,11 +45,14 @@ type UnifiedNotice =
 			item: AppNotification;
 	  };
 
+/** Unread notices from scheduled task runs only (used by the sidebar Scheduled Tasks badge). */
+export function useSchedulerUnreadNoticeCount(): number {
+	return useSchedulerStore(state => state.notices.reduce((count, notice) => count + (notice.read ? 0 : 1), 0));
+}
+
 /** Unread notices across both scheduled task runs and app-wide events. */
 export function useUnreadNoticeCount(): number {
-	const schedulerUnread = useSchedulerStore(state =>
-		state.notices.reduce((count, notice) => count + (notice.read ? 0 : 1), 0),
-	);
+	const schedulerUnread = useSchedulerUnreadNoticeCount();
 	const appUnread = useNotificationsStore(state =>
 		state.items.reduce((count, item) => count + (item.read ? 0 : 1), 0),
 	);
@@ -93,8 +96,10 @@ export function NotificationBell({ className }: { className: string }) {
 	}, [notices, appNotices]);
 	const notifications = useUiStore(state => state.notifications);
 	const notificationsWhenFocused = useUiStore(state => state.notificationsWhenFocused);
+	const notificationBadges = useUiStore(state => state.notificationBadges);
 	const setNotifications = useUiStore(state => state.setNotifications);
 	const setNotificationsWhenFocused = useUiStore(state => state.setNotificationsWhenFocused);
+	const setNotificationBadges = useUiStore(state => state.setNotificationBadges);
 	const [open, setOpen] = useState(false);
 	const [style, setStyle] = useState<CSSProperties | null>(null);
 	const { mounted, closing } = useOverlayPresence(open);
@@ -133,7 +138,8 @@ export function NotificationBell({ className }: { className: string }) {
 		};
 	}, [open, place]);
 
-	const label = unread > 0 ? t("notices.unread", { count: unread }) : t("notices.title");
+	const showUnreadBadge = notificationBadges && unread > 0;
+	const label = showUnreadBadge ? t("notices.unread", { count: unread }) : t("notices.title");
 
 	return (
 		<>
@@ -156,7 +162,7 @@ export function NotificationBell({ className }: { className: string }) {
 				) : (
 					<BellOff aria-hidden="true" size={16} className="opacity-60" />
 				)}
-				{unread > 0 && (
+				{showUnreadBadge && (
 					<span
 						aria-hidden="true"
 						data-notification-count=""
@@ -292,6 +298,21 @@ export function NotificationBell({ className }: { className: string }) {
 							>
 								<span className="min-w-0 truncate">{t("settings.gui.notificationsWhenFocused")}</span>
 								<SwitchTrack on={notificationsWhenFocused} className="scale-90" />
+							</button>
+							<button
+								type="button"
+								role="switch"
+								aria-checked={notificationBadges}
+								data-notices-toggle-badges=""
+								onClick={() =>
+									void saveGuiPreference("notificationBadges", !notificationBadges, () =>
+										setNotificationBadges(!notificationBadges),
+									)
+								}
+								className="omp-pressable flex w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-omp-sm text-[var(--omp-text-secondary)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+							>
+								<span className="min-w-0 truncate">{t("settings.gui.notificationBadges")}</span>
+								<SwitchTrack on={notificationBadges} className="scale-90" />
 							</button>
 						</div>
 					</div>,

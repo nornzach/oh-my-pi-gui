@@ -138,6 +138,7 @@ async function restoreInitial(page: Page, pathName: string, initial: unknown): P
 async function inspectRow(row: Locator): Promise<SettingAuditRow["control"]> {
 	return row.evaluate(element => ({
 		buttons: Array.from(element.querySelectorAll("button")).map(
+			// biome-ignore lint/performance/useDomNodeTextContent: innerText excludes hidden descendants and preserves rendered label text.
 			button => button.getAttribute("aria-label") ?? button.innerText.trim(),
 		),
 		inputs: Array.from(element.querySelectorAll("input")).map(input => ({

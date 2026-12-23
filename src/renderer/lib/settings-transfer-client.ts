@@ -265,6 +265,7 @@ export async function hotApplyImportedGuiPrefs(
 		"followAgentTheme",
 		"notifications",
 		"notificationsWhenFocused",
+		"notificationBadges",
 		"thinkingExpanded",
 		"autoCollapseProcess",
 		"sidebarQuotas",

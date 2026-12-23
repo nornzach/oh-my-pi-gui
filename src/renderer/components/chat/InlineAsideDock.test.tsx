@@ -213,4 +213,65 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 		});
 		expect(document.body.querySelector('[data-aside-id="aside-ro"]')).toBeNull();
 	});
+
+	it("auto-folds older completed asides when a newer aside arrives and allows manual expand/collapse", async () => {
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-1", question: "Older question", answer: "Older answer body", status: "complete" },
+		});
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-2", question: "Newer question", answer: "Newer answer body", status: "complete" },
+		});
+
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InlineAsideDock />
+				</I18nProvider>,
+			);
+		});
+
+		const older = document.body.querySelector('[data-aside-id="aside-1"]');
+		const newer = document.body.querySelector('[data-aside-id="aside-2"]');
+		expect(older?.getAttribute("data-aside-folded")).toBe("true");
+		expect(newer?.getAttribute("data-aside-folded")).toBeNull();
+		expect(older?.textContent).not.toContain("Older answer body");
+		expect(newer?.textContent).toContain("Newer answer body");
+
+		const expandBtn = older?.querySelector('button[aria-label="Expand aside"]') ?? null;
+		expect(expandBtn).toBeTruthy();
+		await act(async () => {
+			reactProps(expandBtn).onClick?.();
+		});
+		expect(older?.getAttribute("data-aside-folded")).toBeNull();
+		expect(older?.textContent).toContain("Older answer body");
+	});
+
+	it("omits fold toggle when aside has no collapsible body and shows error cue when errored aside folds", async () => {
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-err", question: "Failed check", answer: "", status: "error", error: "Upstream timeout" },
+		});
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-empty", question: "Starting…", answer: "", status: "running" },
+		});
+
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InlineAsideDock />
+				</I18nProvider>,
+			);
+		});
+
+		const errored = document.body.querySelector('[data-aside-id="aside-err"]');
+		const empty = document.body.querySelector('[data-aside-id="aside-empty"]');
+		expect(empty?.querySelector("button[aria-expanded]")).toBeNull();
+		expect(errored?.getAttribute("data-aside-folded")).toBe("true");
+		expect(errored?.textContent).toContain("Side question failed.");
+	});
 });

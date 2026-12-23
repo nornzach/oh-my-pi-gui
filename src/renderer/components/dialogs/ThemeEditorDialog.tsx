@@ -438,147 +438,136 @@ export function ThemeEditorDialog() {
 
 	const open = editor !== null;
 	return (
-		<>
-			<Modal
-				open={open}
-				onClose={requestClose}
-				title={t(editing ? "themeEditor.titleEdit" : "themeEditor.titleNew")}
-				size="lg"
-				bodyClassName="p-0"
-			>
-				<div className="grid grid-cols-1 min-[860px]:grid-cols-[minmax(0,23rem)_minmax(0,1fr)]">
-					<div className="flex flex-col gap-4 px-5 py-4 min-[860px]:border-r min-[860px]:border-(--omp-border-muted)">
-						<Input
-							label={t("themeEditor.name")}
-							value={name}
-							maxLength={60}
-							onChange={e => {
-								edited();
-								setName(e.target.value);
-							}}
-							error={trimmedName ? undefined : t("themeEditor.nameRequired")}
-						/>
-						<Input
-							label={t("themeEditor.description")}
-							value={description}
-							maxLength={200}
-							placeholder={t("themeEditor.descriptionPlaceholder")}
-							onChange={e => {
-								edited();
-								setDescription(e.target.value);
-							}}
-						/>
-						<label className="block">
-							<span className="mb-1.5 block text-omp-md font-medium text-(--omp-text-secondary)">
-								{t("themeEditor.startFrom")}
-							</span>
-							<select
-								className={SELECT_CLASS}
-								value={baseChoice}
-								onChange={e => startFrom(e.target.value as BaseChoice)}
-							>
-								<optgroup label={t("themeEditor.builtinGroup")}>
-									{(Object.keys(THEMES) as ThemeName[]).map(theme => (
-										<option key={theme} value={theme}>
-											{t(`themePicker.theme.${theme}.label`)}
+		<Modal
+			open={open}
+			onClose={requestClose}
+			title={t(editing ? "themeEditor.titleEdit" : "themeEditor.titleNew")}
+			size="lg"
+			bodyClassName="p-0"
+		>
+			<div className="grid grid-cols-1 min-[860px]:grid-cols-[minmax(0,23rem)_minmax(0,1fr)]">
+				<div className="flex flex-col gap-4 px-5 py-4 min-[860px]:border-r min-[860px]:border-(--omp-border-muted)">
+					<Input
+						label={t("themeEditor.name")}
+						value={name}
+						maxLength={60}
+						onChange={e => {
+							edited();
+							setName(e.target.value);
+						}}
+						error={trimmedName ? undefined : t("themeEditor.nameRequired")}
+					/>
+					<Input
+						label={t("themeEditor.description")}
+						value={description}
+						maxLength={200}
+						placeholder={t("themeEditor.descriptionPlaceholder")}
+						onChange={e => {
+							edited();
+							setDescription(e.target.value);
+						}}
+					/>
+					<label className="block">
+						<span className="mb-1.5 block text-omp-md font-medium text-(--omp-text-secondary)">
+							{t("themeEditor.startFrom")}
+						</span>
+						<select
+							className={SELECT_CLASS}
+							value={baseChoice}
+							onChange={e => startFrom(e.target.value as BaseChoice)}
+						>
+							<optgroup label={t("themeEditor.builtinGroup")}>
+								{(Object.keys(THEMES) as ThemeName[]).map(theme => (
+									<option key={theme} value={theme}>
+										{t(`themePicker.theme.${theme}.label`)}
+									</option>
+								))}
+							</optgroup>
+							{customBases.length > 0 && (
+								<optgroup label={t("themeEditor.customGroup")}>
+									{customBases.map(custom => (
+										<option key={custom.selection} value={custom.selection}>
+											{custom.label}
 										</option>
 									))}
 								</optgroup>
-								{customBases.length > 0 && (
-									<optgroup label={t("themeEditor.customGroup")}>
-										{customBases.map(custom => (
-											<option key={custom.selection} value={custom.selection}>
-												{custom.label}
-											</option>
-										))}
-									</optgroup>
-								)}
-							</select>
-						</label>
-						<div>
-							<div className="text-omp-md font-medium text-(--omp-text-secondary)">
-								{t("themeEditor.colors")}
-							</div>
-							<p className="mt-0.5 mb-1.5 text-omp-sm text-(--omp-dim)">{t("themeEditor.colorsHint")}</p>
-							{THEME_COMPONENTS.map(component => (
-								<ColorRow
-									key={component}
-									component={component}
-									label={t(`themeEditor.component.${component}`)}
-									value={componentColor(generated.tokens, component)}
-									picked={picks[component] !== undefined}
-									lowContrast={lowContrast.has(component)}
-									onPick={hex => pick(component, hex)}
-									onReset={() => unpick(component)}
-								/>
-							))}
-							<div className="mt-2 flex flex-wrap gap-2">
-								<Button
-									size="sm"
-									variant="secondary"
-									onClick={fromAccent}
-									title={t("themeEditor.fromAccentHint")}
-								>
-									<WandSparkles size={13} />
-									{t("themeEditor.fromAccent")}
-								</Button>
-								<Button
-									size="sm"
-									variant="ghost"
-									onClick={() => {
-										edited();
-										setPicks({});
-									}}
-									disabled={Object.keys(picks).length === 0}
-								>
-									<RotateCcw size={13} />
-									{t("themeEditor.resetAll")}
-								</Button>
-							</div>
-						</div>
-					</div>
-					<div className="px-5 py-4">
-						{/* Stays in view while the color list scrolls past. */}
-						<div className="flex flex-col gap-2 min-[860px]:sticky min-[860px]:top-4">
-							<div className="text-omp-md font-medium text-(--omp-text-secondary)">
-								{t("themeEditor.preview")}
-							</div>
-							<ThemePreview theme={generated} />
-							<p className="text-omp-sm text-(--omp-dim)">
-								{t(generated.scheme === "light" ? "themeEditor.schemeLight" : "themeEditor.schemeDark")}
-							</p>
-						</div>
-					</div>
-				</div>
-				<div className="sticky bottom-0 flex items-center gap-2 border-t border-(--omp-border-muted) bg-(--omp-modal-bg) px-5 py-3">
-					{confirmDelete && editing?.theme ? (
-						<InlineConfirm
-							title={t("themeEditor.deleteTitle", { name: editing.theme.label })}
-							message={t("themeEditor.deleteMessage", { file: editing.fileName })}
-							confirmLabel={t("themeEditor.delete")}
-							busy={saving}
-							onConfirm={() => void remove()}
-							onCancel={() => setConfirmDelete(false)}
-						/>
-					) : (
-						editing?.theme && (
-							<Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)} disabled={saving}>
-								<Trash2 size={13} />
-								{t("themeEditor.delete")}
+							)}
+						</select>
+					</label>
+					<div>
+						<div className="text-omp-md font-medium text-(--omp-text-secondary)">{t("themeEditor.colors")}</div>
+						<p className="mt-0.5 mb-1.5 text-omp-sm text-(--omp-dim)">{t("themeEditor.colorsHint")}</p>
+						{THEME_COMPONENTS.map(component => (
+							<ColorRow
+								key={component}
+								component={component}
+								label={t(`themeEditor.component.${component}`)}
+								value={componentColor(generated.tokens, component)}
+								picked={picks[component] !== undefined}
+								lowContrast={lowContrast.has(component)}
+								onPick={hex => pick(component, hex)}
+								onReset={() => unpick(component)}
+							/>
+						))}
+						<div className="mt-2 flex flex-wrap gap-2">
+							<Button size="sm" variant="secondary" onClick={fromAccent} title={t("themeEditor.fromAccentHint")}>
+								<WandSparkles size={13} />
+								{t("themeEditor.fromAccent")}
 							</Button>
-						)
-					)}
-					<span role="status" className="min-w-0 flex-1 text-omp-sm text-(--omp-warning)">
-						{discardArmed && t("themeEditor.discardArmed")}
-					</span>
-					<Button size="sm" variant="ghost" onClick={requestClose}>
-						{t("common.cancel")}
-					</Button>
-					<Button size="sm" variant="primary" onClick={() => void save()} disabled={!trimmedName} loading={saving}>
-						{t("themeEditor.save")}
-					</Button>
+							<Button
+								size="sm"
+								variant="ghost"
+								onClick={() => {
+									edited();
+									setPicks({});
+								}}
+								disabled={Object.keys(picks).length === 0}
+							>
+								<RotateCcw size={13} />
+								{t("themeEditor.resetAll")}
+							</Button>
+						</div>
+					</div>
 				</div>
-			</Modal>
-		</>
+				<div className="px-5 py-4">
+					{/* Stays in view while the color list scrolls past. */}
+					<div className="flex flex-col gap-2 min-[860px]:sticky min-[860px]:top-4">
+						<div className="text-omp-md font-medium text-(--omp-text-secondary)">{t("themeEditor.preview")}</div>
+						<ThemePreview theme={generated} />
+						<p className="text-omp-sm text-(--omp-dim)">
+							{t(generated.scheme === "light" ? "themeEditor.schemeLight" : "themeEditor.schemeDark")}
+						</p>
+					</div>
+				</div>
+			</div>
+			<div className="sticky bottom-0 flex items-center gap-2 border-t border-(--omp-border-muted) bg-(--omp-modal-bg) px-5 py-3">
+				{confirmDelete && editing?.theme ? (
+					<InlineConfirm
+						title={t("themeEditor.deleteTitle", { name: editing.theme.label })}
+						message={t("themeEditor.deleteMessage", { file: editing.fileName })}
+						confirmLabel={t("themeEditor.delete")}
+						busy={saving}
+						onConfirm={() => void remove()}
+						onCancel={() => setConfirmDelete(false)}
+					/>
+				) : (
+					editing?.theme && (
+						<Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)} disabled={saving}>
+							<Trash2 size={13} />
+							{t("themeEditor.delete")}
+						</Button>
+					)
+				)}
+				<span role="status" className="min-w-0 flex-1 text-omp-sm text-(--omp-warning)">
+					{discardArmed && t("themeEditor.discardArmed")}
+				</span>
+				<Button size="sm" variant="ghost" onClick={requestClose}>
+					{t("common.cancel")}
+				</Button>
+				<Button size="sm" variant="primary" onClick={() => void save()} disabled={!trimmedName} loading={saving}>
+					{t("themeEditor.save")}
+				</Button>
+			</div>
+		</Modal>
 	);
 }

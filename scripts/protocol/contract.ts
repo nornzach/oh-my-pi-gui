@@ -16,10 +16,7 @@ type Accepts<Consumer, Producer extends Consumer> = Producer;
 export type Commands = Accepts<Wire<Core.RpcCommand>, Gui.RpcCommand>;
 export type State = Accepts<Gui.RpcSessionState, Wire<Core.RpcSessionState>>;
 type MaintenanceEventType =
-	| "manual_compaction_start"
-	| "manual_compaction_end"
-	| "cache_warming_start"
-	| "cache_warming_end";
+	"manual_compaction_start" | "manual_compaction_end" | "cache_warming_start" | "cache_warming_end";
 export type MaintenanceEvents = Accepts<
 	Extract<Gui.AgentSessionEvent, { type: MaintenanceEventType }>,
 	Wire<Extract<CoreAgentSessionEvent, { type: MaintenanceEventType }>>
@@ -136,6 +133,17 @@ export type RpcBtwAsideFrame = Accepts<Gui.RpcBtwAsideFrame, Wire<Core.RpcBtwAsi
 export type RpcBtwAsideDeltaFrame = Accepts<Gui.RpcBtwAsideDeltaFrame, Wire<Core.RpcBtwAsideDeltaFrame>>;
 export type RpcBtwAsideRestoreFrame = Accepts<Gui.RpcBtwAsideRestoreFrame, Wire<Core.RpcBtwAsideRestoreFrame>>;
 export type RpcUsageReport = Accepts<Gui.UsageReport, Wire<Core.RpcUsageReport>>;
+export type RpcUsageLimit = Accepts<Gui.UsageLimit, Wire<Core.RpcUsageLimit>>;
+export type RpcResetCreditAccount = Accepts<Gui.RpcResetCreditAccount, Wire<Core.RpcResetCreditAccount>>;
+export type RpcModelRolesResult = Accepts<Gui.ModelRolesResult, Wire<Core.RpcModelRolesResult>>;
+export type TodoUpdatedEvent = Accepts<
+	Extract<Gui.AgentSessionEvent, { type: "todo_updated" }>,
+	Wire<Extract<CoreAgentSessionEvent, { type: "todo_updated" }>>
+>;
+export type RpcLoopUpdatedFrame = Accepts<
+	Extract<Gui.AgentSessionEvent, { type: "loop_updated" }>,
+	Wire<Core.RpcLoopUpdatedFrame>
+>;
 export type RpcModelPickerRole = Accepts<Gui.RpcModelPickerRole, Wire<CoreRpcModelPickerRole>>;
 export type RpcModelPickerRow = Accepts<Gui.RpcModelPickerRow, Wire<CoreRpcModelPickerRow>>;
 export type RpcModelPickerResult = Accepts<Gui.RpcModelPickerResult, Wire<CoreRpcModelPickerResult>>;

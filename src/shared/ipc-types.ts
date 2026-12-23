@@ -593,8 +593,7 @@ export type MenuAction =
 
 /** Action forwarded to the renderer for an omp:// deep link. */
 export type DeepLinkPayload =
-	| { action: "new-session" }
-	| { action: "switch-session"; sessionId: string; messageId?: string };
+	{ action: "new-session" } | { action: "switch-session"; sessionId: string; messageId?: string };
 
 /** Optional payload carried alongside a MenuAction (approval mode / project cwd). */
 export interface MenuActionPayload {
@@ -788,11 +787,7 @@ export const CUSTOM_MODEL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"
 export type CustomModelEffort = (typeof CUSTOM_MODEL_EFFORTS)[number];
 
 export type CustomModelThinkingMode =
-	| "effort"
-	| "budget"
-	| "google-level"
-	| "anthropic-adaptive"
-	| "anthropic-budget-effort";
+	"effort" | "budget" | "google-level" | "anthropic-adaptive" | "anthropic-budget-effort";
 
 /** Thinking configuration of a model (ModelThinkingSchema, canonical efforts form). */
 export interface CustomProviderModelThinking {
@@ -811,13 +806,7 @@ export interface CustomProviderModelCost {
 }
 
 export type CustomProviderDiscoveryType =
-	| "openrouter"
-	| "ollama"
-	| "llama.cpp"
-	| "lm-studio"
-	| "openai-models-list"
-	| "proxy"
-	| "litellm";
+	"openrouter" | "ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm";
 
 export interface CustomProviderDiscovery {
 	type: CustomProviderDiscoveryType;
@@ -1012,8 +1001,7 @@ export interface IpcFsSaveEditPayload extends IpcFsEditPayload {
 
 export type FileEditFailure = "outside" | "readOnly" | "notText" | "tooLarge" | "changed" | "io";
 export type IpcFsEditResult =
-	| { ok: true; content: string; revision: string }
-	| { ok: false; reason: FileEditFailure; detail?: string };
+	{ ok: true; content: string; revision: string } | { ok: false; reason: FileEditFailure; detail?: string };
 
 export interface IpcFsReadPayload {
 	/** Visible tab whose workspace resolves relative paths. */
@@ -1471,22 +1459,12 @@ export interface IpcSaveCustomThemeRequest {
 }
 
 export type IpcSaveCustomThemeResult =
-	| { ok: true; fileName: string; themes: IpcCustomThemes }
-	| { ok: false; error: string };
+	{ ok: true; fileName: string; themes: IpcCustomThemes } | { ok: false; error: string };
 
 export type IpcDeleteCustomThemeResult = { ok: true; themes: IpcCustomThemes } | { ok: false; error: string };
 
 export type SessionForkTrigger =
-	| "rewind"
-	| "edit"
-	| "retry"
-	| "fork"
-	| "btw"
-	| "tan"
-	| "transfer"
-	| "collab"
-	| "task"
-	| "linked";
+	"rewind" | "edit" | "retry" | "fork" | "btw" | "tan" | "transfer" | "collab" | "task" | "linked";
 
 export interface SessionInfo {
 	path: string;

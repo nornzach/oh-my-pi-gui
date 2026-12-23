@@ -549,7 +549,10 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "顾问免疫轮数",
 		description: "顾问的疑虑或阻断打断一次之后，在此数量的主轮次内将后续的疑虑/阻断以非打断方式路由。",
 	},
-	modelRoleStorage: { label: "模型角色存储", description: "模型选择器中角色分配的保存位置" },
+	modelRoleStorage: {
+		label: "模型角色存储",
+		description: "模型角色编辑的生效范围，以及切换预设时是否同时更改启动默认预设",
+	},
 	"images.describeForTextModels": {
 		label: "为纯文本模型描述图片",
 		description: "当图片附加到不支持视觉的模型时，将其保存到 local:// 下，并注入来自视觉模型的描述，而不是丢弃",
@@ -1428,8 +1431,16 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "图片生成提供商顺序",
 		description: "图片生成的优先提供商排序；未列出的提供商跟随当前会话提供商及内置顺序",
 	},
-	"providers.fireworksTier": { label: "Fireworks 等级", description: "默认服务路径（不带 service_tier）" },
-	"live.voice": { label: "实时语音音色", description: "Codex 支持的实时语音会话所用的音色" },
+	"providers.fireworksTier": {
+		label: "Fireworks 服务等级",
+		description:
+			'Fireworks 与 Fireworks Nexus 请求的服务路径。Priority 会发送 `service_tier: "priority"` 以在高负载期间换取更高可靠性（单价更高）；Standard 则省略该字段。Fast（`-fast`）、Ultrafast、Flex 及不支持 Priority 通道的路由模型会忽略此项。',
+	},
+	"live.voice": {
+		label: "实时语音音色",
+		description:
+			"实时语音会话使用的音色（按 ID 或名称）；留空时使用 ChatGPT 账号中选定的音色（Stencil Cloud 默认 marin，Grok Voice 默认 eve）。Stencil Cloud 与自定义实时端点支持其他名称；若 Grok Voice 不支持该名称则回退为 eve。",
+	},
 	"providers.tts": {
 		label: "文字转语音提供商",
 		description: "tts 工具的后端：本地端侧神经网络 TTS（Kokoro-82M）或 xAI Grok Voice",
@@ -2545,9 +2556,9 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 			"原生输入框状态栏（Tern）在模型、推理强度和发送按钮旁显示的项目。文件夹、分支与 PR 位于前面，费用位于最后；其余项目按此顺序从左到右排列，宽度不足时优先隐藏末尾项。",
 	},
 	"images.evictionStep": {
-		label: "图片淘汰步长",
+		label: "图片与音频淘汰步长",
 		description:
-			"当对话中的图片数量（或体积）超过提供商上限时，按上限的该百分比分步淘汰最早的图片。步长越大，一次清理越多但改写缓存提示词的频率越低；设为 0 则仅淘汰超出部分，每新增一张超限图片都会打断提示词缓存。",
+			"当对话中的图片数量、图片体积或解码音频超过提供商上限时，按上限的该百分比分步淘汰最早的内容。步长越大，一次清理越多但改写缓存提示词的频率越低；设为 0 则仅淘汰超出部分，每新增一张图片或一段录音都会打断提示词缓存。",
 	},
 	"providers.geminiStreamToolArguments": {
 		label: "Gemini 流式输出工具参数",
@@ -2583,5 +2594,30 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "桌面代理光标",
 		description:
 			"在代理指向、点击与拖拽的位置显示独立动画光标（不会移动你的系统鼠标，且对截图隐藏）。于下次桌面会话生效。",
+	},
+	"display.requestStatusDelaySeconds": {
+		label: "请求状态提示延迟",
+		description: "回复长时间无进展时，等待多少秒后在其下方显示当前提供商请求状态（等待中、重试中或无数据返回）。",
+	},
+	"paste.autoFileThreshold": {
+		label: "大段粘贴自动存为文件阈值",
+		description: "超过该行数的粘贴将跳过大文本粘贴菜单，直接保存为 local:// 文件。设为 0 关闭自动保存。",
+	},
+	thinkingTitles: {
+		label: "以思考标题替代摘要",
+		description:
+			"显示模型当前进展的简短实时标题而非思考摘要（适用于 Anthropic API 的 Claude 4 及更新模型；测试功能，启用 HIPAA 的组织不可用）。",
+	},
+	"live.model": {
+		label: "实时语音模型",
+		description: "在 Stencil Cloud 上进行实时语音通话使用的模型；Codex 与自定义实时端点使用各自默认模型。",
+	},
+	"tools.agentCursorStyle": {
+		label: "代理光标样式",
+		description: "桌面操控与 Chrome 中继使用的指针样式，独立于终端主题。",
+	},
+	"spotlight.model": {
+		label: "Spotlight 模型",
+		description: "Spotlight 使用的重排模型。使用自定义端点时可在 spotlight.model 中指定其模型 ID。",
 	},
 };

@@ -1883,6 +1883,7 @@ export const ru: Record<string, string> = {
 	"modesPanel.loop.promptLabel": "Промпт цикла",
 	"modesPanel.loop.noPrompt": "Промпт ещё не сохранён — следующее сообщение станет промптом цикла.",
 	"modesPanel.loop.limitLabel": "Лимит",
+	"modesPanel.loop.conditionLabel": "Условие",
 	"modesPanel.loop.noLimit": "Без ограничений",
 	"modesPanel.loop.limitValue.count": "{count} итераций",
 	"modesPanel.loop.limitValue.iterations": "Осталось {remaining} из {initial} итераций",
@@ -2462,6 +2463,9 @@ export const ru: Record<string, string> = {
 	"settings.gui.notificationsWhenFocused": "Уведомлять и при активном окне",
 	"settings.gui.notificationsWhenFocusedDesc":
 		"Показывать уведомления, даже когда окно omp на переднем плане. Если выключено, окно в фокусе молчит — результат и так виден в диалоге.",
+	"settings.gui.notificationBadges": "Показывать индикаторы непрочитанных уведомлений",
+	"settings.gui.notificationBadgesDesc":
+		"Показывать красные точки непрочитанных на колокольчике справа сверху и в запланированных задачах на боковой панели.",
 	"settings.gui.thinkingExpanded": "Разворачивать рассуждения по умолчанию",
 	"settings.gui.thinkingExpandedDesc":
 		"Показывать трассировку рассуждений модели без нажатия на каждый блок; блоки можно сворачивать отдельно.",
@@ -2980,6 +2984,7 @@ export const ru: Record<string, string> = {
 	"omfg.rejected": "Правило TTSR не сохранено.",
 	"omfg.aborted": "Создание правила TTSR отменено.",
 	"live.title": "Голосовой режим",
+	"live.model": "Голосовая модель",
 	"live.phase.connecting": "Подключение…",
 	"live.phase.listening": "Слушает",
 	"live.phase.working": "Работает",
@@ -4130,6 +4135,8 @@ export const ru: Record<string, string> = {
 	"usage.notConnected": "Агент не подключён",
 	"usage.valueRemaining": "Осталось {value}",
 	"usage.valueUnknown": "Остаток неизвестен",
+	"usage.valueOverUsed": "Использовано {percent}",
+	"usage.valueDebt": "Задолженность {amount}",
 	"providers.notConnected": "Агент не подключён",
 	"modelValue.unset": "(не задано)",
 	"modelValue.noun.models": "модели",
@@ -5617,6 +5624,8 @@ export const ru: Record<string, string> = {
 	"modelRoles.presets.activeChip": "Пресет: {preset}",
 	"modelRoles.presets.sessionLocalNote":
 		"Сохранено только для этой сессии (привязано к пресету «{preset}»). Сохраните пресет, чтобы закрепить изменения.",
+	"modelRoles.sessionOnlyNote":
+		"Сохранено только для этой сессии (режим хранения ролей — только сессия). Сохраните как пресет для повторного использования.",
 	"modelRoles.presets.unsavedBanner":
 		"Переопределения сессии отличаются от пресета «{preset}». Сохраните пресет или оставьте изменения только в сессии.",
 	"usage.modelSharesTitle": "Доля по моделям",
@@ -5705,6 +5714,8 @@ export const ru: Record<string, string> = {
 	"btw.aside.deliveryFailed": "Не передано агенту",
 	"btw.aside.restoredToEditor": "Неотвеченное боковое сообщение возвращено в поле ввода",
 	"btw.aside.openInBtw": "Открыть в панели боковых вопросов",
+	"btw.aside.collapse": "Свернуть боковой ответ",
+	"btw.aside.expand": "Развернуть боковой ответ",
 
 	// Ссылки на сессии
 	"sessionRef.copyId": "Копировать ID сессии",

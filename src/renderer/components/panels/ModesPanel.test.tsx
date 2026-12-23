@@ -249,4 +249,73 @@ describe("ModesPanel GoalTab live non-enabled statuses", () => {
 		expect(document.body.textContent).toContain("budget-limited");
 		expect(document.body.textContent).not.toContain("Start a goal");
 	});
+
+	it("renders loop --until condition and updates live on upstream loop_updated frames", async () => {
+		let batchListener: ((events: unknown[]) => void) | null = null;
+		const getLoopMode = vi.fn(
+			async (): Promise<RpcResponse> => ({
+				type: "response",
+				command: "get_loop_mode",
+				success: true,
+				data: {
+					enabled: true,
+					state: "running",
+					prompt: "fix failing tests",
+					limit: { kind: "iterations", initial: 5, remaining: 4 },
+					condition: { until: true, command: "bun test" },
+				},
+			}),
+		);
+		Object.assign(window as unknown as Record<string, unknown>, {
+			omp: {
+				rpc: { getLoopMode },
+				events: {
+					onBatch: (cb: (events: unknown[]) => void) => {
+						batchListener = cb;
+						return () => {
+							batchListener = null;
+						};
+					},
+				},
+			},
+		});
+		useSessionStore.setState({ status: "ready", sessionId: "s-loop" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<ModesPanel initialTab="loop" onClose={() => {}} open />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+
+		expect(document.body.textContent).toContain("--until bun test");
+		expect(document.body.textContent).toContain("fix failing tests");
+		expect(getLoopMode).toHaveBeenCalledTimes(1);
+
+		// A running loop_updated tick omits prompt; the panel preserves it without flashing or re-fetching.
+		await act(async () => {
+			batchListener?.([
+				{
+					type: "loop_updated",
+					loop: {
+						state: "running",
+						limit: { kind: "iterations", initial: 5, remaining: 3 },
+						condition: { until: true, command: "bun test" },
+					},
+				},
+			]);
+		});
+		expect(document.body.textContent).toContain("fix failing tests");
+		expect(document.body.textContent).not.toContain("No prompt captured yet");
+		expect(getLoopMode).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			batchListener?.([{ type: "loop_updated", loop: null }]);
+		});
+		expect(document.body.textContent).not.toContain("--until bun test");
+	});
 });

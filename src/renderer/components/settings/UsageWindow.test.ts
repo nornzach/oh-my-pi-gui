@@ -5,9 +5,13 @@ import { zh } from "../../locales/zh";
 import { limitHasDetail, limitValueText } from "./UsageWindow";
 
 function valueText(amount: Omit<UsageLimit, "id" | "label">): string {
-	return limitValueText({ id: "quota", label: "Quota", ...amount }, (key, params) =>
-		(zh[key] ?? key).replace("{value}", String(params?.value ?? "")),
-	);
+	return limitValueText({ id: "quota", label: "Quota", ...amount }, (key, params) => {
+		let text = zh[key] ?? key;
+		for (const [param, val] of Object.entries(params ?? {})) {
+			text = text.replace(`{${param}}`, String(val));
+		}
+		return text;
+	});
 }
 
 describe("provider quota values", () => {
@@ -23,10 +27,31 @@ describe("provider quota values", () => {
 		expect(valueText({ unit: "requests", used: 12, limit: 100, usedFraction: 0.12 })).toBe("剩余 88 / 100 requests");
 	});
 
-	it("uses the provider's remaining share and honors an exhausted status", () => {
+	it("uses the provider's remaining share, honors exhausted status, and shows real over-limit usage", () => {
 		expect(valueText({ usedFraction: 0.2, remainingFraction: 0.35 })).toBe("剩余 35%");
 		expect(valueText({ status: "exhausted" })).toBe("剩余 0%");
-		expect(valueText({ usedFraction: 1.2 })).toBe("剩余 0%");
+		expect(valueText({ usedFraction: 1.2 })).toBe("已用 120%");
+		// Real Core over-limit payloads clamp remainingFraction to 0 while reporting usedFraction > 1.
+		expect(valueText({ usedFraction: 1.25, remainingFraction: 0 })).toBe("已用 125%");
+		// Count-bearing over-limit keeps the actual used/limit counts instead of duplicating the bar percentage.
+		expect(valueText({ unit: "requests", used: 120, limit: 100, usedFraction: 1.2, remainingFraction: 0 })).toBe(
+			"已用 120 / 100 requests",
+		);
+		// Core buildUsageAmount() clamps derived usedFraction to 1 on overage (e.g. Neuralwatt kwh / LiteLLM usd).
+		expect(
+			valueText({ unit: "kwh", used: 1.25, limit: 1, remaining: 0, usedFraction: 1, remainingFraction: 0 }),
+		).toBe("已用 1.25 / 1 kwh");
+		expect(valueText({ unit: "usd", used: 15, limit: 10, remaining: 0, usedFraction: 1, remainingFraction: 0 })).toBe(
+			"已用 15 / 10 usd",
+		);
+	});
+
+	it("formats Neuralwatt kwh to 4 decimals and overdrawn dollar balances as debt", () => {
+		expect(valueText({ unit: "kwh", used: 0.9958, limit: 1 })).toBe("剩余 0.0042 / 1 kwh");
+		expect(valueText({ unit: "dollars", remaining: -4.25, usedFraction: 1 })).toBe("欠费 $4.25");
+		expect(limitHasDetail({ id: "usd", label: "Balance", unit: "dollars", remaining: -4.25, usedFraction: 1 })).toBe(
+			true,
+		);
 	});
 
 	it("handles counts without a unit and missing quota data", () => {

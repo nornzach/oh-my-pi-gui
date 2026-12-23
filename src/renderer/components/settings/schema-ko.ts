@@ -1346,7 +1346,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"live.voice": {
 		label: "실시간 음성",
 		description:
-			"실시간 음성 세션에 사용할 목소리입니다. 사용자 지정 실시간 엔드포인트에서는 설정을 통해 다른 이름을 사용할 수 있습니다.",
+			"실시간 음성 세션의 목소리(ID 또는 이름)입니다. 비워 두면 ChatGPT 계정에 선택된 음성을 사용합니다(Stencil Cloud: marin, Grok Voice: eve). Stencil Cloud 및 사용자 지정 엔드포인트에서는 다른 이름도 지정할 수 있으며, Grok Voice는 지원하지 않는 이름일 때 eve로 대체합니다.",
 	},
 	"loop.conditionTimeoutMs": {
 		label: "루프 조건 시간 초과 (ms)",
@@ -1682,7 +1682,10 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description: "이름이 지정된 모델 프리셋 매핑입니다. /modelpreset 명령 및 모델 허브에서 관리합니다.",
 	},
 	modelProviderOrder: { label: "제공자 표시 순서", description: "모델 선택기에서 제공자가 표시되는 순서입니다." },
-	modelRoleStorage: { label: "모델 역할 저장 위치", description: "모델 선택기의 역할 할당이 저장되는 위치입니다." },
+	modelRoleStorage: {
+		label: "모델 역할 저장 위치",
+		description: "모델 역할 편집이 적용되는 범위와 프리셋 전환 시 시작 프리셋을 함께 변경할지 설정합니다.",
+	},
 	modelRoles: {
 		label: "모델 역할 할당",
 		description: "각 역할(default, smol, slow, advisor 등)과 모델 선택기의 매핑입니다.",
@@ -1827,7 +1830,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"providers.fireworksTier": {
 		label: "Fireworks 등급",
 		description:
-			'Fireworks 요청의 서빙 경로입니다. Priority는 더 높은 비용으로 피크 트래픽 시 안정성을 높이기 위해 `service_tier: "priority"`를 전송하고, Standard는 이를 생략합니다. Fast(`-fast`) 모델은 별도 서빙 경로를 사용하므로 이 설정을 무시합니다.',
+			'Fireworks 및 Fireworks Nexus 요청의 서빙 경로입니다. Priority는 피크 트래픽 시 더 높은 안정성을 위해 `service_tier: "priority"`를 전송하며(높은 단가), Standard는 생략합니다. Fast(`-fast`), Ultrafast, Flex 및 Priority 레인이 없는 라우터 모델은 이 설정을 무시합니다.',
 	},
 	"providers.imageOrder": {
 		label: "이미지 생성 제공자 순서",
@@ -3096,9 +3099,9 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 			"네이티브 입력창 바(Tern)에서 모델, 추론 강도, 전송 옆에 표시할 항목입니다. 폴더, 브랜치, PR은 앞쪽에, 비용은 뒤쪽에 고정되며 나머지는 이 순서대로 왼쪽에서 오른쪽으로 표시되고 공간이 좁으면 뒤쪽 항목부터 숨겨집니다.",
 	},
 	"images.evictionStep": {
-		label: "이미지 축출 단계",
+		label: "이미지 및 오디오 축출 단계",
 		description:
-			"대화에 제공자 한도를 초과하는 이미지(또는 바이트)가 쌓이면 한도의 이 백분율 단위로 가장 오래된 이미지를 제거합니다. 단계가 클수록 한 번에 더 많이 비우지만 프롬프트 캐시를 덜 자주 깨뜨립니다. 0은 초과분만 정확히 제거하여 새 이미지마다 캐시가 깨집니다.",
+			"대화에 제공자 한도를 초과하는 이미지, 이미지 바이트 또는 디코딩된 오디오가 쌓이면 한도의 이 백분율 단위로 가장 오래된 항목을 제거합니다. 단계가 클수록 한 번에 더 많이 비우지만 프롬프트 캐시를 덜 자주 깨뜨립니다. 0은 초과분만 정확히 제거하여 새 이미지나 녹음마다 캐시가 깨집니다.",
 	},
 	"providers.geminiStreamToolArguments": {
 		label: "Gemini 도구 인수 스트리밍",
@@ -3134,5 +3137,34 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "컴퓨터 에이전트 커서",
 		description:
 			"에이전트가 가리키고 클릭하고 드래그하는 위치에 별도의 애니메이션 커서를 표시합니다(사용자 마우스 포인터는 움직이지 않으며 스크린샷에서 숨겨집니다). 다음 데스크톱 세션부터 적용됩니다.",
+	},
+	"display.requestStatusDelaySeconds": {
+		label: "요청 상태 표시 지연",
+		description:
+			"응답 진행이 없을 때 아래에 제공자 요청 상태(대기, 재시도 또는 데이터 없음)를 표시하기까지의 대기 시간(초)입니다.",
+	},
+	"paste.autoFileThreshold": {
+		label: "대용량 붙여넣기 자동 파일 저장 임계값",
+		description:
+			"이 줄 수를 초과하는 붙여넣기는 대용량 붙여넣기 메뉴를 건너뛰고 즉시 local:// 파일로 저장합니다. 0은 자동 저장을 끕니다.",
+	},
+	thinkingTitles: {
+		label: "요약 대신 사고 제목 표시",
+		description:
+			"사고 요약 대신 모델이 현재 작업 중인 내용을 짧은 실시간 제목으로 표시합니다(Anthropic API의 Claude 4 이상; 베타, HIPAA 활성화 조직에서는 거부됨).",
+	},
+	"live.model": {
+		label: "라이브 음성 모델",
+		description:
+			"Stencil Cloud의 라이브 통화에서 사용할 음성 모델입니다. Codex 및 사용자 지정 라이브 엔드포인트는 자체 모델을 사용합니다.",
+	},
+	"tools.agentCursorStyle": {
+		label: "에이전트 커서 스타일",
+		description: "터미널 테마와 무관하게 컴퓨터 사용 및 Chrome 릴레이에서 사용할 화살표 스타일입니다.",
+	},
+	"spotlight.model": {
+		label: "Spotlight 모델",
+		description:
+			"Spotlight에서 사용하는 랭커 모델입니다. 사용자 지정 엔드포인트를 사용할 때는 spotlight.model에 모델 ID를 지정하세요.",
 	},
 };

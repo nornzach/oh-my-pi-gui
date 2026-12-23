@@ -1873,6 +1873,7 @@ export const ko: Locale = {
 	"modesPanel.loop.promptLabel": "반복 프롬프트",
 	"modesPanel.loop.noPrompt": "아직 저장된 프롬프트가 없습니다 — 다음에 보내는 메시지가 반복 프롬프트가 됩니다.",
 	"modesPanel.loop.limitLabel": "한도",
+	"modesPanel.loop.conditionLabel": "조건",
 	"modesPanel.loop.noLimit": "무제한",
 	"modesPanel.loop.limitValue.count": "{count}회 반복",
 	"modesPanel.loop.limitValue.iterations": "총 {initial}회 중 {remaining}회 남음",
@@ -2441,6 +2442,9 @@ export const ko: Locale = {
 	"settings.gui.notificationsWhenFocused": "창이 활성화된 상태에서도 알림 표시",
 	"settings.gui.notificationsWhenFocusedDesc":
 		"omp 창을 보고 있을 때도 알림을 표시합니다. 끄면 창이 활성화된 동안에는 알림을 울리지 않으며 대화 기록에 결과가 바로 표시됩니다.",
+	"settings.gui.notificationBadges": "읽지 않은 알림 배지 표시",
+	"settings.gui.notificationBadgesDesc":
+		"오른쪽 상단 알림 종과 사이드바 예약 작업에 빨간 읽지 않은 배지를 표시합니다.",
 	"settings.gui.thinkingExpanded": "추론 기본 펼치기",
 	"settings.gui.thinkingExpandedDesc":
 		"각 블록을 클릭하지 않아도 모델의 추론 과정을 바로 표시합니다. 개별 블록은 여전히 접을 수 있습니다.",
@@ -2955,6 +2959,7 @@ export const ko: Locale = {
 	"omfg.rejected": "TTSR 규칙이 저장되지 않았습니다.",
 	"omfg.aborted": "TTSR 규칙 생성이 취소되었습니다.",
 	"live.title": "실시간 음성",
+	"live.model": "음성 모델",
 	"live.phase.connecting": "연결 중…",
 	"live.phase.listening": "듣는 중",
 	"live.phase.working": "처리 중",
@@ -4096,6 +4101,8 @@ export const ko: Locale = {
 	"usage.notConnected": "에이전트가 연결되지 않았습니다",
 	"usage.valueRemaining": "{value} 남음",
 	"usage.valueUnknown": "잔여량 알 수 없음",
+	"usage.valueOverUsed": "{percent} 사용됨",
+	"usage.valueDebt": "{amount} 초과 요금",
 	"providers.notConnected": "에이전트가 연결되지 않았습니다",
 	"modelValue.unset": "(설정 안 됨)",
 	"modelValue.noun.models": "모델",
@@ -5563,6 +5570,8 @@ export const ko: Locale = {
 	"modelRoles.presets.activeChip": "프리셋: {preset}",
 	"modelRoles.presets.sessionLocalNote":
 		'이 세션에만 저장됨 (프리셋 "{preset}"에 연결됨). 영구 저장하려면 프리셋을 저장하세요.',
+	"modelRoles.sessionOnlyNote":
+		"이 세션에만 저장됨 (역할 저장 위치가 세션 전용으로 설정됨). 재사용하려면 프리셋으로 저장하세요.",
 	"modelRoles.presets.unsavedBanner":
 		'세션 재정의가 프리셋 "{preset}"과 다릅니다. 프리셋을 저장하거나 세션 전용으로 유지하세요.',
 	"usage.modelSharesTitle": "모델별 비중",
@@ -5651,6 +5660,8 @@ export const ko: Locale = {
 	"btw.aside.deliveryFailed": "에이전트에 전달되지 않음",
 	"btw.aside.restoredToEditor": "처리되지 않은 사이드 메시지가 입력창으로 복원되었습니다",
 	"btw.aside.openInBtw": "사이드 질문 패널에서 열기",
+	"btw.aside.collapse": "사이드 답변 접기",
+	"btw.aside.expand": "사이드 답변 펼치기",
 
 	// 세션 참조
 	"sessionRef.copyId": "세션 ID 복사",

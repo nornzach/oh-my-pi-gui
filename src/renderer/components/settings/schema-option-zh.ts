@@ -1477,4 +1477,30 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Faro: "Faro",
 	Arrullo: "Arrullo",
 	"System default": "系统默认",
+	"Yolo-Auto": "Yolo-Auto",
+	"Yolo-Auto shut down on 2026-12-18.": "Yolo-Auto 已于 2026-12-18 停止服务。",
+	"Save role models and the startup preset in the active profile config": "在当前配置档中保存角色模型和启动预设",
+	"Choose project or global roles; save the startup preset globally": "按项目或全局选择角色；将启动预设保存到全局",
+	"Session only": "仅当前会话",
+	"Keep role edits and preset switches in this session without changing config":
+		"仅在当前会话保留角色修改与预设切换，不改动配置文件",
+	"Drop exactly what is over; a cache break per new image or recording":
+		"仅淘汰超出部分；每新增一张图或一段录音都会打断缓存",
+	"Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account":
+		"登录 OpenAI Codex 时使用 Codex，否则使用 Stencil 账号走 Stencil Cloud",
+	Codex: "Codex",
+	"GPT-Live through your OpenAI Codex (ChatGPT) login": "通过 OpenAI Codex（ChatGPT）登录使用 GPT-Live",
+	"Stencil Cloud": "Stencil Cloud",
+	"GPT-Live through Stencil Cloud, billed to your omp pass": "通过 Stencil Cloud 使用 GPT-Live，计入 omp pass 额度",
+	"GPT-Live 1.1": "GPT-Live 1.1",
+	"Speaks and listens at once": "支持全双工边说边听",
+	"Grok Voice 3.0": "Grok Voice 3.0",
+	"Takes turns; uses this machine's microphone and speaker, never a remote viewer's":
+		"轮流对话；始终使用本机麦克风与扬声器，不使用远端查看器音频",
+	Raster: "Raster（浅色）",
+	"Light arrow with a dark outline": "浅色箭头配深色描边",
+	Umbra: "Umbra（深色）",
+	"Dark arrow with a light tip and a bright inner edge": "深色箭头配浅色尖端与亮色内描边",
+	"whiskers-latest": "whiskers-latest",
+	"whiskers-1.0.0": "whiskers-1.0.0",
 };

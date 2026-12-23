@@ -515,15 +515,7 @@ export interface RpcForceToolState {
 
 /** Tone slot of a job-widget item; maps to theme colors (neutral/muted→dim, pending→warning). */
 export type RpcWidgetTone =
-	| "neutral"
-	| "accent"
-	| "info"
-	| "success"
-	| "warning"
-	| "error"
-	| "pending"
-	| "muted"
-	| "user";
+	"neutral" | "accent" | "info" | "success" | "warning" | "error" | "pending" | "muted" | "user";
 
 /** A formatted number with the direction it moved (`▲ 15%`). */
 export interface RpcJobWidgetTrend {
@@ -770,10 +762,7 @@ export interface RpcDictationDownloadFrame {
 }
 
 export type RpcDictationFrame =
-	| RpcDictationStateFrame
-	| RpcDictationTextFrame
-	| RpcDictationNoticeFrame
-	| RpcDictationDownloadFrame;
+	RpcDictationStateFrame | RpcDictationTextFrame | RpcDictationNoticeFrame | RpcDictationDownloadFrame;
 
 export const DICTATION_FRAME_TYPES: ReadonlySet<string> = new Set<RpcDictationFrame["type"]>([
 	"host_dictation_state",
@@ -837,6 +826,10 @@ export interface RpcResetCreditAccount {
 	error?: string;
 	unavailableReason?: string;
 	expiresAt?: string;
+	/** Human-readable detail line for a single-credit selector row (multi-grant accounts). */
+	creditLine?: string;
+	/** Per-credit detail lines for a single-row account. */
+	creditLines?: string[];
 }
 
 /** `redeem_reset_credit`: whether a reset was applied, plus a human-facing summary. */
@@ -905,10 +898,7 @@ export interface RpcTerminalClosedFrame {
 }
 
 export type RpcTerminalFrame =
-	| RpcTerminalOpenedFrame
-	| RpcTerminalOutputFrame
-	| RpcTerminalExitFrame
-	| RpcTerminalClosedFrame;
+	RpcTerminalOpenedFrame | RpcTerminalOutputFrame | RpcTerminalExitFrame | RpcTerminalClosedFrame;
 
 export const TERMINAL_FRAME_TYPES: ReadonlySet<string> = new Set<RpcTerminalFrame["type"]>([
 	"terminal_opened",
@@ -1051,11 +1041,7 @@ export interface RpcBtwAsideRestoreFrame {
 }
 
 export type RpcBtwFrame =
-	| RpcBtwDeltaFrame
-	| RpcBtwRecordFrame
-	| RpcBtwAsideFrame
-	| RpcBtwAsideDeltaFrame
-	| RpcBtwAsideRestoreFrame;
+	RpcBtwDeltaFrame | RpcBtwRecordFrame | RpcBtwAsideFrame | RpcBtwAsideDeltaFrame | RpcBtwAsideRestoreFrame;
 
 export const BTW_FRAME_TYPES: ReadonlySet<string> = new Set<RpcBtwFrame["type"]>([
 	"btw_delta",
@@ -1456,14 +1442,7 @@ export interface RpcMemoryListEntry {
 
 /** Where a session stands in its project's memory (mirrors MemorySourceState). */
 export type RpcMemorySourceState =
-	| "remembered"
-	| "nothing"
-	| "forgotten"
-	| "reading"
-	| "failed"
-	| "waiting"
-	| "queued"
-	| "old";
+	"remembered" | "nothing" | "forgotten" | "reading" | "failed" | "waiting" | "queued" | "old";
 
 export interface RpcMemorySource {
 	threadId: string;
@@ -1543,9 +1522,7 @@ export interface RpcMemoryReport {
 export type RpcSecurityDispositionStatus = "open" | "false_positive" | "accepted_risk" | "fixed" | "wont_fix";
 export type RpcSecuritySeverityLevel = "critical" | "high" | "medium" | "low" | "informational";
 export type RpcSecurityTargetInput =
-	| { kind: "repository" }
-	| { kind: "working_tree" }
-	| { kind: "ref_diff"; baseRevision: string; headRevision: string };
+	{ kind: "repository" } | { kind: "working_tree" } | { kind: "ref_diff"; baseRevision: string; headRevision: string };
 export interface RpcSecurityFindingInfo {
 	id: string;
 	scanId: string;
@@ -1687,11 +1664,21 @@ export interface RpcGoalState {
 export type RpcLoopLimit =
 	| { kind: "iterations"; initial: number; remaining: number }
 	| { kind: "duration"; durationMs: number; deadlineMs: number };
+export interface RpcLoopCondition {
+	command: string;
+	until: boolean;
+}
+export interface RpcLoopState {
+	state: "waiting" | "running" | "paused";
+	limit?: RpcLoopLimit;
+	condition?: RpcLoopCondition;
+}
 export interface RpcLoopModeState {
 	enabled: boolean;
 	state: "off" | "waiting" | "running" | "paused";
 	prompt?: string;
 	limit?: RpcLoopLimit;
+	condition?: RpcLoopCondition;
 }
 
 // ============================================================================
@@ -1820,6 +1807,12 @@ export interface RpcSessionState {
 	thinkingConfigured?: ThinkingLevel | "auto";
 	/** Levels the active model supports (empty = no reasoning); the picker must not offer unsupported values. */
 	availableThinkingLevels?: ThinkingLevel[];
+	/** Selectors the active model accepts (omits `"off"` on models that cannot disable thinking). */
+	thinkingLevels?: (ThinkingLevel | "auto")[];
+	/** Active loop mode state from Core `RpcLoopController`; `null` when off. */
+	loop?: RpcLoopState | null;
+	/** Active or paused goal mode state from Core. */
+	goal?: unknown;
 	isStreaming: boolean;
 	isCompacting: boolean;
 	isBackgroundCompacting?: boolean;
@@ -2535,6 +2528,8 @@ export interface ThinkingContent {
 	thinking: string;
 	duration?: number;
 	summary?: boolean;
+	/** True when `thinking` contains newline-delimited live titles (`thinkingTitles` setting). */
+	titles?: boolean;
 	narration?: boolean;
 }
 
@@ -2613,6 +2608,8 @@ export interface UsageLimit {
 	usedFraction?: number;
 	used?: number;
 	limit?: number;
+	/** Remaining balance in `unit`; negative values represent overdrawn debt (e.g. USD debt). */
+	remaining?: number;
 	unit?: string;
 	remainingFraction?: number;
 	windowLabel?: string;
@@ -2802,7 +2799,7 @@ export interface ModelRoleCandidate {
 	provider: string;
 	id: string;
 	name: string;
-	kind: "chat" | "tiny" | "image" | "tts" | "stt" | "search" | "judge";
+	kind: "chat" | "tiny" | "image" | "tts" | "stt" | "search" | "judge" | "embedding" | "rerank" | "video";
 	/** Thinking levels a role can run this model at, in menu order; empty when it does not reason. */
 	thinkingLevels?: (ThinkingLevel | "auto")[];
 }
@@ -2849,6 +2846,8 @@ export interface ModelRolesResult {
 	roles: ModelRoleEntry[];
 	activeModelPreset?: ActiveModelPreset | null;
 	defaultModelPreset?: string | null;
+	modelRoleStorage?: "global" | "project" | "session";
+	hasSessionRoleEdits?: boolean;
 }
 
 export interface ModelRoleMetadata {
@@ -3148,6 +3147,7 @@ export type AgentSessionEvent =
 	| { type: "ttsr_triggered"; rules: unknown[] }
 	| { type: "todo_reminder"; todos: TodoTask[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
+	| { type: "todo_updated"; phases: TodoPhase[] }
 	| { type: "irc_message"; message: unknown }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| {
@@ -3166,6 +3166,7 @@ export type AgentSessionEvent =
 			options: string[];
 	  }
 	| { type: "loop_mode_update"; state: RpcLoopModeState }
+	| { type: "loop_updated"; loop: RpcLoopState | null }
 	// Authoritative queue snapshot after every queue mutation (enqueue,
 	// drain/consume, remove, move, clear, dequeue restore). The queue store
 	// treats this as the update channel; get_queue is only a hydrate fallback.

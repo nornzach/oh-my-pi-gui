@@ -90,7 +90,19 @@ export function quotaWindow(label: string): { short: string; hours: number } {
 }
 
 /** The limit's used fraction, from whichever figures the provider reported. */
-function limitUsedFraction(limit: UsageLimit): number | undefined {
+export function limitUsedFraction(limit: UsageLimit): number | undefined {
+	if (typeof limit.usedFraction === "number" && Number.isFinite(limit.usedFraction) && limit.usedFraction > 1)
+		return limit.usedFraction;
+	if (
+		(limit.usedFraction === undefined || limit.usedFraction >= 1) &&
+		typeof limit.used === "number" &&
+		Number.isFinite(limit.used) &&
+		typeof limit.limit === "number" &&
+		Number.isFinite(limit.limit) &&
+		limit.limit > 0 &&
+		limit.used > limit.limit
+	)
+		return limit.used / limit.limit;
 	if (typeof limit.remainingFraction === "number" && Number.isFinite(limit.remainingFraction))
 		return 1 - limit.remainingFraction;
 	if (typeof limit.usedFraction === "number" && Number.isFinite(limit.usedFraction)) return limit.usedFraction;

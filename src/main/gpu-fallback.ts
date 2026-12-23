@@ -47,9 +47,7 @@ export interface GpuFallbackMarker {
 }
 
 export type GpuFallbackMarkerAction =
-	| { kind: "keep" }
-	| { kind: "delete" }
-	| { kind: "write"; marker: GpuFallbackMarker };
+	{ kind: "keep" } | { kind: "delete" } | { kind: "write"; marker: GpuFallbackMarker };
 
 export interface GpuStartupInput {
 	enableGpuSwitch: boolean;

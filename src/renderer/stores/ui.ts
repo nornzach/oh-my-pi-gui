@@ -227,6 +227,8 @@ interface UiStore {
 	notifications: boolean;
 	/** Also notify while the omp window has focus (Settings → GUI, default off). */
 	notificationsWhenFocused: boolean;
+	/** Show unread red-dot / count badges on NotificationBell and sidebar Scheduled Tasks (default on). */
+	notificationBadges: boolean;
 	/** Expand reasoning (thinking) blocks by default (Settings → GUI, default off). */
 	thinkingExpanded: boolean;
 	/** Expand reasoning and tool steps while a reply streams, then auto-collapse on completion (#77). */
@@ -393,6 +395,7 @@ interface UiStore {
 	setCodeFont: (font: string) => void;
 	setNotifications: (enabled: boolean) => void;
 	setNotificationsWhenFocused: (enabled: boolean) => void;
+	setNotificationBadges: (enabled: boolean) => void;
 	setThinkingExpanded: (enabled: boolean) => void;
 	setAutoCollapseProcess: (enabled: boolean) => void;
 	setSidebarQuotas: (enabled: boolean) => void;
@@ -462,6 +465,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	followAgentTheme: false,
 	notifications: true,
 	notificationsWhenFocused: false,
+	notificationBadges: true,
 	thinkingExpanded: false,
 	autoCollapseProcess: false,
 	sidebarQuotas: false,
@@ -773,6 +777,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setCodeFont: font => set({ codeFont: font }),
 	setNotifications: enabled => set({ notifications: enabled }),
 	setNotificationsWhenFocused: enabled => set({ notificationsWhenFocused: enabled }),
+	setNotificationBadges: enabled => set({ notificationBadges: enabled }),
 	setThinkingExpanded: enabled => set({ thinkingExpanded: enabled }),
 	setAutoCollapseProcess: enabled => set({ autoCollapseProcess: enabled }),
 	setSidebarQuotas: enabled => set({ sidebarQuotas: enabled }),

@@ -137,4 +137,47 @@ describe("DefaultModelSetting (#101)", () => {
 		await act(async () => rolesBtn?.click());
 		expect(useUiStore.getState().modelRolesOpen).toBe(true);
 	});
+
+	it("deduplicates inherit when Core roleThinkingLevels includes it and avoids missing i18n keys", async () => {
+		getModelRoles.mockResolvedValueOnce(
+			ok("get_model_roles", {
+				roles: [
+					{
+						id: "default",
+						name: "Default",
+						source: "global",
+						section: "chat",
+						candidates: [
+							{
+								provider: "openai",
+								id: "gpt-5.4",
+								name: "GPT-5.4",
+								kind: "chat",
+								thinkingLevels: ["inherit", "off", "low", "high"],
+							},
+						],
+						model: "openai/gpt-5.4",
+						selected: { provider: "openai", id: "gpt-5.4", thinkingLevel: "high" },
+					},
+				],
+			} satisfies ModelRolesResult),
+		);
+		useSessionStore.setState({ status: "ready", sessionId: "s-inherit" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<DefaultModelSetting />
+				</I18nProvider>,
+			);
+		});
+
+		const options = [...container.querySelectorAll("select option")];
+		const inheritOptions = options.filter(option => option.getAttribute("value") === "inherit");
+		expect(inheritOptions).toHaveLength(1);
+		expect(inheritOptions[0]?.textContent).not.toContain("input.thinking.name.inherit");
+	});
 });

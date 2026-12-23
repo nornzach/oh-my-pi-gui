@@ -1492,4 +1492,32 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Faro: "Faro",
 	Arrullo: "Arrullo",
 	"System default": "시스템 기본값",
+	"Yolo-Auto": "Yolo-Auto",
+	"Yolo-Auto shut down on 2026-12-18.": "Yolo-Auto는 2026-12-18에 서비스가 종료되었습니다.",
+	"Save role models and the startup preset in the active profile config":
+		"역할 모델과 시작 프리셋을 활성 프로필 설정에 저장합니다",
+	"Choose project or global roles; save the startup preset globally":
+		"프로젝트 또는 전역 역할을 선택하고 시작 프리셋은 전역에 저장합니다",
+	"Session only": "세션 전용",
+	"Keep role edits and preset switches in this session without changing config":
+		"설정을 변경하지 않고 이 세션에서만 역할 편집과 프리셋 전환을 유지합니다",
+	"Drop exactly what is over; a cache break per new image or recording":
+		"초과분만 정확히 제거(새 이미지나 녹음마다 캐시 무효화)",
+	"Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account":
+		"OpenAI Codex 로그인 시 Codex 사용, 그 외에는 Stencil 계정으로 Stencil Cloud 사용",
+	Codex: "Codex",
+	"GPT-Live through your OpenAI Codex (ChatGPT) login": "OpenAI Codex(ChatGPT) 로그인을 통한 GPT-Live",
+	"Stencil Cloud": "Stencil Cloud",
+	"GPT-Live through Stencil Cloud, billed to your omp pass": "Stencil Cloud를 통한 GPT-Live(omp pass로 과금)",
+	"GPT-Live 1.1": "GPT-Live 1.1",
+	"Speaks and listens at once": "말하기와 듣기를 동시에 처리",
+	"Grok Voice 3.0": "Grok Voice 3.0",
+	"Takes turns; uses this machine's microphone and speaker, never a remote viewer's":
+		"차례대로 대화하며 원격 뷰어가 아닌 이 기기의 마이크와 스피커를 사용합니다",
+	Raster: "Raster",
+	"Light arrow with a dark outline": "어두운 외곽선이 있는 밝은 화살표",
+	Umbra: "Umbra",
+	"Dark arrow with a light tip and a bright inner edge": "밝은 끝과 선명한 안쪽 테두리가 있는 어두운 화살표",
+	"whiskers-latest": "whiskers-latest",
+	"whiskers-1.0.0": "whiskers-1.0.0",
 };

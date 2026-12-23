@@ -367,6 +367,36 @@ describe("ProvidersWindow", () => {
 		expect(text()).toContain(translate("providers.models", { count: 7, plural: "s" }));
 	});
 
+	it("does not revert a same-generation settled catalog push back to refreshPending=true or stale providers from an in-flight read", async () => {
+		const inFlight = Promise.withResolvers<RpcResponse>();
+		getProviders.mockReturnValueOnce(inFlight.promise);
+		useSessionStore.setState({ status: "ready" });
+		const pendingRead = useModelStore.getState().refreshProviders(false);
+
+		useModelStore.getState().applyCatalogUpdate({
+			type: "model_catalog_update",
+			...snapshot([row("anthropic"), row("ollama", { name: "Ollama", modelCount: 4 })], {
+				generation: 5,
+				refreshPending: false,
+			}),
+		} as ModelCatalogUpdateFrame);
+		expect(useModelStore.getState().catalogRefreshPending).toBe(false);
+
+		inFlight.resolve(
+			providersResponse(
+				snapshot([row("anthropic"), row("ollama", { name: "Ollama", modelCount: 0 })], {
+					generation: 5,
+					refreshPending: true,
+				}),
+			),
+		);
+		const result = await pendingRead;
+		expect(result.refreshPending).toBe(false);
+		expect(result.providers.find(p => p.id === "ollama")?.modelCount).toBe(4);
+		expect(useModelStore.getState().catalogRefreshPending).toBe(false);
+		expect(useModelStore.getState().providers.find(p => p.id === "ollama")?.modelCount).toBe(4);
+	});
+
 	it("re-reads while discovery is still running and drops the waiting banner once it lands", async () => {
 		const discovered = Promise.withResolvers<RpcResponse>();
 		getProviders

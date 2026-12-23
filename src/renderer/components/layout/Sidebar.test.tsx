@@ -15,6 +15,8 @@ import { I18nProvider } from "../../lib/i18n";
 import { IS_MAC } from "../../lib/keymap";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import type { MessagesStore } from "../../stores/messages";
+import { useNotificationsStore } from "../../stores/notifications";
+import { useSchedulerStore } from "../../stores/scheduler";
 import { useSessionStore } from "../../stores/session";
 import { deleteSessionRuntime, sessionRuntimeStore } from "../../stores/session-runtime-context";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
@@ -209,6 +211,8 @@ afterEach(async () => {
 	useTabsStore.getState().reset();
 	useSidebarPrefs.getState().reset();
 	useAgentPagesStore.getState().reset();
+	useNotificationsStore.getState().reset();
+	useSchedulerStore.setState({ notices: [] });
 	useUiStore.setState({
 		panelVisible: false,
 		sessionPickerOpen: false,
@@ -217,6 +221,7 @@ afterEach(async () => {
 		providersOpen: false,
 		statsDashboardOpen: false,
 		sidebarSessionModel: true,
+		notificationBadges: true,
 	});
 });
 
@@ -1679,5 +1684,50 @@ describe("Sidebar per-section session folding", () => {
 		expect(document.querySelectorAll(`${groupSelector} .omp-sidebar-session-row`).length).toBe(7);
 		expect(document.querySelector(`${groupSelector} [data-sidebar-show-more]`)).toBeNull();
 		expect(document.querySelector(`${groupSelector} [data-sidebar-show-less]`)).toBeNull();
+	});
+
+	it("shows Scheduled Tasks unread dot only for scheduler notices and respects notificationBadges (#127)", async () => {
+		installMockOmp(LIST);
+		seedStores();
+		await mount(<Sidebar />);
+
+		const scheduledNav = () => container.querySelector('[data-nav-item="scheduled-tasks"]');
+		const unreadDot = () => scheduledNav()?.querySelector("[data-nav-unread]") ?? null;
+		expect(scheduledNav()).not.toBeNull();
+		expect(unreadDot()).toBeNull();
+
+		// Ordinary session completion / error notifications must NOT light up Scheduled Tasks.
+		await act(async () => {
+			useNotificationsStore.getState().push({
+				kind: "turn",
+				tone: "done",
+				title: "Session finished",
+			});
+		});
+		expect(unreadDot()).toBeNull();
+
+		// Unread scheduler task notice lights up Scheduled Tasks when notificationBadges is enabled.
+		await act(async () => {
+			useSchedulerStore.setState({
+				notices: [
+					{
+						id: "notice-1",
+						target: { view: "runs", runId: "run-1" },
+						title: "Daily summary",
+						body: "Completed",
+						tone: "done",
+						createdAt: Date.now(),
+						read: false,
+					},
+				],
+			});
+		});
+		expect(unreadDot()).not.toBeNull();
+
+		// Turning off notificationBadges hides the sidebar unread dot completely.
+		await act(async () => {
+			useUiStore.setState({ notificationBadges: false });
+		});
+		expect(unreadDot()).toBeNull();
 	});
 });
