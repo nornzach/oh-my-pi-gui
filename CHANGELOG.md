@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-24
+
+### Added
+
+- **OMP Core v19.8.12 Sync & Bot Architecture Overhaul**:
+  - Bundled OMP Core `19.8.12` (`6ef4d3d16d0e11ff0d2cea5ee84bf917f240b509`) with full protocol parity.
+  - Overhauled Bot UX, multi-bot delegation topology & animated handoffs, self-configuration with escalation guardrails (`configure_self`, `create_bot`), and end-to-end Bot plugin & MCP connector lifecycle management (shared `OmpEcosystemBridge`, full `McpServerWizard` modal reuse, live per-bot connector store, GroupChat connector entry, inline OAuth manual-code submit & `mcp_reauth_cancel`, `activation: "restart-required"` auto-recycle, raw `mcp.json` rollback on in-place `update_mcp`, cross-view Settings MCP refresh, and sanitized container seed `mcp.json`).
+- **Inline Tool & Bash Pattern Approval ([#125](https://github.com/nornzach/oh-my-pi-gui/issues/125))**:
+  - Added a persisted **Show tool approvals inline in the chat** (`approvalInline`) setting (localized across all 5 languages and included in portable settings export/import) with `InlineApprovalCard` in `ChatStream` sharing `ApprovalBody` (full Bash single/compound pattern rules, session grants, and timeout countdown) so tool prompts stay docked in their conversation without blocking Settings or other tabs.
+  - Extended background awaiting-confirmation status dots across `TabBar` and `Sidebar` for tabs paused on inline approvals, inline asks, or plan proposals.
+- **Silent Background Switching in Single-Tab Mode ([#130](https://github.com/nornzach/oh-my-pi-gui/issues/130))**:
+  - Switching sessions in Single-Tab Mode while the current session is streaming, compacting, queued, or awaiting confirmation now silently keeps the active session running in the background instead of popping an abort dialog; clicking it again from the Sidebar or `⌘P` switches straight back and prunes idle temporary tabs.
+
+### Fixed
+
+- **Instant, Tear-Free Light/Dark Theme Switching ([#138](https://github.com/nornzach/oh-my-pi-gui/issues/138))**:
+  - Froze CSS transitions atomically during theme flips (`data-theme-switching`), isolated `watchSystemTheme` out of `App()` to prevent full-tree React re-renders, eliminated redundant inline token churn, retained previous Mermaid SVGs while re-rendering, synced xterm on custom style updates, and updated Electron `win.setBackgroundColor`.
+- **Chat Scroll Flash When Returning From Secondary Pages ([#137](https://github.com/nornzach/oh-my-pi-gui/issues/137))**:
+  - Kept the conversation wrapper laid out beneath workspace and Bot overlays (`invisible pointer-events-none inert aria-hidden`) with `BrowserPanel` WebView occlusion so Chromium preserves `scrollTop` (both pinned and scrolled-up), and synchronously aligned pinned tail scroll in `ChatStream`'s `useLayoutEffect` before first paint.
+- **Settings Reopen Stale-Tab Flash ([#136](https://github.com/nornzach/oh-my-pi-gui/issues/136))**:
+  - Replaced post-paint `useEffect` resets with render-time state sync in `SettingsWindow` (preserving cached schema), `InventoryPanel`, `AgentHubWindow`, `ExtensionsPanel`, `ModesPanel`, and `ThemePickerDialog` so reopened panels commit directly on their default tab with zero highlight bounce.
+- **Sidebar Navigation Drag-and-Drop Sorting & Drop Feedback ([#135](https://github.com/nornzach/oh-my-pi-gui/issues/135))**:
+  - Added midpoint `before`/`after` placement in `pinNavItemId` and `Sidebar`, suppressed no-op adjacent seams, added `contains(relatedTarget)`-guarded `onDragLeave`, and replaced the inset ring with a `2px` accent top/bottom insertion indicator bar.
+- **Dark-Mode `<select>` Dropdown Readability ([#134](https://github.com/nornzach/oh-my-pi-gui/issues/134))**:
+  - Added global `@layer base` `select`/`option`/`optgroup` theme rules, persisted `root.style.colorScheme`, and styled bare/transparent `<select>` elements in `WorkspaceDialog` and `ArrayChipEditor`.
+- **Skill Prompt History & Optimistic Echo Fixes ([#131](https://github.com/nornzach/oh-my-pi-gui/issues/131), [#133](https://github.com/nornzach/oh-my-pi-gui/issues/133))**:
+  - Reconciled user-attributed `skill-prompt` rows (including collision-namespaced and secret-masked prompts) against optimistic user echoes in place so subsequent turns never duplicate bubbles.
+  - Separated the original user prompt (always readable with independent expand, copy, and `ZoomableImage` attachments) from collapsible `SKILL.md` instructions in `SkillCard`, added legacy/autoload/`bodyRichText` recovery, and included user skill turns in `ConversationNavigator`.
+- **ProvidersWindow First-Frame Logout Flash ([#132](https://github.com/nornzach/oh-my-pi-gui/issues/132))**:
+  - Cached global `models.yml` custom providers in `useCustomProvidersStore` (synced from `ProviderConfigDialog` load/save/delete) and gated non-OAuth `Logout` buttons and keyless grouping until hydrated.
+- **Bot Connector & Escalation Polish**:
+  - Kept Bot connector test feedback mounted in-place with elapsed ms, check timestamp, and tool chips while removing heavy marketplace refreshes on read-only probes; prevented bogus `full-auto → full-auto` escalation prompts on Chief `create_bot` while tightening non-desktop `computerEnabled` and inherited `full-auto` pinning guards.
+
 ## [1.7.2] - 2026-12-23
 
 ### Added
