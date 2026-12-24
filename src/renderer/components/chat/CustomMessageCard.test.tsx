@@ -1,4 +1,6 @@
 import { parseHTML } from "linkedom";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "../../../shared/rpc-types";
@@ -13,6 +15,7 @@ globals.Event = Event;
 globals.HTMLElement = HTMLElement;
 globals.Element = Element;
 globals.Node = Node;
+globals.IS_REACT_ACT_ENVIRONMENT = true;
 
 function asyncResult(details: unknown, content = "Background job finished.\njobs/batch-1.log"): AgentMessage {
 	return { role: "custom", customType: "async-result", content, details, timestamp: 1 };
@@ -149,5 +152,115 @@ describe("command output card", () => {
 			timestamp: 4,
 		});
 		expect(plainMarkup).toContain("Enabled models: gpt-5.6");
+	});
+});
+
+describe("skill-prompt card (#133)", () => {
+	it("shows the user prompt directly and keeps the long skill body collapsed in its own toggle", async () => {
+		const longUserPrompt = Array.from(
+			{ length: 10 },
+			(_, idx) => `Requirement line ${idx + 1}: verify edge case`,
+		).join("\n");
+		const longSkillBody = `# Huge Skill Guide\n${Array.from({ length: 80 }, (_, idx) => `- Rule ${idx + 1}`).join("\n")}`;
+		const message: AgentMessage = {
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: `[IMPORTANT: User invoked the "deep-audit" skill; follow its instructions. Full skill below.]\n\n${longSkillBody}\n\n---\n\n[Skill directory: /skills/deep-audit]\nResolve relative paths.\n\nUser: ${longUserPrompt}`,
+			details: {
+				name: "deep-audit",
+				path: "/skills/deep-audit/SKILL.md",
+				args: longUserPrompt,
+				prompt: `/skill:deep-audit ${longUserPrompt}`,
+				lineCount: 81,
+			},
+			timestamp: 10,
+		};
+
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as unknown as Element);
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<CustomMessageCard message={message} />
+					</I18nProvider>,
+				);
+			});
+
+			// User prompt preview is visible immediately, while the huge skill body stays collapsed.
+			expect(host.querySelector("[data-skill-user-prompt]")?.textContent).toContain("Requirement line 1");
+			expect(host.querySelector("[data-skill-instructions-body]")).toBeNull();
+			expect(host.textContent).not.toContain("Rule 80");
+
+			// Expanding the user prompt reveals the full original user text without dumping SKILL.md.
+			const promptToggle = host.querySelector("[data-skill-prompt-toggle]");
+			expect(promptToggle).not.toBeNull();
+			await act(async () => {
+				promptToggle?.dispatchEvent(new Event("click", { bubbles: true }));
+			});
+			expect(host.querySelector("[data-skill-user-prompt]")?.textContent).toContain("Requirement line 10");
+			expect(host.querySelector("[data-skill-instructions-body]")).toBeNull();
+
+			// Expanding skill instructions separately shows the SKILL.md body cleanly.
+			const instructionsToggle = host.querySelector("[data-skill-instructions-toggle]");
+			expect(instructionsToggle).not.toBeNull();
+			await act(async () => {
+				instructionsToggle?.dispatchEvent(new Event("click", { bubbles: true }));
+			});
+			expect(host.querySelector("[data-skill-instructions-body]")?.textContent).toContain("Rule 80");
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			host.remove();
+		}
+	});
+
+	it("recovers user prompt from legacy content, preserves masked bodyRichText atoms, and avoids leaking [Image #1]", () => {
+		const legacyMarkup = html({
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content:
+				'[IMPORTANT: User invoked the "legacy" skill; follow its instructions.]\n\nBody\n\n---\n\n[Skill directory: /s]\nResolve relative paths in this skill.\n\nUser: fix auth token refresh',
+			details: { name: "legacy", path: "/s/SKILL.md", lineCount: 1 },
+			timestamp: 11,
+		});
+		expect(legacyMarkup).toContain("fix auth token refresh");
+
+		const maskedMarkup = html({
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: "",
+			details: {
+				name: "masked",
+				path: "",
+				args: "inspect masked prompt",
+				bodyRichText: ["TOKEN=", { type: "secret", id: "sec1" }, " ", { type: "md", data: "**bold**" }],
+				lineCount: 1,
+			},
+			timestamp: 12,
+		});
+		expect(maskedMarkup).toContain("inspect masked prompt");
+		expect(maskedMarkup).toContain("data-skill-instructions-toggle");
+
+		const imageOnlyMarkup = html({
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+			details: {
+				name: "vision",
+				path: "/s/SKILL.md",
+				richText: [{ type: "skill", name: "vision" }, " ", { type: "image", n: 1 }],
+				lineCount: 1,
+			},
+			timestamp: 13,
+		});
+		expect(imageOnlyMarkup).not.toContain("[Image #1]");
+		expect(imageOnlyMarkup).not.toContain("data-skill-user-prompt");
 	});
 });

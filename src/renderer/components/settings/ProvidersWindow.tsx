@@ -13,7 +13,7 @@ import type { LogoutAccount, ProviderDiscoveryState, ProviderInfo, ProvidersResu
 import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { watchSignInRequests } from "../../stores/extension-ui";
-import { useModelStore } from "../../stores/model";
+import { type CustomProvidersLoadStatus, useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -240,6 +240,7 @@ export function ProviderRow({
 	provider,
 	displayName,
 	customConfigs,
+	customConfigsStatus = "loaded",
 	onLogin,
 	onApiKey,
 	onLogout,
@@ -253,6 +254,8 @@ export function ProviderRow({
 	/** Optional override label when rendered inside a grouped vendor card. */
 	displayName?: string;
 	customConfigs: CustomProviderView[];
+	/** Hydration status of global `models.yml` custom configs; prevents Logout flash on first paint (#132). */
+	customConfigsStatus?: CustomProvidersLoadStatus;
 	onLogin: (id: string) => void;
 	onApiKey: (id: string) => void;
 	onLogout: (id: string) => void;
@@ -271,9 +274,14 @@ export function ProviderRow({
 	// A key written in models.yml is reinstalled by every catalog reload, so
 	// signing out clears a credential the provider never used: the row would stay
 	// authenticated and the button would look broken. Editing the entry is the
-	// action that actually removes it.
+	// action that actually removes it. OAuth providers never read models.yml keys
+	// so their Logout stays available even if models.yml fails to load; non-OAuth
+	// providers wait until customConfigs are loaded so custom rows never flash Logout (#132).
+	const canEvaluateLogout = provider.authKind === "oauth" || customConfigsStatus === "loaded";
 	const showLogout =
-		provider.authenticated && !customConfigs.some(config => config.id === provider.id && config.hasApiKey);
+		canEvaluateLogout &&
+		provider.authenticated &&
+		!customConfigs.some(config => config.id === provider.id && config.hasApiKey);
 	return (
 		<div
 			className="omp-list-row flex items-center gap-3 rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5"
@@ -381,10 +389,14 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	const providerConfigOpen = useUiStore(s => s.providerConfigOpen);
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 	const providers = useModelStore(s => s.providers);
+	const customConfigs = useCustomProvidersStore(s => s.configs);
+	const customConfigsStatus = useCustomProvidersStore(s => s.status);
+	const setCustomConfigs = useCustomProvidersStore(s => s.setConfigs);
+	const markCustomConfigsError = useCustomProvidersStore(s => s.markError);
+	const customConfigsSettled = customConfigsStatus !== "idle";
 	const discoveryStates = useModelStore(s => s.discoveryStates);
 	const refreshPending = useModelStore(s => s.catalogRefreshPending);
 	const refreshProviders = useModelStore(s => s.refreshProviders);
-	const [customConfigs, setCustomConfigs] = useState<CustomProviderView[]>([]);
 	const [configError, setConfigError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
@@ -419,6 +431,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 					setCustomConfigs(configsResult.value);
 					setConfigError(null);
 				} else {
+					markCustomConfigsError();
 					setConfigError(t("providers.configFailed", { details: describeError(configsResult.reason) }));
 				}
 				if (providerResult.status === "rejected") {
@@ -430,7 +443,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 				if (version === requestVersion.current) setLoading(false);
 			}
 		},
-		[refreshProviders, sidecarReady, t],
+		[markCustomConfigsError, refreshProviders, setCustomConfigs, sidecarReady, t],
 	);
 
 	// A read can be superseded by a tab switch; the store guard replaces the list,
@@ -730,7 +743,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 						</div>
 					)}
 
-					{!loading && !error && readyCount === 0 && (
+					{!loading && customConfigsSettled && !error && readyCount === 0 && (
 						<div className="omp-empty-hint rounded-md border border-[var(--omp-border-muted)] px-3 py-4 text-center text-omp-md text-[var(--omp-muted)]">
 							{t("providers.noAuth")}
 						</div>
@@ -743,6 +756,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 									key={p.id}
 									provider={p}
 									customConfigs={customConfigs}
+									customConfigsStatus={customConfigsStatus}
 									onLogin={handleLogin}
 									onApiKey={setApiKeyFor}
 									onLogout={requestLogout}
@@ -758,7 +772,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 						</div>
 					)}
 
-					{unauthenticated.length > 0 && (
+					{customConfigsSettled && unauthenticated.length > 0 && (
 						<>
 							<span className="omp-section-label">
 								{t("providers.available")}
@@ -771,6 +785,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 											key={p.id}
 											provider={p}
 											customConfigs={customConfigs}
+											customConfigsStatus={customConfigsStatus}
 											onLogin={handleLogin}
 											onApiKey={setApiKeyFor}
 											onLogout={requestLogout}

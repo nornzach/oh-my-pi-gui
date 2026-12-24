@@ -392,6 +392,7 @@ export function SettingsWindow() {
 	const externalTextFiles = useUiStore(state => state.externalTextFiles);
 	const collapseLargePastes = useUiStore(state => state.collapseLargePastes);
 	const askInline = useUiStore(state => state.askInline);
+	const approvalInline = useUiStore(state => state.approvalInline);
 	const sidecarStatus = useSessionStore(state => state.status);
 	const sidecarReady = sidecarStatus === "ready";
 	const sidecarError = useUiStore(state => state.sidecarError);
@@ -664,6 +665,9 @@ export function SettingsWindow() {
 	};
 	const applyAskInline = (next: boolean) => {
 		return saveGuiPreference("askInline", next, () => useUiStore.getState().setAskInline(next));
+	};
+	const applyApprovalInline = (next: boolean) => {
+		return saveGuiPreference("approvalInline", next, () => useUiStore.getState().setApprovalInline(next));
 	};
 	const applyNotifications = (next: boolean) => {
 		return saveGuiPreference("notifications", next, () => setNotifications(next));
@@ -1608,6 +1612,15 @@ export function SettingsWindow() {
 																	description={t("settings.gui.askInlineDesc")}
 																	label={t("settings.gui.askInline")}
 																	onChange={applyAskInline}
+																/>
+															</div>
+															<div id="setting-gui-approvalInline" className="scroll-mt-4">
+																<Toggle
+																	className="omp-settings-row"
+																	checked={approvalInline}
+																	description={t("settings.gui.approvalInlineDesc")}
+																	label={t("settings.gui.approvalInline")}
+																	onChange={applyApprovalInline}
 																/>
 															</div>
 														</div>

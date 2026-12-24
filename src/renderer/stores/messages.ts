@@ -117,6 +117,165 @@ function isOptimisticUser(message: AgentMessage): boolean {
 	return message.role === "user" && message.optimistic === true;
 }
 
+function normalizePromptText(text: string): string {
+	return text.trim().replace(/\s+/g, " ");
+}
+
+function extractMessageText(content: AgentMessage["content"]): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+		.map(part => part.text)
+		.join("\n");
+}
+
+function flattenRichTextParts(value: unknown, options?: { secretToken?: string }): string {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return "";
+	const out: string[] = [];
+	for (const part of value) {
+		if (typeof part === "string") {
+			out.push(part);
+			continue;
+		}
+		if (!part || typeof part !== "object") continue;
+		const record = part as Record<string, unknown>;
+		switch (record.type) {
+			case "skill":
+				if (typeof record.name === "string") out.push(`/skill:${record.name}`);
+				break;
+			case "paste":
+				if (record.content !== undefined) out.push(flattenRichTextParts(record.content, options));
+				break;
+			case "md":
+				if (typeof record.data === "string") out.push(record.data);
+				break;
+			case "mention":
+				if (typeof record.url === "string") out.push(record.url);
+				break;
+			case "model":
+				if (typeof record.selector === "string") out.push(record.selector);
+				break;
+			case "secret":
+				if (options?.secretToken !== undefined) out.push(options.secretToken);
+				break;
+			default:
+				if (typeof record.text === "string") out.push(record.text);
+				break;
+		}
+	}
+	return out.join("");
+}
+
+function hasSecretRichTextPart(value: unknown): boolean {
+	if (!Array.isArray(value)) return false;
+	for (const part of value) {
+		if (!part || typeof part !== "object") continue;
+		const record = part as Record<string, unknown>;
+		if (record.type === "secret") return true;
+		if (record.type === "paste" && hasSecretRichTextPart(record.content)) return true;
+	}
+	return false;
+}
+
+function skillPromptDetails(message: AgentMessage): Record<string, unknown> | null {
+	if (message.role !== "custom" || message.customType !== "skill-prompt") return null;
+	if (message.attribution === "agent") return null;
+	return message.details && typeof message.details === "object" && !Array.isArray(message.details)
+		? (message.details as Record<string, unknown>)
+		: null;
+}
+
+function isUserAttributedSkillPrompt(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === "skill-prompt" && message.attribution !== "agent";
+}
+
+function stripSkillToken(text: string, skillName: string): string | null {
+	const escaped = skillName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const re = new RegExp(`(?:^|\\s)(?:/skill:|skill://)${escaped}(?=\\s|$)`);
+	if (!re.test(text)) return null;
+	return normalizePromptText(text.replace(re, " "));
+}
+
+/** True when `optText` matches a masked richText draft whose `{ type: "secret" }` atoms act as wildcards. */
+function matchesMaskedSkillRichText(optText: string, richText: unknown, skillName: string): boolean {
+	if (!hasSecretRichTextPart(richText)) return false;
+	if (stripSkillToken(optText, skillName) === null) return false;
+	const sentinel = "\u0000SECRET\u0000";
+	const rawPattern = normalizePromptText(flattenRichTextParts(richText, { secretToken: sentinel }));
+	if (!rawPattern) return false;
+	const pieces = rawPattern.split(sentinel).map(piece => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	return new RegExp(`^${pieces.join("[\\s\\S]+?")}$`).test(optText);
+}
+
+/** True when a canonical user-invoked `skill-prompt` corresponds to an optimistic `user` echo (#131). */
+function optimisticMatchesSkillPrompt(optimistic: AgentMessage, candidate: AgentMessage): boolean {
+	if (!isOptimisticUser(optimistic) || !isUserAttributedSkillPrompt(candidate)) return false;
+	const details = skillPromptDetails(candidate);
+	if (!details || details.steering === true) return false;
+	const optText = normalizePromptText(extractMessageText(optimistic.content));
+	if (typeof details.prompt === "string" && normalizePromptText(details.prompt) === optText) return true;
+	const richText = normalizePromptText(flattenRichTextParts(details.richText));
+	if (richText && richText === optText) return true;
+	const name = typeof details.name === "string" ? details.name.trim() : "";
+	if (!name) return false;
+	if (matchesMaskedSkillRichText(optText, details.richText, name)) return true;
+	const stripped = stripSkillToken(optText, name);
+	if (stripped === null) return false;
+	const args = typeof details.args === "string" ? normalizePromptText(details.args) : "";
+	return stripped === args;
+}
+
+/** Matches Core's `SKILL_TOKEN_RE` (`/skill:<name>` or `/skill:<ns>/<name>`, never `skill://` URLs). */
+const SKILL_TOKEN_HINT_RE = /(?:^|\s)\/skill:[^\s/]+(?:\/[^\s/]+)?(?=\s|$)/;
+
+/**
+ * Find the undelivered optimistic user echo retired by `incoming`. Matches by
+ * content first (and by skill invocation metadata for `skill-prompt` rows) so
+ * an unrelated earlier optimistic row is never blindly overwritten (#131).
+ */
+function findMatchingOptimisticIndex(entries: readonly AgentMessage[], incoming: AgentMessage): number {
+	const candidates: number[] = [];
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry && isOptimisticUser(entry) && !entry.optimisticDelivered) candidates.push(i);
+	}
+	if (candidates.length === 0) return -1;
+
+	if (isUserAttributedSkillPrompt(incoming)) {
+		const details = skillPromptDetails(incoming);
+		if (details?.steering === true) return -1;
+		for (const index of candidates) {
+			const entry = entries[index];
+			if (entry && optimisticMatchesSkillPrompt(entry, incoming)) return index;
+		}
+		return -1;
+	}
+
+	if (incoming.role === "user" && !incoming.steering) {
+		for (const index of candidates) {
+			const entry = entries[index];
+			if (entry && sameMessageContent(entry, incoming)) return index;
+		}
+		const incomingNorm = normalizePromptText(extractMessageText(incoming.content));
+		if (incomingNorm) {
+			for (const index of candidates) {
+				const entry = entries[index];
+				if (entry && normalizePromptText(extractMessageText(entry.content)) === incomingNorm) return index;
+			}
+		}
+		// Fallback for transformed prompts (e.g. expanded mentions): retire the
+		// first non-skill optimistic echo, never stealing an unmatched skill echo.
+		for (const index of candidates) {
+			const entry = entries[index];
+			if (entry && !SKILL_TOKEN_HINT_RE.test(extractMessageText(entry.content))) return index;
+		}
+	}
+
+	return -1;
+}
+
 /**
  * A transcript fetch answered after the run persisted this message but before
  * its batched message_end arrived: the committed row already shows it.
@@ -154,22 +313,23 @@ function appendLiveMessages(
 	let next = messages;
 	for (const message of delivered) {
 		const shown = alreadyCommitted(message, committed);
-		const optimisticIndex =
-			message.role === "user" && !message.steering
-				? next.findIndex(entry => isOptimisticUser(entry) && !entry.optimisticDelivered)
-				: -1;
+		const optimisticIndex = findMatchingOptimisticIndex(next, message);
 		if (optimisticIndex >= 0) {
 			const optimistic = next[optimisticIndex];
 			next = [...next];
 			// The delivery still retires its echo, even when it adds no row of its own.
 			if (shown) next.splice(optimisticIndex, 1);
-			else
+			else if (message.role === "user") {
 				next[optimisticIndex] = {
 					...message,
 					optimistic: true,
 					optimisticDelivered: true,
 					optimisticAfterEntryId: optimistic?.optimisticAfterEntryId,
 				};
+			} else {
+				// Canonical custom prompt (e.g. `skill-prompt`) replaces the optimistic user bubble in place.
+				next[optimisticIndex] = message;
+			}
 			continue;
 		}
 		if (!shown) next = [...next, message];
@@ -187,7 +347,11 @@ function optimisticUserWasCommitted(message: AgentMessage, fetched: AgentMessage
 	if (message.optimisticAfterEntryId !== null && anchorIndex < 0) return false;
 	return fetched
 		.slice(anchorIndex + 1)
-		.some(entry => entry.entryId !== undefined && sameMessageContent(message, entry));
+		.some(
+			entry =>
+				entry.entryId !== undefined &&
+				(sameMessageContent(message, entry) || optimisticMatchesSkillPrompt(message, entry)),
+		);
 }
 
 /** A delivered live row as a plain transcript row: the local-echo markers only mean something in `liveMessages`. */

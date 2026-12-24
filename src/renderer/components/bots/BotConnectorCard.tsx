@@ -10,12 +10,51 @@ import {
 	Trash2,
 	Unplug,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BotConnectorActionInput, BotConnectorActionResult, BotConnectorItem } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Spinner } from "../common";
+
+const CONNECTOR_TEST_TOOLS_LIMIT = 8;
+
+interface ConnectorFeedbackState {
+	ok: boolean;
+	text: string;
+	toolNames?: string[];
+	durationMs?: number;
+	checkedAt?: string;
+}
+
+function formatCheckTime(timestamp: number): string {
+	const date = new Date(timestamp);
+	const pad = (value: number) => String(value).padStart(2, "0");
+	return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function connectorSyncKey(item: BotConnectorItem): string {
+	return JSON.stringify([
+		item.itemType,
+		item.id,
+		item.name,
+		item.description,
+		item.marketplace,
+		item.source,
+		item.logoOwner,
+		item.category,
+		item.version,
+		item.status,
+		item.authState,
+		item.installed,
+		item.enabled,
+		item.toolCount,
+		item.transport,
+		item.target,
+		item.scope,
+		item.proposedMcp,
+	]);
+}
 
 export interface BotConnectorRowProps {
 	item: BotConnectorItem;
@@ -132,20 +171,38 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 	const t = useT();
 	const [item, setItem] = useState<BotConnectorItem>(initialItem);
 	const [busyAction, setBusyAction] = useState<BotConnectorActionInput["action"] | null>(null);
-	const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+	const [feedback, setFeedback] = useState<ConnectorFeedbackState | null>(null);
 	const [removed, setRemoved] = useState(false);
 	const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
+	const lastSyncedKeyRef = useRef<string>(connectorSyncKey(initialItem));
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
 
 	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	const incomingKey = connectorSyncKey(initialItem);
+	useEffect(() => {
+		if (incomingKey === lastSyncedKeyRef.current) return;
+		lastSyncedKeyRef.current = incomingKey;
 		setItem(initialItem);
-	}, [initialItem]);
+	}, [incomingKey, initialItem]);
 
 	const runAction = async (
 		action: BotConnectorActionInput["action"],
 		extra?: Partial<BotConnectorActionInput>,
 	): Promise<void> => {
+		if (busyRef.current) return;
+		busyRef.current = true;
+		const startedAt = Date.now();
 		setBusyAction(action);
-		setFeedback(null);
+		// Keep the feedback container mounted while testing so repeated clicks never
+		// collapse and re-expand the row height (which caused the chat scroll jump).
+		if (action !== "test") setFeedback(null);
 		try {
 			const actionPayload: BotConnectorActionInput = {
 				itemType: item.itemType,
@@ -159,8 +216,15 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 			const res: BotConnectorActionResult = botId
 				? await runActionStore(actionPayload, botId)
 				: await runActionStore(actionPayload);
+			if (!mountedRef.current) return;
+			const elapsedMs = res.durationMs ?? Math.max(0, Date.now() - startedAt);
+			const checkedAt = action === "test" ? formatCheckTime(Date.now()) : undefined;
 			if (!res.ok) {
-				setFeedback({ ok: false, text: res.error || res.message });
+				setFeedback({
+					ok: false,
+					text: res.error || res.message,
+					...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
+				});
 				return;
 			}
 			if (action === "remove_mcp") {
@@ -194,14 +258,27 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 										: item.status
 								: item.status,
 						authState: action === "reauth" ? "authorized" : item.authState,
+						...(action === "test" && res.toolNames ? { toolCount: res.toolNames.length } : {}),
 					};
 			setItem(nextItem);
-			setFeedback({ ok: true, text: res.message });
+			setFeedback({
+				ok: true,
+				text: res.message,
+				toolNames: res.toolNames,
+				...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
+			});
 			onMutated?.(nextItem, action);
 		} catch (error) {
-			setFeedback({ ok: false, text: error instanceof Error ? error.message : String(error) });
+			if (!mountedRef.current) return;
+			const elapsedMs = Math.max(0, Date.now() - startedAt);
+			setFeedback({
+				ok: false,
+				text: error instanceof Error ? error.message : String(error),
+				...(action === "test" ? { durationMs: elapsedMs, checkedAt: formatCheckTime(Date.now()) } : {}),
+			});
 		} finally {
-			setBusyAction(null);
+			busyRef.current = false;
+			if (mountedRef.current) setBusyAction(null);
 		}
 	};
 
@@ -382,20 +459,60 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 				</div>
 			</div>
 
-			{feedback && (
+			{busyAction === "test" ? (
 				<div
-					className={cx(
-						"flex items-center gap-1.5 rounded-lg px-2 py-1 text-omp-xxs",
-						feedback.ok
-							? "bg-(--omp-success-dim) text-(--omp-success)"
-							: "bg-(--omp-error-dim) text-(--omp-error)",
-					)}
+					data-bot-connector-feedback="testing"
+					className="flex items-center gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)"
 				>
-					{feedback.ok && <CheckCircle2 size={12} className="shrink-0" />}
-					<span className="min-w-0 flex-1 truncate" title={feedback.text}>
-						{feedback.text}
-					</span>
+					<Spinner size="sm" />
+					<span className="min-w-0 flex-1 truncate">{t("mcp.wizard.testing")}</span>
 				</div>
+			) : (
+				feedback && (
+					<div
+						data-bot-connector-feedback={feedback.ok ? "ok" : "error"}
+						className={cx(
+							"flex flex-col gap-1 rounded-lg px-2 py-1 text-omp-xxs",
+							feedback.ok
+								? "bg-(--omp-success-dim) text-(--omp-success)"
+								: "bg-(--omp-error-dim) text-(--omp-error)",
+						)}
+					>
+						<div className="flex items-center gap-1.5">
+							{feedback.ok && <CheckCircle2 size={12} className="shrink-0" />}
+							<span className="min-w-0 flex-1 truncate" title={feedback.text}>
+								{feedback.text}
+							</span>
+							{(feedback.durationMs !== undefined || feedback.checkedAt) && (
+								<span className="shrink-0 font-mono text-omp-xxs opacity-80">
+									{[
+										feedback.durationMs !== undefined ? `${feedback.durationMs}ms` : null,
+										feedback.checkedAt ?? null,
+									]
+										.filter(Boolean)
+										.join(" · ")}
+								</span>
+							)}
+						</div>
+						{feedback.ok && feedback.toolNames && feedback.toolNames.length > 0 && (
+							<div className="flex flex-wrap items-center gap-1">
+								{feedback.toolNames.slice(0, CONNECTOR_TEST_TOOLS_LIMIT).map(toolName => (
+									<code
+										key={toolName}
+										className="rounded bg-(--omp-code-bg)/70 px-1.5 py-px font-mono text-omp-xxs text-(--omp-text-secondary)"
+									>
+										{toolName}
+									</code>
+								))}
+								{feedback.toolNames.length > CONNECTOR_TEST_TOOLS_LIMIT && (
+									<span className="text-omp-xxs opacity-80">
+										+{feedback.toolNames.length - CONNECTOR_TEST_TOOLS_LIMIT}
+									</span>
+								)}
+							</div>
+						)}
+					</div>
+				)
 			)}
 			<ConfirmDialog
 				open={confirmUninstallOpen}

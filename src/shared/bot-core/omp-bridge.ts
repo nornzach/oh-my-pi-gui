@@ -542,23 +542,30 @@ export class OmpEcosystemBridge {
 			}
 
 			if (input.action === "test") {
+				const startedAt = Date.now();
 				const res = await this.#deps.runRpc({ type: "mcp_test", name: id }, 45_000);
+				const durationMs = Math.max(0, Date.now() - startedAt);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
 					const err =
 						(typeof data?.error === "string" && data.error) ||
 						(!res.success ? res.error : "Connection test failed.");
-					return { ok: false, message: err, error: err };
+					return { ok: false, message: err, error: err, durationMs };
 				}
-				const toolCount = typeof data?.toolCount === "number" ? data.toolCount : undefined;
-				const item = await refreshItem();
+				const toolNames = Array.isArray(data?.toolNames)
+					? data.toolNames.filter((name): name is string => typeof name === "string" && name.length > 0)
+					: undefined;
+				const toolCount =
+					typeof data?.toolCount === "number" ? data.toolCount : toolNames ? toolNames.length : undefined;
+				// Read-only probe: never run a heavy full marketplace searchConnectors() refresh here.
 				return {
 					ok: true,
 					message:
 						toolCount !== undefined
 							? `MCP "${id}" healthy (${toolCount} tools).`
 							: `MCP "${id}" connection healthy.`,
-					item,
+					toolNames,
+					durationMs,
 				};
 			}
 

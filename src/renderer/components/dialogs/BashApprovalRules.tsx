@@ -286,6 +286,8 @@ export function BashApprovalRules({
 							: t("approval.bash.savedMany", { count: validAdditions.length }),
 				});
 			}
+			savingRef.current = false;
+			onSavingChange(false);
 			onDecision(approved);
 		} catch (cause) {
 			if (!mountedRef.current) return;

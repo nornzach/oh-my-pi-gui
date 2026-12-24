@@ -152,6 +152,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		aliases: "askInline ask form inline question chat modal 表单 内联 提问 对话 форма вопрос แบบฟอร์ม",
 	},
 	{
+		id: "approvalInline",
+		labelKey: "settings.gui.approvalInline",
+		aliases:
+			"approvalInline approval tool bash pattern inline permission chat modal 审批 批准 权限 工具 内联 对话 одобрение อนุมัติ 승인",
+	},
+	{
 		id: "pasteMenuThreshold",
 		labelKey: "settings.display.pasteMenuThreshold",
 		aliases: "paste.largeMenuThreshold paste 粘贴 阈值",

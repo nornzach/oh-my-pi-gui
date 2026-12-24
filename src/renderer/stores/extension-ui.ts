@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import type { ExtensionUIRequest, RpcCommand, RpcResponse } from "../../shared/rpc-types";
+import {
+	BLOCKING_UI_METHODS,
+	type ExtensionUIRequest,
+	type RpcCommand,
+	type RpcResponse,
+} from "../../shared/rpc-types";
 import type { FormFieldDraft } from "../components/dialogs/FormDialog";
 import {
 	allSessionRuntimes,
@@ -161,6 +166,7 @@ function runtimeExtensionStores(): { tabId: string | null; store: StoreApi<Exten
 }
 
 let pendingCache: ExtensionUIRequest[] = [];
+let pendingBlockingTabsCache: ReadonlySet<string> = new Set();
 const aggregateListeners = new Set<() => void>();
 const perStoreUnsubs = new Map<StoreApi<ExtensionUiStore>, () => void>();
 
@@ -169,9 +175,20 @@ function recomputePendingCache(): void {
 	const stores = runtimeExtensionStores();
 	stores.sort((a, b) => (a.tabId === focusedTab ? -1 : b.tabId === focusedTab ? 1 : 0));
 	const next: ExtensionUIRequest[] = [];
-	for (const { store } of stores) next.push(...store.getState().pendingRequests);
+	const nextBlockingTabs = new Set<string>();
+	for (const { tabId, store } of stores) {
+		const requests = store.getState().pendingRequests;
+		next.push(...requests);
+		if (tabId && requests.some(request => BLOCKING_UI_METHODS[request.method] === true)) {
+			nextBlockingTabs.add(tabId);
+		}
+	}
 	next.push(...defaultExtensionUiStore.getState().pendingRequests);
 	pendingCache = next;
+	const sameBlockingTabs =
+		nextBlockingTabs.size === pendingBlockingTabsCache.size &&
+		Array.from(nextBlockingTabs).every(id => pendingBlockingTabsCache.has(id));
+	if (!sameBlockingTabs) pendingBlockingTabsCache = nextBlockingTabs;
 }
 
 function notifyAggregate(): void {
@@ -216,6 +233,11 @@ function subscribeAggregate(onChange: () => void): () => void {
 /** Pending extension-UI requests across every tab (focused tab first). */
 export function useAllPendingRequests(): ExtensionUIRequest[] {
 	return useSyncExternalStore(subscribeAggregate, () => pendingCache);
+}
+
+/** Tab IDs currently blocked on a user confirmation (inline ask, tool approval, confirm, etc.). */
+export function usePendingBlockingTabIds(): ReadonlySet<string> {
+	return useSyncExternalStore(subscribeAggregate, () => pendingBlockingTabsCache);
 }
 
 /**

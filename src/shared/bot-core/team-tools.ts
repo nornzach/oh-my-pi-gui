@@ -137,14 +137,17 @@ export function parseCreateBotToolArgs(
 		model = trimmedModel;
 	}
 
-	if (args.approvalMode === "full-auto") {
+	const actorEffective = resolveEffectiveApprovalMode(actor.approvalMode, workspaceDefault);
+	const actorHasExplicitFullAuto = actor.approvalMode === "full-auto";
+	if (args.approvalMode === "full-auto" && actorEffective !== "full-auto") {
 		throw new Error("Bots cannot assign full-auto approval mode; ask the user to change it in Settings.");
 	}
 	const approvalMode: BotApprovalMode =
 		args.approvalMode === "inherit" ||
 		args.approvalMode === "smart-auto" ||
 		args.approvalMode === "ask" ||
-		args.approvalMode === "workspace-auto"
+		args.approvalMode === "workspace-auto" ||
+		(args.approvalMode === "full-auto" && actorEffective === "full-auto")
 			? args.approvalMode
 			: "inherit";
 
@@ -165,12 +168,18 @@ export function parseCreateBotToolArgs(
 	const avatarColor = validateAvatarColor(args.avatarColor);
 
 	const escalationReasons: string[] = [];
-	const actorEffective = resolveEffectiveApprovalMode(actor.approvalMode, workspaceDefault);
 	const childEffective = resolveEffectiveApprovalMode(approvalMode, workspaceDefault);
-	if (childEffective === "full-auto" || APPROVAL_POLICY_RANK[childEffective] > APPROVAL_POLICY_RANK[actorEffective]) {
+	if (APPROVAL_POLICY_RANK[childEffective] > APPROVAL_POLICY_RANK[actorEffective]) {
 		escalationReasons.push(`Create bot with elevated approval policy (${actorEffective} → ${childEffective})`);
 	}
-	if (computerEnabled) {
+	// An inherited `full-auto` actor must not permanently pin a child to explicit
+	// `full-auto` without user approval (it would survive lowering workspace default).
+	if (approvalMode === "full-auto" && !actorHasExplicitFullAuto) {
+		escalationReasons.push("Pin child bot to explicit full-auto approval policy");
+	}
+	// Desktop control requires approval unless the actor itself already holds both
+	// full-auto and desktop control (prevents a non-desktop Chief bypassing configure_self).
+	if (computerEnabled && !(actorEffective === "full-auto" && actor.computerEnabled === true)) {
 		escalationReasons.push("Enable native desktop control on new bot");
 	}
 

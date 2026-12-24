@@ -2453,6 +2453,9 @@ export const zh: Record<string, string> = {
 	"settings.gui.askInline": "ask 表单内联显示在对话中",
 	"settings.gui.askInlineDesc":
 		"把 agent 的提问表单内联显示在对应会话末尾而不再弹窗，连续追问与后台会话同样保持内联等待",
+	"settings.gui.approvalInline": "工具审批内联显示在对话中",
+	"settings.gui.approvalInlineDesc":
+		"把工具和 Bash 规则审批嵌入对应会话末尾而不再弹出阻塞窗口，在设置页或其它标签页操作时也不会被打断",
 	"settings.gui.linkOpenMode": "链接左键打开方式",
 	"settings.gui.linkOpenMode.panel": "右侧浏览器面板",
 	"settings.gui.linkOpenMode.panelDesc": "左键在应用内浏览器面板打开（⌘/Ctrl+点击改用系统默认浏览器）",
@@ -2489,7 +2492,8 @@ export const zh: Record<string, string> = {
 	"settings.gui.tabRows": "标签页多行显示",
 	"settings.gui.tabRowsDesc": "最多三行，超出后滚动；标签栏随之变高。",
 	"settings.gui.singleTabMode": "单标签页模式",
-	"settings.gui.singleTabModeDesc": "打开会话时复用或替换当前标签页，只保留当前会话，不再新增多个标签页。",
+	"settings.gui.singleTabModeDesc":
+		"打开会话时复用或替换空闲标签页；当前会话正在运行时静默切走并保留在后台继续运行，随时点击即可切回。",
 	"settings.gui.notifications": "桌面通知",
 	"settings.gui.notificationsDesc": "在一轮完成、出错停止或等待输入时显示系统通知。",
 	"settings.gui.notificationsWhenFocused": "窗口聚焦时也通知",
@@ -3492,6 +3496,8 @@ export const zh: Record<string, string> = {
 	"chat.custom.moreDiagnostics": "… 还有 {count} 条诊断",
 	"chat.custom.skill": "技能",
 	"chat.custom.skillLines": "{count} 行",
+	"chat.custom.skillShowFullPrompt": "展开完整提示词",
+	"chat.custom.skillInstructions": "Skill 指令正文",
 	"chat.custom.prompt": "提示词",
 	"chat.custom.handoff": "交接",
 	"chat.custom.handoffEmpty": "_无交接内容。_",

@@ -31,7 +31,7 @@ import type { DiscoveredModel } from "../../../shared/rpc-types";
 import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
-import { useModelStore } from "../../stores/model";
+import { useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { Button, Input, Modal, Spinner } from "../common";
@@ -401,6 +401,12 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		setSubmitError(null);
 		try {
 			await window.omp.models.upsertProvider(input);
+			// Sync global custom-provider cache BEFORE refreshing catalog providers so
+			// ProvidersWindow never flashes Logout on a newly saved models.yml key (#132).
+			await window.omp.models
+				.listProviders()
+				.then(list => useCustomProvidersStore.getState().setConfigs(list))
+				.catch(() => {});
 			try {
 				const catalog = await refreshProviders(true);
 				const discoveryError = catalog.discoveryStates.find(
@@ -955,6 +961,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 				window.omp.models.listProviders(),
 				window.omp.models.getFallbackImageCountBudget?.().catch(() => null) ?? Promise.resolve(null),
 			]);
+			useCustomProvidersStore.getState().setConfigs(list);
 			setProviders(list);
 			setImageBudget(budget);
 			setBudgetMode(budget === null ? "default" : budget === "off" ? "off" : "custom");
@@ -1007,6 +1014,10 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 		setDeleting(true);
 		try {
 			await window.omp.models.deleteProvider(pendingDelete.id);
+			await window.omp.models
+				.listProviders()
+				.then(list => useCustomProvidersStore.getState().setConfigs(list))
+				.catch(() => {});
 			try {
 				await refreshProviders(true);
 			} catch (cause) {

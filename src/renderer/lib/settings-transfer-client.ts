@@ -275,6 +275,7 @@ export async function hotApplyImportedGuiPrefs(
 		"singleTabMode",
 		"collapseLargePastes",
 		"askInline",
+		"approvalInline",
 		"chatImagePopup",
 		"shiftEnterToSend",
 		"externalTextFiles",

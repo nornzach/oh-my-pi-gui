@@ -2461,6 +2461,9 @@ export const ru: Record<string, string> = {
 	"settings.gui.askInline": "Показывать формы ask внутри чата",
 	"settings.gui.askInlineDesc":
 		"Форма вопроса агента всегда отображается в конце своего диалога без всплывающих окон — включая повторные вопросы и фоновые сеансы",
+	"settings.gui.approvalInline": "Показывать запросы одобрения инструментов внутри чата",
+	"settings.gui.approvalInlineDesc":
+		"Запросы на запуск инструментов и шаблонов Bash отображаются в конце своего диалога вместо модального окна поверх настроек или других вкладок",
 	"settings.gui.linkOpenMode": "Открывать ссылки по левому клику",
 	"settings.gui.linkOpenMode.panel": "Панель браузера",
 	"settings.gui.linkOpenMode.panelDesc":
@@ -2501,7 +2504,8 @@ export const ru: Record<string, string> = {
 	"settings.gui.tabRows": "Переносить вкладки на несколько строк",
 	"settings.gui.tabRowsDesc": "До трёх строк, дальше прокрутка; панель растёт по высоте.",
 	"settings.gui.singleTabMode": "Режим одной вкладки",
-	"settings.gui.singleTabModeDesc": "Открывать сессии в текущей вкладке вместо накопления нескольких вкладок.",
+	"settings.gui.singleTabModeDesc":
+		"Переиспользовать текущую свободную вкладку при открытии сессий; запущенные сессии тихо продолжают работу в фоне и к ним можно вернуться в любой момент.",
 	"settings.gui.notifications": "Уведомления рабочего стола",
 	"settings.gui.notificationsDesc":
 		"Показывать системное уведомление, когда ход завершён, завершился с ошибкой или ждёт ввода.",
@@ -3457,6 +3461,8 @@ export const ru: Record<string, string> = {
 	"chat.custom.moreDiagnostics": "… и ещё диагностик: {count}",
 	"chat.custom.skill": "Skill",
 	"chat.custom.skillLines": "Строк: {count}",
+	"chat.custom.skillShowFullPrompt": "Показать весь запрос",
+	"chat.custom.skillInstructions": "Инструкции skill",
 	"chat.custom.prompt": "промпт",
 	"chat.custom.handoff": "передача",
 	"chat.custom.handoffEmpty": "_Нет содержимого передачи._",

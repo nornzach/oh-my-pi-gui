@@ -21,21 +21,21 @@ import { useSubagentGraphStore } from "../stores/subagent-graph";
 
 import type { IpcSessionOwner, SessionInfo } from "../../shared/ipc-types";
 import { parseModelRestoreFailure, type SessionModelOverride } from "../../shared/model-restore";
-import type { RpcResponse, RpcResponseSuccess } from "../../shared/rpc-types";
+import { BLOCKING_UI_METHODS, type RpcResponse, type RpcResponseSuccess } from "../../shared/rpc-types";
 import { translate } from "../lib/i18n";
 import { useBtwStore } from "../stores/btw";
 import { type ComposerStore, useComposerStore } from "../stores/composer";
-import { useExtensionUiStore } from "../stores/extension-ui";
+import { type ExtensionUiStore, useExtensionUiStore } from "../stores/extension-ui";
 import { useForkHandoffStore } from "../stores/fork-handoff";
 import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
-import { usePlanApprovalStore } from "../stores/plan-approval";
+import { type PlanApprovalStore, usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
 import { useSessionStore } from "../stores/session";
 import { useSessionFolders } from "../stores/session-folders";
 import { useSubagentsStore } from "../stores/subagents";
 import { prunePastesExcept } from "../stores/tab-runtime";
-import { groupOf, type SessionTab, useTabsStore } from "../stores/tabs";
+import { groupOf, type SessionTab, type SplitLayout, useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { useToolsStore } from "../stores/tools";
@@ -151,7 +151,15 @@ export async function dropSessionNow(): Promise<RpcResponseSuccess> {
 export async function routeToSessionOwner(owner: IpcSessionOwner, sessionPath: string): Promise<boolean> {
 	const tabsStore = useTabsStore.getState();
 	if (tabsStore.tabs.some(tab => tab.id === owner.tabId)) {
+		const originTab = focusedTab();
+		const keepBusyOrigin =
+			originTab && originTab.id !== owner.tabId && isTabBusyForSwitch(originTab)
+				? new Set([originTab.id])
+				: undefined;
 		await tabsStore.switchTab(owner.tabId);
+		if (useUiStore.getState().singleTabMode) {
+			await pruneIdleSingleModeTabs(owner.tabId, keepBusyOrigin);
+		}
 		return true;
 	}
 	const pendingFocus = useTranscriptFocusStore.getState().target;
@@ -188,28 +196,55 @@ function runSerializedInSingleMode<T>(task: () => Promise<T>): Promise<T> {
 	return next;
 }
 
-function sessionStateForTab(tab: SessionTab | undefined): SessionStore {
+function isTabFocused(tab: SessionTab | undefined): boolean {
+	if (!tab) return true;
+	const activeId = focusedSessionRuntime()?.tabId ?? useTabsStore.getState().activeTabId;
+	return activeId === null || activeId === tab.id;
+}
+
+function sessionStateForTab(tab: SessionTab | undefined): SessionStore | undefined {
+	const scoped = tab ? sessionRuntimeStore<SessionStore>(tab.id, "session")?.getState() : undefined;
+	if (scoped) return scoped;
+	return isTabFocused(tab) ? useSessionStore.getState() : undefined;
+}
+
+function composerStateForTab(tab: SessionTab | undefined): ComposerStore | undefined {
+	const scoped = tab ? sessionRuntimeStore<ComposerStore>(tab.id, "composer")?.getState() : undefined;
+	if (scoped) return scoped;
+	return isTabFocused(tab) ? useComposerStore.getState() : undefined;
+}
+
+function hasPendingBlockingUi(tab: SessionTab | undefined): boolean {
+	const extStore = tab ? sessionRuntimeStore<ExtensionUiStore>(tab.id, "extensionUi")?.getState() : undefined;
+	const planStore = tab ? sessionRuntimeStore<PlanApprovalStore>(tab.id, "planApproval")?.getState() : undefined;
+	const ext = extStore ?? (isTabFocused(tab) ? useExtensionUiStore.getState() : undefined);
+	const plan = planStore ?? (isTabFocused(tab) ? usePlanApprovalStore.getState() : undefined);
+	if (plan?.pending != null) return true;
+	return ext?.pendingRequests.some(req => BLOCKING_UI_METHODS[req.method] === true) ?? false;
+}
+
+function hasUnsentComposerInput(tab: SessionTab | undefined): boolean {
+	const composer = composerStateForTab(tab);
+	if (!composer) return false;
 	return (
-		(tab ? sessionRuntimeStore<SessionStore>(tab.id, "session")?.getState() : undefined) ?? useSessionStore.getState()
+		composer.draft.trim() !== "" ||
+		composer.images.length > 0 ||
+		composer.files.length > 0 ||
+		composer.audios.length > 0
 	);
 }
 
-function composerStateForTab(tab: SessionTab | undefined): ComposerStore {
-	return (
-		(tab ? sessionRuntimeStore<ComposerStore>(tab.id, "composer")?.getState() : undefined) ??
-		useComposerStore.getState()
-	);
-}
-
-/** True while replacing `tab` would discard an active turn, compaction, pending switch, or in-flight submit. */
+/** True while replacing `tab` would discard an active turn, compaction, queued prompts, pending switch, blocking prompt, or in-flight submit. */
 function isTabBusyForSwitch(tab: SessionTab | undefined, state = sessionStateForTab(tab)): boolean {
 	const composer = composerStateForTab(tab);
 	if (
-		state.isStreaming ||
-		state.isCompacting ||
-		state.isBackgroundCompacting ||
-		state.switchPending !== null ||
-		composer.sending
+		state?.isStreaming ||
+		state?.isCompacting ||
+		state?.isBackgroundCompacting ||
+		(state?.queuedMessageCount ?? 0) > 0 ||
+		(state?.switchPending ?? null) !== null ||
+		composer?.sending ||
+		hasPendingBlockingUi(tab)
 	) {
 		return true;
 	}
@@ -221,6 +256,45 @@ function isTabBusyForSwitch(tab: SessionTab | undefined, state = sessionStateFor
 export function isFocusedTabBusy(): boolean {
 	const tab = focusedTab();
 	return isTabBusyForSwitch(tab, sessionStateForTab(tab));
+}
+
+function canPruneSingleModeBackgroundTab(
+	tab: SessionTab,
+	keepTabId: string | null,
+	groups: readonly SplitLayout[],
+): boolean {
+	if (tab.id === keepTabId) return false;
+	if (tab.worktree) return false;
+	if (tab.status === "restarting") return false;
+	if (groupOf(groups, tab.id)) return false;
+	if (tab.unreadDone) return false;
+	if (isTabBusyForSwitch(tab)) return false;
+	if (hasUnsentComposerInput(tab)) return false;
+	return true;
+}
+
+/**
+ * In single-tab mode, close background tabs that are idle, read, non-worktree,
+ * and hold no unsent input so returning to a running tab does not accumulate
+ * leftover tabs (#130). Running, awaiting-confirmation, unreadDone, worktree,
+ * and split-pair tabs stay alive.
+ */
+async function pruneIdleSingleModeTabs(keepTabId: string | null, excludeTabIds?: ReadonlySet<string>): Promise<void> {
+	if (!useUiStore.getState().singleTabMode || useSessionFolders.getState().folders.length > 0) return;
+	if (!keepTabId) return;
+	const state = useTabsStore.getState();
+	if (!state.tabs.some(tab => tab.id === keepTabId)) return;
+	const toClose = state.tabs
+		.filter(tab => !excludeTabIds?.has(tab.id) && canPruneSingleModeBackgroundTab(tab, keepTabId, state.groups))
+		.map(tab => tab.id);
+	for (const id of toClose) {
+		const live = useTabsStore.getState();
+		if (live.tabs.length <= 1) break;
+		const liveTab = live.tabs.find(tab => tab.id === id);
+		if (!liveTab || excludeTabIds?.has(id) || !canPruneSingleModeBackgroundTab(liveTab, keepTabId, live.groups))
+			continue;
+		await live.closeTab(id);
+	}
 }
 
 /**
@@ -473,7 +547,7 @@ export async function openNewSessionFromSidebar(options: {
 			return (await tabs.openTab(openArgs)) !== null;
 		}
 		const originTab = focusedTab();
-		const state = sessionStateForTab(originTab);
+		const state = sessionStateForTab(originTab) ?? useSessionStore.getState();
 		if (!originTab || originTab.worktree || isTabBusyForSwitch(originTab, state)) {
 			return (await tabs.openTab(openArgs)) !== null;
 		}
@@ -507,17 +581,47 @@ async function requestSessionSwitchInternal(session: SessionInfo): Promise<boole
 		return switchSessionCore(session);
 	}
 	const tab = focusedTab();
-	const sessionState = sessionStateForTab(tab);
-	if (session.id === sessionState.sessionId) return false;
-	// If another tab in this window already owns the session, activating it never
-	// aborts the current tab's live run — route straight to switchSessionCore.
-	const ownedElsewhereLocally = useTabsStore
-		.getState()
-		.tabs.some(entry => entry.id !== tab?.id && entry.sessionPath === session.path);
-	if (ownedElsewhereLocally) {
-		return switchSessionCore(session);
+	const sessionState = sessionStateForTab(tab) ?? useSessionStore.getState();
+	if (
+		session.id === sessionState.sessionId ||
+		(tab !== undefined && (tab.sessionPath === session.path || tab.pendingSessionPath === session.path))
+	) {
+		return false;
 	}
 	const singleTabMode = useUiStore.getState().singleTabMode;
+	// If another tab in this window already owns the session (including one still
+	// starting with pendingSessionPath), activating it never aborts the current
+	// tab's live run — switch straight to it. In single-tab mode, prune the
+	// previous tab if it was idle so returning to a background run leaves only
+	// the active session open (#130).
+	const ownedLocally = useTabsStore
+		.getState()
+		.tabs.find(
+			entry =>
+				entry.id !== tab?.id && (entry.sessionPath === session.path || entry.pendingSessionPath === session.path),
+		);
+	if (ownedLocally) {
+		const keepBusyOrigin = tab && isTabBusyForSwitch(tab, sessionState) ? new Set([tab.id]) : undefined;
+		await useTabsStore.getState().switchTab(ownedLocally.id);
+		if (singleTabMode) await pruneIdleSingleModeTabs(ownedLocally.id, keepBusyOrigin);
+		return true;
+	}
+	if (singleTabMode && tab && isTabBusyForSwitch(tab, sessionState)) {
+		// Single-tab mode (#130): never interrupt the user with an abort modal when
+		// switching away from a running session. Keep the running tab alive in the
+		// background and silently switch the view to the clicked session.
+		try {
+			const owner = await window.omp.tabs.getSessionOwner(session.path);
+			if (owner) return await routeToSessionOwner(owner, session.path);
+		} catch {
+			// Best-effort pre-check; main's spawn guard is the backstop.
+		}
+		const nextTabId = await useTabsStore
+			.getState()
+			.openTab({ cwd: session.cwd, sessionPath: session.path, kind: session.kind ?? "agent" });
+		if (nextTabId) await pruneIdleSingleModeTabs(nextTabId, new Set([tab.id]));
+		return nextTabId !== null;
+	}
 	const replaces = !tab || canSwitchInPlace(tab, sessionState, session) || (singleTabMode && !tab.worktree);
 	if (replaces && isTabBusyForSwitch(tab, sessionState)) {
 		useUiStore.getState().requestSessionSwitch(session);

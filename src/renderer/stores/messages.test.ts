@@ -501,3 +501,224 @@ describe("local-only builtin output survives hydration (#75)", () => {
 		expect(mergeFetchedTranscript([a], [a], [a, delivered])).toEqual([a]);
 	});
 });
+
+describe("skill:// optimistic reconciliation (#131)", () => {
+	it("retires the optimistic user row when canonical skill-prompt arrives and does not duplicate the next message", () => {
+		const store = useMessagesStore.getState();
+		const prior: AgentMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "ready" }],
+			entryId: "e0",
+			timestamp: 1,
+		};
+		store.loadPage({ messages: [prior], totalMessages: 1, nextCursor: undefined });
+
+		// Turn 1: user submits a skill:// prompt — composer appends an optimistic user row.
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "skill://review check auth module" }],
+			timestamp: 2,
+			optimistic: true,
+			optimisticAfterEntryId: "e0",
+		});
+
+		const skillPrompt: AgentMessage = {
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content:
+				'[IMPORTANT: User invoked the "review" skill]\n\n# Review skill\n\n---\n\n[Skill directory: /skills/review]\n\nUser: check auth module',
+			details: {
+				name: "review",
+				path: "/skills/review/SKILL.md",
+				args: "check auth module",
+				prompt: "skill://review check auth module",
+				lineCount: 40,
+			},
+			timestamp: 3,
+		};
+		const reply1: AgentMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "Looks good." }],
+			timestamp: 4,
+		};
+
+		store.applyEvents([
+			{ type: "message_end", message: skillPrompt },
+			{ type: "message_end", message: reply1 },
+			{
+				type: "agent_end",
+				messages: [
+					{ ...skillPrompt, entryId: "e1" },
+					{ ...reply1, entryId: "e2" },
+				],
+			},
+		]);
+
+		expect(useMessagesStore.getState().liveMessages).toEqual([]);
+		expect(useMessagesStore.getState().messages.map(m => m.entryId)).toEqual(["e0", "e1", "e2"]);
+
+		// Turn 2: plain user message must appear exactly once, never duplicated.
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "now check tests" }],
+			timestamp: 5,
+			optimistic: true,
+			optimisticAfterEntryId: "e2",
+		});
+		const user2: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: "now check tests" }],
+			timestamp: 6,
+		};
+		store.applyEvents([{ type: "message_end", message: user2 }]);
+
+		const live = useMessagesStore.getState().liveMessages;
+		expect(live).toHaveLength(1);
+		expect(live[0]?.role).toBe("user");
+		expect(live[0]?.optimisticDelivered).toBe(true);
+	});
+
+	it("cleans up a skill:// optimistic echo on reconcileFetched even when message_end was skipped", () => {
+		const store = useMessagesStore.getState();
+		const prior: AgentMessage = { role: "user", content: "hi", entryId: "e0", timestamp: 1 };
+		store.loadPage({ messages: [prior], totalMessages: 1, nextCursor: undefined });
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "please run skill://audit on src" }],
+			timestamp: 2,
+			optimistic: true,
+			optimisticAfterEntryId: "e0",
+		});
+
+		const committedSkill: AgentMessage = {
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: "expanded skill body",
+			details: {
+				name: "audit",
+				path: "/skills/audit/SKILL.md",
+				args: "please run on src",
+				lineCount: 120,
+			},
+			entryId: "e1",
+			timestamp: 3,
+		};
+
+		store.reconcileFetched([prior, committedSkill]);
+
+		expect(useMessagesStore.getState().liveMessages).toEqual([]);
+	});
+
+	it("never lets a plain user message overwrite an unrelated /skill: optimistic echo, while still retiring rewritten skill:// prompts", () => {
+		const store = useMessagesStore.getState();
+		store.loadPage({ messages: [], totalMessages: 0, nextCursor: undefined });
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "check /skill:acme/review foo" }],
+			timestamp: 1,
+			optimistic: true,
+			optimisticAfterEntryId: null,
+		});
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "plain question" }],
+			timestamp: 2,
+			optimistic: true,
+			optimisticAfterEntryId: null,
+		});
+
+		store.applyEvents([
+			{
+				type: "message_end",
+				message: { role: "user", content: [{ type: "text", text: "plain question" }], timestamp: 3 },
+			},
+		]);
+
+		const live = useMessagesStore.getState().liveMessages;
+		expect(live).toHaveLength(2);
+		expect(live[0]?.optimisticDelivered).toBeUndefined();
+		expect(live[1]?.optimisticDelivered).toBe(true);
+
+		// A plain skill:// mention rewritten by the backend (e.g. expanded model tag) still retires its own optimistic row.
+		store.loadPage({ messages: [], totalMessages: 0, nextCursor: undefined });
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "use skill://review ^sonnet" }],
+			timestamp: 10,
+			optimistic: true,
+			optimisticAfterEntryId: null,
+		});
+		store.applyEvents([
+			{
+				type: "message_end",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: 'use skill://review <model id="sonnet"/>' }],
+					timestamp: 11,
+				},
+			},
+		]);
+		expect(useMessagesStore.getState().liveMessages).toHaveLength(1);
+		expect(useMessagesStore.getState().liveMessages[0]?.optimisticDelivered).toBe(true);
+	});
+
+	it("retires secret-masked /skill: optimistic echoes and ignores steering skill-prompts", () => {
+		const store = useMessagesStore.getState();
+		const prior: AgentMessage = { role: "user", content: "hi", entryId: "e0", timestamp: 1 };
+		store.loadPage({ messages: [prior], totalMessages: 1, nextCursor: undefined });
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "deploy /skill:acme/release with sk-live-secret-999" }],
+			timestamp: 2,
+			optimistic: true,
+			optimisticAfterEntryId: "e0",
+		});
+
+		const maskedSkill: AgentMessage = {
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: "expanded",
+			details: {
+				name: "acme/release",
+				path: "/skills/release/SKILL.md",
+				args: "deploy with [redacted]",
+				richText: ["deploy ", { type: "skill", name: "acme/release" }, " with ", { type: "secret", id: "s1" }],
+				lineCount: 10,
+			},
+			entryId: "e1",
+			timestamp: 3,
+		};
+		store.reconcileFetched([prior, maskedSkill]);
+		expect(useMessagesStore.getState().liveMessages).toEqual([]);
+
+		// Steering skill-prompt must NOT retire an unrelated undelivered optimistic echo.
+		store.appendLiveMessage({
+			role: "user",
+			content: [{ type: "text", text: "/skill:review check auth" }],
+			timestamp: 4,
+			optimistic: true,
+			optimisticAfterEntryId: "e1",
+		});
+		const steeringSkill: AgentMessage = {
+			role: "custom",
+			customType: "skill-prompt",
+			attribution: "user",
+			content: "expanded",
+			details: {
+				name: "review",
+				path: "/skills/review/SKILL.md",
+				args: "check auth",
+				prompt: "/skill:review check auth",
+				steering: true,
+				lineCount: 10,
+			},
+			entryId: "e2",
+			timestamp: 5,
+		};
+		store.reconcileFetched([prior, maskedSkill, steeringSkill]);
+		expect(useMessagesStore.getState().liveMessages).toHaveLength(1);
+	});
+});

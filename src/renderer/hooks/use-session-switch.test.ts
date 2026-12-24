@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { IpcSessionOwner, SessionInfo } from "../../shared/ipc-types";
 import type { RpcResponse, RpcSessionState } from "../../shared/rpc-types";
 import { useComposerStore } from "../stores/composer";
+import { useExtensionUiStore } from "../stores/extension-ui";
 import { useForkHandoffStore } from "../stores/fork-handoff";
 import { useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
@@ -162,6 +163,7 @@ function resetAll(): void {
 	useModelStore.getState().reset();
 	useToolsStore.getState().reset();
 	usePlanApprovalStore.getState().clearProposal();
+	useExtensionUiStore.getState().clearAll();
 	useUiStore.getState().closeSessionOverlays();
 	useUiStore.setState({ singleTabMode: false });
 	useForkHandoffStore.getState().closeHandoffDialog();
@@ -682,16 +684,65 @@ describe("singleTabMode (#112)", () => {
 		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-spawned"]);
 	});
 
-	it("asks for confirmation instead of silently replacing a busy tab even across workspaces", async () => {
+	it("silently switches to another session while keeping a running tab alive in the background (#130)", async () => {
 		seedSingleTab({ cwd: "/srv" });
+		useTabsStore.setState(state => ({
+			...state,
+			tabs: state.tabs.map(t =>
+				t.id === "t0" ? { ...t, sessionPath: "/sessions/running.jsonl", status: "running" } : t,
+			),
+		}));
 		useSessionStore.setState({ isStreaming: true });
 		const other = { ...session("/sessions/other.jsonl"), cwd: "/other" };
 		const request = vi.spyOn(useUiStore.getState(), "requestSessionSwitch");
 		try {
 			await openSessionFromSidebar(other);
-			expect(request).toHaveBeenCalledWith(other);
-			expect(omp.tabs.spawn).not.toHaveBeenCalled();
+			expect(request).not.toHaveBeenCalled();
+			expect(omp.tabs.spawn).toHaveBeenCalledWith(
+				expect.objectContaining({ cwd: "/other", sessionPath: "/sessions/other.jsonl", kind: "agent" }),
+			);
 			expect(omp.tabs.close).not.toHaveBeenCalled();
+			expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0", "t-spawned"]);
+			expect(useTabsStore.getState().activeTabId).toBe("t-spawned");
+
+			// Clicking back to the running session activates its live tab and prunes the idle temporary tab.
+			useTabsStore.setState(state => ({
+				...state,
+				tabs: state.tabs.map(t =>
+					t.id === "t-spawned" ? { ...t, sessionPath: "/sessions/other.jsonl", status: "ready" } : t,
+				),
+			}));
+			useSessionStore.setState({ sessionId: "other-id", cwd: "/other", isStreaming: false });
+			const runningSession = { ...session("/sessions/running.jsonl"), id: "s0", cwd: "/srv" };
+			await openSessionFromSidebar(runningSession);
+
+			expect(useTabsStore.getState().activeTabId).toBe("t0");
+			expect(omp.tabs.close).toHaveBeenCalledWith("t-spawned");
+			expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0"]);
+		} finally {
+			request.mockRestore();
+		}
+	});
+
+	it("keeps a tab awaiting inline confirmation alive in the background when switching in single-tab mode (#130, #125)", async () => {
+		seedSingleTab({ cwd: "/srv" });
+		useExtensionUiStore.getState().pushRequest({
+			type: "extension_ui_request",
+			id: "approval-1",
+			method: "select",
+			title: "Allow tool: bash\ncommand: ls",
+			options: ["Approve", "Deny"],
+		});
+		const other = { ...session("/sessions/other.jsonl"), cwd: "/srv" };
+		const request = vi.spyOn(useUiStore.getState(), "requestSessionSwitch");
+		try {
+			await openSessionFromSidebar(other);
+			expect(request).not.toHaveBeenCalled();
+			expect(omp.tabs.spawn).toHaveBeenCalledWith(
+				expect.objectContaining({ cwd: "/srv", sessionPath: "/sessions/other.jsonl" }),
+			);
+			expect(omp.tabs.close).not.toHaveBeenCalled();
+			expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0", "t-spawned"]);
 		} finally {
 			request.mockRestore();
 		}
@@ -783,5 +834,59 @@ describe("singleTabMode (#112)", () => {
 		expect(omp.sessions.openInNewWindow).toHaveBeenCalledWith({ sessionPath: "/sessions/other.jsonl" });
 		expect(omp.tabs.close).not.toHaveBeenCalled();
 		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t0", "t1"]);
+	});
+
+	it("prunes idle temporary tab when returning to a running tab via routeToSessionOwner (Cmd+P) and ignores starting double-clicks (#130)", async () => {
+		useUiStore.setState({ singleTabMode: true });
+		useTabsStore.setState({
+			tabs: [
+				{
+					kind: "agent",
+					id: "t-run",
+					cwd: "/srv",
+					status: "running",
+					sessionPath: "/sessions/run.jsonl",
+					unreadDone: false,
+				},
+				{
+					kind: "agent",
+					id: "t-tmp",
+					cwd: "/other",
+					status: "ready",
+					sessionPath: "/sessions/tmp.jsonl",
+					unreadDone: false,
+				},
+			],
+			activeTabId: "t-tmp",
+			bundles: new Map(),
+		});
+		useSessionStore.setState({ sessionId: "tmp-id", cwd: "/other", isStreaming: false });
+		omp.tabs.getSessionOwner.mockResolvedValueOnce({ tabId: "t-run", winId: 1 });
+
+		await switchSessionNow({ ...session("/sessions/run.jsonl"), id: "run-id", cwd: "/srv" });
+
+		expect(useTabsStore.getState().activeTabId).toBe("t-run");
+		expect(omp.tabs.close).toHaveBeenCalledWith("t-tmp");
+		expect(useTabsStore.getState().tabs.map(t => t.id)).toEqual(["t-run"]);
+
+		// Clicking a session that is already pending on the starting active tab is a no-op.
+		omp.tabs.spawn.mockClear();
+		useTabsStore.setState({
+			tabs: [
+				{
+					kind: "agent",
+					id: "t-start",
+					cwd: "/srv",
+					status: "starting",
+					pendingSessionPath: "/sessions/boot.jsonl",
+					unreadDone: false,
+				},
+			],
+			activeTabId: "t-start",
+			bundles: new Map(),
+		});
+		useSessionStore.setState({ sessionId: "", cwd: "/srv", isStreaming: false });
+		await openSessionFromSidebar({ ...session("/sessions/boot.jsonl"), id: "boot-id", cwd: "/srv" });
+		expect(omp.tabs.spawn).not.toHaveBeenCalled();
 	});
 });

@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, CheckCircle2, Info } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { BotViewCard } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -76,6 +76,8 @@ function parseOptions(data: Record<string, unknown>): OptionEntry[] {
 	});
 }
 
+const EMPTY_RECORD: Record<string, unknown> = {};
+
 export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	card,
 	botId,
@@ -89,7 +91,7 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	}, [card.id, card.answer]);
 	const settledAnswer = chosenAnswer ?? (card.state === "answered" ? (card.answer ?? "") : null);
 	const isSettled = settledAnswer !== null || card.state === "dismissed";
-	const data = card.data ?? {};
+	const data = card.data ?? EMPTY_RECORD;
 
 	const handleChoice = (value: string, label: string, dismissed = false) => {
 		if (isSettled) return;
@@ -106,9 +108,13 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 		}
 	};
 
+	const connectorItems = useMemo(
+		() => (card.kind === "connectors" ? parseConnectorItems(data) : null),
+		[card.kind, data],
+	);
+
 	if (card.kind === "connectors") {
-		const items = parseConnectorItems(data);
-		return <BotConnectorCard title={card.title} botId={botId} items={items} />;
+		return <BotConnectorCard title={card.title} botId={botId} items={connectorItems ?? []} />;
 	}
 
 	if (card.kind === "metrics") {

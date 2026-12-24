@@ -255,6 +255,8 @@ interface UiStore {
 	collapseLargePastes: boolean;
 	/** Show the agent's ask form inline in the transcript instead of as a modal (#74). */
 	askInline: boolean;
+	/** Show tool and Bash approval prompts inline in the transcript instead of as a modal (#125). */
+	approvalInline: boolean;
 	chatImagePopup: boolean;
 	shiftEnterToSend: boolean;
 	externalTextFiles: boolean;
@@ -408,6 +410,7 @@ interface UiStore {
 	setLinkOpenMode: (mode: LinkOpenMode) => void;
 	setCollapseLargePastes: (enabled: boolean) => void;
 	setAskInline: (enabled: boolean) => void;
+	setApprovalInline: (enabled: boolean) => void;
 	/**
 	 * User keybinding overrides (B3 remap layer): actionId → replacement chord
 	 * list, compiled with the defaults in lib/keymap.ts into the keydown
@@ -480,6 +483,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	linkOpenMode: "panel",
 	collapseLargePastes: true,
 	askInline: false,
+	approvalInline: false,
 	chatImagePopup: true,
 	shiftEnterToSend: false,
 	externalTextFiles: false,
@@ -790,6 +794,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setLinkOpenMode: mode => set({ linkOpenMode: mode }),
 	setCollapseLargePastes: enabled => set({ collapseLargePastes: enabled }),
 	setAskInline: enabled => set({ askInline: enabled }),
+	setApprovalInline: enabled => set({ approvalInline: enabled }),
 	keymapOverrides: {} as KeymapOverrides,
 	keymapDisabled: [],
 	keymapHydrated: false,

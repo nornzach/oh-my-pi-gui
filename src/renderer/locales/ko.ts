@@ -2444,6 +2444,9 @@ export const ko: Locale = {
 	"settings.gui.askInline": "채팅 내에 질문 양식을 인라인으로 표시",
 	"settings.gui.askInlineDesc":
 		"후속 질문과 백그라운드 세션을 포함하여 에이전트의 질문 양식을 모달 대신 해당 대화 하단에 표시합니다",
+	"settings.gui.approvalInline": "채팅 내에 도구 승인을 인라인으로 표시",
+	"settings.gui.approvalInlineDesc":
+		"도구 및 Bash 패턴 승인 프롬프트를 모달 대신 해당 대화 하단에 표시하여 설정이나 다른 탭 작업을 방해하지 않습니다",
 	"settings.gui.linkOpenMode": "링크 좌클릭 시 열기 위치",
 	"settings.gui.linkOpenMode.panel": "브라우저 패널",
 	"settings.gui.linkOpenMode.panelDesc": "대화 옆에서 웹 링크를 엽니다 (⌘/Ctrl+클릭 시 기본 브라우저 사용)",
@@ -2481,7 +2484,8 @@ export const ko: Locale = {
 	"settings.gui.tabRows": "탭을 여러 줄로 줄바꿈",
 	"settings.gui.tabRowsDesc": "스크롤 전에 최대 3줄까지 표시하며, 탭 바 높이가 이에 맞춰 늘어납니다.",
 	"settings.gui.singleTabMode": "단일 탭 모드",
-	"settings.gui.singleTabModeDesc": "세션을 열 때 여러 탭을 쌓지 않고 현재 탭을 재사용하거나 교체합니다.",
+	"settings.gui.singleTabModeDesc":
+		"유휴 세션을 열 때 현재 탭을 재사용하며, 실행 중인 세션은 확인 대화상자 없이 백그라운드에서 계속 실행되어 언제든 다시 돌아올 수 있습니다.",
 	"settings.gui.notifications": "데스크톱 알림",
 	"settings.gui.notificationsDesc": "턴이 완료되거나 실패하거나 입력을 기다릴 때 시스템 알림을 표시합니다.",
 	"settings.gui.notificationsWhenFocused": "창이 활성화된 상태에서도 알림 표시",
@@ -3423,6 +3427,8 @@ export const ko: Locale = {
 	"chat.custom.moreDiagnostics": "… +진단 {count}개 더",
 	"chat.custom.skill": "스킬",
 	"chat.custom.skillLines": "{count}줄",
+	"chat.custom.skillShowFullPrompt": "전체 프롬프트 보기",
+	"chat.custom.skillInstructions": "스킬 지침",
 	"chat.custom.prompt": "프롬프트",
 	"chat.custom.handoff": "인계",
 	"chat.custom.handoffEmpty": "_인계 내용이 없습니다._",

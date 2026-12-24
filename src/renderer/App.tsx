@@ -364,6 +364,7 @@ export function App() {
 				"linkOpenMode",
 				"collapseLargePastes",
 				"askInline",
+				"approvalInline",
 				"chatImagePopup",
 				"shiftEnterToSend",
 				"externalTextFiles",
@@ -477,6 +478,9 @@ export function App() {
 				}
 				if (typeof prefs.askInline === "boolean" && !changedPreferences.has("askInline")) {
 					useUiStore.setState({ askInline: prefs.askInline });
+				}
+				if (typeof prefs.approvalInline === "boolean" && !changedPreferences.has("approvalInline")) {
+					useUiStore.setState({ approvalInline: prefs.approvalInline });
 				}
 				// Restore the default workspace panel tab (written by Settings → GUI).
 				if (

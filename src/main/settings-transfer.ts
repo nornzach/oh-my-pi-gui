@@ -508,6 +508,7 @@ const GUI_BOOLEAN_KEYS: ReadonlySet<string> = new Set([
 	"autoCollapseProcess",
 	"collapseLargePastes",
 	"askInline",
+	"approvalInline",
 	"chatImagePopup",
 	"shiftEnterToSend",
 	"externalTextFiles",

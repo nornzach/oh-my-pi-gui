@@ -283,7 +283,9 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 								item={item}
 								botId={botId}
 								compact
-								onMutated={() => void loadConnectors(query)}
+								onMutated={(_updated, action) => {
+									if (action !== "test") void loadConnectors(query);
+								}}
 							/>
 						))}
 					</div>

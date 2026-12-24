@@ -363,6 +363,44 @@ describe("bot-risk policy & automatic classifier", () => {
 		expect(escalated.requiresApproval).toBe(true);
 		expect(escalated.escalationReasons[0]).toContain("full-auto");
 
+		// Inherited full-auto Chief creating an inherited child does NOT escalate.
+		const fullAutoInheritChief = { ...chief, approvalMode: "inherit" as const };
+		const sameFullAuto = parseCreateBotToolArgs(
+			fullAutoInheritChief,
+			{ name: "Peer", instructions: "Help" },
+			{ hostMode: "local", workspaceDefaultApprovalMode: "full-auto", requireInstructions: true },
+		);
+		expect(sameFullAuto.requiresApproval).toBe(false);
+		expect(sameFullAuto.escalationReasons).toEqual([]);
+
+		// Inherited full-auto Chief pinning a child to explicit full-auto requires approval
+		// (so lowering workspace default later cannot leave an unapproved permanent full-auto bot).
+		const pinnedByInherit = parseCreateBotToolArgs(
+			fullAutoInheritChief,
+			{ name: "Pinned", instructions: "Help", approvalMode: "full-auto" },
+			{ hostMode: "local", workspaceDefaultApprovalMode: "full-auto", requireInstructions: true },
+		);
+		expect(pinnedByInherit.requiresApproval).toBe(true);
+
+		// Explicit full-auto Chief WITH desktop control may create a desktop child without extra approval.
+		const fullAutoDesktopRemote = parseCreateBotToolArgs(
+			{ ...chief, approvalMode: "full-auto" as const, computerEnabled: true },
+			{ name: "DeskPeer", instructions: "Help", approvalMode: "full-auto", computerEnabled: true },
+			{ hostMode: "remote", workspaceDefaultApprovalMode: "full-auto" },
+		);
+		expect(fullAutoDesktopRemote.requiresApproval).toBe(false);
+		expect(fullAutoDesktopRemote.approvalMode).toBe("full-auto");
+		expect(fullAutoDesktopRemote.computerEnabled).toBe(true);
+
+		// Explicit full-auto Chief WITHOUT desktop control cannot bypass the desktop-control approval gate.
+		const nonDesktopChiefBypass = parseCreateBotToolArgs(
+			{ ...chief, approvalMode: "full-auto" as const, computerEnabled: false },
+			{ name: "DeskPeer2", instructions: "Help", approvalMode: "full-auto", computerEnabled: true },
+			{ hostMode: "remote", workspaceDefaultApprovalMode: "full-auto" },
+		);
+		expect(nonDesktopChiefBypass.requiresApproval).toBe(true);
+		expect(nonDesktopChiefBypass.escalationReasons.join(" ")).toContain("desktop control");
+
 		expect(() =>
 			parseCreateBotToolArgs(
 				chief,

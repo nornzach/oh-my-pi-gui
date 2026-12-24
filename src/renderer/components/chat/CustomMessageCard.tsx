@@ -30,8 +30,8 @@ import {
 	XCircle,
 	Zap,
 } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
-import type { AgentMessage } from "../../../shared/rpc-types";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import type { AgentMessage, ImageContent } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { isCompactionMethod } from "../../lib/context-strategy";
 import {
@@ -51,6 +51,7 @@ import { useSubagentsStore } from "../../stores/subagents";
 import { useActiveTabKind } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { Badge, type BadgeVariant } from "../common/Badge";
+import { ZoomableImage } from "../common/ImageViewer";
 import {
 	type CommandTone,
 	classifyTableCell,
@@ -825,42 +826,194 @@ function LateDiagnosticsCard({ message }: { message: AgentMessage }) {
 }
 
 // ---------------------------------------------------------------------------
-// skill-prompt — a skill invocation rendered as a distinct card
+// skill-prompt — a skill invocation rendered as a distinct card (#133)
 // ---------------------------------------------------------------------------
+
+const SKILL_PROMPT_PREVIEW_LINES = 6;
+const SKILL_PROMPT_PREVIEW_CHARS = 400;
+
+function flattenSkillRichText(value: unknown, options?: { omitMediaPlaceholders?: boolean }): string {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return "";
+	const out: string[] = [];
+	for (const part of value) {
+		if (typeof part === "string") {
+			out.push(part);
+			continue;
+		}
+		if (!part || typeof part !== "object") continue;
+		const record = part as Record<string, unknown>;
+		switch (record.type) {
+			case "skill":
+				if (typeof record.name === "string") out.push(`/skill:${record.name}`);
+				break;
+			case "paste":
+				if (record.content !== undefined) out.push(flattenSkillRichText(record.content, options));
+				break;
+			case "md":
+				if (typeof record.data === "string") out.push(record.data);
+				break;
+			case "mention":
+				if (typeof record.url === "string") out.push(record.url);
+				break;
+			case "model":
+				if (typeof record.selector === "string") out.push(record.selector);
+				break;
+			case "secret":
+				out.push("••••••••");
+				break;
+			case "image":
+				if (!options?.omitMediaPlaceholders && typeof record.n === "number") out.push(`[Image #${record.n}]`);
+				break;
+			case "video":
+				if (!options?.omitMediaPlaceholders && typeof record.n === "number") out.push(`[Video #${record.n}]`);
+				break;
+			case "audio":
+				if (!options?.omitMediaPlaceholders && typeof record.n === "number") out.push(`[Audio #${record.n}]`);
+				break;
+			default:
+				if (typeof record.text === "string") out.push(record.text);
+				break;
+		}
+	}
+	return out.join("");
+}
+
+function stripLeadingSkillInvocation(text: string, name: string): string {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return text.replace(new RegExp(`^(?:/skill:|skill://)${escaped}(?:\\s+|$)`), "").trim();
+}
+
+const USER_SKILL_FOOTER_RE =
+	/\n---\n\n\[Skill directory:[^\n]*\]\nResolve relative paths in this skill[^\n]*(?:\n\n?User:\s*([\s\S]*))?$/;
+const AUTOLOAD_SKILL_FOOTER_RE = /\n---\n\nSkill:\s*[^\n]*(?:\nUser:\s*([\s\S]*))?$/;
+
+function extractSkillUserPrompt(
+	details: Record<string, unknown> | undefined,
+	rawText: string,
+	name: string,
+	hasImages: boolean,
+): string | undefined {
+	const omitMediaPlaceholders = hasImages;
+	const rawPrompt = str(details?.prompt) ?? str(flattenSkillRichText(details?.richText, { omitMediaPlaceholders }));
+	// Preserve mid-prompt submissions verbatim (e.g. "check auth then /skill:review PR")
+	// so the user sees the exact sentence they sent.
+	if (rawPrompt) {
+		const leadingToken = new RegExp(`^(?:/skill:|skill://)${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`);
+		if (!leadingToken.test(rawPrompt)) return rawPrompt;
+	}
+	const rawArgs = str(details?.args) ?? str(flattenSkillRichText(details?.argsRichText, { omitMediaPlaceholders }));
+	if (rawArgs) return rawArgs;
+	if (rawPrompt) {
+		const stripped = stripLeadingSkillInvocation(rawPrompt, name);
+		if (stripped) return stripped;
+	}
+	// Legacy persisted skill-prompt fallback when `details.args`/`details.prompt` were omitted.
+	const templateFooter = USER_SKILL_FOOTER_RE.exec(rawText);
+	if (templateFooter?.[1]?.trim()) return templateFooter[1].trim();
+	const autoloadFooter = AUTOLOAD_SKILL_FOOTER_RE.exec(rawText);
+	if (autoloadFooter?.[1]?.trim()) return autoloadFooter[1].trim();
+	return undefined;
+}
+
+function extractSkillBody(
+	details: Record<string, unknown> | undefined,
+	rawText: string,
+	userPrompt: string | undefined,
+): string {
+	const source = rawText || flattenSkillRichText(details?.bodyRichText).trim();
+	if (!source) return "";
+	let body = source;
+	body = body.replace(/^\[IMPORTANT:\s*User invoked the "[^"]*" skill;[^\n]*\]\s*/i, "");
+	// Remove the trailing `User: <userPrompt>` first so `[Skill directory:` inside the
+	// user's own prompt can never be mistaken for the skill template footer.
+	if (userPrompt) {
+		const userSuffix = `\nUser: ${userPrompt}`;
+		if (body.endsWith(userSuffix)) {
+			body = body.slice(0, -userSuffix.length).trimEnd();
+		}
+	}
+	body = body.replace(USER_SKILL_FOOTER_RE, "").replace(AUTOLOAD_SKILL_FOOTER_RE, "");
+	const simpleFooter = body.lastIndexOf("\n---\n\n[Skill directory:");
+	if (simpleFooter >= 0) body = body.slice(0, simpleFooter);
+	return body.trim() || source;
+}
+
+function extractSkillImages(content: AgentMessage["content"]): ImageContent[] {
+	if (!Array.isArray(content)) return [];
+	return content.filter((part): part is ImageContent => part.type === "image");
+}
+
+function sliceCodePoints(text: string, limit: number): { text: string; truncated: boolean } {
+	const points = Array.from(text);
+	if (points.length <= limit) return { text, truncated: false };
+	return { text: `${points.slice(0, limit).join("").trimEnd()}…`, truncated: true };
+}
+
+function previewSkillPrompt(text: string): { preview: string; truncated: boolean } {
+	const { head, omitted } = headLines(text, SKILL_PROMPT_PREVIEW_LINES);
+	const sliced = sliceCodePoints(head, SKILL_PROMPT_PREVIEW_CHARS);
+	if (omitted > 0 || sliced.truncated) {
+		return { preview: sliced.text, truncated: true };
+	}
+	return { preview: text, truncated: false };
+}
 
 function SkillCard({ message }: { message: AgentMessage }) {
 	const t = useT();
-	const [open, setOpen] = useState(false);
+	const [promptOpen, setPromptOpen] = useState(false);
+	const [instructionsOpen, setInstructionsOpen] = useState(false);
+	const [copied, setCopied] = useState(false);
+	const copyTimerRef = useRef<number | null>(null);
+	useEffect(() => {
+		return () => {
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+		};
+	}, []);
 	const details = resultDetails(message);
 	const name = str(details?.name) ?? "unknown";
-	// Collapse args to one line: a stray newline/tab would split the header.
-	const args = str(details?.args)?.replace(/\s+/g, " ");
 	const path = str(details?.path);
 	const lineCount = num(details?.lineCount);
-	const text = resultText(message.content).trim();
+	const rawText = resultText(message.content).trim();
+	const images = useMemo(() => extractSkillImages(message.content), [message.content]);
+	const userPrompt = useMemo(
+		() => extractSkillUserPrompt(details, rawText, name, images.length > 0),
+		[details, rawText, name, images.length],
+	);
+	const skillBody = useMemo(() => extractSkillBody(details, rawText, userPrompt), [details, rawText, userPrompt]);
+	const promptPreview = useMemo(() => (userPrompt ? previewSkillPrompt(userPrompt) : null), [userPrompt]);
+	const copyPayload = userPrompt ?? `/skill:${name}`;
+
+	const handleCopy = () => {
+		void copyText(copyPayload).then(ok => {
+			if (!ok) return;
+			setCopied(true);
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+			copyTimerRef.current = window.setTimeout(() => {
+				copyTimerRef.current = null;
+				setCopied(false);
+			}, 1400);
+		});
+	};
 
 	return (
 		<CardFrame>
-			<button
-				type="button"
-				onClick={() => text && setOpen(v => !v)}
-				className={cx("flex w-full items-center gap-1.5 text-left", text && "cursor-pointer")}
-			>
+			<div className="flex items-center gap-1.5">
 				<Zap size={12} className="shrink-0 text-[var(--omp-custom-msg-label)]" />
 				<span className="text-omp-xs font-semibold text-[var(--omp-custom-msg-label)]">
 					{t("chat.custom.skill")}
 				</span>
-				<span className="shrink-0 text-omp-md font-semibold text-[var(--omp-text)]">{name}</span>
-				{args && (
-					<span className="min-w-0 flex-1 truncate font-mono text-omp-sm text-[var(--omp-dim)]">{args}</span>
-				)}
-				{text &&
-					(open ? (
-						<ChevronDown size={13} className="ml-auto shrink-0 text-[var(--omp-dim)]" />
-					) : (
-						<ChevronRight size={13} className="ml-auto shrink-0 text-[var(--omp-dim)]" />
-					))}
-			</button>
+				<span className="min-w-0 truncate text-omp-md font-semibold text-[var(--omp-text)]">{name}</span>
+				<button
+					type="button"
+					onClick={handleCopy}
+					title={t("chat.copyMessage")}
+					aria-label={t("chat.copyMessage")}
+					className="omp-pressable ml-auto flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+				>
+					{copied ? <Check size={12} className="text-[var(--omp-success)]" /> : <Copy size={12} />}
+				</button>
+			</div>
 			{(path || lineCount != null) && (
 				<div className="mt-1 flex items-center gap-1.5 font-mono text-omp-xs">
 					{path && <span className="min-w-0 truncate text-[var(--omp-accent)]">{path}</span>}
@@ -872,10 +1025,74 @@ function SkillCard({ message }: { message: AgentMessage }) {
 					)}
 				</div>
 			)}
-			{open && text && (
-				<div className="mt-2 border-t border-[var(--omp-border-muted)]/70 pt-2">
+			{images.length > 0 && (
+				<div className="mt-2 flex flex-wrap items-start gap-2">
+					{images.map((image, index) => {
+						const src = `data:${image.mimeType};base64,${image.data}`;
+						return (
+							<ZoomableImage
+								key={index}
+								src={src}
+								alt={t("chat.attachedImage")}
+								onOpenInPanel={() => useUiStore.getState().openImagePreview(src, t("chat.attachedImage"))}
+								className="my-1 max-h-48 max-w-64 rounded-md border border-[var(--omp-border-muted)] object-contain"
+							/>
+						);
+					})}
+				</div>
+			)}
+			{userPrompt && promptPreview && (
+				<div data-skill-user-prompt className="mt-2.5 border-t border-[var(--omp-border-muted)]/70 pt-2.5">
 					<div className="mb-1 text-omp-xs font-semibold text-[var(--omp-muted)]">{t("chat.custom.prompt")}</div>
-					<MarkdownRenderer content={text} />
+					<div className="text-omp-md leading-[1.6] text-[var(--omp-text)]">
+						<MarkdownRenderer
+							content={promptOpen || !promptPreview.truncated ? userPrompt : promptPreview.preview}
+							singleDollarTextMath={false}
+						/>
+					</div>
+					{promptPreview.truncated && (
+						<button
+							type="button"
+							aria-expanded={promptOpen}
+							data-skill-prompt-toggle
+							onClick={() => setPromptOpen(v => !v)}
+							className="mt-1.5 inline-flex items-center gap-1 text-omp-xs font-medium text-[var(--omp-link)] hover:underline"
+						>
+							{promptOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+							<span>{promptOpen ? t("chat.custom.showLess") : t("chat.custom.skillShowFullPrompt")}</span>
+						</button>
+					)}
+				</div>
+			)}
+			{skillBody && (
+				<div className="mt-2 border-t border-[var(--omp-border-muted)]/70 pt-2">
+					<button
+						type="button"
+						aria-expanded={instructionsOpen}
+						data-skill-instructions-toggle
+						onClick={() => setInstructionsOpen(v => !v)}
+						className="flex w-full cursor-pointer items-center gap-1.5 text-left text-omp-xs font-medium text-[var(--omp-muted)] hover:text-[var(--omp-text)]"
+					>
+						{instructionsOpen ? (
+							<ChevronDown size={13} className="shrink-0 text-[var(--omp-dim)]" />
+						) : (
+							<ChevronRight size={13} className="shrink-0 text-[var(--omp-dim)]" />
+						)}
+						<span>{t("chat.custom.skillInstructions")}</span>
+						{lineCount != null && (
+							<span className="font-mono text-[var(--omp-dim)]">
+								· {t("chat.custom.skillLines", { count: lineCount, plural: lineCount === 1 ? "" : "s" })}
+							</span>
+						)}
+					</button>
+					{instructionsOpen && (
+						<div
+							data-skill-instructions-body
+							className="mt-2 max-h-[28rem] overflow-y-auto rounded-lg border border-[var(--omp-border-muted)]/70 bg-[var(--omp-code-bg)]/50 px-3 py-2"
+						>
+							<MarkdownRenderer content={skillBody} />
+						</div>
+					)}
 				</div>
 			)}
 		</CardFrame>

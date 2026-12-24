@@ -2517,6 +2517,9 @@ export const en: Record<string, string> = {
 	"settings.gui.askInline": "Show ask forms inline in the chat",
 	"settings.gui.askInlineDesc":
 		"Render the agent's question form at the end of its own conversation instead of popping a modal, including follow-up questions and background sessions",
+	"settings.gui.approvalInline": "Show tool approvals inline in the chat",
+	"settings.gui.approvalInlineDesc":
+		"Render tool and Bash pattern approval prompts at the end of their own conversation instead of popping a blocking modal over Settings or other tabs",
 	"settings.gui.linkOpenMode": "Link left-click opens in",
 	"settings.gui.linkOpenMode.panel": "Browser panel",
 	"settings.gui.linkOpenMode.panelDesc": "Open web links beside the conversation (⌘/Ctrl-click uses default browser)",
@@ -2555,7 +2558,7 @@ export const en: Record<string, string> = {
 	"settings.gui.tabRowsDesc": "Up to three rows before the bar scrolls; the bar grows to fit them.",
 	"settings.gui.singleTabMode": "Single-tab mode",
 	"settings.gui.singleTabModeDesc":
-		"Reuse the current tab when opening sessions instead of accumulating multiple tabs.",
+		"Reuse the current tab when opening idle sessions. Running sessions stay alive in the background so you can switch back anytime without confirmation dialogs.",
 	"settings.gui.notifications": "Desktop notifications",
 	"settings.gui.notificationsDesc": "Show a system notification when a turn completes, fails, or waits for input.",
 	"settings.gui.notificationsWhenFocused": "Notify while the window has focus",
@@ -3584,6 +3587,8 @@ export const en: Record<string, string> = {
 	"chat.custom.moreDiagnostics": "… +{count} more diagnostic{plural}",
 	"chat.custom.skill": "skill",
 	"chat.custom.skillLines": "{count} line{plural}",
+	"chat.custom.skillShowFullPrompt": "Show full prompt",
+	"chat.custom.skillInstructions": "Skill instructions",
 	"chat.custom.prompt": "prompt",
 	"chat.custom.handoff": "handoff",
 	"chat.custom.handoffEmpty": "_No handoff content._",

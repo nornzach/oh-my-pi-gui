@@ -47,7 +47,7 @@ import {
 	Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { isApprovalRequest } from "../../../shared/approval-prompt";
+import { type ApprovalSelect, isApprovalRequest } from "../../../shared/approval-prompt";
 import type { ExtensionAskDialogResult, ExtensionUIRequest, SearchSelectItem } from "../../../shared/rpc-types";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -1003,7 +1003,12 @@ function ActiveDialog({
 			);
 		case "select":
 			return isApprovalRequest(request) ? (
-				<ApprovalDialog key={request.id} onRespond={respond} request={request} />
+				<ApprovalDialog
+					footer={<TimeoutFooter remaining={remaining} />}
+					key={request.id}
+					onRespond={respond}
+					request={request}
+				/>
 			) : (
 				<SelectDialog
 					onCancel={cancel}
@@ -1152,15 +1157,23 @@ export function useInlineAskRequest(): InlineAskRequest | undefined {
 	return askInline ? request : undefined;
 }
 
+/** When inline approval is enabled, every tool/Bash approval stays in its own tab's conversation (#125). */
+export function useInlineApprovalRequest(): ApprovalSelect | undefined {
+	const approvalInline = useUiStore(state => state.approvalInline);
+	const request = useExtensionUiStore(state => state.pendingRequests.find(isApprovalRequest));
+	return approvalInline ? request : undefined;
+}
+
 export function ExtensionDialog() {
-	// Dialog surface is global: non-ask blocking requests (approvals, confirms,
-	// sign-in prompts) from background tabs still surface here so their agent
-	// never hangs silently. When `askInline` is on, ask requests stay parked in
-	// their own tab's InlineAskCard instead of popping a modal over another tab
-	// or a follow-up ask (#78).
+	// Dialog surface is global: non-inline blocking requests (confirms,
+	// sign-in prompts, and modal approvals/asks) from background tabs still
+	// surface here so their agent never hangs silently. When `askInline` or
+	// `approvalInline` is on, matching requests stay parked in their own tab's
+	// inline card instead of popping a modal over Settings or another tab (#78, #125).
 	const pending = useAllPendingRequests();
 	const focusedPending = useExtensionUiStore(state => state.pendingRequests);
 	const askInline = useUiStore(state => state.askInline);
+	const approvalInline = useUiStore(state => state.approvalInline);
 
 	const request = useMemo(
 		() =>
@@ -1168,9 +1181,10 @@ export function ExtensionDialog() {
 				req =>
 					!NON_DIALOG_METHODS.has(req.method) &&
 					!belongsToOpenUrl(req, pending) &&
-					!(askInline && isInlineAskRequest(req)),
+					!(askInline && isInlineAskRequest(req)) &&
+					!(approvalInline && isApprovalRequest(req)),
 			) ?? null,
-		[pending, askInline],
+		[pending, askInline, approvalInline],
 	);
 	const codePrompt = useMemo(
 		() =>

@@ -7,7 +7,14 @@ export interface TabSignalPresentation {
 	running: boolean;
 }
 
-export function tabSignalPresentation(tab: SessionTab, activeRuntime = false): TabSignalPresentation {
+export function tabSignalPresentation(
+	tab: SessionTab,
+	activeRuntime = false,
+	awaitingConfirmation = false,
+): TabSignalPresentation {
+	if (awaitingConfirmation) {
+		return { active: true, color: "var(--omp-warning)", labelKey: "sidebar.signal.waiting", running: false };
+	}
 	const running =
 		tab.status === "running" || tab.compacting === true || tab.backgroundCompacting === true || activeRuntime;
 	if (running && tab.attention === "retrying") {

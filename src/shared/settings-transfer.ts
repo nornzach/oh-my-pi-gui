@@ -39,6 +39,7 @@ export const PORTABLE_GUI_PREF_KEYS = [
 	"autoCollapseProcess",
 	"collapseLargePastes",
 	"askInline",
+	"approvalInline",
 	"chatImagePopup",
 	"shiftEnterToSend",
 	"externalTextFiles",

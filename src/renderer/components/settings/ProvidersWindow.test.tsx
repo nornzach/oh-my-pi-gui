@@ -649,4 +649,92 @@ describe("ProvidersWindow", () => {
 
 		expect(text()).toContain(translate("providers.customWithoutModels", { ids: "my-proxy" }));
 	});
+
+	it("never flashes Logout on a custom models.yml provider before listProviders settles or on reopen (#132)", async () => {
+		const deferred = Promise.withResolvers<CustomProviderView[]>();
+		listProviders.mockReturnValueOnce(deferred.promise);
+		const customProvider = row("my-proxy", { name: "My Proxy", authenticated: true, modelCount: 3 });
+		const oauthProvider = row("anthropic", { name: "Anthropic", authenticated: true, modelCount: 5 });
+		// Seed cached catalog providers before opening ProvidersWindow (simulating navigating from another page).
+		useModelStore.getState().applyCatalogUpdate({
+			type: "model_catalog_update",
+			...snapshot([customProvider, oauthProvider], { generation: 2 }),
+		});
+		getProviders.mockResolvedValue(providersResponse(snapshot([customProvider, oauthProvider], { generation: 2 })));
+		useSessionStore.setState({ status: "ready" });
+		useUiStore.getState().openProviders();
+
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as unknown as Element);
+		afterEachRoots.push(root);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ProvidersWindow />
+				</I18nProvider>,
+			);
+		});
+
+		const logoutButtons = () =>
+			Array.from(document.body.querySelectorAll("button")).filter(
+				button => (button.textContent ?? "").trim() === translate("providers.logout"),
+			);
+
+		// Frame 0 while listProviders() is still pending: custom provider must NOT flash Logout.
+		expect(logoutButtons()).toHaveLength(0);
+
+		// Once listProviders() resolves, only the non-models.yml OAuth provider shows Logout.
+		await act(async () => {
+			deferred.resolve([config("my-proxy")]);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(logoutButtons()).toHaveLength(1);
+		expect(document.body.querySelector(`button[aria-label="${translate("providers.edit")}"]`)).not.toBeNull();
+
+		// Navigating away and reopening keeps cached customProviders on frame 0 without flashing Logout.
+		const secondDeferred = Promise.withResolvers<CustomProviderView[]>();
+		listProviders.mockReturnValueOnce(secondDeferred.promise);
+		await act(async () => {
+			useUiStore.getState().closeProviders();
+		});
+		await act(async () => {
+			useUiStore.getState().openProviders();
+		});
+		expect(logoutButtons()).toHaveLength(1);
+		expect(document.body.querySelector(`button[aria-label="${translate("providers.edit")}"]`)).not.toBeNull();
+		await act(async () => {
+			secondDeferred.resolve([config("my-proxy")]);
+			await Promise.resolve();
+		});
+		expect(logoutButtons()).toHaveLength(1);
+	});
+
+	it("keeps Logout available for OAuth providers even when listProviders fails on cold open (#132)", async () => {
+		listProviders.mockRejectedValueOnce(new Error("malformed models.yml"));
+		const oauthProvider = row("anthropic", {
+			name: "Anthropic",
+			authenticated: true,
+			authKind: "oauth",
+			modelCount: 5,
+		});
+		const customProvider = row("my-proxy", {
+			name: "My Proxy",
+			authenticated: true,
+			authKind: "apikey",
+			modelCount: 3,
+		});
+		getProviders.mockResolvedValueOnce(
+			providersResponse(snapshot([oauthProvider, customProvider], { generation: 3 })),
+		);
+		useSessionStore.setState({ status: "ready" });
+		useUiStore.getState().openProviders();
+		await mountWindow();
+
+		const logoutButtons = Array.from(document.body.querySelectorAll("button")).filter(
+			button => (button.textContent ?? "").trim() === translate("providers.logout"),
+		);
+		expect(logoutButtons).toHaveLength(1);
+	});
 });

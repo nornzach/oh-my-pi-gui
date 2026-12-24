@@ -1,4 +1,6 @@
+import { create } from "zustand";
 import { createStore } from "zustand/vanilla";
+import type { CustomProviderView } from "../../shared/ipc-types";
 import type {
 	AvailableModelsResult,
 	ModelCatalogUpdateFrame,
@@ -228,5 +230,31 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 		};
 	});
 
+export type CustomProvidersLoadStatus = "idle" | "loaded" | "error";
+
+export interface CustomProvidersStore {
+	/** Global `models.yml` custom provider entries shared across all tabs (#132). */
+	configs: CustomProviderView[];
+	status: CustomProvidersLoadStatus;
+	setConfigs: (configs: CustomProviderView[]) => void;
+	markError: () => void;
+	reset: () => void;
+}
+
+export const useCustomProvidersStore = create<CustomProvidersStore>(set => ({
+	configs: [],
+	status: "idle",
+	setConfigs: configs => set({ configs, status: "loaded" }),
+	markError: () => set(state => (state.status === "loaded" ? state : { status: "error" })),
+	reset: () => set({ configs: [], status: "idle" }),
+}));
+
 const defaultModelStore = createModelStore();
+const baseDefaultReset = defaultModelStore.getState().reset;
+defaultModelStore.setState({
+	reset: () => {
+		baseDefaultReset();
+		useCustomProvidersStore.getState().reset();
+	},
+});
 export const useModelStore = createScopedStoreHook("model", defaultModelStore);

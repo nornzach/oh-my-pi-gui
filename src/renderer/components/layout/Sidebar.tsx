@@ -67,7 +67,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { SessionInfo } from "../../../shared/ipc-types";
-import { useAwaitingConfirmation } from "../../hooks/use-awaiting-confirmation";
+import { useAwaitingConfirmation, useAwaitingConfirmationTabIds } from "../../hooks/use-awaiting-confirmation";
 import { useSessionList } from "../../hooks/use-session-list";
 import { dropSessionNow, openNewSessionFromSidebar, openSessionFromSidebar } from "../../hooks/use-session-switch";
 import { useViewportWidth } from "../../hooks/use-viewport-width";
@@ -538,10 +538,10 @@ export function Sidebar() {
 	const cwd = useSessionStore(s => s.cwd);
 	const isStreaming = useSessionStore(s => s.isStreaming);
 	const isCompacting = useSessionStore(s => s.isCompacting);
-	// Sidebar signal-light state for the ATTACHED session: a blocking
-	// confirmation (plan approval / ask / permission) overrides the running
-	// signal — it needs the user, not just time.
+	// Sidebar signal-light state: a blocking confirmation (plan approval / ask /
+	// tool approval) overrides the running signal on both active AND background tabs.
 	const awaitingConfirmation = useAwaitingConfirmation();
+	const awaitingTabIds = useAwaitingConfirmationTabIds();
 	const openThemePicker = useUiStore(s => s.openThemePicker);
 	const openSessionPicker = useUiStore(s => s.openSessionPicker);
 	const pendingSkillReviews = usePendingSkillReviews();
@@ -801,10 +801,19 @@ export function Sidebar() {
 	};
 	const sessionTabSignal = (session: SessionInfo) => {
 		const tab = tabForSession(session);
-		return tab ? tabSignalPresentation(tab, session.id === sessionId && (isStreaming || isCompacting)) : null;
+		return tab
+			? tabSignalPresentation(
+					tab,
+					session.id === sessionId && (isStreaming || isCompacting),
+					awaitingTabIds.has(tab.id),
+				)
+			: null;
 	};
 	const isSessionBusy = (session: SessionInfo) => {
-		if (session.id === sessionId && awaitingConfirmation) return true;
+		const tab = tabForSession(session);
+		if ((session.id === sessionId && awaitingConfirmation) || (tab !== undefined && awaitingTabIds.has(tab.id))) {
+			return true;
+		}
 		const signal = sessionTabSignal(session);
 		if (signal) return signal.active;
 		if (session.id === sessionId && (isStreaming || isCompacting)) return true;
@@ -1122,8 +1131,9 @@ export function Sidebar() {
 		const session = spec.session;
 		const inPairFrame = spec.inPair;
 		const active = session.id === sessionId;
+		const tab = tabForSession(session);
 		const tabSignal = sessionTabSignal(session);
-		const waiting = active && awaitingConfirmation;
+		const waiting = (active && awaitingConfirmation) || (tab !== undefined && awaitingTabIds.has(tab.id));
 		const externalRunning = tabSignal === null && isSessionBusy(session);
 		const signalActive = waiting || tabSignal?.active === true || externalRunning;
 		const signalLabel = waiting

@@ -57,6 +57,7 @@ import {
 	type GestureTowardTail,
 	type HistoryRow,
 	isTranscriptAtLiveEdge,
+	isUserTurnMessage,
 	isVisibleTranscriptMessage,
 	LIVE_EDGE_SLACK_PX,
 	locateEntryRow,
@@ -68,6 +69,7 @@ import {
 	tabAwaitsTranscript,
 } from "./chat-stream-utils";
 import { ExecutionGroup } from "./ExecutionGroup";
+import { InlineApprovalCard } from "./InlineApprovalCard";
 import { InlineAsideDock } from "./InlineAsideDock";
 import { InlineAskCard } from "./InlineAskCard";
 import { MessageBubble } from "./MessageBubble";
@@ -337,7 +339,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const lastUserRowIndex = useMemo(() => {
 		for (let i = rows.length - 1; i >= 0; i--) {
 			const row = rows[i];
-			if (row?.kind === "message" && row.message.role === "user") return i;
+			if (row?.kind === "message" && isUserTurnMessage(row.message)) return i;
 		}
 		return -1;
 	}, [rows]);
@@ -1025,6 +1027,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 					</div>
 					<div className="omp-composer-shell" ref={footerRef}>
 						<InlineAsideDock />
+						<InlineApprovalCard />
 						<InlineAskCard />
 						{footer}
 					</div>

@@ -6,8 +6,9 @@
  * so it resets with the proposal lifecycle and survives dialog remounts.
  */
 
-import { createStore } from "zustand/vanilla";
-import { createScopedStoreHook } from "./session-runtime-context";
+import { useSyncExternalStore } from "react";
+import { createStore, type StoreApi } from "zustand/vanilla";
+import { allSessionRuntimes, createScopedStoreHook, onSessionRuntimeListChange } from "./session-runtime-context";
 
 export interface PendingPlanProposal {
 	planFilePath: string;
@@ -57,3 +58,67 @@ export const createPlanApprovalStore = () =>
 
 const defaultPlanApprovalStore = createPlanApprovalStore();
 export const usePlanApprovalStore = createScopedStoreHook("planApproval", defaultPlanApprovalStore);
+
+let pendingPlanTabsCache: ReadonlySet<string> = new Set();
+const planAggregateListeners = new Set<() => void>();
+const perPlanStoreUnsubs = new Map<StoreApi<PlanApprovalStore>, () => void>();
+
+function runtimePlanStores(): Array<{ tabId: string; store: StoreApi<PlanApprovalStore> }> {
+	return allSessionRuntimes()
+		.map(runtime => ({
+			tabId: runtime.tabId,
+			store: runtime.stores.get("planApproval") as StoreApi<PlanApprovalStore> | undefined,
+		}))
+		.filter((entry): entry is { tabId: string; store: StoreApi<PlanApprovalStore> } => Boolean(entry.store));
+}
+
+function recomputePendingPlanTabs(): void {
+	const next = new Set<string>();
+	for (const { tabId, store } of runtimePlanStores()) {
+		if (tabId && store.getState().pending !== null) next.add(tabId);
+	}
+	const same = next.size === pendingPlanTabsCache.size && Array.from(next).every(id => pendingPlanTabsCache.has(id));
+	if (!same) pendingPlanTabsCache = next;
+}
+
+function notifyPlanAggregate(): void {
+	recomputePendingPlanTabs();
+	for (const listener of planAggregateListeners) listener();
+}
+
+function attachPlanSubscriptions(): void {
+	const wanted = new Set<StoreApi<PlanApprovalStore>>([defaultPlanApprovalStore]);
+	for (const { store } of runtimePlanStores()) wanted.add(store);
+	for (const [store, unsubscribe] of perPlanStoreUnsubs) {
+		if (!wanted.has(store)) {
+			unsubscribe();
+			perPlanStoreUnsubs.delete(store);
+		}
+	}
+	for (const store of wanted) {
+		if (!perPlanStoreUnsubs.has(store)) perPlanStoreUnsubs.set(store, store.subscribe(notifyPlanAggregate));
+	}
+}
+
+function subscribePlanAggregate(onChange: () => void): () => void {
+	planAggregateListeners.add(onChange);
+	attachPlanSubscriptions();
+	recomputePendingPlanTabs();
+	const unRuntimeList = onSessionRuntimeListChange(() => {
+		attachPlanSubscriptions();
+		notifyPlanAggregate();
+	});
+	return () => {
+		planAggregateListeners.delete(onChange);
+		unRuntimeList();
+		if (planAggregateListeners.size === 0) {
+			for (const unsubscribe of perPlanStoreUnsubs.values()) unsubscribe();
+			perPlanStoreUnsubs.clear();
+		}
+	};
+}
+
+/** Tab IDs currently waiting on a pending plan proposal approval. */
+export function usePendingPlanApprovalTabIds(): ReadonlySet<string> {
+	return useSyncExternalStore(subscribePlanAggregate, () => pendingPlanTabsCache);
+}

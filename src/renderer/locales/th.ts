@@ -2460,6 +2460,9 @@ export const th: Record<string, string> = {
 	"settings.gui.filePanel": "แผงไฟล์",
 	"settings.gui.askInline": "แสดงฟอร์ม ask ในแชต",
 	"settings.gui.askInlineDesc": "แสดงฟอร์มคำถามของเอเจนต์ท้ายบทสนทนาของแท็บนั้นแทนโมดัล รวมถึงคำถามต่อเนื่องและแท็บที่อยู่เบื้องหลัง",
+	"settings.gui.approvalInline": "แสดงการอนุมัติเครื่องมือในแชต",
+	"settings.gui.approvalInlineDesc":
+		"แสดงคำขออนุมัติเครื่องมือและแพตเทิร์น Bash ท้ายบทสนทนาของแท็บนั้นแทนโมดัล ไม่ขัดจังหวะเมื่อเปิดการตั้งค่าหรือแท็บอื่น",
 	"settings.gui.linkOpenMode": "คลิกซ้ายที่ลิงก์เพื่อเปิดใน",
 	"settings.gui.linkOpenMode.panel": "แผงเบราว์เซอร์",
 	"settings.gui.linkOpenMode.panelDesc": "เปิดลิงก์เว็บในแผงข้างแชต (⌘/Ctrl+คลิก เพื่อเปิดในเบราว์เซอร์เริ่มต้น)",
@@ -2496,7 +2499,8 @@ export const th: Record<string, string> = {
 	"settings.gui.tabRows": "จัดแท็บเป็นหลายแถว",
 	"settings.gui.tabRowsDesc": "ได้สูงสุดสามแถวก่อนแถบจะเลื่อน โดยแถบจะขยายให้พอดีกับจำนวนแถว",
 	"settings.gui.singleTabMode": "โหมดแท็บเดียว",
-	"settings.gui.singleTabModeDesc": "ใช้แท็บปัจจุบันซ้ำเมื่อเปิดเซสชันแทนการเปิดหลายแท็บสะสมไว้",
+	"settings.gui.singleTabModeDesc":
+		"ใช้แท็บที่ว่างอยู่ซ้ำเมื่อเปิดเซสชัน ส่วนเซสชันที่กำลังทำงานจะทำงานต่อเบื้องหลังอย่างเงียบๆ และคลิกกลับมาดูได้ตลอดเวลา",
 	"settings.gui.notifications": "การแจ้งเตือนบนเดสก์ท็อป",
 	"settings.gui.notificationsDesc": "แสดงการแจ้งเตือนของระบบเมื่อเทิร์นเสร็จสิ้น ล้มเหลว หรือรออินพุต",
 	"settings.gui.notificationsWhenFocused": "แจ้งเตือนแม้ขณะหน้าต่างกำลังโฟกัสอยู่",
@@ -3498,6 +3502,8 @@ export const th: Record<string, string> = {
 	"chat.custom.moreDiagnostics": "… +อีก {count} รายการวินิจฉัย",
 	"chat.custom.skill": "skill",
 	"chat.custom.skillLines": "{count} บรรทัด",
+	"chat.custom.skillShowFullPrompt": "แสดงพรอมต์ทั้งหมด",
+	"chat.custom.skillInstructions": "คำสั่ง skill",
 	"chat.custom.prompt": "พรอมต์",
 	"chat.custom.handoff": "handoff",
 	"chat.custom.handoffEmpty": "_ไม่มีเนื้อหา handoff._",

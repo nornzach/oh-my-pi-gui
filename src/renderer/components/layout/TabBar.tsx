@@ -45,6 +45,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { useAwaitingConfirmationTabIds } from "../../hooks/use-awaiting-confirmation";
 import { useSessionList } from "../../hooks/use-session-list";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { basename, cx } from "../../lib/format";
@@ -147,11 +148,12 @@ function TabChip({
 	const switchTab = useTabsStore(s => s.switchTab);
 	const folderMode = useSessionFolders(s => s.folders.length > 0);
 	const closable = useTabsStore(s => s.tabs.length > 1) || folderMode;
+	const awaitingTabIds = useAwaitingConfirmationTabIds();
 	// The active tab's live stream state sharpens the signal between status pushes.
 	const activeRuntime = useSessionStore(s =>
 		active ? s.isStreaming || s.isCompacting || s.isBackgroundCompacting : false,
 	);
-	const signal = tabSignalPresentation(tab, activeRuntime);
+	const signal = tabSignalPresentation(tab, activeRuntime, awaitingTabIds.has(tab.id));
 	const signalLabel = t(signal.labelKey);
 	// A shown subagent page takes the selection; its session keeps the visible ring.
 	const pageShown = useAgentPagesStore(s => (s.shown[tab.id] ?? null) !== null);

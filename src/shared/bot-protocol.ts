@@ -126,6 +126,10 @@ export interface BotConnectorActionResult {
 	message: string;
 	item?: BotConnectorItem;
 	error?: string;
+	/** Tool names discovered during an MCP connection test (`action: "test"`). */
+	toolNames?: string[];
+	/** Round-trip probe latency in milliseconds (`action: "test"`). */
+	durationMs?: number;
 }
 
 export interface BotViewCard {

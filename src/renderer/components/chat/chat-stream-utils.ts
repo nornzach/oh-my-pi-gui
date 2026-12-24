@@ -283,6 +283,28 @@ export function buildTranscriptRowKeys(rows: readonly Row[]): string[] {
 	});
 }
 
+/** True for plain user messages and user-invoked `/skill:` custom turns. */
+export function isUserTurnMessage(message: AgentMessage): boolean {
+	return (
+		message.role === "user" ||
+		(message.role === "custom" && message.customType === "skill-prompt" && message.attribution === "user")
+	);
+}
+
+function userTurnPreviewText(message: AgentMessage): string {
+	if (message.role === "custom" && message.customType === "skill-prompt") {
+		const details =
+			message.details && typeof message.details === "object" && !Array.isArray(message.details)
+				? (message.details as Record<string, unknown>)
+				: null;
+		if (typeof details?.prompt === "string" && details.prompt.trim()) return details.prompt;
+		const name = typeof details?.name === "string" && details.name.trim() ? details.name.trim() : "skill";
+		const args = typeof details?.args === "string" && details.args.trim() ? details.args.trim() : "";
+		return args ? `/skill:${name} ${args}` : `/skill:${name}`;
+	}
+	return messageText(message);
+}
+
 /** One stable minimap anchor per user-authored turn (plus any bookmarked assistant message) in the rendered row set. */
 export function buildConversationAnchors(
 	rows: readonly Row[],
@@ -294,11 +316,11 @@ export function buildConversationAnchors(
 		if (row.kind !== "message") continue;
 		const entryId = row.message.entryId;
 		const label = entryId && labels ? labels[entryId] : undefined;
-		if (row.message.role !== "user" && !label) continue;
+		if (!isUserTurnMessage(row.message) && !label) continue;
 		anchors.push({
 			key: rowKeys[rowIndex] ?? `conversation-${rowIndex}`,
 			rowIndex,
-			preview: conversationPreview(messageText(row.message)),
+			preview: conversationPreview(userTurnPreviewText(row.message)),
 			timestamp: row.message.timestamp,
 			...(entryId ? { entryId } : {}),
 			...(label ? { label } : {}),

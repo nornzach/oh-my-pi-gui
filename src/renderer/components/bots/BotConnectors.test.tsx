@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotConnectorActionInput, BotConnectorActionResult, BotViewCard } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
+import { BotConnectorCard } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
 
@@ -223,5 +224,65 @@ describe("Bot inline connectors (Grok-style cards & composer popover)", () => {
 			},
 			"chief",
 		);
+	});
+
+	it("keeps feedback banner mounted in-place while re-testing an MCP connector and shows latency & tools", async () => {
+		const deferred = Promise.withResolvers<{
+			ok: boolean;
+			message: string;
+			toolNames?: string[];
+			durationMs?: number;
+		}>();
+		const runConnectorAction = vi.fn(() => deferred.promise);
+		(window as unknown as { omp: unknown }).omp = {
+			bots: { runConnectorAction },
+			pluginCatalog: { logo: vi.fn(async () => null) },
+		};
+
+		const container = mount(
+			<BotConnectorCard
+				botId="chief"
+				items={[
+					{
+						itemType: "mcp",
+						id: "exa",
+						name: "exa",
+						description: "https://mcp.exa.ai/mcp",
+						transport: "http",
+						status: "connected",
+						toolCount: 2,
+						enabled: true,
+						installed: true,
+					},
+				]}
+			/>,
+		);
+
+		const testBtn = container.querySelector('button[aria-label="Test connection"]') as HTMLButtonElement | null;
+		expect(testBtn).not.toBeNull();
+
+		await act(async () => {
+			testBtn?.click();
+		});
+
+		// While probe is in flight, an in-place testing banner is visible (no sudden collapse/jump).
+		expect(container.querySelector('[data-bot-connector-feedback="testing"]')).not.toBeNull();
+
+		await act(async () => {
+			deferred.resolve({
+				ok: true,
+				message: 'MCP "exa" healthy (2 tools).',
+				toolNames: ["web_search_exa", "web_fetch_exa"],
+				durationMs: 42,
+			});
+			await Promise.resolve();
+		});
+
+		const okBanner = container.querySelector('[data-bot-connector-feedback="ok"]');
+		expect(okBanner).not.toBeNull();
+		expect(okBanner?.textContent).toContain('MCP "exa" healthy (2 tools).');
+		expect(okBanner?.textContent).toContain("42ms");
+		expect(okBanner?.textContent).toContain("web_search_exa");
+		expect(okBanner?.textContent).toContain("web_fetch_exa");
 	});
 });

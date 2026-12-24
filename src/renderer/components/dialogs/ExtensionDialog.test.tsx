@@ -16,6 +16,7 @@ import { createTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { ExtensionActivity } from "../chat/dock/ExtensionActivity";
+import { InlineApprovalCard } from "../chat/InlineApprovalCard";
 import { InlineAskCard } from "../chat/InlineAskCard";
 import { ExtensionDialog } from "./ExtensionDialog";
 
@@ -195,7 +196,7 @@ afterEach(async () => {
 	deleteSessionRuntime("tab-bg");
 	deleteSessionRuntime("tab-fg");
 	setFocusedSessionRuntime(null);
-	useUiStore.setState({ askInline: false });
+	useUiStore.setState({ askInline: false, approvalInline: false });
 	vi.restoreAllMocks();
 	document.title = "";
 });
@@ -934,7 +935,7 @@ describe("ExtensionDialog inline ask (#74)", () => {
 		expect((apiKeyInput() as unknown as { value: string } | null)?.value).toBe("sk-kept");
 
 		await act(async () => {
-			useUiStore.setState({ askInline: false });
+			useUiStore.setState({ askInline: false, approvalInline: false });
 		});
 		await flush();
 		expect((apiKeyInput() as unknown as { value: string } | null)?.value).toBe("sk-kept");
@@ -960,6 +961,126 @@ describe("ExtensionDialog inline ask (#74)", () => {
 			type: "extension_ui_response",
 			id: "select-multiline",
 			value: "Keep off (recommended)",
+		});
+	});
+});
+
+describe("InlineApprovalCard (#125)", () => {
+	async function mountInlineApproval(): Promise<void> {
+		const inlineHost = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(inlineHost as never);
+		const inlineRoot = createRoot(inlineHost as unknown as Element);
+		const previousRoot = root;
+		const previousContainer = container;
+		// Keep cleanup automatic by wrapping both roots inside the main mount.
+		await act(async () => {
+			previousRoot.unmount();
+		});
+		previousContainer.remove();
+		container = inlineHost;
+		root = inlineRoot;
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ExtensionDialog />
+					<InlineApprovalCard />
+				</I18nProvider>,
+			);
+		});
+	}
+
+	function bashApprovalRequest(id: string): ExtensionUIRequest {
+		return {
+			type: "extension_ui_request",
+			id,
+			method: "select",
+			title: "Allow tool: bash\ncommand: git status",
+			options: ["Approve", "Deny"],
+		};
+	}
+
+	it("renders tool and Bash pattern approvals inline in chat without popping a blocking modal (#125)", async () => {
+		await mount();
+		await mountInlineApproval();
+		await act(async () => useUiStore.setState({ approvalInline: true }));
+		await push(bashApprovalRequest("appr-inline-1"));
+
+		expect(document.querySelector("[data-inline-approval]")).not.toBeNull();
+		expect(document.querySelector(".omp-dialog-overlay")).toBeNull();
+		expect(document.body.textContent).toContain("git status");
+
+		const approveBtn = buttonWithText("Approve");
+		expect(approveBtn).toBeDefined();
+		await click(approveBtn!);
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "appr-inline-1",
+			value: "Approve",
+		});
+	});
+
+	it("does not pop a blocking approval modal over Settings or background tabs when approvalInline is enabled (#125)", async () => {
+		createTabRuntime("tab-fg");
+		createTabRuntime("tab-bg");
+		setFocusedSessionRuntime("tab-fg");
+		await mount();
+		await mountInlineApproval();
+		await act(async () => {
+			useUiStore.setState({ approvalInline: true });
+			useUiStore.getState().openSettings();
+			sessionRuntimeStore<ExtensionUiStore>("tab-bg", "extensionUi")
+				?.getState()
+				.pushRequest(bashApprovalRequest("appr-bg-1"));
+		});
+		await flush();
+
+		expect(document.querySelector(".omp-dialog-overlay")).toBeNull();
+		expect(document.querySelector("[data-inline-approval]")).toBeNull();
+
+		// Switching approvalInline off surfaces the pending approval as a modal immediately.
+		await act(async () => {
+			useUiStore.setState({ approvalInline: false });
+		});
+		await flush();
+		expect(document.querySelector(".omp-dialog-overlay")).not.toBeNull();
+		useUiStore.getState().closeSettings();
+	});
+
+	it("resets savingRule on the next inline approval so Escape-to-deny keeps working after saving a Bash rule (#125)", async () => {
+		await mount();
+		const rpcObj = (window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc;
+		rpcObj.getSettings = vi.fn(async () => ({ type: "response", command: "get_settings", success: true, data: {} }));
+		rpcObj.setSetting = vi.fn(async () => ({ type: "response", command: "set_setting", success: true, data: {} }));
+		await mountInlineApproval();
+		await act(async () => useUiStore.setState({ approvalInline: true }));
+		await push(bashApprovalRequest("appr-rule-1"), bashApprovalRequest("appr-rule-2"));
+		await flush();
+
+		const alwaysAllowBtn = buttonWithText("Always allow");
+		expect(alwaysAllowBtn).toBeDefined();
+		await click(alwaysAllowBtn!);
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "appr-rule-1",
+			value: "Approve",
+		});
+
+		// Second approval is now active; focusing inside it and pressing Escape must deny it.
+		const card = document.querySelector("[data-inline-approval]") as unknown as HTMLElement | null;
+		expect(card).not.toBeNull();
+		const denyBtn = buttonWithText("Deny");
+		expect(denyBtn).toBeDefined();
+		Object.defineProperty(document, "activeElement", { configurable: true, value: denyBtn });
+		await act(async () => {
+			const esc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as { key: string };
+			esc.key = "Escape";
+			document.dispatchEvent(esc as unknown as Event);
+		});
+		await flush();
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "appr-rule-2",
+			value: "Deny",
 		});
 	});
 });
