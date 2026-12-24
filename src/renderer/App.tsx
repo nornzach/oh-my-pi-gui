@@ -233,6 +233,13 @@ function FocusedSessionEffects() {
 	return null;
 }
 
+/** Isolated subscriber so Light/Dark theme toggles never re-render App() (#138). */
+function SystemThemeWatcher() {
+	const theme = useUiStore(s => s.theme);
+	useEffect(() => watchSystemTheme(theme, () => applyThemeByName("system", { persist: false })), [theme]);
+	return null;
+}
+
 /**
  * Shell: Sidebar | (TitleBar / ChatStream / InputArea) | PanelContainer,
  * with command palette, extension dialogs, and the model picker overlaid.
@@ -264,7 +271,6 @@ export function App() {
 	const panelVisible = useUiStore(s => s.panelVisible);
 	const workspacePage = useUiStore(activeWorkspacePage);
 	const botsOpen = useUiStore(s => s.botsOpen);
-	const theme = useUiStore(s => s.theme);
 	const fontSize = useUiStore(s => s.fontSize);
 	const interfaceFont = useUiStore(s => s.interfaceFont);
 	const codeFont = useUiStore(s => s.codeFont);
@@ -541,7 +547,6 @@ export function App() {
 
 	// Font, width, and density apply synchronously before paint so ResizeObserver
 	// and travelling Glide thumbs measure the updated geometry in the same frame.
-	useEffect(() => watchSystemTheme(theme, () => applyThemeByName("system", { persist: false })), [theme]);
 	useLayoutEffect(() => applyFontSize(fontSize), [fontSize]);
 	useLayoutEffect(() => {
 		applyFontFamilies(interfaceFont, codeFont);
@@ -1177,57 +1182,79 @@ export function App() {
 	const { mounted: inspectorMounted, closing: inspectorClosing } = useOverlayPresence(inspectorOpen);
 	const surface = (
 		<div
-			className="flex h-screen w-screen overflow-hidden text-[var(--omp-text)]"
+			className="relative flex h-screen w-screen overflow-hidden text-[var(--omp-text)]"
 			data-inspector={inspectorOpen ? "open" : "closed"}
 			data-sidebar={sidebarVisible && !botsOpen ? "open" : "closed"}
 		>
+			<SystemThemeWatcher />
 			{focusedRuntime && <FocusedSessionEffects />}
-			{sidebarVisible && (
-				<div className={botsOpen ? "hidden" : "contents"}>
-					<Sidebar />
-				</div>
-			)}
+			<div
+				aria-hidden={botsOpen || undefined}
+				inert={botsOpen || undefined}
+				className={
+					botsOpen
+						? "invisible pointer-events-none relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+						: "relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+				}
+			>
+				{sidebarVisible && <Sidebar />}
 
-			<main className={botsOpen ? "hidden" : "omp-workspace-main relative flex min-w-0 flex-1 flex-col"}>
-				<div className={workspace ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
-					<TitleBar />
-					<TabBar />
-					<div className="shrink-0" data-toast-clearance>
-						<SidecarBanner />
-						<ConfigWarningsBanner />
-						<UpdateBanner />
-					</div>
-					<div className="omp-conversation-layout flex min-h-0 flex-1">
-						{emptyFolderView ? <EmptyFolderView /> : <SplitWorkspace />}
-						{focusedRuntime && <FloatingActivity />}
-					</div>
-				</div>
-				{workspace && (
+				<main className="omp-workspace-main relative flex min-w-0 flex-1 flex-col">
 					<div
-						key={workspacePage ?? "workspace"}
-						className="omp-workspace-page omp-surface-enter min-h-0 min-w-0 flex-1"
-						data-workspace-page=""
+						aria-hidden={Boolean(workspace) || undefined}
+						inert={Boolean(workspace) || undefined}
+						className={
+							workspace
+								? "invisible pointer-events-none flex min-h-0 flex-1 flex-col"
+								: "flex min-h-0 flex-1 flex-col"
+						}
 					>
-						<WorkspacePageContext.Provider value>
-							<PanelErrorBoundary key={workspacePage}>
-								<Suspense
-									fallback={
-										<div className="flex h-full items-center justify-center">
-											<Spinner size="sm" />
-										</div>
-									}
-								>
-									{workspace}
-								</Suspense>
-							</PanelErrorBoundary>
-						</WorkspacePageContext.Provider>
+						<TitleBar />
+						<TabBar />
+						<div className="shrink-0" data-toast-clearance>
+							<SidecarBanner />
+							<ConfigWarningsBanner />
+							<UpdateBanner />
+						</div>
+						<div className="omp-conversation-layout flex min-h-0 flex-1">
+							{emptyFolderView ? <EmptyFolderView /> : <SplitWorkspace />}
+							{focusedRuntime && <FloatingActivity />}
+						</div>
 					</div>
-				)}
-			</main>
+					{workspace && (
+						<div
+							key={workspacePage ?? "workspace"}
+							className={
+								"omp-workspace-page omp-surface-enter no-drag absolute inset-0 z-10 flex min-h-0 min-w-0 flex-col bg-(--omp-bg-primary)" /* surface-ok: workspace page overlay covers inert conversation */
+							}
+							data-workspace-page=""
+						>
+							<WorkspacePageContext.Provider value>
+								<PanelErrorBoundary key={workspacePage}>
+									<Suspense
+										fallback={
+											<div className="flex h-full items-center justify-center">
+												<Spinner size="sm" />
+											</div>
+										}
+									>
+										{workspace}
+									</Suspense>
+								</PanelErrorBoundary>
+							</WorkspacePageContext.Provider>
+						</div>
+					)}
+				</main>
 
-			{inspectorMounted && <PanelContainer closing={inspectorClosing} />}
+				{inspectorMounted && <PanelContainer closing={inspectorClosing} />}
+			</div>
 			{botsOpen && (
-				<div className="omp-surface-enter h-full min-h-0 flex-1 overflow-hidden">
+				<div
+					className={
+						"omp-surface-enter no-drag absolute inset-0 z-40 flex h-full min-h-0 flex-col overflow-hidden bg-(--omp-bg-primary)" /* surface-ok: fullscreen bots workspace overlay covers inert coding shell */
+					}
+					data-bots-overlay=""
+				>
 					<PanelErrorBoundary key="bots-workspace">
 						<Suspense
 							fallback={

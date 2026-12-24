@@ -2215,6 +2215,28 @@
 	right: 0;
 }
 
+/* Where a dragged sidebar navigation item will land: a horizontal bar on its top or bottom edge. */
+[data-nav-item][data-nav-drop] {
+	position: relative;
+}
+[data-nav-item][data-nav-drop]::after {
+	content: "";
+	position: absolute;
+	z-index: 1;
+	left: 0.5rem;
+	right: 0.5rem;
+	height: 2px;
+	border-radius: 1px;
+	background: var(--omp-accent);
+	pointer-events: none;
+}
+[data-nav-item][data-nav-drop="before"]::after {
+	top: -1px;
+}
+[data-nav-item][data-nav-drop="after"]::after {
+	bottom: -1px;
+}
+
 /* ---------------------------------------------------------------------------
  * Scheduled tasks — Insights bars and meters grow from their baseline once
  * per mount; the per-bar delay (inline) staggers the chart left to right.

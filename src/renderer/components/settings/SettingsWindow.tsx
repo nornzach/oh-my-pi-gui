@@ -398,9 +398,25 @@ export function SettingsWindow() {
 	const sidecarError = useUiStore(state => state.sidecarError);
 	const clearSidecarError = useUiStore(state => state.clearSidecarError);
 
-	const [tab, setTab] = useState(CAPABILITIES_TAB_ID);
-	const [resourceTab, setResourceTab] = useState<InventoryTabId>("plugins");
+	const initialTarget = resolveSettingsTarget(requestedTab);
+	const [tab, setTab] = useState(open ? initialTarget.tab : CAPABILITIES_TAB_ID);
+	const [resourceTab, setResourceTab] = useState<InventoryTabId>(
+		open && initialTarget.resourceTab ? initialTarget.resourceTab : "plugins",
+	);
 	const [query, setQuery] = useState("");
+	const [prevOpen, setPrevOpen] = useState(open);
+	const [prevRequestedTab, setPrevRequestedTab] = useState(requestedTab);
+	if (open !== prevOpen || requestedTab !== prevRequestedTab) {
+		setPrevOpen(open);
+		setPrevRequestedTab(requestedTab);
+		if (open) {
+			const target = resolveSettingsTarget(requestedTab);
+			if (target.resourceTab) setResourceTab(target.resourceTab);
+			setTab(target.tab);
+			setQuery("");
+			setFocusedSetting(null);
+		}
+	}
 	const [loadState, setLoadState] = useState<LoadState>("loading");
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [schema, setSchema] = useState<SettingsSchemaResult | null>(null);
@@ -458,14 +474,6 @@ export function SettingsWindow() {
 				toast({ variant: "error", title: t("settings.connection.restartFailed"), message: String(error) }),
 			);
 	}, [clearSidecarError, sidecarBusy, sidecarStatus, t]);
-
-	useEffect(() => {
-		if (!open) return;
-		const target = resolveSettingsTarget(requestedTab);
-		if (target.resourceTab) setResourceTab(target.resourceTab);
-		setTab(target.tab);
-		setQuery("");
-	}, [open, requestedTab]);
 
 	// Hydrate the schema, current values, and GUI prefs each time the window
 	// opens or the sidecar reconnects.

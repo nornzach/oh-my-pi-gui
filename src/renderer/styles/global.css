@@ -191,6 +191,23 @@ kbd,
 		outline: 2px solid color-mix(in srgb, var(--omp-accent) 75%, transparent);
 		outline-offset: 1px;
 	}
+
+	/* Native <select> popups inherit the active color-scheme and render
+	   options with explicit surface + text tokens so dark themes stay readable
+	   across Windows/Linux Chromium Aura as well as macOS (#134). */
+	select {
+		color-scheme: inherit;
+	}
+
+	select option,
+	select optgroup {
+		background-color: var(--omp-bg-elevated);
+		color: var(--omp-text);
+	}
+
+	select option:disabled {
+		color: var(--omp-dim);
+	}
 }
 
 /* ============================================================================
@@ -1312,6 +1329,15 @@ kbd,
 :root[data-window-hidden="true"] *::before,
 :root[data-window-hidden="true"] *::after {
 	animation-play-state: paused !important;
+}
+
+/* Freeze all CSS transitions during a theme switch so every surface snaps
+   atomically in one frame instead of cascading at mismatched durations (#138). */
+:root[data-theme-switching="true"],
+:root[data-theme-switching="true"] *,
+:root[data-theme-switching="true"] *::before,
+:root[data-theme-switching="true"] *::after {
+	transition: none !important;
 }
 
 :root[data-theme="light"] {

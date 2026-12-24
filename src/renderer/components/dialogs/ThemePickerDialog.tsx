@@ -71,6 +71,14 @@ export function ThemePickerDialog() {
 	const [query, setQuery] = useState("");
 	const [current, setCurrent] = useState<ThemeSelection>("system");
 	const [active, setActive] = useState(0);
+	const [prevOpen, setPrevOpen] = useState(open);
+	if (open !== prevOpen) {
+		setPrevOpen(open);
+		if (open) {
+			setQuery("");
+			setActive(0);
+		}
+	}
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const landingRef = useRef<NoticeLanding>("none");
@@ -123,8 +131,6 @@ export function ThemePickerDialog() {
 	useEffect(() => {
 		if (!open) return;
 		let cancelled = false;
-		setQuery("");
-		setActive(0);
 		landingRef.current = "none";
 		void getPersistedThemeSelection().then(sel => {
 			if (cancelled) return;

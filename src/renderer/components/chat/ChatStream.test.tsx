@@ -1,11 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { parseHTML } from "linkedom";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "../../../shared/rpc-types";
+import { I18nProvider } from "../../lib/i18n";
+import { useMessagesStore } from "../../stores/messages";
+import { useSessionStore } from "../../stores/session";
+import { useTabsStore } from "../../stores/tabs";
+import { useUiStore } from "../../stores/ui";
 import {
 	buildConversationAnchors,
 	buildHistoryRowKeys,
 	buildHistoryRows,
 	buildTimelineMarkers,
 	buildTranscriptRowKeys,
+	ChatStream,
 	claimRowEntrances,
 	createRowEntranceState,
 	findConversationAnchorIndex,
@@ -19,6 +28,114 @@ import {
 	tabAwaitsTranscript,
 } from "./ChatStream";
 import { aimedTranscriptEnd } from "./chat-stream-utils";
+
+// Ensure `typeof document !== "undefined"` before `@tanstack/react-virtual` evaluates
+// its module-level `useIsomorphicLayoutEffect` binding so it uses `useLayoutEffect` as in Chromium.
+vi.hoisted(() => {
+	(globalThis as Record<string, unknown>).document ??= {
+		compatMode: "CSS1Compat",
+		documentElement: { style: {} },
+	};
+});
+
+const domFixture = (() => {
+	let scrollHeightPx = 0;
+	let clientHeightPx = 0;
+	const rafCallbacks: FrameRequestCallback[] = [];
+	const queueRaf = (callback: FrameRequestCallback): number => {
+		rafCallbacks.push(callback);
+		return rafCallbacks.length;
+	};
+	const cancelRaf = (id: number): void => {
+		if (id > 0 && id <= rafCallbacks.length) rafCallbacks[id - 1] = () => {};
+	};
+	const dom = parseHTML("<html><body></body></html>");
+	const proto = dom.HTMLElement.prototype as unknown as Record<string, unknown>;
+	Object.defineProperty(proto, "scrollHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			return this.classList?.contains("omp-transcript-scroll") ? scrollHeightPx : 0;
+		},
+	});
+	Object.defineProperty(proto, "clientHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			return this.classList?.contains("omp-transcript-scroll") ? clientHeightPx : 0;
+		},
+	});
+	Object.defineProperty(proto, "offsetHeight", {
+		configurable: true,
+		get(this: HTMLElement) {
+			if (this.classList?.contains("omp-transcript-scroll")) return clientHeightPx;
+			if (this.hasAttribute?.("data-index")) return 72;
+			return 0;
+		},
+	});
+	Object.defineProperty(proto, "offsetWidth", {
+		configurable: true,
+		get() {
+			return 600;
+		},
+	});
+	Object.defineProperty(proto, "getBoundingClientRect", {
+		configurable: true,
+		value(this: HTMLElement) {
+			const height = this.classList?.contains("omp-transcript-scroll")
+				? clientHeightPx
+				: this.hasAttribute?.("data-index")
+					? 72
+					: 0;
+			return {
+				x: 0,
+				y: 0,
+				top: 0,
+				left: 0,
+				right: 600,
+				bottom: height,
+				width: 600,
+				height,
+				toJSON: () => ({}),
+			};
+		},
+	});
+	Object.defineProperty(proto, "scrollTo", {
+		configurable: true,
+		value(this: HTMLElement, options: ScrollToOptions | number, y?: number) {
+			const top = typeof options === "number" ? (y ?? 0) : (options?.top ?? 0);
+			this.scrollTop = top;
+		},
+	});
+	(dom.window as unknown as Record<string, unknown>).requestAnimationFrame = queueRaf;
+	(dom.window as unknown as Record<string, unknown>).cancelAnimationFrame = cancelRaf;
+	(dom.window as unknown as Record<string, unknown>).omp = {
+		rpc: {
+			command: async (cmd: { type?: string }) =>
+				cmd.type === "get_queue"
+					? { success: true, data: { steering: [], followUp: [] } }
+					: { success: true, data: { entries: [] } },
+		},
+	};
+	Object.assign(globalThis as Record<string, unknown>, {
+		document: dom.document,
+		window: dom.window,
+		Event: dom.Event,
+		HTMLElement: dom.HTMLElement,
+		Element: dom.Element,
+		Node: dom.Node,
+		IS_REACT_ACT_ENVIRONMENT: true,
+		requestAnimationFrame: queueRaf,
+		cancelAnimationFrame: cancelRaf,
+	});
+	return {
+		document: dom.document as unknown as Document,
+		rafCallbacks,
+		configure(scrollHeight: number, clientHeight: number) {
+			scrollHeightPx = scrollHeight;
+			clientHeightPx = clientHeight;
+			rafCallbacks.length = 0;
+		},
+	};
+})();
 
 const at = "2026-08-05T04:00:00.000Z";
 
@@ -645,5 +762,133 @@ describe("locating a message to open at", () => {
 
 	it("reports a message the open branch does not contain", () => {
 		expect(locateEntryRow(buildHistoryRows(transcript, "compact"), "elsewhere")).toBeNull();
+	});
+});
+
+describe("ChatStream mount pinned tail restoration (#137)", () => {
+	let root: Root | null = null;
+	let container: HTMLElement | null = null;
+
+	function seedHistory(count: number): AgentMessage[] {
+		const list: AgentMessage[] = [];
+		for (let i = 0; i < count; i++) {
+			list.push({
+				role: i % 2 === 0 ? "user" : "assistant",
+				content: [{ type: "text", text: `Message ${i + 1}` }],
+				timestamp: `2026-08-05T04:00:${String(i).padStart(2, "0")}.000Z`,
+				entryId: `entry-${i + 1}`,
+			});
+		}
+		return list;
+	}
+
+	async function mountStream(): Promise<HTMLElement> {
+		container = domFixture.document.createElement("div") as unknown as HTMLElement;
+		domFixture.document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<ChatStream />
+				</I18nProvider>,
+			);
+		});
+		const scroller = container.querySelector<HTMLElement>(".omp-transcript-scroll");
+		if (!scroller) throw new Error("transcript scroll container missing");
+		return scroller;
+	}
+
+	afterEach(async () => {
+		if (root) {
+			await act(async () => {
+				root?.unmount();
+			});
+			root = null;
+		}
+		container?.remove();
+		container = null;
+		useMessagesStore.getState().reset();
+		useSessionStore.getState().reset();
+		useTabsStore.getState().reset();
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+	});
+
+	it("synchronously scrolls to the tail before first paint on mount when pinned with existing messages", async () => {
+		domFixture.configure(2400, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		useSessionStore.setState({ sessionId: "sess-mount-pinned", status: "ready", transcriptView: null });
+		useMessagesStore.setState({ messages: seedHistory(16) });
+
+		// requestAnimationFrame callbacks are intentionally queued and NOT flushed:
+		// scrollTop must already be at the tail from useLayoutEffect before any rAF runs.
+		const scroller = await mountStream();
+		expect(scroller.scrollTop).toBe(2400);
+		expect(domFixture.rafCallbacks.length).toBeGreaterThan(0);
+	});
+
+	it("synchronously restores the tail on remount when saved transcriptView is pinned", async () => {
+		domFixture.configure(3200, 500);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		useSessionStore.setState({
+			sessionId: "sess-remount-pinned",
+			status: "ready",
+			transcriptView: {
+				sessionId: "sess-remount-pinned",
+				pinned: true,
+				preCompactionOpen: false,
+				processExpansion: new Map(),
+				scrollOffset: 2700,
+				anchorOffset: 0,
+				measurements: [],
+			},
+		});
+		useMessagesStore.setState({ messages: seedHistory(20) });
+
+		const scroller = await mountStream();
+		expect(scroller.scrollTop).toBe(3200);
+	});
+
+	it("preserves an unpinned restored view instead of jumping to the tail", async () => {
+		domFixture.configure(3200, 500);
+		const history = seedHistory(20);
+		const rows = buildHistoryRows(history, "full");
+		const keys = buildTranscriptRowKeys(rows);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		useSessionStore.setState({
+			sessionId: "sess-remount-unpinned",
+			status: "ready",
+			transcriptView: {
+				sessionId: "sess-remount-unpinned",
+				pinned: false,
+				preCompactionOpen: false,
+				processExpansion: new Map(),
+				scrollOffset: 300,
+				anchorKey: keys[4],
+				anchorOffset: 20,
+				measurements: [],
+			},
+		});
+		useMessagesStore.setState({ messages: history });
+
+		const scroller = await mountStream();
+		// Must restore the unpinned anchor (row 4 * 72px estimate + 20px = 308), NOT jump to scrollHeight (3200).
+		expect(scroller.scrollTop).toBeLessThan(1000);
+		expect(scroller.scrollTop).toBeGreaterThan(0);
+	});
+
+	it("synchronously scrolls to the tail before paint when messages hydrate after an empty mount", async () => {
+		domFixture.configure(2800, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		useSessionStore.setState({ sessionId: "sess-hydrate", status: "ready", transcriptView: null });
+		useMessagesStore.setState({ messages: [] });
+
+		const scroller = await mountStream();
+		expect(scroller.scrollTop).toBe(0);
+
+		await act(async () => {
+			useMessagesStore.setState({ messages: seedHistory(18) });
+		});
+		// Even with rAF still queued and un-flushed, useLayoutEffect aligns scrollTop to scrollHeight.
+		expect(scroller.scrollTop).toBe(2800);
 	});
 });

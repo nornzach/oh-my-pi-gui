@@ -92,7 +92,7 @@ import {
 	type SessionNode,
 	sessionParents,
 } from "../../lib/session-tree";
-import { pinNavItemId, resolveSidebarNavigation, unpinNavItemId } from "../../lib/sidebar-nav";
+import { type NavDropPlacement, pinNavItemId, resolveSidebarNavigation, unpinNavItemId } from "../../lib/sidebar-nav";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { tabSignalPresentation } from "../../lib/tab-signal";
 import { pickWorkspaceDirectory } from "../../lib/workspace-dirs";
@@ -388,7 +388,9 @@ export function Sidebar() {
 	const [moreMenu, setMoreMenu] = useState<ContextMenuAnchor | null>(null);
 	const [navMenu, setNavMenu] = useState<{ itemId: string; anchor: ContextMenuAnchor } | null>(null);
 	const [draggingNavId, setDraggingNavId] = useState<string | null>(null);
-	const [navDropTarget, setNavDropTarget] = useState<string | "end" | "more" | null>(null);
+	const [navDropTarget, setNavDropTarget] = useState<
+		{ kind: "item"; id: string; side: NavDropPlacement } | { kind: "end" } | { kind: "more" } | null
+	>(null);
 	const moreMenuRef = useRef<HTMLDivElement>(null);
 	const [groupMenu, setGroupMenu] = useState<{ anchor: ContextMenuAnchor; group: WorkspaceGroup } | null>(null);
 	const [sessionMenu, setSessionMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
@@ -1664,12 +1666,38 @@ export function Sidebar() {
 		setDraggingNavId(null);
 		setNavDropTarget(null);
 	};
-	const dropOnPrimaryNav = (event: ReactDragEvent, targetId?: string) => {
+	const navDropSide = (event: ReactDragEvent): NavDropPlacement => {
+		const rect = event.currentTarget.getBoundingClientRect();
+		return event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+	};
+	const isNoOpNavDrop = (
+		draggedId: string,
+		target: { kind: "item"; id: string; side: NavDropPlacement } | { kind: "end" } | { kind: "more" },
+	): boolean => {
+		const dragIndex = primaryNavigation.findIndex(entry => entry.id === draggedId);
+		if (target.kind === "more") return dragIndex < 0;
+		if (target.kind === "end") return dragIndex >= 0 && dragIndex === primaryNavigation.length - 1;
+		if (target.id === draggedId) return true;
+		if (dragIndex < 0) return false;
+		const targetIndex = primaryNavigation.findIndex(entry => entry.id === target.id);
+		if (targetIndex < 0) return false;
+		return (
+			(target.side === "after" && targetIndex === dragIndex - 1) ||
+			(target.side === "before" && targetIndex === dragIndex + 1)
+		);
+	};
+	const dropOnPrimaryNav = (event: ReactDragEvent, targetId?: string, placement?: NavDropPlacement) => {
 		const id = readDraggedNavId(event);
 		if (!id || !validNavIds.has(id)) return;
 		event.preventDefault();
 		event.stopPropagation();
-		void setPinnedNavIds(pinNavItemId(pinnedNavIds, id, validNavIds, targetId));
+		const target =
+			targetId !== undefined
+				? ({ kind: "item", id: targetId, side: placement ?? "before" } as const)
+				: ({ kind: "end" } as const);
+		if (!isNoOpNavDrop(id, target)) {
+			void setPinnedNavIds(pinNavItemId(pinnedNavIds, id, validNavIds, targetId, placement));
+		}
 		setMoreMenu(null);
 		finishNavDrag();
 	};
@@ -1678,15 +1706,20 @@ export function Sidebar() {
 		if (!id || !validNavIds.has(id)) return;
 		event.preventDefault();
 		event.stopPropagation();
-		void setPinnedNavIds(unpinNavItemId(pinnedNavIds, id, validNavIds));
+		if (!isNoOpNavDrop(id, { kind: "more" })) {
+			void setPinnedNavIds(unpinNavItemId(pinnedNavIds, id, validNavIds));
+		}
 		finishNavDrag();
 	};
 	const navigationRow =
-		"omp-pressable group/nav flex h-8 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-omp-md text-[var(--omp-text-secondary)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]";
+		"omp-pressable group/nav relative flex h-8 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-omp-md text-[var(--omp-text-secondary)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]";
 	const renderNavigationItem = (item: NavigationItem) => {
 		const Icon = item.icon;
 		const selected = item.page !== undefined && item.page === workspacePage;
-		const isDropBefore = draggingNavId !== null && draggingNavId !== item.id && navDropTarget === item.id;
+		const dropSide =
+			draggingNavId !== null && navDropTarget?.kind === "item" && navDropTarget.id === item.id
+				? navDropTarget.side
+				: undefined;
 		return (
 			<button
 				aria-current={selected ? "page" : undefined}
@@ -1699,9 +1732,15 @@ export function Sidebar() {
 					event.preventDefault();
 					event.stopPropagation();
 					event.dataTransfer.dropEffect = "move";
-					setNavDropTarget(item.id);
+					const side = navDropSide(event);
+					const next = { kind: "item", id: item.id, side } as const;
+					setNavDropTarget(isNoOpNavDrop(draggingNavId, next) ? null : next);
 				}}
-				onDrop={event => dropOnPrimaryNav(event, item.id)}
+				onDragLeave={event => {
+					if (event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) return;
+					setNavDropTarget(current => (current?.kind === "item" && current.id === item.id ? null : current));
+				}}
+				onDrop={event => dropOnPrimaryNav(event, item.id, navDropSide(event))}
 				onDragEnd={finishNavDrag}
 				onContextMenu={event => {
 					event.preventDefault();
@@ -1710,13 +1749,13 @@ export function Sidebar() {
 				}}
 				onClick={item.onClick}
 				data-nav-item={item.id}
+				data-nav-drop={dropSide}
 				data-command-center-entry={item.id === "commands" ? true : undefined}
 				title={item.title}
 				className={cx(
 					navigationRow,
 					selected && "bg-(--omp-sidebar-item-hover) font-medium",
 					draggingNavId === item.id && "opacity-50",
-					isDropBefore && "ring-2 ring-inset ring-(--omp-accent)",
 				)}
 			>
 				<Icon aria-hidden="true" className="shrink-0 text-[var(--omp-muted)]" size={16} strokeWidth={1.75} />
@@ -1778,7 +1817,7 @@ export function Sidebar() {
 						className={cx(
 							"space-y-px rounded-lg transition-colors",
 							draggingNavId !== null &&
-								navDropTarget === "end" &&
+								navDropTarget?.kind === "end" &&
 								"bg-(--omp-accent-dim)/30 ring-1 ring-(--omp-accent)",
 						)}
 						data-sidebar-primary-nav=""
@@ -1786,7 +1825,13 @@ export function Sidebar() {
 							if (!draggingNavId) return;
 							event.preventDefault();
 							event.dataTransfer.dropEffect = "move";
-							setNavDropTarget("end");
+							setNavDropTarget(isNoOpNavDrop(draggingNavId, { kind: "end" }) ? null : { kind: "end" });
+						}}
+						onDragLeave={event => {
+							if (event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) return;
+							setNavDropTarget(current =>
+								current?.kind === "item" || current?.kind === "end" ? null : current,
+							);
 						}}
 						onDrop={event => dropOnPrimaryNav(event)}
 					>
@@ -1815,14 +1860,20 @@ export function Sidebar() {
 								if (!draggingNavId) return;
 								event.preventDefault();
 								event.dataTransfer.dropEffect = "move";
-								setNavDropTarget("more");
+								setNavDropTarget(isNoOpNavDrop(draggingNavId, { kind: "more" }) ? null : { kind: "more" });
+							}}
+							onDragLeave={event => {
+								if (event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) return;
+								setNavDropTarget(current => (current?.kind === "more" ? null : current));
 							}}
 							onDrop={dropOnMoreNav}
 							className={cx(
 								navigationRow,
 								"mt-px",
 								moreMenu && "bg-[var(--omp-sidebar-item-hover)] text-[var(--omp-text)]",
-								draggingNavId !== null && navDropTarget === "more" && "ring-2 ring-inset ring-(--omp-accent)",
+								draggingNavId !== null &&
+									navDropTarget?.kind === "more" &&
+									"ring-2 ring-inset ring-(--omp-accent)",
 							)}
 						>
 							<MoreHorizontal

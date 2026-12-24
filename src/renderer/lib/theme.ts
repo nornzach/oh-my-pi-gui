@@ -111,6 +111,48 @@ export function clearInlineThemeTokens(): void {
 
 let lastAppliedMode: ThemeMode | null = null;
 let customTokensActive = false;
+let themeSwitchDepth = 0;
+let themeSwitchGeneration = 0;
+let themeSwitchRafId: number | null = null;
+
+/**
+ * Freezes CSS transitions across the document (`data-theme-switching="true"`)
+ * while theme attributes and tokens are mutated, forces a single style flush
+ * so the new palette commits without interpolating from the old one, and clears
+ * the freeze on the next animation frame. Re-entrant so `applyThemeByName`
+ * wraps both `applyTheme` and inline token writes in one flush.
+ */
+export function withThemeTransitionFreeze(apply: () => void): void {
+	const root = document.documentElement;
+	themeSwitchGeneration++;
+	if (themeSwitchRafId !== null && typeof cancelAnimationFrame === "function") {
+		cancelAnimationFrame(themeSwitchRafId);
+	}
+	themeSwitchRafId = null;
+	if (themeSwitchDepth === 0) {
+		root.dataset.themeSwitching = "true";
+	}
+	themeSwitchDepth++;
+	try {
+		apply();
+	} finally {
+		themeSwitchDepth--;
+		if (themeSwitchDepth === 0) {
+			// Single synchronous style flush while transitions are suppressed.
+			void root.offsetHeight;
+			if (typeof requestAnimationFrame === "function") {
+				const generation = themeSwitchGeneration;
+				themeSwitchRafId = requestAnimationFrame(() => {
+					if (generation !== themeSwitchGeneration) return;
+					themeSwitchRafId = null;
+					delete root.dataset.themeSwitching;
+				});
+			} else {
+				delete root.dataset.themeSwitching;
+			}
+		}
+	}
+}
 
 /**
  * Marks a full custom token set (lib/themes.ts) as applied on top of the given
@@ -124,31 +166,40 @@ export function markCustomThemeTokens(scheme: ResolvedTheme): void {
 	customTokensActive = true;
 }
 
+export interface ApplyThemeOptions {
+	/** Skip clearing existing `--omp-*` inline tokens when the caller immediately overwrites all of them. */
+	preserveInlineTokens?: boolean;
+}
+
 /**
  * Applies the theme by setting `data-theme` on <html>. Also mirrors the
- * resolved scheme into the `color-scheme` meta so native controls and
- * scrollbars match. Clears custom inline token overrides unless this is a
- * same-mode re-fire while a custom theme is active (see markCustomThemeTokens).
+ * resolved scheme into inline `color-scheme` (matching pre-paint.js) and the
+ * `color-scheme` meta so native controls and scrollbars match. Clears custom
+ * inline token overrides unless this is a same-mode re-fire while a custom
+ * theme is active (see markCustomThemeTokens) or `preserveInlineTokens` is set.
  */
-export function applyTheme(mode: ThemeMode): void {
-	const isSameModeRefire = customTokensActive && mode === lastAppliedMode;
-	lastAppliedMode = mode;
-	if (!isSameModeRefire) {
-		customTokensActive = false;
-		clearInlineThemeTokens();
-	}
-	const resolved = resolveTheme(mode);
-	const style = document.documentElement.style;
-	style.removeProperty("background-color");
-	style.removeProperty("color-scheme");
-	document.documentElement.setAttribute("data-theme", resolved);
-	let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
-	if (!meta) {
-		meta = document.createElement("meta");
-		meta.name = "color-scheme";
-		document.head.append(meta);
-	}
-	meta.content = resolved;
+export function applyTheme(mode: ThemeMode, options?: ApplyThemeOptions): void {
+	withThemeTransitionFreeze(() => {
+		const isSameModeRefire = customTokensActive && mode === lastAppliedMode;
+		lastAppliedMode = mode;
+		if (!isSameModeRefire) {
+			customTokensActive = false;
+			if (!options?.preserveInlineTokens) clearInlineThemeTokens();
+		}
+		const resolved = resolveTheme(mode);
+		const root = document.documentElement;
+		const style = root.style;
+		style.removeProperty("background-color");
+		style.colorScheme = resolved;
+		root.setAttribute("data-theme", resolved);
+		let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+		if (!meta) {
+			meta = document.createElement("meta");
+			meta.name = "color-scheme";
+			document.head.append(meta);
+		}
+		meta.content = resolved;
+	});
 }
 
 /**

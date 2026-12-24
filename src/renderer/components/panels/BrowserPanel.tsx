@@ -26,6 +26,8 @@ const OVERLAY_SELECTOR = [
 	'[role="menu"]',
 	'[role="listbox"]',
 	'[role="tooltip"]',
+	"[data-workspace-page]",
+	"[data-bots-overlay]",
 ].join(",");
 
 function intersects(a: DOMRect, b: DOMRect): boolean {
@@ -55,12 +57,14 @@ function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boo
 				return;
 			}
 			const rect = element.getBoundingClientRect();
-			let covered = false;
-			for (const overlay of document.querySelectorAll<HTMLElement>(OVERLAY_SELECTOR)) {
-				if (element.contains(overlay) || overlay.contains(element)) continue;
-				if (intersects(overlay.getBoundingClientRect(), rect)) {
-					covered = true;
-					break;
+			let covered = Boolean(element.closest("[inert]"));
+			if (!covered) {
+				for (const overlay of document.querySelectorAll<HTMLElement>(OVERLAY_SELECTOR)) {
+					if (element.contains(overlay) || overlay.contains(element)) continue;
+					if (intersects(overlay.getBoundingClientRect(), rect)) {
+						covered = true;
+						break;
+					}
 				}
 			}
 			setOccluded(covered);
@@ -82,7 +86,7 @@ function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boo
 			childList: true,
 			subtree: true,
 			attributes: true,
-			attributeFilter: ["class", "style", "open", "aria-hidden"],
+			attributeFilter: ["class", "style", "open", "aria-hidden", "inert"],
 		});
 		window.addEventListener("resize", schedule);
 		schedule();

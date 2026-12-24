@@ -4,8 +4,17 @@
  * key silently falls back to whatever the previous theme left on <html>.
  */
 
-import { describe, expect, it } from "vitest";
-import { resolveTokenColor, THEME_TOKEN_KEYS, THEMES, type ThemeTokenKey, TRANSCRIPT_OVERLAY_VARS } from "./themes";
+import { parseHTML } from "linkedom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyTheme, withThemeTransitionFreeze } from "./theme";
+import {
+	applyThemeByName,
+	resolveTokenColor,
+	THEME_TOKEN_KEYS,
+	THEMES,
+	type ThemeTokenKey,
+	TRANSCRIPT_OVERLAY_VARS,
+} from "./themes";
 
 describe("theme registry", () => {
 	it("defines every canonical token on every theme", () => {
@@ -89,6 +98,94 @@ describe("theme registry", () => {
 				expect(hue < 260 || hue > 320, `${name} ${key} hue ${hue}`).toBe(true);
 			}
 		}
+	});
+});
+
+describe("theme application lifecycle", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	function createDom() {
+		const { document } = parseHTML("<html><head></head><body></body></html>");
+		vi.stubGlobal("document", document);
+		return document;
+	}
+
+	it("sets inline colorScheme and meta color-scheme on theme apply (#134)", () => {
+		const document = createDom();
+		applyTheme("dark");
+		expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+		expect(document.documentElement.style.colorScheme).toBe("dark");
+		expect(document.documentElement.style.getPropertyValue("color-scheme")).toBe("dark");
+		expect(document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content).toBe("dark");
+
+		applyTheme("light");
+		expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+		expect(document.documentElement.style.colorScheme).toBe("light");
+		expect(document.documentElement.style.getPropertyValue("color-scheme")).toBe("light");
+		expect(document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content).toBe("light");
+
+		vi.stubGlobal("window", { matchMedia: () => ({ matches: true }) });
+		applyThemeByName("system", { persist: false });
+		expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+		expect(document.documentElement.style.colorScheme).toBe("dark");
+	});
+
+	it("freezes transitions with data-theme-switching and clears on the next animation frame (#138)", () => {
+		const document = createDom();
+		const queued = new Map<number, FrameRequestCallback>();
+		let nextId = 1;
+		const raf = vi.fn((cb: FrameRequestCallback) => {
+			const id = nextId++;
+			queued.set(id, cb);
+			return id;
+		});
+		const caf = vi.fn((id: number) => {
+			queued.delete(id);
+		});
+		vi.stubGlobal("requestAnimationFrame", raf);
+		vi.stubGlobal("cancelAnimationFrame", caf);
+
+		applyThemeByName("dark", { persist: false });
+		expect(document.documentElement.dataset.themeSwitching).toBe("true");
+		expect(raf).toHaveBeenCalledTimes(1);
+
+		// Rapid second switch cancels the pending clear rAF and keeps transitions frozen.
+		applyThemeByName("light", { persist: false });
+		expect(caf).toHaveBeenCalledWith(1);
+		expect(document.documentElement.dataset.themeSwitching).toBe("true");
+		expect(raf).toHaveBeenCalledTimes(2);
+		expect(queued.size).toBe(1);
+
+		// Firing the latest animation frame releases the transition freeze.
+		for (const cb of queued.values()) cb(16);
+		expect(document.documentElement.dataset.themeSwitching).toBeUndefined();
+	});
+
+	it("clears data-theme-switching synchronously when requestAnimationFrame is unavailable", () => {
+		const document = createDom();
+		let sawFreezeInside = false;
+		withThemeTransitionFreeze(() => {
+			sawFreezeInside = document.documentElement.dataset.themeSwitching === "true";
+		});
+		expect(sawFreezeInside).toBe(true);
+		expect(document.documentElement.dataset.themeSwitching).toBeUndefined();
+	});
+
+	it("avoids clearing inline tokens before overwriting them on named theme switches", () => {
+		const document = createDom();
+		applyThemeByName("dark", { persist: false });
+		const removeSpy = vi.spyOn(document.documentElement.style, "removeProperty");
+
+		applyThemeByName("light", { persist: false });
+		const removedTokens = removeSpy.mock.calls.filter(([prop]) => prop.startsWith("--omp-"));
+		expect(removedTokens).toEqual([]);
+		expect(document.documentElement.style.getPropertyValue("--omp-bg-primary")).toBe(
+			THEMES.light.tokens["--omp-bg-primary"],
+		);
+		expect(document.documentElement.style.colorScheme).toBe("light");
 	});
 });
 

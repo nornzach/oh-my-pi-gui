@@ -1,8 +1,9 @@
 /**
  * The window has no native title bar on any platform: the header runs to the top
  * edge and the window's own controls sit over it. This tells the styles which
- * controls to leave room for (`--omp-caption-*` in global.css), and keeps the ones
- * Electron draws on Windows and Linux in the header's colors, through every theme.
+ * controls to leave room for (`--omp-caption-*` in global.css), and keeps the
+ * Electron window backing color (all platforms) plus the overlay controls on
+ * Windows and Linux in the header's colors, through every theme.
  */
 export function startWindowChrome(): void {
 	const root = document.documentElement;
@@ -17,11 +18,10 @@ export function startWindowChrome(): void {
 		.isFullScreen()
 		.then(setFullScreen)
 		.catch(() => {});
-	if (platform === "darwin") return;
 
 	const pixel = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
 	if (!pixel) return;
-	// Tokens can be any CSS color; the window controls only take plain ones.
+	// Tokens can be any CSS color; BrowserWindow backing + overlay controls take plain hex.
 	const toHex = (color: string): string => {
 		pixel.clearRect(0, 0, 1, 1);
 		pixel.fillStyle = color;

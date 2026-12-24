@@ -30,6 +30,7 @@ import {
 	resolveTheme,
 	THEME_BACKGROUND_STORAGE_KEY,
 	THEME_SCHEME_STORAGE_KEY,
+	withThemeTransitionFreeze,
 } from "./theme";
 
 /** Canonical token keys, in stylesheet order. Every theme defines all of them. */
@@ -1828,18 +1829,23 @@ function showSelection(selection: ThemeSelection): ThemeDefinition | null | unde
 	// built-in theme flashing first; setCustomThemes then shows the theme.
 	if (isCustomThemeSelection(selection) && !customThemesLoaded) return undefined;
 	let theme: ThemeDefinition | null = null;
-	if (selection !== "system") {
-		theme = resolveThemeSelection(selection);
-		applyTheme(theme.scheme);
-		const style = document.documentElement.style;
-		for (const key of THEME_TOKEN_KEYS) style.setProperty(key, theme.tokens[key]);
-		baseThemeTokens = theme.tokens;
-		markCustomThemeTokens(theme.scheme);
-	} else {
-		baseThemeTokens = null;
-		applyTheme("system");
-	}
-	writeOverlay();
+	withThemeTransitionFreeze(() => {
+		if (selection !== "system") {
+			theme = resolveThemeSelection(selection);
+			applyTheme(theme.scheme, { preserveInlineTokens: true });
+			const style = document.documentElement.style;
+			for (const key of THEME_TOKEN_KEYS) {
+				const value = theme.tokens[key];
+				if (style.getPropertyValue(key) !== value) style.setProperty(key, value);
+			}
+			baseThemeTokens = theme.tokens;
+			markCustomThemeTokens(theme.scheme);
+		} else {
+			baseThemeTokens = null;
+			applyTheme("system");
+		}
+		writeOverlay();
+	});
 	return theme;
 }
 

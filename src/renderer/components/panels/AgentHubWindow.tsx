@@ -979,17 +979,20 @@ function HubTab() {
 export function AgentHubWindow({ open, onClose, initialTab = "definitions" }: AgentHubWindowProps) {
 	const t = useT();
 	const [tab, setTab] = useState<AgentHubTabId>(initialTab);
+	const [prevOpen, setPrevOpen] = useState(open);
+	const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+	// Reopening starts on the requested tab before paint.
+	if (open !== prevOpen || initialTab !== prevInitialTab) {
+		setPrevOpen(open);
+		setPrevInitialTab(initialTab);
+		if (open) setTab(initialTab);
+	}
 	const settings = useAgentSettings(open, tab === "definitions");
 	const runningCount = useSubagentsStore(s => {
 		let count = 0;
 		for (const agent of s.subagents.values()) if (subagentActivity(agent) === "working") count += 1;
 		return count;
 	});
-
-	// Reopening starts on the requested tab.
-	useEffect(() => {
-		if (open) setTab(initialTab);
-	}, [open, initialTab]);
 
 	const tabs: TabItem[] = useMemo(
 		() => [

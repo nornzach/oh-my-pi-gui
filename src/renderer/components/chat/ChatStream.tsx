@@ -463,6 +463,16 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		virtualizer.scrollToOffset(offset + restoreView.anchorOffset);
 		restoredAnchor.current = true;
 	}, [restoreView, rowKeys, virtualizer]);
+	const restoredPinnedTail = useRef(!pinned);
+	useLayoutEffect(() => {
+		if (restoredPinnedTail.current) return;
+		if (!pinned || userScrollIntentRef.current || rows.length === 0) return;
+		const el = parentRef.current;
+		if (!el) return;
+		restoredPinnedTail.current = true;
+		scrollToTail();
+		el.scrollTop = el.scrollHeight;
+	}, [pinned, rows.length, scrollToTail]);
 
 	// Whether the tail belongs to the follower. An upward gesture is the only thing
 	// that revokes it: `pinned` carries the reader's intent, and the measured edge is

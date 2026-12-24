@@ -753,6 +753,14 @@ function PreciseTab({ rpc }: { rpc: ModeRpc<{ enabled: boolean }> }) {
 export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelProps) {
 	const t = useT();
 	const [tab, setTab] = useState<ModesTabId>(initialTab);
+	const [prevOpen, setPrevOpen] = useState(open);
+	const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+	// Reopening starts on the requested tab before paint.
+	if (open !== prevOpen || initialTab !== prevInitialTab) {
+		setPrevOpen(open);
+		setPrevInitialTab(initialTab);
+		if (open) setTab(initialTab);
+	}
 	const tabId = useRuntimeTabId();
 
 	const confirmVibe = useCallback(
@@ -773,11 +781,6 @@ export function ModesPanel({ open, onClose, initialTab = "vibe" }: ModesPanelPro
 	const precise = useModeRpc(open, tab === "precise", fetchPreciseMode, pickPreciseMode, confirmPrecise);
 	const goal = useModeRpc(open, tab === "goal", fetchGoal, pickGoal);
 	const loop = useModeRpc(open, tab === "loop", fetchLoopMode, pickLoopMode);
-
-	// Reopening starts on the requested tab.
-	useEffect(() => {
-		if (open) setTab(initialTab);
-	}, [open, initialTab]);
 
 	// Live updates while open: goal changes re-fetch silently (the event payload
 	// shape is loose), loop frames apply in place while preserving the captured

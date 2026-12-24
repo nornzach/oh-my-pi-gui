@@ -40,15 +40,18 @@ export function resolveSidebarNavigation<T extends { id: string }>(
 	return { primary, secondary };
 }
 
+export type NavDropPlacement = "before" | "after";
+
 /**
  * Pin `id` into the primary navigation list, or move an already-pinned item
- * before `targetId` (appending at the end when `targetId` is omitted or absent).
+ * before/after `targetId` (appending at the end when `targetId` is omitted or absent).
  */
 export function pinNavItemId(
 	current: readonly string[] | null,
 	id: string,
 	validIds: ReadonlySet<string>,
 	targetId?: string,
+	placement: NavDropPlacement = "before",
 ): string[] {
 	const base = normalizedBase(current, validIds);
 	if (!validIds.has(id)) return base;
@@ -57,7 +60,7 @@ export function pinNavItemId(
 	if (targetId !== undefined) {
 		const targetIndex = without.indexOf(targetId);
 		if (targetIndex >= 0) {
-			without.splice(targetIndex, 0, id);
+			without.splice(placement === "after" ? targetIndex + 1 : targetIndex, 0, id);
 			return without;
 		}
 	}

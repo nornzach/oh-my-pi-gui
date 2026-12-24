@@ -244,7 +244,12 @@ export function WorkspaceDialog({
 					<div className="flex items-center justify-between gap-2 border-t border-(--omp-border) pt-2">
 						<label>
 							{t("cmd.modelpreset")}{" "}
-							<select disabled={loading} value={preset} onChange={event => setPreset(event.target.value)}>
+							<select
+								className="rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 py-1 text-omp-sm text-(--omp-text)"
+								disabled={loading}
+								value={preset}
+								onChange={event => setPreset(event.target.value)}
+							>
 								<option value="">{t("common.defaultParenthesized")}</option>
 								{names.map(name => (
 									<option key={name}>{name}</option>

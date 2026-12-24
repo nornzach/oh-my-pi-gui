@@ -122,7 +122,7 @@ export function ArrayChipEditor({ values, onCommit, disabled, placeholder, order
 			{!disabled && availableOptions ? (
 				<select
 					aria-label={placeholder ?? t("settings.editors.chipPlaceholder")}
-					className="min-w-[130px] flex-1 bg-transparent text-omp-sm text-(--omp-text) outline-none"
+					className="min-w-[130px] flex-1 bg-(--omp-input-bg) text-omp-sm text-(--omp-text) outline-none"
 					disabled={availableOptions.length === 0}
 					onChange={event => add(event.target.value)}
 					ref={element => {

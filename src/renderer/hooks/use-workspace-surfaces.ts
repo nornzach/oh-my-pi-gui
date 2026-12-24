@@ -67,7 +67,10 @@ export function useWorkspaceSurfaces(): void {
 	// Terminals draw with resolved colors, so a theme switch re-themes them.
 	useEffect(() => {
 		const observer = new MutationObserver(() => applyTerminalTheme());
-		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class"] });
+		observer.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ["data-theme", "style", "class"],
+		});
 		return () => observer.disconnect();
 	}, []);
 }

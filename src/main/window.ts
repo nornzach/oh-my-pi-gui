@@ -276,27 +276,43 @@ export class WindowManager {
 	 * No native title bar on any platform: the header runs to the window's top
 	 * edge with the window controls over it. macOS draws its own; on Windows and
 	 * Linux Electron draws them, starting in the colors the header last had.
+	 * Every platform also sets `backgroundColor` so the backing surface matches
+	 * the last theme immediately.
 	 */
 	#captionOptions(): Pick<
 		BrowserWindowConstructorOptions,
-		"titleBarStyle" | "titleBarOverlay" | "trafficLightPosition"
+		"backgroundColor" | "titleBarStyle" | "titleBarOverlay" | "trafficLightPosition"
 	> {
-		if (process.platform === "darwin") {
-			return { titleBarStyle: "hidden", trafficLightPosition: { x: 16, y: 17 } };
-		}
 		const fallback = nativeTheme.shouldUseDarkColors
 			? { color: "#1f1f1f", symbolColor: "#ececec" }
 			: { color: "#ffffff", symbolColor: "#0d0d0d" };
 		const colors = this.#store.get("captionColors") ?? fallback;
-		return { titleBarStyle: "hidden", titleBarOverlay: { ...colors, height: CAPTION_HEIGHT } };
+		if (process.platform === "darwin") {
+			return {
+				backgroundColor: colors.color,
+				titleBarStyle: "hidden",
+				trafficLightPosition: { x: 16, y: 17 },
+			};
+		}
+		return {
+			backgroundColor: colors.color,
+			titleBarStyle: "hidden",
+			titleBarOverlay: { ...colors, height: CAPTION_HEIGHT },
+		};
 	}
 
-	/** Paint the window controls to match the header. */
+	/** Paint the window backing (all platforms) and overlay controls (Windows/Linux) to match the header. */
 	setCaptionColors(win: BrowserWindow, colors: CaptionColors): void {
+		if (win.isDestroyed()) return;
+		try {
+			win.setBackgroundColor(colors.color);
+		} catch (error) {
+			writeRuntimeLog({ source: "main-process", message: `Window background not painted: ${String(error)}` });
+		}
+		this.#store.set("captionColors", colors);
 		if (process.platform === "darwin") return;
 		try {
 			win.setTitleBarOverlay({ ...colors, height: CAPTION_HEIGHT });
-			this.#store.set("captionColors", colors);
 		} catch (error) {
 			// A window without overlay controls has nothing to paint; never worth failing a theme change.
 			writeRuntimeLog({ source: "main-process", message: `Window controls not painted: ${String(error)}` });

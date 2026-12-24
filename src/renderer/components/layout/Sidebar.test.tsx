@@ -1731,3 +1731,197 @@ describe("Sidebar per-section session folding", () => {
 		expect(unreadDot()).toBeNull();
 	});
 });
+
+describe("Sidebar navigation drag-and-drop sorting (#135)", () => {
+	interface MockDataTransfer {
+		effectAllowed: string;
+		dropEffect: string;
+		setData: (type: string, value: string) => void;
+		getData: (type: string) => string;
+	}
+
+	function createDataTransfer(): MockDataTransfer {
+		const store = new Map<string, string>();
+		return {
+			effectAllowed: "none",
+			dropEffect: "none",
+			setData: (type: string, value: string) => {
+				store.set(type, value);
+			},
+			getData: (type: string) => store.get(type) ?? "",
+		};
+	}
+
+	async function fireDrag(
+		element: Element | TestElement | null,
+		prop: "onDragStart" | "onDragOver" | "onDragLeave" | "onDrop" | "onDragEnd",
+		options: {
+			dataTransfer: MockDataTransfer;
+			clientY?: number;
+			rect?: { top: number; height: number };
+			relatedTarget?: Element | TestElement | null;
+		},
+	): Promise<void> {
+		if (!element) throw new Error(`fireDrag: element is null for ${prop}`);
+		if (options.rect) {
+			(element as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+				({
+					top: options.rect!.top,
+					height: options.rect!.height,
+					bottom: options.rect!.top + options.rect!.height,
+					left: 0,
+					right: 200,
+					width: 200,
+					x: 0,
+					y: options.rect!.top,
+					toJSON: () => ({}),
+				}) as DOMRect;
+		}
+		const record = element as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (record[propsKey] as Record<string, (event: unknown) => void> | undefined) : undefined;
+		const handler = props?.[prop];
+		if (!handler) throw new Error(`fireDrag: ${prop} not found on element`);
+		await act(async () =>
+			handler({
+				stopPropagation: () => {},
+				preventDefault: () => {},
+				clientX: 40,
+				clientY: options.clientY ?? 0,
+				dataTransfer: options.dataTransfer,
+				currentTarget: element,
+				relatedTarget: options.relatedTarget ?? null,
+			}),
+		);
+		await flush();
+	}
+
+	function primaryNavOrder(): string[] {
+		return [...container.querySelectorAll("[data-sidebar-primary-nav] [data-nav-item]")].map(
+			el => el.getAttribute("data-nav-item") ?? "",
+		);
+	}
+
+	it("shows top/bottom insertion line based on cursor half, suppresses no-op seams, and reorders on drop", async () => {
+		installMockOmp(LIST);
+		seedStores();
+		useSidebarPrefs.setState({ pinnedNavIds: ["commands", "search", "agents"], hydrated: true });
+		await mount(<Sidebar />);
+
+		const navItem = (id: string) => container.querySelector(`[data-nav-item="${id}"]`);
+		const dt = createDataTransfer();
+
+		await fireDrag(navItem("commands"), "onDragStart", { dataTransfer: dt });
+
+		// Dragging item 0 onto itself is a no-op -> no indicator.
+		await fireDrag(navItem("commands"), "onDragOver", {
+			dataTransfer: dt,
+			rect: { top: 0, height: 32 },
+			clientY: 28,
+		});
+		expect(navItem("commands")?.getAttribute("data-nav-drop")).toBeNull();
+
+		// Dragging item 0 onto the upper half of item 1 ("before" i+1) is a no-op -> suppressed.
+		await fireDrag(navItem("search"), "onDragOver", {
+			dataTransfer: dt,
+			rect: { top: 32, height: 32 },
+			clientY: 36,
+		});
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBeNull();
+
+		// Dragging item 0 onto the lower half of item 1 ("after") shows bottom indicator and no inset ring.
+		await fireDrag(navItem("search"), "onDragOver", {
+			dataTransfer: dt,
+			rect: { top: 32, height: 32 },
+			clientY: 58,
+		});
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBe("after");
+		expect((navItem("search") as unknown as Element).className).not.toContain("ring-2");
+
+		// Leaving to a child inside the same item keeps the indicator; leaving outside clears it.
+		const innerSpan = navItem("search")?.querySelector("span") ?? null;
+		await fireDrag(navItem("search"), "onDragLeave", { dataTransfer: dt, relatedTarget: innerSpan });
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBe("after");
+		await fireDrag(navItem("search"), "onDragLeave", { dataTransfer: dt, relatedTarget: null });
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBeNull();
+
+		// Drop on lower half of "search" moves "commands" after "search" -> [search, commands, agents].
+		await fireDrag(navItem("search"), "onDragOver", {
+			dataTransfer: dt,
+			rect: { top: 32, height: 32 },
+			clientY: 58,
+		});
+		await fireDrag(navItem("search"), "onDrop", {
+			dataTransfer: dt,
+			rect: { top: 32, height: 32 },
+			clientY: 58,
+		});
+		expect(primaryNavOrder()).toEqual(["search", "commands", "agents"]);
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBeNull();
+
+		// Now drag item 1 ("commands") onto lower half of item 0 ("search", i.e. "after" i-1) -> no-op suppressed.
+		const dt2 = createDataTransfer();
+		await fireDrag(navItem("commands"), "onDragStart", { dataTransfer: dt2 });
+		await fireDrag(navItem("search"), "onDragOver", {
+			dataTransfer: dt2,
+			rect: { top: 0, height: 32 },
+			clientY: 26,
+		});
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBeNull();
+
+		// Moving to the upper half of item 0 shows "before" and drops before "search".
+		await fireDrag(navItem("search"), "onDragOver", {
+			dataTransfer: dt2,
+			rect: { top: 0, height: 32 },
+			clientY: 4,
+		});
+		expect(navItem("search")?.getAttribute("data-nav-drop")).toBe("before");
+		await fireDrag(navItem("search"), "onDrop", {
+			dataTransfer: dt2,
+			rect: { top: 0, height: 32 },
+			clientY: 4,
+		});
+		expect(primaryNavOrder()).toEqual(["commands", "search", "agents"]);
+	});
+
+	it("keeps inset ring on More button when unpinning and supports dragging items from More after a primary item", async () => {
+		installMockOmp(LIST);
+		seedStores();
+		useSidebarPrefs.setState({ pinnedNavIds: ["commands", "search", "agents"], hydrated: true });
+		await mount(<Sidebar />);
+
+		const navItem = (id: string) => container.querySelector(`[data-nav-item="${id}"]`);
+		const moreButton = () => container.querySelector('[aria-label="Show more navigation"]');
+		const dt = createDataTransfer();
+
+		// Drag primary item over More -> inset ring shown, cleared on leave, unpins on drop.
+		await fireDrag(navItem("search"), "onDragStart", { dataTransfer: dt });
+		await fireDrag(moreButton(), "onDragOver", { dataTransfer: dt });
+		expect((moreButton() as unknown as Element).className).toContain("ring-2 ring-inset");
+		await fireDrag(moreButton(), "onDragLeave", { dataTransfer: dt, relatedTarget: null });
+		expect((moreButton() as unknown as Element).className).not.toContain("ring-2");
+
+		await fireDrag(moreButton(), "onDragOver", { dataTransfer: dt });
+		await fireDrag(moreButton(), "onDrop", { dataTransfer: dt });
+		expect(primaryNavOrder()).toEqual(["commands", "agents"]);
+
+		// Open More menu and drag "search" onto the lower half of "commands" -> inserts after "commands".
+		await fire(moreButton(), "onClick");
+		const moreSearch = document.body.querySelector('[data-more-nav-item="search"]');
+		expect(moreSearch).not.toBeNull();
+		const dt2 = createDataTransfer();
+		await fireDrag(moreSearch, "onDragStart", { dataTransfer: dt2 });
+		await fireDrag(navItem("commands"), "onDragOver", {
+			dataTransfer: dt2,
+			rect: { top: 0, height: 32 },
+			clientY: 28,
+		});
+		expect(navItem("commands")?.getAttribute("data-nav-drop")).toBe("after");
+		await fireDrag(navItem("commands"), "onDrop", {
+			dataTransfer: dt2,
+			rect: { top: 0, height: 32 },
+			clientY: 28,
+		});
+		expect(primaryNavOrder()).toEqual(["commands", "search", "agents"]);
+	});
+});

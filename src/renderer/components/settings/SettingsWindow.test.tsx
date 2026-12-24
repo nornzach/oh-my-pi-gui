@@ -5,10 +5,14 @@
  * createPortal children as empty in this repo's test environment.)
  */
 
+import { parseHTML } from "linkedom";
+import { act, useLayoutEffect } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SettingEntry } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
+import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
 import { Toggle } from "./editors/Toggle";
 import { CapabilitiesHome } from "./pages/CapabilitiesHome";
@@ -19,6 +23,25 @@ import { buildSettingsNavGroups, isAgentSchemaTab } from "./settings-window-mode
 
 function entry(partial: Partial<SettingEntry> & { path: string }): SettingEntry {
 	return { type: "boolean", value: false, default: false, ...partial };
+}
+
+function SettingsCommitObserver({
+	doc,
+	onCommit,
+}: {
+	doc: Document;
+	onCommit: (snapshot: { label: string | null; hasShellNav: boolean }) => void;
+}) {
+	const open = useUiStore(state => state.settingsOpen);
+	useLayoutEffect(() => {
+		if (!open) return;
+		const active = doc.body.querySelector('.settings-nav-item[aria-current="page"]');
+		const hasShellNav = [...doc.body.querySelectorAll(".settings-nav-item")].some(
+			el => (el.textContent ?? "").trim() === "Shell",
+		);
+		onCommit({ label: active?.textContent?.trim() ?? null, hasShellNav });
+	});
+	return <SettingsWindow />;
 }
 
 afterEach(() => {
@@ -437,5 +460,145 @@ describe("SettingsWindow", () => {
 				</I18nProvider>,
 			),
 		).toBe("");
+	});
+
+	it("commits General on the very first paint when reopening after closing on a non-General tab (#136)", async () => {
+		const dom = parseHTML("<html><body></body></html>");
+		const globals = globalThis as Record<string, unknown>;
+		const savedKeys = ["document", "window", "Event", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT"] as const;
+		const saved = new Map<string, PropertyDescriptor | undefined>(
+			savedKeys.map(key => [key, Object.getOwnPropertyDescriptor(globals, key)]),
+		);
+		globals.document = dom.document;
+		globals.window = dom.window;
+		globals.Event = dom.Event;
+		globals.HTMLElement = dom.HTMLElement;
+		globals.Node = dom.Node;
+		globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+		const schemaData = {
+			tabs: [{ id: "shell", label: "Shell" }],
+			entries: [entry({ path: "shell.timeout", tab: "shell", label: "Shell Timeout" })],
+		};
+		const mockOmp = {
+			platform: "darwin",
+			rpc: new Proxy(
+				{
+					getSettingsSchema: vi.fn(async () => ({ success: true, data: schemaData })),
+					getSettings: vi.fn(async () => ({ success: true, data: { values: {} } })),
+					reviewForeignConfig: vi.fn(async () => ({ success: true, data: { sources: [], kept: 0, skipped: [] } })),
+				} as Record<string, unknown>,
+				{
+					get: (target, prop) => {
+						if (!(prop in target)) {
+							target[prop as string] = vi.fn(async () => ({ success: true, data: {} }));
+						}
+						return target[prop as string];
+					},
+				},
+			),
+			events: {
+				onConfigUpdate: vi.fn(() => () => {}),
+			},
+			prefs: {
+				get: vi.fn(async () => null),
+				set: vi.fn(async () => {}),
+				updateLaunchProfile: vi.fn(async () => ({})),
+			},
+			system: {
+				gpuStatus: vi.fn(async () => null),
+			},
+			sidecar: {
+				restart: vi.fn(async () => {}),
+			},
+		};
+		(dom.window as unknown as { omp: typeof mockOmp }).omp = mockOmp;
+
+		const committedActiveTabs: Array<{ label: string | null; hasShellNav: boolean }> = [];
+		const container = dom.document.createElement("div");
+		dom.document.body.appendChild(container);
+		let root: Root | null = null;
+		const flush = async () => {
+			await act(async () => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setTimeout(resolve, 0);
+				await promise;
+			});
+		};
+		try {
+			useSessionStore.setState({ status: "ready", cwd: "/work/alpha" });
+			useUiStore.setState({ settingsOpen: false, settingsTab: "gui" });
+
+			root = createRoot(container as unknown as Element);
+			await act(async () => {
+				root!.render(
+					<I18nProvider>
+						<SettingsCommitObserver
+							doc={dom.document as unknown as Document}
+							onCommit={snapshot => committedActiveTabs.push(snapshot)}
+						/>
+					</I18nProvider>,
+				);
+			});
+			await flush();
+
+			// 1. Open Settings and let schema load so the Shell tab is available.
+			await act(async () => {
+				useUiStore.getState().openSettings();
+			});
+			await flush();
+
+			const shellButton = [...dom.document.body.querySelectorAll(".settings-nav-item")].find(
+				el => (el.textContent ?? "").trim() === "Shell",
+			);
+			expect(shellButton).toBeDefined();
+
+			// 2. Navigate to the non-General "Shell" tab.
+			const shellRecord = shellButton as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(shellRecord).find(key => key.startsWith("__reactProps$"));
+			const shellOnClick = propsKey
+				? (shellRecord[propsKey] as { onClick?: () => void } | undefined)?.onClick
+				: undefined;
+			expect(shellOnClick).toBeDefined();
+			await act(async () => {
+				shellOnClick?.();
+			});
+			await flush();
+			expect(dom.document.body.querySelector('.settings-nav-item[aria-current="page"]')?.textContent?.trim()).toBe(
+				"Shell",
+			);
+
+			// 3. Close Settings.
+			await act(async () => {
+				useUiStore.getState().closeSettings();
+			});
+			await flush();
+
+			// 4. Reopen Settings with default target ("gui") and inspect the VERY FIRST committed DOM.
+			committedActiveTabs.length = 0;
+			await act(async () => {
+				useUiStore.getState().openSettings();
+			});
+			await flush();
+
+			expect(committedActiveTabs.length).toBeGreaterThan(0);
+			// The first committed DOM (captured in useLayoutEffect before any useEffect runs)
+			// must already have General active and keep the cached schema intact.
+			expect(committedActiveTabs[0]).toEqual({ label: "General", hasShellNav: true });
+			expect(committedActiveTabs.every(entry => entry.label === "General")).toBe(true);
+		} finally {
+			if (root) {
+				await act(async () => {
+					root!.unmount();
+				});
+			}
+			dom.document.body.innerHTML = "";
+			useSessionStore.getState().reset();
+			for (const key of savedKeys) {
+				const descriptor = saved.get(key);
+				if (descriptor) Object.defineProperty(globals, key, descriptor);
+				else delete globals[key];
+			}
+		}
 	});
 });

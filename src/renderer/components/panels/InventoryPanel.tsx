@@ -1343,18 +1343,21 @@ function InventoryContent({
 	const t = useT();
 	const [tab, setTab] = useState<TabId>(initialTab);
 	const [detailPlugin, setDetailPlugin] = useState<RpcPluginInfo | null>(null);
-	const plugins = useRpcResource<RpcPluginsResult>(() => tabRpc.getPlugins());
-	const marketplaces = useRpcResource<RpcMarketplacesResult>(() => tabRpc.getMarketplaces());
-	const templates = useRpcResource<RpcPromptTemplatesResult>(() => tabRpc.getPromptTemplates());
-	const memory = useRpcResource<RpcMemoryReport>(() => tabRpc.getMemoryReport());
-
-	// Reopening deep-links to the requested tab and drops any open detail drawer.
-	useEffect(() => {
+	const [prevActive, setPrevActive] = useState(active);
+	const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+	// Reopening deep-links to the requested tab and drops any open detail drawer before paint.
+	if (active !== prevActive || initialTab !== prevInitialTab) {
+		setPrevActive(active);
+		setPrevInitialTab(initialTab);
 		if (active) {
 			setTab(initialTab);
 			setDetailPlugin(null);
 		}
-	}, [active, initialTab]);
+	}
+	const plugins = useRpcResource<RpcPluginsResult>(() => tabRpc.getPlugins());
+	const marketplaces = useRpcResource<RpcMarketplacesResult>(() => tabRpc.getMarketplaces());
+	const templates = useRpcResource<RpcPromptTemplatesResult>(() => tabRpc.getPromptTemplates());
+	const memory = useRpcResource<RpcMemoryReport>(() => tabRpc.getMemoryReport());
 
 	const tabs = useMemo<TabItem[]>(
 		() => [

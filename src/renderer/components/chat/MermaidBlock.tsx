@@ -305,6 +305,7 @@ export interface MermaidBlockProps {
 
 interface RenderState {
 	key: string;
+	source: string;
 	svg: string | null;
 	failed: boolean;
 }
@@ -315,6 +316,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, className }: Merm
 	const cacheKey = `${palette.signature}:${hashSource(code)}`;
 	const [state, setState] = useState<RenderState>(() => ({
 		key: cacheKey,
+		source: code,
 		svg: svgCache.get(cacheKey) ?? null,
 		failed: false,
 	}));
@@ -322,17 +324,26 @@ export const MermaidBlock = memo(function MermaidBlock({ code, className }: Merm
 	useEffect(() => {
 		const cached = svgCache.get(cacheKey);
 		if (cached !== undefined) {
-			setState({ key: cacheKey, svg: cached, failed: false });
+			setState({ key: cacheKey, source: code, svg: cached, failed: false });
 			return;
 		}
-		setState({ key: cacheKey, svg: null, failed: false });
+		// Keep rendering the previous theme's SVG for the same diagram source
+		// while the new palette renders asynchronously so theme switches never
+		// flash a spinner. Only clear when the diagram source itself changes.
+		setState(prev =>
+			prev.source === code && prev.svg !== null
+				? prev.failed
+					? { ...prev, failed: false }
+					: prev
+				: { key: cacheKey, source: code, svg: null, failed: false },
+		);
 		let cancelled = false;
 		renderDiagram(code, palette).then(
 			clean => {
-				if (!cancelled) setState({ key: cacheKey, svg: clean, failed: false });
+				if (!cancelled) setState({ key: cacheKey, source: code, svg: clean, failed: false });
 			},
 			() => {
-				if (!cancelled) setState({ key: cacheKey, svg: null, failed: true });
+				if (!cancelled) setState({ key: cacheKey, source: code, svg: null, failed: true });
 			},
 		);
 		return () => {
@@ -340,10 +351,18 @@ export const MermaidBlock = memo(function MermaidBlock({ code, className }: Merm
 		};
 	}, [code, palette, cacheKey]);
 
-	// Guard against showing the previous diagram while the effect for a new
-	// (code, theme) pair has not run yet.
+	// Guard against showing a diagram for a different `code` while the effect
+	// has not run yet, while preserving the previous theme's SVG for the same
+	// source during theme switches.
+	const cachedSvg = svgCache.get(cacheKey);
 	const current: RenderState =
-		state.key === cacheKey ? state : { key: cacheKey, svg: svgCache.get(cacheKey) ?? null, failed: false };
+		state.key === cacheKey
+			? state
+			: cachedSvg !== undefined
+				? { key: cacheKey, source: code, svg: cachedSvg, failed: false }
+				: state.source === code && state.svg !== null
+					? state
+					: { key: cacheKey, source: code, svg: null, failed: false };
 
 	// SSR / non-DOM path: never touch mermaid, show the source instead.
 	if (typeof window === "undefined" || current.failed) {
@@ -368,7 +387,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, className }: Merm
 				className,
 			)}
 		>
-			<MermaidImage key={cacheKey} svg={current.svg} alt={t("chat.diagram")} />
+			<MermaidImage key={current.key} svg={current.svg} alt={t("chat.diagram")} />
 		</div>
 	);
 });

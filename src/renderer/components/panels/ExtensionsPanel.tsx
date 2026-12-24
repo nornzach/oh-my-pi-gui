@@ -951,18 +951,21 @@ export function ExtensionsPanel({ open, onClose, initialTab = "hooks" }: Extensi
 	const t = useT();
 	const [tab, setTab] = useState<TabId>(initialTab);
 	const [query, setQuery] = useState("");
-
-	const hooks = useTabRpc(open, tab === "hooks", fetchHooks, pickHooks);
-	const mcp = useTabRpc(open, tab === "mcp", fetchMcpServers, pickMcpServers);
-	const commands = useTabRpc(open, tab === "commands", fetchCommands, pickCommands);
-
-	// Reopening starts fresh on the requested tab with no stale filter.
-	useEffect(() => {
+	const [prevOpen, setPrevOpen] = useState(open);
+	const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+	// Reopening starts fresh on the requested tab with no stale filter before paint.
+	if (open !== prevOpen || initialTab !== prevInitialTab) {
+		setPrevOpen(open);
+		setPrevInitialTab(initialTab);
 		if (open) {
 			setTab(initialTab);
 			setQuery("");
 		}
-	}, [open, initialTab]);
+	}
+
+	const hooks = useTabRpc(open, tab === "hooks", fetchHooks, pickHooks);
+	const mcp = useTabRpc(open, tab === "mcp", fetchMcpServers, pickMcpServers);
+	const commands = useTabRpc(open, tab === "commands", fetchCommands, pickCommands);
 
 	const tabs: TabItem[] = useMemo(
 		() => [
