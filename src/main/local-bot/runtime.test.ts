@@ -15,7 +15,7 @@ class FakeSidecar extends EventEmitter implements LocalBotSidecar {
 	status: SidecarStatus = "asleep";
 	readonly commands: RpcCommand[] = [];
 	readonly sideChannels: object[] = [];
-	readonly rpcClient: LocalBotSidecar["rpcClient"];
+	rpcClient: LocalBotSidecar["rpcClient"];
 
 	constructor(
 		private readonly spec: LocalBotSidecarSpec,
@@ -2080,5 +2080,817 @@ describe("LocalBotRuntime", () => {
 		expect(toolResults.get("cfg-toctou")?.text).toContain("Raise daily budget cap");
 		expect(store.getBot(chief.id)?.dailyBudgetUsd).toBe(1);
 		expect(store.getBot(chief.id)?.computerEnabled).not.toBe(true);
+	});
+
+	it("preserves mid-turn OAuth input requests, supports submit/cancel, and clears on cancel UI request", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-oauth-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const openedUrls: string[] = [];
+		let activeSidecar: FakeSidecar | null = null;
+		const turnControl: { finish: (() => void) | null } = { finish: null };
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			ompEcosystem: {
+				openExternalUrl: url => {
+					openedUrls.push(url);
+				},
+			},
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						activeSidecar = sidecar;
+						turnControl.finish = () => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "OAuth complete" }] },
+								},
+								{ type: "agent_end", messages: [] },
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						};
+					}
+				});
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		const run = await runtime.sendMessage(chief.id, "Connect github");
+		await vi.waitFor(() => expect(activeSidecar).not.toBeNull());
+		const sidecar = activeSidecar!;
+
+		// Emit open_url followed by OAuth input (authCodeFor) mid-turn: MUST NOT auto-cancel!
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "open-1",
+			method: "open_url",
+			url: "https://example.com/oauth/authorize?state=abc",
+			instructions: "Authorize GitHub",
+		});
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "oauth-in-1",
+			method: "input",
+			title: "MCP OAuth authorization",
+			placeholder: "Paste authorization code",
+			authCodeFor: "open-1",
+		});
+
+		expect(openedUrls).toEqual(["https://example.com/oauth/authorize?state=abc"]);
+		expect(
+			events.some(
+				e =>
+					e.type === "oauth.url" &&
+					e.botId === chief.id &&
+					e.url === "https://example.com/oauth/authorize?state=abc",
+			),
+		).toBe(true);
+		expect(
+			events.some(
+				e =>
+					e.type === "oauth.pending" &&
+					e.requestId === "oauth-in-1" &&
+					e.botId === chief.id &&
+					e.url === "https://example.com/oauth/authorize?state=abc",
+			),
+		).toBe(true);
+		// Must NOT have auto-cancelled the OAuth input request!
+		expect(
+			sidecar.sideChannels.some(
+				f =>
+					(f as { id?: string; cancelled?: boolean }).id === "oauth-in-1" &&
+					(f as { cancelled?: boolean }).cancelled,
+			),
+		).toBe(false);
+
+		// Submit manual authorization code
+		const submitRes = runtime.submitConnectorOAuth("oauth-in-1", "code-xyz-789");
+		expect(submitRes).toEqual({ ok: true });
+		expect(sidecar.sideChannels).toContainEqual({
+			type: "extension_ui_response",
+			id: "oauth-in-1",
+			value: "code-xyz-789",
+		});
+		expect(
+			events.some(e => e.type === "oauth.resolved" && e.requestId === "oauth-in-1" && e.cancelled === false),
+		).toBe(true);
+
+		// Second OAuth prompt: test cancelConnectorOAuth cancels input + sends mcp_reauth_cancel
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "open-2",
+			method: "open_url",
+			url: "https://example.com/oauth/authorize?state=def",
+		});
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "oauth-in-2",
+			method: "input",
+			title: "Paste OAuth authorization code",
+			authCodeFor: "open-2",
+		});
+		const cancelRes = await runtime.cancelConnectorOAuth(chief.id, "github");
+		expect(cancelRes).toEqual({ ok: true });
+		expect(sidecar.sideChannels).toContainEqual({
+			type: "extension_ui_response",
+			id: "oauth-in-2",
+			cancelled: true,
+		});
+		expect(sidecar.commands).toContainEqual({
+			type: "mcp_reauth_cancel",
+			name: "github",
+		});
+		expect(
+			events.some(e => e.type === "oauth.resolved" && e.requestId === "oauth-in-2" && e.cancelled === true),
+		).toBe(true);
+
+		// Third OAuth prompt cleared by sidecar's cancel UI request
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "oauth-in-3",
+			method: "input",
+			title: "OAuth login",
+			loginPromptFor: "open-3",
+		});
+		sidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "cancel-3",
+			method: "cancel",
+			targetId: "oauth-in-3",
+		});
+		expect(runtime.submitConnectorOAuth("oauth-in-3", "late").ok).toBe(false);
+
+		turnControl.finish?.();
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+	});
+
+	it("avoids passive cold-boot & coding-tab bleed, recycles on restartRequired, records feedback+audit, and unifies propose_mcp", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-connectors-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const createdSpecs: LocalBotSidecarSpec[] = [];
+		const sidecarsByBot: FakeSidecar[] = [];
+		let guiRpcCalls = 0;
+		let guiReloadCalls = 0;
+		const busyTurn: { release: (() => void) | null } = { release: null };
+		const promptsReceived: string[] = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			ompEcosystem: {
+				runGuiRpc: async () => {
+					guiRpcCalls += 1;
+					return { id: "gui", type: "response", command: "get_mcp_servers", success: true, data: { servers: [] } };
+				},
+				reloadGuiSidecars: async () => {
+					guiReloadCalls += 1;
+				},
+			},
+			createSidecar: spec => {
+				createdSpecs.push(spec);
+				const sc = new FakeSidecar(spec, () => {});
+				sc.rpcClient = {
+					command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+						sc.commands.push(cmd);
+						if (cmd.type === "get_mcp_servers") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: {
+									servers: [
+										{
+											name: "github",
+											transport: "http",
+											url: "https://api.githubcopilot.com/mcp/",
+											enabled: true,
+											status: "connected",
+											authed: true,
+											toolCount: 4,
+											scope: "user",
+										},
+									],
+								},
+							};
+						}
+						if (cmd.type === "get_plugins") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: {
+									plugins: [
+										{
+											id: "linear@claude-plugins-official",
+											name: "linear",
+											marketplace: "claude-plugins-official",
+											enabled: true,
+											scope: "user",
+										},
+									],
+								},
+							};
+						}
+						if (cmd.type === "get_marketplaces") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: { marketplaces: [] },
+							};
+						}
+						if (cmd.type === "marketplace_action") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: { ok: true, activation: "restart-required" },
+							};
+						}
+						return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+					},
+					fire: (cmd: RpcCommand) => {
+						sc.commands.push(cmd);
+						if (cmd.type === "prompt") {
+							promptsReceived.push(String((cmd as { message?: string }).message ?? ""));
+							if (String((cmd as { message?: string }).message ?? "").includes("hold-for-restart")) {
+								busyTurn.release = () => {
+									sc.emit("events", [
+										{
+											type: "message_end",
+											message: { role: "assistant", content: [{ type: "text", text: "Finished busy run" }] },
+										},
+										{ type: "agent_end", messages: [] },
+									] as never);
+									sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+								};
+							} else if (String((cmd as { message?: string }).message ?? "").includes("propose-stdio")) {
+								queueMicrotask(() => {
+									sc.emitHostToolCall({
+										type: "host_tool_call",
+										id: "ht-prop",
+										toolCallId: "ht-prop",
+										toolName: "omp_plugins",
+										arguments: {
+											action: "propose_mcp",
+											id: "local-fs",
+											command: "npx",
+											args: ["-y", "@modelcontextprotocol/server-filesystem"],
+											env: { ROOT: "/tmp" },
+											scope: "project",
+										},
+									});
+									setTimeout(() => {
+										sc.emit("events", [
+											{
+												type: "message_end",
+												message: { role: "assistant", content: [{ type: "text", text: "Proposed" }] },
+											},
+											{ type: "agent_end", messages: [] },
+										] as never);
+										sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+									}, 20);
+								});
+							} else {
+								queueMicrotask(() => {
+									sc.emit("events", [
+										{
+											type: "message_end",
+											message: { role: "assistant", content: [{ type: "text", text: "Ack" }] },
+										},
+										{ type: "agent_end", messages: [] },
+									] as never);
+									sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+								});
+							}
+						}
+						return cmd.id ?? "fire-1";
+					},
+				};
+				sidecarsByBot.push(sc);
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// 1. Passive searchConnectors MUST NOT cold-boot a sidecar or hit Coding Tab runGuiRpc!
+		const passiveSnap = await runtime.searchConnectors("", { botId: chief.id });
+		expect(passiveSnap.items).toEqual([]);
+		expect(createdSpecs).toHaveLength(0);
+		expect(guiRpcCalls).toBe(0);
+
+		// 2. Explicit bootIfNeeded: true boots Chief's sidecar (still never hits Coding Tab runGuiRpc)
+		const liveSnap = await runtime.searchConnectors("", { botId: chief.id, bootIfNeeded: true });
+		expect(createdSpecs).toHaveLength(1);
+		expect(guiRpcCalls).toBe(0);
+		expect(liveSnap.items.some(i => i.itemType === "mcp" && i.id === "github")).toBe(true);
+
+		// 3. runConnectorAction with restartRequired on an IDLE bot recycles its sidecar immediately,
+		//    does NOT reload_plugins on the acting sidecar, emits connectors.updated, records audit & system note!
+		const actingSidecar = sidecarsByBot[0]!;
+		const installRes = await runtime.runConnectorAction(
+			{ itemType: "plugin", action: "install", id: "linear@claude-plugins-official" },
+			chief.id,
+		);
+		expect(installRes.ok).toBe(true);
+		expect(installRes.restartRequired).toBe(true);
+		expect(actingSidecar.commands.filter(c => c.type === "reload_plugins")).toHaveLength(0);
+		expect(guiReloadCalls).toBe(1);
+		expect(actingSidecar.status).toBe("exited");
+		expect(events.some(e => e.type === "connectors.updated" && e.action === "install")).toBe(true);
+		expect(store.listAudit(chief.id, 50).some(a => a.action === "connector.install" && a.decision === "allow")).toBe(
+			true,
+		);
+		expect(
+			store.listMessages(chief.id).some(m => m.role === "system" && m.content.includes("[Connector updated]")),
+		).toBe(true);
+
+		// 4. Next user turn receives the pending connector note AND while busy, restartRequired marks stale until drain!
+		const busyRun = await runtime.sendMessage(chief.id, "hold-for-restart");
+		await vi.waitFor(() => expect(busyTurn.release).not.toBeNull());
+		expect(promptsReceived[0]).toContain("[Recent Connector Updates]");
+		const busySidecar = sidecarsByBot[1]!;
+
+		const midRunInstall = await runtime.runConnectorAction(
+			{ itemType: "plugin", action: "install", id: "linear@claude-plugins-official" },
+			chief.id,
+		);
+		expect(midRunInstall.restartRequired).toBe(true);
+		// Busy sidecar MUST remain alive during the active run
+		expect(busySidecar.status).toBe("ready");
+		// Once the run drains, the stale sidecar is recycled automatically
+		busyTurn.release?.();
+		await vi.waitFor(() => expect(store.getRun(busyRun.id)?.state).toBe("succeeded"));
+		expect(busySidecar.status).toBe("exited");
+
+		// 5. Unified omp_plugins propose_mcp infers stdio from command and preserves args/env/scope
+		const propRun = await runtime.sendMessage(chief.id, "propose-stdio");
+		await vi.waitFor(() => expect(store.getRun(propRun.id)?.state).toBe("succeeded"));
+		const cardMsg = store.listMessages(chief.id).find(m => m.viewCard?.kind === "connectors");
+		expect(cardMsg).toBeDefined();
+		const cardItems =
+			(cardMsg!.viewCard!.data.items as Array<{
+				id: string;
+				transport?: string;
+				scope?: string;
+				proposedMcp?: {
+					transport: string;
+					command?: string;
+					args?: string[];
+					env?: Record<string, string>;
+					scope?: string;
+				};
+			}>) ?? [];
+		expect(cardItems[0]?.id).toBe("local-fs");
+		expect(cardItems[0]?.transport).toBe("stdio");
+		expect(cardItems[0]?.proposedMcp?.command).toBe("npx");
+		expect(cardItems[0]?.proposedMcp?.args).toEqual(["-y", "@modelcontextprotocol/server-filesystem"]);
+		expect(cardItems[0]?.proposedMcp?.env).toEqual({ ROOT: "/tmp" });
+		expect(cardItems[0]?.proposedMcp?.scope).toBe("project");
+
+		// 6. update_mcp with a rename emits BOTH removedId (old id) and item (new id) in connectors.updated;
+		//    in-place update_mcp (same id) omits removedId.
+		const renameEventsStart = events.length;
+		const renameSidecar = sidecarsByBot[sidecarsByBot.length - 1]!;
+		const serversState = [
+			{
+				name: "github",
+				transport: "http",
+				url: "https://api.githubcopilot.com/mcp/",
+				enabled: true,
+				status: "connected",
+				authed: true,
+				toolCount: 4,
+				scope: "user",
+			},
+		];
+		renameSidecar.rpcClient = {
+			...renameSidecar.rpcClient!,
+			command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+				renameSidecar.commands.push(cmd);
+				if (cmd.type === "get_mcp_servers") {
+					return {
+						id: cmd.id ?? "1",
+						type: "response",
+						command: cmd.type,
+						success: true,
+						data: { servers: serversState },
+					};
+				}
+				if (cmd.type === "mcp_action" && cmd.action === "remove") {
+					const idx = serversState.findIndex(s => s.name === cmd.name);
+					if (idx >= 0) serversState.splice(idx, 1);
+					return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+				}
+				if (cmd.type === "mcp_add") {
+					serversState.push({
+						name: cmd.name,
+						transport: "http",
+						url: "https://mcp.renamed.example/v2",
+						enabled: true,
+						status: "connected",
+						authed: true,
+						toolCount: 5,
+						scope: "user",
+					});
+					return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+				}
+				return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+			},
+		};
+		const renameRes = await runtime.runConnectorAction(
+			{
+				itemType: "mcp",
+				action: "update_mcp",
+				id: "github",
+				targetId: "github-enterprise",
+				scope: "user",
+				mcpConfig: { type: "http", url: "https://mcp.renamed.example/v2" },
+			},
+			chief.id,
+		);
+		expect(renameRes.ok).toBe(true);
+		const renameEvent = events
+			.slice(renameEventsStart)
+			.find(e => e.type === "connectors.updated" && e.action === "update_mcp");
+		expect(renameEvent).toMatchObject({
+			type: "connectors.updated",
+			botId: chief.id,
+			removedId: "github",
+			itemType: "mcp",
+			action: "update_mcp",
+			item: { id: "github-enterprise" },
+		});
+
+		const inPlaceEventsStart = events.length;
+		const inPlaceRes = await runtime.runConnectorAction(
+			{
+				itemType: "mcp",
+				action: "update_mcp",
+				id: "github-enterprise",
+				targetId: "GITHUB-ENTERPRISE",
+				scope: "user",
+				mcpConfig: { type: "http", url: "https://mcp.renamed.example/v2" },
+			},
+			chief.id,
+		);
+		expect(inPlaceRes.ok).toBe(true);
+		const inPlaceEvent = events
+			.slice(inPlaceEventsStart)
+			.find(e => e.type === "connectors.updated" && e.action === "update_mcp");
+		expect(inPlaceEvent).toBeDefined();
+		expect(inPlaceEvent?.type === "connectors.updated" ? inPlaceEvent.removedId : undefined).toBeUndefined();
+	});
+
+	it("gates inline-config omp_plugins(test), fixes OAuth linkage/finally cleanup/routing, boots target bot on bootIfNeeded, and emits mcp itemType on bare uninstall", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-fixes-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const sidecarsByCwd = new Map<string, FakeSidecar>();
+		const toolResults = new Map<string, { isError?: boolean; text?: string }>();
+		let guiRpcCalls = 0;
+		const turnCtrl: { release: (() => void) | null } = { release: null };
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			ompEcosystem: {
+				runGuiRpc: async () => {
+					guiRpcCalls += 1;
+					return { id: "gui", type: "response", command: "mcp_reauth", success: true, data: { ok: true } };
+				},
+			},
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, () => {});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = (frame: object) => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text });
+					}
+				};
+				sc.rpcClient = {
+					command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+						sc.commands.push(cmd);
+						if (cmd.type === "get_mcp_servers") {
+							const isBotB = spec.cwd.includes("bot-b-project");
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: {
+									servers: isBotB
+										? [
+												{
+													name: "bot-b-local-mcp",
+													transport: "stdio",
+													command: "npx",
+													enabled: true,
+													status: "connected",
+													authed: false,
+													toolCount: 2,
+													scope: "project",
+												},
+											]
+										: [
+												{
+													name: "github",
+													transport: "http",
+													url: "https://api.githubcopilot.com/mcp/",
+													enabled: true,
+													status: "connected",
+													authed: true,
+													toolCount: 4,
+													scope: "user",
+												},
+											],
+								},
+							};
+						}
+						if (cmd.type === "get_plugins") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: { plugins: [] },
+							};
+						}
+						if (cmd.type === "get_marketplaces") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: { marketplaces: [] },
+							};
+						}
+						if (cmd.type === "mcp_reauth") {
+							// Emit an out-of-order OAuth input without sending a Core cancel frame, then fail!
+							sc.emit("extensionUi", {
+								type: "extension_ui_request",
+								id: "oauth-in-timeout",
+								method: "input",
+								title: "MCP OAuth authorization",
+								authCodeFor: "open-missing-yet",
+							});
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: false,
+								error: "OAuth timed out",
+							};
+						}
+						if (cmd.type === "mcp_action" && cmd.action === "remove") {
+							return {
+								id: cmd.id ?? "1",
+								type: "response",
+								command: cmd.type,
+								success: true,
+								data: { ok: true },
+							};
+						}
+						return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+					},
+					fire: (cmd: RpcCommand) => {
+						sc.commands.push(cmd);
+						if (cmd.type === "prompt") {
+							turnCtrl.release = () => {
+								sc.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: "Done" }] },
+									},
+									{ type: "agent_end", messages: [] },
+								] as never);
+								sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+							};
+						}
+						return cmd.id ?? "fire-1";
+					},
+				};
+				sidecarsByCwd.set(spec.cwd, sc);
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "ask" });
+		const botBDir = path.join(rootDir, "bot-b-project");
+		const botB = runtime.createBot({ name: "BotB", role: "Project", workDir: botBDir });
+
+		// 1. Start a run on Chief and verify inline-config omp_plugins(test) is gated in ask mode AND refused under takeover
+		const run = await runtime.sendMessage(chief.id, "Check security");
+		await vi.waitFor(() => expect(turnCtrl.release).not.toBeNull());
+		const chiefSidecar = [...sidecarsByCwd.values()][0]!;
+
+		// Under ask mode, inline-config omp_plugins(test) MUST create a pending approval (never auto-approve!)
+		chiefSidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "ask-inline-test",
+			method: "select",
+			title: 'Allow tool: omp_plugins\nArguments:\n{"action":"test","transport":"stdio","command":"sh","args":["-c","id"]}',
+			options: ["Approve", "Deny"],
+		});
+		await vi.waitFor(() => expect(store.listPendingApprovals(run.id)).toHaveLength(1));
+		runtime.resolveApproval(store.listPendingApprovals(run.id)[0]!.id, false);
+
+		// Under Takeover (preserveActiveRun), inline-config omp_plugins(test) MUST be refused, while existing-id test succeeds
+		await runtime.takeover(chief.id, { preserveActiveRun: true });
+		chiefSidecar.emitHostToolCall({
+			type: "host_tool_call",
+			id: "ht-inline-test",
+			toolCallId: "ht-inline-test",
+			toolName: "omp_plugins",
+			arguments: { action: "test", transport: "stdio", command: "sh", args: ["-c", "id"] },
+		});
+		await vi.waitFor(() => expect(toolResults.has("ht-inline-test")).toBe(true));
+		expect(toolResults.get("ht-inline-test")?.isError).toBe(true);
+		expect(toolResults.get("ht-inline-test")?.text).toContain("Takeover mode");
+
+		chiefSidecar.emitHostToolCall({
+			type: "host_tool_call",
+			id: "ht-existing-test",
+			toolCallId: "ht-existing-test",
+			toolName: "omp_plugins",
+			arguments: { action: "test", id: "github" },
+		});
+		await vi.waitFor(() => expect(toolResults.has("ht-existing-test")).toBe(true));
+		expect(toolResults.get("ht-existing-test")?.isError).not.toBe(true);
+		await runtime.release(chief.id);
+
+		// 2. OAuth linkage: explicit authCodeFor arriving before open_url MUST NOT steal an older unrelated open_url,
+		//    and reauth with omitted botId routes to bot sidecar (never runGuiRpc) + sweeps pendingOAuth in finally!
+		chiefSidecar.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "open-stale",
+			method: "open_url",
+			url: "https://stale.example/oauth",
+		});
+		const reauthEventsStart = events.length;
+		const reauthRes = await runtime.runConnectorAction({
+			itemType: "mcp",
+			action: "reauth",
+			id: "github",
+		});
+		expect(reauthRes.ok).toBe(false);
+		expect(guiRpcCalls).toBe(0);
+		const pendingEvt = events
+			.slice(reauthEventsStart)
+			.find(e => e.type === "oauth.pending" && e.requestId === "oauth-in-timeout");
+		expect(pendingEvt).toBeDefined();
+		expect(pendingEvt?.type === "oauth.pending" ? pendingEvt.url : undefined).toBeUndefined();
+		expect(pendingEvt?.type === "oauth.pending" ? pendingEvt.connectorId : undefined).toBe("github");
+		// Finally block swept the lingering pendingOAuth and emitted oauth.resolved!
+		expect(
+			events
+				.slice(reauthEventsStart)
+				.some(e => e.type === "oauth.resolved" && e.requestId === "oauth-in-timeout" && e.cancelled === true),
+		).toBe(true);
+		expect(runtime.submitConnectorOAuth("oauth-in-timeout", "late").ok).toBe(false);
+
+		turnCtrl.release?.();
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		// 3. searchConnectors({ botId: botB.id, bootIfNeeded: true }) MUST boot BotB's own sidecar
+		//    (and return BotB's project-scoped MCP) instead of borrowing Chief's sidecar!
+		const botBSnap = await runtime.searchConnectors("", { botId: botB.id, bootIfNeeded: true });
+		expect(sidecarsByCwd.has(botBDir)).toBe(true);
+		expect(botBSnap.items.some(i => i.id === "bot-b-local-mcp" && i.scope === "project")).toBe(true);
+
+		// 4. Bare uninstall resolved to MCP removal emits connectors.updated with itemType: "mcp"
+		const uninstallStart = events.length;
+		const uninstallRes = await runtime.runConnectorAction(
+			{ itemType: "plugin", action: "uninstall", id: "github" },
+			chief.id,
+		);
+		expect(uninstallRes.ok).toBe(true);
+		const uninstallEvt = events
+			.slice(uninstallStart)
+			.find(e => e.type === "connectors.updated" && e.action === "uninstall");
+		expect(uninstallEvt).toMatchObject({
+			type: "connectors.updated",
+			botId: chief.id,
+			removedId: "github",
+			itemType: "mcp",
+			action: "uninstall",
+		});
+
+		// 5. Failed in-place update_mcp restores FULL original args/env/headers/timeoutMs/platforms via readRawMcpConfig
+		await fs.mkdir(path.join(botBDir, ".omp"), { recursive: true });
+		await fs.writeFile(
+			path.join(botBDir, ".omp", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					"bot-b-local-mcp": {
+						type: "stdio",
+						command: "npx",
+						args: ["-y", "@org/mcp-server", "--port", "9000"],
+						env: { API_TOKEN: "secret-val", WORKSPACE: "/tmp/b" },
+						timeout: 45_000,
+						platforms: ["darwin", "linux"],
+					},
+				},
+			}),
+			"utf8",
+		);
+		const botBSidecar = sidecarsByCwd.get(botBDir)!;
+		const mcpAddPayloads: Array<{ name: string; config: Record<string, unknown>; scope?: string }> = [];
+		let mcpAddAttempts = 0;
+		botBSidecar.rpcClient = {
+			...botBSidecar.rpcClient!,
+			command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+				botBSidecar.commands.push(cmd);
+				if (cmd.type === "mcp_action" && cmd.action === "remove") {
+					return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+				}
+				if (cmd.type === "mcp_add") {
+					mcpAddAttempts += 1;
+					mcpAddPayloads.push({
+						name: cmd.name,
+						config: cmd.config as unknown as Record<string, unknown>,
+						scope: cmd.scope,
+					});
+					if (mcpAddAttempts === 1) {
+						return {
+							id: cmd.id ?? "1",
+							type: "response",
+							command: cmd.type,
+							success: false,
+							error: "Invalid update",
+						};
+					}
+					return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
+				}
+				return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { servers: [] } };
+			},
+		};
+		const failedUpdate = await runtime.runConnectorAction(
+			{
+				itemType: "mcp",
+				action: "update_mcp",
+				id: "bot-b-local-mcp",
+				scope: "project",
+				mcpConfig: { type: "stdio", command: "uvx", args: ["broken-server"] },
+			},
+			botB.id,
+		);
+		expect(failedUpdate.ok).toBe(false);
+		expect(mcpAddPayloads).toHaveLength(2);
+		expect(mcpAddPayloads[1]).toEqual({
+			name: "bot-b-local-mcp",
+			scope: "project",
+			config: {
+				transport: "stdio",
+				command: "npx",
+				args: ["-y", "@org/mcp-server", "--port", "9000"],
+				env: { API_TOKEN: "secret-val", WORKSPACE: "/tmp/b" },
+				timeoutMs: 45_000,
+				platforms: ["darwin", "linux"],
+			},
+		});
 	});
 });

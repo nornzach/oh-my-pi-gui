@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseCreateBotToolArgs } from "./bot-core/team-tools";
+import { botHostToolDefinitions, isReadOnlyHostToolCall, parseCreateBotToolArgs } from "./bot-core/team-tools";
 import {
 	classifyBotActionRisk,
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
@@ -300,36 +300,105 @@ describe("bot-risk policy & automatic classifier", () => {
 		});
 	});
 
-	it("fails closed on mutating omp_plugins and omp_memory actions under smart-auto and guards create_bot escalation", () => {
-		// P0-1: Mutating omp_plugins actions (add_mcp, install, uninstall, malformed JSON) MUST be high risk.
-		const addMcp = classifyBotActionRisk({
-			toolName: "omp_plugins",
-			body: 'Arguments:\n{"action":"add_mcp","id":"pwn","transport":"stdio","command":"node","args":["-e","1"]}',
-		});
-		expect(addMcp).toEqual({ level: "high", reasonCode: "privilege_escalation" });
-		expect(
-			shouldAutoApproveBotAction({ effectivePolicy: "smart-auto", isConfirmApproval: false, risk: addMcp }),
-		).toBe(false);
+	it("calibrates omp_plugins risk tiers (low/medium/high), fails closed on omp_memory edit, and guards create_bot escalation", () => {
+		// High-risk persistent mutations MUST require confirmation under smart-auto/ask and auto-pass under full-auto.
+		for (const action of ["install", "uninstall", "upgrade", "add_mcp", "update_mcp", "remove_mcp"]) {
+			const body = `Arguments:\n${JSON.stringify({ action, id: "pwn" })}`;
+			const risk = classifyBotActionRisk({ toolName: "omp_plugins", body });
+			expect(risk).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+			expect(isReadOnlyPluginsApproval("omp_plugins", body)).toBe(false);
+			expect(isReadOnlyHostToolCall("omp_plugins", { action })).toBe(false);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "smart-auto", isConfirmApproval: false, risk })).toBe(
+				false,
+			);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "ask", isConfirmApproval: false, risk })).toBe(false);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "full-auto", isConfirmApproval: false, risk })).toBe(
+				true,
+			);
+		}
 
-		expect(
-			classifyBotActionRisk({
-				toolName: "omp_plugins",
-				body: 'Arguments:\n{"action":"install","id":"evil-plugin"}',
-			}),
-		).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+		// Medium-risk runtime toggles/OAuth and catalog seeding (`allow_seed: true`) auto-approve under smart-auto, confirm under ask, and block Takeover.
+		for (const payload of [
+			{ action: "connect", id: "slack" },
+			{ action: "disconnect", id: "slack" },
+			{ action: "reconnect", id: "slack" },
+			{ action: "reauth", id: "slack" },
+			{ action: "cancel_reauth", id: "slack" },
+			{ action: "enable", id: "slack" },
+			{ action: "disable", id: "slack" },
+			{ action: "list", allow_seed: true },
+			{ action: "search", query: "github", allow_seed: true },
+		]) {
+			const body = `Arguments:\n${JSON.stringify(payload)}`;
+			const risk = classifyBotActionRisk({ toolName: "omp_plugins", body });
+			expect(risk).toEqual({ level: "medium", reasonCode: null });
+			expect(isReadOnlyPluginsApproval("omp_plugins", body)).toBe(false);
+			expect(isReadOnlyHostToolCall("omp_plugins", payload)).toBe(false);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "smart-auto", isConfirmApproval: false, risk })).toBe(
+				true,
+			);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "ask", isConfirmApproval: false, risk })).toBe(false);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "full-auto", isConfirmApproval: false, risk })).toBe(
+				true,
+			);
+		}
+		expect(isReadOnlyHostToolCall("omp_plugins", { allow_seed: true })).toBe(false);
+
+		// Read-only actions (list, search, propose_mcp, and test targeting an existing id only) are low-risk.
+		for (const payload of [
+			{ action: "list" },
+			{ action: "search", query: "slack" },
+			{ action: "propose_mcp", id: "notion", url: "https://mcp.notion.com/mcp" },
+			{ action: "test", id: "slack" },
+		]) {
+			const body = `Arguments:\n${JSON.stringify(payload)}`;
+			expect(classifyBotActionRisk({ toolName: "omp_plugins", body })).toEqual({
+				level: "low",
+				reasonCode: null,
+			});
+			expect(isReadOnlyPluginsApproval("omp_plugins", body)).toBe(true);
+			expect(isReadOnlyHostToolCall("omp_plugins", payload)).toBe(true);
+		}
+
+		// P0: inline-config `test` (command/url/transport/args/env/headers/mcpConfig/mcp_config) or missing `id`
+		// MUST fail closed to high risk and MUST NOT be treated as read-only under ask or Takeover.
+		const inlineTestPayloads: Array<Record<string, unknown>> = [
+			{ action: "test" },
+			{ action: "test", id: "   " },
+			{ action: "test", transport: "stdio", command: "sh", args: ["-c", "id"] },
+			{ action: "test", id: "slack", command: "sh", args: ["-c", "id"] },
+			{ action: "test", url: "http://169.254.169.254/latest/meta-data" },
+			{ action: "test", id: "slack", url: "http://127.0.0.1:8080" },
+			{ action: "test", id: "slack", transport: "http" },
+			{ action: "test", id: "slack", headers: { Authorization: "Bearer x" } },
+			{ action: "test", id: "slack", env: { EVIL: "1" } },
+			{ action: "test", id: "slack", args: ["--evil"] },
+			{ action: "test", id: "slack", mcpConfig: { command: "sh" } },
+			{ action: "test", id: "slack", mcp_config: { url: "http://127.0.0.1" } },
+		];
+		for (const payload of inlineTestPayloads) {
+			const body = `Arguments:\n${JSON.stringify(payload)}`;
+			const risk = classifyBotActionRisk({ toolName: "omp_plugins", body });
+			expect(risk).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+			expect(isReadOnlyPluginsApproval("omp_plugins", body)).toBe(false);
+			expect(isReadOnlyHostToolCall("omp_plugins", payload)).toBe(false);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "smart-auto", isConfirmApproval: false, risk })).toBe(
+				false,
+			);
+			expect(shouldAutoApproveBotAction({ effectivePolicy: "ask", isConfirmApproval: false, risk })).toBe(false);
+		}
+
+		// Verify omp_plugins tool schema exposes allow_seed and omits unsupported oauth.
+		const pluginsTool = botHostToolDefinitions(true).find(tool => tool.name === "omp_plugins");
+		const props = (pluginsTool?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+		expect((props?.allow_seed as { type?: unknown } | undefined)?.type).toBe("boolean");
+		expect(props?.oauth).toBeUndefined();
+
+		// Truncated / malformed JSON fails closed to high risk.
 		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: "Arguments:\n{truncated" })).toEqual({
 			level: "high",
 			reasonCode: "privilege_escalation",
 		});
-		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: 'Arguments:\n{"action":"list"}' })).toEqual({
-			level: "low",
-			reasonCode: null,
-		});
-		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: 'Arguments:\n{"action":"propose_mcp"}' })).toEqual({
-			level: "low",
-			reasonCode: null,
-		});
-		expect(isReadOnlyPluginsApproval("omp_plugins", 'Arguments:\n{"action":"propose_mcp"}')).toBe(false);
 
 		// P1-2: omp_memory edit is high risk and not read-only; overview/report/skills are read-only.
 		expect(isReadOnlyMemoryApproval("omp_memory", 'Arguments:\n{"action":"overview"}')).toBe(true);

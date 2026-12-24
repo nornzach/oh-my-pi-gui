@@ -114,7 +114,15 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	);
 
 	if (card.kind === "connectors") {
-		return <BotConnectorCard title={card.title} botId={botId} items={connectorItems ?? []} />;
+		const unavailableReason = typeof data.unavailableReason === "string" ? data.unavailableReason : undefined;
+		return (
+			<BotConnectorCard
+				title={card.title}
+				botId={botId}
+				items={connectorItems ?? []}
+				unavailableReason={unavailableReason}
+			/>
+		);
 	}
 
 	if (card.kind === "metrics") {

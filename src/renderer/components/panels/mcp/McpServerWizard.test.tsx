@@ -10,6 +10,7 @@
 
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
+import { validateMcpServerName } from "../../../../shared/connector-utils";
 import type { RpcMcpServerInfo, RpcResponse } from "../../../../shared/rpc-types";
 import { I18nProvider } from "../../../lib/i18n";
 import { MCP_TEST_SHOWN_LIMIT, McpTestResultView, summarizeMcpTestData } from "./McpFeedback";
@@ -17,10 +18,8 @@ import { MCP_AUTH_BADGE_VARIANT, MCP_STATUS_VARIANT, McpServerCard } from "./Mcp
 import {
 	buildMcpServerInput,
 	initialMcpWizardValues,
-	MCP_SERVER_NAME_PATTERN,
 	McpServerWizardForm,
 	type McpWizardValues,
-	validateMcpServerName,
 	validateMcpWizardConfig,
 	validateMcpWizardForm,
 } from "./McpServerWizard";
@@ -54,20 +53,19 @@ function values(partial: Partial<McpWizardValues>): McpWizardValues {
 }
 
 describe("validateMcpServerName (agent parity)", () => {
-	it("matches the agent regex alphabet exactly, colon included", () => {
-		expect(MCP_SERVER_NAME_PATTERN.source).toBe("^[a-zA-Z0-9_.:-]+$");
-	});
-
-	it("accepts plugin-namespaced colon names and the full alphabet", () => {
+	it("accepts plugin-namespaced colon names, single internal spaces, and the full alphabet", () => {
 		expect(validateMcpServerName("cloudflare:cloudflare-api")).toBeUndefined();
+		expect(validateMcpServerName("MaaS Slack")).toBeUndefined();
 		expect(validateMcpServerName("A_b-c.d:e")).toBeUndefined();
 		expect(validateMcpServerName("a".repeat(100))).toBeUndefined();
 	});
 
-	it("rejects empty, over-long, and out-of-alphabet names like the agent", () => {
+	it("rejects empty, over-long, leading/trailing/double spaces, and out-of-alphabet names like the agent", () => {
 		expect(validateMcpServerName("")).toBe("empty");
 		expect(validateMcpServerName("a".repeat(101))).toBe("tooLong");
-		expect(validateMcpServerName("has space")).toBe("invalidChars");
+		expect(validateMcpServerName(" leading")).toBe("invalidChars");
+		expect(validateMcpServerName("trailing ")).toBe("invalidChars");
+		expect(validateMcpServerName("double  space")).toBe("invalidChars");
 		expect(validateMcpServerName("slash/name")).toBe("invalidChars");
 		expect(validateMcpServerName("name?")).toBe("invalidChars");
 	});
@@ -76,7 +74,9 @@ describe("validateMcpServerName (agent parity)", () => {
 describe("validateMcpWizardForm / validateMcpWizardConfig", () => {
 	it("requires a name and reports the name error token", () => {
 		expect(validateMcpWizardForm(values({ name: "", command: "npx" })).name).toBe("empty");
-		expect(validateMcpWizardForm(values({ name: "has space", command: "npx" })).name).toBe("invalidChars");
+		expect(validateMcpWizardForm(values({ name: "double  space", command: "npx" })).name).toBe("invalidChars");
+		expect(validateMcpWizardForm(values({ name: "slash/name", command: "npx" })).name).toBe("invalidChars");
+		expect(validateMcpWizardForm(values({ name: "MaaS Slack", command: "npx" }))).toEqual({});
 		expect(validateMcpWizardForm(values({ name: "ok:name", command: "npx" }))).toEqual({});
 	});
 

@@ -23,6 +23,7 @@ import { useTabRpc } from "../../../lib/tab-rpc";
 
 import { Globe, Radio, Terminal } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { isValidMcpUrl, type McpNameError, validateMcpServerName } from "../../../../shared/connector-utils";
 import type { RpcMcpServerInput } from "../../../../shared/rpc-types";
 import { describeError } from "../../../lib/errors";
 import { cx } from "../../../lib/format";
@@ -76,37 +77,10 @@ export function initialMcpWizardValues(): McpWizardValues {
 	};
 }
 
-/**
- * Server-name alphabet — MUST match the agent's validateServerName regex
- * (/^[a-zA-Z0-9_.:-]+$/), colon included for plugin-namespaced servers.
- */
-export const MCP_SERVER_NAME_PATTERN = /^[a-zA-Z0-9_.:-]+$/;
-export const MCP_SERVER_NAME_MAX = 100;
-
-export type McpNameError = "empty" | "tooLong" | "invalidChars";
-
-/** Parity port of the agent's validateServerName; returns a token, not prose. */
-export function validateMcpServerName(name: string): McpNameError | undefined {
-	if (!name) return "empty";
-	if (name.length > MCP_SERVER_NAME_MAX) return "tooLong";
-	if (!MCP_SERVER_NAME_PATTERN.test(name)) return "invalidChars";
-	return undefined;
-}
-
 export interface McpWizardErrors {
 	name?: McpNameError;
 	command?: "required";
 	url?: "required" | "invalid";
-}
-
-/** http(s) only — anything else the agent would reject on connect. */
-export function isValidMcpUrl(value: string): boolean {
-	try {
-		const url = new URL(value);
-		return url.protocol === "http:" || url.protocol === "https:";
-	} catch {
-		return false;
-	}
 }
 
 /** Transport-field validation shared by the test pre-check and submit. */
@@ -168,11 +142,20 @@ export function buildMcpServerInput(values: McpWizardValues): RpcMcpServerInput 
 // Wizard dialog
 // ---------------------------------------------------------------------------
 
+export type McpWizardSaveResult = { ok: true; message?: string } | { ok: false; error: string };
+export type McpWizardTestResult = { ok: true; toolNames?: string[]; toolCount?: number } | { ok: false; error: string };
+
 export interface McpServerWizardProps {
 	open: boolean;
 	onClose: () => void;
 	/** Successful add: parent closes the wizard and refetches the server list. */
 	onAdded: () => void;
+	/** Seed values merged over the defaults (e.g. default scope="user"). */
+	initialValues?: Partial<McpWizardValues>;
+	/** Custom save handler (defaults to active coding tab's `rpc.mcpAdd`). */
+	onSaveServer?: (name: string, config: RpcMcpServerInput, scope: McpScope) => Promise<McpWizardSaveResult>;
+	/** Custom pre-save test handler (defaults to active coding tab's `rpc.mcpTest`). */
+	onTestServer?: (name: string, config: RpcMcpServerInput, scope: McpScope) => Promise<McpWizardTestResult>;
 }
 
 const TRANSPORTS: Array<{ id: McpTransport; icon: ReactNode; hintKey: string }> = [
@@ -191,12 +174,25 @@ function FieldLabel({ children }: { children: ReactNode }) {
 	return <span className="mb-1.5 block text-omp-md font-medium text-(--omp-text-secondary)">{children}</span>;
 }
 
-export function McpServerWizard({ open, onClose, onAdded }: McpServerWizardProps) {
+export function McpServerWizard({
+	open,
+	onClose,
+	onAdded,
+	initialValues,
+	onSaveServer,
+	onTestServer,
+}: McpServerWizardProps) {
 	const t = useT();
 	return (
 		<Modal bodyClassName="p-0" onClose={onClose} open={open} size="md" title={t("mcp.wizard.title")}>
 			{/* Modal short-circuits when closed, so the form remounts fresh per open. */}
-			<McpServerWizardForm onAdded={onAdded} onCancel={onClose} />
+			<McpServerWizardForm
+				initialValues={initialValues}
+				onAdded={onAdded}
+				onCancel={onClose}
+				onSaveServer={onSaveServer}
+				onTestServer={onTestServer}
+			/>
 		</Modal>
 	);
 }
@@ -206,12 +202,26 @@ export interface McpServerWizardFormProps {
 	onAdded: () => void;
 	/** Seed values (tests, future edit mode). Merged over the defaults. */
 	initialValues?: Partial<McpWizardValues>;
+	/** Custom save handler (defaults to active coding tab's `rpc.mcpAdd`). */
+	onSaveServer?: (name: string, config: RpcMcpServerInput, scope: McpScope) => Promise<McpWizardSaveResult>;
+	/** Custom pre-save test handler (defaults to active coding tab's `rpc.mcpTest`). */
+	onTestServer?: (name: string, config: RpcMcpServerInput, scope: McpScope) => Promise<McpWizardTestResult>;
 }
 
-export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpServerWizardFormProps) {
+export function McpServerWizardForm({
+	onCancel,
+	onAdded,
+	initialValues,
+	onSaveServer,
+	onTestServer,
+}: McpServerWizardFormProps) {
 	const tabRpc = useTabRpc();
 	const t = useT();
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const usesCustomTransport = Boolean(onSaveServer || onTestServer);
+	const canSubmit = onSaveServer ? true : sidecarReady;
+	const canTest = onTestServer ? true : onSaveServer ? false : sidecarReady;
+	const showTestButton = !onSaveServer || Boolean(onTestServer);
 	const [values, setValues] = useState<McpWizardValues>(() => ({ ...initialMcpWizardValues(), ...initialValues }));
 	const [errors, setErrors] = useState<McpWizardErrors>({});
 	const [submitError, setSubmitError] = useState<string | null>(null);
@@ -242,24 +252,32 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 
 	useEffect(() => {
 		if (testView || submitError) {
-			feedbackRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+			feedbackRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
 		}
 	}, [testView, submitError]);
 
 	const handleTest = async (): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!canTest) return;
 		const configErrors = validateMcpWizardConfig(values);
 		setErrors(configErrors);
 		if (Object.keys(configErrors).length > 0) {
-			scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+			scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
 			return;
 		}
 		setSubmitError(null);
 		setTesting(true);
 		setTestView(null);
 		try {
-			const res = await tabRpc.mcpTest({ config: buildMcpServerInput(values) });
-			setTestView(res.success ? summarizeMcpTestData(res.data) : { kind: "error", error: describeError(res.error) });
+			const config = buildMcpServerInput(values);
+			if (onTestServer) {
+				const res = await onTestServer(values.name.trim(), config, values.scope);
+				setTestView(res.ok ? summarizeMcpTestData(res) : { kind: "error", error: describeError(res.error) });
+			} else {
+				const res = await tabRpc.mcpTest({ config });
+				setTestView(
+					res.success ? summarizeMcpTestData(res.data) : { kind: "error", error: describeError(res.error) },
+				);
+			}
 		} catch (cause) {
 			setTestView({ kind: "error", error: describeError(cause) });
 		} finally {
@@ -268,11 +286,11 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 	};
 
 	const handleSubmit = async (): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!canSubmit) return;
 		const formErrors = validateMcpWizardForm(values);
 		setErrors(formErrors);
 		if (Object.keys(formErrors).length > 0) {
-			scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+			scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
 			return;
 		}
 		const name = values.name.trim();
@@ -280,7 +298,18 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 		setSubmitting(true);
 		setSubmitError(null);
 		try {
-			const res = await tabRpc.mcpAdd(name, buildMcpServerInput(values), values.scope);
+			const config = buildMcpServerInput(values);
+			if (onSaveServer) {
+				const res = await onSaveServer(name, config, values.scope);
+				if (!res.ok) {
+					setSubmitError(describeError(res.error));
+					return;
+				}
+				toast({ variant: "success", message: res.message || t("mcp.wizard.added", { name }) });
+				onAdded();
+				return;
+			}
+			const res = await tabRpc.mcpAdd(name, config, values.scope);
 			if (!res.success) {
 				// Server-side failure: keep every field as typed.
 				setSubmitError(describeError(res.error));
@@ -297,7 +326,7 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 
 	return (
 		<div className="flex max-h-[70vh] flex-col">
-			{!sidecarReady && (
+			{!usesCustomTransport && !sidecarReady && (
 				<p className="px-4 pt-3 text-omp-sm text-(--omp-warning)" role="status">
 					{t("common.notConnected")}
 				</p>
@@ -473,26 +502,28 @@ export function McpServerWizardForm({ onCancel, onAdded, initialValues }: McpSer
 			</div>
 
 			<div className="flex shrink-0 items-center gap-2 border-t border-(--omp-border-muted) px-4 py-3">
-				<Button
-					disabled={!sidecarReady || submitting}
-					loading={testing}
-					onClick={() => void handleTest()}
-					size="sm"
-					title={!sidecarReady ? t("common.notConnected") : undefined}
-					variant="secondary"
-				>
-					{t("mcp.wizard.test")}
-				</Button>
+				{showTestButton && (
+					<Button
+						disabled={!canTest || submitting}
+						loading={testing}
+						onClick={() => void handleTest()}
+						size="sm"
+						title={!canTest ? t("common.notConnected") : undefined}
+						variant="secondary"
+					>
+						{t("mcp.wizard.test")}
+					</Button>
+				)}
 				<span className="flex-1" />
 				<Button disabled={busy} onClick={onCancel} size="sm" variant="ghost">
 					{t("common.cancel")}
 				</Button>
 				<Button
-					disabled={!sidecarReady || testing}
+					disabled={!canSubmit || testing}
 					loading={submitting}
 					onClick={() => void handleSubmit()}
 					size="sm"
-					title={!sidecarReady ? t("common.notConnected") : undefined}
+					title={!canSubmit ? t("common.notConnected") : undefined}
 					variant="primary"
 				>
 					{t("mcp.wizard.submit")}

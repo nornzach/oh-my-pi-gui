@@ -9,6 +9,13 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import {
+	appendConnectorNote,
+	buildConnectorUpdateNote,
+	formatConnectorNotesBlock,
+} from "../../shared/bot-core/connector-notes";
+import { ConnectorOAuthTracker } from "../../shared/bot-core/connector-oauth";
+import { type ConnectorCardPayload, runOmpPluginsToolAction } from "../../shared/bot-core/connector-tools";
+import {
 	type BotMemoryScopeRef,
 	extractComplexRunTakeaway,
 	formatLiveMemoryContext,
@@ -25,7 +32,7 @@ import {
 	startOfTodayMs,
 	textFromMessage,
 } from "../../shared/bot-core/message-utils";
-import { normalizePluginToolActionInput, OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
+import { OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
 import { BOT_ROUTINE_HOST_TOOL } from "../../shared/bot-core/routine-tool";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import { BOT_SAVE_SKILL_HOST_TOOL, validateAndFormatBotSkill } from "../../shared/bot-core/skill-tool";
@@ -45,7 +52,6 @@ import type {
 	BotAttachment,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
-	BotConnectorItem,
 	BotConnectorSnapshot,
 	BotLogEntry,
 	BotMemoryItem,
@@ -84,6 +90,7 @@ import {
 	type HostToolDefinition,
 	type ImageContent,
 	type RpcCommand,
+	type RpcMcpServerInput,
 	type RpcResponse,
 } from "../../shared/rpc-types";
 import { nextFireAfter } from "../../shared/schedule";
@@ -132,6 +139,74 @@ const MAX_PARALLEL_GROUP_BOTS = 4;
 const ROUTINE_CIRCUIT_BREAKER_THRESHOLD = 5;
 const MIN_CHECK_BACK_MINUTES = 1;
 const MAX_CHECK_BACK_MINUTES = 129_600;
+
+function parseRawMcpServerEntry(rawJson: string, name: string): RpcMcpServerInput | null {
+	try {
+		const parsed = JSON.parse(rawJson) as unknown;
+		if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return null;
+		const entry = parsed.mcpServers[name];
+		if (!isRecord(entry)) return null;
+		const url = typeof entry.url === "string" && entry.url.trim() ? entry.url.trim() : undefined;
+		const command = typeof entry.command === "string" && entry.command.trim() ? entry.command.trim() : undefined;
+		const rawType = entry.type ?? entry.transport;
+		const transport: "stdio" | "http" | "sse" =
+			rawType === "stdio" || rawType === "http" || rawType === "sse"
+				? rawType
+				: command && !url
+					? "stdio"
+					: url
+						? "http"
+						: "stdio";
+		const timeoutVal =
+			typeof entry.timeoutMs === "number" && Number.isFinite(entry.timeoutMs) && entry.timeoutMs > 0
+				? Math.round(entry.timeoutMs)
+				: typeof entry.timeout === "number" && Number.isFinite(entry.timeout) && entry.timeout > 0
+					? Math.round(entry.timeout)
+					: undefined;
+		const platforms = Array.isArray(entry.platforms)
+			? entry.platforms
+					.filter((item): item is string => typeof item === "string")
+					.map(item => item.trim())
+					.filter(Boolean)
+			: undefined;
+		if (transport === "http" || transport === "sse") {
+			if (!url) return null;
+			const headers: Record<string, string> = {};
+			if (isRecord(entry.headers)) {
+				for (const [k, v] of Object.entries(entry.headers)) {
+					if (typeof v === "string") headers[k] = v;
+				}
+			}
+			return {
+				transport,
+				url,
+				...(Object.keys(headers).length > 0 ? { headers } : {}),
+				...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+				...(platforms && platforms.length > 0 ? { platforms } : {}),
+			};
+		}
+		if (!command) return null;
+		const args = Array.isArray(entry.args)
+			? entry.args.filter((item): item is string => typeof item === "string")
+			: undefined;
+		const env: Record<string, string> = {};
+		if (isRecord(entry.env)) {
+			for (const [k, v] of Object.entries(entry.env)) {
+				if (typeof v === "string") env[k] = v;
+			}
+		}
+		return {
+			transport: "stdio",
+			command,
+			...(args && args.length > 0 ? { args } : {}),
+			...(Object.keys(env).length > 0 ? { env } : {}),
+			...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+			...(platforms && platforms.length > 0 ? { platforms } : {}),
+		};
+	} catch {
+		return null;
+	}
+}
 
 function isTerminalRunState(state: BotRun["state"]): boolean {
 	return state === "succeeded" || state === "failed" || state === "cancelled" || state === "skipped_overlap";
@@ -393,6 +468,37 @@ export class BotRuntime {
 		{ botId: string; resolve: (res: RpcResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
 	>();
 	readonly #seededCatalogsState = { done: false };
+	readonly #oauth = new ConnectorOAuthTracker<ExecSession>({
+		sendUiResponse: (session, response) => session.send({ type: "extension_ui_response", ...response }),
+		emit: event => this.#events.emit(event),
+		openUrl: (botId, url) => {
+			this.#recordLog(botId, "info", `Authorization URL opened: ${url}`);
+			// In desktop containers, also open in the container Chromium (:99) so loopback callbacks complete.
+			const latestBot = this.#store.getBot(botId);
+			if (latestBot && latestBot.containerProfile !== "headless") {
+				void this.#supervisor
+					.command(botId, [
+						"sh",
+						"-c",
+						'DISPLAY=:99 nohup chromium --no-sandbox "$1" >/dev/null 2>&1 &',
+						"sh",
+						url,
+					])
+					.catch(() => undefined);
+			}
+		},
+		cancelReauth: async (botId, connectorId) => {
+			const botSession = this.#sessions.get(botId);
+			if (!botSession) return;
+			await this.#sendRpcOnSession(
+				botSession,
+				botId,
+				{ type: "mcp_reauth_cancel", name: connectorId },
+				10_000,
+			).catch(() => null);
+		},
+	});
+	readonly #pendingConnectorNotes = new Map<string, string[]>();
 	#modelsCache: { at: number; models: Array<{ id: string; provider: string; name?: string }> } | null = null;
 	readonly #maxRunRetries: number;
 	readonly #retryBaseDelayMs: number;
@@ -636,6 +742,8 @@ export class BotRuntime {
 		this.#rootActiveRuns.clear();
 		this.#vncTickets.clear();
 		this.#watchVncTickets.clear();
+		this.#oauth.dispose();
+		this.#pendingConnectorNotes.clear();
 	}
 
 	markRead(targetKey: string, readAt?: number): void {
@@ -659,6 +767,7 @@ export class BotRuntime {
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
 		this.#closeSession(botId);
+		this.#pendingConnectorNotes.delete(botId);
 		this.#store.clearMessages(botId);
 		this.#store.clearDelegationsForBot(botId);
 		this.#store.clearDmRunsForBot(botId);
@@ -787,6 +896,7 @@ export class BotRuntime {
 			this.#store.listRuns(botId).find(run => run.state === "running")?.id;
 		if (running) await this.cancelRun(running);
 		this.#closeSession(botId);
+		this.#pendingConnectorNotes.delete(botId);
 		this.#cancelQueued(botId);
 		this.#computerTools.cleanupBot(botId);
 		for (const [ticket, value] of this.#watchVncTickets) {
@@ -2538,14 +2648,39 @@ export class BotRuntime {
 		return { sessionPath: normalized, totalTurnsRead: turns.length, turns: turns.slice(-maxTurns) };
 	}
 
+	async #readRawMcpConfig(
+		bot: BotProfile,
+		name: string,
+		scope: "user" | "project",
+	): Promise<RpcMcpServerInput | null> {
+		const isRunning =
+			this.#readyContainers.has(bot.id) ||
+			this.#sessions.has(bot.id) ||
+			this.#store.getComputer(bot.id).state === "running";
+		if (!isRunning) return null;
+		const candidates =
+			scope === "user"
+				? ["/data/.omp/agent/mcp.json"]
+				: ["/data/workspace/.omp/mcp.json", "/data/workspace/mcp.json", "/data/workspace/.mcp.json"];
+		for (const filePath of candidates) {
+			try {
+				const bytes = await this.#supervisor.readFile(bot.id, filePath);
+				const parsed = parseRawMcpServerEntry(new TextDecoder().decode(bytes), name);
+				if (parsed) return parsed;
+			} catch {
+				// File missing or container read error; try next candidate.
+			}
+		}
+		return null;
+	}
+
 	#createRemoteOmpBridge(bot: BotProfile): OmpEcosystemBridge {
 		return new OmpEcosystemBridge({
 			runRpc: (cmd, timeoutMs) => this.#sendRpcCommand(bot, cmd, timeoutMs),
-			reloadAllSidecars: async () => {
-				for (const sess of this.#sessions.values()) {
-					sess.session.send({ type: "reload_plugins", id: `bot-reload-${++this.#nextId}` });
-				}
-			},
+			// Each remote bot container has its own isolated /data volume; Core already reloads
+			// the acting container's sidecar, so never broadcast reload_plugins to unrelated containers.
+			reloadOtherSidecars: async () => {},
+			readRawMcpConfig: (name, scope) => this.#readRawMcpConfig(bot, name, scope),
 			fetchStats: async (endpoint, params) => this.#queryRemoteUsageStats(endpoint, params),
 			listSessions: async () => await this.#listContainerSessions(bot.id),
 			searchSessionContent: async (query, paths) => {
@@ -2681,19 +2816,107 @@ export class BotRuntime {
 	async searchConnectors(
 		botId: string,
 		query = "",
-		options?: { refresh?: boolean; limit?: number },
+		options?: { refresh?: boolean; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
 	): Promise<BotConnectorSnapshot> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
-		await this.#ensureComputer(bot);
-		return await this.#createRemoteOmpBridge(bot).searchConnectors(query, options);
+		// Never cold-boot a container or sidecar on passive prefetch when bootIfNeeded is false.
+		if (!this.#sessions.has(bot.id) && options?.bootIfNeeded !== true) {
+			return {
+				query: query.trim(),
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 0,
+			};
+		}
+		if (!this.#sessions.has(bot.id)) {
+			await this.#ensureComputer(bot);
+		}
+		return await this.#createRemoteOmpBridge(bot).searchConnectors(query, {
+			refresh: options?.refresh,
+			limit: options?.limit,
+			allowSeed: options?.allowSeed === true,
+		});
 	}
 
 	async runConnectorAction(botId: string, input: BotConnectorActionInput): Promise<BotConnectorActionResult> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
 		await this.#ensureComputer(bot);
-		return await this.#createRemoteOmpBridge(bot).runConnectorAction(input);
+		const reauthConnector = input.action === "reauth" ? input.id.trim() : "";
+		return await this.#oauth.withReauthTracking(bot.id, reauthConnector, async () => {
+			const result = await this.#createRemoteOmpBridge(bot).runConnectorAction(input);
+			this.#afterConnectorMutation(bot, input, result, { runId: null, recordConversationNote: true });
+			return result;
+		});
+	}
+
+	submitConnectorOAuth(botId: string, requestId: string, code: string): { ok: boolean; error?: string } {
+		return this.#oauth.submit(requestId, code, botId);
+	}
+
+	async cancelConnectorOAuth(
+		botId: string,
+		connectorId?: string,
+		requestId?: string,
+	): Promise<{ ok: boolean; error?: string }> {
+		return await this.#oauth.cancel(botId, connectorId, requestId);
+	}
+
+	#afterConnectorMutation(
+		bot: BotProfile,
+		input: BotConnectorActionInput,
+		result: BotConnectorActionResult,
+		options?: { runId?: string | null; recordConversationNote?: boolean },
+	): void {
+		if (input.action === "test") return;
+		const detail = redactBotSecrets(
+			`${input.itemType}:${input.id}${input.scope ? ` (${input.scope})` : ""}${result.ok ? "" : ` - ${result.error || result.message}`}`,
+		).slice(0, 400);
+		this.#recordAudit(
+			bot.id,
+			`connector.${input.action}`,
+			result.ok ? "allow" : "error",
+			detail,
+			options?.runId ?? null,
+		);
+
+		if (result.restartRequired) {
+			if (this.#running.has(bot.id) || this.#activeRuns.has(bot.id)) {
+				this.#staleSessions.add(bot.id);
+			} else {
+				this.#closeSession(bot.id);
+			}
+		}
+
+		if (input.action === "cancel_reauth") {
+			this.#oauth.cancelForConnector(bot.id, input.id);
+		}
+
+		if (result.ok || result.item) {
+			const isRemoval = input.action === "uninstall" || input.action === "remove_mcp";
+			const isRename =
+				input.action === "update_mcp" &&
+				Boolean(input.targetId?.trim()) &&
+				input.targetId!.trim().toLowerCase() !== input.id.trim().toLowerCase();
+			const removedId = (isRemoval || isRename) && result.ok ? input.id.trim() : undefined;
+			this.#events.emit({
+				type: "connectors.updated",
+				botId: bot.id,
+				...(result.item ? { item: result.item } : {}),
+				...(removedId ? { removedId } : {}),
+				itemType: result.itemType ?? result.item?.itemType ?? input.itemType,
+				action: input.action,
+			});
+		}
+
+		if (options?.recordConversationNote && result.ok) {
+			const note = buildConnectorUpdateNote(input, result);
+			const msg = this.#store.addMessage(bot.id, "system", note, null, { source: "chat" });
+			this.#events.emit({ type: "message.created", message: msg });
+			appendConnectorNote(this.#pendingConnectorNotes, bot.id, note);
+		}
 	}
 
 	async syncSeed(botId?: string): Promise<{ synced: string[]; errors: Array<{ botId: string; error: string }> }> {
@@ -2709,7 +2932,7 @@ export class BotRuntime {
 				}
 				const sess = this.#sessions.get(target.id);
 				if (sess) {
-					sess.session.send({ type: "reload_plugins", id: `bot-sync-reload-${++this.#nextId}` });
+					await this.#sendRpcOnSession(sess, target.id, { type: "reload_plugins" }, 20_000).catch(() => null);
 				}
 				synced.push(target.id);
 			} catch (err) {
@@ -2868,6 +3091,7 @@ export class BotRuntime {
 						if (!current) return;
 						clearRoutineToken();
 						if (opened) this.#sessions.delete(bot.id);
+						this.#oauth.clearForBot(bot.id, true);
 						this.#rejectRpcWaitersForBot(bot.id, new Error("Bot disconnected."));
 						const active = this.#activeRuns.get(bot.id);
 						if (active) {
@@ -3111,7 +3335,10 @@ export class BotRuntime {
 			const recentMem = [...extraPinned, ...recentRaw];
 			const liveMemBlock = formatLiveMemoryContext(recalledMem, recentMem, 2_800);
 			botSession.lastInjectedMemoryAt = Math.max(memQueryAt, ...recentRaw.map(m => m.updatedAt));
-			const promptMessage = liveMemBlock ? `${liveMemBlock}${prompt}` : prompt;
+			const connectorNotes = !meta?.groupId ? this.#pendingConnectorNotes.get(bot.id) : undefined;
+			if (connectorNotes) this.#pendingConnectorNotes.delete(bot.id);
+			const connectorBlock = formatConnectorNotesBlock(connectorNotes);
+			const promptMessage = `${liveMemBlock}${connectorBlock}${prompt}`;
 			armRunTimer();
 			session.send({
 				type: "prompt",
@@ -3174,32 +3401,12 @@ export class BotRuntime {
 			waiter.resolve(frame as unknown as RpcResponse);
 			return;
 		}
-		// Surface OAuth `open_url` requests even outside active prompt turns (e.g. inline connector reauth, #21).
-		if (frame.type === "extension_ui_request" && frame.method === "open_url") {
-			const targetUrl = String(frame.launchUrl || frame.url || "").trim();
-			if (/^https?:\/\//i.test(targetUrl)) {
-				this.#events.emit({
-					type: "oauth.url",
-					botId: bot.id,
-					url: targetUrl,
-					...(typeof frame.title === "string" && frame.title ? { title: frame.title } : {}),
-				});
-				this.#recordLog(bot.id, "info", `Authorization URL opened: ${targetUrl}`);
-				// In desktop containers, also open in the container Chromium (:99) so loopback callbacks complete.
-				const latestBot = this.#store.getBot(bot.id) ?? bot;
-				if (latestBot.containerProfile !== "headless") {
-					void this.#supervisor
-						.command(bot.id, [
-							"sh",
-							"-c",
-							'DISPLAY=:99 nohup chromium --no-sandbox "$1" >/dev/null 2>&1 &',
-							"sh",
-							targetUrl,
-						])
-						.catch(() => undefined);
-				}
+		// Surface OAuth `open_url`, manual code `input`, and `cancel` UI requests both inside and outside active prompt turns.
+		if (frame.type === "extension_ui_request") {
+			const session = this.#sessions.get(bot.id)?.session;
+			if (session && this.#oauth.handleExtensionUi(bot.id, session, frame as unknown as ExtensionUIRequest)) {
+				return;
 			}
-			return;
 		}
 		const active = this.#activeRuns.get(bot.id);
 		if (!active) return;
@@ -3442,6 +3649,7 @@ export class BotRuntime {
 			this.#routineTokens.delete(routineToken);
 		}
 		this.#rejectRpcWaitersForBot(botId, new Error("Bot session closed."));
+		this.#oauth.clearForBot(botId, true);
 		const active = this.#activeRuns.get(botId);
 		if (active) {
 			this.#denyPendingApprovals(active.runId);
@@ -4018,16 +4226,14 @@ export class BotRuntime {
 				return "The view card is displayed on screen.";
 			}
 			case "omp_plugins": {
-				const action = typeof args.action === "string" ? args.action.trim() : "list";
 				const bridge = this.#createRemoteOmpBridge(bot);
-				const shouldRenderCard = args.render_card !== false;
-				const emitConnectorCard = (items: BotConnectorItem[], title?: string, queryStr?: string) => {
-					if (items.length === 0) return;
+				const emitConnectorCard = (data: ConnectorCardPayload, title?: string) => {
+					if (data.items.length === 0 && !data.unavailableReason) return;
 					const viewCard: BotViewCard = {
 						id: randomUUID(),
-						title: title || (queryStr ? `Plugins & Connectors · ${queryStr}` : "Plugins & Connectors"),
+						title: title || undefined,
 						kind: "connectors",
-						data: { items, query: queryStr ?? "" },
+						data,
 					};
 					if (active.groupId && this.#store.getGroup(active.groupId)) {
 						const groupMsg = this.#store.addGroupMessage(
@@ -4050,59 +4256,15 @@ export class BotRuntime {
 						this.#events.emit({ type: "message.created", message: msg });
 					}
 				};
-				if (action === "list" || action === "search") {
-					const query = typeof args.query === "string" ? args.query : "";
-					const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 12;
-					const snap = await bridge.searchConnectors(query, { limit });
-					if (shouldRenderCard && snap.items.length > 0) {
-						emitConnectorCard(
-							snap.items.slice(0, 12),
-							typeof args.card_title === "string" ? args.card_title : undefined,
-							query,
-						);
-					}
-					return JSON.stringify(snap);
-				}
-				if (action === "propose_mcp") {
-					const name = typeof args.id === "string" ? args.id.trim() : "";
-					const transport = args.transport === "sse" || args.transport === "stdio" ? args.transport : "http";
-					if (!name) throw new Error("id (MCP server name) is required for propose_mcp.");
-					const proposed: BotConnectorItem = {
-						itemType: "mcp",
-						id: name,
-						name,
-						description:
-							typeof args.description === "string" ? args.description : `${transport.toUpperCase()} MCP`,
-						transport,
-						installed: false,
-						enabled: false,
-						proposedMcp: {
-							name,
-							transport,
-							...(typeof args.url === "string" ? { url: args.url } : {}),
-							...(typeof args.command === "string" ? { command: args.command } : {}),
-							...(Array.isArray(args.args)
-								? { args: args.args.filter((a): a is string => typeof a === "string") }
-								: {}),
-						},
-					};
-					if (shouldRenderCard) {
-						emitConnectorCard(
-							[proposed],
-							typeof args.card_title === "string" ? args.card_title : `Connect ${name}`,
-						);
-					}
-					return JSON.stringify({ proposed });
-				}
-				const actionInput = normalizePluginToolActionInput(args);
-				if (!actionInput) {
-					throw new Error(`id is required for omp_plugins action="${action}".`);
-				}
-				const result = await bridge.runConnectorAction(actionInput);
-				if (shouldRenderCard && result.item) {
-					emitConnectorCard([result.item]);
-				}
-				return JSON.stringify(result);
+				return await runOmpPluginsToolAction(bridge, args, {
+					emitCard: emitConnectorCard,
+					withReauthTracking: (connectorId, fn) => this.#oauth.withReauthTracking(bot.id, connectorId, fn),
+					afterMutation: (input, result) =>
+						this.#afterConnectorMutation(bot, input, result, {
+							runId: active.runId,
+							recordConversationNote: false,
+						}),
+				});
 			}
 			case "omp_models": {
 				const action =
@@ -4904,6 +5066,9 @@ export class BotRuntime {
 	async #handleExtensionUi(botId: string, runId: string, request: ExtensionUIRequest): Promise<void> {
 		const session = this.#sessions.get(botId)?.session;
 		if (!session) return;
+		if (this.#oauth.handleExtensionUi(botId, session, request)) {
+			return;
+		}
 		const run = this.#store.getRun(runId);
 		if (!run || isTerminalRunState(run.state)) {
 			if (this.#sessions.get(botId)?.session === session) {

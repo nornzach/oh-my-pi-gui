@@ -1,30 +1,82 @@
 import {
+	AlertTriangle,
+	ArrowUpCircle,
 	CheckCircle2,
+	ChevronDown,
+	ChevronRight,
 	Download,
+	ExternalLink,
 	FlaskConical,
 	KeyRound,
 	Link2,
 	Plug,
 	Power,
 	Puzzle,
+	RefreshCw,
+	RotateCw,
 	Trash2,
 	Unplug,
+	X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { BotConnectorActionInput, BotConnectorActionResult, BotConnectorItem } from "../../../shared/bot-protocol";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import type {
+	BotConnectorActionInput,
+	BotConnectorActionResult,
+	BotConnectorItem,
+	BotConnectorOAuthPrompt,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { useBotHostStore } from "../../stores/bot-host";
+import { connectorItemKey, deriveConnectorItemAfterAction, useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Spinner } from "../common";
+import { CopyButton } from "../common/CopyButton";
 
 const CONNECTOR_TEST_TOOLS_LIMIT = 8;
+const TRUSTED_CATALOGS_PREF = "pluginCatalogsTrusted";
+
+const trustedCatalogsMemory = new Set<string>();
+
+export function resetTrustedCatalogCacheForTests(): void {
+	trustedCatalogsMemory.clear();
+}
+
+async function readTrustedCatalogs(): Promise<Set<string>> {
+	const result = new Set<string>(trustedCatalogsMemory);
+	try {
+		const stored = await window.omp?.prefs?.get(TRUSTED_CATALOGS_PREF);
+		if (Array.isArray(stored)) {
+			for (const entry of stored) {
+				if (typeof entry === "string" && entry.trim()) result.add(entry.trim());
+			}
+		}
+	} catch {
+		// fall back to in-memory cache
+	}
+	return result;
+}
+
+async function rememberTrustedCatalogs(sources: readonly string[]): Promise<void> {
+	const clean = sources.map(s => s.trim()).filter(Boolean);
+	if (clean.length === 0) return;
+	for (const src of clean) trustedCatalogsMemory.add(src);
+	try {
+		const existing = await readTrustedCatalogs();
+		for (const src of clean) existing.add(src);
+		await window.omp?.prefs?.set(TRUSTED_CATALOGS_PREF, [...existing]);
+	} catch {
+		// best-effort persistence
+	}
+}
 
 interface ConnectorFeedbackState {
 	ok: boolean;
 	text: string;
+	/** Raw server message, surfaced as a tooltip while `text` stays localized. */
+	title?: string;
 	toolNames?: string[];
 	durationMs?: number;
 	checkedAt?: string;
+	restartRequired?: boolean;
 }
 
 function formatCheckTime(timestamp: number): string {
@@ -40,12 +92,14 @@ function connectorSyncKey(item: BotConnectorItem): string {
 		item.name,
 		item.description,
 		item.marketplace,
+		item.sourceType,
 		item.source,
 		item.logoOwner,
 		item.category,
 		item.version,
 		item.status,
 		item.authState,
+		item.lastError,
 		item.installed,
 		item.enabled,
 		item.toolCount,
@@ -56,10 +110,145 @@ function connectorSyncKey(item: BotConnectorItem): string {
 	]);
 }
 
+export interface BotConnectorOAuthBarProps {
+	prompt: BotConnectorOAuthPrompt;
+	compact?: boolean;
+}
+
+export function BotConnectorOAuthBar({ prompt, compact = false }: BotConnectorOAuthBarProps) {
+	const t = useT();
+	const [code, setCode] = useState("");
+	const [submitting, setSubmitting] = useState(false);
+	const [cancelling, setCancelling] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+
+	const handleOpenUrl = () => {
+		if (!prompt.url) return;
+		if (window.omp?.system?.openExternal) {
+			void window.omp.system.openExternal(prompt.url);
+		} else {
+			window.open(prompt.url, "_blank", "noopener,noreferrer");
+		}
+	};
+
+	const handleSubmit = async () => {
+		const trimmed = code.trim();
+		if (!trimmed || submitting || cancelling) return;
+		setSubmitting(true);
+		setError(null);
+		try {
+			const res = await useBotHostStore.getState().submitConnectorOAuthCode(prompt.requestId, trimmed, prompt.botId);
+			if (!res.ok) {
+				setError(res.error || t("bots.connectors.oauthError"));
+			} else {
+				setCode("");
+			}
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setSubmitting(false);
+		}
+	};
+
+	const handleCancel = async () => {
+		if (cancelling) return;
+		setCancelling(true);
+		setError(null);
+		try {
+			const res = await useBotHostStore
+				.getState()
+				.cancelConnectorOAuth(prompt.botId, prompt.connectorId, prompt.requestId);
+			if (!res.ok) {
+				setError(res.error || t("bots.connectors.oauthError"));
+			}
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setCancelling(false);
+		}
+	};
+
+	return (
+		<div
+			data-bot-connector-oauth=""
+			className={cx(
+				"flex flex-col gap-1.5 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim)",
+				compact ? "px-2.5 py-2" : "px-3 py-2.5",
+			)}
+		>
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="flex min-w-0 items-center gap-1.5">
+					<Spinner size="sm" />
+					<span className="truncate text-omp-xs font-medium text-(--omp-text)">
+						{prompt.title || t("bots.connectors.oauthTitle")}
+					</span>
+					{prompt.connectorId && (
+						<span className="rounded bg-(--omp-badge-bg) px-1.5 py-0.5 font-mono text-omp-xxs text-(--omp-muted)">
+							{prompt.connectorId}
+						</span>
+					)}
+				</div>
+				<div className="flex shrink-0 items-center gap-1.5">
+					{prompt.url && (
+						<Button type="button" size="sm" variant="secondary" onClick={handleOpenUrl}>
+							<ExternalLink size={11} className="mr-1" />
+							{t("bots.connectors.oauthOpenBrowser")}
+						</Button>
+					)}
+					<Button
+						type="button"
+						size="sm"
+						variant="ghost"
+						disabled={cancelling}
+						onClick={() => void handleCancel()}
+					>
+						{cancelling ? <Spinner size="sm" /> : <X size={11} className="mr-1" />}
+						{t("bots.connectors.oauthCancel")}
+					</Button>
+				</div>
+			</div>
+			<div className="flex items-center gap-1.5">
+				<input
+					type="text"
+					value={code}
+					disabled={submitting || cancelling}
+					onChange={event => setCode(event.target.value)}
+					onKeyDown={event => {
+						if (event.key === "Enter") {
+							event.preventDefault();
+							void handleSubmit();
+						}
+					}}
+					placeholder={prompt.placeholder || t("bots.connectors.oauthCodePlaceholder")}
+					aria-label={prompt.placeholder || t("bots.connectors.oauthCodePlaceholder")}
+					className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) focus:outline-none"
+				/>
+				<Button
+					type="button"
+					size="sm"
+					variant="primary"
+					disabled={!code.trim() || submitting || cancelling}
+					onClick={() => void handleSubmit()}
+				>
+					{submitting ? <Spinner size="sm" /> : t("bots.connectors.oauthSubmit")}
+				</Button>
+			</div>
+			{error && (
+				<div className="flex items-start gap-1.5 text-omp-xxs text-(--omp-error)">
+					<span className="min-w-0 flex-1 break-words">{error}</span>
+					<CopyButton text={error} />
+				</div>
+			)}
+		</div>
+	);
+}
+
 export interface BotConnectorRowProps {
 	item: BotConnectorItem;
 	botId?: string;
 	compact?: boolean;
+	/** Vestigial: the OAuth bar renders once per card/popover, never per row. */
+	hideInlineOAuth?: boolean;
 	onMutated?: (updated: BotConnectorItem | null, action: BotConnectorActionInput["action"]) => void;
 }
 
@@ -128,12 +317,20 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 		const id = typeof rec.id === "string" ? rec.id : typeof rec.name === "string" ? rec.name : "";
 		if (!id) continue;
 		const name = typeof rec.name === "string" && rec.name ? rec.name : id;
+		const sourceType =
+			rec.sourceType === "marketplace" ||
+			rec.sourceType === "npm" ||
+			rec.sourceType === "git" ||
+			rec.sourceType === "builtin"
+				? rec.sourceType
+				: undefined;
 		result.push({
 			itemType,
 			id,
 			name,
 			description: typeof rec.description === "string" ? rec.description : undefined,
 			marketplace: typeof rec.marketplace === "string" ? rec.marketplace : undefined,
+			sourceType,
 			source: typeof rec.source === "string" ? rec.source : undefined,
 			logoOwner: typeof rec.logoOwner === "string" ? rec.logoOwner : undefined,
 			category: typeof rec.category === "string" ? rec.category : undefined,
@@ -151,6 +348,7 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 				rec.authState === "required"
 					? rec.authState
 					: undefined,
+			lastError: typeof rec.lastError === "string" ? rec.lastError : undefined,
 			transport:
 				rec.transport === "stdio" || rec.transport === "http" || rec.transport === "sse"
 					? rec.transport
@@ -167,14 +365,33 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 	return result;
 }
 
-export function BotConnectorRow({ item: initialItem, botId, compact = false, onMutated }: BotConnectorRowProps) {
+export const BotConnectorRow = memo(function BotConnectorRow({
+	item: initialItem,
+	botId,
+	compact = false,
+	onMutated,
+}: BotConnectorRowProps) {
 	const t = useT();
-	const [item, setItem] = useState<BotConnectorItem>(initialItem);
+	const rowKey = connectorItemKey(initialItem.itemType, initialItem.id);
+	const liveStoreItem = useBotHostStore(s =>
+		!botId || s.connectorSnapshotBotId === botId ? s.connectorItemsByKey[rowKey] : undefined,
+	);
+	const removedInStore = useBotHostStore(
+		s => (!botId || s.connectorSnapshotBotId === botId) && Boolean(s.removedConnectorKeys[rowKey]),
+	);
+	const busy = useBotHostStore(s => s.busyConnectorKey !== null);
+
+	const [localItem, setLocalItem] = useState<BotConnectorItem>(initialItem);
 	const [busyAction, setBusyAction] = useState<BotConnectorActionInput["action"] | null>(null);
 	const [feedback, setFeedback] = useState<ConnectorFeedbackState | null>(null);
 	const [removed, setRemoved] = useState(false);
 	const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
-	const lastSyncedKeyRef = useRef<string>(connectorSyncKey(initialItem));
+	const [confirmRemoveMcpOpen, setConfirmRemoveMcpOpen] = useState(false);
+	const [confirmTrustOpen, setConfirmTrustOpen] = useState(false);
+	const [showProposedConfig, setShowProposedConfig] = useState(false);
+
+	const incomingKey = useMemo(() => connectorSyncKey(initialItem), [initialItem]);
+	const lastSyncedKeyRef = useRef<string>(incomingKey);
 	const busyRef = useRef(false);
 	const mountedRef = useRef(true);
 
@@ -185,18 +402,25 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 		};
 	}, []);
 
-	const incomingKey = connectorSyncKey(initialItem);
 	useEffect(() => {
 		if (incomingKey === lastSyncedKeyRef.current) return;
 		lastSyncedKeyRef.current = incomingKey;
-		setItem(initialItem);
+		setLocalItem(initialItem);
 	}, [incomingKey, initialItem]);
+
+	// Reconcile against live store snapshot so historical chat cards stay up-to-date.
+	const item: BotConnectorItem = liveStoreItem
+		? { ...localItem, ...liveStoreItem, proposedMcp: undefined }
+		: localItem;
+
+	const isMcp = item.itemType === "mcp";
+	const isAnyBusy = busy || busyAction !== null;
 
 	const runAction = async (
 		action: BotConnectorActionInput["action"],
 		extra?: Partial<BotConnectorActionInput>,
 	): Promise<void> => {
-		if (busyRef.current) return;
+		if (busyRef.current || useBotHostStore.getState().busyConnectorKey !== null) return;
 		busyRef.current = true;
 		const startedAt = Date.now();
 		setBusyAction(action);
@@ -232,39 +456,14 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 				onMutated?.(null, action);
 				return;
 			}
-			const nextItem: BotConnectorItem = res.item
-				? { ...item, ...res.item, proposedMcp: undefined }
-				: {
-						...item,
-						proposedMcp: action === "add_mcp" ? undefined : item.proposedMcp,
-						installed:
-							action === "install" || action === "add_mcp"
-								? true
-								: action === "uninstall"
-									? false
-									: item.installed,
-						enabled:
-							action === "enable" || action === "install" || action === "connect" || action === "add_mcp"
-								? true
-								: action === "disable" || action === "disconnect" || action === "uninstall"
-									? false
-									: item.enabled,
-						status:
-							item.itemType === "mcp"
-								? action === "connect" || action === "reconnect" || action === "reauth" || action === "add_mcp"
-									? "connected"
-									: action === "disconnect" || action === "disable"
-										? "disconnected"
-										: item.status
-								: item.status,
-						authState: action === "reauth" ? "authorized" : item.authState,
-						...(action === "test" && res.toolNames ? { toolCount: res.toolNames.length } : {}),
-					};
-			setItem(nextItem);
+			const nextItem = deriveConnectorItemAfterAction(item, actionPayload, res) ?? item;
+			setLocalItem(nextItem);
 			setFeedback({
 				ok: true,
-				text: res.message,
+				text: t(`bots.connectors.ok.${action}`, { name: item.name }),
+				title: res.message,
 				toolNames: res.toolNames,
+				restartRequired: Boolean(res.restartRequired || res.activation === "restart-required"),
 				...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
 			});
 			onMutated?.(nextItem, action);
@@ -282,43 +481,77 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 		}
 	};
 
+	const trustSource = item.source?.trim() || item.marketplace?.trim() || "";
+	// Fail-closed: a non-builtin item without any source must still be trusted explicitly,
+	// keyed by its id so the decision persists across sessions.
+	const trustKey = trustSource || item.id.trim();
+
+	const handleRequestInstall = async (): Promise<void> => {
+		if (isAnyBusy) return;
+		if (item.sourceType !== "builtin") {
+			const trusted = await readTrustedCatalogs();
+			const alreadyTrusted =
+				trusted.has(trustKey) || (item.marketplace ? trusted.has(item.marketplace.trim()) : false);
+			if (!alreadyTrusted) {
+				if (mountedRef.current) setConfirmTrustOpen(true);
+				return;
+			}
+		}
+		await runAction("install");
+	};
+
 	if (removed) return null;
 
-	const isMcp = item.itemType === "mcp";
-	const needsAuth = isMcp && (item.authState === "required" || item.authState === "expired");
-	const isConnected = isMcp && item.enabled !== false && item.status === "connected";
-	const isProposedMcp = isMcp && Boolean(item.proposedMcp) && !item.installed;
-	const isPluginEnabled = !isMcp && Boolean(item.installed) && item.enabled !== false;
+	const isRemovedInStore = removedInStore && !liveStoreItem;
+	const needsAuth = !isRemovedInStore && isMcp && (item.authState === "required" || item.authState === "expired");
+	const isConnecting = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connecting";
+	const isConnected = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connected";
+	const isHttpOrSse = isMcp && (item.transport === "http" || item.transport === "sse");
+	const isProposedMcp = !isRemovedInStore && isMcp && Boolean(item.proposedMcp) && !item.installed;
+	const isPluginEnabled = !isRemovedInStore && !isMcp && Boolean(item.installed) && item.enabled !== false;
+	const isNpmPlugin = !isMcp && item.sourceType === "npm";
+	const isBuiltinPlugin = !isMcp && item.sourceType === "builtin";
+	const canMarketplaceMutate = !isMcp && !isNpmPlugin && !isBuiltinPlugin;
 
-	const statusDotClass =
-		isConnected || isPluginEnabled
+	const statusDotClass = isRemovedInStore
+		? "bg-(--omp-dim)"
+		: isConnected || isPluginEnabled
 			? "bg-(--omp-success)"
-			: needsAuth
-				? "bg-(--omp-warning)"
-				: isProposedMcp
-					? "bg-(--omp-accent)"
-					: "bg-(--omp-dim)";
+			: isConnecting
+				? "animate-pulse bg-(--omp-accent)"
+				: needsAuth
+					? "bg-(--omp-warning)"
+					: isProposedMcp
+						? "bg-(--omp-accent)"
+						: "bg-(--omp-dim)";
 
-	const statusLabel = isProposedMcp
-		? t("bots.connectors.readyToBind")
-		: isMcp
-			? needsAuth
-				? t("bots.connectors.authRequired")
-				: isConnected
-					? item.toolCount !== undefined && item.toolCount > 0
-						? t("bots.connectors.connectedTools", { count: item.toolCount })
-						: t("bots.connectors.connected")
-					: t("bots.connectors.disconnected")
-			: item.installed
-				? isPluginEnabled
-					? t("bots.connectors.enabled")
-					: t("bots.connectors.disabled")
-				: t("bots.connectors.available");
+	const statusLabel = isRemovedInStore
+		? t("bots.connectors.removed")
+		: isProposedMcp
+			? t("bots.connectors.readyToBind")
+			: isMcp
+				? isConnecting
+					? t("bots.connectors.connecting")
+					: needsAuth
+						? t("bots.connectors.authRequired")
+						: isConnected
+							? item.toolCount !== undefined && item.toolCount > 0
+								? t("bots.connectors.connectedTools", { count: item.toolCount })
+								: t("bots.connectors.connected")
+							: t("bots.connectors.disconnected")
+				: item.installed
+					? isPluginEnabled
+						? t("bots.connectors.enabled")
+						: t("bots.connectors.disabled")
+					: t("bots.connectors.available");
+
+	const showTargetLine = isMcp && Boolean(item.target) && item.target !== item.description;
 
 	return (
 		<div
 			data-bot-connector-id={item.id}
 			data-bot-connector-type={item.itemType}
+			{...(isRemovedInStore ? { "data-bot-connector-removed": "" } : {})}
 			className={cx(
 				"flex flex-col gap-1.5 rounded-xl border border-(--omp-border-muted)/80 bg-transparent transition-colors hover:border-(--omp-border)",
 				compact ? "px-2.5 py-2" : "px-3 py-2.5",
@@ -332,8 +565,15 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 						<span className="rounded bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted)">
 							{isMcp
 								? `MCP${item.transport ? ` · ${item.transport.toUpperCase()}` : ""}`
-								: item.marketplace || "OMP"}
+								: isNpmPlugin
+									? t("bots.connectors.npmManaged")
+									: item.marketplace || "OMP"}
 						</span>
+						{item.scope && (
+							<span className="rounded bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-dim)">
+								{item.scope}
+							</span>
+						)}
 						<span className="inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted)">
 							<span className={cx("size-1.5 rounded-full", statusDotClass)} />
 							{statusLabel}
@@ -344,18 +584,28 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 							{item.description}
 						</div>
 					)}
+					{showTargetLine && (
+						<div
+							className="mt-0.5 truncate font-mono text-omp-xxs text-(--omp-dim)"
+							title={item.target}
+							data-bot-connector-target=""
+						>
+							{item.target}
+						</div>
+					)}
 				</div>
 
 				{/* Inline one-click actions */}
 				<div className="flex shrink-0 items-center gap-1">
-					{isProposedMcp && item.proposedMcp ? (
+					{isRemovedInStore ? null : isProposedMcp && item.proposedMcp ? (
 						<Button
 							type="button"
 							size="sm"
 							variant="primary"
-							disabled={busyAction !== null}
+							disabled={isAnyBusy}
 							onClick={() =>
 								void runAction("add_mcp", {
+									scope: item.proposedMcp?.scope ?? item.scope ?? "user",
 									mcpConfig: {
 										type: item.proposedMcp?.transport,
 										url: item.proposedMcp?.url,
@@ -363,6 +613,9 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 										args: item.proposedMcp?.args,
 										headers: item.proposedMcp?.headers,
 										env: item.proposedMcp?.env,
+										platforms: item.proposedMcp?.platforms,
+										timeout: item.proposedMcp?.timeout,
+										oauth: item.proposedMcp?.oauth,
 									},
 								})
 							}
@@ -371,59 +624,138 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 							{t("bots.connectors.bindAndConnect")}
 						</Button>
 					) : isMcp ? (
-						needsAuth ? (
-							<Button
-								type="button"
-								size="sm"
-								variant="primary"
-								disabled={busyAction !== null}
-								onClick={() => void runAction("reauth")}
-							>
-								{busyAction === "reauth" ? <Spinner size="sm" /> : <KeyRound size={12} className="mr-1" />}
-								{t("bots.connectors.authorize")}
-							</Button>
-						) : isConnected ? (
-							<>
-								<button
-									type="button"
-									disabled={busyAction !== null}
-									title={t("bots.connectors.test")}
-									aria-label={t("bots.connectors.test")}
-									onClick={() => void runAction("test")}
-									className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
-								>
-									{busyAction === "test" ? <Spinner size="sm" /> : <FlaskConical size={13} />}
-								</button>
+						<>
+							{isConnecting ? (
+								<span className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 text-omp-xxs text-(--omp-muted)">
+									<Spinner size="sm" />
+									{t("bots.connectors.connecting")}
+								</span>
+							) : needsAuth ? (
 								<Button
 									type="button"
 									size="sm"
-									variant="secondary"
-									disabled={busyAction !== null}
-									onClick={() => void runAction("disconnect")}
+									variant="primary"
+									disabled={isAnyBusy}
+									onClick={() => void runAction("reauth")}
 								>
-									{busyAction === "disconnect" ? <Spinner size="sm" /> : <Unplug size={12} className="mr-1" />}
-									{t("bots.connectors.disconnect")}
+									{busyAction === "reauth" ? <Spinner size="sm" /> : <KeyRound size={12} className="mr-1" />}
+									{t("bots.connectors.authorize")}
 								</Button>
-							</>
-						) : (
-							<Button
+							) : isConnected ? (
+								<>
+									<button
+										type="button"
+										disabled={isAnyBusy}
+										title={t("bots.connectors.test")}
+										aria-label={t("bots.connectors.test")}
+										onClick={() => void runAction("test")}
+										className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+									>
+										{busyAction === "test" ? <Spinner size="sm" /> : <FlaskConical size={13} />}
+									</button>
+									<button
+										type="button"
+										disabled={isAnyBusy}
+										title={t("bots.connectors.reconnect")}
+										aria-label={t("bots.connectors.reconnect")}
+										onClick={() => void runAction("reconnect")}
+										className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+									>
+										{busyAction === "reconnect" ? <Spinner size="sm" /> : <RotateCw size={13} />}
+									</button>
+									{isHttpOrSse && (
+										<button
+											type="button"
+											disabled={isAnyBusy}
+											title={t("bots.connectors.reauthorize")}
+											aria-label={t("bots.connectors.reauthorize")}
+											onClick={() => void runAction("reauth")}
+											className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+										>
+											{busyAction === "reauth" ? <Spinner size="sm" /> : <KeyRound size={13} />}
+										</button>
+									)}
+									<Button
+										type="button"
+										size="sm"
+										variant="secondary"
+										disabled={isAnyBusy}
+										onClick={() => void runAction("disconnect")}
+									>
+										{busyAction === "disconnect" ? (
+											<Spinner size="sm" />
+										) : (
+											<Unplug size={12} className="mr-1" />
+										)}
+										{t("bots.connectors.disconnect")}
+									</Button>
+								</>
+							) : (
+								<>
+									<button
+										type="button"
+										disabled={isAnyBusy}
+										title={t("bots.connectors.reconnect")}
+										aria-label={t("bots.connectors.reconnect")}
+										onClick={() => void runAction("reconnect")}
+										className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+									>
+										{busyAction === "reconnect" ? <Spinner size="sm" /> : <RotateCw size={13} />}
+									</button>
+									{isHttpOrSse && (
+										<button
+											type="button"
+											disabled={isAnyBusy}
+											title={t("bots.connectors.reauthorize")}
+											aria-label={t("bots.connectors.reauthorize")}
+											onClick={() => void runAction("reauth")}
+											className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+										>
+											{busyAction === "reauth" ? <Spinner size="sm" /> : <KeyRound size={13} />}
+										</button>
+									)}
+									<Button
+										type="button"
+										size="sm"
+										variant="primary"
+										disabled={isAnyBusy}
+										onClick={() => void runAction("connect")}
+									>
+										{busyAction === "connect" ? <Spinner size="sm" /> : <Plug size={12} className="mr-1" />}
+										{t("bots.connectors.connect")}
+									</Button>
+								</>
+							)}
+							<button
 								type="button"
-								size="sm"
-								variant="primary"
-								disabled={busyAction !== null}
-								onClick={() => void runAction("connect")}
+								disabled={isAnyBusy}
+								title={t("bots.connectors.removeMcp")}
+								aria-label={t("bots.connectors.removeMcp")}
+								onClick={() => setConfirmRemoveMcpOpen(true)}
+								className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-40"
 							>
-								{busyAction === "connect" ? <Spinner size="sm" /> : <Plug size={12} className="mr-1" />}
-								{t("bots.connectors.connect")}
-							</Button>
-						)
+								{busyAction === "remove_mcp" ? <Spinner size="sm" /> : <Trash2 size={13} />}
+							</button>
+						</>
 					) : item.installed ? (
 						<>
+							{canMarketplaceMutate && (
+								<button
+									type="button"
+									disabled={isAnyBusy}
+									title={t("bots.connectors.upgrade")}
+									aria-label={t("bots.connectors.upgrade")}
+									onClick={() => void runAction("upgrade")}
+									className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+								>
+									{busyAction === "upgrade" ? <Spinner size="sm" /> : <ArrowUpCircle size={13} />}
+								</button>
+							)}
 							<Button
 								type="button"
 								size="sm"
 								variant={isPluginEnabled ? "secondary" : "primary"}
-								disabled={busyAction !== null}
+								disabled={isAnyBusy}
 								onClick={() => void runAction(isPluginEnabled ? "disable" : "enable")}
 							>
 								{busyAction === "enable" || busyAction === "disable" ? (
@@ -433,24 +765,26 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 								)}
 								{isPluginEnabled ? t("bots.connectors.disable") : t("bots.connectors.enable")}
 							</Button>
-							<button
-								type="button"
-								disabled={busyAction !== null}
-								title={t("bots.connectors.uninstall")}
-								aria-label={t("bots.connectors.uninstall")}
-								onClick={() => setConfirmUninstallOpen(true)}
-								className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-40"
-							>
-								{busyAction === "uninstall" ? <Spinner size="sm" /> : <Trash2 size={13} />}
-							</button>
+							{canMarketplaceMutate && (
+								<button
+									type="button"
+									disabled={isAnyBusy}
+									title={t("bots.connectors.uninstall")}
+									aria-label={t("bots.connectors.uninstall")}
+									onClick={() => setConfirmUninstallOpen(true)}
+									className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-40"
+								>
+									{busyAction === "uninstall" ? <Spinner size="sm" /> : <Trash2 size={13} />}
+								</button>
+							)}
 						</>
 					) : (
 						<Button
 							type="button"
 							size="sm"
 							variant="primary"
-							disabled={busyAction !== null}
-							onClick={() => void runAction("install")}
+							disabled={isAnyBusy}
+							onClick={() => void handleRequestInstall()}
 						>
 							{busyAction === "install" ? <Spinner size="sm" /> : <Download size={12} className="mr-1" />}
 							{t("bots.connectors.install")}
@@ -458,6 +792,79 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 					)}
 				</div>
 			</div>
+
+			{/* Expandable proposed MCP config preview */}
+			{isProposedMcp && item.proposedMcp && (
+				<div className="flex flex-col gap-1">
+					<button
+						type="button"
+						aria-expanded={showProposedConfig}
+						onClick={() => setShowProposedConfig(prev => !prev)}
+						className="inline-flex w-fit items-center gap-1 text-omp-xxs font-medium text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						{showProposedConfig ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+						{showProposedConfig ? t("bots.connectors.hideConfig") : t("bots.connectors.inspectConfig")}
+					</button>
+					{showProposedConfig && (
+						<div
+							data-bot-proposed-mcp-preview=""
+							className="flex flex-col gap-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text-secondary)"
+						>
+							<div>
+								<span className="text-(--omp-dim)">transport: </span>
+								{item.proposedMcp.transport}
+								{item.proposedMcp.scope ? ` (${item.proposedMcp.scope})` : ""}
+							</div>
+							{item.proposedMcp.url && (
+								<div className="break-all">
+									<span className="text-(--omp-dim)">url: </span>
+									{item.proposedMcp.url}
+								</div>
+							)}
+							{item.proposedMcp.command && (
+								<div className="break-all">
+									<span className="text-(--omp-dim)">command: </span>
+									{[item.proposedMcp.command, ...(item.proposedMcp.args ?? [])].join(" ")}
+								</div>
+							)}
+							{item.proposedMcp.headers && Object.keys(item.proposedMcp.headers).length > 0 && (
+								<div className="break-all">
+									<span className="text-(--omp-dim)">headers: </span>
+									{Object.keys(item.proposedMcp.headers)
+										.map(k => `${k}=••••`)
+										.join(", ")}
+								</div>
+							)}
+							{item.proposedMcp.env && Object.keys(item.proposedMcp.env).length > 0 && (
+								<div className="break-all">
+									<span className="text-(--omp-dim)">env: </span>
+									{Object.keys(item.proposedMcp.env)
+										.map(k => `${k}=••••`)
+										.join(", ")}
+								</div>
+							)}
+							{item.proposedMcp.platforms && item.proposedMcp.platforms.length > 0 && (
+								<div>
+									<span className="text-(--omp-dim)">platforms: </span>
+									{item.proposedMcp.platforms.join(", ")}
+								</div>
+							)}
+						</div>
+					)}
+				</div>
+			)}
+
+			{/* Server-reported persistent lastError */}
+			{isMcp && item.lastError && !feedback && busyAction !== "test" && (
+				<div
+					data-bot-connector-last-error=""
+					className="flex items-start gap-1.5 rounded-lg bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
+				>
+					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+					<span className="min-w-0 flex-1 break-words">{item.lastError}</span>
+					<CopyButton text={item.lastError} />
+				</div>
+			)}
 
 			{busyAction === "test" ? (
 				<div
@@ -478,9 +885,13 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 								: "bg-(--omp-error-dim) text-(--omp-error)",
 						)}
 					>
-						<div className="flex items-center gap-1.5">
-							{feedback.ok && <CheckCircle2 size={12} className="shrink-0" />}
-							<span className="min-w-0 flex-1 truncate" title={feedback.text}>
+						<div className="flex items-start gap-1.5">
+							{feedback.ok ? (
+								<CheckCircle2 size={12} className="mt-0.5 shrink-0" />
+							) : (
+								<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+							)}
+							<span className="min-w-0 flex-1 break-words" title={feedback.title ?? feedback.text}>
 								{feedback.text}
 							</span>
 							{(feedback.durationMs !== undefined || feedback.checkedAt) && (
@@ -493,7 +904,27 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 										.join(" · ")}
 								</span>
 							)}
+							{!feedback.ok && <CopyButton text={feedback.text} />}
+							<button
+								type="button"
+								aria-label={t("common.close")}
+								title={t("common.close")}
+								onClick={() => setFeedback(null)}
+								className="shrink-0 opacity-75 transition-opacity hover:opacity-100"
+							>
+								<X size={11} />
+							</button>
 						</div>
+						{feedback.restartRequired && (
+							<div
+								data-bot-connector-restart-notice=""
+								className="flex items-center gap-1.5 rounded bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs text-(--omp-warning)"
+							>
+								<AlertTriangle size={11} className="shrink-0" />
+								<span className="font-medium">{t("bots.connectors.restartRequired")}</span>
+								<span className="opacity-85">· {t("bots.connectors.restartRequiredHint")}</span>
+							</div>
+						)}
 						{feedback.ok && feedback.toolNames && feedback.toolNames.length > 0 && (
 							<div className="flex flex-wrap items-center gap-1">
 								{feedback.toolNames.slice(0, CONNECTOR_TEST_TOOLS_LIMIT).map(toolName => (
@@ -514,6 +945,7 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 					</div>
 				)
 			)}
+
 			<ConfirmDialog
 				open={confirmUninstallOpen}
 				onCancel={() => setConfirmUninstallOpen(false)}
@@ -526,19 +958,67 @@ export function BotConnectorRow({ item: initialItem, botId, compact = false, onM
 				confirmLabel={t("bots.connectors.uninstall")}
 				cancelLabel={t("common.cancel")}
 			/>
+			<ConfirmDialog
+				open={confirmRemoveMcpOpen}
+				onCancel={() => setConfirmRemoveMcpOpen(false)}
+				onConfirm={() => {
+					setConfirmRemoveMcpOpen(false);
+					void runAction("remove_mcp");
+				}}
+				title={t("bots.connectors.removeMcp")}
+				message={t("bots.connectors.removeMcpConfirm", { name: item.name })}
+				confirmLabel={t("bots.connectors.removeMcp")}
+				cancelLabel={t("common.cancel")}
+			/>
+			<ConfirmDialog
+				open={confirmTrustOpen}
+				onCancel={() => setConfirmTrustOpen(false)}
+				onConfirm={() => {
+					setConfirmTrustOpen(false);
+					void rememberTrustedCatalogs([trustKey, item.marketplace ?? ""]).then(() => runAction("install"));
+				}}
+				title={t("plugins.trust.title", { name: item.name })}
+				message={t("plugins.trust.message", { catalog: item.marketplace || trustKey })}
+				warning={t("plugins.trust.warning")}
+				confirmLabel={t("plugins.trust.confirm")}
+				cancelLabel={t("common.cancel")}
+			/>
 		</div>
 	);
-}
+});
 
 export interface BotConnectorCardProps {
 	title?: string;
 	botId?: string;
 	items: BotConnectorItem[];
+	unavailableReason?: string;
 }
 
-export function BotConnectorCard({ title, botId, items }: BotConnectorCardProps) {
+export function BotConnectorCard({ title, botId, items, unavailableReason }: BotConnectorCardProps) {
 	const t = useT();
-	if (items.length === 0) return null;
+	const [refreshing, setRefreshing] = useState(false);
+	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+
+	if (items.length === 0 && !unavailableReason) return null;
+
+	// One bar per card: a per-row bar multiplies when pendingOAuth.connectorId is unset.
+	const matchingPendingOAuth =
+		pendingOAuth && (!pendingOAuth.botId || !botId || pendingOAuth.botId === botId) ? pendingOAuth : null;
+
+	const handleRefresh = async () => {
+		if (refreshing) return;
+		setRefreshing(true);
+		try {
+			// State re-read only — a chat-card refresh must not force a full catalog reseed.
+			await useBotHostStore
+				.getState()
+				.searchConnectors("", { refresh: false, botId, bootIfNeeded: true, limit: 500 });
+		} catch {
+			// store captures connectorsError
+		} finally {
+			setRefreshing(false);
+		}
+	};
 
 	return (
 		<div data-bot-connector-card="" className="omp-bot-card mt-2 p-3">
@@ -549,13 +1029,38 @@ export function BotConnectorCard({ title, botId, items }: BotConnectorCardProps)
 						{title || t("bots.connectors.cardTitle")}
 					</span>
 				</div>
-				<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{t("bots.connectors.sharedBadge")}</span>
+				<div className="flex shrink-0 items-center gap-1.5">
+					<span className="text-omp-xxs text-(--omp-dim)">{t("bots.connectors.sharedBadge")}</span>
+					<button
+						type="button"
+						disabled={refreshing}
+						aria-label={t("bots.connectors.refreshCard")}
+						title={t("bots.connectors.refreshCard")}
+						onClick={() => void handleRefresh()}
+						className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+					>
+						<RefreshCw size={11} className={cx(refreshing && "animate-spin")} />
+					</button>
+				</div>
 			</div>
-			<div className="flex flex-col gap-2">
-				{items.map(item => (
-					<BotConnectorRow key={`${item.itemType}:${item.id}`} item={item} botId={botId} />
-				))}
-			</div>
+			{unavailableReason && (
+				<div className="mb-2 flex items-start gap-1.5 rounded-lg bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)">
+					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+					<span className="min-w-0 flex-1 break-words">{unavailableReason}</span>
+				</div>
+			)}
+			{matchingPendingOAuth && (
+				<div className="mb-2">
+					<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
+				</div>
+			)}
+			{items.length > 0 && (
+				<div className="flex flex-col gap-2">
+					{items.map(item => (
+						<BotConnectorRow key={`${item.itemType}:${item.id}`} item={item} botId={botId} hideInlineOAuth />
+					))}
+				</div>
+			)}
 		</div>
 	);
 }

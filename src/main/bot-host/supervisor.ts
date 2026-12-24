@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
+import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
@@ -709,10 +710,89 @@ async function writeContainerFileBytes(
 	await dockerBytes(["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath], bytes, 15_000);
 }
 
-function mergeMcpJsonStrings(existingRaw: string | null, seedRaw: string): string {
+const ENV_PLACEHOLDER_GLOBAL_RE = /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g;
+const SAFE_PLACEHOLDER_REMAINDER_RE = /^(?:(?:Bearer|Basic|Token|ApiKey|Bot)\s+)?[\s:=,/-]*$/i;
+
+function isEnvReference(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	const matches = trimmed.match(ENV_PLACEHOLDER_GLOBAL_RE);
+	if (!matches || matches.length === 0) return false;
+	const remainder = trimmed.replace(ENV_PLACEHOLDER_GLOBAL_RE, "");
+	return SAFE_PLACEHOLDER_REMAINDER_RE.test(remainder);
+}
+
+/** Drop literal-secret string entries while keeping non-secret fields and `${ENV_VAR}` references. */
+function cleanSensitiveStringRecord(record: Record<string, unknown>): Record<string, unknown> {
+	const clean: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (typeof value === "string" && !isEnvReference(value) && isSensitiveSecretKey(key)) continue;
+		clean[key] = value;
+	}
+	return clean;
+}
+
+/**
+ * Strip literal secrets from host-seeded `mcp.json` entries before copying them
+ * into isolated bot containers unless the operator explicitly opted in via
+ * `OMP_BOT_SEED_MCP_SECRETS=1` (or `options.includeSecrets === true`).
+ *
+ * Non-secret fields (including PATH/PYTHONPATH/DB_PATH) and `${ENV_VAR}` references
+ * (including `"Bearer ${GITHUB_TOKEN}"`) are always preserved; container-local
+ * entries already present in `/data/.omp/agent/mcp.json` are never stripped.
+ */
+export function sanitizeSeedMcpJson(seedRaw: string, options?: { includeSecrets?: boolean }): string {
+	const includeSecrets = options?.includeSecrets ?? process.env.OMP_BOT_SEED_MCP_SECRETS === "1";
+	if (includeSecrets) return seedRaw;
 	try {
-		const seed = JSON.parse(seedRaw) as Record<string, unknown>;
-		if (!existingRaw?.trim()) return seedRaw;
+		const parsed = JSON.parse(seedRaw) as Record<string, unknown>;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return seedRaw;
+		const rawServers = parsed.mcpServers;
+		if (!rawServers || typeof rawServers !== "object" || Array.isArray(rawServers)) return seedRaw;
+		const sanitizedServers: Record<string, unknown> = {};
+		for (const [serverName, rawEntry] of Object.entries(rawServers as Record<string, unknown>)) {
+			if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+				sanitizedServers[serverName] = rawEntry;
+				continue;
+			}
+			const entry = { ...(rawEntry as Record<string, unknown>) };
+			if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
+				const cleanHeaders = cleanSensitiveStringRecord(entry.headers as Record<string, unknown>);
+				if (Object.keys(cleanHeaders).length > 0) entry.headers = cleanHeaders;
+				else delete entry.headers;
+			}
+			if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+				const cleanEnv = cleanSensitiveStringRecord(entry.env as Record<string, unknown>);
+				if (Object.keys(cleanEnv).length > 0) entry.env = cleanEnv;
+				else delete entry.env;
+			}
+			for (const authKey of ["oauth", "auth"] as const) {
+				const rawAuth = entry[authKey];
+				if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
+					const cleanAuth = { ...(rawAuth as Record<string, unknown>) };
+					if (typeof cleanAuth.clientSecret === "string" && !isEnvReference(cleanAuth.clientSecret)) {
+						delete cleanAuth.clientSecret;
+					}
+					entry[authKey] = cleanAuth;
+				}
+			}
+			sanitizedServers[serverName] = entry;
+		}
+		return `${JSON.stringify({ ...parsed, mcpServers: sanitizedServers }, null, 2)}\n`;
+	} catch {
+		return seedRaw;
+	}
+}
+
+export function mergeMcpJsonStrings(
+	existingRaw: string | null,
+	seedRaw: string,
+	options?: { includeSecrets?: boolean },
+): string {
+	const safeSeedRaw = sanitizeSeedMcpJson(seedRaw, options);
+	try {
+		const seed = JSON.parse(safeSeedRaw) as Record<string, unknown>;
+		if (!existingRaw?.trim()) return safeSeedRaw;
 		const existing = JSON.parse(existingRaw) as Record<string, unknown>;
 		const existingServers =
 			existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)
@@ -725,7 +805,7 @@ function mergeMcpJsonStrings(existingRaw: string | null, seedRaw: string): strin
 		// Keep container-installed MCP entries intact while merging new/updated host entries.
 		return `${JSON.stringify({ ...seed, ...existing, mcpServers: { ...seedServers, ...existingServers } }, null, 2)}\n`;
 	} catch {
-		return existingRaw?.trim() ? existingRaw : seedRaw;
+		return existingRaw?.trim() ? existingRaw : safeSeedRaw;
 	}
 }
 

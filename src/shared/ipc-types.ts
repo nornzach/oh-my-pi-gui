@@ -486,6 +486,8 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_WATCHES_DELETE: "bots:local-watches-delete",
 	BOTS_LOCAL_CONNECTORS_SEARCH: "bots:local-connectors-search",
 	BOTS_LOCAL_CONNECTOR_ACTION: "bots:local-connector-action",
+	BOTS_LOCAL_OAUTH_SUBMIT: "bots:local-oauth-submit",
+	BOTS_LOCAL_OAUTH_CANCEL: "bots:local-oauth-cancel",
 	BOTS_LOCAL_LIST_SKILLS: "bots:local-list-skills",
 	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
@@ -1740,8 +1742,17 @@ export interface OmpApi {
 		updateFileWatch?(id: string, patch: UpdateBotFileWatchInput): Promise<BotFileWatch | null>;
 		deleteFileWatch?(id: string): Promise<{ ok: boolean }>;
 		onOpenTarget?(callback: (target: BotOpenTarget) => void): () => void;
-		searchConnectors(query?: string, options?: { refresh?: boolean; botId?: string }): Promise<BotConnectorSnapshot>;
+		searchConnectors(
+			query?: string,
+			options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
+		): Promise<BotConnectorSnapshot>;
 		runConnectorAction(input: BotConnectorActionInput, botId?: string): Promise<BotConnectorActionResult>;
+		submitConnectorOAuth(requestId: string, code: string): Promise<{ ok: boolean; error?: string }>;
+		cancelConnectorOAuth(
+			botId: string,
+			connectorId?: string,
+			requestId?: string,
+		): Promise<{ ok: boolean; error?: string }>;
 		listSkills?(botId?: string): Promise<BotSkillItem[]>;
 		answerViewCard?(
 			targetKind: "bot" | "group",

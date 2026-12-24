@@ -709,11 +709,22 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
-		(_event, query?: string, options?: { refresh?: boolean; botId?: string }) =>
-			requireLocalBots().searchConnectors(query, options),
+		(
+			_event,
+			query?: string,
+			options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
+		) => requireLocalBots().searchConnectors(query, options),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, (_event, input, botId?: string) =>
 		requireLocalBots().runConnectorAction(input, botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, (_event, requestId: string, code: string) =>
+		requireLocalBots().submitConnectorOAuth(requestId, code),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL,
+		(_event, botId: string, connectorId?: string, requestId?: string) =>
+			requireLocalBots().cancelConnectorOAuth(botId, connectorId, requestId),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, (_event, botId?: string) =>
 		requireLocalBots().listSkills(botId),

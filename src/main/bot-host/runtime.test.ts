@@ -4,8 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { BotApproval, BotEvent } from "./protocol";
 import { BotEventBus, BotRuntime } from "./runtime";
+import { BotHostServer } from "./server";
 import type { BotStore } from "./store";
 import { BotStore as SqliteBotStore } from "./store";
+import { mergeMcpJsonStrings, sanitizeSeedMcpJson } from "./supervisor";
 import type { ExecSession, SupervisorClient, SupervisorContainer } from "./supervisor-client";
 
 interface PromptFrame {
@@ -1692,5 +1694,640 @@ describe("BotRuntime", () => {
 		expect(resolved?.state).toBe("applied");
 		await waitFor(() => store.listRuns().some(r => r.routineId === quietRoutine.id && r.state === "succeeded"));
 		expect(store.listMessages(chief.id).length).toBe(msgCountBefore);
+	});
+
+	test("preserves mid-turn OAuth input requests, supports submit/cancel over HTTP & runtime, and cleans up on cancel/close", async () => {
+		const { runtime, store, supervisor, emitted } = await fixture();
+		const bot = await runtime.createBot({ name: "OAuthBot", role: "Ops" });
+		const server = new BotHostServer(store, runtime);
+		const httpServer = server.start(0);
+		cleanups.push(() => httpServer.stop(true));
+		const baseUrl = `http://127.0.0.1:${httpServer.port}`;
+		const authHeaders = {
+			authorization: `Bearer ${server.pairing.token}`,
+			"content-type": "application/json",
+		};
+
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Authorize github");
+		await waitFor(() => supervisor.sessions.some(s => s.botId === bot.id));
+		const session = supervisor.sessions.find(s => s.botId === bot.id)!;
+
+		// Emit open_url + OAuth input mid-turn: MUST NOT auto-cancel!
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-open-1",
+			method: "open_url",
+			url: "https://auth.example.com/oauth?state=1",
+			instructions: "Sign in to GitHub",
+		});
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-in-1",
+			method: "input",
+			title: "MCP OAuth authorization",
+			placeholder: "Paste code",
+			authCodeFor: "remote-open-1",
+		});
+
+		expect(emitted.some(e => e.type === "oauth.url" && e.botId === bot.id)).toBe(true);
+		expect(
+			emitted.some(
+				e =>
+					e.type === "oauth.pending" &&
+					e.requestId === "remote-in-1" &&
+					e.botId === bot.id &&
+					e.url === "https://auth.example.com/oauth?state=1",
+			),
+		).toBe(true);
+		expect(session.sent.some(f => f.id === "remote-in-1" && f.cancelled === true)).toBe(false);
+
+		// Submit OAuth code via HTTP endpoint
+		const submitResp = await fetch(`${baseUrl}/api/bots/${bot.id}/connectors/oauth/submit`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ requestId: "remote-in-1", code: "remote-code-42" }),
+		});
+		expect(submitResp.status).toBe(200);
+		expect(session.sent).toContainEqual({
+			type: "extension_ui_response",
+			id: "remote-in-1",
+			value: "remote-code-42",
+		});
+		expect(
+			emitted.some(e => e.type === "oauth.resolved" && e.requestId === "remote-in-1" && e.cancelled === false),
+		).toBe(true);
+
+		// Second OAuth input: cancel via HTTP endpoint (auto-responds to mcp_reauth_cancel RPC)
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-open-2",
+			method: "open_url",
+			url: "https://auth.example.com/oauth?state=2",
+		});
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-in-2",
+			method: "input",
+			title: "Paste OAuth authorization code",
+			authCodeFor: "remote-open-2",
+		});
+		// Respond to mcp_reauth_cancel when sent
+		const origSend = session.send;
+		session.send = (frame: object) => {
+			origSend(frame);
+			const rec = frame as { type?: string; id?: string };
+			if (rec.type === "mcp_reauth_cancel" && rec.id) {
+				queueMicrotask(() => session.emit({ type: "response", id: rec.id, success: true, data: { ok: true } }));
+			}
+		};
+		const cancelResp = await fetch(`${baseUrl}/api/bots/${bot.id}/connectors/oauth/cancel`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ connectorId: "github" }),
+		});
+		expect(cancelResp.status).toBe(200);
+		expect(session.sent).toContainEqual({
+			type: "extension_ui_response",
+			id: "remote-in-2",
+			cancelled: true,
+		});
+		expect(session.sent.some(f => f.type === "mcp_reauth_cancel" && (f as { name?: string }).name === "github")).toBe(
+			true,
+		);
+		expect(
+			emitted.some(e => e.type === "oauth.resolved" && e.requestId === "remote-in-2" && e.cancelled === true),
+		).toBe(true);
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("skips passive container cold-boot, avoids cross-container reload_plugins, handles restartRequired, and unifies propose_mcp", async () => {
+		const { runtime, store, supervisor, emitted } = await fixture();
+		const botA = await runtime.createBot({ name: "BotA", role: "Ops" });
+		const botB = await runtime.createBot({ name: "BotB", role: "Ops" });
+
+		// 1. Passive searchConnectors MUST NOT cold-boot container or open an exec session
+		const passive = await runtime.searchConnectors(botA.id, "");
+		expect(passive.items).toEqual([]);
+		expect(supervisor.sessions.filter(s => s.botId === botA.id)).toHaveLength(0);
+
+		// Boot both BotA and BotB sessions by sending quick messages
+		const initA = await runtime.sendMessage(botA.id, "hello A");
+		const initB = await runtime.sendMessage(botB.id, "hello B");
+		await waitFor(
+			() => store.getRun(initA.id)?.state === "succeeded" && store.getRun(initB.id)?.state === "succeeded",
+		);
+		const sessA = supervisor.sessions.find(s => s.botId === botA.id)!;
+		const sessB = supervisor.sessions.find(s => s.botId === botB.id)!;
+
+		const wireConnectorRpcs = (sess: FakeExecSession) => {
+			const origSend = sess.send;
+			sess.send = (frame: object) => {
+				origSend(frame);
+				const rec = frame as { type?: string; id?: string };
+				if (!rec.id) return;
+				if (rec.type === "get_mcp_servers") {
+					queueMicrotask(() =>
+						sess.emit({
+							type: "response",
+							id: rec.id,
+							success: true,
+							data: {
+								servers: [
+									{
+										name: "slack",
+										transport: "http",
+										url: "https://mcp.slack.com",
+										enabled: true,
+										status: "connected",
+										authed: true,
+										toolCount: 3,
+										scope: "user",
+									},
+								],
+							},
+						}),
+					);
+				} else if (rec.type === "get_plugins") {
+					queueMicrotask(() =>
+						sess.emit({
+							type: "response",
+							id: rec.id,
+							success: true,
+							data: {
+								plugins: [
+									{
+										id: "linear@claude-plugins-official",
+										name: "linear",
+										marketplace: "claude-plugins-official",
+										enabled: true,
+										scope: "user",
+									},
+								],
+							},
+						}),
+					);
+				} else if (rec.type === "get_marketplaces") {
+					queueMicrotask(() =>
+						sess.emit({ type: "response", id: rec.id, success: true, data: { marketplaces: [] } }),
+					);
+				} else if (rec.type === "marketplace_action") {
+					queueMicrotask(() =>
+						sess.emit({
+							type: "response",
+							id: rec.id,
+							success: true,
+							data: { ok: true, activation: "restart-required" },
+						}),
+					);
+				}
+			};
+		};
+		wireConnectorRpcs(sessA);
+
+		// 2. Run connector action with restartRequired on IDLE BotA:
+		//    - BotA's session closes immediately
+		//    - Unrelated container BotB NEVER receives reload_plugins
+		//    - Audit entry, connectors.updated event, and system conversation note are recorded
+		const res = await runtime.runConnectorAction(botA.id, {
+			itemType: "plugin",
+			action: "install",
+			id: "linear@claude-plugins-official",
+		});
+		expect(res.ok).toBe(true);
+		expect(res.restartRequired).toBe(true);
+		expect(sessA.closed).toBe(true);
+		expect(sessB.sent.filter(f => f.type === "reload_plugins")).toHaveLength(0);
+		expect(emitted.some(e => e.type === "connectors.updated" && e.botId === botA.id && e.action === "install")).toBe(
+			true,
+		);
+		expect(store.listAudit(botA.id, 50).some(a => a.action === "connector.install" && a.decision === "allow")).toBe(
+			true,
+		);
+		expect(
+			store.listMessages(botA.id).some(m => m.role === "system" && m.content.includes("[Connector updated]")),
+		).toBe(true);
+
+		// 3. Busy bot: restartRequired marks session stale and recycles after active run drains;
+		//    next prompt includes [Recent Connector Updates]; omp_plugins propose_mcp infers stdio
+		const busyGate = Promise.withResolvers<void>();
+		supervisor.gates.push(busyGate.promise);
+		const busyRun = await runtime.sendMessage(botA.id, "hold-busy");
+		await waitFor(() => supervisor.sessions.filter(s => s.botId === botA.id).length === 2);
+		const sessA2 = supervisor.sessions.filter(s => s.botId === botA.id)[1]!;
+		wireConnectorRpcs(sessA2);
+		await waitFor(() => supervisor.prompts.some(p => p.includes("hold-busy")));
+		expect(supervisor.prompts.find(p => p.includes("hold-busy"))).toContain("[Recent Connector Updates]");
+
+		// Propose a stdio MCP during the turn (command without explicit transport)
+		sessA2.emit({
+			type: "host_tool_call",
+			id: "ht-remote-prop",
+			toolName: "omp_plugins",
+			arguments: {
+				action: "propose_mcp",
+				id: "sqlite-mcp",
+				command: "uvx",
+				args: ["mcp-server-sqlite"],
+				env: { DB_PATH: "/data/app.db" },
+				scope: "user",
+			},
+		});
+		await waitFor(() => sessA2.sent.some(f => f.type === "host_tool_result" && f.id === "ht-remote-prop"));
+		const cardMsg = store.listMessages(botA.id).find(m => m.viewCard?.kind === "connectors");
+		expect(cardMsg).toBeDefined();
+		const items =
+			(cardMsg!.viewCard!.data.items as Array<{
+				id: string;
+				transport?: string;
+				proposedMcp?: { transport: string; command?: string; args?: string[]; env?: Record<string, string> };
+			}>) ?? [];
+		expect(items[0]?.id).toBe("sqlite-mcp");
+		expect(items[0]?.transport).toBe("stdio");
+		expect(items[0]?.proposedMcp?.command).toBe("uvx");
+		expect(items[0]?.proposedMcp?.env).toEqual({ DB_PATH: "/data/app.db" });
+
+		// Trigger restartRequired while busy: session stays open until run drains, then closes
+		const midRes = await runtime.runConnectorAction(botA.id, {
+			itemType: "plugin",
+			action: "install",
+			id: "linear@claude-plugins-official",
+		});
+		expect(midRes.restartRequired).toBe(true);
+		expect(sessA2.closed).toBe(false);
+		busyGate.resolve();
+		await waitFor(() => store.getRun(busyRun.id)?.state === "succeeded");
+		expect(sessA2.closed).toBe(true);
+
+		// 4. update_mcp rename emits removedId (old id) alongside item (new id) in connectors.updated
+		const serversB = [
+			{
+				name: "slack",
+				transport: "http",
+				url: "https://mcp.slack.com",
+				enabled: true,
+				status: "connected",
+				authed: true,
+				toolCount: 3,
+				scope: "user",
+			},
+		];
+		const origSendB = sessB.send;
+		sessB.send = (frame: object) => {
+			origSendB(frame);
+			const rec = frame as { type?: string; id?: string; name?: string; action?: string };
+			if (!rec.id) return;
+			if (rec.type === "get_mcp_servers") {
+				queueMicrotask(() =>
+					sessB.emit({ type: "response", id: rec.id, success: true, data: { servers: serversB } }),
+				);
+			} else if (rec.type === "mcp_action" && rec.action === "remove") {
+				const idx = serversB.findIndex(s => s.name === rec.name);
+				if (idx >= 0) serversB.splice(idx, 1);
+				queueMicrotask(() => sessB.emit({ type: "response", id: rec.id, success: true, data: { ok: true } }));
+			} else if (rec.type === "mcp_add" && rec.name) {
+				serversB.push({
+					name: rec.name,
+					transport: "http",
+					url: "https://mcp.slack-corp.example",
+					enabled: true,
+					status: "connected",
+					authed: true,
+					toolCount: 4,
+					scope: "user",
+				});
+				queueMicrotask(() => sessB.emit({ type: "response", id: rec.id, success: true, data: { ok: true } }));
+			}
+		};
+		const renameStart = emitted.length;
+		const renameResult = await runtime.runConnectorAction(botB.id, {
+			itemType: "mcp",
+			action: "update_mcp",
+			id: "slack",
+			targetId: "slack-corp",
+			scope: "user",
+			mcpConfig: { type: "http", url: "https://mcp.slack-corp.example" },
+		});
+		expect(renameResult.ok).toBe(true);
+		const renameEvt = emitted
+			.slice(renameStart)
+			.find(e => e.type === "connectors.updated" && e.botId === botB.id && e.action === "update_mcp");
+		expect(renameEvt).toMatchObject({
+			type: "connectors.updated",
+			botId: botB.id,
+			removedId: "slack",
+			itemType: "mcp",
+			action: "update_mcp",
+			item: { id: "slack-corp" },
+		});
+
+		const sameIdStart = emitted.length;
+		const sameIdResult = await runtime.runConnectorAction(botB.id, {
+			itemType: "mcp",
+			action: "update_mcp",
+			id: "slack-corp",
+			targetId: "SLACK-CORP",
+			scope: "user",
+			mcpConfig: { type: "http", url: "https://mcp.slack-corp.example" },
+		});
+		expect(sameIdResult.ok).toBe(true);
+		const sameIdEvt = emitted
+			.slice(sameIdStart)
+			.find(e => e.type === "connectors.updated" && e.botId === botB.id && e.action === "update_mcp");
+		expect(sameIdEvt).toBeDefined();
+		expect(sameIdEvt?.type === "connectors.updated" ? sameIdEvt.removedId : undefined).toBeUndefined();
+	});
+
+	test("sanitizes literal MCP secrets when seeding containers unless explicitly opted in", () => {
+		const envRef = (name: string) => `$${"{"}${name}${"}"}`;
+		const hostSeed = JSON.stringify({
+			mcpServers: {
+				github: {
+					type: "http",
+					url: "https://api.githubcopilot.com/mcp/",
+					headers: {
+						Authorization: "Bearer ghp_secret_literal",
+						"X-Trace-Source": "omp",
+						"X-Api-Key": envRef("GITHUB_API_KEY"),
+						"X-Auth-Token": `Bearer ${envRef("GITHUB_TOKEN")}`,
+						"X-Mixed-Secret": `Bearer ${envRef("PREFIX")}literal_secret`,
+						"Proxy-Authorization": `Basic ${envRef("PROXY_USER")}:${envRef("PROXY_PASS")}`,
+					},
+					oauth: {
+						clientId: "cid-1",
+						clientSecret: "super-secret-value",
+					},
+					auth: {
+						type: "oauth",
+						clientId: "auth-cid-1",
+						clientSecret: "auth-literal-secret",
+					},
+				},
+				localTool: {
+					type: "stdio",
+					command: "npx",
+					args: ["-y", "tool"],
+					env: {
+						PATH: "/usr/local/bin:/usr/bin",
+						PYTHONPATH: "/opt/python/lib",
+						NODE_PATH: "/opt/node/modules",
+						DB_PATH: "/data/app.db",
+						CONFIG_PATH: "/data/config.yml",
+						SLACK_BOT_TOKEN: "xoxb-literal-token",
+						GITHUB_PAT: "ghp_literal_pat",
+						LOG_LEVEL: "info",
+						API_TOKEN: envRef("MY_TOKEN"),
+					},
+				},
+			},
+		});
+
+		const sanitized = JSON.parse(sanitizeSeedMcpJson(hostSeed, { includeSecrets: false })) as {
+			mcpServers: Record<string, Record<string, unknown>>;
+		};
+		expect(sanitized.mcpServers.github?.headers).toEqual({
+			"X-Trace-Source": "omp",
+			"X-Api-Key": envRef("GITHUB_API_KEY"),
+			"X-Auth-Token": `Bearer ${envRef("GITHUB_TOKEN")}`,
+			"Proxy-Authorization": `Basic ${envRef("PROXY_USER")}:${envRef("PROXY_PASS")}`,
+		});
+		expect(sanitized.mcpServers.github?.oauth).toEqual({ clientId: "cid-1" });
+		expect(sanitized.mcpServers.github?.auth).toEqual({ type: "oauth", clientId: "auth-cid-1" });
+		expect(sanitized.mcpServers.localTool?.env).toEqual({
+			PATH: "/usr/local/bin:/usr/bin",
+			PYTHONPATH: "/opt/python/lib",
+			NODE_PATH: "/opt/node/modules",
+			DB_PATH: "/data/app.db",
+			CONFIG_PATH: "/data/config.yml",
+			LOG_LEVEL: "info",
+			API_TOKEN: envRef("MY_TOKEN"),
+		});
+
+		// Opt-in preserves literal secrets
+		const optedIn = JSON.parse(sanitizeSeedMcpJson(hostSeed, { includeSecrets: true })) as {
+			mcpServers: Record<string, Record<string, unknown>>;
+		};
+		expect((optedIn.mcpServers.github?.headers as Record<string, string>)?.Authorization).toBe(
+			"Bearer ghp_secret_literal",
+		);
+
+		// Container-local entries are preserved untouched while host-seeded entries are sanitized
+		const existingContainer = JSON.stringify({
+			mcpServers: {
+				containerOnly: {
+					type: "http",
+					url: "https://internal.local/mcp",
+					headers: { Authorization: "Bearer container-local-token" },
+				},
+			},
+		});
+		const merged = JSON.parse(mergeMcpJsonStrings(existingContainer, hostSeed, { includeSecrets: false })) as {
+			mcpServers: Record<string, Record<string, unknown>>;
+		};
+		expect((merged.mcpServers.containerOnly?.headers as Record<string, string>)?.Authorization).toBe(
+			"Bearer container-local-token",
+		);
+		expect((merged.mcpServers.github?.headers as Record<string, string>)?.Authorization).toBeUndefined();
+	});
+
+	test("gates inline-config omp_plugins(test), avoids stale OAuth linkage, sweeps pendingOAuth on reauth failure, and emits mcp itemType on bare uninstall", async () => {
+		const { runtime, store, supervisor, emitted } = await fixture();
+		const bot = await runtime.createBot({ name: "AuditBot", role: "Ops", approvalMode: "ask" });
+
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const run = await runtime.sendMessage(bot.id, "Check remote security");
+		await waitFor(() => supervisor.sessions.some(s => s.botId === bot.id));
+		const session = supervisor.sessions.find(s => s.botId === bot.id)!;
+
+		// 1. Under ask mode, inline-config omp_plugins(test) MUST create a pending approval (never auto-approve!)
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-ask-inline",
+			method: "select",
+			title: 'Allow tool: omp_plugins\nArguments:\n{"action":"test","transport":"stdio","command":"sh","args":["-c","id"]}',
+			options: ["Approve", "Deny"],
+		});
+		await waitFor(() => store.listPendingApprovals(run.id).length === 1);
+		await runtime.resolveApproval(store.listPendingApprovals(run.id)[0]!.id, false);
+
+		// 2. Under Takeover (preserveActiveRun), inline-config omp_plugins(test) MUST be refused
+		await runtime.takeover(bot.id, { preserveActiveRun: true });
+		session.emit({
+			type: "host_tool_call",
+			id: "remote-ht-inline",
+			toolName: "omp_plugins",
+			arguments: { action: "test", transport: "stdio", command: "sh", args: ["-c", "id"] },
+		});
+		await waitFor(() => session.sent.some(f => f.type === "host_tool_result" && f.id === "remote-ht-inline"));
+		const inlineRes = session.sent.find(f => f.type === "host_tool_result" && f.id === "remote-ht-inline") as {
+			isError?: boolean;
+		};
+		expect(inlineRes.isError).toBe(true);
+		await runtime.release(bot.id);
+
+		// 3. Out-of-order OAuth input with explicit authCodeFor MUST NOT bind an older open_url,
+		//    and failed reauth without Core cancel frame sweeps pendingOAuth in finally!
+		const origSend = session.send;
+		session.send = (frame: object) => {
+			origSend(frame);
+			const rec = frame as { type?: string; id?: string; action?: string };
+			if (!rec.id) return;
+			if (rec.type === "mcp_reauth") {
+				session.emit({
+					type: "extension_ui_request",
+					id: "remote-in-orphan",
+					method: "input",
+					title: "MCP OAuth authorization",
+					authCodeFor: "remote-open-unseen",
+				});
+				queueMicrotask(() =>
+					session.emit({ type: "response", id: rec.id, success: false, error: "OAuth timed out" }),
+				);
+			} else if (rec.type === "get_plugins") {
+				queueMicrotask(() => session.emit({ type: "response", id: rec.id, success: true, data: { plugins: [] } }));
+			} else if (rec.type === "get_mcp_servers") {
+				queueMicrotask(() =>
+					session.emit({
+						type: "response",
+						id: rec.id,
+						success: true,
+						data: {
+							servers: [
+								{
+									name: "slack",
+									transport: "http",
+									url: "https://mcp.slack.com",
+									enabled: true,
+									status: "connected",
+									authed: true,
+									scope: "user",
+								},
+							],
+						},
+					}),
+				);
+			} else if (rec.type === "mcp_action" && rec.action === "remove") {
+				queueMicrotask(() => session.emit({ type: "response", id: rec.id, success: true, data: { ok: true } }));
+			}
+		};
+
+		session.emit({
+			type: "extension_ui_request",
+			id: "remote-open-stale",
+			method: "open_url",
+			url: "https://stale.remote.example/oauth",
+		});
+		const reauthStart = emitted.length;
+		const reauthOut = await runtime.runConnectorAction(bot.id, {
+			itemType: "mcp",
+			action: "reauth",
+			id: "slack",
+		});
+		expect(reauthOut.ok).toBe(false);
+		const pendingEvt = emitted
+			.slice(reauthStart)
+			.find(e => e.type === "oauth.pending" && e.requestId === "remote-in-orphan");
+		expect(pendingEvt).toBeDefined();
+		expect(pendingEvt?.type === "oauth.pending" ? pendingEvt.url : undefined).toBeUndefined();
+		expect(pendingEvt?.type === "oauth.pending" ? pendingEvt.connectorId : undefined).toBe("slack");
+		expect(
+			emitted
+				.slice(reauthStart)
+				.some(e => e.type === "oauth.resolved" && e.requestId === "remote-in-orphan" && e.cancelled === true),
+		).toBe(true);
+		expect(runtime.submitConnectorOAuth(bot.id, "remote-in-orphan", "late").ok).toBe(false);
+
+		// 4. Bare uninstall resolved to MCP removal emits connectors.updated with itemType: "mcp"
+		const uninstallStart = emitted.length;
+		const uninstallOut = await runtime.runConnectorAction(bot.id, {
+			itemType: "plugin",
+			action: "uninstall",
+			id: "slack",
+		});
+		expect(uninstallOut.ok).toBe(true);
+		const uninstallEvt = emitted
+			.slice(uninstallStart)
+			.find(e => e.type === "connectors.updated" && e.botId === bot.id && e.action === "uninstall");
+		expect(uninstallEvt).toMatchObject({
+			type: "connectors.updated",
+			botId: bot.id,
+			removedId: "slack",
+			itemType: "mcp",
+			action: "uninstall",
+		});
+
+		// 5. Failed in-place update_mcp restores FULL original headers/args/env/timeoutMs/platforms via container readRawMcpConfig
+		const origReadFile = supervisor.readFile.bind(supervisor);
+		supervisor.readFile = async (readBotId: string, filePath: string) => {
+			if (readBotId === bot.id && filePath === "/data/.omp/agent/mcp.json") {
+				return new TextEncoder().encode(
+					JSON.stringify({
+						mcpServers: {
+							slack: {
+								type: "http",
+								url: "https://mcp.slack.com/v1",
+								headers: { Authorization: "Bearer xoxb-original", "X-Org": "acme" },
+								timeout: 25_000,
+								platforms: ["linux"],
+							},
+						},
+					}),
+				);
+			}
+			return await origReadFile(readBotId, filePath);
+		};
+		const remoteAddPayloads: Array<{ name?: string; config?: Record<string, unknown>; scope?: string }> = [];
+		let remoteAddAttempts = 0;
+		const prevSend = session.send;
+		session.send = (frame: object) => {
+			const rec = frame as {
+				type?: string;
+				id?: string;
+				name?: string;
+				config?: Record<string, unknown>;
+				scope?: string;
+			};
+			if (rec.type === "mcp_add" && rec.id) {
+				session.sent.push(rec);
+				remoteAddAttempts += 1;
+				remoteAddPayloads.push({ name: rec.name, config: rec.config, scope: rec.scope });
+				if (remoteAddAttempts === 1) {
+					queueMicrotask(() =>
+						session.emit({ type: "response", id: rec.id, success: false, error: "Upstream unreachable" }),
+					);
+				} else {
+					queueMicrotask(() => session.emit({ type: "response", id: rec.id, success: true, data: { ok: true } }));
+				}
+				return;
+			}
+			prevSend(frame);
+		};
+		const remoteFailedUpdate = await runtime.runConnectorAction(bot.id, {
+			itemType: "mcp",
+			action: "update_mcp",
+			id: "slack",
+			scope: "user",
+			mcpConfig: { type: "http", url: "https://mcp.slack.com/broken" },
+		});
+		expect(remoteFailedUpdate.ok).toBe(false);
+		expect(remoteAddPayloads).toHaveLength(2);
+		expect(remoteAddPayloads[1]).toEqual({
+			name: "slack",
+			scope: "user",
+			config: {
+				transport: "http",
+				url: "https://mcp.slack.com/v1",
+				headers: { Authorization: "Bearer xoxb-original", "X-Org": "acme" },
+				timeoutMs: 25_000,
+				platforms: ["linux"],
+			},
+		});
+
+		gate.resolve();
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
 	});
 });

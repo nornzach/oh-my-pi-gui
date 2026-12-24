@@ -5,8 +5,16 @@ import type {
 	BotConnectorActionKind,
 	BotConnectorActionResult,
 	BotConnectorItem,
+	BotConnectorMcpOAuthConfig,
 	BotConnectorSnapshot,
 } from "../bot-protocol";
+import {
+	inferMcpTransport,
+	isValidMcpUrl,
+	mapWithConcurrency,
+	scoreConnectorMatch,
+	validateMcpServerName,
+} from "../connector-utils";
 import type { ConversationSearchResponse, SessionInfo } from "../ipc-types";
 import { pluginLogoOwner } from "../plugin-source";
 import type {
@@ -23,7 +31,7 @@ import type {
 	RpcResponse,
 } from "../rpc-types";
 
-/** Core official plugin catalogs seeded automatically on first search when no catalogs exist yet. */
+/** Core official plugin catalogs seeded only when explicitly requested via `allowSeed: true`. */
 const AUTO_SEED_CATALOGS: readonly { source: string; name: string }[] = [
 	{ source: "anthropics/claude-plugins-official", name: "claude-plugins-official" },
 	{ source: "anthropics/knowledge-work-plugins", name: "knowledge-work-plugins" },
@@ -49,8 +57,10 @@ const MCP_ONLY_ACTIONS = new Set<string>([
 	"disconnect",
 	"reconnect",
 	"reauth",
+	"cancel_reauth",
 	"test",
 	"add_mcp",
+	"update_mcp",
 	"remove_mcp",
 ]);
 
@@ -64,14 +74,30 @@ const MUTATING_CONNECTOR_ACTIONS = new Set<BotConnectorActionKind>([
 	"disconnect",
 	"reconnect",
 	"reauth",
+	"cancel_reauth",
 	"test",
 	"add_mcp",
+	"update_mcp",
 	"remove_mcp",
 ]);
 
+const MCP_NOT_FOUND_IN_CONFIG_RE = /not found in .* config/i;
+const MCP_AUTH_ERROR_RE =
+	/\b401\b|unauthorized|auth(?:orization)?\s+required|oauth\s+(?:flow|authorization|login|token)|authorization code/i;
+const MCP_NAME_ERROR_MESSAGES = {
+	empty: "Server name cannot be empty.",
+	tooLong: "Server name cannot exceed 100 characters.",
+	invalidChars: "Server name can only contain letters, numbers, dash, underscore, dot, colon, and single spaces.",
+} as const;
+const UNSUPPORTED_OAUTH_CONFIG_ERROR =
+	'Custom mcpConfig.oauth parameters are not supported by mcp_add; add the HTTP/SSE server without oauth and run action="reauth" for automatic OAuth (RFC 9728) discovery.';
+
 export interface OmpBridgeDeps {
 	runRpc: (command: RpcCommand, timeoutMs?: number) => Promise<RpcResponse>;
-	reloadAllSidecars?: () => Promise<void>;
+	/** Reload OTHER active sidecars (excluding the sidecar that just executed the mutation). */
+	reloadOtherSidecars?: () => Promise<void>;
+	/** Read the full raw MCP server config from disk/container before destructive in-place updates so rollback restores args/env/headers/timeoutMs/platforms. */
+	readRawMcpConfig?: (name: string, scope: "user" | "project") => Promise<RpcMcpServerInput | null>;
 	fetchStats?: (endpoint: string, params?: Record<string, string>) => Promise<unknown>;
 	listSessions?: (scope?: "local" | "global") => Promise<SessionInfo[]>;
 	searchConversations?: (query: string, cwd?: string | null) => Promise<ConversationSearchResponse>;
@@ -80,10 +106,27 @@ export interface OmpBridgeDeps {
 	seededCatalogsState?: { done: boolean };
 }
 
+export interface ConnectorSearchCardData {
+	title?: string;
+	data: {
+		query: string;
+		items: BotConnectorItem[];
+		unavailableReason?: string;
+	};
+}
+
+export interface ProposedMcpBuildResult {
+	item: BotConnectorItem;
+	duplicate: boolean;
+	existing?: BotConnectorItem;
+	cardTitle: string;
+}
+
 interface MarketplaceActionData {
 	ok?: boolean;
 	error?: string;
 	plugins?: RpcMarketplacePluginInfo[];
+	activation?: "live" | "restart-required";
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -100,72 +143,408 @@ function stringMap(value: unknown): Record<string, string> | undefined {
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/**
- * Normalize raw `omp_plugins` host-tool arguments into a typed `BotConnectorActionInput`.
- * Shared by both `local-bot` and `bot-host` so remote `add_mcp` and inferred MCP actions behave identically.
- */
-export function normalizePluginToolActionInput(args: Record<string, unknown>): BotConnectorActionInput | null {
-	const rawAction = typeof args.action === "string" ? args.action.trim() : "";
-	if (!MUTATING_CONNECTOR_ACTIONS.has(rawAction as BotConnectorActionKind)) return null;
-	const action = rawAction as BotConnectorActionKind;
-	const id = typeof args.id === "string" ? args.id.trim() : "";
-	if (!id) return null;
+function stringList(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out = value
+		.filter((item): item is string => typeof item === "string")
+		.map(item => item.trim())
+		.filter(item => item.length > 0);
+	return out.length > 0 ? out : undefined;
+}
 
-	const rawUrl = typeof args.url === "string" ? args.url.trim() : undefined;
-	const rawCommand = typeof args.command === "string" ? args.command.trim() : undefined;
-	const rawTransport =
-		args.transport === "http" || args.transport === "sse" || args.transport === "stdio" ? args.transport : undefined;
-	const rawArgs = Array.isArray(args.args)
-		? args.args.filter((item): item is string => typeof item === "string")
-		: undefined;
-	const rawHeaders = stringMap(args.headers);
-	const rawEnv = stringMap(args.env);
+function parseTransport(value: unknown): "stdio" | "http" | "sse" | undefined {
+	return value === "http" || value === "sse" || value === "stdio" ? value : undefined;
+}
+
+function parseTimeoutMs(value: unknown): number | undefined {
+	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+	return Math.round(value);
+}
+
+function parseOAuthConfig(value: unknown): BotConnectorMcpOAuthConfig | undefined {
+	const rec = asRecord(value);
+	if (!rec) return undefined;
+	const clientId =
+		typeof rec.clientId === "string"
+			? rec.clientId.trim()
+			: typeof rec.client_id === "string"
+				? rec.client_id.trim()
+				: undefined;
+	const clientSecret =
+		typeof rec.clientSecret === "string"
+			? rec.clientSecret.trim()
+			: typeof rec.client_secret === "string"
+				? rec.client_secret.trim()
+				: undefined;
+	const redirectUri =
+		typeof rec.redirectUri === "string"
+			? rec.redirectUri.trim()
+			: typeof rec.redirect_uri === "string"
+				? rec.redirect_uri.trim()
+				: undefined;
+	const rawPort = rec.callbackPort ?? rec.callback_port;
+	const callbackPort =
+		typeof rawPort === "number" && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : undefined;
+	const scopes = stringList(rec.scopes);
+	const out: BotConnectorMcpOAuthConfig = {
+		...(clientId ? { clientId } : {}),
+		...(clientSecret ? { clientSecret } : {}),
+		...(redirectUri ? { redirectUri } : {}),
+		...(callbackPort !== undefined ? { callbackPort } : {}),
+		...(scopes ? { scopes } : {}),
+	};
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function extractMcpConfigFromArgs(args: Record<string, unknown>): {
+	config: NonNullable<BotConnectorActionInput["mcpConfig"]>;
+	hasExplicitFields: boolean;
+} {
 	const nestedMcp = asRecord(args.mcpConfig ?? args.mcp_config);
+	const rawUrl = typeof args.url === "string" && args.url.trim() ? args.url.trim() : undefined;
+	const nestedUrl = typeof nestedMcp?.url === "string" && nestedMcp.url.trim() ? nestedMcp.url.trim() : undefined;
+	const url = rawUrl ?? nestedUrl;
 
-	const explicitType = args.item_type === "plugin" || args.item_type === "mcp" ? args.item_type : undefined;
-	const inferredType: "plugin" | "mcp" =
-		explicitType ??
-		(MCP_ONLY_ACTIONS.has(action) || rawUrl || rawCommand || rawTransport || nestedMcp ? "mcp" : "plugin");
+	const rawCommand = typeof args.command === "string" && args.command.trim() ? args.command.trim() : undefined;
+	const nestedCommand =
+		typeof nestedMcp?.command === "string" && nestedMcp.command.trim() ? nestedMcp.command.trim() : undefined;
+	const command = rawCommand ?? nestedCommand;
 
-	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
-	const marketplace =
-		typeof args.marketplace === "string" && args.marketplace.trim() ? args.marketplace.trim() : undefined;
+	const rawTransport = parseTransport(args.transport);
+	const nestedTransport = parseTransport(nestedMcp?.type) ?? parseTransport(nestedMcp?.transport);
+	const explicitTransport = rawTransport ?? nestedTransport;
+	const transport = inferMcpTransport(explicitTransport, url, command);
 
-	let mcpConfig: BotConnectorActionInput["mcpConfig"];
-	if (action === "add_mcp") {
-		const nestedType =
-			nestedMcp?.type === "http" || nestedMcp?.type === "sse" || nestedMcp?.type === "stdio"
-				? nestedMcp.type
-				: nestedMcp?.transport === "http" || nestedMcp?.transport === "sse" || nestedMcp?.transport === "stdio"
-					? nestedMcp.transport
-					: undefined;
-		const url = rawUrl || (typeof nestedMcp?.url === "string" ? nestedMcp.url.trim() : undefined);
-		const command = rawCommand || (typeof nestedMcp?.command === "string" ? nestedMcp.command.trim() : undefined);
-		const transport = rawTransport ?? nestedType ?? (url ? "http" : "stdio");
-		const cmdArgs =
-			rawArgs ??
-			(Array.isArray(nestedMcp?.args)
-				? nestedMcp.args.filter((item): item is string => typeof item === "string")
-				: undefined);
-		const headers = rawHeaders ?? stringMap(nestedMcp?.headers);
-		const env = rawEnv ?? stringMap(nestedMcp?.env);
-		mcpConfig = {
+	const cmdArgs = Array.isArray(args.args)
+		? args.args.filter((item): item is string => typeof item === "string")
+		: Array.isArray(nestedMcp?.args)
+			? nestedMcp.args.filter((item): item is string => typeof item === "string")
+			: undefined;
+	const headers = stringMap(args.headers) ?? stringMap(nestedMcp?.headers);
+	const env = stringMap(args.env) ?? stringMap(nestedMcp?.env);
+	const oauth = parseOAuthConfig(args.oauth) ?? parseOAuthConfig(nestedMcp?.oauth);
+	const platforms = stringList(args.platforms) ?? stringList(nestedMcp?.platforms);
+	// Pass the first raw numeric value through unparsed: toRpcMcpServerInput is the single
+	// validation point, so invalid timeouts error identically on tool-arg and UI paths.
+	const timeout = [
+		args.timeout,
+		args.timeoutMs,
+		args.timeout_ms,
+		nestedMcp?.timeout,
+		nestedMcp?.timeoutMs,
+		nestedMcp?.timeout_ms,
+	].find((value): value is number => typeof value === "number");
+
+	const hasExplicitFields = Boolean(
+		explicitTransport || url || command || nestedMcp || cmdArgs?.length || headers || env || oauth || platforms,
+	);
+
+	return {
+		hasExplicitFields,
+		config: {
 			type: transport,
 			...(url ? { url } : {}),
 			...(command ? { command } : {}),
 			...(cmdArgs && cmdArgs.length > 0 ? { args: cmdArgs } : {}),
 			...(headers ? { headers } : {}),
 			...(env ? { env } : {}),
+			...(oauth ? { oauth } : {}),
+			...(platforms ? { platforms } : {}),
+			...(timeout !== undefined ? { timeout } : {}),
+		},
+	};
+}
+
+function hasCustomOAuthConfig(oauth: BotConnectorMcpOAuthConfig | undefined): boolean {
+	if (!oauth) return false;
+	return Boolean(
+		oauth.clientId?.trim() ||
+			oauth.clientSecret?.trim() ||
+			oauth.redirectUri?.trim() ||
+			oauth.callbackPort !== undefined ||
+			(Array.isArray(oauth.scopes) && oauth.scopes.length > 0),
+	);
+}
+
+function toRpcMcpServerInput(
+	cfg: NonNullable<BotConnectorActionInput["mcpConfig"]>,
+): { ok: true; config: RpcMcpServerInput } | { ok: false; error: string; code?: string } {
+	if (hasCustomOAuthConfig(cfg.oauth)) {
+		return { ok: false, error: UNSUPPORTED_OAUTH_CONFIG_ERROR, code: "unsupported_oauth_config" };
+	}
+	const url = cfg.url?.trim();
+	const command = cfg.command?.trim();
+	const transport = inferMcpTransport(cfg.type, url, command);
+	if (transport === "http" || transport === "sse") {
+		if (!url) {
+			return { ok: false, error: "URL is required for HTTP/SSE MCP." };
+		}
+		if (!isValidMcpUrl(url)) {
+			return { ok: false, error: `Invalid MCP URL "${url}"; expected http:// or https://.` };
+		}
+	}
+	if (transport === "stdio" && !command) {
+		return { ok: false, error: "Command is required for stdio MCP." };
+	}
+	if (
+		cfg.timeout !== undefined &&
+		(typeof cfg.timeout !== "number" || !Number.isFinite(cfg.timeout) || cfg.timeout <= 0)
+	) {
+		return { ok: false, error: "MCP timeout must be a positive finite number (in milliseconds)." };
+	}
+	const timeoutMs = parseTimeoutMs(cfg.timeout);
+	const platforms = stringList(cfg.platforms);
+	const rpcConfig: RpcMcpServerInput =
+		transport === "http" || transport === "sse"
+			? {
+					transport,
+					url: url!,
+					...(cfg.headers && Object.keys(cfg.headers).length > 0 ? { headers: cfg.headers } : {}),
+					...(timeoutMs !== undefined ? { timeoutMs } : {}),
+					...(platforms ? { platforms } : {}),
+				}
+			: {
+					transport: "stdio",
+					command: command!,
+					...(cfg.args && cfg.args.length > 0 ? { args: cfg.args } : {}),
+					...(cfg.env && Object.keys(cfg.env).length > 0 ? { env: cfg.env } : {}),
+					...(timeoutMs !== undefined ? { timeoutMs } : {}),
+					...(platforms ? { platforms } : {}),
+				};
+	return { ok: true, config: rpcConfig };
+}
+
+function rawMcpServerToBackupInput(server: RpcMcpServerInfo | undefined): RpcMcpServerInput | null {
+	if (!server) return null;
+	const platforms = stringList(server.platforms);
+	if ((server.transport === "http" || server.transport === "sse") && server.url?.trim()) {
+		return {
+			transport: server.transport,
+			url: server.url.trim(),
+			...(platforms ? { platforms } : {}),
 		};
 	}
+	if (server.transport === "stdio" && server.command?.trim()) {
+		return {
+			transport: "stdio",
+			command: server.command.trim(),
+			...(platforms ? { platforms } : {}),
+		};
+	}
+	return null;
+}
+
+/**
+ * Build canonical inline `connectors` card payload from a `BotConnectorSnapshot`.
+ * Shared by both `local-bot` and `bot-host` so card titles, item slices, and error states stay identical.
+ */
+export function buildConnectorSearchCardData(
+	snapshot: BotConnectorSnapshot,
+	options?: { cardTitle?: string; maxItems?: number },
+): ConnectorSearchCardData {
+	const maxItems = Math.max(1, Math.min(options?.maxItems ?? 12, 30));
+	const items = snapshot.items.slice(0, maxItems);
+	const explicitTitle = options?.cardTitle?.trim();
+	const title = explicitTitle || (snapshot.query ? `Plugins & Connectors · "${snapshot.query}"` : undefined);
+	return {
+		...(title ? { title } : {}),
+		data: {
+			query: snapshot.query,
+			items,
+			...(snapshot.unavailableReason ? { unavailableReason: snapshot.unavailableReason } : {}),
+		},
+	};
+}
+
+/**
+ * Build a proposed MCP connector card item from raw `omp_plugins` (`action: "propose_mcp"`) arguments.
+ * Infers `stdio` when `command` is provided without `transport`, preserves `headers`, `env`, `args`,
+ * `scope`, `target`, `timeout`, `platforms`, `oauth`, and detects duplicates against existing MCP servers.
+ */
+export function buildProposedMcpItem(
+	args: Record<string, unknown>,
+	existingServers?: readonly BotConnectorItem[],
+): ProposedMcpBuildResult {
+	const name =
+		typeof args.id === "string" && args.id.trim()
+			? args.id.trim()
+			: typeof args.name === "string" && args.name.trim()
+				? args.name.trim()
+				: "";
+	if (!name) {
+		throw new Error("id (MCP server name) is required for propose_mcp.");
+	}
+
+	const { config } = extractMcpConfigFromArgs(args);
+	if (hasCustomOAuthConfig(config.oauth)) {
+		throw new Error(UNSUPPORTED_OAUTH_CONFIG_ERROR);
+	}
+	const transport = config.type ?? "stdio";
+	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
+	const target = config.url || config.command;
+	const explicitDesc = typeof args.description === "string" && args.description.trim() ? args.description.trim() : "";
+
+	const lowerName = name.toLowerCase();
+	const existing = existingServers?.find(
+		server =>
+			server.itemType === "mcp" &&
+			(server.id.toLowerCase() === lowerName || server.name.toLowerCase() === lowerName),
+	);
+	const duplicate = Boolean(existing);
+
+	const proposedMcp: NonNullable<BotConnectorItem["proposedMcp"]> = {
+		name,
+		transport,
+		...(config.url ? { url: config.url } : {}),
+		...(config.command ? { command: config.command } : {}),
+		...(config.args ? { args: config.args } : {}),
+		...(config.headers ? { headers: config.headers } : {}),
+		...(config.env ? { env: config.env } : {}),
+		...(scope ? { scope } : {}),
+		...(config.timeout !== undefined ? { timeout: config.timeout } : {}),
+		...(config.platforms ? { platforms: config.platforms } : {}),
+		...(config.oauth ? { oauth: config.oauth } : {}),
+	};
+
+	const item: BotConnectorItem = existing
+		? {
+				...existing,
+				description: explicitDesc || existing.description || target || `${transport.toUpperCase()} MCP`,
+				transport,
+				...(target ? { target } : {}),
+				...(scope ? { scope } : {}),
+				proposedMcp,
+			}
+		: {
+				itemType: "mcp",
+				id: name,
+				name,
+				description: explicitDesc || target || `${transport.toUpperCase()} MCP`,
+				installed: false,
+				enabled: false,
+				status: "disconnected",
+				transport,
+				...(target ? { target } : {}),
+				...(scope ? { scope } : {}),
+				proposedMcp,
+			};
+
+	const explicitTitle = typeof args.card_title === "string" && args.card_title.trim() ? args.card_title.trim() : "";
+	const cardTitle = explicitTitle || (duplicate ? `MCP Connector · ${name}` : `Connect ${name}`);
+
+	return { item, duplicate, ...(existing ? { existing } : {}), cardTitle };
+}
+
+/**
+ * Normalize raw `omp_plugins` host-tool arguments into a typed `BotConnectorActionInput`.
+ * Shared by both `local-bot` and `bot-host` so remote `add_mcp`, `update_mcp`, and inferred MCP actions behave identically.
+ */
+export function normalizePluginToolActionInput(args: Record<string, unknown>): BotConnectorActionInput | null {
+	const rawAction = typeof args.action === "string" ? args.action.trim() : "";
+	if (!MUTATING_CONNECTOR_ACTIONS.has(rawAction as BotConnectorActionKind)) return null;
+	const action = rawAction as BotConnectorActionKind;
+	const id = typeof args.id === "string" ? args.id.trim() : "";
+
+	const { config: extractedMcp, hasExplicitFields: hasMcpFields } = extractMcpConfigFromArgs(args);
+	if (!id && !(action === "test" && hasMcpFields)) return null;
+
+	const explicitType = args.item_type === "plugin" || args.item_type === "mcp" ? args.item_type : undefined;
+	const inferredType: "plugin" | "mcp" =
+		explicitType ?? (MCP_ONLY_ACTIONS.has(action) || hasMcpFields ? "mcp" : "plugin");
+
+	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
+	const marketplace =
+		typeof args.marketplace === "string" && args.marketplace.trim() ? args.marketplace.trim() : undefined;
+	const targetId =
+		typeof args.target_id === "string" && args.target_id.trim()
+			? args.target_id.trim()
+			: typeof args.targetId === "string" && args.targetId.trim()
+				? args.targetId.trim()
+				: undefined;
+
+	const includeMcpConfig = action === "add_mcp" || action === "update_mcp" || (action === "test" && hasMcpFields);
 
 	return {
 		itemType: inferredType,
 		action,
 		id,
+		...(targetId ? { targetId } : {}),
 		...(marketplace ? { marketplace } : {}),
 		...(scope ? { scope } : {}),
-		...(mcpConfig ? { mcpConfig } : {}),
+		...(includeMcpConfig ? { mcpConfig: extractedMcp } : {}),
+	};
+}
+
+function inferPluginSourceType(plugin: RpcPluginInfo): BotConnectorItem["sourceType"] {
+	const mp = (plugin.marketplace ?? "").trim().toLowerCase();
+	if (mp === "npm") return "npm";
+	if (mp === "builtin") return "builtin";
+	if (mp === "git") return "git";
+	return "marketplace";
+}
+
+function canonicalPluginId(plugin: RpcPluginInfo): string {
+	if (plugin.id?.trim()) return plugin.id.trim();
+	const sourceType = inferPluginSourceType(plugin);
+	if (sourceType === "npm") return plugin.name;
+	if (plugin.marketplace?.trim()) return `${plugin.name}@${plugin.marketplace.trim()}`;
+	return plugin.name;
+}
+
+function pluginToConnectorItem(
+	plugin: RpcPluginInfo,
+	catalogEntry?: { marketplace: RpcMarketplaceInfo; info: RpcMarketplacePluginInfo },
+): BotConnectorItem {
+	const sourceType = inferPluginSourceType(plugin);
+	const id = canonicalPluginId(plugin);
+	const logoOwner = catalogEntry
+		? (pluginLogoOwner(catalogEntry.info, catalogEntry.marketplace.source) ?? undefined)
+		: undefined;
+	return {
+		itemType: "plugin",
+		id,
+		name: catalogEntry?.info.displayName || plugin.name,
+		description: catalogEntry?.info.description,
+		marketplace: sourceType === "npm" ? "npm" : plugin.marketplace || catalogEntry?.marketplace.name,
+		sourceType,
+		source: catalogEntry?.marketplace.source,
+		logoOwner,
+		category: catalogEntry?.info.category,
+		version: plugin.version || catalogEntry?.info.version,
+		installed: true,
+		enabled: plugin.enabled,
+		scope: plugin.scope,
+	};
+}
+
+function parseRpcMcpServerInfo(rec: Record<string, unknown> | null): RpcMcpServerInfo | null {
+	if (!rec || typeof rec.name !== "string") return null;
+	const transport =
+		rec.transport === "stdio" || rec.transport === "http" || rec.transport === "sse" ? rec.transport : "unknown";
+	const status =
+		rec.status === "connected" || rec.status === "connecting" || rec.status === "disconnected"
+			? rec.status
+			: "disconnected";
+	const authState =
+		rec.authState === "none" ||
+		rec.authState === "authorized" ||
+		rec.authState === "expired" ||
+		rec.authState === "required"
+			? rec.authState
+			: undefined;
+	const scope = rec.scope === "user" || rec.scope === "project" ? rec.scope : undefined;
+	return {
+		name: rec.name,
+		transport,
+		status,
+		toolCount: typeof rec.toolCount === "number" ? rec.toolCount : 0,
+		enabled: rec.enabled !== false,
+		authed: rec.authed === true,
+		...(scope ? { scope } : {}),
+		...(typeof rec.command === "string" ? { command: rec.command } : {}),
+		...(typeof rec.url === "string" ? { url: rec.url } : {}),
+		...(typeof rec.lastError === "string" ? { lastError: rec.lastError } : {}),
+		...(authState ? { authState } : {}),
 	};
 }
 
@@ -174,17 +553,18 @@ function mcpToConnectorItem(server: RpcMcpServerInfo): BotConnectorItem {
 		server.transport === "http" || server.transport === "sse" || server.transport === "stdio"
 			? server.transport
 			: "stdio";
+	const lastError =
+		typeof server.lastError === "string" && server.lastError.trim() ? server.lastError.trim() : undefined;
 	return {
 		itemType: "mcp",
 		id: server.name,
 		name: server.name,
-		description: server.lastError
-			? `${transport.toUpperCase()} · ${server.lastError}`
-			: server.url || server.command || `${transport.toUpperCase()} MCP`,
+		description: server.url || server.command || `${transport.toUpperCase()} MCP`,
 		enabled: server.enabled,
 		installed: true,
 		status: server.status,
 		authState: server.authState ?? (server.authed ? "authorized" : "none"),
+		...(lastError ? { lastError } : {}),
 		transport,
 		target: server.url || server.command,
 		toolCount: server.toolCount,
@@ -192,33 +572,19 @@ function mcpToConnectorItem(server: RpcMcpServerInfo): BotConnectorItem {
 	};
 }
 
-function scoreConnectorMatch(item: BotConnectorItem, terms: string[]): number {
-	if (terms.length === 0) return 1;
-	const name = item.name.toLowerCase();
-	const id = item.id.toLowerCase();
-	const haystack = [
-		name,
-		id,
-		item.description ?? "",
-		item.category ?? "",
-		item.marketplace ?? "",
-		item.target ?? "",
-		item.transport ?? "",
-	]
-		.join(" ")
-		.toLowerCase();
+function isMcpAuthRequired(item: BotConnectorItem | undefined, errorText?: string): boolean {
+	if (item?.authState === "required" || item?.authState === "expired") return true;
+	if (item?.lastError && MCP_AUTH_ERROR_RE.test(item.lastError)) return true;
+	if (errorText && MCP_AUTH_ERROR_RE.test(errorText)) return true;
+	return false;
+}
 
-	let score = 0;
-	for (const term of terms) {
-		if (!haystack.includes(term)) return 0;
-		if (name === term || id === term) score += 100;
-		else if (name.startsWith(term) || id.startsWith(term)) score += 60;
-		else if (name.includes(term) || id.includes(term)) score += 35;
-		else score += 12;
-	}
-	if (item.itemType === "mcp" && item.status === "connected") score += 15;
-	if (item.installed) score += 10;
-	return score;
+function parseActivation(value: unknown): "live" | "restart-required" | undefined {
+	return value === "live" || value === "restart-required" ? value : undefined;
+}
+
+function parseMcpStatus(value: unknown): "connected" | "connecting" | "disconnected" | undefined {
+	return value === "connected" || value === "connecting" || value === "disconnected" ? value : undefined;
 }
 
 function extractMessageText(content: unknown): string {
@@ -250,75 +616,211 @@ export class OmpEcosystemBridge {
 		this.#deps = deps;
 	}
 
+	async #safeRpc(command: RpcCommand, timeoutMs: number): Promise<{ res: RpcResponse | null; error?: string }> {
+		try {
+			const res = await this.#deps.runRpc(command, timeoutMs);
+			if (!res.success) {
+				return { res, error: res.error || `${command.type} failed` };
+			}
+			return { res };
+		} catch (error) {
+			return { res: null, error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	async #syncOtherSidecars(): Promise<void> {
+		const reload = this.#deps.reloadOtherSidecars;
+		if (reload) await reload().catch(() => {});
+	}
+
+	#rpcFailure(
+		res: RpcResponse,
+		data: Record<string, unknown> | null,
+		fallback: string,
+		itemType?: "plugin" | "mcp",
+	): BotConnectorActionResult {
+		const err = (typeof data?.error === "string" && data.error) || (!res.success ? res.error : fallback);
+		return {
+			ok: false,
+			...(itemType ? { itemType } : {}),
+			message: err,
+			error: err,
+			...(!res.success && res.code ? { code: res.code } : {}),
+		};
+	}
+
+	async #findRawMcpServer(name: string): Promise<RpcMcpServerInfo | undefined> {
+		const lower = name.trim().toLowerCase();
+		if (!lower) return undefined;
+		const { res } = await this.#safeRpc({ type: "get_mcp_servers" }, 15_000);
+		const servers = ((res?.success ? (res.data as RpcMcpServersResult | undefined)?.servers : undefined) ??
+			[]) as RpcMcpServerInfo[];
+		return servers.find(server => server.name.toLowerCase() === lower);
+	}
+
+	async refreshMcpItem(name: string): Promise<BotConnectorItem | undefined> {
+		const matched = await this.#findRawMcpServer(name);
+		return matched ? mcpToConnectorItem(matched) : undefined;
+	}
+
+	async refreshPluginItem(idOrName: string): Promise<BotConnectorItem | undefined> {
+		const lower = idOrName.trim().toLowerCase();
+		if (!lower) return undefined;
+		const { res } = await this.#safeRpc({ type: "get_plugins" }, 15_000);
+		const plugins = ((res?.success ? (res.data as RpcPluginsResult | undefined)?.plugins : undefined) ??
+			[]) as RpcPluginInfo[];
+		const exact = plugins.find(plugin => canonicalPluginId(plugin).toLowerCase() === lower);
+		const matched = exact ?? plugins.find(plugin => plugin.name.toLowerCase() === lower);
+		return matched ? pluginToConnectorItem(matched) : undefined;
+	}
+
+	async #removeMcpWithScopeFallback(
+		id: string,
+		explicitScope: "user" | "project" | undefined,
+		preferredScope?: "user" | "project",
+	): Promise<{ ok: true; scope: "user" | "project" } | { ok: false; error: string; code?: string }> {
+		const primaryScope: "user" | "project" = explicitScope ?? preferredScope ?? "user";
+		const res = await this.#deps.runRpc(
+			{ type: "mcp_action", name: id, action: "remove", scope: primaryScope },
+			45_000,
+		);
+		const data = asRecord(res.data);
+		if (res.success && data?.ok !== false) {
+			return { ok: true, scope: primaryScope };
+		}
+		const err =
+			(typeof data?.error === "string" && data.error) || (!res.success ? res.error : "Failed to remove MCP server.");
+		const code = !res.success ? res.code : undefined;
+
+		if (!explicitScope && MCP_NOT_FOUND_IN_CONFIG_RE.test(err)) {
+			const fallbackScope: "user" | "project" = primaryScope === "user" ? "project" : "user";
+			const retry = await this.#deps.runRpc(
+				{ type: "mcp_action", name: id, action: "remove", scope: fallbackScope },
+				45_000,
+			);
+			const retryData = asRecord(retry.data);
+			if (retry.success && retryData?.ok !== false) {
+				return { ok: true, scope: fallbackScope };
+			}
+			const retryErr =
+				(typeof retryData?.error === "string" && retryData.error) || (!retry.success ? retry.error : err);
+			return { ok: false, error: retryErr, code: !retry.success ? retry.code : code };
+		}
+
+		return { ok: false, error: err, code };
+	}
+
+	async #buildMcpWriteResult(
+		verb: "added" | "updated",
+		name: string,
+		rpcData: Record<string, unknown> | null,
+	): Promise<BotConnectorActionResult> {
+		void this.#syncOtherSidecars();
+		const returnedServer = parseRpcMcpServerInfo(asRecord(rpcData?.server));
+		const item = returnedServer ? mcpToConnectorItem(returnedServer) : await this.refreshMcpItem(name);
+		const status = item?.status;
+		const authRequired = isMcpAuthRequired(item);
+		let message: string;
+		if (status === "connected") {
+			message = `MCP connector "${name}" ${verb} and connected.`;
+		} else if (authRequired) {
+			message = `MCP connector "${name}" ${verb} — authorization required.`;
+		} else if (status) {
+			message = item?.lastError
+				? `MCP connector "${name}" ${verb} (${status}: ${item.lastError}).`
+				: `MCP connector "${name}" ${verb} (${status}).`;
+		} else {
+			message = `MCP connector "${name}" ${verb}.`;
+		}
+		return {
+			ok: true,
+			itemType: "mcp",
+			message,
+			...(item ? { item } : {}),
+			...(status ? { status } : {}),
+			...(authRequired ? { authRequired: true } : {}),
+		};
+	}
+
 	async searchConnectors(
 		query = "",
-		options?: { refresh?: boolean; limit?: number; seedIfEmpty?: boolean },
+		options?: { refresh?: boolean; limit?: number; allowSeed?: boolean },
 	): Promise<BotConnectorSnapshot> {
 		const trimmedQuery = query.trim();
-		const [mcpRes, pluginsRes, marketsRes] = await Promise.all([
-			this.#deps.runRpc({ type: "get_mcp_servers" }, 20_000).catch(() => null),
-			this.#deps.runRpc({ type: "get_plugins" }, 20_000).catch(() => null),
-			this.#deps.runRpc({ type: "get_marketplaces" }, 20_000).catch(() => null),
+		const [mcpCall, pluginsCall, marketsCall] = await Promise.all([
+			this.#safeRpc({ type: "get_mcp_servers" }, 20_000),
+			this.#safeRpc({ type: "get_plugins" }, 20_000),
+			this.#safeRpc({ type: "get_marketplaces" }, 20_000),
 		]);
 
-		const mcpServers = ((mcpRes?.success ? (mcpRes.data as RpcMcpServersResult | undefined)?.servers : undefined) ??
-			[]) as RpcMcpServerInfo[];
-		const installedPlugins = ((pluginsRes?.success
-			? (pluginsRes.data as RpcPluginsResult | undefined)?.plugins
+		const coreErrors = [mcpCall.error, pluginsCall.error, marketsCall.error].filter((err): err is string =>
+			Boolean(err),
+		);
+		const unavailableReason = coreErrors.length > 0 ? Array.from(new Set(coreErrors)).join("; ") : undefined;
+
+		const mcpServers = ((mcpCall.res?.success
+			? (mcpCall.res.data as RpcMcpServersResult | undefined)?.servers
+			: undefined) ?? []) as RpcMcpServerInfo[];
+		const installedPlugins = ((pluginsCall.res?.success
+			? (pluginsCall.res.data as RpcPluginsResult | undefined)?.plugins
 			: undefined) ?? []) as RpcPluginInfo[];
-		let marketplaces = ((marketsRes?.success
-			? (marketsRes.data as RpcMarketplacesResult | undefined)?.marketplaces
+		let marketplaces = ((marketsCall.res?.success
+			? (marketsCall.res.data as RpcMarketplacesResult | undefined)?.marketplaces
 			: undefined) ?? []) as RpcMarketplaceInfo[];
 
-		// If the user hasn't opened the Plugins page yet and asks to search plugins, seed core official catalogs in parallel once.
+		// Only seed official catalogs when explicitly requested (`allowSeed: true`),
+		// and only mark seeding complete if at least one catalog actually succeeded.
+		const shouldSeed = options?.allowSeed === true;
 		const alreadySeeded = this.#deps.seededCatalogsState ? this.#deps.seededCatalogsState.done : this.#seededCatalogs;
-		if (marketplaces.length === 0 && !alreadySeeded && options?.seedIfEmpty !== false) {
-			this.#seededCatalogs = true;
-			if (this.#deps.seededCatalogsState) this.#deps.seededCatalogsState.done = true;
-			await Promise.allSettled(
+		if (marketplaces.length === 0 && !alreadySeeded && shouldSeed && !marketsCall.error) {
+			const seedResults = await Promise.allSettled(
 				AUTO_SEED_CATALOGS.map(catalog =>
-					this.#deps
-						.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000)
-						.catch(() => null),
+					this.#deps.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000),
 				),
 			);
-			const reloaded = await this.#deps.runRpc({ type: "get_marketplaces" }, 20_000).catch(() => null);
-			marketplaces = ((reloaded?.success
-				? (reloaded.data as RpcMarketplacesResult | undefined)?.marketplaces
+			const anySucceeded = seedResults.some(
+				result =>
+					result.status === "fulfilled" && result.value.success && asRecord(result.value.data)?.ok !== false,
+			);
+			const reloaded = await this.#safeRpc({ type: "get_marketplaces" }, 20_000);
+			marketplaces = ((reloaded.res?.success
+				? (reloaded.res.data as RpcMarketplacesResult | undefined)?.marketplaces
 				: undefined) ?? []) as RpcMarketplaceInfo[];
+			if (anySucceeded || marketplaces.length > 0) {
+				this.#seededCatalogs = true;
+				if (this.#deps.seededCatalogsState) this.#deps.seededCatalogsState.done = true;
+			}
 		}
 
 		if (options?.refresh && marketplaces.length > 0) {
-			await Promise.all(
-				marketplaces
-					.slice(0, 6)
-					.map(m =>
-						this.#deps
-							.runRpc({ type: "marketplace_action", action: "update", marketplace: m.name }, 30_000)
-							.catch(() => null),
-					),
+			await mapWithConcurrency(marketplaces, 6, m =>
+				this.#safeRpc({ type: "marketplace_action", action: "update", marketplace: m.name }, 30_000),
 			);
 		}
 
+		// Dedupe catalog entries by qualified `${name}@${marketplace}` so same-named plugins
+		// from different marketplaces remain independently selectable.
 		const availableByKey = new Map<string, { marketplace: RpcMarketplaceInfo; info: RpcMarketplacePluginInfo }>();
+		const availableByName = new Map<string, { marketplace: RpcMarketplaceInfo; info: RpcMarketplacePluginInfo }>();
 		if (marketplaces.length > 0) {
-			const listings = await Promise.all(
-				marketplaces.slice(0, 8).map(async marketplace => {
-					const res = await this.#deps
-						.runRpc(
-							{ type: "marketplace_action", action: "list_available", marketplace: marketplace.name },
-							25_000,
-						)
-						.catch(() => null);
-					const data = res?.success ? (res.data as MarketplaceActionData | undefined) : undefined;
-					return { marketplace, plugins: Array.isArray(data?.plugins) ? data.plugins : [] };
-				}),
-			);
+			const listings = await mapWithConcurrency(marketplaces, 6, async marketplace => {
+				const { res } = await this.#safeRpc(
+					{ type: "marketplace_action", action: "list_available", marketplace: marketplace.name },
+					25_000,
+				);
+				const data = res?.success ? (res.data as MarketplaceActionData | undefined) : undefined;
+				return { marketplace, plugins: Array.isArray(data?.plugins) ? data.plugins : [] };
+			});
 			for (const { marketplace, plugins } of listings) {
+				const lowerMarket = marketplace.name.toLowerCase();
 				for (const info of plugins) {
-					const dedupeKey = info.name.toLowerCase();
-					if (!availableByKey.has(dedupeKey)) {
-						availableByKey.set(dedupeKey, { marketplace, info });
+					const lowerName = info.name.toLowerCase();
+					const qualifiedKey = `${lowerName}@${lowerMarket}`;
+					if (!availableByKey.has(qualifiedKey)) {
+						availableByKey.set(qualifiedKey, { marketplace, info });
+					}
+					if (!availableByName.has(lowerName)) {
+						availableByName.set(lowerName, { marketplace, info });
 					}
 				}
 			}
@@ -327,7 +829,7 @@ export class OmpEcosystemBridge {
 		const installedById = new Map<string, RpcPluginInfo>();
 		const installedByName = new Map<string, RpcPluginInfo>();
 		for (const plugin of installedPlugins) {
-			const id = plugin.id || (plugin.marketplace ? `${plugin.name}@${plugin.marketplace}` : plugin.name);
+			const id = canonicalPluginId(plugin);
 			installedById.set(id.toLowerCase(), plugin);
 			installedByName.set(plugin.name.toLowerCase(), plugin);
 		}
@@ -337,35 +839,24 @@ export class OmpEcosystemBridge {
 			items.push(mcpToConnectorItem(server));
 		}
 
-		const seenPluginNames = new Set<string>();
+		const seenPluginKeys = new Set<string>();
 		for (const plugin of installedPlugins) {
-			const lowerName = plugin.name.toLowerCase();
-			seenPluginNames.add(lowerName);
-			const id = plugin.id || (plugin.marketplace ? `${plugin.name}@${plugin.marketplace}` : plugin.name);
-			const catalogEntry = availableByKey.get(lowerName);
-			const logoOwner = catalogEntry
-				? (pluginLogoOwner(catalogEntry.info, catalogEntry.marketplace.source) ?? undefined)
-				: undefined;
-			items.push({
-				itemType: "plugin",
-				id,
-				name: catalogEntry?.info.displayName || plugin.name,
-				description: catalogEntry?.info.description,
-				marketplace: plugin.marketplace || catalogEntry?.marketplace.name,
-				source: catalogEntry?.marketplace.source,
-				logoOwner,
-				category: catalogEntry?.info.category,
-				version: plugin.version || catalogEntry?.info.version,
-				installed: true,
-				enabled: plugin.enabled,
-				scope: plugin.scope,
-			});
+			const id = canonicalPluginId(plugin);
+			const lowerId = id.toLowerCase();
+			seenPluginKeys.add(lowerId);
+			const qualifiedLookup =
+				plugin.marketplace && inferPluginSourceType(plugin) !== "npm"
+					? availableByKey.get(`${plugin.name.toLowerCase()}@${plugin.marketplace.toLowerCase()}`)
+					: undefined;
+			const catalogEntry =
+				qualifiedLookup ??
+				(inferPluginSourceType(plugin) !== "npm" ? availableByName.get(plugin.name.toLowerCase()) : undefined);
+			items.push(pluginToConnectorItem(plugin, catalogEntry));
 		}
 
-		for (const [lowerName, { marketplace, info }] of availableByKey.entries()) {
-			if (seenPluginNames.has(lowerName)) continue;
-			const matchedInstalled =
-				installedByName.get(lowerName) ?? installedById.get(`${lowerName}@${marketplace.name.toLowerCase()}`);
+		for (const [qualifiedKey, { marketplace, info }] of availableByKey.entries()) {
+			if (seenPluginKeys.has(qualifiedKey)) continue;
+			const matchedInstalled = installedById.get(qualifiedKey);
 			const id = `${info.name}@${marketplace.name}`;
 			items.push({
 				itemType: "plugin",
@@ -373,6 +864,7 @@ export class OmpEcosystemBridge {
 				name: info.displayName || info.name,
 				description: info.description,
 				marketplace: marketplace.name,
+				sourceType: "marketplace",
 				source: marketplace.source,
 				logoOwner: pluginLogoOwner(info, marketplace.source) ?? undefined,
 				category: info.category,
@@ -383,7 +875,7 @@ export class OmpEcosystemBridge {
 		}
 
 		const terms = trimmedQuery.toLowerCase().split(/\s+/).filter(Boolean);
-		const limit = Math.max(1, Math.min(options?.limit ?? 30, 100));
+		const limit = Math.max(1, Math.min(options?.limit ?? 100, 500));
 
 		let filtered: BotConnectorItem[];
 		if (terms.length > 0) {
@@ -412,35 +904,80 @@ export class OmpEcosystemBridge {
 			connectedCount,
 			installedPluginCount,
 			marketplaceCount: marketplaces.length,
+			...(unavailableReason ? { unavailableReason } : {}),
 		};
 	}
 
 	async runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult> {
 		const id = input.id.trim();
-		if (!id) return { ok: false, message: "Connector id is required.", error: "Connector id is required." };
-
-		const reloadAfter = async () => {
-			await this.#deps.runRpc({ type: "reload_plugins" }, 30_000).catch(() => null);
-			await this.#deps.reloadAllSidecars?.().catch(() => {});
-		};
-
-		const refreshItem = async (): Promise<BotConnectorItem | undefined> => {
-			const snap = await this.searchConnectors(id, { limit: 15, seedIfEmpty: false }).catch(() => null);
-			if (!snap) return undefined;
-			const lower = id.toLowerCase();
-			return (
-				snap.items.find(item => item.itemType === input.itemType && item.id.toLowerCase() === lower) ??
-				snap.items.find(item => item.itemType === input.itemType && item.name.toLowerCase() === lower)
-			);
-		};
+		const allowEmptyId = input.itemType === "mcp" && input.action === "test" && Boolean(input.mcpConfig);
+		if (!id && !allowEmptyId) {
+			return { ok: false, message: "Connector id is required.", error: "Connector id is required." };
+		}
 
 		try {
 			if (input.itemType === "plugin") {
 				const atIdx = id.lastIndexOf("@");
-				const pluginName = atIdx > 0 ? id.slice(0, atIdx) : id;
-				const marketplace = input.marketplace?.trim() || (atIdx > 0 ? id.slice(atIdx + 1) : undefined);
+				let pluginName = atIdx > 0 ? id.slice(0, atIdx) : id;
+				let marketplace = input.marketplace?.trim() || (atIdx > 0 ? id.slice(atIdx + 1) : undefined);
+				let resolvedId = marketplace && marketplace.toLowerCase() !== "npm" ? `${pluginName}@${marketplace}` : id;
+				let isNpmPlugin = marketplace?.toLowerCase() === "npm";
+
+				// For bare plugin ids (no `@` and no explicit marketplace), disambiguate live MCP servers
+				// vs installed marketplace/npm plugins before calling Core RPCs.
+				if (
+					atIdx <= 0 &&
+					!marketplace &&
+					(input.action === "enable" ||
+						input.action === "disable" ||
+						input.action === "uninstall" ||
+						input.action === "upgrade")
+				) {
+					const lower = id.toLowerCase();
+					const pluginsCall = await this.#safeRpc({ type: "get_plugins" }, 15_000);
+					const installedPlugins = ((pluginsCall.res?.success
+						? (pluginsCall.res.data as RpcPluginsResult | undefined)?.plugins
+						: undefined) ?? []) as RpcPluginInfo[];
+					const matches = installedPlugins.filter(
+						plugin => canonicalPluginId(plugin).toLowerCase() === lower || plugin.name.toLowerCase() === lower,
+					);
+
+					if (
+						matches.length === 0 &&
+						(input.action === "enable" || input.action === "disable" || input.action === "uninstall")
+					) {
+						const liveMcp = await this.refreshMcpItem(id);
+						if (liveMcp) {
+							return await this.runConnectorAction({
+								...input,
+								itemType: "mcp",
+								id: liveMcp.id,
+							});
+						}
+					} else if (matches.length > 1) {
+						const choices = matches.map(canonicalPluginId).join(", ");
+						const msg = `Multiple installed plugins match "${id}": ${choices}. Specify the full "name@marketplace" id.`;
+						return { ok: false, code: "ambiguous_plugin", message: msg, error: msg };
+					} else if (matches.length === 1) {
+						const matched = matches[0]!;
+						if (inferPluginSourceType(matched) === "npm") {
+							isNpmPlugin = true;
+							pluginName = matched.name;
+							marketplace = "npm";
+							resolvedId = matched.name;
+						} else {
+							pluginName = matched.name;
+							marketplace = matched.marketplace || undefined;
+							resolvedId = canonicalPluginId(matched);
+						}
+					}
+				}
 
 				if (input.action === "install" || input.action === "uninstall" || input.action === "upgrade") {
+					if (isNpmPlugin && (input.action === "uninstall" || input.action === "upgrade")) {
+						const msg = `Plugin "${pluginName}" is installed via npm and cannot be ${input.action}ed via marketplace actions.`;
+						return { ok: false, code: "npm_plugin_unsupported", message: msg, error: msg };
+					}
 					const res = await this.#deps.runRpc(
 						{
 							type: "marketplace_action",
@@ -452,34 +989,62 @@ export class OmpEcosystemBridge {
 					);
 					const data = asRecord(res.data);
 					if (!res.success || data?.ok === false) {
-						const err =
-							(typeof data?.error === "string" && data.error) || (!res.success ? res.error : "Action failed.");
-						return { ok: false, message: err, error: err };
+						return this.#rpcFailure(res, data, "Action failed.");
 					}
-					await reloadAfter();
-					const item = await refreshItem();
-					return { ok: true, message: `Plugin ${id} ${input.action} succeeded.`, item };
+					const activation = parseActivation(data?.activation);
+					const restartRequired = activation === "restart-required";
+					void this.#syncOtherSidecars();
+					const item = input.action === "uninstall" ? undefined : await this.refreshPluginItem(resolvedId);
+					const message = restartRequired
+						? `Plugin ${resolvedId} ${input.action} succeeded (restart required to take effect).`
+						: `Plugin ${resolvedId} ${input.action} succeeded.`;
+					return {
+						ok: true,
+						itemType: "plugin",
+						message,
+						...(item ? { item } : {}),
+						...(activation ? { activation } : {}),
+						restartRequired,
+					};
 				}
 
 				if (input.action === "enable" || input.action === "disable") {
 					const enabled = input.action === "enable";
+					const pluginIdForRpc = isNpmPlugin ? pluginName : resolvedId;
 					const res = await this.#deps.runRpc(
 						{
 							type: "set_plugin_enabled",
-							pluginId: id,
+							pluginId: pluginIdForRpc,
 							enabled,
 							scope: input.scope ?? "user",
 						},
 						30_000,
 					);
-					if (!res.success) return { ok: false, message: res.error, error: res.error };
-					await reloadAfter();
-					const item = await refreshItem();
-					return { ok: true, message: `Plugin ${id} ${enabled ? "enabled" : "disabled"}.`, item };
+					if (!res.success) {
+						return this.#rpcFailure(res, null, "Action failed.", "plugin");
+					}
+					const data = asRecord(res.data);
+					const activation = parseActivation(data?.activation);
+					const restartRequired = activation === "restart-required";
+					void this.#syncOtherSidecars();
+					const item = await this.refreshPluginItem(pluginIdForRpc);
+					const verb = enabled ? "enabled" : "disabled";
+					const message = restartRequired
+						? `Plugin ${pluginIdForRpc} ${verb} (restart required to take effect).`
+						: `Plugin ${pluginIdForRpc} ${verb}.`;
+					return {
+						ok: true,
+						itemType: "plugin",
+						message,
+						...(item ? { item } : {}),
+						...(activation ? { activation } : {}),
+						restartRequired,
+					};
 				}
 
 				return {
 					ok: false,
+					itemType: "plugin",
 					message: `Unsupported plugin action: ${input.action}`,
 					error: `Unsupported plugin action: ${input.action}`,
 				};
@@ -487,103 +1052,279 @@ export class OmpEcosystemBridge {
 
 			// MCP server connector actions
 			if (input.action === "add_mcp") {
+				const nameError = validateMcpServerName(id);
+				if (nameError) {
+					const message = MCP_NAME_ERROR_MESSAGES[nameError];
+					return { ok: false, itemType: "mcp", message, error: message, code: "mcp_name_invalid" };
+				}
 				const cfg = input.mcpConfig;
 				if (!cfg) {
-					return { ok: false, message: "mcpConfig is required for add_mcp.", error: "mcpConfig is required." };
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: "mcpConfig is required for add_mcp.",
+						error: "mcpConfig is required.",
+					};
 				}
-				const transport = cfg.type ?? (cfg.url ? "http" : "stdio");
-				if ((transport === "http" || transport === "sse") && !cfg.url?.trim()) {
-					return { ok: false, message: "URL is required for HTTP/SSE MCP.", error: "URL is required." };
+				const built = toRpcMcpServerInput(cfg);
+				if (!built.ok) {
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: built.error,
+						error: built.error,
+						...(built.code ? { code: built.code } : {}),
+					};
 				}
-				if (transport === "stdio" && !cfg.command?.trim()) {
-					return { ok: false, message: "Command is required for stdio MCP.", error: "Command is required." };
-				}
-				const rpcConfig: RpcMcpServerInput =
-					transport === "http" || transport === "sse"
-						? {
-								transport,
-								url: cfg.url!.trim(),
-								...(cfg.headers && Object.keys(cfg.headers).length > 0 ? { headers: cfg.headers } : {}),
-							}
-						: {
-								transport: "stdio",
-								command: cfg.command!.trim(),
-								...(cfg.args && cfg.args.length > 0 ? { args: cfg.args } : {}),
-								...(cfg.env && Object.keys(cfg.env).length > 0 ? { env: cfg.env } : {}),
-							};
 				const res = await this.#deps.runRpc(
-					{ type: "mcp_add", name: id, config: rpcConfig, scope: input.scope ?? "user" },
+					{ type: "mcp_add", name: id, config: built.config, scope: input.scope ?? "user" },
 					60_000,
 				);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
-					const err =
-						(typeof data?.error === "string" && data.error) ||
-						(!res.success ? res.error : "Failed to add MCP server.");
-					return { ok: false, message: err, error: err };
+					return this.#rpcFailure(res, data, "Failed to add MCP server.", "mcp");
 				}
-				await reloadAfter();
-				const item = await refreshItem();
-				return { ok: true, message: `MCP connector "${id}" added and connected.`, item };
+				return await this.#buildMcpWriteResult("added", id, data);
+			}
+
+			if (input.action === "update_mcp") {
+				const cfg = input.mcpConfig;
+				if (!cfg) {
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: "mcpConfig is required for update_mcp.",
+						error: "mcpConfig is required.",
+					};
+				}
+				const targetName = input.targetId?.trim() || id;
+				const targetNameError = validateMcpServerName(targetName);
+				if (targetNameError) {
+					const message = MCP_NAME_ERROR_MESSAGES[targetNameError];
+					return { ok: false, itemType: "mcp", message, error: message, code: "mcp_name_invalid" };
+				}
+				const built = toRpcMcpServerInput(cfg);
+				if (!built.ok) {
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: built.error,
+						error: built.error,
+						...(built.code ? { code: built.code } : {}),
+					};
+				}
+
+				const isRename = targetName.toLowerCase() !== id.toLowerCase();
+				const existingRaw = await this.#findRawMcpServer(id);
+
+				if (isRename) {
+					// Rename safely: add the new server FIRST so a failed mcp_add never deletes the original config.
+					const addScope: "user" | "project" = input.scope ?? existingRaw?.scope ?? "user";
+					const addRes = await this.#deps.runRpc(
+						{ type: "mcp_add", name: targetName, config: built.config, scope: addScope },
+						60_000,
+					);
+					const addData = asRecord(addRes.data);
+					if (!addRes.success || addData?.ok === false) {
+						return this.#rpcFailure(addRes, addData, "Failed to update MCP server.", "mcp");
+					}
+					const removed = await this.#removeMcpWithScopeFallback(id, input.scope, existingRaw?.scope);
+					const writeResult = await this.#buildMcpWriteResult("updated", targetName, addData);
+					if (!removed.ok) {
+						return {
+							...writeResult,
+							message: `${writeResult.message} (Warning: failed to remove previous entry "${id}": ${removed.error})`,
+						};
+					}
+					return writeResult;
+				}
+
+				// In-place update: capture full raw backup (when available) before removing so a failed mcp_add can restore the previous entry.
+				const primaryScope: "user" | "project" = input.scope ?? existingRaw?.scope ?? "user";
+				let primaryRawBackup: RpcMcpServerInput | null = null;
+				let fallbackRawBackup: RpcMcpServerInput | null = null;
+				if (this.#deps.readRawMcpConfig) {
+					primaryRawBackup = await this.#deps.readRawMcpConfig(id, primaryScope).catch(() => null);
+					if (!input.scope && !primaryRawBackup) {
+						const altScope: "user" | "project" = primaryScope === "user" ? "project" : "user";
+						fallbackRawBackup = await this.#deps.readRawMcpConfig(id, altScope).catch(() => null);
+					}
+				}
+				const removed = await this.#removeMcpWithScopeFallback(id, input.scope, existingRaw?.scope);
+				if (!removed.ok) {
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: removed.error,
+						error: removed.error,
+						...(removed.code ? { code: removed.code } : {}),
+					};
+				}
+
+				const fullBackupConfig = removed.scope === primaryScope ? primaryRawBackup : fallbackRawBackup;
+				const backupConfig = fullBackupConfig ?? rawMcpServerToBackupInput(existingRaw);
+				const hasFullBackup = fullBackupConfig !== null;
+
+				let addErr: string | null = null;
+				let addCode: string | undefined;
+				let addData: Record<string, unknown> | null = null;
+				try {
+					const res = await this.#deps.runRpc(
+						{ type: "mcp_add", name: targetName, config: built.config, scope: removed.scope },
+						60_000,
+					);
+					addData = asRecord(res.data);
+					if (!res.success || addData?.ok === false) {
+						addErr =
+							(typeof addData?.error === "string" && addData.error) ||
+							(!res.success ? res.error : "Failed to update MCP server.");
+						addCode = !res.success ? res.code : undefined;
+					}
+				} catch (error) {
+					addErr = error instanceof Error ? error.message : String(error);
+				}
+
+				if (addErr !== null) {
+					let restored = false;
+					if (backupConfig) {
+						const restoreRes = await this.#safeRpc(
+							{ type: "mcp_add", name: id, config: backupConfig, scope: removed.scope },
+							60_000,
+						);
+						restored = Boolean(restoreRes.res?.success && asRecord(restoreRes.res.data)?.ok !== false);
+					}
+					const message = restored
+						? hasFullBackup
+							? `${addErr} Restored previous "${id}" MCP config.`
+							: `${addErr} Restored previous "${id}" MCP command/URL; args, env and headers may need re-entry.`
+						: backupConfig
+							? hasFullBackup
+								? `${addErr} (Warning: failed to restore previous "${id}" MCP config.)`
+								: `${addErr} (Warning: failed to restore previous "${id}" MCP command/URL; args, env and headers may need re-entry.)`
+							: addErr;
+					return {
+						ok: false,
+						itemType: "mcp",
+						message,
+						error: addErr,
+						...(addCode ? { code: addCode } : {}),
+					};
+				}
+				return await this.#buildMcpWriteResult("updated", targetName, addData);
+			}
+
+			if (input.action === "cancel_reauth") {
+				const res = await this.#deps.runRpc({ type: "mcp_reauth_cancel", name: id }, 15_000);
+				if (!res.success) {
+					return this.#rpcFailure(res, null, "Failed to cancel authorization.", "mcp");
+				}
+				const data = asRecord(res.data);
+				const cancelled = data?.cancelled === true;
+				return {
+					ok: true,
+					itemType: "mcp",
+					message: cancelled
+						? `Cancelled authorization for MCP connector "${id}".`
+						: `No active authorization to cancel for MCP connector "${id}".`,
+				};
 			}
 
 			if (input.action === "reauth") {
 				const res = await this.#deps.runRpc({ type: "mcp_reauth", name: id }, 300_000);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
-					const err =
-						(typeof data?.error === "string" && data.error) ||
-						(!res.success ? res.error : "Authorization failed.");
-					return { ok: false, message: err, error: err };
+					return this.#rpcFailure(res, data, "Authorization failed.", "mcp");
 				}
-				await reloadAfter();
-				const item = await refreshItem();
-				return { ok: true, message: `MCP connector "${id}" authorized.`, item };
+				void this.#syncOtherSidecars();
+				const item = await this.refreshMcpItem(id);
+				const status = item?.status;
+				const authRequired = isMcpAuthRequired(item);
+				return {
+					ok: true,
+					itemType: "mcp",
+					message: `MCP connector "${id}" authorized.`,
+					...(item ? { item } : {}),
+					...(status ? { status } : {}),
+					...(authRequired ? { authRequired: true } : {}),
+				};
 			}
 
 			if (input.action === "test") {
 				const startedAt = Date.now();
-				const res = await this.#deps.runRpc({ type: "mcp_test", name: id }, 45_000);
+				let testCommand: RpcCommand;
+				if (input.mcpConfig) {
+					const built = toRpcMcpServerInput(input.mcpConfig);
+					if (!built.ok) {
+						return {
+							ok: false,
+							itemType: "mcp",
+							message: built.error,
+							error: built.error,
+							durationMs: 0,
+							...(built.code ? { code: built.code } : {}),
+						};
+					}
+					testCommand = { type: "mcp_test", config: built.config };
+				} else {
+					testCommand = { type: "mcp_test", name: id };
+				}
+				const res = await this.#deps.runRpc(testCommand, 45_000);
 				const durationMs = Math.max(0, Date.now() - startedAt);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
-					const err =
-						(typeof data?.error === "string" && data.error) ||
-						(!res.success ? res.error : "Connection test failed.");
-					return { ok: false, message: err, error: err, durationMs };
+					const failure = this.#rpcFailure(res, data, "Connection test failed.", "mcp");
+					const authRequired = isMcpAuthRequired(undefined, failure.error);
+					return {
+						...failure,
+						durationMs,
+						...(authRequired ? { authRequired: true } : {}),
+					};
 				}
 				const toolNames = Array.isArray(data?.toolNames)
 					? data.toolNames.filter((name): name is string => typeof name === "string" && name.length > 0)
 					: undefined;
 				const toolCount =
 					typeof data?.toolCount === "number" ? data.toolCount : toolNames ? toolNames.length : undefined;
-				// Read-only probe: never run a heavy full marketplace searchConnectors() refresh here.
+				const label = id || "inline config";
 				return {
 					ok: true,
+					itemType: "mcp",
 					message:
 						toolCount !== undefined
-							? `MCP "${id}" healthy (${toolCount} tools).`
-							: `MCP "${id}" connection healthy.`,
+							? `MCP "${label}" healthy (${toolCount} tools).`
+							: `MCP "${label}" connection healthy.`,
 					toolNames,
 					durationMs,
 				};
 			}
 
-			const mcpActionMap: Partial<
-				Record<BotConnectorActionInput["action"], "enable" | "disable" | "reconnect" | "remove">
-			> = {
+			if (input.action === "remove_mcp" || input.action === "uninstall") {
+				const removed = await this.#removeMcpWithScopeFallback(id, input.scope);
+				if (!removed.ok) {
+					return {
+						ok: false,
+						itemType: "mcp",
+						message: removed.error,
+						error: removed.error,
+						...(removed.code ? { code: removed.code } : {}),
+					};
+				}
+				void this.#syncOtherSidecars();
+				return { ok: true, itemType: "mcp", message: `MCP connector "${id}" removed.` };
+			}
+
+			const mcpActionMap: Partial<Record<BotConnectorActionInput["action"], "enable" | "disable" | "reconnect">> = {
 				connect: "enable",
 				enable: "enable",
 				disconnect: "disable",
 				disable: "disable",
 				reconnect: "reconnect",
-				remove_mcp: "remove",
-				uninstall: "remove",
 			};
 			const mapped = mcpActionMap[input.action];
 			if (!mapped) {
 				return {
 					ok: false,
+					itemType: "mcp",
 					message: `Unsupported MCP action: ${input.action}`,
 					error: `Unsupported MCP action: ${input.action}`,
 				};
@@ -594,22 +1335,29 @@ export class OmpEcosystemBridge {
 			);
 			const data = asRecord(res.data);
 			if (!res.success || data?.ok === false) {
-				const err =
-					(typeof data?.error === "string" && data.error) || (!res.success ? res.error : "MCP action failed.");
-				return { ok: false, message: err, error: err };
+				return this.#rpcFailure(res, data, "MCP action failed.", "mcp");
 			}
-			// If enabling an existing server, also ensure a fresh connection attempt if disconnected.
-			if (input.action === "connect") {
-				await this.#deps
-					.runRpc({ type: "mcp_action", name: id, action: "reconnect", scope: input.scope }, 30_000)
-					.catch(() => null);
+			void this.#syncOtherSidecars();
+			const item = await this.refreshMcpItem(id);
+			const status = item?.status ?? parseMcpStatus(data?.status);
+			const authRequired = isMcpAuthRequired(item);
+			let message = `MCP connector "${id}" ${mapped} succeeded.`;
+			if (mapped === "enable") {
+				if (status === "connected") message = `MCP connector "${id}" connected.`;
+				else if (authRequired) message = `MCP connector "${id}" enabled — authorization required.`;
+				else if (status) message = `MCP connector "${id}" enabled (${status}).`;
 			}
-			await reloadAfter();
-			const item = await refreshItem();
-			return { ok: true, message: `MCP connector "${id}" ${mapped} succeeded.`, item };
+			return {
+				ok: true,
+				itemType: "mcp",
+				message,
+				...(item ? { item } : {}),
+				...(status ? { status } : {}),
+				...(authRequired ? { authRequired: true } : {}),
+			};
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
-			return { ok: false, message: msg, error: msg };
+			return { ok: false, itemType: input.itemType, message: msg, error: msg };
 		}
 	}
 

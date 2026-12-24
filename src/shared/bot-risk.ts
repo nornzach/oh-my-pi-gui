@@ -3,7 +3,7 @@ import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy } fr
 
 export const DEFAULT_GLOBAL_APPROVAL_POLICY: BotGlobalApprovalPolicy = "smart-auto";
 
-export type BotActionRiskLevel = "low" | "high";
+export type BotActionRiskLevel = "low" | "medium" | "high";
 
 export type BotRiskReasonCode =
 	| "destructive_delete"
@@ -74,7 +74,7 @@ export function shouldAutoApproveBotAction(input: {
 	if (input.isConfirmApproval && (input.computerTakeover === "foreground" || input.computerTakeover === "always")) {
 		return true;
 	}
-	return input.risk.level === "low";
+	return input.risk.level === "low" || input.risk.level === "medium";
 }
 
 /** Mask plaintext passwords/secret text and credential-shaped tokens across ALL tool arguments before persisting. */
@@ -250,10 +250,10 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 }
 
 /**
- * Strictly extracts the top-level JSON `action` string from an approval prompt body.
- * Fails closed (`null`) on truncated payloads, non-JSON text, arrays, or nested injection.
+ * Strictly extracts the top-level JSON arguments object from an approval prompt body.
+ * Fails closed (`null`) on truncated payloads, non-JSON text, or arrays.
  */
-export function parseApprovalToolAction(body: string): string | null {
+export function parseApprovalToolArgs(body: string): Record<string, unknown> | null {
 	const trimmed = body.trim();
 	const argsMatch = /(?:^|\n)Arguments:\n([\s\S]+)$/.exec(trimmed);
 	const rawPayload = (argsMatch ? argsMatch[1] : trimmed).trim();
@@ -261,21 +261,88 @@ export function parseApprovalToolAction(body: string): string | null {
 	try {
 		const parsed: unknown = JSON.parse(rawPayload);
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-		const action = (parsed as Record<string, unknown>).action;
-		return typeof action === "string" ? action : null;
+		return parsed as Record<string, unknown>;
 	} catch {
 		return null;
 	}
 }
 
 /**
+ * Strictly extracts the top-level JSON `action` string from an approval prompt body.
+ * Fails closed (`null`) on truncated payloads, non-JSON text, arrays, or nested injection.
+ */
+export function parseApprovalToolAction(body: string): string | null {
+	const parsed = parseApprovalToolArgs(body);
+	if (!parsed) return null;
+	return typeof parsed.action === "string" ? parsed.action : null;
+}
+
+const INLINE_MCP_CONFIG_KEYS = [
+	"command",
+	"url",
+	"transport",
+	"args",
+	"env",
+	"headers",
+	"mcpConfig",
+	"mcp_config",
+	"oauth",
+	"platforms",
+	"timeout",
+	"timeoutMs",
+	"timeout_ms",
+] as const;
+
+/**
+ * True when an `omp_plugins` call carries any inline MCP server definition field.
+ * Used to fail closed on `action: "test"` with inline config (which can spawn stdio commands or probe arbitrary URLs).
+ */
+export function hasInlineMcpConfigArgs(args: Record<string, unknown>): boolean {
+	return INLINE_MCP_CONFIG_KEYS.some(key => args[key] !== undefined && args[key] !== null);
+}
+
+/**
+ * Shared read-only check for `omp_plugins` arguments:
+ * - `list`, `search` (and omitted action, which defaults to `list`) are read-only unless `allow_seed === true` (which clones official catalogs).
+ * - `propose_mcp` is read-only (renders a passive card without mutating config).
+ * - `test` is read-only ONLY when probing an existing configured server by non-empty `id` with NO inline config fields.
+ */
+export function isReadOnlyPluginToolArgs(
+	args: Record<string, unknown>,
+	options?: { allowMissingAction?: boolean },
+): boolean {
+	const wantsSeed = args.allow_seed === true || args.allowSeed === true;
+	const action = typeof args.action === "string" ? args.action : undefined;
+	if (action === undefined) return options?.allowMissingAction === true && !wantsSeed;
+	if (action === "list" || action === "search") return !wantsSeed;
+	if (action === "propose_mcp") return true;
+	if (action === "test") {
+		const id = typeof args.id === "string" ? args.id.trim() : "";
+		return id.length > 0 && !hasInlineMcpConfigArgs(args);
+	}
+	return false;
+}
+
+const MEDIUM_RISK_PLUGIN_ACTIONS = new Set([
+	"connect",
+	"disconnect",
+	"reconnect",
+	"reauth",
+	"cancel_reauth",
+	"enable",
+	"disable",
+]);
+
+/**
  * Strict, fail-closed parser for `omp_plugins` approval prompts. Only auto-approves
- * when the top-level JSON `action` property is literally `"list"` or `"search"`.
+ * read-only / non-mutating actions (`"list"`, `"search"`, `"propose_mcp"`, and `"test"`
+ * targeting an existing configured `id` with NO inline config fields).
  */
 export function isReadOnlyPluginsApproval(toolName: string, body: string): boolean {
 	if (toolName !== "omp_plugins") return false;
-	const action = parseApprovalToolAction(body);
-	return action === "list" || action === "search";
+	const parsed = parseApprovalToolArgs(body);
+	if (!parsed) return false;
+	return isReadOnlyPluginToolArgs(parsed, { allowMissingAction: false });
 }
 
 /**
@@ -302,13 +369,25 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "foreground_control" };
 	}
 
-	// Host plugin/MCP mutations (add_mcp, install, uninstall, remove_mcp, upgrade) can persist
-	// arbitrary stdio commands or third-party code — fail closed to high risk unless strictly read-only
-	// or a passive propose_mcp card.
+	// Host plugin/MCP actions:
+	// - read-only / passive proposals (`list`/`search` without `allow_seed`, `propose_mcp`, and `test` on existing `id` without inline config) -> low
+	// - reversible runtime toggles, OAuth & catalog seeding (`connect`, `disconnect`, `reconnect`, `reauth`, `cancel_reauth`, `enable`, `disable`, `list`/`search` with `allow_seed: true`) -> medium (auto under smart-auto, confirmed under ask)
+	// - persistent config/package mutations (`install`, `uninstall`, `upgrade`, `add_mcp`, `update_mcp`, `remove_mcp`), inline-config `test`, & malformed/unknown payloads -> fail closed to high
 	if (toolName === "omp_plugins") {
-		const action = parseApprovalToolAction(body);
-		if (action === "list" || action === "search" || action === "propose_mcp") {
+		const parsed = parseApprovalToolArgs(body);
+		const action = parsed && typeof parsed.action === "string" ? parsed.action : null;
+		if (parsed && isReadOnlyPluginToolArgs(parsed, { allowMissingAction: false })) {
 			return { level: "low", reasonCode: null };
+		}
+		if (
+			parsed &&
+			(action === "list" || action === "search") &&
+			(parsed.allow_seed === true || parsed.allowSeed === true)
+		) {
+			return { level: "medium", reasonCode: null };
+		}
+		if (action !== null && MEDIUM_RISK_PLUGIN_ACTIONS.has(action)) {
+			return { level: "medium", reasonCode: null };
 		}
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}

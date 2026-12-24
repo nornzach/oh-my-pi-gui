@@ -29,6 +29,29 @@ const KV_SECRET_PATTERN =
 const SENSITIVE_OBJECT_KEY_RE =
 	/(?:^|[_-])(?:api[_-]?key|password|passwd|secret|token|authorization|cookie|private[_-]?key)$/i;
 
+const SENSITIVE_HEADER_KEY_RE =
+	/^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token)$/i;
+const SENSITIVE_SEGMENT_KEY_RE =
+	/(?:^|[_\-.])(?:token|secret|api[-_]?key|apikey|access[-_]?key|secret[-_]?key|password|passwd|auth|authorization|credential|credentials|private[-_]?key|cookie|jwt|pat)(?:$|[_\-.])/i;
+const SENSITIVE_CAMEL_KEY_RE =
+	/(?:Token|Secret|ApiKey|AccessKey|SecretKey|Password|Passwd|Credential|PrivateKey|Cookie|Jwt)$/;
+
+/**
+ * Union sensitive-key matcher shared by MCP seed sanitization (supervisor) and
+ * any key-based redaction. Covers HTTP auth header names, delimited secret
+ * segments (snake/kebab/dot), camelCase suffixes, and the deep-redaction
+ * object-key shapes. Value-level redaction in `redactBotSecretsDeep` keeps its
+ * narrower object-key check to avoid false positives on prose-shaped records.
+ */
+export function isSensitiveSecretKey(key: string): boolean {
+	return (
+		SENSITIVE_OBJECT_KEY_RE.test(key) ||
+		SENSITIVE_HEADER_KEY_RE.test(key) ||
+		SENSITIVE_SEGMENT_KEY_RE.test(key) ||
+		SENSITIVE_CAMEL_KEY_RE.test(key)
+	);
+}
+
 const URL_USERINFO_PATTERN = /([a-z][a-z0-9+.-]{1,15}:\/\/)([^:@/\s]{1,128}):([^@/\s]{1,256})@/gi;
 
 // Longest first so `token_` wins over `tok` and reports the full match start.

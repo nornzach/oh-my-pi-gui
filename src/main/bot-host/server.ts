@@ -1161,11 +1161,42 @@ export class BotHostServer {
 					if (route.length === 3 && request.method === "GET") {
 						const q = url.searchParams.get("q") ?? "";
 						const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-						return json(await this.#runtime.searchConnectors(botId, q, { refresh }));
+						const bootIfNeeded =
+							url.searchParams.get("bootIfNeeded") === "1" || url.searchParams.get("bootIfNeeded") === "true";
+						const allowSeed =
+							url.searchParams.get("allowSeed") === "1" || url.searchParams.get("allowSeed") === "true";
+						const rawLimit = url.searchParams.get("limit");
+						const parsedLimit = rawLimit !== null ? Number(rawLimit) : Number.NaN;
+						const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.round(parsedLimit) : undefined;
+						return json(
+							await this.#runtime.searchConnectors(botId, q, {
+								refresh,
+								bootIfNeeded,
+								allowSeed,
+								...(limit !== undefined ? { limit } : {}),
+							}),
+						);
 					}
 					if (route.length === 4 && route[3] === "action" && request.method === "POST") {
 						const body = await readLimitedJson<BotConnectorActionInput>(request);
 						return json(await this.#runtime.runConnectorAction(botId, body));
+					}
+					if (route.length === 5 && route[3] === "oauth" && route[4] === "submit" && request.method === "POST") {
+						const body = await readLimitedJson<{ requestId?: unknown; code?: unknown }>(request);
+						const requestId = typeof body.requestId === "string" ? body.requestId.trim() : "";
+						const code = typeof body.code === "string" ? body.code : "";
+						if (!requestId) return error("requestId is required.", 400);
+						if (!code.trim()) return error("code is required.", 400);
+						const result = this.#runtime.submitConnectorOAuth(botId, requestId, code);
+						return result.ok ? json(result) : error(result.error ?? "Pending OAuth request not found.", 404);
+					}
+					if (route.length === 5 && route[3] === "oauth" && route[4] === "cancel" && request.method === "POST") {
+						const body = await readLimitedJson<{ connectorId?: unknown; requestId?: unknown }>(request).catch(
+							() => ({}) as { connectorId?: unknown; requestId?: unknown },
+						);
+						const connectorId = typeof body.connectorId === "string" ? body.connectorId.trim() : undefined;
+						const requestId = typeof body.requestId === "string" ? body.requestId.trim() : undefined;
+						return json(await this.#runtime.cancelConnectorOAuth(botId, connectorId, requestId));
 					}
 				}
 				if (route[2] === "webhooks") {

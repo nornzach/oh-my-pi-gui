@@ -616,7 +616,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
 	const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, boolean>>({});
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
-	const [activeConnectorCount, setActiveConnectorCount] = useState<number | null>(null);
+	const activeConnectorCount = useBotHostStore(s =>
+		s.connectorSnapshot && s.connectorSnapshotBotId === bot.id
+			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
+			: null,
+	);
 	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
 	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
 	const [slashDismissed, setSlashDismissed] = useState(false);
@@ -1492,14 +1496,19 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		setDraft,
 	});
 
-	const slashOpen = !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
+	const slashOpen =
+		!connectorsOpen && !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
 	const slashQuery = slashOpen ? draft.slice(1) : "";
 	useEffect(() => {
 		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
 	}, [slashItems.length]);
 	useEffect(() => {
-		if (!draft.startsWith("/")) setSlashDismissed(false);
-	}, [draft]);
+		if (!draft.startsWith("/")) {
+			setSlashDismissed(false);
+		} else if (!slashDismissed && !draft.includes("\n") && !draft.includes(" ")) {
+			setConnectorsOpen(false);
+		}
+	}, [draft, slashDismissed]);
 
 	const handleSelectSlash = (item: BotSlashItem) => {
 		setSlashDismissed(false);
@@ -2201,12 +2210,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							onDismiss={() => setSlashDismissed(true)}
 							onHoverIndex={setSlashSelectedIdx}
 						/>
-						<BotConnectorPopover
-							open={connectorsOpen}
-							botId={bot.id}
-							onClose={() => setConnectorsOpen(false)}
-							onSummaryChange={setActiveConnectorCount}
-						/>
+						<BotConnectorPopover open={connectorsOpen} botId={bot.id} onClose={() => setConnectorsOpen(false)} />
 						<div className="omp-bot-composer flex flex-col">
 							{dictation.view && (
 								<div className="px-2 pt-2">
@@ -2244,7 +2248,13 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 									aria-label={t("bots.connectors.popoverTitle")}
 									aria-expanded={connectorsOpen}
 									title={t("bots.connectors.popoverTitle")}
-									onClick={() => setConnectorsOpen(prev => !prev)}
+									onClick={() => {
+										setConnectorsOpen(prev => {
+											const next = !prev;
+											if (next) setSlashDismissed(true);
+											return next;
+										});
+									}}
 									className={`omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full ${
 										connectorsOpen
 											? "omp-bot-row-active text-(--omp-accent)"

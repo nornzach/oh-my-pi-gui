@@ -44,6 +44,14 @@ export interface BotProfile {
 	updatedAt: number;
 }
 
+export interface BotConnectorMcpOAuthConfig {
+	clientId?: string;
+	clientSecret?: string;
+	redirectUri?: string;
+	callbackPort?: number;
+	scopes?: string[];
+}
+
 export interface BotConnectorItem {
 	/** Unified connector kind: OMP marketplace/installed plugin or MCP server connector. */
 	itemType: "plugin" | "mcp";
@@ -52,6 +60,8 @@ export interface BotConnectorItem {
 	description?: string;
 	/** For plugins: marketplace name (e.g. "claude-plugins-official"). */
 	marketplace?: string;
+	/** For plugins: installation channel / origin so UI can guard marketplace-only actions. */
+	sourceType?: "marketplace" | "npm" | "git" | "builtin";
 	/** For plugins: raw source / GitHub repo ref for logo lookup. */
 	source?: string;
 	/** GitHub org owner for organization avatar logo lookup. */
@@ -64,6 +74,8 @@ export interface BotConnectorItem {
 	status?: "connected" | "connecting" | "disconnected";
 	/** For MCP connectors: OAuth / credential status. */
 	authState?: "none" | "authorized" | "expired" | "required";
+	/** For MCP connectors: last reported connection or auth error message. */
+	lastError?: string;
 	transport?: "stdio" | "http" | "sse";
 	/** Command or URL target for MCP connectors. */
 	target?: string;
@@ -78,6 +90,10 @@ export interface BotConnectorItem {
 		args?: string[];
 		headers?: Record<string, string>;
 		env?: Record<string, string>;
+		scope?: "user" | "project";
+		timeout?: number;
+		platforms?: string[];
+		oauth?: BotConnectorMcpOAuthConfig;
 	};
 }
 
@@ -100,8 +116,10 @@ export type BotConnectorActionKind =
 	| "disconnect"
 	| "reconnect"
 	| "reauth"
+	| "cancel_reauth"
 	| "test"
 	| "add_mcp"
+	| "update_mcp"
 	| "remove_mcp";
 
 export interface BotConnectorActionInput {
@@ -109,6 +127,8 @@ export interface BotConnectorActionInput {
 	action: BotConnectorActionKind;
 	/** Plugin id/name or MCP server name. */
 	id: string;
+	/** Optional new server name when renaming via `update_mcp`. */
+	targetId?: string;
 	marketplace?: string;
 	scope?: "user" | "project";
 	mcpConfig?: {
@@ -118,18 +138,42 @@ export interface BotConnectorActionInput {
 		args?: string[];
 		headers?: Record<string, string>;
 		env?: Record<string, string>;
+		oauth?: BotConnectorMcpOAuthConfig;
+		platforms?: string[];
+		timeout?: number;
 	};
 }
 
 export interface BotConnectorActionResult {
 	ok: boolean;
 	message: string;
+	/** Resolved connector kind (e.g. "mcp" when a bare plugin id resolved to an MCP server). */
+	itemType?: "plugin" | "mcp";
 	item?: BotConnectorItem;
 	error?: string;
 	/** Tool names discovered during an MCP connection test (`action: "test"`). */
 	toolNames?: string[];
 	/** Round-trip probe latency in milliseconds (`action: "test"`). */
 	durationMs?: number;
+	/** Whether a plugin mutation took effect live or requires a sidecar restart. */
+	activation?: "live" | "restart-required";
+	/** Convenience flag set when `activation === "restart-required"`. */
+	restartRequired?: boolean;
+	/** True when an MCP connector requires OAuth or credential authorization. */
+	authRequired?: boolean;
+	/** Live MCP connection status after the action. */
+	status?: "connected" | "connecting" | "disconnected";
+	/** Optional machine-readable error/status code (e.g. "oauth_busy", "npm_plugin_unsupported"). */
+	code?: string;
+}
+
+export interface BotConnectorOAuthPrompt {
+	requestId: string;
+	botId: string;
+	connectorId?: string;
+	url?: string;
+	title: string;
+	placeholder?: string;
 }
 
 export interface BotViewCard {
@@ -323,7 +367,7 @@ export interface BotAuditEntry {
 	botId: string;
 	runId: string | null;
 	action: string;
-	decision: "allow" | "deny" | "info";
+	decision: "allow" | "deny" | "info" | "error";
 	detail: string | null;
 	createdAt: number;
 }
@@ -545,7 +589,17 @@ export type BotEvent =
 			revision?: number;
 	  }
 	| { type: "workspace.settings.updated"; settings: BotWorkspaceSettings }
+	| {
+			type: "connectors.updated";
+			botId?: string;
+			item?: BotConnectorItem;
+			removedId?: string;
+			itemType?: "plugin" | "mcp";
+			action?: BotConnectorActionKind;
+	  }
 	| { type: "oauth.url"; botId: string; url: string; title?: string }
+	| ({ type: "oauth.pending" } & BotConnectorOAuthPrompt)
+	| { type: "oauth.resolved"; requestId?: string; botId: string; connectorId?: string; cancelled?: boolean }
 	| {
 			type: "log";
 			botId: string;

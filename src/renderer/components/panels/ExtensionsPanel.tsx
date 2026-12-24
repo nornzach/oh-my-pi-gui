@@ -144,6 +144,24 @@ function useTabRpc<T>(
 	return { data, error, loading, ready: sidecarReady && routeReady, refresh };
 }
 
+/**
+ * Refreshes a mounted Extensions tab whenever Bot connector/plugin mutations
+ * broadcast `omp:connectors-updated`, skipping while a local mutation is active.
+ */
+function useConnectorsUpdatedRefresh(ready: boolean, busy: boolean, refresh: () => Promise<void>): void {
+	const busyRef = useRef(busy);
+	busyRef.current = busy;
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const onConnectorsUpdated = () => {
+			if (!ready || busyRef.current) return;
+			void refresh();
+		};
+		window.addEventListener("omp:connectors-updated", onConnectorsUpdated);
+		return () => window.removeEventListener("omp:connectors-updated", onConnectorsUpdated);
+	}, [ready, refresh]);
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
@@ -487,6 +505,7 @@ function HooksTab({
 	const tabRpc = useSessionRpc();
 	const t = useT();
 	const mutation = useRowMutation(rpc.refresh, rpc.ready);
+	useConnectorsUpdatedRefresh(rpc.ready, mutation.busyKey !== null, rpc.refresh);
 	const { groups, visibleCount } = useMemo(() => {
 		const visible = filterList(rpc.data, query, hook => [hook.name, hook.event, hook.source]);
 		return { groups: groupHooksByTool(visible), visibleCount: visible.length };
@@ -574,6 +593,9 @@ function McpTab({
 	// Mirrors `reauths` so the async reauth body can tell an intentional cancel
 	// (suppress its failure toast) from a genuine one after the await.
 	const reauthPhaseRef = useRef<Record<string, McpReauthPhase>>({});
+	const localActionInFlight =
+		mutation.busyKey !== null || Object.keys(reauths).length > 0 || Object.values(tests).some(entry => entry.testing);
+	useConnectorsUpdatedRefresh(rpc.ready, localActionInFlight, rpc.refresh);
 	// Prune stale per-server test/reauth entries whenever the server set
 	// changes: a removed server's result must not leak onto a same-name
 	// re-add after the next refetch (state is keyed by name, not identity).
@@ -846,6 +868,7 @@ function CommandsTab({
 	embedded?: boolean;
 }) {
 	const t = useT();
+	useConnectorsUpdatedRefresh(rpc.ready, false, rpc.refresh);
 	const { groups, visibleCount } = useMemo(() => {
 		const visible = filterList(rpc.data, query, command => [
 			command.name,

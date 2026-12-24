@@ -9,7 +9,10 @@ import type {
 	BotComputer,
 	BotComputerTakeover,
 	BotConnectorActionInput,
+	BotConnectorActionKind,
 	BotConnectorActionResult,
+	BotConnectorItem,
+	BotConnectorOAuthPrompt,
 	BotConnectorSnapshot,
 	BotContainerProfile,
 	BotContainerStats,
@@ -53,6 +56,7 @@ import type {
 	UpdateBotWebhookInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
+import { inferMcpTransport, isConnectorActive } from "../../shared/connector-utils";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 import { translate } from "../lib/i18n";
 import { useToastStore } from "./toast";
@@ -233,6 +237,15 @@ interface BotHostState {
 	loadingOlderByTarget: Record<string, boolean>;
 	optimisticQueuedIds: Record<string, true>;
 	skillsByBot: Record<string, BotSkillItem[]>;
+	connectorSnapshot: BotConnectorSnapshot | null;
+	connectorSnapshotBotId: string | null;
+	connectorItemsByKey: Record<string, BotConnectorItem>;
+	removedConnectorKeys: Record<string, true>;
+	connectorsLoading: boolean;
+	connectorsLoadingBotId: string | null;
+	connectorsError: string | null;
+	busyConnectorKey: string | null;
+	pendingOAuth: BotConnectorOAuthPrompt | null;
 	activeBotId: string | null;
 	activeTarget: BotTarget | null;
 	dockerStatus: LocalDockerStatus | null;
@@ -329,8 +342,22 @@ interface BotHostState {
 	updateMemory: (id: string, patch: UpdateBotMemoryInput) => Promise<BotMemoryItem | null>;
 	deleteMemory: (id: string) => Promise<boolean>;
 	loadRemoteModels: (botId?: string) => Promise<Array<{ id: string; provider: string; name?: string }>>;
-	searchConnectors: (query?: string, options?: { refresh?: boolean; botId?: string }) => Promise<BotConnectorSnapshot>;
+	searchConnectors: (
+		query?: string,
+		options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
+	) => Promise<BotConnectorSnapshot>;
 	runConnectorAction: (input: BotConnectorActionInput, botId?: string) => Promise<BotConnectorActionResult>;
+	submitConnectorOAuthCode: (
+		requestId: string,
+		code: string,
+		botId?: string,
+	) => Promise<{ ok: boolean; error?: string }>;
+	cancelConnectorOAuth: (
+		botId: string,
+		connectorId?: string,
+		requestId?: string,
+	) => Promise<{ ok: boolean; error?: string }>;
+	clearConnectorsError: () => void;
 	syncSeed: (botId?: string) => Promise<{ synced: string[]; errors: Array<{ botId: string; error: string }> }>;
 	listWebhooks: (botId: string) => Promise<BotWebhook[]>;
 	createWebhook: (input: CreateBotWebhookInput) => Promise<{ webhook: BotWebhook; secret: string }>;
@@ -369,6 +396,7 @@ let socket: WebSocket | null = null;
 let socketGeneration = 0;
 let modeSwitchGeneration = 0;
 let jumpToRunNonce = 0;
+let connectorSearchSeq = 0;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let socketWatchdogTimer: NodeJS.Timeout | null = null;
 let onlineCleanup: (() => void) | null = null;
@@ -432,6 +460,15 @@ function emptyTransientHostState() {
 		loadingOlderByTarget: {} as Record<string, boolean>,
 		optimisticQueuedIds: {} as Record<string, true>,
 		skillsByBot: {} as Record<string, BotSkillItem[]>,
+		connectorSnapshot: null as BotConnectorSnapshot | null,
+		connectorSnapshotBotId: null as string | null,
+		connectorItemsByKey: {} as Record<string, BotConnectorItem>,
+		removedConnectorKeys: {} as Record<string, true>,
+		connectorsLoading: false,
+		connectorsLoadingBotId: null as string | null,
+		connectorsError: null as string | null,
+		busyConnectorKey: null as string | null,
+		pendingOAuth: null as BotConnectorOAuthPrompt | null,
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 		activeBotId: null as string | null,
 		activeTarget: null as BotTarget | null,
@@ -699,6 +736,280 @@ async function apiRequest<T>(
 		throw err;
 	}
 	return (await res.json()) as T;
+}
+
+export function connectorItemKey(itemType: "plugin" | "mcp", id: string): string {
+	return `${itemType}:${id.trim().toLowerCase()}`;
+}
+
+function notifyConnectorsUpdated(): void {
+	if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+	try {
+		const EventCtor =
+			typeof window.CustomEvent === "function"
+				? window.CustomEvent
+				: typeof window.Event === "function"
+					? window.Event
+					: typeof CustomEvent === "function"
+						? CustomEvent
+						: Event;
+		window.dispatchEvent(new EventCtor("omp:connectors-updated"));
+	} catch {
+		// Best-effort cross-view refresh notification.
+	}
+}
+
+// Must exceed the bridge's worst-case internal chains: plugin uninstall 120s RPC + 15s
+// refresh, remove 45+45, update up to 180, reauth 300+15 — plus network slack.
+function connectorActionTimeoutMs(action: BotConnectorActionKind): number {
+	switch (action) {
+		case "install":
+		case "upgrade":
+			return 180_000;
+		case "uninstall":
+			return 150_000;
+		case "add_mcp":
+			return 90_000;
+		case "update_mcp":
+			return 200_000;
+		case "reauth":
+			return 330_000;
+		case "remove_mcp":
+			return 120_000;
+		case "connect":
+		case "disconnect":
+		case "reconnect":
+		case "enable":
+		case "disable":
+			return 90_000;
+		case "test":
+			return 60_000;
+		case "cancel_reauth":
+			return 30_000;
+		default:
+			return 60_000;
+	}
+}
+
+function recomputeConnectorSnapshotCounts(
+	items: BotConnectorItem[],
+	prev?: BotConnectorSnapshot | null,
+): Pick<BotConnectorSnapshot, "connectedCount" | "installedPluginCount" | "marketplaceCount"> {
+	let connectedCount = 0;
+	let installedPluginCount = 0;
+	const marketplaces = new Set<string>();
+	for (const item of items) {
+		if (isConnectorActive(item)) {
+			if (item.itemType === "mcp") connectedCount += 1;
+			else installedPluginCount += 1;
+		}
+		if (item.itemType !== "mcp" && item.marketplace) marketplaces.add(item.marketplace);
+	}
+	return {
+		connectedCount,
+		installedPluginCount,
+		marketplaceCount: prev?.marketplaceCount ?? marketplaces.size,
+	};
+}
+
+export function applyConnectorMutationToState(
+	state: Pick<BotHostState, "connectorItemsByKey" | "connectorSnapshot" | "removedConnectorKeys">,
+	mutation: {
+		item?: BotConnectorItem;
+		removedId?: string;
+		itemType?: "plugin" | "mcp";
+		action?: BotConnectorActionKind;
+	},
+): Partial<BotHostState> {
+	const mutationKind = mutation.itemType ?? mutation.item?.itemType;
+	// Plugin uninstall keeps the catalog entry visible as uninstalled/disabled instead of deleting it,
+	// so the Popover Plugins tab shows "Install" and historical chat cards reconcile cleanly.
+	if (mutation.action === "uninstall" && mutationKind === "plugin") {
+		const targetId = mutation.item?.id ?? mutation.removedId;
+		if (!targetId) return {};
+		const key = connectorItemKey("plugin", targetId);
+		const prevItem = state.connectorItemsByKey[key];
+		const updatedItem: BotConnectorItem = {
+			...(prevItem ?? { itemType: "plugin", id: targetId, name: targetId }),
+			...(mutation.item ?? {}),
+			itemType: "plugin",
+			installed: false,
+			enabled: false,
+			proposedMcp: undefined,
+		};
+		const nextByKey: Record<string, BotConnectorItem> = {
+			...state.connectorItemsByKey,
+			[key]: updatedItem,
+		};
+		const nextRemoved = { ...state.removedConnectorKeys };
+		delete nextRemoved[key];
+		if (!state.connectorSnapshot) {
+			return { connectorItemsByKey: nextByKey, removedConnectorKeys: nextRemoved };
+		}
+		const existingIdx = state.connectorSnapshot.items.findIndex(
+			existing => connectorItemKey(existing.itemType, existing.id) === key,
+		);
+		const nextItems =
+			existingIdx !== -1
+				? state.connectorSnapshot.items.map((existing, idx) => (idx === existingIdx ? updatedItem : existing))
+				: state.connectorSnapshot.items;
+		const counts = recomputeConnectorSnapshotCounts(nextItems, state.connectorSnapshot);
+		return {
+			connectorItemsByKey: nextByKey,
+			removedConnectorKeys: nextRemoved,
+			connectorSnapshot: {
+				...state.connectorSnapshot,
+				items: nextItems,
+				...counts,
+			},
+		};
+	}
+
+	const nextByKey: Record<string, BotConnectorItem> = { ...state.connectorItemsByKey };
+	const nextRemoved: Record<string, true> = { ...state.removedConnectorKeys };
+	const nextItems: BotConnectorItem[] | null = state.connectorSnapshot ? [...state.connectorSnapshot.items] : null;
+	let removedIdx = -1;
+	let changed = false;
+
+	if (mutation.removedId) {
+		const kind = mutationKind ?? "mcp";
+		const removeKey = connectorItemKey(kind, mutation.removedId);
+		if (removeKey in nextByKey) {
+			delete nextByKey[removeKey];
+			changed = true;
+		}
+		if (!nextRemoved[removeKey]) {
+			nextRemoved[removeKey] = true;
+			changed = true;
+		}
+		if (nextItems) {
+			removedIdx = nextItems.findIndex(existing => connectorItemKey(existing.itemType, existing.id) === removeKey);
+			if (removedIdx !== -1) {
+				nextItems.splice(removedIdx, 1);
+				changed = true;
+			}
+		}
+	}
+
+	if (mutation.item) {
+		const key = connectorItemKey(mutation.item.itemType, mutation.item.id);
+		const prevItem = nextByKey[key];
+		const mergedItem: BotConnectorItem = {
+			...prevItem,
+			...mutation.item,
+			proposedMcp: undefined,
+		};
+		nextByKey[key] = mergedItem;
+		delete nextRemoved[key];
+		changed = true;
+
+		if (nextItems) {
+			const existingIdx = nextItems.findIndex(existing => connectorItemKey(existing.itemType, existing.id) === key);
+			if (existingIdx !== -1) {
+				nextItems[existingIdx] = mergedItem;
+			} else if (removedIdx !== -1) {
+				nextItems.splice(removedIdx, 0, mergedItem);
+			} else if (mergedItem.itemType === "mcp") {
+				const firstPluginIdx = nextItems.findIndex(existing => existing.itemType === "plugin");
+				if (firstPluginIdx === -1) {
+					nextItems.push(mergedItem);
+				} else {
+					nextItems.splice(firstPluginIdx, 0, mergedItem);
+				}
+			} else {
+				nextItems.push(mergedItem);
+			}
+		}
+	}
+
+	if (!changed) return {};
+	if (!state.connectorSnapshot || !nextItems) {
+		return { connectorItemsByKey: nextByKey, removedConnectorKeys: nextRemoved };
+	}
+
+	const counts = recomputeConnectorSnapshotCounts(nextItems, state.connectorSnapshot);
+	return {
+		connectorItemsByKey: nextByKey,
+		removedConnectorKeys: nextRemoved,
+		connectorSnapshot: {
+			...state.connectorSnapshot,
+			items: nextItems,
+			...counts,
+		},
+	};
+}
+
+export function deriveConnectorItemAfterAction(
+	existing: BotConnectorItem | undefined,
+	input: BotConnectorActionInput,
+	res: BotConnectorActionResult,
+): BotConnectorItem | undefined {
+	if (res.item) {
+		return {
+			...existing,
+			...res.item,
+			proposedMcp: undefined,
+		};
+	}
+	if (!existing) {
+		if (input.action === "add_mcp" && input.mcpConfig) {
+			const transport = inferMcpTransport(input.mcpConfig.type, input.mcpConfig.url, input.mcpConfig.command);
+			return {
+				itemType: "mcp",
+				id: input.id,
+				name: input.id,
+				transport,
+				target:
+					transport === "stdio"
+						? [input.mcpConfig.command, ...(input.mcpConfig.args ?? [])].filter(Boolean).join(" ")
+						: input.mcpConfig.url,
+				scope: input.scope ?? "user",
+				installed: true,
+				enabled: true,
+				status: res.status ?? (res.authRequired ? "disconnected" : "connecting"),
+				authState: res.authRequired ? "required" : undefined,
+			};
+		}
+		return undefined;
+	}
+	return {
+		...existing,
+		proposedMcp: input.action === "add_mcp" ? undefined : existing.proposedMcp,
+		installed:
+			input.action === "install" || input.action === "add_mcp"
+				? true
+				: input.action === "uninstall"
+					? false
+					: existing.installed,
+		enabled:
+			input.action === "enable" ||
+			input.action === "install" ||
+			input.action === "connect" ||
+			input.action === "add_mcp"
+				? true
+				: input.action === "disable" || input.action === "disconnect" || input.action === "uninstall"
+					? false
+					: existing.enabled,
+		// Without a server-reported status, connection-starting actions may only claim
+		// "connecting" — claiming "connected"/"authorized" here would fabricate success.
+		status:
+			existing.itemType === "mcp"
+				? (res.status ??
+					(input.action === "connect" ||
+					input.action === "reconnect" ||
+					input.action === "reauth" ||
+					input.action === "add_mcp"
+						? res.authRequired
+							? "disconnected"
+							: "connecting"
+						: input.action === "disconnect" || input.action === "disable"
+							? "disconnected"
+							: existing.status))
+				: existing.status,
+		authState: res.authRequired ? "required" : existing.authState,
+		lastError: undefined,
+		...(input.action === "test" && res.toolNames ? { toolCount: res.toolNames.length } : {}),
+	};
 }
 
 function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
@@ -1293,6 +1604,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					if (payload.type === "ping") return;
 					if (payload.type === "resync_required") {
 						lastEventSeq = 0;
+						set(state => (state.pendingOAuth ? { pendingOAuth: null } : {}));
 						void get()
 							.sync()
 							.catch(() => undefined);
@@ -1311,7 +1623,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				clearTimers();
 				socket = null;
 				if (!get().connection || get().hostMode === "local") return;
-				set({ connected: false, connecting: false, connectionState: "reconnecting" });
+				set({ connected: false, connecting: false, connectionState: "reconnecting", pendingOAuth: null });
 				scheduleReconnect(connectSocket);
 			});
 		} catch (error) {
@@ -1322,6 +1634,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: false,
 					connecting: false,
 					connectionState: "disconnected",
+					pendingOAuth: null,
 					error: error instanceof Error ? error.message : String(error),
 				});
 				return;
@@ -1330,6 +1643,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				connected: false,
 				connecting: false,
 				connectionState: "reconnecting",
+				pendingOAuth: null,
 				error: error instanceof Error ? error.message : String(error),
 			});
 			scheduleReconnect(connectSocket);
@@ -2080,8 +2394,72 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 				break;
 			}
+			case "connectors.updated": {
+				if (event.item || event.removedId) {
+					set(state => {
+						if (
+							event.botId &&
+							state.connectorSnapshotBotId !== null &&
+							state.connectorSnapshotBotId !== event.botId
+						) {
+							return {};
+						}
+						const patch = applyConnectorMutationToState(state, {
+							item: event.item,
+							removedId: event.removedId,
+							itemType: event.itemType,
+							action: event.action,
+						});
+						if (state.connectorSnapshotBotId === null && event.botId) {
+							return { ...patch, connectorSnapshotBotId: event.botId };
+						}
+						return patch;
+					});
+				} else if (
+					get().connectorSnapshot !== null &&
+					(!event.botId || get().connectorSnapshotBotId === event.botId)
+				) {
+					void get()
+						.searchConnectors("", { botId: event.botId ?? get().connectorSnapshotBotId ?? undefined, limit: 500 })
+						.catch(() => undefined);
+				}
+				notifyConnectorsUpdated();
+				break;
+			}
+			case "oauth.pending": {
+				set({
+					pendingOAuth: {
+						requestId: event.requestId,
+						botId: event.botId,
+						connectorId: event.connectorId,
+						url: event.url,
+						title: event.title,
+						placeholder: event.placeholder,
+					},
+				});
+				break;
+			}
+			case "oauth.resolved": {
+				set(state => {
+					const current = state.pendingOAuth;
+					if (!current) return {};
+					const matchesRequest = Boolean(event.requestId && current.requestId === event.requestId);
+					const matchesBotAndConnector =
+						!event.requestId &&
+						current.botId === event.botId &&
+						(!event.connectorId || current.connectorId === event.connectorId);
+					return matchesRequest || matchesBotAndConnector ? { pendingOAuth: null } : {};
+				});
+				break;
+			}
 			case "oauth.url": {
 				const botName = get().bots.find(b => b.id === event.botId)?.name ?? "Bot";
+				set(state => {
+					if (state.pendingOAuth && state.pendingOAuth.botId === event.botId && !state.pendingOAuth.url) {
+						return { pendingOAuth: { ...state.pendingOAuth, url: event.url } };
+					}
+					return {};
+				});
 				useToastStore.getState().push({
 					variant: "info",
 					title: `${botName} · ${translate("bots.oauthRequired")}`,
@@ -2204,6 +2582,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		loadingOlderByTarget: {},
 		optimisticQueuedIds: {},
 		skillsByBot: {},
+		connectorSnapshot: null,
+		connectorSnapshotBotId: null,
+		connectorItemsByKey: {},
+		removedConnectorKeys: {},
+		connectorsLoading: false,
+		connectorsLoadingBotId: null,
+		connectorsError: null,
+		busyConnectorKey: null,
+		pendingOAuth: null,
 		activeBotId: null,
 		activeTarget: null,
 		dockerStatus: null,
@@ -3891,56 +4278,267 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 		},
 
+		clearConnectorsError: () => set({ connectorsError: null }),
+
 		searchConnectors: async (query = "", options) => {
-			const bridge = getLocalBotsBridge();
-			if (!isRemoteTransport(get())) {
-				const fn = bridge?.searchConnectors;
-				if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
-				return await fn(query, options);
-			}
-			const connection = get().connection;
-			if (!connection) throw new Error(translate("bots.error.notConnected"));
-			const targetBotId = options?.botId || get().activeBotId || get().bots[0]?.id;
-			if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
-			const params = new URLSearchParams();
-			if (query) params.set("q", query);
-			if (options?.refresh) params.set("refresh", "1");
-			const qs = params.toString();
+			const reqSeq = ++connectorSearchSeq;
+			const isFullQuery = !query.trim();
+			const resolvedBotId = options?.botId || get().activeBotId || get().bots[0]?.id || null;
+			set({ connectorsLoading: true, connectorsLoadingBotId: resolvedBotId, connectorsError: null });
 			try {
-				return await apiRequest<BotConnectorSnapshot>(
-					connection,
-					`/api/bots/${encodeURIComponent(targetBotId)}/connectors${qs ? `?${qs}` : ""}`,
-				);
-			} catch (error) {
-				if ((error as BotApiError | undefined)?.status === 404) {
-					return {
-						query,
-						items: [],
-						connectedCount: 0,
-						installedPluginCount: 0,
-						marketplaceCount: 0,
-					};
+				let snap: BotConnectorSnapshot;
+				const bridge = getLocalBotsBridge();
+				if (!isRemoteTransport(get())) {
+					const fn = bridge?.searchConnectors;
+					if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
+					snap = await fn(query, options);
+				} else {
+					const connection = get().connection;
+					if (!connection) throw new Error(translate("bots.error.notConnected"));
+					const targetBotId = resolvedBotId;
+					if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
+					const params = new URLSearchParams();
+					if (query) params.set("q", query);
+					if (options?.refresh) params.set("refresh", "1");
+					if (options?.bootIfNeeded) params.set("bootIfNeeded", "1");
+					if (options?.allowSeed) params.set("allowSeed", "1");
+					if (typeof options?.limit === "number") params.set("limit", String(options.limit));
+					const qs = params.toString();
+					try {
+						snap = await apiRequest<BotConnectorSnapshot>(
+							connection,
+							`/api/bots/${encodeURIComponent(targetBotId)}/connectors${qs ? `?${qs}` : ""}`,
+							{ timeoutMs: options?.refresh ? 120_000 : 60_000 },
+						);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							snap = {
+								query,
+								items: [],
+								connectedCount: 0,
+								installedPluginCount: 0,
+								marketplaceCount: 0,
+								unavailableReason: translate("bots.connectors.unavailable"),
+							};
+						} else {
+							throw error;
+						}
+					}
 				}
+				// Drop stale out-of-order responses when a newer bot/refresh search has already started.
+				if (reqSeq !== connectorSearchSeq) return snap;
+				// A passive empty read (no boot/refresh requested) can arrive while the host is still
+				// booting; letting it overwrite a warm cache would erase every cached connector.
+				if (snap.items.length === 0 && !snap.unavailableReason && !options?.bootIfNeeded && !options?.refresh) {
+					set({ connectorsLoading: false, connectorsError: null });
+					return snap;
+				}
+				set(state => {
+					const nextByKey: Record<string, BotConnectorItem> = isFullQuery ? {} : { ...state.connectorItemsByKey };
+					const nextRemoved: Record<string, true> = isFullQuery ? {} : { ...state.removedConnectorKeys };
+					for (const item of snap.items) {
+						const key = connectorItemKey(item.itemType, item.id);
+						nextByKey[key] = item;
+						delete nextRemoved[key];
+					}
+					return {
+						connectorsLoading: false,
+						connectorsError: null,
+						connectorItemsByKey: nextByKey,
+						removedConnectorKeys: nextRemoved,
+						...(isFullQuery || !state.connectorSnapshot
+							? { connectorSnapshot: snap, connectorSnapshotBotId: resolvedBotId }
+							: {}),
+					};
+				});
+				return snap;
+			} catch (error) {
+				if (reqSeq !== connectorSearchSeq) throw error;
+				const msg = error instanceof Error ? error.message : String(error);
+				set({ connectorsLoading: false, connectorsError: msg });
 				throw error;
 			}
 		},
 
 		runConnectorAction: async (input, botId) => {
-			const bridge = getLocalBotsBridge();
-			if (!isRemoteTransport(get())) {
-				const fn = bridge?.runConnectorAction;
-				if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
-				return botId ? await fn(input, botId) : await fn(input);
+			const lockKey = connectorItemKey(input.itemType, input.id);
+			const isPreSaveProbe = input.action === "test" && Boolean(input.mcpConfig);
+			const lockExempt = input.action === "cancel_reauth" || isPreSaveProbe;
+			const resolvedBotId = botId || get().activeBotId || get().bots[0]?.id || null;
+			if (!lockExempt) {
+				if (get().busyConnectorKey !== null) {
+					const busyMsg = translate("plugins.oneAtATime");
+					return { ok: false, message: busyMsg, error: busyMsg };
+				}
+				set({ busyConnectorKey: lockKey });
 			}
-			const connection = get().connection;
-			if (!connection) throw new Error(translate("bots.error.notConnected"));
-			const targetBotId = botId || get().activeBotId || get().bots[0]?.id;
-			if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
-			return await apiRequest<BotConnectorActionResult>(
-				connection,
-				`/api/bots/${encodeURIComponent(targetBotId)}/connectors/action`,
-				{ method: "POST", body: JSON.stringify(input) },
-			);
+			try {
+				const bridge = getLocalBotsBridge();
+				let res: BotConnectorActionResult;
+				if (!isRemoteTransport(get())) {
+					const fn = bridge?.runConnectorAction;
+					if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
+					res = botId ? await fn(input, botId) : await fn(input);
+				} else {
+					const connection = get().connection;
+					if (!connection) throw new Error(translate("bots.error.notConnected"));
+					const targetBotId = resolvedBotId;
+					if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
+					res = await apiRequest<BotConnectorActionResult>(
+						connection,
+						`/api/bots/${encodeURIComponent(targetBotId)}/connectors/action`,
+						{
+							method: "POST",
+							body: JSON.stringify(input),
+							timeoutMs: connectorActionTimeoutMs(input.action),
+						},
+					);
+				}
+
+				if (res.ok && !isPreSaveProbe) {
+					set(state => {
+						if (
+							resolvedBotId &&
+							state.connectorSnapshotBotId !== null &&
+							state.connectorSnapshotBotId !== resolvedBotId
+						) {
+							return {};
+						}
+						const withBotId = (patch: Partial<BotHostState>): Partial<BotHostState> =>
+							state.connectorSnapshotBotId === null && resolvedBotId
+								? { ...patch, connectorSnapshotBotId: resolvedBotId }
+								: patch;
+						const effectiveItemType = res.itemType ?? res.item?.itemType ?? input.itemType;
+						if (input.action === "remove_mcp" || (input.action === "uninstall" && effectiveItemType === "mcp")) {
+							return withBotId(
+								applyConnectorMutationToState(state, {
+									removedId: input.id,
+									itemType: "mcp",
+									action: "remove_mcp",
+								}),
+							);
+						}
+						if (input.action === "uninstall" && effectiveItemType === "plugin") {
+							return withBotId(
+								applyConnectorMutationToState(state, {
+									removedId: input.id,
+									item: res.item,
+									itemType: "plugin",
+									action: "uninstall",
+								}),
+							);
+						}
+						const targetIdTrimmed = input.targetId?.trim();
+						const isMcpRename =
+							input.action === "update_mcp" &&
+							Boolean(targetIdTrimmed) &&
+							targetIdTrimmed!.toLowerCase() !== input.id.trim().toLowerCase();
+						const effectiveInput = isMcpRename ? { ...input, id: targetIdTrimmed! } : input;
+						const derived = deriveConnectorItemAfterAction(
+							state.connectorItemsByKey[lockKey],
+							effectiveInput,
+							res,
+						);
+						const nextItem =
+							isMcpRename && derived && !res.item
+								? { ...derived, id: targetIdTrimmed!, name: targetIdTrimmed! }
+								: derived;
+						if (!nextItem && !isMcpRename) return {};
+						return withBotId(
+							applyConnectorMutationToState(state, {
+								...(isMcpRename ? { removedId: input.id, itemType: "mcp" as const } : {}),
+								...(nextItem ? { item: nextItem } : {}),
+								action: input.action,
+							}),
+						);
+					});
+					if (input.action !== "test" && input.action !== "cancel_reauth") {
+						notifyConnectorsUpdated();
+					}
+				}
+				return res;
+			} finally {
+				if (input.action === "reauth" || input.action === "cancel_reauth") {
+					set(state => {
+						const current = state.pendingOAuth;
+						if (!current) return {};
+						const matchesBot = !resolvedBotId || !current.botId || current.botId === resolvedBotId;
+						const matchesConnector =
+							!current.connectorId || current.connectorId.toLowerCase() === input.id.toLowerCase();
+						if (matchesBot && matchesConnector) {
+							return { pendingOAuth: null };
+						}
+						return {};
+					});
+				}
+				if (!lockExempt && get().busyConnectorKey === lockKey) {
+					set({ busyConnectorKey: null });
+				}
+			}
+		},
+
+		submitConnectorOAuthCode: async (requestId, code, botId) => {
+			const bridge = getLocalBotsBridge();
+			let res: { ok: boolean; error?: string };
+			if (!isRemoteTransport(get())) {
+				const fn = bridge?.submitConnectorOAuth;
+				if (!fn) return { ok: false, error: translate("bots.error.connectorsUnavailable") };
+				res = await fn(requestId, code);
+			} else {
+				const connection = get().connection;
+				if (!connection) return { ok: false, error: translate("bots.error.notConnected") };
+				const targetBotId = botId || get().pendingOAuth?.botId || get().activeBotId || get().bots[0]?.id;
+				if (!targetBotId) return { ok: false, error: translate("bots.error.noActiveBot") };
+				res = await apiRequest<{ ok: boolean; error?: string }>(
+					connection,
+					`/api/bots/${encodeURIComponent(targetBotId)}/connectors/oauth/submit`,
+					{
+						method: "POST",
+						body: JSON.stringify({ requestId, code }),
+						timeoutMs: 30_000,
+					},
+				);
+			}
+			if (res.ok) {
+				set(state => (state.pendingOAuth?.requestId === requestId ? { pendingOAuth: null } : {}));
+			}
+			return res;
+		},
+
+		cancelConnectorOAuth: async (botId, connectorId, requestId) => {
+			const bridge = getLocalBotsBridge();
+			let res: { ok: boolean; error?: string };
+			if (!isRemoteTransport(get())) {
+				const fn = bridge?.cancelConnectorOAuth;
+				if (!fn) return { ok: false, error: translate("bots.error.connectorsUnavailable") };
+				res = await fn(botId, connectorId, requestId);
+			} else {
+				const connection = get().connection;
+				if (!connection) return { ok: false, error: translate("bots.error.notConnected") };
+				const targetBotId = botId || get().pendingOAuth?.botId || get().activeBotId || get().bots[0]?.id;
+				if (!targetBotId) return { ok: false, error: translate("bots.error.noActiveBot") };
+				res = await apiRequest<{ ok: boolean; error?: string }>(
+					connection,
+					`/api/bots/${encodeURIComponent(targetBotId)}/connectors/oauth/cancel`,
+					{
+						method: "POST",
+						body: JSON.stringify({ connectorId, requestId }),
+						timeoutMs: 30_000,
+					},
+				);
+			}
+			set(state => {
+				const current = state.pendingOAuth;
+				if (!current) return {};
+				if (
+					(requestId && current.requestId === requestId) ||
+					(current.botId === botId && (!connectorId || current.connectorId === connectorId))
+				) {
+					return { pendingOAuth: null };
+				}
+				return {};
+			});
+			return res;
 		},
 
 		syncSeed: async botId => {

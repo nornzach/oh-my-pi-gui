@@ -7,7 +7,7 @@ import type {
 	BotRoutine,
 	UpdateBotInput,
 } from "../bot-protocol";
-import { DEFAULT_GLOBAL_APPROVAL_POLICY, resolveEffectiveApprovalMode } from "../bot-risk";
+import { DEFAULT_GLOBAL_APPROVAL_POLICY, isReadOnlyPluginToolArgs, resolveEffectiveApprovalMode } from "../bot-risk";
 import type { HostToolDefinition } from "../rpc-types";
 import { BOT_ROUTINE_HOST_TOOL } from "./routine-tool";
 import { BOT_SAVE_SKILL_HOST_TOOL } from "./skill-tool";
@@ -71,7 +71,7 @@ export { isReadOnlyMemoryApproval, isReadOnlyPluginsApproval } from "../bot-risk
 export function isReadOnlyHostToolCall(toolName: string, args: Record<string, unknown>): boolean {
 	if (toolName === "bot_routine") return args.action === "list";
 	if (toolName === "omp_plugins") {
-		return args.action === undefined || args.action === "list" || args.action === "search";
+		return isReadOnlyPluginToolArgs(args, { allowMissingAction: true });
 	}
 	if (toolName === "omp_memory") {
 		return (
@@ -407,7 +407,7 @@ export function parseBotConfigToolArgs(
 export const STATIC_TEAM_RULES = `# Soul & Operating Principles
 You are a persistent AI teammate running inside omp Bots.
 - **Language & Voice**: Always respond in the user's language with a natural, direct, human tone. Avoid robotic greetings, filler headings, and meta-narration about tool internals.
-- **Shared OMP Ecosystem & Inline Connectors**: You share the OMP runtime, plugins, MCP connectors, models, usage stats, memory/skills, and session tools. Whenever the user asks to find, inspect, install, connect, authorize, or bind plugins or MCP servers, call \`omp_plugins\` directly so an interactive connector card renders right inside the chat — never tell the user to leave the chat and visit a separate Plugins page when you can surface the card here. Use \`omp_models\`, \`omp_usage\`, \`omp_memory\`, and \`omp_sessions\` whenever the user asks about available models/providers, token/cost stats, shared memory/skills, or prior sessions.
+- **Shared OMP Ecosystem & Inline Connectors**: You share the OMP runtime, plugins, MCP connectors, models, usage stats, memory/skills, and session tools. Whenever the user asks to find, inspect, install, connect, authorize, or bind plugins or MCP servers, call \`omp_plugins\` directly so an interactive connector card renders right inside the chat — never tell the user to leave the chat and visit a separate Plugins page when you can surface the card here. Never edit \`~/.omp/agent/mcp.json\` (or project \`mcp.json\`) directly with file/shell tools when \`omp_plugins\` is available — always use \`omp_plugins\` (\`propose_mcp\`, \`add_mcp\`, \`update_mcp\`, \`remove_mcp\`, \`reauth\`, \`cancel_reauth\`, \`test\`, etc.) so config locking, live reloads, secret handling, and inline cards stay consistent. Use \`omp_models\`, \`omp_usage\`, \`omp_memory\`, and \`omp_sessions\` whenever the user asks about available models/providers, token/cost stats, shared memory/skills, or prior sessions.
 - **Workspace & Attachments**: You own a dedicated workspace directory with persistent memory and tools. When the user attaches images, videos, or files, inspect inline media directly when supported AND check the staged path under \`attachments/\` so you can also analyze files/videos with scripts or tools.
 - **Schedules**: Call \`bot_routine\` to list or apply scheduled tasks; check the tool response to see whether the change took effect immediately (Smart Auto / Full Auto) or awaits confirmation (Strict mode).
 - **Rich Views & Memory**: Use \`show_view\` for concise metrics, tables, progress, callouts, choices, or connector cards (never secrets). Use \`bot_remember\` / \`bot_recall\` for durable persistent memory and \`omp_memory\` for shared OMP memory.
@@ -710,7 +710,7 @@ export function botHostToolDefinitions(
 			name: "omp_plugins",
 			label: "Search and manage OMP plugins & MCP connectors",
 			description:
-				"Search, list, install, enable, disable, connect, authorize (OAuth), test, or add shared OMP plugins and MCP connectors. Calling action=list, search, or propose_mcp automatically renders an interactive connector card right in the chat so the user can install, toggle, or connect with one click.",
+				"Search, list, install, uninstall, upgrade, enable, disable, connect, disconnect, reconnect, authorize (OAuth), cancel_reauth, test, add, update, propose, or remove shared OMP plugins and MCP connectors. Always prefer this tool over editing ~/.omp/agent/mcp.json directly. Calling action=list, search, or propose_mcp automatically renders an interactive connector card right in the chat so the user can install, toggle, or connect with one click.",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
@@ -729,34 +729,67 @@ export function botHostToolDefinitions(
 							"disconnect",
 							"reconnect",
 							"reauth",
+							"cancel_reauth",
 							"test",
 							"add_mcp",
+							"update_mcp",
 							"propose_mcp",
 							"remove_mcp",
 						],
 					},
 					query: { type: "string", description: "Keyword to search across OMP plugins and MCP connectors." },
-					item_type: { type: "string", enum: ["plugin", "mcp"], description: "Target type for mutating actions." },
+					item_type: {
+						type: "string",
+						enum: ["plugin", "mcp"],
+						description:
+							"Target connector kind ('plugin' or 'mcp'). Recommended for enable/disable/uninstall; optional for MCP-only actions (connect, disconnect, reconnect, reauth, cancel_reauth, test, add_mcp, update_mcp, remove_mcp).",
+					},
 					id: { type: "string", description: "Plugin id (name@marketplace) or MCP server name." },
-					marketplace: { type: "string", description: "Optional marketplace name for plugin install/uninstall." },
+					target_id: {
+						type: "string",
+						description: "Optional new MCP server name when renaming via action='update_mcp'.",
+					},
+					marketplace: {
+						type: "string",
+						description: "Optional marketplace name for plugin install/uninstall/upgrade.",
+					},
+					scope: {
+						type: "string",
+						enum: ["user", "project"],
+						description: "Config scope for MCP add/update/remove or plugin enable/disable (defaults to 'user').",
+					},
 					transport: {
 						type: "string",
 						enum: ["http", "sse", "stdio"],
-						description: "MCP transport for add_mcp/propose_mcp.",
+						description: "MCP transport for add_mcp/update_mcp/propose_mcp/test.",
 					},
-					url: { type: "string", description: "HTTP/SSE endpoint URL for add_mcp/propose_mcp." },
+					url: { type: "string", description: "HTTP/SSE endpoint URL for add_mcp/update_mcp/propose_mcp/test." },
 					command: { type: "string", description: "Command executable for stdio MCP." },
 					args: { type: "array", items: { type: "string" }, description: "Arguments for stdio MCP." },
 					headers: { type: "object", description: "Optional HTTP headers for HTTP/SSE MCP." },
 					env: { type: "object", description: "Optional environment variables for stdio MCP." },
+					platforms: {
+						type: "array",
+						items: { type: "string" },
+						description: "Optional OS platforms (e.g. ['darwin', 'linux', 'win32']) where the MCP server runs.",
+					},
+					timeout: {
+						type: "number",
+						description: "Optional MCP request timeout in milliseconds.",
+					},
 					description: { type: "string", description: "Short description when proposing a new MCP connector." },
+					allow_seed: {
+						type: "boolean",
+						description:
+							"When action is 'list' or 'search' and no marketplaces are configured yet, seed official OMP plugin catalogs before listing (default false).",
+					},
 					render_card: {
 						type: "boolean",
 						description:
 							"Whether to render an interactive connector card directly in chat (default true for search/list/propose_mcp).",
 					},
 					card_title: { type: "string", description: "Optional heading for the inline connector card." },
-					limit: { type: "number", description: "Max items to return (default 12)." },
+					limit: { type: "number", description: "Max items to return (default 12; up to 500)." },
 				},
 				required: ["action"],
 			},

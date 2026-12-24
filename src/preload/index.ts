@@ -548,6 +548,10 @@ const api: OmpApi = {
 		searchConnectors: (query, options) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
 		runConnectorAction: (input, botId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input, botId),
+		submitConnectorOAuth: (requestId, code) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, requestId, code),
+		cancelConnectorOAuth: (botId, connectorId, requestId) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL, botId, connectorId, requestId),
 		listSkills: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, botId),
 		answerViewCard: (targetKind, messageId, answer, dismissed) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),

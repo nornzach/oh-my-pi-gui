@@ -13,6 +13,13 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import {
+	appendConnectorNote,
+	buildConnectorUpdateNote,
+	formatConnectorNotesBlock,
+} from "../../shared/bot-core/connector-notes";
+import { ConnectorOAuthTracker, isOAuthInputRequest } from "../../shared/bot-core/connector-oauth";
+import { type ConnectorCardPayload, runOmpPluginsToolAction } from "../../shared/bot-core/connector-tools";
+import {
 	type BotMemoryScopeRef,
 	extractComplexRunTakeaway,
 	formatLiveMemoryContext,
@@ -29,7 +36,7 @@ import {
 	startOfTodayMs,
 	textFromMessage,
 } from "../../shared/bot-core/message-utils";
-import { normalizePluginToolActionInput, OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
+import { OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import { validateAndFormatBotSkill } from "../../shared/bot-core/skill-tool";
 import {
@@ -52,7 +59,6 @@ import type {
 	BotComputerTakeover,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
-	BotConnectorItem,
 	BotConnectorSnapshot,
 	BotContainerStats,
 	BotEvent,
@@ -112,6 +118,7 @@ import {
 	type HostToolCallRequest,
 	type ImageContent,
 	type RpcCommand,
+	type RpcMcpServerInput,
 	type RpcResponse,
 	type SidecarStatus,
 	type SidecarStatusPayload,
@@ -123,6 +130,74 @@ import { botHostToolDefinitions, buildBotIdentityPrompt, wrapRoutinePrompt } fro
 import type { LocalBotStore } from "./store";
 
 const execFileAsync = promisify(execFile);
+
+function parseRawMcpServerEntry(rawJson: string, name: string): RpcMcpServerInput | null {
+	try {
+		const parsed = JSON.parse(rawJson) as unknown;
+		if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return null;
+		const entry = parsed.mcpServers[name];
+		if (!isRecord(entry)) return null;
+		const url = typeof entry.url === "string" && entry.url.trim() ? entry.url.trim() : undefined;
+		const command = typeof entry.command === "string" && entry.command.trim() ? entry.command.trim() : undefined;
+		const rawType = entry.type ?? entry.transport;
+		const transport: "stdio" | "http" | "sse" =
+			rawType === "stdio" || rawType === "http" || rawType === "sse"
+				? rawType
+				: command && !url
+					? "stdio"
+					: url
+						? "http"
+						: "stdio";
+		const timeoutVal =
+			typeof entry.timeoutMs === "number" && Number.isFinite(entry.timeoutMs) && entry.timeoutMs > 0
+				? Math.round(entry.timeoutMs)
+				: typeof entry.timeout === "number" && Number.isFinite(entry.timeout) && entry.timeout > 0
+					? Math.round(entry.timeout)
+					: undefined;
+		const platforms = Array.isArray(entry.platforms)
+			? entry.platforms
+					.filter((item): item is string => typeof item === "string")
+					.map(item => item.trim())
+					.filter(Boolean)
+			: undefined;
+		if (transport === "http" || transport === "sse") {
+			if (!url) return null;
+			const headers: Record<string, string> = {};
+			if (isRecord(entry.headers)) {
+				for (const [k, v] of Object.entries(entry.headers)) {
+					if (typeof v === "string") headers[k] = v;
+				}
+			}
+			return {
+				transport,
+				url,
+				...(Object.keys(headers).length > 0 ? { headers } : {}),
+				...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+				...(platforms && platforms.length > 0 ? { platforms } : {}),
+			};
+		}
+		if (!command) return null;
+		const args = Array.isArray(entry.args)
+			? entry.args.filter((item): item is string => typeof item === "string")
+			: undefined;
+		const env: Record<string, string> = {};
+		if (isRecord(entry.env)) {
+			for (const [k, v] of Object.entries(entry.env)) {
+				if (typeof v === "string") env[k] = v;
+			}
+		}
+		return {
+			transport: "stdio",
+			command,
+			...(args && args.length > 0 ? { args } : {}),
+			...(Object.keys(env).length > 0 ? { env } : {}),
+			...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+			...(platforms && platforms.length > 0 ? { platforms } : {}),
+		};
+	} catch {
+		return null;
+	}
+}
 
 const READY_TIMEOUT_MS = 90_000;
 const SCHEDULER_TICK_MS = 30_000;
@@ -535,6 +610,26 @@ export class LocalBotRuntime {
 	readonly #delegationByRequestId = new Map<string, Promise<ActiveDelegationEntry>>();
 	readonly #bgProcesses = new Map<string, LocalBgProcess>();
 	readonly #runUsage = new Map<string, BotRunUsageAccumulator>();
+	readonly #oauth = new ConnectorOAuthTracker<LocalBotSidecar>({
+		sendUiResponse: (sidecar, response) => sidecar.sendSideChannel({ type: "extension_ui_response", ...response }),
+		emit: event => this.#emit(event),
+		openUrl: (_botId, url) => {
+			if (this.#ompEcosystem?.openExternalUrl) {
+				void Promise.resolve(this.#ompEcosystem.openExternalUrl(url)).catch(() => {});
+			}
+		},
+		cancelReauth: async (botId, connectorId, transports) => {
+			const sidecars = new Set(transports);
+			const own = this.#findReadyBotSidecar(botId);
+			if (own) sidecars.add(own.sidecar);
+			await Promise.all(
+				[...sidecars].map(sidecar =>
+					sidecar.rpcClient?.command({ type: "mcp_reauth_cancel", name: connectorId }, 10_000).catch(() => null),
+				),
+			);
+		},
+	});
+	readonly #pendingConnectorNotes = new Map<string, string[]>();
 	readonly #fileWatcher: LocalBotFileWatcher;
 	readonly #bootWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 	#activeBoots = 0;
@@ -812,6 +907,8 @@ export class LocalBotRuntime {
 			cached.sidecar.dispose();
 		}
 		this.#sidecars.clear();
+		this.#oauth.dispose();
+		this.#pendingConnectorNotes.clear();
 		for (const proc of this.#bgProcesses.values()) {
 			killBgProcess(proc.child);
 		}
@@ -1193,24 +1290,215 @@ export class LocalBotRuntime {
 
 	async searchConnectors(
 		query?: string,
-		options?: { refresh?: boolean; botId?: string; limit?: number },
+		options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
 	): Promise<BotConnectorSnapshot> {
-		const bridge = this.#createOmpBridge(undefined, options?.botId);
-		return await bridge.searchConnectors(query ?? "", {
+		const trimmedQuery = (query ?? "").trim();
+		const own = options?.botId ? this.#findReadyBotSidecar(options.botId) : null;
+		// When bootIfNeeded is explicitly true for a specific botId, always use or boot that bot's
+		// own sidecar instead of borrowing another bot's sidecar (so project-scoped items stay intact).
+		const fallbackBot =
+			own ?? (options?.botId && options?.bootIfNeeded === true ? null : this.#findAnyReadyBotSidecar());
+		if (!own && !fallbackBot && options?.bootIfNeeded !== true) {
+			return {
+				query: trimmedQuery,
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 0,
+			};
+		}
+		const targetSidecar = own?.sidecar ?? fallbackBot?.sidecar;
+		const bridge = this.#createOmpBridge(targetSidecar, options?.botId, { allowGuiFallback: false });
+		const snap = await bridge.searchConnectors(trimmedQuery, {
 			refresh: options?.refresh,
 			limit: options?.limit,
+			allowSeed: options?.allowSeed === true,
 		});
+		// When reusing a different bot's sidecar for a passive/user-scoped query, never bleed its project-scoped items.
+		if (options?.botId && fallbackBot && fallbackBot.botId !== options.botId) {
+			const filtered = snap.items.filter(item => item.scope !== "project");
+			return {
+				...snap,
+				items: filtered,
+				connectedCount: filtered.filter(
+					i => i.itemType === "mcp" && i.status === "connected" && i.enabled !== false,
+				).length,
+				installedPluginCount: filtered.filter(i => i.itemType === "plugin" && i.installed && i.enabled !== false)
+					.length,
+			};
+		}
+		return snap;
 	}
 
 	async runConnectorAction(input: BotConnectorActionInput, botId?: string): Promise<BotConnectorActionResult> {
-		const bridge = this.#createOmpBridge(undefined, botId);
-		return await bridge.runConnectorAction(input);
+		const callerBotId = botId?.trim() || undefined;
+		const isReauth = input.action === "reauth" || input.action === "cancel_reauth";
+		// Resolve a deterministic bot target for reauth/cancel_reauth so connectorId tracking and
+		// extensionUi events stay bound to the exact bot sidecar (never routed via runGuiRpc).
+		const effectiveBotId =
+			callerBotId ??
+			(isReauth
+				? (this.#findAnyReadyBotSidecar()?.botId ??
+					this.#store.listBots().find(b => b.isMain)?.id ??
+					this.#store.listBots()[0]?.id)
+				: undefined);
+		const allowGuiFallback = !effectiveBotId && input.scope !== "project" && !isReauth;
+		const bridge = this.#createOmpBridge(undefined, effectiveBotId, { allowGuiFallback });
+		const reauthConnector = input.action === "reauth" ? input.id.trim() : "";
+		return await this.#oauth.withReauthTracking(effectiveBotId, reauthConnector, async () => {
+			const result = await bridge.runConnectorAction(input);
+			this.#afterConnectorMutation(input, result, {
+				botId: effectiveBotId,
+				runId: null,
+				recordConversationNote: Boolean(callerBotId),
+			});
+			return result;
+		});
 	}
 
-	#createOmpBridge(preferredSidecar?: LocalBotSidecar, preferredBotId?: string): OmpEcosystemBridge {
+	submitConnectorOAuth(requestId: string, code: string): { ok: boolean; error?: string } {
+		return this.#oauth.submit(requestId, code);
+	}
+
+	async cancelConnectorOAuth(
+		botId: string,
+		connectorId?: string,
+		requestId?: string,
+	): Promise<{ ok: boolean; error?: string }> {
+		return await this.#oauth.cancel(botId, connectorId, requestId);
+	}
+
+	#afterConnectorMutation(
+		input: BotConnectorActionInput,
+		result: BotConnectorActionResult,
+		options?: { botId?: string; runId?: string | null; recordConversationNote?: boolean },
+	): void {
+		if (input.action === "test") return;
+		const auditBotId =
+			options?.botId || this.#store.listBots().find(b => b.isMain)?.id || this.#store.listBots()[0]?.id || "system";
+		const detail = redactBotSecrets(
+			`${input.itemType}:${input.id}${input.scope ? ` (${input.scope})` : ""}${result.ok ? "" : ` - ${result.error || result.message}`}`,
+		).slice(0, 400);
+		this.#recordAudit(
+			auditBotId,
+			`connector.${input.action}`,
+			result.ok ? "allow" : "error",
+			detail,
+			options?.runId ?? null,
+		);
+
+		if (result.restartRequired) {
+			this.#handlePluginRestartRequired(input.scope === "project" ? options?.botId : undefined);
+		}
+
+		if (input.action === "cancel_reauth") {
+			this.#oauth.cancelForConnector(options?.botId, input.id);
+		}
+
+		if (result.ok || result.item) {
+			const isRemoval = input.action === "uninstall" || input.action === "remove_mcp";
+			const isRename =
+				input.action === "update_mcp" &&
+				Boolean(input.targetId?.trim()) &&
+				input.targetId!.trim().toLowerCase() !== input.id.trim().toLowerCase();
+			const removedId = (isRemoval || isRename) && result.ok ? input.id.trim() : undefined;
+			this.#emit({
+				type: "connectors.updated",
+				...(options?.botId ? { botId: options.botId } : {}),
+				...(result.item ? { item: result.item } : {}),
+				...(removedId ? { removedId } : {}),
+				itemType: result.itemType ?? result.item?.itemType ?? input.itemType,
+				action: input.action,
+			});
+		}
+
+		if (options?.recordConversationNote && result.ok && options.botId && this.#store.getBot(options.botId)) {
+			const note = buildConnectorUpdateNote(input, result);
+			const msg = this.#store.addMessage(options.botId, "system", note, null, { source: "chat" });
+			this.#emit({ type: "message.created", message: msg });
+			appendConnectorNote(this.#pendingConnectorNotes, options.botId, note);
+		}
+	}
+
+	#handlePluginRestartRequired(projectBotId?: string): void {
+		const targetBotIds = new Set<string>();
+		for (const entry of this.#sidecars.values()) {
+			if (entry.disposed) continue;
+			if (projectBotId && entry.botId !== projectBotId) continue;
+			targetBotIds.add(entry.botId);
+		}
+		for (const botId of targetBotIds) {
+			if (this.#running.has(botId) || this.#active.has(botId)) {
+				this.#staleSidecarBots.add(botId);
+			} else {
+				this.#disposeBotSidecars(botId);
+			}
+		}
+	}
+
+	#findReadyBotSidecar(botId: string): CachedSidecar | null {
+		for (const entry of this.#sidecars.values()) {
+			if (entry.botId === botId && !entry.disposed && entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
+				return entry;
+			}
+		}
+		return null;
+	}
+
+	#findAnyReadyBotSidecar(): CachedSidecar | null {
+		for (const entry of this.#sidecars.values()) {
+			if (!entry.disposed && entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
+				return entry;
+			}
+		}
+		return null;
+	}
+
+	async #readRawMcpConfig(name: string, scope: "user" | "project", botId?: string): Promise<RpcMcpServerInput | null> {
+		const candidates: string[] = [];
+		if (scope === "user") {
+			candidates.push(path.join(resolveAgentDir(), "mcp.json"));
+		} else {
+			const targetBot =
+				(botId ? this.#store.getBot(botId) : null) ??
+				this.#store.listBots().find(b => b.isMain) ??
+				this.#store.listBots()[0];
+			if (!targetBot) return null;
+			const workDir = this.#botWorkDir(targetBot);
+			candidates.push(
+				path.join(workDir, ".omp", "mcp.json"),
+				path.join(workDir, "mcp.json"),
+				path.join(workDir, ".mcp.json"),
+			);
+		}
+		for (const filePath of candidates) {
+			try {
+				const raw = await fs.readFile(filePath, "utf8");
+				const parsed = parseRawMcpServerEntry(raw, name);
+				if (parsed) return parsed;
+			} catch {
+				// File missing or unreadable; try next candidate.
+			}
+		}
+		return null;
+	}
+
+	#createOmpBridge(
+		preferredSidecar?: LocalBotSidecar,
+		preferredBotId?: string,
+		options?: { allowGuiFallback?: boolean },
+	): OmpEcosystemBridge {
+		let actingTarget: LocalBotSidecar | "gui" | null = preferredSidecar ?? null;
 		return new OmpEcosystemBridge({
-			runRpc: (command, timeoutMs) => this.#runOmpRpc(command, timeoutMs, preferredSidecar, preferredBotId),
-			reloadAllSidecars: () => this.#reloadAllPlugins(),
+			runRpc: (command, timeoutMs) =>
+				this.#runOmpRpc(command, timeoutMs, preferredSidecar, preferredBotId, {
+					allowGuiFallback: options?.allowGuiFallback,
+					onSelected: target => {
+						actingTarget = target;
+					},
+				}),
+			reloadOtherSidecars: () => this.#reloadOtherPlugins(actingTarget),
+			readRawMcpConfig: (name, scope) => this.#readRawMcpConfig(name, scope, preferredBotId),
 			fetchStats: this.#ompEcosystem?.fetchStats,
 			listSessions: this.#ompEcosystem?.listSessions,
 			searchConversations: this.#ompEcosystem?.searchConversations,
@@ -1225,31 +1513,34 @@ export class LocalBotRuntime {
 		timeoutMs?: number,
 		preferredSidecar?: LocalBotSidecar,
 		preferredBotId?: string,
+		options?: { allowGuiFallback?: boolean; onSelected?: (target: LocalBotSidecar | "gui") => void },
 	): Promise<RpcResponse> {
 		if (preferredSidecar?.status === "ready" && preferredSidecar.rpcClient) {
+			options?.onSelected?.(preferredSidecar);
 			return await preferredSidecar.rpcClient.command(command, timeoutMs);
 		}
-		// Prefer the targeted bot's own ready sidecar before falling back to any Coding Tab sidecar (#23).
+		// Prefer the targeted bot's own ready sidecar before anything else (#23).
 		if (preferredBotId) {
-			for (const entry of this.#sidecars.values()) {
-				if (
-					entry.botId === preferredBotId &&
-					!entry.disposed &&
-					entry.sidecar.status === "ready" &&
-					entry.sidecar.rpcClient
-				) {
-					return await entry.sidecar.rpcClient.command(command, timeoutMs);
-				}
+			const own = this.#findReadyBotSidecar(preferredBotId);
+			if (own?.sidecar.rpcClient) {
+				options?.onSelected?.(own.sidecar);
+				return await own.sidecar.rpcClient.command(command, timeoutMs);
 			}
 		}
-		for (const entry of this.#sidecars.values()) {
-			if (!entry.disposed && entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
-				return await entry.sidecar.rpcClient.command(command, timeoutMs);
+		const allowGuiFallback = options?.allowGuiFallback ?? !preferredBotId;
+		if (!preferredBotId) {
+			const anyReady = this.#findAnyReadyBotSidecar();
+			if (anyReady?.sidecar.rpcClient) {
+				options?.onSelected?.(anyReady.sidecar);
+				return await anyReady.sidecar.rpcClient.command(command, timeoutMs);
 			}
 		}
-		if (this.#ompEcosystem?.runGuiRpc) {
+		if (allowGuiFallback && this.#ompEcosystem?.runGuiRpc) {
 			const guiRes = await this.#ompEcosystem.runGuiRpc(command, timeoutMs).catch(() => null);
-			if (guiRes) return guiRes;
+			if (guiRes) {
+				options?.onSelected?.("gui");
+				return guiRes;
+			}
 		}
 		const targetBot =
 			(preferredBotId ? this.#store.getBot(preferredBotId) : null) ??
@@ -1262,30 +1553,22 @@ export class LocalBotRuntime {
 		if (!cached.sidecar.rpcClient) {
 			throw new Error("Bot RPC client is unavailable.");
 		}
+		options?.onSelected?.(cached.sidecar);
 		return await cached.sidecar.rpcClient.command(command, timeoutMs);
 	}
 
-	async #reloadAllPlugins(): Promise<void> {
+	async #reloadOtherPlugins(exclude: LocalBotSidecar | "gui" | null): Promise<void> {
 		const reloads: Array<Promise<unknown>> = [];
 		for (const entry of this.#sidecars.values()) {
-			if (entry.disposed) continue;
+			if (entry.disposed || entry.sidecar === exclude) continue;
 			if (entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
 				reloads.push(entry.sidecar.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
 			}
 		}
-		if (this.#ompEcosystem?.reloadGuiSidecars) {
+		if (exclude !== "gui" && this.#ompEcosystem?.reloadGuiSidecars) {
 			reloads.push(this.#ompEcosystem.reloadGuiSidecars().catch(() => null));
 		}
 		await Promise.all(reloads);
-	}
-
-	#handleOpenUrlUi(request: ExtensionUIRequest): boolean {
-		if (request.method !== "open_url") return false;
-		const targetUrl = (request.launchUrl || request.url || "").trim();
-		if (/^https?:\/\//i.test(targetUrl) && this.#ompEcosystem?.openExternalUrl) {
-			void Promise.resolve(this.#ompEcosystem.openExternalUrl(targetUrl)).catch(() => {});
-		}
-		return true;
 	}
 
 	listGroupMessages(groupId: string, limit = 250, beforeCreatedAt?: number) {
@@ -1473,6 +1756,7 @@ export class LocalBotRuntime {
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
 		this.#disposeBotSidecars(botId);
+		this.#pendingConnectorNotes.delete(botId);
 		for (const [id, proc] of this.#bgProcesses) {
 			if (proc.botId !== botId) continue;
 			killBgProcess(proc.child);
@@ -1496,6 +1780,7 @@ export class LocalBotRuntime {
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
 		this.#disposeBotSidecars(botId);
+		this.#pendingConnectorNotes.delete(botId);
 		this.#store.clearMessages(botId);
 		this.#store.clearDelegationsForBot(botId);
 		this.#store.clearDmRunsForBot(botId);
@@ -2338,6 +2623,7 @@ export class LocalBotRuntime {
 		for (const [key, cached] of this.#sidecars) {
 			if (cached.botId !== botId && !key.startsWith(`${botId}:`)) continue;
 			cached.disposed = true;
+			this.#oauth.clearForTransport(cached.sidecar, true);
 			cached.sidecar.dispose();
 			this.#sidecars.delete(key);
 		}
@@ -2353,6 +2639,7 @@ export class LocalBotRuntime {
 		while (this.#sidecars.size > this.#maxCachedSidecars && idleCandidates.length > 0) {
 			const victim = idleCandidates.shift()!;
 			victim[1].disposed = true;
+			this.#oauth.clearForTransport(victim[1].sidecar, true);
 			victim[1].sidecar.dispose();
 			this.#sidecars.delete(victim[0]);
 		}
@@ -2982,9 +3269,10 @@ export class LocalBotRuntime {
 						this.#recordLog(bot.id, "error", line, this.#currentRunIdByBot.get(bot.id) ?? null);
 					}
 				});
-				// Support OAuth `open_url` requests even when triggered outside an active prompt turn (e.g. inline connector reauth).
+				// Support OAuth `open_url`, manual code `input`, and `cancel` UI requests both inside and outside prompt turns.
+				const currentSidecar = sidecar;
 				sidecar.on("extensionUi", (request: ExtensionUIRequest) => {
-					this.#handleOpenUrlUi(request);
+					this.#oauth.handleExtensionUi(bot.id, currentSidecar, request);
 				});
 				const ready = Promise.withResolvers<void>();
 				let settled = false;
@@ -3078,6 +3366,7 @@ export class LocalBotRuntime {
 				// Evict cached sidecar on crash/restart so the next run cleanly re-registers host tools.
 				const onLifecycleDrop = (payload: SidecarStatusPayload) => {
 					if (payload.status === "restarting" || payload.status === "error" || payload.status === "exited") {
+						this.#oauth.clearForTransport(cached.sidecar, true);
 						if (this.#sidecars.get(key) === cached) {
 							cached.disposed = true;
 							this.#sidecars.delete(key);
@@ -3426,7 +3715,7 @@ export class LocalBotRuntime {
 
 		const onUi = (request: ExtensionUIRequest) => {
 			if (settled || aborted || cached.disposed) return;
-			if (request.method === "open_url") return;
+			if (request.method === "open_url" || request.method === "cancel" || isOAuthInputRequest(request)) return;
 			const isSelectApproval = isApprovalRequest(request);
 			const isConfirmApproval = !isSelectApproval && isComputerTakeoverConfirm(request);
 			if (!isSelectApproval && !isConfirmApproval) {
@@ -3675,7 +3964,10 @@ export class LocalBotRuntime {
 			const recentMem = [...extraPinned, ...recentRaw];
 			const liveMemBlock = formatLiveMemoryContext(recalledMem, recentMem, 2_800);
 			cached.lastInjectedMemoryAt = Math.max(memQueryAt, ...recentRaw.map(m => m.updatedAt));
-			const promptMessage = liveMemBlock ? `${liveMemBlock}${queued.prompt}` : queued.prompt;
+			const connectorNotes = !queued.groupId ? this.#pendingConnectorNotes.get(bot.id) : undefined;
+			if (connectorNotes) this.#pendingConnectorNotes.delete(bot.id);
+			const connectorBlock = formatConnectorNotesBlock(connectorNotes);
+			const promptMessage = `${liveMemBlock}${connectorBlock}${queued.prompt}`;
 			try {
 				promptId = client.fire({
 					type: "prompt",
@@ -3903,7 +4195,7 @@ export class LocalBotRuntime {
 					await fs.writeFile(skillFile, skill.markdown, { encoding: "utf8", mode: 0o600 });
 				}
 				// Always reload all bot & GUI sidecars so the newly saved skill is immediately visible (#23).
-				await this.#reloadAllPlugins();
+				await this.#reloadOtherPlugins(null);
 				this.#recordAudit(bot.id, "skill.save", "info", `${skill.name}: ${skill.description}`, queued.run.id);
 				return `Saved reusable managed skill "${skill.name}".`;
 			}
@@ -3949,19 +4241,14 @@ export class LocalBotRuntime {
 				return "The view card is displayed on screen.";
 			}
 			case "omp_plugins": {
-				const action = typeof args.action === "string" ? args.action.trim() : "list";
-				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
-				const shouldRenderCard = args.render_card !== false;
-				const emitConnectorCard = (items: BotConnectorItem[], title?: string, queryStr?: string) => {
-					if (items.length === 0) return;
+				const bridge = this.#createOmpBridge(activeSidecar, bot.id, { allowGuiFallback: false });
+				const emitConnectorCard = (data: ConnectorCardPayload, title?: string) => {
+					if (data.items.length === 0 && !data.unavailableReason) return;
 					const viewCard: BotViewCard = {
 						id: randomUUID(),
 						title: title || undefined,
 						kind: "connectors",
-						data: {
-							query: queryStr ?? "",
-							items,
-						},
+						data,
 					};
 					if (queued.groupId && this.#store.getGroup(queued.groupId)) {
 						const groupMsg = this.#store.addGroupMessage(
@@ -3984,80 +4271,16 @@ export class LocalBotRuntime {
 						this.#emit({ type: "message.created", message: msg });
 					}
 				};
-
-				if (action === "list" || action === "search") {
-					const query = typeof args.query === "string" ? args.query.trim() : "";
-					const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 12;
-					const snap = await bridge.searchConnectors(query, { limit });
-					if (shouldRenderCard && snap.items.length > 0) {
-						const cardTitle =
-							typeof args.card_title === "string" && args.card_title.trim()
-								? args.card_title.trim()
-								: query
-									? `Plugins & Connectors · "${query}"`
-									: undefined;
-						emitConnectorCard(snap.items.slice(0, 8), cardTitle, query);
-					}
-					return JSON.stringify({
-						query: snap.query,
-						connectedCount: snap.connectedCount,
-						installedPluginCount: snap.installedPluginCount,
-						marketplaceCount: snap.marketplaceCount,
-						cardDisplayed: shouldRenderCard && snap.items.length > 0,
-						items: snap.items,
-					});
-				}
-
-				if (action === "propose_mcp") {
-					const name = typeof args.id === "string" ? args.id.trim() : "";
-					if (!name) throw new Error("id (MCP server name) is required for propose_mcp.");
-					const transport: "http" | "sse" | "stdio" =
-						args.transport === "http" || args.transport === "sse" || args.transport === "stdio"
-							? args.transport
-							: typeof args.url === "string" && args.url.trim()
-								? "http"
-								: "stdio";
-					const url = typeof args.url === "string" ? args.url.trim() : undefined;
-					const command = typeof args.command === "string" ? args.command.trim() : undefined;
-					const mcpArgs = Array.isArray(args.args)
-						? args.args.filter((v): v is string => typeof v === "string")
-						: undefined;
-					const proposed: BotConnectorItem = {
-						itemType: "mcp",
-						id: name,
-						name,
-						description:
-							(typeof args.description === "string" && args.description.trim()) ||
-							url ||
-							command ||
-							`${transport.toUpperCase()} MCP`,
-						installed: false,
-						enabled: false,
-						status: "disconnected",
-						transport,
-						target: url || command,
-						proposedMcp: { name, transport, url, command, args: mcpArgs },
-					};
-					emitConnectorCard(
-						[proposed],
-						typeof args.card_title === "string" && args.card_title.trim() ? args.card_title.trim() : undefined,
-					);
-					return JSON.stringify({
-						ok: true,
-						cardDisplayed: true,
-						message: `Rendered an interactive bind card for MCP connector "${name}" so the user can connect it with one click.`,
-					});
-				}
-
-				const actionInput = normalizePluginToolActionInput(args);
-				if (!actionInput) {
-					throw new Error(`id is required for omp_plugins action="${action}".`);
-				}
-				const result = await bridge.runConnectorAction(actionInput);
-				if (shouldRenderCard && result.item) {
-					emitConnectorCard([result.item]);
-				}
-				return JSON.stringify(result);
+				return await runOmpPluginsToolAction(bridge, args, {
+					emitCard: emitConnectorCard,
+					withReauthTracking: (connectorId, fn) => this.#oauth.withReauthTracking(bot.id, connectorId, fn),
+					afterMutation: (input, result) =>
+						this.#afterConnectorMutation(input, result, {
+							botId: bot.id,
+							runId: queued.run.id,
+							recordConversationNote: false,
+						}),
+				});
 			}
 			case "omp_models": {
 				const action =

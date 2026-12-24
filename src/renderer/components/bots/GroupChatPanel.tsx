@@ -8,6 +8,7 @@ import {
 	GitBranch,
 	Mic,
 	Paperclip,
+	Plug,
 	RotateCw,
 	ShieldAlert,
 	Square,
@@ -56,6 +57,7 @@ import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
 import type { BotDrawerTab } from "./BotChatPanel";
+import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { BotInlineFindBar, BotMessageActionBar } from "./BotMessageActions";
@@ -573,6 +575,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [mentionState, setMentionState] = useState<{ filter: string; start: number; end: number } | null>(null);
 	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
+	const [connectorsOpen, setConnectorsOpen] = useState(false);
+	const primaryGroupBotId = group.adminBotId ?? bots.find(b => group.memberIds.includes(b.id))?.id;
+	const activeConnectorCount = useBotHostStore(s =>
+		s.connectorSnapshot && primaryGroupBotId && s.connectorSnapshotBotId === primaryGroupBotId
+			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
+			: null,
+	);
 	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
 	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
 	const [slashDismissed, setSlashDismissed] = useState(false);
@@ -1450,14 +1459,26 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	});
 
 	const slashOpen =
-		!mentionState && !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
+		!connectorsOpen &&
+		!mentionState &&
+		!slashDismissed &&
+		draft.startsWith("/") &&
+		!draft.includes("\n") &&
+		!draft.includes(" ");
 	const slashQuery = slashOpen ? draft.slice(1) : "";
 	useEffect(() => {
 		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
 	}, [slashItems.length]);
 	useEffect(() => {
-		if (!draft.startsWith("/")) setSlashDismissed(false);
-	}, [draft]);
+		if (!draft.startsWith("/")) {
+			setSlashDismissed(false);
+		} else if (!slashDismissed && !mentionState && !draft.includes("\n") && !draft.includes(" ")) {
+			setConnectorsOpen(false);
+		}
+	}, [draft, slashDismissed, mentionState]);
+	useEffect(() => {
+		if (mentionState) setConnectorsOpen(false);
+	}, [mentionState]);
 
 	const handleSelectSlash = (item: BotSlashItem) => {
 		setSlashDismissed(false);
@@ -1475,8 +1496,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			void sendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false });
 		}
 	};
-
-	const primaryGroupBotId = group.adminBotId ?? memberBots[0]?.id;
 
 	const cycleDelegationDisplay = () => {
 		const order: Array<"compact" | "detailed" | "hidden"> = ["compact", "detailed", "hidden"];
@@ -2066,6 +2085,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 							onDismiss={() => setSlashDismissed(true)}
 							onHoverIndex={setSlashSelectedIdx}
 						/>
+						{primaryGroupBotId && (
+							<BotConnectorPopover
+								open={connectorsOpen}
+								botId={primaryGroupBotId}
+								onClose={() => setConnectorsOpen(false)}
+							/>
+						)}
 
 						<div className="omp-bot-composer flex flex-col">
 							{dictation.view && (
@@ -2098,6 +2124,36 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								>
 									<Paperclip size={16} />
 								</button>
+								{primaryGroupBotId && (
+									<button
+										type="button"
+										data-bot-connector-trigger=""
+										aria-label={t("bots.connectors.popoverTitle")}
+										aria-expanded={connectorsOpen}
+										title={t("bots.connectors.popoverTitle")}
+										onClick={() => {
+											setConnectorsOpen(prev => {
+												const next = !prev;
+												if (next) {
+													setSlashDismissed(true);
+													setMentionState(null);
+												}
+												return next;
+											});
+										}}
+										className={cx(
+											"omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full",
+											connectorsOpen
+												? "omp-bot-row-active text-(--omp-accent)"
+												: "text-(--omp-muted) hover:text-(--omp-text)",
+										)}
+									>
+										<Plug size={15} />
+										{activeConnectorCount !== null && activeConnectorCount > 0 && (
+											<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
+										)}
+									</button>
+								)}
 								<textarea
 									ref={textareaRef}
 									rows={1}

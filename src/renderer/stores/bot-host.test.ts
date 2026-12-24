@@ -1,12 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+	BotConnectorActionResult,
+	BotConnectorItem,
 	BotGroupMessage,
 	BotMessage,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
 } from "../../shared/bot-protocol";
-import { mergeGroupMessages, mergeMessages, useBotHostStore } from "./bot-host";
+import {
+	connectorItemKey,
+	deriveConnectorItemAfterAction,
+	mergeGroupMessages,
+	mergeMessages,
+	useBotHostStore,
+} from "./bot-host";
 import { useToastStore } from "./toast";
 import { useUiStore } from "./ui";
 
@@ -101,6 +109,15 @@ beforeEach(() => {
 		computers: {},
 		streaming: {},
 		activeBotId: null,
+		connectorSnapshot: null,
+		connectorSnapshotBotId: null,
+		connectorItemsByKey: {},
+		removedConnectorKeys: {},
+		connectorsLoading: false,
+		connectorsLoadingBotId: null,
+		connectorsError: null,
+		busyConnectorKey: null,
+		pendingOAuth: null,
 	});
 	globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
 });
@@ -1006,6 +1023,289 @@ describe("Bot Host store", () => {
 			expect(revokeSpy).toHaveBeenCalledWith("blob:https://bot.example/abc-123");
 		} finally {
 			revokeSpy.mockRestore();
+		}
+	});
+
+	it("clears pendingOAuth in finally on thrown reauth errors, tracks removedConnectorKeys, and drops stale searchConnectors responses", async () => {
+		const slowA = Promise.withResolvers<{
+			query: string;
+			items: Array<{
+				itemType: "mcp";
+				id: string;
+				name: string;
+				status: "connected";
+				installed: true;
+				enabled: true;
+			}>;
+			connectedCount: number;
+			installedPluginCount: number;
+			marketplaceCount: number;
+		}>();
+		const fastB = Promise.withResolvers<{
+			query: string;
+			items: Array<{
+				itemType: "mcp";
+				id: string;
+				name: string;
+				status: "connected";
+				installed: true;
+				enabled: true;
+			}>;
+			connectedCount: number;
+			installedPluginCount: number;
+			marketplaceCount: number;
+		}>();
+
+		const searchConnectors = vi.fn(async (_q?: string, opts?: { botId?: string }) =>
+			opts?.botId === "bot-a" ? await slowA.promise : await fastB.promise,
+		);
+		const runConnectorAction = vi.fn(async (input: { action: string; id: string }) => {
+			if (input.action === "reauth") {
+				throw new Error("Reauth timed out");
+			}
+			return { ok: true, message: "Removed", itemType: "mcp" as const };
+		});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: { searchConnectors, runConnectorAction },
+			},
+		};
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connectorSnapshot: null,
+			connectorSnapshotBotId: null,
+			connectorItemsByKey: {},
+			removedConnectorKeys: {},
+			busyConnectorKey: null,
+			pendingOAuth: {
+				requestId: "req-timeout",
+				botId: "bot-a",
+				connectorId: "slack",
+				title: "Authorize Slack",
+			},
+		});
+
+		// 1. Thrown reauth error clears pendingOAuth and busyConnectorKey in finally
+		await expect(
+			useBotHostStore.getState().runConnectorAction({ itemType: "mcp", action: "reauth", id: "slack" }, "bot-a"),
+		).rejects.toThrow("Reauth timed out");
+		expect(useBotHostStore.getState().pendingOAuth).toBeNull();
+		expect(useBotHostStore.getState().busyConnectorKey).toBeNull();
+
+		// 2. Out-of-order searchConnectors drops stale bot-a response after bot-b completes
+		const pA = useBotHostStore.getState().searchConnectors("", { botId: "bot-a", limit: 500 });
+		const pB = useBotHostStore.getState().searchConnectors("", { botId: "bot-b", limit: 500 });
+		fastB.resolve({
+			query: "",
+			items: [{ itemType: "mcp", id: "beta", name: "beta", status: "connected", installed: true, enabled: true }],
+			connectedCount: 1,
+			installedPluginCount: 0,
+			marketplaceCount: 1,
+		});
+		await pB;
+		slowA.resolve({
+			query: "",
+			items: [{ itemType: "mcp", id: "alpha", name: "alpha", status: "connected", installed: true, enabled: true }],
+			connectedCount: 1,
+			installedPluginCount: 0,
+			marketplaceCount: 1,
+		});
+		await pA;
+		expect(useBotHostStore.getState().connectorSnapshotBotId).toBe("bot-b");
+		expect(useBotHostStore.getState().connectorSnapshot?.items.map(i => i.id)).toEqual(["beta"]);
+
+		// 3. remove_mcp marks removedConnectorKeys for bot-b
+		await useBotHostStore
+			.getState()
+			.runConnectorAction({ itemType: "mcp", action: "remove_mcp", id: "beta" }, "bot-b");
+		expect(useBotHostStore.getState().removedConnectorKeys["mcp:beta"]).toBe(true);
+		expect(useBotHostStore.getState().connectorItemsByKey["mcp:beta"]).toBeUndefined();
+	});
+
+	it("derives connecting (never connected/authorized) when the action result carries no item or status", () => {
+		const existing: BotConnectorItem = {
+			itemType: "mcp",
+			id: "slack",
+			name: "slack",
+			transport: "http",
+			status: "disconnected",
+			authState: "required",
+			installed: true,
+			enabled: true,
+		};
+		const res: BotConnectorActionResult = { ok: true, message: "started" };
+		const connected = deriveConnectorItemAfterAction(
+			existing,
+			{ itemType: "mcp", action: "connect", id: "slack" },
+			res,
+		);
+		expect(connected?.status).toBe("connecting");
+		const reauthed = deriveConnectorItemAfterAction(
+			existing,
+			{ itemType: "mcp", action: "reauth", id: "slack" },
+			res,
+		);
+		expect(reauthed?.status).toBe("connecting");
+		expect(reauthed?.authState).toBe("required");
+	});
+
+	it("keeps a warm connector cache when a passive search returns an empty snapshot", async () => {
+		const cachedItem: BotConnectorItem = {
+			itemType: "mcp",
+			id: "slack",
+			name: "slack",
+			transport: "http",
+			status: "connected",
+			installed: true,
+			enabled: true,
+		};
+		const searchConnectors = vi.fn(async () => ({
+			query: "",
+			items: [],
+			connectedCount: 0,
+			installedPluginCount: 0,
+			marketplaceCount: 0,
+		}));
+		(globalThis as Record<string, unknown>).window = { omp: { bots: { searchConnectors } } };
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connectorSnapshotBotId: "bot-a",
+			connectorSnapshot: {
+				query: "",
+				items: [cachedItem],
+				connectedCount: 1,
+				installedPluginCount: 0,
+				marketplaceCount: 0,
+			},
+			connectorItemsByKey: { [connectorItemKey("mcp", "slack")]: cachedItem },
+		});
+
+		const snap = await useBotHostStore.getState().searchConnectors("", { botId: "bot-a" });
+		expect(snap.items).toEqual([]);
+		const state = useBotHostStore.getState();
+		expect(state.connectorSnapshot?.items.map(item => item.id)).toEqual(["slack"]);
+		expect(state.connectorSnapshotBotId).toBe("bot-a");
+		expect(state.connectorItemsByKey[connectorItemKey("mcp", "slack")]).toBeDefined();
+		expect(state.connectorsLoading).toBe(false);
+		expect(state.connectorsError).toBeNull();
+	});
+
+	it("dispatches omp:connectors-updated on mutations/events (not test) and clears pendingOAuth on WS close/resync", async () => {
+		const dispatched: string[] = [];
+		const listeners = new Set<(event: unknown) => void>();
+		const runConnectorAction = vi.fn(async (input: { action: string }) => ({
+			ok: true,
+			message: `ok:${input.action}`,
+		}));
+		const chief = { ...bot("chief-1"), name: "Chief", isMain: true };
+		(globalThis as Record<string, unknown>).window = {
+			dispatchEvent: vi.fn((evt: Event) => {
+				dispatched.push(evt.type);
+				return true;
+			}),
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					runConnectorAction,
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// Read-only test action must NOT dispatch omp:connectors-updated
+		await useBotHostStore.getState().runConnectorAction({ itemType: "mcp", action: "test", id: "slack" }, chief.id);
+		expect(dispatched).toEqual([]);
+
+		// Mutating action dispatches omp:connectors-updated
+		await useBotHostStore
+			.getState()
+			.runConnectorAction({ itemType: "mcp", action: "connect", id: "slack" }, chief.id);
+		expect(dispatched).toEqual(["omp:connectors-updated"]);
+
+		// Backend connectors.updated event dispatches omp:connectors-updated
+		for (const listener of listeners) {
+			listener({
+				type: "connectors.updated",
+				botId: chief.id,
+				removedId: "slack",
+				itemType: "mcp",
+				action: "remove_mcp",
+			});
+		}
+		expect(dispatched).toEqual(["omp:connectors-updated", "omp:connectors-updated"]);
+
+		// Remote WS close and resync_required clear stale pendingOAuth
+		const originalWebSocket = globalThis.WebSocket;
+		const wsHandlers = new Map<string, Array<(event: { data?: string }) => void>>();
+		class FakeWebSocket {
+			addEventListener(type: string, handler: (event: { data?: string }) => void) {
+				const list = wsHandlers.get(type) ?? [];
+				list.push(handler);
+				wsHandlers.set(type, list);
+			}
+			close() {}
+		}
+		globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "tok-1" });
+			if (url.endsWith("/api/bootstrap")) return jsonResponse(bootstrap([chief]));
+			if (url.endsWith("/api/events")) return jsonResponse({ ticket: "ticket-1" });
+			if (url.endsWith("/messages")) return jsonResponse({ messages: [] });
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		try {
+			await useBotHostStore.getState().connect("http://127.0.0.1:4199", "PAIR-123", "remote");
+			useBotHostStore.setState({
+				pendingOAuth: {
+					requestId: "req-ws-1",
+					botId: chief.id,
+					connectorId: "slack",
+					title: "Authorize Slack",
+				},
+			});
+			for (const h of wsHandlers.get("message") ?? []) {
+				h({ data: JSON.stringify({ type: "resync_required" }) });
+			}
+			expect(useBotHostStore.getState().pendingOAuth).toBeNull();
+
+			useBotHostStore.setState({
+				pendingOAuth: {
+					requestId: "req-ws-2",
+					botId: chief.id,
+					connectorId: "slack",
+					title: "Authorize Slack",
+				},
+			});
+			for (const h of wsHandlers.get("close") ?? []) {
+				h({});
+			}
+			expect(useBotHostStore.getState().pendingOAuth).toBeNull();
+			expect(useBotHostStore.getState().connectionState).toBe("reconnecting");
+		} finally {
+			useBotHostStore.getState().disconnect();
+			globalThis.WebSocket = originalWebSocket;
 		}
 	});
 });
