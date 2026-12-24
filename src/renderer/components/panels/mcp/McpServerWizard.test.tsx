@@ -304,4 +304,48 @@ describe("McpServerCard SSR", () => {
 		expect(html).toContain("Authorization in progress");
 		expect(html).toContain("Cancel");
 	});
+
+	it("renders builtinCovered badge/reason, menu enable/disabled states, and missingEnvVars alongside lastError", () => {
+		const builtinHtml = renderToStaticMarkup(
+			<I18nProvider>
+				<McpServerCard
+					busy={false}
+					confirmingRemove={false}
+					disabled={false}
+					enabled={true}
+					menuOpen={true}
+					onCancelRemove={() => {}}
+					onConfirmRemove={() => {}}
+					onDismissTest={() => {}}
+					onMenuAction={() => {}}
+					onMenuClose={() => {}}
+					onMenuToggle={() => {}}
+					onReauthCancel={() => {}}
+					reauth={null}
+					server={server({
+						status: "disconnected",
+						builtinSkipped: true,
+						builtinReason: "Built-in Exa web search already covers this server",
+					})}
+					testing={false}
+					testView={null}
+				/>
+			</I18nProvider>,
+		);
+		expect(builtinHtml).toContain("Covered by built-in");
+		expect(builtinHtml).toContain("Built-in Exa web search already covers this server");
+		// Menu offers Enable (not Disable) so users can explicitly opt in past the built-in filter.
+		expect(builtinHtml).toContain(">Enable</button>");
+		expect(builtinHtml).not.toContain("0 tools");
+
+		const missingEnvHtml = renderCard(
+			server({
+				status: "disconnected",
+				missingEnvVars: ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+				lastError: "Connection refused",
+			}),
+		);
+		expect(missingEnvHtml).toContain("GITHUB_PERSONAL_ACCESS_TOKEN");
+		expect(missingEnvHtml).toContain("Connection refused");
+	});
 });

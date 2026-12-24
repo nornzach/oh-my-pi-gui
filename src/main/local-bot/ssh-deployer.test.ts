@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteDeployProgress } from "../../shared/bot-protocol";
-import { buildSshDeployArgs, SshBotDeployer, validateRemoteDeployRequest } from "./ssh-deployer";
+import { buildSshDeployArgs, parseSshTarget, SshBotDeployer, validateRemoteDeployRequest } from "./ssh-deployer";
 
 class FakeChildProcess extends EventEmitter {
 	readonly stdin = new PassThrough();
@@ -279,5 +279,87 @@ describe("SshBotDeployer", () => {
 		});
 		expect(winReport.ok).toBe(false);
 		expect(winReport.checks[0]).toMatchObject({ id: "os", status: "fail" });
+	});
+
+	it("parses compact SSH targets and forwards native/docker backend flags", async () => {
+		expect(parseSshTarget("ubuntu@203.0.113.10")).toEqual({
+			username: "ubuntu",
+			host: "203.0.113.10",
+			port: 22,
+		});
+		expect(parseSshTarget("zach@mac-mini.local:2222")).toEqual({
+			username: "zach",
+			host: "mac-mini.local",
+			port: 2222,
+		});
+		expect(parseSshTarget("ssh -p 2200 deploy@[2001:db8::1]")).toEqual({
+			username: "deploy",
+			host: "2001:db8::1",
+			port: 2200,
+		});
+		expect(parseSshTarget("ssh -i ~/.ssh/id_ed25519 -p 2222 ubuntu@203.0.113.10")).toEqual({
+			username: "ubuntu",
+			host: "203.0.113.10",
+			port: 2222,
+			identityFile: "~/.ssh/id_ed25519",
+		});
+		expect(parseSshTarget("ssh -p2200 -l ops 10.0.0.8")).toEqual({
+			username: "ops",
+			host: "10.0.0.8",
+			port: 2200,
+		});
+		expect(parseSshTarget("ssh://alice@mac.local:2222")).toEqual({
+			username: "alice",
+			host: "mac.local",
+			port: 2222,
+		});
+		expect(parseSshTarget("10.0.0.5", "admin")).toEqual({
+			username: "admin",
+			host: "10.0.0.5",
+			port: 22,
+		});
+
+		// Real Cloudflare Zero Trust base64 tokens with '+' and '/' must pass validation, as well as ::1 IPv6.
+		const ipv6Validated = validateRemoteDeployRequest({
+			host: "::1",
+			username: "zach",
+			tunnelToken: "eyJhIjoiMTIz+NDU2/zg5MCJ9==",
+			exposureMode: "cloudflare-tunnel",
+		});
+		expect(ipv6Validated.host).toBe("::1");
+		expect(ipv6Validated.tunnelToken).toContain("+");
+		expect(ipv6Validated.tunnelToken).toContain("/");
+
+		const validated = validateRemoteDeployRequest({
+			host: "mac-mini.local",
+			username: "zach",
+			backend: "native",
+			exposureMode: "direct",
+		});
+		const args = buildSshDeployArgs(validated);
+		expect(args.at(-1)).toContain("'--backend' 'native'");
+
+		const scriptPath = await makeInstallerScript();
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stdout.write("OMP_BOT_BACKEND=native\n");
+					child.stdout.write("OMP_BOT_HOST_URL=http://100.64.0.9:8080\n");
+					child.stdout.write("OMP_BOT_PAIRING_CODE=ZX98CV\n");
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const result = await deployer.deploy({
+			host: "100.64.0.9",
+			username: "zach",
+			backend: "native",
+			exposureMode: "direct",
+		});
+		expect(result.backend).toBe("native");
+		expect(result.pairingCode).toBe("ZX98CV");
 	});
 });

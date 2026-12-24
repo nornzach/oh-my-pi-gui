@@ -63,13 +63,28 @@ export function BotActionError({
 export function BotConnectionBadge() {
 	const t = useT();
 	const hostMode = useBotHostStore(state => state.hostMode);
+	const connection = useBotHostStore(state => state.connection);
+	const savedRemoteHosts = useBotHostStore(state => state.savedRemoteHosts);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const connectionState = useBotHostStore(state => state.connectionState);
 	const error = useBotHostStore(state => state.error);
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
-	const label =
+	const activeRemoteLabel = (() => {
+		if (hostMode !== "remote" || !connection?.baseUrl) return null;
+		const clean = connection.baseUrl.replace(/\/+$/, "");
+		const matched = savedRemoteHosts.find(
+			h => h.baseUrl.replace(/\/+$/, "") === clean || h.publicUrl?.replace(/\/+$/, "") === clean,
+		);
+		if (matched?.name) return matched.name;
+		try {
+			return new URL(clean).hostname;
+		} catch {
+			return clean;
+		}
+	})();
+	const statusLabel =
 		error && !reconnecting
 			? t("bots.connection.error")
 			: isConnecting || reconnecting
@@ -77,6 +92,8 @@ export function BotConnectionBadge() {
 				: connected
 					? t("bots.connection.connected")
 					: t("bots.connection.offline");
+	const displayLabel =
+		connected && !isConnecting && !reconnecting && !error && activeRemoteLabel ? activeRemoteLabel : statusLabel;
 	const quietLocalHealthy = hostMode === "local" && connected && !isConnecting && !reconnecting && !error;
 	const tone =
 		error && !reconnecting
@@ -96,23 +113,25 @@ export function BotConnectionBadge() {
 					: "bg-(--omp-border-strong)";
 	return (
 		<span
-			aria-label={label}
+			aria-label={statusLabel}
 			className={`flex shrink-0 items-center gap-1.5 rounded-full text-omp-xxs ${tone}`}
-			title={error ?? label}
+			title={error ?? (activeRemoteLabel && connected ? `${statusLabel} · ${activeRemoteLabel}` : statusLabel)}
 		>
 			<span className={`size-1.5 rounded-full ${dot}`} />
-			{!quietLocalHealthy && <span className="hidden md:inline">{label}</span>}
+			{!quietLocalHealthy && <span className="hidden max-w-32 truncate md:inline">{displayLabel}</span>}
 		</span>
 	);
 }
 
 export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () => void }) {
 	const t = useT();
+	const hostMode = useBotHostStore(state => state.hostMode);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const connectionState = useBotHostStore(state => state.connectionState);
 	const error = useBotHostStore(state => state.error);
 	const reconnectNow = useBotHostStore(state => state.reconnectNow);
+	const switchHostMode = useBotHostStore(state => state.switchHostMode);
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
 	if (connected && !isConnecting && !reconnecting && !error) return null;
@@ -149,6 +168,15 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 					className="shrink-0 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
 				>
 					{t("bots.retry")}
+				</button>
+			)}
+			{hostMode !== "local" && (
+				<button
+					type="button"
+					onClick={() => void switchHostMode("local").catch(() => undefined)}
+					className="shrink-0 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
+				>
+					{t("bots.mode.local")}
 				</button>
 			)}
 			{onOpenSettings && (

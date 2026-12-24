@@ -4,23 +4,28 @@ import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type {
+	RemoteDeployBackendChoice,
 	RemoteDeployPhase,
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
+	RemoteHostBackend,
 	RemotePreflightCheck,
 	RemotePreflightReport,
 	RemotePreflightSummary,
 } from "../../shared/bot-protocol";
 import { buildLocalAgentSeedTarGzBase64 } from "./agent-seed";
 
-const HOST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/;
+export { formatSshTarget, parseSshTarget } from "../../shared/ssh-target";
+
+const HOST_PATTERN = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,252}|:[0-9A-Fa-f:.]{1,45})$/;
 const USER_PATTERN = /^[a-z_][a-z0-9._-]{0,63}$/i;
-const SAFE_DIR_PATTERN = /^[A-Za-z0-9_./~-]{1,200}$/;
-const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9._=-]{8,512}$/;
+const SAFE_DIR_PATTERN = /^(?:~\/|[A-Za-z0-9_./])[A-Za-z0-9_./-]{0,199}$/;
+const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9._+/=-]{8,512}$/;
 const SAFE_IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,200}$/;
 const PAIRING_CODE_PATTERN = /^OMP_BOT_PAIRING_CODE=([A-Z0-9]{6,16})$/;
 const HOST_URL_PATTERN = /^OMP_BOT_HOST_URL=(https?:\/\/\S+)$/;
+const BACKEND_PATTERN = /^OMP_BOT_BACKEND=(native|docker)$/;
 const PREFLIGHT_JSON_PATTERN = /^OMP_BOT_PREFLIGHT_JSON=(\{.*\})$/;
 const PHASE_MARKER_PATTERN = /^\[phase:([a-z-]+)\]\s*(.*)$/;
 const PREFLIGHT_TIMEOUT_MS = 35_000;
@@ -56,6 +61,7 @@ export interface ValidatedRemoteDeployRequest {
 	port: number;
 	username: string;
 	identityFile: string | null;
+	backend: RemoteDeployBackendChoice;
 	exposureMode: "cloudflare-tunnel" | "direct";
 	tunnelToken: string | null;
 	publicUrl: string | null;
@@ -67,7 +73,8 @@ export interface ValidatedRemoteDeployRequest {
 }
 
 export function validateRemoteDeployRequest(req: RemoteDeployRequest): ValidatedRemoteDeployRequest {
-	const host = req.host.trim();
+	const rawHost = req.host.trim();
+	const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
 	if (!host || host.startsWith("-") || !HOST_PATTERN.test(host)) {
 		throw new Error("Invalid SSH host or IP address.");
 	}
@@ -87,6 +94,8 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		}
 		identityFile = expanded;
 	}
+	const backend: RemoteDeployBackendChoice =
+		req.backend === "native" || req.backend === "docker" ? req.backend : "auto";
 	const exposureMode = req.exposureMode === "direct" ? "direct" : "cloudflare-tunnel";
 
 	let tunnelToken: string | null = null;
@@ -152,6 +161,7 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		port,
 		username,
 		identityFile,
+		backend,
 		exposureMode,
 		tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken : null,
 		publicUrl,
@@ -187,6 +197,7 @@ export function buildSshDeployArgs(
 	sshArgs.push("--", `${validated.username}@${validated.host}`);
 
 	const remoteFlags: string[] = ["--mode", validated.exposureMode];
+	if (validated.backend !== "auto") remoteFlags.push("--backend", validated.backend);
 	if (validated.remoteDir) remoteFlags.push("--dir", validated.remoteDir);
 	if (validated.publicUrl) remoteFlags.push("--public-url", validated.publicUrl);
 	if (validated.hostPort) {
@@ -275,15 +286,16 @@ function classifySshFailure(
 			status: "fail",
 			title: "Host OS & Architecture",
 			detail: "Remote host does not provide a Linux/macOS bash shell.",
-			remediation: "Remote Bot Host requires a Linux or macOS host (amd64 / arm64) running Docker.",
+			remediation: "Remote Bot Host requires a Linux or macOS host (amd64 / arm64).",
 		};
 	}
+	const probeCmd = validated.backend === "native" ? "uname -a" : "docker info";
 	return {
 		id: "ssh",
 		status: "fail",
 		title: "SSH Connection & Authentication",
 		detail: trimmed || `SSH preflight exited with code ${exitCode ?? "unknown"}.`,
-		remediation: `Verify connectivity with: ssh -p ${validated.port} ${validated.username}@${validated.host} "docker info"`,
+		remediation: `Verify connectivity with: ssh -p ${validated.port} ${validated.username}@${validated.host} "${probeCmd}"`,
 	};
 }
 
@@ -520,6 +532,7 @@ export class SshBotDeployer {
 		const deferred = Promise.withResolvers<RemoteDeployResult>();
 		let hostUrl = validated.publicUrl ?? "";
 		let pairingCode = "";
+		let detectedBackend: RemoteHostBackend | undefined;
 		let stdoutBuf = "";
 		let stderrBuf = "";
 		const errorLines: string[] = [];
@@ -543,14 +556,24 @@ export class SshBotDeployer {
 			if (urlMatch?.[1]) {
 				const emitted = urlMatch[1];
 				if (validated.exposureMode === "direct" && !validated.publicUrl) {
+					let emittedHost = "";
 					let port = String(validated.hostPort ?? 8080);
 					try {
-						port = new URL(emitted).port || port;
+						const parsed = new URL(emitted);
+						emittedHost = parsed.hostname;
+						port = parsed.port || port;
 					} catch {
 						// fall back to configured or default host port
 					}
-					const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
-					hostUrl = `http://${formattedHost}:${port}`;
+					// Keep emitted LAN/Tailscale IP when SSH host is an alias from ~/.ssh/config (no dots/colons).
+					const isIpOrFqdn = validated.host.includes(".") || validated.host.includes(":");
+					const emittedIsLoopback = !emittedHost || emittedHost === "127.0.0.1" || emittedHost === "::1";
+					if (isIpOrFqdn || emittedIsLoopback) {
+						const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
+						hostUrl = `http://${formattedHost}:${port}`;
+					} else {
+						hostUrl = emitted;
+					}
 				} else {
 					hostUrl = emitted;
 				}
@@ -559,6 +582,11 @@ export class SshBotDeployer {
 			const codeMatch = PAIRING_CODE_PATTERN.exec(line);
 			if (codeMatch?.[1]) {
 				pairingCode = codeMatch[1];
+				return;
+			}
+			const backendMatch = BACKEND_PATTERN.exec(line);
+			if (backendMatch?.[1] === "native" || backendMatch?.[1] === "docker") {
+				detectedBackend = backendMatch[1];
 				return;
 			}
 
@@ -626,6 +654,7 @@ export class SshBotDeployer {
 				hostUrl,
 				pairingCode,
 				exposureMode: validated.exposureMode,
+				...(detectedBackend ? { backend: detectedBackend } : {}),
 			});
 		});
 

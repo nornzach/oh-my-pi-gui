@@ -45,6 +45,7 @@ export function BotWindow() {
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const connecting = useBotHostStore(s => s.connecting);
+	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const bots = useBotHostStore(s => s.bots);
 	const groups = useBotHostStore(s => s.groups);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
@@ -517,9 +518,20 @@ export function BotWindow() {
 				{/* Center conversation workspace */}
 				<main className="flex min-w-0 flex-1 flex-col overflow-hidden">
 					{connecting && bots.length === 0 ? (
-						<div className="flex flex-1 flex-col items-center justify-center gap-2 text-omp-xs text-(--omp-muted)">
+						<div className="flex flex-1 flex-col items-center justify-center gap-3 text-omp-xs text-(--omp-muted)">
 							<Spinner size="md" />
 							<span>{t("bots.connection.connecting")}</span>
+							{hostMode !== "local" && (
+								<div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+									<Button size="sm" variant="secondary" onClick={() => setHostSettingsOpen(true)}>
+										<Settings size={12} className="mr-1.5" />
+										{t("bots.hostSettings")}
+									</Button>
+									<Button size="sm" variant="ghost" onClick={() => void switchHostMode("local")}>
+										{t("bots.mode.local")}
+									</Button>
+								</div>
+							)}
 						</div>
 					) : activeGroup ? (
 						<GroupChatPanel
@@ -543,10 +555,16 @@ export function BotWindow() {
 								{hostMode === "local" ? t("bots.empty") : t("bots.connectBody")}
 							</p>
 							<div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-								<Button variant="primary" onClick={() => setCreateBotOpen(true)}>
-									<Plus size={14} className="mr-1.5" />
-									{t("bots.create")}
-								</Button>
+								{hostMode === "local" || connectionState === "connected" ? (
+									<Button variant="primary" onClick={() => setCreateBotOpen(true)}>
+										<Plus size={14} className="mr-1.5" />
+										{t("bots.create")}
+									</Button>
+								) : (
+									<Button variant="primary" onClick={() => void switchHostMode("local")}>
+										{t("bots.mode.local")}
+									</Button>
+								)}
 								<Button variant="secondary" onClick={() => setHostSettingsOpen(true)}>
 									<Settings size={14} className="mr-1.5" />
 									{t("bots.hostSettings")}

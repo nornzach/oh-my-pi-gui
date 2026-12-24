@@ -9,6 +9,7 @@ import type {
 	BotRoutineProposal,
 } from "../../shared/bot-protocol";
 import {
+	buildCandidateHostUrls,
 	connectorItemKey,
 	deriveConnectorItemAfterAction,
 	mergeGroupMessages,
@@ -1306,6 +1307,159 @@ describe("Bot Host store", () => {
 		} finally {
 			useBotHostStore.getState().disconnect();
 			globalThis.WebSocket = originalWebSocket;
+		}
+	});
+
+	it("connectSavedRemoteHost stays connecting until verified and aborts immediately on disconnect", async () => {
+		const fetchStarted = Promise.withResolvers<void>();
+		let capturedSignal: AbortSignal | undefined;
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					selectSavedHost: vi.fn(async () => ({
+						baseUrl: "http://100.90.162.47:8080",
+						token: "saved-tok",
+					})),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+			capturedSignal = init?.signal ?? undefined;
+			fetchStarted.resolve();
+			const deferred = Promise.withResolvers<Response>();
+			capturedSignal?.addEventListener("abort", () => deferred.reject(new Error("aborted")), { once: true });
+			return deferred.promise;
+		}) as unknown as typeof fetch;
+
+		try {
+			const connectPromise = useBotHostStore.getState().connectSavedRemoteHost("host-dead");
+			await fetchStarted.promise;
+
+			// Must NOT optimistically report connected before the remote server responds.
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("connecting");
+			expect(useBotHostStore.getState().hostBootstrapLoaded).toBe(false);
+
+			// Disconnecting aborts the hanging fetch immediately and settles connect cleanly.
+			useBotHostStore.getState().disconnect();
+			expect(capturedSignal?.aborted).toBe(true);
+			await connectPromise;
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().connection).toBeNull();
+		} finally {
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("builds deduplicated candidate URLs, preserves active session on dead host switch, and fails over to alternate route", async () => {
+		expect(
+			buildCandidateHostUrls({
+				baseUrl: "https://expired.trycloudflare.com/",
+				publicUrl: "https://bots.example.com",
+				sshHost: "100.90.162.47",
+				hostPort: 8080,
+			}),
+		).toEqual(["https://expired.trycloudflare.com", "https://bots.example.com", "http://100.90.162.47:8080"]);
+		expect(
+			buildCandidateHostUrls({
+				baseUrl: "http://[::1]:4195",
+				sshHost: "::1",
+				hostPort: 4195,
+			}),
+		).toEqual(["http://[::1]:4195"]);
+
+		const chief = bot("chief");
+		const commitSpy = vi.fn();
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					selectSavedHost: vi.fn(async (id: string, options?: { commit?: boolean }) => {
+						if (options?.commit !== false) commitSpy(id);
+						if (id === "dead") {
+							return {
+								baseUrl: "http://100.90.162.99:8080",
+								token: "tok-dead",
+								host: {
+									id: "dead",
+									name: "Dead Host",
+									baseUrl: "http://100.90.162.99:8080",
+									lastConnectedAt: 1,
+								},
+							};
+						}
+						return {
+							baseUrl: "https://expired.trycloudflare.com",
+							token: "tok-failover",
+							host: {
+								id: "mac-mini",
+								name: "Mac Mini",
+								baseUrl: "https://expired.trycloudflare.com",
+								sshHost: "100.90.162.47",
+								hostPort: 8080,
+								lastConnectedAt: 2,
+							},
+						};
+					}),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		// 1. Live local session MUST stay intact when switching to an unreachable saved host.
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief],
+			activeBotId: chief.id,
+		});
+		globalThis.fetch = vi.fn(() => Promise.reject(new Error("ECONNREFUSED"))) as unknown as typeof fetch;
+
+		try {
+			await expect(useBotHostStore.getState().connectSavedRemoteHost("dead")).rejects.toThrow("ECONNREFUSED");
+			expect(commitSpy).not.toHaveBeenCalled();
+			expect(useBotHostStore.getState().hostMode).toBe("local");
+			expect(useBotHostStore.getState().connected).toBe(true);
+			expect(useBotHostStore.getState().bots).toEqual([chief]);
+			expect(useBotHostStore.getState().switchingHostId).toBeNull();
+
+			// 2. When primary tunnel URL is dead, seamlessly fail over to http://sshHost:hostPort and reuse ticket.
+			const eventsCalls: string[] = [];
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.startsWith("https://expired.trycloudflare.com/")) {
+					throw new Error("tunnel down");
+				}
+				if (url === "http://100.90.162.47:8080/api/events") {
+					eventsCalls.push(url);
+					return jsonResponse({ ticket: "ticket-fallback" });
+				}
+				if (url === "http://100.90.162.47:8080/api/bootstrap") {
+					return jsonResponse(bootstrap([chief]));
+				}
+				if (url.endsWith("/messages")) return jsonResponse({ messages: [] });
+				if (url.endsWith("/computer"))
+					return jsonResponse({ computer: { botId: chief.id, state: "running", takeover: false } });
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			await useBotHostStore.getState().connectSavedRemoteHost("mac-mini");
+			expect(commitSpy).toHaveBeenCalledWith("mac-mini");
+			expect(useBotHostStore.getState().hostMode).toBe("remote");
+			expect(useBotHostStore.getState().connected).toBe(true);
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.90.162.47:8080");
+			// Reuses the pre-fetched ticket — only 1 /api/events call!
+			expect(eventsCalls).toHaveLength(1);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
 		}
 	});
 });

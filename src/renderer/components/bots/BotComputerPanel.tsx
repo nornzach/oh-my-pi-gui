@@ -3,12 +3,15 @@ import {
 	AlertTriangle,
 	ArrowUpCircle,
 	Check,
+	ChevronDown,
+	ChevronRight,
 	Clipboard,
 	Container,
 	Download,
 	Eye,
 	FileText,
 	Folder,
+	FolderOpen,
 	FolderUp,
 	Hand,
 	Maximize2,
@@ -78,6 +81,7 @@ const TakeoverElapsedBadge = memo(function TakeoverElapsedBadge({
 export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
 	const containerStats = useBotHostStore(s => s.containerStats[bot.id]);
 	const filesByDir = useBotHostStore(s => s.filesCache[bot.id]);
@@ -130,6 +134,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [clipboardText, setClipboardText] = useState("");
 	const [clipboardSaved, setClipboardSaved] = useState(false);
 	const clipboardSavedTimerRef = useRef<number | null>(null);
+	const [remoteAdvancedOpen, setRemoteAdvancedOpen] = useState(false);
+	const [containerDetailsOpen, setContainerDetailsOpen] = useState(false);
 
 	useEffect(() => {
 		return () => {
@@ -157,9 +163,13 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [runningCmd, setRunningCmd] = useState(false);
 
 	const isLocalMode = hostMode === "local";
+	const isNativeRemote = hostMode !== "local" && hostBackend === "native";
 	const effectiveProfile = computer?.profile ?? bot.containerProfile ?? "desktop";
-	const isHeadless = !isLocalMode && effectiveProfile === "headless";
-	const entries: BotFileEntry[] = useMemo(() => filesByDir?.[currentDir] ?? [], [filesByDir, currentDir]);
+	const isHeadless = !isLocalMode && !isNativeRemote && effectiveProfile === "headless";
+	const rawEntries: BotFileEntry[] = useMemo(() => filesByDir?.[currentDir] ?? [], [filesByDir, currentDir]);
+	// Hide dotfiles/internal config files (e.g. .feishu_token.json, .DS_Store, .omp) from the everyday workspace view.
+	const entries: BotFileEntry[] = useMemo(() => rawEntries.filter(entry => !entry.name.startsWith(".")), [rawEntries]);
+	const effectiveWorkDir = bot.workDir || computer?.workDir || null;
 
 	const refreshDir = useCallback(
 		async (dir: string) => {
@@ -192,19 +202,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 
 	const effectiveTakeoverStart = computerTakeover ? (takeoverStartedAt ?? localTakeoverStart) : null;
 
-	const capabilities = useMemo(
-		() => [
-			{ id: "browser", label: t("bots.computer.capBrowser"), active: !isHeadless },
-			{ id: "desktop", label: t("bots.computer.capDesktop"), active: !isHeadless && Boolean(bot.computerEnabled) },
-			{ id: "act", label: t("bots.computer.capAct"), active: (bot.actMode ?? "auto") !== "off" },
-			...(isLocalMode
-				? [{ id: "mesh", label: t("bots.computer.capMesh"), active: Boolean(bot.crossInstance) }]
-				: []),
-		],
-		[t, isHeadless, isLocalMode, bot.computerEnabled, bot.actMode, bot.crossInstance],
-	);
-
 	const loadStats = useCallback(async () => {
+		if (isLocalMode || isNativeRemote) return;
 		setStatsLoading(true);
 		try {
 			await refreshContainerStats(bot.id);
@@ -213,16 +212,16 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		} finally {
 			setStatsLoading(false);
 		}
-	}, [bot.id, refreshContainerStats]);
+	}, [bot.id, isLocalMode, isNativeRemote, refreshContainerStats]);
 
 	useEffect(() => {
-		if (!isLocalMode && computerState !== "running") return;
+		if (isLocalMode || isNativeRemote || computerState !== "running") return;
 		void loadStats();
-	}, [isLocalMode, computerState, loadStats]);
+	}, [isLocalMode, isNativeRemote, computerState, loadStats]);
 
 	useEffect(() => {
 		setVncTicket(null);
-		if (isLocalMode || isHeadless || computerState !== "running") {
+		if (isLocalMode || isNativeRemote || isHeadless || computerState !== "running") {
 			setVncLoading(false);
 			setVncError(null);
 			return;
@@ -248,7 +247,17 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		return () => {
 			cancelled = true;
 		};
-	}, [bot.id, isLocalMode, isHeadless, computerState, computerTakeover, vncExpanded, createVncUrl, createWatchVncUrl]);
+	}, [
+		bot.id,
+		isLocalMode,
+		isNativeRemote,
+		isHeadless,
+		computerState,
+		computerTakeover,
+		vncExpanded,
+		createVncUrl,
+		createWatchVncUrl,
+	]);
 
 	const inlineVncUrl =
 		!vncExpanded && !vncLoading && vncTicket && !vncTicket.expanded && vncTicket.takeover === computerTakeover
@@ -510,66 +519,170 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				? currentDir.slice(0, currentDir.lastIndexOf("/")) || "."
 				: ".";
 
+	const handleOpenLocalFolder = () => {
+		const openPath = typeof window !== "undefined" ? window.omp?.system?.openPath : undefined;
+		if (!effectiveWorkDir || typeof openPath !== "function") return;
+		setActionError(null);
+		void openPath(effectiveWorkDir).then(res => {
+			if (!res.ok && res.error) setActionError(res.error);
+		});
+	};
+
+	const showContainerControls =
+		!isLocalMode &&
+		!isNativeRemote &&
+		(containerDetailsOpen || computer?.state !== "running" || Boolean(computer?.restartRequired));
+
 	return (
 		<div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
 			<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
-			{/* Desktop / Execution Workspace Status Card */}
-			<div className="omp-bot-card p-3">
-				<div className="flex flex-wrap items-center justify-between gap-2">
-					<div className="min-w-0">
-						<div className="text-omp-xs font-semibold text-(--omp-text)">
-							{t("bots.desktopTitle", { name: bot.name })}
-						</div>
-						<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
-							{displayWorkspacePath(
-								bot.workDir ||
-									computer?.workDir ||
-									(isLocalMode ? t("bots.localWorkspace") : t("bots.remoteOnly")),
-							)}
+
+			{/* Workspace / Remote Desktop Card */}
+			{isLocalMode ? (
+				<div className="omp-bot-card flex items-center justify-between gap-2.5 p-3">
+					<div className="flex min-w-0 items-center gap-2">
+						<FolderOpen size={15} className="shrink-0 text-(--omp-accent)" />
+						<div className="min-w-0">
+							<div className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.workspace")}</div>
+							<div title={effectiveWorkDir || undefined} className="truncate text-omp-xxs text-(--omp-muted)">
+								{effectiveWorkDir ? displayWorkspacePath(effectiveWorkDir) : t("bots.localWorkspaceReady")}
+							</div>
 						</div>
 					</div>
-					<div className="flex flex-wrap items-center gap-1.5">
-						{effectiveTakeoverStart != null && <TakeoverElapsedBadge startedAt={effectiveTakeoverStart} />}
-						{!isLocalMode && !isHeadless && computerState === "running" && (
-							<Button
-								size="sm"
-								variant="ghost"
-								aria-label={t("bots.expandDesktop")}
-								onClick={() => setVncExpanded(true)}
-							>
-								<Maximize2 size={13} />
-							</Button>
-						)}
-						{!isHeadless &&
-							(computer?.takeover ? (
-								<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
-									<Play size={12} className="mr-1" />
-									{t("bots.release")}
+					<div className="flex shrink-0 items-center gap-1.5">
+						{effectiveWorkDir &&
+							typeof window !== "undefined" &&
+							typeof window.omp?.system?.openPath === "function" && (
+								<Button size="sm" variant="secondary" onClick={handleOpenLocalFolder}>
+									{t("themePicker.custom.openFolder")}
 								</Button>
-							) : (
-								<Button size="sm" variant="secondary" onClick={() => setTakeoverConfirmOpen(true)}>
-									<Hand size={12} className="mr-1" />
-									{t("bots.takeover")}
-								</Button>
-							))}
+							)}
 					</div>
 				</div>
-
-				{/* Docker Container Status, Live Metrics & Lifecycle Controls */}
-				{!isLocalMode && (
-					<div className="omp-bot-surface-subtle mt-2.5 flex flex-col gap-2 p-2.5">
-						<div className="flex flex-wrap items-center justify-between gap-2">
-							<div className="flex flex-wrap items-center gap-1.5 text-omp-xxs">
-								<span
-									className={cx(
-										"inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium",
-										computer?.state === "running"
-											? "border-(--omp-success)/35 bg-(--omp-success-dim) text-(--omp-success)"
-											: computer?.state === "error"
-												? "border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error)"
-												: "border-(--omp-border-muted) bg-(--omp-input-bg) text-(--omp-muted)",
-									)}
+			) : isNativeRemote ? (
+				<div className="omp-bot-card flex items-center justify-between gap-2.5 p-3">
+					<div className="min-w-0">
+						<div className="flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+							<span
+								aria-hidden="true"
+								className={cx(
+									"size-1.5 shrink-0 rounded-full",
+									computer?.state === "running" ? "bg-(--omp-success)" : "bg-(--omp-dim)",
+								)}
+							/>
+							<span className="truncate">{t("bots.hostSwitcher.backendNative")}</span>
+						</div>
+						<div
+							title={effectiveWorkDir || undefined}
+							className="mt-0.5 truncate text-omp-xxs text-(--omp-muted)"
+						>
+							{effectiveWorkDir ? displayWorkspacePath(effectiveWorkDir) : t("bots.remoteOnly")}
+						</div>
+					</div>
+					<Button size="sm" variant="ghost" onClick={onOpenSettings}>
+						{t("bots.hostSettings")}
+					</Button>
+				</div>
+			) : (
+				<div className="omp-bot-card p-3">
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<div className="min-w-0">
+							<div className="text-omp-xs font-semibold text-(--omp-text)">
+								{t("bots.desktopTitle", { name: bot.name })}
+							</div>
+							<div className="truncate text-omp-xxs text-(--omp-muted)">
+								{effectiveWorkDir ? displayWorkspacePath(effectiveWorkDir) : t("bots.remoteOnly")}
+							</div>
+						</div>
+						<div className="flex flex-wrap items-center gap-1.5">
+							{effectiveTakeoverStart != null && <TakeoverElapsedBadge startedAt={effectiveTakeoverStart} />}
+							{!isHeadless && computerState === "running" && (
+								<Button
+									size="sm"
+									variant="ghost"
+									aria-label={t("bots.expandDesktop")}
+									onClick={() => setVncExpanded(true)}
 								>
+									<Maximize2 size={13} />
+								</Button>
+							)}
+							{!isHeadless &&
+								(computer?.takeover ? (
+									<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
+										<Play size={12} className="mr-1" />
+										{t("bots.release")}
+									</Button>
+								) : (
+									<Button size="sm" variant="secondary" onClick={() => setTakeoverConfirmOpen(true)}>
+										<Hand size={12} className="mr-1" />
+										{t("bots.takeover")}
+									</Button>
+								))}
+						</div>
+					</div>
+
+					{/* VNC Viewport or Headless Status */}
+					<div className="mt-2.5 flex flex-col gap-2">
+						{isHeadless ? (
+							<div className="omp-bot-surface-subtle flex flex-col gap-1.5 p-3 text-omp-xs">
+								<div className="flex items-center gap-2 font-medium text-(--omp-text)">
+									<Activity size={14} className="text-(--omp-accent)" />
+									<span>{t("bots.container.headlessReady")}</span>
+								</div>
+								<p className="text-omp-xxs leading-relaxed text-(--omp-muted)">
+									{t("bots.container.headlessHint")}
+								</p>
+							</div>
+						) : computer?.state !== "running" ? (
+							<div className="rounded-lg border border-dashed border-(--omp-border-muted) p-4 text-center text-omp-xs text-(--omp-muted)">
+								{t("bots.computerOffline")}
+							</div>
+						) : vncExpanded ? (
+							<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
+								<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
+									<span className="inline-flex items-center gap-1">
+										<Eye size={11} />
+										{computer.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}
+									</span>
+								</div>
+								<div className="flex h-48 items-center justify-center bg-(--omp-panel-bg) text-omp-xs text-(--omp-muted)">
+									{t("bots.desktopTitle", { name: bot.name })}
+								</div>
+							</div>
+						) : vncLoading ? (
+							<div className="omp-bot-surface-subtle flex h-44 items-center justify-center">
+								<Spinner size="sm" />
+							</div>
+						) : vncError ? (
+							<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
+								{vncError}
+							</div>
+						) : inlineVncUrl ? (
+							<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
+								<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
+									<span className="inline-flex items-center gap-1">
+										<Eye size={11} />
+										{computer.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}
+									</span>
+								</div>
+								<iframe
+									className={cx("h-48 w-full border-0", !computer.takeover && "pointer-events-none")}
+									src={inlineVncUrl}
+									title={t("bots.desktopTitle", { name: bot.name })}
+								/>
+							</div>
+						) : null}
+
+						{/* Collapsible Docker Container Metrics & Lifecycle Controls */}
+						<div className="omp-bot-surface-subtle p-2">
+							<button
+								type="button"
+								aria-expanded={showContainerControls}
+								onClick={() => setContainerDetailsOpen(prev => !prev)}
+								className="flex w-full items-center justify-between gap-2 text-omp-xxs text-(--omp-text-secondary) hover:text-(--omp-text)"
+							>
+								<span className="inline-flex items-center gap-1.5 font-medium">
+									{showContainerControls ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
 									<span
 										aria-hidden="true"
 										className={cx(
@@ -581,224 +694,133 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 													: "bg-(--omp-dim)",
 										)}
 									/>
-									{t(
-										computer?.state === "running"
-											? "bots.container.state.running"
-											: computer?.state === "stopped"
-												? "bots.container.state.stopped"
-												: computer?.state === "error"
-													? "bots.container.state.error"
-													: "bots.container.state.missing",
-									)}
+									<span>
+										{t(
+											computer?.state === "running"
+												? "bots.container.state.running"
+												: computer?.state === "stopped"
+													? "bots.container.state.stopped"
+													: computer?.state === "error"
+														? "bots.container.state.error"
+														: "bots.container.state.missing",
+										)}
+									</span>
 								</span>
-								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-0.5 font-medium text-(--omp-text-secondary)">
-									<Container size={11} className="text-(--omp-accent)" />
+								<span className="inline-flex items-center gap-1 text-(--omp-muted)">
+									<Container size={11} />
 									{t(isHeadless ? "bots.container.profile.headless" : "bots.container.profile.desktop")}
 								</span>
-							</div>
-							<button
-								type="button"
-								disabled={statsLoading}
-								onClick={() => void loadStats()}
-								aria-label={t("common.refresh")}
-								className="inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
-							>
-								<RefreshCw size={11} className={cx(statsLoading && "animate-spin")} />
 							</button>
-						</div>
 
-						{containerStats && computer?.state === "running" && (
-							<div className="grid grid-cols-3 gap-1.5 text-omp-xxs">
-								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
-									<div className="text-(--omp-muted)">{t("bots.container.statsCpu")}</div>
-									<div className="font-mono font-medium tabular-nums text-(--omp-text)">
-										{containerStats.cpuPercent !== null ? `${containerStats.cpuPercent}%` : "—"}
-									</div>
-								</div>
-								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
-									<div className="text-(--omp-muted)">{t("bots.container.statsMem")}</div>
-									<div className="truncate font-mono font-medium tabular-nums text-(--omp-text)">
-										{containerStats.memoryUsageMb !== null
-											? `${Math.round(containerStats.memoryUsageMb)}${
-													containerStats.memoryLimitMb !== null
-														? ` / ${Math.round(containerStats.memoryLimitMb)}`
-														: ""
-												} MB`
-											: "—"}
-									</div>
-								</div>
-								<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
-									<div className="text-(--omp-muted)">{t("bots.container.statsPids")}</div>
-									<div className="font-mono font-medium tabular-nums text-(--omp-text)">
-										{containerStats.pids !== null ? String(containerStats.pids) : "—"}
-									</div>
-								</div>
-							</div>
-						)}
-
-						{computer?.restartRequired && (
-							<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)">
-								<span className="inline-flex items-center gap-1.5">
-									<AlertTriangle size={12} className="shrink-0" />
-									<span>{t("bots.container.restartRequired")}</span>
-								</span>
-								<Button
-									size="sm"
-									variant="secondary"
-									disabled={containerBusy}
-									onClick={() => setRecreateConfirm({ open: true, pull: false })}
-								>
-									{t("bots.container.recreate")}
-								</Button>
-							</div>
-						)}
-
-						<div className="flex flex-wrap items-center gap-1.5">
-							{computer?.state !== "running" ? (
-								<Button
-									size="sm"
-									variant="secondary"
-									disabled={containerBusy}
-									onClick={() => void handleContainerAction("start")}
-								>
-									<Play size={11} className="mr-1" />
-									{t("bots.container.start")}
-								</Button>
-							) : (
-								<>
-									<Button
-										size="sm"
-										variant="ghost"
-										disabled={containerBusy}
-										onClick={() => void handleContainerAction("restart")}
-									>
-										<RotateCw size={11} className="mr-1" />
-										{t("bots.container.restart")}
-									</Button>
-									<Button
-										size="sm"
-										variant="ghost"
-										disabled={containerBusy}
-										onClick={() => void handleContainerAction("stop")}
-									>
-										<Square size={11} className="mr-1" />
-										{t("bots.container.stop")}
-									</Button>
-								</>
-							)}
-							<Button
-								size="sm"
-								variant="ghost"
-								disabled={containerBusy}
-								onClick={() => setRecreateConfirm({ open: true, pull: true })}
-							>
-								<ArrowUpCircle size={11} className="mr-1" />
-								{t("bots.container.upgrade")}
-							</Button>
-							{containerBusy && <Spinner size="sm" />}
-						</div>
-					</div>
-				)}
-
-				{/* VNC Viewport (Docker/Remote) OR Headless Card OR Compact Local Workspace Strip */}
-				<div className="mt-2.5 flex flex-col gap-2.5">
-					{isLocalMode ? (
-						<div className="omp-bot-surface-subtle flex items-center justify-between gap-2 px-2.5 py-2 text-omp-xxs">
-							<div className="flex min-w-0 items-center gap-1.5 text-(--omp-text-secondary)">
-								<Container size={12} className="shrink-0 text-(--omp-accent)" />
-								<span className="truncate font-mono" title={bot.workDir || undefined}>
-									{bot.workDir ? displayWorkspacePath(bot.workDir) : t("bots.localWorkspaceReady")}
-								</span>
-							</div>
-							<button
-								type="button"
-								onClick={onOpenSettings}
-								className="shrink-0 rounded-md px-1.5 py-0.5 font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim)"
-							>
-								{t("bots.openDockerSettings")}
-							</button>
-						</div>
-					) : isHeadless ? (
-						<div className="omp-bot-surface-subtle flex flex-col gap-1.5 p-3 text-omp-xs">
-							<div className="flex items-center gap-2 font-medium text-(--omp-text)">
-								<Activity size={14} className="text-(--omp-accent)" />
-								<span>{t("bots.container.headlessReady")}</span>
-							</div>
-							<p className="text-omp-xxs leading-relaxed text-(--omp-muted)">
-								{t("bots.container.headlessHint")}
-							</p>
-						</div>
-					) : computer?.state !== "running" ? (
-						<div className="rounded-lg border border-dashed border-(--omp-border-muted) p-4 text-center text-omp-xs text-(--omp-muted)">
-							{t("bots.computerOffline")}
-						</div>
-					) : vncExpanded ? (
-						<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
-							<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
-								<span className="inline-flex items-center gap-1">
-									<Eye size={11} />
-									{computer.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}
-								</span>
-							</div>
-							<div className="flex h-48 items-center justify-center bg-(--omp-panel-bg) text-omp-xs text-(--omp-muted)">
-								{t("bots.desktopTitle", { name: bot.name })}
-							</div>
-						</div>
-					) : vncLoading ? (
-						<div className="omp-bot-surface-subtle flex h-44 items-center justify-center">
-							<Spinner size="sm" />
-						</div>
-					) : vncError ? (
-						<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
-							{vncError}
-						</div>
-					) : inlineVncUrl ? (
-						<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
-							<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
-								<span className="inline-flex items-center gap-1">
-									<Eye size={11} />
-									{computer.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}
-								</span>
-							</div>
-							<iframe
-								className={cx("h-48 w-full border-0", !computer.takeover && "pointer-events-none")}
-								src={inlineVncUrl}
-								title={t("bots.desktopTitle", { name: bot.name })}
-							/>
-						</div>
-					) : null}
-
-					<div>
-						<div className="mb-1.5 text-omp-xxs font-medium text-(--omp-text-secondary)">
-							{t("bots.computer.capabilities")}
-						</div>
-						<div className="grid grid-cols-2 gap-1.5">
-							{capabilities.map(cap => (
-								<div
-									key={cap.id}
-									className={cx(
-										"flex items-center gap-1.5 rounded-lg border px-2 py-1 text-omp-xxs",
-										cap.active
-											? "border-(--omp-border) bg-(--omp-bg-elevated) text-(--omp-text)"
-											: "border-(--omp-border-muted) bg-(--omp-input-bg) text-(--omp-muted) opacity-75",
+							{showContainerControls && (
+								<div className="mt-2 flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2">
+									{containerStats && computer?.state === "running" && (
+										<div className="grid grid-cols-3 gap-1.5 text-omp-xxs">
+											<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+												<div className="text-(--omp-muted)">{t("bots.container.statsCpu")}</div>
+												<div className="font-mono font-medium tabular-nums text-(--omp-text)">
+													{containerStats.cpuPercent !== null ? `${containerStats.cpuPercent}%` : "—"}
+												</div>
+											</div>
+											<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+												<div className="text-(--omp-muted)">{t("bots.container.statsMem")}</div>
+												<div className="truncate font-mono font-medium tabular-nums text-(--omp-text)">
+													{containerStats.memoryUsageMb !== null
+														? `${Math.round(containerStats.memoryUsageMb)}${
+																containerStats.memoryLimitMb !== null
+																	? ` / ${Math.round(containerStats.memoryLimitMb)}`
+																	: ""
+															} MB`
+														: "—"}
+												</div>
+											</div>
+											<div className="rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1">
+												<div className="text-(--omp-muted)">{t("bots.container.statsPids")}</div>
+												<div className="font-mono font-medium tabular-nums text-(--omp-text)">
+													{containerStats.pids !== null ? String(containerStats.pids) : "—"}
+												</div>
+											</div>
+										</div>
 									)}
-								>
-									<span
-										aria-hidden="true"
-										className={cx(
-											"size-1.5 shrink-0 rounded-full",
-											cap.active ? "bg-(--omp-success)" : "bg-(--omp-dim)",
+
+									{computer?.restartRequired && (
+										<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)">
+											<span className="inline-flex items-center gap-1.5">
+												<AlertTriangle size={12} className="shrink-0" />
+												<span>{t("bots.container.restartRequired")}</span>
+											</span>
+											<Button
+												size="sm"
+												variant="secondary"
+												disabled={containerBusy}
+												onClick={() => setRecreateConfirm({ open: true, pull: false })}
+											>
+												{t("bots.container.recreate")}
+											</Button>
+										</div>
+									)}
+
+									<div className="flex flex-wrap items-center gap-1.5">
+										{computer?.state !== "running" ? (
+											<Button
+												size="sm"
+												variant="secondary"
+												disabled={containerBusy}
+												onClick={() => void handleContainerAction("start")}
+											>
+												<Play size={11} className="mr-1" />
+												{t("bots.container.start")}
+											</Button>
+										) : (
+											<>
+												<Button
+													size="sm"
+													variant="ghost"
+													disabled={containerBusy}
+													onClick={() => void handleContainerAction("restart")}
+												>
+													<RotateCw size={11} className="mr-1" />
+													{t("bots.container.restart")}
+												</Button>
+												<Button
+													size="sm"
+													variant="ghost"
+													disabled={containerBusy}
+													onClick={() => void handleContainerAction("stop")}
+												>
+													<Square size={11} className="mr-1" />
+													{t("bots.container.stop")}
+												</Button>
+											</>
 										)}
-									/>
-									<span className="truncate font-medium">{cap.label}</span>
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={containerBusy}
+											onClick={() => setRecreateConfirm({ open: true, pull: true })}
+										>
+											<ArrowUpCircle size={11} className="mr-1" />
+											{t("bots.container.upgrade")}
+										</Button>
+										<button
+											type="button"
+											disabled={statsLoading}
+											onClick={() => void loadStats()}
+											aria-label={t("common.refresh")}
+											className="ml-auto inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
+										>
+											<RefreshCw size={11} className={cx(statsLoading && "animate-spin")} />
+										</button>
+										{containerBusy && <Spinner size="sm" />}
+									</div>
 								</div>
-							))}
+							)}
 						</div>
 					</div>
 				</div>
-			</div>
+			)}
 
-			{/* File Browser */}
+			{/* Clean Workspace Files */}
 			<div className="omp-bot-card p-3">
 				<div className="flex items-center justify-between gap-2">
 					<span className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.filesTitle")}</span>
@@ -838,18 +860,20 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					</div>
 				</div>
 
-				<div title={currentDir} className="mt-1.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
-					{currentDir}
-				</div>
+				{currentDir !== "." && (
+					<div title={currentDir} className="mt-1.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
+						{currentDir}
+					</div>
+				)}
 
 				<div
 					className={cx(
 						"mt-2 flex flex-col divide-y divide-(--omp-border-muted) overflow-y-auto rounded-lg border border-(--omp-border) bg-(--omp-input-bg)",
-						isLocalMode ? "max-h-72" : "max-h-36",
+						isLocalMode ? "max-h-96" : "max-h-48",
 					)}
 				>
 					{entries.length === 0 ? (
-						<div className="p-2.5 text-center text-omp-xs text-(--omp-muted)">{t("bots.noFiles")}</div>
+						<div className="p-3 text-center text-omp-xs text-(--omp-muted)">{t("bots.noFiles")}</div>
 					) : (
 						entries.map(entry => (
 							<button
@@ -857,17 +881,17 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								type="button"
 								onClick={() => void handleOpenEntry(entry)}
 								className={cx(
-									"flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-omp-xs hover:bg-(--omp-selected-bg)",
+									"flex items-center justify-between gap-2 px-2.5 py-2 text-left text-omp-xs hover:bg-(--omp-selected-bg)",
 									selectedFile === entry.path && "bg-(--omp-accent-dim) text-(--omp-accent)",
 								)}
 							>
-								<span className="flex min-w-0 items-center gap-1.5">
+								<span className="flex min-w-0 items-center gap-2">
 									{entry.kind === "dir" ? (
 										<Folder size={13} className="shrink-0 text-(--omp-accent)" />
 									) : (
 										<FileText size={13} className="shrink-0 text-(--omp-muted)" />
 									)}
-									<span className="truncate font-mono">{entry.name}</span>
+									<span className="truncate">{entry.name}</span>
 								</span>
 								{entry.kind !== "dir" && (
 									<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)">
@@ -965,139 +989,161 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				)}
 			</div>
 
-			{/* Collapsible Clipboard (for Docker / Remote) */}
+			{/* Remote-only Advanced Tools (Clipboard & Shell), collapsed by default so everyday chat stays uncluttered */}
 			{!isLocalMode && (
 				<div className="omp-bot-card p-3">
 					<button
 						type="button"
-						aria-expanded={clipboardOpen}
-						onClick={() => setClipboardOpen(prev => !prev)}
-						className="flex w-full items-center justify-between text-omp-xs font-semibold text-(--omp-text)"
+						aria-expanded={remoteAdvancedOpen}
+						onClick={() => setRemoteAdvancedOpen(prev => !prev)}
+						className="flex w-full items-center justify-between text-omp-xs font-medium text-(--omp-muted) hover:text-(--omp-text)"
 					>
 						<span className="inline-flex items-center gap-1.5">
-							<Clipboard size={13} />
-							{t("bots.clipboard")}
+							{remoteAdvancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+							<span>{t("settings.tabs.advanced")}</span>
 						</span>
-						<span className="text-omp-xxs text-(--omp-muted)">{clipboardOpen ? "−" : "+"}</span>
+						<span className="text-omp-xxs">
+							{t("bots.clipboard")} · {t("bots.terminal")}
+						</span>
 					</button>
-					{clipboardOpen && (
-						<div className="mt-2 flex flex-col gap-2">
-							<TextArea
-								aria-label={t("bots.clipboard")}
-								rows={2}
-								value={clipboardText}
-								onChange={event => setClipboardText(event.target.value)}
-							/>
-							<div className="flex justify-end gap-1.5">
-								<Button
-									size="sm"
-									variant="secondary"
-									onClick={() => {
-										setActionError(null);
-										void readClipboard(bot.id)
-											.then(setClipboardText)
-											.catch(err => setActionError(botErrorMessage(err)));
-									}}
+
+					{remoteAdvancedOpen && (
+						<div className="mt-3 flex flex-col gap-3 border-t border-(--omp-border-muted)/60 pt-3">
+							{/* Remote Clipboard */}
+							<div className="flex flex-col gap-2">
+								<button
+									type="button"
+									aria-expanded={clipboardOpen}
+									onClick={() => setClipboardOpen(prev => !prev)}
+									className="flex w-full items-center justify-between text-omp-xs font-medium text-(--omp-text)"
 								>
-									{t("bots.read")}
-								</Button>
-								<Button
-									size="sm"
-									variant="primary"
-									onClick={() => {
-										setActionError(null);
-										void writeClipboard(bot.id, clipboardText)
-											.then(() => {
-												setClipboardSaved(true);
-												if (clipboardSavedTimerRef.current !== null) {
-													window.clearTimeout(clipboardSavedTimerRef.current);
+									<span className="inline-flex items-center gap-1.5">
+										<Clipboard size={12} />
+										{t("bots.clipboard")}
+									</span>
+									<span className="text-omp-xxs text-(--omp-muted)">{clipboardOpen ? "−" : "+"}</span>
+								</button>
+								{clipboardOpen && (
+									<div className="flex flex-col gap-2">
+										<TextArea
+											aria-label={t("bots.clipboard")}
+											rows={2}
+											value={clipboardText}
+											onChange={event => setClipboardText(event.target.value)}
+										/>
+										<div className="flex justify-end gap-1.5">
+											<Button
+												size="sm"
+												variant="secondary"
+												onClick={() => {
+													setActionError(null);
+													void readClipboard(bot.id)
+														.then(setClipboardText)
+														.catch(err => setActionError(botErrorMessage(err)));
+												}}
+											>
+												{t("bots.read")}
+											</Button>
+											<Button
+												size="sm"
+												variant="primary"
+												onClick={() => {
+													setActionError(null);
+													void writeClipboard(bot.id, clipboardText)
+														.then(() => {
+															setClipboardSaved(true);
+															if (clipboardSavedTimerRef.current !== null) {
+																window.clearTimeout(clipboardSavedTimerRef.current);
+															}
+															clipboardSavedTimerRef.current = window.setTimeout(
+																() => setClipboardSaved(false),
+																1500,
+															);
+														})
+														.catch(err => setActionError(botErrorMessage(err)));
+												}}
+											>
+												{clipboardSaved && <Check size={12} className="mr-1" />}
+												{t("bots.write")}
+											</Button>
+										</div>
+									</div>
+								)}
+							</div>
+
+							{/* Remote Shell */}
+							<div className="flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2.5">
+								<div className="flex items-center justify-between gap-2">
+									<span className="inline-flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
+										<Terminal size={12} />
+										{t("bots.terminal")}
+									</span>
+									{terminalOutput && (
+										<button
+											type="button"
+											aria-label={t("bots.clearOutput")}
+											onClick={() => setTerminalOutput("")}
+											className="text-(--omp-muted) hover:text-(--omp-text)"
+										>
+											<Trash2 size={12} />
+										</button>
+									)}
+								</div>
+								<div className="flex items-center gap-1.5">
+									<Input
+										fieldSize="xs"
+										aria-label={t("bots.terminal")}
+										wrapperClassName="min-w-0 flex-1"
+										value={command}
+										placeholder={t("bots.commandPlaceholder")}
+										onChange={event => {
+											setCommand(event.target.value);
+											setHistoryIndex(-1);
+										}}
+										onKeyDown={event => {
+											if (isImeKeyEvent(event.nativeEvent)) return;
+											if (event.key === "Enter") {
+												event.preventDefault();
+												void handleRunCommand();
+											} else if (event.key === "ArrowUp" && history.length > 0) {
+												event.preventDefault();
+												const nextIdx = Math.min(history.length - 1, historyIndex + 1);
+												setHistoryIndex(nextIdx);
+												setCommand(history[nextIdx] ?? "");
+											} else if (event.key === "ArrowDown" && historyIndex >= 0) {
+												event.preventDefault();
+												if (historyIndex === 0) {
+													setHistoryIndex(-1);
+													setCommand("");
+												} else {
+													const nextIdx = historyIndex - 1;
+													setHistoryIndex(nextIdx);
+													setCommand(history[nextIdx] ?? "");
 												}
-												clipboardSavedTimerRef.current = window.setTimeout(
-													() => setClipboardSaved(false),
-													1500,
-												);
-											})
-											.catch(err => setActionError(botErrorMessage(err)));
-									}}
-								>
-									{clipboardSaved && <Check size={12} className="mr-1" />}
-									{t("bots.write")}
-								</Button>
+											}
+										}}
+										className="min-h-7 font-mono"
+									/>
+									<Button
+										size="sm"
+										variant="primary"
+										className="shrink-0"
+										disabled={!command.trim() || runningCmd}
+										onClick={() => void handleRunCommand()}
+									>
+										{t("bots.run")}
+									</Button>
+								</div>
+								{terminalOutput && (
+									<pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border) bg-(--omp-input-bg) p-2 font-mono text-omp-xxs text-(--omp-text)">
+										{terminalOutput}
+									</pre>
+								)}
 							</div>
 						</div>
 					)}
 				</div>
 			)}
-
-			{/* Terminal */}
-			<div className="omp-bot-card p-3">
-				<div className="flex items-center justify-between gap-2">
-					<span className="inline-flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
-						<Terminal size={13} />
-						{t("bots.terminal")}
-					</span>
-					{terminalOutput && (
-						<button
-							type="button"
-							aria-label={t("bots.clearOutput")}
-							onClick={() => setTerminalOutput("")}
-							className="text-(--omp-muted) hover:text-(--omp-text)"
-						>
-							<Trash2 size={12} />
-						</button>
-					)}
-				</div>
-				<div className="mt-2 flex items-center gap-1.5">
-					<Input
-						fieldSize="xs"
-						aria-label={t("bots.terminal")}
-						wrapperClassName="min-w-0 flex-1"
-						value={command}
-						placeholder={isLocalMode ? t("bots.commandPlaceholderLocal") : t("bots.commandPlaceholder")}
-						onChange={event => {
-							setCommand(event.target.value);
-							setHistoryIndex(-1);
-						}}
-						onKeyDown={event => {
-							if (isImeKeyEvent(event.nativeEvent)) return;
-							if (event.key === "Enter") {
-								event.preventDefault();
-								void handleRunCommand();
-							} else if (event.key === "ArrowUp" && history.length > 0) {
-								event.preventDefault();
-								const nextIdx = Math.min(history.length - 1, historyIndex + 1);
-								setHistoryIndex(nextIdx);
-								setCommand(history[nextIdx] ?? "");
-							} else if (event.key === "ArrowDown" && historyIndex >= 0) {
-								event.preventDefault();
-								if (historyIndex === 0) {
-									setHistoryIndex(-1);
-									setCommand("");
-								} else {
-									const nextIdx = historyIndex - 1;
-									setHistoryIndex(nextIdx);
-									setCommand(history[nextIdx] ?? "");
-								}
-							}
-						}}
-						className="min-h-7 font-mono"
-					/>
-					<Button
-						size="sm"
-						variant="primary"
-						className="shrink-0"
-						disabled={!command.trim() || runningCmd}
-						onClick={() => void handleRunCommand()}
-					>
-						{t("bots.run")}
-					</Button>
-				</div>
-				{terminalOutput && (
-					<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border) bg-(--omp-input-bg) p-2 font-mono text-omp-xxs text-(--omp-text)">
-						{terminalOutput}
-					</pre>
-				)}
-			</div>
 
 			<ConfirmDialog
 				open={takeoverConfirmOpen}

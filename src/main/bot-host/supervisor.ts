@@ -6,6 +6,7 @@ import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
+import { extractSafeTarEntries, isAllowedAgentSeedPath, parseSafeTarGz } from "./safe-tar";
 import {
 	type ExecInitMessage,
 	isBotContainerName,
@@ -1242,6 +1243,81 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 							return Response.json({ ok: true });
 						}
+					}
+					if (action === "extract-workspace" && request.method === "POST") {
+						const container = containerName(id);
+						const rejection = await validateExecContainer(container, dependencies);
+						if (rejection) return rejection;
+						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
+						if (body.byteLength === 0) return Response.json({ ok: true });
+						const entries = await parseSafeTarGz(body, { maxCompressedBytes: MAX_FILE_BODY_BYTES });
+						const fileEntries = entries.filter(e => e.kind === "file");
+						// Reject if any pre-existing symlink inside /data/workspace could be traversed.
+						const symlinkProbe = await docker(
+							[
+								"exec",
+								container,
+								"sh",
+								"-c",
+								"mkdir -p /data/workspace && find /data/workspace -type l -print -quit",
+							],
+							undefined,
+							15_000,
+						);
+						if (symlinkProbe.exitCode === 0 && symlinkProbe.stdout.trim()) {
+							return Response.json(
+								{ error: "Refusing to extract workspace archive while symlinks exist in /data/workspace." },
+								{ status: 400 },
+							);
+						}
+						if (fileEntries.length > 0) {
+							const extractResult = await dockerBytes(
+								[
+									"exec",
+									"-i",
+									container,
+									"sh",
+									"-c",
+									"mkdir -p /data/workspace && tar -xzf - --no-same-owner --no-same-permissions -C /data/workspace",
+								],
+								body,
+								60_000,
+							);
+							if (extractResult.exitCode !== 0) {
+								return Response.json(
+									{ error: extractResult.stderr.trim() || "Workspace extraction failed." },
+									{ status: 400 },
+								);
+							}
+						}
+						return Response.json({ ok: true, extracted: fileEntries.length });
+					}
+					if (action === "apply-seed" && request.method === "POST") {
+						const container = containerName(id);
+						const rejection = await validateExecContainer(container, dependencies);
+						if (rejection) return rejection;
+						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
+						if (body.byteLength === 0) return Response.json({ ok: true });
+						const entries = await parseSafeTarGz(body, {
+							maxCompressedBytes: MAX_FILE_BODY_BYTES,
+							allowPath: isAllowedAgentSeedPath,
+						});
+						const tmpDir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "omp-seed-"));
+						try {
+							await fs.chmod(tmpDir, 0o700);
+							await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+							const useAuthGateway = Boolean(
+								process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() &&
+									process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim(),
+							);
+							await seedContainerAgentFilesFromSupervisor(container, tmpDir, {
+								overwritePortable: true,
+								skipAuth: useAuthGateway,
+							});
+						} finally {
+							await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+						}
+						return Response.json({ ok: true });
 					}
 					if (action === "command" && request.method === "POST") {
 						const container = containerName(id);

@@ -9,6 +9,7 @@ import { BotConnectorCard, parseConnectorItems } from "./BotConnectorCard";
 export interface BotViewCardRendererProps {
 	card: BotViewCard;
 	botId?: string;
+	hideConnectorOAuthBar?: boolean;
 	onAction?: (value: string, options?: { dismissed?: boolean }) => void | Promise<void>;
 }
 
@@ -81,6 +82,7 @@ const EMPTY_RECORD: Record<string, unknown> = {};
 export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	card,
 	botId,
+	hideConnectorOAuthBar = false,
 	onAction,
 }: BotViewCardRendererProps) {
 	const t = useT();
@@ -121,6 +123,7 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 				botId={botId}
 				items={connectorItems ?? []}
 				unavailableReason={unavailableReason}
+				hideOAuthBar={hideConnectorOAuthBar}
 			/>
 		);
 	}

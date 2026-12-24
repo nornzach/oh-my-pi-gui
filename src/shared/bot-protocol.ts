@@ -76,6 +76,16 @@ export interface BotConnectorItem {
 	authState?: "none" | "authorized" | "expired" | "required";
 	/** For MCP connectors: last reported connection or auth error message. */
 	lastError?: string;
+	/** For MCP connectors: true when skipped because a built-in OMP capability covers it (e.g. Exa, browser). */
+	builtinSkipped?: boolean;
+	/** For MCP connectors: human-readable reason when skipped by a built-in capability. */
+	builtinReason?: string;
+	/** For MCP connectors: true when skipped because its `platforms` list omits the host OS. */
+	platformSkipped?: boolean;
+	/** For MCP connectors: human-readable reason when skipped by platform filter. */
+	platformReason?: string;
+	/** For MCP connectors: unset `${VAR}` environment variables referenced by the server config. */
+	missingEnvVars?: string[];
 	transport?: "stdio" | "http" | "sse";
 	/** Command or URL target for MCP connectors. */
 	target?: string;
@@ -720,12 +730,22 @@ export interface BotBootstrapSnapshot {
 	pairingCode?: string;
 	latestSeq?: number;
 	hostVersion?: string;
+	/** Execution backend of the Bot Host: "native" (runs directly on host OS) or "docker" (container sandbox). */
+	hostBackend?: RemoteHostBackend;
+	/** Host OS platform reported by the Bot Host (e.g. "darwin", "linux"). */
+	hostPlatform?: string;
 	capabilities?: string[];
 	dailyRoutineRunsByBot?: Record<string, number>;
 	dailyCostByBot?: Record<string, number>;
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";
+
+/** Remote Bot Host execution backend: direct native OS process or Docker container sandbox. */
+export type RemoteHostBackend = "native" | "docker";
+
+/** Backend choice when deploying to a new remote machine ("auto" picks native on macOS/desktop, docker on headless Linux). */
+export type RemoteDeployBackendChoice = "auto" | RemoteHostBackend;
 
 export type RemoteDeployPhase =
 	| "connecting"
@@ -742,6 +762,7 @@ export interface RemoteDeployRequest {
 	port?: number;
 	username: string;
 	identityFile?: string;
+	backend?: RemoteDeployBackendChoice;
 	exposureMode?: RemoteExposureMode;
 	tunnelToken?: string;
 	publicUrl?: string;
@@ -760,10 +781,164 @@ export interface SavedRemoteHost {
 	sshHost?: string | null;
 	sshPort?: number | null;
 	sshUser?: string | null;
+	sshIdentityFile?: string | null;
+	hostPort?: number | null;
+	remoteDir?: string | null;
+	publicUrl?: string | null;
+	backend?: RemoteHostBackend | null;
+	hostVersion?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	lastConnectedAt: number;
 	/** True when stored credentials were encrypted by an older/unavailable backend and must be re-paired once. */
 	needsRepair?: boolean;
+}
+
+export interface UpdateSavedRemoteHostPatch {
+	name?: string;
+	sshHost?: string | null;
+	sshPort?: number | null;
+	sshUser?: string | null;
+	sshIdentityFile?: string | null;
+	hostPort?: number | null;
+	remoteDir?: string | null;
+	publicUrl?: string | null;
+	backend?: RemoteHostBackend | null;
+	hostVersion?: string | null;
+	exposureMode?: RemoteExposureMode | null;
+}
+
+export interface RemoteHostInfo {
+	hostVersion: string;
+	bootId?: string;
+	hostBackend: RemoteHostBackend;
+	hostPlatform: string;
+	arch?: string;
+	uptimeSec?: number;
+	capabilities: string[];
+	canSelfUpgrade: boolean;
+	upgradeHint?: string;
+}
+
+export interface RemoteHostUpgradeResult {
+	ok: boolean;
+	status: "restarting" | "up-to-date" | "unsupported" | "failed";
+	message: string;
+	error?: string;
+}
+
+export interface BotMigrationBotRecord {
+	sourceBotId: string;
+	name: string;
+	isMain?: boolean;
+	role?: string;
+	avatar: string;
+	avatarShape?: string;
+	avatarColor?: string;
+	instructions: string;
+	model: string;
+	section?: string | null;
+	pinned?: boolean;
+	approvalMode: BotApprovalMode;
+	actMode?: BotActMode;
+	computerEnabled?: boolean;
+	computerTakeover?: BotComputerTakeover;
+	crossInstance?: boolean;
+	approvalTimeoutSec?: number;
+	dailyBudgetUsd?: number | null;
+	maxRunCostUsd?: number | null;
+}
+
+export interface BotMigrationGroupRecord {
+	sourceGroupId: string;
+	name: string;
+	notice?: string;
+	memberSourceBotIds: string[];
+	adminSourceBotId?: string | null;
+	mode: "admin" | "everyone";
+	section?: string | null;
+	pinned?: boolean;
+}
+
+export interface BotMigrationRoutineRecord {
+	sourceBotId: string;
+	name: string;
+	prompt: string;
+	schedule: TaskSchedule;
+	enabled: boolean;
+	mode?: BotRoutineMode;
+	model?: string | null;
+	precheckCommand?: string | null;
+	gateModel?: string | null;
+	suppressNoop?: boolean;
+	misfirePolicy?: BotRoutineMisfirePolicy;
+}
+
+export interface BotMigrationMemoryRecord {
+	scope: BotMemoryScope;
+	scopeId: string;
+	kind: BotMemoryKind;
+	content: string;
+	pinned?: boolean;
+	author?: string;
+}
+
+export interface BotMigrationMessageRecord {
+	sourceBotId: string;
+	role: "user" | "assistant" | "system";
+	content: string;
+	createdAt: number;
+}
+
+export interface BotMigrationExportOptions {
+	/** Optional subset of local bot ids to export (omit to export all local bots). */
+	botIds?: string[];
+	/** Include per-bot workspace files & scripts (default true). */
+	includeWorkspaces?: boolean;
+	/** Include sanitized ~/.omp/agent auth/skills/MCP seed (default true). */
+	includeAgentSeed?: boolean;
+	/** Include recent chat history per bot (default false). */
+	includeMessages?: boolean;
+	/** Maximum recent messages per bot when includeMessages is true. */
+	maxMessagesPerBot?: number;
+}
+
+export interface BotMigrationBundle {
+	version: 1;
+	exportedAt: number;
+	workspaceSettings?: BotWorkspaceSettings;
+	bots: BotMigrationBotRecord[];
+	groups: BotMigrationGroupRecord[];
+	routines: BotMigrationRoutineRecord[];
+	memories: BotMigrationMemoryRecord[];
+	messages?: BotMigrationMessageRecord[];
+	/** Base64-encoded tar.gz workspace archive keyed by `sourceBotId`. */
+	workspaceArchives?: Record<string, string>;
+	/** Optional sanitized ~/.omp/agent tar.gz archive (base64). */
+	agentSeedTarGzBase64?: string;
+	/** Non-fatal warnings recorded during local export (e.g. skipped external workDirs or size caps). */
+	warnings?: string[];
+}
+
+export interface BotMigrationImportOptions {
+	conflictStrategy?: "merge" | "skip";
+	includeWorkspaces?: boolean;
+	includeAgentSeed?: boolean;
+	includeMessages?: boolean;
+}
+
+export interface BotMigrationResult {
+	ok: boolean;
+	botsCreated: number;
+	botsUpdated: number;
+	botsSkipped: number;
+	groupsSynced: number;
+	routinesSynced: number;
+	memoriesSynced: number;
+	messagesImported: number;
+	workspacesSynced: number;
+	agentSeedApplied: boolean;
+	warnings: string[];
+	botIdMap: Record<string, string>;
 }
 
 export type RemotePreflightStatus = "pass" | "warn" | "fail";
@@ -782,6 +957,7 @@ export interface RemotePreflightSummary {
 	os?: string;
 	arch?: string;
 	username?: string;
+	backend?: RemoteHostBackend;
 	dockerVersion?: string;
 	composeVersion?: string;
 	diskFreeGb?: number;
@@ -812,4 +988,5 @@ export interface RemoteDeployResult {
 	hostUrl: string;
 	pairingCode: string;
 	exposureMode: RemoteExposureMode;
+	backend?: RemoteHostBackend;
 }

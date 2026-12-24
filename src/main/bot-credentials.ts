@@ -1,7 +1,12 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { RemoteExposureMode, SavedRemoteHost } from "../shared/bot-protocol";
+import type {
+	RemoteExposureMode,
+	RemoteHostBackend,
+	SavedRemoteHost,
+	UpdateSavedRemoteHostPatch,
+} from "../shared/bot-protocol";
 
 export interface BotHostCredential {
 	baseUrl: string;
@@ -11,7 +16,54 @@ export interface BotHostCredential {
 	sshHost?: string | null;
 	sshPort?: number | null;
 	sshUser?: string | null;
+	sshIdentityFile?: string | null;
+	hostPort?: number | null;
+	remoteDir?: string | null;
+	publicUrl?: string | null;
+	backend?: RemoteHostBackend | null;
+	hostVersion?: string | null;
 	exposureMode?: RemoteExposureMode | null;
+	saveToSavedHosts?: boolean;
+	replaceSavedHostId?: string;
+}
+
+function canonicalizeHostUrl(raw: string): string {
+	const trimmed = raw.trim().replace(/\/+$/, "");
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return trimmed;
+		const defaultPort = parsed.protocol === "https:" ? "443" : "80";
+		const port = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : "";
+		const cleanPath = parsed.pathname.replace(/\/+$/, "");
+		return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${cleanPath}`;
+	} catch {
+		return trimmed;
+	}
+}
+
+function sanitizeOptionalPort(value: number | null | undefined): number | null | undefined {
+	if (value === undefined || value === null) return value;
+	if (!Number.isInteger(value) || value < 1 || value > 65535) return undefined;
+	return value;
+}
+
+function sanitizeOptionalShortText(value: string | null | undefined, maxLen = 512): string | null | undefined {
+	if (value === undefined || value === null) return value;
+	const clean = value.replace(/[\r\n\0]/g, "").trim();
+	return clean ? clean.slice(0, maxLen) : null;
+}
+
+function sanitizeOptionalHttpUrl(value: string | null | undefined): string | null | undefined {
+	if (value === undefined || value === null) return value;
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		return canonicalizeHostUrl(parsed.toString());
+	} catch {
+		return undefined;
+	}
 }
 
 export interface StoredBotHostCredential {
@@ -28,6 +80,12 @@ export interface StoredSavedRemoteHost {
 	sshHost?: string | null;
 	sshPort?: number | null;
 	sshUser?: string | null;
+	sshIdentityFile?: string | null;
+	hostPort?: number | null;
+	remoteDir?: string | null;
+	publicUrl?: string | null;
+	backend?: RemoteHostBackend | null;
+	hostVersion?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	lastConnectedAt: number;
 }
@@ -64,6 +122,12 @@ function toPublicSavedHost(entry: StoredSavedRemoteHost, needsRepair = false): S
 		sshHost: entry.sshHost ?? null,
 		sshPort: entry.sshPort ?? null,
 		sshUser: entry.sshUser ?? null,
+		sshIdentityFile: entry.sshIdentityFile ?? null,
+		hostPort: entry.hostPort ?? null,
+		remoteDir: entry.remoteDir ?? null,
+		publicUrl: entry.publicUrl ?? null,
+		backend: entry.backend ?? null,
+		hostVersion: entry.hostVersion ?? null,
 		exposureMode: entry.exposureMode ?? null,
 		lastConnectedAt: entry.lastConnectedAt,
 		...(needsRepair ? { needsRepair: true } : {}),
@@ -137,28 +201,53 @@ export class BotHostCredentialStore {
 
 	write(credential: BotHostCredential): void {
 		if (!this.#canEncrypt()) throw new Error("Secure credential storage is unavailable.");
-		const normalizedUrl = credential.baseUrl.replace(/\/+$/, "");
+		const normalizedUrl = canonicalizeHostUrl(credential.baseUrl);
 		const encryptedToken = this.#encryption.encryptString(credential.token).toString("base64");
 		this.#store.set("botHost", { baseUrl: normalizedUrl, encryptedToken });
 
+		if (credential.saveToSavedHosts === false) return;
+
 		const now = Date.now();
 		const existing = this.#readSavedRaw();
-		const index = existing.findIndex(item => item.baseUrl.replace(/\/+$/, "") === normalizedUrl);
-		const prev = index >= 0 ? existing[index] : undefined;
+		const replaceIdx = credential.replaceSavedHostId
+			? existing.findIndex(item => item.id === credential.replaceSavedHostId)
+			: -1;
+		const urlIdx = existing.findIndex(item => canonicalizeHostUrl(item.baseUrl) === normalizedUrl);
+		const prev = replaceIdx >= 0 ? existing[replaceIdx] : urlIdx >= 0 ? existing[urlIdx] : undefined;
+		const safeSshHost = sanitizeOptionalShortText(credential.sshHost, 256);
+		const safeSshPort = sanitizeOptionalPort(credential.sshPort);
+		const safeSshUser = sanitizeOptionalShortText(credential.sshUser, 128);
+		const safeIdentity = sanitizeOptionalShortText(credential.sshIdentityFile, 512);
+		const safeHostPort = sanitizeOptionalPort(credential.hostPort);
+		const safeRemoteDir = sanitizeOptionalShortText(credential.remoteDir, 256);
+		const safePublicUrl = sanitizeOptionalHttpUrl(credential.publicUrl);
+		const safeHostVersion = sanitizeOptionalShortText(credential.hostVersion, 64);
+
 		const nextEntry: StoredSavedRemoteHost = {
 			id: prev?.id ?? randomUUID(),
-			name: credential.name?.trim() || prev?.name || defaultHostName(normalizedUrl, credential.sshHost),
+			name:
+				sanitizeOptionalShortText(credential.name, 120) ||
+				prev?.name ||
+				defaultHostName(normalizedUrl, safeSshHost),
 			baseUrl: normalizedUrl,
 			encryptedToken,
 			// Pairing codes are short-lived one-time secrets and must never be persisted in plaintext.
 			lastPairingCode: null,
-			sshHost: credential.sshHost !== undefined ? credential.sshHost : (prev?.sshHost ?? null),
-			sshPort: credential.sshPort !== undefined ? credential.sshPort : (prev?.sshPort ?? null),
-			sshUser: credential.sshUser !== undefined ? credential.sshUser : (prev?.sshUser ?? null),
+			sshHost: safeSshHost !== undefined ? safeSshHost : (prev?.sshHost ?? null),
+			sshPort: safeSshPort !== undefined ? safeSshPort : (prev?.sshPort ?? null),
+			sshUser: safeSshUser !== undefined ? safeSshUser : (prev?.sshUser ?? null),
+			sshIdentityFile: safeIdentity !== undefined ? safeIdentity : (prev?.sshIdentityFile ?? null),
+			hostPort: safeHostPort !== undefined ? safeHostPort : (prev?.hostPort ?? null),
+			remoteDir: safeRemoteDir !== undefined ? safeRemoteDir : (prev?.remoteDir ?? null),
+			publicUrl: safePublicUrl !== undefined ? safePublicUrl : (prev?.publicUrl ?? null),
+			backend: credential.backend !== undefined ? credential.backend : (prev?.backend ?? null),
+			hostVersion: safeHostVersion !== undefined ? safeHostVersion : (prev?.hostVersion ?? null),
 			exposureMode: credential.exposureMode !== undefined ? credential.exposureMode : (prev?.exposureMode ?? null),
 			lastConnectedAt: now,
 		};
-		const nextList = existing.filter((_, idx) => idx !== index);
+		const nextList = existing.filter(
+			item => item.id !== prev?.id && canonicalizeHostUrl(item.baseUrl) !== normalizedUrl,
+		);
 		nextList.unshift(nextEntry);
 		this.#store.set("savedHosts", nextList.slice(0, 30));
 	}
@@ -185,7 +274,7 @@ export class BotHostCredentialStore {
 			.map(entry => toPublicSavedHost(entry, !this.#canDecryptToken(entry.encryptedToken)));
 	}
 
-	selectSavedHost(id: string): (BotHostCredential & { host: SavedRemoteHost }) | null {
+	selectSavedHost(id: string, options?: { commit?: boolean }): (BotHostCredential & { host: SavedRemoteHost }) | null {
 		if (!this.#canEncrypt()) return null;
 		const saved = this.#readSavedRaw();
 		const target = saved.find(item => item.id === id);
@@ -193,6 +282,15 @@ export class BotHostCredentialStore {
 		try {
 			const token = this.#encryption.decryptString(Buffer.from(target.encryptedToken, "base64"));
 			if (!token) return null;
+			const shouldCommit = options?.commit !== false;
+			if (!shouldCommit) {
+				return {
+					baseUrl: target.baseUrl,
+					token,
+					lastPairingCode: null,
+					host: toPublicSavedHost(target),
+				};
+			}
 			const now = Date.now();
 			const updatedTarget: StoredSavedRemoteHost = { ...target, lastPairingCode: null, lastConnectedAt: now };
 			const nextList = [updatedTarget, ...saved.filter(item => item.id !== id)];
@@ -209,13 +307,48 @@ export class BotHostCredentialStore {
 		}
 	}
 
+	updateSavedHost(id: string, patch: UpdateSavedRemoteHostPatch): SavedRemoteHost[] {
+		const saved = this.#readSavedRaw();
+		const safeName = sanitizeOptionalShortText(patch.name, 120);
+		const safeSshHost = sanitizeOptionalShortText(patch.sshHost, 256);
+		const safeSshPort = sanitizeOptionalPort(patch.sshPort);
+		const safeSshUser = sanitizeOptionalShortText(patch.sshUser, 128);
+		const safeIdentity = sanitizeOptionalShortText(patch.sshIdentityFile, 512);
+		const safeHostPort = sanitizeOptionalPort(patch.hostPort);
+		const safeRemoteDir = sanitizeOptionalShortText(patch.remoteDir, 256);
+		const safePublicUrl = sanitizeOptionalHttpUrl(patch.publicUrl);
+		const safeHostVersion = sanitizeOptionalShortText(patch.hostVersion, 64);
+
+		const next = saved.map(entry => {
+			if (entry.id !== id) return entry;
+			return {
+				...entry,
+				...(safeName ? { name: safeName } : {}),
+				...(safeSshHost !== undefined ? { sshHost: safeSshHost } : {}),
+				...(safeSshPort !== undefined ? { sshPort: safeSshPort } : {}),
+				...(safeSshUser !== undefined ? { sshUser: safeSshUser } : {}),
+				...(safeIdentity !== undefined ? { sshIdentityFile: safeIdentity } : {}),
+				...(safeHostPort !== undefined ? { hostPort: safeHostPort } : {}),
+				...(safeRemoteDir !== undefined ? { remoteDir: safeRemoteDir } : {}),
+				...(safePublicUrl !== undefined ? { publicUrl: safePublicUrl } : {}),
+				...(patch.backend !== undefined ? { backend: patch.backend } : {}),
+				...(safeHostVersion !== undefined ? { hostVersion: safeHostVersion } : {}),
+				...(patch.exposureMode !== undefined ? { exposureMode: patch.exposureMode } : {}),
+			};
+		});
+		this.#store.set("savedHosts", next);
+		return [...next]
+			.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
+			.map(entry => toPublicSavedHost(entry, !this.#canDecryptToken(entry.encryptedToken)));
+	}
+
 	removeSavedHost(id: string): SavedRemoteHost[] {
 		const saved = this.#readSavedRaw();
 		const target = saved.find(item => item.id === id);
 		const next = saved.filter(item => item.id !== id);
 		this.#store.set("savedHosts", next);
 		const active = this.#store.get("botHost");
-		if (target && active && active.baseUrl.replace(/\/+$/, "") === target.baseUrl.replace(/\/+$/, "")) {
+		if (target && active && canonicalizeHostUrl(active.baseUrl) === canonicalizeHostUrl(target.baseUrl)) {
 			this.#store.delete("botHost");
 		}
 		return [...next]
@@ -249,6 +382,8 @@ export function createFileBackedEncryption(keyFilePath: string): BotHostEncrypti
 				cachedKey = raw;
 				return raw;
 			}
+			// Fail closed instead of silently overwriting a corrupt key file.
+			throw new Error(`Corrupt bot host encryption key file (${raw.length} bytes).`);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}

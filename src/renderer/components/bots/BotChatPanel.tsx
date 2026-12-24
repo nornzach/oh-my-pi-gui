@@ -63,6 +63,7 @@ import { Glide } from "../common/Glide";
 import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, inferBotAvatarState } from "./avatar/BotAvatar";
 import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
+import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
@@ -417,6 +418,7 @@ const BotMessageRow = memo(function BotMessageRow({
 						key={msg.viewCard.id}
 						card={msg.viewCard}
 						botId={bot.id}
+						hideConnectorOAuthBar
 						onAction={handleCardAction}
 					/>
 				)}
@@ -492,6 +494,7 @@ const BotMessageRow = memo(function BotMessageRow({
 						key={msg.viewCard.id}
 						card={msg.viewCard}
 						botId={bot.id}
+						hideConnectorOAuthBar
 						onAction={handleCardAction}
 					/>
 				)}
@@ -616,6 +619,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
 	const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, boolean>>({});
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
+	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+	const matchingPendingOAuth =
+		pendingOAuth && (!pendingOAuth.botId || pendingOAuth.botId === bot.id) ? pendingOAuth : null;
 	const activeConnectorCount = useBotHostStore(s =>
 		s.connectorSnapshot && s.connectorSnapshotBotId === bot.id
 			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
@@ -2196,6 +2202,12 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							</div>
 						);
 					})}
+
+					{matchingPendingOAuth && !connectorsOpen && (
+						<div className="mb-2">
+							<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
+						</div>
+					)}
 
 					<div className="relative">
 						<BotSlashPopover

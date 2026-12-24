@@ -1,8 +1,14 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
 import { startOfTodayMs } from "../../shared/bot-core/message-utils";
 import { RfbReadOnlyFilter } from "../../shared/bot-core/rfb-filter";
-import type { BotConnectorActionInput, BotMemoryKind, BotMemoryScope } from "../../shared/bot-protocol";
+import type {
+	BotConnectorActionInput,
+	BotMemoryKind,
+	BotMemoryScope,
+	BotMigrationBundle,
+	BotMigrationImportOptions,
+} from "../../shared/bot-protocol";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type {
 	BotActMode,
@@ -36,6 +42,7 @@ interface EventSocket {
 const WS_BACKPRESSURE_DROP_DELTA_BYTES = 1024 * 1024;
 const WS_BACKPRESSURE_CLOSE_BYTES = 4 * 1024 * 1024;
 const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+const MAX_MIGRATION_BODY_BYTES = 50 * 1024 * 1024;
 
 function verifyWebhookHmac(
 	secret: string,
@@ -91,6 +98,7 @@ export const HOST_CAPABILITIES = [
 	"self-config",
 	"ask-back-answer",
 	"message-search",
+	"migration-import",
 ] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -427,6 +435,7 @@ const VNC_STATIC_SESSION_TTL_MS = 15 * 60_000;
 export class BotHostServer {
 	readonly #store: BotStore;
 	readonly #runtime: BotRuntime;
+	readonly #bootId = randomUUID();
 	#code: string;
 	#codeExpiresAt: number;
 	readonly #bootstrapToken: string;
@@ -565,11 +574,26 @@ export class BotHostServer {
 		return null;
 	}
 
-	start(port: number): Server<EventSocket> {
+	get bootId(): string {
+		return this.#bootId;
+	}
+
+	#runtimeCapabilities(): string[] {
+		const hostBackend = this.#runtime.hostBackend ?? "docker";
+		const canSelfUpgrade =
+			typeof this.#runtime.getHostInfo === "function" ? this.#runtime.getHostInfo().canSelfUpgrade : false;
+		return [
+			...HOST_CAPABILITIES,
+			...(canSelfUpgrade ? ["host-upgrade"] : []),
+			...(hostBackend === "native" ? ["native-host"] : []),
+		];
+	}
+
+	start(port: number, hostname = "0.0.0.0"): Server<EventSocket> {
 		const trustProxy = process.env.OMP_BOT_TRUST_PROXY === "1";
 		const server = Bun.serve<EventSocket>({
 			port,
-			hostname: "0.0.0.0",
+			hostname,
 			fetch: async (request, server) => {
 				const url = new URL(request.url);
 				const requestHost = trustProxy
@@ -590,11 +614,16 @@ export class BotHostServer {
 					);
 				}
 				if (url.pathname === "/health") {
+					const hostBackend = this.#runtime.hostBackend ?? "docker";
+					const hostPlatform = this.#runtime.hostPlatform ?? process.platform;
 					return respond(
 						json({
 							ok: true,
+							bootId: this.#bootId,
 							hostVersion: HOST_PROTOCOL_VERSION,
-							capabilities: [...HOST_CAPABILITIES],
+							hostBackend,
+							hostPlatform,
+							capabilities: this.#runtimeCapabilities(),
 						}),
 					);
 				}
@@ -765,6 +794,9 @@ export class BotHostServer {
 				}
 				const vncSocket = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/websockify$/.exec(url.pathname);
 				if (vncSocket) {
+					if (this.#runtime.hostBackend === "native") {
+						return respond(error("Container VNC is unavailable in native host mode.", 409));
+					}
 					const ticket = url.searchParams.get("ticket") ?? "";
 					const botId = vncSocket[1]!;
 					const ticketMode = this.#resolveVncTicket(ticket, botId, true);
@@ -791,6 +823,9 @@ export class BotHostServer {
 				if (vncTicket && request.method === "POST") {
 					const auth = this.#authenticate(request);
 					if (!auth) return respond(error("Unauthorized.", 401));
+					if (this.#runtime.hostBackend === "native") {
+						return respond(error("Container VNC is unavailable in native host mode.", 409));
+					}
 					const botId = vncTicket[1]!;
 					const computer = await this.#runtime.getComputer(botId);
 					if (computer.profile === "headless") {
@@ -812,6 +847,9 @@ export class BotHostServer {
 				}
 				const vncPage = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/(.*)$/.exec(url.pathname);
 				if (vncPage) {
+					if (this.#runtime.hostBackend === "native") {
+						return respond(error("Container VNC is unavailable in native host mode.", 409));
+					}
 					const botId = vncPage[1]!;
 					const path = vncPage[2] ?? "";
 					if (path.includes("..") || path.includes("\\")) return respond(error("Invalid VNC path.", 400));
@@ -1085,8 +1123,38 @@ export class BotHostServer {
 					dailyRoutineRunsByBot: this.#store.getDailyRoutineCountsByBot(Date.now() - 24 * 60 * 60_000),
 					dailyCostByBot: this.#store.getDailyCostByBot(startOfTodayMs()),
 					hostVersion: HOST_PROTOCOL_VERSION,
-					capabilities: [...HOST_CAPABILITIES],
+					hostBackend: this.#runtime.hostBackend ?? "docker",
+					hostPlatform: this.#runtime.hostPlatform ?? process.platform,
+					capabilities: this.#runtimeCapabilities(),
 				});
+			}
+			if (route[0] === "host" && route.length === 2) {
+				if (route[1] === "info" && request.method === "GET") {
+					return json({ ...this.#runtime.getHostInfo(), bootId: this.#bootId });
+				}
+				if (route[1] === "upgrade" && request.method === "POST") {
+					const res = await this.#runtime.triggerHostUpgrade(currentTokenId);
+					return json(res, res.status === "unsupported" ? 501 : 200);
+				}
+			}
+			if (route[0] === "migration" && route[1] === "import" && route.length === 2 && request.method === "POST") {
+				const rawBytes = await readLimitedBody(request, MAX_MIGRATION_BODY_BYTES);
+				let payload: unknown;
+				try {
+					payload = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
+				} catch {
+					return error("Invalid migration JSON payload.", 400);
+				}
+				if (!isPlainRecord(payload) || !isPlainRecord(payload.bundle)) {
+					return error("Migration payload must include a bundle object.", 400);
+				}
+				const options = isPlainRecord(payload.options) ? (payload.options as BotMigrationImportOptions) : undefined;
+				const result = await this.#runtime.importMigrationBundle(
+					payload.bundle as unknown as BotMigrationBundle,
+					options,
+					currentTokenId,
+				);
+				return json(result, 200);
 			}
 			if (route.length === 1 && route[0] === "read" && request.method === "POST") {
 				const body = await readLimitedJson<Record<string, unknown>>(request);

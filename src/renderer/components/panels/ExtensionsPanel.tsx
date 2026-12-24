@@ -25,6 +25,7 @@ import { type TabRpc as SessionRpc, useTabRpc as useSessionRpc } from "../../lib
 
 import { Plus, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isMcpNoOAuthError } from "../../../shared/connector-utils";
 import type {
 	AvailableCommand,
 	RpcHookInfo,
@@ -677,7 +678,11 @@ function McpTab({
 			if (data?.ok === false) {
 				// "cancelled" is the user dismissing the browser dialog: no error to report.
 				if (!cancelling && data.error !== "cancelled") {
-					toast({ variant: "error", title: t("mcp.reauth.failed"), message: data.error ?? "" });
+					if (isMcpNoOAuthError(data.error)) {
+						toast({ variant: "info", message: t("mcp.reauth.notRequired") });
+					} else {
+						toast({ variant: "error", title: t("mcp.reauth.failed"), message: data.error ?? "" });
+					}
 				}
 				return;
 			}

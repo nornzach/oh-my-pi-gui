@@ -22,6 +22,8 @@ import type {
 	BotMemoryScope,
 	BotMessage,
 	BotMessageSearchHit,
+	BotMigrationBundle,
+	BotMigrationExportOptions,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
@@ -38,12 +40,14 @@ import type {
 	RemoteDeployRequest,
 	RemoteDeployResult,
 	RemoteExposureMode,
+	RemoteHostBackend,
 	RemotePreflightReport,
 	SavedRemoteHost,
 	UpdateBotFileWatchInput,
 	UpdateBotInput,
 	UpdateBotMemoryInput,
 	UpdateGroupInput,
+	UpdateSavedRemoteHostPatch,
 } from "./bot-protocol";
 import type { KeyEventLike } from "./chord";
 import type { DocumentPreviewResult } from "./document-preview";
@@ -440,6 +444,8 @@ export const IPC_COMMANDS = {
 	BOT_HOST_SAVED_LIST: "bot-host:saved-list",
 	/** Activate and retrieve credentials for a saved remote Bot Host server. */
 	BOT_HOST_SAVED_SELECT: "bot-host:saved-select",
+	/** Update metadata (name, SSH profile, backend, version) on a saved remote Bot Host server. */
+	BOT_HOST_SAVED_UPDATE: "bot-host:saved-update",
 	/** Remove a saved remote Bot Host server from encrypted storage. */
 	BOT_HOST_SAVED_REMOVE: "bot-host:saved-remove",
 	/** Local bot runtime IPC endpoints. */
@@ -492,6 +498,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
+	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
@@ -1568,7 +1575,17 @@ export interface BotHostCredential {
 	sshHost?: string | null;
 	sshPort?: number | null;
 	sshUser?: string | null;
+	sshIdentityFile?: string | null;
+	hostPort?: number | null;
+	remoteDir?: string | null;
+	publicUrl?: string | null;
+	backend?: RemoteHostBackend | null;
+	hostVersion?: string | null;
 	exposureMode?: RemoteExposureMode | null;
+	/** Set to false for loopback local-docker credentials so they never pollute Saved Remote Hosts. */
+	saveToSavedHosts?: boolean;
+	/** Optional existing saved host id to update in place (e.g. when a Quick Tunnel URL rotates on redeploy). */
+	replaceSavedHostId?: string;
 }
 
 export interface IpcFsCrudResult {
@@ -1675,7 +1692,11 @@ export interface OmpApi {
 		setCredential(credential: BotHostCredential): Promise<void>;
 		clearCredential(): Promise<void>;
 		listSavedHosts(): Promise<SavedRemoteHost[]>;
-		selectSavedHost(id: string): Promise<(BotHostCredential & { host: SavedRemoteHost }) | null>;
+		selectSavedHost(
+			id: string,
+			options?: { commit?: boolean },
+		): Promise<(BotHostCredential & { host: SavedRemoteHost }) | null>;
+		updateSavedHost?(id: string, patch: UpdateSavedRemoteHostPatch): Promise<SavedRemoteHost[]>;
 		removeSavedHost(id: string): Promise<SavedRemoteHost[]>;
 	};
 	bots?: {
@@ -1762,6 +1783,7 @@ export interface OmpApi {
 		): Promise<{ ok: boolean }>;
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
+		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
 		dockerStatus(): Promise<LocalDockerStatus>;
 		dockerStart(): Promise<LocalDockerStatus>;
 		dockerStop(): Promise<LocalDockerStatus>;
@@ -1855,6 +1877,11 @@ export interface OmpApi {
 		resumeAfterAskReanswer(): Promise<RpcResponse>;
 		getCommandArgCompletions(command: string, prefix: string): Promise<RpcResponse>;
 		mcpAdd(name: string, config: RpcMcpServerInput, scope?: "user" | "project"): Promise<RpcResponse>;
+		mcpUpdate(
+			name: string,
+			config: RpcMcpServerInput,
+			options?: { scope?: "user" | "project"; targetName?: string },
+		): Promise<RpcResponse>;
 		mcpTest(probe: { name?: string; config?: RpcMcpServerInput }): Promise<RpcResponse>;
 		mcpReauth(name: string): Promise<RpcResponse>;
 		mcpReauthCancel(name: string): Promise<RpcResponse>;
@@ -1863,6 +1890,7 @@ export interface OmpApi {
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
+			scope?: "user" | "project";
 		}): Promise<RpcResponse>;
 		getPluginDetail(pluginId: string): Promise<RpcResponse>;
 		setPluginFeatures(pluginId: string, features: string[]): Promise<RpcResponse>;

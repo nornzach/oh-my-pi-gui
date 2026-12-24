@@ -2,7 +2,12 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotConnectorActionInput, BotConnectorActionResult, BotViewCard } from "../../../shared/bot-protocol";
+import type {
+	BotConnectorActionInput,
+	BotConnectorActionResult,
+	BotConnectorItem,
+	BotViewCard,
+} from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { applyConnectorMutationToState, connectorItemKey, useBotHostStore } from "../../stores/bot-host";
 import { BotConnectorCard, resetTrustedCatalogCacheForTests } from "./BotConnectorCard";
@@ -563,6 +568,7 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 						transport: "http",
 						target: "https://crm.example.com/mcp",
 						status: "connected",
+						authState: "authorized",
 						toolCount: 5,
 						installed: true,
 						enabled: true,
@@ -573,7 +579,7 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 
 		expect(container.textContent).toContain("Connected · 5 tools");
 		expect(container.textContent).not.toContain("Ready to bind");
-		// Connected HTTP MCP exposes Reconnect & Re-authorize actions
+		// Connected OAuth HTTP MCP exposes Reconnect & Re-authorize actions
 		const crmRow = container.querySelector('[data-bot-connector-id="crm"]') as HTMLElement | null;
 		expect(crmRow?.querySelector('button[aria-label="Reconnect"]')).not.toBeNull();
 		expect(crmRow?.querySelector('button[aria-label="Re-authorize"]')).not.toBeNull();
@@ -1010,5 +1016,244 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 			}),
 		);
 		expect(container.textContent).toContain("Linear");
+	});
+
+	it("hides Re-authorize on non-OAuth HTTP MCPs, keeps it on OAuth MCPs, and shows progress + localized feedback", async () => {
+		const reauthDeferred = Promise.withResolvers<{
+			ok: boolean;
+			code?: string;
+			message: string;
+			error?: string;
+		}>();
+		const runConnectorAction = vi.fn(async (input: { action: string; id: string }) => {
+			if (input.action === "reauth") return await reauthDeferred.promise;
+			if (input.action === "connect" && input.id === "exa") {
+				return {
+					ok: false,
+					code: "native_exa_shadowed",
+					message: "raw shadowed exa",
+					error: "raw shadowed exa",
+				};
+			}
+			return { ok: true, message: "ok" };
+		});
+		useBotHostStore.setState({ runConnectorAction: runConnectorAction as never });
+
+		const nonOAuthExa: BotConnectorItem = {
+			itemType: "mcp",
+			id: "exa",
+			name: "exa",
+			transport: "http",
+			target: "https://mcp.exa.ai/mcp",
+			status: "disconnected",
+			authState: "none",
+			installed: true,
+			enabled: true,
+			scope: "user",
+		};
+		const oauthSlack: BotConnectorItem = {
+			itemType: "mcp",
+			id: "slack:slack",
+			name: "slack:slack",
+			transport: "http",
+			target: "https://mcp.slack.com/mcp",
+			status: "connected",
+			authState: "authorized",
+			installed: true,
+			enabled: true,
+			toolCount: 30,
+		};
+
+		const { container } = mount(<BotConnectorCard botId="chief" items={[nonOAuthExa, oauthSlack]} />);
+		const exaRow = container.querySelector('[data-bot-connector-id="exa"]') as HTMLElement;
+		const slackRow = container.querySelector('[data-bot-connector-id="slack:slack"]') as HTMLElement;
+
+		// Non-OAuth HTTP MCP (authState="none") must NOT show the Re-authorize key button.
+		expect(exaRow.querySelector('button[aria-label="Re-authorize"]')).toBeNull();
+		// OAuth-backed MCP (authState="authorized") MUST show the Re-authorize key button.
+		const slackReauthBtn = slackRow.querySelector('button[aria-label="Re-authorize"]') as HTMLButtonElement | null;
+		expect(slackReauthBtn).not.toBeNull();
+
+		// Clicking Connect on shadowed Exa shows localized native-Exa explanation.
+		const exaConnectBtn = findButton(exaRow, /^Connect$/i);
+		expect(exaConnectBtn).toBeTruthy();
+		await act(async () => {
+			exaConnectBtn?.click();
+			await Promise.resolve();
+		});
+		expect(exaRow.querySelector('[data-bot-connector-feedback="error"]')?.textContent).toContain(
+			"Built-in Exa web search already covers",
+		);
+
+		// Clicking Re-authorize on Slack immediately renders in-progress feedback while running.
+		act(() => {
+			slackReauthBtn?.click();
+		});
+		expect(slackRow.querySelector('[data-bot-connector-feedback="reauthorizing"]')?.textContent).toContain(
+			"Starting authorization",
+		);
+
+		// Resolving with oauth_not_required renders localized message with timestamp.
+		await act(async () => {
+			reauthDeferred.resolve({
+				ok: false,
+				code: "oauth_not_required",
+				message: "Server connection succeeded without OAuth; reauthorization is not required.",
+				error: "Server connection succeeded without OAuth; reauthorization is not required.",
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		const feedbackEl = slackRow.querySelector('[data-bot-connector-feedback="error"]');
+		expect(feedbackEl?.textContent).toContain("This connector does not use OAuth; re-authorization is not required.");
+	});
+
+	it("renders builtinSkipped reason and missingEnvVars warning cleanly on BotConnectorCard", () => {
+		const builtinExa: BotConnectorItem = {
+			itemType: "mcp",
+			id: "exa",
+			name: "exa",
+			transport: "http",
+			target: "https://mcp.exa.ai/mcp",
+			status: "disconnected",
+			authState: "none",
+			builtinSkipped: true,
+			builtinReason: "Built-in Exa web search already covers this server",
+			installed: true,
+			enabled: true,
+		};
+		const missingGh: BotConnectorItem = {
+			itemType: "mcp",
+			id: "github",
+			name: "github",
+			transport: "http",
+			target: "https://api.githubcopilot.com/mcp/",
+			status: "disconnected",
+			authState: "none",
+			missingEnvVars: ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+			installed: true,
+			enabled: true,
+		};
+
+		const { container } = mount(<BotConnectorCard botId="chief" items={[builtinExa, missingGh]} />);
+		const exaRow = container.querySelector('[data-bot-connector-id="exa"]') as HTMLElement;
+		const ghRow = container.querySelector('[data-bot-connector-id="github"]') as HTMLElement;
+
+		expect(exaRow.textContent).toContain("Built-in");
+		expect(exaRow.querySelector("[data-bot-connector-builtin-reason]")?.textContent).toContain(
+			"Built-in Exa web search already covers this server",
+		);
+		// Reconnect icon is hidden on builtinSkipped rows.
+		expect(exaRow.querySelector('button[aria-label="Reconnect"]')).toBeNull();
+		expect(ghRow.querySelector("[data-bot-connector-missing-env]")?.textContent).toContain(
+			"GITHUB_PERSONAL_ACCESS_TOKEN",
+		);
+	});
+
+	it("clears stale diagnostics on state transitions, gates OAuth Authorize to HTTP/SSE, and suppresses duplicate OAuth bars", async () => {
+		const runConnectorAction = vi.fn(async () => ({
+			ok: true,
+			itemType: "mcp" as const,
+			status: "disconnected" as const,
+			authRequired: true,
+			message: "Authorization required.",
+			item: {
+				itemType: "mcp" as const,
+				id: "exa",
+				name: "exa",
+				transport: "http" as const,
+				target: "https://mcp.exa.ai/mcp",
+				status: "disconnected" as const,
+				authState: "required" as const,
+				lastError: "HTTP 401 Unauthorized",
+				installed: true,
+				enabled: true,
+			},
+		}));
+		useBotHostStore.setState({
+			runConnectorAction: runConnectorAction as never,
+			pendingOAuth: {
+				requestId: "req-dup",
+				botId: "chief",
+				connectorId: "exa",
+				title: "Authorize Exa",
+			},
+		});
+
+		const initialBuiltinExa: BotConnectorItem = {
+			itemType: "mcp",
+			id: "exa",
+			name: "exa",
+			transport: "http",
+			target: "https://mcp.exa.ai/mcp",
+			status: "disconnected",
+			authState: "none",
+			builtinSkipped: true,
+			builtinReason: "Built-in Exa web search already covers this server",
+			installed: true,
+			enabled: true,
+		};
+		const stdio401: BotConnectorItem = {
+			itemType: "mcp",
+			id: "local-cli",
+			name: "local-cli",
+			transport: "stdio",
+			target: "npx local-cli",
+			status: "disconnected",
+			authState: "none",
+			lastError: "HTTP 401 Unauthorized from upstream",
+			installed: true,
+			enabled: true,
+		};
+
+		const { container } = mount(
+			<BotConnectorCard botId="chief" items={[initialBuiltinExa, stdio401]} hideOAuthBar />,
+		);
+
+		// hideOAuthBar suppresses the card-level OAuth bar when the enclosing chat panel owns it.
+		expect(container.querySelector("[data-bot-connector-oauth]")).toBeNull();
+
+		// stdio server with "401 Unauthorized" in lastError MUST NOT show an OAuth Authorize button.
+		const stdioRow = container.querySelector('[data-bot-connector-id="local-cli"]') as HTMLElement;
+		expect(findButton(stdioRow, /^Authorize$/i)).toBeNull();
+		expect(findButton(stdioRow, /^Connect$/i)).toBeTruthy();
+
+		// Connecting a previously builtinSkipped server that transitions to authState="required"
+		// clears stale builtinSkipped, exposes Authorize, and does NOT show a misleading green "Connected" banner.
+		const exaRow = container.querySelector('[data-bot-connector-id="exa"]') as HTMLElement;
+		const connectBtn = findButton(exaRow, /^Connect$/i);
+		expect(connectBtn).toBeTruthy();
+		await act(async () => {
+			connectBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(exaRow.querySelector("[data-bot-connector-builtin-reason]")).toBeNull();
+		expect(exaRow.querySelector('[data-bot-connector-feedback="ok"]')).toBeNull();
+		expect(findButton(exaRow, /^Authorize$/i)).toBeTruthy();
+		expect(exaRow.querySelector("[data-bot-connector-last-error]")?.textContent).toContain("401 Unauthorized");
+
+		// Live store transition to connected clears stale lastError completely (never resurrects from historical item).
+		act(() => {
+			const patch = applyConnectorMutationToState(useBotHostStore.getState(), {
+				action: "reauth",
+				itemType: "mcp",
+				item: {
+					itemType: "mcp",
+					id: "exa",
+					name: "exa",
+					transport: "http",
+					target: "https://mcp.exa.ai/mcp",
+					status: "connected",
+					authState: "authorized",
+					toolCount: 2,
+					installed: true,
+					enabled: true,
+				},
+			});
+			useBotHostStore.setState({ ...patch, connectorSnapshotBotId: "chief" });
+		});
+		expect(exaRow.querySelector("[data-bot-connector-last-error]")).toBeNull();
+		expect(exaRow.textContent).toContain("Connected · 2 tools");
 	});
 });

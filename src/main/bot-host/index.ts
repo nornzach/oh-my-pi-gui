@@ -1,24 +1,53 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { NativeHostSupervisor } from "./native-supervisor";
+import type { RemoteHostBackend } from "./protocol";
 import { BotEventBus, BotRuntime } from "./runtime";
 import { RoutineScheduler } from "./scheduler";
 import { BotHostServer } from "./server";
 import { BotStore } from "./store";
 import { startSupervisor } from "./supervisor";
-import { SupervisorClient } from "./supervisor-client";
+import { type BotHostSupervisor, SupervisorClient } from "./supervisor-client";
+
+function parsePort(raw: string | undefined, fallback: number): number {
+	const parsed = Number.parseInt((raw ?? "").trim(), 10);
+	if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) return parsed;
+	return fallback;
+}
 
 const role = process.env.OMP_BOT_ROLE ?? "host";
 
 if (role === "supervisor") {
-	startSupervisor(Number(process.env.SUPERVISOR_PORT ?? 7800));
+	startSupervisor(parsePort(process.env.SUPERVISOR_PORT, 7800));
 	console.log("[bot-supervisor] ready");
 } else {
-	const store = new BotStore(process.env.OMP_BOT_DB ?? "/data/bot-host.db");
+	const rawBackend = (process.env.OMP_BOT_BACKEND ?? "docker").trim().toLowerCase();
+	const hostBackend: RemoteHostBackend = rawBackend === "native" ? "native" : "docker";
+	const nativeDataDir = process.env.OMP_BOT_DATA_DIR?.trim() || path.join(os.homedir(), ".omp-bot-host", "data");
+	if (hostBackend === "native") {
+		fs.mkdirSync(nativeDataDir, { recursive: true, mode: 0o700 });
+	}
+	const defaultDbPath = hostBackend === "native" ? path.join(nativeDataDir, "bot-host.db") : "/data/bot-host.db";
+	const store = new BotStore(process.env.OMP_BOT_DB?.trim() || defaultDbPath);
 	store.ensureChiefBot();
-	const supervisor = new SupervisorClient(
-		process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
-		process.env.SUPERVISOR_TOKEN ?? "",
-	);
+	const supervisor: BotHostSupervisor =
+		hostBackend === "native"
+			? new NativeHostSupervisor({
+					dataDir: nativeDataDir,
+					agentDir: process.env.OMP_BOT_AGENT_DIR?.trim() || undefined,
+					ompBin: process.env.OMP_BOT_BIN?.trim() || undefined,
+					getBotWorkDir: botId => store.getBot(botId)?.workDir ?? null,
+				})
+			: new SupervisorClient(
+					process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
+					process.env.SUPERVISOR_TOKEN ?? "",
+				);
 	const events = new BotEventBus();
-	const runtime = new BotRuntime(store, supervisor, events);
+	const runtime = new BotRuntime(store, supervisor, events, {
+		hostBackend,
+		hostPlatform: process.platform,
+	});
 	const scheduler = new RoutineScheduler(
 		store,
 		(routine, scheduledFor) => {
@@ -35,15 +64,20 @@ if (role === "supervisor") {
 		},
 	);
 	const server = new BotHostServer(store, runtime);
+	const port = parsePort(process.env.OMP_BOT_PORT, 8080);
+	// Native host defaults to loopback (127.0.0.1) unless OMP_BOT_HOST explicitly binds an interface (e.g. 0.0.0.0 in direct mode).
+	const hostname = process.env.OMP_BOT_HOST?.trim() || (hostBackend === "native" ? "127.0.0.1" : "0.0.0.0");
 	void runtime
 		.reconcile()
 		.catch(error => {
 			console.error("[bot-host] reconcile failed:", error);
 		})
 		.finally(() => {
-			server.start(Number(process.env.OMP_BOT_PORT ?? 8080));
+			server.start(port, hostname);
 			scheduler.start();
-			console.log(`[bot-host] ready; pairing code ${server.pairing.code}`);
+			console.log(
+				`[bot-host] ready (${hostBackend}/${process.platform} on ${hostname}:${port}); pairing code ${server.pairing.code}`,
+			);
 		});
 
 	const shutdown = () => {

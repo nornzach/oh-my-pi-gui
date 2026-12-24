@@ -492,6 +492,9 @@ describe("OmpEcosystemBridge", () => {
 		const commands: RpcCommand[] = [];
 		const runRpc = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
 			commands.push(cmd);
+			if (cmd.type === "mcp_update") {
+				return fail(cmd.type, "Unknown command: mcp_update");
+			}
 			if (cmd.type === "mcp_action" && cmd.action === "remove") {
 				if (cmd.name === "proj-only" && cmd.scope === "user") {
 					return fail(cmd.type, 'Server "proj-only" not found in user config.');
@@ -641,6 +644,9 @@ describe("OmpEcosystemBridge", () => {
 		const rollbackBridge = new OmpEcosystemBridge({
 			runRpc: async cmd => {
 				rollbackCmds.push(cmd);
+				if (cmd.type === "mcp_update") {
+					return fail(cmd.type, "Unknown command: mcp_update");
+				}
 				if (cmd.type === "get_mcp_servers") {
 					return ok(cmd.type, {
 						servers: [
@@ -723,6 +729,9 @@ describe("OmpEcosystemBridge", () => {
 		const fullRollbackBridge = new OmpEcosystemBridge({
 			runRpc: async cmd => {
 				fullRollbackCmds.push(cmd);
+				if (cmd.type === "mcp_update") {
+					return fail(cmd.type, "Unknown command: mcp_update");
+				}
 				if (cmd.type === "get_mcp_servers") {
 					return ok(cmd.type, { servers: [] });
 				}
@@ -921,5 +930,255 @@ describe("OmpEcosystemBridge", () => {
 		await expect(bridge.querySessions("read", { sessionPath: "/etc/passwd" })).rejects.toThrow(
 			/inside the OMP sessions directory/i,
 		);
+	});
+
+	it("tags no-OAuth reauth errors and shadowed default Exa MCP connect/reconnect results cleanly", async () => {
+		const bridge = new OmpEcosystemBridge({
+			runRpc: async cmd => {
+				if (cmd.type === "mcp_reauth") {
+					return ok(cmd.type, {
+						ok: false,
+						error: "Server connection succeeded without OAuth; reauthorization is not required.",
+					});
+				}
+				if (cmd.type === "mcp_action" && cmd.action === "enable") {
+					return ok(cmd.type, { name: cmd.name, action: "enable", status: "disconnected" });
+				}
+				if (cmd.type === "mcp_action" && cmd.action === "reconnect") {
+					return {
+						id: "1",
+						type: "response",
+						command: "mcp_action",
+						success: false,
+						error: 'Failed to reconnect to "exa". Check server status and logs.',
+					};
+				}
+				if (cmd.type === "get_mcp_servers") {
+					return ok(cmd.type, {
+						servers: [
+							{
+								name: "exa",
+								transport: "http",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								url: "https://mcp.exa.ai/mcp",
+								scope: "user",
+								authState: "none",
+							},
+							{
+								name: "exa-extra",
+								transport: "http",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								url: "https://mcp.exa.ai/mcp?tools=web_fetch_exa",
+								scope: "user",
+								authState: "none",
+							},
+						],
+					});
+				}
+				return ok(cmd.type, { ok: true });
+			},
+		});
+
+		const reauthRes = await bridge.runConnectorAction({ itemType: "mcp", action: "reauth", id: "exa" });
+		expect(reauthRes.ok).toBe(false);
+		expect(reauthRes.code).toBe("oauth_not_required");
+
+		const connectRes = await bridge.runConnectorAction({ itemType: "mcp", action: "connect", id: "exa" });
+		expect(connectRes.ok).toBe(false);
+		expect(connectRes.code).toBe("native_exa_shadowed");
+
+		const reconnectRes = await bridge.runConnectorAction({ itemType: "mcp", action: "reconnect", id: "exa" });
+		expect(reconnectRes.ok).toBe(false);
+		expect(reconnectRes.code).toBe("native_exa_shadowed");
+
+		// An Exa MCP requesting extra non-native tools (?tools=web_fetch_exa) is NOT treated as shadowed.
+		const extraConnectRes = await bridge.runConnectorAction({
+			itemType: "mcp",
+			action: "connect",
+			id: "exa-extra",
+		});
+		expect(extraConnectRes.ok).toBe(true);
+		expect(extraConnectRes.code).toBeUndefined();
+	});
+
+	it("uses atomic mcp_update RPC when supported and projects builtinSkipped/missingEnvVars", async () => {
+		const commands: RpcCommand[] = [];
+		const bridge = new OmpEcosystemBridge({
+			runRpc: async cmd => {
+				commands.push(cmd);
+				if (cmd.type === "mcp_update") {
+					return ok(cmd.type, {
+						updated: true,
+						server: {
+							name: cmd.targetName ?? cmd.name,
+							transport: cmd.config.transport,
+							status: "connected",
+							toolCount: 4,
+							enabled: true,
+							authed: true,
+							url: cmd.config.url,
+							scope: cmd.scope ?? "user",
+							authState: "authorized",
+						},
+					});
+				}
+				if (cmd.type === "get_mcp_servers") {
+					return ok(cmd.type, {
+						servers: [
+							{
+								name: "github",
+								transport: "http",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								url: "https://api.githubcopilot.com/mcp/",
+								missingEnvVars: ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+								authState: "none",
+							},
+							{
+								name: "exa",
+								transport: "http",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								url: "https://mcp.exa.ai/mcp",
+								builtinSkipped: true,
+								builtinReason: "Built-in Exa web search already covers this server",
+								authState: "none",
+							},
+						],
+					});
+				}
+				if (cmd.type === "get_plugins") return ok(cmd.type, { plugins: [] });
+				if (cmd.type === "get_marketplaces") return ok(cmd.type, { marketplaces: [] });
+				return ok(cmd.type, { ok: true });
+			},
+		});
+
+		const updated = await bridge.runConnectorAction({
+			itemType: "mcp",
+			action: "update_mcp",
+			id: "linear",
+			targetId: "linear-prod",
+			scope: "user",
+			mcpConfig: { type: "http", url: "https://mcp.linear.app/mcp" },
+		});
+		expect(updated.ok).toBe(true);
+		expect(updated.item?.id).toBe("linear-prod");
+		expect(commands).toContainEqual({
+			type: "mcp_update",
+			name: "linear",
+			targetName: "linear-prod",
+			scope: "user",
+			config: { transport: "http", url: "https://mcp.linear.app/mcp" },
+		});
+		// Atomic update must NOT fall back to remove + add!
+		expect(commands.some(c => c.type === "mcp_add")).toBe(false);
+
+		const snap = await bridge.searchConnectors("");
+		const gh = snap.items.find(i => i.id === "github");
+		const exa = snap.items.find(i => i.id === "exa");
+		expect(gh?.missingEnvVars).toEqual(["GITHUB_PERSONAL_ACCESS_TOKEN"]);
+		expect(exa?.builtinSkipped).toBe(true);
+		expect(exa?.builtinReason).toContain("Built-in Exa");
+
+		// marketplace_action forwards explicit scope.
+		const scopedInstall = await bridge.runConnectorAction({
+			itemType: "plugin",
+			action: "install",
+			id: "linear@claude-plugins-official",
+			scope: "project",
+		});
+		expect(scopedInstall.ok).toBe(true);
+		expect(commands).toContainEqual({
+			type: "marketplace_action",
+			action: "install",
+			plugin: "linear",
+			marketplace: "claude-plugins-official",
+			scope: "project",
+		});
+	});
+
+	it("preserves real errors on force-enabled Exa and surfaces builtinReason for non-Exa dropped servers + platformSkipped", async () => {
+		const bridge = new OmpEcosystemBridge({
+			runRpc: async cmd => {
+				if (cmd.type === "mcp_action" && cmd.action === "enable") {
+					return ok(cmd.type, { name: cmd.name, action: "enable", status: "disconnected" });
+				}
+				if (cmd.type === "mcp_action" && cmd.action === "reconnect") {
+					return fail(cmd.type, `Failed to reconnect to "${cmd.name}".`);
+				}
+				if (cmd.type === "get_mcp_servers") {
+					return ok(cmd.type, {
+						servers: [
+							{
+								name: "exa",
+								transport: "http",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								url: "https://mcp.exa.ai/mcp",
+								lastError: "fetch failed: ETIMEDOUT",
+								authState: "none",
+							},
+							{
+								name: "playwright",
+								transport: "stdio",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								command: "npx",
+								builtinSkipped: true,
+								builtinReason: "Built-in browser tool already covers this server",
+								authState: "none",
+							},
+							{
+								name: "win-only",
+								transport: "stdio",
+								status: "disconnected",
+								toolCount: 0,
+								enabled: true,
+								authed: false,
+								command: "win-mcp.exe",
+								platformSkipped: true,
+								platformReason: "configured for win32, not darwin",
+								authState: "none",
+							},
+						],
+					});
+				}
+				if (cmd.type === "get_plugins") return ok(cmd.type, { plugins: [] });
+				if (cmd.type === "get_marketplaces") return ok(cmd.type, { marketplaces: [] });
+				return ok(cmd.type, { ok: true });
+			},
+		});
+
+		// Force-enabled Exa with a real lastError MUST NOT be overwritten as native_exa_shadowed.
+		const exaConnect = await bridge.runConnectorAction({ itemType: "mcp", action: "connect", id: "exa" });
+		expect(exaConnect.ok).toBe(true);
+		expect(exaConnect.code).toBeUndefined();
+		expect(exaConnect.item?.lastError).toBe("fetch failed: ETIMEDOUT");
+
+		// Non-Exa builtinSkipped server surfaces its builtinReason on reconnect failure.
+		const pwReconnect = await bridge.runConnectorAction({ itemType: "mcp", action: "reconnect", id: "playwright" });
+		expect(pwReconnect.ok).toBe(false);
+		expect(pwReconnect.code).toBe("builtin_shadowed");
+		expect(pwReconnect.error).toContain("Built-in browser tool");
+
+		// platformSkipped / platformReason are projected cleanly onto BotConnectorItem.
+		const snap = await bridge.searchConnectors("");
+		const winOnly = snap.items.find(i => i.id === "win-only");
+		expect(winOnly?.platformSkipped).toBe(true);
+		expect(winOnly?.platformReason).toContain("win32");
 	});
 });

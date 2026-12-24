@@ -2504,6 +2504,29 @@ describe("LocalBotRuntime", () => {
 						data: { servers: serversState },
 					};
 				}
+				if (cmd.type === "mcp_update") {
+					const target = cmd.targetName ?? cmd.name;
+					const idx = serversState.findIndex(s => s.name === cmd.name);
+					if (idx >= 0) serversState.splice(idx, 1);
+					const nextServer = {
+						name: target,
+						transport: "http" as const,
+						url: cmd.config.url ?? "https://mcp.renamed.example/v2",
+						enabled: true,
+						status: "connected" as const,
+						authed: true,
+						toolCount: 5,
+						scope: cmd.scope ?? ("user" as const),
+					};
+					serversState.push(nextServer);
+					return {
+						id: cmd.id ?? "1",
+						type: "response",
+						command: cmd.type,
+						success: true,
+						data: { updated: true, server: nextServer },
+					};
+				}
 				if (cmd.type === "mcp_action" && cmd.action === "remove") {
 					const idx = serversState.findIndex(s => s.name === cmd.name);
 					if (idx >= 0) serversState.splice(idx, 1);
@@ -2844,6 +2867,15 @@ describe("LocalBotRuntime", () => {
 			...botBSidecar.rpcClient!,
 			command: async (cmd: RpcCommand): Promise<RpcResponse> => {
 				botBSidecar.commands.push(cmd);
+				if (cmd.type === "mcp_update") {
+					return {
+						id: cmd.id ?? "1",
+						type: "response",
+						command: cmd.type,
+						success: false,
+						error: "Unknown command: mcp_update",
+					};
+				}
 				if (cmd.type === "mcp_action" && cmd.action === "remove") {
 					return { id: cmd.id ?? "1", type: "response", command: cmd.type, success: true, data: { ok: true } };
 				}

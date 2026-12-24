@@ -57,6 +57,7 @@ import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
 import type { BotDrawerTab } from "./BotChatPanel";
+import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
@@ -398,6 +399,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 						key={msg.viewCard.id}
 						card={msg.viewCard}
 						botId={attachmentBotId}
+						hideConnectorOAuthBar
 						onAction={handleCardAction}
 					/>
 				)}
@@ -462,6 +464,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 						key={msg.viewCard.id}
 						card={msg.viewCard}
 						botId={attachmentBotId}
+						hideConnectorOAuthBar
 						onAction={handleCardAction}
 					/>
 				)}
@@ -577,6 +580,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
 	const primaryGroupBotId = group.adminBotId ?? bots.find(b => group.memberIds.includes(b.id))?.id;
+	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+	const matchingPendingOAuth =
+		pendingOAuth &&
+		(!pendingOAuth.botId || pendingOAuth.botId === group.adminBotId || group.memberIds.includes(pendingOAuth.botId))
+			? pendingOAuth
+			: null;
 	const activeConnectorCount = useBotHostStore(s =>
 		s.connectorSnapshot && primaryGroupBotId && s.connectorSnapshotBotId === primaryGroupBotId
 			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
@@ -2070,6 +2079,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										</button>
 									);
 								})}
+							</div>
+						)}
+
+						{matchingPendingOAuth && !connectorsOpen && (
+							<div className="mb-2">
+								<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
 							</div>
 						)}
 

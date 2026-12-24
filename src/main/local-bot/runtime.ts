@@ -71,6 +71,8 @@ import type {
 	BotMemoryKind,
 	BotMemoryScope,
 	BotMessageSearchHit,
+	BotMigrationBundle,
+	BotMigrationExportOptions,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
@@ -126,6 +128,7 @@ import {
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import { agentDir as resolveAgentDir } from "../agent-paths";
 import { LocalBotFileWatcher } from "./file-watcher";
+import { buildLocalMigrationBundle } from "./migration-export";
 import { botHostToolDefinitions, buildBotIdentityPrompt, wrapRoutinePrompt } from "./prompts";
 import type { LocalBotStore } from "./store";
 
@@ -5440,6 +5443,13 @@ export class LocalBotRuntime {
 		for (const approval of this.#store.listPendingApprovals(runId)) {
 			this.#settleApproval(approval.id, false);
 		}
+	}
+
+	async exportMigrationBundle(options?: BotMigrationExportOptions): Promise<BotMigrationBundle> {
+		return await buildLocalMigrationBundle(this.#store, bot => this.#botWorkDir(bot), {
+			...options,
+			managedWorkRoot: this.#workRoot,
+		});
 	}
 
 	#recordAudit(

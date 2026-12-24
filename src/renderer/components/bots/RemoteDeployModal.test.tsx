@@ -29,6 +29,17 @@ async function mount(node: ReactElement) {
 	});
 }
 
+function setReactInputValue(input: HTMLInputElement | null, value: string) {
+	if (!input) throw new Error("Input element not found");
+	const key = Object.getOwnPropertyNames(input).find(k => k.startsWith("__reactProps$"));
+	const props = key
+		? ((input as unknown as Record<string, unknown>)[key] as {
+				onChange?: (e: { target: { value: string } }) => void;
+			})
+		: undefined;
+	props?.onChange?.({ target: { value } });
+}
+
 afterEach(async () => {
 	if (root) {
 		await act(async () => {
@@ -41,47 +52,47 @@ afterEach(async () => {
 });
 
 describe("RemoteDeployModal", () => {
-	it("submits SSH config, streams progress, and calls onDeployed + onClose", async () => {
+	it("submits SSH target with backend mode, streams active progress, and calls onDeployed + onClose", async () => {
 		const deployRemoteHost = vi.fn(async () => ({
 			hostUrl: "https://calm-fox.trycloudflare.com",
 			pairingCode: "AB12CD",
 			exposureMode: "cloudflare-tunnel" as const,
+			backend: "native" as const,
 		}));
 		const onClose = vi.fn();
 		const onDeployed = vi.fn();
 		useBotHostStore.setState({
 			deployRemoteHost,
 			remoteDeploying: false,
-			remoteDeployProgress: { phase: "pulling-images", message: "Pulling images", percent: 65, timestamp: 1 },
-			remoteDeployLogs: ["Checking Docker…", "Pulling images"],
+			remoteDeployProgress: null,
+			remoteDeployLogs: [],
 		});
 
 		await mount(<RemoteDeployModal open onClose={onClose} onDeployed={onDeployed} />);
 		expect(document.body.textContent).toContain("Deploy Remote Bot Host via SSH");
-		expect(document.body.textContent).toContain("Pulling images");
 
 		const hostInput = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
 		expect(hostInput).not.toBeNull();
-		const hostPropsKey = Object.getOwnPropertyNames(hostInput).find(k => k.startsWith("__reactProps$"));
-		const hostProps = hostPropsKey
-			? ((hostInput as unknown as Record<string, unknown>)[hostPropsKey] as {
-					onChange?: (e: { target: { value: string } }) => void;
-				})
-			: undefined;
 		await act(async () => {
-			hostProps?.onChange?.({ target: { value: "203.0.113.42" } });
+			setReactInputValue(hostInput, "203.0.113.42");
 		});
 
-		const form = document.querySelector("form") as HTMLFormElement | null;
-		const formPropsKey = form ? Object.getOwnPropertyNames(form).find(k => k.startsWith("__reactProps$")) : undefined;
-		const formProps =
-			form && formPropsKey
-				? ((form as unknown as Record<string, unknown>)[formPropsKey] as {
-						onSubmit?: (e: { preventDefault: () => void }) => void;
-					})
-				: undefined;
+		// Select Native Host backend pill.
+		const nativeBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+			btn.textContent?.includes("Native Host"),
+		);
 		await act(async () => {
-			formProps?.onSubmit?.({ preventDefault: () => {} });
+			nativeBtn?.click();
+		});
+
+		const form = document.querySelector("form");
+		const submitBtn = Array.from(document.querySelectorAll('button[type="submit"]'))[0] as
+			| HTMLButtonElement
+			| undefined;
+		expect(form).not.toBeNull();
+		expect(submitBtn?.disabled).toBe(false);
+		await act(async () => {
+			form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 		});
 
 		expect(deployRemoteHost).toHaveBeenCalledWith(
@@ -89,6 +100,7 @@ describe("RemoteDeployModal", () => {
 				host: "203.0.113.42",
 				port: 22,
 				username: "root",
+				backend: "native",
 				exposureMode: "cloudflare-tunnel",
 			}),
 		);
@@ -96,7 +108,7 @@ describe("RemoteDeployModal", () => {
 		expect(onClose).toHaveBeenCalled();
 	});
 
-	it("runs environment preflight, renders blocking fixes, and prevents deploy while blocked", async () => {
+	it("runs optional preflight, renders blocking fixes, and allows editing/saving SSH info without leaking tunnelToken", async () => {
 		const preflightRemoteHost = vi.fn(async () => {
 			const report = {
 				ok: false,
@@ -120,49 +132,48 @@ describe("RemoteDeployModal", () => {
 			useBotHostStore.setState({ remotePreflightReport: report });
 			return report;
 		});
-		const deployRemoteHost = vi.fn();
+		const updateSavedRemoteHost = vi.fn(async () => []);
 		useBotHostStore.setState({
 			preflightRemoteHost,
-			deployRemoteHost,
+			updateSavedRemoteHost,
 			remotePreflighting: false,
 			remotePreflightReport: null,
 			remoteDeploying: false,
 		});
 
-		await mount(<RemoteDeployModal open onClose={vi.fn()} />);
+		const hostA = {
+			id: "host-a",
+			name: "Host A",
+			baseUrl: "https://a.example.com",
+			sshHost: "100.90.162.47",
+			sshUser: "root",
+			sshPort: 22,
+			backend: "docker" as const,
+			lastConnectedAt: Date.now(),
+		};
 
-		const hostInput = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
-		const hostPropsKey = hostInput
-			? Object.getOwnPropertyNames(hostInput).find(k => k.startsWith("__reactProps$"))
-			: undefined;
-		const hostProps =
-			hostInput && hostPropsKey
-				? ((hostInput as unknown as Record<string, unknown>)[hostPropsKey] as {
-						onChange?: (e: { target: { value: string } }) => void;
-					})
-				: undefined;
-		await act(async () => {
-			hostProps?.onChange?.({ target: { value: "100.90.162.47" } });
-		});
+		await mount(<RemoteDeployModal open initialHost={hostA} onClose={vi.fn()} />);
 
 		const checkButton = Array.from(document.querySelectorAll("button")).find(btn =>
 			btn.textContent?.includes("Check Environment"),
 		);
-		expect(checkButton).toBeDefined();
 		await act(async () => {
 			checkButton?.click();
 		});
-
-		expect(preflightRemoteHost).toHaveBeenCalledWith(
-			expect.objectContaining({ host: "100.90.162.47", port: 22, username: "root" }),
-		);
 		expect(document.body.textContent).toContain("User lacks access to /var/run/docker.sock");
 		expect(document.body.textContent).toContain("sudo usermod -aG docker root");
 
-		const submitButton = Array.from(document.querySelectorAll('button[type="submit"]'))[0] as
-			| HTMLButtonElement
-			| undefined;
-		expect(submitButton?.disabled).toBe(true);
-		expect(deployRemoteHost).not.toHaveBeenCalled();
+		// Save SSH Info button updates host metadata without running a full deploy.
+		const saveOnlyBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+			btn.textContent?.includes("Save SSH Info"),
+		);
+		expect(saveOnlyBtn).toBeDefined();
+		await act(async () => {
+			saveOnlyBtn?.click();
+		});
+		expect(updateSavedRemoteHost).toHaveBeenCalledWith(
+			"host-a",
+			expect.objectContaining({ sshHost: "100.90.162.47", sshUser: "root", sshPort: 22 }),
+		);
 	});
 });

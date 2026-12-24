@@ -333,6 +333,21 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 			rpcCommand({ type: "get_command_arg_completions", command, prefix }),
 		mcpAdd: (name: string, config: RpcMcpServerInput, scope?: "user" | "project") =>
 			rpcCommand({ type: "mcp_add", name, config, scope }, 60_000),
+		mcpUpdate: (
+			name: string,
+			config: RpcMcpServerInput,
+			options?: { scope?: "user" | "project"; targetName?: string },
+		) =>
+			rpcCommand(
+				{
+					type: "mcp_update",
+					name,
+					config,
+					...(options?.scope ? { scope: options.scope } : {}),
+					...(options?.targetName ? { targetName: options.targetName } : {}),
+				},
+				60_000,
+			),
 		mcpTest: (probe: { name?: string; config?: RpcMcpServerInput }) =>
 			rpcCommand({ type: "mcp_test", ...probe }, 60_000),
 		mcpReauth: (name: string) => rpcCommand({ type: "mcp_reauth", name }, 360_000),
@@ -342,6 +357,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
+			scope?: "user" | "project";
 		}) => rpcCommand({ type: "marketplace_action", ...payload }, 180_000),
 		getPluginDetail: (pluginId: string) => rpcCommand({ type: "get_plugin_detail", pluginId }, 30_000),
 		setPluginFeatures: (pluginId: string, features: string[]) =>

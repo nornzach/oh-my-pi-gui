@@ -10,6 +10,9 @@ import type {
 } from "../bot-protocol";
 import {
 	inferMcpTransport,
+	isMcpAuthRequired,
+	isMcpNoOAuthError,
+	isShadowedDefaultExaMcp,
 	isValidMcpUrl,
 	mapWithConcurrency,
 	scoreConnectorMatch,
@@ -82,8 +85,9 @@ const MUTATING_CONNECTOR_ACTIONS = new Set<BotConnectorActionKind>([
 ]);
 
 const MCP_NOT_FOUND_IN_CONFIG_RE = /not found in .* config/i;
-const MCP_AUTH_ERROR_RE =
-	/\b401\b|unauthorized|auth(?:orization)?\s+required|oauth\s+(?:flow|authorization|login|token)|authorization code/i;
+const UNKNOWN_RPC_COMMAND_RE = /unknown command|unsupported command/i;
+const NATIVE_EXA_SHADOWED_ERROR =
+	"OMP already provides built-in Exa web search, so the default Exa MCP server is skipped. Append ?tools=web_fetch_exa (or another extra Exa tool) to the URL if you want extra Exa MCP tools.";
 const MCP_NAME_ERROR_MESSAGES = {
 	empty: "Server name cannot be empty.",
 	tooLong: "Server name cannot exceed 100 characters.",
@@ -533,6 +537,8 @@ function parseRpcMcpServerInfo(rec: Record<string, unknown> | null): RpcMcpServe
 			? rec.authState
 			: undefined;
 	const scope = rec.scope === "user" || rec.scope === "project" ? rec.scope : undefined;
+	const platforms = stringList(rec.platforms);
+	const missingEnvVars = stringList(rec.missingEnvVars);
 	return {
 		name: rec.name,
 		transport,
@@ -544,6 +550,12 @@ function parseRpcMcpServerInfo(rec: Record<string, unknown> | null): RpcMcpServe
 		...(typeof rec.command === "string" ? { command: rec.command } : {}),
 		...(typeof rec.url === "string" ? { url: rec.url } : {}),
 		...(typeof rec.lastError === "string" ? { lastError: rec.lastError } : {}),
+		...(platforms ? { platforms } : {}),
+		...(rec.platformSkipped === true ? { platformSkipped: true } : {}),
+		...(typeof rec.platformReason === "string" ? { platformReason: rec.platformReason } : {}),
+		...(rec.builtinSkipped === true ? { builtinSkipped: true } : {}),
+		...(typeof rec.builtinReason === "string" ? { builtinReason: rec.builtinReason } : {}),
+		...(missingEnvVars ? { missingEnvVars } : {}),
 		...(authState ? { authState } : {}),
 	};
 }
@@ -555,6 +567,14 @@ function mcpToConnectorItem(server: RpcMcpServerInfo): BotConnectorItem {
 			: "stdio";
 	const lastError =
 		typeof server.lastError === "string" && server.lastError.trim() ? server.lastError.trim() : undefined;
+	const builtinReason =
+		typeof server.builtinReason === "string" && server.builtinReason.trim() ? server.builtinReason.trim() : undefined;
+	const platformReason =
+		typeof server.platformReason === "string" && server.platformReason.trim()
+			? server.platformReason.trim()
+			: undefined;
+	const missingEnvVars =
+		Array.isArray(server.missingEnvVars) && server.missingEnvVars.length > 0 ? server.missingEnvVars : undefined;
 	return {
 		itemType: "mcp",
 		id: server.name,
@@ -565,18 +585,16 @@ function mcpToConnectorItem(server: RpcMcpServerInfo): BotConnectorItem {
 		status: server.status,
 		authState: server.authState ?? (server.authed ? "authorized" : "none"),
 		...(lastError ? { lastError } : {}),
+		...(server.builtinSkipped ? { builtinSkipped: true } : {}),
+		...(builtinReason ? { builtinReason } : {}),
+		...(server.platformSkipped ? { platformSkipped: true } : {}),
+		...(platformReason ? { platformReason } : {}),
+		...(missingEnvVars ? { missingEnvVars } : {}),
 		transport,
 		target: server.url || server.command,
 		toolCount: server.toolCount,
 		scope: server.scope,
 	};
-}
-
-function isMcpAuthRequired(item: BotConnectorItem | undefined, errorText?: string): boolean {
-	if (item?.authState === "required" || item?.authState === "expired") return true;
-	if (item?.lastError && MCP_AUTH_ERROR_RE.test(item.lastError)) return true;
-	if (errorText && MCP_AUTH_ERROR_RE.test(errorText)) return true;
-	return false;
 }
 
 function parseActivation(value: unknown): "live" | "restart-required" | undefined {
@@ -984,6 +1002,7 @@ export class OmpEcosystemBridge {
 							action: input.action,
 							plugin: pluginName,
 							...(marketplace ? { marketplace } : {}),
+							...(input.scope ? { scope: input.scope } : {}),
 						},
 						120_000,
 					);
@@ -1115,6 +1134,28 @@ export class OmpEcosystemBridge {
 				}
 
 				const isRename = targetName.toLowerCase() !== id.toLowerCase();
+
+				// Prefer Core's atomic `mcp_update` RPC (locked in-place replace or add-first rename, preserving OAuth state).
+				// Fall back to the legacy remove+add path only when talking to an older sidecar that lacks `mcp_update`.
+				const atomicRes = await this.#deps.runRpc(
+					{
+						type: "mcp_update",
+						name: id,
+						config: built.config,
+						...(input.scope ? { scope: input.scope } : {}),
+						...(isRename ? { targetName } : {}),
+					},
+					60_000,
+				);
+				const atomicData = asRecord(atomicRes.data);
+				if (atomicRes.success && atomicData?.updated === true) {
+					return await this.#buildMcpWriteResult("updated", targetName, atomicData);
+				}
+				const atomicUnsupported = !atomicRes.success && UNKNOWN_RPC_COMMAND_RE.test(atomicRes.error ?? "");
+				if (!atomicUnsupported) {
+					return this.#rpcFailure(atomicRes, atomicData, "Failed to update MCP server.", "mcp");
+				}
+
 				const existingRaw = await this.#findRawMcpServer(id);
 
 				if (isRename) {
@@ -1233,7 +1274,11 @@ export class OmpEcosystemBridge {
 				const res = await this.#deps.runRpc({ type: "mcp_reauth", name: id }, 300_000);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
-					return this.#rpcFailure(res, data, "Authorization failed.", "mcp");
+					const failure = this.#rpcFailure(res, data, "Authorization failed.", "mcp");
+					if (!failure.code && isMcpNoOAuthError(failure.error)) {
+						return { ...failure, code: "oauth_not_required" };
+					}
+					return failure;
 				}
 				void this.#syncOtherSidecars();
 				const item = await this.refreshMcpItem(id);
@@ -1335,12 +1380,56 @@ export class OmpEcosystemBridge {
 			);
 			const data = asRecord(res.data);
 			if (!res.success || data?.ok === false) {
+				if (mapped === "reconnect") {
+					const current = await this.refreshMcpItem(id);
+					const isBuiltin = current?.builtinSkipped === true;
+					const legacyShadowedExa =
+						current?.builtinSkipped === undefined &&
+						!current?.lastError &&
+						!current?.missingEnvVars?.length &&
+						isShadowedDefaultExaMcp(id, current?.target);
+					if (isBuiltin || legacyShadowedExa) {
+						const code = isShadowedDefaultExaMcp(id, current?.target)
+							? "native_exa_shadowed"
+							: "builtin_shadowed";
+						const reason = current?.builtinReason || NATIVE_EXA_SHADOWED_ERROR;
+						return {
+							ok: false,
+							itemType: "mcp",
+							code,
+							message: reason,
+							error: reason,
+							...(current ? { item: current } : {}),
+						};
+					}
+				}
 				return this.#rpcFailure(res, data, "MCP action failed.", "mcp");
 			}
 			void this.#syncOtherSidecars();
 			const item = await this.refreshMcpItem(id);
 			const status = item?.status ?? parseMcpStatus(data?.status);
 			const authRequired = isMcpAuthRequired(item);
+			if (mapped === "enable" && status === "disconnected") {
+				const isBuiltin = item?.builtinSkipped === true;
+				const legacyShadowedExa =
+					item?.builtinSkipped === undefined &&
+					!item?.lastError &&
+					!item?.missingEnvVars?.length &&
+					isShadowedDefaultExaMcp(id, item?.target);
+				if (isBuiltin || legacyShadowedExa) {
+					const code = isShadowedDefaultExaMcp(id, item?.target) ? "native_exa_shadowed" : "builtin_shadowed";
+					const reason = item?.builtinReason || NATIVE_EXA_SHADOWED_ERROR;
+					return {
+						ok: false,
+						itemType: "mcp",
+						code,
+						message: reason,
+						error: reason,
+						...(item ? { item } : {}),
+						status,
+					};
+				}
+			}
 			let message = `MCP connector "${id}" ${mapped} succeeded.`;
 			if (mapped === "enable") {
 				if (status === "connected") message = `MCP connector "${id}" connected.`;

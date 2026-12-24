@@ -1978,11 +1978,42 @@ describe("BotRuntime", () => {
 		const origSendB = sessB.send;
 		sessB.send = (frame: object) => {
 			origSendB(frame);
-			const rec = frame as { type?: string; id?: string; name?: string; action?: string };
+			const rec = frame as {
+				type?: string;
+				id?: string;
+				name?: string;
+				targetName?: string;
+				action?: string;
+				config?: { url?: string };
+				scope?: "user" | "project";
+			};
 			if (!rec.id) return;
 			if (rec.type === "get_mcp_servers") {
 				queueMicrotask(() =>
 					sessB.emit({ type: "response", id: rec.id, success: true, data: { servers: serversB } }),
+				);
+			} else if (rec.type === "mcp_update" && rec.name) {
+				const target = rec.targetName ?? rec.name;
+				const idx = serversB.findIndex(s => s.name === rec.name);
+				if (idx >= 0) serversB.splice(idx, 1);
+				const nextServer = {
+					name: target,
+					transport: "http",
+					url: rec.config?.url ?? "https://mcp.slack-corp.example",
+					enabled: true,
+					status: "connected",
+					authed: true,
+					toolCount: 4,
+					scope: rec.scope ?? "user",
+				};
+				serversB.push(nextServer);
+				queueMicrotask(() =>
+					sessB.emit({
+						type: "response",
+						id: rec.id,
+						success: true,
+						data: { updated: true, server: nextServer },
+					}),
 				);
 			} else if (rec.type === "mcp_action" && rec.action === "remove") {
 				const idx = serversB.findIndex(s => s.name === rec.name);
@@ -2291,6 +2322,18 @@ describe("BotRuntime", () => {
 				config?: Record<string, unknown>;
 				scope?: string;
 			};
+			if (rec.type === "mcp_update" && rec.id) {
+				session.sent.push(rec);
+				queueMicrotask(() =>
+					session.emit({
+						type: "response",
+						id: rec.id,
+						success: false,
+						error: "Unknown command: mcp_update",
+					}),
+				);
+				return;
+			}
 			if (rec.type === "mcp_add" && rec.id) {
 				session.sent.push(rec);
 				remoteAddAttempts += 1;

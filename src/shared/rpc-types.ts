@@ -335,6 +335,14 @@ export type RpcCommand =
 	| { id?: string; type: "resume_after_ask_reanswer" }
 	| { id?: string; type: "get_command_arg_completions"; command: string; prefix: string }
 	| { id?: string; type: "mcp_add"; name: string; config: RpcMcpServerInput; scope?: "user" | "project" }
+	| {
+			id?: string;
+			type: "mcp_update";
+			name: string;
+			config: RpcMcpServerInput;
+			scope?: "user" | "project";
+			targetName?: string;
+	  }
 	| { id?: string; type: "mcp_test"; name?: string; config?: RpcMcpServerInput }
 	| { id?: string; type: "mcp_reauth"; name: string }
 	| { id?: string; type: "mcp_reauth_cancel"; name: string }
@@ -345,6 +353,7 @@ export type RpcCommand =
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
+			scope?: "user" | "project";
 	  }
 	| { id?: string; type: "get_plugin_detail"; pluginId: string }
 	| { id?: string; type: "set_plugin_features"; pluginId: string; features: string[] }
@@ -1207,6 +1216,9 @@ export interface RpcMcpServerInfo {
 	platforms?: string[];
 	platformSkipped?: boolean;
 	platformReason?: string;
+	builtinSkipped?: boolean;
+	builtinReason?: string;
+	missingEnvVars?: string[];
 	authState?: "none" | "authorized" | "expired" | "required";
 }
 export interface RpcMcpServersResult {

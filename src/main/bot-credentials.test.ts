@@ -189,4 +189,83 @@ describe("BotHostCredentialStore", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("persists full SSH/backend metadata and supports updateSavedHost without re-pairing", () => {
+		const current = fixture();
+		current.store.write({
+			baseUrl: "https://mac-mini.example.com",
+			token: "tok-native-1",
+			name: "Mac Studio",
+			sshHost: "100.64.0.10",
+			sshPort: 2222,
+			sshUser: "zach",
+			sshIdentityFile: "~/.ssh/id_ed25519",
+			hostPort: 8080,
+			remoteDir: "~/.omp-bot-host",
+			publicUrl: "https://mac-mini.example.com",
+			backend: "native",
+			hostVersion: "2",
+			exposureMode: "cloudflare-tunnel",
+		});
+
+		const hosts = current.store.listSavedHosts();
+		expect(hosts).toHaveLength(1);
+		expect(hosts[0]).toMatchObject({
+			name: "Mac Studio",
+			sshHost: "100.64.0.10",
+			sshPort: 2222,
+			sshUser: "zach",
+			sshIdentityFile: "~/.ssh/id_ed25519",
+			hostPort: 8080,
+			remoteDir: "~/.omp-bot-host",
+			backend: "native",
+			hostVersion: "2",
+		});
+
+		const updated = current.store.updateSavedHost(hosts[0]!.id, {
+			name: "Office Mac Studio",
+			backend: "native",
+			sshPort: 22,
+		});
+		expect(updated[0]?.name).toBe("Office Mac Studio");
+		expect(updated[0]?.sshPort).toBe(22);
+		expect(current.store.selectSavedHost(hosts[0]!.id)?.token).toBe("tok-native-1");
+
+		// saveToSavedHosts: false keeps local-docker out of Saved Remote Hosts.
+		current.store.write({
+			baseUrl: "http://127.0.0.1:4195",
+			token: "tok-local-docker",
+			saveToSavedHosts: false,
+		});
+		expect(current.store.listSavedHosts()).toHaveLength(1);
+
+		// replaceSavedHostId updates Quick Tunnel URL in place instead of creating a duplicate.
+		current.store.write({
+			baseUrl: "https://new-tunnel.trycloudflare.com",
+			token: "tok-native-2",
+			replaceSavedHostId: hosts[0]!.id,
+		});
+		const afterReplace = current.store.listSavedHosts();
+		expect(afterReplace).toHaveLength(1);
+		expect(afterReplace[0]?.id).toBe(hosts[0]!.id);
+		expect(afterReplace[0]?.name).toBe("Office Mac Studio");
+		expect(afterReplace[0]?.baseUrl).toBe("https://new-tunnel.trycloudflare.com");
+
+		// selectSavedHost(..., { commit: false }) peeks credentials without overwriting active botHost.
+		current.store.write({ baseUrl: "https://active.example.com", token: "tok-active" });
+		const peeked = current.store.selectSavedHost(hosts[0]!.id, { commit: false });
+		expect(peeked?.token).toBe("tok-native-2");
+		expect(current.store.read()?.baseUrl).toBe("https://active.example.com");
+
+		// Corrupt key file fails closed instead of silently overwriting.
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cred-corrupt-"));
+		try {
+			const badKeyPath = path.join(tmpDir, ".bot-host.key");
+			fs.writeFileSync(badKeyPath, Buffer.from("short-corrupt"));
+			const enc = createFileBackedEncryption(badKeyPath);
+			expect(() => enc.encryptString("secret")).toThrow(/Corrupt bot host encryption key/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

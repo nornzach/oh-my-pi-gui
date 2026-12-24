@@ -231,6 +231,13 @@ describe("Bot overlays & panels", () => {
 			filesCache: {
 				[TEST_BOT.id]: {
 					".": [
+						{
+							name: ".feishu_token.json",
+							path: ".feishu_token.json",
+							kind: "file",
+							size: 7_500,
+							updatedAt: Date.now(),
+						},
 						{ name: "preview.png", path: "preview.png", kind: "file", size: 12_000, updatedAt: Date.now() },
 						{ name: "dump.log", path: "dump.log", kind: "file", size: 700_000, updatedAt: Date.now() },
 					],
@@ -243,6 +250,12 @@ describe("Bot overlays & panels", () => {
 		await act(async () => {
 			await Promise.resolve();
 		});
+
+		// Local workspace hides dotfiles, technical capability jargon (CDP/AX/Act/Mesh), and raw shell box.
+		expect(document.body.textContent).not.toContain(".feishu_token.json");
+		expect(document.body.textContent).not.toContain("CDP / ARIA");
+		expect(document.body.textContent).not.toContain("Desktop AX");
+		expect(document.querySelector('input[aria-label="Terminal"]')).toBeNull();
 
 		const pngRow = [...document.querySelectorAll<HTMLButtonElement>("button")].find(btn =>
 			btn.textContent?.includes("preview.png"),

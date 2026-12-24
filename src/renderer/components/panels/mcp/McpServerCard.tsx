@@ -177,12 +177,16 @@ export function McpServerCard({
 						<span title={server.platformReason}>
 							<Badge variant="warning">{t("mcp.card.otherPlatform")}</Badge>
 						</span>
+					) : server.builtinSkipped ? (
+						<span title={server.builtinReason}>
+							<Badge variant="info">{t("mcp.card.builtinCovered")}</Badge>
+						</span>
 					) : (
 						<EnabledBadge enabled={enabled} />
 					)}
 					<AuthBadge server={server} />
 				</div>
-				{!server.platformSkipped && (
+				{!server.platformSkipped && !server.builtinSkipped && (
 					<>
 						<span className="shrink-0 text-omp-sm tabular-nums text-(--omp-dim)">
 							{t("extPanel.tools", { count: server.toolCount })}
@@ -212,17 +216,25 @@ export function McpServerCard({
 						>
 							<button
 								className={MENU_ITEM_CLASS}
-								onClick={() => onMenuAction(enabled ? "disable" : "enable")}
+								onClick={() => onMenuAction(enabled && !server.builtinSkipped ? "disable" : "enable")}
 								role="menuitem"
 								type="button"
 							>
 								<Power size={11} />
-								{enabled ? t("extPanel.action.disable") : t("extPanel.action.enable")}
+								{enabled && !server.builtinSkipped ? t("extPanel.action.disable") : t("extPanel.action.enable")}
 							</button>
 							<button
 								className={MENU_ITEM_CLASS}
-								disabled={!enabled || server.status === "connecting" || server.platformSkipped}
-								title={server.platformSkipped ? server.platformReason : undefined}
+								disabled={
+									!enabled || server.status === "connecting" || server.platformSkipped || server.builtinSkipped
+								}
+								title={
+									server.platformSkipped
+										? server.platformReason
+										: server.builtinSkipped
+											? server.builtinReason
+											: undefined
+								}
 								onClick={() => onMenuAction("reconnect")}
 								role="menuitem"
 								type="button"
@@ -243,8 +255,23 @@ export function McpServerCard({
 							</button>
 							<button
 								className={MENU_ITEM_CLASS}
-								disabled={reauth !== null || server.platformSkipped}
-								title={server.platformSkipped ? server.platformReason : undefined}
+								disabled={
+									reauth !== null ||
+									server.platformSkipped ||
+									server.builtinSkipped ||
+									server.transport === "stdio" ||
+									(server.status === "connected" && server.authState === "none")
+								}
+								title={
+									server.platformSkipped
+										? server.platformReason
+										: server.builtinSkipped
+											? server.builtinReason
+											: server.transport === "stdio" ||
+													(server.status === "connected" && server.authState === "none")
+												? t("mcp.reauth.notRequired")
+												: undefined
+								}
 								onClick={() => onMenuAction("reauth")}
 								role="menuitem"
 								type="button"
@@ -275,7 +302,15 @@ export function McpServerCard({
 			{server.platformReason && (
 				<span className="mt-1 block text-omp-xs text-(--omp-warning)">{server.platformReason}</span>
 			)}
-			{server.lastError && !server.platformReason && (
+			{server.builtinReason && !server.platformReason && (
+				<span className="mt-1 block text-omp-xs text-(--omp-muted)">{server.builtinReason}</span>
+			)}
+			{server.status !== "connected" && server.missingEnvVars && server.missingEnvVars.length > 0 && (
+				<span className="mt-1 block text-omp-xs text-(--omp-warning)">
+					{t("mcp.card.missingEnvVars", { vars: server.missingEnvVars.join(", ") })}
+				</span>
+			)}
+			{server.status !== "connected" && server.lastError && !server.platformReason && (
 				<span className="mt-1 block text-omp-xs text-(--omp-error)">{server.lastError}</span>
 			)}
 			{(testing || testView) && (

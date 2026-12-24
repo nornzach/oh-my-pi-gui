@@ -8,6 +8,7 @@ import type {
 	BotContainerStats,
 	BotFileEntry,
 	BotProfile,
+	RemoteHostBackend,
 } from "./protocol";
 
 export interface ExecInitMessage {
@@ -24,7 +25,7 @@ export interface ExecInitMessage {
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const MAX_FILE_BODY_BYTES = 25 * 1024 * 1024;
 
-const BOT_EVENT_FILTER_TYPES = [
+export const BOT_EVENT_FILTER_TYPES = [
 	"agent_start",
 	"agent_end",
 	"turn_start",
@@ -122,7 +123,43 @@ export interface ExecSession {
 	close(): void;
 }
 
-export class SupervisorClient {
+export interface BotHostSupervisor {
+	readonly backend?: RemoteHostBackend;
+	createContainer(bot: BotProfile): Promise<SupervisorContainer>;
+	getContainer(botId: string): Promise<SupervisorContainer>;
+	startContainer(botId: string): Promise<SupervisorContainer>;
+	stopContainer(botId: string): Promise<SupervisorContainer>;
+	restartContainer(botId: string): Promise<SupervisorContainer>;
+	recreateContainer(bot: BotProfile, options?: { pull?: boolean }): Promise<SupervisorContainer>;
+	getContainerStats(botId: string): Promise<BotContainerStats>;
+	deleteContainer(botId: string): Promise<void>;
+	command(
+		botId: string,
+		args: string[],
+		stdin?: string,
+		options?: { timeoutMs?: number },
+	): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+	listFiles(botId: string, path: string): Promise<BotFileEntry[]>;
+	listSessionFiles?(botId: string): Promise<BotFileEntry[]>;
+	workspaceDirFor?(botId: string): string;
+	readFile(botId: string, path: string): Promise<Uint8Array>;
+	writeFile(botId: string, path: string, content: Uint8Array): Promise<void>;
+	syncSeed(botId: string): Promise<{ ok: boolean }>;
+	fetchVncAsset(botId: string, assetPath: string): Promise<Response>;
+	openVncSocket(botId: string): WebSocket;
+	connectExec(
+		bot: BotProfile,
+		routineToken: string,
+		onMessage: (frame: unknown) => void,
+		onClose: () => void,
+	): Promise<ExecSession>;
+	resetSessions?(botId: string): Promise<void>;
+	extractWorkspaceArchive?(botId: string, tarGzBase64: string): Promise<void>;
+	applyAgentSeed?(tarGzBase64: string, botIds?: readonly string[]): Promise<void>;
+}
+
+export class SupervisorClient implements BotHostSupervisor {
+	readonly backend: RemoteHostBackend = "docker";
 	readonly #baseUrl: string;
 	readonly #token: string;
 
@@ -239,11 +276,16 @@ export class SupervisorClient {
 		botId: string,
 		args: string[],
 		stdin?: string,
+		options?: { timeoutMs?: number },
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/command`, {
-			method: "POST",
-			body: JSON.stringify({ args, stdin }),
-		});
+		const response = await this.#request(
+			`/containers/${encodeURIComponent(botId)}/command`,
+			{
+				method: "POST",
+				body: JSON.stringify({ args, stdin }),
+			},
+			options?.timeoutMs ? Math.max(options.timeoutMs + 10_000, 30_000) : 180_000,
+		);
 		return (await response.json()) as { stdout: string; stderr: string; exitCode: number };
 	}
 
@@ -274,6 +316,28 @@ export class SupervisorClient {
 			method: "POST",
 		});
 		return (await response.json()) as { ok: boolean };
+	}
+
+	async extractWorkspaceArchive(botId: string, tarGzBase64: string): Promise<void> {
+		const raw = Buffer.from(tarGzBase64, "base64");
+		if (raw.byteLength === 0) return;
+		await this.#request(`/containers/${encodeURIComponent(botId)}/extract-workspace`, {
+			method: "POST",
+			headers: { "content-type": "application/gzip" },
+			body: new Blob([Uint8Array.from(raw)]),
+		});
+	}
+
+	async applyAgentSeed(tarGzBase64: string, botIds?: readonly string[]): Promise<void> {
+		const raw = Buffer.from(tarGzBase64, "base64");
+		if (raw.byteLength === 0 || !botIds || botIds.length === 0) return;
+		for (const botId of botIds) {
+			await this.#request(`/containers/${encodeURIComponent(botId)}/apply-seed`, {
+				method: "POST",
+				headers: { "content-type": "application/gzip" },
+				body: new Blob([Uint8Array.from(raw)]),
+			});
+		}
 	}
 
 	async fetchVncAsset(botId: string, assetPath: string): Promise<Response> {
@@ -433,8 +497,21 @@ export class SupervisorClient {
 		);
 		await opened.promise;
 		return {
-			send: frame => socket.send(JSON.stringify(frame)),
-			close: () => socket.close(),
+			send: frame => {
+				if (socket.readyState !== WebSocket.OPEN) return;
+				try {
+					socket.send(JSON.stringify(frame));
+				} catch {
+					// socket closing
+				}
+			},
+			close: () => {
+				try {
+					socket.close();
+				} catch {
+					// ignore
+				}
+			},
 		};
 	}
 }

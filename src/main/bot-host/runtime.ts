@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	APPROVAL_APPROVE,
@@ -58,11 +60,17 @@ import type {
 	BotMemoryKind,
 	BotMemoryScope,
 	BotMessageSearchHit,
+	BotMigrationBundle,
+	BotMigrationImportOptions,
+	BotMigrationResult,
 	BotSkillItem,
 	BotViewCard,
 	BotWebhook,
 	BotWorkspaceSettings,
 	CreateBotMemoryInput,
+	RemoteHostBackend,
+	RemoteHostInfo,
+	RemoteHostUpgradeResult,
 	UpdateBotMemoryInput,
 } from "../../shared/bot-protocol";
 import {
@@ -93,8 +101,9 @@ import {
 	type RpcMcpServerInput,
 	type RpcResponse,
 } from "../../shared/rpc-types";
-import { nextFireAfter } from "../../shared/schedule";
+import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import {
+	type ComputerHostMode,
 	ComputerToolExecutor,
 	computerHostToolDefinitions,
 	WORKSPACE_BG_TOOL_NAMES,
@@ -121,8 +130,9 @@ import type {
 	UpdateGroupInput,
 } from "./protocol";
 import { prepareRoutineProposal } from "./routine-proposals";
+import { parseSafeTarGzBase64 } from "./safe-tar";
 import type { BotCheckBack, BotStore } from "./store";
-import type { ExecSession, SupervisorClient, SupervisorContainer } from "./supervisor-client";
+import type { BotHostSupervisor, ExecSession, SupervisorContainer } from "./supervisor-client";
 
 type Listener = (event: BotEvent) => void;
 export interface SequencedBotEvent {
@@ -427,8 +437,11 @@ function remoteTeamHostToolDefinitions(isMain = false): HostToolDefinition[] {
 
 export class BotRuntime {
 	readonly #store: BotStore;
-	readonly #supervisor: SupervisorClient;
+	readonly #supervisor: BotHostSupervisor;
 	readonly #events: BotEventBus;
+	readonly #hostBackend: RemoteHostBackend;
+	readonly #hostPlatform: string;
+	readonly #upgradeCommand: string | null;
 	readonly #computerTools: ComputerToolExecutor;
 	readonly #running = new Set<string>();
 	readonly #queues = new Map<string, QueuedRun[]>();
@@ -460,6 +473,7 @@ export class BotRuntime {
 	readonly #runExitSignals = new Map<string, PromiseWithResolvers<void>>();
 	readonly #runUsage = new Map<string, BotRunUsageAccumulator>();
 	readonly #readyContainers = new Map<string, { containerId: string; startedAt: number | null; verifiedAt: number }>();
+	readonly #pendingContainers = new Map<string, Promise<SupervisorContainer>>();
 	readonly #pendingDeltas = new Map<string, { botId: string; runId: string; groupId: string | null; delta: string }>();
 	readonly #pendingSessions = new Map<string, Promise<BotSession>>();
 	readonly #sessionGenerations = new Map<string, number>();
@@ -473,7 +487,8 @@ export class BotRuntime {
 		emit: event => this.#events.emit(event),
 		openUrl: (botId, url) => {
 			this.#recordLog(botId, "info", `Authorization URL opened: ${url}`);
-			// In desktop containers, also open in the container Chromium (:99) so loopback callbacks complete.
+			// In Docker desktop containers, also open in the container Chromium (:99) so loopback callbacks complete.
+			if (this.#hostBackend !== "docker") return;
 			const latestBot = this.#store.getBot(botId);
 			if (latestBot && latestBot.containerProfile !== "headless") {
 				void this.#supervisor
@@ -505,18 +520,30 @@ export class BotRuntime {
 	readonly #idleSessionTimeoutMs: number;
 	#deltaFlushTimer: NodeJS.Timeout | null = null;
 	#idleSweepTimer: NodeJS.Timeout | null = null;
+	#upgradeInProgress = false;
+	#upgradeWatchdogTimer: NodeJS.Timeout | null = null;
 	#disposed = false;
 	#nextId = 0;
 
 	constructor(
 		store: BotStore,
-		supervisor: SupervisorClient,
+		supervisor: BotHostSupervisor,
 		events: BotEventBus,
-		options?: { maxRunRetries?: number; retryBaseDelayMs?: number; idleSessionTimeoutMs?: number },
+		options?: {
+			maxRunRetries?: number;
+			retryBaseDelayMs?: number;
+			idleSessionTimeoutMs?: number;
+			hostBackend?: RemoteHostBackend;
+			hostPlatform?: string;
+			upgradeCommand?: string;
+		},
 	) {
 		this.#store = store;
 		this.#supervisor = supervisor;
 		this.#events = events;
+		this.#hostBackend = options?.hostBackend ?? supervisor.backend ?? "docker";
+		this.#hostPlatform = options?.hostPlatform ?? process.platform;
+		this.#upgradeCommand = options?.upgradeCommand?.trim() || process.env.OMP_BOT_UPGRADE_CMD?.trim() || null;
 		this.#maxRunRetries = Math.max(0, options?.maxRunRetries ?? BOT_RUN_MAX_RETRIES);
 		this.#retryBaseDelayMs = Math.max(1, options?.retryBaseDelayMs ?? BOT_RUN_RETRY_BASE_MS);
 		const envIdle = Number(process.env.OMP_BOT_IDLE_SESSION_MS ?? "");
@@ -524,9 +551,25 @@ export class BotRuntime {
 			5_000,
 			options?.idleSessionTimeoutMs ?? (Number.isFinite(envIdle) && envIdle > 0 ? envIdle : DEFAULT_IDLE_SESSION_MS),
 		);
-		this.#computerTools = new ComputerToolExecutor(supervisor, botId => this.#store.getComputer(botId).takeover);
+		const computerHostMode: ComputerHostMode =
+			this.#hostBackend === "native"
+				? this.#hostPlatform === "darwin"
+					? "native-darwin"
+					: "native-linux"
+				: "container-linux";
+		this.#computerTools = new ComputerToolExecutor(supervisor, botId => this.#store.getComputer(botId).takeover, {
+			hostMode: computerHostMode,
+		});
 		this.#idleSweepTimer = setInterval(() => this.#sweepIdleSessions(), 60_000);
 		this.#idleSweepTimer.unref?.();
+	}
+
+	get hostBackend(): RemoteHostBackend {
+		return this.#hostBackend;
+	}
+
+	get hostPlatform(): string {
+		return this.#hostPlatform;
 	}
 
 	#sweepIdleSessions(): void {
@@ -619,7 +662,8 @@ export class BotRuntime {
 			updated.instructions !== previous.instructions ||
 			updated.approvalMode !== previous.approvalMode ||
 			updated.computerEnabled !== previous.computerEnabled ||
-			updated.containerProfile !== previous.containerProfile;
+			updated.containerProfile !== previous.containerProfile ||
+			updated.workDir !== previous.workDir;
 		const modelChanged = updated.model !== previous.model;
 		const runtimeSettingChanged =
 			updated.actMode !== previous.actMode ||
@@ -703,6 +747,10 @@ export class BotRuntime {
 			clearInterval(this.#idleSweepTimer);
 			this.#idleSweepTimer = null;
 		}
+		if (this.#upgradeWatchdogTimer) {
+			clearTimeout(this.#upgradeWatchdogTimer);
+			this.#upgradeWatchdogTimer = null;
+		}
 		this.#readyContainers.clear();
 		for (const turns of this.#activeGroupTurnsByGroup.values()) {
 			for (const turnId of turns) this.#cancelledGroupTurns.add(turnId);
@@ -771,8 +819,12 @@ export class BotRuntime {
 		this.#store.clearMessages(botId);
 		this.#store.clearDelegationsForBot(botId);
 		this.#store.clearDmRunsForBot(botId);
-		this.#store.setSetting(`session_file:${botId}:chat`, "");
-		await this.#supervisor.command(botId, ["rm", "-rf", "/data/.omp/agent/sessions"]).catch(() => undefined);
+		this.#store.clearBotSessionSettings(botId);
+		if (typeof this.#supervisor.resetSessions === "function") {
+			await this.#supervisor.resetSessions(botId).catch(() => undefined);
+		} else {
+			await this.#supervisor.command(botId, ["rm", "-rf", "/data/.omp/agent/sessions"]).catch(() => undefined);
+		}
 		const bot = this.#store.getBot(botId);
 		if (bot) this.#events.emit({ type: "bot.updated", bot });
 		this.#recordAudit(botId, "bot.reset_session", "info", null);
@@ -1517,30 +1569,52 @@ export class BotRuntime {
 
 	async readClipboard(botId: string): Promise<string> {
 		const bot = this.#store.getBot(botId);
-		if (bot?.containerProfile === "headless") {
+		if (this.#hostBackend === "docker" && bot?.containerProfile === "headless") {
 			throw new Error("Clipboard sync requires a desktop container.");
 		}
 		this.#recordAudit(botId, "clipboard.read", "info", null);
-		const result = await this.#supervisor.command(botId, ["xclip", "-selection", "clipboard", "-o"]);
+		const result =
+			this.#hostBackend === "native" && this.#hostPlatform === "darwin"
+				? await this.#supervisor.command(botId, ["pbpaste"])
+				: this.#hostBackend === "native"
+					? await this.#supervisor.command(botId, [
+							"sh",
+							"-c",
+							`if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste -n; else DISPLAY="\${DISPLAY:-:0}" xclip -selection clipboard -o; fi`,
+						])
+					: await this.#supervisor.command(botId, ["xclip", "-selection", "clipboard", "-o"]);
 		if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Could not read clipboard.");
 		return result.stdout;
 	}
 
 	async writeClipboard(botId: string, content: string): Promise<void> {
 		const bot = this.#store.getBot(botId);
-		if (bot?.containerProfile === "headless") {
+		if (this.#hostBackend === "docker" && bot?.containerProfile === "headless") {
 			throw new Error("Clipboard sync requires a desktop container.");
 		}
 		this.#recordAudit(botId, "clipboard.write", "info", null);
-		const result = await this.#supervisor.command(
-			botId,
-			[
-				"sh",
-				"-c",
-				"cat > /tmp/omp-clipboard; setsid xclip -selection clipboard -i < /tmp/omp-clipboard >/dev/null 2>&1 & for i in $(seq 1 50); do xclip -selection clipboard -o > /tmp/omp-clipboard-check 2>/dev/null || true; if cmp -s /tmp/omp-clipboard /tmp/omp-clipboard-check; then rm -f /tmp/omp-clipboard /tmp/omp-clipboard-check; exit 0; fi; sleep 0.05; done; rm -f /tmp/omp-clipboard /tmp/omp-clipboard-check; exit 1",
-			],
-			content,
-		);
+		const result =
+			this.#hostBackend === "native" && this.#hostPlatform === "darwin"
+				? await this.#supervisor.command(botId, ["pbcopy"], content)
+				: this.#hostBackend === "native"
+					? await this.#supervisor.command(
+							botId,
+							[
+								"sh",
+								"-c",
+								`umask 077; if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy; exit $?; fi; export DISPLAY="\${DISPLAY:-:0}"; tmp="$(mktemp /tmp/omp-clip-XXXXXX)"; chk="$(mktemp /tmp/omp-clip-chk-XXXXXX)"; trap 'rm -f "$tmp" "$chk"' EXIT; cat > "$tmp"; setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 & for i in $(seq 1 50); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then exit 0; fi; sleep 0.05; done; exit 1`,
+							],
+							content,
+						)
+					: await this.#supervisor.command(
+							botId,
+							[
+								"sh",
+								"-c",
+								"cat > /tmp/omp-clipboard; setsid xclip -selection clipboard -i < /tmp/omp-clipboard >/dev/null 2>&1 & for i in $(seq 1 50); do xclip -selection clipboard -o > /tmp/omp-clipboard-check 2>/dev/null || true; if cmp -s /tmp/omp-clipboard /tmp/omp-clipboard-check; then rm -f /tmp/omp-clipboard /tmp/omp-clipboard-check; exit 0; fi; sleep 0.05; done; rm -f /tmp/omp-clipboard /tmp/omp-clipboard-check; exit 1",
+							],
+							content,
+						);
 		if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Could not write clipboard.");
 	}
 
@@ -1701,6 +1775,14 @@ export class BotRuntime {
 
 	async #waitForContainerReady(bot: BotProfile, container: SupervisorContainer, runId?: string): Promise<void> {
 		if (container.state !== "running") throw new Error(`Bot computer is ${container.state}.`);
+		if (this.#hostBackend === "native") {
+			this.#readyContainers.set(bot.id, {
+				containerId: container.id,
+				startedAt: container.startedAt ?? null,
+				verifiedAt: Date.now(),
+			});
+			return;
+		}
 		const isAborted = () => this.#disposed || (runId !== undefined && this.#cancelledRuns.has(runId));
 		const profile = container.profile ?? bot.containerProfile ?? "headless";
 		if (profile === "headless") {
@@ -1747,6 +1829,20 @@ export class BotRuntime {
 	}
 
 	async #ensureComputer(bot: BotProfile, runId?: string): Promise<SupervisorContainer> {
+		const inFlight = this.#pendingContainers.get(bot.id);
+		if (inFlight) return await inFlight;
+		const work = this.#ensureComputerInner(bot, runId);
+		this.#pendingContainers.set(bot.id, work);
+		try {
+			return await work;
+		} finally {
+			if (this.#pendingContainers.get(bot.id) === work) {
+				this.#pendingContainers.delete(bot.id);
+			}
+		}
+	}
+
+	async #ensureComputerInner(bot: BotProfile, runId?: string): Promise<SupervisorContainer> {
 		let container: SupervisorContainer | null = null;
 		try {
 			container = await this.#supervisor.getContainer(bot.id);
@@ -2147,9 +2243,16 @@ export class BotRuntime {
 					if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
 					// Run precheckCommand serialized inside #drain after acquiring #running & container readiness (#12).
 					if (attempt === 0 && next.precheckCommand?.trim()) {
-						const check = await this.#supervisor
-							.command(bot.id, ["timeout", "15", "sh", "-c", next.precheckCommand.trim()])
-							.catch(() => ({ stdout: "", stderr: "", exitCode: 1 }));
+						const check =
+							this.#hostBackend === "native"
+								? await this.#supervisor
+										.command(bot.id, ["sh", "-c", next.precheckCommand.trim()], undefined, {
+											timeoutMs: 15_000,
+										})
+										.catch(() => ({ stdout: "", stderr: "", exitCode: 1 }))
+								: await this.#supervisor
+										.command(bot.id, ["timeout", "15", "sh", "-c", next.precheckCommand.trim()])
+										.catch(() => ({ stdout: "", stderr: "", exitCode: 1 }));
 						if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
 						if (check.exitCode !== 0) {
 							current = this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now() });
@@ -2583,6 +2686,28 @@ export class BotRuntime {
 	}
 
 	async #listContainerSessions(botId: string) {
+		if (this.#hostBackend === "native") {
+			const entries =
+				typeof this.#supervisor.listSessionFiles === "function"
+					? await this.#supervisor.listSessionFiles(botId).catch(() => [])
+					: await this.#supervisor.listFiles(botId, "/data/.omp/agent/sessions").catch(() => []);
+			return entries
+				.filter(entry => entry.kind === "file" && entry.name.endsWith(".jsonl"))
+				.sort((a, b) => b.updatedAt - a.updatedAt)
+				.slice(0, 60)
+				.map(entry => ({
+					id: path.posix.basename(entry.path, ".jsonl"),
+					path: entry.path,
+					cwd: "/data/workspace",
+					title: path.posix.basename(entry.path, ".jsonl"),
+					firstMessage: "",
+					messageCount: 0,
+					created: new Date(entry.updatedAt || Date.now()).toISOString(),
+					modified: new Date(entry.updatedAt || Date.now()).toISOString(),
+					size: entry.size,
+					status: "complete" as const,
+				}));
+		}
 		const res = await this.#supervisor
 			.command(botId, [
 				"sh",
@@ -3016,7 +3141,9 @@ export class BotRuntime {
 			BOT_ROUTINE_HOST_TOOL,
 			BOT_SAVE_SKILL_HOST_TOOL,
 			...workspaceBgHostToolDefinitions(),
-			...(bot.computerEnabled === false || bot.containerProfile === "headless" ? [] : computerHostToolDefinitions()),
+			...(bot.computerEnabled === false || (this.#hostBackend === "docker" && bot.containerProfile === "headless")
+				? []
+				: computerHostToolDefinitions(this.#computerTools.hostMode)),
 			...remoteTeamHostToolDefinitions(Boolean(bot.isMain)),
 		];
 	}
@@ -5119,7 +5246,7 @@ export class BotRuntime {
 			title,
 			body,
 			isConfirm: isConfirmApproval,
-			workDir: bot?.workDir || "/data/workspace",
+			workDir: this.#supervisor.workspaceDirFor?.(botId) ?? bot?.workDir ?? "/data/workspace",
 		});
 		if (
 			shouldAutoApproveBotAction({
@@ -5183,5 +5310,519 @@ export class BotRuntime {
 			id: request.id,
 			value: resolveApprovalChoice(options, resolution.approved, resolution.choice),
 		});
+	}
+
+	#resolveUpgradeCommand(): string | null {
+		if (this.#upgradeCommand) return this.#upgradeCommand;
+		const candidates = [
+			process.env.OMP_BOT_HOST_DIR ? path.join(process.env.OMP_BOT_HOST_DIR, "upgrade.sh") : null,
+			process.env.OMP_BOT_DATA_DIR ? path.join(process.env.OMP_BOT_DATA_DIR, "upgrade.sh") : null,
+			path.join(os.homedir(), ".omp-bot-host", "upgrade.sh"),
+			path.join(os.homedir(), ".omp", "bot-host", "upgrade.sh"),
+		].filter((candidate): candidate is string => Boolean(candidate));
+		for (const scriptPath of candidates) {
+			try {
+				if (fs.existsSync(scriptPath)) {
+					// Always use bash (never POSIX sh/dash) because upgrade.sh uses set -euo pipefail.
+					return `bash "${scriptPath.replaceAll('"', '\\"')}"`;
+				}
+			} catch {
+				// ignore stat errors
+			}
+		}
+		return null;
+	}
+
+	getHostInfo(): RemoteHostInfo {
+		const upgradeCmd = this.#resolveUpgradeCommand();
+		const canSelfUpgrade = Boolean(upgradeCmd);
+		const upgradeHint = canSelfUpgrade
+			? undefined
+			: this.#hostBackend === "docker"
+				? "Docker hosts upgrade via your saved SSH profile (or by running ~/.omp-bot-host/upgrade.sh on the server)."
+				: "This host does not have an in-place upgrade script configured yet. Re-deploy once via SSH to enable one-click upgrades.";
+		return {
+			hostVersion: "2",
+			hostBackend: this.#hostBackend,
+			hostPlatform: this.#hostPlatform,
+			arch: process.arch,
+			uptimeSec: Math.round(process.uptime()),
+			capabilities: [
+				"smart-auto",
+				"memory-fts",
+				"logs",
+				"skills",
+				"view-card-persist",
+				"message-pagination",
+				"oauth-url",
+				"self-config",
+				"ask-back-answer",
+				"message-search",
+				"migration-import",
+				...(canSelfUpgrade ? ["host-upgrade"] : []),
+				...(this.#hostBackend === "native" ? ["native-host"] : []),
+			],
+			canSelfUpgrade,
+			...(upgradeHint ? { upgradeHint } : {}),
+		};
+	}
+
+	async triggerHostUpgrade(actorTokenId?: string): Promise<RemoteHostUpgradeResult> {
+		if (this.#upgradeInProgress) {
+			return {
+				ok: true,
+				status: "restarting",
+				message: "Upgrade is already in progress; the host will restart shortly.",
+			};
+		}
+		const upgradeCmd = this.#resolveUpgradeCommand();
+		if (!upgradeCmd) {
+			return {
+				ok: false,
+				status: "unsupported",
+				message:
+					this.#hostBackend === "docker"
+						? "Docker hosts upgrade via your saved SSH profile instead of in-container self-upgrade."
+						: "This host does not have an in-place upgrade script configured. Re-deploy via SSH once to enable one-click upgrades.",
+			};
+		}
+		this.#upgradeInProgress = true;
+		const chief = this.#store.ensureChiefBot();
+		const actorTag = actorTokenId ? ` token=${actorTokenId}` : "";
+		this.#recordAudit(
+			chief.id,
+			"host.upgrade",
+			"info",
+			`Triggered in-place upgrade (${this.#hostBackend}${actorTag})`,
+		);
+		if (this.#upgradeWatchdogTimer) clearTimeout(this.#upgradeWatchdogTimer);
+		this.#upgradeWatchdogTimer = setTimeout(() => {
+			this.#upgradeInProgress = false;
+			this.#upgradeWatchdogTimer = null;
+		}, 5 * 60_000);
+		this.#upgradeWatchdogTimer.unref?.();
+
+		const timer = setTimeout(() => {
+			try {
+				const child = Bun.spawn(["bash", "-c", upgradeCmd], {
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+					env: process.env,
+				});
+				child.unref();
+				void child.exited.then(async code => {
+					this.#upgradeInProgress = false;
+					if (this.#upgradeWatchdogTimer) {
+						clearTimeout(this.#upgradeWatchdogTimer);
+						this.#upgradeWatchdogTimer = null;
+					}
+					if (code !== 0) {
+						const errText = await new Response(child.stderr).text().catch(() => "");
+						this.#recordLog(
+							chief.id,
+							"error",
+							`Host upgrade script exited with code ${code}: ${errText.trim().slice(0, 400)}`,
+						);
+					}
+				});
+			} catch (err) {
+				this.#upgradeInProgress = false;
+				if (this.#upgradeWatchdogTimer) {
+					clearTimeout(this.#upgradeWatchdogTimer);
+					this.#upgradeWatchdogTimer = null;
+				}
+				this.#recordLog(
+					chief.id,
+					"error",
+					`Failed to spawn host upgrade: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}, 350);
+		timer.unref?.();
+		return {
+			ok: true,
+			status: "restarting",
+			message: "Host upgrade started. The connection will briefly restart and reconnect automatically.",
+		};
+	}
+
+	async importMigrationBundle(
+		bundle: BotMigrationBundle,
+		options?: BotMigrationImportOptions,
+		actorTokenId?: string,
+	): Promise<BotMigrationResult> {
+		if (bundle?.version !== 1 || !Array.isArray(bundle.bots)) {
+			throw new Error("Invalid migration bundle (expected version 1 with bots array).");
+		}
+		const conflictStrategy = options?.conflictStrategy ?? "merge";
+		const includeWorkspaces = options?.includeWorkspaces !== false;
+		const includeAgentSeed = options?.includeAgentSeed !== false;
+		const includeMessages = options?.includeMessages === true;
+		const warnings: string[] = [];
+		const botIdMap: Record<string, string> = {};
+		const groupIdMap: Record<string, string> = {};
+		let botsCreated = 0;
+		let botsUpdated = 0;
+		let botsSkipped = 0;
+		let groupsSynced = 0;
+		let routinesSynced = 0;
+		let memoriesSynced = 0;
+		let messagesImported = 0;
+		let workspacesSynced = 0;
+		let agentSeedApplied = false;
+
+		const allowedApprovalModes = new Set(["inherit", "smart-auto", "ask", "workspace-auto", "full-auto"]);
+		const allowedActModes = new Set(["auto", "on", "off"]);
+		const allowedTakeoverModes = new Set(["fallback", "foreground", "always", "refuse"]);
+		const allowedGlobalPolicies = new Set(["smart-auto", "full-auto", "ask"]);
+		const allowedMsgRoles = new Set(["user", "assistant", "system"]);
+
+		if (
+			bundle.workspaceSettings &&
+			conflictStrategy === "merge" &&
+			allowedGlobalPolicies.has(bundle.workspaceSettings.defaultApprovalMode)
+		) {
+			this.updateWorkspaceSettings({ defaultApprovalMode: bundle.workspaceSettings.defaultApprovalMode });
+		}
+
+		const remoteChief = this.#store.ensureChiefBot();
+		const existingByName = new Map<string, BotProfile>();
+		for (const b of this.#store.listBots()) {
+			if (!b.isMain) {
+				existingByName.set(b.name.trim().toLowerCase(), b);
+			}
+		}
+
+		for (const src of bundle.bots) {
+			if (!src || typeof src.sourceBotId !== "string" || typeof src.name !== "string" || !src.name.trim()) continue;
+			const safeApprovalMode =
+				typeof src.approvalMode === "string" && allowedApprovalModes.has(src.approvalMode)
+					? src.approvalMode
+					: undefined;
+			const safeActMode =
+				typeof src.actMode === "string" && allowedActModes.has(src.actMode) ? src.actMode : undefined;
+			const safeTakeover =
+				typeof src.computerTakeover === "string" && allowedTakeoverModes.has(src.computerTakeover)
+					? src.computerTakeover
+					: undefined;
+			const safeTimeout =
+				typeof src.approvalTimeoutSec === "number" &&
+				Number.isFinite(src.approvalTimeoutSec) &&
+				src.approvalTimeoutSec >= 30 &&
+				src.approvalTimeoutSec <= 86_400
+					? Math.round(src.approvalTimeoutSec)
+					: undefined;
+			const safeDailyBudget =
+				src.dailyBudgetUsd === null
+					? null
+					: typeof src.dailyBudgetUsd === "number" && Number.isFinite(src.dailyBudgetUsd) && src.dailyBudgetUsd > 0
+						? src.dailyBudgetUsd
+						: undefined;
+			const safeMaxRunCost =
+				src.maxRunCostUsd === null
+					? null
+					: typeof src.maxRunCostUsd === "number" && Number.isFinite(src.maxRunCostUsd) && src.maxRunCostUsd > 0
+						? src.maxRunCostUsd
+						: undefined;
+			const commonPatch: UpdateBotInput = {
+				...(typeof src.role === "string" ? { role: src.role } : {}),
+				...(typeof src.avatar === "string" ? { avatar: src.avatar } : {}),
+				...(typeof src.avatarShape === "string" && src.avatarShape ? { avatarShape: src.avatarShape } : {}),
+				...(typeof src.avatarColor === "string" && src.avatarColor ? { avatarColor: src.avatarColor } : {}),
+				...(typeof src.instructions === "string" ? { instructions: src.instructions } : {}),
+				...(typeof src.model === "string" ? { model: src.model } : {}),
+				...(safeApprovalMode ? { approvalMode: safeApprovalMode } : {}),
+				...(safeActMode ? { actMode: safeActMode } : {}),
+				...(typeof src.computerEnabled === "boolean" ? { computerEnabled: src.computerEnabled } : {}),
+				...(safeTakeover ? { computerTakeover: safeTakeover } : {}),
+				...(typeof src.crossInstance === "boolean" ? { crossInstance: src.crossInstance } : {}),
+				...(safeTimeout !== undefined ? { approvalTimeoutSec: safeTimeout } : {}),
+				...(safeDailyBudget !== undefined ? { dailyBudgetUsd: safeDailyBudget } : {}),
+				...(safeMaxRunCost !== undefined ? { maxRunCostUsd: safeMaxRunCost } : {}),
+				...(src.section !== undefined ? { section: src.section } : {}),
+				...(typeof src.pinned === "boolean" ? { pinned: src.pinned } : {}),
+			};
+			if (src.isMain) {
+				botIdMap[src.sourceBotId] = remoteChief.id;
+				if (conflictStrategy === "merge") {
+					await this.updateBot(remoteChief.id, commonPatch);
+					botsUpdated += 1;
+				} else {
+					botsSkipped += 1;
+				}
+				continue;
+			}
+			const key = src.name.trim().toLowerCase();
+			const existing = existingByName.get(key);
+			if (existing) {
+				botIdMap[src.sourceBotId] = existing.id;
+				if (conflictStrategy === "skip") {
+					botsSkipped += 1;
+				} else {
+					await this.updateBot(existing.id, commonPatch);
+					botsUpdated += 1;
+				}
+				continue;
+			}
+			const created = await this.createBot({
+				name: src.name.trim(),
+				...commonPatch,
+			});
+			botIdMap[src.sourceBotId] = created.id;
+			existingByName.set(key, created);
+			botsCreated += 1;
+		}
+
+		const existingGroupsByName = new Map<string, BotGroup>();
+		for (const g of this.#store.listGroups()) {
+			existingGroupsByName.set(g.name.trim().toLowerCase(), g);
+		}
+		for (const srcGroup of bundle.groups ?? []) {
+			if (!srcGroup || typeof srcGroup.name !== "string" || !srcGroup.name.trim()) continue;
+			const mappedMembers = [
+				...new Set(
+					(srcGroup.memberSourceBotIds ?? [])
+						.map((id: string) => botIdMap[id])
+						.filter((id): id is string => Boolean(id)),
+				),
+			];
+			if (mappedMembers.length === 0) {
+				warnings.push(`Skipped group "${srcGroup.name}": no mapped member bots.`);
+				continue;
+			}
+			const mappedAdmin = srcGroup.adminSourceBotId ? (botIdMap[srcGroup.adminSourceBotId] ?? null) : null;
+			const key = srcGroup.name.trim().toLowerCase();
+			const existing = existingGroupsByName.get(key);
+			if (existing) {
+				groupIdMap[srcGroup.sourceGroupId] = existing.id;
+				if (conflictStrategy === "merge") {
+					const mergedMembers = [...new Set([...existing.memberIds, ...mappedMembers])];
+					this.updateGroup(existing.id, {
+						memberIds: mergedMembers,
+						notice: srcGroup.notice ?? existing.notice,
+						mode: srcGroup.mode === "admin" || srcGroup.mode === "everyone" ? srcGroup.mode : existing.mode,
+						adminBotId: mappedAdmin ?? existing.adminBotId,
+						...(srcGroup.section !== undefined ? { section: srcGroup.section } : {}),
+						...(typeof srcGroup.pinned === "boolean" ? { pinned: srcGroup.pinned } : {}),
+					});
+					groupsSynced += 1;
+				}
+			} else {
+				const created = this.createGroup({
+					name: srcGroup.name.trim(),
+					memberIds: mappedMembers,
+					notice: srcGroup.notice ?? "",
+					mode: srcGroup.mode === "admin" || srcGroup.mode === "everyone" ? srcGroup.mode : "everyone",
+					adminBotId: mappedAdmin,
+					...(srcGroup.section !== undefined ? { section: srcGroup.section } : {}),
+					...(typeof srcGroup.pinned === "boolean" ? { pinned: srcGroup.pinned } : {}),
+				});
+				groupIdMap[srcGroup.sourceGroupId] = created.id;
+				existingGroupsByName.set(key, created);
+				groupsSynced += 1;
+			}
+		}
+
+		const canonicalScheduleKey = (schedule: BotRoutine["schedule"]): string => {
+			if (schedule.kind === "interval") return `interval:${schedule.everyMs}`;
+			if (schedule.kind === "cron") {
+				return `cron:${schedule.expr.trim().replace(/\s+/g, " ").toLowerCase()}|${schedule.tz.trim()}`;
+			}
+			return `once:${schedule.at}`;
+		};
+
+		const existingRoutinesByBot = new Map<string, Set<string>>();
+		for (const r of this.#store.listRoutines()) {
+			let set = existingRoutinesByBot.get(r.botId);
+			if (!set) {
+				set = new Set();
+				existingRoutinesByBot.set(r.botId, set);
+			}
+			set.add(`${r.name.trim().toLowerCase()}|${canonicalScheduleKey(r.schedule)}`);
+		}
+		for (const srcRoutine of bundle.routines ?? []) {
+			const targetBotId = botIdMap[srcRoutine.sourceBotId];
+			if (!targetBotId || !srcRoutine.name?.trim() || !srcRoutine.schedule) continue;
+			const routineEnabled = srcRoutine.enabled !== false;
+			const scheduleCheck = validateRoutineSchedule(srcRoutine.schedule, Date.now(), routineEnabled);
+			if (!scheduleCheck.ok) {
+				warnings.push(`Skipped routine "${srcRoutine.name}": ${scheduleCheck.error}`);
+				continue;
+			}
+			const dedupKey = `${srcRoutine.name.trim().toLowerCase()}|${canonicalScheduleKey(scheduleCheck.schedule)}`;
+			let existingSet = existingRoutinesByBot.get(targetBotId);
+			if (existingSet?.has(dedupKey)) {
+				continue;
+			}
+			try {
+				const created = this.#store.createRoutine(
+					{
+						botId: targetBotId,
+						name: srcRoutine.name.trim(),
+						prompt: srcRoutine.prompt,
+						schedule: scheduleCheck.schedule,
+						enabled: routineEnabled,
+						...(srcRoutine.mode ? { mode: srcRoutine.mode } : {}),
+						...(srcRoutine.precheckCommand !== undefined ? { precheckCommand: srcRoutine.precheckCommand } : {}),
+						...(srcRoutine.model !== undefined ? { model: srcRoutine.model } : {}),
+						...(srcRoutine.gateModel !== undefined ? { gateModel: srcRoutine.gateModel } : {}),
+						...(srcRoutine.suppressNoop !== undefined ? { suppressNoop: srcRoutine.suppressNoop } : {}),
+						...(srcRoutine.misfirePolicy ? { misfirePolicy: srcRoutine.misfirePolicy } : {}),
+					},
+					scheduleCheck.nextRunAt,
+				);
+				this.#events.emit({ type: "routine.updated", routine: created });
+				if (!existingSet) {
+					existingSet = new Set();
+					existingRoutinesByBot.set(targetBotId, existingSet);
+				}
+				existingSet.add(dedupKey);
+				routinesSynced += 1;
+			} catch (err) {
+				warnings.push(`Skipped routine "${srcRoutine.name}": ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+
+		const existingMemories = new Set<string>();
+		for (const mem of this.#store.listMemories({ limit: 5000 })) {
+			existingMemories.add(`${mem.scope}|${mem.scopeId}|${mem.content.trim().toLowerCase()}`);
+		}
+		for (const srcMem of bundle.memories ?? []) {
+			if (!srcMem.content?.trim()) continue;
+			let scopeId = srcMem.scopeId;
+			if (srcMem.scope === "user" || srcMem.scope === "team") {
+				scopeId = "global";
+			} else if (srcMem.scope === "bot") {
+				const mapped = botIdMap[srcMem.scopeId];
+				if (!mapped) continue;
+				scopeId = mapped;
+			} else if (srcMem.scope === "group") {
+				const mapped = groupIdMap[srcMem.scopeId];
+				if (!mapped) continue;
+				scopeId = mapped;
+			}
+			const dedupKey = `${srcMem.scope}|${scopeId}|${srcMem.content.trim().toLowerCase()}`;
+			if (existingMemories.has(dedupKey)) continue;
+			try {
+				this.addMemory({
+					scope: srcMem.scope,
+					scopeId,
+					kind: srcMem.kind ?? "note",
+					content: srcMem.content.trim(),
+					pinned: srcMem.pinned === true,
+					author: srcMem.author || "migration",
+				});
+				existingMemories.add(dedupKey);
+				memoriesSynced += 1;
+			} catch (err) {
+				warnings.push(`Memory import skipped: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+
+		if (includeMessages && Array.isArray(bundle.messages) && bundle.messages.length > 0) {
+			const existingMsgKeysByBot = new Map<string, Set<string>>();
+			const maxImportedTsByBot = new Map<string, number>();
+			for (const srcMsg of bundle.messages) {
+				const targetBotId = botIdMap[srcMsg.sourceBotId];
+				if (!targetBotId || !srcMsg.content?.trim() || !allowedMsgRoles.has(srcMsg.role)) continue;
+				let existingSet = existingMsgKeysByBot.get(targetBotId);
+				if (!existingSet) {
+					existingSet = new Set(
+						this.#store.listMessages(targetBotId, 500).map(m => `${m.role}|${m.createdAt}|${m.content.trim()}`),
+					);
+					existingMsgKeysByBot.set(targetBotId, existingSet);
+				}
+				const createdAt =
+					typeof srcMsg.createdAt === "number" && Number.isFinite(srcMsg.createdAt) && srcMsg.createdAt > 0
+						? Math.min(Math.round(srcMsg.createdAt), Date.now())
+						: Date.now();
+				const msgKey = `${srcMsg.role}|${createdAt}|${srcMsg.content.trim()}`;
+				if (existingSet.has(msgKey)) continue;
+				const added = this.#store.addMessage(targetBotId, srcMsg.role, srcMsg.content, null, { createdAt });
+				this.#events.emit({ type: "message.created", message: added });
+				existingSet.add(msgKey);
+				maxImportedTsByBot.set(targetBotId, Math.max(maxImportedTsByBot.get(targetBotId) ?? 0, added.createdAt));
+				messagesImported += 1;
+			}
+			// Mark historical imported messages as read so migrated dormant bots don't show bogus unread badges.
+			for (const [botId, maxTs] of maxImportedTsByBot) {
+				this.#store.markTargetRead(`bot:${botId}`, maxTs);
+			}
+		}
+
+		if (includeAgentSeed && typeof bundle.agentSeedTarGzBase64 === "string" && bundle.agentSeedTarGzBase64.trim()) {
+			try {
+				await parseSafeTarGzBase64(bundle.agentSeedTarGzBase64);
+				const mappedTargets = [...new Set(Object.values(botIdMap))];
+				if (typeof this.#supervisor.applyAgentSeed === "function") {
+					if (this.#hostBackend === "docker") {
+						for (const targetBotId of mappedTargets) {
+							const targetBot = this.#store.getBot(targetBotId);
+							if (targetBot) await this.#ensureComputer(targetBot);
+						}
+					}
+					await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, mappedTargets);
+					agentSeedApplied = true;
+				}
+			} catch (err) {
+				warnings.push(`Agent seed import failed: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+
+		if (includeWorkspaces && bundle.workspaceArchives && isRecord(bundle.workspaceArchives)) {
+			for (const [srcBotId, b64] of Object.entries(bundle.workspaceArchives)) {
+				if (typeof b64 !== "string" || !b64.trim()) continue;
+				const targetBotId = botIdMap[srcBotId];
+				if (!targetBotId) continue;
+				const targetBot = this.#store.getBot(targetBotId);
+				if (!targetBot) continue;
+				try {
+					await parseSafeTarGzBase64(b64);
+					if (this.#hostBackend === "docker") {
+						await this.#ensureComputer(targetBot);
+					}
+					if (typeof this.#supervisor.extractWorkspaceArchive === "function") {
+						await this.#supervisor.extractWorkspaceArchive(targetBotId, b64);
+						workspacesSynced += 1;
+					} else {
+						warnings.push(`Workspace extract unsupported for "${targetBot.name}".`);
+					}
+				} catch (err) {
+					warnings.push(
+						`Workspace extract for "${targetBot.name}" failed: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+			}
+		}
+
+		for (const targetBotId of new Set(Object.values(botIdMap))) {
+			if (!this.#running.has(targetBotId) && !this.#activeRuns.has(targetBotId)) {
+				this.#closeSession(targetBotId);
+			}
+		}
+
+		const actorTag = actorTokenId ? ` token=${actorTokenId}` : "";
+		this.#recordAudit(
+			remoteChief.id,
+			"migration.import",
+			"info",
+			`Imported bots(+${botsCreated}/~${botsUpdated}), groups(${groupsSynced}), routines(${routinesSynced}), memories(${memoriesSynced}), workspaces(${workspacesSynced})${actorTag}`,
+		);
+
+		return {
+			ok: true,
+			botsCreated,
+			botsUpdated,
+			botsSkipped,
+			groupsSynced,
+			routinesSynced,
+			memoriesSynced,
+			messagesImported,
+			workspacesSynced,
+			agentSeedApplied,
+			botIdMap,
+			warnings,
+		};
 	}
 }

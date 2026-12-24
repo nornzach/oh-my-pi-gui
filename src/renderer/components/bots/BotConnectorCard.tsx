@@ -25,6 +25,7 @@ import type {
 	BotConnectorItem,
 	BotConnectorOAuthPrompt,
 } from "../../../shared/bot-protocol";
+import { isMcpAuthRequired, isMcpNoOAuthError, mergeAuthoritativeConnectorItem } from "../../../shared/connector-utils";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { connectorItemKey, deriveConnectorItemAfterAction, useBotHostStore } from "../../stores/bot-host";
@@ -100,6 +101,11 @@ function connectorSyncKey(item: BotConnectorItem): string {
 		item.status,
 		item.authState,
 		item.lastError,
+		item.builtinSkipped,
+		item.builtinReason,
+		item.platformSkipped,
+		item.platformReason,
+		item.missingEnvVars,
 		item.installed,
 		item.enabled,
 		item.toolCount,
@@ -349,6 +355,13 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 					? rec.authState
 					: undefined,
 			lastError: typeof rec.lastError === "string" ? rec.lastError : undefined,
+			builtinSkipped: typeof rec.builtinSkipped === "boolean" ? rec.builtinSkipped : undefined,
+			builtinReason: typeof rec.builtinReason === "string" ? rec.builtinReason : undefined,
+			platformSkipped: typeof rec.platformSkipped === "boolean" ? rec.platformSkipped : undefined,
+			platformReason: typeof rec.platformReason === "string" ? rec.platformReason : undefined,
+			missingEnvVars: Array.isArray(rec.missingEnvVars)
+				? rec.missingEnvVars.filter((v): v is string => typeof v === "string" && v.length > 0)
+				: undefined,
 			transport:
 				rec.transport === "stdio" || rec.transport === "http" || rec.transport === "sse"
 					? rec.transport
@@ -408,10 +421,9 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 		setLocalItem(initialItem);
 	}, [incomingKey, initialItem]);
 
-	// Reconcile against live store snapshot so historical chat cards stay up-to-date.
-	const item: BotConnectorItem = liveStoreItem
-		? { ...localItem, ...liveStoreItem, proposedMcp: undefined }
-		: localItem;
+	// Reconcile against live store snapshot so historical chat cards stay up-to-date
+	// and cleared diagnostic fields never resurrect from stale initial snapshots.
+	const item: BotConnectorItem = liveStoreItem ? mergeAuthoritativeConnectorItem(localItem, liveStoreItem) : localItem;
 
 	const isMcp = item.itemType === "mcp";
 	const isAnyBusy = busy || busyAction !== null;
@@ -442,12 +454,21 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				: await runActionStore(actionPayload);
 			if (!mountedRef.current) return;
 			const elapsedMs = res.durationMs ?? Math.max(0, Date.now() - startedAt);
-			const checkedAt = action === "test" ? formatCheckTime(Date.now()) : undefined;
+			const checkedAt = action === "test" || action === "reauth" ? formatCheckTime(Date.now()) : undefined;
 			if (!res.ok) {
+				const rawError = res.error || res.message;
+				const noOAuth = res.code === "oauth_not_required" || (action === "reauth" && isMcpNoOAuthError(rawError));
+				const shadowedExa = res.code === "native_exa_shadowed";
+				const localizedText = noOAuth
+					? t("bots.connectors.reauthNotRequired")
+					: shadowedExa
+						? t("bots.connectors.nativeExaShadowed")
+						: rawError;
 				setFeedback({
 					ok: false,
-					text: res.error || res.message,
-					...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
+					text: localizedText,
+					title: rawError,
+					...(action === "test" ? { durationMs: elapsedMs, checkedAt } : checkedAt ? { checkedAt } : {}),
 				});
 				return;
 			}
@@ -458,14 +479,23 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			}
 			const nextItem = deriveConnectorItemAfterAction(item, actionPayload, res) ?? item;
 			setLocalItem(nextItem);
-			setFeedback({
-				ok: true,
-				text: t(`bots.connectors.ok.${action}`, { name: item.name }),
-				title: res.message,
-				toolNames: res.toolNames,
-				restartRequired: Boolean(res.restartRequired || res.activation === "restart-required"),
-				...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
-			});
+			// Do not show a misleading green "Connected" banner when a connect/enable/reconnect
+			// ended still disconnected with auth/env/error diagnostics — let those diagnostics stay visible.
+			const isUnsettledConnect =
+				isMcp &&
+				(action === "connect" || action === "enable" || action === "reconnect") &&
+				nextItem.status !== "connected" &&
+				Boolean(res.authRequired || nextItem.lastError || nextItem.missingEnvVars?.length);
+			if (!isUnsettledConnect) {
+				setFeedback({
+					ok: true,
+					text: t(`bots.connectors.ok.${action}`, { name: item.name }),
+					title: res.message,
+					toolNames: res.toolNames,
+					restartRequired: Boolean(res.restartRequired || res.activation === "restart-required"),
+					...(action === "test" ? { durationMs: elapsedMs, checkedAt } : {}),
+				});
+			}
 			onMutated?.(nextItem, action);
 		} catch (error) {
 			if (!mountedRef.current) return;
@@ -503,10 +533,21 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	if (removed) return null;
 
 	const isRemovedInStore = removedInStore && !liveStoreItem;
-	const needsAuth = !isRemovedInStore && isMcp && (item.authState === "required" || item.authState === "expired");
 	const isConnecting = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connecting";
 	const isConnected = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connected";
+	const isBuiltinSkipped = !isRemovedInStore && isMcp && Boolean(item.builtinSkipped) && !isConnected;
+	const missingEnvVars =
+		!isRemovedInStore && isMcp && !isConnected && item.missingEnvVars && item.missingEnvVars.length > 0
+			? item.missingEnvVars
+			: null;
 	const isHttpOrSse = isMcp && (item.transport === "http" || item.transport === "sse");
+	const needsAuth =
+		!isRemovedInStore &&
+		isHttpOrSse &&
+		!isBuiltinSkipped &&
+		!missingEnvVars &&
+		(item.authState === "required" || item.authState === "expired" || (!isConnected && isMcpAuthRequired(item)));
+	const canReauthorize = isHttpOrSse && item.authState === "authorized";
 	const isProposedMcp = !isRemovedInStore && isMcp && Boolean(item.proposedMcp) && !item.installed;
 	const isPluginEnabled = !isRemovedInStore && !isMcp && Boolean(item.installed) && item.enabled !== false;
 	const isNpmPlugin = !isMcp && item.sourceType === "npm";
@@ -519,11 +560,13 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			? "bg-(--omp-success)"
 			: isConnecting
 				? "animate-pulse bg-(--omp-accent)"
-				: needsAuth
+				: needsAuth || missingEnvVars
 					? "bg-(--omp-warning)"
-					: isProposedMcp
+					: isBuiltinSkipped
 						? "bg-(--omp-accent)"
-						: "bg-(--omp-dim)";
+						: isProposedMcp
+							? "bg-(--omp-accent)"
+							: "bg-(--omp-dim)";
 
 	const statusLabel = isRemovedInStore
 		? t("bots.connectors.removed")
@@ -532,13 +575,15 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			: isMcp
 				? isConnecting
 					? t("bots.connectors.connecting")
-					: needsAuth
-						? t("bots.connectors.authRequired")
-						: isConnected
-							? item.toolCount !== undefined && item.toolCount > 0
-								? t("bots.connectors.connectedTools", { count: item.toolCount })
-								: t("bots.connectors.connected")
-							: t("bots.connectors.disconnected")
+					: isBuiltinSkipped
+						? t("bots.connectors.builtinCovered")
+						: needsAuth
+							? t("bots.connectors.authRequired")
+							: isConnected
+								? item.toolCount !== undefined && item.toolCount > 0
+									? t("bots.connectors.connectedTools", { count: item.toolCount })
+									: t("bots.connectors.connected")
+								: t("bots.connectors.disconnected")
 				: item.installed
 					? isPluginEnabled
 						? t("bots.connectors.enabled")
@@ -663,7 +708,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 									>
 										{busyAction === "reconnect" ? <Spinner size="sm" /> : <RotateCw size={13} />}
 									</button>
-									{isHttpOrSse && (
+									{canReauthorize && (
 										<button
 											type="button"
 											disabled={isAnyBusy}
@@ -692,17 +737,19 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 								</>
 							) : (
 								<>
-									<button
-										type="button"
-										disabled={isAnyBusy}
-										title={t("bots.connectors.reconnect")}
-										aria-label={t("bots.connectors.reconnect")}
-										onClick={() => void runAction("reconnect")}
-										className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
-									>
-										{busyAction === "reconnect" ? <Spinner size="sm" /> : <RotateCw size={13} />}
-									</button>
-									{isHttpOrSse && (
+									{!isBuiltinSkipped && (
+										<button
+											type="button"
+											disabled={isAnyBusy}
+											title={t("bots.connectors.reconnect")}
+											aria-label={t("bots.connectors.reconnect")}
+											onClick={() => void runAction("reconnect")}
+											className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+										>
+											{busyAction === "reconnect" ? <Spinner size="sm" /> : <RotateCw size={13} />}
+										</button>
+									)}
+									{canReauthorize && (
 										<button
 											type="button"
 											disabled={isAnyBusy}
@@ -854,8 +901,31 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				</div>
 			)}
 
-			{/* Server-reported persistent lastError */}
-			{isMcp && item.lastError && !feedback && busyAction !== "test" && (
+			{/* Built-in capability notice (e.g. native Exa / browser covers this MCP) */}
+			{isBuiltinSkipped && item.builtinReason && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
+				<div
+					data-bot-connector-builtin-reason=""
+					className="flex items-start gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)"
+				>
+					<span className="min-w-0 flex-1 break-words">{item.builtinReason}</span>
+				</div>
+			)}
+
+			{/* Missing environment variables diagnostic */}
+			{missingEnvVars && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
+				<div
+					data-bot-connector-missing-env=""
+					className="flex items-start gap-1.5 rounded-lg bg-(--omp-warning-dim) px-2 py-1 text-omp-xxs text-(--omp-warning)"
+				>
+					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+					<span className="min-w-0 flex-1 break-words">
+						{t("bots.connectors.missingEnvVars", { vars: missingEnvVars.join(", ") })}
+					</span>
+				</div>
+			)}
+
+			{/* Server-reported persistent lastError (shown alongside missingEnvVars when disconnected) */}
+			{isMcp && !isConnected && item.lastError && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
 				<div
 					data-bot-connector-last-error=""
 					className="flex items-start gap-1.5 rounded-lg bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
@@ -866,13 +936,15 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				</div>
 			)}
 
-			{busyAction === "test" ? (
+			{busyAction === "test" || busyAction === "reauth" ? (
 				<div
-					data-bot-connector-feedback="testing"
+					data-bot-connector-feedback={busyAction === "test" ? "testing" : "reauthorizing"}
 					className="flex items-center gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)"
 				>
 					<Spinner size="sm" />
-					<span className="min-w-0 flex-1 truncate">{t("mcp.wizard.testing")}</span>
+					<span className="min-w-0 flex-1 truncate">
+						{busyAction === "test" ? t("mcp.wizard.testing") : t("bots.connectors.reauthorizing")}
+					</span>
 				</div>
 			) : (
 				feedback && (
@@ -992,18 +1064,28 @@ export interface BotConnectorCardProps {
 	botId?: string;
 	items: BotConnectorItem[];
 	unavailableReason?: string;
+	/** Suppress the inline OAuth bar when an enclosing chat panel renders a single shared bar. */
+	hideOAuthBar?: boolean;
 }
 
-export function BotConnectorCard({ title, botId, items, unavailableReason }: BotConnectorCardProps) {
+export function BotConnectorCard({
+	title,
+	botId,
+	items,
+	unavailableReason,
+	hideOAuthBar = false,
+}: BotConnectorCardProps) {
 	const t = useT();
 	const [refreshing, setRefreshing] = useState(false);
 	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
 
 	if (items.length === 0 && !unavailableReason) return null;
 
-	// One bar per card: a per-row bar multiplies when pendingOAuth.connectorId is unset.
+	// One bar per card (suppressed when the host chat surface renders the canonical OAuth bar).
 	const matchingPendingOAuth =
-		pendingOAuth && (!pendingOAuth.botId || !botId || pendingOAuth.botId === botId) ? pendingOAuth : null;
+		!hideOAuthBar && pendingOAuth && (!pendingOAuth.botId || !botId || pendingOAuth.botId === botId)
+			? pendingOAuth
+			: null;
 
 	const handleRefresh = async () => {
 		if (refreshing) return;

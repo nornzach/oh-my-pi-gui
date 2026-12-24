@@ -2,17 +2,22 @@
 set -euo pipefail
 
 # omp Bot Host one-command installer (standalone or piped over SSH from omp GUI).
-# Requires a Linux or macOS host (amd64 / arm64) with Docker Engine + Compose v2.
+# Supports two backends:
+#   --backend native  Run directly on macOS / Linux host OS (ZERO Docker, native apps & GPU)
+#   --backend docker  Run isolated Docker containers (ideal for headless Linux VPS)
+#   --backend auto    Auto-select native on macOS / GUI Linux (or when Docker is absent), docker on headless Linux
 #
 # Structured output markers:
 #   OMP_BOT_PREFLIGHT_JSON=<json>
+#   OMP_BOT_BACKEND=<native|docker>
 #   OMP_BOT_HOST_URL=<https://... or http://...>
 #   OMP_BOT_PAIRING_CODE=<6-char code>
 
-# Ensure common Docker / Homebrew / OrbStack paths exist under non-interactive SSH.
-export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/sbin:/sbin"
+# Ensure common Bun / Docker / Homebrew / OrbStack paths exist under non-interactive SSH.
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/sbin:/sbin"
 
 INSTALL_DIR="${OMP_BOT_HOST_DIR:-$HOME/.omp-bot-host}"
+BACKEND_CHOICE="${OMP_BOT_BACKEND:-auto}"
 EXPOSURE_MODE="cloudflare-tunnel"
 TUNNEL_TOKEN="${CLOUDFLARED_TUNNEL_TOKEN:-}"
 PUBLIC_URL=""
@@ -20,6 +25,7 @@ BIND_ADDR="127.0.0.1:8080"
 CONTROL_IMAGE="${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}"
 DESKTOP_IMAGE="${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}"
 HEADLESS_IMAGE="${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}"
+GUI_REPO_URL="${OMP_GUI_REPO_URL:-https://github.com/nornzach/oh-my-pi-gui.git}"
 SKIP_PULL="0"
 PREFLIGHT_ONLY="0"
 
@@ -40,6 +46,11 @@ while [ "$#" -gt 0 ]; do
     --mode)
       require_arg "$@"
       EXPOSURE_MODE="$2"
+      shift 2
+      ;;
+    --backend)
+      require_arg "$@"
+      BACKEND_CHOICE="$2"
       shift 2
       ;;
     --tunnel-token)
@@ -95,11 +106,38 @@ case "$EXPOSURE_MODE" in
     ;;
 esac
 
+case "$BACKEND_CHOICE" in
+  auto|native|docker) ;;
+  *)
+    echo "[omp-bot-host] Invalid --backend '$BACKEND_CHOICE' (expected auto, native, or docker)." >&2
+    exit 2
+    ;;
+esac
+
 # Expand leading ~/ when passed inside single quotes over SSH.
 case "$INSTALL_DIR" in
   "~") INSTALL_DIR="$HOME" ;;
   "~/"*) INSTALL_DIR="$HOME/${INSTALL_DIR#~/}" ;;
 esac
+
+OS_KERNEL_INIT="$(uname -s 2>/dev/null || echo unknown)"
+RESOLVED_BACKEND="$BACKEND_CHOICE"
+if [ "$RESOLVED_BACKEND" = "auto" ]; then
+  # Preserve an existing installation's backend on upgrade/re-run before falling back to OS detection.
+  if [ -f "$INSTALL_DIR/.env" ] && grep -Eq '^OMP_BOT_BACKEND="?native"?' "$INSTALL_DIR/.env" 2>/dev/null; then
+    RESOLVED_BACKEND="native"
+  elif [ -f "$INSTALL_DIR/compose.yml" ] && [ ! -d "$INSTALL_DIR/app" ]; then
+    RESOLVED_BACKEND="docker"
+  elif [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+    RESOLVED_BACKEND="native"
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d /tmp/.X11-unix ] && [ -n "$(ls -A /tmp/.X11-unix 2>/dev/null || true)" ] || ls "/run/user/$(id -u)"/wayland-* >/dev/null 2>&1; then
+    RESOLVED_BACKEND="native"
+  elif ! command -v docker >/dev/null 2>&1; then
+    RESOLVED_BACKEND="native"
+  else
+    RESOLVED_BACKEND="docker"
+  fi
+fi
 
 if [ "$EXPOSURE_MODE" = "direct" ] && [ "$BIND_ADDR" = "127.0.0.1:8080" ]; then
   BIND_ADDR="0.0.0.0:8080"
@@ -278,7 +316,28 @@ run_preflight() {
   local docker_perm_denied="0"
   local docker_info_err=""
 
-  if ! command -v docker >/dev/null 2>&1; then
+  if [ "$RESOLVED_BACKEND" = "native" ]; then
+    if ! command -v curl >/dev/null 2>&1; then
+      add_check "docker" "fail" "Runtime Backend" \
+        "curl is required to install Native Bot Host runtime." \
+        "Install curl on this host and retry."
+    elif ! command -v git >/dev/null 2>&1; then
+      add_check "docker" "fail" "Runtime Backend" \
+        "git is required to sync Native Bot Host runtime." \
+        "Install git (macOS: xcode-select --install; Linux: sudo apt-get install -y git) and retry."
+    else
+      add_check "docker" "pass" "Runtime Backend" \
+        "Native Host Mode (${os_pretty}) — zero Docker required, direct host CPU/GPU & apps."
+    fi
+    if [ "$dir_writable" != "1" ]; then
+      add_check "permissions" "fail" "Account & Directory Permissions" \
+        "User '${current_user}' cannot write to install path ${INSTALL_DIR}." \
+        "Fix directory ownership or pass a writable --dir path."
+    else
+      add_check "permissions" "pass" "Account & Directory Permissions" \
+        "User '${current_user}' can run Native Bot Host in ${INSTALL_DIR}"
+    fi
+  elif ! command -v docker >/dev/null 2>&1; then
     local install_hint="curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker ${current_user}"
     if [ "$os_kernel" = "Darwin" ]; then
       install_hint="Install OrbStack (https://orbstack.dev) or Docker Desktop on this Mac, then start it."
@@ -319,27 +378,29 @@ run_preflight() {
     fi
   fi
 
-  if [ "$dir_writable" != "1" ]; then
-    add_check "permissions" "fail" "Account & Directory Permissions" \
-      "User '${current_user}' cannot write to install path ${INSTALL_DIR}." \
-      "Fix directory ownership or pass a writable --dir path."
-  elif [ "$docker_perm_denied" = "1" ]; then
-    add_check "permissions" "fail" "Account & Directory Permissions" \
-      "User '${current_user}' lacks permission to access /var/run/docker.sock." \
-      "Run on server: sudo usermod -aG docker ${current_user} && newgrp docker (or reconnect SSH)."
-  elif [ "$docker_ok" = "1" ]; then
-    local perm_note="User '${current_user}' can manage Docker containers and write to ${INSTALL_DIR}"
-    if [ "$current_uid" = "0" ]; then
-      perm_note="${perm_note} (root)"
-    elif [ "$has_nopass_sudo" = "1" ]; then
-      perm_note="${perm_note} (docker group, sudo ready)"
+  if [ "$RESOLVED_BACKEND" != "native" ]; then
+    if [ "$dir_writable" != "1" ]; then
+      add_check "permissions" "fail" "Account & Directory Permissions" \
+        "User '${current_user}' cannot write to install path ${INSTALL_DIR}." \
+        "Fix directory ownership or pass a writable --dir path."
+    elif [ "$docker_perm_denied" = "1" ]; then
+      add_check "permissions" "fail" "Account & Directory Permissions" \
+        "User '${current_user}' lacks permission to access /var/run/docker.sock." \
+        "Run on server: sudo usermod -aG docker ${current_user} && newgrp docker (or reconnect SSH)."
+    elif [ "$docker_ok" = "1" ]; then
+      local perm_note="User '${current_user}' can manage Docker containers and write to ${INSTALL_DIR}"
+      if [ "$current_uid" = "0" ]; then
+        perm_note="${perm_note} (root)"
+      elif [ "$has_nopass_sudo" = "1" ]; then
+        perm_note="${perm_note} (docker group, sudo ready)"
+      else
+        perm_note="${perm_note} (docker group, no sudo needed)"
+      fi
+      add_check "permissions" "pass" "Account & Directory Permissions" "$perm_note"
     else
-      perm_note="${perm_note} (docker group, no sudo needed)"
+      add_check "permissions" "warn" "Account & Directory Permissions" \
+        "Install directory ${INSTALL_DIR} is writable by '${current_user}', pending Docker daemon availability."
     fi
-    add_check "permissions" "pass" "Account & Directory Permissions" "$perm_note"
-  else
-    add_check "permissions" "warn" "Account & Directory Permissions" \
-      "Install directory ${INSTALL_DIR} is writable by '${current_user}', pending Docker daemon availability."
   fi
 
   # 4. Disk Space & Memory
@@ -388,7 +449,14 @@ run_preflight() {
     res_detail="Could not determine disk/memory capacity"
   fi
 
-  if [ -n "$disk_kb" ] && [ "$disk_kb" -lt 3145728 ]; then
+  if [ "$RESOLVED_BACKEND" = "native" ]; then
+    if [ -n "$disk_kb" ] && [ "$disk_kb" -lt 1048576 ]; then
+      add_check "resources" "warn" "Disk Space & Memory" \
+        "${res_detail} — low free disk space (< 1 GB)."
+    else
+      add_check "resources" "pass" "Disk Space & Memory" "$res_detail"
+    fi
+  elif [ -n "$disk_kb" ] && [ "$disk_kb" -lt 3145728 ]; then
     add_check "resources" "fail" "Disk Space & Memory" \
       "Only ${disk_gb_str} GB free disk space (at least 3 GB required for Bot Host + Desktop images)." \
       "Free disk space or run 'docker system prune -af' before deploying."
@@ -407,7 +475,15 @@ run_preflight() {
   port_num="${port_num:-8080}"
   local existing_omp="0"
   local legacy_conflict=""
-  if [ "$docker_ok" = "1" ]; then
+  if [ "$RESOLVED_BACKEND" = "native" ]; then
+    if [ -f "$INSTALL_DIR/.env" ] || [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ] || [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ]; then
+      existing_omp="1"
+      SUMMARY_EXISTING_STACK="true"
+    elif command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
+      existing_omp="1"
+      SUMMARY_EXISTING_STACK="true"
+    fi
+  elif [ "$docker_ok" = "1" ]; then
     local omp_containers=""
     omp_containers="$(docker ps -a --filter 'name=omp-bot-host-host' --format '{{.Names}}' 2>/dev/null || true)"
     if [ -n "$omp_containers" ]; then
@@ -457,6 +533,9 @@ run_preflight() {
     add_check "network" "fail" "Network & Image Registry" \
       "Named Cloudflare Tunnel token was provided without a Public Host URL." \
       "Fill in the Public Host URL (e.g. https://bots.example.com) in Advanced options, or clear the token to use Quick Tunnel."
+  elif [ "$RESOLVED_BACKEND" = "native" ]; then
+    add_check "network" "pass" "Network & Runtime" \
+      "Native Host Mode — no Docker image pulls required."
   elif [ "$SKIP_PULL" = "1" ]; then
     add_check "network" "pass" "Network & Image Registry" "Image pull check skipped (--skip-pull)."
   else
@@ -546,6 +625,7 @@ run_preflight() {
   if [ -n "$SUMMARY_TAILSCALE_IP" ]; then
     summary_json="${summary_json},\"tailscaleIp\":\"$(json_escape "$SUMMARY_TAILSCALE_IP")\""
   fi
+  summary_json="${summary_json},\"recommendedBackend\":\"$(json_escape "$RESOLVED_BACKEND")\""
   summary_json="${summary_json}}"
 
   echo "OMP_BOT_PREFLIGHT_JSON={\"ok\":${ok_bool},\"exposureMode\":\"$(json_escape "$EXPOSURE_MODE")\",\"summary\":${summary_json},\"checks\":[${PREFLIGHT_CHECKS_JSON}]}"
@@ -563,6 +643,356 @@ if [ "$PREFLIGHT_FAILED" = "1" ]; then
     echo "[omp-bot-host] $msg" >&2
   done
   exit 1
+fi
+
+install_native_host() {
+  echo "[phase:uploading-config] Preparing Native Bot Host in $INSTALL_DIR..."
+  mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin"
+  chmod 700 "$INSTALL_DIR" "$INSTALL_DIR/data" "$INSTALL_DIR/logs"
+
+  # 1. Ensure bun is installed
+  if ! command -v bun >/dev/null 2>&1; then
+    echo "[phase:pulling-images] Installing Bun runtime..."
+    curl -fsSL https://bun.sh/install | bash
+    export PATH="$HOME/.bun/bin:$PATH"
+  fi
+  BUN_BIN="$(command -v bun)"
+
+  # 2. Ensure omp CLI is available and verified
+  if ! command -v omp >/dev/null 2>&1; then
+    echo "[phase:pulling-images] Installing omp CLI..."
+    "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent
+    export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+  fi
+  OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
+  if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
+    echo "[omp-bot-host] Failed to locate executable 'omp' CLI after installation." >&2
+    exit 1
+  fi
+  "$OMP_BIN" --version >/dev/null 2>&1 || {
+    echo "[omp-bot-host] 'omp' binary at $OMP_BIN failed health check." >&2
+    exit 1
+  }
+
+  # 3. Sync ONLY bot-host + shared TypeScript sources via git sparse-checkout (cone mode: directories only, zero Electron / bun install!)
+  APP_DIR="$INSTALL_DIR/app"
+  echo "[phase:pulling-images] Syncing lightweight Bot Host runtime (zero Docker, zero Electron)..."
+  if [ -d "$APP_DIR/.git" ]; then
+    git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
+    git -C "$APP_DIR" fetch --depth=1 origin main
+    git -C "$APP_DIR" reset --hard origin/main
+  else
+    rm -rf "$APP_DIR"
+    if git clone --depth=1 --filter=blob:none --sparse "$GUI_REPO_URL" "$APP_DIR" 2>/dev/null; then
+      git -C "$APP_DIR" sparse-checkout set src/main src/shared
+    else
+      git clone --depth=1 "$GUI_REPO_URL" "$APP_DIR"
+    fi
+  fi
+
+  # 4. Safely merge sanitized local agent seed into ~/.omp/agent without clobbering existing credentials
+  if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
+    mkdir -p "$HOME/.omp/agent"
+    chmod 700 "$HOME/.omp/agent"
+    SEED_TMP="$(mktemp -d "${TMPDIR:-/tmp}/omp-seed-XXXXXX")"
+    chmod 700 "$SEED_TMP"
+    if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - --no-same-owner --no-same-permissions -C "$SEED_TMP" 2>/dev/null; then
+      for f in agent.db models.yml auth.json config.yml mcp.json; do
+        if [ -f "$SEED_TMP/$f" ] && [ ! -e "$HOME/.omp/agent/$f" ]; then
+          cp "$SEED_TMP/$f" "$HOME/.omp/agent/$f"
+          chmod 600 "$HOME/.omp/agent/$f"
+        fi
+      done
+      for skill_root in skills managed-skills; do
+        if [ -d "$SEED_TMP/$skill_root" ]; then
+          mkdir -p "$HOME/.omp/agent/$skill_root"
+          cp -Rn "$SEED_TMP/$skill_root/." "$HOME/.omp/agent/$skill_root/" 2>/dev/null || true
+        fi
+      done
+    fi
+    rm -rf "$SEED_TMP"
+    unset OMP_BOT_AGENT_SEED_TGZ_B64
+  fi
+
+  BIND_HOST="${BIND_ADDR%:*}"
+  if [ "$BIND_HOST" = "$BIND_ADDR" ] || [ -z "$BIND_HOST" ]; then
+    BIND_HOST="$( [ "$EXPOSURE_MODE" = "direct" ] && echo "0.0.0.0" || echo "127.0.0.1" )"
+  fi
+  PORT_NUM="${BIND_ADDR##*:}"
+  PORT_NUM="${PORT_NUM:-8080}"
+  LOG_FILE="$INSTALL_DIR/logs/bot-host.log"
+  TUNNEL_LOG="$INSTALL_DIR/logs/cloudflared.log"
+
+  # Quote every value cleanly in .env (0600)
+  {
+    printf 'OMP_BOT_BACKEND=%q\n' "native"
+    printf 'OMP_BOT_HOST=%q\n' "$BIND_HOST"
+    printf 'OMP_BOT_PORT=%q\n' "$PORT_NUM"
+    printf 'OMP_BOT_DATA_DIR=%q\n' "$INSTALL_DIR/data"
+    printf 'OMP_BOT_HOST_DIR=%q\n' "$INSTALL_DIR"
+    printf 'OMP_BOT_DB=%q\n' "$INSTALL_DIR/data/bot-host.db"
+    printf 'OMP_BOT_BIN=%q\n' "$OMP_BIN"
+    printf 'LANG=%q\n' "en_US.UTF-8"
+    printf 'LC_ALL=%q\n' "en_US.UTF-8"
+  } > "$INSTALL_DIR/.env"
+  chmod 600 "$INSTALL_DIR/.env"
+
+  if [ -n "$TUNNEL_TOKEN" ]; then
+    printf 'TUNNEL_TOKEN=%q\n' "$TUNNEL_TOKEN" > "$INSTALL_DIR/.tunnel.env"
+    chmod 600 "$INSTALL_DIR/.tunnel.env"
+  else
+    rm -f "$INSTALL_DIR/.tunnel.env"
+  fi
+
+  cat > "$INSTALL_DIR/run.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
+export LANG="en_US.UTF-8"
+export LC_ALL="en_US.UTF-8"
+set -a
+. "$INSTALL_DIR/.env"
+set +a
+cd "$APP_DIR"
+exec "$BUN_BIN" run src/main/bot-host/index.ts
+EOF
+  chmod +x "$INSTALL_DIR/run.sh"
+
+  # In-place self-upgrade script (used by POST /api/host/upgrade) — zero bun install!
+  cat > "$INSTALL_DIR/upgrade.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
+git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
+git -C "$APP_DIR" fetch --depth=1 origin main && git -C "$APP_DIR" reset --hard origin/main
+if [ "\$(uname -s)" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ]; then
+  launchctl kickstart -k "gui/\$(id -u)/sh.omp.bot-host" 2>/dev/null || {
+    launchctl bootout "gui/\$(id -u)/sh.omp.bot-host" 2>/dev/null || launchctl unload "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" 2>/dev/null || true
+    sleep 1
+    launchctl bootstrap "gui/\$(id -u)" "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" 2>/dev/null || launchctl load -w "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
+  }
+elif command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files omp-bot-host.service >/dev/null 2>&1; then
+  systemctl --user restart omp-bot-host.service
+else
+  if [ -f "$INSTALL_DIR/bot-host.pid" ]; then
+    kill "\$(cat "$INSTALL_DIR/bot-host.pid")" 2>/dev/null || true
+    sleep 1
+  fi
+  nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
+  echo \$! > "$INSTALL_DIR/bot-host.pid"
+fi
+EOF
+  chmod +x "$INSTALL_DIR/upgrade.sh"
+
+  echo "[phase:starting-services] Starting Native Bot Host service..."
+  if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+    PLIST_PATH="$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    # Stop existing service BEFORE truncating log file so stale pairing codes never leak.
+    launchctl bootout "gui/$(id -u)/sh.omp.bot-host" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    sleep 1
+    : > "$LOG_FILE"
+    cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>sh.omp.bot-host</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/env</string><string>bash</string><string>$INSTALL_DIR/run.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LANG</key><string>en_US.UTF-8</string>
+    <key>LC_ALL</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$LOG_FILE</string>
+  <key>StandardErrorPath</key><string>$LOG_FILE</string>
+</dict>
+</plist>
+EOF
+    launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH"
+  elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    UNIT_DIR="$HOME/.config/systemd/user"
+    mkdir -p "$UNIT_DIR"
+    systemctl --user stop omp-bot-host.service 2>/dev/null || true
+    : > "$LOG_FILE"
+    cat > "$UNIT_DIR/omp-bot-host.service" <<EOF
+[Unit]
+Description=omp Native Bot Host
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash "$INSTALL_DIR/run.sh"
+Restart=always
+RestartSec=3
+StandardOutput=append:$LOG_FILE
+StandardError=append:$LOG_FILE
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable omp-bot-host.service
+    systemctl --user restart omp-bot-host.service
+    if command -v loginctl >/dev/null 2>&1; then
+      loginctl enable-linger "$(whoami)" 2>/dev/null || true
+    fi
+  else
+    if [ -f "$INSTALL_DIR/bot-host.pid" ]; then
+      kill "$(cat "$INSTALL_DIR/bot-host.pid")" 2>/dev/null || true
+      sleep 1
+    fi
+    : > "$LOG_FILE"
+    nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
+    echo $! > "$INSTALL_DIR/bot-host.pid"
+  fi
+
+  echo "[phase:waiting-tunnel] Waiting for pairing code and endpoint..."
+  PAIRING_CODE=""
+  for _ in $(seq 1 40); do
+    PAIRING_CODE="$(grep -oE 'pairing code [A-Z0-9]{6,16}' "$LOG_FILE" 2>/dev/null | tail -n 1 | awk '{print $3}' || true)"
+    if [ -n "$PAIRING_CODE" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$PAIRING_CODE" ]; then
+    echo "[omp-bot-host] Timed out waiting for native Bot Host pairing code. Check $LOG_FILE." >&2
+    exit 1
+  fi
+
+  HOST_URL="$PUBLIC_URL"
+  # Launch cloudflared whenever cloudflare-tunnel mode is requested (including Named Tunnel with PUBLIC_URL!).
+  if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ]; then
+    CF_BIN="$(command -v cloudflared || true)"
+    if [ -z "$CF_BIN" ] && [ -x "$INSTALL_DIR/bin/cloudflared" ]; then
+      CF_BIN="$INSTALL_DIR/bin/cloudflared"
+    fi
+    if [ -z "$CF_BIN" ] && [ "$OS_KERNEL_INIT" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+      brew install cloudflared >/dev/null 2>&1 || true
+      CF_BIN="$(command -v cloudflared || true)"
+    elif [ -z "$CF_BIN" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
+      CF_ARCH="amd64"
+      case "$(uname -m 2>/dev/null || echo x86_64)" in
+        aarch64|arm64) CF_ARCH="arm64" ;;
+      esac
+      echo "[phase:waiting-tunnel] Downloading cloudflared (${CF_ARCH})..."
+      if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" -o "$INSTALL_DIR/bin/cloudflared"; then
+        chmod +x "$INSTALL_DIR/bin/cloudflared"
+        CF_BIN="$INSTALL_DIR/bin/cloudflared"
+      fi
+    fi
+    if [ -z "$CF_BIN" ]; then
+      echo "[omp-bot-host] cloudflared could not be installed for cloudflare-tunnel mode. Install cloudflared or use --mode direct." >&2
+      exit 1
+    fi
+
+    cat > "$INSTALL_DIR/run-tunnel.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -f "$INSTALL_DIR/.tunnel.env" ]; then
+  set -a
+  . "$INSTALL_DIR/.tunnel.env"
+  set +a
+  exec "$CF_BIN" tunnel --no-autoupdate run
+else
+  exec "$CF_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT_NUM}"
+fi
+EOF
+    chmod +x "$INSTALL_DIR/run-tunnel.sh"
+
+    if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+      CF_PLIST="$HOME/Library/LaunchAgents/sh.omp.bot-host-tunnel.plist"
+      launchctl bootout "gui/$(id -u)/sh.omp.bot-host-tunnel" 2>/dev/null || launchctl unload "$CF_PLIST" 2>/dev/null || true
+      sleep 1
+      : > "$TUNNEL_LOG"
+      cat > "$CF_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>sh.omp.bot-host-tunnel</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/env</string><string>bash</string><string>$INSTALL_DIR/run-tunnel.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$TUNNEL_LOG</string>
+  <key>StandardErrorPath</key><string>$TUNNEL_LOG</string>
+</dict>
+</plist>
+EOF
+      launchctl bootstrap "gui/$(id -u)" "$CF_PLIST" 2>/dev/null || launchctl load -w "$CF_PLIST"
+    elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+      UNIT_DIR="$HOME/.config/systemd/user"
+      mkdir -p "$UNIT_DIR"
+      systemctl --user stop omp-bot-host-tunnel.service 2>/dev/null || true
+      : > "$TUNNEL_LOG"
+      cat > "$UNIT_DIR/omp-bot-host-tunnel.service" <<EOF
+[Unit]
+Description=omp Native Bot Host Tunnel
+After=omp-bot-host.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash "$INSTALL_DIR/run-tunnel.sh"
+Restart=always
+RestartSec=3
+StandardOutput=append:$TUNNEL_LOG
+StandardError=append:$TUNNEL_LOG
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable omp-bot-host-tunnel.service
+      systemctl --user restart omp-bot-host-tunnel.service
+    else
+      if [ -f "$INSTALL_DIR/cloudflared.pid" ]; then
+        kill "$(cat "$INSTALL_DIR/cloudflared.pid")" 2>/dev/null || true
+        sleep 1
+      fi
+      : > "$TUNNEL_LOG"
+      nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
+      echo $! > "$INSTALL_DIR/cloudflared.pid"
+    fi
+
+    if [ -z "$HOST_URL" ]; then
+      for _ in $(seq 1 35); do
+        HOST_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$HOST_URL" ]; then
+          break
+        fi
+        sleep 1
+      done
+      if [ -z "$HOST_URL" ]; then
+        echo "[omp-bot-host] Timed out waiting for Cloudflare Quick Tunnel URL. Check $TUNNEL_LOG." >&2
+        exit 1
+      fi
+    fi
+  elif [ -z "$HOST_URL" ]; then
+    HOST_IP="$SUMMARY_TAILSCALE_IP"
+    if [ -z "$HOST_IP" ]; then
+      if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+        HOST_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+      else
+        HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+      fi
+    fi
+    HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM}"
+  fi
+
+  echo "OMP_BOT_BACKEND=native"
+  echo "OMP_BOT_HOST_URL=$HOST_URL"
+  echo "OMP_BOT_PAIRING_CODE=$PAIRING_CODE"
+  echo "[phase:done] Native Bot Host is ready."
+  exit 0
+}
+
+if [ "$RESOLVED_BACKEND" = "native" ]; then
+  install_native_host
 fi
 
 echo "[phase:uploading-config] Preparing $INSTALL_DIR..."
@@ -838,6 +1268,28 @@ if [ -z "$HOST_URL" ]; then
   fi
 fi
 
+cat > "$INSTALL_DIR/upgrade.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="\$PATH:/usr/local/bin:/opt/homebrew/bin:\$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin"
+cd "$INSTALL_DIR"
+# Preserve Quick Tunnel (*.trycloudflare.com) URL by upgrading supervisor+host without recreating cloudflared.
+if [ "${TUNNEL_SERVICE:-}" = "cloudflared" ]; then
+  docker compose pull supervisor host
+  docker compose up -d --no-deps supervisor host
+elif [ -n "${TUNNEL_PROFILE:-}" ]; then
+  docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
+  docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
+else
+  docker compose pull supervisor host
+  docker compose up -d supervisor host
+fi
+docker pull "$DESKTOP_IMAGE" >/dev/null 2>&1 || true
+docker pull "$HEADLESS_IMAGE" >/dev/null 2>&1 || true
+EOF
+chmod +x "$INSTALL_DIR/upgrade.sh"
+
+echo "OMP_BOT_BACKEND=docker"
 echo "OMP_BOT_HOST_URL=$HOST_URL"
 echo "OMP_BOT_PAIRING_CODE=$PAIRING_CODE"
 echo "[phase:done] Bot Host is ready."

@@ -494,7 +494,8 @@ const api: OmpApi = {
 		setCredential: credential => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, credential),
 		clearCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
 		listSavedHosts: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_LIST),
-		selectSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, id),
+		selectSavedHost: (id, options) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, id, options),
+		updateSavedHost: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, id, patch),
 		removeSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, id),
 	},
 	bots: {
@@ -558,6 +559,7 @@ const api: OmpApi = {
 		answerDelegation: (workRef, answer) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
 		searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
+		exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
 		dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
 		dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
 		dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),

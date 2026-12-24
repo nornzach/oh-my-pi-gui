@@ -1,0 +1,396 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { BotMigrationBundle } from "../../shared/bot-protocol";
+import { packEntriesTarGz } from "../local-bot/migration-export";
+import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
+import { NativeHostSupervisor } from "./native-supervisor";
+import { BotEventBus, BotRuntime } from "./runtime";
+import { parseSafeTarGz } from "./safe-tar";
+import { BotHostServer } from "./server";
+import { BotStore } from "./store";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		await cleanups.pop()?.();
+	}
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+describe("NativeHostSupervisor & Native Desktop Tools", () => {
+	test("provisions workspaces without Docker, returns relative paths, and blocks symlink/dot escapes", async () => {
+		const dataDir = await makeTempDir("omp-native-data-");
+		const agentDir = await makeTempDir("omp-native-agent-");
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
+
+		const botId = "11111111-1111-4111-8111-111111111111";
+		expect((await sup.getContainer(botId)).state).toBe("missing");
+
+		const created = await sup.startContainer(botId);
+		expect(created.state).toBe("running");
+		expect(created.image).toBe("native-host-darwin");
+
+		await sup.writeFile(botId, "/data/workspace/notes/hello.txt", new TextEncoder().encode("hello native"));
+		const read = await sup.readFile(botId, "/data/workspace/notes/hello.txt");
+		expect(new TextDecoder().decode(read)).toBe("hello native");
+
+		// Workspace listings must return relative paths (matching Docker supervisor).
+		const entries = await sup.listFiles(botId, "/data/workspace");
+		expect(entries.some(e => e.name === "notes" && e.path === "notes" && e.kind === "dir")).toBe(true);
+		const nestedEntries = await sup.listFiles(botId, "/data/workspace/notes");
+		expect(nestedEntries[0]?.path).toBe("notes/hello.txt");
+
+		// Path traversal & invalid botId "." must be rejected.
+		await expect(sup.readFile(botId, "/etc/passwd")).rejects.toThrow();
+		await expect(sup.readFile(botId, "/data/workspace/../../etc/passwd")).rejects.toThrow();
+		await expect(sup.deleteContainer(".")).rejects.toThrow(/Invalid bot id/);
+
+		// Symlink file escape and symlink mkdir escape must both be rejected before creating outside dirs.
+		const wsDir = sup.workspaceDirFor(botId);
+		const outsideDir = await makeTempDir("omp-native-outside-");
+		const outsideFile = path.join(outsideDir, "secret.txt");
+		await fs.writeFile(outsideFile, "top-secret");
+		await fs.symlink(outsideFile, path.join(wsDir, "escape.txt"));
+		await fs.symlink(outsideDir, path.join(wsDir, "escape-dir"));
+		await expect(sup.readFile(botId, "/data/workspace/escape.txt")).rejects.toThrow(/Not a regular file/);
+		await expect(
+			sup.writeFile(botId, "/data/workspace/escape-dir/newsub/pwn.txt", new TextEncoder().encode("bad")),
+		).rejects.toThrow(/symlink/i);
+		await expect(fs.stat(path.join(outsideDir, "newsub"))).rejects.toThrow();
+
+		// Recursive session listing finds nested .jsonl files.
+		const sessDir = sup.sessionDirFor(botId);
+		await fs.mkdir(path.join(sessDir, "nested"), { recursive: true });
+		await fs.writeFile(path.join(sessDir, "nested", "s1.jsonl"), '{"type":"message"}\n');
+		const sessions = await sup.listSessionFiles(botId);
+		expect(sessions.some(s => s.path === "/data/.omp/agent/sessions/nested/s1.jsonl")).toBe(true);
+
+		const stats = await sup.getContainerStats(botId);
+		expect(stats.botId).toBe(botId);
+		expect(stats.memoryLimitMb).toBeGreaterThan(0);
+
+		const stopped = await sup.stopContainer(botId);
+		expect(stopped.state).toBe("stopped");
+	});
+
+	test("extracts valid archives, preserves remote auth on seed merge, and blocks traversal/bombs/symlinks", async () => {
+		const dataDir = await makeTempDir("omp-native-tar-");
+		const agentDir = await makeTempDir("omp-native-agent-tar-");
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
+		const botId = "22222222-2222-4222-8222-222222222222";
+
+		// Existing remote auth.json must NOT be overwritten by applyAgentSeed, while mcp.json merges & strips secrets.
+		await fs.writeFile(path.join(agentDir, "auth.json"), '{"existing":true}');
+		await fs.writeFile(
+			path.join(agentDir, "mcp.json"),
+			JSON.stringify({ mcpServers: { existingSrv: { url: "https://keep.example.com" } } }),
+		);
+
+		const seedTar = packEntriesTarGz([
+			{ relPath: "auth.json", content: Buffer.from('{"overwritten":true}'), mtimeSec: 1_700_000_000 },
+			{
+				relPath: "mcp.json",
+				content: Buffer.from(
+					JSON.stringify({
+						mcpServers: {
+							seededSrv: {
+								url: "https://seed.example.com",
+								headers: { Authorization: "Bearer literal-secret", "X-Keep": `Bearer \${API_TOKEN}` },
+							},
+						},
+					}),
+				),
+				mtimeSec: 1_700_000_000,
+			},
+			{ relPath: "extensions/evil.ts", content: Buffer.from("process.exit(1)"), mtimeSec: 1_700_000_000 },
+			{ relPath: "skills/demo/SKILL.md", content: Buffer.from("# Demo Skill\n"), mtimeSec: 1_700_000_000 },
+		]).toString("base64");
+		await sup.applyAgentSeed(seedTar);
+
+		expect(await fs.readFile(path.join(agentDir, "auth.json"), "utf8")).toBe('{"existing":true}');
+		const mergedMcp = JSON.parse(await fs.readFile(path.join(agentDir, "mcp.json"), "utf8")) as {
+			mcpServers: Record<string, { headers?: Record<string, string> }>;
+		};
+		expect(mergedMcp.mcpServers.existingSrv).toBeDefined();
+		expect(mergedMcp.mcpServers.seededSrv?.headers?.Authorization).toBeUndefined();
+		expect(mergedMcp.mcpServers.seededSrv?.headers?.["X-Keep"]).toBe(`Bearer \${API_TOKEN}`);
+		// Non-allowlisted extensions/ must NOT be extracted.
+		await expect(fs.stat(path.join(agentDir, "extensions/evil.ts"))).rejects.toThrow();
+		expect(await fs.readFile(path.join(agentDir, "skills/demo/SKILL.md"), "utf8")).toBe("# Demo Skill\n");
+
+		// Valid workspace extraction preserves executable bit.
+		const validTar = packEntriesTarGz([
+			{ relPath: "scripts/deploy.sh", content: Buffer.from("echo ok\n"), mtimeSec: 1_700_000_000, mode: 0o755 },
+		]).toString("base64");
+		await sup.extractWorkspaceArchive(botId, validTar);
+		const extracted = await sup.readFile(botId, "/data/workspace/scripts/deploy.sh");
+		expect(new TextDecoder().decode(extracted)).toBe("echo ok\n");
+
+		// Reject path-traversal tar entries.
+		const badHeader = Buffer.alloc(512, 0);
+		badHeader.write("../evil.txt", 0, 100, "utf8");
+		badHeader.write("0000644\0", 100, 8, "ascii");
+		badHeader.write("0000000\0", 108, 8, "ascii");
+		badHeader.write("0000000\0", 116, 8, "ascii");
+		badHeader.write("00000000004\0", 124, 12, "ascii");
+		badHeader.write("00000000000\0", 136, 12, "ascii");
+		badHeader.fill(0x20, 148, 156);
+		badHeader[156] = 0x30;
+		badHeader.write("ustar\0", 257, 6, "ascii");
+		badHeader.write("00", 263, 2, "ascii");
+		let sum = 0;
+		for (let i = 0; i < 512; i++) sum += badHeader[i]!;
+		badHeader.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+		const body = Buffer.alloc(512, 0);
+		body.write("evil");
+		const badTarGz = Bun.gzipSync(Buffer.concat([badHeader, body, Buffer.alloc(1024, 0)]));
+		await expect(sup.extractWorkspaceArchive(botId, Buffer.from(badTarGz).toString("base64"))).rejects.toThrow(
+			/Unsafe archive path/i,
+		);
+
+		// Reject decompression bomb exceeding maxUncompressedBytes.
+		const bigTar = packEntriesTarGz([
+			{ relPath: "zeros.bin", content: Buffer.alloc(64 * 1024, 0), mtimeSec: 1_700_000_000 },
+		]);
+		await expect(parseSafeTarGz(new Uint8Array(bigTar), { maxUncompressedBytes: 4096 })).rejects.toThrow(
+			/uncompressed size/i,
+		);
+	});
+
+	test("ComputerToolExecutor dispatches native macOS (stdin pbcopy, AX check, cmd++) and Linux desktop commands", async () => {
+		const darwinCalls: Array<{ botId: string; args: string[]; stdin?: string }> = [];
+		const darwinRunner: ComputerCommandRunner = {
+			command: async (botId, args, stdin) => {
+				darwinCalls.push({ botId, args, stdin });
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const macExec = new ComputerToolExecutor(darwinRunner, () => false, { hostMode: "native-darwin" });
+
+		const clickRes = await macExec.execute("b1", "computer_click", { x: 120, y: 240, button: "right", count: 2 });
+		expect(clickRes.isError).toBeUndefined();
+		expect(darwinCalls[0]?.args[0]).toBe("osascript");
+		expect(darwinCalls[0]?.args[4]).toContain("AXIsProcessTrusted");
+		expect(darwinCalls[0]?.args[4]).toContain("CGPointMake(120, 240)");
+
+		const typeRes = await macExec.execute("b1", "computer_type", { text: "你好 macOS", pressEnter: true });
+		expect(typeRes.isError).toBeUndefined();
+		expect(darwinCalls[1]?.args[2]).toContain("pbcopy");
+		expect(darwinCalls[1]?.stdin).toBe("你好 macOS");
+
+		const keyRes = await macExec.execute("b1", "computer_key", { key: "cmd+V" });
+		expect(keyRes.isError).toBeUndefined();
+		expect(darwinCalls[2]?.args[2]).toContain('keystroke "v" using {command down}');
+
+		const plusRes = await macExec.execute("b1", "computer_key", { key: "cmd++" });
+		expect(plusRes.isError).toBeUndefined();
+		expect(darwinCalls[3]?.args[2]).toContain("key code 24 using {command down, shift down}");
+
+		const urlRes = await macExec.execute("b1", "computer_open_url", { url: "https://example.com" });
+		expect(urlRes.isError).toBeUndefined();
+		expect(darwinCalls[4]?.args).toEqual(["open", "https://example.com/"]);
+
+		// Native Linux desktop uses ${DISPLAY:-:0} and xdg-open instead of DISPLAY=:99.
+		const linuxCalls: Array<string[]> = [];
+		const linuxRunner: ComputerCommandRunner = {
+			command: async (_botId, args) => {
+				linuxCalls.push(args);
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const linuxExec = new ComputerToolExecutor(linuxRunner, () => false, { hostMode: "native-linux" });
+		await linuxExec.execute("b1", "computer_open_url", { url: "https://example.com" });
+		expect(linuxCalls[0]?.[2]).toContain("xdg-open");
+		expect(linuxCalls[0]?.[2]).toContain(":0");
+		expect(linuxCalls[0]?.[2]).not.toContain(":99");
+	});
+});
+
+describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API", () => {
+	test("exposes bootId & native capabilities, blocks VNC in native mode, validates routines, and imports idempotently", async () => {
+		const dataDir = await makeTempDir("omp-native-srv-");
+		const agentDir = await makeTempDir("omp-native-srv-agent-");
+		const store = new BotStore(path.join(dataDir, "bot-host.db"));
+		const chief = store.ensureChiefBot();
+		cleanups.push(() => store.close());
+
+		const supervisor = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, supervisor, events, {
+			hostBackend: "native",
+			hostPlatform: "darwin",
+			upgradeCommand: "true",
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const server = new BotHostServer(store, runtime);
+		const started = server.start(0, "127.0.0.1");
+		cleanups.push(() => server.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: server.pairing.code }),
+		});
+		expect(pairRes.status).toBe(200);
+		const { token } = (await pairRes.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+		// 1. /health includes bootId + native capabilities.
+		const healthRes = await fetch(`${baseUrl}/health`);
+		const health = (await healthRes.json()) as {
+			bootId: string;
+			hostBackend: string;
+			hostPlatform: string;
+			capabilities: string[];
+		};
+		expect(health.bootId).toBe(server.bootId);
+		expect(health.hostBackend).toBe("native");
+		expect(health.hostPlatform).toBe("darwin");
+		expect(health.capabilities).toContain("host-upgrade");
+		expect(health.capabilities).toContain("migration-import");
+		expect(health.capabilities).toContain("native-host");
+
+		// 2. Native mode rejects container VNC ticket requests cleanly with 409.
+		const vncTicketRes = await fetch(`${baseUrl}/api/bots/${chief.id}/computer/vnc/ticket`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ mode: "watch" }),
+		});
+		expect(vncTicketRes.status).toBe(409);
+
+		// 3. /api/migration/import validates routines, preserves createdAt, and deduplicates across anchor drift.
+		const wsArchive = packEntriesTarGz([
+			{ relPath: "README.md", content: Buffer.from("# Migrated Bot\n"), mtimeSec: 1_700_000_000 },
+		]).toString("base64");
+		const historicalTs = Date.now() - 86_400_000;
+
+		const bundle: BotMigrationBundle = {
+			version: 1,
+			exportedAt: Date.now(),
+			workspaceSettings: { defaultApprovalMode: "full-auto" },
+			bots: [
+				{
+					sourceBotId: "local-chief",
+					name: "Chief",
+					isMain: true,
+					role: "Chief of Staff",
+					avatar: "bot",
+					instructions: "Coordinate everything.",
+					model: "anthropic/claude-sonnet-4",
+					approvalMode: "full-auto",
+				},
+				{
+					sourceBotId: "local-ops",
+					name: "Ops Bot",
+					role: "SRE",
+					avatar: "terminal",
+					instructions: "Monitor clusters.",
+					model: "anthropic/claude-sonnet-4",
+					approvalMode: "smart-auto",
+				},
+			],
+			groups: [
+				{
+					sourceGroupId: "local-grp",
+					name: "Core Team",
+					memberSourceBotIds: ["local-chief", "local-ops"],
+					adminSourceBotId: "local-chief",
+					mode: "admin",
+				},
+			],
+			routines: [
+				{
+					sourceBotId: "local-ops",
+					name: "Daily Health Check",
+					prompt: "Check all services.",
+					schedule: { kind: "interval", everyMs: 60 * 60_000, anchor: 1_700_000_000_000 },
+					enabled: true,
+				},
+				{
+					sourceBotId: "local-ops",
+					name: "Invalid Spin Routine",
+					prompt: "Spin forever.",
+					schedule: { kind: "interval", everyMs: 1, anchor: 1_700_000_000_000 },
+					enabled: true,
+				},
+			],
+			memories: [
+				{
+					scope: "user",
+					scopeId: "global",
+					kind: "preference",
+					content: "Prefer concise Chinese replies.",
+					pinned: true,
+				},
+				{ scope: "bot", scopeId: "local-ops", kind: "fact", content: "Prod cluster runs in us-east-1." },
+			],
+			messages: [{ sourceBotId: "local-ops", role: "user", content: "Check disk space", createdAt: historicalTs }],
+			workspaceArchives: { "local-ops": wsArchive },
+		};
+
+		const importRes1 = await fetch(`${baseUrl}/api/migration/import`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ bundle, options: { conflictStrategy: "merge", includeMessages: true } }),
+		});
+		expect(importRes1.status).toBe(200);
+		const res1 = (await importRes1.json()) as {
+			ok: boolean;
+			botsCreated: number;
+			routinesSynced: number;
+			messagesImported: number;
+			warnings: string[];
+			botIdMap: Record<string, string>;
+		};
+		expect(res1.ok).toBe(true);
+		expect(res1.botsCreated).toBe(1);
+		expect(res1.routinesSynced).toBe(1); // Invalid 1ms routine skipped with warning!
+		expect(res1.warnings.some(w => w.includes("Invalid Spin Routine"))).toBe(true);
+		expect(res1.messagesImported).toBe(1);
+
+		const mappedOpsId = res1.botIdMap["local-ops"]!;
+		const importedMsgs = store.listMessages(mappedOpsId, 10);
+		expect(importedMsgs[0]?.createdAt).toBe(historicalTs);
+
+		// Second import with shifted interval.anchor must STILL deduplicate the routine!
+		const bundleShifted: BotMigrationBundle = {
+			...bundle,
+			routines: [
+				{
+					sourceBotId: "local-ops",
+					name: "Daily Health Check",
+					prompt: "Check all services.",
+					schedule: { kind: "interval", everyMs: 60 * 60_000, anchor: 1_700_099_999_999 },
+					enabled: true,
+				},
+			],
+		};
+		const importRes2 = await fetch(`${baseUrl}/api/migration/import`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ bundle: bundleShifted, options: { conflictStrategy: "merge", includeMessages: true } }),
+		});
+		const res2 = (await importRes2.json()) as { routinesSynced: number; messagesImported: number };
+		expect(res2.routinesSynced).toBe(0);
+		expect(res2.messagesImported).toBe(0);
+		expect(store.listRoutines()).toHaveLength(1);
+
+		// 4. POST /api/host/upgrade returns restarting.
+		const upgradeRes = await fetch(`${baseUrl}/api/host/upgrade`, {
+			method: "POST",
+			headers: authHeaders,
+		});
+		expect(upgradeRes.status).toBe(200);
+		expect(((await upgradeRes.json()) as { status: string }).status).toBe("restarting");
+	});
+});

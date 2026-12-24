@@ -549,7 +549,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		botHostEncryption,
 	);
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, () => botHostCredentials.read());
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, (_event, credential: unknown) => {
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, async (_event, credential: unknown) => {
 		if (
 			typeof credential !== "object" ||
 			credential === null ||
@@ -570,19 +570,58 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			sshHost: typeof rec.sshHost === "string" ? rec.sshHost : undefined,
 			sshPort: typeof rec.sshPort === "number" ? rec.sshPort : undefined,
 			sshUser: typeof rec.sshUser === "string" ? rec.sshUser : undefined,
+			sshIdentityFile: typeof rec.sshIdentityFile === "string" ? rec.sshIdentityFile : undefined,
+			hostPort: typeof rec.hostPort === "number" ? rec.hostPort : undefined,
+			remoteDir: typeof rec.remoteDir === "string" ? rec.remoteDir : undefined,
+			publicUrl: typeof rec.publicUrl === "string" ? rec.publicUrl : undefined,
+			backend: rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
+			hostVersion: typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
 			exposureMode:
 				rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct" ? rec.exposureMode : undefined,
+			saveToSavedHosts: typeof rec.saveToSavedHosts === "boolean" ? rec.saveToSavedHosts : undefined,
+			replaceSavedHostId: typeof rec.replaceSavedHostId === "string" ? rec.replaceSavedHostId : undefined,
 		});
+		await deps.ensurePrivateProxyBypass?.();
 	});
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR, () => botHostCredentials.clear());
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_LIST, () => botHostCredentials.listSavedHosts());
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, async (_event, id: unknown) => {
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, async (_event, id: unknown, options?: unknown) => {
 		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
-		const selected = botHostCredentials.selectSavedHost(id.trim());
-		if (selected && selected.host.exposureMode === "direct") {
+		const commit =
+			options && typeof options === "object" && !Array.isArray(options) && "commit" in options
+				? (options as { commit?: unknown }).commit !== false
+				: true;
+		const selected = botHostCredentials.selectSavedHost(id.trim(), { commit });
+		if (selected) {
 			await deps.ensurePrivateProxyBypass?.();
 		}
 		return selected;
+	});
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, (_event, id: unknown, patch: unknown) => {
+		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+		if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+			throw new Error("Invalid host update payload.");
+		}
+		const rec = patch as Record<string, unknown>;
+		return botHostCredentials.updateSavedHost(id.trim(), {
+			...(typeof rec.name === "string" ? { name: rec.name } : {}),
+			...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
+			...(rec.sshPort === null || typeof rec.sshPort === "number" ? { sshPort: rec.sshPort } : {}),
+			...(rec.sshUser === null || typeof rec.sshUser === "string" ? { sshUser: rec.sshUser } : {}),
+			...(rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string"
+				? { sshIdentityFile: rec.sshIdentityFile }
+				: {}),
+			...(rec.hostPort === null || typeof rec.hostPort === "number" ? { hostPort: rec.hostPort } : {}),
+			...(rec.remoteDir === null || typeof rec.remoteDir === "string" ? { remoteDir: rec.remoteDir } : {}),
+			...(rec.publicUrl === null || typeof rec.publicUrl === "string" ? { publicUrl: rec.publicUrl } : {}),
+			...(rec.backend === null || rec.backend === "native" || rec.backend === "docker"
+				? { backend: rec.backend }
+				: {}),
+			...(rec.hostVersion === null || typeof rec.hostVersion === "string" ? { hostVersion: rec.hostVersion } : {}),
+			...(rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
+				? { exposureMode: rec.exposureMode }
+				: {}),
+		});
 	});
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, (_event, id: unknown) => {
 		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
@@ -739,6 +778,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, (_event, query: string, limit?: number) =>
 		requireLocalBots().searchMessages(query, limit),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, (_event, options) =>
+		requireLocalBots().exportMigrationBundle(options),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, () =>
 		deps.localDocker

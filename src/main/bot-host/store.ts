@@ -970,6 +970,10 @@ export class BotStore {
 			.run(key, value);
 	}
 
+	clearBotSessionSettings(botId: string): void {
+		this.#db.query("DELETE FROM settings WHERE key LIKE ?").run(`session_file:${botId}:%`);
+	}
+
 	getWorkspaceSettings(): BotWorkspaceSettings {
 		const raw = this.getSetting("workspace_settings");
 		if (raw) {
@@ -1277,12 +1281,24 @@ export class BotStore {
 		meta?: Partial<
 			Pick<
 				BotMessage,
-				"source" | "routineName" | "senderBotId" | "workRef" | "viewCard" | "attachments" | "clientMessageId"
+				| "source"
+				| "routineName"
+				| "senderBotId"
+				| "workRef"
+				| "viewCard"
+				| "attachments"
+				| "clientMessageId"
+				| "createdAt"
 			>
 		>,
 	): BotMessage {
 		const attachments = meta?.attachments && meta.attachments.length > 0 ? meta.attachments : undefined;
 		const clientMessageId = meta?.clientMessageId?.trim() || null;
+		const now = Date.now();
+		const createdAt =
+			typeof meta?.createdAt === "number" && Number.isFinite(meta.createdAt) && meta.createdAt > 0
+				? Math.min(Math.round(meta.createdAt), now)
+				: now;
 		const message: BotMessage = {
 			id: randomUUID(),
 			botId,
@@ -1296,7 +1312,7 @@ export class BotStore {
 			viewCard: meta?.viewCard ?? null,
 			...(attachments ? { attachments } : {}),
 			...(clientMessageId ? { clientMessageId } : {}),
-			createdAt: Date.now(),
+			createdAt,
 		};
 		this.#db
 			.query(

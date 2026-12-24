@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { redactBotSecretsDeep } from "../../shared/bot-core/secrets";
+import { isSensitiveSecretKey, redactBotSecretsDeep } from "../../shared/bot-core/secrets";
 import { agentDir as resolveAgentDir } from "../agent-paths";
 
 export interface AgentSeedFile {
@@ -77,9 +77,26 @@ async function collectSkillSeedFiles(agentDir: string, folder: "skills" | "manag
 const HOST_SPECIFIC_STDIO_PATH_RE =
 	/^(?:\/Users\/|\/home\/|\/opt\/homebrew\/|\/Applications\/|\/Library\/|[A-Za-z]:[/\\]|\\\\)/;
 
+function isEnvVarReference(value: string): boolean {
+	return /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value);
+}
+
+function stripLiteralSecretsFromRecord(rec: Record<string, unknown>): Record<string, unknown> {
+	const cleaned: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(rec)) {
+		if (typeof v === "string") {
+			if (isSensitiveSecretKey(k) && !isEnvVarReference(v)) continue;
+			cleaned[k] = v;
+		} else if (v !== undefined) {
+			cleaned[k] = v;
+		}
+	}
+	return cleaned;
+}
+
 /**
  * Filter host-specific absolute-path stdio MCP entries (e.g. `/Users/...`, `/opt/homebrew/...`, `C:\...`)
- * that cannot execute inside a Linux bot container while preserving HTTP/SSE and portable stdio servers.
+ * and strip plaintext literal secrets (preserving `${ENV_VAR}` references) while keeping HTTP/SSE and portable stdio servers.
  */
 export function sanitizePortableMcpJson(rawJson: string): string | null {
 	try {
@@ -91,7 +108,7 @@ export function sanitizePortableMcpJson(rawJson: string): string | null {
 		const kept: Record<string, unknown> = {};
 		for (const [name, entry] of Object.entries(servers as Record<string, unknown>)) {
 			if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-			const rec = entry as Record<string, unknown>;
+			const rec = { ...(entry as Record<string, unknown>) };
 			const command = typeof rec.command === "string" ? rec.command.trim() : "";
 			const hasUrl = typeof rec.url === "string" && rec.url.trim().length > 0;
 			if (!hasUrl && command && HOST_SPECIFIC_STDIO_PATH_RE.test(command)) {
@@ -102,11 +119,29 @@ export function sanitizePortableMcpJson(rawJson: string): string | null {
 				!hasUrl && args.some(arg => typeof arg === "string" && HOST_SPECIFIC_STDIO_PATH_RE.test(arg.trim()));
 			if (hasHostSpecificArg) continue;
 			if (!hasUrl && typeof rec.cwd === "string" && HOST_SPECIFIC_STDIO_PATH_RE.test(rec.cwd.trim())) {
-				const { cwd: _droppedCwd, ...rest } = rec;
-				kept[name] = rest;
-			} else {
-				kept[name] = entry;
+				delete rec.cwd;
 			}
+			if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
+				const cleanHeaders = stripLiteralSecretsFromRecord(rec.headers as Record<string, unknown>);
+				if (Object.keys(cleanHeaders).length > 0) rec.headers = cleanHeaders;
+				else delete rec.headers;
+			}
+			if (rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)) {
+				const cleanEnv = stripLiteralSecretsFromRecord(rec.env as Record<string, unknown>);
+				if (Object.keys(cleanEnv).length > 0) rec.env = cleanEnv;
+				else delete rec.env;
+			}
+			for (const authKey of ["oauth", "auth"] as const) {
+				const rawAuth = rec[authKey];
+				if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
+					const cleanAuth = { ...(rawAuth as Record<string, unknown>) };
+					if (typeof cleanAuth.clientSecret === "string" && !isEnvVarReference(cleanAuth.clientSecret)) {
+						delete cleanAuth.clientSecret;
+					}
+					rec[authKey] = cleanAuth;
+				}
+			}
+			kept[name] = rec;
 		}
 		if (Object.keys(kept).length === 0) return null;
 		return `${JSON.stringify({ ...root, mcpServers: kept }, null, 2)}\n`;

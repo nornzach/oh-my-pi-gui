@@ -29,6 +29,9 @@ import type {
 	BotMemoryScope,
 	BotMessage,
 	BotMessageSearchHit,
+	BotMigrationExportOptions,
+	BotMigrationImportOptions,
+	BotMigrationResult,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
@@ -48,6 +51,8 @@ import type {
 	RemoteDeployRequest,
 	RemoteDeployResult,
 	RemoteExposureMode,
+	RemoteHostBackend,
+	RemoteHostUpgradeResult,
 	RemotePreflightReport,
 	SavedRemoteHost,
 	UpdateBotFileWatchInput,
@@ -55,8 +60,9 @@ import type {
 	UpdateBotMemoryInput,
 	UpdateBotWebhookInput,
 	UpdateGroupInput,
+	UpdateSavedRemoteHostPatch,
 } from "../../shared/bot-protocol";
-import { inferMcpTransport, isConnectorActive } from "../../shared/connector-utils";
+import { inferMcpTransport, isConnectorActive, mergeAuthoritativeConnectorItem } from "../../shared/connector-utils";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 import { translate } from "../lib/i18n";
 import { useToastStore } from "./toast";
@@ -191,7 +197,10 @@ export interface ComputerFilesState {
 interface BotHostState {
 	hostMode: BotHostMode;
 	hostVersion: string | null;
+	hostBackend: RemoteHostBackend | "local" | null;
+	hostPlatform: string | null;
 	hostCapabilities: string[];
+	hostBootstrapLoaded: boolean;
 	connection: BotHostConnection | null;
 	savedRemoteHosts: SavedRemoteHost[];
 	activePairingCode: string | null;
@@ -255,6 +264,10 @@ interface BotHostState {
 	remoteDeploying: boolean;
 	remoteDeployProgress: RemoteDeployProgress | null;
 	remoteDeployLogs: string[];
+	remoteUpgradingHostId: string | null;
+	switchingHostId: string | null;
+	migratingToRemote: boolean;
+	lastMigrationResult: BotMigrationResult | null;
 	restoreAttempted: boolean;
 	workspaceSettings: BotWorkspaceSettings;
 	displayPrefs: BotChatDisplayPrefs;
@@ -272,12 +285,28 @@ interface BotHostState {
 			sshHost?: string;
 			sshPort?: number;
 			sshUser?: string;
+			sshIdentityFile?: string;
 			exposureMode?: RemoteExposureMode;
+			hostPort?: number;
+			remoteDir?: string;
+			publicUrl?: string;
+			backend?: RemoteHostBackend;
+			hostVersion?: string;
+			replaceSavedHostId?: string;
 		},
 	) => Promise<void>;
 	loadSavedRemoteHosts: () => Promise<SavedRemoteHost[]>;
 	connectSavedRemoteHost: (id: string) => Promise<void>;
+	cancelHostSwitch: () => void;
+	updateSavedRemoteHost: (id: string, patch: UpdateSavedRemoteHostPatch) => Promise<SavedRemoteHost[]>;
 	removeSavedRemoteHost: (id: string) => Promise<void>;
+	upgradeRemoteHost: (
+		hostId?: string,
+	) => Promise<{ ok: boolean; status: "restarting" | "upgraded" | "needs_ssh" | "failed"; message: string }>;
+	cancelRemoteUpgrade: () => void;
+	syncLocalBotsToRemote: (
+		options?: BotMigrationExportOptions & BotMigrationImportOptions,
+	) => Promise<BotMigrationResult>;
 	disconnect: () => void;
 	sync: () => Promise<void>;
 	refresh: () => Promise<void>;
@@ -387,7 +416,10 @@ interface BotHostState {
 	stopLocalDocker: () => Promise<LocalDockerStatus | null>;
 	preflightRemoteHost: (request: RemoteDeployRequest) => Promise<RemotePreflightReport>;
 	resetRemotePreflight: () => void;
-	deployRemoteHost: (request: RemoteDeployRequest) => Promise<RemoteDeployResult>;
+	deployRemoteHost: (
+		request: RemoteDeployRequest,
+		meta?: { name?: string; replaceSavedHostId?: string },
+	) => Promise<RemoteDeployResult>;
 	cancelRemoteDeploy: () => Promise<void>;
 	resetRemoteDeploy: () => void;
 }
@@ -395,6 +427,12 @@ interface BotHostState {
 let socket: WebSocket | null = null;
 let socketGeneration = 0;
 let modeSwitchGeneration = 0;
+let pendingSwitchGeneration = 0;
+let deployGeneration = 0;
+let connectionAbortController: AbortController | null = null;
+let pendingSwitchAbortController: AbortController | null = null;
+let upgradeAbortController: AbortController | null = null;
+let lastWakeReconnectAt = 0;
 let jumpToRunNonce = 0;
 let connectorSearchSeq = 0;
 let reconnectTimer: NodeJS.Timeout | null = null;
@@ -404,6 +442,7 @@ let reconnectAttempts = 0;
 let lastEventSeq = 0;
 let restorePromise: Promise<void> | null = null;
 let syncPromise: Promise<void> | null = null;
+let syncPromiseGen = -1;
 let localUnsubscribe: (() => void) | null = null;
 let deltaRafId: number | null = null;
 const pendingDmDeltas = new Map<string, string>();
@@ -413,10 +452,92 @@ const pendingUnreadDividerByTarget = new Map<string, { lastReadAt: number | null
 const loadMessagesGenByBot = new Map<string, number>();
 const loadGroupMessagesGenByGroup = new Map<string, number>();
 
+function abortPendingHostSwitch(): void {
+	pendingSwitchGeneration += 1;
+	if (pendingSwitchAbortController) {
+		try {
+			pendingSwitchAbortController.abort();
+		} catch {
+			// ignore abort error
+		}
+		pendingSwitchAbortController = null;
+	}
+}
+
+function abortInFlightConnectionOps(): void {
+	abortPendingHostSwitch();
+	if (connectionAbortController) {
+		try {
+			connectionAbortController.abort();
+		} catch {
+			// ignore abort error
+		}
+		connectionAbortController = null;
+	}
+	if (upgradeAbortController) {
+		try {
+			upgradeAbortController.abort();
+		} catch {
+			// ignore abort error
+		}
+		upgradeAbortController = null;
+	}
+}
+
+function getConnectionAbortSignal(): AbortSignal | undefined {
+	if (typeof AbortController === "undefined") return undefined;
+	if (!connectionAbortController || connectionAbortController.signal.aborted) {
+		connectionAbortController = new AbortController();
+	}
+	return connectionAbortController.signal;
+}
+
+function combineAbortSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+	const active = signals.filter((s): s is AbortSignal => Boolean(s));
+	const timeoutSignal =
+		typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+			? AbortSignal.timeout(timeoutMs)
+			: undefined;
+	if (timeoutSignal) active.push(timeoutSignal);
+	if (active.length === 0) return undefined;
+	if (active.length === 1) return active[0];
+	if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+		return AbortSignal.any(active);
+	}
+	if (typeof AbortController === "undefined") return active[0];
+	const controller = new AbortController();
+	for (const s of active) {
+		if (s.aborted) {
+			controller.abort(s.reason);
+			return controller.signal;
+		}
+		s.addEventListener("abort", () => controller.abort(s.reason), { once: true });
+	}
+	return controller.signal;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	const onAbort = () => {
+		clearTimeout(timer);
+		resolve(false);
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve(true);
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	return promise;
+}
+
 function emptyTransientHostState() {
 	return {
 		hostVersion: null as string | null,
+		hostBackend: null as RemoteHostBackend | "local" | null,
+		hostPlatform: null as string | null,
 		hostCapabilities: [] as string[],
+		hostBootstrapLoaded: false,
 		bots: [] as BotProfile[],
 		groups: [] as BotGroup[],
 		routines: [] as BotRoutine[],
@@ -654,7 +775,15 @@ async function writeSecureConnection(
 		sshHost?: string | null;
 		sshPort?: number | null;
 		sshUser?: string | null;
+		sshIdentityFile?: string | null;
 		exposureMode?: RemoteExposureMode | null;
+		hostPort?: number | null;
+		remoteDir?: string | null;
+		publicUrl?: string | null;
+		backend?: RemoteHostBackend | null;
+		hostVersion?: string | null;
+		saveToSavedHosts?: boolean;
+		replaceSavedHostId?: string;
 	},
 ): Promise<void> {
 	const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
@@ -676,6 +805,98 @@ function normalizeBaseUrl(raw: string): string {
 	const trimmed = raw.trim().replace(/\/+$/, "");
 	if (/^https?:\/\//i.test(trimmed)) return trimmed;
 	return `http://${trimmed}`;
+}
+
+/**
+ * Build ordered, deduplicated HTTP(S) candidate URLs for a saved remote host.
+ * Primary `baseUrl` is tried first, followed by `publicUrl` and direct `sshHost:hostPort`
+ * so a dead Quick Tunnel or switched network can fail over seamlessly.
+ */
+export function buildCandidateHostUrls(
+	host?: Pick<SavedRemoteHost, "baseUrl" | "publicUrl" | "sshHost" | "hostPort"> | null,
+	primaryUrl?: string | null,
+): string[] {
+	const seen = new Set<string>();
+	const urls: string[] = [];
+	const push = (raw: string | null | undefined) => {
+		if (!raw?.trim()) return;
+		const normalized = normalizeBaseUrl(raw);
+		try {
+			const parsed = new URL(normalized);
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+			const defaultPort = parsed.protocol === "https:" ? "443" : "80";
+			const port = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : "";
+			const key = `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${parsed.pathname.replace(/\/+$/, "")}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+			urls.push(normalized);
+		} catch {
+			// ignore invalid candidate URL
+		}
+	};
+
+	push(primaryUrl);
+	push(host?.baseUrl);
+	push(host?.publicUrl);
+	const sshHost = host?.sshHost?.trim();
+	if (sshHost && !/\s/.test(sshHost)) {
+		const port =
+			typeof host?.hostPort === "number" && Number.isInteger(host.hostPort) && host.hostPort > 0
+				? host.hostPort
+				: 4195;
+		const bracketed = sshHost.includes(":") && !sshHost.startsWith("[") ? `[${sshHost}]` : sshHost;
+		push(`http://${bracketed}:${port}`);
+	}
+	return urls;
+}
+
+async function probeEventTicket(
+	urls: string[],
+	token: string,
+	signal?: AbortSignal,
+	primaryTimeoutMs = 6_500,
+	fallbackTimeoutMs = 4_000,
+): Promise<{ baseUrl: string; ticket: string; usedFallback: boolean }> {
+	let lastError: unknown = null;
+	for (let i = 0; i < urls.length; i += 1) {
+		const baseUrl = urls[i]!;
+		if (signal?.aborted) {
+			throw new Error("Connection cancelled.");
+		}
+		const reqSignal = combineAbortSignals(i === 0 ? primaryTimeoutMs : fallbackTimeoutMs, signal);
+		try {
+			const res = await fetch(`${baseUrl}/api/events`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${token}`,
+				},
+				...(reqSignal ? { signal: reqSignal } : {}),
+			});
+			if (!res.ok) {
+				const body = await res.text();
+				const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
+				err.status = res.status;
+				// Auth failures won't succeed on an alternate route; fail fast.
+				if (res.status === 401 || res.status === 403) throw err;
+				lastError = err;
+				continue;
+			}
+			const data = (await res.json()) as { ticket?: unknown };
+			if (typeof data.ticket !== "string" || !data.ticket) {
+				lastError = new Error("Server returned an invalid event ticket.");
+				continue;
+			}
+			return { baseUrl, ticket: data.ticket, usedFallback: i > 0 };
+		} catch (error) {
+			const status = (error as BotApiError | undefined)?.status;
+			if (status === 401 || status === 403 || signal?.aborted) {
+				throw error;
+			}
+			lastError = error;
+		}
+	}
+	throw lastError instanceof Error ? lastError : new Error("Unable to reach remote Bot Host.");
 }
 
 function errorMessageFromBody(status: number, body: string): string {
@@ -714,11 +935,7 @@ async function apiRequest<T>(
 	init?: RequestInit & { timeoutMs?: number },
 ): Promise<T> {
 	const timeoutMs = init?.timeoutMs ?? 30_000;
-	const signal =
-		init?.signal ??
-		(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-			? AbortSignal.timeout(timeoutMs)
-			: undefined);
+	const signal = init?.signal ? init.signal : combineAbortSignals(timeoutMs, getConnectionAbortSignal());
 	const { timeoutMs: _timeoutMs, ...fetchInit } = init ?? {};
 	const res = await fetch(`${connection.baseUrl}${path}`, {
 		...fetchInit,
@@ -894,11 +1111,7 @@ export function applyConnectorMutationToState(
 	if (mutation.item) {
 		const key = connectorItemKey(mutation.item.itemType, mutation.item.id);
 		const prevItem = nextByKey[key];
-		const mergedItem: BotConnectorItem = {
-			...prevItem,
-			...mutation.item,
-			proposedMcp: undefined,
-		};
+		const mergedItem = mergeAuthoritativeConnectorItem(prevItem, mutation.item);
 		nextByKey[key] = mergedItem;
 		delete nextRemoved[key];
 		changed = true;
@@ -945,11 +1158,7 @@ export function deriveConnectorItemAfterAction(
 	res: BotConnectorActionResult,
 ): BotConnectorItem | undefined {
 	if (res.item) {
-		return {
-			...existing,
-			...res.item,
-			proposedMcp: undefined,
-		};
+		return mergeAuthoritativeConnectorItem(existing, res.item);
 	}
 	if (!existing) {
 		if (input.action === "add_mcp" && input.mcpConfig) {
@@ -1008,6 +1217,9 @@ export function deriveConnectorItemAfterAction(
 				: existing.status,
 		authState: res.authRequired ? "required" : existing.authState,
 		lastError: undefined,
+		...(input.action === "enable" || input.action === "connect"
+			? { builtinSkipped: undefined, builtinReason: undefined }
+			: {}),
 		...(input.action === "test" && res.toolNames ? { toolCount: res.toolNames.length } : {}),
 	};
 }
@@ -1341,7 +1553,10 @@ function applyBootstrapSnapshot(
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		hostVersion: effectiveMode === "local" ? "local" : (data.hostVersion ?? null),
+		hostBackend: effectiveMode === "local" ? "local" : (data.hostBackend ?? "docker"),
+		hostPlatform: effectiveMode === "local" ? null : (data.hostPlatform ?? null),
 		hostCapabilities,
+		hostBootstrapLoaded: true,
 		bots,
 		routines: data.routines ?? [],
 		routineProposals: data.routineProposals ?? [],
@@ -1409,9 +1624,12 @@ function scheduleClearWorkingPhrase(botId: string, set: (fn: (s: BotHostState) =
 	phraseHoldTimers.set(botId, timer);
 }
 
-function scheduleReconnect(connectSocket: () => Promise<void>): void {
+function scheduleReconnect(connectSocket: () => Promise<boolean>): void {
 	if (reconnectTimer) return;
-	const delay = Math.min(MAX_RECONNECT_DELAY_MS, BASE_RECONNECT_DELAY_MS * 2 ** reconnectAttempts);
+	const baseDelay = Math.min(MAX_RECONNECT_DELAY_MS, BASE_RECONNECT_DELAY_MS * 2 ** reconnectAttempts);
+	// Keep the first retry deterministic (1000ms); add ±20% jitter to subsequent backoff retries.
+	const delay =
+		reconnectAttempts === 0 ? baseDelay : Math.max(500, Math.round(baseDelay * (0.8 + Math.random() * 0.4)));
 	reconnectAttempts += 1;
 	reconnectTimer = setTimeout(() => {
 		reconnectTimer = null;
@@ -1535,9 +1753,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		flushPendingDeltas();
 	};
 
-	const connectSocket = async (options?: { skipOpenSync?: boolean }) => {
+	const connectSocket = async (options?: {
+		skipOpenSync?: boolean;
+		connectTimeoutMs?: number;
+		prefetchedTicket?: string;
+	}): Promise<boolean> => {
 		const current = get().connection;
-		if (!current) return;
+		if (!current) return false;
 		const generation = ++socketGeneration;
 		clearTimers();
 		if (socket) {
@@ -1560,20 +1782,64 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}, 70_000);
 		};
 		if (!onlineCleanup && typeof window !== "undefined" && typeof window.addEventListener === "function") {
-			const onOnline = () => {
-				if (get().connection && get().hostMode !== "local" && get().connectionState === "reconnecting") {
-					reconnectAttempts = 0;
-					clearTimers();
-					void connectSocket();
+			const triggerWakeReconnect = () => {
+				if (!get().connection || get().hostMode === "local" || get().connectionState !== "reconnecting") {
+					return;
+				}
+				const now = Date.now();
+				if (now - lastWakeReconnectAt < 1500) return;
+				lastWakeReconnectAt = now;
+				reconnectAttempts = 0;
+				clearTimers();
+				void connectSocket();
+			};
+			const onVisibility = () => {
+				if (typeof document !== "undefined" && document.visibilityState === "visible") {
+					triggerWakeReconnect();
 				}
 			};
-			window.addEventListener("online", onOnline);
-			onlineCleanup = () => window.removeEventListener("online", onOnline);
+			window.addEventListener("online", triggerWakeReconnect);
+			window.addEventListener("focus", triggerWakeReconnect);
+			if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+				document.addEventListener("visibilitychange", onVisibility);
+			}
+			onlineCleanup = () => {
+				window.removeEventListener("online", triggerWakeReconnect);
+				window.removeEventListener("focus", triggerWakeReconnect);
+				if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+					document.removeEventListener("visibilitychange", onVisibility);
+				}
+			};
 		}
 		try {
-			const { ticket } = await apiRequest<{ ticket: string }>(current, "/api/events", { method: "POST" });
-			if (generation !== socketGeneration || get().connection !== current) return;
-			const wsUrl = new URL(`${current.baseUrl}/api/events`);
+			let activeConnection = current;
+			let ticket = options?.prefetchedTicket;
+			if (!ticket) {
+				const matchedSaved =
+					get().hostMode === "remote"
+						? get().savedRemoteHosts.find(
+								h =>
+									normalizeBaseUrl(h.baseUrl) === normalizeBaseUrl(current.baseUrl) ||
+									(h.publicUrl ? normalizeBaseUrl(h.publicUrl) === normalizeBaseUrl(current.baseUrl) : false),
+							)
+						: undefined;
+				const candidates = buildCandidateHostUrls(matchedSaved, current.baseUrl);
+				const probed = await probeEventTicket(
+					candidates.length > 0 ? candidates : [current.baseUrl],
+					current.token,
+					getConnectionAbortSignal(),
+					options?.connectTimeoutMs ?? 10_000,
+					4_000,
+				);
+				if (generation !== socketGeneration || get().connection !== current) return false;
+				ticket = probed.ticket;
+				if (probed.baseUrl !== current.baseUrl) {
+					activeConnection = { ...current, baseUrl: probed.baseUrl };
+					set({ connection: activeConnection });
+				}
+			}
+			if (generation !== socketGeneration || get().connection?.token !== activeConnection.token) return false;
+			const wsUrl = new URL(`${activeConnection.baseUrl}/api/events`);
 			wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
 			wsUrl.searchParams.set("ticket", ticket);
 			if (lastEventSeq > 0) {
@@ -1626,8 +1892,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				set({ connected: false, connecting: false, connectionState: "reconnecting", pendingOAuth: null });
 				scheduleReconnect(connectSocket);
 			});
+			return true;
 		} catch (error) {
-			if (generation !== socketGeneration || get().connection !== current) return;
+			if (generation !== socketGeneration || get().connection !== current) return false;
 			const status = (error as BotApiError | undefined)?.status;
 			if (status === 401 || status === 403) {
 				set({
@@ -1637,7 +1904,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					pendingOAuth: null,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				return;
+				return false;
 			}
 			set({
 				connected: false,
@@ -1647,6 +1914,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				error: error instanceof Error ? error.message : String(error),
 			});
 			scheduleReconnect(connectSocket);
+			return false;
 		}
 	};
 
@@ -2536,7 +2804,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	return {
 		hostMode: defaultHostMode(),
 		hostVersion: null,
+		hostBackend: null,
+		hostPlatform: null,
 		hostCapabilities: [],
+		hostBootstrapLoaded: false,
 		connection: null,
 		savedRemoteHosts: [],
 		activePairingCode: null,
@@ -2599,6 +2870,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		remotePreflightReport: null,
 		remoteDeploying: false,
 		remoteDeployProgress: null,
+		remoteUpgradingHostId: null,
+		switchingHostId: null,
+		migratingToRemote: false,
+		lastMigrationResult: null,
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 		displayPrefs: readDisplayPrefs(),
 		setDisplayPrefs: patch => {
@@ -2673,6 +2948,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		switchHostMode: async mode => {
 			const switchGen = ++modeSwitchGeneration;
+			abortInFlightConnectionOps();
 			writePreferredMode(mode);
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
@@ -2687,6 +2963,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: false,
 					connecting: false,
 					connectionState: "disconnected",
+					remoteUpgradingHostId: null,
+					switchingHostId: null,
 					error: null,
 				});
 				await initLocalMode();
@@ -2695,7 +2973,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (mode === "local-docker") {
 				closeSocket();
 				teardownLocalSubscription();
-				set({ ...emptyTransient, hostMode: "local-docker", error: null });
+				set({
+					...emptyTransient,
+					hostMode: "local-docker",
+					remoteUpgradingHostId: null,
+					switchingHostId: null,
+					error: null,
+				});
 				const status = await get().refreshDockerStatus();
 				if (switchGen !== modeSwitchGeneration) return;
 				if (status?.running && status.hostUrl && status.pairingCode) {
@@ -2713,7 +2997,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			closeSocket();
 			teardownLocalSubscription();
-			set({ ...emptyTransient, hostMode: "remote", error: null });
+			set({
+				...emptyTransient,
+				hostMode: "remote",
+				remoteUpgradingHostId: null,
+				switchingHostId: null,
+				error: null,
+			});
 			const stored = await readSecureConnection();
 			if (switchGen !== modeSwitchGeneration) return;
 			if (stored) {
@@ -2731,34 +3021,49 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		connect: async (baseUrl, pairingCode, mode = "remote", metadata) => {
-			const gen = ++modeSwitchGeneration;
-			closeSocket();
-			teardownLocalSubscription();
-			clearPhraseTimers();
-			pendingUnreadDividerByTarget.clear();
-			revokeAllDraftBlobUrls(get().draftsByTarget);
+			abortPendingHostSwitch();
+			const hadLiveSession = get().connected && (get().hostMode === "local" || get().connection !== null);
+			const switchController = typeof AbortController !== "undefined" ? new AbortController() : null;
+			pendingSwitchAbortController = switchController;
+			const pGen = pendingSwitchGeneration;
+			const startModeGen = modeSwitchGeneration;
 			const normalizedUrl = normalizeBaseUrl(baseUrl);
-			set({
-				hostMode: mode,
-				connecting: true,
-				connectionState: "connecting",
-				error: null,
-			});
+			const pairSignal = combineAbortSignals(12_000, switchController?.signal);
+			if (!hadLiveSession) {
+				set({
+					hostMode: mode,
+					connecting: true,
+					connectionState: "connecting",
+					remoteUpgradingHostId: null,
+					error: null,
+				});
+			}
 			try {
 				const res = await fetch(`${normalizedUrl}/api/pair`, {
 					method: "POST",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ code: pairingCode.trim() }),
+					...(pairSignal ? { signal: pairSignal } : {}),
 				});
 				if (!res.ok) {
 					throw new Error(errorMessageFromBody(res.status, await res.text()));
 				}
 				const data = (await res.json()) as { token: string };
-				if (gen !== modeSwitchGeneration) return;
+				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
+
+				// Commit switch atomically only after pairing succeeds.
+				const gen = ++modeSwitchGeneration;
+				abortInFlightConnectionOps();
+				closeSocket();
+				teardownLocalSubscription();
+				clearPhraseTimers();
+				pendingUnreadDividerByTarget.clear();
+				revokeAllDraftBlobUrls(get().draftsByTarget);
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
 				await writeSecureConnection({
 					...connection,
 					...metadata,
+					saveToSavedHosts: mode === "remote",
 				});
 				if (gen !== modeSwitchGeneration) return;
 				writePreferredMode(mode);
@@ -2767,24 +3072,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					hostMode: mode,
 					connection,
 					activePairingCode: null,
-					connecting: false,
-					connected: true,
-					connectionState: "connected",
+					connecting: true,
+					connected: false,
+					connectionState: "connecting",
+					remoteUpgradingHostId: null,
+					switchingHostId: null,
 					error: null,
 				});
 				void get().loadSavedRemoteHosts();
-				await connectSocket({ skipOpenSync: true });
+				const wsOk = await connectSocket({ skipOpenSync: true, connectTimeoutMs: 10_000 });
 				if (gen !== modeSwitchGeneration) return;
+				if (!wsOk) {
+					throw new Error(get().error || translate("bots.error.notConnected"));
+				}
 				await get().sync();
 			} catch (error) {
-				if (gen !== modeSwitchGeneration) return;
-				set({
-					connecting: false,
-					connected: false,
-					connectionState: "disconnected",
-					error: error instanceof Error ? error.message : String(error),
-				});
+				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
+				if (!hadLiveSession) {
+					set({
+						connecting: false,
+						connected: false,
+						connectionState: "disconnected",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
 				throw error;
+			} finally {
+				if (pendingSwitchAbortController === switchController) {
+					pendingSwitchAbortController = null;
+				}
 			}
 		},
 
@@ -2803,19 +3119,53 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		connectSavedRemoteHost: async id => {
 			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
 			if (!store?.selectSavedHost) throw new Error(translate("bots.error.savedHostsDesktopOnly"));
-			const gen = ++modeSwitchGeneration;
-			closeSocket();
-			teardownLocalSubscription();
-			clearPhraseTimers();
-			pendingUnreadDividerByTarget.clear();
-			revokeAllDraftBlobUrls(get().draftsByTarget);
-			set({ hostMode: "remote", connecting: true, connectionState: "connecting", error: null });
+
+			// Probe target host without destroying an existing healthy session; commit atomically on success.
+			abortPendingHostSwitch();
+			const hadLiveSession = get().connected && (get().hostMode === "local" || get().connection !== null);
+			const switchController = typeof AbortController !== "undefined" ? new AbortController() : null;
+			pendingSwitchAbortController = switchController;
+			const pGen = pendingSwitchGeneration;
+			const startModeGen = modeSwitchGeneration;
+			set({
+				switchingHostId: id,
+				...(!hadLiveSession
+					? { hostMode: "remote", connecting: true, connected: false, connectionState: "connecting", error: null }
+					: {}),
+			});
+
 			try {
-				const selected = await store.selectSavedHost(id);
-				if (gen !== modeSwitchGeneration) return;
+				const selected = await store.selectSavedHost(id, { commit: false });
+				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
 				if (!selected) throw new Error(translate("bots.error.savedHostCredsUnavailable"));
+
+				const savedMeta = selected.host ?? get().savedRemoteHosts.find(h => h.id === id) ?? null;
+				const candidateUrls = buildCandidateHostUrls(savedMeta, selected.baseUrl);
+				const probed = await probeEventTicket(
+					candidateUrls.length > 0 ? candidateUrls : [normalizeBaseUrl(selected.baseUrl)],
+					selected.token,
+					switchController?.signal,
+					6_500,
+					4_000,
+				);
+				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
+
+				// Target host is reachable & token verified — commit switch atomically!
+				const gen = ++modeSwitchGeneration;
+				if (pendingSwitchAbortController === switchController) {
+					pendingSwitchAbortController = null;
+				}
+				abortInFlightConnectionOps();
+				closeSocket();
+				teardownLocalSubscription();
+				clearPhraseTimers();
+				pendingUnreadDividerByTarget.clear();
+				revokeAllDraftBlobUrls(get().draftsByTarget);
+				await store.selectSavedHost(id, { commit: true });
+				if (gen !== modeSwitchGeneration) return;
+
 				const connection: BotHostConnection = {
-					baseUrl: normalizeBaseUrl(selected.baseUrl),
+					baseUrl: probed.baseUrl,
 					token: selected.token,
 				};
 				writePreferredMode("remote");
@@ -2824,25 +3174,61 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					hostMode: "remote",
 					connection,
 					activePairingCode: null,
-					connecting: false,
-					connected: true,
-					connectionState: "connected",
+					connecting: true,
+					connected: false,
+					connectionState: "connecting",
+					remoteUpgradingHostId: null,
+					switchingHostId: null,
 					error: null,
 				});
 				void get().loadSavedRemoteHosts();
-				await connectSocket({ skipOpenSync: true });
+				const wsOk = await connectSocket({
+					skipOpenSync: true,
+					connectTimeoutMs: 10_000,
+					prefetchedTicket: probed.ticket,
+				});
 				if (gen !== modeSwitchGeneration) return;
+				if (!wsOk) {
+					throw new Error(get().error || translate("bots.error.notConnected"));
+				}
 				await get().sync();
 			} catch (error) {
-				if (gen !== modeSwitchGeneration) return;
-				set({
-					connecting: false,
-					connected: false,
-					connectionState: "disconnected",
-					error: error instanceof Error ? error.message : String(error),
-				});
+				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
+				if (!hadLiveSession) {
+					set({
+						connecting: false,
+						connected: false,
+						connectionState: "disconnected",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
 				throw error;
+			} finally {
+				if (pendingSwitchAbortController === switchController) {
+					pendingSwitchAbortController = null;
+				}
+				if (get().switchingHostId === id) {
+					set({ switchingHostId: null });
+				}
 			}
+		},
+
+		cancelHostSwitch: () => {
+			abortPendingHostSwitch();
+			set(state => ({
+				switchingHostId: null,
+				...(state.connecting && !state.connected
+					? { connecting: false, connectionState: state.connection ? "reconnecting" : "disconnected" }
+					: {}),
+			}));
+		},
+
+		updateSavedRemoteHost: async (id, patch) => {
+			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+			if (!store?.updateSavedHost) return get().savedRemoteHosts;
+			const updated = await store.updateSavedHost(id, patch);
+			set({ savedRemoteHosts: updated });
+			return updated;
 		},
 
 		removeSavedRemoteHost: async id => {
@@ -2858,6 +3244,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		disconnect: () => {
 			modeSwitchGeneration += 1;
+			abortInFlightConnectionOps();
 			closeSocket();
 			teardownLocalSubscription();
 			clearPhraseTimers();
@@ -2877,18 +3264,21 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				connectionState: "disconnected",
 				connected: false,
 				connecting: false,
+				remoteUpgradingHostId: null,
+				switchingHostId: null,
 				error: null,
 				restoreAttempted: false,
 			});
 		},
 
 		sync: async () => {
-			if (syncPromise) {
+			const gen = modeSwitchGeneration;
+			if (syncPromise && syncPromiseGen === gen) {
 				await syncPromise;
 				return;
 			}
-			const gen = modeSwitchGeneration;
-			syncPromise = (async () => {
+			syncPromiseGen = gen;
+			const currentSync = (async () => {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get())) {
 					if (bridge) {
@@ -2920,14 +3310,41 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const connection = get().connection;
 				if (!connection) return;
 				try {
-					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap");
+					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap", {
+						timeoutMs: 12_000,
+					});
 					if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 					if (typeof data.latestSeq === "number") {
 						lastEventSeq = data.latestSeq;
 					}
 					flushPendingDeltas();
 					const patch = applyBootstrapSnapshot(get(), data);
-					set(patch);
+					set({
+						...patch,
+						connected: true,
+						connecting: false,
+						connectionState: "connected",
+						error: null,
+					});
+					if (get().hostMode === "remote") {
+						const matched = get().savedRemoteHosts.find(
+							h => normalizeBaseUrl(h.baseUrl) === normalizeBaseUrl(connection.baseUrl),
+						);
+						const detectedBackend = data.hostBackend ?? null;
+						const detectedVersion = data.hostVersion ?? null;
+						if (
+							matched &&
+							((detectedBackend && matched.backend !== detectedBackend) ||
+								(detectedVersion && matched.hostVersion !== detectedVersion))
+						) {
+							void get()
+								.updateSavedRemoteHost(matched.id, {
+									...(detectedBackend ? { backend: detectedBackend } : {}),
+									...(detectedVersion ? { hostVersion: detectedVersion } : {}),
+								})
+								.catch(() => undefined);
+						}
+					}
 					const target = patch.activeTarget ?? get().activeTarget;
 					if (target?.kind === "bot") {
 						await Promise.all([
@@ -2944,10 +3361,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					set({ error: error instanceof Error ? error.message : String(error) });
 				}
 			})();
+			syncPromise = currentSync;
 			try {
-				await syncPromise;
+				await currentSync;
 			} finally {
-				syncPromise = null;
+				if (syncPromise === currentSync) {
+					syncPromise = null;
+					syncPromiseGen = -1;
+				}
 			}
 		},
 
@@ -4941,11 +5362,312 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			set({ remotePreflightReport: null });
 		},
 
-		deployRemoteHost: async request => {
+		upgradeRemoteHost: async hostId => {
+			if (get().remoteUpgradingHostId !== null) {
+				return {
+					ok: false,
+					status: "failed",
+					message: translate("bots.hostUpgrade.upgrading"),
+				};
+			}
+			const gen = modeSwitchGeneration;
+			const state = get();
+			const targetSaved = hostId
+				? state.savedRemoteHosts.find(h => h.id === hostId)
+				: state.connection
+					? state.savedRemoteHosts.find(
+							h => normalizeBaseUrl(h.baseUrl) === normalizeBaseUrl(state.connection!.baseUrl),
+						)
+					: undefined;
+			const targetId = targetSaved?.id ?? hostId ?? "active";
+			const isConnectedTarget =
+				state.connectionState === "connected" &&
+				state.connection !== null &&
+				(!targetSaved || normalizeBaseUrl(state.connection.baseUrl) === normalizeBaseUrl(targetSaved.baseUrl));
+
+			if (upgradeAbortController) {
+				try {
+					upgradeAbortController.abort();
+				} catch {
+					// ignore
+				}
+			}
+			const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+			upgradeAbortController = controller;
+			const upgradeSignal = controller?.signal;
+
+			set({ remoteUpgradingHostId: targetId, error: null });
+			try {
+				if (isConnectedTarget && state.connection && state.hasHostCapability("host-upgrade")) {
+					const baseUrl = state.connection.baseUrl;
+					let previousBootId: string | null = null;
+					try {
+						const preSignal = combineAbortSignals(5_000, upgradeSignal, getConnectionAbortSignal());
+						const preHealth = await fetch(`${baseUrl}/health`, preSignal ? { signal: preSignal } : undefined);
+						if (preHealth.ok) {
+							const preData = (await preHealth.json()) as { bootId?: string };
+							if (typeof preData.bootId === "string" && preData.bootId) previousBootId = preData.bootId;
+						}
+					} catch {
+						// proceed without pre-bootId; require observing drop->up
+					}
+					if (gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
+						return { ok: false, status: "failed", message: translate("common.cancel") };
+					}
+
+					let fallThroughToSsh = false;
+					try {
+						const postSignal = combineAbortSignals(15_000, upgradeSignal, getConnectionAbortSignal());
+						const res = await fetch(`${baseUrl}/api/host/upgrade`, {
+							method: "POST",
+							headers: { authorization: `Bearer ${state.connection.token}` },
+							...(postSignal ? { signal: postSignal } : {}),
+						});
+						if (res.status === 404 || res.status === 501) {
+							fallThroughToSsh = true;
+						} else if (res.ok) {
+							const data = (await res.json()) as RemoteHostUpgradeResult;
+							if (data.ok && data.status === "up-to-date") {
+								return { ok: true, status: "upgraded", message: data.message };
+							}
+							if (!data.ok && data.status === "unsupported") {
+								fallThroughToSsh = true;
+							} else if (!data.ok) {
+								const errMsg = data.error || data.message || "Host upgrade failed.";
+								set({ error: errMsg });
+								return { ok: false, status: "failed", message: errMsg };
+							} else if (data.ok && data.status === "restarting") {
+								// Wait until the upgraded process actually restarts (new bootId or observed down -> up).
+								let sawDown = false;
+								const waited = await abortableSleep(2500, upgradeSignal);
+								if (!waited || gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
+									return { ok: false, status: "failed", message: translate("common.cancel") };
+								}
+								const deadline = Date.now() + 180_000;
+								while (Date.now() < deadline) {
+									if (gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
+										return { ok: false, status: "failed", message: translate("common.cancel") };
+									}
+									try {
+										const healthSignal = combineAbortSignals(
+											4_000,
+											upgradeSignal,
+											getConnectionAbortSignal(),
+										);
+										const health = await fetch(
+											`${baseUrl}/health`,
+											healthSignal ? { signal: healthSignal } : undefined,
+										);
+										if (health.ok) {
+											const hData = (await health.json().catch(() => ({}))) as { bootId?: string };
+											const bootChanged =
+												Boolean(previousBootId) && Boolean(hData.bootId) && hData.bootId !== previousBootId;
+											if (bootChanged || sawDown) {
+												if (gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
+													await get().reconnectNow();
+												}
+												return {
+													ok: true,
+													status: "upgraded",
+													message: translate("bots.hostUpgrade.done"),
+												};
+											}
+										} else {
+											sawDown = true;
+										}
+									} catch {
+										if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+											return { ok: false, status: "failed", message: translate("common.cancel") };
+										}
+										sawDown = true;
+									}
+									const slept = await abortableSleep(2000, upgradeSignal);
+									if (!slept) {
+										return { ok: false, status: "failed", message: translate("common.cancel") };
+									}
+								}
+								// Timed out without observing a restart; fall back to SSH if saved creds exist, else fail clearly.
+								if (
+									targetSaved?.sshHost &&
+									targetSaved.sshUser &&
+									gen === modeSwitchGeneration &&
+									!upgradeSignal?.aborted
+								) {
+									fallThroughToSsh = true;
+								} else {
+									if (gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
+										void get()
+											.reconnectNow()
+											.catch(() => undefined);
+									}
+									const timeoutMsg = translate("bots.hostUpgrade.timedOut");
+									set({ error: timeoutMsg });
+									return { ok: false, status: "failed", message: timeoutMsg };
+								}
+							}
+						} else {
+							const errMsg = errorMessageFromBody(res.status, await res.text());
+							set({ error: errMsg });
+							return { ok: false, status: "failed", message: errMsg };
+						}
+					} catch {
+						if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+							return { ok: false, status: "failed", message: translate("common.cancel") };
+						}
+						fallThroughToSsh = true;
+					}
+					if (!fallThroughToSsh) {
+						return { ok: false, status: "failed", message: "Unexpected upgrade response." };
+					}
+				}
+
+				if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+					return { ok: false, status: "failed", message: translate("common.cancel") };
+				}
+
+				if (targetSaved?.sshHost && targetSaved.sshUser) {
+					const inferredBackend: RemoteHostBackend | "auto" =
+						targetSaved.backend ??
+						(isConnectedTarget && (state.hostBackend === "native" || state.hostBackend === "docker")
+							? state.hostBackend
+							: "auto");
+					let inferredExposure: RemoteExposureMode = targetSaved.exposureMode ?? "cloudflare-tunnel";
+					let inferredHostPort = targetSaved.hostPort ?? undefined;
+					if (!targetSaved.exposureMode && targetSaved.baseUrl) {
+						try {
+							const parsed = new URL(normalizeBaseUrl(targetSaved.baseUrl));
+							if (parsed.protocol === "http:") {
+								inferredExposure = "direct";
+								if (!inferredHostPort && parsed.port) {
+									const p = Number.parseInt(parsed.port, 10);
+									if (Number.isInteger(p) && p > 0 && p <= 65535) inferredHostPort = p;
+								}
+							}
+						} catch {
+							// keep default exposure mode
+						}
+					}
+					await get().deployRemoteHost(
+						{
+							host: targetSaved.sshHost,
+							port: targetSaved.sshPort ?? 22,
+							username: targetSaved.sshUser,
+							identityFile: targetSaved.sshIdentityFile ?? undefined,
+							backend: inferredBackend,
+							exposureMode: inferredExposure,
+							publicUrl: targetSaved.publicUrl ?? undefined,
+							remoteDir: targetSaved.remoteDir ?? undefined,
+							hostPort: inferredHostPort,
+							syncAuth: true,
+						},
+						{ name: targetSaved.name, replaceSavedHostId: targetSaved.id },
+					);
+					return {
+						ok: true,
+						status: "upgraded",
+						message: translate("bots.hostUpgrade.done"),
+					};
+				}
+
+				return {
+					ok: false,
+					status: "needs_ssh",
+					message: translate("bots.hostUpgrade.needsSsh"),
+				};
+			} catch (err) {
+				if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+					return { ok: false, status: "failed", message: translate("common.cancel") };
+				}
+				const message = err instanceof Error ? err.message : String(err);
+				set({ error: message });
+				return { ok: false, status: "failed", message };
+			} finally {
+				if (upgradeAbortController === controller) {
+					upgradeAbortController = null;
+				}
+				if (get().remoteUpgradingHostId === targetId) {
+					set({ remoteUpgradingHostId: null });
+				}
+			}
+		},
+
+		cancelRemoteUpgrade: () => {
+			if (upgradeAbortController) {
+				try {
+					upgradeAbortController.abort();
+				} catch {
+					// ignore
+				}
+				upgradeAbortController = null;
+			}
+			set({ remoteUpgradingHostId: null });
+			if (get().remoteDeploying) {
+				void get().cancelRemoteDeploy();
+			}
+		},
+
+		syncLocalBotsToRemote: async options => {
+			if (get().migratingToRemote) {
+				throw new Error(translate("bots.migration.syncing"));
+			}
+			const bridge = getLocalBotsBridge();
+			if (!bridge?.exportMigrationBundle) {
+				throw new Error(translate("bots.migration.desktopOnly"));
+			}
+			const state = get();
+			if (!state.connection || state.hostMode === "local") {
+				throw new Error(translate("bots.migration.connectFirst"));
+			}
+			if (!state.hasHostCapability("migration-import")) {
+				throw new Error(translate("bots.migration.hostUnsupported"));
+			}
+			const gen = modeSwitchGeneration;
+			const targetConn = state.connection;
+			set({ migratingToRemote: true, lastMigrationResult: null, error: null });
+			try {
+				const bundle = await bridge.exportMigrationBundle(options);
+				if (gen !== modeSwitchGeneration || get().connection !== targetConn) {
+					throw new Error("Host switched while preparing migration bundle.");
+				}
+				const importSignal = combineAbortSignals(180_000, getConnectionAbortSignal());
+				const res = await fetch(`${targetConn.baseUrl}/api/migration/import`, {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${targetConn.token}`,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({ bundle, options }),
+					...(importSignal ? { signal: importSignal } : {}),
+				});
+				if (!res.ok) {
+					throw new Error(errorMessageFromBody(res.status, await res.text()));
+				}
+				const rawResult = (await res.json()) as BotMigrationResult;
+				const combinedWarnings = [...(bundle.warnings ?? []), ...(rawResult.warnings ?? [])];
+				const result: BotMigrationResult = { ...rawResult, warnings: combinedWarnings };
+				if (gen !== modeSwitchGeneration || get().connection !== targetConn) {
+					return result;
+				}
+				set({ lastMigrationResult: result });
+				await get().sync();
+				return result;
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (gen === modeSwitchGeneration) {
+					set({ error: message });
+				}
+				throw err;
+			} finally {
+				set({ migratingToRemote: false });
+			}
+		},
+
+		deployRemoteHost: async (request, meta) => {
 			const bridge = getLocalBotsBridge();
 			if (!bridge?.deployRemote) {
 				throw new Error(translate("bots.error.sshDeployDesktopOnly"));
 			}
+			const dGen = ++deployGeneration;
 			set({
 				remoteDeploying: true,
 				remoteDeployProgress: {
@@ -4958,6 +5680,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				error: null,
 			});
 			const unsubscribe = bridge.onDeployProgress?.(progress => {
+				if (dGen !== deployGeneration) return;
 				set(state => ({
 					remoteDeployProgress: progress,
 					remoteDeployLogs:
@@ -4968,20 +5691,33 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 			try {
 				const result = await bridge.deployRemote(request);
+				if (dGen !== deployGeneration) {
+					throw new Error("Remote deployment cancelled.");
+				}
 				set({ remoteDeploying: false });
 				await get().connect(result.hostUrl, result.pairingCode, "remote", {
-					name: request.host,
+					name: meta?.name?.trim() || undefined,
 					sshHost: request.host,
 					sshPort: request.port ?? 22,
 					sshUser: request.username,
+					sshIdentityFile: request.identityFile,
 					exposureMode: result.exposureMode,
+					hostPort: request.hostPort,
+					remoteDir: request.remoteDir,
+					publicUrl: request.publicUrl,
+					replaceSavedHostId: meta?.replaceSavedHostId,
+					backend:
+						result.backend ??
+						(request.backend === "native" || request.backend === "docker" ? request.backend : undefined),
 				});
 				return result;
 			} catch (error) {
-				set({
-					remoteDeploying: false,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				if (dGen === deployGeneration) {
+					set({
+						remoteDeploying: false,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
 				throw error;
 			} finally {
 				unsubscribe?.();
@@ -4989,6 +5725,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		cancelRemoteDeploy: async () => {
+			deployGeneration += 1;
 			const bridge = getLocalBotsBridge();
 			try {
 				await bridge?.cancelRemoteDeploy?.();
