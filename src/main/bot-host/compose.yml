@@ -20,6 +20,7 @@ services:
       ALL_PROXY: ${ALL_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
       PI_PROXY: ${PI_PROXY:-}
+      OMP_BOT_DNS: ${OMP_BOT_DNS:-}
     volumes:
       - ${OMP_BOT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
     restart: unless-stopped

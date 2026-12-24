@@ -57,7 +57,20 @@ interface SavedHostHealthProbe {
 	state: "checking" | "online" | "offline";
 	latencyMs?: number;
 	backend?: RemoteHostBackend;
+	hostVersion?: string;
+	capabilities?: string[];
 	viaFallback?: boolean;
+}
+
+function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: string[] | undefined): boolean {
+	if (Array.isArray(capabilities)) {
+		return !capabilities.includes("smart-auto") || !capabilities.includes("migration-import");
+	}
+	if (hostVersion) {
+		const parsed = Number.parseInt(hostVersion, 10);
+		if (Number.isFinite(parsed) && parsed < 2) return true;
+	}
+	return false;
 }
 
 async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Promise<SavedHostHealthProbe> {
@@ -75,10 +88,18 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 			});
 			if (res.ok) {
 				const latencyMs = Math.max(1, Date.now() - startedAt);
-				const data = (await res.json().catch(() => ({}))) as { hostBackend?: unknown };
+				const data = (await res.json().catch(() => ({}))) as {
+					hostBackend?: unknown;
+					hostVersion?: unknown;
+					capabilities?: unknown;
+				};
 				const backend =
 					data.hostBackend === "native" || data.hostBackend === "docker" ? data.hostBackend : undefined;
-				return { state: "online", latencyMs, backend, viaFallback: i > 0 };
+				const hostVersion = typeof data.hostVersion === "string" ? data.hostVersion : undefined;
+				const capabilities = Array.isArray(data.capabilities)
+					? data.capabilities.filter((c): c is string => typeof c === "string")
+					: undefined;
+				return { state: "online", latencyMs, backend, hostVersion, capabilities, viaFallback: i > 0 };
 			}
 		} catch {
 			// try next candidate URL
@@ -97,7 +118,8 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const connection = useBotHostStore(s => s.connection);
 	const hostVersion = useBotHostStore(s => s.hostVersion);
 	const hostBootstrapLoaded = useBotHostStore(s => s.hostBootstrapLoaded);
-	const hasHostCapability = useBotHostStore(s => s.hasHostCapability);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const hasHostCapability = (cap: string) => hostMode === "local" || hostCapabilities.includes(cap);
 	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
 	const activePairingCode = useBotHostStore(s => s.activePairingCode);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -362,6 +384,11 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const isRemoteSelected = hostMode === "remote" && connection !== null;
 	const isRemoteConnected = isRemoteSelected && connectionState === "connected";
 	const canSyncMigration = hasHostCapability("migration-import");
+	const activeHostNeedsUpgrade =
+		hostMode !== "local" &&
+		connectionState === "connected" &&
+		hostBootstrapLoaded &&
+		(!hasHostCapability("smart-auto") || !hasHostCapability("migration-import"));
 	const remoteActionBusy = migratingToRemote || remoteDeploying || remoteUpgradingHostId !== null;
 	const dockerBusy = dockerStarting || dockerStopping;
 	const showLegacyHostBanner =
@@ -685,7 +712,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 												{t("bots.migration.button")}
 											</Button>
 										)}
-										{isRemoteConnected && (
+										{isRemoteConnected && (activeHostNeedsUpgrade || remoteUpgradingHostId === "active") && (
 											<Button
 												type="button"
 												size="sm"
@@ -770,6 +797,11 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 											: (probe?.backend ?? item.backend);
 									const isUpgradingThis = remoteUpgradingHostId === item.id;
 									const isConnectingThis = connectingHostId === item.id || switchingHostId === item.id;
+									const itemNeedsUpgrade = isActive
+										? activeHostNeedsUpgrade
+										: probe?.state === "online"
+											? hostNeedsUpgrade(probe.hostVersion ?? item.hostVersion, probe.capabilities)
+											: hostNeedsUpgrade(item.hostVersion, undefined);
 									return (
 										<div
 											key={item.id}
@@ -844,22 +876,24 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 																	{t("bots.migration.button")}
 																</Button>
 															)}
-															<Button
-																type="button"
-																size="sm"
-																variant="secondary"
-																disabled={remoteActionBusy}
-																onClick={() => void handleUpgradeHost(item)}
-															>
-																{isUpgradingThis ? (
-																	<Spinner size="sm" className="mr-1" />
-																) : (
-																	<ArrowUpCircle size={11} className="mr-1" />
-																)}
-																{isUpgradingThis
-																	? t("bots.hostUpgrade.upgrading")
-																	: t("bots.hostUpgrade.action")}
-															</Button>
+															{(itemNeedsUpgrade || isUpgradingThis) && (
+																<Button
+																	type="button"
+																	size="sm"
+																	variant="secondary"
+																	disabled={remoteActionBusy}
+																	onClick={() => void handleUpgradeHost(item)}
+																>
+																	{isUpgradingThis ? (
+																		<Spinner size="sm" className="mr-1" />
+																	) : (
+																		<ArrowUpCircle size={11} className="mr-1" />
+																	)}
+																	{isUpgradingThis
+																		? t("bots.hostUpgrade.upgrading")
+																		: t("bots.hostUpgrade.action")}
+																</Button>
+															)}
 														</>
 													) : (
 														<>
@@ -912,7 +946,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 																		{item.needsRepair ? t("bots.savedHostRepair") : t("bots.connect")}
 																	</Button>
 																))}
-															{item.sshHost && item.sshUser && (
+															{item.sshHost && item.sshUser && (itemNeedsUpgrade || isUpgradingThis) && (
 																<Button
 																	type="button"
 																	size="sm"

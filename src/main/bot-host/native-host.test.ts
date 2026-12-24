@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -87,8 +88,44 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
 		const botId = "22222222-2222-4222-8222-222222222222";
 
-		// Existing remote auth.json must NOT be overwritten by applyAgentSeed, while mcp.json merges & strips secrets.
+		// Existing remote auth.json must NOT be overwritten by applyAgentSeed, while mcp.json merges & strips secrets,
+		// agent.db merges missing providers (like devin) without overwriting existing ones, and models.yml merges providers.
 		await fs.writeFile(path.join(agentDir, "auth.json"), '{"existing":true}');
+		await fs.writeFile(
+			path.join(agentDir, "models.yml"),
+			"providers:\n  remoteOnly:\n    baseUrl: https://remote.example.com/v1\n",
+		);
+		const remoteDbPath = path.join(agentDir, "agent.db");
+		const remoteDbInit = new Database(remoteDbPath);
+		remoteDbInit.exec(
+			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, salt TEXT)",
+		);
+		remoteDbInit
+			.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at, salt) VALUES ('anthropic', 'api_key', '{\"key\":\"keep-remote\"}', NULL, NULL, 1, 1, NULL)",
+			)
+			.run();
+		remoteDbInit.close();
+
+		const seedDbDir = await makeTempDir("omp-seed-db-src-");
+		const seedDbPath = path.join(seedDbDir, "agent.db");
+		const seedDbInit = new Database(seedDbPath);
+		seedDbInit.exec(
+			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, salt TEXT)",
+		);
+		seedDbInit
+			.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at, salt) VALUES ('anthropic', 'api_key', '{\"key\":\"should-not-overwrite\"}', NULL, NULL, 2, 2, NULL)",
+			)
+			.run();
+		seedDbInit
+			.query(
+				"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at, salt) VALUES ('devin', 'oauth', '{\"access\":\"devin-seat-token\"}', NULL, NULL, 2, 2, NULL)",
+			)
+			.run();
+		seedDbInit.close();
+		const seedDbBytes = await fs.readFile(seedDbPath);
+
 		await fs.writeFile(
 			path.join(agentDir, "mcp.json"),
 			JSON.stringify({ mcpServers: { existingSrv: { url: "https://keep.example.com" } } }),
@@ -96,6 +133,14 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 
 		const seedTar = packEntriesTarGz([
 			{ relPath: "auth.json", content: Buffer.from('{"overwritten":true}'), mtimeSec: 1_700_000_000 },
+			{ relPath: "agent.db", content: seedDbBytes, mtimeSec: 1_700_000_000 },
+			{
+				relPath: "models.yml",
+				content: Buffer.from(
+					"providers:\n  deepseek:\n    baseUrl: https://api.deepseek.com/v1\n  remoteOnly:\n    baseUrl: https://should-not-overwrite.example.com/v1\n",
+				),
+				mtimeSec: 1_700_000_000,
+			},
 			{
 				relPath: "mcp.json",
 				content: Buffer.from(
@@ -116,6 +161,23 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		await sup.applyAgentSeed(seedTar);
 
 		expect(await fs.readFile(path.join(agentDir, "auth.json"), "utf8")).toBe('{"existing":true}');
+		const mergedDb = new Database(remoteDbPath, { readonly: true });
+		try {
+			const rows = mergedDb.query("SELECT provider, data FROM auth_credentials ORDER BY provider").all() as Array<{
+				provider: string;
+				data: string;
+			}>;
+			expect(rows).toEqual([
+				{ provider: "anthropic", data: '{"key":"keep-remote"}' },
+				{ provider: "devin", data: '{"access":"devin-seat-token"}' },
+			]);
+		} finally {
+			mergedDb.close();
+		}
+		const mergedModels = await fs.readFile(path.join(agentDir, "models.yml"), "utf8");
+		expect(mergedModels).toContain("https://remote.example.com/v1");
+		expect(mergedModels).toContain("https://api.deepseek.com/v1");
+		expect(mergedModels).not.toContain("should-not-overwrite");
 		const mergedMcp = JSON.parse(await fs.readFile(path.join(agentDir, "mcp.json"), "utf8")) as {
 			mcpServers: Record<string, { headers?: Record<string, string> }>;
 		};

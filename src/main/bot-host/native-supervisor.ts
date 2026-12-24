@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -195,6 +196,142 @@ async function readLinuxMemAvailableBytes(): Promise<number | null> {
  * Zero-Docker BotHostSupervisor that runs bots directly on the remote host OS
  * (macOS, Linux desktop, or headless Linux) with full native CPU/GPU/app access.
  */
+interface BunYamlApi {
+	parse(input: string): unknown;
+	stringify(value: unknown, replacer?: null, space?: number): string;
+}
+
+function getBunYaml(): BunYamlApi | null {
+	const candidate = (Bun as unknown as { YAML?: Partial<BunYamlApi> }).YAML;
+	if (candidate && typeof candidate.parse === "function" && typeof candidate.stringify === "function") {
+		return candidate as BunYamlApi;
+	}
+	return null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Merge portable `models.yml` provider definitions without clobbering existing remote providers.
+ */
+export function mergeModelsYamlStrings(existingRaw: string | null, seedRaw: string): string {
+	if (!existingRaw?.trim()) return seedRaw;
+	const yamlApi = getBunYaml();
+	if (!yamlApi) return existingRaw;
+	try {
+		const existing = yamlApi.parse(existingRaw);
+		const seed = yamlApi.parse(seedRaw);
+		if (!isPlainRecord(existing) || !isPlainRecord(seed)) return existingRaw;
+		const existingProviders = isPlainRecord(existing.providers) ? existing.providers : {};
+		const seedProviders = isPlainRecord(seed.providers) ? seed.providers : {};
+		const mergedProviders = { ...seedProviders, ...existingProviders };
+		return `${yamlApi.stringify({ ...seed, ...existing, providers: mergedProviders }, null, 2).trimEnd()}\n`;
+	} catch {
+		return existingRaw;
+	}
+}
+
+/**
+ * Merge active, unsealed `auth_credentials` rows from an incoming seed `agent.db` into
+ * an existing host `agent.db` via SQLite transactions (safe under WAL, never clobbers
+ * existing active credentials for a provider, while importing missing ones like `devin`).
+ */
+export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes: Uint8Array): Promise<number> {
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-merge-"));
+	const seedPath = path.join(tmpDir, "seed.db");
+	let seedDb: Database | null = null;
+	let targetDb: Database | null = null;
+	try {
+		await fs.chmod(tmpDir, 0o700);
+		await fs.writeFile(seedPath, seedDbBytes, { mode: 0o600 });
+		seedDb = new Database(seedPath, { readonly: true });
+		const hasSeedTable = seedDb
+			.query("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials'")
+			.get();
+		if (!hasSeedTable) return 0;
+
+		const incomingRows = seedDb
+			.query(
+				"SELECT provider, credential_type, data, identity_key, created_at, updated_at FROM auth_credentials WHERE disabled_cause IS NULL AND salt IS NULL",
+			)
+			.all() as Array<{
+			provider: string;
+			credential_type: string;
+			data: string;
+			identity_key: string | null;
+			created_at: number;
+			updated_at: number;
+		}>;
+		if (incomingRows.length === 0) return 0;
+
+		targetDb = new Database(targetDbPath);
+		const hasTargetTable = targetDb
+			.query("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials'")
+			.get();
+		if (!hasTargetTable) return 0;
+
+		const existingActiveProviders = new Set(
+			(
+				targetDb
+					.query("SELECT DISTINCT provider FROM auth_credentials WHERE disabled_cause IS NULL")
+					.all() as Array<{ provider: string }>
+			).map(r => r.provider),
+		);
+
+		const insertStmt = targetDb.query(
+			"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at, salt) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)",
+		);
+		let mergedCount = 0;
+		const tx = targetDb.transaction(() => {
+			for (const row of incomingRows) {
+				if (existingActiveProviders.has(row.provider)) continue;
+				insertStmt.run(
+					row.provider,
+					row.credential_type,
+					row.data,
+					row.identity_key ?? null,
+					row.created_at ?? Math.floor(Date.now() / 1000),
+					row.updated_at ?? Math.floor(Date.now() / 1000),
+				);
+				mergedCount += 1;
+			}
+		});
+		tx();
+		return mergedCount;
+	} catch {
+		return 0;
+	} finally {
+		try {
+			seedDb?.close();
+		} catch {
+			// ignore
+		}
+		try {
+			targetDb?.close();
+		} catch {
+			// ignore
+		}
+		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+	}
+}
+
+async function writePrivateFileNoFollow(filePath: string, content: string | Uint8Array): Promise<void> {
+	const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+	const handle = await fs.open(filePath, flags, 0o600);
+	try {
+		if (typeof content === "string") {
+			await handle.writeFile(content, "utf8");
+		} else {
+			await handle.writeFile(content);
+		}
+		await handle.chmod(0o600);
+	} finally {
+		await handle.close();
+	}
+}
+
 export class NativeHostSupervisor implements BotHostSupervisor {
 	readonly backend: RemoteHostBackend = "native";
 	readonly #dataDir: string;
@@ -475,7 +612,9 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	/**
 	 * Safely merge an exported agent seed archive into the host's agent directory:
 	 * - Enforces strict allowlist (never extracts arbitrary extensions or code).
-	 * - Preserves existing host auth (`agent.db`, `models.yml`, `auth.json`) so remote credentials and SQLite WAL are never clobbered.
+	 * - Preserves existing `auth.json` and `config.yml`, while smartly merging missing active
+	 *   credentials (e.g. `devin`, `deepseek`) into existing `agent.db` (SQLite WAL-safe) and
+	 *   missing custom providers into existing `models.yml`.
 	 * - Merges & sanitizes `mcp.json` using `mergeMcpJsonStrings`.
 	 * - Extracts skills/managed-skills safely with 0600/0700 permissions and zero world-readable temp files.
 	 */
@@ -484,29 +623,39 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (entries.length === 0) return;
 		await fs.mkdir(this.#agentDir, { recursive: true, mode: 0o700 });
 
-		const onlyIfMissingNames = new Set(["agent.db", "models.yml", "auth.json", "config.yml"]);
-		const directEntries = entries.filter(e => e.path !== "mcp.json" && !onlyIfMissingNames.has(e.path));
-		const preserveEntries = entries.filter(e => onlyIfMissingNames.has(e.path));
+		const specialNames = new Set(["agent.db", "models.yml", "auth.json", "config.yml", "mcp.json"]);
+		const directEntries = entries.filter(e => !specialNames.has(e.path));
+		const onlyIfMissingEntries = entries.filter(e => e.path === "auth.json" || e.path === "config.yml");
+		const agentDbEntry = entries.find(e => e.path === "agent.db" && e.kind === "file");
+		const modelsEntry = entries.find(e => e.path === "models.yml" && e.kind === "file");
 		const mcpEntry = entries.find(e => e.path === "mcp.json" && e.kind === "file");
 
-		if (preserveEntries.length > 0) {
-			await extractSafeTarEntries(preserveEntries, this.#agentDir, { privateMode: true, onlyIfMissing: true });
+		if (onlyIfMissingEntries.length > 0) {
+			await extractSafeTarEntries(onlyIfMissingEntries, this.#agentDir, { privateMode: true, onlyIfMissing: true });
 		}
 		if (directEntries.length > 0) {
 			await extractSafeTarEntries(directEntries, this.#agentDir, { privateMode: true });
+		}
+		if (agentDbEntry) {
+			const dbPath = path.join(this.#agentDir, "agent.db");
+			const existingStat = await fs.lstat(dbPath).catch(() => null);
+			if (!existingStat) {
+				await writePrivateFileNoFollow(dbPath, agentDbEntry.content);
+			} else if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
+				await mergeAgentDbCredentials(dbPath, agentDbEntry.content);
+			}
+		}
+		if (modelsEntry) {
+			const modelsPath = path.join(this.#agentDir, "models.yml");
+			const existingModels = await fs.readFile(modelsPath, "utf8").catch(() => null);
+			const merged = mergeModelsYamlStrings(existingModels, new TextDecoder().decode(modelsEntry.content));
+			await writePrivateFileNoFollow(modelsPath, merged);
 		}
 		if (mcpEntry) {
 			const mcpPath = path.join(this.#agentDir, "mcp.json");
 			const existingMcp = await fs.readFile(mcpPath, "utf8").catch(() => null);
 			const merged = mergeMcpJsonStrings(existingMcp, new TextDecoder().decode(mcpEntry.content));
-			const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
-			const handle = await fs.open(mcpPath, flags, 0o600);
-			try {
-				await handle.writeFile(merged, "utf8");
-				await handle.chmod(0o600);
-			} finally {
-				await handle.close();
-			}
+			await writePrivateFileNoFollow(mcpPath, merged);
 		}
 	}
 

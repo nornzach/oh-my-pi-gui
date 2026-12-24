@@ -560,6 +560,21 @@ async function validateExecContainer(
 	return null;
 }
 
+const DNS_IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
+
+function resolveBotDnsArgs(): string[] {
+	const raw = process.env.OMP_BOT_DNS?.trim();
+	if (!raw) return [];
+	const args: string[] = [];
+	for (const token of raw.split(/[\s,]+/)) {
+		const trimmed = token.trim();
+		if (trimmed && DNS_IP_RE.test(trimmed)) {
+			args.push("--dns", trimmed);
+		}
+	}
+	return args;
+}
+
 const PROXY_ENV_KEYS = [
 	"HTTP_PROXY",
 	"HTTPS_PROXY",
@@ -635,6 +650,7 @@ async function createContainer(
 		const val = process.env[key]?.trim();
 		if (val) proxyRunArgs.push("-e", `${key}=${val}`);
 	}
+	const dnsRunArgs = resolveBotDnsArgs();
 	await docker(["volume", "create", volume]);
 	const runArgs = [
 		"run",
@@ -644,6 +660,7 @@ async function createContainer(
 		"--network",
 		NETWORK,
 		"--add-host=host.docker.internal:host-gateway",
+		...dnsRunArgs,
 		"--restart",
 		"unless-stopped",
 		"--label",
@@ -703,12 +720,20 @@ async function writeContainerFileBytes(
 	containerNameValue: string,
 	containerPath: string,
 	bytes: Uint8Array,
-	options?: { onlyIfMissing?: boolean },
+	options?: { onlyIfMissing?: boolean; removeSqliteSidecars?: boolean },
 ): Promise<void> {
+	const cleanSidecars = options?.removeSqliteSidecars ? 'rm -f -- "$1-wal" "$1-shm" && ' : "";
 	const script = options?.onlyIfMissing
 		? 'mkdir -p "$(dirname -- "$1")" && if [ ! -s "$1" ]; then umask 077 && cat > "$1" && chmod 600 "$1"; fi'
-		: 'mkdir -p "$(dirname -- "$1")" && umask 077 && cat > "$1" && chmod 600 "$1"';
-	await dockerBytes(["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath], bytes, 15_000);
+		: `mkdir -p "$(dirname -- "$1")" && ${cleanSidecars}umask 077 && cat > "$1" && chmod 600 "$1"`;
+	const res = await dockerBytes(
+		["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath],
+		bytes,
+		15_000,
+	);
+	if (res.exitCode !== 0) {
+		throw new Error(res.stderr.trim() || `Failed to write ${containerPath} (exit ${res.exitCode}).`);
+	}
 }
 
 const ENV_PLACEHOLDER_GLOBAL_RE = /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g;
@@ -813,9 +838,10 @@ export function mergeMcpJsonStrings(
 async function seedContainerAgentFilesFromSupervisor(
 	containerNameValue: string,
 	seedDir: string,
-	options?: { overwritePortable?: boolean; skipAuth?: boolean },
+	options?: { overwritePortable?: boolean; overwriteAuth?: boolean; skipAuth?: boolean },
 ): Promise<void> {
 	const overwrite = options?.overwritePortable === true;
+	const overwriteAuth = options?.overwriteAuth === true;
 	const skipAuth = options?.skipAuth === true;
 	await docker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
 
@@ -826,7 +852,8 @@ async function seedContainerAgentFilesFromSupervisor(
 				const bytes = await fs.readFile(src);
 				if (bytes.byteLength > 0) {
 					await writeContainerFileBytes(containerNameValue, `/data/.omp/agent/${name}`, bytes, {
-						onlyIfMissing: true,
+						onlyIfMissing: !overwriteAuth,
+						removeSqliteSidecars: overwriteAuth && name === "agent.db",
 					});
 				}
 			} catch {
@@ -1312,6 +1339,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							);
 							await seedContainerAgentFilesFromSupervisor(container, tmpDir, {
 								overwritePortable: true,
+								overwriteAuth: true,
 								skipAuth: useAuthGateway,
 							});
 						} finally {

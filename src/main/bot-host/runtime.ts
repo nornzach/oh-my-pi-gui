@@ -3197,6 +3197,7 @@ export class BotRuntime {
 				approvalMode: effectivePolicy,
 				instructions: buildBotIdentityPrompt(bot, memorySummary),
 			};
+			let lastErrorLog: string | null = null;
 			try {
 				session = await this.#supervisor.connectExec(
 					sessionBot,
@@ -3204,6 +3205,12 @@ export class BotRuntime {
 					frame => {
 						if (!isRecord(frame)) return;
 						if (opened && this.#sessions.get(bot.id)?.session !== opened) return;
+						if (frame.type === "log" && frame.level === "error" && typeof frame.message === "string") {
+							const trimmed = frame.message.trim();
+							if (trimmed && !/^Bot process exited \(0\)\.$/.test(trimmed)) {
+								lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+							}
+						}
 						if (frame.type === "ready") {
 							clearReadyTimer();
 							ready.resolve();
@@ -3213,17 +3220,18 @@ export class BotRuntime {
 					},
 					() => {
 						clearReadyTimer();
-						ready.reject(new Error("Bot disconnected."));
+						const disconnectMsg = lastErrorLog ? `Bot disconnected: ${lastErrorLog}` : "Bot disconnected.";
+						ready.reject(new Error(disconnectMsg));
 						const current = opened ? this.#sessions.get(bot.id)?.session === opened : !this.#sessions.has(bot.id);
 						if (!current) return;
 						clearRoutineToken();
 						if (opened) this.#sessions.delete(bot.id);
 						this.#oauth.clearForBot(bot.id, true);
-						this.#rejectRpcWaitersForBot(bot.id, new Error("Bot disconnected."));
+						this.#rejectRpcWaitersForBot(bot.id, new Error(disconnectMsg));
 						const active = this.#activeRuns.get(bot.id);
 						if (active) {
 							this.#denyPendingApprovals(active.runId);
-							active.pending.reject(new Error("Bot disconnected."));
+							active.pending.reject(new Error(disconnectMsg));
 						}
 					},
 				);
@@ -5755,6 +5763,12 @@ export class BotRuntime {
 			try {
 				await parseSafeTarGzBase64(bundle.agentSeedTarGzBase64);
 				const mappedTargets = [...new Set(Object.values(botIdMap))];
+				// Close idle RPC sessions BEFORE overwriting agent.db/models.yml so omp isn't holding SQLite WAL open.
+				for (const targetBotId of mappedTargets) {
+					if (!this.#running.has(targetBotId) && !this.#activeRuns.has(targetBotId)) {
+						this.#closeSession(targetBotId);
+					}
+				}
 				if (typeof this.#supervisor.applyAgentSeed === "function") {
 					if (this.#hostBackend === "docker") {
 						for (const targetBotId of mappedTargets) {

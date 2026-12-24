@@ -1053,6 +1053,20 @@ elif [ -z "${OMP_BOT_AUTH_FILE:-}" ] && [ -f "$INSTALL_DIR/auth.json" ]; then
   OMP_BOT_AUTH_FILE="$INSTALL_DIR/auth.json"
 fi
 
+# Preserve existing proxy / DNS settings across upgrades from prior .env or current shell env.
+read_prev_env() {
+  local key="$1"
+  if [ -f "$ENV_FILE" ]; then
+    grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true
+  fi
+}
+PERSIST_HTTP_PROXY="${HTTP_PROXY:-$(read_prev_env HTTP_PROXY)}"
+PERSIST_HTTPS_PROXY="${HTTPS_PROXY:-$(read_prev_env HTTPS_PROXY)}"
+PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
+PERSIST_NO_PROXY="${NO_PROXY:-$(read_prev_env NO_PROXY)}"
+PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
+PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
+
 cat > "$ENV_FILE" <<EOF
 SUPERVISOR_TOKEN=$SUPERVISOR_TOKEN
 OMP_BOT_CONTROL_IMAGE=$CONTROL_IMAGE
@@ -1062,6 +1076,12 @@ OMP_BOT_BIND=$BIND_ADDR
 OMP_BOT_AUTH_FILE=${OMP_BOT_AUTH_FILE:-}
 OMP_BOT_AGENT_SEED_DIR=${OMP_BOT_AGENT_SEED_DIR:-}
 CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
+HTTP_PROXY=${PERSIST_HTTP_PROXY}
+HTTPS_PROXY=${PERSIST_HTTPS_PROXY}
+ALL_PROXY=${PERSIST_ALL_PROXY}
+NO_PROXY=${PERSIST_NO_PROXY}
+PI_PROXY=${PERSIST_PI_PROXY}
+OMP_BOT_DNS=${PERSIST_OMP_BOT_DNS}
 EOF
 chmod 600 "$ENV_FILE"
 
@@ -1121,6 +1141,12 @@ services:
       OMP_BOT_AUTH_GATEWAY_URL: \${OMP_BOT_AUTH_GATEWAY_URL:-}
       OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE: \${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}
       OMP_BOT_AUTH_GATEWAY_MODELS: \${OMP_BOT_AUTH_GATEWAY_MODELS:-}
+      HTTP_PROXY: \${HTTP_PROXY:-}
+      HTTPS_PROXY: \${HTTPS_PROXY:-}
+      ALL_PROXY: \${ALL_PROXY:-}
+      NO_PROXY: \${NO_PROXY:-}
+      PI_PROXY: \${PI_PROXY:-}
+      OMP_BOT_DNS: \${OMP_BOT_DNS:-}
     volumes:
       - \${OMP_BOT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock${SUPERVISOR_EXTRA_VOLUMES}
     restart: unless-stopped

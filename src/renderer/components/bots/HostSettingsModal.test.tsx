@@ -65,9 +65,10 @@ describe("HostSettingsModal", () => {
 		useBotHostStore.setState({
 			hostMode: "remote",
 			hostBackend: "native",
+			hostBootstrapLoaded: true,
 			connectionState: "connected",
 			connection: { baseUrl: "https://mac-mini.example.com", token: "tok" },
-			hostCapabilities: ["smart-auto", "host-upgrade", "migration-import", "native-host"],
+			hostCapabilities: ["smart-auto", "host-upgrade", "native-host"],
 			savedRemoteHosts: [
 				{
 					id: "host-1",
@@ -91,15 +92,26 @@ describe("HostSettingsModal", () => {
 		expect(document.body.textContent).toContain("Native Host");
 		expect(document.querySelector('input[placeholder="ABCD-1234"]')).toBeNull();
 
-		// Click Upgrade directly without re-entering SSH or password.
+		// Outdated host shows Upgrade button directly without re-entering SSH or password.
 		const upgradeBtn = Array.from(document.querySelectorAll("button")).find(
 			btn => btn.textContent?.trim() === "Upgrade",
 		);
+		expect(upgradeBtn).toBeDefined();
 		await act(async () => {
 			upgradeBtn?.click();
 		});
 		expect(upgradeRemoteHost).toHaveBeenCalledWith("host-1");
 		expect(document.body.textContent).toContain("Remote host upgraded and reconnected.");
+
+		// Once upgraded to current capabilities (smart-auto + migration-import), Upgrade button hides cleanly.
+		await act(async () => {
+			useBotHostStore.setState({
+				hostCapabilities: ["smart-auto", "host-upgrade", "migration-import", "native-host"],
+			});
+		});
+		expect(
+			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
+		).toBeUndefined();
 
 		// Open Sync Local Bots sheet and verify summary + messages count + warnings rendering.
 		const syncBtn = Array.from(document.querySelectorAll("button")).find(btn =>
