@@ -291,4 +291,23 @@ describe("supervisor exec container boundary", () => {
 		expect(timingSafeTokenEqual("abc", "abcd")).toBe(false);
 		expect(timingSafeTokenEqual("", "")).toBe(false);
 	});
+
+	test("routes POST /containers/:id/extract-workspace and /apply-seed without 404", async () => {
+		const { baseUrl, token } = supervisorUrl(async () => ({ exists: true, attached: true }));
+		const botId = "11111111-1111-4111-8111-111111111111";
+
+		const extractRes = await fetch(`${baseUrl}/containers/${botId}/extract-workspace`, {
+			method: "POST",
+			headers: bearerHeaders(token, { "content-type": "application/gzip" }),
+			body: new Uint8Array(0),
+		});
+		expect(extractRes.status).toBe(200);
+
+		const seedRes = await fetch(`${baseUrl}/containers/${botId}/apply-seed`, {
+			method: "POST",
+			headers: bearerHeaders(token, { "content-type": "application/gzip" }),
+			body: new Uint8Array(0),
+		});
+		expect(seedRes.status).toBe(200);
+	});
 });
