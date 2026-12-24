@@ -8,24 +8,37 @@ import type {
 	BotBootstrapSnapshot,
 	BotComputer,
 	BotComputerTakeover,
+	BotConnectorActionInput,
+	BotConnectorActionResult,
+	BotConnectorSnapshot,
 	BotContainerProfile,
 	BotContainerStats,
 	BotDelegation,
 	BotDelegationDisplayMode,
 	BotEvent,
 	BotFileEntry,
+	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
 	BotHostMode,
+	BotLogEntry,
+	BotMemoryItem,
+	BotMemoryScope,
 	BotMessage,
+	BotMessageSearchHit,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotSkillItem,
 	BotTargetSummary,
 	BotToolStep,
+	BotWebhook,
 	BotWorkspaceSettings,
+	CreateBotFileWatchInput,
 	CreateBotInput,
+	CreateBotMemoryInput,
+	CreateBotWebhookInput,
 	CreateGroupInput,
 	LocalDockerStatus,
 	RemoteDeployProgress,
@@ -34,7 +47,10 @@ import type {
 	RemoteExposureMode,
 	RemotePreflightReport,
 	SavedRemoteHost,
+	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMemoryInput,
+	UpdateBotWebhookInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
 import type { TaskSchedule } from "../../shared/scheduler-types";
@@ -48,6 +64,67 @@ const DISPLAY_PREFS_KEY = "omp.bots.displayPrefs";
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const WORKING_PHRASE_HOLD_MS = 5000;
+const MESSAGE_PAGE_SIZE = 200;
+const GROUP_MESSAGE_PAGE_SIZE = 250;
+const ALL_LOCAL_HOST_CAPABILITIES = [
+	"smart-auto",
+	"memory-fts",
+	"logs",
+	"skills",
+	"view-card-persist",
+	"message-pagination",
+	"oauth-url",
+	"self-config",
+	"ask-back-answer",
+	"message-search",
+];
+
+function guessFileMimeType(filePath: string): string {
+	const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
+	switch (ext) {
+		case "png":
+			return "image/png";
+		case "jpg":
+		case "jpeg":
+			return "image/jpeg";
+		case "gif":
+			return "image/gif";
+		case "webp":
+			return "image/webp";
+		case "avif":
+			return "image/avif";
+		case "bmp":
+			return "image/bmp";
+		case "ico":
+			return "image/x-icon";
+		default:
+			return "application/octet-stream";
+	}
+}
+
+function revokeBlobUrls(attachments?: BotAttachment[], keepSet?: Set<string>): void {
+	if (!attachments || typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+	for (const att of attachments) {
+		if (!att.previewUrl?.startsWith("blob:")) continue;
+		if (keepSet?.has(att.previewUrl)) continue;
+		try {
+			URL.revokeObjectURL(att.previewUrl);
+		} catch {
+			// ignore revoke failure
+		}
+	}
+}
+
+function revokeAllDraftBlobUrls(drafts: Record<string, { text: string; attachments: BotAttachment[] }>): void {
+	for (const draft of Object.values(drafts)) {
+		revokeBlobUrls(draft.attachments);
+	}
+}
+
+function stripWireAttachments(attachments?: BotAttachment[]): BotAttachment[] | undefined {
+	if (!attachments || attachments.length === 0) return undefined;
+	return attachments.map(({ previewUrl: _previewUrl, ...rest }) => rest);
+}
 
 export interface BotChatDisplayPrefs {
 	showToolSteps: boolean;
@@ -97,6 +174,8 @@ export interface CreateRoutinePayload {
 	name: string;
 	prompt: string;
 	schedule: TaskSchedule;
+	mode?: BotRoutine["mode"];
+	suppressNoop?: boolean;
 }
 
 export interface ComputerFilesState {
@@ -107,6 +186,8 @@ export interface ComputerFilesState {
 
 interface BotHostState {
 	hostMode: BotHostMode;
+	hostVersion: string | null;
+	hostCapabilities: string[];
 	connection: BotHostConnection | null;
 	savedRemoteHosts: SavedRemoteHost[];
 	activePairingCode: string | null;
@@ -120,6 +201,13 @@ interface BotHostState {
 	runs: BotRun[];
 	approvals: BotApproval[];
 	audit: BotAuditEntry[];
+	logsByBot: Record<string, BotLogEntry[]>;
+	unreadLogErrorsByBot: Record<string, number>;
+	dailyRoutineRunsByBot: Record<string, number>;
+	dailyCostByBot: Record<string, number>;
+	memoryRevByScope: Record<string, number>;
+	remoteModels: Array<{ id: string; provider: string; name?: string }>;
+	remoteModelsLoaded: boolean;
 	groups: BotGroup[];
 	delegations: BotDelegation[];
 	toolSteps: Record<string, BotToolStep[]>;
@@ -136,10 +224,15 @@ interface BotHostState {
 	dismissedFailedRunIds: Record<string, true>;
 	draftsByTarget: Record<string, { text: string; attachments: BotAttachment[] }>;
 	unreadDividerMessageIdByTarget: Record<string, string>;
-	jumpToRunRequest: { target: BotTarget; runId: string; nonce: number } | null;
+	jumpToRunRequest: { target: BotTarget; runId: string | null; messageId?: string | null; nonce: number } | null;
 	targetSummaries: Record<string, BotTargetSummary>;
 	messagesLoadedByBot: Record<string, boolean>;
 	groupMessagesLoaded: Record<string, boolean>;
+	hasMoreMessagesByBot: Record<string, boolean>;
+	hasMoreGroupMessages: Record<string, boolean>;
+	loadingOlderByTarget: Record<string, boolean>;
+	optimisticQueuedIds: Record<string, true>;
+	skillsByBot: Record<string, BotSkillItem[]>;
 	activeBotId: string | null;
 	activeTarget: BotTarget | null;
 	dockerStatus: LocalDockerStatus | null;
@@ -175,31 +268,45 @@ interface BotHostState {
 	disconnect: () => void;
 	sync: () => Promise<void>;
 	refresh: () => Promise<void>;
+	reconnectNow: () => Promise<void>;
 	setActiveBotId: (botId: string | null) => void;
 	setActiveBot: (botId: string | null) => void;
 	setActiveTarget: (target: BotTarget | null) => void;
 	clearActiveUnread: () => void;
 	setTargetDraft: (targetKey: string, patch: { text?: string; attachments?: BotAttachment[] }) => void;
-	clearTargetDraft: (targetKey: string) => void;
+	clearTargetDraft: (targetKey: string, options?: { preserveBlobUrls?: boolean }) => void;
 	dismissFailedRun: (runId: string, targetKey?: string) => void;
 	clearUnreadDivider: (targetKey: string) => void;
-	requestJumpToRun: (target: BotTarget, runId: string) => void;
+	requestJumpToRun: (target: BotTarget, runId: string | null, messageId?: string | null) => void;
 	clearJumpToRun: () => void;
 	createBot: (payload: CreateBotPayload) => Promise<BotProfile>;
 	updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotProfile>;
 	deleteBot: (botId: string) => Promise<void>;
 	resetBotSession: (botId: string) => Promise<void>;
 	loadMessages: (botId: string) => Promise<void>;
+	loadOlderMessages: (botId: string) => Promise<void>;
 	sendMessage: (botId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
 	createGroup: (input: CreateGroupInput) => Promise<BotGroup>;
 	updateGroup: (groupId: string, patch: UpdateGroupInput) => Promise<BotGroup>;
 	deleteGroup: (groupId: string) => Promise<void>;
 	loadGroupMessages: (groupId: string) => Promise<void>;
+	loadOlderGroupMessages: (groupId: string) => Promise<void>;
 	sendGroupMessage: (groupId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
+	listSkills: (botId?: string) => Promise<BotSkillItem[]>;
+	answerViewCard: (
+		targetKind: "bot" | "group",
+		targetId: string,
+		messageId: string,
+		answer: string,
+		dismissed?: boolean,
+	) => Promise<boolean>;
+	answerDelegation: (workRef: string, answer: string) => Promise<{ ok: boolean; error?: string }>;
+	searchMessages: (query: string, limit?: number) => Promise<BotMessageSearchHit[]>;
+	hasHostCapability: (capability: string) => boolean;
 	createRoutine: (payload: CreateRoutinePayload) => Promise<BotRoutine>;
 	updateRoutine: (
 		routineId: string,
-		patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled">>,
+		patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled" | "mode" | "suppressNoop">>,
 	) => Promise<BotRoutine | null>;
 	toggleRoutine: (routineId: string) => Promise<void>;
 	runRoutine: (routineId: string) => Promise<void>;
@@ -210,6 +317,29 @@ interface BotHostState {
 	resolveApproval: (approvalId: string, approved: boolean, choice?: string) => Promise<void>;
 	refreshComputer: (botId: string) => Promise<BotComputer>;
 	refreshContainerStats: (botId: string) => Promise<BotContainerStats | null>;
+	loadLogs: (botId?: string, limit?: number) => Promise<BotLogEntry[]>;
+	clearLogErrorBadge: (botId: string) => void;
+	listMemories: (filter?: {
+		scope?: BotMemoryScope;
+		scopeId?: string;
+		query?: string;
+		limit?: number;
+	}) => Promise<BotMemoryItem[]>;
+	addMemory: (input: CreateBotMemoryInput) => Promise<BotMemoryItem>;
+	updateMemory: (id: string, patch: UpdateBotMemoryInput) => Promise<BotMemoryItem | null>;
+	deleteMemory: (id: string) => Promise<boolean>;
+	loadRemoteModels: (botId?: string) => Promise<Array<{ id: string; provider: string; name?: string }>>;
+	searchConnectors: (query?: string, options?: { refresh?: boolean; botId?: string }) => Promise<BotConnectorSnapshot>;
+	runConnectorAction: (input: BotConnectorActionInput, botId?: string) => Promise<BotConnectorActionResult>;
+	syncSeed: (botId?: string) => Promise<{ synced: string[]; errors: Array<{ botId: string; error: string }> }>;
+	listWebhooks: (botId: string) => Promise<BotWebhook[]>;
+	createWebhook: (input: CreateBotWebhookInput) => Promise<{ webhook: BotWebhook; secret: string }>;
+	updateWebhook: (id: string, patch: UpdateBotWebhookInput) => Promise<BotWebhook | null>;
+	deleteWebhook: (id: string) => Promise<boolean>;
+	listFileWatches: (botId?: string) => Promise<BotFileWatch[]>;
+	createFileWatch: (input: CreateBotFileWatchInput) => Promise<BotFileWatch>;
+	updateFileWatch: (id: string, patch: UpdateBotFileWatchInput) => Promise<BotFileWatch | null>;
+	deleteFileWatch: (id: string) => Promise<boolean>;
 	startComputer: (botId: string) => Promise<BotComputer>;
 	stopComputer: (botId: string) => Promise<BotComputer>;
 	restartComputer: (botId: string) => Promise<BotComputer>;
@@ -243,14 +373,22 @@ let reconnectTimer: NodeJS.Timeout | null = null;
 let socketWatchdogTimer: NodeJS.Timeout | null = null;
 let onlineCleanup: (() => void) | null = null;
 let reconnectAttempts = 0;
+let lastEventSeq = 0;
 let restorePromise: Promise<void> | null = null;
 let syncPromise: Promise<void> | null = null;
 let localUnsubscribe: (() => void) | null = null;
+let deltaRafId: number | null = null;
+const pendingDmDeltas = new Map<string, string>();
+const pendingGroupDeltas = new Map<string, Map<string, string>>();
 const phraseHoldTimers = new Map<string, NodeJS.Timeout>();
 const pendingUnreadDividerByTarget = new Map<string, { lastReadAt: number | null; unreadCount: number }>();
+const loadMessagesGenByBot = new Map<string, number>();
+const loadGroupMessagesGenByGroup = new Map<string, number>();
 
 function emptyTransientHostState() {
 	return {
+		hostVersion: null as string | null,
+		hostCapabilities: [] as string[],
 		bots: [] as BotProfile[],
 		groups: [] as BotGroup[],
 		routines: [] as BotRoutine[],
@@ -258,6 +396,13 @@ function emptyTransientHostState() {
 		runs: [] as BotRun[],
 		approvals: [] as BotApproval[],
 		audit: [] as BotAuditEntry[],
+		logsByBot: {} as Record<string, BotLogEntry[]>,
+		unreadLogErrorsByBot: {} as Record<string, number>,
+		dailyRoutineRunsByBot: {} as Record<string, number>,
+		dailyCostByBot: {} as Record<string, number>,
+		memoryRevByScope: {} as Record<string, number>,
+		remoteModels: [] as Array<{ id: string; provider: string; name?: string }>,
+		remoteModelsLoaded: false,
 		delegations: [] as BotDelegation[],
 		messages: {} as Record<string, BotMessage[]>,
 		groupMessages: {} as Record<string, BotGroupMessage[]>,
@@ -273,10 +418,20 @@ function emptyTransientHostState() {
 		dismissedFailedRunIds: {} as Record<string, true>,
 		draftsByTarget: {} as Record<string, { text: string; attachments: BotAttachment[] }>,
 		unreadDividerMessageIdByTarget: {} as Record<string, string>,
-		jumpToRunRequest: null as { target: BotTarget; runId: string; nonce: number } | null,
+		jumpToRunRequest: null as {
+			target: BotTarget;
+			runId: string | null;
+			messageId?: string | null;
+			nonce: number;
+		} | null,
 		targetSummaries: {} as Record<string, BotTargetSummary>,
 		messagesLoadedByBot: {} as Record<string, boolean>,
 		groupMessagesLoaded: {} as Record<string, boolean>,
+		hasMoreMessagesByBot: {} as Record<string, boolean>,
+		hasMoreGroupMessages: {} as Record<string, boolean>,
+		loadingOlderByTarget: {} as Record<string, boolean>,
+		optimisticQueuedIds: {} as Record<string, true>,
+		skillsByBot: {} as Record<string, BotSkillItem[]>,
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 		activeBotId: null as string | null,
 		activeTarget: null as BotTarget | null,
@@ -363,9 +518,20 @@ function clearTimers(): void {
 	}
 }
 
+function clearDeltaBuffer(): void {
+	if (deltaRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+		window.cancelAnimationFrame(deltaRafId);
+	}
+	deltaRafId = null;
+	pendingDmDeltas.clear();
+	pendingGroupDeltas.clear();
+}
+
 function closeSocket(): void {
 	socketGeneration += 1;
 	clearTimers();
+	clearDeltaBuffer();
+	lastEventSeq = 0;
 	onlineCleanup?.();
 	onlineCleanup = null;
 	reconnectAttempts = 0;
@@ -505,19 +671,25 @@ interface BotApiError extends Error {
 	status?: number;
 }
 
-async function apiRequest<T>(connection: BotHostConnection, path: string, init?: RequestInit): Promise<T> {
+async function apiRequest<T>(
+	connection: BotHostConnection,
+	path: string,
+	init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+	const timeoutMs = init?.timeoutMs ?? 30_000;
 	const signal =
 		init?.signal ??
 		(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-			? AbortSignal.timeout(30_000)
+			? AbortSignal.timeout(timeoutMs)
 			: undefined);
+	const { timeoutMs: _timeoutMs, ...fetchInit } = init ?? {};
 	const res = await fetch(`${connection.baseUrl}${path}`, {
-		...init,
+		...fetchInit,
 		...(signal ? { signal } : {}),
 		headers: {
 			"content-type": "application/json",
 			authorization: `Bearer ${connection.token}`,
-			...(init?.headers ?? {}),
+			...(fetchInit.headers ?? {}),
 		},
 	});
 	if (!res.ok) {
@@ -544,51 +716,90 @@ function upsertRun(runs: BotRun[], run: BotRun): BotRun[] {
 }
 
 /**
- * Preserves backend run-grouped ordering (`incoming`) while appending unseen
- * live messages arriving mid-fetch in chronological order.
+ * Preserves backend run-grouped ordering (`incoming`), prepending previously loaded
+ * older history that precedes the incoming window and appending unseen live/optimistic
+ * messages arriving mid-fetch in chronological order (#31, #34).
  */
-function mergeMessages(existing: BotMessage[], incoming: BotMessage[]): BotMessage[] {
+export function mergeMessages(existing: BotMessage[], incoming: BotMessage[]): BotMessage[] {
+	if (incoming.length === 0) return existing;
 	const seenIds = new Set(incoming.map(msg => msg.id));
-	const result = [...incoming];
-	const unseen = existing.filter(msg => !seenIds.has(msg.id));
-	unseen.sort((a, b) => a.createdAt - b.createdAt);
-	for (const msg of unseen) {
-		if (
-			msg.id.startsWith("optimistic:") &&
-			incoming.some(
+	const seenClientIds = new Set(
+		incoming.map(msg => msg.clientMessageId).filter((id): id is string => typeof id === "string" && id.length > 0),
+	);
+	let windowStart = Number.POSITIVE_INFINITY;
+	for (const msg of incoming) {
+		if (msg.createdAt < windowStart) windowStart = msg.createdAt;
+	}
+	const matchedIncomingLegacy = new Set<string>();
+	const older: BotMessage[] = [];
+	const newer: BotMessage[] = [];
+	for (const msg of existing) {
+		if (seenIds.has(msg.id)) continue;
+		if (msg.id.startsWith("optimistic:")) {
+			if (msg.clientMessageId && seenClientIds.has(msg.clientMessageId)) continue;
+			const legacyMatch = incoming.find(
 				persisted =>
+					!matchedIncomingLegacy.has(persisted.id) &&
+					!persisted.clientMessageId &&
 					persisted.role === msg.role &&
 					persisted.content === msg.content &&
-					Math.abs(persisted.createdAt - msg.createdAt) < 30_000,
-			)
-		) {
+					(persisted.attachments?.length ?? 0) === (msg.attachments?.length ?? 0) &&
+					persisted.createdAt >= msg.createdAt - 120_000,
+			);
+			if (legacyMatch) {
+				matchedIncomingLegacy.add(legacyMatch.id);
+				continue;
+			}
+			newer.push(msg);
 			continue;
 		}
-		result.push(msg);
+		if (msg.createdAt < windowStart) older.push(msg);
+		else newer.push(msg);
 	}
-	return result;
+	older.sort((a, b) => a.createdAt - b.createdAt);
+	newer.sort((a, b) => a.createdAt - b.createdAt);
+	return [...older, ...incoming, ...newer];
 }
 
-function mergeGroupMessages(existing: BotGroupMessage[], incoming: BotGroupMessage[]): BotGroupMessage[] {
+export function mergeGroupMessages(existing: BotGroupMessage[], incoming: BotGroupMessage[]): BotGroupMessage[] {
+	if (incoming.length === 0) return existing;
 	const seenIds = new Set(incoming.map(msg => msg.id));
-	const result = [...incoming];
-	const unseen = existing.filter(msg => !seenIds.has(msg.id));
-	unseen.sort((a, b) => a.createdAt - b.createdAt);
-	for (const msg of unseen) {
-		if (
-			msg.id.startsWith("optimistic:") &&
-			incoming.some(
+	const seenClientIds = new Set(
+		incoming.map(msg => msg.clientMessageId).filter((id): id is string => typeof id === "string" && id.length > 0),
+	);
+	let windowStart = Number.POSITIVE_INFINITY;
+	for (const msg of incoming) {
+		if (msg.createdAt < windowStart) windowStart = msg.createdAt;
+	}
+	const matchedIncomingLegacy = new Set<string>();
+	const older: BotGroupMessage[] = [];
+	const newer: BotGroupMessage[] = [];
+	for (const msg of existing) {
+		if (seenIds.has(msg.id)) continue;
+		if (msg.id.startsWith("optimistic:")) {
+			if (msg.clientMessageId && seenClientIds.has(msg.clientMessageId)) continue;
+			const legacyMatch = incoming.find(
 				persisted =>
+					!matchedIncomingLegacy.has(persisted.id) &&
+					!persisted.clientMessageId &&
 					persisted.senderKind === msg.senderKind &&
 					persisted.content === msg.content &&
-					Math.abs(persisted.createdAt - msg.createdAt) < 30_000,
-			)
-		) {
+					(persisted.attachments?.length ?? 0) === (msg.attachments?.length ?? 0) &&
+					persisted.createdAt >= msg.createdAt - 120_000,
+			);
+			if (legacyMatch) {
+				matchedIncomingLegacy.add(legacyMatch.id);
+				continue;
+			}
+			newer.push(msg);
 			continue;
 		}
-		result.push(msg);
+		if (msg.createdAt < windowStart) older.push(msg);
+		else newer.push(msg);
 	}
-	return result;
+	older.sort((a, b) => a.createdAt - b.createdAt);
+	newer.sort((a, b) => a.createdAt - b.createdAt);
+	return [...older, ...incoming, ...newer];
 }
 
 function groupStepsByRun(steps?: BotToolStep[]): Record<string, BotToolStep[]> {
@@ -809,8 +1020,17 @@ function applyBootstrapSnapshot(
 	for (const [botId, computer] of Object.entries(data.computers ?? state.computers)) {
 		if (botIdSet.has(botId)) nextComputers[botId] = computer;
 	}
+	const effectiveMode = modeOverride ?? state.hostMode;
+	const hostCapabilities =
+		effectiveMode === "local"
+			? [...ALL_LOCAL_HOST_CAPABILITIES]
+			: Array.isArray(data.capabilities)
+				? data.capabilities
+				: [];
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
+		hostVersion: effectiveMode === "local" ? "local" : (data.hostVersion ?? null),
+		hostCapabilities,
 		bots,
 		routines: data.routines ?? [],
 		routineProposals: data.routineProposals ?? [],
@@ -827,6 +1047,8 @@ function applyBootstrapSnapshot(
 		workingPhrases: nextWorkingPhrases,
 		targetSummaries: Object.keys(nextSummaries).length > 0 ? nextSummaries : state.targetSummaries,
 		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
+		...(data.dailyRoutineRunsByBot ? { dailyRoutineRunsByBot: data.dailyRoutineRunsByBot } : {}),
+		...(data.dailyCostByBot ? { dailyCostByBot: data.dailyCostByBot } : {}),
 		...(typeof data.pairingCode === "string" && data.pairingCode ? { activePairingCode: data.pairingCode } : {}),
 		unreadCounts: nextUnread,
 		failedAttention: nextFailedAttention,
@@ -905,6 +1127,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		try {
 			const snap = await bridge.bootstrap();
 			if (gen !== modeSwitchGeneration) return;
+			flushPendingDeltas();
 			const patch = applyBootstrapSnapshot(get(), snap, "local");
 			set({
 				...patch,
@@ -953,7 +1176,55 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		}).catch(() => undefined);
 	};
 
-	const connectSocket = async () => {
+	const flushPendingDeltas = () => {
+		if (deltaRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+			window.cancelAnimationFrame(deltaRafId);
+		}
+		deltaRafId = null;
+		if (pendingDmDeltas.size === 0 && pendingGroupDeltas.size === 0) return;
+		const dmBatch = [...pendingDmDeltas.entries()];
+		const groupBatch = [...pendingGroupDeltas.entries()];
+		pendingDmDeltas.clear();
+		pendingGroupDeltas.clear();
+		set(state => {
+			let nextStreaming = state.streaming;
+			if (dmBatch.length > 0) {
+				nextStreaming = { ...state.streaming };
+				for (const [botId, delta] of dmBatch) {
+					nextStreaming[botId] = `${nextStreaming[botId] ?? ""}${delta}`;
+				}
+			}
+			let nextGroupStreaming = state.groupStreaming;
+			if (groupBatch.length > 0) {
+				nextGroupStreaming = { ...state.groupStreaming };
+				for (const [groupId, botsMap] of groupBatch) {
+					const existing = { ...(nextGroupStreaming[groupId] ?? {}) };
+					for (const [botId, delta] of botsMap) {
+						existing[botId] = `${existing[botId] ?? ""}${delta}`;
+					}
+					nextGroupStreaming[groupId] = existing;
+				}
+			}
+			return {
+				...(dmBatch.length > 0 ? { streaming: nextStreaming } : {}),
+				...(groupBatch.length > 0 ? { groupStreaming: nextGroupStreaming } : {}),
+			};
+		});
+	};
+
+	const scheduleDeltaFlush = () => {
+		if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+			if (deltaRafId !== null) return;
+			deltaRafId = window.requestAnimationFrame(() => {
+				deltaRafId = null;
+				flushPendingDeltas();
+			});
+			return;
+		}
+		flushPendingDeltas();
+	};
+
+	const connectSocket = async (options?: { skipOpenSync?: boolean }) => {
 		const current = get().connection;
 		if (!current) return;
 		const generation = ++socketGeneration;
@@ -994,23 +1265,42 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const wsUrl = new URL(`${current.baseUrl}/api/events`);
 			wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
 			wsUrl.searchParams.set("ticket", ticket);
+			if (lastEventSeq > 0) {
+				wsUrl.searchParams.set("afterSeq", String(lastEventSeq));
+			}
 			const nextSocket = new WebSocket(wsUrl);
 			socket = nextSocket;
 			nextSocket.addEventListener("open", () => {
 				if (generation !== socketGeneration || socket !== nextSocket) return;
 				reconnectAttempts = 0;
 				armWatchdog(nextSocket);
-				set({ connected: true, connectionState: "connected", error: null });
-				void get()
-					.sync()
-					.catch(() => undefined);
+				set({ connected: true, connecting: false, connectionState: "connected", error: null });
+				if (!options?.skipOpenSync && lastEventSeq === 0) {
+					void get()
+						.sync()
+						.catch(() => undefined);
+				}
 			});
 			nextSocket.addEventListener("message", event => {
 				if (generation !== socketGeneration || socket !== nextSocket) return;
 				armWatchdog(nextSocket);
 				try {
-					const payload = JSON.parse(String(event.data)) as BotEvent | { type: "ping"; ts?: number };
-					if (payload && payload.type === "ping") return;
+					const payload = JSON.parse(String(event.data)) as
+						| (BotEvent & { seq?: number })
+						| { type: "ping"; ts?: number }
+						| { type: "resync_required"; latestSeq?: number };
+					if (!payload) return;
+					if (payload.type === "ping") return;
+					if (payload.type === "resync_required") {
+						lastEventSeq = 0;
+						void get()
+							.sync()
+							.catch(() => undefined);
+						return;
+					}
+					if (typeof payload.seq === "number" && payload.seq > lastEventSeq) {
+						lastEventSeq = payload.seq;
+					}
 					applyEvent(payload);
 				} catch {
 					// ignore malformed WS frame
@@ -1021,7 +1311,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				clearTimers();
 				socket = null;
 				if (!get().connection || get().hostMode === "local") return;
-				set({ connected: false, connectionState: "reconnecting" });
+				set({ connected: false, connecting: false, connectionState: "reconnecting" });
 				scheduleReconnect(connectSocket);
 			});
 		} catch (error) {
@@ -1030,6 +1320,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (status === 401 || status === 403) {
 				set({
 					connected: false,
+					connecting: false,
 					connectionState: "disconnected",
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -1037,6 +1328,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			set({
 				connected: false,
+				connecting: false,
 				connectionState: "reconnecting",
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -1045,6 +1337,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	};
 
 	const applyEvent = (event: BotEvent) => {
+		if (event.type !== "message.delta" && event.type !== "group.delta") {
+			flushPendingDeltas();
+		}
 		switch (event.type) {
 			case "bot.created":
 			case "bot.updated": {
@@ -1065,6 +1360,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					clearTimeout(timer);
 					phraseHoldTimers.delete(event.botId);
 				}
+				pendingDmDeltas.delete(event.botId);
+				pendingUnreadDividerByTarget.delete(`bot:${event.botId}`);
+				loadMessagesGenByBot.set(event.botId, (loadMessagesGenByBot.get(event.botId) ?? 0) + 1);
 				let fallbackBotId: string | null = null;
 				set(state => {
 					const bots = state.bots.filter(b => b.id !== event.botId);
@@ -1084,6 +1382,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const nextContainerStats = { ...state.containerStats };
 					delete nextContainerStats[event.botId];
+					const nextLogs = { ...state.logsByBot };
+					delete nextLogs[event.botId];
+					const nextLogErrors = { ...state.unreadLogErrorsByBot };
+					delete nextLogErrors[event.botId];
+					const nextDailyRoutineRuns = { ...state.dailyRoutineRunsByBot };
+					delete nextDailyRoutineRuns[event.botId];
+					const nextDailyCost = { ...state.dailyCostByBot };
+					delete nextDailyCost[event.botId];
 					const nextPhrases = { ...state.workingPhrases };
 					delete nextPhrases[event.botId];
 					const nextUnread = { ...state.unreadCounts };
@@ -1095,7 +1401,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextLoaded = { ...state.messagesLoadedByBot };
 					delete nextLoaded[event.botId];
 					const nextDrafts = { ...state.draftsByTarget };
+					revokeBlobUrls(nextDrafts[`bot:${event.botId}`]?.attachments);
 					delete nextDrafts[`bot:${event.botId}`];
+					for (const msg of state.messages[event.botId] ?? []) {
+						revokeBlobUrls(msg.attachments);
+					}
+					const nextHasMore = { ...state.hasMoreMessagesByBot };
+					delete nextHasMore[event.botId];
+					const nextSkills = { ...state.skillsByBot };
+					delete nextSkills[event.botId];
 					const nextDividers = { ...state.unreadDividerMessageIdByTarget };
 					delete nextDividers[`bot:${event.botId}`];
 					const removedRunIds = new Set(state.runs.filter(r => r.botId === event.botId).map(r => r.id));
@@ -1128,11 +1442,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						streaming: nextStreaming,
 						groupStreaming: nextGroupStreaming,
 						containerStats: nextContainerStats,
+						logsByBot: nextLogs,
+						unreadLogErrorsByBot: nextLogErrors,
+						dailyRoutineRunsByBot: nextDailyRoutineRuns,
+						dailyCostByBot: nextDailyCost,
 						workingPhrases: nextPhrases,
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
 						targetSummaries: nextSummaries,
 						messagesLoadedByBot: nextLoaded,
+						hasMoreMessagesByBot: nextHasMore,
+						skillsByBot: nextSkills,
 						draftsByTarget: nextDrafts,
 						unreadDividerMessageIdByTarget: nextDividers,
 						toolSteps: nextToolSteps,
@@ -1191,24 +1511,44 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const current = state.messages[event.message.botId] ?? [];
 					const alreadyExists = current.some(msg => msg.id === event.message.id);
 					let nextList: BotMessage[];
+					let removedOptimisticId: string | null = null;
 					if (alreadyExists) {
 						nextList = current.map(msg => (msg.id === event.message.id ? event.message : msg));
 					} else {
 						const optimisticIdx =
 							event.message.role === "user"
-								? current.findIndex(
-										msg =>
-											msg.id.startsWith("optimistic:") &&
-											msg.role === "user" &&
-											msg.content === event.message.content,
-									)
+								? (() => {
+										if (event.message.clientMessageId) {
+											const exactIdx = current.findIndex(
+												msg =>
+													msg.id.startsWith("optimistic:") &&
+													msg.clientMessageId === event.message.clientMessageId,
+											);
+											if (exactIdx !== -1) return exactIdx;
+										}
+										return current.findIndex(
+											msg =>
+												msg.id.startsWith("optimistic:") &&
+												msg.role === "user" &&
+												msg.content === event.message.content &&
+												(msg.attachments?.length ?? 0) === (event.message.attachments?.length ?? 0),
+										);
+									})()
 								: -1;
 						if (optimisticIdx !== -1) {
+							const replaced = current[optimisticIdx];
+							removedOptimisticId = replaced?.id ?? null;
+							revokeBlobUrls(replaced?.attachments);
 							nextList = [...current];
 							nextList[optimisticIdx] = event.message;
 						} else {
 							nextList = [...current, event.message];
 						}
+					}
+					let nextOptimisticQueued = state.optimisticQueuedIds;
+					if (removedOptimisticId && removedOptimisticId in state.optimisticQueuedIds) {
+						nextOptimisticQueued = { ...state.optimisticQueuedIds };
+						delete nextOptimisticQueued[removedOptimisticId];
 					}
 					const nextStreaming = { ...state.streaming };
 					if (event.message.role === "assistant") {
@@ -1237,6 +1577,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					return {
 						messages: { ...state.messages, [event.message.botId]: nextList },
+						optimisticQueuedIds: nextOptimisticQueued,
 						streaming: nextStreaming,
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
@@ -1260,13 +1601,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				break;
 			}
+			case "message.updated": {
+				set(state => {
+					const current = state.messages[event.message.botId];
+					if (!current) return {};
+					return {
+						messages: {
+							...state.messages,
+							[event.message.botId]: current.map(msg => (msg.id === event.message.id ? event.message : msg)),
+						},
+					};
+				});
+				break;
+			}
 			case "message.delta": {
-				set(state => ({
-					streaming: {
-						...state.streaming,
-						[event.botId]: `${state.streaming[event.botId] ?? ""}${event.delta}`,
-					},
-				}));
+				pendingDmDeltas.set(event.botId, `${pendingDmDeltas.get(event.botId) ?? ""}${event.delta}`);
+				scheduleDeltaFlush();
 				break;
 			}
 			case "tool.started": {
@@ -1301,7 +1651,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					};
 				});
 				const argHint = summarizeToolArgs(event.args);
-				setWorkingPhrase(event.botId, argHint ? `${event.toolName}: ${argHint}` : `Running ${event.toolName}`, set);
+				setWorkingPhrase(
+					event.botId,
+					argHint ? `${event.toolName}: ${argHint}` : translate("bots.runningTool", { tool: event.toolName }),
+					set,
+				);
 				break;
 			}
 			case "tool.ended": {
@@ -1349,6 +1703,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			case "run.updated": {
 				const prevRun = get().runs.find(r => r.id === event.run.id);
 				const prevRetryAttempt = prevRun?.retryAttempt ?? 0;
+				const prevWasTerminal =
+					prevRun?.state === "succeeded" ||
+					prevRun?.state === "failed" ||
+					prevRun?.state === "cancelled" ||
+					prevRun?.state === "skipped_overlap";
 				const isTerminal =
 					event.run.state === "succeeded" ||
 					event.run.state === "failed" ||
@@ -1366,6 +1725,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					let nextGroupStreaming = state.groupStreaming;
 					let nextToolSteps = state.toolSteps;
 					let nextFailedAttention = state.failedAttention;
+					let nextDailyCost = state.dailyCostByBot;
 					if (isTerminal) {
 						const runSteps = state.toolSteps[event.run.id];
 						if (runSteps?.some(step => step.state === "running")) {
@@ -1379,6 +1739,23 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								),
 							};
 						}
+						if (!prevWasTerminal && typeof event.run.costUsd === "number" && event.run.costUsd > 0) {
+							nextDailyCost = {
+								...state.dailyCostByBot,
+								[event.run.botId]: (state.dailyCostByBot[event.run.botId] ?? 0) + event.run.costUsd,
+							};
+						}
+					}
+					// Prune orphaned toolSteps whose run was evicted from the 150-run window (#29).
+					if (Object.keys(nextToolSteps).length > nextRuns.length) {
+						const validRunIds = new Set(nextRuns.map(r => r.id));
+						const pruned: Record<string, BotToolStep[]> = {};
+						let removedAny = false;
+						for (const [runId, steps] of Object.entries(nextToolSteps)) {
+							if (validRunIds.has(runId)) pruned[runId] = steps;
+							else removedAny = true;
+						}
+						if (removedAny) nextToolSteps = pruned;
 					}
 					if (event.run.state === "succeeded" && runTargetKey in state.failedAttention) {
 						nextFailedAttention = { ...state.failedAttention };
@@ -1421,6 +1798,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						groupStreaming: nextGroupStreaming,
 						toolSteps: nextToolSteps,
 						failedAttention: nextFailedAttention,
+						dailyCostByBot: nextDailyCost,
 					};
 				});
 				if (event.run.state === "running") {
@@ -1434,7 +1812,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							set,
 						);
 					} else if (prevRetryAttempt > 0 || !get().workingPhrases[event.run.botId]) {
-						setWorkingPhrase(event.run.botId, "Thinking…", set);
+						setWorkingPhrase(event.run.botId, translate("bots.thinking"), set);
 					}
 				} else if (isTerminal) {
 					scheduleClearWorkingPhrase(event.run.botId, set);
@@ -1520,8 +1898,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "group.deleted": {
+				const prevTarget = get().activeTarget;
+				pendingUnreadDividerByTarget.delete(`group:${event.groupId}`);
+				loadGroupMessagesGenByGroup.set(event.groupId, (loadGroupMessagesGenByGroup.get(event.groupId) ?? 0) + 1);
+				let fallbackBotId: string | null = null;
 				set(state => {
 					const groups = state.groups.filter(g => g.id !== event.groupId);
+					for (const msg of state.groupMessages[event.groupId] ?? []) {
+						revokeBlobUrls(msg.attachments);
+					}
 					const nextGroupMessages = { ...state.groupMessages };
 					delete nextGroupMessages[event.groupId];
 					const nextGroupStreaming = { ...state.groupStreaming };
@@ -1541,14 +1926,23 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextSummaries[`group:${event.groupId}`];
 					const nextLoaded = { ...state.groupMessagesLoaded };
 					delete nextLoaded[event.groupId];
+					const nextHasMore = { ...state.hasMoreGroupMessages };
+					delete nextHasMore[event.groupId];
 					const nextDrafts = { ...state.draftsByTarget };
+					revokeBlobUrls(nextDrafts[`group:${event.groupId}`]?.attachments);
 					delete nextDrafts[`group:${event.groupId}`];
 					const nextDividers = { ...state.unreadDividerMessageIdByTarget };
 					delete nextDividers[`group:${event.groupId}`];
+					const resolvedFallback = resolveDefaultBotId(state.bots, state.activeBotId);
+					const switchedToFallback =
+						state.activeTarget?.kind === "group" &&
+						state.activeTarget.id === event.groupId &&
+						Boolean(resolvedFallback);
+					if (switchedToFallback) fallbackBotId = resolvedFallback;
 					const nextTarget =
 						state.activeTarget?.kind === "group" && state.activeTarget.id === event.groupId
-							? state.activeBotId
-								? ({ kind: "bot", id: state.activeBotId } as const)
+							? resolvedFallback
+								? ({ kind: "bot", id: resolvedFallback } as const)
 								: null
 							: state.activeTarget;
 					return {
@@ -1563,11 +1957,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						failedAttention: nextFailedAttention,
 						targetSummaries: nextSummaries,
 						groupMessagesLoaded: nextLoaded,
+						hasMoreGroupMessages: nextHasMore,
 						draftsByTarget: nextDrafts,
 						unreadDividerMessageIdByTarget: nextDividers,
+						activeBotId: resolvedFallback,
 						activeTarget: nextTarget,
 					};
 				});
+				if (fallbackBotId && (prevTarget?.kind !== "bot" || prevTarget.id !== fallbackBotId)) {
+					void get().loadMessages(fallbackBotId);
+					void get()
+						.refreshComputer(fallbackBotId)
+						.catch(() => undefined);
+				}
 				break;
 			}
 			case "group.message.created": {
@@ -1583,14 +1985,26 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					} else {
 						const optimisticIdx =
 							event.message.senderKind === "user"
-								? current.findIndex(
-										msg =>
-											msg.id.startsWith("optimistic:") &&
-											msg.senderKind === "user" &&
-											msg.content === event.message.content,
-									)
+								? (() => {
+										if (event.message.clientMessageId) {
+											const exactIdx = current.findIndex(
+												msg =>
+													msg.id.startsWith("optimistic:") &&
+													msg.clientMessageId === event.message.clientMessageId,
+											);
+											if (exactIdx !== -1) return exactIdx;
+										}
+										return current.findIndex(
+											msg =>
+												msg.id.startsWith("optimistic:") &&
+												msg.senderKind === "user" &&
+												msg.content === event.message.content &&
+												(msg.attachments?.length ?? 0) === (event.message.attachments?.length ?? 0),
+										);
+									})()
 								: -1;
 						if (optimisticIdx !== -1) {
+							revokeBlobUrls(current[optimisticIdx]?.attachments);
 							nextList = [...current];
 							nextList[optimisticIdx] = event.message;
 						} else {
@@ -1653,19 +2067,40 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				break;
 			}
-			case "group.delta": {
+			case "group.message.updated": {
 				set(state => {
-					const existingGroup = state.groupStreaming[event.groupId] ?? {};
+					const current = state.groupMessages[event.message.groupId];
+					if (!current) return {};
 					return {
-						groupStreaming: {
-							...state.groupStreaming,
-							[event.groupId]: {
-								...existingGroup,
-								[event.botId]: `${existingGroup[event.botId] ?? ""}${event.delta}`,
-							},
+						groupMessages: {
+							...state.groupMessages,
+							[event.message.groupId]: current.map(msg => (msg.id === event.message.id ? event.message : msg)),
 						},
 					};
 				});
+				break;
+			}
+			case "oauth.url": {
+				const botName = get().bots.find(b => b.id === event.botId)?.name ?? "Bot";
+				useToastStore.getState().push({
+					variant: "info",
+					title: `${botName} · ${translate("bots.oauthRequired")}`,
+					message: event.url,
+					durationMs: 15_000,
+					onClick: () => {
+						void window.omp?.system?.openExternal?.(event.url);
+					},
+				});
+				break;
+			}
+			case "group.delta": {
+				let grp = pendingGroupDeltas.get(event.groupId);
+				if (!grp) {
+					grp = new Map();
+					pendingGroupDeltas.set(event.groupId, grp);
+				}
+				grp.set(event.botId, `${grp.get(event.botId) ?? ""}${event.delta}`);
+				scheduleDeltaFlush();
 				break;
 			}
 			case "delegation.updated": {
@@ -1674,6 +2109,43 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			case "workspace.settings.updated": {
 				set({ workspaceSettings: event.settings });
+				break;
+			}
+			case "log": {
+				const entry: BotLogEntry = {
+					id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+					botId: event.botId,
+					runId: event.runId ?? null,
+					level: event.level,
+					message: event.message,
+					createdAt: event.createdAt ?? Date.now(),
+				};
+				set(state => {
+					const existing = state.logsByBot[event.botId] ?? [];
+					const nextList = [entry, ...existing].slice(0, 500);
+					const nextUnread =
+						event.level === "error"
+							? {
+									...state.unreadLogErrorsByBot,
+									[event.botId]: (state.unreadLogErrorsByBot[event.botId] ?? 0) + 1,
+								}
+							: state.unreadLogErrorsByBot;
+					return {
+						logsByBot: { ...state.logsByBot, [event.botId]: nextList },
+						unreadLogErrorsByBot: nextUnread,
+					};
+				});
+				break;
+			}
+			case "memory.updated": {
+				const scopeKey = event.scope && event.scopeId ? `${event.scope}:${event.scopeId}` : `bot:${event.botId}`;
+				set(state => ({
+					memoryRevByScope: {
+						...state.memoryRevByScope,
+						[scopeKey]: (state.memoryRevByScope[scopeKey] ?? 0) + 1,
+						"*": (state.memoryRevByScope["*"] ?? 0) + 1,
+					},
+				}));
 				break;
 			}
 		}
@@ -1685,6 +2157,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 	return {
 		hostMode: defaultHostMode(),
+		hostVersion: null,
+		hostCapabilities: [],
 		connection: null,
 		savedRemoteHosts: [],
 		activePairingCode: null,
@@ -1698,6 +2172,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		runs: [],
 		approvals: [],
 		audit: [],
+		logsByBot: {},
+		unreadLogErrorsByBot: {},
+		dailyRoutineRunsByBot: {},
+		dailyCostByBot: {},
+		memoryRevByScope: {},
+		remoteModels: [],
+		remoteModelsLoaded: false,
 		groups: [],
 		delegations: [],
 		toolSteps: {},
@@ -1718,6 +2199,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		targetSummaries: {},
 		messagesLoadedByBot: {},
 		groupMessagesLoaded: {},
+		hasMoreMessagesByBot: {},
+		hasMoreGroupMessages: {},
+		loadingOlderByTarget: {},
+		optimisticQueuedIds: {},
+		skillsByBot: {},
 		activeBotId: null,
 		activeTarget: null,
 		dockerStatus: null,
@@ -1741,10 +2227,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return settings;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const wirePatch =
+				!get().hasHostCapability("smart-auto") && patch.defaultApprovalMode === "smart-auto"
+					? { ...patch, defaultApprovalMode: "ask" as const }
+					: patch;
 			const res = await apiRequest<{ settings: BotWorkspaceSettings }>(connection, "/api/workspace-settings", {
 				method: "PATCH",
-				body: JSON.stringify(patch),
+				body: JSON.stringify(wirePatch),
 			});
 			set({ workspaceSettings: res.settings });
 			return res.settings;
@@ -1799,6 +2289,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			writePreferredMode(mode);
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			revokeAllDraftBlobUrls(get().draftsByTarget);
 			const emptyTransient = emptyTransientHostState();
 			if (mode === "local") {
 				closeSocket();
@@ -1858,6 +2349,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			teardownLocalSubscription();
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			revokeAllDraftBlobUrls(get().draftsByTarget);
 			const normalizedUrl = normalizeBaseUrl(baseUrl);
 			set({
 				hostMode: mode,
@@ -1879,7 +2371,6 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
 				await writeSecureConnection({
 					...connection,
-					lastPairingCode: pairingCode.trim() || null,
 					...metadata,
 				});
 				if (gen !== modeSwitchGeneration) return;
@@ -1888,14 +2379,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					...emptyTransientHostState(),
 					hostMode: mode,
 					connection,
-					activePairingCode: pairingCode.trim() || null,
+					activePairingCode: null,
 					connecting: false,
 					connected: true,
 					connectionState: "connected",
 					error: null,
 				});
 				void get().loadSavedRemoteHosts();
-				await connectSocket();
+				await connectSocket({ skipOpenSync: true });
 				if (gen !== modeSwitchGeneration) return;
 				await get().sync();
 			} catch (error) {
@@ -1924,17 +2415,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		connectSavedRemoteHost: async id => {
 			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
-			if (!store?.selectSavedHost) throw new Error("Saved remote hosts require the desktop app.");
+			if (!store?.selectSavedHost) throw new Error(translate("bots.error.savedHostsDesktopOnly"));
 			const gen = ++modeSwitchGeneration;
 			closeSocket();
 			teardownLocalSubscription();
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			revokeAllDraftBlobUrls(get().draftsByTarget);
 			set({ hostMode: "remote", connecting: true, connectionState: "connecting", error: null });
 			try {
 				const selected = await store.selectSavedHost(id);
 				if (gen !== modeSwitchGeneration) return;
-				if (!selected) throw new Error("Saved remote host credentials could not be loaded.");
+				if (!selected) throw new Error(translate("bots.error.savedHostCredsUnavailable"));
 				const connection: BotHostConnection = {
 					baseUrl: normalizeBaseUrl(selected.baseUrl),
 					token: selected.token,
@@ -1944,14 +2436,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					...emptyTransientHostState(),
 					hostMode: "remote",
 					connection,
-					activePairingCode: selected.lastPairingCode ?? selected.host.lastPairingCode ?? null,
+					activePairingCode: null,
 					connecting: false,
 					connected: true,
 					connectionState: "connected",
 					error: null,
 				});
 				void get().loadSavedRemoteHosts();
-				await connectSocket();
+				await connectSocket({ skipOpenSync: true });
 				if (gen !== modeSwitchGeneration) return;
 				await get().sync();
 			} catch (error) {
@@ -1983,6 +2475,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			teardownLocalSubscription();
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			revokeAllDraftBlobUrls(get().draftsByTarget);
+			for (const list of Object.values(get().messages)) {
+				for (const msg of list) revokeBlobUrls(msg.attachments);
+			}
+			for (const list of Object.values(get().groupMessages)) {
+				for (const msg of list) revokeBlobUrls(msg.attachments);
+			}
 			void clearSecureConnection();
 			set({
 				...emptyTransientHostState(),
@@ -2010,6 +2509,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						try {
 							const data = await bridge.bootstrap();
 							if (gen !== modeSwitchGeneration) return;
+							flushPendingDeltas();
 							const patch = applyBootstrapSnapshot(get(), data, "local");
 							set({
 								...patch,
@@ -2035,6 +2535,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				try {
 					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap");
 					if (gen !== modeSwitchGeneration || get().connection !== connection) return;
+					if (typeof data.latestSeq === "number") {
+						lastEventSeq = data.latestSeq;
+					}
+					flushPendingDeltas();
 					const patch = applyBootstrapSnapshot(get(), data);
 					set(patch);
 					const target = patch.activeTarget ?? get().activeTarget;
@@ -2062,6 +2566,24 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		refresh: () => get().sync(),
 
+		reconnectNow: async () => {
+			if (!isRemoteTransport(get())) {
+				await get().sync();
+				return;
+			}
+			const connection = get().connection;
+			if (!connection) {
+				await get().restoreConnection();
+				return;
+			}
+			reconnectAttempts = 0;
+			clearTimers();
+			clearDeltaBuffer();
+			lastEventSeq = 0;
+			set({ connecting: true, connectionState: "connecting", error: null });
+			await connectSocket();
+		},
+
 		setActiveBotId: setActiveBotInternal,
 		setActiveBot: setActiveBotInternal,
 
@@ -2078,10 +2600,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const summaryReadAt = summary?.lastReadAt ?? null;
 					const isLoaded =
 						target.kind === "bot"
-							? Boolean(state.messagesLoadedByBot[target.id]) || (state.messages[target.id]?.length ?? 0) > 0
-							: Boolean(state.groupMessagesLoaded[target.id]) ||
-								(state.groupMessages[target.id]?.length ?? 0) > 0;
-					if (unreadCount > 0) {
+							? Boolean(state.messagesLoadedByBot[target.id])
+							: Boolean(state.groupMessagesLoaded[target.id]);
+					const pendingForKey = pendingUnreadDividerByTarget.get(key);
+					if (unreadCount > 0 || pendingForKey) {
+						const effectiveUnreadCount = unreadCount > 0 ? unreadCount : (pendingForKey?.unreadCount ?? 0);
+						const effectiveReadAt =
+							unreadCount > 0 ? summaryReadAt : (pendingForKey?.lastReadAt ?? summaryReadAt);
 						if (isLoaded) {
 							pendingUnreadDividerByTarget.delete(key);
 							if (target.kind === "bot") {
@@ -2089,25 +2614,24 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 									m => m.role === "assistant" && !isHiddenBotStubMessage(m),
 								);
 								const firstUnread =
-									summaryReadAt !== null
-										? list.find(m => m.createdAt > summaryReadAt)
-										: list[Math.max(0, list.length - unreadCount)];
+									effectiveReadAt !== null
+										? list.find(m => m.createdAt > effectiveReadAt)
+										: list[Math.max(0, list.length - effectiveUnreadCount)];
 								if (firstUnread) nextDividers[key] = firstUnread.id;
 							} else {
 								const list = (state.groupMessages[target.id] ?? []).filter(
 									m => m.senderKind === "bot" && !isHiddenBotStubMessage(m),
 								);
 								const firstUnread =
-									summaryReadAt !== null
-										? list.find(m => m.createdAt > summaryReadAt)
-										: list[Math.max(0, list.length - unreadCount)];
+									effectiveReadAt !== null
+										? list.find(m => m.createdAt > effectiveReadAt)
+										: list[Math.max(0, list.length - effectiveUnreadCount)];
 								if (firstUnread) nextDividers[key] = firstUnread.id;
 							}
-						} else {
+						} else if (unreadCount > 0) {
 							pendingUnreadDividerByTarget.set(key, { lastReadAt: summaryReadAt, unreadCount });
 						}
 					} else if (state.activeTarget && targetKey(state.activeTarget) !== key) {
-						pendingUnreadDividerByTarget.delete(key);
 						delete nextDividers[key];
 					}
 					delete nextUnread[key];
@@ -2182,6 +2706,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					text: patch.text !== undefined ? patch.text : prev.text,
 					attachments: patch.attachments !== undefined ? patch.attachments : prev.attachments,
 				};
+				if (patch.attachments !== undefined && prev.attachments.length > 0) {
+					const keepUrls = new Set(
+						next.attachments.map(att => att.previewUrl).filter((url): url is string => Boolean(url)),
+					);
+					revokeBlobUrls(prev.attachments, keepUrls);
+				}
 				if (!next.text && next.attachments.length === 0) {
 					if (!(key in state.draftsByTarget)) return {};
 					const copy = { ...state.draftsByTarget };
@@ -2192,9 +2722,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 		},
 
-		clearTargetDraft: key => {
+		clearTargetDraft: (key, options) => {
 			set(state => {
 				if (!(key in state.draftsByTarget)) return {};
+				if (!options?.preserveBlobUrls) {
+					revokeBlobUrls(state.draftsByTarget[key]?.attachments);
+				}
 				const copy = { ...state.draftsByTarget };
 				delete copy[key];
 				return { draftsByTarget: copy };
@@ -2221,9 +2754,24 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 		},
 
-		requestJumpToRun: (target, runId) => {
+		requestJumpToRun: (target, runId, messageId) => {
 			get().setActiveTarget(target);
-			set({ jumpToRunRequest: { target, runId, nonce: ++jumpToRunNonce } });
+			const key = targetKey(target);
+			if (key) pendingUnreadDividerByTarget.delete(key);
+			set(state => {
+				const nextDividers =
+					key && key in state.unreadDividerMessageIdByTarget
+						? (() => {
+								const copy = { ...state.unreadDividerMessageIdByTarget };
+								delete copy[key];
+								return copy;
+							})()
+						: state.unreadDividerMessageIdByTarget;
+				return {
+					unreadDividerMessageIdByTarget: nextDividers,
+					jumpToRunRequest: { target, runId, messageId: messageId ?? null, nonce: ++jumpToRunNonce },
+				};
+			});
 		},
 
 		clearJumpToRun: () => set({ jumpToRunRequest: null }),
@@ -2256,10 +2804,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return bot;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const wirePayload =
+				!get().hasHostCapability("smart-auto") && payload.approvalMode === "smart-auto"
+					? { ...payload, approvalMode: "workspace-auto" as const }
+					: payload;
 			const res = await apiRequest<{ bot: BotProfile; computer?: BotComputer }>(connection, "/api/bots", {
 				method: "POST",
-				body: JSON.stringify(payload),
+				body: JSON.stringify(wirePayload),
 			});
 			set(state => ({
 				bots: upsertById(state.bots, res.bot),
@@ -2283,10 +2835,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return bot;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const wirePatch =
+				!get().hasHostCapability("smart-auto") && patch.approvalMode === "smart-auto"
+					? { ...patch, approvalMode: "workspace-auto" as const }
+					: patch;
 			const res = await apiRequest<{ bot: BotProfile }>(connection, `/api/bots/${botId}`, {
 				method: "PATCH",
-				body: JSON.stringify(patch),
+				body: JSON.stringify(wirePatch),
 			});
 			set(state => ({ bots: upsertById(state.bots, res.bot) }));
 			return res.bot;
@@ -2300,20 +2856,26 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/bots/${botId}`, { method: "DELETE" });
 			applyEvent({ type: "bot.deleted", botId });
 		},
 
 		resetBotSession: async botId => {
+			pendingDmDeltas.delete(botId);
+			pendingUnreadDividerByTarget.delete(`bot:${botId}`);
+			loadMessagesGenByBot.set(botId, (loadMessagesGenByBot.get(botId) ?? 0) + 1);
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
 				await bridge.resetSession(botId);
 			} else {
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				await apiRequest(connection, `/api/bots/${botId}/reset-session`, { method: "POST" });
 			}
+			pendingDmDeltas.delete(botId);
+			pendingUnreadDividerByTarget.delete(`bot:${botId}`);
+			loadMessagesGenByBot.set(botId, (loadMessagesGenByBot.get(botId) ?? 0) + 1);
 			set(state => {
 				const nextMessages = { ...state.messages };
 				nextMessages[botId] = [];
@@ -2338,6 +2900,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				delete nextDividers[`bot:${botId}`];
 				return {
 					messages: nextMessages,
+					hasMoreMessagesByBot: { ...state.hasMoreMessagesByBot, [botId]: false },
 					streaming: nextStreaming,
 					workingPhrases: nextPhrases,
 					unreadCounts: nextUnread,
@@ -2345,7 +2908,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					targetSummaries: nextSummaries,
 					unreadDividerMessageIdByTarget: nextDividers,
 					runs: state.runs.filter(r => !(r.botId === botId && !r.groupId && !r.routineId)),
-					delegations: state.delegations.filter(d => d.fromBotId !== botId),
+					delegations: state.delegations.filter(d => !(d.fromBotId === botId && !d.groupId)),
 					toolSteps: nextToolSteps,
 				};
 			});
@@ -2353,25 +2916,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		loadMessages: async botId => {
 			const gen = modeSwitchGeneration;
+			const botLoadGen = loadMessagesGenByBot.get(botId) ?? 0;
 			const bridge = getLocalBotsBridge();
 			let incoming: BotMessage[];
 			if (!isRemoteTransport(get()) && bridge) {
 				incoming = await bridge.loadMessages(botId);
-				if (gen !== modeSwitchGeneration) return;
+				if (gen !== modeSwitchGeneration || (loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen) return;
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
 				const res = await apiRequest<{ messages: BotMessage[] }>(connection, `/api/bots/${botId}/messages`);
-				if (gen !== modeSwitchGeneration || get().connection !== connection) return;
+				if (
+					gen !== modeSwitchGeneration ||
+					get().connection !== connection ||
+					(loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen
+				) {
+					return;
+				}
 				incoming = res.messages;
 			}
 			const target = get().activeTarget;
-			if (target?.kind === "bot" && target.id !== botId) return;
-			if (!target && get().activeBotId !== botId) return;
+			const isActiveBot =
+				(target?.kind === "bot" && target.id === botId) || (!target && get().activeBotId === botId);
+			if (!isActiveBot) return;
 			const key = `bot:${botId}`;
 			const pending = pendingUnreadDividerByTarget.get(key);
-			if (pending) pendingUnreadDividerByTarget.delete(key);
+			let applied = false;
 			set(state => {
+				if (!state.bots.some(b => b.id === botId)) return state;
+				applied = true;
 				const merged = mergeMessages(state.messages[botId] ?? [], incoming);
 				let nextDividers = state.unreadDividerMessageIdByTarget;
 				if (pending) {
@@ -2384,6 +2957,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						nextDividers = { ...state.unreadDividerMessageIdByTarget, [key]: firstUnread.id };
 					}
 				}
+				const prevHasMore = state.hasMoreMessagesByBot[botId];
 				return {
 					messages: {
 						...state.messages,
@@ -2393,16 +2967,79 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						...state.messagesLoadedByBot,
 						[botId]: true,
 					},
+					hasMoreMessagesByBot: {
+						...state.hasMoreMessagesByBot,
+						[botId]: prevHasMore === false ? false : incoming.length >= MESSAGE_PAGE_SIZE,
+					},
 					unreadDividerMessageIdByTarget: nextDividers,
 				};
 			});
+			if (applied && pending) pendingUnreadDividerByTarget.delete(key);
+		},
+
+		loadOlderMessages: async botId => {
+			const loadingKey = `bot:${botId}`;
+			if (get().loadingOlderByTarget[loadingKey]) return;
+			const existing = get().messages[botId] ?? [];
+			const persisted = existing.filter(m => !m.id.startsWith("optimistic:"));
+			if (persisted.length === 0) return;
+			let earliest = Number.POSITIVE_INFINITY;
+			for (const msg of persisted) {
+				if (msg.createdAt < earliest) earliest = msg.createdAt;
+			}
+			if (!Number.isFinite(earliest)) return;
+			const gen = modeSwitchGeneration;
+			const botLoadGen = loadMessagesGenByBot.get(botId) ?? 0;
+			set(state => ({
+				loadingOlderByTarget: { ...state.loadingOlderByTarget, [loadingKey]: true },
+			}));
+			try {
+				const bridge = getLocalBotsBridge();
+				let older: BotMessage[] = [];
+				if (!isRemoteTransport(get()) && bridge) {
+					older = await bridge.loadMessages(botId, { limit: MESSAGE_PAGE_SIZE, beforeCreatedAt: earliest });
+				} else {
+					const connection = get().connection;
+					if (!connection) return;
+					const res = await apiRequest<{ messages: BotMessage[] }>(
+						connection,
+						`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(earliest))}`,
+					);
+					older = res.messages ?? [];
+				}
+				if (gen !== modeSwitchGeneration || (loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen) return;
+				set(state => {
+					const current = state.messages[botId] ?? [];
+					const seen = new Set(current.map(m => m.id));
+					const uniqueOlder = older.filter(m => !seen.has(m.id));
+					return {
+						messages: {
+							...state.messages,
+							[botId]: uniqueOlder.length > 0 ? [...uniqueOlder, ...current] : current,
+						},
+						hasMoreMessagesByBot: {
+							...state.hasMoreMessagesByBot,
+							[botId]: older.length >= MESSAGE_PAGE_SIZE && uniqueOlder.length > 0,
+						},
+					};
+				});
+			} finally {
+				set(state => {
+					if (!(loadingKey in state.loadingOlderByTarget)) return {};
+					const next = { ...state.loadingOlderByTarget };
+					delete next[loadingKey];
+					return { loadingOlderByTarget: next };
+				});
+			}
 		},
 
 		sendMessage: async (botId, content, attachments) => {
 			const trimmed = content.trim();
 			const hasAttachments = Boolean(attachments && attachments.length > 0);
 			if (!trimmed && !hasAttachments) return;
-			const optimisticId = `optimistic:${crypto.randomUUID?.() ?? Date.now()}`;
+			const clientMessageId = crypto.randomUUID?.() ?? `cm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+			const optimisticId = `optimistic:${clientMessageId}`;
+			const isQueuedBehindActive = get().runs.some(r => r.botId === botId && !r.groupId && r.state === "running");
 			const optimisticMessage: BotMessage = {
 				id: optimisticId,
 				botId,
@@ -2410,6 +3047,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				role: "user",
 				source: "chat",
 				content: trimmed,
+				clientMessageId,
 				...(hasAttachments ? { attachments } : {}),
 				createdAt: Date.now(),
 			};
@@ -2418,26 +3056,40 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					...state.messages,
 					[botId]: [...(state.messages[botId] ?? []), optimisticMessage],
 				},
+				...(isQueuedBehindActive
+					? { optimisticQueuedIds: { ...state.optimisticQueuedIds, [optimisticId]: true } }
+					: {}),
 			}));
+			const wireAttachments = stripWireAttachments(attachments);
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
-					await bridge.sendMessage(botId, trimmed, attachments);
+					await bridge.sendMessage(botId, trimmed, wireAttachments, clientMessageId);
 					return;
 				}
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				await apiRequest(connection, `/api/bots/${botId}/messages`, {
 					method: "POST",
-					body: JSON.stringify({ content: trimmed, ...(hasAttachments ? { attachments } : {}) }),
+					timeoutMs: hasAttachments ? 120_000 : 30_000,
+					body: JSON.stringify({
+						content: trimmed,
+						clientMessageId,
+						...(wireAttachments ? { attachments: wireAttachments } : {}),
+					}),
 				});
 			} catch (error) {
-				set(state => ({
-					messages: {
-						...state.messages,
-						[botId]: (state.messages[botId] ?? []).filter(m => m.id !== optimisticId),
-					},
-				}));
+				set(state => {
+					const nextQueued = { ...state.optimisticQueuedIds };
+					delete nextQueued[optimisticId];
+					return {
+						messages: {
+							...state.messages,
+							[botId]: (state.messages[botId] ?? []).filter(m => m.id !== optimisticId),
+						},
+						optimisticQueuedIds: nextQueued,
+					};
+				});
 				throw error;
 			}
 		},
@@ -2453,7 +3105,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return group;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ group: BotGroup }>(connection, "/api/groups", {
 				method: "POST",
 				body: JSON.stringify(input),
@@ -2473,7 +3125,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return group;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ group: BotGroup }>(connection, `/api/groups/${groupId}`, {
 				method: "PATCH",
 				body: JSON.stringify(patch),
@@ -2490,18 +3142,20 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/groups/${groupId}`, { method: "DELETE" });
 			applyEvent({ type: "group.deleted", groupId });
 		},
 
 		loadGroupMessages: async groupId => {
 			const gen = modeSwitchGeneration;
+			const groupLoadGen = loadGroupMessagesGenByGroup.get(groupId) ?? 0;
 			const bridge = getLocalBotsBridge();
 			let incoming: BotGroupMessage[];
 			if (!isRemoteTransport(get()) && bridge) {
 				incoming = await bridge.loadGroupMessages(groupId);
-				if (gen !== modeSwitchGeneration) return;
+				if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
+					return;
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
@@ -2509,16 +3163,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connection,
 					`/api/groups/${groupId}/messages`,
 				);
-				if (gen !== modeSwitchGeneration || get().connection !== connection) return;
+				if (
+					gen !== modeSwitchGeneration ||
+					get().connection !== connection ||
+					(loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen
+				) {
+					return;
+				}
 				incoming = res.messages;
 			}
 			const key = `group:${groupId}`;
-			const pending = pendingUnreadDividerByTarget.get(key);
-			if (pending) pendingUnreadDividerByTarget.delete(key);
+			const isActiveGroup = get().activeTarget?.kind === "group" && get().activeTarget?.id === groupId;
+			const pending = isActiveGroup ? pendingUnreadDividerByTarget.get(key) : undefined;
+			let applied = false;
 			set(state => {
+				if (!state.groups.some(g => g.id === groupId)) return state;
+				applied = true;
 				const merged = mergeGroupMessages(state.groupMessages[groupId] ?? [], incoming);
 				let nextDividers = state.unreadDividerMessageIdByTarget;
-				if (pending) {
+				if (pending && isActiveGroup) {
 					const list = merged.filter(m => m.senderKind === "bot" && !isHiddenBotStubMessage(m));
 					const firstUnread =
 						pending.lastReadAt !== null
@@ -2528,6 +3191,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						nextDividers = { ...state.unreadDividerMessageIdByTarget, [key]: firstUnread.id };
 					}
 				}
+				const prevHasMore = state.hasMoreGroupMessages[groupId];
 				return {
 					groupMessages: {
 						...state.groupMessages,
@@ -2537,16 +3201,82 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						...state.groupMessagesLoaded,
 						[groupId]: true,
 					},
+					hasMoreGroupMessages: {
+						...state.hasMoreGroupMessages,
+						[groupId]: prevHasMore === false ? false : incoming.length >= GROUP_MESSAGE_PAGE_SIZE,
+					},
 					unreadDividerMessageIdByTarget: nextDividers,
 				};
 			});
+			if (applied && pending) pendingUnreadDividerByTarget.delete(key);
+		},
+
+		loadOlderGroupMessages: async groupId => {
+			const loadingKey = `group:${groupId}`;
+			if (get().loadingOlderByTarget[loadingKey]) return;
+			const existing = get().groupMessages[groupId] ?? [];
+			const persisted = existing.filter(m => !m.id.startsWith("optimistic:"));
+			if (persisted.length === 0) return;
+			let earliest = Number.POSITIVE_INFINITY;
+			for (const msg of persisted) {
+				if (msg.createdAt < earliest) earliest = msg.createdAt;
+			}
+			if (!Number.isFinite(earliest)) return;
+			const gen = modeSwitchGeneration;
+			const groupLoadGen = loadGroupMessagesGenByGroup.get(groupId) ?? 0;
+			set(state => ({
+				loadingOlderByTarget: { ...state.loadingOlderByTarget, [loadingKey]: true },
+			}));
+			try {
+				const bridge = getLocalBotsBridge();
+				let older: BotGroupMessage[] = [];
+				if (!isRemoteTransport(get()) && bridge) {
+					older = await bridge.loadGroupMessages(groupId, {
+						limit: GROUP_MESSAGE_PAGE_SIZE,
+						beforeCreatedAt: earliest,
+					});
+				} else {
+					const connection = get().connection;
+					if (!connection) return;
+					const res = await apiRequest<{ messages: BotGroupMessage[] }>(
+						connection,
+						`/api/groups/${groupId}/messages?limit=${GROUP_MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(earliest))}`,
+					);
+					older = res.messages ?? [];
+				}
+				if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
+					return;
+				set(state => {
+					const current = state.groupMessages[groupId] ?? [];
+					const seen = new Set(current.map(m => m.id));
+					const uniqueOlder = older.filter(m => !seen.has(m.id));
+					return {
+						groupMessages: {
+							...state.groupMessages,
+							[groupId]: uniqueOlder.length > 0 ? [...uniqueOlder, ...current] : current,
+						},
+						hasMoreGroupMessages: {
+							...state.hasMoreGroupMessages,
+							[groupId]: older.length >= GROUP_MESSAGE_PAGE_SIZE && uniqueOlder.length > 0,
+						},
+					};
+				});
+			} finally {
+				set(state => {
+					if (!(loadingKey in state.loadingOlderByTarget)) return {};
+					const next = { ...state.loadingOlderByTarget };
+					delete next[loadingKey];
+					return { loadingOlderByTarget: next };
+				});
+			}
 		},
 
 		sendGroupMessage: async (groupId, content, attachments) => {
 			const trimmed = content.trim();
 			const hasAttachments = Boolean(attachments && attachments.length > 0);
 			if (!trimmed && !hasAttachments) return;
-			const optimisticId = `optimistic:${crypto.randomUUID?.() ?? Date.now()}`;
+			const clientMessageId = crypto.randomUUID?.() ?? `cm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+			const optimisticId = `optimistic:${clientMessageId}`;
 			const optimisticMessage: BotGroupMessage = {
 				id: optimisticId,
 				groupId,
@@ -2554,6 +3284,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				senderKind: "user",
 				senderBotId: null,
 				content: trimmed,
+				clientMessageId,
 				mentions: [],
 				intent: "visible",
 				...(hasAttachments ? { attachments } : {}),
@@ -2565,17 +3296,23 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					[groupId]: [...(state.groupMessages[groupId] ?? []), optimisticMessage],
 				},
 			}));
+			const wireAttachments = stripWireAttachments(attachments);
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
-					await bridge.sendGroupMessage(groupId, trimmed, attachments);
+					await bridge.sendGroupMessage(groupId, trimmed, wireAttachments, clientMessageId);
 					return;
 				}
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				await apiRequest(connection, `/api/groups/${groupId}/messages`, {
 					method: "POST",
-					body: JSON.stringify({ content: trimmed, ...(hasAttachments ? { attachments } : {}) }),
+					timeoutMs: hasAttachments ? 120_000 : 30_000,
+					body: JSON.stringify({
+						content: trimmed,
+						clientMessageId,
+						...(wireAttachments ? { attachments: wireAttachments } : {}),
+					}),
 				});
 			} catch (error) {
 				set(state => ({
@@ -2588,6 +3325,186 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 		},
 
+		listSkills: async botId => {
+			const targetBotId = botId || get().activeBotId || get().bots[0]?.id;
+			const cacheKey = targetBotId ?? "__default__";
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listSkills === "function") {
+					const skills = await bridge.listSkills(targetBotId).catch(() => []);
+					set(state => ({ skillsByBot: { ...state.skillsByBot, [cacheKey]: skills } }));
+					return skills;
+				}
+				return [];
+			}
+			const connection = get().connection;
+			if (!connection || !targetBotId) return [];
+			try {
+				const res = await apiRequest<{ skills: BotSkillItem[] }>(
+					connection,
+					`/api/bots/${encodeURIComponent(targetBotId)}/skills`,
+				);
+				const skills = Array.isArray(res.skills) ? res.skills : [];
+				set(state => ({ skillsByBot: { ...state.skillsByBot, [cacheKey]: skills } }));
+				return skills;
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) return [];
+				return [];
+			}
+		},
+
+		answerViewCard: async (targetKind, targetId, messageId, answer, dismissed = false) => {
+			const nextState = dismissed ? ("dismissed" as const) : ("answered" as const);
+			if (targetKind === "group") {
+				set(state => ({
+					groupMessages: {
+						...state.groupMessages,
+						[targetId]: (state.groupMessages[targetId] ?? []).map(msg =>
+							msg.id === messageId && msg.viewCard
+								? { ...msg, viewCard: { ...msg.viewCard, state: nextState, answer } }
+								: msg,
+						),
+					},
+				}));
+			} else {
+				set(state => ({
+					messages: {
+						...state.messages,
+						[targetId]: (state.messages[targetId] ?? []).map(msg =>
+							msg.id === messageId && msg.viewCard
+								? { ...msg, viewCard: { ...msg.viewCard, state: nextState, answer } }
+								: msg,
+						),
+					},
+				}));
+			}
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.answerViewCard === "function") {
+					const res = await bridge.answerViewCard(targetKind, messageId, answer, dismissed);
+					return res.ok;
+				}
+				return true;
+			}
+			const connection = get().connection;
+			if (!connection) return false;
+			const path =
+				targetKind === "group"
+					? `/api/groups/${encodeURIComponent(targetId)}/messages/${encodeURIComponent(messageId)}/view-card`
+					: `/api/bots/${encodeURIComponent(targetId)}/messages/${encodeURIComponent(messageId)}/view-card`;
+			try {
+				const res = await apiRequest<{ ok: boolean }>(connection, path, {
+					method: "PATCH",
+					body: JSON.stringify({ answer, dismissed }),
+				});
+				return res.ok;
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) return true;
+				return false;
+			}
+		},
+
+		answerDelegation: async (workRef, answer) => {
+			const clean = answer.trim();
+			if (!clean) return { ok: false, error: "Answer cannot be empty." };
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.answerDelegation !== "function") {
+					return { ok: false, error: translate("bots.error.notConnected") };
+				}
+				try {
+					return await bridge.answerDelegation(workRef, clean);
+				} catch (error) {
+					return { ok: false, error: error instanceof Error ? error.message : String(error) };
+				}
+			}
+			const connection = get().connection;
+			if (!connection) return { ok: false, error: translate("bots.error.notConnected") };
+			try {
+				return await apiRequest<{ ok: boolean; error?: string }>(
+					connection,
+					`/api/delegations/${encodeURIComponent(workRef.replace(/^#/, ""))}/answer`,
+					{
+						method: "POST",
+						body: JSON.stringify({ answer: clean }),
+					},
+				);
+			} catch (error) {
+				return { ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
+		},
+
+		searchMessages: async (query, limit = 24) => {
+			const trimmed = query.trim();
+			if (trimmed.length < 2) return [];
+			const localFallback = (): BotMessageSearchHit[] => {
+				const needle = trimmed.toLowerCase();
+				const state = get();
+				const botNames = new Map(state.bots.map(b => [b.id, b.name]));
+				const hits: BotMessageSearchHit[] = [];
+				for (const [botId, list] of Object.entries(state.messages)) {
+					for (const msg of list) {
+						if (msg.role !== "user" && msg.role !== "assistant") continue;
+						if (!msg.content.toLowerCase().includes(needle)) continue;
+						hits.push({
+							targetKind: "bot",
+							targetId: botId,
+							messageId: msg.id,
+							runId: msg.runId,
+							senderName: msg.role === "user" ? "You" : (botNames.get(msg.senderBotId ?? botId) ?? "Bot"),
+							senderBotId: msg.role === "user" ? null : (msg.senderBotId ?? botId),
+							snippet: msg.content.replace(/\s+/g, " ").trim().slice(0, 140),
+							createdAt: msg.createdAt,
+						});
+					}
+				}
+				for (const [groupId, list] of Object.entries(state.groupMessages)) {
+					for (const msg of list) {
+						if (msg.senderKind !== "user" && msg.senderKind !== "bot") continue;
+						if (!msg.content.toLowerCase().includes(needle)) continue;
+						hits.push({
+							targetKind: "group",
+							targetId: groupId,
+							messageId: msg.id,
+							runId: msg.runId,
+							senderName:
+								msg.senderKind === "user" ? "You" : (msg.senderBotId && botNames.get(msg.senderBotId)) || "Bot",
+							senderBotId: msg.senderBotId,
+							snippet: msg.content.replace(/\s+/g, " ").trim().slice(0, 140),
+							createdAt: msg.createdAt,
+						});
+					}
+				}
+				hits.sort((a, b) => b.createdAt - a.createdAt);
+				return hits.slice(0, limit);
+			};
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.searchMessages === "function") {
+					return await bridge.searchMessages(trimmed, limit);
+				}
+				return localFallback();
+			}
+			const connection = get().connection;
+			if (!connection) return localFallback();
+			try {
+				const params = new URLSearchParams({ q: trimmed, limit: String(limit) });
+				const res = await apiRequest<{ hits?: BotMessageSearchHit[] }>(
+					connection,
+					`/api/search/messages?${params.toString()}`,
+				);
+				return Array.isArray(res.hits) ? res.hits : [];
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) return localFallback();
+				throw error;
+			}
+		},
+
+		hasHostCapability: capability => {
+			if (get().hostMode === "local") return true;
+			return get().hostCapabilities.includes(capability);
+		},
+
 		createRoutine: async payload => {
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
@@ -2596,7 +3513,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return routine;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ routine: BotRoutine }>(connection, `/api/bots/${payload.botId}/routines`, {
 				method: "POST",
 				body: JSON.stringify(payload),
@@ -2615,13 +3532,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
-					if (!bridge.updateRoutine) throw new Error("Routine editing is unavailable on this host.");
+					if (!bridge.updateRoutine) throw new Error(translate("bots.error.routineEditUnavailable"));
 					const routine = await bridge.updateRoutine(routineId, patch);
 					set(state => ({ routines: upsertById(state.routines, routine) }));
 					return routine;
 				}
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				const res = await apiRequest<{ routine: BotRoutine }>(connection, `/api/routines/${routineId}`, {
 					method: "PATCH",
 					body: JSON.stringify(patch),
@@ -2644,7 +3561,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ routine: BotRoutine }>(connection, `/api/routines/${routineId}/pause`, {
 				method: "POST",
 			});
@@ -2658,7 +3575,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/routines/${routineId}/run`, { method: "POST" });
 		},
 
@@ -2670,7 +3587,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/routines/${routineId}`, { method: "DELETE" });
 			set(state => ({ routines: state.routines.filter(r => r.id !== routineId) }));
 		},
@@ -2685,7 +3602,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return proposal;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ proposal: BotRoutineProposal }>(
 				connection,
 				`/api/routine-proposals/${proposalId}/resolve`,
@@ -2722,7 +3639,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return proposal;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ proposal: BotRoutineProposal }>(
 				connection,
 				`/api/routine-proposals/${proposalId}/undo`,
@@ -2739,7 +3656,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/runs/${runId}/cancel`, { method: "POST" });
 		},
 
@@ -2758,7 +3675,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					return;
 				}
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				await apiRequest(connection, `/api/approvals/${approvalId}/resolve`, {
 					method: "POST",
 					body: JSON.stringify(choice !== undefined ? { approved, choice } : { approved }),
@@ -2776,6 +3693,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		refreshComputer: async botId => {
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.getComputer === "function") {
+					const computer = await bridge.getComputer(botId);
+					set(state => ({
+						computers: { ...state.computers, [botId]: computer },
+					}));
+					return computer;
+				}
 				const snap = await bridge.bootstrap();
 				const bot = snap.bots.find(b => b.id === botId);
 				const running = snap.runs.some(r => r.botId === botId && r.state === "running");
@@ -2796,7 +3720,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return computer;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer`);
 			set(state => ({
 				computers: { ...state.computers, [botId]: res.computer },
@@ -2805,7 +3729,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		refreshContainerStats: async botId => {
-			if (!isRemoteTransport(get())) return null;
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get())) {
+				if (bridge && typeof bridge.getStats === "function") {
+					const stats = await bridge.getStats(botId);
+					set(state => ({
+						containerStats: { ...state.containerStats, [botId]: stats },
+					}));
+					return stats;
+				}
+				return null;
+			}
 			const connection = get().connection;
 			if (!connection) return null;
 			const res = await apiRequest<{ stats: BotContainerStats }>(connection, `/api/bots/${botId}/computer/stats`);
@@ -2815,9 +3749,280 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return res.stats;
 		},
 
+		loadLogs: async (botId, limit = 200) => {
+			const bridge = getLocalBotsBridge();
+			let logs: BotLogEntry[] = [];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listLogs === "function") {
+					logs = await bridge.listLogs(botId, limit);
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) return [];
+				const path = botId
+					? `/api/bots/${botId}/logs?limit=${encodeURIComponent(String(limit))}`
+					: `/api/logs?limit=${encodeURIComponent(String(limit))}`;
+				try {
+					const res = await apiRequest<{ logs: BotLogEntry[] }>(connection, path);
+					logs = res.logs ?? [];
+				} catch (error) {
+					if ((error as BotApiError | undefined)?.status === 404) {
+						logs = [];
+					} else {
+						throw error;
+					}
+				}
+			}
+			set(state => {
+				if (botId) {
+					return { logsByBot: { ...state.logsByBot, [botId]: logs } };
+				}
+				const grouped: Record<string, BotLogEntry[]> = {};
+				for (const item of logs) {
+					const arr = grouped[item.botId];
+					if (arr) arr.push(item);
+					else grouped[item.botId] = [item];
+				}
+				return { logsByBot: { ...state.logsByBot, ...grouped } };
+			});
+			return logs;
+		},
+
+		clearLogErrorBadge: botId => {
+			set(state => {
+				if (!(botId in state.unreadLogErrorsByBot)) return {};
+				const next = { ...state.unreadLogErrorsByBot };
+				delete next[botId];
+				return { unreadLogErrorsByBot: next };
+			});
+		},
+
+		listMemories: async filter => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listMemories === "function") {
+					return await bridge.listMemories(filter);
+				}
+				return [];
+			}
+			const connection = get().connection;
+			if (!connection) return [];
+			const params = new URLSearchParams();
+			if (filter?.scope) params.set("scope", filter.scope);
+			if (filter?.scopeId) params.set("scopeId", filter.scopeId);
+			if (filter?.query) params.set("q", filter.query);
+			if (filter?.limit) params.set("limit", String(filter.limit));
+			const qs = params.toString();
+			try {
+				const res = await apiRequest<{ items: BotMemoryItem[] }>(connection, `/api/memory${qs ? `?${qs}` : ""}`);
+				return res.items ?? [];
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) return [];
+				throw error;
+			}
+		},
+
+		addMemory: async input => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.addMemory !== "function") throw new Error(translate("bots.error.localMemoryUnavailable"));
+				return await bridge.addMemory(input);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const res = await apiRequest<{ item: BotMemoryItem }>(connection, "/api/memory", {
+				method: "POST",
+				body: JSON.stringify(input),
+			});
+			return res.item;
+		},
+
+		updateMemory: async (id, patch) => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.updateMemory !== "function")
+					throw new Error(translate("bots.error.localMemoryUnavailable"));
+				return await bridge.updateMemory(id, patch);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const res = await apiRequest<{ item: BotMemoryItem }>(connection, `/api/memory/${encodeURIComponent(id)}`, {
+				method: "PATCH",
+				body: JSON.stringify(patch),
+			});
+			return res.item;
+		},
+
+		deleteMemory: async id => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.deleteMemory !== "function")
+					throw new Error(translate("bots.error.localMemoryUnavailable"));
+				const res = await bridge.deleteMemory(id);
+				return res.ok;
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			await apiRequest<{ ok: boolean }>(connection, `/api/memory/${encodeURIComponent(id)}`, {
+				method: "DELETE",
+			});
+			return true;
+		},
+
+		loadRemoteModels: async botId => {
+			if (!isRemoteTransport(get())) return [];
+			const gen = modeSwitchGeneration;
+			const connection = get().connection;
+			if (!connection) return [];
+			try {
+				const qs = botId ? `?botId=${encodeURIComponent(botId)}` : "";
+				const res = await apiRequest<{ models: Array<{ id: string; provider: string; name?: string }> }>(
+					connection,
+					`/api/models${qs}`,
+				);
+				if (gen !== modeSwitchGeneration || get().connection !== connection) return get().remoteModels;
+				const models = Array.isArray(res.models) ? res.models : [];
+				set({ remoteModels: models, remoteModelsLoaded: true });
+				return models;
+			} catch {
+				if (gen !== modeSwitchGeneration || get().connection !== connection) return get().remoteModels;
+				set({ remoteModelsLoaded: true });
+				return get().remoteModels;
+			}
+		},
+
+		searchConnectors: async (query = "", options) => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get())) {
+				const fn = bridge?.searchConnectors;
+				if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
+				return await fn(query, options);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const targetBotId = options?.botId || get().activeBotId || get().bots[0]?.id;
+			if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
+			const params = new URLSearchParams();
+			if (query) params.set("q", query);
+			if (options?.refresh) params.set("refresh", "1");
+			const qs = params.toString();
+			try {
+				return await apiRequest<BotConnectorSnapshot>(
+					connection,
+					`/api/bots/${encodeURIComponent(targetBotId)}/connectors${qs ? `?${qs}` : ""}`,
+				);
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) {
+					return {
+						query,
+						items: [],
+						connectedCount: 0,
+						installedPluginCount: 0,
+						marketplaceCount: 0,
+					};
+				}
+				throw error;
+			}
+		},
+
+		runConnectorAction: async (input, botId) => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get())) {
+				const fn = bridge?.runConnectorAction;
+				if (!fn) throw new Error(translate("bots.error.connectorsUnavailable"));
+				return botId ? await fn(input, botId) : await fn(input);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const targetBotId = botId || get().activeBotId || get().bots[0]?.id;
+			if (!targetBotId) throw new Error(translate("bots.error.noActiveBot"));
+			return await apiRequest<BotConnectorActionResult>(
+				connection,
+				`/api/bots/${encodeURIComponent(targetBotId)}/connectors/action`,
+				{ method: "POST", body: JSON.stringify(input) },
+			);
+		},
+
+		syncSeed: async botId => {
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			return await apiRequest<{ synced: string[]; errors: Array<{ botId: string; error: string }> }>(
+				connection,
+				"/api/sync-seed",
+				{ method: "POST", body: JSON.stringify(botId ? { botId } : {}) },
+			);
+		},
+
+		listWebhooks: async botId => {
+			const connection = get().connection;
+			if (!connection || !isRemoteTransport(get())) return [];
+			const res = await apiRequest<{ webhooks: BotWebhook[] }>(
+				connection,
+				`/api/bots/${encodeURIComponent(botId)}/webhooks`,
+			);
+			return res.webhooks ?? [];
+		},
+
+		createWebhook: async input => {
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			return await apiRequest<{ webhook: BotWebhook; secret: string }>(
+				connection,
+				`/api/bots/${encodeURIComponent(input.botId)}/webhooks`,
+				{ method: "POST", body: JSON.stringify(input) },
+			);
+		},
+
+		updateWebhook: async (id, patch) => {
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const res = await apiRequest<{ webhook: BotWebhook }>(connection, `/api/webhooks/${encodeURIComponent(id)}`, {
+				method: "PATCH",
+				body: JSON.stringify(patch),
+			});
+			return res.webhook ?? null;
+		},
+
+		deleteWebhook: async id => {
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			await apiRequest<{ ok: boolean }>(connection, `/api/webhooks/${encodeURIComponent(id)}`, {
+				method: "DELETE",
+			});
+			return true;
+		},
+
+		listFileWatches: async botId => {
+			const bridge = getLocalBotsBridge();
+			if (isRemoteTransport(get()) || typeof bridge?.listFileWatches !== "function") return [];
+			return await bridge.listFileWatches(botId);
+		},
+
+		createFileWatch: async input => {
+			const bridge = getLocalBotsBridge();
+			if (typeof bridge?.createFileWatch !== "function")
+				throw new Error(translate("bots.error.localFileWatchUnavailable"));
+			return await bridge.createFileWatch(input);
+		},
+
+		updateFileWatch: async (id, patch) => {
+			const bridge = getLocalBotsBridge();
+			if (typeof bridge?.updateFileWatch !== "function")
+				throw new Error(translate("bots.error.localFileWatchUnavailable"));
+			return await bridge.updateFileWatch(id, patch);
+		},
+
+		deleteFileWatch: async id => {
+			const bridge = getLocalBotsBridge();
+			if (typeof bridge?.deleteFileWatch !== "function")
+				throw new Error(translate("bots.error.localFileWatchUnavailable"));
+			const res = await bridge.deleteFileWatch(id);
+			return res.ok;
+		},
+
 		startComputer: async botId => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/start`, {
 				method: "POST",
 			});
@@ -2829,7 +4034,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		stopComputer: async botId => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/stop`, {
 				method: "POST",
 			});
@@ -2841,7 +4046,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		restartComputer: async botId => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/restart`, {
 				method: "POST",
 			});
@@ -2853,7 +4058,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		recreateComputer: async (botId, options) => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a Docker bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/recreate`, {
 				method: "POST",
 				body: JSON.stringify({ pull: options?.pull === true }),
@@ -2867,14 +4072,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		takeover: async (botId, options) => {
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
-				const computer = await bridge.takeover(botId);
+				const computer = await bridge.takeover(botId, options);
 				set(state => ({
 					computers: { ...state.computers, [botId]: computer },
 				}));
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/takeover`, {
 				method: "POST",
 				body: JSON.stringify({ preserveActiveRun: options?.preserveActiveRun === true }),
@@ -2894,7 +4099,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/release`, {
 				method: "POST",
 			});
@@ -2905,7 +4110,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		createVncUrl: async botId => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Live Desktop VNC requires Local Docker or a Remote Bot Host.");
+			if (!connection) throw new Error(translate("bots.error.vncRequiresRemote"));
 			const res = await apiRequest<{ ticket: string; url?: string }>(
 				connection,
 				`/api/bots/${botId}/computer/vnc/ticket`,
@@ -2921,7 +4126,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		createWatchVncUrl: async botId => {
 			const connection = get().connection;
-			if (!connection) throw new Error("Live Desktop VNC requires Local Docker or a Remote Bot Host.");
+			if (!connection) throw new Error(translate("bots.error.vncRequiresRemote"));
 			const res = await apiRequest<{ ticket: string; url?: string }>(
 				connection,
 				`/api/bots/${botId}/computer/vnc/ticket`,
@@ -2944,7 +4149,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return "";
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ text: string }>(connection, `/api/bots/${botId}/clipboard`);
 			return res.text;
 		},
@@ -2958,7 +4163,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			await apiRequest(connection, `/api/bots/${botId}/clipboard`, {
 				method: "POST",
 				body: JSON.stringify({ text }),
@@ -2972,7 +4177,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				items = await bridge.listFiles(botId, dirPath);
 			} else {
 				const connection = get().connection;
-				if (!connection) throw new Error("Not connected to a bot host.");
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
 				const res = await apiRequest<{ entries?: BotFileEntry[]; items?: BotFileEntry[] }>(
 					connection,
 					`/api/bots/${botId}/files/list?path=${encodeURIComponent(dirPath)}`,
@@ -2997,7 +4202,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return await bridge.readFile(botId, filePath);
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await fetch(`${connection.baseUrl}/api/bots/${botId}/files?path=${encodeURIComponent(filePath)}`, {
 				headers: { authorization: `Bearer ${connection.token}` },
 			});
@@ -3012,7 +4217,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return;
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const body: BodyInit =
 				typeof content === "string"
 					? content
@@ -3031,22 +4236,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		downloadFile: async (botId, filePath) => {
+			const guessedType = guessFileMimeType(filePath);
 			const bridge = getLocalBotsBridge();
 			if (!isRemoteTransport(get()) && bridge) {
 				if (bridge.readFileBytes) {
 					const bytes = await bridge.readFileBytes(botId, filePath);
-					return new Blob([Uint8Array.from(bytes)], { type: "application/octet-stream" });
+					return new Blob([Uint8Array.from(bytes)], { type: guessedType });
 				}
 				const content = await get().readFile(botId, filePath);
 				return new Blob([content], { type: "text/plain;charset=utf-8" });
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await fetch(`${connection.baseUrl}/api/bots/${botId}/files?path=${encodeURIComponent(filePath)}`, {
 				headers: { authorization: `Bearer ${connection.token}` },
 			});
 			if (!res.ok) throw new Error(errorMessageFromBody(res.status, await res.text()));
-			return await res.blob();
+			const blob = await res.blob();
+			if ((!blob.type || blob.type === "application/octet-stream") && guessedType !== "application/octet-stream") {
+				return new Blob([blob], { type: guessedType });
+			}
+			return blob;
 		},
 
 		runTerminal: async (botId, command) => {
@@ -3055,7 +4265,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return await bridge.runTerminal(botId, command);
 			}
 			const connection = get().connection;
-			if (!connection) throw new Error("Not connected to a bot host.");
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			return await apiRequest<{ exitCode: number; stdout: string; stderr: string }>(
 				connection,
 				`/api/bots/${botId}/terminal`,
@@ -3112,7 +4322,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		preflightRemoteHost: async request => {
 			const bridge = getLocalBotsBridge();
 			if (!bridge?.preflightRemote) {
-				throw new Error("SSH remote preflight requires the desktop app.");
+				throw new Error(translate("bots.error.sshPreflightDesktopOnly"));
 			}
 			set({ remotePreflighting: true, error: null });
 			try {
@@ -3136,13 +4346,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		deployRemoteHost: async request => {
 			const bridge = getLocalBotsBridge();
 			if (!bridge?.deployRemote) {
-				throw new Error("SSH remote deployment requires the desktop app.");
+				throw new Error(translate("bots.error.sshDeployDesktopOnly"));
 			}
 			set({
 				remoteDeploying: true,
 				remoteDeployProgress: {
 					phase: "connecting",
-					message: `Connecting to ${request.host}…`,
+					message: translate("bots.deploy.connectingHost", { host: request.host }),
 					percent: 5,
 					timestamp: Date.now(),
 				},

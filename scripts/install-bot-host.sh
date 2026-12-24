@@ -584,19 +584,21 @@ fi
 
 if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
   SEED_DIR="$INSTALL_DIR/agent-seed"
+  chmod -R u+rwx "$SEED_DIR" 2>/dev/null || true
   rm -rf "$SEED_DIR"
   mkdir -p "$SEED_DIR"
   if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - -C "$SEED_DIR" 2>/dev/null; then
     if [ "$(id -u)" = "1000" ]; then
-      chmod 700 "$SEED_DIR"
-      chmod 600 "$SEED_DIR"/* 2>/dev/null || true
+      find "$SEED_DIR" -type d -exec chmod 700 {} + 2>/dev/null || true
+      find "$SEED_DIR" -type f -exec chmod 600 {} + 2>/dev/null || true
     else
-      # Parent INSTALL_DIR is chmod 700; allow uid 1000 inside bot container to read mounted :ro seed files.
-      chmod 755 "$SEED_DIR"
-      chmod 644 "$SEED_DIR"/* 2>/dev/null || true
+      # Parent INSTALL_DIR is chmod 700; allow uid 1000 inside bot container to read mounted :ro seed files & nested skill dirs.
+      find "$SEED_DIR" -type d -exec chmod 755 {} + 2>/dev/null || true
+      find "$SEED_DIR" -type f -exec chmod 644 {} + 2>/dev/null || true
     fi
     OMP_BOT_AGENT_SEED_DIR="$SEED_DIR"
   else
+    chmod -R u+rwx "$SEED_DIR" 2>/dev/null || true
     rm -rf "$SEED_DIR"
   fi
   unset OMP_BOT_AGENT_SEED_TGZ_B64
@@ -650,14 +652,25 @@ if docker volume inspect omp-bot-host-data >/dev/null 2>&1; then
   fi
 fi
 
-NET_EXTERNAL_LINE=""
+NET_BOT_BLOCK=$'    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.enable_icc: "false"'
 if [ "$NET_EXTERNAL" = "true" ]; then
-  NET_EXTERNAL_LINE=$'\n    external: true'
+  NET_BOT_BLOCK="    external: true"
 fi
 
 VOL_EXTERNAL_LINE=""
 if [ "$VOL_EXTERNAL" = "true" ]; then
   VOL_EXTERNAL_LINE=$'\n    external: true'
+fi
+
+SUPERVISOR_EXTRA_VOLUMES=""
+if [ -n "${OMP_BOT_AGENT_SEED_DIR:-}" ] && [ -d "${OMP_BOT_AGENT_SEED_DIR}" ]; then
+  SUPERVISOR_EXTRA_VOLUMES="${SUPERVISOR_EXTRA_VOLUMES}"$'\n'"      - ${OMP_BOT_AGENT_SEED_DIR}:/omp-seed:ro"
+  OMP_BOT_AGENT_SEED_DIR="/omp-seed"
+fi
+if [ -n "${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}" ]; then
+  GW_DIR="$(dirname "${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE}")"
+  mkdir -p "$GW_DIR"
+  SUPERVISOR_EXTRA_VOLUMES="${SUPERVISOR_EXTRA_VOLUMES}"$'\n'"      - ${GW_DIR}:${GW_DIR}"
 fi
 
 cat > "$INSTALL_DIR/compose.yml" <<EOF
@@ -674,12 +687,15 @@ services:
       OMP_BOT_CPUS: \${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: \${OMP_BOT_AUTH_FILE:-}
-      OMP_BOT_AGENT_SEED_DIR: \${OMP_BOT_AGENT_SEED_DIR:-}
+      OMP_BOT_AGENT_SEED_DIR: ${OMP_BOT_AGENT_SEED_DIR:-}
+      OMP_BOT_AUTH_GATEWAY_URL: \${OMP_BOT_AUTH_GATEWAY_URL:-}
+      OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE: \${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}
+      OMP_BOT_AUTH_GATEWAY_MODELS: \${OMP_BOT_AUTH_GATEWAY_MODELS:-}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - \${OMP_BOT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock${SUPERVISOR_EXTRA_VOLUMES}
     restart: unless-stopped
     networks:
-      omp-bot:
+      omp-control:
         aliases:
           - omp-bot-host-supervisor
 
@@ -697,13 +713,14 @@ services:
       OMP_BOT_CPUS: \${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080
+      OMP_BOT_TRUST_PROXY: \${OMP_BOT_TRUST_PROXY:-0}
     ports:
       - "\${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
     volumes:
       - bot-host-data:/data
     depends_on: [supervisor]
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-control, omp-edge]
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -711,7 +728,7 @@ services:
     command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
     depends_on: [host]
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-edge]
 
   cloudflared-named:
     image: cloudflare/cloudflared:latest
@@ -721,11 +738,17 @@ services:
       TUNNEL_TOKEN: \${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-edge]
 
 networks:
+  omp-control:
+    name: omp-bot-control
+    internal: true
+  omp-edge:
+    name: omp-bot-edge
   omp-bot:
-    name: omp-bot${NET_EXTERNAL_LINE}
+    name: omp-bot
+${NET_BOT_BLOCK}
 
 volumes:
   bot-host-data:
@@ -766,6 +789,10 @@ if [ -n "$LEGACY_CONTAINERS" ]; then
   # shellcheck disable=SC2086
   docker rm -f $LEGACY_CONTAINERS >/dev/null 2>&1 || true
 fi
+# Ensure the isolated bot network exists before bot containers launch (enable_icc=false).
+if ! docker network inspect omp-bot >/dev/null 2>&1; then
+  docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false omp-bot >/dev/null
+fi
 if [ -n "$TUNNEL_PROFILE" ]; then
   docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
 else
@@ -775,7 +802,7 @@ fi
 echo "[phase:waiting-tunnel] Waiting for pairing code and endpoint..."
 PAIRING_CODE=""
 for _ in $(seq 1 40); do
-  PAIRING_CODE="$(docker compose logs host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6}' | tail -n 1 | awk '{print $3}' || true)"
+  PAIRING_CODE="$(docker compose logs --since "$START_TS" host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
   if [ -n "$PAIRING_CODE" ]; then
     break
   fi

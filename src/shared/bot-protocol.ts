@@ -38,6 +38,8 @@ export interface BotProfile {
 	containerProfile?: BotContainerProfile;
 	containerCpus?: number;
 	containerMemoryMb?: number;
+	dailyBudgetUsd?: number | null;
+	maxRunCostUsd?: number | null;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -151,6 +153,13 @@ export interface BotAttachment {
 	previewUrl?: string;
 }
 
+export interface BotSkillItem {
+	name: string;
+	description?: string;
+	source?: string;
+	path?: string;
+}
+
 export interface BotMessage {
 	id: string;
 	botId: string;
@@ -163,6 +172,7 @@ export interface BotMessage {
 	workRef?: string | null;
 	viewCard?: BotViewCard | null;
 	attachments?: BotAttachment[];
+	clientMessageId?: string | null;
 	createdAt: number;
 }
 
@@ -179,6 +189,9 @@ export interface BotToolStep {
 	endedAt: number | null;
 }
 
+export type BotRoutineMode = "full" | "heartbeat";
+export type BotRoutineMisfirePolicy = "skip" | "fire_once";
+
 export interface BotRoutine {
 	id: string;
 	botId: string;
@@ -188,6 +201,12 @@ export interface BotRoutine {
 	enabled: boolean;
 	nextRunAt: number | null;
 	consecutiveFailures?: number;
+	mode?: BotRoutineMode;
+	model?: string | null;
+	precheckCommand?: string | null;
+	gateModel?: string | null;
+	suppressNoop?: boolean;
+	misfirePolicy?: BotRoutineMisfirePolicy;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -229,6 +248,55 @@ export interface BotRun {
 	retryAttempt?: number | null;
 	retryMaxAttempts?: number | null;
 	retryReason?: string | null;
+	model?: string | null;
+	provider?: string | null;
+	inputTokens?: number;
+	outputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	costUsd?: number;
+	turns?: number;
+}
+
+export interface BotLogEntry {
+	id: string;
+	botId: string;
+	runId: string | null;
+	level: "info" | "warn" | "error";
+	message: string;
+	createdAt: number;
+}
+
+export type BotMemoryScope = "user" | "team" | "group" | "bot";
+export type BotMemoryKind = "fact" | "preference" | "procedure" | "decision" | "note";
+
+export interface BotMemoryItem {
+	id: string;
+	scope: BotMemoryScope;
+	scopeId: string;
+	content: string;
+	kind: BotMemoryKind;
+	pinned: boolean;
+	author: string;
+	sourceRunId?: string | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface CreateBotMemoryInput {
+	scope: BotMemoryScope;
+	scopeId: string;
+	content: string;
+	kind?: BotMemoryKind;
+	pinned?: boolean;
+	author?: string;
+	sourceRunId?: string | null;
+}
+
+export interface UpdateBotMemoryInput {
+	content?: string;
+	kind?: BotMemoryKind;
+	pinned?: boolean;
 }
 
 export interface BotApproval {
@@ -311,7 +379,9 @@ export interface BotGroupMessage {
 	content: string;
 	mentions: string[];
 	intent: "visible" | "invite" | "call" | "result";
+	viewCard?: BotViewCard | null;
 	attachments?: BotAttachment[];
+	clientMessageId?: string | null;
 	createdAt: number;
 }
 
@@ -323,10 +393,23 @@ export interface BotDelegation {
 	goal: string;
 	summary?: string | null;
 	groupId?: string | null;
+	fromRunId?: string | null;
+	parentWorkRef?: string | null;
 	state: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 	result: string | null;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export interface BotMessageSearchHit {
+	targetKind: "bot" | "group";
+	targetId: string;
+	messageId: string;
+	runId: string | null;
+	senderName: string;
+	senderBotId: string | null;
+	snippet: string;
+	createdAt: number;
 }
 
 export interface BotFileEntry {
@@ -335,6 +418,67 @@ export interface BotFileEntry {
 	kind: "file" | "dir";
 	size: number;
 	updatedAt: number;
+}
+
+export interface BotWebhook {
+	id: string;
+	botId: string;
+	name: string;
+	secretPreview: string;
+	promptTemplate: string;
+	enabled: boolean;
+	rateLimitPerMin: number;
+	lastFiredAt: number | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface CreateBotWebhookInput {
+	botId: string;
+	name: string;
+	promptTemplate?: string;
+	enabled?: boolean;
+	rateLimitPerMin?: number;
+}
+
+export interface UpdateBotWebhookInput {
+	name?: string;
+	promptTemplate?: string;
+	enabled?: boolean;
+	rateLimitPerMin?: number;
+}
+
+export interface BotFileWatch {
+	id: string;
+	botId: string;
+	name: string;
+	watchPath: string;
+	glob: string;
+	promptTemplate: string;
+	enabled: boolean;
+	cooldownSec: number;
+	lastFiredAt: number | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface CreateBotFileWatchInput {
+	botId: string;
+	name: string;
+	watchPath: string;
+	glob?: string;
+	promptTemplate?: string;
+	enabled?: boolean;
+	cooldownSec?: number;
+}
+
+export interface UpdateBotFileWatchInput {
+	name?: string;
+	watchPath?: string;
+	glob?: string;
+	promptTemplate?: string;
+	enabled?: boolean;
+	cooldownSec?: number;
 }
 
 export interface LocalDockerStatus {
@@ -352,6 +496,7 @@ export type BotEvent =
 	| { type: "bot.created"; bot: BotProfile }
 	| { type: "bot.deleted"; botId: string }
 	| { type: "message.created"; message: BotMessage }
+	| { type: "message.updated"; message: BotMessage }
 	| { type: "message.delta"; botId: string; runId: string; delta: string }
 	| {
 			type: "tool.started";
@@ -384,11 +529,27 @@ export type BotEvent =
 	| { type: "group.updated"; group: BotGroup }
 	| { type: "group.deleted"; groupId: string }
 	| { type: "group.message.created"; message: BotGroupMessage }
+	| { type: "group.message.updated"; message: BotGroupMessage }
 	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string }
 	| { type: "delegation.updated"; delegation: BotDelegation }
-	| { type: "memory.updated"; botId: string; count: number }
+	| {
+			type: "memory.updated";
+			botId: string;
+			count: number;
+			scope?: BotMemoryScope;
+			scopeId?: string;
+			revision?: number;
+	  }
 	| { type: "workspace.settings.updated"; settings: BotWorkspaceSettings }
-	| { type: "log"; botId: string; level: "info" | "warn" | "error"; message: string };
+	| { type: "oauth.url"; botId: string; url: string; title?: string }
+	| {
+			type: "log";
+			botId: string;
+			level: "info" | "warn" | "error";
+			message: string;
+			runId?: string | null;
+			createdAt?: number;
+	  };
 
 export interface CreateBotInput {
 	name: string;
@@ -412,6 +573,8 @@ export interface CreateBotInput {
 	containerProfile?: BotContainerProfile;
 	containerCpus?: number;
 	containerMemoryMb?: number;
+	dailyBudgetUsd?: number | null;
+	maxRunCostUsd?: number | null;
 }
 
 export type UpdateBotInput = Partial<
@@ -436,6 +599,8 @@ export type UpdateBotInput = Partial<
 		| "containerProfile"
 		| "containerCpus"
 		| "containerMemoryMb"
+		| "dailyBudgetUsd"
+		| "maxRunCostUsd"
 	>
 >;
 
@@ -460,6 +625,12 @@ export interface CreateRoutineInput {
 	prompt: string;
 	schedule: TaskSchedule;
 	enabled?: boolean;
+	mode?: BotRoutineMode;
+	model?: string | null;
+	precheckCommand?: string | null;
+	gateModel?: string | null;
+	suppressNoop?: boolean;
+	misfirePolicy?: BotRoutineMisfirePolicy;
 }
 
 export interface PairingInfo {
@@ -489,6 +660,11 @@ export interface BotBootstrapSnapshot {
 	targetSummaries?: Record<string, BotTargetSummary>;
 	workspaceSettings?: BotWorkspaceSettings;
 	pairingCode?: string;
+	latestSeq?: number;
+	hostVersion?: string;
+	capabilities?: string[];
+	dailyRoutineRunsByBot?: Record<string, number>;
+	dailyCostByBot?: Record<string, number>;
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";

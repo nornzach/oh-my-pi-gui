@@ -4,6 +4,7 @@ import type { BotConnectorSnapshot } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { useBotHostStore } from "../../stores/bot-host";
 import { Button, Spinner } from "../common";
 import { BotConnectorRow } from "./BotConnectorCard";
 
@@ -18,6 +19,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	const t = useT();
 	const panelRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
+	const searchReqIdRef = useRef(0);
 	const [query, setQuery] = useState("");
 	const [snapshot, setSnapshot] = useState<BotConnectorSnapshot | null>(null);
 	const [loading, setLoading] = useState(false);
@@ -33,21 +35,20 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 
 	const loadConnectors = useCallback(
 		async (searchQuery: string, refresh = false) => {
-			const searchFn = window.omp?.bots?.searchConnectors;
-			if (!searchFn) {
-				setError(t("bots.connectors.unavailable"));
-				return;
-			}
+			const reqId = ++searchReqIdRef.current;
 			setLoading(true);
 			setError(null);
 			try {
-				const snap = await searchFn(searchQuery, { refresh, botId });
+				const snap = await useBotHostStore.getState().searchConnectors(searchQuery, { refresh, botId });
+				if (reqId !== searchReqIdRef.current) return;
 				setSnapshot(snap);
 				onSummaryChange?.(snap.connectedCount + snap.installedPluginCount);
 			} catch (err) {
-				setError(err instanceof Error ? err.message : String(err));
+				if (reqId !== searchReqIdRef.current) return;
+				const msg = err instanceof Error ? err.message : String(err);
+				setError(msg === "Connectors unavailable." ? t("bots.connectors.unavailable") : msg);
 			} finally {
-				setLoading(false);
+				if (reqId === searchReqIdRef.current) setLoading(false);
 			}
 		},
 		[botId, onSummaryChange, t],
@@ -55,10 +56,10 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 
 	// Prefetch connector summary count once per bot so the composer status dot lights up without opening the popover.
 	useEffect(() => {
-		const searchFn = window.omp?.bots?.searchConnectors;
-		if (!searchFn) return;
 		let cancelled = false;
-		void searchFn("", { botId })
+		void useBotHostStore
+			.getState()
+			.searchConnectors("", { botId })
 			.then(snap => {
 				if (!cancelled) onSummaryChange?.(snap.connectedCount + snap.installedPluginCount);
 			})
@@ -83,7 +84,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		if (!open) return;
 		searchInputRef.current?.focus();
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
 				event.preventDefault();
 				event.stopPropagation();
@@ -106,10 +107,9 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	}, [open, onClose]);
 
 	const handleAddCustomMcp = async () => {
-		const runner = window.omp?.bots?.runConnectorAction;
 		const cleanName = mcpName.trim();
 		const cleanTarget = mcpTarget.trim();
-		if (!runner || !cleanName || !cleanTarget) return;
+		if (!cleanName || !cleanTarget) return;
 		setAddingMcp(true);
 		setAddError(null);
 		try {
@@ -120,13 +120,16 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 			} else {
 				mcpConfig = { type: mcpTransport, url: cleanTarget };
 			}
-			const res = await runner({
-				itemType: "mcp",
-				action: "add_mcp",
-				id: cleanName,
-				scope: "user",
-				mcpConfig,
-			});
+			const res = await useBotHostStore.getState().runConnectorAction(
+				{
+					itemType: "mcp",
+					action: "add_mcp",
+					id: cleanName,
+					scope: "user",
+					mcpConfig,
+				},
+				botId,
+			);
 			if (!res.ok) {
 				setAddError(res.error || res.message);
 				return;
@@ -147,7 +150,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	return (
 		<div
 			ref={panelRef}
-			role="dialog"
+			role="region"
 			aria-label={t("bots.connectors.popoverTitle")}
 			data-bot-connector-popover=""
 			className="omp-bot-card omp-msg-enter absolute bottom-full left-0 z-30 mb-2 flex max-h-[420px] w-[min(420px,100%)] flex-col overflow-hidden bg-(--omp-bg-elevated) shadow-(--omp-shadow-lg)"
@@ -166,6 +169,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 				<div className="flex shrink-0 items-center gap-1">
 					<button
 						type="button"
+						aria-pressed={showAddForm}
 						onClick={() => setShowAddForm(prev => !prev)}
 						className={cx(
 							"omp-bot-row inline-flex h-6 items-center gap-1 px-2 text-omp-xxs font-medium",
@@ -277,6 +281,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 							<BotConnectorRow
 								key={`${item.itemType}:${item.id}`}
 								item={item}
+								botId={botId}
 								compact
 								onMutated={() => void loadConnectors(query)}
 							/>

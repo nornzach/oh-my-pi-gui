@@ -2,8 +2,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RpcCommand, RpcResponse } from "../../shared/rpc-types";
-import { OmpEcosystemBridge } from "./omp-bridge";
+import type { RpcCommand, RpcResponse } from "../rpc-types";
+import { normalizePluginToolActionInput, OmpEcosystemBridge } from "./omp-bridge";
 
 function ok(command: RpcCommand["type"], data: unknown): RpcResponse {
 	return { type: "response", success: true, command, data };
@@ -17,6 +17,47 @@ describe("OmpEcosystemBridge", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 			tempDir = null;
 		}
+	});
+
+	it("normalizes omp_plugins tool arguments including add_mcp and inferred MCP itemType", () => {
+		expect(
+			normalizePluginToolActionInput({
+				action: "add_mcp",
+				id: "notion",
+				transport: "http",
+				url: "https://mcp.notion.com/mcp",
+			}),
+		).toEqual({
+			itemType: "mcp",
+			action: "add_mcp",
+			id: "notion",
+			mcpConfig: {
+				type: "http",
+				url: "https://mcp.notion.com/mcp",
+			},
+		});
+
+		expect(
+			normalizePluginToolActionInput({
+				action: "reauth",
+				id: "slack",
+			}),
+		).toEqual({
+			itemType: "mcp",
+			action: "reauth",
+			id: "slack",
+		});
+
+		expect(
+			normalizePluginToolActionInput({
+				action: "install",
+				id: "linear@claude-plugins-official",
+			}),
+		).toEqual({
+			itemType: "plugin",
+			action: "install",
+			id: "linear@claude-plugins-official",
+		});
 	});
 
 	it("aggregates, deduplicates, and ranks MCP connectors, installed plugins, and marketplace plugins", async () => {

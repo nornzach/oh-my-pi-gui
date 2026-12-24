@@ -1,6 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -12,11 +12,38 @@ import {
 	parseApprovalTitle,
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
+import {
+	type BotMemoryScopeRef,
+	extractComplexRunTakeaway,
+	formatLiveMemoryContext,
+} from "../../shared/bot-core/memory-db";
+import {
+	buildSubBotCheckInMessage,
+	formatToolPreview,
+	isPassReply,
+	isRecord,
+	isTrivialToolPreamble,
+	PUNCTUATION_ONLY_RE,
+	parseQualifiedModel,
+	runWithConcurrency,
+	startOfTodayMs,
+	textFromMessage,
+} from "../../shared/bot-core/message-utils";
+import { normalizePluginToolActionInput, OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
+import { redactBotSecrets } from "../../shared/bot-core/secrets";
+import { validateAndFormatBotSkill } from "../../shared/bot-core/skill-tool";
+import {
+	isReadOnlyHostToolCall,
+	isReadOnlyMemoryApproval,
+	isReadOnlyPluginsApproval,
+	parseBotConfigToolArgs,
+	parseCreateBotToolArgs,
+} from "../../shared/bot-core/team-tools";
+import { BotRunUsageAccumulator, extractSessionStatsSample, isHeartbeatNoopReply } from "../../shared/bot-core/usage";
 import { parseGroupMentions } from "../../shared/bot-mentions";
 import type {
 	BotActMode,
 	BotApproval,
-	BotApprovalMode,
 	BotApprovalState,
 	BotAttachment,
 	BotAuditEntry,
@@ -27,20 +54,32 @@ import type {
 	BotConnectorActionResult,
 	BotConnectorItem,
 	BotConnectorSnapshot,
+	BotContainerStats,
 	BotEvent,
 	BotFileEntry,
+	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotLogEntry,
+	BotMemoryItem,
+	BotMemoryKind,
+	BotMemoryScope,
+	BotMessageSearchHit,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotSkillItem,
 	BotViewCard,
 	BotWorkspaceSettings,
+	CreateBotFileWatchInput,
 	CreateBotInput,
+	CreateBotMemoryInput,
 	CreateGroupInput,
 	CreateRoutineInput,
+	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMemoryInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
 import {
@@ -78,8 +117,8 @@ import {
 	type SidecarStatusPayload,
 } from "../../shared/rpc-types";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
-import { BotMemoryStore } from "./memory";
-import { OmpEcosystemBridge } from "./omp-bridge";
+import { agentDir as resolveAgentDir } from "../agent-paths";
+import { LocalBotFileWatcher } from "./file-watcher";
 import { botHostToolDefinitions, buildBotIdentityPrompt, wrapRoutinePrompt } from "./prompts";
 import type { LocalBotStore } from "./store";
 
@@ -122,16 +161,13 @@ const AUTO_APPROVE_HOST_TOOLS = new Set([
 	"show_view",
 	"check_back",
 	"workspace_exec_status",
-	"omp_plugins",
 	"omp_models",
 	"omp_usage",
-	"omp_memory",
 	"omp_sessions",
-	"create_bot",
-	"update_bot",
 	"create_group",
 	"post_to_group",
-	"stop_bot",
+	"configure_self",
+	"update_bot",
 ]);
 const BG_EXITED_TTL_MS = 5 * 60_000;
 
@@ -156,19 +192,32 @@ interface ActiveDelegationEntry {
 	toBotName: string;
 	runId: string;
 	mode: "sync" | "async";
+	deliverTo: "me" | "user";
 	promise: Promise<string>;
 	cancelled: boolean;
-	askBackListeners: Set<(question: string) => void>;
+	askBackListeners: Set<{
+		onAskBack: (question: string) => void;
+		getInterruptibleEdges: () => Array<{ from: string; to: string }>;
+	}>;
 	askBackWaiter?: {
 		question: string;
 		resolve: (answer: string) => void;
 		reject: (error: Error) => void;
+		releaseEdge: () => void;
 		timer: NodeJS.Timeout;
 	};
 }
 
 function killBgProcess(child: ChildProcess): void {
 	try {
+		if (process.platform === "win32" && child.pid) {
+			const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
+			killer.unref();
+			return;
+		}
 		if (process.platform !== "win32" && child.pid) {
 			process.kill(-child.pid, "SIGTERM");
 		} else {
@@ -183,11 +232,41 @@ function killBgProcess(child: ChildProcess): void {
 	}
 }
 
-function isPassReply(text: string): boolean {
-	return /^\[pass\]$/i.test(text.trim());
+async function runShellPrecheck(
+	command: string,
+	cwd: string,
+	timeoutMs = 15_000,
+): Promise<{ ok: boolean; stdout: string }> {
+	const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+	const shellArgs = process.platform === "win32" ? ["/c", command] : ["-c", command];
+	const child = spawn(shellBin, shellArgs, {
+		cwd,
+		detached: process.platform !== "win32",
+		stdio: ["ignore", "pipe", "ignore"],
+		windowsHide: true,
+	});
+	const deferred = Promise.withResolvers<{ ok: boolean; stdout: string }>();
+	let stdout = "";
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		killBgProcess(child);
+	}, timeoutMs);
+	timer.unref?.();
+	child.stdout?.on("data", (chunk: Buffer | string) => {
+		if (stdout.length < 64 * 1024) stdout += chunk.toString();
+	});
+	child.on("error", () => {
+		clearTimeout(timer);
+		deferred.resolve({ ok: false, stdout: "" });
+	});
+	child.on("close", code => {
+		clearTimeout(timer);
+		deferred.resolve({ ok: !timedOut && code === 0, stdout });
+	});
+	return await deferred.promise;
 }
 
-const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PERSISTED_PREVIEW_CHARS = 450_000;
 
@@ -203,44 +282,10 @@ function sanitizeAttachmentFileName(name: string): string {
 	return base.slice(0, 120) || "attachment";
 }
 
-function extractBriefMission(instructions: string): string {
-	const lines = instructions
-		.split(/\r?\n/)
-		.map(line =>
-			line
-				.replace(/^#+\s*/, "")
-				.replace(/^[-*•]\s*/, "")
-				.trim(),
-		)
-		.filter(
-			line =>
-				line.length > 0 &&
-				!/^(?:核心定位|工作方式|沟通风格|输出规范|mission|operating|communication|output)/i.test(line),
-		);
-	const first = lines[0] ?? "";
-	if (first.length <= 96) return first;
-	return `${first.slice(0, 95)}…`;
-}
-
-function buildSubBotCheckInMessage(bot: BotProfile, creatorName?: string): string {
-	const zh = CJK_CHAR_RE.test(`${bot.name} ${bot.role ?? ""} ${bot.instructions}`);
-	const brief = extractBriefMission(bot.instructions);
-	if (zh) {
-		const rolePart = bot.role ? `（${bot.role}）` : "";
-		const fromPart = creatorName ? `已收到 ${creatorName} 安排的职责定位` : "已就绪";
-		return brief
-			? `已就位，我是 **${bot.name}**${rolePart}。${fromPart}：\n\n> ${brief}\n\n随时可以直接给我发消息、图片、视频或文件，也可以等待主控派发任务。`
-			: `已就位，我是 **${bot.name}**${rolePart}。随时可以开始工作，直接告诉我你的目标或发来相关文件。`;
-	}
-	const rolePart = bot.role ? ` (${bot.role})` : "";
-	const fromPart = creatorName ? `I've received my brief from ${creatorName}` : "I'm ready to help";
-	return brief
-		? `Ready to go — I'm **${bot.name}**${rolePart}. ${fromPart}:\n\n> ${brief}\n\nSend me a task, image, video, or file anytime, or let Chief dispatch work to me.`
-		: `Ready to go — I'm **${bot.name}**${rolePart}. Tell me what you'd like to tackle first.`;
-}
-
 export interface LocalBotSidecar {
 	readonly status: SidecarStatus;
+	readonly pid?: number | null;
+	readonly startedAt?: number | null;
 	readonly rpcClient: {
 		command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
 		fire(cmd: RpcCommand): string;
@@ -253,9 +298,15 @@ export interface LocalBotSidecar {
 	on(event: "extensionUi", listener: (request: ExtensionUIRequest) => void): unknown;
 	on(event: "hostToolCall", listener: (request: HostToolCallRequest) => void): unknown;
 	on(event: "frame", listener: (frame: Record<string, unknown>) => void): unknown;
+	on(event: "stderr", listener: (text: string) => void): unknown;
 	on(event: "sessionSettled", listener: () => void): unknown;
-	// biome-ignore lint/suspicious/noExplicitAny: matches EventEmitter.off
-	off(event: string | symbol, listener: (...args: any[]) => void): unknown;
+	off(event: "status", listener: (payload: SidecarStatusPayload) => void): unknown;
+	off(event: "events", listener: (events: AgentSessionEvent[]) => void): unknown;
+	off(event: "extensionUi", listener: (request: ExtensionUIRequest) => void): unknown;
+	off(event: "hostToolCall", listener: (request: HostToolCallRequest) => void): unknown;
+	off(event: "frame", listener: (frame: Record<string, unknown>) => void): unknown;
+	off(event: "stderr", listener: (text: string) => void): unknown;
+	off(event: "sessionSettled", listener: () => void): unknown;
 }
 
 export interface LocalBotSidecarSpec {
@@ -283,8 +334,10 @@ export interface LocalBotRuntimeDeps {
 	createSidecar: (spec: LocalBotSidecarSpec) => LocalBotSidecar;
 	emit: (event: BotEvent) => void;
 	ompEcosystem?: LocalBotOmpEcosystem;
+	getProcessMetrics?: (pid: number) => { cpuPercent: number | null; memoryUsageMb: number | null } | null;
 	runTimeoutMs?: number;
 	idleSidecarTimeoutMs?: number;
+	maxCachedSidecars?: number;
 	maxConcurrentBoots?: number;
 	maxDailyRoutineRuns?: number;
 	maxRunRetries?: number;
@@ -295,10 +348,15 @@ interface QueuedRun {
 	run: BotRun;
 	prompt: string;
 	images?: ImageContent[];
+	attachments?: BotAttachment[];
 	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
 	workRef?: string | null;
+	suppressNoop?: boolean;
+	modelOverride?: string | null;
+	precheckCommand?: string | null;
+	routineSnapshot?: BotRoutine | null;
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -345,68 +403,28 @@ function buildBotConfigOverlayYaml(bot: BotProfile): string {
 	].join("\n");
 }
 
+const DEFAULT_MAX_CACHED_SIDECARS = 4;
+const MAX_PARALLEL_GROUP_BOTS = 4;
+const ROUTINE_CIRCUIT_BREAKER_THRESHOLD = 5;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
+
 interface CachedSidecar {
 	key: string;
 	botId: string;
+	cwd: string;
+	overlayPath: string;
+	currentScope: string;
+	scopeSessions: Map<string, string>;
 	sidecar: LocalBotSidecar;
 	ready: Promise<void>;
 	lastUsedAt: number;
+	lastInjectedMemoryAt: number;
+	injectedScopes: Set<string>;
 	disposed: boolean;
 }
 
 function isTerminalRunState(state: BotRun["state"]): boolean {
 	return state === "succeeded" || state === "failed" || state === "cancelled" || state === "skipped_overlap";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
-
-function messageHasToolCall(message: unknown): boolean {
-	if (!isRecord(message)) return false;
-	if (message.stopReason === "toolUse") return true;
-	if (!Array.isArray(message.content)) return false;
-	return message.content.some(block => isRecord(block) && (block.type === "toolCall" || block.type === "tool_use"));
-}
-
-function isTrivialToolPreamble(message: unknown, text: string): boolean {
-	const trimmed = text.trim();
-	if (!trimmed) return true;
-	return messageHasToolCall(message) && PUNCTUATION_ONLY_RE.test(trimmed);
-}
-
-function textFromMessage(message: unknown): string {
-	if (!isRecord(message)) return "";
-	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
-	return message.content
-		.flatMap(block => {
-			if (!isRecord(block)) return [];
-			if (block.type === "text" && typeof block.text === "string") return [block.text];
-			if (block.type === "thinking" && block.narration === true && typeof block.thinking === "string") {
-				return [block.thinking];
-			}
-			return [];
-		})
-		.join("");
-}
-
-function formatToolPreview(result: unknown): string | null {
-	if (result === undefined || result === null) return null;
-	if (typeof result === "string") return result.slice(0, 600);
-	if (isRecord(result) && Array.isArray(result.content)) {
-		const texts = result.content
-			.flatMap(item => (isRecord(item) && typeof item.text === "string" ? [item.text] : []))
-			.join("\n");
-		if (texts) return texts.slice(0, 600);
-	}
-	try {
-		return JSON.stringify(result).slice(0, 600);
-	} catch {
-		return String(result).slice(0, 600);
-	}
 }
 
 function resolveConfinedPath(root: string, relPath: string): string {
@@ -417,6 +435,55 @@ function resolveConfinedPath(root: string, relPath: string): string {
 		throw new Error("Path must remain inside the bot workspace.");
 	}
 	return resolved;
+}
+
+async function resolveConfinedRealPath(root: string, relPath: string, mode: "read" | "write"): Promise<string> {
+	const target = resolveConfinedPath(root, relPath);
+	const realRoot = await fs.realpath(root);
+	const isInside = (candidate: string) => candidate === realRoot || candidate.startsWith(`${realRoot}${path.sep}`);
+	if (mode === "read") {
+		const realTarget = await fs.realpath(target);
+		if (!isInside(realTarget)) {
+			throw new Error("Path must remain inside the bot workspace.");
+		}
+		return realTarget;
+	}
+	// Write mode: forbid writing through any existing symlink along the path or at target itself.
+	const relFromRoot = path.relative(path.resolve(root), target);
+	if (relFromRoot) {
+		const parts = relFromRoot.split(path.sep).filter(Boolean);
+		let cursor = path.resolve(root);
+		for (const segment of parts) {
+			cursor = path.join(cursor, segment);
+			try {
+				const st = await fs.lstat(cursor);
+				if (st.isSymbolicLink()) {
+					throw new Error("Symlinks are not allowed inside the bot workspace.");
+				}
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException)?.code === "ENOENT") break;
+				throw err;
+			}
+		}
+	}
+	// Verify nearest existing ancestor resolves inside realRoot.
+	let ancestor = target;
+	while (ancestor !== path.dirname(ancestor)) {
+		try {
+			const realAncestor = await fs.realpath(ancestor);
+			if (!isInside(realAncestor)) {
+				throw new Error("Path must remain inside the bot workspace.");
+			}
+			break;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+				ancestor = path.dirname(ancestor);
+				continue;
+			}
+			throw err;
+		}
+	}
+	return target;
 }
 
 const VALID_TARGET_KEY_RE = /^(?:bot|group):[\w-]+$/;
@@ -430,12 +497,14 @@ export class LocalBotRuntime {
 	readonly #store: LocalBotStore;
 	readonly #workRoot: string;
 	readonly #sessionRoot: string;
-	readonly #memory: BotMemoryStore;
+	readonly #memoryRoot: string;
 	readonly #createSidecar: LocalBotRuntimeDeps["createSidecar"];
 	readonly #emit: (event: BotEvent) => void;
 	readonly #ompEcosystem?: LocalBotOmpEcosystem;
+	readonly #getProcessMetrics?: LocalBotRuntimeDeps["getProcessMetrics"];
 	readonly #runTimeoutMs?: number;
 	readonly #idleSidecarTimeoutMs: number;
+	readonly #maxCachedSidecars: number;
 	readonly #maxConcurrentBoots: number;
 	readonly #maxDailyRoutineRuns: number;
 	readonly #maxRunRetries: number;
@@ -455,16 +524,22 @@ export class LocalBotRuntime {
 	readonly #delegatedRuns = new Set<string>();
 	readonly #waitingOnBots = new Map<string, Map<string, number>>();
 	readonly #pendingBoots = new Map<string, Promise<CachedSidecar>>();
+	readonly #bootGenerations = new Map<string, number>();
 	readonly #bootingSidecars = new Set<LocalBotSidecar>();
 	readonly #seededCatalogsState = { done: false };
+	readonly #auditedCappedCheckBacks = new Set<string>();
 	readonly #activeGroupTurnsByGroup = new Map<string, Set<string>>();
 	readonly #cancelledGroupTurns = new Set<string>();
 	readonly #activeDelegations = new Map<string, ActiveDelegationEntry>();
 	readonly #delegationByWorkerRunId = new Map<string, ActiveDelegationEntry>();
 	readonly #delegationByRequestId = new Map<string, Promise<ActiveDelegationEntry>>();
 	readonly #bgProcesses = new Map<string, LocalBgProcess>();
-	readonly #bootWaiters: Array<() => void> = [];
+	readonly #runUsage = new Map<string, BotRunUsageAccumulator>();
+	readonly #fileWatcher: LocalBotFileWatcher;
+	readonly #bootWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 	#activeBoots = 0;
+	readonly #runExitSignals = new Map<string, PromiseWithResolvers<void>>();
+	#lastPruneAt = 0;
 	#schedulerTimer: NodeJS.Timeout | null = null;
 	#disposed = false;
 
@@ -472,28 +547,221 @@ export class LocalBotRuntime {
 		this.#store = deps.store;
 		this.#workRoot = deps.workRoot;
 		this.#sessionRoot = deps.sessionRoot;
-		this.#memory = new BotMemoryStore(deps.memoryRoot);
+		this.#memoryRoot = deps.memoryRoot;
 		this.#createSidecar = deps.createSidecar;
 		this.#emit = deps.emit;
 		this.#ompEcosystem = deps.ompEcosystem;
+		this.#getProcessMetrics = deps.getProcessMetrics;
 		this.#runTimeoutMs = deps.runTimeoutMs;
 		this.#idleSidecarTimeoutMs = deps.idleSidecarTimeoutMs ?? DEFAULT_IDLE_SIDECAR_TIMEOUT_MS;
+		this.#maxCachedSidecars = Math.max(1, deps.maxCachedSidecars ?? DEFAULT_MAX_CACHED_SIDECARS);
 		this.#maxConcurrentBoots = Math.max(1, deps.maxConcurrentBoots ?? DEFAULT_MAX_CONCURRENT_BOOTS);
 		this.#maxDailyRoutineRuns = Math.max(1, deps.maxDailyRoutineRuns ?? DEFAULT_MAX_DAILY_ROUTINE_RUNS);
 		this.#maxRunRetries = Math.max(0, deps.maxRunRetries ?? BOT_RUN_MAX_RETRIES);
 		this.#retryBaseDelayMs = Math.max(1, deps.retryBaseDelayMs ?? BOT_RUN_RETRY_BASE_MS);
+		this.#fileWatcher = new LocalBotFileWatcher((watchConfig, changedPaths) => {
+			void this.#handleFileWatchTrigger(watchConfig, changedPaths);
+		});
 		mkdirSync(this.#workRoot, { recursive: true });
 		mkdirSync(this.#sessionRoot, { recursive: true });
 	}
 
+	get liveRunCount(): number {
+		return this.#running.size;
+	}
+
 	init(): void {
 		this.#store.ensureChiefBot(this.#workRoot);
+		this.#migrateLegacyMemoryFiles();
 		this.reconcile();
 		this.startScheduler();
+		this.#fileWatcher.sync(this.#store.listFileWatches());
+	}
+
+	async #handleFileWatchTrigger(watchConfig: BotFileWatch, changedPaths: string[]): Promise<void> {
+		if (this.#disposed) return;
+		const bot = this.#store.getBot(watchConfig.botId);
+		if (!bot) return;
+		const now = Date.now();
+		if (this.#store.countBotRoutineRunsSince(bot.id, now - 24 * 60 * 60_000) >= this.#maxDailyRoutineRuns) {
+			this.#recordAudit(
+				bot.id,
+				"file_watch.guardrail_cap",
+				"deny",
+				`Daily cap (${this.#maxDailyRoutineRuns}) reached for watch "${watchConfig.name}"`,
+			);
+			return;
+		}
+		this.#store.markFileWatchFired(watchConfig.id, now);
+		const fileList = changedPaths.map(p => `- ${p}`).join("\n");
+		const prompt = [
+			`[File Watch Trigger: ${watchConfig.name}]`,
+			watchConfig.promptTemplate,
+			"",
+			"Changed files:",
+			fileList,
+		].join("\n");
+		try {
+			const { run } = await this.#enqueue(bot.id, prompt, "routine", null, "skip", {
+				source: "routine",
+				routineName: `Watch: ${watchConfig.name}`,
+				groupId: null,
+				depth: 0,
+				rootKey: randomUUID(),
+			});
+			// Only consume daily unattended quota when the run was not skipped due to overlap (#13).
+			if (run.state !== "skipped_overlap") {
+				this.#store.recordUnattendedExecution(
+					`filewatch:${watchConfig.id}:${run.id}`,
+					`filewatch:${watchConfig.id}`,
+					bot.id,
+					run.id,
+					now,
+				);
+				this.#recordAudit(
+					bot.id,
+					"file_watch.fire",
+					"info",
+					`${watchConfig.name} (${changedPaths.length} files)`,
+					run.id,
+				);
+			}
+		} catch (error) {
+			this.#recordLog(bot.id, "warn", `File watch "${watchConfig.name}" skipped: ${String(error)}`);
+		}
+	}
+
+	listFileWatches(botId?: string): BotFileWatch[] {
+		return this.#store.listFileWatches(botId);
+	}
+
+	createFileWatch(input: CreateBotFileWatchInput): BotFileWatch {
+		const created = this.#store.createFileWatch(input);
+		this.#fileWatcher.sync(this.#store.listFileWatches());
+		this.#recordAudit(created.botId, "file_watch.create", "info", `${created.name}: ${created.watchPath}`);
+		return created;
+	}
+
+	updateFileWatch(id: string, patch: UpdateBotFileWatchInput): BotFileWatch | null {
+		const updated = this.#store.updateFileWatch(id, patch);
+		if (updated) this.#fileWatcher.sync(this.#store.listFileWatches());
+		return updated;
+	}
+
+	deleteFileWatch(id: string): { ok: boolean } {
+		const ok = this.#store.deleteFileWatch(id);
+		if (ok) this.#fileWatcher.sync(this.#store.listFileWatches());
+		return { ok };
+	}
+
+	#migrateLegacyMemoryFiles(): void {
+		if (this.#store.getSetting("migration.memories_md_v1")) return;
+		const rows: Array<{ scope: BotMemoryScope; scopeId: string; content: string; author: string }> = [];
+		for (const [dirName, scope] of [["bots", "bot"] as const, ["groups", "group"] as const]) {
+			const baseDir = path.join(this.#memoryRoot, dirName);
+			if (!existsSync(baseDir)) continue;
+			try {
+				for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+					if (!entry.isDirectory()) continue;
+					const filePath = path.join(baseDir, entry.name, "MEMORY.md");
+					if (!existsSync(filePath)) continue;
+					const text = readFileSync(filePath, "utf8");
+					for (const line of text.split(/\r?\n/)) {
+						const trimmed = line.trim();
+						if (!trimmed) continue;
+						const byMatch = /\[by:\s*([^;\]]+)/i.exec(trimmed);
+						rows.push({
+							scope,
+							scopeId: entry.name,
+							content: trimmed,
+							author: byMatch?.[1]?.trim() || "legacy",
+						});
+					}
+				}
+			} catch {
+				// Best-effort legacy import.
+			}
+		}
+		if (rows.length > 0) {
+			this.#store.migrateLegacyMemoryRows(rows);
+		}
+		this.#store.setSetting("migration.memories_md_v1", "1");
+	}
+
+	#memoryScopes(botId: string, groupId: string | null): BotMemoryScopeRef[] {
+		return [
+			{ scope: "user", scopeId: "global" },
+			{ scope: "team", scopeId: "global" },
+			...(groupId ? [{ scope: "group" as const, scopeId: groupId }] : []),
+			{ scope: "bot", scopeId: botId },
+		];
+	}
+
+	listMemories(filter?: {
+		scope?: BotMemoryScope;
+		scopeId?: string;
+		query?: string;
+		limit?: number;
+	}): BotMemoryItem[] {
+		return this.#store.listMemories(filter);
+	}
+
+	addMemory(input: CreateBotMemoryInput): BotMemoryItem {
+		const res = this.#store.addMemoryItem(input);
+		const botId = input.scope === "bot" ? res.item.scopeId : (this.#store.listBots().find(b => b.isMain)?.id ?? "");
+		this.#emit({
+			type: "memory.updated",
+			botId,
+			count: res.count,
+			scope: res.item.scope,
+			scopeId: res.item.scopeId,
+			revision: res.revision,
+		});
+		return res.item;
+	}
+
+	updateMemory(id: string, patch: UpdateBotMemoryInput): BotMemoryItem | null {
+		const updated = this.#store.updateMemoryItem(id, patch);
+		if (!updated) return null;
+		const count = this.#store.listMemories({ scope: updated.scope, scopeId: updated.scopeId, limit: 500 }).length;
+		const botId = updated.scope === "bot" ? updated.scopeId : (this.#store.listBots().find(b => b.isMain)?.id ?? "");
+		this.#emit({
+			type: "memory.updated",
+			botId,
+			count,
+			scope: updated.scope,
+			scopeId: updated.scopeId,
+			revision: this.#store.memoryRevision,
+		});
+		return updated;
+	}
+
+	deleteMemory(id: string): { ok: boolean } {
+		const existing = this.#store.getMemoryItem(id);
+		const ok = this.#store.deleteMemoryItem(id);
+		if (ok && existing) {
+			const count = this.#store.listMemories({
+				scope: existing.scope,
+				scopeId: existing.scopeId,
+				limit: 500,
+			}).length;
+			const botId =
+				existing.scope === "bot" ? existing.scopeId : (this.#store.listBots().find(b => b.isMain)?.id ?? "");
+			this.#emit({
+				type: "memory.updated",
+				botId,
+				count,
+				scope: existing.scope,
+				scopeId: existing.scopeId,
+				revision: this.#store.memoryRevision,
+			});
+		}
+		return { ok };
 	}
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#fileWatcher.dispose();
 		if (this.#schedulerTimer) clearInterval(this.#schedulerTimer);
 		this.#schedulerTimer = null;
 		for (const turns of this.#activeGroupTurnsByGroup.values()) {
@@ -503,6 +771,9 @@ export class LocalBotRuntime {
 		for (const active of [...this.#active.values()]) {
 			active.abort();
 		}
+		for (const waiter of this.#bootWaiters.splice(0)) {
+			waiter.reject(new Error("Runtime disposed."));
+		}
 		this.#active.clear();
 		for (const queue of this.#queues.values()) {
 			for (const item of queue) {
@@ -511,9 +782,6 @@ export class LocalBotRuntime {
 			}
 		}
 		this.#queues.clear();
-		while (this.#bootWaiters.length > 0) {
-			this.#bootWaiters.shift()?.();
-		}
 		this.#activeBoots = 0;
 		this.#pendingBoots.clear();
 		for (const booting of this.#bootingSidecars) {
@@ -522,6 +790,7 @@ export class LocalBotRuntime {
 		this.#bootingSidecars.clear();
 		for (const waiter of this.#approvalWaiters.values()) {
 			if (waiter.timer) clearTimeout(waiter.timer);
+			waiter.resolve({ approved: false });
 		}
 		this.#approvalWaiters.clear();
 		for (const entry of this.#activeDelegations.values()) {
@@ -578,9 +847,11 @@ export class LocalBotRuntime {
 					!this.#store.getComputer(bot!.id, this.#botWorkDir(bot!)).takeover;
 				if (resumable && persisted) {
 					const queue = this.#queues.get(run.botId) ?? [];
+					const routine = run.routineId ? this.#store.getRoutine(run.routineId) : null;
 					const item: QueuedRun = {
 						run,
 						prompt: persisted.prompt,
+						...(persisted.attachments ? { attachments: persisted.attachments } : {}),
 						source: persisted.source,
 						routineName: persisted.routineName,
 						groupId: persisted.groupId,
@@ -588,6 +859,18 @@ export class LocalBotRuntime {
 						rootKey: persisted.rootKey,
 						ancestors: [run.botId],
 						scheduledFor: persisted.scheduledFor,
+						...(routine
+							? {
+									suppressNoop: routine.mode === "heartbeat" || routine.suppressNoop === true,
+									modelOverride: routine.gateModel?.trim() || routine.model?.trim() || null,
+									...(run.trigger === "routine"
+										? {
+												precheckCommand: routine.precheckCommand?.trim() || null,
+												routineSnapshot: routine,
+											}
+										: {}),
+								}
+							: {}),
 					};
 					if (run.trigger === "message") {
 						const firstRoutine = queue.findIndex(queued => queued.run.trigger === "routine");
@@ -645,9 +928,35 @@ export class LocalBotRuntime {
 		return reclaimed;
 	}
 
+	#recordLog(botId: string, level: BotLogEntry["level"], message: string, runId: string | null = null): void {
+		const trimmed = message.trim();
+		if (!trimmed) return;
+		const entry = this.#store.addLog(botId, level, trimmed, runId);
+		this.#emit({
+			type: "log",
+			botId: entry.botId,
+			level: entry.level,
+			message: entry.message,
+			runId: entry.runId,
+			createdAt: entry.createdAt,
+		});
+	}
+
+	listLogs(botId?: string, limit = 200): BotLogEntry[] {
+		return this.#store.listLogs(botId, limit);
+	}
+
 	tickScheduler(now = Date.now()): void {
 		if (this.#disposed) return;
 		this.sweepIdleSidecars(now);
+		if (now - this.#lastPruneAt >= PRUNE_INTERVAL_MS) {
+			this.#lastPruneAt = now;
+			try {
+				this.#store.pruneOldData(30, now);
+			} catch {
+				// non-fatal background retention sweep
+			}
+		}
 		for (const [id, proc] of this.#bgProcesses) {
 			if (!proc.running && proc.endedAt !== null && now - proc.endedAt >= BG_EXITED_TTL_MS) {
 				this.#bgProcesses.delete(id);
@@ -664,15 +973,19 @@ export class LocalBotRuntime {
 			if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
 			const dailyRuns = this.#store.countBotRoutineRunsSince(bot.id, now - 24 * 60 * 60_000);
 			if (dailyRuns >= this.#maxDailyRoutineRuns) {
-				this.#store.markCheckBackFired(checkBack.id, now);
-				this.#recordAudit(
-					bot.id,
-					"routine.guardrail_cap",
-					"deny",
-					`Daily unattended cap (${this.#maxDailyRoutineRuns}) reached for check-back`,
-				);
+				// Defer instead of dropping the one-shot check-back reminder (#10).
+				if (!this.#auditedCappedCheckBacks.has(checkBack.id)) {
+					this.#auditedCappedCheckBacks.add(checkBack.id);
+					this.#recordAudit(
+						bot.id,
+						"routine.guardrail_cap",
+						"deny",
+						`Daily unattended cap (${this.#maxDailyRoutineRuns}) reached; check-back deferred`,
+					);
+				}
 				continue;
 			}
+			this.#auditedCappedCheckBacks.delete(checkBack.id);
 			const prompt = `[Check-back Reminder]\n${checkBack.note}`;
 			this.#store.markCheckBackFired(checkBack.id, now);
 			this.#store.recordRoutineOutcome(`checkback:${checkBack.id}`, bot.id, now, "succeeded", null);
@@ -688,19 +1001,24 @@ export class LocalBotRuntime {
 		}
 
 		for (const routine of this.#store.dueRoutines(now)) {
-			const scheduledFor = routine.nextRunAt ?? now;
-			const nextRunAt = routine.schedule.kind === "once" ? null : nextFireAfter(routine.schedule, now);
-			if (routine.schedule.kind === "once") {
-				this.#store.updateRoutine(routine.id, { enabled: false, nextRunAt: null });
-			} else {
-				this.#store.updateRoutine(routine.id, { nextRunAt });
-			}
-			const updated = this.#store.getRoutine(routine.id);
-			if (updated) this.#emit({ type: "routine.updated", routine: updated });
+			// Defer due routines (especially one-shots) while takeover is active (#10).
+			const bot = this.#store.getBot(routine.botId);
+			if (!bot) continue;
+			if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
 
-			if (!this.#store.tryClaimRoutineOccurrence(routine.id, routine.botId, scheduledFor, now)) {
+			const claim = this.#store.claimDueRoutine(routine, now);
+			this.#emit({ type: "routine.updated", routine: claim.routine });
+			if (claim.action === "duplicate") continue;
+			if (claim.action === "missed") {
+				this.#recordAudit(
+					routine.botId,
+					"routine.missed",
+					"info",
+					`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
+				);
 				continue;
 			}
+			const scheduledFor = claim.scheduledFor;
 
 			const dailyRuns = this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000);
 			if (dailyRuns > this.#maxDailyRoutineRuns) {
@@ -716,7 +1034,7 @@ export class LocalBotRuntime {
 
 			void this.runRoutine(routine, scheduledFor).catch(error => {
 				this.#store.recordRoutineOutcome(routine.id, routine.botId, scheduledFor, "skipped", null, now);
-				this.#emit({ type: "log", botId: routine.botId, level: "error", message: String(error) });
+				this.#recordLog(routine.botId, "error", String(error));
 			});
 		}
 	}
@@ -727,6 +1045,7 @@ export class LocalBotRuntime {
 		for (const bot of bots) {
 			computers[bot.id] = this.#store.getComputer(bot.id, this.#botWorkDir(bot));
 		}
+		const sinceDay = Date.now() - 24 * 60 * 60_000;
 		return {
 			bots,
 			routines: this.#store.listRoutines(),
@@ -741,6 +1060,8 @@ export class LocalBotRuntime {
 			computers,
 			targetSummaries: this.#store.listTargetSummaries(),
 			workspaceSettings: this.#store.getWorkspaceSettings(),
+			dailyRoutineRunsByBot: this.#store.getDailyRoutineCountsByBot(sinceDay),
+			dailyCostByBot: this.#store.getDailyCostByBot(startOfTodayMs()),
 		};
 	}
 
@@ -777,8 +1098,97 @@ export class LocalBotRuntime {
 		return next;
 	}
 
-	listMessages(botId: string) {
-		return this.#store.listMessages(botId);
+	listMessages(botId: string, limit = 200, beforeCreatedAt?: number) {
+		return this.#store.listMessages(botId, limit, beforeCreatedAt);
+	}
+
+	async listSkills(botId?: string): Promise<BotSkillItem[]> {
+		try {
+			const res = await this.#runOmpRpc({ type: "get_skills" }, 15_000, undefined, botId);
+			if (!res.success || !res.data || typeof res.data !== "object") return [];
+			const rawSkills = (res.data as { skills?: unknown }).skills;
+			if (!Array.isArray(rawSkills)) return [];
+			return rawSkills
+				.filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.name === "string")
+				.map(item => ({
+					name: String(item.name),
+					...(typeof item.description === "string" ? { description: item.description } : {}),
+					...(typeof item.source === "string" ? { source: item.source } : {}),
+					...(typeof item.path === "string" ? { path: item.path } : {}),
+				}));
+		} catch {
+			return [];
+		}
+	}
+
+	async runSidecarCommand(command: RpcCommand, botId?: string, timeoutMs = 20_000): Promise<RpcResponse> {
+		return await this.#runOmpRpc(command, timeoutMs, undefined, botId);
+	}
+
+	answerViewCard(targetKind: "bot" | "group", messageId: string, answer: string, dismissed = false): { ok: boolean } {
+		const state = dismissed ? ("dismissed" as const) : ("answered" as const);
+		if (targetKind === "group") {
+			const updated = this.#store.updateGroupMessageViewCard(messageId, { state, answer });
+			if (!updated) return { ok: false };
+			this.#emit({ type: "group.message.updated", message: updated });
+			return { ok: true };
+		}
+		const updated = this.#store.updateMessageViewCard(messageId, { state, answer });
+		if (!updated) return { ok: false };
+		this.#emit({ type: "message.updated", message: updated });
+		return { ok: true };
+	}
+
+	answerDelegation(workRef: string, answer: string): { ok: boolean; error?: string } {
+		const ref = workRef.trim().replace(/^#/, "");
+		const cleanAnswer = answer.trim();
+		if (!ref || !cleanAnswer) return { ok: false, error: "workRef and answer are required." };
+		const entry = this.#activeDelegations.get(ref);
+		if (!entry?.askBackWaiter) return { ok: false, error: `No waiting ask_back found for #${ref}.` };
+		const workerActive =
+			!entry.cancelled &&
+			!this.#disposed &&
+			this.#active.get(entry.toBotId)?.runId === entry.runId &&
+			this.#delegationByWorkerRunId.get(entry.runId) === entry;
+		const waiter = entry.askBackWaiter;
+		entry.askBackWaiter = undefined;
+		clearTimeout(waiter.timer);
+		waiter.releaseEdge();
+		if (!workerActive) {
+			waiter.reject(new Error("Delegated worker run is no longer active."));
+			return { ok: false, error: `Delegation #${ref} is no longer active.` };
+		}
+		const resumed = this.#store.updateDelegation(entry.id, { state: "running", result: null });
+		if (resumed) this.#emit({ type: "delegation.updated", delegation: resumed });
+		waiter.resolve(cleanAnswer);
+		this.#recordAudit(
+			entry.toBotId,
+			"delegation.answered",
+			"allow",
+			`#${ref}: ${cleanAnswer.slice(0, 140)}`,
+			entry.runId,
+		);
+		return { ok: true };
+	}
+
+	#getRunExitPromise(runId: string): Promise<void> {
+		let signal = this.#runExitSignals.get(runId);
+		if (!signal) {
+			signal = Promise.withResolvers<void>();
+			this.#runExitSignals.set(runId, signal);
+		}
+		return signal.promise;
+	}
+
+	#signalRunExit(runId: string): void {
+		const signal = this.#runExitSignals.get(runId);
+		if (!signal) return;
+		this.#runExitSignals.delete(runId);
+		signal.resolve();
+	}
+
+	searchMessages(query: string, limit = 30): BotMessageSearchHit[] {
+		return this.#store.searchMessages(query, limit);
 	}
 
 	async searchConnectors(
@@ -792,8 +1202,8 @@ export class LocalBotRuntime {
 		});
 	}
 
-	async runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult> {
-		const bridge = this.#createOmpBridge();
+	async runConnectorAction(input: BotConnectorActionInput, botId?: string): Promise<BotConnectorActionResult> {
+		const bridge = this.#createOmpBridge(undefined, botId);
 		return await bridge.runConnectorAction(input);
 	}
 
@@ -819,10 +1229,7 @@ export class LocalBotRuntime {
 		if (preferredSidecar?.status === "ready" && preferredSidecar.rpcClient) {
 			return await preferredSidecar.rpcClient.command(command, timeoutMs);
 		}
-		if (this.#ompEcosystem?.runGuiRpc) {
-			const guiRes = await this.#ompEcosystem.runGuiRpc(command, timeoutMs).catch(() => null);
-			if (guiRes) return guiRes;
-		}
+		// Prefer the targeted bot's own ready sidecar before falling back to any Coding Tab sidecar (#23).
 		if (preferredBotId) {
 			for (const entry of this.#sidecars.values()) {
 				if (
@@ -840,6 +1247,10 @@ export class LocalBotRuntime {
 				return await entry.sidecar.rpcClient.command(command, timeoutMs);
 			}
 		}
+		if (this.#ompEcosystem?.runGuiRpc) {
+			const guiRes = await this.#ompEcosystem.runGuiRpc(command, timeoutMs).catch(() => null);
+			if (guiRes) return guiRes;
+		}
 		const targetBot =
 			(preferredBotId ? this.#store.getBot(preferredBotId) : null) ??
 			this.#store.listBots().find(b => b.isMain) ??
@@ -847,7 +1258,7 @@ export class LocalBotRuntime {
 		if (!targetBot) {
 			throw new Error("No OMP sidecar or bot is available to run this command.");
 		}
-		const cached = await this.#getSidecar(targetBot, null, false);
+		const cached = await this.#getSidecar(targetBot, null, "chat");
 		if (!cached.sidecar.rpcClient) {
 			throw new Error("Bot RPC client is unavailable.");
 		}
@@ -877,8 +1288,8 @@ export class LocalBotRuntime {
 		return true;
 	}
 
-	listGroupMessages(groupId: string) {
-		return this.#store.listGroupMessages(groupId);
+	listGroupMessages(groupId: string, limit = 250, beforeCreatedAt?: number) {
+		return this.#store.listGroupMessages(groupId, limit, beforeCreatedAt);
 	}
 
 	createBot(input: CreateBotInput): BotProfile {
@@ -890,10 +1301,70 @@ export class LocalBotRuntime {
 		const saved = this.#store.getBot(bot.id) ?? bot;
 		const computer = this.#store.getComputer(saved.id, workDir);
 		this.#store.setComputer(computer);
-		this.#store.addAudit(saved.id, "bot.create", "info", saved.name);
+		this.#recordAudit(saved.id, "bot.create", "info", saved.name);
 		this.#emit({ type: "bot.created", bot: saved });
 		this.#emit({ type: "computer.updated", computer });
 		return saved;
+	}
+
+	async getResourceStats(botId: string): Promise<BotContainerStats> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		const cached = this.#sidecars.get(botId);
+		const now = Date.now();
+		const running = Boolean(cached && !cached.disposed && cached.sidecar.status === "ready");
+		const pid = cached?.sidecar.pid ?? null;
+		let cpuPercent: number | null = null;
+		let memoryUsageMb: number | null = null;
+		if (running && pid && pid > 0) {
+			const fromMetrics = this.#getProcessMetrics?.(pid) ?? null;
+			if (fromMetrics) {
+				cpuPercent = fromMetrics.cpuPercent;
+				memoryUsageMb = fromMetrics.memoryUsageMb;
+			} else if (process.platform !== "win32") {
+				try {
+					const { stdout } = await execFileAsync("ps", ["-o", "%cpu=,rss=", "-p", String(pid)], {
+						timeout: 3_000,
+						maxBuffer: 16_384,
+						windowsHide: true,
+					});
+					const parts = stdout.trim().split(/\s+/);
+					const cpu = Number.parseFloat(parts[0] ?? "");
+					const rssKb = Number.parseFloat(parts[1] ?? "");
+					if (Number.isFinite(cpu)) cpuPercent = Math.round(cpu * 10) / 10;
+					if (Number.isFinite(rssKb)) memoryUsageMb = Math.round((rssKb / 1024) * 10) / 10;
+				} catch {
+					// Best-effort process telemetry.
+				}
+			}
+		}
+		const startedAt = cached?.sidecar.startedAt ?? null;
+		const uptimeSec = running && startedAt ? Math.max(0, Math.floor((now - startedAt) / 1000)) : null;
+		return {
+			botId,
+			state: running ? "running" : "stopped",
+			profile: bot.computerEnabled ? "desktop" : "headless",
+			image: "local-sidecar",
+			cpuPercent,
+			memoryUsageMb,
+			memoryLimitMb: null,
+			memoryPercent: null,
+			pids: running ? (pid ? 1 : 0) : 0,
+			uptimeSec,
+			collectedAt: now,
+		};
+	}
+
+	getComputer(botId: string): BotComputer {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		const running = this.#running.has(botId);
+		const computer = this.#store.getComputer(botId, this.#botWorkDir(bot));
+		return {
+			...computer,
+			state: running || bot.status === "ready" ? "running" : "stopped",
+			workDir: this.#botWorkDir(bot),
+		};
 	}
 
 	updateBot(botId: string, patch: UpdateBotInput): BotProfile {
@@ -901,17 +1372,79 @@ export class LocalBotRuntime {
 		if (!previous) throw new Error("Bot not found.");
 		const updated = this.#store.updateBot(botId, patch);
 		if (!updated) throw new Error("Bot not found.");
-		const affectsRuntime =
-			updated.model !== previous.model ||
+		const hardAffectsRuntime =
+			updated.name !== previous.name ||
+			updated.role !== previous.role ||
 			updated.instructions !== previous.instructions ||
 			updated.approvalMode !== previous.approvalMode ||
-			updated.workDir !== previous.workDir ||
+			updated.workDir !== previous.workDir;
+		const modelChanged = updated.model !== previous.model;
+		const overlayChanged =
 			updated.actMode !== previous.actMode ||
 			updated.computerEnabled !== previous.computerEnabled ||
 			updated.computerTakeover !== previous.computerTakeover ||
-			updated.crossInstance !== previous.crossInstance ||
-			updated.approvalTimeoutSec !== previous.approvalTimeoutSec;
-		if (affectsRuntime) {
+			updated.crossInstance !== previous.crossInstance;
+
+		let needsRecycle = hardAffectsRuntime;
+		const cached = this.#sidecars.get(botId);
+		if (!needsRecycle && (modelChanged || overlayChanged)) {
+			if (cached && !cached.disposed && cached.sidecar.status === "ready" && !this.#running.has(botId)) {
+				const client = cached.sidecar.rpcClient;
+				if (client) {
+					if (overlayChanged) {
+						void fs
+							.writeFile(cached.overlayPath, buildBotConfigOverlayYaml(updated), "utf8")
+							.catch(() => undefined);
+						if (updated.actMode !== previous.actMode) {
+							client.fire({
+								type: "set_setting",
+								path: "act.enabled",
+								value: updated.actMode ?? "auto",
+								scope: "runtime",
+							});
+						}
+						if (updated.computerEnabled !== previous.computerEnabled) {
+							client.fire({
+								type: "set_setting",
+								path: "computer.enabled",
+								value: Boolean(updated.computerEnabled),
+								scope: "runtime",
+							});
+						}
+						if (updated.computerTakeover !== previous.computerTakeover) {
+							client.fire({
+								type: "set_setting",
+								path: "computer.takeover",
+								value: updated.computerTakeover ?? "fallback",
+								scope: "runtime",
+							});
+						}
+						if (updated.crossInstance !== previous.crossInstance) {
+							client.fire({
+								type: "set_setting",
+								path: "task.crossInstance",
+								value: Boolean(updated.crossInstance),
+								scope: "runtime",
+							});
+						}
+					}
+					if (modelChanged) {
+						const parsed = parseQualifiedModel(updated.model);
+						if (parsed) {
+							client.fire({ type: "set_model", provider: parsed.provider, modelId: parsed.modelId });
+						} else {
+							needsRecycle = true;
+						}
+					}
+				} else {
+					needsRecycle = true;
+				}
+			} else if (cached) {
+				needsRecycle = true;
+			}
+		}
+
+		if (needsRecycle) {
 			if (this.#running.has(botId)) {
 				this.#staleSidecarBots.add(botId);
 			} else {
@@ -935,6 +1468,7 @@ export class LocalBotRuntime {
 			throw new Error("The primary Chief bot cannot be deleted.");
 		}
 		const affectedGroups = this.#store.listGroups().filter(g => g.memberIds.includes(botId));
+		this.#bumpBootGeneration(botId);
 		await this.#cancelDelegationsForBot(botId);
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
@@ -946,6 +1480,7 @@ export class LocalBotRuntime {
 		}
 		this.#recordAudit(botId, "bot.delete", "info", bot.name);
 		this.#store.deleteBot(botId);
+		this.#fileWatcher.sync(this.#store.listFileWatches());
 		this.#emit({ type: "bot.deleted", botId });
 		for (const group of affectedGroups) {
 			const updated = this.#store.getGroup(group.id);
@@ -956,6 +1491,7 @@ export class LocalBotRuntime {
 	async resetSession(botId: string): Promise<void> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
+		this.#bumpBootGeneration(botId);
 		await this.#cancelDelegationsForBot(botId);
 		await this.#cancelActiveRunForBot(botId);
 		this.#cancelQueued(botId);
@@ -963,6 +1499,7 @@ export class LocalBotRuntime {
 		this.#store.clearMessages(botId);
 		this.#store.clearDelegationsForBot(botId);
 		this.#store.clearDmRunsForBot(botId);
+		this.#store.setSetting(`session_file:${botId}:chat`, "");
 		this.#freshSessionBots.add(botId);
 		this.#recordAudit(botId, "bot.reset_session", "info", null);
 		this.#emit({ type: "bot.updated", bot });
@@ -1061,7 +1598,12 @@ export class LocalBotRuntime {
 		return { persisted, images, promptSuffix };
 	}
 
-	async sendMessage(botId: string, content: string, attachments?: BotAttachment[]): Promise<BotRun> {
+	async sendMessage(
+		botId: string,
+		content: string,
+		attachments?: BotAttachment[],
+		clientMessageId?: string,
+	): Promise<BotRun> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
 		const trimmed = content.trim();
@@ -1078,30 +1620,46 @@ export class LocalBotRuntime {
 			displayContent: trimmed,
 			attachments: staged.persisted,
 			images: staged.images,
+			clientMessageId: clientMessageId ?? null,
 		}).then(({ run }) => run);
 	}
 
 	async runRoutine(routine: BotRoutine, scheduledFor: number | null = null): Promise<BotRun> {
-		return await this.#enqueue(routine.botId, wrapRoutinePrompt(routine), "routine", routine.id, "skip", {
+		const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
+		const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
+		// One-shot routines use "queue" so a brief human chat never permanently drops them (#10).
+		// precheckCommand runs serialized inside #drain after acquiring #running & budget checks (#12).
+		const overlap: "queue" | "skip" = routine.schedule.kind === "once" ? "queue" : "skip";
+		return await this.#enqueue(routine.botId, wrapRoutinePrompt(routine), "routine", routine.id, overlap, {
 			source: "routine",
 			routineName: routine.name,
 			groupId: null,
 			depth: 0,
 			rootKey: randomUUID(),
 			scheduledFor,
+			suppressNoop,
+			modelOverride,
+			precheckCommand: routine.precheckCommand?.trim() || null,
+			routineSnapshot: routine,
 		}).then(({ run }) => run);
 	}
 
 	async runManualRoutine(routineId: string): Promise<BotRun> {
 		const routine = this.#store.getRoutine(routineId);
 		if (!routine) throw new Error("Routine not found.");
-		return await this.#enqueue(routine.botId, wrapRoutinePrompt(routine), "manual", routine.id, "queue", {
+		const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
+		const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
+		const { run } = await this.#enqueue(routine.botId, wrapRoutinePrompt(routine), "manual", routine.id, "queue", {
 			source: "routine",
 			routineName: routine.name,
 			groupId: null,
 			depth: 0,
 			rootKey: randomUUID(),
-		}).then(({ run }) => run);
+			suppressNoop,
+			modelOverride,
+		});
+		this.#recordAudit(routine.botId, "routine.run", "info", routine.name, run.id);
+		return run;
 	}
 
 	createRoutine(input: CreateRoutineInput): BotRoutine {
@@ -1116,7 +1674,21 @@ export class LocalBotRuntime {
 
 	updateRoutine(
 		routineId: string,
-		patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled">>,
+		patch: Partial<
+			Pick<
+				BotRoutine,
+				| "name"
+				| "prompt"
+				| "schedule"
+				| "enabled"
+				| "mode"
+				| "model"
+				| "precheckCommand"
+				| "gateModel"
+				| "suppressNoop"
+				| "misfirePolicy"
+			>
+		>,
 	): BotRoutine {
 		const current = this.#store.getRoutine(routineId);
 		if (!current) throw new Error("Routine not found.");
@@ -1139,9 +1711,20 @@ export class LocalBotRuntime {
 			...(typeof patch.prompt === "string" && patch.prompt.trim() ? { prompt: patch.prompt.trim() } : {}),
 			...(scheduleChanged ? { schedule: nextSchedule } : {}),
 			...(typeof patch.enabled === "boolean" ? { enabled: nextEnabled } : {}),
+			...(patch.mode === "full" || patch.mode === "heartbeat" ? { mode: patch.mode } : {}),
+			...(patch.model !== undefined ? { model: patch.model } : {}),
+			...(patch.precheckCommand !== undefined ? { precheckCommand: patch.precheckCommand } : {}),
+			...(patch.gateModel !== undefined ? { gateModel: patch.gateModel } : {}),
+			...(typeof patch.suppressNoop === "boolean" ? { suppressNoop: patch.suppressNoop } : {}),
+			...(patch.misfirePolicy === "skip" || patch.misfirePolicy === "fire_once"
+				? { misfirePolicy: patch.misfirePolicy }
+				: {}),
 			...(shouldRecomputeNext ? { nextRunAt } : {}),
 		});
 		if (!updated) throw new Error("Routine not found.");
+		if (!current.enabled && updated.enabled) {
+			this.#store.resetRoutineFailures(updated.id);
+		}
 		this.#emit({ type: "routine.updated", routine: updated });
 		this.#recordAudit(updated.botId, "routine.update", "info", updated.name);
 		return updated;
@@ -1169,6 +1752,9 @@ export class LocalBotRuntime {
 			nextRunAt,
 		});
 		if (!updated) throw new Error("Routine not found.");
+		if (updated.enabled) {
+			this.#store.resetRoutineFailures(updated.id);
+		}
 		this.#emit({ type: "routine.updated", routine: updated });
 		this.#recordAudit(updated.botId, updated.enabled ? "routine.resume" : "routine.pause", "info", updated.name);
 		return updated;
@@ -1244,6 +1830,9 @@ export class LocalBotRuntime {
 							enabled: current.enabled ?? existing.enabled,
 							nextRunAt,
 						});
+						if (!existing.enabled && routine?.enabled) {
+							this.#store.resetRoutineFailures(existing.id);
+						}
 						break;
 					}
 					case "pause":
@@ -1253,6 +1842,7 @@ export class LocalBotRuntime {
 						const nextRunAt = nextFireAfter(existing.schedule, now);
 						if (nextRunAt === null) throw new Error("The routine has no future run.");
 						routine = this.#store.updateRoutine(existing.id, { enabled: true, nextRunAt });
+						this.#store.resetRoutineFailures(existing.id);
 						break;
 					}
 					case "delete":
@@ -1382,10 +1972,6 @@ export class LocalBotRuntime {
 		} else {
 			this.#cancelledRuns.add(runId);
 		}
-		if (run.groupId && !this.#delegationByWorkerRunId.has(runId)) {
-			this.#cancelGroupTurns(run.groupId);
-			this.#cancelQueuedForGroup(run.groupId, runId);
-		}
 		const active = this.#active.get(run.botId);
 		if (active?.runId === runId) active.abort();
 		this.#markWorkerDelegationCancelled(runId);
@@ -1402,7 +1988,7 @@ export class LocalBotRuntime {
 		return this.#settleApproval(id, approved, undefined, choice);
 	}
 
-	takeover(botId: string): BotComputer {
+	takeover(botId: string, options?: { preserveActiveRun?: boolean }): BotComputer {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
 		const computer: BotComputer = {
@@ -1412,7 +1998,22 @@ export class LocalBotRuntime {
 			controlState: "human",
 		};
 		this.#store.setComputer(computer);
-		this.#recordAudit(botId, "bot.takeover", "info", null);
+		if (options?.preserveActiveRun !== true) {
+			const activeRunId = this.#active.get(botId)?.runId ?? this.#currentRunIdByBot.get(botId);
+			if (activeRunId) {
+				this.#cancelledRuns.add(activeRunId);
+				this.#active.get(botId)?.abort();
+				this.#markWorkerDelegationCancelled(activeRunId);
+				void this.#cancelChildDelegations(activeRunId);
+				const cancelled = this.#store.updateRun(activeRunId, { state: "cancelled", endedAt: Date.now() });
+				if (cancelled) {
+					this.#denyPendingApprovals(cancelled.id);
+					this.#emit({ type: "run.updated", run: cancelled });
+				}
+			}
+			this.#cancelQueued(botId);
+		}
+		this.#recordAudit(botId, "bot.takeover", "info", options?.preserveActiveRun ? "preserveActiveRun" : null);
 		this.#emit({ type: "computer.updated", computer });
 		return computer;
 	}
@@ -1436,19 +2037,26 @@ export class LocalBotRuntime {
 	async listFiles(botId: string, relPath = ""): Promise<BotFileEntry[]> {
 		const root = this.#botWorkDirById(botId);
 		mkdirSync(root, { recursive: true });
-		const target = resolveConfinedPath(root, relPath);
+		const realRoot = await fs.realpath(root);
+		const target = await resolveConfinedRealPath(root, relPath, "read");
 		const entries = await fs.readdir(target, { withFileTypes: true });
 		const items: BotFileEntry[] = [];
 		for (const entry of entries) {
 			if (entry.name === ".git" || entry.name === "node_modules") continue;
 			const full = path.join(target, entry.name);
+			if (entry.isSymbolicLink()) {
+				const resolvedLink = await fs.realpath(full).catch(() => null);
+				if (!resolvedLink || (resolvedLink !== realRoot && !resolvedLink.startsWith(`${realRoot}${path.sep}`))) {
+					continue;
+				}
+			}
 			const stat = await fs.stat(full).catch(() => null);
 			if (!stat) continue;
 			items.push({
 				name: entry.name,
-				path: path.relative(root, full).split(path.sep).join("/"),
-				kind: entry.isDirectory() ? "dir" : "file",
-				size: entry.isDirectory() ? 0 : stat.size,
+				path: path.relative(realRoot, full).split(path.sep).join("/"),
+				kind: stat.isDirectory() ? "dir" : "file",
+				size: stat.isDirectory() ? 0 : stat.size,
 				updatedAt: stat.mtimeMs,
 			});
 		}
@@ -1460,7 +2068,7 @@ export class LocalBotRuntime {
 
 	async readFile(botId: string, relPath: string): Promise<string> {
 		const root = this.#botWorkDirById(botId);
-		const target = resolveConfinedPath(root, relPath);
+		const target = await resolveConfinedRealPath(root, relPath, "read");
 		const stat = await fs.stat(target);
 		if (stat.size > MAX_FILE_BYTES) throw new Error("File is too large to read.");
 		this.#recordAudit(botId, "file.read", "info", relPath);
@@ -1469,7 +2077,7 @@ export class LocalBotRuntime {
 
 	async readFileBytes(botId: string, relPath: string): Promise<Uint8Array> {
 		const root = this.#botWorkDirById(botId);
-		const target = resolveConfinedPath(root, relPath);
+		const target = await resolveConfinedRealPath(root, relPath, "read");
 		const stat = await fs.stat(target);
 		if (stat.size > MAX_FILE_BYTES) throw new Error("File is too large to read.");
 		this.#recordAudit(botId, "file.read", "info", relPath);
@@ -1479,7 +2087,8 @@ export class LocalBotRuntime {
 
 	async writeFile(botId: string, relPath: string, content: string | Uint8Array | ArrayBuffer): Promise<void> {
 		const root = this.#botWorkDirById(botId);
-		const target = resolveConfinedPath(root, relPath);
+		mkdirSync(root, { recursive: true });
+		const target = await resolveConfinedRealPath(root, relPath, "write");
 		let data: Buffer;
 		if (typeof content === "string") {
 			data = Buffer.from(content, "utf8");
@@ -1508,6 +2117,7 @@ export class LocalBotRuntime {
 				cwd: root,
 				timeout: 30_000,
 				maxBuffer: 1024 * 1024,
+				windowsHide: true,
 			});
 			return { stdout, stderr, exitCode: 0 };
 		} catch (error) {
@@ -1536,19 +2146,36 @@ export class LocalBotRuntime {
 	deleteGroup(groupId: string): void {
 		this.#cancelGroupTurns(groupId);
 		this.#cancelQueuedForGroup(groupId);
+		const cancelledRunIds = new Set<string>();
 		for (const active of [...this.#active.values()]) {
 			if (active.groupId === groupId) {
+				cancelledRunIds.add(active.runId);
 				this.#cancelledRuns.add(active.runId);
 				active.abort();
 				this.#denyPendingApprovals(active.runId);
 				void this.#cancelChildDelegations(active.runId);
 			}
 		}
+		// Also cancel runs in retry-sleep or boot phase that are tracked in #currentRunIdByBot (#9).
+		for (const runId of [...this.#currentRunIdByBot.values()]) {
+			if (cancelledRunIds.has(runId)) continue;
+			const stored = this.#store.getRun(runId);
+			if (stored?.groupId === groupId) {
+				this.#cancelledRuns.add(runId);
+				this.#denyPendingApprovals(runId);
+				void this.#cancelChildDelegations(runId);
+			}
+		}
 		this.#store.deleteGroup(groupId);
 		this.#emit({ type: "group.deleted", groupId });
 	}
 
-	async sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage> {
+	async sendGroupMessage(
+		groupId: string,
+		content: string,
+		attachments?: BotAttachment[],
+		clientMessageId?: string,
+	): Promise<BotGroupMessage> {
 		const group = this.#store.getGroup(groupId);
 		if (!group) throw new Error("Group not found.");
 		const allBots = this.#store.listBots();
@@ -1584,6 +2211,7 @@ export class LocalBotRuntime {
 			"invite",
 			null,
 			staged.persisted,
+			{ clientMessageId: clientMessageId ?? null },
 		);
 		this.#emit({ type: "group.message.created", message: userMessage });
 
@@ -1629,7 +2257,7 @@ export class LocalBotRuntime {
 		groupTurns.add(turnId);
 		void (async () => {
 			try {
-				for (const target of targets) {
+				await runWithConcurrency(targets, MAX_PARALLEL_GROUP_BOTS, async target => {
 					if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
 					try {
 						const { run, promise } = await this.#enqueue(target.id, buildPrompt(), "message", null, "queue", {
@@ -1674,7 +2302,7 @@ export class LocalBotRuntime {
 						);
 						this.#emit({ type: "group.message.created", message: sysMsg });
 					}
-				}
+				});
 			} finally {
 				this.#cancelledGroupTurns.delete(turnId);
 				const activeSet = this.#activeGroupTurnsByGroup.get(groupId);
@@ -1698,13 +2326,35 @@ export class LocalBotRuntime {
 		return this.#botWorkDir(bot);
 	}
 
+	#bumpBootGeneration(botId: string): number {
+		const next = (this.#bootGenerations.get(botId) ?? 0) + 1;
+		this.#bootGenerations.set(botId, next);
+		return next;
+	}
+
 	#disposeBotSidecars(botId: string): void {
+		this.#bumpBootGeneration(botId);
 		this.#staleSidecarBots.delete(botId);
 		for (const [key, cached] of this.#sidecars) {
-			if (!key.startsWith(`${botId}:`)) continue;
+			if (cached.botId !== botId && !key.startsWith(`${botId}:`)) continue;
 			cached.disposed = true;
 			cached.sidecar.dispose();
 			this.#sidecars.delete(key);
+		}
+	}
+
+	#evictLruSidecars(excludeBotId?: string): void {
+		if (this.#sidecars.size <= this.#maxCachedSidecars) return;
+		const idleCandidates = [...this.#sidecars.entries()]
+			.filter(
+				([key, entry]) => entry.botId !== excludeBotId && !this.#running.has(entry.botId) && key === entry.botId,
+			)
+			.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+		while (this.#sidecars.size > this.#maxCachedSidecars && idleCandidates.length > 0) {
+			const victim = idleCandidates.shift()!;
+			victim[1].disposed = true;
+			victim[1].sidecar.dispose();
+			this.#sidecars.delete(victim[0]);
 		}
 	}
 
@@ -1726,6 +2376,11 @@ export class LocalBotRuntime {
 			displayContent?: string;
 			attachments?: BotAttachment[];
 			images?: ImageContent[];
+			suppressNoop?: boolean;
+			modelOverride?: string | null;
+			precheckCommand?: string | null;
+			routineSnapshot?: BotRoutine | null;
+			clientMessageId?: string | null;
 		},
 	): Promise<{ run: BotRun; promise: Promise<string> }> {
 		const bot = this.#store.getBot(botId);
@@ -1742,11 +2397,12 @@ export class LocalBotRuntime {
 			if (skipped) this.#emit({ type: "run.updated", run: skipped });
 			return { run: skipped ?? run, promise: Promise.resolve("") };
 		}
-		if (!meta.groupId && meta.source !== "handoff") {
+		if (!meta.groupId && meta.source !== "handoff" && !meta.suppressNoop) {
 			const message = this.#store.addMessage(botId, "user", meta.displayContent ?? prompt, run.id, {
 				source: meta.source,
 				routineName: meta.routineName,
 				attachments: meta.attachments,
+				clientMessageId: meta.clientMessageId ?? null,
 			});
 			this.#emit({ type: "message.created", message });
 		}
@@ -1760,6 +2416,7 @@ export class LocalBotRuntime {
 			depth: meta.depth,
 			rootKey: meta.rootKey,
 			scheduledFor: meta.scheduledFor ?? null,
+			attachments: meta.attachments,
 			createdAt: run.createdAt,
 		});
 		this.#emit({ type: "run.updated", run });
@@ -1771,10 +2428,15 @@ export class LocalBotRuntime {
 			run,
 			prompt,
 			...(meta.images && meta.images.length > 0 ? { images: meta.images } : {}),
+			...(meta.attachments && meta.attachments.length > 0 ? { attachments: meta.attachments } : {}),
 			source: meta.source,
 			routineName: meta.routineName,
 			groupId: meta.groupId,
 			workRef: meta.workRef ?? null,
+			suppressNoop: meta.suppressNoop,
+			modelOverride: meta.modelOverride ?? null,
+			precheckCommand: meta.precheckCommand ?? null,
+			routineSnapshot: meta.routineSnapshot ?? null,
 			depth: meta.depth,
 			rootKey: meta.rootKey,
 			ancestors: meta.ancestors ?? [botId],
@@ -1823,12 +2485,72 @@ export class LocalBotRuntime {
 			if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
 			return;
 		}
+		if (bot.dailyBudgetUsd != null && bot.dailyBudgetUsd > 0) {
+			const spent = this.#store.getBotDailyCostUsd(botId, startOfTodayMs());
+			if (spent >= bot.dailyBudgetUsd) {
+				const errMsg = `Daily budget limit ($${bot.dailyBudgetUsd.toFixed(2)}) reached (spent $${spent.toFixed(4)} today).`;
+				this.#recordAudit(botId, "budget.daily_exceeded", "deny", errMsg, next.run.id);
+				const failed = this.#store.updateRun(next.run.id, {
+					state: "failed",
+					endedAt: Date.now(),
+					error: errMsg,
+				});
+				if (failed) this.#emit({ type: "run.updated", run: failed });
+				this.#decrementRootRuns(next.rootKey);
+				next.reject?.(new Error(errMsg));
+				if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
+				return;
+			}
+		}
 		this.#running.add(botId);
 		this.#currentRunIdByBot.set(botId, next.run.id);
+		const runUsage = new BotRunUsageAccumulator();
+		this.#runUsage.set(next.run.id, runUsage);
 		let current = this.#store.updateRun(next.run.id, { state: "running", startedAt: Date.now() });
 		if (current) this.#emit({ type: "run.updated", run: current });
 		let replyText = "";
 		try {
+			// Run precheckCommand serialized inside #drain after acquiring #running & budget checks (#12).
+			if (next.precheckCommand?.trim()) {
+				const precheck = await runShellPrecheck(next.precheckCommand.trim(), this.#botWorkDir(bot), 15_000);
+				if (this.#disposed || this.#cancelledRuns.has(next.run.id)) {
+					throw new Error("Run cancelled.");
+				}
+				if (!precheck.ok) {
+					current = this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now() });
+					if (next.run.routineId && next.scheduledFor != null) {
+						this.#store.recordRoutineOutcome(
+							next.run.routineId,
+							botId,
+							next.scheduledFor,
+							"succeeded",
+							next.run.id,
+						);
+					}
+					next.resolve?.("");
+					return;
+				}
+				if (precheck.stdout.trim() && next.routineSnapshot) {
+					next.prompt = wrapRoutinePrompt(next.routineSnapshot, precheck.stdout);
+				}
+			}
+			// Reload staged image attachments from disk when recovering a persisted queued run across restarts.
+			if ((!next.images || next.images.length === 0) && next.attachments && next.attachments.length > 0) {
+				const reloaded: ImageContent[] = [];
+				for (const att of next.attachments) {
+					if (att.kind === "image" && att.path) {
+						const buf = await fs.readFile(att.path).catch(() => null);
+						if (buf && buf.byteLength > 0 && buf.byteLength <= MAX_INLINE_IMAGE_BYTES) {
+							reloaded.push({
+								type: "image",
+								data: buf.toString("base64"),
+								mimeType: att.mimeType || "image/png",
+							});
+						}
+					}
+				}
+				if (reloaded.length > 0) next.images = reloaded;
+			}
 			for (let attempt = 0; ; attempt += 1) {
 				try {
 					replyText = await this.#execute(bot, next);
@@ -1837,9 +2559,7 @@ export class LocalBotRuntime {
 					const err = error instanceof Error ? error : new Error(String(error));
 					const hadApproval = this.#store.listApprovals(botId).some(approval => approval.runId === next.run.id);
 					const hadToolSteps = this.#store.listToolStepsForRun(next.run.id).length > 0;
-					const hadAssistantMessage =
-						!next.groupId &&
-						this.#store.listMessages(botId, 20).some(m => m.runId === next.run.id && m.role === "assistant");
+					const hadAssistantMessage = !next.groupId && this.#store.hasAssistantMessageForRun(next.run.id);
 					const hadDelegation = this.#delegatedRuns.has(next.run.id);
 					this.#failRunningToolSteps(next.run.id);
 					this.#disposeBotSidecars(botId);
@@ -1908,15 +2628,51 @@ export class LocalBotRuntime {
 				next.resolve?.(replyText);
 				return;
 			}
+			const usageSnap = runUsage.snapshot();
 			current = this.#cancelledRuns.has(next.run.id)
-				? this.#store.getRun(next.run.id)
-				: this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now() });
-			if (next.run.routineId && next.scheduledFor != null && current?.state === "succeeded") {
+				? this.#store.updateRun(next.run.id, usageSnap)
+				: this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now(), ...usageSnap });
+			if (next.run.routineId && current?.state === "succeeded") {
 				const prevFailures = this.#store.getRoutineConsecutiveFailures(next.run.routineId);
-				this.#store.recordRoutineOutcome(next.run.routineId, botId, next.scheduledFor, "succeeded", next.run.id);
+				if (next.scheduledFor != null) {
+					this.#store.recordRoutineOutcome(next.run.routineId, botId, next.scheduledFor, "succeeded", next.run.id);
+				} else if (prevFailures > 0) {
+					// Manual routine success also resets circuit-breaker failure count (#14).
+					this.#store.resetRoutineFailures(next.run.routineId);
+				}
 				if (prevFailures > 0) {
 					const updatedRoutine = this.#store.getRoutine(next.run.routineId);
 					if (updatedRoutine) this.#emit({ type: "routine.updated", routine: updatedRoutine });
+				}
+			}
+			// MEM-4: Lightweight post-run takeaway extraction for complex multi-step runs (>=3 tools).
+			if (current?.state === "succeeded" && replyText) {
+				const steps = this.#store.listToolStepsForRun(next.run.id);
+				if (steps.length >= 3 && !steps.some(s => s.toolName === "bot_remember")) {
+					const takeaway = extractComplexRunTakeaway(
+						next.prompt,
+						replyText,
+						steps.map(s => s.toolName),
+					);
+					if (takeaway) {
+						const saved = this.#store.addMemoryItem({
+							scope: "bot",
+							scopeId: botId,
+							content: takeaway,
+							kind: "procedure",
+							pinned: false,
+							author: "auto-extract",
+							sourceRunId: next.run.id,
+						});
+						this.#emit({
+							type: "memory.updated",
+							botId,
+							count: saved.count,
+							scope: "bot",
+							scopeId: botId,
+							revision: saved.revision,
+						});
+					}
 				}
 			}
 			next.resolve?.(replyText);
@@ -1927,9 +2683,15 @@ export class LocalBotRuntime {
 				next.reject?.(err);
 				return;
 			}
+			const usageSnap = runUsage.snapshot();
 			current = this.#cancelledRuns.has(next.run.id)
-				? this.#store.getRun(next.run.id)
-				: this.#store.updateRun(next.run.id, { state: "failed", endedAt: Date.now(), error: err.message });
+				? this.#store.updateRun(next.run.id, usageSnap)
+				: this.#store.updateRun(next.run.id, {
+						state: "failed",
+						endedAt: Date.now(),
+						error: err.message,
+						...usageSnap,
+					});
 			if (next.run.routineId && next.scheduledFor != null && current?.state === "failed") {
 				const failures = this.#store.recordRoutineOutcome(
 					next.run.routineId,
@@ -1940,17 +2702,52 @@ export class LocalBotRuntime {
 				);
 				const routine = this.#store.getRoutine(next.run.routineId);
 				if (routine?.enabled && routine.schedule.kind !== "once") {
-					const backoffMs = Math.min(
-						ROUTINE_BACKOFF_MAX_MS,
-						ROUTINE_BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1),
-					);
-					const backedOffAt = Math.max(routine.nextRunAt ?? 0, Date.now() + backoffMs);
-					const updated = this.#store.updateRoutine(routine.id, { nextRunAt: backedOffAt });
-					if (updated) this.#emit({ type: "routine.updated", routine: updated });
+					if (failures >= ROUTINE_CIRCUIT_BREAKER_THRESHOLD) {
+						const paused = this.#store.updateRoutine(routine.id, { enabled: false, nextRunAt: null });
+						if (paused) this.#emit({ type: "routine.updated", routine: paused });
+						this.#recordAudit(
+							botId,
+							"routine.circuit_breaker",
+							"deny",
+							`Auto-paused "${routine.name}" after ${failures} consecutive failures`,
+							next.run.id,
+						);
+					} else {
+						const backoffMs = Math.min(
+							ROUTINE_BACKOFF_MAX_MS,
+							ROUTINE_BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1),
+						);
+						const backedOffAt = Math.max(routine.nextRunAt ?? 0, Date.now() + backoffMs);
+						const updated = this.#store.updateRoutine(routine.id, { nextRunAt: backedOffAt });
+						if (updated) this.#emit({ type: "routine.updated", routine: updated });
+					}
 				}
 			}
 			next.reject?.(err);
 		} finally {
+			// On failure/cancellation, abort pending ask_back waiters and cancel non-user children.
+			// When the parent turn succeeded cleanly, release only the parent wait edge so a human
+			// can still reply directly in chat via answerDelegation (bounded by the 10m timeout).
+			for (const child of [...this.#activeDelegations.values()]) {
+				if (child.fromRunId !== next.run.id) continue;
+				if (child.askBackWaiter) {
+					if (current?.state === "succeeded") {
+						child.askBackWaiter.releaseEdge();
+					} else {
+						const w = child.askBackWaiter;
+						child.askBackWaiter = undefined;
+						clearTimeout(w.timer);
+						w.releaseEdge();
+						w.reject(new Error("Caller turn ended without answering ask_back."));
+					}
+				}
+				if (current?.state !== "succeeded" && child.deliverTo !== "user") {
+					this.#markWorkerDelegationCancelled(child.runId);
+					void this.cancelRun(child.runId);
+				}
+			}
+			this.#signalRunExit(next.run.id);
+			this.#runUsage.delete(next.run.id);
 			this.#running.delete(botId);
 			this.#currentRunIdByBot.delete(botId);
 			this.#active.delete(botId);
@@ -1971,66 +2768,188 @@ export class LocalBotRuntime {
 		}
 	}
 
-	#acquireBootSlot(): Promise<void> | null {
+	#acquireBootSlot(isCancelled?: () => boolean): { promise: Promise<void> | null; cancel: () => void } {
+		if (isCancelled?.()) {
+			return { promise: Promise.reject(new Error("Run cancelled.")), cancel: () => {} };
+		}
 		if (this.#activeBoots < this.#maxConcurrentBoots) {
 			this.#activeBoots += 1;
-			return null;
+			return { promise: null, cancel: () => {} };
 		}
-		const waiter = Promise.withResolvers<void>();
-		this.#bootWaiters.push(waiter.resolve);
-		return waiter.promise;
+		const deferred = Promise.withResolvers<void>();
+		const entry = { resolve: deferred.resolve, reject: deferred.reject };
+		this.#bootWaiters.push(entry);
+		const cancel = () => {
+			const idx = this.#bootWaiters.indexOf(entry);
+			if (idx >= 0) {
+				this.#bootWaiters.splice(idx, 1);
+				deferred.reject(new Error("Run cancelled."));
+			}
+		};
+		return { promise: deferred.promise, cancel };
 	}
 
 	#releaseBootSlot(): void {
 		const next = this.#bootWaiters.shift();
 		if (next) {
-			next();
+			next.resolve();
 			return;
 		}
 		this.#activeBoots = Math.max(0, this.#activeBoots - 1);
 	}
 
-	async #getSidecar(bot: BotProfile, group: BotGroup | null, isRoutine: boolean): Promise<CachedSidecar> {
-		if (this.#disposed) throw new Error("Runtime disposed.");
-		const scope = isRoutine ? `routine` : group ? `group:${group.id}` : "chat";
-		const key = `${bot.id}:${scope}`;
+	#scopeSessionDir(botId: string, scope: string): string {
+		const base = path.join(this.#sessionRoot, botId, "sessions");
+		if (scope === "chat") {
+			const chatDir = path.join(base, "chat");
+			// One-time migration of legacy flat `.jsonl` DM sessions into `sessions/chat/` (#5).
+			if (!existsSync(chatDir) && existsSync(base)) {
+				mkdirSync(chatDir, { recursive: true });
+				try {
+					for (const name of readdirSync(base)) {
+						if (!name.endsWith(".jsonl")) continue;
+						try {
+							renameSync(path.join(base, name), path.join(chatDir, name));
+						} catch {
+							// ignore individual file move errors
+						}
+					}
+				} catch {
+					// ignore
+				}
+			}
+			mkdirSync(chatDir, { recursive: true });
+			return chatDir;
+		}
+		if (scope.startsWith("group:")) {
+			const safeGroupId = scope.slice("group:".length).replace(/[^a-zA-Z0-9._-]/g, "_");
+			const groupDir = path.join(base, "groups", safeGroupId);
+			mkdirSync(groupDir, { recursive: true });
+			return groupDir;
+		}
+		const ephemeralDir = path.join(base, "ephemeral");
+		mkdirSync(ephemeralDir, { recursive: true });
+		return ephemeralDir;
+	}
+
+	async #switchSidecarScope(cached: CachedSidecar, bot: BotProfile, scope: string): Promise<boolean> {
+		const client = cached.sidecar.rpcClient;
+		if (!client) return false;
+		const isEphemeral = scope === "routine" || scope === "handoff";
+		const wantsFresh = isEphemeral || (scope === "chat" && this.#freshSessionBots.has(bot.id));
+		if (cached.currentScope === scope && !wantsFresh) return true;
+		try {
+			if (cached.currentScope !== "routine" && cached.currentScope !== "handoff") {
+				const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+				const data =
+					stateRes && stateRes.success !== false && stateRes.data && typeof stateRes.data === "object"
+						? (stateRes.data as Record<string, unknown>)
+						: null;
+				if (typeof data?.sessionFile === "string" && data.sessionFile) {
+					cached.scopeSessions.set(cached.currentScope, data.sessionFile);
+					this.#store.setSetting(`session_file:${bot.id}:${cached.currentScope}`, data.sessionFile);
+				}
+			}
+			const persistedPath = !wantsFresh
+				? cached.scopeSessions.get(scope) || this.#store.getSetting(`session_file:${bot.id}:${scope}`) || undefined
+				: undefined;
+			const validPersisted = persistedPath && existsSync(persistedPath) ? persistedPath : undefined;
+			if (!wantsFresh && !validPersisted) {
+				// No known session file for this scope yet: recycle into this scope's isolated session dir so --continue only reads this scope (#5).
+				return false;
+			}
+			const switchRes = validPersisted
+				? await client.command({ type: "switch_session", sessionPath: validPersisted }, 10_000)
+				: await client.command({ type: "new_session" }, 10_000);
+			if (switchRes && switchRes.success === false) return false;
+			cached.currentScope = scope;
+			if (scope === "chat") this.#freshSessionBots.delete(bot.id);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async #getSidecar(
+		bot: BotProfile,
+		group: BotGroup | null,
+		scope: string,
+		isCancelled?: () => boolean,
+		registerCancel?: (fn: () => void) => void,
+	): Promise<CachedSidecar> {
+		if (this.#disposed || isCancelled?.()) throw new Error("Run cancelled.");
+		const isEphemeral = scope === "routine" || scope === "handoff";
+		const cwd = group?.workDir?.trim() || this.#botWorkDir(bot);
+		const key = bot.id;
 		const existing = this.#sidecars.get(key);
 		if (existing && !existing.disposed && existing.sidecar.status === "ready") {
 			await existing.ready;
-			existing.lastUsedAt = Date.now();
-			return existing;
-		}
-		if (existing) {
+			if (existing.cwd === cwd) {
+				const switched = await this.#switchSidecarScope(existing, bot, scope);
+				if (switched) {
+					existing.lastUsedAt = Date.now();
+					return existing;
+				}
+			}
+			// Different cwd or uninitialized scope: recycle cleanly into the scope's own --session-dir (#5).
+			existing.disposed = true;
+			existing.sidecar.dispose();
+			this.#sidecars.delete(key);
+		} else if (existing) {
 			existing.disposed = true;
 			existing.sidecar.dispose();
 			this.#sidecars.delete(key);
 		}
-		if (!isRoutine) {
-			const inflight = this.#pendingBoots.get(key);
-			if (inflight) {
-				const shared = await inflight;
-				if (!shared.disposed && shared.sidecar.status === "ready") {
+		const inflight = this.#pendingBoots.get(key);
+		if (inflight) {
+			const shared = await inflight.catch(() => null);
+			if (shared && !shared.disposed && shared.sidecar.status === "ready" && shared.cwd === cwd) {
+				const switched = await this.#switchSidecarScope(shared, bot, scope);
+				if (switched) {
 					shared.lastUsedAt = Date.now();
 					return shared;
 				}
 			}
 		}
 
+		const bootGen = this.#bootGenerations.get(bot.id) ?? 0;
+		const assertBootStillValid = () => {
+			if (
+				this.#disposed ||
+				isCancelled?.() ||
+				(this.#bootGenerations.get(bot.id) ?? 0) !== bootGen ||
+				!this.#store.getBot(bot.id)
+			) {
+				throw new Error("Run cancelled.");
+			}
+		};
+
 		let bootPromise: Promise<CachedSidecar> | undefined;
 		bootPromise = (async () => {
-			const bootWait = this.#acquireBootSlot();
-			if (bootWait) await bootWait;
+			const slot = this.#acquireBootSlot(isCancelled);
+			registerCancel?.(slot.cancel);
+			let slotHeld = true;
+			if (slot.promise) {
+				try {
+					await slot.promise;
+				} catch (err) {
+					slotHeld = false;
+					throw err;
+				}
+			}
 			let sidecar: LocalBotSidecar | null = null;
 			try {
-				if (this.#disposed) throw new Error("Runtime disposed.");
-				const cwd = group?.workDir?.trim() || this.#botWorkDir(bot);
+				assertBootStillValid();
 				mkdirSync(cwd, { recursive: true });
-				const sessionDir = path.join(this.#sessionRoot, bot.id, scope.replace(/[^a-zA-Z0-9_-]/g, "_"));
-				mkdirSync(sessionDir, { recursive: true });
-				const overlayPath = path.join(sessionDir, "bot-config.yml");
+				const sessionDir = this.#scopeSessionDir(bot.id, scope);
+				const overlayDir = path.join(this.#sessionRoot, bot.id);
+				mkdirSync(overlayDir, { recursive: true });
+				const overlayPath = path.join(overlayDir, "bot-config.yml");
 				await fs.writeFile(overlayPath, buildBotConfigOverlayYaml(bot), "utf8");
+				assertBootStillValid();
 
-				const memorySummary = await this.#memory.readSummary(group ? "group" : "bot", group ? group.id : bot.id);
+				const bootStartedAt = Date.now();
+				const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, group?.id ?? null), 3_000);
 				const systemPrompt = buildBotIdentityPrompt(bot, memorySummary, group);
 				const effectivePolicy = resolveEffectiveApprovalMode(
 					bot.approvalMode,
@@ -2038,7 +2957,7 @@ export class LocalBotRuntime {
 				);
 				const approvalFlag = sidecarApprovalModeFor(effectivePolicy);
 
-				const fresh = isRoutine || (scope === "chat" && this.#freshSessionBots.has(bot.id));
+				const fresh = isEphemeral || (scope === "chat" && this.#freshSessionBots.has(bot.id));
 
 				const flags: string[] = [
 					"--config",
@@ -2053,9 +2972,16 @@ export class LocalBotRuntime {
 				if (!fresh) flags.push("--continue");
 				if (bot.model.trim()) flags.push("--model", bot.model.trim());
 
-				if (this.#disposed) throw new Error("Runtime disposed.");
+				assertBootStillValid();
 				sidecar = this.#createSidecar({ cwd, fresh, flags });
 				this.#bootingSidecars.add(sidecar);
+				// Capture sidecar stderr diagnostics to persistent bot_logs + live log events (OBS-2).
+				sidecar.on("stderr", (chunk: string) => {
+					for (const line of String(chunk ?? "").split(/\r?\n/)) {
+						if (!line.trim()) continue;
+						this.#recordLog(bot.id, "error", line, this.#currentRunIdByBot.get(bot.id) ?? null);
+					}
+				});
 				// Support OAuth `open_url` requests even when triggered outside an active prompt turn (e.g. inline connector reauth).
 				sidecar.on("extensionUi", (request: ExtensionUIRequest) => {
 					this.#handleOpenUrlUi(request);
@@ -2092,7 +3018,7 @@ export class LocalBotRuntime {
 					sidecar.off("status", onStatus as never);
 					this.#bootingSidecars.delete(sidecar);
 				}
-				if (this.#disposed) throw new Error("Runtime disposed.");
+				assertBootStillValid();
 
 				const client = sidecar.rpcClient;
 				if (!client) throw new Error("Bot RPC client is unavailable.");
@@ -2103,37 +3029,65 @@ export class LocalBotRuntime {
 				if (setToolsRes && setToolsRes.success === false) {
 					throw new Error(setToolsRes.error ?? "Failed to register bot host tools.");
 				}
-				if (this.#disposed) throw new Error("Runtime disposed.");
+				assertBootStillValid();
 				if (scope === "chat") this.#freshSessionBots.delete(bot.id);
+
+				const scopeSessions = new Map<string, string>();
+				if (!isEphemeral) {
+					const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+					const data =
+						stateRes && stateRes.success !== false && stateRes.data && typeof stateRes.data === "object"
+							? (stateRes.data as Record<string, unknown>)
+							: null;
+					if (typeof data?.sessionFile === "string" && data.sessionFile) {
+						scopeSessions.set(scope, data.sessionFile);
+						this.#store.setSetting(`session_file:${bot.id}:${scope}`, data.sessionFile);
+					}
+				}
+				assertBootStillValid();
 
 				const cached: CachedSidecar = {
 					key,
 					botId: bot.id,
+					cwd,
+					overlayPath,
+					currentScope: scope,
+					scopeSessions,
 					sidecar,
 					ready: Promise.resolve(),
 					lastUsedAt: Date.now(),
+					lastInjectedMemoryAt: bootStartedAt,
+					injectedScopes: new Set(group ? ["bot", `group:${group.id}`] : ["bot"]),
 					disposed: false,
 				};
-				if (!isRoutine) {
-					const currentExisting = this.#sidecars.get(key);
-					if (currentExisting && !currentExisting.disposed && currentExisting.sidecar.status === "ready") {
-						cached.disposed = true;
-						sidecar.dispose();
-						return currentExisting;
-					}
-					// Evict cached sidecar on crash/restart so the next run cleanly re-registers host tools.
-					const onLifecycleDrop = (payload: SidecarStatusPayload) => {
-						if (payload.status === "restarting" || payload.status === "error" || payload.status === "exited") {
-							if (this.#sidecars.get(key) === cached) {
-								cached.disposed = true;
-								this.#sidecars.delete(key);
-								queueMicrotask(() => cached.sidecar.dispose());
-							}
-						}
-					};
-					sidecar.on("status", onLifecycleDrop);
-					this.#sidecars.set(key, cached);
+				const currentExisting = this.#sidecars.get(key);
+				if (
+					currentExisting &&
+					!currentExisting.disposed &&
+					currentExisting.sidecar.status === "ready" &&
+					currentExisting.cwd === cwd
+				) {
+					cached.disposed = true;
+					sidecar.dispose();
+					return currentExisting;
 				}
+				if (currentExisting && currentExisting !== cached) {
+					currentExisting.disposed = true;
+					currentExisting.sidecar.dispose();
+				}
+				// Evict cached sidecar on crash/restart so the next run cleanly re-registers host tools.
+				const onLifecycleDrop = (payload: SidecarStatusPayload) => {
+					if (payload.status === "restarting" || payload.status === "error" || payload.status === "exited") {
+						if (this.#sidecars.get(key) === cached) {
+							cached.disposed = true;
+							this.#sidecars.delete(key);
+							queueMicrotask(() => cached.sidecar.dispose());
+						}
+					}
+				};
+				sidecar.on("status", onLifecycleDrop);
+				this.#sidecars.set(key, cached);
+				this.#evictLruSidecars(bot.id);
 				return cached;
 			} catch (error) {
 				if (sidecar) {
@@ -2142,22 +3096,27 @@ export class LocalBotRuntime {
 				}
 				throw error;
 			} finally {
-				this.#releaseBootSlot();
-				if (!isRoutine && this.#pendingBoots.get(key) === bootPromise) {
+				if (slotHeld) this.#releaseBootSlot();
+				if (this.#pendingBoots.get(key) === bootPromise) {
 					this.#pendingBoots.delete(key);
 				}
 			}
 		})();
 
-		if (!isRoutine) {
-			this.#pendingBoots.set(key, bootPromise);
-		}
+		this.#pendingBoots.set(key, bootPromise);
 		return await bootPromise;
 	}
 
 	async #execute(bot: BotProfile, queued: QueuedRun): Promise<string> {
 		const group = queued.groupId ? this.#store.getGroup(queued.groupId) : null;
 		const isRoutine = queued.run.trigger === "routine" || queued.source === "routine";
+		const scope = isRoutine
+			? "routine"
+			: queued.source === "handoff"
+				? "handoff"
+				: group
+					? `group:${group.id}`
+					: "chat";
 		const done = Promise.withResolvers<string>();
 		done.promise.catch(() => {});
 		let aborted = false;
@@ -2165,9 +3124,11 @@ export class LocalBotRuntime {
 		let abortSidecar: (() => void) | null = null;
 		let cleanupListeners: (() => void) | null = null;
 
+		let cancelBootWait: (() => void) | null = null;
 		const cancelActive = () => {
 			if (aborted) return;
 			aborted = true;
+			cancelBootWait?.();
 			abortSidecar?.();
 			if (!settled) {
 				settled = true;
@@ -2184,10 +3145,19 @@ export class LocalBotRuntime {
 			abort: cancelActive,
 		});
 
-		const bootRace = this.#getSidecar(bot, group, isRoutine);
+		const bootRace = this.#getSidecar(
+			bot,
+			group,
+			scope,
+			() => aborted || this.#cancelledRuns.has(queued.run.id),
+			fn => {
+				cancelBootWait = fn;
+			},
+		);
 		void bootRace.then(
 			cachedBoot => {
-				if (aborted && isRoutine) {
+				if (aborted && isRoutine && !this.#running.has(bot.id) && this.#sidecars.get(bot.id) === cachedBoot) {
+					this.#sidecars.delete(bot.id);
 					cachedBoot.disposed = true;
 					cachedBoot.sidecar.dispose();
 				}
@@ -2258,7 +3228,7 @@ export class LocalBotRuntime {
 			sidecar.off("hostToolCall", onHostTool as never);
 			sidecar.off("frame", onFrame as never);
 			sidecar.off("status", onStatus as never);
-			if (isRoutine) {
+			if (this.#sidecars.get(bot.id) !== cached) {
 				cached.disposed = true;
 				sidecar.dispose();
 			}
@@ -2284,6 +3254,7 @@ export class LocalBotRuntime {
 				if (!batchedDelta) return;
 				const delta = batchedDelta;
 				batchedDelta = "";
+				if (queued.suppressNoop) return;
 				if (queued.groupId) {
 					this.#emit({
 						type: "group.delta",
@@ -2330,6 +3301,21 @@ export class LocalBotRuntime {
 					}
 				} else if (event.type === "message_end" && event.message.role === "assistant") {
 					flushDelta();
+					const runUsage = this.#runUsage.get(queued.run.id);
+					runUsage?.recordAssistantMessage(event.message);
+					const liveBot = this.#store.getBot(bot.id) ?? bot;
+					if (
+						runUsage &&
+						liveBot.maxRunCostUsd != null &&
+						liveBot.maxRunCostUsd > 0 &&
+						runUsage.costUsd > liveBot.maxRunCostUsd
+					) {
+						const errMsg = `Run exceeded max cost limit ($${liveBot.maxRunCostUsd.toFixed(2)}, spent $${runUsage.costUsd.toFixed(4)}).`;
+						this.#recordAudit(bot.id, "budget.run_exceeded", "deny", errMsg, queued.run.id);
+						client.fire({ type: "abort" });
+						finish(undefined, new BotRunError(errMsg, { retryable: false, status: "error" }));
+						return;
+					}
 					const stopReason = event.message.stopReason;
 					streamedText = "";
 					if (stopReason === "error" || stopReason === "aborted") {
@@ -2341,7 +3327,8 @@ export class LocalBotRuntime {
 						completedKeys.add(dedupKey);
 						finalAssistantText = text;
 						lastAutoRetryFailure = null;
-						if (!queued.groupId) {
+						const suppressSilent = queued.suppressNoop === true && isHeartbeatNoopReply(text);
+						if (!queued.groupId && !suppressSilent) {
 							const msg = this.#store.addMessage(bot.id, "assistant", text, queued.run.id, {
 								source: queued.source,
 								routineName: queued.routineName,
@@ -2418,7 +3405,8 @@ export class LocalBotRuntime {
 				} else if (event.type === "tool_execution_end") {
 					flushDelta();
 					const stepId = toolIds.get(event.toolCallId) ?? event.toolCallId;
-					const preview = formatToolPreview(event.result);
+					const rawPreview = formatToolPreview(event.result);
+					const preview = rawPreview !== null ? redactBotSecrets(rawPreview) : null;
 					const ok = event.isError !== true;
 					this.#store.finishToolStep(stepId, ok, preview);
 					this.#emit({
@@ -2452,7 +3440,11 @@ export class LocalBotRuntime {
 			let options: string[];
 			if (isSelectApproval) {
 				const parsed = parseApprovalTitle(request.title);
-				if (AUTO_APPROVE_HOST_TOOLS.has(parsed.toolName)) {
+				if (
+					AUTO_APPROVE_HOST_TOOLS.has(parsed.toolName) ||
+					isReadOnlyPluginsApproval(parsed.toolName, parsed.body) ||
+					isReadOnlyMemoryApproval(parsed.toolName, parsed.body)
+				) {
 					sidecar.sendSideChannel({
 						type: "extension_ui_response",
 						id: request.id,
@@ -2510,8 +3502,10 @@ export class LocalBotRuntime {
 				}
 				return;
 			}
-			const timeoutSec = latestBot.approvalTimeoutSec ?? 600;
-			const expiresAt = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : undefined;
+			const rawTimeoutSec = latestBot.approvalTimeoutSec ?? 600;
+			// Always enforce a finite approval timeout (>= 30s) so approvals can never freeze a bot queue permanently (#3).
+			const timeoutSec = rawTimeoutSec > 0 ? Math.max(30, rawTimeoutSec) : 600;
+			const expiresAt = Date.now() + timeoutSec * 1000;
 			const approval = this.#store.createApproval(
 				bot.id,
 				queued.run.id,
@@ -2523,11 +3517,11 @@ export class LocalBotRuntime {
 				risk.reasonCode,
 			);
 			const waiter = Promise.withResolvers<ApprovalResolution>();
-			const approvalTimer =
-				timeoutSec > 0
-					? setTimeout(() => this.#settleApproval(approval.id, false, "timed_out"), timeoutSec * 1000)
-					: null;
-			approvalTimer?.unref();
+			const approvalTimer = setTimeout(
+				() => this.#settleApproval(approval.id, false, "timed_out"),
+				timeoutSec * 1000,
+			);
+			approvalTimer.unref();
 			this.#approvalWaiters.set(approval.id, { resolve: waiter.resolve, timer: approvalTimer });
 			pauseRunTimeout();
 			this.#emit({ type: "approval.requested", approval });
@@ -2590,9 +3584,10 @@ export class LocalBotRuntime {
 			if (frame.type === "prompt_result" && (frame.id === undefined || frame.id === promptId)) {
 				if (frame.status === "completed") {
 					const fallbackText = streamedText.trim();
+					const suppressSilent = queued.suppressNoop === true && isHeartbeatNoopReply(fallbackText);
 					if (!finalAssistantText && fallbackText && !PUNCTUATION_ONLY_RE.test(fallbackText)) {
 						finalAssistantText = fallbackText;
-						if (!queued.groupId) {
+						if (!queued.groupId && !suppressSilent) {
 							const msg = this.#store.addMessage(bot.id, "assistant", finalAssistantText, queued.run.id, {
 								source: queued.source,
 								routineName: queued.routineName,
@@ -2632,19 +3627,90 @@ export class LocalBotRuntime {
 		sidecar.on("hostToolCall", onHostTool);
 		sidecar.on("frame", onFrame);
 		sidecar.on("status", onStatus);
+		const runUsage = this.#runUsage.get(queued.run.id);
+		let beforeStats = null;
+		let appliedModelOverride = false;
+		let previousModel: { provider: string; modelId: string } | null = bot.model
+			? parseQualifiedModel(bot.model)
+			: null;
 		try {
-			promptId = client.fire({
-				type: "prompt",
-				message: queued.prompt,
-				...(queued.images && queued.images.length > 0 ? { images: queued.images } : {}),
-			});
-		} catch (cause) {
-			finish(
-				undefined,
-				new BotRunError(cause instanceof Error ? cause.message : String(cause), { retryable: false }),
-			);
+			if (queued.modelOverride) {
+				const parsedOverride = parseQualifiedModel(queued.modelOverride);
+				if (parsedOverride) {
+					if (!previousModel) {
+						const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+						const data = stateRes && stateRes.success !== false && isRecord(stateRes.data) ? stateRes.data : null;
+						const modelObj = isRecord(data?.model) ? data.model : null;
+						if (
+							typeof modelObj?.provider === "string" &&
+							modelObj.provider &&
+							typeof modelObj?.id === "string" &&
+							modelObj.id
+						) {
+							previousModel = { provider: modelObj.provider, modelId: modelObj.id };
+						}
+					}
+					await client
+						.command(
+							{ type: "set_model", provider: parsedOverride.provider, modelId: parsedOverride.modelId },
+							5_000,
+						)
+						.catch(() => null);
+					appliedModelOverride = true;
+				}
+			}
+			const beforeRes = await client.command({ type: "get_session_stats" }, 3_000).catch(() => null);
+			if (beforeRes && beforeRes.success !== false) {
+				beforeStats = extractSessionStatsSample(beforeRes.data);
+			}
+			const memScopes = this.#memoryScopes(bot.id, queued.groupId);
+			const memQueryAt = Date.now();
+			const recalledMem = this.#store.searchMemories(memScopes, queued.prompt, 8);
+			const recentRaw = this.#store.recentMemoryUpdates(memScopes, Math.max(0, cached.lastInjectedMemoryAt - 1), 10);
+			const extraPinned =
+				queued.groupId && !cached.injectedScopes.has(`group:${queued.groupId}`)
+					? this.#store.listMemories({ scope: "group", scopeId: queued.groupId, limit: 20 }).filter(m => m.pinned)
+					: [];
+			if (queued.groupId) cached.injectedScopes.add(`group:${queued.groupId}`);
+			const recentMem = [...extraPinned, ...recentRaw];
+			const liveMemBlock = formatLiveMemoryContext(recalledMem, recentMem, 2_800);
+			cached.lastInjectedMemoryAt = Math.max(memQueryAt, ...recentRaw.map(m => m.updatedAt));
+			const promptMessage = liveMemBlock ? `${liveMemBlock}${queued.prompt}` : queued.prompt;
+			try {
+				promptId = client.fire({
+					type: "prompt",
+					message: promptMessage,
+					...(queued.images && queued.images.length > 0 ? { images: queued.images } : {}),
+				});
+			} catch (cause) {
+				finish(
+					undefined,
+					new BotRunError(cause instanceof Error ? cause.message : String(cause), { retryable: false }),
+				);
+			}
+			const result = await done.promise;
+			if (runUsage && (runUsage.totalTokens === 0 || runUsage.costUsd === 0)) {
+				const afterRes = await client.command({ type: "get_session_stats" }, 3_000).catch(() => null);
+				if (afterRes && afterRes.success !== false) {
+					runUsage.applySessionStatsDelta(beforeStats, extractSessionStatsSample(afterRes.data));
+				}
+			}
+			return result;
+		} finally {
+			if (appliedModelOverride) {
+				const restored = previousModel ?? (bot.model ? parseQualifiedModel(bot.model) : null);
+				if (restored && !cached.disposed) {
+					const restoreRes = await client
+						.command({ type: "set_model", provider: restored.provider, modelId: restored.modelId }, 5_000)
+						.catch(() => null);
+					if (!restoreRes || restoreRes.success === false) {
+						this.#staleSidecarBots.add(bot.id);
+					}
+				} else {
+					this.#staleSidecarBots.add(bot.id);
+				}
+			}
 		}
-		return await done.promise;
 	}
 
 	async #handleHostTool(
@@ -2657,6 +3723,7 @@ export class LocalBotRuntime {
 		const args = request.arguments ?? {};
 		if (
 			!READONLY_HOST_TOOLS.has(request.toolName) &&
+			!isReadOnlyHostToolCall(request.toolName, args) &&
 			this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover
 		) {
 			throw new Error(
@@ -2735,18 +3802,110 @@ export class LocalBotRuntime {
 			}
 			case "bot_remember": {
 				const text = typeof args.text === "string" ? args.text : "";
-				const scope = queued.groupId ? "group" : "bot";
-				const scopeId = queued.groupId ?? bot.id;
-				const { count } = await this.#memory.remember(scope, scopeId, text, bot.name);
-				this.#emit({ type: "memory.updated", botId: bot.id, count });
-				return "Saved to memory.";
+				const rawScope = typeof args.scope === "string" ? args.scope : "";
+				const scope: BotMemoryScope =
+					rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot"
+						? rawScope
+						: queued.groupId
+							? "group"
+							: "bot";
+				const scopeId =
+					scope === "user" || scope === "team"
+						? "global"
+						: scope === "group"
+							? (queued.groupId ?? bot.id)
+							: bot.id;
+				const rawKind = typeof args.kind === "string" ? args.kind : "";
+				const kind: BotMemoryKind =
+					rawKind === "fact" ||
+					rawKind === "preference" ||
+					rawKind === "procedure" ||
+					rawKind === "decision" ||
+					rawKind === "note"
+						? rawKind
+						: "fact";
+				const pinned = args.pinned === true;
+				const res = this.#store.addMemoryItem({
+					scope,
+					scopeId,
+					content: text,
+					kind,
+					pinned,
+					author: bot.name,
+					sourceRunId: queued.run.id,
+				});
+				this.#emit({
+					type: "memory.updated",
+					botId: bot.id,
+					count: res.count,
+					scope: res.item.scope,
+					scopeId: res.item.scopeId,
+					revision: res.revision,
+				});
+				return res.deduplicated ? `Updated existing ${scope} memory.` : `Saved to ${scope} memory.`;
 			}
 			case "bot_recall": {
-				const query = typeof args.query === "string" ? args.query : undefined;
-				const scope = queued.groupId ? "group" : "bot";
-				const scopeId = queued.groupId ?? bot.id;
-				const matches = await this.#memory.recall(scope, scopeId, query);
-				return matches.length > 0 ? matches.join("\n") : "No matching memory entries.";
+				const query = typeof args.query === "string" ? args.query : "";
+				const rawScope = typeof args.scope === "string" ? args.scope : "";
+				const scopes: BotMemoryScopeRef[] =
+					rawScope === "user" || rawScope === "team"
+						? [{ scope: rawScope, scopeId: "global" }]
+						: rawScope === "group" && queued.groupId
+							? [{ scope: "group", scopeId: queued.groupId }]
+							: rawScope === "bot"
+								? [{ scope: "bot", scopeId: bot.id }]
+								: this.#memoryScopes(bot.id, queued.groupId);
+				const matches = this.#store.searchMemories(scopes, query, 15);
+				return matches.length > 0
+					? matches
+							.map(item => `- [${item.scope}/${item.kind}${item.pinned ? "/pinned" : ""}] ${item.content}`)
+							.join("\n")
+					: "No matching memory entries.";
+			}
+			case "bot_save_skill": {
+				const skill = validateAndFormatBotSkill(args);
+				let savedViaRpc = false;
+				if (this.#ompEcosystem?.runGuiRpc) {
+					const created = await this.#ompEcosystem
+						.runGuiRpc(
+							{
+								type: "manage_skill",
+								action: "create",
+								name: skill.name,
+								description: skill.description,
+								body: skill.markdown,
+							},
+							15_000,
+						)
+						.catch(() => null);
+					if (created?.success) {
+						savedViaRpc = true;
+					} else {
+						const updated = await this.#ompEcosystem
+							.runGuiRpc(
+								{
+									type: "manage_skill",
+									action: "update",
+									name: skill.name,
+									description: skill.description,
+									body: skill.markdown,
+								},
+								15_000,
+							)
+							.catch(() => null);
+						if (updated?.success) savedViaRpc = true;
+					}
+				}
+				if (!savedViaRpc) {
+					const agentRoot = resolveAgentDir();
+					const skillFile = path.join(agentRoot, "managed-skills", skill.name, "SKILL.md");
+					await fs.mkdir(path.dirname(skillFile), { recursive: true, mode: 0o700 });
+					await fs.writeFile(skillFile, skill.markdown, { encoding: "utf8", mode: 0o600 });
+				}
+				// Always reload all bot & GUI sidecars so the newly saved skill is immediately visible (#23).
+				await this.#reloadAllPlugins();
+				this.#recordAudit(bot.id, "skill.save", "info", `${skill.name}: ${skill.description}`, queued.run.id);
+				return `Saved reusable managed skill "${skill.name}".`;
 			}
 			case "show_view": {
 				const kind = typeof args.kind === "string" ? args.kind : "callout";
@@ -2767,11 +3926,26 @@ export class LocalBotRuntime {
 					data: isRecord(args.data) ? args.data : {},
 					state: kind === "options" || kind === "confirm" ? "pending" : undefined,
 				};
-				const message = this.#store.addMessage(bot.id, "assistant", viewCard.title ?? "", queued.run.id, {
-					source: queued.source,
-					viewCard,
-				});
-				this.#emit({ type: "message.created", message });
+				if (queued.groupId && this.#store.getGroup(queued.groupId)) {
+					const groupMessage = this.#store.addGroupMessage(
+						queued.groupId,
+						"bot",
+						bot.id,
+						"",
+						[],
+						"visible",
+						queued.run.id,
+						undefined,
+						{ viewCard },
+					);
+					this.#emit({ type: "group.message.created", message: groupMessage });
+				} else {
+					const message = this.#store.addMessage(bot.id, "assistant", "", queued.run.id, {
+						source: queued.source,
+						viewCard,
+					});
+					this.#emit({ type: "message.created", message });
+				}
 				return "The view card is displayed on screen.";
 			}
 			case "omp_plugins": {
@@ -2779,7 +3953,7 @@ export class LocalBotRuntime {
 				const bridge = this.#createOmpBridge(activeSidecar, bot.id);
 				const shouldRenderCard = args.render_card !== false;
 				const emitConnectorCard = (items: BotConnectorItem[], title?: string, queryStr?: string) => {
-					if (queued.groupId || items.length === 0) return;
+					if (items.length === 0) return;
 					const viewCard: BotViewCard = {
 						id: randomUUID(),
 						title: title || undefined,
@@ -2789,11 +3963,26 @@ export class LocalBotRuntime {
 							items,
 						},
 					};
-					const msg = this.#store.addMessage(bot.id, "assistant", "", queued.run.id, {
-						source: queued.source,
-						viewCard,
-					});
-					this.#emit({ type: "message.created", message: msg });
+					if (queued.groupId && this.#store.getGroup(queued.groupId)) {
+						const groupMsg = this.#store.addGroupMessage(
+							queued.groupId,
+							"bot",
+							bot.id,
+							"",
+							[],
+							"visible",
+							queued.run.id,
+							undefined,
+							{ viewCard },
+						);
+						this.#emit({ type: "group.message.created", message: groupMsg });
+					} else {
+						const msg = this.#store.addMessage(bot.id, "assistant", "", queued.run.id, {
+							source: queued.source,
+							viewCard,
+						});
+						this.#emit({ type: "message.created", message: msg });
+					}
 				};
 
 				if (action === "list" || action === "search") {
@@ -2814,7 +4003,7 @@ export class LocalBotRuntime {
 						connectedCount: snap.connectedCount,
 						installedPluginCount: snap.installedPluginCount,
 						marketplaceCount: snap.marketplaceCount,
-						cardDisplayed: !queued.groupId && shouldRenderCard && snap.items.length > 0,
+						cardDisplayed: shouldRenderCard && snap.items.length > 0,
 						items: snap.items,
 					});
 				}
@@ -2855,51 +4044,16 @@ export class LocalBotRuntime {
 					);
 					return JSON.stringify({
 						ok: true,
-						cardDisplayed: !queued.groupId,
-						message: queued.groupId
-							? `Proposed MCP connector "${name}" (interactive bind cards are only rendered in direct bot chats).`
-							: `Rendered an interactive bind card for MCP connector "${name}" so the user can connect it with one click.`,
+						cardDisplayed: true,
+						message: `Rendered an interactive bind card for MCP connector "${name}" so the user can connect it with one click.`,
 					});
 				}
 
-				const id = typeof args.id === "string" ? args.id.trim() : "";
-				if (!id) throw new Error(`id is required for omp_plugins action="${action}".`);
-				const inferredType: "plugin" | "mcp" =
-					args.item_type === "plugin" || args.item_type === "mcp"
-						? args.item_type
-						: action === "install" || action === "uninstall" || action === "upgrade"
-							? "plugin"
-							: action === "add_mcp" ||
-									action === "remove_mcp" ||
-									action === "connect" ||
-									action === "disconnect" ||
-									action === "reconnect" ||
-									action === "reauth" ||
-									action === "test"
-								? "mcp"
-								: id.includes("@")
-									? "plugin"
-									: "mcp";
-				const result = await bridge.runConnectorAction({
-					itemType: inferredType,
-					action: action as BotConnectorActionInput["action"],
-					id,
-					marketplace: typeof args.marketplace === "string" ? args.marketplace : undefined,
-					mcpConfig:
-						action === "add_mcp"
-							? {
-									type:
-										args.transport === "http" || args.transport === "sse" || args.transport === "stdio"
-											? args.transport
-											: undefined,
-									url: typeof args.url === "string" ? args.url : undefined,
-									command: typeof args.command === "string" ? args.command : undefined,
-									args: Array.isArray(args.args)
-										? args.args.filter((v): v is string => typeof v === "string")
-										: undefined,
-								}
-							: undefined,
-				});
+				const actionInput = normalizePluginToolActionInput(args);
+				if (!actionInput) {
+					throw new Error(`id is required for omp_plugins action="${action}".`);
+				}
+				const result = await bridge.runConnectorAction(actionInput);
 				if (shouldRenderCard && result.item) {
 					emitConnectorCard([result.item]);
 				}
@@ -2958,6 +4112,7 @@ export class LocalBotRuntime {
 					cwd,
 					detached: process.platform !== "win32",
 					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
 				});
 				const processId = `bg-${randomUUID().slice(0, 8)}`;
 				const record: LocalBgProcess = {
@@ -3043,7 +4198,23 @@ export class LocalBotRuntime {
 				const target = this.#resolveBot(typeof args.to === "string" ? args.to : "");
 				const note = typeof args.note === "string" ? args.note.trim() : "";
 				if (!note) throw new Error("Note cannot be empty.");
-				await this.#memory.remember("bot", target.id, `[Note from ${bot.name}] ${note}`, bot.name);
+				const res = this.#store.addMemoryItem({
+					scope: "bot",
+					scopeId: target.id,
+					content: `[Note from ${bot.name}] ${note}`,
+					kind: "note",
+					pinned: false,
+					author: bot.name,
+					sourceRunId: queued.run.id,
+				});
+				this.#emit({
+					type: "memory.updated",
+					botId: target.id,
+					count: res.count,
+					scope: "bot",
+					scopeId: target.id,
+					revision: res.revision,
+				});
 				return `Note saved for ${target.name}.`;
 			}
 			case "delegate_work": {
@@ -3051,9 +4222,14 @@ export class LocalBotRuntime {
 				let entry: ActiveDelegationEntry | undefined;
 				let result: string;
 				try {
+					// #startDelegation synchronously reserves the wait-for edge before any await (#1).
 					entry = await this.#startDelegation(bot, queued, args, "sync");
-					this.#addWaitEdge(bot.id, entry.toBotId);
-					result = await entry.promise;
+					result = await Promise.race([
+						entry.promise,
+						this.#getRunExitPromise(queued.run.id).then(() => {
+							throw new Error("Caller run ended while waiting on delegation.");
+						}),
+					]);
 				} finally {
 					if (entry) this.#removeWaitEdge(bot.id, entry.toBotId);
 					runTimer?.resume();
@@ -3078,6 +4254,7 @@ export class LocalBotRuntime {
 						});
 						this.#emit({ type: "message.created", message: userMsg });
 					}
+					return `Delivered #${entry.workRef} (${entry.toBotName}) directly to the user.`;
 				}
 				return `[#${entry.workRef} from ${entry.toBotName}]: ${result || "(completed with empty response)"}`;
 			}
@@ -3087,14 +4264,20 @@ export class LocalBotRuntime {
 					workRef: entry.workRef,
 					delegationId: entry.id,
 					to: entry.toBotName,
+					deliverTo: entry.deliverTo,
 					status: "running",
 				});
 			}
 			case "wait_work": {
 				const rawRefs = Array.isArray(args.work_refs) ? args.work_refs : [];
-				const refs = rawRefs
-					.filter((item): item is string => typeof item === "string")
-					.map(ref => ref.trim().replace(/^#/, ""));
+				const refs = [
+					...new Set(
+						rawRefs
+							.filter((item): item is string => typeof item === "string")
+							.map(ref => ref.trim().replace(/^#/, ""))
+							.filter(Boolean),
+					),
+				];
 				if (refs.length === 0) throw new Error("work_refs must contain at least one work reference.");
 				type WaitItemResult = {
 					workRef: string;
@@ -3104,12 +4287,14 @@ export class LocalBotRuntime {
 					question?: string;
 				};
 				const resultsByRef = new Map<string, WaitItemResult>();
-				const activeEntries: ActiveDelegationEntry[] = [];
+				const pendingEntries: ActiveDelegationEntry[] = [];
 				let immediateAskBack = false;
 				for (const ref of refs) {
 					const entry = this.#activeDelegations.get(ref);
 					if (!entry) {
-						const stored = this.#store.listDelegations(200).find(d => d.workRef === ref);
+						const stored = this.#store
+							.listDelegations(200)
+							.find(d => d.workRef === ref && d.fromBotId === bot.id);
 						resultsByRef.set(
 							ref,
 							stored
@@ -3117,6 +4302,9 @@ export class LocalBotRuntime {
 								: { workRef: ref, state: "missing", result: "Delegation not found." },
 						);
 						continue;
+					}
+					if (entry.fromBotId !== bot.id) {
+						throw new Error(`Delegation #${ref} belongs to another bot.`);
 					}
 					if (entry.askBackWaiter) {
 						immediateAskBack = true;
@@ -3128,8 +4316,25 @@ export class LocalBotRuntime {
 						});
 						continue;
 					}
+					pendingEntries.push(entry);
+				}
+				if (immediateAskBack) {
+					for (const entry of pendingEntries) {
+						resultsByRef.set(entry.workRef, {
+							workRef: entry.workRef,
+							to: entry.toBotName,
+							state: "running",
+						});
+					}
+					return JSON.stringify({ results: refs.map(ref => resultsByRef.get(ref)!) });
+				}
+				const activeEntries: ActiveDelegationEntry[] = [];
+				for (const entry of pendingEntries) {
 					if (wouldCreateWaitCycle(this.#waitingOnBots, bot.id, entry.toBotId)) {
-						resultsByRef.set(ref, {
+						// Cancel the cyclic queued/running task so it is not left orphaned (#1).
+						this.#markWorkerDelegationCancelled(entry.runId);
+						void this.cancelRun(entry.runId);
+						resultsByRef.set(entry.workRef, {
 							workRef: entry.workRef,
 							to: entry.toBotName,
 							state: "failed",
@@ -3139,41 +4344,46 @@ export class LocalBotRuntime {
 					}
 					activeEntries.push(entry);
 				}
-				if (immediateAskBack) {
-					for (const entry of activeEntries) {
-						resultsByRef.set(entry.workRef, {
-							workRef: entry.workRef,
-							to: entry.toBotName,
-							state: "running",
-						});
-					}
-					return JSON.stringify({ results: refs.map(ref => resultsByRef.get(ref)!) });
-				}
 				if (activeEntries.length > 0) {
 					runTimer?.pause();
 					const waitTargets = new Set<string>();
+					const releaseWaitTarget = (targetBotId: string) => {
+						if (!waitTargets.delete(targetBotId)) return;
+						this.#removeWaitEdge(bot.id, targetBotId);
+					};
+					const releaseAllWaitTargets = () => {
+						for (const targetBotId of [...waitTargets]) releaseWaitTarget(targetBotId);
+					};
 					for (const entry of activeEntries) {
-						this.#addWaitEdge(bot.id, entry.toBotId);
-						waitTargets.add(entry.toBotId);
+						if (!waitTargets.has(entry.toBotId)) {
+							this.#addWaitEdge(bot.id, entry.toBotId);
+							waitTargets.add(entry.toBotId);
+						}
 					}
 					const anyAskBack = Promise.withResolvers<void>();
 					const cleanups: Array<() => void> = [];
 					try {
 						const allDone = Promise.all(
 							activeEntries.map(async entry => {
-								const onAskBack = (question: string) => {
-									if (!resultsByRef.has(entry.workRef)) {
-										resultsByRef.set(entry.workRef, {
-											workRef: entry.workRef,
-											to: entry.toBotName,
-											state: "waiting",
-											question,
-										});
-									}
-									anyAskBack.resolve();
+								const listener = {
+									onAskBack: (question: string) => {
+										// Waking wait_work releases ALL wait edges held by this call synchronously.
+										releaseAllWaitTargets();
+										if (!resultsByRef.has(entry.workRef)) {
+											resultsByRef.set(entry.workRef, {
+												workRef: entry.workRef,
+												to: entry.toBotName,
+												state: "waiting",
+												question,
+											});
+										}
+										anyAskBack.resolve();
+									},
+									getInterruptibleEdges: () =>
+										[...waitTargets].map(targetBotId => ({ from: bot.id, to: targetBotId })),
 								};
-								entry.askBackListeners.add(onAskBack);
-								cleanups.push(() => entry.askBackListeners.delete(onAskBack));
+								entry.askBackListeners.add(listener);
+								cleanups.push(() => entry.askBackListeners.delete(listener));
 								try {
 									const result = await entry.promise;
 									resultsByRef.set(entry.workRef, {
@@ -3192,7 +4402,7 @@ export class LocalBotRuntime {
 								}
 							}),
 						);
-						await Promise.race([allDone, anyAskBack.promise]);
+						await Promise.race([allDone, anyAskBack.promise, this.#getRunExitPromise(queued.run.id)]);
 						for (const entry of activeEntries) {
 							if (!resultsByRef.has(entry.workRef)) {
 								resultsByRef.set(entry.workRef, {
@@ -3205,7 +4415,7 @@ export class LocalBotRuntime {
 						}
 					} finally {
 						for (const fn of cleanups) fn();
-						for (const targetBotId of waitTargets) this.#removeWaitEdge(bot.id, targetBotId);
+						releaseAllWaitTargets();
 						runTimer?.resume();
 					}
 				}
@@ -3224,38 +4434,67 @@ export class LocalBotRuntime {
 				if (entry.askBackWaiter) {
 					throw new Error("A previous ask_back question is already pending for this task.");
 				}
+				// Reject if caller run failed or was cancelled; allow succeeded caller turns so
+				// the user can still reply directly in chat via answerDelegation.
+				const parentRun = this.#store.getRun(entry.fromRunId);
+				if (!parentRun || parentRun.state === "failed" || parentRun.state === "cancelled") {
+					throw new Error("Caller run has already finished; proceed with best-effort assumptions.");
+				}
+				const parentActive = !isTerminalRunState(parentRun.state);
+				if (parentActive) {
+					const ignoreInterruptibleEdges = [...entry.askBackListeners].flatMap(listener =>
+						listener.getInterruptibleEdges(),
+					);
+					if (wouldCreateWaitCycle(this.#waitingOnBots, bot.id, entry.fromBotId, ignoreInterruptibleEdges)) {
+						throw new Error("Wait cycle detected while calling ask_back; proceed with best-effort assumptions.");
+					}
+				}
 				const waiter = Promise.withResolvers<string>();
+				let edgeReleased = !parentActive;
+				const releaseEdge = () => {
+					if (edgeReleased) return;
+					edgeReleased = true;
+					this.#removeWaitEdge(bot.id, entry.fromBotId);
+				};
 				const timer = setTimeout(() => {
 					if (entry.askBackWaiter?.resolve === waiter.resolve) {
 						entry.askBackWaiter = undefined;
+						releaseEdge();
 						waiter.reject(new Error("Timed out waiting for answer_work."));
 					}
 				}, 10 * 60_000);
 				timer.unref?.();
-				entry.askBackWaiter = { question, resolve: waiter.resolve, reject: waiter.reject, timer };
+				entry.askBackWaiter = { question, resolve: waiter.resolve, reject: waiter.reject, releaseEdge, timer };
 				const waiting = this.#store.updateDelegation(entry.id, { state: "waiting", result: question });
 				if (waiting) this.#emit({ type: "delegation.updated", delegation: waiting });
-				for (const listener of [...entry.askBackListeners]) listener(question);
+				// Fire wait_work listeners first so interruptible A -> * wait edges are released synchronously before B -> A is added.
+				for (const listener of [...entry.askBackListeners]) listener.onAskBack(question);
+				if (parentActive && !edgeReleased) {
+					this.#addWaitEdge(bot.id, entry.fromBotId);
+				}
 				runTimer?.pause();
+				const canResumeDelegation = () =>
+					!entry.cancelled &&
+					!runTimer?.isStale() &&
+					!this.#disposed &&
+					this.#active.get(bot.id)?.runId === queued.run.id &&
+					this.#delegationByWorkerRunId.get(queued.run.id) === entry;
 				let answer: string;
 				try {
 					answer = await waiter.promise;
 				} catch (error) {
-					if (!entry.cancelled && !runTimer?.isStale() && !this.#disposed) {
+					if (canResumeDelegation()) {
 						const resumed = this.#store.updateDelegation(entry.id, { state: "running", result: null });
 						if (resumed) this.#emit({ type: "delegation.updated", delegation: resumed });
 					}
 					throw error;
 				} finally {
 					clearTimeout(timer);
+					releaseEdge();
 					if (entry.askBackWaiter?.resolve === waiter.resolve) {
 						entry.askBackWaiter = undefined;
 					}
 					runTimer?.resume();
-				}
-				if (!entry.cancelled && !runTimer?.isStale() && !this.#disposed) {
-					const resumed = this.#store.updateDelegation(entry.id, { state: "running", result: null });
-					if (resumed) this.#emit({ type: "delegation.updated", delegation: resumed });
 				}
 				return `[Answer for #${entry.workRef}]: ${answer}`;
 			}
@@ -3265,9 +4504,23 @@ export class LocalBotRuntime {
 				if (!ref || !answer) throw new Error("work_ref and answer are required.");
 				const entry = this.#activeDelegations.get(ref);
 				if (!entry?.askBackWaiter) throw new Error(`No waiting ask_back found for #${ref}.`);
+				if (entry.fromBotId !== bot.id) throw new Error(`Delegation #${ref} belongs to another bot.`);
+				const workerActive =
+					!entry.cancelled &&
+					!this.#disposed &&
+					this.#active.get(entry.toBotId)?.runId === entry.runId &&
+					this.#delegationByWorkerRunId.get(entry.runId) === entry;
 				const waiter = entry.askBackWaiter;
 				entry.askBackWaiter = undefined;
 				clearTimeout(waiter.timer);
+				// Synchronously release the ask_back wait edge before resolving so an immediate wait_work never sees a stale edge (#1).
+				waiter.releaseEdge();
+				if (!workerActive) {
+					waiter.reject(new Error("Delegated worker run is no longer active."));
+					throw new Error(`Delegation #${ref} is no longer active.`);
+				}
+				const resumed = this.#store.updateDelegation(entry.id, { state: "running", result: null });
+				if (resumed) this.#emit({ type: "delegation.updated", delegation: resumed });
 				waiter.resolve(answer);
 				return `Answered #${ref}.`;
 			}
@@ -3276,9 +4529,11 @@ export class LocalBotRuntime {
 				if (!ref) throw new Error("work_ref is required.");
 				const entry = this.#activeDelegations.get(ref);
 				if (!entry) throw new Error(`Active delegation #${ref} not found.`);
+				if (entry.fromBotId !== bot.id) throw new Error(`Delegation #${ref} belongs to another bot.`);
 				entry.cancelled = true;
 				if (entry.askBackWaiter) {
 					clearTimeout(entry.askBackWaiter.timer);
+					entry.askBackWaiter.releaseEdge();
 					entry.askBackWaiter.reject(new Error("Delegation cancelled."));
 					entry.askBackWaiter = undefined;
 				}
@@ -3288,53 +4543,178 @@ export class LocalBotRuntime {
 				return `Cancelled #${ref}.`;
 			}
 			case "create_bot": {
-				if (!bot.isMain) throw new Error("Only the Main Bot (Chief) can create bots.");
-				const name = typeof args.name === "string" ? args.name.trim() : "";
-				const instructions = typeof args.instructions === "string" ? args.instructions.trim() : "";
-				if (!name || !instructions) throw new Error("name and instructions are required.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only the Main Bot (Chief) can create bots.");
+				let parsed = parseCreateBotToolArgs(liveActor, args, {
+					hostMode: "local",
+					workspaceDefaultApprovalMode: this.#store.getWorkspaceSettings().defaultApprovalMode,
+					requireInstructions: true,
+				});
+				if (parsed.requiresApproval) {
+					const approvedReasons = new Set(parsed.escalationReasons);
+					const approved = await this.#requestInlineToolApproval(
+						liveActor,
+						queued,
+						`${parsed.name}: ${parsed.escalationReasons.join("; ")}`,
+						`Create bot "${parsed.name}" (approvalMode: ${parsed.approvalMode})`,
+						runTimer,
+					);
+					if (!approved) {
+						throw new Error("Creating this bot was denied by the user.");
+					}
+					if (this.#disposed || runTimer?.isStale() || this.#active.get(bot.id)?.runId !== queued.run.id) {
+						throw new Error("Run ended before bot could be created.");
+					}
+					const freshActor = this.#store.getBot(bot.id);
+					if (!freshActor?.isMain) throw new Error("Only the Main Bot (Chief) can create bots.");
+					if (this.#store.getComputer(freshActor.id, this.#botWorkDir(freshActor)).takeover) {
+						throw new Error(
+							"Control is currently held by the user (Takeover mode). Wait until the user releases control before making changes.",
+						);
+					}
+					const recheck = parseCreateBotToolArgs(freshActor, args, {
+						hostMode: "local",
+						workspaceDefaultApprovalMode: this.#store.getWorkspaceSettings().defaultApprovalMode,
+						requireInstructions: true,
+					});
+					const unapproved = recheck.escalationReasons.filter(reason => !approvedReasons.has(reason));
+					if (unapproved.length > 0) {
+						throw new Error(
+							`Configuration changed while approval was pending (${unapproved.join("; ")}); please retry.`,
+						);
+					}
+					parsed = recheck;
+				}
 				const created = this.createBot({
-					name,
-					role: typeof args.role === "string" ? args.role : undefined,
-					instructions,
-					model: typeof args.model === "string" ? args.model : bot.model,
-					avatarShape: typeof args.avatarShape === "string" ? args.avatarShape : undefined,
-					avatarColor: typeof args.avatarColor === "string" ? args.avatarColor : undefined,
-					approvalMode:
-						args.approvalMode === "inherit" ||
-						args.approvalMode === "smart-auto" ||
-						args.approvalMode === "ask" ||
-						args.approvalMode === "workspace-auto" ||
-						args.approvalMode === "full-auto"
-							? (args.approvalMode as BotApprovalMode)
-							: "inherit",
+					name: parsed.name,
+					role: parsed.role,
+					instructions: parsed.instructions,
+					model: parsed.model,
+					avatarShape: parsed.avatarShape,
+					avatarColor: parsed.avatarColor,
+					approvalMode: parsed.approvalMode,
 				});
 				const checkIn = this.#store.addMessage(
 					created.id,
 					"assistant",
-					buildSubBotCheckInMessage(created, bot.name),
+					buildSubBotCheckInMessage(created, liveActor.name),
 					null,
-					{ source: "handoff", senderBotId: bot.id },
+					{ source: "handoff", senderBotId: liveActor.id },
 				);
 				this.#emit({ type: "message.created", message: checkIn });
 				return JSON.stringify({ bot: created });
 			}
+			case "configure_self":
 			case "update_bot": {
-				const target = this.#resolveBot(typeof args.bot === "string" ? args.bot : bot.id);
-				if (!bot.isMain && target.id !== bot.id) throw new Error("Only Chief can edit other bots.");
-				const updated = this.updateBot(target.id, {
-					...(typeof args.name === "string" ? { name: args.name } : {}),
-					...(typeof args.role === "string" ? { role: args.role } : {}),
-					...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}),
-					...(typeof args.model === "string" ? { model: args.model } : {}),
-					...(args.approvalMode === "inherit" ||
-					args.approvalMode === "smart-auto" ||
-					args.approvalMode === "ask" ||
-					args.approvalMode === "workspace-auto" ||
-					args.approvalMode === "full-auto"
-						? { approvalMode: args.approvalMode as BotApprovalMode }
-						: {}),
+				const isSelf = request.toolName === "configure_self";
+				const ref = typeof args.bot === "string" ? args.bot.trim() : "";
+				if (!isSelf && !ref) throw new Error("bot name or id is required for update_bot.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				const target = isSelf ? liveActor : this.#resolveBot(ref);
+				if (!isSelf && !liveActor.isMain && target.id !== liveActor.id) {
+					throw new Error("Only Chief can edit other bots.");
+				}
+				const workspaceDefault = this.#store.getWorkspaceSettings().defaultApprovalMode;
+				const parsed = parseBotConfigToolArgs(target, args, {
+					hostMode: "local",
+					workspaceDefaultApprovalMode: workspaceDefault,
 				});
-				return JSON.stringify({ bot: updated });
+				if (parsed.changes.length === 0) {
+					return JSON.stringify({ updated: false, message: "No configuration changes were needed." });
+				}
+				let finalParsed = parsed;
+				if (parsed.requiresApproval) {
+					const approvedReasons = new Set(parsed.escalationReasons);
+					const approved = await this.#requestInlineToolApproval(
+						liveActor,
+						queued,
+						`${target.name}: ${parsed.escalationReasons.join("; ")}`,
+						parsed.changes.map(c => `${c.field}: ${c.before} → ${c.after}`).join("\n"),
+						runTimer,
+					);
+					if (!approved) {
+						throw new Error("Configuration change was denied by the user.");
+					}
+					if (this.#disposed || runTimer?.isStale()) {
+						throw new Error("Run ended before configuration change could be applied.");
+					}
+					if (this.#store.getComputer(liveActor.id, this.#botWorkDir(liveActor)).takeover) {
+						throw new Error(
+							"Control is currently held by the user (Takeover mode). Wait until the user releases control before making changes.",
+						);
+					}
+					const freshAfterApproval = this.#store.getBot(target.id);
+					if (!freshAfterApproval) throw new Error("Target bot not found.");
+					const reparsed = parseBotConfigToolArgs(freshAfterApproval, args, {
+						hostMode: "local",
+						workspaceDefaultApprovalMode: this.#store.getWorkspaceSettings().defaultApprovalMode,
+					});
+					const unapprovedEscalation = reparsed.escalationReasons.find(r => !approvedReasons.has(r));
+					if (unapprovedEscalation) {
+						throw new Error(
+							`Configuration changed while approval was pending (${unapprovedEscalation}); please retry.`,
+						);
+					}
+					finalParsed = reparsed;
+				}
+				if (finalParsed.changes.length === 0) {
+					return JSON.stringify({ updated: false, message: "No configuration changes were needed." });
+				}
+				const freshTarget = this.#store.getBot(target.id);
+				if (!freshTarget) throw new Error("Target bot not found.");
+				const updated = this.updateBot(freshTarget.id, finalParsed.patch);
+				if (!updated) throw new Error("Target bot not found.");
+				const diffLines = finalParsed.changes.map(c => `${c.field}: ${c.before} → ${c.after}`).join("\n");
+				const reason =
+					typeof args.reason === "string" && args.reason.trim() ? args.reason.trim().slice(0, 200) : "";
+				this.#recordAudit(updated.id, `bot.${request.toolName}`, "info", diffLines, queued.run.id);
+				const receiptCard: BotViewCard = {
+					id: randomUUID(),
+					kind: "callout",
+					title: `${updated.name} · Config updated`,
+					data: {
+						tone: "success",
+						body: reason ? `${reason}\n${diffLines}` : diffLines,
+					},
+				};
+				if (queued.groupId) {
+					if (this.#store.getGroup(queued.groupId)) {
+						const cardMsg = this.#store.addGroupMessage(
+							queued.groupId,
+							"bot",
+							bot.id,
+							"",
+							[],
+							"visible",
+							queued.run.id,
+							undefined,
+							{ viewCard: receiptCard },
+						);
+						this.#emit({ type: "group.message.created", message: cardMsg });
+					}
+				} else {
+					const cardMsg = this.#store.addMessage(bot.id, "assistant", "", queued.run.id, {
+						source: queued.source,
+						viewCard: receiptCard,
+					});
+					this.#emit({ type: "message.created", message: cardMsg });
+				}
+				return JSON.stringify({
+					updated: true,
+					bot: {
+						id: updated.id,
+						name: updated.name,
+						role: updated.role,
+						model: updated.model,
+						approvalMode: updated.approvalMode,
+						avatarShape: updated.avatarShape,
+						avatarColor: updated.avatarColor,
+						computerEnabled: updated.computerEnabled,
+						dailyBudgetUsd: updated.dailyBudgetUsd,
+						maxRunCostUsd: updated.maxRunCostUsd,
+					},
+					changes: finalParsed.changes,
+				});
 			}
 			case "create_group": {
 				if (!bot.isMain) throw new Error("Only Chief can create groups.");
@@ -3396,7 +4776,17 @@ export class LocalBotRuntime {
 		const reqKey = requestId ? `${queued.rootKey}:${bot.id}:${requestId}` : "";
 		if (reqKey) {
 			const existing = this.#delegationByRequestId.get(reqKey);
-			if (existing) return await existing;
+			if (existing) {
+				const reused = await existing;
+				// Re-verify cycle check on request_id cache hit and reserve sync wait edge synchronously (#1).
+				if (mode === "sync") {
+					if (wouldCreateWaitCycle(this.#waitingOnBots, bot.id, reused.toBotId)) {
+						throw new Error(`Wait cycle detected: ${reused.toBotName} is already waiting on ${bot.name}.`);
+					}
+					this.#addWaitEdge(bot.id, reused.toBotId);
+				}
+				return reused;
+			}
 		}
 		const init = Promise.withResolvers<ActiveDelegationEntry>();
 		init.promise.catch(() => {});
@@ -3408,6 +4798,7 @@ export class LocalBotRuntime {
 				}
 			});
 		}
+		let reservedSyncEdgeTarget: string | null = null;
 		try {
 			const target = this.#resolveBot(typeof args.to === "string" ? args.to : "");
 			if (target.id === bot.id) throw new Error("A bot cannot delegate work to itself.");
@@ -3422,6 +4813,12 @@ export class LocalBotRuntime {
 			if (mode === "sync" && wouldCreateWaitCycle(this.#waitingOnBots, bot.id, target.id)) {
 				throw new Error(`Wait cycle detected: ${target.name} is already waiting on ${bot.name}.`);
 			}
+			// Reserve sync wait-for edge synchronously BEFORE any await to close the microtask deadlock race (#1).
+			if (mode === "sync") {
+				this.#addWaitEdge(bot.id, target.id);
+				reservedSyncEdgeTarget = target.id;
+			}
+			const deliverTo: "me" | "user" = args.deliver_to === "user" ? "user" : "me";
 			const count = (this.#rootDelegationCounts.get(queued.rootKey) ?? 0) + 1;
 			if (count > MAX_DELEGATIONS_PER_ROOT) {
 				throw new Error("Delegation budget exhausted for this request.");
@@ -3430,7 +4827,15 @@ export class LocalBotRuntime {
 			this.#delegatedRuns.add(queued.run.id);
 
 			const summary = typeof args.summary === "string" ? args.summary.trim().slice(0, 120) : undefined;
-			const delegation = this.#store.createDelegation(bot.id, target.id, goal, summary, queued.groupId);
+			const delegation = this.#store.createDelegation(
+				bot.id,
+				target.id,
+				goal,
+				summary,
+				queued.groupId,
+				queued.run.id,
+				queued.workRef,
+			);
 			this.#emit({ type: "delegation.updated", delegation });
 			const runningDelegation = this.#store.updateDelegation(delegation.id, { state: "running" });
 			if (runningDelegation) this.#emit({ type: "delegation.updated", delegation: runningDelegation });
@@ -3482,6 +4887,7 @@ export class LocalBotRuntime {
 				toBotName: target.name,
 				runId: workerRunId,
 				mode,
+				deliverTo,
 				promise: Promise.resolve(""),
 				cancelled: false,
 				askBackListeners: new Set(),
@@ -3492,6 +4898,7 @@ export class LocalBotRuntime {
 				const waiter = entry.askBackWaiter;
 				entry.askBackWaiter = undefined;
 				clearTimeout(waiter.timer);
+				waiter.releaseEdge();
 				waiter.reject(new Error(reason));
 			};
 
@@ -3511,6 +4918,34 @@ export class LocalBotRuntime {
 							result: result.slice(0, 4000),
 						});
 						if (done) this.#emit({ type: "delegation.updated", delegation: done });
+						// Support deliver_to: "user" for async dispatch_work too (#39).
+						if (mode === "async" && deliverTo === "user") {
+							if (queued.groupId && this.#store.getGroup(queued.groupId)) {
+								const groupMsg = this.#store.addGroupMessage(
+									queued.groupId,
+									"bot",
+									entry.toBotId,
+									result || "(completed)",
+									[],
+									"visible",
+									workerRunId,
+								);
+								this.#emit({ type: "group.message.created", message: groupMsg });
+							} else {
+								const userMsg = this.#store.addMessage(
+									entry.fromBotId,
+									"assistant",
+									result || "(completed)",
+									workerRunId,
+									{
+										source: "handoff",
+										senderBotId: entry.toBotId,
+										workRef: entry.workRef,
+									},
+								);
+								this.#emit({ type: "message.created", message: userMsg });
+							}
+						}
 					}
 					this.#activeDelegations.delete(entry.workRef);
 					this.#delegationByWorkerRunId.delete(workerRunId);
@@ -3550,6 +4985,9 @@ export class LocalBotRuntime {
 			init.resolve(entry);
 			return entry;
 		} catch (error) {
+			if (reservedSyncEdgeTarget) {
+				this.#removeWaitEdge(bot.id, reservedSyncEdgeTarget);
+			}
 			init.reject(error instanceof Error ? error : new Error(String(error)));
 			throw error;
 		}
@@ -3673,6 +5111,7 @@ export class LocalBotRuntime {
 		workerDelegation.cancelled = true;
 		if (workerDelegation.askBackWaiter) {
 			clearTimeout(workerDelegation.askBackWaiter.timer);
+			workerDelegation.askBackWaiter.releaseEdge();
 			workerDelegation.askBackWaiter.reject(new Error("Run cancelled."));
 			workerDelegation.askBackWaiter = undefined;
 		}
@@ -3700,6 +5139,41 @@ export class LocalBotRuntime {
 		for (const entry of related) {
 			this.#markWorkerDelegationCancelled(entry.runId);
 			await this.cancelRun(entry.runId);
+		}
+	}
+
+	async #requestInlineToolApproval(
+		bot: BotProfile,
+		queued: QueuedRun,
+		title: string,
+		body: string,
+		runTimer?: { pause: () => void; resume: () => void; isStale: () => boolean },
+	): Promise<boolean> {
+		const latestBot = this.#store.getBot(bot.id) ?? bot;
+		const rawTimeoutSec = latestBot.approvalTimeoutSec ?? 600;
+		const timeoutSec = rawTimeoutSec > 0 ? Math.max(30, rawTimeoutSec) : 600;
+		const expiresAt = Date.now() + timeoutSec * 1000;
+		const approval = this.#store.createApproval(
+			bot.id,
+			queued.run.id,
+			title,
+			body,
+			[APPROVAL_APPROVE, APPROVAL_DENY],
+			expiresAt,
+			queued.groupId,
+			"privilege_escalation",
+		);
+		const waiter = Promise.withResolvers<ApprovalResolution>();
+		const approvalTimer = setTimeout(() => this.#settleApproval(approval.id, false, "timed_out"), timeoutSec * 1000);
+		approvalTimer.unref();
+		this.#approvalWaiters.set(approval.id, { resolve: waiter.resolve, timer: approvalTimer });
+		runTimer?.pause();
+		this.#emit({ type: "approval.requested", approval });
+		try {
+			const resolution = await waiter.promise;
+			return resolution.approved && !runTimer?.isStale();
+		} finally {
+			runTimer?.resume();
 		}
 	}
 

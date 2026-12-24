@@ -269,6 +269,7 @@ export interface SidecarEvents {
 
 export class SidecarManager extends EventEmitter {
 	#child: ChildProcess | null = null;
+	#startedAt: number | null = null;
 	#rpcClient: RpcClient | null = null;
 	#batcher: EventBatcher | null = null;
 	#detachParser: (() => void) | null = null;
@@ -328,6 +329,14 @@ export class SidecarManager extends EventEmitter {
 
 	get status(): SidecarStatus {
 		return this.#status;
+	}
+
+	get pid(): number | null {
+		return this.#child?.pid ?? null;
+	}
+
+	get startedAt(): number | null {
+		return this.#startedAt;
 	}
 
 	get cwd(): string {
@@ -445,6 +454,7 @@ export class SidecarManager extends EventEmitter {
 		}
 
 		this.#child = child;
+		this.#startedAt = Date.now();
 
 		// Set up RPC client with stdin writer
 		const send = (frame: object) => {

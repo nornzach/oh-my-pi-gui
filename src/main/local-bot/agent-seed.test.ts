@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { collectLocalAgentSeedFiles, packSeedTarGz } from "./agent-seed";
+import {
+	collectLocalAgentSeedFiles,
+	packSeedTarGz,
+	sanitizePortableConfigYaml,
+	sanitizePortableMcpJson,
+} from "./agent-seed";
 
 const execFileAsync = promisify(execFile);
 
@@ -62,5 +67,58 @@ describe("agent-seed", () => {
 			"SELECT COUNT(*) FROM threads;",
 		]);
 		expect(threads.trim()).toBe("0");
+	});
+
+	it("collects portable mcp.json, skills, and sanitized config.yml while stripping secret fields", async () => {
+		const dir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-eco-"));
+		tempDirs.push(dir);
+		await fs.writeFile(
+			path.join(dir, "mcp.json"),
+			JSON.stringify({ mcpServers: { docs: { url: "https://docs.example" } } }),
+		);
+		await fs.writeFile(
+			path.join(dir, "config.yml"),
+			"modelRoles:\n  default: anthropic/claude-sonnet-4-6\napiKey: sk-secret-12345678901234567890\nauthToken: topsecret\n",
+		);
+		await fs.mkdir(path.join(dir, "skills", "deploy-check"), { recursive: true });
+		await fs.writeFile(path.join(dir, "skills", "deploy-check", "SKILL.md"), "---\nname: deploy-check\n---\nSteps\n");
+
+		const sanitized = sanitizePortableConfigYaml(
+			"modelRoles:\n  default: a/b\nsecretKey: sk-12345678901234567890123\n",
+		);
+		expect(sanitized).toContain("modelRoles");
+		expect(sanitized).not.toContain("secretKey");
+		expect(sanitized).not.toContain("sk-1234567890");
+
+		const files = await collectLocalAgentSeedFiles(dir);
+		const names = files.map(f => f.name);
+		expect(names).toContain("mcp.json");
+		expect(names).toContain("config.yml");
+		expect(names).toContain("skills/deploy-check/SKILL.md");
+		const cfgFile = files.find(f => f.name === "config.yml");
+		expect(cfgFile?.content.toString("utf8")).not.toContain("apiKey");
+		expect(cfgFile?.content.toString("utf8")).not.toContain("authToken");
+	});
+
+	it("filters non-portable host-local paths from mcp.json while retaining portable remote/npx servers", () => {
+		const sanitized = sanitizePortableMcpJson(
+			JSON.stringify({
+				mcpServers: {
+					remoteDocs: { url: "https://docs.example/sse" },
+					portableNpx: {
+						command: "npx",
+						args: ["-y", "@modelcontextprotocol/server-memory"],
+						cwd: "/Users/alice/app",
+					},
+					macBinary: { command: "/Users/alice/bin/local-mcp", args: [] },
+					winBinary: { command: "C:\\tools\\local-mcp.exe", args: [] },
+					homeArgServer: { command: "node", args: ["/Users/alice/scripts/mcp.js"] },
+				},
+			}),
+		);
+		expect(sanitized).not.toBeNull();
+		const parsed = JSON.parse(sanitized!) as { mcpServers: Record<string, Record<string, unknown>> };
+		expect(Object.keys(parsed.mcpServers).sort()).toEqual(["portableNpx", "remoteDocs"]);
+		expect(parsed.mcpServers.portableNpx?.cwd).toBeUndefined();
 	});
 });

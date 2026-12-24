@@ -19,7 +19,7 @@ const USER_PATTERN = /^[a-z_][a-z0-9._-]{0,63}$/i;
 const SAFE_DIR_PATTERN = /^[A-Za-z0-9_./~-]{1,200}$/;
 const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9._=-]{8,512}$/;
 const SAFE_IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,200}$/;
-const PAIRING_CODE_PATTERN = /^OMP_BOT_PAIRING_CODE=([A-Z0-9]{6})$/;
+const PAIRING_CODE_PATTERN = /^OMP_BOT_PAIRING_CODE=([A-Z0-9]{6,16})$/;
 const HOST_URL_PATTERN = /^OMP_BOT_HOST_URL=(https?:\/\/\S+)$/;
 const PREFLIGHT_JSON_PATTERN = /^OMP_BOT_PREFLIGHT_JSON=(\{.*\})$/;
 const PHASE_MARKER_PATTERN = /^\[phase:([a-z-]+)\]\s*(.*)$/;
@@ -47,7 +47,7 @@ export interface SshBotDeployerOptions {
 export function expandTildePath(raw: string): string {
 	const trimmed = raw.trim();
 	if (trimmed === "~") return homedir();
-	if (trimmed.startsWith("~/")) return path.join(homedir(), trimmed.slice(2));
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return path.join(homedir(), trimmed.slice(2));
 	return trimmed;
 }
 
@@ -101,6 +101,9 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 	let publicUrl: string | null = null;
 	if (req.publicUrl?.trim()) {
 		const raw = req.publicUrl.trim().replace(/\/+$/, "");
+		if (/[\r\n\t\s]/.test(raw)) {
+			throw new Error("Public host URL must not contain whitespace or control characters.");
+		}
 		let parsed: URL;
 		try {
 			parsed = new URL(raw);
@@ -110,7 +113,7 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
 			throw new Error("Public host URL must use http:// or https://.");
 		}
-		publicUrl = raw;
+		publicUrl = parsed.toString().replace(/\/+$/, "");
 	}
 
 	let remoteDir: string | null = null;

@@ -1,0 +1,286 @@
+import { Clock3 } from "lucide-react";
+import {
+	Fragment,
+	memo,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
+import { insertDictated } from "../../lib/dictation";
+import { useT } from "../../lib/i18n";
+import { useNowTick } from "../../lib/now-tick";
+import type { TabRpc } from "../../lib/tab-rpc";
+import { useSettingsStore } from "../../stores/settings";
+import type { ChatWidth } from "../../stores/ui";
+import { type ComposerDictation, useDictation } from "../layout/use-dictation";
+
+export type BotDrawerFocus = "logs" | "memory";
+
+function formatApprovalCountdown(ms: number): string {
+	const totalSec = Math.max(0, Math.ceil(ms / 1000));
+	const mins = Math.floor(totalSec / 60);
+	const secs = totalSec % 60;
+	if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+	return `${secs}s`;
+}
+
+/**
+ * Leaf countdown pill for expiring approvals — isolates 1Hz `useNowTick` so
+ * ticking never re-renders the parent chat transcript (#24, #29).
+ */
+export const ApprovalCountdown = memo(function ApprovalCountdown({ expiresAt }: { expiresAt: number }) {
+	const t = useT();
+	const now = useNowTick(true);
+	return (
+		<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
+			<Clock3 size={10} />
+			{t("bots.approval.expiresIn", { time: formatApprovalCountdown(expiresAt - now) })}
+		</span>
+	);
+});
+
+/**
+ * Map the global Reading Width preference to the bot chat column width (#37).
+ */
+export function botChatWidthClass(chatWidth: ChatWidth): string {
+	switch (chatWidth) {
+		case "full":
+			return "max-w-none";
+		case "wide":
+			return "max-w-[960px]";
+		default:
+			return "max-w-[760px]";
+	}
+}
+
+/**
+ * Render user message text with lightweight `> blockquote` styling so quoted
+ * replies render cleanly instead of raw `>` prefixes (#37).
+ */
+export const UserMessageText = memo(function UserMessageText({ content }: { content: string }) {
+	if (!content.includes(">")) {
+		return <div className="omp-user-bubble-content whitespace-pre-wrap break-words">{content}</div>;
+	}
+	const lines = content.split("\n");
+	const segments: Array<{ kind: "quote" | "text"; lines: string[] }> = [];
+	for (const line of lines) {
+		const quoteMatch = /^\s*>\s?(.*)$/.exec(line);
+		const kind = quoteMatch ? "quote" : "text";
+		const value = quoteMatch ? quoteMatch[1]! : line;
+		const last = segments[segments.length - 1];
+		if (last && last.kind === kind) {
+			last.lines.push(value);
+		} else {
+			segments.push({ kind, lines: [value] });
+		}
+	}
+	if (!segments.some(seg => seg.kind === "quote")) {
+		return <div className="omp-user-bubble-content whitespace-pre-wrap break-words">{content}</div>;
+	}
+	return (
+		<div className="omp-user-bubble-content flex flex-col gap-1.5 break-words">
+			{segments.map((seg, idx) =>
+				seg.kind === "quote" ? (
+					<blockquote
+						key={`q-${idx}`}
+						className="border-l-2 border-(--omp-accent)/60 pl-2.5 text-omp-sm text-(--omp-text-secondary) whitespace-pre-wrap"
+					>
+						{seg.lines.join("\n")}
+					</blockquote>
+				) : (
+					<Fragment key={`t-${idx}`}>
+						{seg.lines.join("\n").trim() !== "" && (
+							<div className="whitespace-pre-wrap">{seg.lines.join("\n")}</div>
+						)}
+					</Fragment>
+				),
+			)}
+		</div>
+	);
+});
+
+/**
+ * Standard ARIA horizontal tablist ArrowLeft / ArrowRight / Home / End navigation (#38).
+ */
+export function handleTablistArrowKey<T extends string>(
+	event: ReactKeyboardEvent<HTMLElement>,
+	keys: readonly T[],
+	activeKey: T,
+	onSelect: (next: T) => void,
+): void {
+	if (keys.length === 0) return;
+	const idx = keys.indexOf(activeKey);
+	let nextIdx = -1;
+	if (event.key === "ArrowRight") nextIdx = (idx + 1) % keys.length;
+	else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + keys.length) % keys.length;
+	else if (event.key === "Home") nextIdx = 0;
+	else if (event.key === "End") nextIdx = keys.length - 1;
+	if (nextIdx === -1) return;
+	event.preventDefault();
+	const nextKey = keys[nextIdx];
+	if (nextKey !== undefined) onSelect(nextKey);
+}
+
+interface SpeechRecognitionAlternativeLike {
+	transcript: string;
+}
+interface SpeechRecognitionResultLike {
+	isFinal: boolean;
+	0?: SpeechRecognitionAlternativeLike;
+}
+interface SpeechRecognitionEventLike {
+	resultIndex: number;
+	results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionLike {
+	continuous: boolean;
+	interimResults: boolean;
+	lang: string;
+	onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+	onend: (() => void) | null;
+	onerror: (() => void) | null;
+	start: () => void;
+	stop: () => void;
+	abort: () => void;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getBrowserSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+	if (typeof window === "undefined") return null;
+	const w = window as unknown as {
+		SpeechRecognition?: SpeechRecognitionCtor;
+		webkitSpeechRecognition?: SpeechRecognitionCtor;
+	};
+	return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+/**
+ * Decouples bot dictation from active coding tabs (#22):
+ * - Uses the tab sidecar `useDictation` when an active tab exists.
+ * - Reads `stt.enabled` via local bot sidecar fallback when no coding tab is open,
+ *   and falls back to browser Web Speech Recognition if available.
+ */
+export function useBotDictation(options: {
+	rpc: TabRpc;
+	tabId: string | null;
+	textareaRef: RefObject<HTMLTextAreaElement | null>;
+	send: (text: string) => void;
+	getDraft: () => string;
+	setDraft: (value: string) => void;
+}): { dictation: ComposerDictation; canDictate: boolean } {
+	const storeSttEnabled = useSettingsStore(s => s.sttEnabled);
+	const [fallbackSttEnabled, setFallbackSttEnabled] = useState(false);
+	const [browserRecording, setBrowserRecording] = useState(false);
+	const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+	const getDraftRef = useRef(options.getDraft);
+	getDraftRef.current = options.getDraft;
+	const setDraftRef = useRef(options.setDraft);
+	setDraftRef.current = options.setDraft;
+
+	useEffect(() => {
+		if (options.tabId || storeSttEnabled) return;
+		const getSettings = window.omp?.rpc?.getSettings;
+		if (typeof getSettings !== "function") return;
+		let cancelled = false;
+		void getSettings(["stt.enabled"])
+			.then(res => {
+				if (cancelled || !res?.success) return;
+				const values = (res.data as { values?: Record<string, unknown> } | undefined)?.values;
+				if (values?.["stt.enabled"] === true) setFallbackSttEnabled(true);
+			})
+			.catch(() => undefined);
+		return () => {
+			cancelled = true;
+		};
+	}, [options.tabId, storeSttEnabled]);
+
+	const tabDictation = useDictation(options);
+
+	const stopBrowser = useCallback(() => {
+		const rec = recognitionRef.current;
+		recognitionRef.current = null;
+		setBrowserRecording(false);
+		try {
+			rec?.stop();
+		} catch {
+			// ignore
+		}
+	}, []);
+
+	const cancelBrowser = useCallback(() => {
+		const rec = recognitionRef.current;
+		recognitionRef.current = null;
+		setBrowserRecording(false);
+		try {
+			rec?.abort();
+		} catch {
+			// ignore
+		}
+	}, []);
+
+	const toggleBrowser = useCallback(() => {
+		if (recognitionRef.current) {
+			stopBrowser();
+			return;
+		}
+		const Ctor = getBrowserSpeechRecognitionCtor();
+		if (!Ctor) return;
+		try {
+			const rec = new Ctor();
+			rec.continuous = true;
+			rec.interimResults = false;
+			rec.lang = typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
+			rec.onresult = event => {
+				let appended = "";
+				for (let i = event.resultIndex; i < event.results.length; i += 1) {
+					const res = event.results[i];
+					if (res?.isFinal && res[0]?.transcript) {
+						appended += (appended ? " " : "") + res[0].transcript.trim();
+					}
+				}
+				if (appended) {
+					const draft = getDraftRef.current();
+					const el = options.textareaRef.current;
+					const start = el && el.value === draft ? (el.selectionStart ?? draft.length) : draft.length;
+					const end = el && el.value === draft ? (el.selectionEnd ?? start) : start;
+					const next = insertDictated(draft, start, end, appended);
+					setDraftRef.current(next.value);
+				}
+			};
+			rec.onend = () => {
+				recognitionRef.current = null;
+				setBrowserRecording(false);
+			};
+			rec.onerror = () => {
+				recognitionRef.current = null;
+				setBrowserRecording(false);
+			};
+			recognitionRef.current = rec;
+			setBrowserRecording(true);
+			rec.start();
+		} catch {
+			recognitionRef.current = null;
+			setBrowserRecording(false);
+		}
+	}, [options.textareaRef, stopBrowser]);
+
+	useEffect(() => () => cancelBrowser(), [cancelBrowser]);
+
+	const sttEnabled = storeSttEnabled || fallbackSttEnabled;
+	const hasBrowserStt = getBrowserSpeechRecognitionCtor() !== null;
+	if (options.tabId) {
+		return { dictation: tabDictation, canDictate: sttEnabled };
+	}
+	return {
+		canDictate: sttEnabled && hasBrowserStt,
+		dictation: {
+			view: browserRecording ? { phase: "recording", level: 0.4, partial: "" } : null,
+			toggle: toggleBrowser,
+			stop: stopBrowser,
+			cancel: cancelBrowser,
+		},
+	};
+}

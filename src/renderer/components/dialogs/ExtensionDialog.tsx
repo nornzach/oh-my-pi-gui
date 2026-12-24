@@ -201,8 +201,16 @@ function SelectDialog({
 	onCancel: () => void;
 }) {
 	const t = useT();
+	const newlineIdx = request.title.indexOf("\n");
+	const heading = newlineIdx === -1 ? request.title : request.title.slice(0, newlineIdx).trim();
+	const body = newlineIdx === -1 ? "" : request.title.slice(newlineIdx + 1).trim();
 	return (
-		<Modal initialFocus="panel" onClose={onCancel} open size="sm" title={request.title}>
+		<Modal initialFocus="panel" onClose={onCancel} open size={body ? "md" : "sm"} title={heading || request.title}>
+			{body && (
+				<p className="mb-3 max-h-60 overflow-y-auto text-omp-xs leading-relaxed break-words whitespace-pre-wrap text-(--omp-muted)">
+					{body}
+				</p>
+			)}
 			<div className="space-y-1">
 				{request.options.map((option, index) => (
 					<button

@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, CheckCircle2, Info } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { BotViewCard } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -8,7 +8,8 @@ import { BotConnectorCard, parseConnectorItems } from "./BotConnectorCard";
 
 export interface BotViewCardRendererProps {
 	card: BotViewCard;
-	onAction?: (value: string) => void | Promise<void>;
+	botId?: string;
+	onAction?: (value: string, options?: { dismissed?: boolean }) => void | Promise<void>;
 }
 
 interface MetricEntry {
@@ -75,7 +76,11 @@ function parseOptions(data: Record<string, unknown>): OptionEntry[] {
 	});
 }
 
-export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps) {
+export const BotViewCardRenderer = memo(function BotViewCardRenderer({
+	card,
+	botId,
+	onAction,
+}: BotViewCardRendererProps) {
 	const t = useT();
 	const [chosenAnswer, setChosenAnswer] = useState<string | null>(card.answer ?? null);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when switching card instances
@@ -86,11 +91,11 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 	const isSettled = settledAnswer !== null || card.state === "dismissed";
 	const data = card.data ?? {};
 
-	const handleChoice = (value: string, label: string) => {
+	const handleChoice = (value: string, label: string, dismissed = false) => {
 		if (isSettled) return;
 		setChosenAnswer(label);
 		try {
-			const maybePromise = onAction?.(value);
+			const maybePromise = dismissed ? onAction?.(value, { dismissed: true }) : onAction?.(value);
 			if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
 				void (maybePromise as Promise<void>).catch(() => {
 					setChosenAnswer(null);
@@ -103,7 +108,7 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 
 	if (card.kind === "connectors") {
 		const items = parseConnectorItems(data);
-		return <BotConnectorCard title={card.title} items={items} />;
+		return <BotConnectorCard title={card.title} botId={botId} items={items} />;
 	}
 
 	if (card.kind === "metrics") {
@@ -113,11 +118,11 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 				{card.title && <div className="mb-2 text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
 				<div className="grid grid-cols-2 gap-2 @[440px]:grid-cols-3">
 					{items.map(item => (
-						<div key={item.label} className="omp-bot-surface-subtle px-2.5 py-2">
-							<div className="text-omp-xxs text-(--omp-muted)">{item.label}</div>
+						<div key={item.label} className="omp-bot-surface-subtle min-w-0 px-2.5 py-2">
+							<div className="break-words text-omp-xxs text-(--omp-muted)">{item.label}</div>
 							<div
 								className={cx(
-									"mt-0.5 text-omp-md font-semibold tabular-nums",
+									"mt-0.5 break-words text-omp-md font-semibold tabular-nums",
 									item.tone === "success" && "text-(--omp-success)",
 									item.tone === "warn" && "text-(--omp-warning)",
 									item.tone === "danger" && "text-(--omp-error)",
@@ -126,7 +131,7 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 							>
 								{item.value}
 							</div>
-							{item.hint && <div className="mt-0.5 text-omp-xxs text-(--omp-dim)">{item.hint}</div>}
+							{item.hint && <div className="mt-0.5 break-words text-omp-xxs text-(--omp-dim)">{item.hint}</div>}
 						</div>
 					))}
 				</div>
@@ -262,15 +267,16 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 	}
 
 	const description = asString(data.description);
-	const confirmLabel = asString(data.confirmLabel, "Confirm");
+	const confirmLabel = asString(data.confirmLabel, t("bots.viewCard.confirm"));
 	const confirmValue = asString(data.confirmValue, confirmLabel);
-	const cancelLabel = asString(data.cancelLabel);
+	const cancelLabel = asString(data.cancelLabel, t("common.cancel"));
+	const cancelValue = asString(data.cancelValue, cancelLabel);
 
 	return (
 		<div className="omp-bot-card mt-2 p-3">
 			{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
 			{description && <div className="mt-0.5 text-omp-xs text-(--omp-text-secondary)">{description}</div>}
-			<div className="mt-2.5 flex items-center gap-2">
+			<div className="mt-2.5 flex flex-wrap items-center gap-2">
 				<Button
 					type="button"
 					variant="primary"
@@ -281,17 +287,16 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 					{settledAnswer === confirmLabel && <Check size={12} className="mr-1" />}
 					{confirmLabel}
 				</Button>
-				{cancelLabel && (
-					<Button
-						type="button"
-						variant="secondary"
-						size="sm"
-						disabled={isSettled}
-						onClick={() => handleChoice(cancelLabel, cancelLabel)}
-					>
-						{cancelLabel}
-					</Button>
-				)}
+				<Button
+					type="button"
+					variant="secondary"
+					size="sm"
+					disabled={isSettled}
+					onClick={() => handleChoice(cancelValue, cancelLabel, true)}
+				>
+					{settledAnswer === cancelLabel && <Check size={12} className="mr-1" />}
+					{cancelLabel}
+				</Button>
 			</div>
 			{settledAnswer && (
 				<div className="mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-success)">
@@ -301,4 +306,4 @@ export function BotViewCardRenderer({ card, onAction }: BotViewCardRendererProps
 			)}
 		</div>
 	);
-}
+});

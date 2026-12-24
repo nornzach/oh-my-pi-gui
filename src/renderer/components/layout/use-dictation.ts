@@ -34,6 +34,8 @@ export function useDictation(options: {
 	tabId: string | null;
 	textareaRef: RefObject<HTMLTextAreaElement | null>;
 	send: (text: string) => void;
+	getDraft?: () => string;
+	setDraft?: (value: string) => void;
 }): ComposerDictation {
 	const { rpc, tabId, textareaRef } = options;
 	const t = useT();
@@ -43,10 +45,23 @@ export function useDictation(options: {
 	const caretRef = useRef<number | null>(null);
 	const sendRef = useRef(options.send);
 	sendRef.current = options.send;
+	const getDraftRef = useRef(options.getDraft);
+	getDraftRef.current = options.getDraft;
+	const setDraftRef = useRef(options.setDraft);
+	setDraftRef.current = options.setDraft;
+
+	const readDraft = useCallback(
+		() => (getDraftRef.current ? getDraftRef.current() : useComposerStore.getState().draft),
+		[],
+	);
+	const writeDraft = useCallback((value: string) => {
+		if (setDraftRef.current) setDraftRef.current(value);
+		else useComposerStore.getState().setDraft(value);
+	}, []);
 
 	/** The draft and the caret to edit at. */
 	const target = useCallback(() => {
-		const draft = useComposerStore.getState().draft;
+		const draft = readDraft();
 		const el = textareaRef.current;
 		if (el && el.value === draft) {
 			const start = el.selectionStart ?? draft.length;
@@ -54,18 +69,18 @@ export function useDictation(options: {
 		}
 		const caret = Math.min(caretRef.current ?? draft.length, draft.length);
 		return { draft, start: caret, end: caret };
-	}, [textareaRef]);
+	}, [readDraft, textareaRef]);
 
 	const apply = useCallback(
 		(next: { value: string; caret: number }) => {
 			caretRef.current = next.caret;
-			useComposerStore.getState().setDraft(next.value);
+			writeDraft(next.value);
 			requestAnimationFrame(() => {
 				const el = textareaRef.current;
 				if (el && el.value === next.value) el.setSelectionRange(next.caret, next.caret);
 			});
 		},
-		[textareaRef],
+		[textareaRef, writeDraft],
 	);
 
 	const cancel = useCallback(() => sessionRef.current?.cancel(), []);
@@ -97,7 +112,7 @@ export function useDictation(options: {
 					const { draft, start } = target();
 					apply(trimBeforeCaret(draft, start, count));
 				},
-				submit: () => sendRef.current(useComposerStore.getState().draft),
+				submit: () => sendRef.current(readDraft()),
 			},
 			onView: next => {
 				if (sessionRef.current !== session) return;
@@ -109,7 +124,7 @@ export function useDictation(options: {
 		});
 		sessionRef.current = session;
 		session.start();
-	}, [apply, rpc, t, tabId, target, textareaRef]);
+	}, [apply, readDraft, rpc, t, tabId, target, textareaRef]);
 
 	// Esc discards from anywhere (the mic button keeps focus after a click), and is consumed so
 	// the running turn is not aborted with it.

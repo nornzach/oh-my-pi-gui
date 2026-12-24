@@ -1,10 +1,46 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
-import type { BotContainerProfile, BotContainerStats, BotFileEntry, BotProfile } from "./protocol";
+import type {
+	BotActMode,
+	BotComputerTakeover,
+	BotContainerProfile,
+	BotContainerStats,
+	BotFileEntry,
+	BotProfile,
+} from "./protocol";
+
+export interface ExecInitMessage {
+	type: "exec_init";
+	model?: string;
+	instructions?: string;
+	approvalMode?: string;
+	actMode?: BotActMode;
+	computerEnabled?: boolean;
+	computerTakeover?: BotComputerTakeover;
+	crossInstance?: boolean;
+}
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const MAX_FILE_BODY_BYTES = 25 * 1024 * 1024;
+
+const BOT_EVENT_FILTER_TYPES = [
+	"agent_start",
+	"agent_end",
+	"turn_start",
+	"turn_end",
+	"message_start",
+	"message_update",
+	"message_end",
+	"tool_execution_start",
+	"tool_execution_update",
+	"tool_execution_end",
+	"auto_retry_start",
+	"auto_retry_end",
+	"auto_compaction_start",
+	"auto_compaction_end",
+	"todo_reminder",
+] as const;
 
 export function timingSafeTokenEqual(a: string, b: string): boolean {
 	if (!a || !b) return false;
@@ -115,7 +151,7 @@ export class SupervisorClient {
 			} catch (error) {
 				lastError = error;
 				if (!init?.signal?.aborted && attempt + 1 < maxAttempts) {
-					await new Promise(resolve => setTimeout(resolve, 400));
+					await Bun.sleep(400);
 					continue;
 				}
 				throw error;
@@ -128,7 +164,7 @@ export class SupervisorClient {
 					(response.status === 502 || response.status === 503 || response.status === 504)
 				) {
 					lastError = err;
-					await new Promise(resolve => setTimeout(resolve, 400));
+					await Bun.sleep(400);
 					continue;
 				}
 				throw err;
@@ -233,6 +269,36 @@ export class SupervisorClient {
 		});
 	}
 
+	async syncSeed(botId: string): Promise<{ ok: boolean }> {
+		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/sync-seed`, {
+			method: "POST",
+		});
+		return (await response.json()) as { ok: boolean };
+	}
+
+	async fetchVncAsset(botId: string, assetPath: string): Promise<Response> {
+		return await this.#request(
+			`/containers/${encodeURIComponent(botId)}/vnc/asset?path=${encodeURIComponent(assetPath)}`,
+			undefined,
+			15_000,
+		);
+	}
+
+	openVncSocket(botId: string): WebSocket {
+		const url = new URL(`${this.#baseUrl.replace(/^http/, "ws")}/containers/${encodeURIComponent(botId)}/vnc/ws`);
+		const BunWebSocket = WebSocket as unknown as new (
+			url: string | URL,
+			options: { headers: Record<string, string> },
+		) => WebSocket;
+		const socket = new BunWebSocket(url, {
+			headers: {
+				authorization: `Bearer ${this.#token}`,
+			},
+		});
+		socket.binaryType = "arraybuffer";
+		return socket;
+	}
+
 	async connectExec(
 		bot: BotProfile,
 		routineToken: string,
@@ -241,14 +307,16 @@ export class SupervisorClient {
 	): Promise<ExecSession> {
 		const url = new URL(`${this.#baseUrl.replace(/^http/, "ws")}/exec`);
 		url.searchParams.set("container", `omp-bot-${bot.id}`);
-		if (bot.model) url.searchParams.set("model", bot.model);
-		if (bot.instructions) url.searchParams.set("instructions", bot.instructions);
-		if (bot.approvalMode) url.searchParams.set("approvalMode", bot.approvalMode);
-		if (bot.actMode) url.searchParams.set("actMode", bot.actMode);
-		if (bot.computerEnabled !== undefined)
-			url.searchParams.set("computerEnabled", bot.computerEnabled ? "true" : "false");
-		if (bot.computerTakeover) url.searchParams.set("computerTakeover", bot.computerTakeover);
-		if (bot.crossInstance !== undefined) url.searchParams.set("crossInstance", bot.crossInstance ? "true" : "false");
+		const initMessage: ExecInitMessage = {
+			type: "exec_init",
+			...(bot.model ? { model: bot.model } : {}),
+			...(bot.instructions ? { instructions: bot.instructions } : {}),
+			...(bot.approvalMode ? { approvalMode: bot.approvalMode } : {}),
+			...(bot.actMode ? { actMode: bot.actMode } : {}),
+			...(bot.computerEnabled !== undefined ? { computerEnabled: bot.computerEnabled } : {}),
+			...(bot.computerTakeover ? { computerTakeover: bot.computerTakeover } : {}),
+			...(bot.crossInstance !== undefined ? { crossInstance: bot.crossInstance } : {}),
+		};
 		const BunWebSocket = WebSocket as unknown as new (
 			url: string | URL,
 			options: { headers: Record<string, string> },
@@ -279,6 +347,19 @@ export class SupervisorClient {
 				frame.command === "negotiate_protocol"
 			) {
 				negotiated = true;
+				// Enable delta-only message updates to eliminate O(N^2) full-snapshot retransmissions over WS.
+				try {
+					socket.send(
+						JSON.stringify({
+							type: "set_event_filter",
+							id: "bot-event-filter",
+							events: BOT_EVENT_FILTER_TYPES,
+							messageUpdates: "delta",
+						}),
+					);
+				} catch {
+					// ignore if closing
+				}
 				for (const buffered of pending.splice(0)) onMessage(buffered);
 				onMessage({ type: "ready" });
 				return;
@@ -299,6 +380,7 @@ export class SupervisorClient {
 			"open",
 			() => {
 				clearTimeout(openTimer);
+				socket.send(JSON.stringify(initMessage));
 				opened.resolve();
 			},
 			{ once: true },

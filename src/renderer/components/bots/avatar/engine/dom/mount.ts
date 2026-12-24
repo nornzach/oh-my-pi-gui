@@ -282,6 +282,21 @@ export function mountAvatar(host: HTMLElement, initial: AvatarOptions): MountedA
 	const canvasMaterial = () =>
 		canvasMaterialOf(opts.material) !== null && opts.renderer !== "scene" && canvasSupported();
 
+	let observing = false;
+	const syncObservers = () => {
+		// Static flat-SVG stills need neither ResizeObserver nor IntersectionObserver (#27).
+		const needsObservers = !opts.still || canvasMaterial();
+		if (needsObservers && !observing) {
+			resize?.observe(host);
+			intersect?.observe(host);
+			observing = true;
+		} else if (!needsObservers && observing) {
+			resize?.disconnect();
+			intersect?.disconnect();
+			observing = false;
+		}
+	};
+
 	let lastEyeKey = "";
 	let calmFrame = false;
 	let stillEpoch = -1;
@@ -465,20 +480,23 @@ export function mountAvatar(host: HTMLElement, initial: AvatarOptions): MountedA
 			);
 		},
 	);
-	resize?.observe(host);
-	intersect?.observe(host);
+	syncObservers();
 
 	return {
 		update(next) {
 			opts = { ...opts, ...next };
 			syncHost();
+			syncObservers();
 			dirty = true;
 			frames.request();
 		},
 		destroy() {
 			frames.unsubscribe();
-			resize?.disconnect();
-			intersect?.disconnect();
+			if (observing) {
+				resize?.disconnect();
+				intersect?.disconnect();
+				observing = false;
+			}
 			releasePointer?.();
 			releasePointer = null;
 			clear();

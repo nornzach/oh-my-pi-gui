@@ -44,43 +44,181 @@ async function readSetting(path: string): Promise<unknown> {
 // ---------------------------------------------------------------------------
 
 let speaking = false;
+let speechGeneration = 0;
+let activeAudio: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let activeAbort: (() => void) | null = null;
+
+export function isVoiceSpeaking(): boolean {
+	return speaking;
+}
+
+export function stopSpeaking(): void {
+	speechGeneration += 1;
+	const abort = activeAbort;
+	activeAbort = null;
+	abort?.();
+	if (activeAudio) {
+		try {
+			activeAudio.pause();
+			activeAudio.currentTime = 0;
+		} catch {
+			// ignore
+		}
+		activeAudio = null;
+	}
+	if (activeAudioUrl) {
+		URL.revokeObjectURL(activeAudioUrl);
+		activeAudioUrl = null;
+	}
+	if (typeof window !== "undefined" && "speechSynthesis" in window) {
+		try {
+			window.speechSynthesis.cancel();
+		} catch {
+			// ignore
+		}
+	}
+	speaking = false;
+}
 
 /**
- * Speak one utterance through the sidecar's local TTS. Dropped silently when
- * another utterance is still active (see the module header); RPC failures
- * surface as an error toast.
+ * Strip Markdown syntax (code fences, tables, inline code, links, headings, emphasis)
+ * so TTS reads clean natural prose instead of raw punctuation (#22).
  */
-function speakText(text: string): void {
-	const trimmed = text.trim();
-	if (!trimmed || speaking) return;
+export function sanitizeTextForSpeech(raw: string): string {
+	return raw
+		.replace(/```[\s\S]*?```/g, " ")
+		.replace(/^\s*\|(?:[^|\n]*\|)+\s*$/gm, " ")
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/[*_~]+([^*_~]+)[*_~]+/g, "$1")
+		.replace(/^\s{0,3}(?:#{1,6}|>+|\*|-|\d+\.)\s+/gm, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/**
+ * Speak one utterance through the sidecar's local TTS (falling back to Web Speech API
+ * when running outside an active sidecar RPC context).
+ */
+export function speakText(text: string, onDone?: () => void, options?: { interrupt?: boolean }): void {
+	const trimmed = sanitizeTextForSpeech(text);
+	if (!trimmed) {
+		onDone?.();
+		return;
+	}
+	if (speaking) {
+		if (options?.interrupt) {
+			stopSpeaking();
+		} else {
+			onDone?.();
+			return;
+		}
+	}
+	const gen = ++speechGeneration;
 	speaking = true;
+	let doneCalled = false;
+	const notifyDone = (): void => {
+		if (doneCalled) return;
+		doneCalled = true;
+		onDone?.();
+	};
+	let currentCancel: (() => void) | null = null;
+	activeAbort = () => {
+		const cancel = currentCancel;
+		currentCancel = null;
+		cancel?.();
+		notifyDone();
+	};
 	void (async () => {
 		try {
-			const response = await window.omp.rpc.synthesizeSpeech(trimmed);
-			if (!response.success) {
-				toast({ variant: "error", title: translate("voice.speak.failed"), message: response.error });
-				return;
+			const synthesize = window.omp?.rpc?.synthesizeSpeech;
+			if (typeof synthesize === "function") {
+				const response = await synthesize(trimmed);
+				if (gen !== speechGeneration) return;
+				if (response.success) {
+					const data = response.data as SynthesizeSpeechResult | undefined;
+					if (data?.audioBase64) {
+						const url = URL.createObjectURL(
+							new Blob([base64ToBytes(data.audioBase64)], { type: data.mimeType || "audio/wav" }),
+						);
+						if (gen !== speechGeneration) {
+							URL.revokeObjectURL(url);
+							return;
+						}
+						const audio = new Audio(url);
+						activeAudio = audio;
+						activeAudioUrl = url;
+						const playback = Promise.withResolvers<void>();
+						const finish = (): void => {
+							if (activeAudio === audio) activeAudio = null;
+							if (activeAudioUrl === url) {
+								URL.revokeObjectURL(url);
+								activeAudioUrl = null;
+							}
+							playback.resolve();
+						};
+						currentCancel = () => {
+							try {
+								audio.pause();
+								audio.currentTime = 0;
+							} catch {
+								// ignore
+							}
+							finish();
+						};
+						audio.onended = finish;
+						audio.onerror = finish;
+						audio.play().catch(finish);
+						await playback.promise;
+						return;
+					}
+				}
 			}
-			const data = response.data as SynthesizeSpeechResult | undefined;
-			if (!data?.audioBase64) return;
-			const url = URL.createObjectURL(
-				new Blob([base64ToBytes(data.audioBase64)], { type: data.mimeType || "audio/wav" }),
-			);
-			const audio = new Audio(url);
-			const playback = Promise.withResolvers<void>();
-			const finish = (): void => {
-				URL.revokeObjectURL(url);
-				playback.resolve();
-			};
-			audio.onended = finish;
-			audio.onerror = finish;
-			// Autoplay-policy rejections are not user-facing failures.
-			audio.play().catch(finish);
-			await playback.promise;
+			if (gen !== speechGeneration) return;
+			// Fallback to native browser speech synthesis when local TTS RPC is unavailable.
+			if (
+				typeof window !== "undefined" &&
+				"speechSynthesis" in window &&
+				typeof SpeechSynthesisUtterance !== "undefined"
+			) {
+				const snippet = trimmed.slice(0, 4000);
+				const utterance = new SpeechSynthesisUtterance(snippet);
+				const playback = Promise.withResolvers<void>();
+				let settled = false;
+				const maxWaitMs = Math.max(15_000, Math.min(180_000, snippet.length * 140));
+				const stallTimer = window.setTimeout(() => finish(), maxWaitMs);
+				const finish = (): void => {
+					if (settled) return;
+					settled = true;
+					window.clearTimeout(stallTimer);
+					playback.resolve();
+				};
+				currentCancel = () => {
+					try {
+						window.speechSynthesis.cancel();
+					} catch {
+						// ignore
+					}
+					finish();
+				};
+				utterance.onend = finish;
+				utterance.onerror = finish;
+				window.speechSynthesis.speak(utterance);
+				await playback.promise;
+			}
 		} catch (cause) {
-			toast({ variant: "error", title: translate("voice.speak.failed"), message: String(cause) });
+			if (gen === speechGeneration) {
+				toast({ variant: "error", title: translate("voice.speak.failed"), message: String(cause) });
+			}
 		} finally {
-			speaking = false;
+			currentCancel = null;
+			if (gen === speechGeneration) {
+				activeAbort = null;
+				speaking = false;
+			}
+			notifyDone();
 		}
 	})();
 }

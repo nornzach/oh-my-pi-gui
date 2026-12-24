@@ -104,7 +104,7 @@ export function friendlyToolProgressLabel(
 	if (name.includes("routine") || name.includes("check_back")) {
 		return t("bots.progress.routine");
 	}
-	if (name === "create_bot" || name === "update_bot") {
+	if (name === "create_bot" || name === "update_bot" || name === "configure_self") {
 		return t("bots.progress.configuringBot");
 	}
 	if (name === "delegate_work" || name === "dispatch_work" || name === "wait_work") {

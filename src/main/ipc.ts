@@ -601,11 +601,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, (_event, botId: string) => requireLocalBots().deleteBot(botId));
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
-		(_event, botId: string, content: string, attachments?: BotAttachment[]) =>
-			requireLocalBots().sendMessage(botId, content, attachments),
+		(_event, botId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
+			requireLocalBots().sendMessage(botId, content, attachments, clientMessageId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, (_event, botId: string) =>
-		requireLocalBots().listMessages(botId),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
+		(_event, botId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
+			requireLocalBots().listMessages(botId, options?.limit, options?.beforeCreatedAt),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, (_event, botId: string) =>
 		requireLocalBots().resetSession(botId),
@@ -638,7 +640,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		(_event, approvalId: string, approved: boolean, choice?: string) =>
 			requireLocalBots().resolveApproval(approvalId, approved, choice),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, (_event, botId: string) => requireLocalBots().takeover(botId));
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TAKEOVER,
+		(_event, botId: string, options?: { preserveActiveRun?: boolean }) => requireLocalBots().takeover(botId, options),
+	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RELEASE, (_event, botId: string) => requireLocalBots().release(botId));
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, (_event, botId: string, relPath?: string) =>
 		requireLocalBots().listFiles(botId, relPath),
@@ -666,22 +671,63 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE,
-		(_event, groupId: string, content: string, attachments?: BotAttachment[]) =>
-			requireLocalBots().sendGroupMessage(groupId, content, attachments),
+		(_event, groupId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
+			requireLocalBots().sendGroupMessage(groupId, content, attachments, clientMessageId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, (_event, groupId: string) =>
-		requireLocalBots().listGroupMessages(groupId),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES,
+		(_event, groupId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
+			requireLocalBots().listGroupMessages(groupId, options?.limit, options?.beforeCreatedAt),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, (_event, targetKey: string, readAt?: number) => {
 		requireLocalBots().markRead(targetKey, readAt);
 	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, (_event, botId: string) =>
+		requireLocalBots().getComputer(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, (_event, botId: string) =>
+		requireLocalBots().getResourceStats(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, (_event, botId?: string, limit?: number) =>
+		requireLocalBots().listLogs(botId, limit),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, (_event, filter) => requireLocalBots().listMemories(filter));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, (_event, input) => requireLocalBots().addMemory(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, (_event, id: string, patch) =>
+		requireLocalBots().updateMemory(id, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, (_event, id: string) => requireLocalBots().deleteMemory(id));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, (_event, botId?: string) =>
+		requireLocalBots().listFileWatches(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, (_event, input) => requireLocalBots().createFileWatch(input));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, (_event, id: string, patch) =>
+		requireLocalBots().updateFileWatch(id, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, (_event, id: string) =>
+		requireLocalBots().deleteFileWatch(id),
+	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
 		(_event, query?: string, options?: { refresh?: boolean; botId?: string }) =>
 			requireLocalBots().searchConnectors(query, options),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, (_event, input) =>
-		requireLocalBots().runConnectorAction(input),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, (_event, input, botId?: string) =>
+		requireLocalBots().runConnectorAction(input, botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, (_event, botId?: string) =>
+		requireLocalBots().listSkills(botId),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD,
+		(_event, targetKind: "bot" | "group", messageId: string, answer: string, dismissed?: boolean) =>
+			requireLocalBots().answerViewCard(targetKind, messageId, answer, dismissed),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, (_event, workRef: string, answer: string) =>
+		requireLocalBots().answerDelegation(workRef, answer),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, (_event, query: string, limit?: number) =>
+		requireLocalBots().searchMessages(query, limit),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, () =>
 		deps.localDocker
@@ -1012,7 +1058,23 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return { id: payload.command.id, type: "response", success: false, error: "No window" };
 		const issuerTabId = sidecarPool.activeTabForWindow(win);
-		return dispatchRpcCommand(win, sidecarPool.sidecarForWindow(win), issuerTabId, payload);
+		const sidecar = sidecarPool.sidecarForWindow(win);
+		// When no coding-tab sidecar is ready (e.g. Bot-only session), route stateless voice/skill RPCs
+		// through the local bot sidecar so TTS and /skill:* still work (#22).
+		if (
+			(sidecar?.status !== "ready" || !sidecar.rpcClient) &&
+			deps.localBots &&
+			(payload.command.type === "synthesize_speech" ||
+				payload.command.type === "get_skills" ||
+				payload.command.type === "get_settings")
+		) {
+			try {
+				return await deps.localBots.runSidecarCommand(payload.command, undefined, payload.timeoutMs ?? 20_000);
+			} catch {
+				// Fall through to standard error response below.
+			}
+		}
+		return dispatchRpcCommand(win, sidecar, issuerTabId, payload);
 	});
 
 	// RPC addressed at a specific tab. Split panes use this for every command;

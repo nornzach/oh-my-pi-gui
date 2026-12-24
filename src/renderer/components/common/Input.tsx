@@ -18,6 +18,7 @@ const BASE_INPUT =
 const FIELD_SIZE = {
 	default: "px-3 py-[9px] text-omp-lg",
 	compact: "px-2.5 py-1.5 text-omp-md",
+	xs: "px-2 py-1 text-omp-xs",
 } as const;
 
 /** Resting hairline + teal focus ring; error swaps both for the error tokens. */
@@ -31,24 +32,36 @@ function FieldShell({
 	label,
 	error,
 	hint,
+	className,
 	children,
 }: {
 	label?: string;
 	error?: string;
 	hint?: string;
+	className?: string;
 	children: ReactNode;
 }) {
+	const shellClass = `block ${className ?? ""}`.trim();
+	const feedback = error ? (
+		<span data-field-error="" className="mt-1.5 block text-omp-md text-(--omp-error)">
+			{error}
+		</span>
+	) : hint ? (
+		<span className="mt-1.5 block text-omp-md text-(--omp-dim)">{hint}</span>
+	) : null;
+	if (!label) {
+		return (
+			<div className={shellClass}>
+				{children}
+				{feedback}
+			</div>
+		);
+	}
 	return (
-		<label className="block">
-			{label && <span className="mb-1.5 block text-omp-md font-medium text-(--omp-text-secondary)">{label}</span>}
+		<label className={shellClass}>
+			<span className="mb-1.5 block text-omp-md font-medium text-(--omp-text-secondary)">{label}</span>
 			{children}
-			{error ? (
-				<span data-field-error="" className="mt-1.5 block text-omp-md text-(--omp-error)">
-					{error}
-				</span>
-			) : hint ? (
-				<span className="mt-1.5 block text-omp-md text-(--omp-dim)">{hint}</span>
-			) : null}
+			{feedback}
 		</label>
 	);
 }
@@ -61,17 +74,22 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
 	mono?: boolean;
 	/** Dense-form size; see FIELD_SIZE. */
 	compact?: boolean;
+	/** Explicit density step (overrides `compact`). */
+	fieldSize?: keyof typeof FIELD_SIZE;
+	/** Class applied to the outer `<label>` wrapper (for flex/width layout). */
+	wrapperClassName?: string;
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
-	{ label, error, hint, mono, compact, className, ...rest },
+	{ label, error, hint, mono, compact, fieldSize, wrapperClassName, className, ...rest },
 	ref,
 ) {
+	const resolvedSize = fieldSize ?? (compact ? "compact" : "default");
 	return (
-		<FieldShell label={label} error={error} hint={hint}>
+		<FieldShell label={label} error={error} hint={hint} className={wrapperClassName}>
 			<input
 				ref={ref}
-				className={`${BASE_INPUT} ${FIELD_SIZE[compact ? "compact" : "default"]} ${stateClasses(Boolean(error))} ${mono ? "font-mono" : ""} ${className ?? ""}`.trim()}
+				className={`${BASE_INPUT} ${FIELD_SIZE[resolvedSize]} ${stateClasses(Boolean(error))} ${mono ? "font-mono" : ""} ${className ?? ""}`.trim()}
 				{...rest}
 			/>
 		</FieldShell>

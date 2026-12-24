@@ -65,29 +65,35 @@ export function BotConnectionBadge() {
 	const hostMode = useBotHostStore(state => state.hostMode);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
+	const connectionState = useBotHostStore(state => state.connectionState);
 	const error = useBotHostStore(state => state.error);
-	const label = error
-		? t("bots.connection.error")
-		: connecting
-			? t("bots.connection.connecting")
-			: connected
-				? t("bots.connection.connected")
-				: t("bots.connection.offline");
-	const quietLocalHealthy = hostMode === "local" && connected && !connecting && !error;
-	const tone = error
-		? "border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-0.5 text-(--omp-error)"
-		: connecting
-			? "border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-0.5 text-(--omp-warning)"
-			: connected
-				? "px-1.5 py-0.5 text-(--omp-muted)"
-				: "border border-(--omp-border-muted) px-2.5 py-0.5 text-(--omp-muted)";
-	const dot = error
-		? "bg-(--omp-error)"
-		: connecting
-			? "bg-(--omp-warning)"
-			: connected
-				? "bg-(--omp-success)"
-				: "bg-(--omp-border-strong)";
+	const isConnecting = connecting || connectionState === "connecting";
+	const reconnecting = connectionState === "reconnecting";
+	const label =
+		error && !reconnecting
+			? t("bots.connection.error")
+			: isConnecting || reconnecting
+				? t("bots.connection.connecting")
+				: connected
+					? t("bots.connection.connected")
+					: t("bots.connection.offline");
+	const quietLocalHealthy = hostMode === "local" && connected && !isConnecting && !reconnecting && !error;
+	const tone =
+		error && !reconnecting
+			? "border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-0.5 text-(--omp-error)"
+			: isConnecting || reconnecting
+				? "border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-0.5 text-(--omp-warning)"
+				: connected
+					? "px-1.5 py-0.5 text-(--omp-muted)"
+					: "border border-(--omp-border-muted) px-2.5 py-0.5 text-(--omp-muted)";
+	const dot =
+		error && !reconnecting
+			? "bg-(--omp-error)"
+			: isConnecting || reconnecting
+				? "bg-(--omp-warning)"
+				: connected
+					? "bg-(--omp-success)"
+					: "bg-(--omp-border-strong)";
 	return (
 		<span
 			aria-label={label}
@@ -104,12 +110,15 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const t = useT();
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
+	const connectionState = useBotHostStore(state => state.connectionState);
 	const error = useBotHostStore(state => state.error);
-	const refresh = useBotHostStore(state => state.refresh);
-	if (connected && !connecting && !error) return null;
-	const failed = !!error;
-	const Icon = failed ? AlertTriangle : connecting ? LoaderCircle : WifiOff;
-	const message = error ?? t(connecting ? "bots.connection.connecting" : "bots.connection.offline");
+	const reconnectNow = useBotHostStore(state => state.reconnectNow);
+	const isConnecting = connecting || connectionState === "connecting";
+	const reconnecting = connectionState === "reconnecting";
+	if (connected && !isConnecting && !reconnecting && !error) return null;
+	const failed = !!error && !reconnecting;
+	const Icon = failed ? AlertTriangle : isConnecting || reconnecting ? LoaderCircle : WifiOff;
+	const message = error ?? t(isConnecting || reconnecting ? "bots.connection.connecting" : "bots.connection.offline");
 	return (
 		<div
 			aria-live="polite"
@@ -124,7 +133,7 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 		>
 			<Icon
 				className={
-					connecting && !failed
+					(isConnecting || reconnecting) && !failed
 						? "animate-spin shrink-0 text-(--omp-warning)"
 						: failed
 							? "shrink-0 text-(--omp-error)"
@@ -133,10 +142,10 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 				size={13}
 			/>
 			<span className="min-w-0 flex-1 break-words">{message}</span>
-			{!connecting && (
+			{!isConnecting && (
 				<button
 					type="button"
-					onClick={() => void refresh().catch(() => undefined)}
+					onClick={() => void reconnectNow().catch(() => undefined)}
 					className="shrink-0 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
 				>
 					{t("bots.retry")}
@@ -151,7 +160,7 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 					{t("bots.settings")}
 				</button>
 			)}
-			{!failed && !connecting && <Wifi className="shrink-0 opacity-60" size={13} />}
+			{!failed && !isConnecting && !reconnecting && <Wifi className="shrink-0 opacity-60" size={13} />}
 		</div>
 	);
 }

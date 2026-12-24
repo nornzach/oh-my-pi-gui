@@ -24,6 +24,8 @@ export interface CronSpec {
 	days: Set<number>;
 	months: Set<number>;
 	weekdays: Set<number>;
+	/** Hour field was `*` (wildcard hourly/sub-hourly schedules also run across repeated DST fall-back hours). */
+	anyHour: boolean;
 	/** Day-of-month field was `*` (vixie: then only the weekday restricts). */
 	anyDay: boolean;
 	/** Day-of-week field was `*`. */
@@ -105,8 +107,9 @@ export function parseCron(expr: string): CronSpec | null {
 		months: new Set(months),
 		// 7 is Sunday too.
 		weekdays: new Set(weekdays.map(day => (day === 7 ? 0 : day))),
-		anyDay: dayField.startsWith("*"),
-		anyWeekday: weekdayField.startsWith("*"),
+		anyHour: hourField === "*",
+		anyDay: dayField === "*",
+		anyWeekday: weekdayField === "*",
 	};
 }
 
@@ -167,21 +170,28 @@ function zoneOffset(instant: number, tz: string): number {
 }
 
 /**
- * The first instant whose wall clock in `tz` reads `wall`, or null when a
- * daylight-saving gap skips that time.
+ * All instants whose wall clock in `tz` reads `wall`, sorted chronologically
+ * (empty in a spring-forward gap, 2 entries during a fall-back repeated hour).
  */
-export function wallTimeToInstant(wall: WallTime, tz: string): number | null {
+export function wallTimeToInstants(wall: WallTime, tz: string): number[] {
 	const naive = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
 	// Offsets run from UTC-12 to UTC+14, so the real instant lies within a day
 	// of the naive one; the offsets a day either side are the two in force
 	// around it (equal outside transitions). Half a day misses both sides in
 	// zones past UTC+12, such as Chatham's 03:45 fall-back at UTC+13:45.
 	const offsets = new Set([zoneOffset(naive - DAY_MS, tz), zoneOffset(naive + DAY_MS, tz)]);
-	const candidates = [...offsets]
+	return [...offsets]
 		.map(offset => naive - offset)
 		.filter(instant => sameWall(wallTimeAt(instant, tz), wall))
 		.sort((a, b) => a - b);
-	return candidates[0] ?? null;
+}
+
+/**
+ * The first instant whose wall clock in `tz` reads `wall`, or null when a
+ * daylight-saving gap skips that time.
+ */
+export function wallTimeToInstant(wall: WallTime, tz: string): number | null {
+	return wallTimeToInstants(wall, tz)[0] ?? null;
 }
 
 function cronDayMatches(spec: CronSpec, day: number, weekday: number): boolean {
@@ -200,14 +210,24 @@ function nextCronFire(spec: CronSpec, tz: string, after: number): number | null 
 		const month = date.getUTCMonth() + 1;
 		const day = date.getUTCDate();
 		if (!spec.months.has(month) || !cronDayMatches(spec, day, date.getUTCDay())) continue;
+		let bestOnDay: number | null = null;
 		for (const hour of spec.hours) {
-			if (offset === 0 && hour < start.hour) continue;
+			if (offset === 0 && hour < Math.max(0, start.hour - 1)) continue;
 			for (const minute of spec.minutes) {
-				if (offset === 0 && hour === start.hour && minute < start.minute) continue;
-				const instant = wallTimeToInstant({ year, month, day, hour, minute }, tz);
-				if (instant !== null && instant > after) return instant;
+				if (offset === 0 && !spec.anyHour && hour === start.hour && minute < start.minute) continue;
+				const instants = wallTimeToInstants({ year, month, day, hour, minute }, tz);
+				if (instants.length === 0) continue;
+				const candidate = spec.anyHour
+					? instants.find(t => t > after)
+					: instants[0] > after
+						? instants[0]
+						: undefined;
+				if (candidate !== undefined && (bestOnDay === null || candidate < bestOnDay)) {
+					bestOnDay = candidate;
+				}
 			}
 		}
+		if (bestOnDay !== null) return bestOnDay;
 	}
 	return null;
 }

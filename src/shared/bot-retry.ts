@@ -24,8 +24,17 @@ export function wouldCreateWaitCycle(
 	waitGraph: ReadonlyMap<string, ReadonlySet<string> | ReadonlyMap<string, number>>,
 	fromBotId: string,
 	toBotId: string,
+	ignoreEdge?: { from: string; to: string } | ReadonlyArray<{ from: string; to: string }>,
 ): boolean {
 	if (fromBotId === toBotId) return true;
+	const ignoredList = ignoreEdge ? (Array.isArray(ignoreEdge) ? ignoreEdge : [ignoreEdge]) : [];
+	const ignoredCount = (from: string, to: string): number => {
+		let count = 0;
+		for (const edge of ignoredList) {
+			if (edge.from === from && edge.to === to) count += 1;
+		}
+		return count;
+	};
 	const visited = new Set<string>();
 	const stack = [toBotId];
 	while (stack.length > 0) {
@@ -35,9 +44,16 @@ export function wouldCreateWaitCycle(
 		visited.add(current);
 		const edges = waitGraph.get(current);
 		if (!edges) continue;
-		const targets = edges instanceof Map ? edges.keys() : edges;
-		for (const next of targets) {
-			if (!visited.has(next)) stack.push(next);
+		if ("get" in edges) {
+			for (const [next, count] of edges.entries()) {
+				const effectiveCount = count - ignoredCount(current, next);
+				if (effectiveCount > 0 && !visited.has(next)) stack.push(next);
+			}
+		} else {
+			for (const next of edges) {
+				if (ignoredCount(current, next) > 0) continue;
+				if (!visited.has(next)) stack.push(next);
+			}
 		}
 	}
 	return false;
@@ -168,7 +184,8 @@ const RETRYABLE_PATTERNS: RegExp[] = [
 	/\bunexpected eof\b/i,
 	/\bterminated\b/i,
 	/\bstream (closed|ended|interrupted|error|stall(ed)?)\b/i,
-	/\btimed out\b|\btimeout\b/i,
+	/\b(?:request|connection|socket|network|stream|gateway|upstream|provider|rpc|connect|read|idle|http|fetch|headers|body|response)\s+(?:timed out|timeout)\b/i,
+	/\b(?:timed out|timeout)\s+(?:waiting for|connecting to|reading from|talking to)\b/i,
 	/\bdid not (become ready|start) in time\b/i,
 	/\bbot desktop did not become ready\b/i,
 	/\bbroken pipe\b/i,

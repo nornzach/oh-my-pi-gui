@@ -12,8 +12,16 @@ services:
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: ${OMP_BOT_AUTH_FILE:-}
       OMP_BOT_AGENT_SEED_DIR: ${OMP_BOT_AGENT_SEED_DIR:-}
+      OMP_BOT_AUTH_GATEWAY_URL: ${OMP_BOT_AUTH_GATEWAY_URL:-}
+      OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE: ${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}
+      OMP_BOT_AUTH_GATEWAY_MODELS: ${OMP_BOT_AUTH_GATEWAY_MODELS:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      PI_PROXY: ${PI_PROXY:-}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${OMP_BOT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:7800/health'); if (!r.ok) process.exit(1)"]
@@ -22,7 +30,7 @@ services:
       retries: 10
       start_period: 3s
     networks:
-      omp-bot:
+      omp-control:
         aliases:
           - omp-bot-host-supervisor
 
@@ -40,6 +48,7 @@ services:
       OMP_BOT_CPUS: ${OMP_BOT_CPUS:-2}
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080
+      OMP_BOT_TRUST_PROXY: ${OMP_BOT_TRUST_PROXY:-0}
     ports:
       - "${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
     volumes:
@@ -48,7 +57,7 @@ services:
       supervisor:
         condition: service_healthy
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-control, omp-edge]
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -56,7 +65,7 @@ services:
     command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
     depends_on: [host]
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-edge]
 
   cloudflared-named:
     image: cloudflare/cloudflared:latest
@@ -66,11 +75,19 @@ services:
       TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
     restart: unless-stopped
-    networks: [omp-bot]
+    networks: [omp-edge]
 
 networks:
+  omp-control:
+    name: omp-bot-control
+    internal: true
+  omp-edge:
+    name: omp-bot-edge
   omp-bot:
     name: omp-bot
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
 
 volumes:
   bot-host-data:

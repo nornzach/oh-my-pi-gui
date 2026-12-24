@@ -6,28 +6,32 @@ import {
 	Check,
 	ChevronDown,
 	ChevronRight,
-	Clock3,
 	GitBranch,
 	Hand,
+	Mic,
 	Monitor,
 	Paperclip,
 	Plug,
 	RotateCw,
 	ShieldAlert,
+	SlidersHorizontal,
 	Sparkles,
 	Square,
+	Users,
 	X,
 } from "lucide-react";
 import {
 	type ClipboardEvent,
 	type DragEvent,
 	Fragment,
+	memo,
 	useCallback,
 	useEffect,
 	useMemo,
 	useRef,
 	useState,
 } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
@@ -44,26 +48,35 @@ import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { useLang, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
+import { useMinuteTick } from "../../lib/now-tick";
 import { insertQuote, toBlockquote } from "../../lib/quote-selection";
+import { useTabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useInputHistoryStore } from "../../stores/input-history";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { TranscriptQuoteAction } from "../chat/TranscriptQuoteAction";
-import { Button } from "../common";
+import { Button, ConfirmDialog } from "../common";
 import { Collapse } from "../common/Collapse";
 import { Glide } from "../common/Glide";
+import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, inferBotAvatarState } from "./avatar/BotAvatar";
-import {
-	BotAttachmentTray,
-	BotMessageAttachments,
-	readBotAttachmentsFromFiles,
-	revokeAttachmentBlobUrls,
-} from "./BotAttachments";
+import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
 import { BotConnectorPopover } from "./BotConnectorPopover";
+import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { BotComposerQuickControls, BotInlineFindBar, BotMessageActionBar } from "./BotMessageActions";
+import { type BotSlashItem, BotSlashPopover } from "./BotSlashPopover";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
+import {
+	ApprovalCountdown,
+	type BotDrawerFocus,
+	botChatWidthClass,
+	handleTablistArrowKey,
+	UserMessageText,
+	useBotDictation,
+} from "./bot-chat-helpers";
 import {
 	formatBotDateDivider,
 	formatBotExactDateTime,
@@ -78,60 +91,500 @@ import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-f
 import { RoutineProposalCard } from "./RoutineProposalCard";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
-export type BotDrawerTab = "computer" | "routines" | "activity" | "settings";
+export type BotDrawerTab = "computer" | "routines" | "memory" | "activity" | "settings";
 
 export interface BotChatPanelProps {
 	bot: BotProfile;
-	onOpenDrawer?: (tab: BotDrawerTab) => void;
+	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
+	onSelectBot?: (botId: string) => void;
 }
 
-const SCROLL_BOTTOM_THRESHOLD = 80;
+const SCROLL_BOTTOM_THRESHOLD = 24;
 const JUMP_TO_LATEST_SHOW_THRESHOLD = 160;
 const AUTO_RECEIPT_WINDOW_MS = 90 * 1000;
 const EMPTY_MESSAGES: BotMessage[] = [];
 const EMPTY_ATTACHMENTS: BotAttachment[] = [];
+const EMPTY_STEPS: BotToolStep[] = [];
+const FILTER_KEYS = ["all", "chat", "routines"] as const;
 
-function formatApprovalCountdown(ms: number): string {
-	const totalSec = Math.max(0, Math.ceil(ms / 1000));
-	const mins = Math.floor(totalSec / 60);
-	const secs = totalSec % 60;
-	if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
-	return `${secs}s`;
+/**
+ * Isolated live streaming turn — sole subscriber to `streaming[bot.id]`, `workingPhrases[bot.id]`,
+ * and `toolSteps[activeRun.id]` so 60–120fps token deltas never re-render historical rows (#24, #28).
+ */
+const BotLiveTurn = memo(function BotLiveTurn({
+	bot,
+	activeRun,
+	showToolSteps,
+	hasPendingApproval,
+	hasError,
+	botsById,
+}: {
+	bot: BotProfile;
+	activeRun: BotRun | null;
+	showToolSteps: boolean;
+	hasPendingApproval: boolean;
+	hasError: boolean;
+	botsById: Map<string, BotProfile>;
+}) {
+	const t = useT();
+	const streamingText = useBotHostStore(s => s.streaming[bot.id] ?? "");
+	const workingPhrase = useBotHostStore(s => s.workingPhrases[bot.id]);
+	const activeRunSteps = useBotHostStore(s => (activeRun ? (s.toolSteps[activeRun.id] ?? EMPTY_STEPS) : EMPTY_STEPS));
+	const isWorking = Boolean(activeRun) || bot.status === "provisioning";
+	const [justFinished, setJustFinished] = useState(false);
+	const prevWorkingRef = useRef(isWorking);
+	useEffect(() => {
+		const wasWorking = prevWorkingRef.current;
+		prevWorkingRef.current = isWorking;
+		if (hasError) {
+			setJustFinished(false);
+			return;
+		}
+		if (wasWorking && !isWorking) setJustFinished(true);
+	}, [isWorking, hasError]);
+	useEffect(() => {
+		if (!justFinished) return;
+		const timer = setTimeout(() => setJustFinished(false), 650);
+		return () => clearTimeout(timer);
+	}, [justFinished]);
+
+	const runningStep = useMemo(
+		() => activeRunSteps.find(step => step.state === "running") ?? activeRunSteps[activeRunSteps.length - 1],
+		[activeRunSteps],
+	);
+	const runningToolName = runningStep?.state === "running" ? runningStep.toolName : null;
+	const liveAvatarState = useMemo(
+		() =>
+			inferBotAvatarState({
+				isWorking,
+				activeToolName: runningToolName,
+				hasPendingApproval,
+				hasError,
+				justFinished,
+			}),
+		[isWorking, runningToolName, hasPendingApproval, hasError, justFinished],
+	);
+	const isRetryingRun = Boolean(activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0);
+	const liveProgressText = useMemo(() => {
+		if (activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0) {
+			return t("bots.retrying", {
+				attempt: activeRun.retryAttempt,
+				max: activeRun.retryMaxAttempts ?? 3,
+			});
+		}
+		if (showToolSteps) {
+			return workingPhrase || t("bots.thinking");
+		}
+		return friendlyToolProgressLabel(runningStep, botsById, t) || t("bots.thinking");
+	}, [activeRun, showToolSteps, workingPhrase, runningStep, botsById, t]);
+
+	if (!isWorking && !streamingText && activeRunSteps.length === 0) return null;
+
+	return (
+		<div className="omp-msg-enter flex items-start gap-3">
+			<div className="mt-0.5 shrink-0">
+				<BotAvatar
+					botId={bot.id}
+					color={bot.avatarColor}
+					interactive={false}
+					shape={bot.avatarShape}
+					size={34}
+					state={liveAvatarState}
+				/>
+			</div>
+			<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+				<div className="flex items-center gap-2">
+					<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
+				</div>
+				{showToolSteps && activeRunSteps.length > 0 && <ToolRunGroup steps={activeRunSteps} />}
+				{streamingText ? (
+					<div className="omp-streaming omp-bot-prose text-omp-md text-(--omp-text)">
+						<StreamingMarkdown content={streamingText} />
+					</div>
+				) : isRetryingRun || !(showToolSteps && activeRunSteps.length > 0) ? (
+					<div>
+						<div
+							data-bot-thinking=""
+							className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
+								isRetryingRun
+									? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
+									: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
+							}`}
+						>
+							{isRetryingRun ? <RotateCw size={12} className="animate-spin shrink-0" /> : <WorkingDots />}
+							<span>{liveProgressText}</span>
+							{isRetryingRun && activeRun?.retryReason && (
+								<span className="truncate text-omp-xxs opacity-80">· {activeRun.retryReason}</span>
+							)}
+						</div>
+					</div>
+				) : null}
+			</div>
+		</div>
+	);
+});
+
+interface BotMessageRowProps {
+	msg: BotMessage;
+	bot: BotProfile;
+	fromBot?: BotProfile;
+	showTimeGap: boolean;
+	isGroupedContinuation: boolean;
+	animateItem: boolean;
+	isHighlighted: boolean;
+	showStepsAbove: boolean;
+	runSteps: BotToolStep[];
+	regeneratePrompt: BotMessage | null;
+	handoffExpanded: boolean;
+	sending: boolean;
+	timeNow: number;
+	timeLabels: {
+		today: string;
+		yesterday: string;
+		justNow: string;
+		minutesAgo: (count: number) => string;
+	};
+	onQuote: (quoteMarkdown: string) => void;
+	onEdit: (text: string) => void;
+	onRetryPrompt: (prompt: BotMessage) => void;
+	onViewCardAction: (messageId: string, value: string, options?: { dismissed?: boolean }) => Promise<void>;
+	onOpenRoutines?: () => void;
+	onToggleHandoff: (messageId: string) => void;
 }
 
-export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
+const BotMessageRow = memo(function BotMessageRow({
+	msg,
+	bot,
+	fromBot,
+	showTimeGap,
+	isGroupedContinuation,
+	animateItem,
+	isHighlighted,
+	showStepsAbove,
+	runSteps,
+	regeneratePrompt,
+	handoffExpanded,
+	sending,
+	timeNow,
+	timeLabels,
+	onQuote,
+	onEdit,
+	onRetryPrompt,
+	onViewCardAction,
+	onOpenRoutines,
+	onToggleHandoff,
+}: BotMessageRowProps) {
+	const t = useT();
+	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
+	const handleQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
+	const handleEdit = useCallback(() => onEdit(msg.content), [msg.content, onEdit]);
+	const handleRetry = useCallback(() => {
+		if (regeneratePrompt) onRetryPrompt(regeneratePrompt);
+	}, [onRetryPrompt, regeneratePrompt]);
+	const handleCardAction = useCallback(
+		(value: string, options?: { dismissed?: boolean }) => onViewCardAction(msg.id, value, options),
+		[msg.id, onViewCardAction],
+	);
+
+	// Hide duplicate plain text when legacy messages stored viewCard.title verbatim as content (#33).
+	const showMarkdownContent = Boolean(
+		msg.content && (!msg.viewCard || msg.content.trim() !== (msg.viewCard.title ?? "").trim()),
+	);
+
+	if (msg.role === "user") {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				data-bot-message-role="user"
+				className={`group flex flex-col items-end gap-1 ${settledClass} ${animateItem ? "omp-msg-enter" : ""} ${
+					isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""
+				}`}
+			>
+				<div className="flex max-w-[78%] flex-col gap-2 rounded-2xl rounded-br-md border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
+					<BotMessageAttachments attachments={msg.attachments} botId={bot.id} />
+					{msg.content && <UserMessageText content={msg.content} />}
+				</div>
+				<div className="flex items-center gap-1.5 px-1">
+					<BotMessageActionBar
+						content={msg.content}
+						align="end"
+						disabled={sending}
+						onQuote={handleQuote}
+						onEdit={handleEdit}
+					/>
+					{!showTimeGap && (
+						<span
+							title={formatBotExactDateTime(msg.createdAt)}
+							className="text-omp-xxs tabular-nums text-(--omp-dim)"
+						>
+							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+						</span>
+					)}
+				</div>
+			</div>
+		);
+	}
+
+	if (msg.role === "system" && msg.source === "handoff") {
+		const fromName = fromBot?.name ?? t("bots.chiefBadge");
+		const lines = msg.content.split(/\r?\n/).filter(Boolean);
+		const hasMoreLines = lines.length > 1 || msg.content.length > 180;
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				data-bot-message-role="system"
+				className={`pl-[var(--omp-bot-gutter)] ${settledClass} ${animateItem ? "omp-msg-enter" : ""}`}
+			>
+				<div
+					className={`omp-bot-surface-subtle flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 text-omp-xs ${
+						isHighlighted ? "ring-2 ring-(--omp-accent)/60" : ""
+					}`}
+				>
+					<div className="flex items-center gap-2">
+						{fromBot && (
+							<BotAvatar
+								botId={fromBot.id}
+								color={fromBot.avatarColor}
+								interactive={false}
+								shape={fromBot.avatarShape}
+								size={18}
+								still
+							/>
+						)}
+						<span className="font-medium text-(--omp-text)">{t("bots.handoffFrom", { name: fromName })}</span>
+						{msg.workRef && (
+							<span className="rounded-md bg-(--omp-accent-dim) px-1.5 py-px font-mono text-omp-xxs font-medium text-(--omp-accent)">
+								#{msg.workRef}
+							</span>
+						)}
+						<span
+							title={formatBotExactDateTime(msg.createdAt)}
+							className="ml-auto shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
+						>
+							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+						</span>
+					</div>
+					<div
+						className={
+							handoffExpanded
+								? "whitespace-pre-wrap break-words text-(--omp-text-secondary)"
+								: "line-clamp-3 whitespace-pre-wrap break-words text-(--omp-text-secondary)"
+						}
+					>
+						{handoffExpanded ? msg.content : (lines[0] ?? msg.content)}
+					</div>
+					{hasMoreLines && (
+						<button
+							type="button"
+							aria-expanded={handoffExpanded}
+							onClick={() => onToggleHandoff(msg.id)}
+							className="self-start text-omp-xxs font-medium text-(--omp-accent) hover:underline"
+						>
+							{handoffExpanded ? t("bots.approval.hideDetails") : t("bots.approval.showDetails")}
+						</button>
+					)}
+				</div>
+			</div>
+		);
+	}
+
+	if (isGroupedContinuation) {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				data-bot-message-role={msg.role}
+				className={`group relative -mt-2 flex flex-col gap-1.5 pl-[var(--omp-bot-gutter)] ${settledClass} ${
+					animateItem ? "omp-msg-enter" : ""
+				} ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 py-1" : ""}`}
+			>
+				<span
+					title={formatBotExactDateTime(msg.createdAt)}
+					className="pointer-events-none absolute top-[4px] left-0 w-[34px] text-right text-omp-xxs tabular-nums text-(--omp-dim) opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+				>
+					{formatClockTime(msg.createdAt)}
+				</span>
+				<BotMessageAttachments attachments={msg.attachments} botId={bot.id} />
+				{showMarkdownContent && (
+					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
+						<MarkdownRenderer content={msg.content} />
+					</div>
+				)}
+				{msg.viewCard && (
+					<BotViewCardRenderer
+						key={msg.viewCard.id}
+						card={msg.viewCard}
+						botId={bot.id}
+						onAction={handleCardAction}
+					/>
+				)}
+				<BotMessageActionBar
+					content={msg.content}
+					disabled={sending}
+					onQuote={handleQuote}
+					onRetry={regeneratePrompt ? handleRetry : undefined}
+				/>
+			</div>
+		);
+	}
+
+	return (
+		<div
+			data-bot-message-id={msg.id}
+			data-run-id={msg.runId ?? undefined}
+			data-bot-message-role={msg.role}
+			className={`group flex items-start gap-3 ${settledClass} ${animateItem ? "omp-msg-enter" : ""} ${
+				isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""
+			}`}
+		>
+			<div className="mt-0.5 shrink-0">
+				<BotAvatar
+					botId={bot.id}
+					color={bot.avatarColor}
+					interactive={false}
+					shape={bot.avatarShape}
+					size={34}
+					still
+				/>
+			</div>
+			<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+				<div className="flex items-center gap-2">
+					<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
+					{msg.source === "routine" && (
+						<button
+							type="button"
+							onClick={onOpenRoutines}
+							title={t("bots.routines")}
+							className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-border) hover:text-(--omp-text)"
+						>
+							<CalendarClock size={11} className="text-(--omp-accent)" />
+							{msg.routineName || t("bots.routines")}
+						</button>
+					)}
+					{msg.workRef && (
+						<span className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-omp-xxs text-(--omp-muted)">
+							<GitBranch size={11} className="text-(--omp-accent)" />
+							{msg.workRef}
+						</span>
+					)}
+					{!showTimeGap && (
+						<span
+							title={formatBotExactDateTime(msg.createdAt)}
+							className="text-omp-xxs tabular-nums text-(--omp-dim)"
+						>
+							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+						</span>
+					)}
+				</div>
+
+				{showStepsAbove && <ToolRunGroup steps={runSteps} />}
+
+				<BotMessageAttachments attachments={msg.attachments} botId={bot.id} />
+				{showMarkdownContent && (
+					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
+						<MarkdownRenderer content={msg.content} />
+					</div>
+				)}
+				{msg.viewCard && (
+					<BotViewCardRenderer
+						key={msg.viewCard.id}
+						card={msg.viewCard}
+						botId={bot.id}
+						onAction={handleCardAction}
+					/>
+				)}
+				<BotMessageActionBar
+					content={msg.content}
+					disabled={sending}
+					onQuote={handleQuote}
+					onRetry={regeneratePrompt ? handleRetry : undefined}
+				/>
+			</div>
+		</div>
+	);
+});
+
+export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelProps) {
 	const t = useT();
 	const { lang } = useLang();
 	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
+	const chatWidth = useUiStore(s => s.chatWidth);
+	const colWidthClass = botChatWidthClass(chatWidth);
 	const targetKey = `bot:${bot.id}`;
 	const rawMessages = useBotHostStore(s => s.messages[bot.id]);
 	const messagesLoaded = useBotHostStore(s => Boolean(s.messagesLoadedByBot[bot.id]));
+	const hasMoreMessages = useBotHostStore(s => Boolean(s.hasMoreMessagesByBot[bot.id]));
+	const loadingOlder = useBotHostStore(s => Boolean(s.loadingOlderByTarget[targetKey]));
+	const optimisticQueuedIds = useBotHostStore(s => s.optimisticQueuedIds);
 	const messages = rawMessages ?? EMPTY_MESSAGES;
-	const streamingText = useBotHostStore(s => s.streaming[bot.id] ?? "");
-	const runs = useBotHostStore(s => s.runs);
-	const approvals = useBotHostStore(s => s.approvals);
-	const routineProposals = useBotHostStore(s => s.routineProposals);
+	const hasStreamingText = useBotHostStore(s => Boolean(s.streaming[bot.id]));
+	const botRuns = useBotHostStore(
+		useShallow(s => s.runs.filter((run: BotRun) => run.botId === bot.id && !run.groupId)),
+	);
+	const approvals = useBotHostStore(
+		useShallow(s => s.approvals.filter((item: BotApproval) => item.state === "pending" && !item.groupId)),
+	);
+	const botRawProposals = useBotHostStore(
+		useShallow(s => s.routineProposals.filter((p: BotRoutineProposal) => p.botId === bot.id)),
+	);
 	const bots = useBotHostStore(s => s.bots);
-	const delegations = useBotHostStore(s => s.delegations);
+	const workingPhrases = useBotHostStore(s => s.workingPhrases);
+	const botDelegations = useBotHostStore(
+		useShallow(s => {
+			const roots = s.delegations.filter(d => d.fromBotId === bot.id && !d.groupId).slice(0, 20);
+			if (roots.length === 0) return [] as BotDelegation[];
+			const byId = new Map<string, BotDelegation>();
+			const knownRefs = new Set<string>();
+			for (const d of roots) {
+				byId.set(d.id, d);
+				knownRefs.add(d.workRef);
+			}
+			let grew = true;
+			while (grew) {
+				grew = false;
+				for (const d of s.delegations) {
+					if (byId.has(d.id)) continue;
+					if (d.parentWorkRef && knownRefs.has(d.parentWorkRef)) {
+						byId.set(d.id, d);
+						knownRefs.add(d.workRef);
+						grew = true;
+					}
+				}
+			}
+			return [...byId.values()].sort((a, b) => {
+				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+				if (b.parentWorkRef === a.workRef) return -1;
+				if (a.parentWorkRef === b.workRef) return 1;
+				return 0;
+			});
+		}),
+	);
 	const toolSteps = useBotHostStore(s => s.toolSteps);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const hostMode = useBotHostStore(s => s.hostMode);
-	const workingPhrase = useBotHostStore(s => s.workingPhrases[bot.id]);
 	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
 	const storedDraft = useBotHostStore(s => s.draftsByTarget[targetKey]);
 	const unreadDividerMessageId = useBotHostStore(s => s.unreadDividerMessageIdByTarget[targetKey]);
 	const jumpToRunRequest = useBotHostStore(s => s.jumpToRunRequest);
 	const sendMessage = useBotHostStore(s => s.sendMessage);
+	const loadOlderMessages = useBotHostStore(s => s.loadOlderMessages);
+	const answerViewCard = useBotHostStore(s => s.answerViewCard);
 	const runRoutine = useBotHostStore(s => s.runRoutine);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
+	const answerDelegation = useBotHostStore(s => s.answerDelegation);
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
 	const dismissFailedRun = useBotHostStore(s => s.dismissFailedRun);
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
+	const resetBotSession = useBotHostStore(s => s.resetBotSession);
+	const rpc = useTabRpc();
+	const activeTabId = useTabsStore(s => s.activeTabId);
 	const takeover = useBotHostStore(s => s.takeover);
 	const release = useBotHostStore(s => s.release);
 
@@ -157,22 +610,31 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
-	const [timeNow, setTimeNow] = useState(() => Date.now());
+	const timeNow = useMinuteTick(true);
 	const [transcriptFilter, setTranscriptFilter] = useState<"all" | "chat" | "routines">("all");
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
 	const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
 	const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, boolean>>({});
-	const [approvalNow, setApprovalNow] = useState(() => Date.now());
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
 	const [activeConnectorCount, setActiveConnectorCount] = useState<number | null>(null);
+	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
+	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+	const [slashDismissed, setSlashDismissed] = useState(false);
+	const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+	const [resettingSession, setResettingSession] = useState(false);
 	const [controlBusy, setControlBusy] = useState(false);
 	const [findOpen, setFindOpen] = useState(false);
 	const [findFocusNonce, setFindFocusNonce] = useState(0);
 	const [findScrollNonce, setFindScrollNonce] = useState(0);
 	const [findQuery, setFindQuery] = useState("");
 	const [activeFindIdx, setActiveFindIdx] = useState(0);
-	const [pendingJumpRunId, setPendingJumpRunId] = useState<string | null>(null);
+	const [pendingJumpTarget, setPendingJumpTarget] = useState<{
+		runId: string | null;
+		messageId: string | null;
+	} | null>(null);
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
+	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+	const [emptyAvatarHovered, setEmptyAvatarHovered] = useState(false);
 
 	useEffect(() => {
 		if (!targetKey) return;
@@ -181,7 +643,6 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		return () => useInputHistoryStore.getState().resetNav();
 	}, [targetKey]);
 
-	const botRuns = useMemo(() => runs.filter((run: BotRun) => run.botId === bot.id && !run.groupId), [runs, bot.id]);
 	const activeRun = useMemo(() => botRuns.find(run => run.state === "running") ?? null, [botRuns]);
 	const queuedRuns = useMemo(
 		() => botRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
@@ -190,17 +651,31 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	const queuedRunIdSet = useMemo(() => new Set(queuedRuns.map(run => run.id)), [queuedRuns]);
 
 	const cleanedMessages = useMemo(() => messages.filter(m => !isHiddenBotStubMessage(m)), [messages]);
+	const optimisticQueuedMessages = useMemo(
+		() => cleanedMessages.filter(m => Boolean(optimisticQueuedIds[m.id])),
+		[cleanedMessages, optimisticQueuedIds],
+	);
 	const queuedUserMessages = useMemo(
-		() =>
-			queuedRuns.map(run => ({
+		() => [
+			...queuedRuns.map(run => ({
+				key: `queued-${run.id}`,
 				run,
 				message: cleanedMessages.find(m => m.role === "user" && m.runId === run.id) ?? null,
 			})),
-		[queuedRuns, cleanedMessages],
+			...optimisticQueuedMessages.map(message => ({
+				key: `queued-opt-${message.id}`,
+				run: null as BotRun | null,
+				message,
+			})),
+		],
+		[queuedRuns, cleanedMessages, optimisticQueuedMessages],
 	);
 	const nonQueuedMessages = useMemo(
-		() => cleanedMessages.filter(m => !(m.role === "user" && m.runId && queuedRunIdSet.has(m.runId))),
-		[cleanedMessages, queuedRunIdSet],
+		() =>
+			cleanedMessages.filter(
+				m => !optimisticQueuedIds[m.id] && !(m.role === "user" && m.runId && queuedRunIdSet.has(m.runId)),
+			),
+		[cleanedMessages, queuedRunIdSet, optimisticQueuedIds],
 	);
 	const hasRoutineMessages = useMemo(() => nonQueuedMessages.some(m => m.source === "routine"), [nonQueuedMessages]);
 	const visibleMessages = useMemo(() => {
@@ -214,7 +689,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const seenTimelineIdsRef = useRef<Set<string>>(new Set());
-	const hydratedRef = useRef(messagesLoaded || messages.length > 0);
+	const hydratedRef = useRef(false);
 	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
 
 	const latestSettledRun = useMemo(() => {
@@ -241,26 +716,15 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	}, [latestSettledRun, dismissedFailedRunIds, messages]);
 
 	const pendingApprovals = useMemo(
-		() => approvals.filter((item: BotApproval) => item.botId === bot.id && item.state === "pending" && !item.groupId),
+		() => approvals.filter((item: BotApproval) => item.botId === bot.id),
 		[approvals, bot.id],
 	);
-	const hasExpiringApproval = useMemo(
-		() => pendingApprovals.some(item => typeof item.expiresAt === "number"),
-		[pendingApprovals],
-	);
-	useEffect(() => {
-		if (!hasExpiringApproval) return;
-		setApprovalNow(Date.now());
-		const timer = setInterval(() => setApprovalNow(Date.now()), 1000);
-		return () => clearInterval(timer);
-	}, [hasExpiringApproval]);
 	const botProposals = useMemo(() => {
 		const cutoff = Date.now() - AUTO_RECEIPT_WINDOW_MS;
 		const pending: BotRoutineProposal[] = [];
 		let latestAuto: BotRoutineProposal | null = null;
 		let latestAutoAt = -1;
-		for (const p of routineProposals as BotRoutineProposal[]) {
-			if (p.botId !== bot.id) continue;
+		for (const p of botRawProposals) {
 			if (p.state === "pending") {
 				pending.push(p);
 				continue;
@@ -275,7 +739,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 			}
 		}
 		return latestAuto ? [...pending, latestAuto] : pending;
-	}, [routineProposals, bot.id]);
+	}, [botRawProposals]);
 
 	useEffect(() => {
 		const autoReceipt = botProposals.find(p => p.autoApplied && p.state !== "pending" && !dismissedReceipts[p.id]);
@@ -296,18 +760,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	);
 	const proposalsPresence = useOverlayPresence(hasVisibleProposals);
 
-	const activeRunSteps: BotToolStep[] = useMemo(
-		() => (activeRun ? (toolSteps[activeRun.id] ?? []) : []),
-		[activeRun, toolSteps],
-	);
-	const botDelegations = useMemo(
-		() =>
-			delegations
-				.filter(d => d.fromBotId === bot.id && !d.groupId)
-				.slice(0, 20)
-				.reverse(),
-		[delegations, bot.id],
-	);
+	const hasActiveRunSteps = useBotHostStore(s => Boolean(activeRun && (s.toolSteps[activeRun.id]?.length ?? 0) > 0));
 	const firstAssistantMsgIdByRun = useMemo(() => {
 		const map = new Map<string, string>();
 		for (const msg of visibleMessages) {
@@ -318,38 +771,100 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		return map;
 	}, [visibleMessages]);
 	const timelineItems = useMemo(() => {
-		type TimelineItem =
+		type RawTimelineItem =
 			| { kind: "message"; id: string; message: BotMessage }
 			| { kind: "delegation"; id: string; delegation: BotDelegation };
+		type TimelineItem = RawTimelineItem | { kind: "delegation-chain"; id: string; delegations: BotDelegation[] };
 		// Preserve backend run-grouped message ordering as the timeline spine,
 		// interleaving delegations chronologically without re-sorting messages.
-		const items: TimelineItem[] = visibleMessages.map(message => ({
+		const raw: RawTimelineItem[] = visibleMessages.map(message => ({
 			kind: "message",
 			id: `msg:${message.id}`,
 			message,
 		}));
 		if (displayPrefs.delegationDisplay !== "hidden" && transcriptFilter !== "routines" && botDelegations.length > 0) {
-			const sortedDelegations = [...botDelegations].sort((a, b) => a.createdAt - b.createdAt);
+			const sortedDelegations = [...botDelegations].sort((a, b) => {
+				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+				if (b.parentWorkRef === a.workRef) return -1;
+				if (a.parentWorkRef === b.workRef) return 1;
+				return 0;
+			});
 			for (const delegation of sortedDelegations) {
-				const entry: TimelineItem = { kind: "delegation", id: `del:${delegation.id}`, delegation };
+				const entry: RawTimelineItem = { kind: "delegation", id: `del:${delegation.id}`, delegation };
 				let insertAt = -1;
-				for (let i = items.length - 1; i >= 0; i -= 1) {
-					const existing = items[i];
-					if (existing.kind !== "message") continue;
-					if (existing.message.id.startsWith("optimistic:")) continue;
-					if (existing.message.createdAt <= delegation.createdAt) {
-						insertAt = i + 1;
-						break;
+				if (delegation.parentWorkRef) {
+					const parentRef = delegation.parentWorkRef;
+					const chainRefs = new Set<string>([parentRef]);
+					let lastChainIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind !== "delegation") continue;
+						if (
+							existing.delegation.workRef === parentRef ||
+							(existing.delegation.parentWorkRef && chainRefs.has(existing.delegation.parentWorkRef))
+						) {
+							chainRefs.add(existing.delegation.workRef);
+							lastChainIdx = i;
+						}
+					}
+					if (lastChainIdx >= 0) insertAt = lastChainIdx + 1;
+				}
+				if (insertAt === -1) {
+					for (let i = raw.length - 1; i >= 0; i -= 1) {
+						const existing = raw[i];
+						if (!existing) continue;
+						if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
+						const existingTs =
+							existing.kind === "message" ? existing.message.createdAt : existing.delegation.createdAt;
+						if (existingTs <= delegation.createdAt) {
+							insertAt = i + 1;
+							break;
+						}
 					}
 				}
 				if (insertAt === -1) {
-					const firstNonOptimistic = items.findIndex(
+					const firstNonOptimistic = raw.findIndex(
 						existing => existing.kind === "message" && !existing.message.id.startsWith("optimistic:"),
 					);
 					insertAt = firstNonOptimistic === -1 ? 0 : firstNonOptimistic;
 				}
-				items.splice(insertAt, 0, entry);
+				raw.splice(insertAt, 0, entry);
 			}
+		}
+		const items: TimelineItem[] = [];
+		let idx = 0;
+		while (idx < raw.length) {
+			const cur = raw[idx]!;
+			if (cur.kind !== "delegation") {
+				items.push(cur);
+				idx += 1;
+				continue;
+			}
+			const runGroup: BotDelegation[] = [cur.delegation];
+			const groupRefs = new Set<string>([cur.delegation.workRef]);
+			const curRunId = cur.delegation.fromRunId ?? null;
+			const curFromBotId = cur.delegation.fromBotId;
+			let j = idx + 1;
+			while (j < raw.length && raw[j]?.kind === "delegation") {
+				const nextDel = (raw[j] as { kind: "delegation"; delegation: BotDelegation }).delegation;
+				const isChild = Boolean(nextDel.parentWorkRef && groupRefs.has(nextDel.parentWorkRef));
+				const sameRun = Boolean(curRunId && nextDel.fromRunId && nextDel.fromRunId === curRunId);
+				const sameLegacyBot = !curRunId && !nextDel.fromRunId && nextDel.fromBotId === curFromBotId;
+				if (!isChild && !sameRun && !sameLegacyBot) break;
+				runGroup.push(nextDel);
+				groupRefs.add(nextDel.workRef);
+				j += 1;
+			}
+			if (runGroup.length >= 2) {
+				items.push({
+					kind: "delegation-chain",
+					id: `chain:${runGroup.map(d => d.id).join(",")}`,
+					delegations: runGroup,
+				});
+			} else {
+				items.push(cur);
+			}
+			idx = j;
 		}
 		return items;
 	}, [visibleMessages, botDelegations, displayPrefs.delegationDisplay, transcriptFilter]);
@@ -357,7 +872,12 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		let maxTimelineTs = 0;
 		return timelineItems.map((item, index) => {
 			const prevItem = index > 0 ? timelineItems[index - 1] : null;
-			const rawTs = item.kind === "delegation" ? item.delegation.createdAt : item.message.createdAt;
+			const rawTs =
+				item.kind === "delegation"
+					? item.delegation.createdAt
+					: item.kind === "delegation-chain"
+						? (item.delegations[0]?.createdAt ?? maxTimelineTs)
+						: item.message.createdAt;
 			const effectiveTs = Math.max(rawTs, maxTimelineTs);
 			const prevEffectiveTs = index > 0 ? maxTimelineTs : undefined;
 			const sameRunAsPrev =
@@ -375,38 +895,36 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	const botsById = useMemo(() => new Map(bots.map(item => [item.id, item])), [bots]);
 
 	const isWorking = Boolean(activeRun) || bot.status === "provisioning";
-	const showLiveTurn = isWorking || Boolean(streamingText) || activeRunSteps.length > 0;
+	const rawShowLiveTurn = isWorking || hasStreamingText || hasActiveRunSteps;
+	const activeRunIsRoutine = Boolean(activeRun?.routineId);
+	const showLiveTurn =
+		rawShowLiveTurn &&
+		(transcriptFilter === "all" || (transcriptFilter === "routines" ? activeRunIsRoutine : !activeRunIsRoutine));
+	const visibleQueuedUserMessages = useMemo(
+		() =>
+			transcriptFilter === "routines"
+				? queuedUserMessages.filter(item => Boolean(item.run?.routineId))
+				: queuedUserMessages,
+		[queuedUserMessages, transcriptFilter],
+	);
+	const visibleFailedRun =
+		latestFailedRun &&
+		(transcriptFilter === "all" ||
+			(transcriptFilter === "routines" ? Boolean(latestFailedRun.routineId) : !latestFailedRun.routineId))
+			? latestFailedRun
+			: null;
+	const visibleCancelledRun =
+		latestCancelledRun &&
+		(transcriptFilter === "all" ||
+			(transcriptFilter === "routines" ? Boolean(latestCancelledRun.routineId) : !latestCancelledRun.routineId))
+			? latestCancelledRun
+			: null;
+
 	if (activeRun?.id) {
 		recentLiveRunIdsRef.current.add(activeRun.id);
 	}
 	const shouldAnimateNew = hydratedRef.current;
-	useEffect(() => {
-		for (const item of timelineItems) {
-			seenTimelineIdsRef.current.add(item.id);
-		}
-		if (!hydratedRef.current && (messagesLoaded || messages.length > 0 || botDelegations.length > 0)) {
-			hydratedRef.current = true;
-		}
-	}, [timelineItems, messagesLoaded, messages.length, botDelegations.length]);
-	const runningStep = useMemo(
-		() => activeRunSteps.find(step => step.state === "running") ?? activeRunSteps[activeRunSteps.length - 1],
-		[activeRunSteps],
-	);
-	const runningToolName = runningStep?.state === "running" ? runningStep.toolName : null;
-	const liveProgressText = useMemo(() => {
-		if (activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0) {
-			return t("bots.retrying", {
-				attempt: activeRun.retryAttempt,
-				max: activeRun.retryMaxAttempts ?? 3,
-			});
-		}
-		if (displayPrefs.showToolSteps) {
-			return workingPhrase || t("bots.thinking");
-		}
-		return friendlyToolProgressLabel(runningStep, botsById, t) || t("bots.thinking");
-	}, [activeRun, displayPrefs.showToolSteps, workingPhrase, runningStep, botsById, t]);
-	const isRetryingRun = Boolean(activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0);
-	const retryTargetRun = latestFailedRun ?? latestCancelledRun;
+	const retryTargetRun = visibleFailedRun ?? visibleCancelledRun;
 	const retryableUserMessage = useMemo(() => {
 		if (retryTargetRun?.trigger !== "message") return null;
 		const exact = [...cleanedMessages]
@@ -431,8 +949,8 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		}
 		return null;
 	}, [cleanedMessages, retryTargetRun]);
-	const canRetryFailedRun = Boolean(latestFailedRun && (latestFailedRun.routineId || retryableUserMessage));
-	const canRetryCancelledRun = Boolean(latestCancelledRun && (latestCancelledRun.routineId || retryableUserMessage));
+	const canRetryFailedRun = Boolean(visibleFailedRun && (visibleFailedRun.routineId || retryableUserMessage));
+	const canRetryCancelledRun = Boolean(visibleCancelledRun && (visibleCancelledRun.routineId || retryableUserMessage));
 
 	const findMatches = useMemo(() => {
 		const needle = findQuery.trim().toLowerCase();
@@ -484,38 +1002,69 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 	useEffect(() => {
 		if (jumpToRunRequest?.target.kind !== "bot" || jumpToRunRequest.target.id !== bot.id) return;
 		if (transcriptFilter !== "all") setTranscriptFilter("all");
-		const targetRunId = jumpToRunRequest.runId;
-		setPendingJumpRunId(targetRunId);
-		setHighlightedRunId(targetRunId);
+		const targetRunId = jumpToRunRequest.runId || null;
+		const targetMessageId = jumpToRunRequest.messageId ?? null;
+		if (targetRunId || targetMessageId) {
+			pinnedToBottomRef.current = false;
+			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+			if (unreadDividerMessageId) scrolledUnreadIdRef.current = unreadDividerMessageId;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId });
+			setHighlightedRunId(targetMessageId ? null : targetRunId);
+			setHighlightedMessageId(targetMessageId);
+		}
 		clearJumpToRun();
-	}, [jumpToRunRequest, bot.id, transcriptFilter, clearJumpToRun]);
+	}, [jumpToRunRequest, bot.id, transcriptFilter, unreadDividerMessageId, clearJumpToRun]);
 
 	useEffect(() => {
-		if (!pendingJumpRunId) return;
-		const el =
-			visibleMessages.length > 0
-				? scrollContainerRef.current?.querySelector<HTMLElement>(`[data-run-id="${pendingJumpRunId}"]`)
-				: null;
-		if (el) {
+		if (!pendingJumpTarget) return;
+		const findJumpEl = (): HTMLElement | null => {
+			const root = scrollContainerRef.current;
+			if (!root || visibleMessages.length === 0) return null;
+			if (pendingJumpTarget.messageId) {
+				const byMsg = root.querySelector<HTMLElement>(`[data-bot-message-id="${pendingJumpTarget.messageId}"]`);
+				if (byMsg) return byMsg;
+			}
+			if (pendingJumpTarget.runId) {
+				return root.querySelector<HTMLElement>(`[data-run-id="${pendingJumpTarget.runId}"]`);
+			}
+			return null;
+		};
+		const scrollToEl = (el: HTMLElement) => {
+			pinnedToBottomRef.current = false;
+			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+			if (unreadDividerMessageId) scrolledUnreadIdRef.current = unreadDividerMessageId;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
 			el.scrollIntoView?.({ block: "center", behavior: "smooth" });
-			setPendingJumpRunId(null);
+		};
+		const el = findJumpEl();
+		if (el) {
+			scrollToEl(el);
+			setPendingJumpTarget(null);
 		} else if (messagesLoaded) {
 			const timer = setTimeout(() => {
-				const retryEl = scrollContainerRef.current?.querySelector<HTMLElement>(
-					`[data-run-id="${pendingJumpRunId}"]`,
-				);
-				retryEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-				setPendingJumpRunId(null);
+				const retryEl = findJumpEl();
+				if (retryEl) scrollToEl(retryEl);
+				setPendingJumpTarget(null);
 			}, 60);
 			return () => clearTimeout(timer);
 		}
-	}, [pendingJumpRunId, messagesLoaded, visibleMessages.length]);
+	}, [pendingJumpTarget, messagesLoaded, visibleMessages.length, unreadDividerMessageId]);
 
 	useEffect(() => {
-		if (!highlightedRunId) return;
-		const timer = setTimeout(() => setHighlightedRunId(null), 2400);
+		if (!highlightedRunId && !highlightedMessageId) return;
+		const timer = setTimeout(() => {
+			setHighlightedRunId(null);
+			setHighlightedMessageId(null);
+		}, 2400);
 		return () => clearTimeout(timer);
-	}, [highlightedRunId]);
+	}, [highlightedRunId, highlightedMessageId]);
 	const timeLabels = useMemo(
 		() => ({
 			today: t("bots.today"),
@@ -525,41 +1074,6 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		}),
 		[t],
 	);
-	useEffect(() => {
-		const timer = setInterval(() => setTimeNow(Date.now()), 60_000);
-		return () => clearInterval(timer);
-	}, []);
-	const [justFinished, setJustFinished] = useState(false);
-	const prevWorkingRef = useRef(isWorking);
-	useEffect(() => {
-		const wasWorking = prevWorkingRef.current;
-		prevWorkingRef.current = isWorking;
-		if (latestFailedRun) {
-			setJustFinished(false);
-			return;
-		}
-		if (wasWorking && !isWorking) {
-			setJustFinished(true);
-		}
-	}, [isWorking, latestFailedRun]);
-
-	useEffect(() => {
-		if (!justFinished) return;
-		const timer = setTimeout(() => setJustFinished(false), 650);
-		return () => clearTimeout(timer);
-	}, [justFinished]);
-
-	const liveAvatarState = useMemo(
-		() =>
-			inferBotAvatarState({
-				isWorking,
-				activeToolName: runningToolName,
-				hasPendingApproval: pendingApprovals.length > 0,
-				hasError: Boolean(latestFailedRun),
-				justFinished,
-			}),
-		[isWorking, runningToolName, pendingApprovals.length, latestFailedRun, justFinished],
-	);
 
 	const lastTailVisibleIdRef = useRef<string | null>(
 		visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : null,
@@ -568,6 +1082,8 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.createdAt : 0,
 	);
 	const scrollRafRef = useRef(0);
+	const scrolledUnreadIdRef = useRef<string | null>(null);
+	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const scrollToBottom = useCallback(() => {
 		const run = () => {
 			scrollRafRef.current = 0;
@@ -594,11 +1110,31 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		};
 	}, []);
 
+	const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+		// Immediately unlock auto-scroll on upward wheel intent so ResizeObserver never fights the user (#30).
+		if (event.deltaY < 0) {
+			pinnedToBottomRef.current = false;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+		}
+	};
+
 	const handleScroll = () => {
 		const el = scrollContainerRef.current;
 		if (!el) return;
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
+		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
+			if (nearBottom) {
+				setShowJumpToLatest(false);
+				setUnseenBelowCount(0);
+			} else if (distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD) {
+				setShowJumpToLatest(true);
+			}
+			return;
+		}
 		pinnedToBottomRef.current = nearBottom;
 		if (nearBottom) {
 			setShowJumpToLatest(false);
@@ -633,16 +1169,60 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 			lastTailVisibleAtRef.current = tail.createdAt;
 		}
 
-		const contentChanged =
-			visibleMessages.length > 0 || showLiveTurn || streamingText.length > 0 || activeRunSteps.length > 0;
+		const jumpActive =
+			Boolean(pendingJumpTarget) ||
+			(jumpToRunRequest?.target.kind === "bot" && jumpToRunRequest.target.id === bot.id) ||
+			Date.now() < jumpSuppressAutoPinUntilRef.current;
+		const contentChanged = visibleMessages.length > 0 || showLiveTurn || hasStreamingText || hasActiveRunSteps;
 		if (!contentChanged) return;
+		if (jumpActive) return;
+		if (unreadDividerMessageId && scrolledUnreadIdRef.current !== unreadDividerMessageId) {
+			const dividerEl = scrollContainerRef.current?.querySelector<HTMLElement>("[data-bot-unread-divider]");
+			if (dividerEl) {
+				scrolledUnreadIdRef.current = unreadDividerMessageId;
+				if (scrollRafRef.current) {
+					if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+					scrollRafRef.current = 0;
+				}
+				dividerEl.scrollIntoView({ block: "start" });
+				const el = scrollContainerRef.current;
+				if (el) {
+					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+					pinnedToBottomRef.current = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
+					setShowJumpToLatest(distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD);
+				} else {
+					pinnedToBottomRef.current = false;
+					setShowJumpToLatest(true);
+				}
+				return;
+			}
+		}
 		if (pinnedToBottomRef.current) {
 			scrollToBottom();
-		} else if (newTailCount > 0 || showLiveTurn || streamingText.length > 0 || activeRunSteps.length > 0) {
+		} else if (newTailCount > 0 || showLiveTurn || hasStreamingText || hasActiveRunSteps) {
 			setShowJumpToLatest(true);
 			if (newTailCount > 0) setUnseenBelowCount(prev => prev + newTailCount);
 		}
-	}, [visibleMessages, showLiveTurn, streamingText.length, activeRunSteps.length, scrollToBottom]);
+	}, [
+		visibleMessages,
+		showLiveTurn,
+		hasStreamingText,
+		hasActiveRunSteps,
+		unreadDividerMessageId,
+		pendingJumpTarget,
+		jumpToRunRequest,
+		bot.id,
+		scrollToBottom,
+	]);
+
+	useEffect(() => {
+		for (const item of timelineItems) {
+			seenTimelineIdsRef.current.add(item.id);
+		}
+		if (!hydratedRef.current && (messagesLoaded || messages.length > 0 || botDelegations.length > 0)) {
+			hydratedRef.current = true;
+		}
+	}, [timelineItems, messagesLoaded, messages.length, botDelegations.length]);
 
 	const latestFailedRunId = latestFailedRun?.id ?? null;
 	useEffect(() => {
@@ -742,59 +1322,96 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		[setDraft],
 	);
 
-	const findPromptForAssistantMessage = useCallback(
-		(msg: BotMessage): BotMessage | null => {
-			if (msg.source === "routine") return null;
-			if (msg.runId) {
-				const sameRunUser = cleanedMessages.find(m => m.role === "user" && m.runId === msg.runId);
-				if (sameRunUser) return sameRunUser;
+	// Precompute prompt lookup in O(N) once instead of O(N^2) per assistant message per render (#24).
+	const promptByMessageId = useMemo(() => {
+		const byRunId = new Map<string, BotMessage>();
+		const result = new Map<string, BotMessage>();
+		let lastUser: BotMessage | null = null;
+		for (const msg of cleanedMessages) {
+			if (msg.role === "user" && (msg.content.trim() || msg.attachments?.length)) {
+				lastUser = msg;
+				if (msg.runId) byRunId.set(msg.runId, msg);
+			} else if (msg.role === "assistant" && msg.source !== "routine") {
+				const matched = (msg.runId ? byRunId.get(msg.runId) : undefined) ?? lastUser;
+				if (matched) result.set(msg.id, matched);
 			}
-			const idx = cleanedMessages.findIndex(m => m.id === msg.id);
-			for (let i = idx - 1; i >= 0; i -= 1) {
-				const candidate = cleanedMessages[i];
-				if (candidate?.role === "user" && (candidate.content.trim() || candidate.attachments?.length)) {
-					return candidate;
+		}
+		return result;
+	}, [cleanedMessages]);
+
+	const handleSendText = useCallback(
+		async (text: string, attachmentsToSend?: BotAttachment[], options?: { fromComposer?: boolean }) => {
+			const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
+			const trimmed = text.trim();
+			const list = fromComposer
+				? (useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
+				: (attachmentsToSend ?? []);
+			if (!trimmed && list.length === 0) return;
+			setSending(true);
+			setActionError(null);
+			clearUnreadDivider(targetKey);
+			if (fromComposer) {
+				if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
+				useInputHistoryStore.getState().resetNav();
+				clearTargetDraft(targetKey, { preserveBlobUrls: true });
+			}
+			setTranscriptFilter(prev => (prev === "routines" ? "all" : prev));
+			pinnedToBottomRef.current = true;
+			try {
+				if (list.length > 0) await sendMessage(bot.id, trimmed, list);
+				else await sendMessage(bot.id, trimmed);
+				scrollToBottom();
+			} catch (err) {
+				if (fromComposer) {
+					setTargetDraft(targetKey, { text: trimmed, attachments: list });
 				}
+				setActionError(botErrorMessage(err));
+				throw err;
+			} finally {
+				setSending(false);
 			}
-			return null;
 		},
-		[cleanedMessages],
+		[bot.id, clearTargetDraft, clearUnreadDivider, scrollToBottom, sendMessage, setTargetDraft, targetKey],
 	);
 
-	const handleSendText = async (
-		text: string,
-		attachmentsToSend?: BotAttachment[],
-		options?: { fromComposer?: boolean },
-	) => {
-		const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
-		const trimmed = text.trim();
-		const list = fromComposer ? pendingAttachments : (attachmentsToSend ?? []);
-		if ((!trimmed && list.length === 0) || sending) return;
-		setSending(true);
-		setActionError(null);
-		clearUnreadDivider(targetKey);
-		if (fromComposer) {
-			if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
-			useInputHistoryStore.getState().resetNav();
-			clearTargetDraft(targetKey);
-		}
-		if (transcriptFilter === "routines") setTranscriptFilter("all");
-		pinnedToBottomRef.current = true;
-		try {
-			if (list.length > 0) await sendMessage(bot.id, trimmed, list);
-			else await sendMessage(bot.id, trimmed);
-			if (fromComposer && list.length > 0) revokeAttachmentBlobUrls(list);
-			scrollToBottom();
-		} catch (err) {
-			if (fromComposer) {
-				setTargetDraft(targetKey, { text: trimmed, attachments: list });
+	const handleRetryPromptMessage = useCallback(
+		(prompt: BotMessage) => {
+			void handleSendText(prompt.content, prompt.attachments ?? [], { fromComposer: false }).catch(() => undefined);
+		},
+		[handleSendText],
+	);
+
+	const handleViewCardAction = useCallback(
+		async (messageId: string, value: string, options?: { dismissed?: boolean }) => {
+			await answerViewCard("bot", bot.id, messageId, value, options?.dismissed);
+			if (!options?.dismissed) {
+				await handleSendText(value, [], { fromComposer: false });
 			}
+		},
+		[answerViewCard, bot.id, handleSendText],
+	);
+
+	const handleOpenRoutines = useCallback(() => onOpenDrawer?.("routines"), [onOpenDrawer]);
+	const handleToggleHandoff = useCallback((messageId: string) => {
+		setExpandedHandoffs(prev => ({ ...prev, [messageId]: !prev[messageId] }));
+	}, []);
+	const handleLoadOlder = useCallback(async () => {
+		const el = scrollContainerRef.current;
+		const prevHeight = el?.scrollHeight ?? 0;
+		const prevTop = el?.scrollTop ?? 0;
+		try {
+			await loadOlderMessages(bot.id);
+		} catch (err) {
 			setActionError(botErrorMessage(err));
-			throw err;
-		} finally {
-			setSending(false);
+			return;
 		}
-	};
+		requestAnimationFrame(() => {
+			const nextEl = scrollContainerRef.current;
+			if (!nextEl) return;
+			const delta = nextEl.scrollHeight - prevHeight;
+			if (delta > 0) nextEl.scrollTop = prevTop + delta;
+		});
+	}, [bot.id, loadOlderMessages]);
 
 	const handleRetryRun = async (runToRetry: BotRun | null) => {
 		if (!runToRetry || sending) return;
@@ -821,7 +1438,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		setControlBusy(true);
 		setActionError(null);
 		try {
-			if (action === "takeover") await takeover(bot.id);
+			if (action === "takeover") await takeover(bot.id, { preserveActiveRun: hostMode !== "local" });
 			else await release(bot.id);
 		} catch (err) {
 			setActionError(botErrorMessage(err));
@@ -830,15 +1447,93 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 		}
 	};
 
-	const starters = [
-		{ label: t("bots.suggestion.plan"), prompt: t("bots.suggestion.planPrompt") },
-		{ label: t("bots.suggestion.computer"), prompt: t("bots.suggestion.computerPrompt") },
-		{ label: t("bots.suggestion.routine"), prompt: t("bots.suggestion.routinePrompt") },
-		{ label: t("bots.suggestion.files"), prompt: t("bots.suggestion.filesPrompt") },
-	];
+	const starters = bot.isMain
+		? [
+				{ icon: Users, label: t("bots.suggestion.team"), prompt: t("bots.suggestion.teamPrompt") },
+				{ icon: CalendarClock, label: t("bots.suggestion.routine"), prompt: t("bots.suggestion.routinePrompt") },
+				{ icon: Plug, label: t("bots.suggestion.connectors"), prompt: t("bots.suggestion.connectorsPrompt") },
+				{
+					icon: SlidersHorizontal,
+					label: t("bots.suggestion.selfConfig"),
+					prompt: t("bots.suggestion.selfConfigPrompt"),
+				},
+			]
+		: [
+				{ icon: Sparkles, label: t("bots.suggestion.plan"), prompt: t("bots.suggestion.planPrompt") },
+				{ icon: Monitor, label: t("bots.suggestion.computer"), prompt: t("bots.suggestion.computerPrompt") },
+				{ icon: CalendarClock, label: t("bots.suggestion.routine"), prompt: t("bots.suggestion.routinePrompt") },
+				{
+					icon: SlidersHorizontal,
+					label: t("bots.suggestion.selfConfig"),
+					prompt: t("bots.suggestion.selfConfigPrompt"),
+				},
+			];
+	const showInlineOnboardingStarters =
+		nonQueuedMessages.length > 0 &&
+		nonQueuedMessages.every(m => m.role === "assistant" && (!m.source || m.source === "chat") && !m.runId) &&
+		!showLiveTurn &&
+		!visibleFailedRun &&
+		!visibleCancelledRun &&
+		botDelegations.length === 0 &&
+		visibleQueuedUserMessages.length === 0 &&
+		transcriptFilter === "all";
 
 	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
 	const showTakeoverBanner = Boolean(computer?.controlState === "waiting_human" || computer?.takeover);
+
+	const { dictation, canDictate } = useBotDictation({
+		rpc,
+		tabId: activeTabId,
+		textareaRef,
+		send: text => {
+			void handleSendText(text).catch(() => undefined);
+		},
+		getDraft: () => useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "",
+		setDraft,
+	});
+
+	const slashOpen = !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
+	const slashQuery = slashOpen ? draft.slice(1) : "";
+	useEffect(() => {
+		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
+	}, [slashItems.length]);
+	useEffect(() => {
+		if (!draft.startsWith("/")) setSlashDismissed(false);
+	}, [draft]);
+
+	const handleSelectSlash = (item: BotSlashItem) => {
+		setSlashDismissed(false);
+		if (item.kind === "skill" && item.insertText) {
+			setDraft(item.insertText);
+			textareaRef.current?.focus();
+			return;
+		}
+		setDraft("");
+		if (item.id === "reset") {
+			setConfirmResetOpen(true);
+		} else if (item.id === "memory") {
+			onOpenDrawer?.("settings", "memory");
+		} else if (item.id === "routine") {
+			onOpenDrawer?.("routines");
+		} else if (item.id === "logs") {
+			onOpenDrawer?.("activity", "logs");
+		} else if (item.id === "compact") {
+			void handleSendText(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
+		}
+	};
+
+	const handleConfirmReset = async () => {
+		setResettingSession(true);
+		try {
+			await resetBotSession(bot.id);
+			setConfirmResetOpen(false);
+		} catch (err) {
+			setConfirmResetOpen(false);
+			setActionError(botErrorMessage(err));
+		} finally {
+			setResettingSession(false);
+		}
+	};
 
 	return (
 		<section
@@ -928,21 +1623,28 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 				<div
 					ref={scrollContainerRef}
 					onScroll={handleScroll}
+					onWheel={handleWheel}
 					className="omp-bot-transcript-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5"
 				>
 					{nonQueuedMessages.length === 0 &&
 					!showLiveTurn &&
 					botDelegations.length === 0 &&
-					queuedUserMessages.length === 0 ? (
+					visibleQueuedUserMessages.length === 0 ? (
 						<div className="omp-msg-enter @container mx-auto my-auto flex w-full max-w-lg flex-col items-center text-center">
-							<BotAvatar
-								botId={bot.id}
-								color={bot.avatarColor}
-								interactive
-								shape={bot.avatarShape}
-								size={72}
-								state="done"
-							/>
+							<div
+								onMouseEnter={() => setEmptyAvatarHovered(true)}
+								onMouseLeave={() => setEmptyAvatarHovered(false)}
+							>
+								<BotAvatar
+									botId={bot.id}
+									color={bot.avatarColor}
+									interactive
+									shape={bot.avatarShape}
+									size={72}
+									state="done"
+									still={!emptyAvatarHovered}
+								/>
+							</div>
 							<h3 className="mt-4 text-omp-xl font-semibold text-(--omp-text)">
 								{t("bots.chatEmptyTitle", { name: bot.name })}
 							</h3>
@@ -950,30 +1652,48 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 								{t("bots.greeting", { name: bot.name })}
 							</p>
 							<div className="mt-6 grid w-full grid-cols-1 gap-2.5 @[460px]:grid-cols-2">
-								{starters.map((item, idx) => (
-									<button
-										key={item.label}
-										type="button"
-										disabled={sending}
-										onClick={() => {
-											setDraft(item.prompt);
-											requestAnimationFrame(() => textareaRef.current?.focus());
-										}}
-										className={`omp-bot-card omp-card-interactive omp-msg-enter omp-stagger-${Math.min(idx + 1, 4)} flex items-start gap-2.5 p-3.5 text-left text-omp-xs text-(--omp-text) hover:border-(--omp-border) disabled:opacity-50`}
-									>
-										<Sparkles size={14} className="mt-0.5 shrink-0 text-(--omp-accent)" />
-										<span className="font-medium leading-snug">{item.label}</span>
-									</button>
-								))}
+								{starters.map((item, idx) => {
+									const StarterIcon = item.icon;
+									return (
+										<button
+											key={item.label}
+											type="button"
+											disabled={sending}
+											onClick={() => {
+												setDraft(item.prompt);
+												requestAnimationFrame(() => textareaRef.current?.focus());
+											}}
+											className={`omp-bot-card omp-card-interactive omp-stagger-${Math.min(idx + 1, 4)} flex items-center gap-2.5 p-3.5 text-left text-omp-xs text-(--omp-text) hover:border-(--omp-accent)/45 disabled:opacity-50`}
+										>
+											<StarterIcon size={14} className="shrink-0 text-(--omp-accent)" />
+											<span className="min-w-0 break-words font-medium leading-snug">{item.label}</span>
+										</button>
+									);
+								})}
 							</div>
 						</div>
 					) : (
-						<div ref={transcriptContentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
+						<div ref={transcriptContentRef} className={`mx-auto flex w-full ${colWidthClass} flex-col gap-4`}>
+							{hasMoreMessages && (
+								<div className="flex justify-center">
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={loadingOlder}
+										onClick={() => void handleLoadOlder()}
+									>
+										{loadingOlder ? t("common.loading") : t("bots.loadOlderMessages")}
+									</Button>
+								</div>
+							)}
 							{hasRoutineMessages && (
 								<div className="flex justify-center">
 									<div
 										role="tablist"
 										aria-label={t("bots.filterAll")}
+										onKeyDown={event =>
+											handleTablistArrowKey(event, FILTER_KEYS, transcriptFilter, setTranscriptFilter)
+										}
 										className="omp-segmented relative inline-flex items-center gap-0.5 p-0.5 text-omp-xxs"
 									>
 										<Glide activeKey={transcriptFilter} selector='[aria-selected="true"]' variant="thumb" />
@@ -1002,7 +1722,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									</div>
 								</div>
 							)}
-							{timelineEntries.length === 0 && !showLiveTurn && queuedUserMessages.length === 0 && (
+							{timelineEntries.length === 0 && !showLiveTurn && visibleQueuedUserMessages.length === 0 && (
 								<div className="py-10 text-center text-omp-xs text-(--omp-muted)">{t("bots.filterEmpty")}</div>
 							)}
 							{timelineEntries.map(({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }) => {
@@ -1029,13 +1749,43 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									</div>
 								) : null;
 
+								if (item.kind === "delegation-chain") {
+									return (
+										<Fragment key={item.id}>
+											{timeSeparator}
+											<div
+												className={
+													isFresh
+														? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
+														: "pl-[var(--omp-bot-gutter)]"
+												}
+											>
+												<DelegationChainCard
+													delegations={item.delegations}
+													botsById={botsById}
+													mode={displayPrefs.delegationDisplay}
+													approvals={approvals}
+													onResolveApproval={(id, approved, choice) =>
+														resolveApproval(id, approved, choice).catch(err =>
+															setActionError(botErrorMessage(err)),
+														)
+													}
+													onAnswerDelegation={async (workRef, answer) => {
+														const res = await answerDelegation(workRef, answer);
+														if (!res.ok && res.error) setActionError(res.error);
+														return res;
+													}}
+													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
+												/>
+											</div>
+										</Fragment>
+									);
+								}
 								if (item.kind === "delegation") {
 									const delegation = item.delegation;
 									const pendingSubApproval =
 										delegation.state === "running" || delegation.state === "waiting"
-											? approvals.find(
-													a => a.state === "pending" && !a.groupId && a.botId === delegation.toBotId,
-												)
+											? approvals.find(a => a.botId === delegation.toBotId)
 											: undefined;
 									return (
 										<Fragment key={item.id}>
@@ -1052,13 +1802,19 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 													fromBot={botsById.get(delegation.fromBotId)}
 													toBot={botsById.get(delegation.toBotId)}
 													mode={displayPrefs.delegationDisplay}
+													livePhrase={workingPhrases[delegation.toBotId]}
 													pendingApproval={pendingSubApproval}
 													onResolveApproval={(id, approved, choice) =>
 														resolveApproval(id, approved, choice).catch(err =>
 															setActionError(botErrorMessage(err)),
 														)
 													}
-													onSelectBot={id => setActiveBotId(id)}
+													onAnswerDelegation={async (workRef, answer) => {
+														const res = await answerDelegation(workRef, answer);
+														if (!res.ok && res.error) setActionError(res.error);
+														return res;
+													}}
+													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
 												/>
 											</div>
 										</Fragment>
@@ -1079,12 +1835,14 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									</div>
 								) : null;
 								const isHighlighted =
-									activeFindMsgId === msg.id || (highlightedRunId !== null && msg.runId === highlightedRunId);
+									activeFindMsgId === msg.id ||
+									(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
+									(highlightedRunId !== null && msg.runId === highlightedRunId);
 								const isUser = msg.role === "user";
 								const settledFromLive =
 									!isUser && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
 								const animateItem = isFresh && !settledFromLive;
-								const runSteps = msg.runId ? (toolSteps[msg.runId] ?? []) : [];
+								const runSteps = msg.runId ? (toolSteps[msg.runId] ?? EMPTY_STEPS) : EMPTY_STEPS;
 								const isPrimaryForRun = !msg.runId || firstAssistantMsgIdByRun.get(msg.runId) === msg.id;
 								const showStepsAbove =
 									displayPrefs.showToolSteps &&
@@ -1092,130 +1850,9 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									isPrimaryForRun &&
 									runSteps.length > 0 &&
 									msg.runId !== activeRun?.id;
-								if (isUser) {
-									return (
-										<Fragment key={item.id}>
-											{timeSeparator}
-											{unreadSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												data-bot-message-role="user"
-												className={
-													animateItem
-														? `group omp-msg-enter flex flex-col items-end gap-1 ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""}`
-														: `group flex flex-col items-end gap-1 ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""}`
-												}
-											>
-												<div className="flex max-w-[78%] flex-col gap-2 rounded-2xl rounded-br-md border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
-													<BotMessageAttachments attachments={msg.attachments} />
-													{msg.content && (
-														<div className="omp-user-bubble-content whitespace-pre-wrap break-words">
-															{msg.content}
-														</div>
-													)}
-												</div>
-												<div className="flex items-center gap-1.5 px-1">
-													<BotMessageActionBar
-														content={msg.content}
-														align="end"
-														disabled={sending}
-														onQuote={() => handleQuoteInsert(toBlockquote(msg.content))}
-														onEdit={() => handleEditResend(msg.content)}
-													/>
-													{!showTimeGap && (
-														<span
-															title={formatBotExactDateTime(msg.createdAt)}
-															className="text-omp-xxs tabular-nums text-(--omp-dim)"
-														>
-															{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-														</span>
-													)}
-												</div>
-											</div>
-										</Fragment>
-									);
-								}
-								if (msg.role === "system" && msg.source === "handoff") {
-									const fromBot = msg.senderBotId ? botsById.get(msg.senderBotId) : undefined;
-									const fromName = fromBot?.name ?? t("bots.chiefBadge");
-									const lines = msg.content.split(/\r?\n/).filter(Boolean);
-									const hasMoreLines = lines.length > 1 || msg.content.length > 180;
-									const handoffExpanded = Boolean(expandedHandoffs[msg.id]) || activeFindMsgId === msg.id;
-									return (
-										<Fragment key={item.id}>
-											{timeSeparator}
-											{unreadSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												data-bot-message-role="system"
-												className={
-													animateItem
-														? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
-														: "pl-[var(--omp-bot-gutter)]"
-												}
-											>
-												<div
-													className={`omp-bot-surface-subtle flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 text-omp-xs ${
-														isHighlighted ? "ring-2 ring-(--omp-accent)/60" : ""
-													}`}
-												>
-													<div className="flex items-center gap-2">
-														{fromBot && (
-															<BotAvatar
-																botId={fromBot.id}
-																color={fromBot.avatarColor}
-																interactive={false}
-																shape={fromBot.avatarShape}
-																size={18}
-																still
-															/>
-														)}
-														<span className="font-medium text-(--omp-text)">
-															{t("bots.handoffFrom", { name: fromName })}
-														</span>
-														{msg.workRef && (
-															<span className="rounded-md bg-(--omp-accent-dim) px-1.5 py-px font-mono text-omp-xxs font-medium text-(--omp-accent)">
-																#{msg.workRef}
-															</span>
-														)}
-														<span
-															title={formatBotExactDateTime(msg.createdAt)}
-															className="ml-auto shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-														>
-															{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-														</span>
-													</div>
-													<div
-														className={
-															handoffExpanded
-																? "whitespace-pre-wrap break-words text-(--omp-text-secondary)"
-																: "line-clamp-3 whitespace-pre-wrap break-words text-(--omp-text-secondary)"
-														}
-													>
-														{handoffExpanded ? msg.content : (lines[0] ?? msg.content)}
-													</div>
-													{hasMoreLines && (
-														<button
-															type="button"
-															onClick={() =>
-																setExpandedHandoffs(prev => ({ ...prev, [msg.id]: !prev[msg.id] }))
-															}
-															className="self-start text-omp-xxs font-medium text-(--omp-accent) hover:underline"
-														>
-															{handoffExpanded
-																? t("bots.approval.hideDetails")
-																: t("bots.approval.showDetails")}
-														</button>
-													)}
-												</div>
-											</div>
-										</Fragment>
-									);
-								}
-								const regeneratePrompt = findPromptForAssistantMessage(msg);
 								const isGroupedContinuation =
+									!isUser &&
+									!(msg.role === "system" && msg.source === "handoff") &&
 									!showDateDivider &&
 									!showTimeGap &&
 									!isUnreadMarker &&
@@ -1227,211 +1864,87 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									(!msg.runId || !prevItem.message.runId || prevItem.message.runId === msg.runId) &&
 									!msg.workRef &&
 									!shouldBreakMessageGroup(prevItem.message.createdAt, msg.createdAt);
-								if (isGroupedContinuation) {
-									return (
-										<Fragment key={item.id}>
-											{timeSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												data-bot-message-role={msg.role}
-												className={
-													animateItem
-														? `group relative omp-msg-enter -mt-2 flex flex-col gap-1.5 pl-[var(--omp-bot-gutter)] ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 py-1" : ""}`
-														: `group relative -mt-2 flex flex-col gap-1.5 pl-[var(--omp-bot-gutter)] ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 py-1" : ""}`
-												}
-											>
-												<span
-													title={formatBotExactDateTime(msg.createdAt)}
-													className="pointer-events-none absolute top-[4px] left-0 w-[34px] text-right text-omp-xxs tabular-nums text-(--omp-dim) opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
-												>
-													{formatClockTime(msg.createdAt)}
-												</span>
-												<BotMessageAttachments attachments={msg.attachments} />
-												{msg.content && (
-													<div className="omp-bot-prose text-omp-md text-(--omp-text)">
-														<MarkdownRenderer content={msg.content} />
-													</div>
-												)}
-												{msg.viewCard && (
-													<BotViewCardRenderer
-														key={msg.viewCard.id}
-														card={msg.viewCard}
-														onAction={value => handleSendText(value, [], { fromComposer: false })}
-													/>
-												)}
-												<BotMessageActionBar
-													content={msg.content}
-													disabled={sending}
-													onQuote={() => handleQuoteInsert(toBlockquote(msg.content))}
-													onRetry={
-														regeneratePrompt
-															? () =>
-																	void handleSendText(
-																		regeneratePrompt.content,
-																		regeneratePrompt.attachments ?? [],
-																		{ fromComposer: false },
-																	).catch(() => undefined)
-															: undefined
-													}
-												/>
-											</div>
-										</Fragment>
-									);
-								}
+
 								return (
 									<Fragment key={item.id}>
 										{timeSeparator}
 										{unreadSeparator}
-										<div
-											data-bot-message-id={msg.id}
-											data-run-id={msg.runId ?? undefined}
-											data-bot-message-role={msg.role}
-											className={
-												animateItem
-													? `group omp-msg-enter flex items-start gap-3 ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""}`
-													: `group flex items-start gap-3 ${isHighlighted ? "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1" : ""}`
-											}
-										>
-											<div className="mt-0.5 shrink-0">
-												<BotAvatar
-													botId={bot.id}
-													color={bot.avatarColor}
-													interactive={false}
-													shape={bot.avatarShape}
-													size={34}
-													still
-												/>
-											</div>
-											<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-												<div className="flex items-center gap-2">
-													<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
-													{msg.source === "routine" && (
-														<button
-															type="button"
-															onClick={() => onOpenDrawer?.("routines")}
-															title={t("bots.routines")}
-															className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-border) hover:text-(--omp-text)"
-														>
-															<CalendarClock size={11} className="text-(--omp-accent)" />
-															{msg.routineName || t("bots.routines")}
-														</button>
-													)}
-													{msg.workRef && (
-														<span className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-omp-xxs text-(--omp-muted)">
-															<GitBranch size={11} className="text-(--omp-accent)" />
-															{msg.workRef}
-														</span>
-													)}
-													{!showTimeGap && (
-														<span
-															title={formatBotExactDateTime(msg.createdAt)}
-															className="text-omp-xxs tabular-nums text-(--omp-dim)"
-														>
-															{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-														</span>
-													)}
-												</div>
-
-												{showStepsAbove && <ToolRunGroup steps={runSteps} />}
-
-												<BotMessageAttachments attachments={msg.attachments} />
-												{msg.content && (
-													<div className="omp-bot-prose text-omp-md text-(--omp-text)">
-														<MarkdownRenderer content={msg.content} />
-													</div>
-												)}
-												{msg.viewCard && (
-													<BotViewCardRenderer
-														key={msg.viewCard.id}
-														card={msg.viewCard}
-														onAction={value => handleSendText(value, [], { fromComposer: false })}
-													/>
-												)}
-												<BotMessageActionBar
-													content={msg.content}
-													disabled={sending}
-													onQuote={() => handleQuoteInsert(toBlockquote(msg.content))}
-													onRetry={
-														regeneratePrompt
-															? () =>
-																	void handleSendText(
-																		regeneratePrompt.content,
-																		regeneratePrompt.attachments ?? [],
-																		{ fromComposer: false },
-																	).catch(() => undefined)
-															: undefined
-													}
-												/>
-											</div>
-										</div>
+										<BotMessageRow
+											msg={msg}
+											bot={bot}
+											fromBot={msg.senderBotId ? botsById.get(msg.senderBotId) : undefined}
+											showTimeGap={showTimeGap}
+											isGroupedContinuation={isGroupedContinuation}
+											animateItem={animateItem}
+											isHighlighted={isHighlighted}
+											showStepsAbove={showStepsAbove}
+											runSteps={runSteps}
+											regeneratePrompt={promptByMessageId.get(msg.id) ?? null}
+											handoffExpanded={Boolean(expandedHandoffs[msg.id]) || activeFindMsgId === msg.id}
+											sending={sending}
+											timeNow={timeNow}
+											timeLabels={timeLabels}
+											onQuote={handleQuoteInsert}
+											onEdit={handleEditResend}
+											onRetryPrompt={handleRetryPromptMessage}
+											onViewCardAction={handleViewCardAction}
+											onOpenRoutines={handleOpenRoutines}
+											onToggleHandoff={handleToggleHandoff}
+										/>
 									</Fragment>
 								);
 							})}
 
-							{/* Live thinking / tool calls / streaming assistant turn (calm single pill — no duplicate animation spam) */}
-							{showLiveTurn && (
-								<div className="omp-msg-enter flex items-start gap-3">
-									<div className="mt-0.5 shrink-0">
-										<BotAvatar
-											botId={bot.id}
-											color={bot.avatarColor}
-											interactive={false}
-											shape={bot.avatarShape}
-											size={34}
-											state={liveAvatarState}
-										/>
-									</div>
-									<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-										<div className="flex items-center gap-2">
-											<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
-										</div>
-										{displayPrefs.showToolSteps && activeRunSteps.length > 0 && (
-											<ToolRunGroup steps={activeRunSteps} />
-										)}
-										{streamingText ? (
-											<div className="omp-streaming omp-bot-prose text-omp-md text-(--omp-text)">
-												<StreamingMarkdown content={streamingText} />
-											</div>
-										) : isRetryingRun || !(displayPrefs.showToolSteps && activeRunSteps.length > 0) ? (
-											<div>
-												<div
-													data-bot-thinking=""
-													className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
-														isRetryingRun
-															? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
-															: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
-													}`}
+							{showInlineOnboardingStarters && (
+								<div data-bot-inline-starters="" className="@container pl-[var(--omp-bot-gutter)]">
+									<div className="grid w-full max-w-lg grid-cols-1 gap-2 @[420px]:grid-cols-2">
+										{starters.map((item, idx) => {
+											const StarterIcon = item.icon;
+											return (
+												<button
+													key={item.label}
+													type="button"
+													disabled={sending}
+													onClick={() => {
+														setDraft(item.prompt);
+														requestAnimationFrame(() => textareaRef.current?.focus());
+													}}
+													className={`omp-bot-card omp-card-interactive omp-stagger-${Math.min(idx + 1, 4)} flex items-center gap-2.5 px-3 py-2.5 text-left text-omp-xs text-(--omp-text) hover:border-(--omp-accent)/45 disabled:opacity-50`}
 												>
-													{isRetryingRun ? (
-														<RotateCw size={12} className="animate-spin shrink-0" />
-													) : (
-														<WorkingDots />
-													)}
-													<span>{liveProgressText}</span>
-													{isRetryingRun && activeRun?.retryReason && (
-														<span className="truncate text-omp-xxs opacity-80">
-															· {activeRun.retryReason}
-														</span>
-													)}
-												</div>
-											</div>
-										) : null}
+													<StarterIcon size={14} className="shrink-0 text-(--omp-accent)" />
+													<span className="min-w-0 break-words font-medium leading-snug">
+														{item.label}
+													</span>
+												</button>
+											);
+										})}
 									</div>
 								</div>
 							)}
 
+							{/* Isolated live thinking / tool calls / streaming assistant turn */}
+							{showLiveTurn && (
+								<BotLiveTurn
+									bot={bot}
+									activeRun={activeRun}
+									showToolSteps={displayPrefs.showToolSteps}
+									hasPendingApproval={pendingApprovals.length > 0}
+									hasError={Boolean(visibleFailedRun)}
+									botsById={botsById}
+								/>
+							)}
+
 							{/* Queued follow-up messages rendered BELOW the live turn with per-item cancel */}
-							{queuedUserMessages.map(({ run, message }) => (
+							{visibleQueuedUserMessages.map(({ key, run, message }) => (
 								<div
-									key={`queued-${run.id}`}
-									data-bot-queued-run={run.id}
+									key={key}
+									data-bot-queued-run={run?.id ?? message?.id}
 									className="omp-msg-enter flex flex-col items-end gap-1"
 								>
 									<div className="flex max-w-[78%] items-start gap-2 rounded-2xl rounded-br-md border border-dashed border-(--omp-user-msg-border)/70 bg-(--omp-user-msg-bg)/65 px-3.5 py-2 text-omp-md text-(--omp-text)">
 										<div className="flex min-w-0 flex-1 flex-col gap-2 opacity-85">
 											{message?.attachments && message.attachments.length > 0 && (
-												<BotMessageAttachments attachments={message.attachments} />
+												<BotMessageAttachments attachments={message.attachments} botId={bot.id} />
 											)}
 											{(message?.content || !message?.attachments?.length) && (
 												<div className="whitespace-pre-wrap break-words">
@@ -1439,17 +1952,19 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 												</div>
 											)}
 										</div>
-										<button
-											type="button"
-											onClick={() =>
-												void cancelRun(run.id).catch(err => setActionError(botErrorMessage(err)))
-											}
-											aria-label={t("bots.cancelQueued")}
-											title={t("bots.cancelQueued")}
-											className="mt-0.5 shrink-0 rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-										>
-											<X size={13} />
-										</button>
+										{run && (
+											<button
+												type="button"
+												onClick={() =>
+													void cancelRun(run.id).catch(err => setActionError(botErrorMessage(err)))
+												}
+												aria-label={t("bots.cancelQueued")}
+												title={t("bots.cancelQueued")}
+												className="mt-0.5 shrink-0 rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+											>
+												<X size={13} />
+											</button>
+										)}
 									</div>
 									<span className="px-1 text-omp-xxs text-(--omp-dim)">{t("bots.runState.queued")}</span>
 								</div>
@@ -1458,20 +1973,20 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 					)}
 
 					{/* Surface recent failed run error in transcript with Retry + Dismiss */}
-					{latestFailedRun && !showLiveTurn && (
+					{visibleFailedRun && !showLiveTurn && (
 						<div
 							role="alert"
-							className="mx-auto mt-4 flex w-full max-w-[760px] items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)"
+							className={`mx-auto mt-4 flex w-full ${colWidthClass} items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)`}
 						>
 							<AlertTriangle size={14} className="shrink-0 text-(--omp-error)" />
 							<div className="min-w-0 flex-1 break-words">
-								<span>{latestFailedRun.error}</span>
+								<span>{visibleFailedRun.error}</span>
 								<span
-									title={formatBotExactDateTime(latestFailedRun.endedAt ?? latestFailedRun.createdAt)}
+									title={formatBotExactDateTime(visibleFailedRun.endedAt ?? visibleFailedRun.createdAt)}
 									className="ml-2 text-omp-xxs tabular-nums text-(--omp-muted)"
 								>
 									{formatBotMessageTimestamp(
-										latestFailedRun.endedAt ?? latestFailedRun.createdAt,
+										visibleFailedRun.endedAt ?? visibleFailedRun.createdAt,
 										timeNow,
 										timeLabels,
 									)}
@@ -1482,7 +1997,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									size="sm"
 									variant="secondary"
 									disabled={sending}
-									onClick={() => void handleRetryRun(latestFailedRun)}
+									onClick={() => void handleRetryRun(visibleFailedRun)}
 									className="shrink-0"
 								>
 									<RotateCw size={12} className="mr-1" />
@@ -1493,7 +2008,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 								type="button"
 								aria-label={t("common.close")}
 								title={t("common.close")}
-								onClick={() => dismissFailedRun(latestFailedRun.id, targetKey)}
+								onClick={() => dismissFailedRun(visibleFailedRun.id, targetKey)}
 								className="shrink-0 rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
 							>
 								<X size={13} />
@@ -1502,17 +2017,17 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 					)}
 
 					{/* Surface recent interrupted (cancelled) run with quick Retry + Dismiss */}
-					{!latestFailedRun && latestCancelledRun && !showLiveTurn && (
+					{!visibleFailedRun && visibleCancelledRun && !showLiveTurn && (
 						<div
 							data-bot-interrupted=""
-							className="omp-bot-surface-subtle mx-auto mt-3 flex w-full max-w-[760px] items-center gap-2 rounded-xl px-3 py-2 text-omp-xs text-(--omp-muted)"
+							className={`omp-bot-surface-subtle mx-auto mt-3 flex w-full ${colWidthClass} items-center gap-2 rounded-xl px-3 py-2 text-omp-xs text-(--omp-muted)`}
 						>
 							<span className="flex-1">{t("bots.runInterrupted")}</span>
 							{canRetryCancelledRun && (
 								<button
 									type="button"
 									disabled={sending}
-									onClick={() => void handleRetryRun(latestCancelledRun)}
+									onClick={() => void handleRetryRun(visibleCancelledRun)}
 									className="omp-bot-row inline-flex items-center gap-1 px-2 py-0.5 font-medium text-(--omp-text) disabled:opacity-50"
 								>
 									<RotateCw size={11} />
@@ -1523,7 +2038,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 								type="button"
 								aria-label={t("common.close")}
 								title={t("common.close")}
-								onClick={() => dismissFailedRun(latestCancelledRun.id, targetKey)}
+								onClick={() => dismissFailedRun(visibleCancelledRun.id, targetKey)}
 								className="rounded p-0.5 text-(--omp-dim) hover:text-(--omp-text)"
 							>
 								<X size={12} />
@@ -1532,7 +2047,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 					)}
 
 					{proposalsPresence.mounted && (
-						<div className="omp-msg-enter mx-auto mt-4 flex w-full max-w-[760px] flex-col">
+						<div className={`omp-msg-enter mx-auto mt-4 flex w-full ${colWidthClass} flex-col`}>
 							{botProposals.map(proposal => (
 								<Collapse key={proposal.id} open={!dismissedReceipts[proposal.id]}>
 									<div className="pb-2.5">
@@ -1574,17 +2089,13 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 
 			{/* Soft floating bottom composer dock — padded symmetrically with transcript scrollbar gutters */}
 			<div className="omp-bot-dock-pad pt-2 pb-5">
-				<div className="mx-auto flex w-full max-w-[760px] flex-col gap-2">
+				<div className={`mx-auto flex w-full ${colWidthClass} flex-col gap-2`}>
 					<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
 
 					{pendingApprovals.map(approval => {
 						const expanded = Boolean(expandedApprovals[approval.id]);
 						const hasBody = Boolean(approval.body.trim());
 						const riskLabel = formatRiskReasonLabel(approval.riskReason, t);
-						const countdown =
-							typeof approval.expiresAt === "number"
-								? formatApprovalCountdown(approval.expiresAt - approvalNow)
-								: null;
 						const { allowOptions, denyLabel, hasExplicitOptions } = partitionApprovalOptions(
 							approval.options,
 							t("bots.allow"),
@@ -1610,11 +2121,8 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 														{riskLabel}
 													</span>
 												)}
-												{countdown && (
-													<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
-														<Clock3 size={10} />
-														{t("bots.approval.expiresIn", { time: countdown })}
-													</span>
+												{typeof approval.expiresAt === "number" && (
+													<ApprovalCountdown expiresAt={approval.expiresAt} />
 												)}
 											</div>
 											{hasBody && !expanded && (
@@ -1681,15 +2189,30 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 					})}
 
 					<div className="relative">
-						{hostMode === "local" && (
-							<BotConnectorPopover
-								open={connectorsOpen}
-								botId={bot.id}
-								onClose={() => setConnectorsOpen(false)}
-								onSummaryChange={setActiveConnectorCount}
-							/>
-						)}
+						<BotSlashPopover
+							id="bot-slash-listbox"
+							open={slashOpen}
+							query={slashQuery}
+							selectedIndex={slashSelectedIdx}
+							scope="bot"
+							botId={bot.id}
+							onSelect={handleSelectSlash}
+							onItemsChange={setSlashItems}
+							onDismiss={() => setSlashDismissed(true)}
+							onHoverIndex={setSlashSelectedIdx}
+						/>
+						<BotConnectorPopover
+							open={connectorsOpen}
+							botId={bot.id}
+							onClose={() => setConnectorsOpen(false)}
+							onSummaryChange={setActiveConnectorCount}
+						/>
 						<div className="omp-bot-composer flex flex-col">
+							{dictation.view && (
+								<div className="px-2 pt-2">
+									<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
+								</div>
+							)}
 							<BotAttachmentTray
 								attachments={pendingAttachments}
 								onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
@@ -1715,32 +2238,32 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 								>
 									<Paperclip size={16} />
 								</button>
-								{hostMode === "local" && (
-									<button
-										type="button"
-										data-bot-connector-trigger=""
-										aria-label={t("bots.connectors.popoverTitle")}
-										aria-expanded={connectorsOpen}
-										title={t("bots.connectors.popoverTitle")}
-										onClick={() => setConnectorsOpen(prev => !prev)}
-										className={`omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full ${
-											connectorsOpen
-												? "omp-bot-row-active text-(--omp-accent)"
-												: "text-(--omp-muted) hover:text-(--omp-text)"
-										}`}
-									>
-										<Plug size={15} />
-										{activeConnectorCount !== null && activeConnectorCount > 0 && (
-											<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
-										)}
-									</button>
-								)}
+								<button
+									type="button"
+									data-bot-connector-trigger=""
+									aria-label={t("bots.connectors.popoverTitle")}
+									aria-expanded={connectorsOpen}
+									title={t("bots.connectors.popoverTitle")}
+									onClick={() => setConnectorsOpen(prev => !prev)}
+									className={`omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full ${
+										connectorsOpen
+											? "omp-bot-row-active text-(--omp-accent)"
+											: "text-(--omp-muted) hover:text-(--omp-text)"
+									}`}
+								>
+									<Plug size={15} />
+									{activeConnectorCount !== null && activeConnectorCount > 0 && (
+										<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
+									)}
+								</button>
 								<textarea
 									ref={textareaRef}
 									rows={1}
 									value={draft}
 									placeholder={t("bots.messagePlaceholder", { name: bot.name })}
 									aria-label={t("bots.messagePlaceholder", { name: bot.name })}
+									aria-expanded={slashOpen && slashItems.length > 0 ? true : undefined}
+									aria-controls={slashOpen && slashItems.length > 0 ? "bot-slash-listbox" : undefined}
 									onPaste={handlePaste}
 									onChange={event => {
 										useInputHistoryStore.getState().resetNav();
@@ -1748,6 +2271,35 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 									}}
 									onKeyDown={event => {
 										if (isImeKeyEvent(event.nativeEvent)) return;
+										if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
+											event.preventDefault();
+											if (dictation.view.phase === "recording") dictation.stop();
+											return;
+										}
+										if (slashOpen && slashItems.length > 0) {
+											if (event.key === "ArrowDown") {
+												event.preventDefault();
+												setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
+												return;
+											}
+											if (event.key === "ArrowUp") {
+												event.preventDefault();
+												setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
+												return;
+											}
+											if (event.key === "Tab" || event.key === "Enter") {
+												event.preventDefault();
+												const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
+												if (picked) handleSelectSlash(picked);
+												return;
+											}
+											if (event.key === "Escape") {
+												event.preventDefault();
+												event.stopPropagation();
+												setSlashDismissed(true);
+												return;
+											}
+										}
 										if (
 											event.key === "ArrowUp" &&
 											!event.shiftKey &&
@@ -1793,11 +2345,27 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 											: event.key === "Enter" && !event.shiftKey;
 										if (sendPressed) {
 											event.preventDefault();
-											void handleSendText(draft);
+											void handleSendText(draft).catch(() => undefined);
 										}
 									}}
 									className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
 								/>
+								{canDictate && (
+									<button
+										type="button"
+										aria-label={t("voice.dictation.region")}
+										title={t("voice.dictation.region")}
+										aria-pressed={dictation.view !== null}
+										onClick={dictation.toggle}
+										className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
+											dictation.view !== null
+												? "bg-(--omp-error-dim) text-(--omp-error)"
+												: "text-(--omp-muted) hover:text-(--omp-text)"
+										}`}
+									>
+										<Mic size={15} />
+									</button>
+								)}
 								{activeRun && !hasDraftOrFiles ? (
 									<button
 										type="button"
@@ -1829,7 +2397,7 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 											type="button"
 											aria-label={t("bots.send")}
 											disabled={!hasDraftOrFiles || sending}
-											onClick={() => void handleSendText(draft)}
+											onClick={() => void handleSendText(draft).catch(() => undefined)}
 											className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
 												hasDraftOrFiles && !sending
 													? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
@@ -1846,6 +2414,15 @@ export function BotChatPanel({ bot, onOpenDrawer }: BotChatPanelProps) {
 					</div>
 				</div>
 			</div>
+			<ConfirmDialog
+				open={confirmResetOpen}
+				title={t("bots.resetConversation")}
+				message={t("bots.resetConversationHint")}
+				confirmLabel={t("bots.resetConfirm")}
+				busy={resettingSession}
+				onCancel={() => setConfirmResetOpen(false)}
+				onConfirm={() => void handleConfirmReset()}
+			/>
 		</section>
 	);
 }

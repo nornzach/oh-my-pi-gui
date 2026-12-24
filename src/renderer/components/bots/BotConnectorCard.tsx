@@ -14,10 +14,12 @@ import { useEffect, useState } from "react";
 import type { BotConnectorActionInput, BotConnectorActionResult, BotConnectorItem } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { Button, Spinner } from "../common";
+import { useBotHostStore } from "../../stores/bot-host";
+import { Button, ConfirmDialog, Spinner } from "../common";
 
 export interface BotConnectorRowProps {
 	item: BotConnectorItem;
+	botId?: string;
 	compact?: boolean;
 	onMutated?: (updated: BotConnectorItem | null, action: BotConnectorActionInput["action"]) => void;
 }
@@ -126,12 +128,13 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 	return result;
 }
 
-export function BotConnectorRow({ item: initialItem, compact = false, onMutated }: BotConnectorRowProps) {
+export function BotConnectorRow({ item: initialItem, botId, compact = false, onMutated }: BotConnectorRowProps) {
 	const t = useT();
 	const [item, setItem] = useState<BotConnectorItem>(initialItem);
 	const [busyAction, setBusyAction] = useState<BotConnectorActionInput["action"] | null>(null);
 	const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 	const [removed, setRemoved] = useState(false);
+	const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
 
 	useEffect(() => {
 		setItem(initialItem);
@@ -141,22 +144,21 @@ export function BotConnectorRow({ item: initialItem, compact = false, onMutated 
 		action: BotConnectorActionInput["action"],
 		extra?: Partial<BotConnectorActionInput>,
 	): Promise<void> => {
-		const runner = window.omp?.bots?.runConnectorAction;
-		if (!runner) {
-			setFeedback({ ok: false, text: t("bots.connectors.unavailable") });
-			return;
-		}
 		setBusyAction(action);
 		setFeedback(null);
 		try {
-			const res: BotConnectorActionResult = await runner({
+			const actionPayload: BotConnectorActionInput = {
 				itemType: item.itemType,
 				action,
 				id: item.id,
 				marketplace: item.marketplace,
 				scope: item.scope,
 				...extra,
-			});
+			};
+			const runActionStore = useBotHostStore.getState().runConnectorAction;
+			const res: BotConnectorActionResult = botId
+				? await runActionStore(actionPayload, botId)
+				: await runActionStore(actionPayload);
 			if (!res.ok) {
 				setFeedback({ ok: false, text: res.error || res.message });
 				return;
@@ -359,7 +361,7 @@ export function BotConnectorRow({ item: initialItem, compact = false, onMutated 
 								disabled={busyAction !== null}
 								title={t("bots.connectors.uninstall")}
 								aria-label={t("bots.connectors.uninstall")}
-								onClick={() => void runAction("uninstall")}
+								onClick={() => setConfirmUninstallOpen(true)}
 								className="omp-bot-row flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-40"
 							>
 								{busyAction === "uninstall" ? <Spinner size="sm" /> : <Trash2 size={13} />}
@@ -395,16 +397,29 @@ export function BotConnectorRow({ item: initialItem, compact = false, onMutated 
 					</span>
 				</div>
 			)}
+			<ConfirmDialog
+				open={confirmUninstallOpen}
+				onCancel={() => setConfirmUninstallOpen(false)}
+				onConfirm={() => {
+					setConfirmUninstallOpen(false);
+					void runAction("uninstall");
+				}}
+				title={t("bots.connectors.uninstall")}
+				message={t("bots.connectors.uninstallConfirm", { name: item.name })}
+				confirmLabel={t("bots.connectors.uninstall")}
+				cancelLabel={t("common.cancel")}
+			/>
 		</div>
 	);
 }
 
 export interface BotConnectorCardProps {
 	title?: string;
+	botId?: string;
 	items: BotConnectorItem[];
 }
 
-export function BotConnectorCard({ title, items }: BotConnectorCardProps) {
+export function BotConnectorCard({ title, botId, items }: BotConnectorCardProps) {
 	const t = useT();
 	if (items.length === 0) return null;
 
@@ -421,7 +436,7 @@ export function BotConnectorCard({ title, items }: BotConnectorCardProps) {
 			</div>
 			<div className="flex flex-col gap-2">
 				{items.map(item => (
-					<BotConnectorRow key={`${item.itemType}:${item.id}`} item={item} />
+					<BotConnectorRow key={`${item.itemType}:${item.id}`} item={item} botId={botId} />
 				))}
 			</div>
 		</div>

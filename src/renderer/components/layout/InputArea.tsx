@@ -503,7 +503,7 @@ export function InputArea() {
 		planModeEnabled ||
 		preciseModeEnabled ||
 		prewalkArmed ||
-		steeringTarget === "aside" ||
+		steeringTarget === "steer" ||
 		loopActive ||
 		vibeModeEnabled ||
 		goalActive ||

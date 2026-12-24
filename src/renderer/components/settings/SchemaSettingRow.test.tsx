@@ -13,6 +13,7 @@ import { I18nProvider } from "../../lib/i18n";
 import { setFocusedSessionRuntime } from "../../stores/session-runtime-context";
 import { useSettingsRestartStore } from "../../stores/settings-restart";
 import { SchemaSettingRow } from "./SchemaSettingRow";
+import { isSettingVisibleInGui } from "./settings-schema-utils";
 
 const { document, window, Event, CustomEvent, HTMLElement, Node } = parseHTML("<html><body></body></html>");
 const globals = globalThis as Record<string, unknown>;
@@ -164,5 +165,21 @@ describe("SchemaSettingRow save outcome", () => {
 
 		expect(savedChip()).toBeUndefined();
 		expect(container.textContent).toContain("settings file is read-only");
+	});
+
+	it("evaluates textToolCallsNotProject and *NotProject gates using entry provenance", () => {
+		const globalEntry = entry({
+			path: "tools.textToolCalls",
+			condition: "textToolCallsNotProject",
+			provenance: { layers: ["global"] },
+		});
+		const projectEntry = entry({
+			path: "tools.textToolCalls",
+			condition: "textToolCallsNotProject",
+			provenance: { layers: ["global", "project"] },
+		});
+		expect(isSettingVisibleInGui(globalEntry, {}, "global")).toBe(true);
+		expect(isSettingVisibleInGui(projectEntry, {}, "global")).toBe(false);
+		expect(isSettingVisibleInGui(globalEntry, {}, "project")).toBe(false);
 	});
 });

@@ -5,7 +5,8 @@ import {
 	Check,
 	ChevronDown,
 	ChevronRight,
-	Clock3,
+	GitBranch,
+	Mic,
 	Paperclip,
 	RotateCw,
 	ShieldAlert,
@@ -17,18 +18,21 @@ import {
 	type ClipboardEvent,
 	type DragEvent,
 	Fragment,
+	memo,
 	useCallback,
 	useEffect,
 	useMemo,
 	useRef,
 	useState,
 } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
 	BotAttachment,
 	BotGroup,
+	BotGroupMessage,
 	BotProfile,
 	BotRun,
 	BotToolStep,
@@ -37,23 +41,33 @@ import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
+import { useMinuteTick } from "../../lib/now-tick";
 import { insertQuote, toBlockquote } from "../../lib/quote-selection";
+import { useTabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useInputHistoryStore } from "../../stores/input-history";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { TranscriptQuoteAction } from "../chat/TranscriptQuoteAction";
 import { Button } from "../common";
 import { Collapse } from "../common/Collapse";
+import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
-import {
-	BotAttachmentTray,
-	BotMessageAttachments,
-	readBotAttachmentsFromFiles,
-	revokeAttachmentBlobUrls,
-} from "./BotAttachments";
+import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
+import type { BotDrawerTab } from "./BotChatPanel";
+import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { BotInlineFindBar, BotMessageActionBar } from "./BotMessageActions";
+import { type BotSlashItem, BotSlashPopover } from "./BotSlashPopover";
+import { BotViewCardRenderer } from "./BotViewCardRenderer";
+import {
+	ApprovalCountdown,
+	type BotDrawerFocus,
+	botChatWidthClass,
+	UserMessageText,
+	useBotDictation,
+} from "./bot-chat-helpers";
 import {
 	formatBotDateDivider,
 	formatBotExactDateTime,
@@ -69,48 +83,467 @@ import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
 export interface GroupChatPanelProps {
 	group: BotGroup;
+	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
+	onSelectBot?: (botId: string) => void;
 }
 
-const SCROLL_BOTTOM_THRESHOLD = 80;
+const SCROLL_BOTTOM_THRESHOLD = 24;
 const JUMP_TO_LATEST_SHOW_THRESHOLD = 160;
 const EMPTY_ATTACHMENTS: BotAttachment[] = [];
+const EMPTY_GROUP_MESSAGES: BotGroupMessage[] = [];
+const EMPTY_STREAMING_MAP: Record<string, string> = {};
+const EMPTY_STEPS: BotToolStep[] = [];
 
 type MentionCandidate =
 	| { kind: "everyone"; id: "__everyone__"; name: "everyone"; role?: string }
 	| { kind: "bot"; id: string; name: string; role?: string; bot: BotProfile };
 
-function formatApprovalCountdown(ms: number): string {
-	const totalSec = Math.max(0, Math.ceil(ms / 1000));
-	const mins = Math.floor(totalSec / 60);
-	const secs = totalSec % 60;
-	if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
-	return `${secs}s`;
+/**
+ * Isolated live streaming & thinking turns for a group — sole subscriber to
+ * `groupStreaming[group.id]` so 60–120fps deltas never re-render historical rows (#24, #28).
+ */
+const GroupLiveTurns = memo(function GroupLiveTurns({
+	groupId,
+	memberBots,
+	botById,
+	activeRunByBotId,
+	groupStepsByRun,
+	showToolSteps,
+	onCancelRun,
+}: {
+	groupId: string;
+	memberBots: BotProfile[];
+	botById: Map<string, BotProfile>;
+	activeRunByBotId: Map<string, BotRun>;
+	groupStepsByRun: Map<string, BotToolStep[]>;
+	showToolSteps: boolean;
+	onCancelRun: (runId: string) => void;
+}) {
+	const t = useT();
+	const streamingMap = useBotHostStore(s => s.groupStreaming[groupId] ?? EMPTY_STREAMING_MAP);
+	const streamingEntries = useMemo(
+		() => Object.entries(streamingMap).filter(([, text]) => text.length > 0),
+		[streamingMap],
+	);
+	const runningMemberBots = useMemo(() => {
+		const streamingIds = new Set(streamingEntries.map(([id]) => id));
+		return memberBots.filter(b => activeRunByBotId.has(b.id) && !streamingIds.has(b.id));
+	}, [memberBots, activeRunByBotId, streamingEntries]);
+
+	return (
+		<>
+			{runningMemberBots.map(member => {
+				const activeRun = activeRunByBotId.get(member.id);
+				const activeRunId = activeRun?.id;
+				const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+				const runningStep =
+					activeSteps.find(step => step.state === "running") ?? activeSteps[activeSteps.length - 1];
+				const isRetrying = Boolean(
+					activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0,
+				);
+				const progressLabel = isRetrying
+					? t("bots.retrying", {
+							attempt: activeRun?.retryAttempt ?? 1,
+							max: activeRun?.retryMaxAttempts ?? 3,
+						})
+					: showToolSteps
+						? t("bots.thinking")
+						: friendlyToolProgressLabel(runningStep, botById, t) || t("bots.thinking");
+				return (
+					<div key={`thinking-${member.id}`} className="omp-msg-enter flex items-start gap-3">
+						<div className="mt-0.5 shrink-0">
+							<BotAvatar
+								botId={member.id}
+								color={member.avatarColor}
+								interactive={false}
+								shape={member.avatarShape}
+								size={34}
+								state="working"
+							/>
+						</div>
+						<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+							<div className="flex items-center gap-2">
+								<span className="text-omp-sm font-semibold text-(--omp-text)">{member.name}</span>
+								{activeRunId && (
+									<button
+										type="button"
+										onClick={() => onCancelRun(activeRunId)}
+										title={t("bots.stopRun")}
+										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
+									>
+										<Square size={9} className="fill-current" />
+										<span>{t("bots.stopRun")}</span>
+									</button>
+								)}
+							</div>
+							{showToolSteps && activeSteps.length > 0 && <ToolRunGroup steps={activeSteps} />}
+							{(isRetrying || !(showToolSteps && activeSteps.length > 0)) && (
+								<div>
+									<div
+										data-bot-thinking=""
+										className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
+											isRetrying
+												? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
+												: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
+										}`}
+									>
+										{isRetrying ? <RotateCw size={12} className="animate-spin shrink-0" /> : <WorkingDots />}
+										<span>{progressLabel}</span>
+									</div>
+								</div>
+							)}
+						</div>
+					</div>
+				);
+			})}
+
+			{streamingEntries.map(([botId, text]) => {
+				const senderBot = botById.get(botId);
+				const activeRunId = activeRunByBotId.get(botId)?.id;
+				const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+				return (
+					<div key={`stream-${botId}`} className="flex items-start gap-3">
+						<div className="mt-0.5 shrink-0">
+							{senderBot ? (
+								<BotAvatar
+									botId={senderBot.id}
+									color={senderBot.avatarColor}
+									interactive={false}
+									shape={senderBot.avatarShape}
+									size={34}
+									state="working"
+								/>
+							) : (
+								<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
+							)}
+						</div>
+						<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+							<div className="flex items-center gap-2">
+								<span className="text-omp-sm font-semibold text-(--omp-text)">{senderBot?.name ?? botId}</span>
+								{activeRunId && (
+									<button
+										type="button"
+										onClick={() => onCancelRun(activeRunId)}
+										title={t("bots.stopRun")}
+										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
+									>
+										<Square size={9} className="fill-current" />
+										<span>{t("bots.stopRun")}</span>
+									</button>
+								)}
+							</div>
+							{showToolSteps && activeSteps.length > 0 && <ToolRunGroup steps={activeSteps} />}
+							<div className="omp-streaming omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
+								<StreamingMarkdown content={text} />
+							</div>
+						</div>
+					</div>
+				);
+			})}
+		</>
+	);
+});
+
+interface GroupMessageRowProps {
+	msg: BotGroupMessage;
+	senderBot?: BotProfile;
+	fallbackBotId?: string;
+	showTimeGap: boolean;
+	isGroupedContinuation: boolean;
+	animateItem: boolean;
+	isHighlighted: boolean;
+	showMsgSteps: boolean;
+	msgSteps: BotToolStep[];
+	retryPrompt: BotGroupMessage | null;
+	sending: boolean;
+	timeNow: number;
+	timeLabels: {
+		today: string;
+		yesterday: string;
+		justNow: string;
+		minutesAgo: (count: number) => string;
+	};
+	onQuote: (quoteMarkdown: string, mentionName?: string) => void;
+	onEdit: (text: string) => void;
+	onRetryBotMessage: (prompt: BotGroupMessage, botName?: string) => void;
+	onViewCardAction: (messageId: string, value: string, options?: { dismissed?: boolean }) => Promise<void>;
 }
 
-export function GroupChatPanel({ group }: GroupChatPanelProps) {
+const GroupMessageRow = memo(function GroupMessageRow({
+	msg,
+	senderBot,
+	fallbackBotId,
+	showTimeGap,
+	isGroupedContinuation,
+	animateItem,
+	isHighlighted,
+	showMsgSteps,
+	msgSteps,
+	retryPrompt,
+	sending,
+	timeNow,
+	timeLabels,
+	onQuote,
+	onEdit,
+	onRetryBotMessage,
+	onViewCardAction,
+}: GroupMessageRowProps) {
+	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
+	const attachmentBotId = msg.senderBotId ?? fallbackBotId;
+	const handleUserQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
+	const handleBotQuote = useCallback(
+		() => onQuote(toBlockquote(msg.content), senderBot?.name),
+		[msg.content, onQuote, senderBot?.name],
+	);
+	const handleEdit = useCallback(() => onEdit(msg.content), [msg.content, onEdit]);
+	const handleRetry = useCallback(() => {
+		if (retryPrompt) onRetryBotMessage(retryPrompt, senderBot?.name);
+	}, [onRetryBotMessage, retryPrompt, senderBot?.name]);
+	const handleCardAction = useCallback(
+		(value: string, options?: { dismissed?: boolean }) => onViewCardAction(msg.id, value, options),
+		[msg.id, onViewCardAction],
+	);
+	const showMarkdownContent = Boolean(
+		msg.content && (!msg.viewCard || msg.content.trim() !== (msg.viewCard.title ?? "").trim()),
+	);
+
+	if (msg.senderKind === "system") {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				className={cx(
+					"omp-bot-surface-subtle ml-[var(--omp-bot-gutter)] flex items-center justify-between gap-2 px-3.5 py-2 text-omp-xs text-(--omp-muted)",
+					settledClass,
+					animateItem && "omp-msg-enter",
+					isHighlighted && "ring-2 ring-(--omp-accent)/60",
+				)}
+			>
+				<span className="min-w-0 flex-1 break-words">{msg.content}</span>
+				<span
+					title={formatBotExactDateTime(msg.createdAt)}
+					className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
+				>
+					{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+				</span>
+			</div>
+		);
+	}
+
+	if (msg.senderKind === "user") {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				className={cx(
+					"group flex flex-col items-end gap-1",
+					settledClass,
+					animateItem && "omp-msg-enter",
+					isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1",
+				)}
+			>
+				<div className="flex max-w-[78%] flex-col gap-2 rounded-2xl rounded-br-md border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
+					<BotMessageAttachments attachments={msg.attachments} botId={attachmentBotId} />
+					{msg.content && <UserMessageText content={msg.content} />}
+				</div>
+				<div className="flex items-center gap-1.5 px-1">
+					<BotMessageActionBar
+						content={msg.content}
+						align="end"
+						disabled={sending}
+						onQuote={handleUserQuote}
+						onEdit={handleEdit}
+					/>
+					{!showTimeGap && (
+						<span
+							title={formatBotExactDateTime(msg.createdAt)}
+							className="text-omp-xxs tabular-nums text-(--omp-dim)"
+						>
+							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+						</span>
+					)}
+				</div>
+			</div>
+		);
+	}
+
+	if (isGroupedContinuation) {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				className={cx(
+					"group relative -mt-2 flex flex-col gap-1.5 pl-[var(--omp-bot-gutter)]",
+					settledClass,
+					animateItem && "omp-msg-enter",
+					isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 py-1",
+				)}
+			>
+				<span
+					title={formatBotExactDateTime(msg.createdAt)}
+					className="pointer-events-none absolute top-[4px] left-0 w-[34px] text-right text-omp-xxs tabular-nums text-(--omp-dim) opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+				>
+					{formatClockTime(msg.createdAt)}
+				</span>
+				<BotMessageAttachments attachments={msg.attachments} botId={attachmentBotId} />
+				{showMarkdownContent && (
+					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
+						<MarkdownRenderer content={msg.content} />
+					</div>
+				)}
+				{msg.viewCard && (
+					<BotViewCardRenderer
+						key={msg.viewCard.id}
+						card={msg.viewCard}
+						botId={attachmentBotId}
+						onAction={handleCardAction}
+					/>
+				)}
+				<BotMessageActionBar
+					content={msg.content}
+					disabled={sending}
+					onQuote={handleBotQuote}
+					onRetry={retryPrompt ? handleRetry : undefined}
+				/>
+			</div>
+		);
+	}
+
+	return (
+		<div
+			data-bot-message-id={msg.id}
+			data-run-id={msg.runId ?? undefined}
+			className={cx(
+				"group flex items-start gap-3",
+				settledClass,
+				animateItem && "omp-msg-enter",
+				isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1",
+			)}
+		>
+			<div className="mt-0.5 shrink-0">
+				{senderBot ? (
+					<BotAvatar
+						botId={senderBot.id}
+						color={senderBot.avatarColor}
+						interactive={false}
+						shape={senderBot.avatarShape}
+						size={34}
+						still
+					/>
+				) : (
+					<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
+				)}
+			</div>
+			<div className="flex min-w-0 flex-1 flex-col gap-1.5">
+				<div className="flex items-center gap-2">
+					<span className="text-omp-sm font-semibold text-(--omp-text)">
+						{senderBot?.name ?? msg.senderBotId ?? "Bot"}
+					</span>
+					{!showTimeGap && (
+						<span
+							title={formatBotExactDateTime(msg.createdAt)}
+							className="text-omp-xxs tabular-nums text-(--omp-dim)"
+						>
+							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
+						</span>
+					)}
+				</div>
+				{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
+				<BotMessageAttachments attachments={msg.attachments} botId={attachmentBotId} />
+				{showMarkdownContent && (
+					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
+						<MarkdownRenderer content={msg.content} />
+					</div>
+				)}
+				{msg.viewCard && (
+					<BotViewCardRenderer
+						key={msg.viewCard.id}
+						card={msg.viewCard}
+						botId={attachmentBotId}
+						onAction={handleCardAction}
+					/>
+				)}
+				<BotMessageActionBar
+					content={msg.content}
+					disabled={sending}
+					onQuote={handleBotQuote}
+					onRetry={retryPrompt ? handleRetry : undefined}
+				/>
+			</div>
+		</div>
+	);
+});
+
+export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPanelProps) {
 	const t = useT();
 	const { lang } = useLang();
+	const rpc = useTabRpc();
+	const activeTabId = useTabsStore(s => s.activeTabId);
 	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
+	const chatWidth = useUiStore(s => s.chatWidth);
+	const colWidthClass = botChatWidthClass(chatWidth);
 	const targetKey = `group:${group.id}`;
 	const bots = useBotHostStore(s => s.bots);
-	const runs = useBotHostStore(s => s.runs);
-	const delegations = useBotHostStore(s => s.delegations);
+	const workingPhrases = useBotHostStore(s => s.workingPhrases);
+	const groupRuns = useBotHostStore(useShallow(s => s.runs.filter(r => r.groupId === group.id)));
+	const delegations = useBotHostStore(
+		useShallow(s => {
+			const roots = s.delegations.filter(d => d.groupId === group.id).slice(0, 20);
+			if (roots.length === 0) return [] as typeof s.delegations;
+			const byId = new Map<string, (typeof s.delegations)[number]>();
+			const knownRefs = new Set<string>();
+			for (const d of roots) {
+				byId.set(d.id, d);
+				knownRefs.add(d.workRef);
+			}
+			let grew = true;
+			while (grew) {
+				grew = false;
+				for (const d of s.delegations) {
+					if (byId.has(d.id)) continue;
+					if (d.parentWorkRef && knownRefs.has(d.parentWorkRef)) {
+						byId.set(d.id, d);
+						knownRefs.add(d.workRef);
+						grew = true;
+					}
+				}
+			}
+			return [...byId.values()].sort((a, b) => {
+				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+				if (b.parentWorkRef === a.workRef) return -1;
+				if (a.parentWorkRef === b.workRef) return 1;
+				return 0;
+			});
+		}),
+	);
 	const toolSteps = useBotHostStore(s => s.toolSteps);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
-	const approvals = useBotHostStore(s => s.approvals);
+	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
+	const approvals = useBotHostStore(useShallow(s => s.approvals.filter(a => a.state === "pending")));
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
+	const answerDelegation = useBotHostStore(s => s.answerDelegation);
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
 	const rawMessages = useBotHostStore(s => s.groupMessages[group.id]);
 	const groupMessagesLoaded = useBotHostStore(s => Boolean(s.groupMessagesLoaded[group.id]));
-	const messages = rawMessages ?? [];
-	const rawStreamingMap = useBotHostStore(s => s.groupStreaming[group.id]);
-	const streamingMap = rawStreamingMap ?? {};
+	const hasMoreGroupMessages = useBotHostStore(s => Boolean(s.hasMoreGroupMessages[group.id]));
+	const loadingOlder = useBotHostStore(s => Boolean(s.loadingOlderByTarget[targetKey]));
+	const messages = rawMessages ?? EMPTY_GROUP_MESSAGES;
+	const hasGroupStreaming = useBotHostStore(s => {
+		const map = s.groupStreaming[group.id];
+		if (!map) return false;
+		for (const val of Object.values(map)) {
+			if (val.length > 0) return true;
+		}
+		return false;
+	});
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
 	const storedDraft = useBotHostStore(s => s.draftsByTarget[targetKey]);
 	const unreadDividerMessageId = useBotHostStore(s => s.unreadDividerMessageIdByTarget[targetKey]);
 	const jumpToRunRequest = useBotHostStore(s => s.jumpToRunRequest);
 	const sendGroupMessage = useBotHostStore(s => s.sendGroupMessage);
+	const loadOlderGroupMessages = useBotHostStore(s => s.loadOlderGroupMessages);
+	const answerViewCard = useBotHostStore(s => s.answerViewCard);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
@@ -140,18 +573,24 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [mentionState, setMentionState] = useState<{ filter: string; start: number; end: number } | null>(null);
 	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
+	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
+	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+	const [slashDismissed, setSlashDismissed] = useState(false);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
-	const [timeNow, setTimeNow] = useState(() => Date.now());
+	const timeNow = useMinuteTick(true);
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
-	const [approvalNow, setApprovalNow] = useState(() => Date.now());
 	const [findOpen, setFindOpen] = useState(false);
 	const [findFocusNonce, setFindFocusNonce] = useState(0);
 	const [findScrollNonce, setFindScrollNonce] = useState(0);
 	const [findQuery, setFindQuery] = useState("");
 	const [activeFindIdx, setActiveFindIdx] = useState(0);
-	const [pendingJumpRunId, setPendingJumpRunId] = useState<string | null>(null);
+	const [pendingJumpTarget, setPendingJumpTarget] = useState<{
+		runId: string | null;
+		messageId: string | null;
+	} | null>(null);
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
+	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 	const mentionContainerRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
@@ -166,24 +605,10 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const seenMessageIdsRef = useRef<Set<string>>(new Set());
-	const hydratedRef = useRef(groupMessagesLoaded || messages.length > 0);
+	const hydratedRef = useRef(false);
 	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
 
 	const visibleGroupMsgs = useMemo(() => messages.filter(msg => !isHiddenBotStubMessage(msg)), [messages]);
-	const groupTimelineEntries = useMemo(() => {
-		let maxTimelineTs = 0;
-		return visibleGroupMsgs.map((msg, index) => {
-			const prevMsg = index > 0 ? visibleGroupMsgs[index - 1] : null;
-			const effectiveTs = Math.max(msg.createdAt, maxTimelineTs);
-			const prevEffectiveTs = index > 0 ? maxTimelineTs : undefined;
-			const sameRunAsPrev = Boolean(msg.runId && prevMsg?.runId && msg.runId === prevMsg.runId);
-			const showDateDivider = prevEffectiveTs === undefined || !isSameCalendarDay(prevEffectiveTs, effectiveTs);
-			const showTimeGap =
-				!showDateDivider && !sameRunAsPrev && shouldShowTimeGapDivider(prevEffectiveTs, effectiveTs);
-			maxTimelineTs = effectiveTs;
-			return { msg, prevMsg, showDateDivider, showTimeGap };
-		});
-	}, [visibleGroupMsgs]);
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
 	const botById = useMemo(() => {
@@ -218,20 +643,6 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		);
 	}, [mentionCandidates.length]);
 
-	const streamingEntries = useMemo(
-		() => Object.entries(streamingMap).filter(([, text]) => text.length > 0),
-		[streamingMap],
-	);
-	const streamingChars = useMemo(
-		() => streamingEntries.reduce((sum, [, text]) => sum + text.length, 0),
-		[streamingEntries],
-	);
-	const runningMemberBots = useMemo(() => {
-		const streamingIds = new Set(streamingEntries.map(([id]) => id));
-		const runningIds = new Set(runs.filter(r => r.state === "running" && r.groupId === group.id).map(r => r.botId));
-		return memberBots.filter(b => runningIds.has(b.id) && !streamingIds.has(b.id));
-	}, [memberBots, runs, streamingEntries, group.id]);
-
 	const groupStepsByRun = useMemo(() => {
 		const map = new Map<string, BotToolStep[]>();
 		for (const [runId, steps] of Object.entries(toolSteps)) {
@@ -253,35 +664,155 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 
 	const activeRunByBotId = useMemo(() => {
 		const map = new Map<string, BotRun>();
-		for (const run of runs) {
-			if (
-				run.state === "running" &&
-				run.groupId === group.id &&
-				group.memberIds.includes(run.botId) &&
-				!map.has(run.botId)
-			) {
+		for (const run of groupRuns) {
+			if (run.state === "running" && group.memberIds.includes(run.botId) && !map.has(run.botId)) {
 				map.set(run.botId, run);
 			}
 		}
 		return map;
-	}, [runs, group.id, group.memberIds]);
+	}, [groupRuns, group.memberIds]);
+
+	const queuedGroupRuns = useMemo(
+		() => groupRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
+		[groupRuns],
+	);
 
 	const activeGroupRuns = useMemo(
-		() => runs.filter(run => (run.state === "running" || run.state === "queued") && run.groupId === group.id),
-		[runs, group.id],
+		() => groupRuns.filter(run => run.state === "running" || run.state === "queued"),
+		[groupRuns],
 	);
+
+	const hasActiveMemberRun = activeRunByBotId.size > 0;
 
 	const groupDelegations = useMemo(
-		() =>
-			delegations
-				.filter(d => d.groupId === group.id)
-				.slice(0, 20)
-				.reverse(),
-		[delegations, group.id],
+		() => (displayPrefs.delegationDisplay === "hidden" ? [] : delegations),
+		[delegations, displayPrefs.delegationDisplay],
 	);
 
+	// Splice group delegations chronologically into messages without re-sorting messages (UI-1),
+	// collapsing parallel/chained delegations into a live animated DelegationChainCard.
+	const mergedGroupTimeline = useMemo(() => {
+		type RawTimelineItem =
+			| { kind: "message"; id: string; message: (typeof visibleGroupMsgs)[number] }
+			| { kind: "delegation"; id: string; delegation: (typeof groupDelegations)[number] };
+		type TimelineItem =
+			RawTimelineItem | { kind: "delegation-chain"; id: string; delegations: (typeof groupDelegations)[number][] };
+		const raw: RawTimelineItem[] = visibleGroupMsgs.map(message => ({
+			kind: "message",
+			id: `msg:${message.id}`,
+			message,
+		}));
+		if (groupDelegations.length > 0) {
+			const sortedDelegations = [...groupDelegations].sort((a, b) => {
+				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+				if (b.parentWorkRef === a.workRef) return -1;
+				if (a.parentWorkRef === b.workRef) return 1;
+				return 0;
+			});
+			for (const delegation of sortedDelegations) {
+				const entry: RawTimelineItem = { kind: "delegation", id: `del:${delegation.id}`, delegation };
+				let insertAt = -1;
+				if (delegation.parentWorkRef) {
+					const parentRef = delegation.parentWorkRef;
+					const chainRefs = new Set<string>([parentRef]);
+					let lastChainIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind !== "delegation") continue;
+						if (
+							existing.delegation.workRef === parentRef ||
+							(existing.delegation.parentWorkRef && chainRefs.has(existing.delegation.parentWorkRef))
+						) {
+							chainRefs.add(existing.delegation.workRef);
+							lastChainIdx = i;
+						}
+					}
+					if (lastChainIdx >= 0) insertAt = lastChainIdx + 1;
+				}
+				if (insertAt === -1) {
+					for (let i = raw.length - 1; i >= 0; i -= 1) {
+						const existing = raw[i];
+						if (!existing) continue;
+						if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
+						const existingTs =
+							existing.kind === "message" ? existing.message.createdAt : existing.delegation.createdAt;
+						if (existingTs <= delegation.createdAt) {
+							insertAt = i + 1;
+							break;
+						}
+					}
+				}
+				if (insertAt === -1) {
+					const firstNonOptimistic = raw.findIndex(
+						existing => existing.kind === "message" && !existing.message.id.startsWith("optimistic:"),
+					);
+					insertAt = firstNonOptimistic === -1 ? 0 : firstNonOptimistic;
+				}
+				raw.splice(insertAt, 0, entry);
+			}
+		}
+		const items: TimelineItem[] = [];
+		let idx = 0;
+		while (idx < raw.length) {
+			const cur = raw[idx]!;
+			if (cur.kind !== "delegation") {
+				items.push(cur);
+				idx += 1;
+				continue;
+			}
+			const runGroup: (typeof groupDelegations)[number][] = [cur.delegation];
+			const groupRefs = new Set<string>([cur.delegation.workRef]);
+			const curRunId = cur.delegation.fromRunId ?? null;
+			const curFromBotId = cur.delegation.fromBotId;
+			let j = idx + 1;
+			while (j < raw.length && raw[j]?.kind === "delegation") {
+				const nextDel = (raw[j] as { kind: "delegation"; delegation: (typeof groupDelegations)[number] })
+					.delegation;
+				const isChild = Boolean(nextDel.parentWorkRef && groupRefs.has(nextDel.parentWorkRef));
+				const sameRun = Boolean(curRunId && nextDel.fromRunId && nextDel.fromRunId === curRunId);
+				const sameLegacyBot = !curRunId && !nextDel.fromRunId && nextDel.fromBotId === curFromBotId;
+				if (!isChild && !sameRun && !sameLegacyBot) break;
+				runGroup.push(nextDel);
+				groupRefs.add(nextDel.workRef);
+				j += 1;
+			}
+			if (runGroup.length >= 2) {
+				items.push({
+					kind: "delegation-chain",
+					id: `chain:${runGroup.map(d => d.id).join(",")}`,
+					delegations: runGroup,
+				});
+			} else {
+				items.push(cur);
+			}
+			idx = j;
+		}
+		let maxTimelineTs = 0;
+		return items.map((item, index) => {
+			const prevItem = index > 0 ? items[index - 1] : null;
+			const rawTs =
+				item.kind === "delegation"
+					? item.delegation.createdAt
+					: item.kind === "delegation-chain"
+						? (item.delegations[0]?.createdAt ?? maxTimelineTs)
+						: item.message.createdAt;
+			const effectiveTs = Math.max(rawTs, maxTimelineTs);
+			const prevEffectiveTs = index > 0 ? maxTimelineTs : undefined;
+			const sameRunAsPrev =
+				item.kind === "message" &&
+				prevItem?.kind === "message" &&
+				Boolean(item.message.runId) &&
+				item.message.runId === prevItem.message.runId;
+			const showDateDivider = prevEffectiveTs === undefined || !isSameCalendarDay(prevEffectiveTs, effectiveTs);
+			const showTimeGap =
+				!showDateDivider && !sameRunAsPrev && shouldShowTimeGapDivider(prevEffectiveTs, effectiveTs);
+			maxTimelineTs = effectiveTs;
+			return { item, prevItem, rawTs, showDateDivider, showTimeGap };
+		});
+	}, [visibleGroupMsgs, groupDelegations]);
+
 	const failedGroupRuns = useMemo(() => {
-		const nonSkipped = runs.filter(run => run.groupId === group.id && run.state !== "skipped_overlap");
+		const nonSkipped = groupRuns.filter(run => run.state !== "skipped_overlap");
 		if (nonSkipped.length === 0) return [];
 		const latestUser = [...messages].reverse().find(m => m.senderKind === "user");
 		const turnStart = latestUser?.createdAt ?? 0;
@@ -304,7 +835,20 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 			failed.push(run);
 		}
 		return failed.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
-	}, [runs, group.id, messages, dismissedFailedRunIds]);
+	}, [groupRuns, messages, dismissedFailedRunIds]);
+
+	const promptByGroupMsgId = useMemo(() => {
+		const result = new Map<string, BotGroupMessage>();
+		let lastUser: BotGroupMessage | null = null;
+		for (const msg of visibleGroupMsgs) {
+			if (msg.senderKind === "user" && (msg.content.trim() || msg.attachments?.length)) {
+				lastUser = msg;
+			} else if (msg.senderKind === "bot" && lastUser) {
+				result.set(msg.id, lastUser);
+			}
+		}
+		return result;
+	}, [visibleGroupMsgs]);
 
 	const retryableGroupUserMessage = useMemo(() => {
 		for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -325,11 +869,6 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		}),
 		[t],
 	);
-
-	useEffect(() => {
-		const timer = setInterval(() => setTimeNow(Date.now()), 60_000);
-		return () => clearInterval(timer);
-	}, []);
 
 	const unattachedGroupRuns = useMemo(() => {
 		const attachedRunIds = new Set<string>();
@@ -355,22 +894,9 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		);
 		return approvals.filter(
 			(item: BotApproval) =>
-				item.state === "pending" &&
-				(item.groupId === group.id || (!item.groupId && activeDelegationTargetBots.has(item.botId))),
+				item.groupId === group.id || (!item.groupId && activeDelegationTargetBots.has(item.botId)),
 		);
 	}, [approvals, group.id, groupDelegations]);
-
-	const hasExpiringApproval = useMemo(
-		() => groupPendingApprovals.some(item => typeof item.expiresAt === "number"),
-		[groupPendingApprovals],
-	);
-
-	useEffect(() => {
-		if (!hasExpiringApproval) return;
-		setApprovalNow(Date.now());
-		const timer = setInterval(() => setApprovalNow(Date.now()), 1000);
-		return () => clearInterval(timer);
-	}, [hasExpiringApproval]);
 
 	const lastTailVisibleIdRef = useRef<string | null>(
 		visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]!.id : null,
@@ -379,6 +905,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]!.createdAt : 0,
 	);
 	const scrollRafRef = useRef(0);
+	const scrolledUnreadIdRef = useRef<string | null>(null);
 	const scrollToBottom = useCallback(() => {
 		const run = () => {
 			scrollRafRef.current = 0;
@@ -405,11 +932,31 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		};
 	}, []);
 
+	const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+		if (event.deltaY < 0) {
+			pinnedToBottomRef.current = false;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+		}
+	};
+
+	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const handleScroll = () => {
 		const el = scrollContainerRef.current;
 		if (!el) return;
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
+		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
+			if (nearBottom) {
+				setShowJumpToLatest(false);
+				setUnseenBelowCount(0);
+			} else if (distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD) {
+				setShowJumpToLatest(true);
+			}
+			return;
+		}
 		pinnedToBottomRef.current = nearBottom;
 		if (nearBottom) {
 			setShowJumpToLatest(false);
@@ -444,21 +991,52 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 			lastTailVisibleAtRef.current = tail.createdAt;
 		}
 
-		if (
-			visibleGroupMsgs.length === 0 &&
-			streamingChars === 0 &&
-			runningMemberBots.length === 0 &&
-			groupStepsByRun.size === 0
-		) {
+		const jumpActive =
+			Boolean(pendingJumpTarget) ||
+			(jumpToRunRequest?.target.kind === "group" && jumpToRunRequest.target.id === group.id) ||
+			Date.now() < jumpSuppressAutoPinUntilRef.current;
+		if (visibleGroupMsgs.length === 0 && !hasGroupStreaming && !hasActiveMemberRun && groupStepsByRun.size === 0) {
 			return;
+		}
+		if (jumpActive) return;
+		if (unreadDividerMessageId && scrolledUnreadIdRef.current !== unreadDividerMessageId) {
+			const dividerEl = scrollContainerRef.current?.querySelector<HTMLElement>("[data-bot-unread-divider]");
+			if (dividerEl) {
+				scrolledUnreadIdRef.current = unreadDividerMessageId;
+				if (scrollRafRef.current) {
+					if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+					scrollRafRef.current = 0;
+				}
+				dividerEl.scrollIntoView({ block: "start" });
+				const el = scrollContainerRef.current;
+				if (el) {
+					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+					pinnedToBottomRef.current = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
+					setShowJumpToLatest(distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD);
+				} else {
+					pinnedToBottomRef.current = false;
+					setShowJumpToLatest(true);
+				}
+				return;
+			}
 		}
 		if (pinnedToBottomRef.current) {
 			scrollToBottom();
-		} else if (newTailCount > 0 || streamingChars > 0 || runningMemberBots.length > 0) {
+		} else if (newTailCount > 0 || hasGroupStreaming || hasActiveMemberRun) {
 			setShowJumpToLatest(true);
 			if (newTailCount > 0) setUnseenBelowCount(prev => prev + newTailCount);
 		}
-	}, [visibleGroupMsgs, streamingChars, runningMemberBots.length, groupStepsByRun.size, scrollToBottom]);
+	}, [
+		visibleGroupMsgs,
+		hasGroupStreaming,
+		hasActiveMemberRun,
+		groupStepsByRun.size,
+		unreadDividerMessageId,
+		pendingJumpTarget,
+		jumpToRunRequest,
+		group.id,
+		scrollToBottom,
+	]);
 
 	const findMatches = useMemo(() => {
 		const needle = findQuery.trim().toLowerCase();
@@ -511,38 +1089,69 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		if (jumpToRunRequest?.target.kind !== "group" || jumpToRunRequest.target.id !== group.id) {
 			return;
 		}
-		const targetRunId = jumpToRunRequest.runId;
-		setPendingJumpRunId(targetRunId);
-		setHighlightedRunId(targetRunId);
+		const targetRunId = jumpToRunRequest.runId || null;
+		const targetMessageId = jumpToRunRequest.messageId ?? null;
+		if (targetRunId || targetMessageId) {
+			pinnedToBottomRef.current = false;
+			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+			if (unreadDividerMessageId) scrolledUnreadIdRef.current = unreadDividerMessageId;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
+			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId });
+			setHighlightedRunId(targetMessageId ? null : targetRunId);
+			setHighlightedMessageId(targetMessageId);
+		}
 		clearJumpToRun();
-	}, [jumpToRunRequest, group.id, clearJumpToRun]);
+	}, [jumpToRunRequest, group.id, unreadDividerMessageId, clearJumpToRun]);
 
 	useEffect(() => {
-		if (!pendingJumpRunId) return;
-		const el =
-			visibleGroupMsgs.length > 0
-				? scrollContainerRef.current?.querySelector<HTMLElement>(`[data-run-id="${pendingJumpRunId}"]`)
-				: null;
-		if (el) {
+		if (!pendingJumpTarget) return;
+		const findJumpEl = (): HTMLElement | null => {
+			const root = scrollContainerRef.current;
+			if (!root || visibleGroupMsgs.length === 0) return null;
+			if (pendingJumpTarget.messageId) {
+				const byMsg = root.querySelector<HTMLElement>(`[data-bot-message-id="${pendingJumpTarget.messageId}"]`);
+				if (byMsg) return byMsg;
+			}
+			if (pendingJumpTarget.runId) {
+				return root.querySelector<HTMLElement>(`[data-run-id="${pendingJumpTarget.runId}"]`);
+			}
+			return null;
+		};
+		const scrollToEl = (el: HTMLElement) => {
+			pinnedToBottomRef.current = false;
+			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+			if (unreadDividerMessageId) scrolledUnreadIdRef.current = unreadDividerMessageId;
+			if (scrollRafRef.current) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+				scrollRafRef.current = 0;
+			}
 			el.scrollIntoView?.({ block: "center", behavior: "smooth" });
-			setPendingJumpRunId(null);
+		};
+		const el = findJumpEl();
+		if (el) {
+			scrollToEl(el);
+			setPendingJumpTarget(null);
 		} else if (groupMessagesLoaded) {
 			const timer = setTimeout(() => {
-				const retryEl = scrollContainerRef.current?.querySelector<HTMLElement>(
-					`[data-run-id="${pendingJumpRunId}"]`,
-				);
-				retryEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-				setPendingJumpRunId(null);
+				const retryEl = findJumpEl();
+				if (retryEl) scrollToEl(retryEl);
+				setPendingJumpTarget(null);
 			}, 60);
 			return () => clearTimeout(timer);
 		}
-	}, [pendingJumpRunId, groupMessagesLoaded, visibleGroupMsgs.length]);
+	}, [pendingJumpTarget, groupMessagesLoaded, visibleGroupMsgs.length, unreadDividerMessageId]);
 
 	useEffect(() => {
-		if (!highlightedRunId) return;
-		const timer = setTimeout(() => setHighlightedRunId(null), 2400);
+		if (!highlightedRunId && !highlightedMessageId) return;
+		const timer = setTimeout(() => {
+			setHighlightedRunId(null);
+			setHighlightedMessageId(null);
+		}, 2400);
 		return () => clearTimeout(timer);
-	}, [highlightedRunId]);
+	}, [highlightedRunId, highlightedMessageId]);
 
 	const mentionPopoverOpen = Boolean(mentionState);
 	useEffect(() => {
@@ -553,7 +1162,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
 				event.preventDefault();
 				event.stopPropagation();
@@ -686,41 +1295,87 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 		void attachFiles(event.dataTransfer.files);
 	};
 
-	const sendGroupContent = async (
-		text: string,
-		attachmentsToSend?: BotAttachment[],
-		options?: { fromComposer?: boolean },
-	) => {
-		const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
-		const trimmed = text.trim();
-		const list = fromComposer ? pendingAttachments : (attachmentsToSend ?? []);
-		if ((!trimmed && list.length === 0) || sending) return;
-		setSending(true);
-		setActionError(null);
-		clearUnreadDivider(targetKey);
-		if (fromComposer) {
-			if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
-			useInputHistoryStore.getState().resetNav();
-			clearTargetDraft(targetKey);
-			setMentionState(null);
-		}
-		pinnedToBottomRef.current = true;
-		try {
-			if (list.length > 0) await sendGroupMessage(group.id, trimmed, list);
-			else await sendGroupMessage(group.id, trimmed);
-			if (fromComposer && list.length > 0) revokeAttachmentBlobUrls(list);
-			scrollToBottom();
-		} catch (err) {
+	const sendGroupContent = useCallback(
+		async (text: string, attachmentsToSend?: BotAttachment[], options?: { fromComposer?: boolean }) => {
+			const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
+			const trimmed = text.trim();
+			const list = fromComposer
+				? (useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
+				: (attachmentsToSend ?? []);
+			if (!trimmed && list.length === 0) return;
+			setSending(true);
+			setActionError(null);
+			clearUnreadDivider(targetKey);
 			if (fromComposer) {
-				setTargetDraft(targetKey, { text: trimmed, attachments: list });
+				if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
+				useInputHistoryStore.getState().resetNav();
+				clearTargetDraft(targetKey, { preserveBlobUrls: true });
+				setMentionState(null);
 			}
-			setActionError(botErrorMessage(err));
-		} finally {
-			setSending(false);
-		}
-	};
+			pinnedToBottomRef.current = true;
+			try {
+				if (list.length > 0) await sendGroupMessage(group.id, trimmed, list);
+				else await sendGroupMessage(group.id, trimmed);
+				scrollToBottom();
+			} catch (err) {
+				if (fromComposer) {
+					setTargetDraft(targetKey, { text: trimmed, attachments: list });
+				}
+				setActionError(botErrorMessage(err));
+			} finally {
+				setSending(false);
+			}
+		},
+		[clearTargetDraft, clearUnreadDivider, group.id, scrollToBottom, sendGroupMessage, setTargetDraft, targetKey],
+	);
 
 	const handleSend = () => sendGroupContent(draft, undefined, { fromComposer: true });
+
+	const handleRetryBotMessage = useCallback(
+		(prompt: BotGroupMessage, botName?: string) => {
+			let retryText = prompt.content;
+			if (botName && memberBots.length > 1 && !retryText.toLowerCase().includes(`@${botName.toLowerCase()}`)) {
+				retryText = retryText.trim() ? `@${botName} ${retryText.trim()}` : `@${botName}`;
+			}
+			void sendGroupContent(retryText, prompt.attachments ?? [], { fromComposer: false });
+		},
+		[memberBots.length, sendGroupContent],
+	);
+
+	const handleViewCardAction = useCallback(
+		async (messageId: string, value: string, options?: { dismissed?: boolean }) => {
+			await answerViewCard("group", group.id, messageId, value, options?.dismissed);
+			if (!options?.dismissed) {
+				await sendGroupContent(value, [], { fromComposer: false });
+			}
+		},
+		[answerViewCard, group.id, sendGroupContent],
+	);
+
+	const handleCancelMemberRun = useCallback(
+		(runId: string) => {
+			void cancelRun(runId).catch(err => setActionError(botErrorMessage(err)));
+		},
+		[cancelRun],
+	);
+
+	const handleLoadOlder = useCallback(async () => {
+		const el = scrollContainerRef.current;
+		const prevHeight = el?.scrollHeight ?? 0;
+		const prevTop = el?.scrollTop ?? 0;
+		try {
+			await loadOlderGroupMessages(group.id);
+		} catch (err) {
+			setActionError(botErrorMessage(err));
+			return;
+		}
+		requestAnimationFrame(() => {
+			const nextEl = scrollContainerRef.current;
+			if (!nextEl) return;
+			const delta = nextEl.scrollHeight - prevHeight;
+			if (delta > 0) nextEl.scrollTop = prevTop + delta;
+		});
+	}, [group.id, loadOlderGroupMessages]);
 
 	const handleRetryFailedGroupRuns = () => {
 		if (!retryableGroupUserMessage || failedGroupRuns.length === 0) return;
@@ -751,8 +1406,10 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 
 	const hasTranscript =
 		messages.length > 0 ||
-		streamingEntries.length > 0 ||
-		runningMemberBots.length > 0 ||
+		groupDelegations.length > 0 ||
+		hasGroupStreaming ||
+		hasActiveMemberRun ||
+		queuedGroupRuns.length > 0 ||
 		unattachedGroupRuns.length > 0;
 
 	for (const run of activeRunByBotId.values()) {
@@ -780,6 +1437,52 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 	}, [hasTranscript, scrollToBottom]);
 
 	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
+
+	const { dictation, canDictate } = useBotDictation({
+		rpc,
+		tabId: activeTabId,
+		textareaRef,
+		send: text => {
+			void sendGroupContent(text);
+		},
+		getDraft: () => useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "",
+		setDraft,
+	});
+
+	const slashOpen =
+		!mentionState && !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
+	const slashQuery = slashOpen ? draft.slice(1) : "";
+	useEffect(() => {
+		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
+	}, [slashItems.length]);
+	useEffect(() => {
+		if (!draft.startsWith("/")) setSlashDismissed(false);
+	}, [draft]);
+
+	const handleSelectSlash = (item: BotSlashItem) => {
+		setSlashDismissed(false);
+		if (item.kind === "skill" && item.insertText) {
+			setDraft(item.insertText);
+			textareaRef.current?.focus();
+			return;
+		}
+		setDraft("");
+		if (item.id === "memory") {
+			onOpenDrawer?.("settings", "memory");
+		} else if (item.id === "logs") {
+			onOpenDrawer?.("activity", "logs");
+		} else if (item.id === "compact") {
+			void sendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false });
+		}
+	};
+
+	const primaryGroupBotId = group.adminBotId ?? memberBots[0]?.id;
+
+	const cycleDelegationDisplay = () => {
+		const order: Array<"compact" | "detailed" | "hidden"> = ["compact", "detailed", "hidden"];
+		const idx = order.indexOf(displayPrefs.delegationDisplay);
+		setDisplayPrefs({ delegationDisplay: order[(idx + 1) % order.length]! });
+	};
 
 	return (
 		<section
@@ -822,6 +1525,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 				<div
 					ref={scrollContainerRef}
 					onScroll={handleScroll}
+					onWheel={handleWheel}
 					className="omp-bot-transcript-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5"
 				>
 					{!hasTranscript ? (
@@ -855,10 +1559,103 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 							)}
 						</div>
 					) : (
-						<div ref={transcriptContentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-4">
-							{groupTimelineEntries.map(({ msg, prevMsg, showDateDivider, showTimeGap }) => {
-								const isUser = msg.senderKind === "user";
-								const isSystem = msg.senderKind === "system";
+						<div ref={transcriptContentRef} className={`mx-auto flex w-full ${colWidthClass} flex-col gap-4`}>
+							{hasMoreGroupMessages && (
+								<div className="flex justify-center">
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={loadingOlder}
+										onClick={() => void handleLoadOlder()}
+									>
+										{loadingOlder ? t("common.loading") : t("bots.loadOlderMessages")}
+									</Button>
+								</div>
+							)}
+							{mergedGroupTimeline.map(({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }) => {
+								const timeSeparator = showDateDivider ? (
+									<div
+										data-bot-date-divider=""
+										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
+									>
+										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+										<span title={formatBotExactDateTime(itemTs)} className="px-2.5 py-0.5 tabular-nums">
+											{formatBotDateDivider(itemTs, timeNow, lang, timeLabels)}
+										</span>
+										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+									</div>
+								) : showTimeGap ? (
+									<div data-bot-time-gap="" className="-my-1 flex justify-center">
+										<span
+											title={formatBotExactDateTime(itemTs)}
+											className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
+										>
+											{formatClockTime(itemTs)}
+										</span>
+									</div>
+								) : null;
+
+								if (item.kind === "delegation-chain") {
+									return (
+										<Fragment key={item.id}>
+											{timeSeparator}
+											<div className="pl-[var(--omp-bot-gutter)]">
+												<DelegationChainCard
+													delegations={item.delegations}
+													botsById={botById}
+													mode={displayPrefs.delegationDisplay}
+													approvals={approvals.filter(a => !a.groupId)}
+													onResolveApproval={(id, approved, choice) =>
+														resolveApproval(id, approved, choice).catch(err =>
+															setActionError(botErrorMessage(err)),
+														)
+													}
+													onAnswerDelegation={async (workRef, answer) => {
+														const res = await answerDelegation(workRef, answer);
+														if (!res.ok && res.error) setActionError(res.error);
+														return res;
+													}}
+													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
+												/>
+											</div>
+										</Fragment>
+									);
+								}
+								if (item.kind === "delegation") {
+									const delegation = item.delegation;
+									const pendingSubApproval =
+										delegation.state === "running" || delegation.state === "waiting"
+											? approvals.find(a => !a.groupId && a.botId === delegation.toBotId)
+											: undefined;
+									return (
+										<Fragment key={item.id}>
+											{timeSeparator}
+											<div className="pl-[var(--omp-bot-gutter)]">
+												<DelegationCard
+													delegation={delegation}
+													fromBot={botById.get(delegation.fromBotId)}
+													toBot={botById.get(delegation.toBotId)}
+													mode={displayPrefs.delegationDisplay}
+													livePhrase={workingPhrases[delegation.toBotId]}
+													pendingApproval={pendingSubApproval}
+													onResolveApproval={(id, approved, choice) =>
+														resolveApproval(id, approved, choice).catch(err =>
+															setActionError(botErrorMessage(err)),
+														)
+													}
+													onAnswerDelegation={async (workRef, answer) => {
+														const res = await answerDelegation(workRef, answer);
+														if (!res.ok && res.error) setActionError(res.error);
+														return res;
+													}}
+													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
+												/>
+											</div>
+										</Fragment>
+									);
+								}
+								const msg = item.message;
+								const prevMsg = prevItem?.kind === "message" ? prevItem.message : null;
 								const senderBot = msg.senderBotId ? botById.get(msg.senderBotId) : undefined;
 								const isFresh = shouldAnimateNew && !seenMessageIdsRef.current.has(msg.id);
 								const settledFromLive =
@@ -866,7 +1663,9 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 								const animateItem = isFresh && !settledFromLive;
 								const isUnreadMarker = unreadDividerMessageId === msg.id;
 								const isHighlighted =
-									activeFindMsgId === msg.id || (highlightedRunId !== null && msg.runId === highlightedRunId);
+									activeFindMsgId === msg.id ||
+									(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
+									(highlightedRunId !== null && msg.runId === highlightedRunId);
 								const unreadSeparator = isUnreadMarker ? (
 									<div
 										data-bot-unread-divider=""
@@ -879,108 +1678,17 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 										<span className="h-px flex-1 bg-(--omp-accent)/40" />
 									</div>
 								) : null;
-								const timeSeparator = showDateDivider ? (
-									<div
-										data-bot-date-divider=""
-										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
-									>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-										<span
-											title={formatBotExactDateTime(msg.createdAt)}
-											className="px-2.5 py-0.5 tabular-nums"
-										>
-											{formatBotDateDivider(msg.createdAt, timeNow, lang, timeLabels)}
-										</span>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-									</div>
-								) : showTimeGap ? (
-									<div data-bot-time-gap="" className="-my-1 flex justify-center">
-										<span
-											title={formatBotExactDateTime(msg.createdAt)}
-											className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
-										>
-											{formatClockTime(msg.createdAt)}
-										</span>
-									</div>
-								) : null;
-
-								if (isSystem) {
-									return (
-										<Fragment key={msg.id}>
-											{timeSeparator}
-											{unreadSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												className={cx(
-													"omp-bot-surface-subtle ml-[var(--omp-bot-gutter)] flex items-center justify-between gap-2 px-3.5 py-2 text-omp-xs text-(--omp-muted)",
-													animateItem && "omp-msg-enter",
-													isHighlighted && "ring-2 ring-(--omp-accent)/60",
-												)}
-											>
-												<span>{msg.content}</span>
-												<span
-													title={formatBotExactDateTime(msg.createdAt)}
-													className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-												>
-													{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-												</span>
-											</div>
-										</Fragment>
-									);
-								}
-								if (isUser) {
-									return (
-										<Fragment key={msg.id}>
-											{timeSeparator}
-											{unreadSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												className={cx(
-													"group flex flex-col items-end gap-1",
-													animateItem && "omp-msg-enter",
-													isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1",
-												)}
-											>
-												<div className="flex max-w-[78%] flex-col gap-2 rounded-2xl rounded-br-md border border-(--omp-user-msg-border)/60 bg-(--omp-user-msg-bg) px-4 py-2.5 text-omp-md leading-relaxed text-(--omp-text)">
-													<BotMessageAttachments attachments={msg.attachments} />
-													{msg.content && (
-														<div className="omp-user-bubble-content whitespace-pre-wrap break-words">
-															{msg.content}
-														</div>
-													)}
-												</div>
-												<div className="flex items-center gap-1.5 px-1">
-													<BotMessageActionBar
-														content={msg.content}
-														align="end"
-														disabled={sending}
-														onQuote={() => handleQuoteInsert(toBlockquote(msg.content))}
-														onEdit={() => handleEditResend(msg.content)}
-													/>
-													{!showTimeGap && (
-														<span
-															title={formatBotExactDateTime(msg.createdAt)}
-															className="text-omp-xxs tabular-nums text-(--omp-dim)"
-														>
-															{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-														</span>
-													)}
-												</div>
-											</div>
-										</Fragment>
-									);
-								}
-								const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? []) : [];
+								const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? EMPTY_STEPS) : EMPTY_STEPS;
 								const activeBotRunId = msg.senderBotId ? activeRunByBotId.get(msg.senderBotId)?.id : undefined;
 								const isPrimaryForRun = !msg.runId || firstBotMsgIdByRun.get(msg.runId) === msg.id;
 								const showMsgSteps =
+									msg.senderKind === "bot" &&
 									displayPrefs.showToolSteps &&
 									isPrimaryForRun &&
 									msgSteps.length > 0 &&
 									msg.runId !== activeBotRunId;
 								const isGroupedContinuation =
+									msg.senderKind === "bot" &&
 									!showDateDivider &&
 									!showTimeGap &&
 									!isUnreadMarker &&
@@ -989,91 +1697,30 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 									prevMsg.senderBotId === msg.senderBotId &&
 									(!msg.runId || !prevMsg.runId || prevMsg.runId === msg.runId) &&
 									!shouldBreakMessageGroup(prevMsg.createdAt, msg.createdAt);
-								if (isGroupedContinuation) {
-									return (
-										<Fragment key={msg.id}>
-											{timeSeparator}
-											<div
-												data-bot-message-id={msg.id}
-												data-run-id={msg.runId ?? undefined}
-												className={cx(
-													"group relative -mt-2 flex flex-col gap-1.5 pl-[var(--omp-bot-gutter)]",
-													animateItem && "omp-msg-enter",
-													isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 py-1",
-												)}
-											>
-												<span
-													title={formatBotExactDateTime(msg.createdAt)}
-													className="pointer-events-none absolute top-[4px] left-0 w-[34px] text-right text-omp-xxs tabular-nums text-(--omp-dim) opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
-												>
-													{formatClockTime(msg.createdAt)}
-												</span>
-												<BotMessageAttachments attachments={msg.attachments} />
-												<div className="omp-bot-prose text-omp-md text-(--omp-text)">
-													<MarkdownRenderer content={msg.content} />
-												</div>
-												<BotMessageActionBar
-													content={msg.content}
-													disabled={sending}
-													onQuote={() => handleQuoteInsert(toBlockquote(msg.content), senderBot?.name)}
-												/>
-											</div>
-										</Fragment>
-									);
-								}
+
 								return (
 									<Fragment key={msg.id}>
 										{timeSeparator}
 										{unreadSeparator}
-										<div
-											data-bot-message-id={msg.id}
-											data-run-id={msg.runId ?? undefined}
-											className={cx(
-												"group flex items-start gap-3",
-												animateItem && "omp-msg-enter",
-												isHighlighted && "rounded-xl ring-2 ring-(--omp-accent)/60 p-1 -m-1",
-											)}
-										>
-											<div className="mt-0.5 shrink-0">
-												{senderBot ? (
-													<BotAvatar
-														botId={senderBot.id}
-														color={senderBot.avatarColor}
-														interactive={false}
-														shape={senderBot.avatarShape}
-														size={34}
-														still
-													/>
-												) : (
-													<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
-												)}
-											</div>
-											<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-												<div className="flex items-center gap-2">
-													<span className="text-omp-sm font-semibold text-(--omp-text)">
-														{senderBot?.name ?? msg.senderBotId ?? "Bot"}
-													</span>
-													{!showTimeGap && (
-														<span
-															title={formatBotExactDateTime(msg.createdAt)}
-															className="text-omp-xxs tabular-nums text-(--omp-dim)"
-														>
-															{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-														</span>
-													)}
-												</div>
-												{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
-												<BotMessageAttachments attachments={msg.attachments} />
-												<div className="omp-bot-prose text-omp-md text-(--omp-text)">
-													<MarkdownRenderer content={msg.content} />
-												</div>
-												<BotMessageActionBar
-													content={msg.content}
-													disabled={sending}
-													onQuote={() => handleQuoteInsert(toBlockquote(msg.content), senderBot?.name)}
-												/>
-											</div>
-										</div>
+										<GroupMessageRow
+											msg={msg}
+											senderBot={senderBot}
+											fallbackBotId={primaryGroupBotId}
+											showTimeGap={showTimeGap}
+											isGroupedContinuation={isGroupedContinuation}
+											animateItem={animateItem}
+											isHighlighted={isHighlighted}
+											showMsgSteps={showMsgSteps}
+											msgSteps={msgSteps}
+											retryPrompt={promptByGroupMsgId.get(msg.id) ?? null}
+											sending={sending}
+											timeNow={timeNow}
+											timeLabels={timeLabels}
+											onQuote={handleQuoteInsert}
+											onEdit={handleEditResend}
+											onRetryBotMessage={handleRetryBotMessage}
+											onViewCardAction={handleViewCardAction}
+										/>
 									</Fragment>
 								);
 							})}
@@ -1125,157 +1772,48 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 									);
 								})}
 
-							{runningMemberBots.map(member => {
-								const activeRun = activeRunByBotId.get(member.id);
-								const activeRunId = activeRun?.id;
-								const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? []) : [];
-								const runningStep =
-									activeSteps.find(step => step.state === "running") ?? activeSteps[activeSteps.length - 1];
-								const isRetrying = Boolean(
-									activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0,
-								);
-								const progressLabel = isRetrying
-									? t("bots.retrying", {
-											attempt: activeRun?.retryAttempt ?? 1,
-											max: activeRun?.retryMaxAttempts ?? 3,
-										})
-									: displayPrefs.showToolSteps
-										? t("bots.thinking")
-										: friendlyToolProgressLabel(runningStep, botById, t) || t("bots.thinking");
-								return (
-									<div key={`thinking-${member.id}`} className="omp-msg-enter flex items-start gap-3">
-										<div className="mt-0.5 shrink-0">
-											<BotAvatar
-												botId={member.id}
-												color={member.avatarColor}
-												interactive={false}
-												shape={member.avatarShape}
-												size={34}
-												state="working"
-											/>
-										</div>
-										<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-											<div className="flex items-center gap-2">
-												<span className="text-omp-sm font-semibold text-(--omp-text)">{member.name}</span>
-												{activeRunId && (
-													<button
-														type="button"
-														onClick={() =>
-															void cancelRun(activeRunId).catch(err =>
-																setActionError(botErrorMessage(err)),
-															)
-														}
-														title={t("bots.stopRun")}
-														className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
-													>
-														<Square size={9} className="fill-current" />
-														<span>{t("bots.stopRun")}</span>
-													</button>
-												)}
-											</div>
-											{displayPrefs.showToolSteps && activeSteps.length > 0 && (
-												<ToolRunGroup steps={activeSteps} />
-											)}
-											{(isRetrying || !(displayPrefs.showToolSteps && activeSteps.length > 0)) && (
-												<div>
-													<div
-														data-bot-thinking=""
-														className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
-															isRetrying
-																? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
-																: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
-														}`}
-													>
-														{isRetrying ? (
-															<RotateCw size={12} className="animate-spin shrink-0" />
-														) : (
-															<WorkingDots />
-														)}
-														<span>{progressLabel}</span>
-													</div>
-												</div>
-											)}
-										</div>
-									</div>
-								);
-							})}
+							<GroupLiveTurns
+								groupId={group.id}
+								memberBots={memberBots}
+								botById={botById}
+								activeRunByBotId={activeRunByBotId}
+								groupStepsByRun={groupStepsByRun}
+								showToolSteps={displayPrefs.showToolSteps}
+								onCancelRun={handleCancelMemberRun}
+							/>
 
-							{groupDelegations.length > 0 && (
-								<div className="flex flex-col gap-2 pl-[46px]">
-									{groupDelegations.map(delegation => {
-										const pendingSubApproval =
-											delegation.state === "running" || delegation.state === "waiting"
-												? approvals.find(
-														a => a.state === "pending" && !a.groupId && a.botId === delegation.toBotId,
-													)
-												: undefined;
-										return (
-											<DelegationCard
-												key={delegation.id}
-												delegation={delegation}
-												fromBot={botById.get(delegation.fromBotId)}
-												toBot={botById.get(delegation.toBotId)}
-												mode={displayPrefs.delegationDisplay}
-												pendingApproval={pendingSubApproval}
-												onResolveApproval={(id, approved, choice) =>
-													resolveApproval(id, approved, choice).catch(err =>
-														setActionError(botErrorMessage(err)),
-													)
-												}
-												onSelectBot={id => setActiveBotId(id)}
-											/>
-										);
-									})}
-								</div>
-							)}
-
-							{streamingEntries.map(([botId, text]) => {
-								const senderBot = botById.get(botId);
-								const activeRunId = activeRunByBotId.get(botId)?.id;
-								const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? []) : [];
+							{queuedGroupRuns.map(run => {
+								const queuedBot = botById.get(run.botId);
 								return (
-									<div key={`stream-${botId}`} className="flex items-start gap-3">
-										<div className="mt-0.5 shrink-0">
-											{senderBot ? (
+									<div
+										key={`group-queued-${run.id}`}
+										data-bot-queued-run={run.id}
+										className="omp-msg-enter flex items-center gap-2.5 pl-[var(--omp-bot-gutter)] text-omp-xs text-(--omp-muted)"
+									>
+										<div className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-full border-dashed px-3 py-1">
+											{queuedBot && (
 												<BotAvatar
-													botId={senderBot.id}
-													color={senderBot.avatarColor}
+													botId={queuedBot.id}
+													color={queuedBot.avatarColor}
 													interactive={false}
-													shape={senderBot.avatarShape}
-													size={34}
-													state="working"
+													shape={queuedBot.avatarShape}
+													size={16}
+													still
 												/>
-											) : (
-												<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
 											)}
-										</div>
-										<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-											<div className="flex items-center gap-2">
-												<span className="text-omp-sm font-semibold text-(--omp-text)">
-													{senderBot?.name ?? botId}
-												</span>
-												{activeRunId && (
-													<button
-														type="button"
-														onClick={() =>
-															void cancelRun(activeRunId).catch(err =>
-																setActionError(botErrorMessage(err)),
-															)
-														}
-														title={t("bots.stopRun")}
-														className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
-													>
-														<Square size={9} className="fill-current" />
-														<span>{t("bots.stopRun")}</span>
-													</button>
-												)}
-											</div>
-											{displayPrefs.showToolSteps && activeSteps.length > 0 && (
-												<ToolRunGroup steps={activeSteps} />
-											)}
-											<div className="omp-streaming omp-bot-prose text-omp-md text-(--omp-text)">
-												<StreamingMarkdown content={text} />
-											</div>
+											<span className="truncate font-medium text-(--omp-text)">
+												{queuedBot?.name ?? run.botId}
+											</span>
+											<span className="text-omp-xxs text-(--omp-dim)">{t("bots.runState.queued")}</span>
+											<button
+												type="button"
+												onClick={() => handleCancelMemberRun(run.id)}
+												aria-label={t("bots.cancelQueued")}
+												title={t("bots.cancelQueued")}
+												className="rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+											>
+												<X size={12} />
+											</button>
 										</div>
 									</div>
 								);
@@ -1283,10 +1821,10 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 						</div>
 					)}
 
-					{failedGroupRuns.length > 0 && runningMemberBots.length === 0 && streamingEntries.length === 0 && (
+					{failedGroupRuns.length > 0 && !hasActiveMemberRun && !hasGroupStreaming && (
 						<div
 							role="alert"
-							className="mx-auto mt-4 flex w-full max-w-[760px] items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)"
+							className={`mx-auto mt-4 flex w-full ${colWidthClass} items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)`}
 						>
 							<AlertTriangle size={14} className="shrink-0 text-(--omp-error)" />
 							<div className="min-w-0 flex-1 space-y-1 break-words">
@@ -1362,17 +1900,13 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 
 			{/* Sticky group composer + @mention popover */}
 			<div className="omp-bot-dock-pad relative pt-2 pb-5">
-				<div className="relative mx-auto flex w-full max-w-[760px] flex-col gap-2">
+				<div className={`relative mx-auto flex w-full ${colWidthClass} flex-col gap-2`}>
 					<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
 					{groupPendingApprovals.map(approval => {
 						const requestingBot = botById.get(approval.botId);
 						const expanded = Boolean(expandedApprovals[approval.id]);
 						const hasBody = Boolean(approval.body.trim());
 						const riskLabel = formatRiskReasonLabel(approval.riskReason, t);
-						const countdown =
-							typeof approval.expiresAt === "number"
-								? formatApprovalCountdown(approval.expiresAt - approvalNow)
-								: null;
 						const { allowOptions, denyLabel, hasExplicitOptions } = partitionApprovalOptions(
 							approval.options,
 							t("bots.allow"),
@@ -1403,11 +1937,8 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 														{riskLabel}
 													</span>
 												)}
-												{countdown && (
-													<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
-														<Clock3 size={10} />
-														{t("bots.approval.expiresIn", { time: countdown })}
-													</span>
+												{typeof approval.expiresAt === "number" && (
+													<ApprovalCountdown expiresAt={approval.expiresAt} />
 												)}
 											</div>
 											{hasBody && !expanded && (
@@ -1475,6 +2006,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 					<div ref={mentionContainerRef} className="relative">
 						{mentionCandidates.length > 0 && (
 							<div
+								id="bot-group-mention-listbox"
 								role="listbox"
 								aria-label={t("bots.mentionPopover")}
 								data-bot-mention-popover=""
@@ -1522,7 +2054,25 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 							</div>
 						)}
 
+						<BotSlashPopover
+							id="bot-group-slash-listbox"
+							open={slashOpen}
+							query={slashQuery}
+							selectedIndex={slashSelectedIdx}
+							scope="group"
+							botId={primaryGroupBotId}
+							onSelect={handleSelectSlash}
+							onItemsChange={setSlashItems}
+							onDismiss={() => setSlashDismissed(true)}
+							onHoverIndex={setSlashSelectedIdx}
+						/>
+
 						<div className="omp-bot-composer flex flex-col">
+							{dictation.view && (
+								<div className="px-2 pt-2">
+									<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
+								</div>
+							)}
 							<BotAttachmentTray
 								attachments={pendingAttachments}
 								onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
@@ -1554,6 +2104,16 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 									value={draft}
 									placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
 									aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
+									aria-expanded={
+										(slashOpen && slashItems.length > 0) || mentionCandidates.length > 0 ? true : undefined
+									}
+									aria-controls={
+										slashOpen && slashItems.length > 0
+											? "bot-group-slash-listbox"
+											: mentionCandidates.length > 0
+												? "bot-group-mention-listbox"
+												: undefined
+									}
 									onPaste={handlePaste}
 									onChange={event =>
 										handleDraftChange(event.target.value, event.target.selectionStart ?? undefined)
@@ -1566,6 +2126,35 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 									}
 									onKeyDown={event => {
 										if (isImeKeyEvent(event.nativeEvent)) return;
+										if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
+											event.preventDefault();
+											if (dictation.view.phase === "recording") dictation.stop();
+											return;
+										}
+										if (slashOpen && slashItems.length > 0) {
+											if (event.key === "ArrowDown") {
+												event.preventDefault();
+												setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
+												return;
+											}
+											if (event.key === "ArrowUp") {
+												event.preventDefault();
+												setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
+												return;
+											}
+											if (event.key === "Tab" || event.key === "Enter") {
+												event.preventDefault();
+												const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
+												if (picked) handleSelectSlash(picked);
+												return;
+											}
+											if (event.key === "Escape") {
+												event.preventDefault();
+												event.stopPropagation();
+												setSlashDismissed(true);
+												return;
+											}
+										}
 										if (mentionCandidates.length > 0) {
 											if (event.key === "ArrowDown") {
 												event.preventDefault();
@@ -1579,7 +2168,7 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 												);
 												return;
 											}
-											if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+											if (event.key === "Tab" || event.key === "Enter") {
 												event.preventDefault();
 												const picked = mentionCandidates[mentionSelectedIdx] ?? mentionCandidates[0];
 												if (picked) insertMention(picked.name);
@@ -1642,6 +2231,22 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 										"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none",
 									)}
 								/>
+								{canDictate && (
+									<button
+										type="button"
+										aria-label={t("voice.dictation.region")}
+										title={t("voice.dictation.region")}
+										aria-pressed={dictation.view !== null}
+										onClick={dictation.toggle}
+										className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
+											dictation.view !== null
+												? "bg-(--omp-error-dim) text-(--omp-error)"
+												: "text-(--omp-muted) hover:text-(--omp-text)"
+										}`}
+									>
+										<Mic size={15} />
+									</button>
+								)}
 								{activeGroupRuns.length > 0 && !hasDraftOrFiles ? (
 									<button
 										type="button"
@@ -1680,6 +2285,38 @@ export function GroupChatPanel({ group }: GroupChatPanelProps) {
 										</button>
 									</>
 								)}
+							</div>
+							<div className="flex flex-wrap items-center justify-between gap-1 border-t border-(--omp-border-muted)/55 px-2.5 py-1.5 text-omp-xxs">
+								<button
+									type="button"
+									onClick={cycleDelegationDisplay}
+									title={t("bots.settings.delegationDisplay")}
+									data-bot-group-delegation-toggle=""
+									className="omp-bot-row inline-flex items-center gap-1 px-2 py-0.5 text-(--omp-muted) hover:text-(--omp-text)"
+								>
+									<GitBranch size={11} className="shrink-0 text-(--omp-accent)" />
+									<span>
+										{t(
+											`bots.settings.delegationDisplay.${displayPrefs.delegationDisplay}` as Parameters<
+												typeof t
+											>[0],
+										)}
+									</span>
+								</button>
+								<button
+									type="button"
+									aria-pressed={displayPrefs.showToolSteps}
+									onClick={() => setDisplayPrefs({ showToolSteps: !displayPrefs.showToolSteps })}
+									title={t("bots.settings.showToolSteps")}
+									className={cx(
+										"omp-bot-row inline-flex items-center gap-1 px-2 py-0.5",
+										displayPrefs.showToolSteps
+											? "text-(--omp-accent)"
+											: "text-(--omp-dim) hover:text-(--omp-text)",
+									)}
+								>
+									<span>{t("bots.display.stepsShort")}</span>
+								</button>
 							</div>
 						</div>
 					</div>

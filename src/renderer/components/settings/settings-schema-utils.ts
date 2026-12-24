@@ -10,41 +10,47 @@ import { settingSearchText } from "./schema-localization";
 
 const IS_MACOS = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
+const isNotProjectOwned = (entry: SettingEntry, scope?: "global" | "project"): boolean =>
+	scope !== "project" && entry.provenance?.layers.at(-1) !== "project";
+
 /**
  * Client-evaluable visibility gates, mirroring the TUI's CONDITIONS table
  * (settings-defs.ts). Each key is a `condition` name carried on the schema
- * entry; the predicate reads the current settings values (and optional scope).
+ * entry; the predicate reads the current settings values (and optional scope/entry).
  */
-const CONDITION_EVALUATORS: Record<string, (values: Record<string, unknown>, scope?: "global" | "project") => boolean> =
-	{
-		composerPredictionsEnabled: values => values["composer.predictions"] === true,
-		advisorEnabled: values => values["advisor.enabled"] === true,
-		hindsightActive: values => values["memory.backend"] === "hindsight",
-		mnemopiActive: values => values["memory.backend"] === "mnemopi",
-		autolearnActive: values => values["autolearn.enabled"] === true,
-		autoThinkingActive: values => values.defaultThinkingLevel === "auto",
-		usageAwareFallbackEnabled: values => values["retry.usageAwareFallback"] === true,
-		planModeEnabled: values => values["plan.enabled"] === true,
-		vimModeEnabled: values => values["tui.vimMode"] === true,
-		planAutosaveEnabled: values => values["plan.enabled"] === true && values["plan.autosave"] === true,
-		unexpectedStopDetection: values => values["features.unexpectedStopDetection"] === true,
-		usageLinesShown: values => values["display.usage.enabled"] !== false,
-		requestUsageShown: values =>
-			values["display.usage.enabled"] !== false &&
-			Array.isArray(values["display.usage.items"]) &&
-			values["display.usage.items"].some(item => typeof item === "string" && item.startsWith("request.")),
-		macOS: () => IS_MACOS,
-		nativeRendering: () => false,
-		hasImageProtocol: () => false,
-		contextFilesExtraNotProject: (_values, scope) => scope !== "project",
-		lspLocalBinariesNotProject: (_values, scope) => scope !== "project",
-		lspProjectConfigNotProject: (_values, scope) => scope !== "project",
-		lspWorkspaceDiagnosticsNotProject: (_values, scope) => scope !== "project",
-		perCallModelAllowNotProject: (_values, scope) => scope !== "project",
-		restrictedFoldersNotProject: (_values, scope) => scope !== "project",
-		unpausedProvidersNotProject: (_values, scope) => scope !== "project",
-		spotlightEnabled: values => values["spotlight.experiment.enabled"] === true,
-	};
+const CONDITION_EVALUATORS: Record<
+	string,
+	(values: Record<string, unknown>, scope: "global" | "project" | undefined, entry: SettingEntry) => boolean
+> = {
+	composerPredictionsEnabled: values => values["composer.predictions"] === true,
+	advisorEnabled: values => values["advisor.enabled"] === true,
+	hindsightActive: values => values["memory.backend"] === "hindsight",
+	mnemopiActive: values => values["memory.backend"] === "mnemopi",
+	autolearnActive: values => values["autolearn.enabled"] === true,
+	autoThinkingActive: values => values.defaultThinkingLevel === "auto",
+	usageAwareFallbackEnabled: values => values["retry.usageAwareFallback"] === true,
+	planModeEnabled: values => values["plan.enabled"] === true,
+	vimModeEnabled: values => values["tui.vimMode"] === true,
+	planAutosaveEnabled: values => values["plan.enabled"] === true && values["plan.autosave"] === true,
+	unexpectedStopDetection: values => values["features.unexpectedStopDetection"] === true,
+	usageLinesShown: values => values["display.usage.enabled"] !== false,
+	requestUsageShown: values =>
+		values["display.usage.enabled"] !== false &&
+		Array.isArray(values["display.usage.items"]) &&
+		values["display.usage.items"].some(item => typeof item === "string" && item.startsWith("request.")),
+	macOS: () => IS_MACOS,
+	nativeRendering: () => false,
+	hasImageProtocol: () => false,
+	contextFilesExtraNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	lspLocalBinariesNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	lspProjectConfigNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	lspWorkspaceDiagnosticsNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	perCallModelAllowNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	restrictedFoldersNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	textToolCallsNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	unpausedProvidersNotProject: (_values, scope, entry) => isNotProjectOwned(entry, scope),
+	spotlightEnabled: values => values["spotlight.experiment.enabled"] === true,
+};
 
 /**
  * Condition-gated visibility (TUI #defToItem parity): an entry is hidden only
@@ -54,7 +60,7 @@ const CONDITION_EVALUATORS: Record<string, (values: Record<string, unknown>, sco
 function isSettingVisible(entry: SettingEntry, values: Record<string, unknown>, scope?: "global" | "project"): boolean {
 	if (entry.condition === undefined) return true;
 	const evaluate = CONDITION_EVALUATORS[entry.condition];
-	return evaluate === undefined ? true : evaluate(values, scope);
+	return evaluate === undefined ? true : evaluate(values, scope, entry);
 }
 
 /** Terminal display settings and equivalents owned by GUI preferences. */

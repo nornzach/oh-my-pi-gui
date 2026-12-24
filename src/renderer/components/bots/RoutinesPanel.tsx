@@ -2,22 +2,28 @@ import {
 	AlertTriangle,
 	ArrowUp,
 	ArrowUpRight,
+	Check,
 	ChevronDown,
 	ChevronRight,
 	Clock3,
+	Copy,
+	FolderSync,
 	Pause,
 	Pencil,
 	Play,
 	Plus,
 	Trash2,
+	Webhook,
 } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
-import type { BotProfile, BotRoutine, BotRun } from "../../../shared/bot-protocol";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BotFileWatch, BotProfile, BotRoutine, BotRun, BotWebhook } from "../../../shared/bot-protocol";
 import type { TaskSchedule } from "../../../shared/scheduler-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, TextArea } from "../common";
+import { SwitchTrack } from "../common/SwitchTrack";
 import { scheduleLabel, untilLabel } from "../tasks/task-format";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
@@ -99,9 +105,13 @@ function inferConsecutiveFailures(routine: BotRoutine, runs: BotRun[]): number {
 
 export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () => void }) {
 	const t = useT();
+	const hostMode = useBotHostStore(state => state.hostMode);
+	const connectionState = useBotHostStore(state => state.connectionState);
+	const connection = useBotHostStore(state => state.connection);
 	const allRoutines = useBotHostStore(state => state.routines);
 	const allProposals = useBotHostStore(state => state.routineProposals);
 	const allRuns = useBotHostStore(state => state.runs);
+	const serverDailyUsed = useBotHostStore(state => state.dailyRoutineRunsByBot[bot.id]);
 	const sendMessage = useBotHostStore(state => state.sendMessage);
 	const createRoutine = useBotHostStore(state => state.createRoutine);
 	const updateRoutine = useBotHostStore(state => state.updateRoutine);
@@ -109,12 +119,16 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	const toggleRoutine = useBotHostStore(state => state.toggleRoutine);
 	const runRoutine = useBotHostStore(state => state.runRoutine);
 	const requestJumpToRun = useBotHostStore(state => state.requestJumpToRun);
+	const listWebhooks = useBotHostStore(state => state.listWebhooks);
+	const createWebhook = useBotHostStore(state => state.createWebhook);
+	const updateWebhook = useBotHostStore(state => state.updateWebhook);
+	const deleteWebhook = useBotHostStore(state => state.deleteWebhook);
+	const listFileWatches = useBotHostStore(state => state.listFileWatches);
+	const createFileWatch = useBotHostStore(state => state.createFileWatch);
+	const updateFileWatch = useBotHostStore(state => state.updateFileWatch);
+	const deleteFileWatch = useBotHostStore(state => state.deleteFileWatch);
 
-	const [now, setNow] = useState(() => Date.now());
-	useEffect(() => {
-		const timer = setInterval(() => setNow(Date.now()), 30_000);
-		return () => clearInterval(timer);
-	}, []);
+	const now = useMinuteTick(true);
 
 	const routines = useMemo(() => {
 		const filtered = allRoutines.filter(routine => routine.botId === bot.id);
@@ -141,8 +155,148 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 
 	const dailyUsed = useMemo(() => {
 		const since = now - 24 * 60 * 60_000;
-		return botRoutineRuns.filter(run => run.state !== "skipped_overlap" && run.createdAt >= since).length;
-	}, [botRoutineRuns, now]);
+		const localCount = botRoutineRuns.filter(
+			run => run.trigger === "routine" && run.state !== "skipped_overlap" && run.createdAt >= since,
+		).length;
+		return typeof serverDailyUsed === "number" ? Math.max(serverDailyUsed, localCount) : localCount;
+	}, [botRoutineRuns, now, serverDailyUsed]);
+
+	// ECO-2: Event triggers (File Watches in local mode, Inbound Webhooks in docker/remote mode)
+	const [webhooks, setWebhooks] = useState<BotWebhook[]>([]);
+	const [fileWatches, setFileWatches] = useState<BotFileWatch[]>([]);
+	const [triggerFormOpen, setTriggerFormOpen] = useState(false);
+	const [triggerName, setTriggerName] = useState("");
+	const [triggerPath, setTriggerPath] = useState(bot.workDir ?? "");
+	const [triggerGlob, setTriggerGlob] = useState("**/*");
+	const [triggerPrompt, setTriggerPrompt] = useState("");
+	const [triggerBusy, setTriggerBusy] = useState(false);
+	const [busyTriggerId, setBusyTriggerId] = useState<string | null>(null);
+	const [createdSecret, setCreatedSecret] = useState<{ id: string; secret: string } | null>(null);
+	const [copiedSecretPart, setCopiedSecretPart] = useState<"url" | "secret" | null>(null);
+	const [deleteTriggerTarget, setDeleteTriggerTarget] = useState<{
+		kind: "watch" | "webhook";
+		id: string;
+		name: string;
+	} | null>(null);
+	const [deletingTrigger, setDeletingTrigger] = useState(false);
+	const copySecretTimerRef = useRef<number | null>(null);
+	const triggerReqIdRef = useRef(0);
+
+	useEffect(() => {
+		return () => {
+			if (copySecretTimerRef.current !== null) window.clearTimeout(copySecretTimerRef.current);
+		};
+	}, []);
+
+	const copyWebhookPart = (kind: "url" | "secret", text: string) => {
+		if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
+		void navigator.clipboard.writeText(text).then(() => {
+			setCopiedSecretPart(kind);
+			if (copySecretTimerRef.current !== null) window.clearTimeout(copySecretTimerRef.current);
+			copySecretTimerRef.current = window.setTimeout(() => setCopiedSecretPart(null), 1800);
+		});
+	};
+
+	const confirmDeleteTrigger = async () => {
+		if (!deleteTriggerTarget || deletingTrigger) return;
+		setDeletingTrigger(true);
+		setError(null);
+		try {
+			if (deleteTriggerTarget.kind === "watch") {
+				await deleteFileWatch(deleteTriggerTarget.id);
+			} else {
+				await deleteWebhook(deleteTriggerTarget.id);
+			}
+			setDeleteTriggerTarget(null);
+			await loadTriggers();
+		} catch (cause) {
+			setError(botErrorMessage(cause));
+		} finally {
+			setDeletingTrigger(false);
+		}
+	};
+
+	const loadTriggers = useCallback(async () => {
+		const reqId = ++triggerReqIdRef.current;
+		try {
+			if (hostMode === "local") {
+				const list = await listFileWatches(bot.id);
+				if (reqId !== triggerReqIdRef.current) return;
+				setFileWatches(list);
+				setWebhooks([]);
+			} else if (connectionState === "connected") {
+				const list = await listWebhooks(bot.id);
+				if (reqId !== triggerReqIdRef.current) return;
+				setWebhooks(list);
+				setFileWatches([]);
+			} else {
+				setWebhooks([]);
+				setFileWatches([]);
+			}
+		} catch {
+			// non-fatal
+		}
+	}, [bot.id, connectionState, hostMode, listFileWatches, listWebhooks]);
+
+	useEffect(() => {
+		void loadTriggers();
+	}, [loadTriggers]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset one-time webhook secret and path only when switching bots or workDir
+	useEffect(() => {
+		setTriggerPath(bot.workDir ?? "");
+		setCreatedSecret(null);
+	}, [bot.id, bot.workDir]);
+
+	const runTriggerAction = async (id: string, fn: () => Promise<unknown>) => {
+		if (busyTriggerId) return;
+		setBusyTriggerId(id);
+		setError(null);
+		try {
+			await fn();
+			await loadTriggers();
+		} catch (cause) {
+			setError(botErrorMessage(cause));
+		} finally {
+			setBusyTriggerId(null);
+		}
+	};
+
+	const handleCreateTrigger = async (event: FormEvent) => {
+		event.preventDefault();
+		const name = triggerName.trim();
+		if (!name || triggerBusy) return;
+		setTriggerBusy(true);
+		setError(null);
+		try {
+			if (hostMode === "local") {
+				const watchPath = triggerPath.trim() || bot.workDir || "";
+				if (!watchPath) throw new Error(t("bots.triggers.pathRequired"));
+				await createFileWatch({
+					botId: bot.id,
+					name,
+					watchPath,
+					glob: triggerGlob.trim() || "**/*",
+					promptTemplate: triggerPrompt.trim() || undefined,
+				});
+			} else {
+				const res = await createWebhook({
+					botId: bot.id,
+					name,
+					promptTemplate: triggerPrompt.trim() || undefined,
+				});
+				setCreatedSecret({ id: res.webhook.id, secret: res.secret });
+			}
+			setTriggerName("");
+			setTriggerPrompt("");
+			setTriggerFormOpen(false);
+			await loadTriggers();
+		} catch (cause) {
+			setError(botErrorMessage(cause));
+		} finally {
+			setTriggerBusy(false);
+		}
+	};
 
 	const [request, setRequest] = useState("");
 	const [sending, setSending] = useState(false);
@@ -157,6 +311,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	const [editPreset, setEditPreset] = useState<SchedulePreset>("daily");
 	const [editTime, setEditTime] = useState("09:00");
 	const [editCron, setEditCron] = useState("0 9 * * *");
+	const [editQuietOnOk, setEditQuietOnOk] = useState(false);
 	const [savingEditor, setSavingEditor] = useState(false);
 	const [editorError, setEditorError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -168,6 +323,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		setEditPreset("daily");
 		setEditTime("09:00");
 		setEditCron("0 9 * * *");
+		setEditQuietOnOk(false);
 		setEditorError(null);
 		setEditorOpen(true);
 	};
@@ -180,6 +336,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		setEditPreset(parsed.preset);
 		setEditTime(parsed.time);
 		setEditCron(parsed.cron);
+		setEditQuietOnOk(Boolean(routine.suppressNoop || routine.mode === "heartbeat"));
 		setEditorError(null);
 		setEditorOpen(true);
 	};
@@ -193,26 +350,44 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		setSavingEditor(true);
 		setEditorError(null);
 		try {
-			if (editingRoutine) {
+			const liveEditing = editingRoutine ? (routines.find(r => r.id === editingRoutine.id) ?? editingRoutine) : null;
+			if (liveEditing) {
+				const initialQuietOnOk = Boolean(liveEditing.suppressNoop || liveEditing.mode === "heartbeat");
+				const quietPatch: Partial<Pick<BotRoutine, "mode" | "suppressNoop">> =
+					editQuietOnOk !== initialQuietOnOk
+						? {
+								mode: editQuietOnOk ? "heartbeat" : "full",
+								suppressNoop: editQuietOnOk,
+							}
+						: {};
 				if (editPreset === "keep") {
-					await updateRoutine(editingRoutine.id, { name, prompt });
+					await updateRoutine(liveEditing.id, { name, prompt, ...quietPatch });
 				} else {
-					const existingTz = editingRoutine.schedule.kind === "cron" ? editingRoutine.schedule.tz : undefined;
+					const existingTz = liveEditing.schedule.kind === "cron" ? liveEditing.schedule.tz : undefined;
 					const schedule = buildScheduleFromPreset(editPreset, editTime, editCron, existingTz);
 					const sameAsExisting =
 						(schedule.kind === "interval" &&
-							editingRoutine.schedule.kind === "interval" &&
-							schedule.everyMs === editingRoutine.schedule.everyMs) ||
+							liveEditing.schedule.kind === "interval" &&
+							schedule.everyMs === liveEditing.schedule.everyMs) ||
 						(schedule.kind === "cron" &&
-							editingRoutine.schedule.kind === "cron" &&
-							schedule.expr === editingRoutine.schedule.expr &&
-							schedule.tz === editingRoutine.schedule.tz);
-					await updateRoutine(editingRoutine.id, sameAsExisting ? { name, prompt } : { name, prompt, schedule });
+							liveEditing.schedule.kind === "cron" &&
+							schedule.expr === liveEditing.schedule.expr &&
+							schedule.tz === liveEditing.schedule.tz);
+					await updateRoutine(
+						liveEditing.id,
+						sameAsExisting ? { name, prompt, ...quietPatch } : { name, prompt, schedule, ...quietPatch },
+					);
 				}
 			} else {
 				const preset = editPreset === "keep" ? "daily" : editPreset;
 				const schedule = buildScheduleFromPreset(preset, editTime, editCron);
-				await createRoutine({ botId: bot.id, name, prompt, schedule });
+				await createRoutine({
+					botId: bot.id,
+					name,
+					prompt,
+					schedule,
+					...(editQuietOnOk ? { mode: "heartbeat" as const, suppressNoop: true } : {}),
+				});
 			}
 			setEditorOpen(false);
 		} catch (cause) {
@@ -325,6 +500,11 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 										>
 											{routine.enabled ? t("bots.enabled") : t("bots.paused")}
 										</span>
+										{(routine.suppressNoop || routine.mode === "heartbeat") && (
+											<span className="rounded-full bg-(--omp-selected-bg) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted)">
+												{t("bots.routines.quietBadge")}
+											</span>
+										)}
 										{isRunningNow && (
 											<span className="rounded-full bg-(--omp-accent-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
 												{t("bots.runState.running")}
@@ -388,6 +568,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 							<div className="mt-2 flex items-center justify-between gap-1">
 								<button
 									type="button"
+									aria-expanded={expanded}
 									onClick={() => setExpandedRoutineIds(prev => ({ ...prev, [routine.id]: !prev[routine.id] }))}
 									className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
 								>
@@ -501,6 +682,250 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 						{t("bots.noRoutines")}
 					</div>
 				)}
+
+				{/* ECO-2: Event-driven triggers (File Watches in local mode, Inbound Webhooks in remote/docker mode) */}
+				<div className="omp-bot-card mt-3 p-2.5" data-bot-event-triggers="">
+					<div className="flex items-center justify-between gap-2">
+						<div className="flex items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+							{hostMode === "local" ? (
+								<FolderSync size={13} className="shrink-0 text-(--omp-accent)" />
+							) : (
+								<Webhook size={13} className="shrink-0 text-(--omp-accent)" />
+							)}
+							<span>
+								{hostMode === "local" ? t("bots.triggers.fileWatchesTitle") : t("bots.triggers.webhooksTitle")}
+							</span>
+						</div>
+						<button
+							type="button"
+							aria-expanded={triggerFormOpen}
+							onClick={() => setTriggerFormOpen(prev => !prev)}
+							className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text)"
+						>
+							<Plus size={11} />
+							<span>{t("bots.triggers.add")}</span>
+						</button>
+					</div>
+
+					{createdSecret &&
+						(() => {
+							const hookUrl = connection?.baseUrl
+								? `${connection.baseUrl.replace(/\/+$/, "")}/hooks/${createdSecret.id}`
+								: `/hooks/${createdSecret.id}`;
+							return (
+								<div className="mt-2 space-y-1.5 rounded-lg border border-(--omp-accent)/30 bg-(--omp-accent-dim) p-2 text-omp-xxs">
+									<div className="font-medium text-(--omp-text)">{t("bots.triggers.secretOnceHint")}</div>
+									<div className="flex items-center justify-between gap-2 font-mono text-(--omp-text-secondary)">
+										<span className="min-w-0 truncate select-all" title={hookUrl}>
+											{hookUrl}
+										</span>
+										<button
+											type="button"
+											onClick={() => copyWebhookPart("url", hookUrl)}
+											title={t("bots.triggers.copyUrl")}
+											className="inline-flex shrink-0 items-center gap-1 rounded border border-(--omp-border) px-1.5 py-0.5 text-(--omp-text)"
+										>
+											{copiedSecretPart === "url" ? (
+												<Check size={10} className="text-(--omp-success)" />
+											) : (
+												<Copy size={10} />
+											)}
+											<span>
+												{copiedSecretPart === "url"
+													? t("bots.remoteDeploy.copied")
+													: t("bots.triggers.copyUrl")}
+											</span>
+										</button>
+									</div>
+									<div className="flex items-center justify-between gap-2 font-mono text-(--omp-text)">
+										<span className="min-w-0 truncate select-all" title={createdSecret.secret}>
+											{createdSecret.secret}
+										</span>
+										<button
+											type="button"
+											onClick={() => copyWebhookPart("secret", createdSecret.secret)}
+											title={t("bots.triggers.copySecret")}
+											className="inline-flex shrink-0 items-center gap-1 rounded border border-(--omp-border) px-1.5 py-0.5 text-(--omp-text)"
+										>
+											{copiedSecretPart === "secret" ? (
+												<Check size={10} className="text-(--omp-success)" />
+											) : (
+												<Copy size={10} />
+											)}
+											<span>
+												{copiedSecretPart === "secret"
+													? t("bots.remoteDeploy.copied")
+													: t("bots.triggers.copySecret")}
+											</span>
+										</button>
+									</div>
+								</div>
+							);
+						})()}
+
+					{triggerFormOpen && (
+						<form className="mt-2 space-y-1.5" onSubmit={event => void handleCreateTrigger(event)}>
+							<Input
+								fieldSize="xs"
+								aria-label={t("bots.triggers.namePlaceholder")}
+								value={triggerName}
+								onChange={e => setTriggerName(e.target.value)}
+								placeholder={t("bots.triggers.namePlaceholder")}
+								className="min-h-7"
+								required
+							/>
+							{hostMode === "local" && (
+								<div className="flex gap-1.5">
+									<Input
+										fieldSize="xs"
+										aria-label={t("bots.triggers.pathPlaceholder")}
+										wrapperClassName="min-w-0 flex-1"
+										value={triggerPath}
+										onChange={e => setTriggerPath(e.target.value)}
+										placeholder={t("bots.triggers.pathPlaceholder")}
+										className="min-h-7 font-mono"
+										required
+									/>
+									<Input
+										fieldSize="xs"
+										aria-label="Glob pattern"
+										wrapperClassName="w-24 shrink-0"
+										value={triggerGlob}
+										onChange={e => setTriggerGlob(e.target.value)}
+										placeholder="**/*.ts"
+										className="min-h-7 font-mono"
+									/>
+								</div>
+							)}
+							<Input
+								fieldSize="xs"
+								aria-label={t("bots.triggers.promptPlaceholder")}
+								value={triggerPrompt}
+								onChange={e => setTriggerPrompt(e.target.value)}
+								placeholder={t("bots.triggers.promptPlaceholder")}
+								className="min-h-7"
+							/>
+							<div className="flex justify-end gap-1.5">
+								<Button type="button" size="sm" variant="ghost" onClick={() => setTriggerFormOpen(false)}>
+									{t("common.cancel")}
+								</Button>
+								<Button
+									type="submit"
+									size="sm"
+									variant="primary"
+									loading={triggerBusy}
+									disabled={
+										!triggerName.trim() || (hostMode === "local" && !triggerPath.trim() && !bot.workDir)
+									}
+								>
+									{t("common.save")}
+								</Button>
+							</div>
+						</form>
+					)}
+
+					<div className="mt-2 space-y-1.5">
+						{hostMode === "local" ? (
+							fileWatches.length === 0 ? (
+								<div className="text-omp-xxs text-(--omp-muted)">{t("bots.triggers.emptyWatches")}</div>
+							) : (
+								fileWatches.map(watchItem => (
+									<div
+										key={watchItem.id}
+										className="omp-bot-surface-subtle flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-omp-xxs"
+									>
+										<div className="min-w-0 flex-1">
+											<div className="flex items-center gap-1.5 font-medium text-(--omp-text)">
+												<span className="truncate">{watchItem.name}</span>
+												<span className={watchItem.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}>
+													{watchItem.enabled ? t("bots.enabled") : t("bots.paused")}
+												</span>
+											</div>
+											<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
+												{watchItem.watchPath} ({watchItem.glob})
+											</div>
+										</div>
+										<div className="flex shrink-0 items-center gap-0.5">
+											<Button
+												size="sm"
+												variant="ghost"
+												disabled={busyTriggerId === watchItem.id}
+												aria-label={watchItem.enabled ? t("bots.pause") : t("bots.resume")}
+												icon={watchItem.enabled ? <Pause size={11} /> : <Play size={11} />}
+												onClick={() =>
+													void runTriggerAction(watchItem.id, () =>
+														updateFileWatch(watchItem.id, { enabled: !watchItem.enabled }),
+													)
+												}
+											/>
+											<Button
+												size="sm"
+												variant="ghost"
+												disabled={busyTriggerId === watchItem.id}
+												aria-label={t("common.delete")}
+												icon={<Trash2 size={11} />}
+												onClick={() => {
+													setError(null);
+													setDeleteTriggerTarget({
+														kind: "watch",
+														id: watchItem.id,
+														name: watchItem.name,
+													});
+												}}
+											/>
+										</div>
+									</div>
+								))
+							)
+						) : webhooks.length === 0 ? (
+							<div className="text-omp-xxs text-(--omp-muted)">{t("bots.triggers.emptyWebhooks")}</div>
+						) : (
+							webhooks.map(hook => (
+								<div
+									key={hook.id}
+									className="omp-bot-surface-subtle flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-omp-xxs"
+								>
+									<div className="min-w-0 flex-1">
+										<div className="flex items-center gap-1.5 font-medium text-(--omp-text)">
+											<span className="truncate">{hook.name}</span>
+											<span className={hook.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}>
+												{hook.enabled ? t("bots.enabled") : t("bots.paused")}
+											</span>
+										</div>
+										<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
+											POST /hooks/{hook.id} · {hook.secretPreview}
+										</div>
+									</div>
+									<div className="flex shrink-0 items-center gap-0.5">
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={busyTriggerId === hook.id}
+											aria-label={hook.enabled ? t("bots.pause") : t("bots.resume")}
+											icon={hook.enabled ? <Pause size={11} /> : <Play size={11} />}
+											onClick={() =>
+												void runTriggerAction(hook.id, () =>
+													updateWebhook(hook.id, { enabled: !hook.enabled }),
+												)
+											}
+										/>
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={busyTriggerId === hook.id}
+											aria-label={t("common.delete")}
+											icon={<Trash2 size={11} />}
+											onClick={() => {
+												setError(null);
+												setDeleteTriggerTarget({ kind: "webhook", id: hook.id, name: hook.name });
+											}}
+										/>
+									</div>
+								</div>
+							))
+						)}
+					</div>
+				</div>
 			</div>
 			<form className="omp-bot-card mt-3 shrink-0 space-y-2 p-2.5" onSubmit={submit}>
 				<textarea
@@ -589,6 +1014,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 						</div>
 						{editPreset === "cron" && (
 							<Input
+								aria-label={t("bots.routines.scheduleLabel")}
 								value={editCron}
 								onChange={e => setEditCron(e.target.value)}
 								placeholder="0 9 * * 1-5"
@@ -609,8 +1035,30 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 							required
 						/>
 					</div>
+					<div className="omp-bot-surface-subtle flex items-start justify-between gap-2 rounded-xl p-2.5">
+						<div className="min-w-0">
+							<div className="text-omp-xs font-medium text-(--omp-text)">{t("bots.routines.quietLabel")}</div>
+							<div className="text-omp-xxs leading-snug text-(--omp-muted)">{t("bots.routines.quietHint")}</div>
+						</div>
+						<button
+							type="button"
+							role="switch"
+							aria-checked={editQuietOnOk}
+							aria-label={t("bots.routines.quietLabel")}
+							onClick={() => setEditQuietOnOk(v => !v)}
+							className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
+						>
+							<SwitchTrack on={editQuietOnOk} />
+						</button>
+					</div>
 					<div className="flex justify-end gap-2 pt-1">
-						<Button type="button" variant="ghost" size="sm" onClick={() => setEditorOpen(false)}>
+						<Button
+							type="button"
+							variant="ghost"
+							size="sm"
+							disabled={savingEditor}
+							onClick={() => setEditorOpen(false)}
+						>
 							{t("common.cancel")}
 						</Button>
 						<Button
@@ -635,6 +1083,18 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				onConfirm={() => void confirmDelete()}
 				open={deleteTarget !== null}
 				title={t("bots.deleteRoutineTitle")}
+				warning={error}
+			/>
+			<ConfirmDialog
+				busy={deletingTrigger}
+				confirmLabel={t("common.delete")}
+				message={t("bots.triggers.deleteConfirm", { name: deleteTriggerTarget?.name ?? "" })}
+				onCancel={() => {
+					if (!deletingTrigger) setDeleteTriggerTarget(null);
+				}}
+				onConfirm={() => void confirmDeleteTrigger()}
+				open={deleteTriggerTarget !== null}
+				title={t("bots.triggers.deleteTitle")}
 				warning={error}
 			/>
 		</div>

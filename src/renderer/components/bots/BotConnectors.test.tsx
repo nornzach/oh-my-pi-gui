@@ -213,12 +213,15 @@ describe("Bot inline connectors (Grok-style cards & composer popover)", () => {
 		await act(async () => {
 			submitBtn?.click();
 		});
-		expect(runConnectorAction).toHaveBeenCalledWith({
-			itemType: "mcp",
-			action: "add_mcp",
-			id: "notion",
-			scope: "user",
-			mcpConfig: { type: "http", url: "https://mcp.notion.com/mcp" },
-		});
+		expect(runConnectorAction).toHaveBeenCalledWith(
+			{
+				itemType: "mcp",
+				action: "add_mcp",
+				id: "notion",
+				scope: "user",
+				mcpConfig: { type: "http", url: "https://mcp.notion.com/mcp" },
+			},
+			"chief",
+		);
 	});
 });

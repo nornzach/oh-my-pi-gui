@@ -12,10 +12,7 @@ on:
     paths:
       - "src/main/bot-host/**"
       - "src/main/rpc-bridge.ts"
-      - "src/shared/approval-prompt.ts"
-      - "src/shared/bot-protocol.ts"
-      - "src/shared/bot-routine-proposals.ts"
-      - "src/shared/schedule.ts"
+      - "src/shared/**"
       - ".github/workflows/bot-host-images.yml"
 
 permissions:

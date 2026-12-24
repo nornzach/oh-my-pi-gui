@@ -1,21 +1,30 @@
-import { nextFireAfter } from "../../shared/schedule";
 import type { BotRoutine } from "./protocol";
 import type { BotEventBus } from "./runtime";
-import type { BotStore } from "./store";
+import type { BotCheckBack, BotStore } from "./store";
 
 const TICK_MS = 30_000;
 const MAX_DAILY_ROUTINE_RUNS = 24;
+const PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
 
 export class RoutineScheduler {
 	readonly #store: BotStore;
 	readonly #onDue: (routine: BotRoutine, scheduledFor: number) => void;
 	readonly #events?: BotEventBus;
+	readonly #onCheckBackDue?: (checkBack: BotCheckBack) => void;
+	readonly #auditedCappedCheckBacks = new Set<string>();
 	#timer: NodeJS.Timeout | null = null;
+	#lastPruneAt = 0;
 
-	constructor(store: BotStore, onDue: (routine: BotRoutine, scheduledFor: number) => void, events?: BotEventBus) {
+	constructor(
+		store: BotStore,
+		onDue: (routine: BotRoutine, scheduledFor: number) => void,
+		events?: BotEventBus,
+		onCheckBackDue?: (checkBack: BotCheckBack) => void,
+	) {
 		this.#store = store;
 		this.#onDue = onDue;
 		this.#events = events;
+		this.#onCheckBackDue = onCheckBackDue;
 	}
 
 	start(): void {
@@ -31,14 +40,34 @@ export class RoutineScheduler {
 	}
 
 	tick(now = Date.now()): void {
+		if (now - this.#lastPruneAt >= PRUNE_INTERVAL_MS) {
+			this.#lastPruneAt = now;
+			try {
+				this.#store.pruneOldData(30, now);
+			} catch {
+				// non-fatal background retention sweep
+			}
+		}
 		for (const routine of this.#store.dueRoutines(now)) {
-			const scheduledFor = routine.nextRunAt ?? now;
-			const updated =
-				routine.schedule.kind === "once"
-					? this.#store.updateRoutine(routine.id, { enabled: false, nextRunAt: null })
-					: this.#store.updateRoutine(routine.id, { nextRunAt: nextFireAfter(routine.schedule, now) });
-			if (updated) this.#events?.emit({ type: "routine.updated", routine: updated });
-			if (!this.#store.tryClaimRoutineOccurrence(routine.id, routine.botId, scheduledFor, now)) continue;
+			// Defer due routines (especially one-shots) while bot is stopped or under human takeover (#10).
+			const bot = this.#store.getBot(routine.botId);
+			if (!bot || bot.status === "stopped") continue;
+			if (this.#store.getComputer(routine.botId).takeover) continue;
+
+			const claim = this.#store.claimDueRoutine(routine, now);
+			this.#events?.emit({ type: "routine.updated", routine: claim.routine });
+			if (claim.action === "duplicate") continue;
+			if (claim.action === "missed") {
+				const entry = this.#store.addAudit(
+					routine.botId,
+					"routine.missed",
+					"info",
+					`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
+				);
+				this.#events?.emit({ type: "audit.created", entry });
+				continue;
+			}
+			const scheduledFor = claim.scheduledFor;
 			if (this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) > MAX_DAILY_ROUTINE_RUNS) {
 				this.#store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "capped");
 				const entry = this.#store.addAudit(
@@ -51,6 +80,31 @@ export class RoutineScheduler {
 				continue;
 			}
 			this.#onDue(routine, scheduledFor);
+		}
+		if (this.#onCheckBackDue) {
+			for (const cb of this.#store.dueCheckBacks(now)) {
+				// Defer check-backs while bot is stopped, under human takeover, or temporarily at daily cap (#10).
+				const bot = this.#store.getBot(cb.botId);
+				if (!bot || bot.status === "stopped") continue;
+				if (this.#store.getComputer(cb.botId).takeover) continue;
+				if (this.#store.countBotRoutineRunsSince(cb.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS) {
+					if (!this.#auditedCappedCheckBacks.has(cb.id)) {
+						this.#auditedCappedCheckBacks.add(cb.id);
+						const entry = this.#store.addAudit(
+							cb.botId,
+							"bot.check_back.capped",
+							"deny",
+							`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached; check-back deferred`,
+						);
+						this.#events?.emit({ type: "audit.created", entry });
+					}
+					continue;
+				}
+				this.#auditedCappedCheckBacks.delete(cb.id);
+				this.#store.markCheckBackFired(cb.id, now);
+				this.#store.recordUnattendedExecution(`checkback:${cb.id}`, "check_back", cb.botId, null, now);
+				this.#onCheckBackDue(cb);
+			}
 		}
 	}
 }

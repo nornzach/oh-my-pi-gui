@@ -60,7 +60,7 @@ function toPublicSavedHost(entry: StoredSavedRemoteHost, needsRepair = false): S
 		id: entry.id,
 		name: entry.name,
 		baseUrl: entry.baseUrl,
-		lastPairingCode: entry.lastPairingCode ?? null,
+		lastPairingCode: null,
 		sshHost: entry.sshHost ?? null,
 		sshPort: entry.sshPort ?? null,
 		sshUser: entry.sshUser ?? null,
@@ -150,8 +150,8 @@ export class BotHostCredentialStore {
 			name: credential.name?.trim() || prev?.name || defaultHostName(normalizedUrl, credential.sshHost),
 			baseUrl: normalizedUrl,
 			encryptedToken,
-			lastPairingCode:
-				credential.lastPairingCode !== undefined ? credential.lastPairingCode : (prev?.lastPairingCode ?? null),
+			// Pairing codes are short-lived one-time secrets and must never be persisted in plaintext.
+			lastPairingCode: null,
 			sshHost: credential.sshHost !== undefined ? credential.sshHost : (prev?.sshHost ?? null),
 			sshPort: credential.sshPort !== undefined ? credential.sshPort : (prev?.sshPort ?? null),
 			sshUser: credential.sshUser !== undefined ? credential.sshUser : (prev?.sshUser ?? null),
@@ -194,14 +194,14 @@ export class BotHostCredentialStore {
 			const token = this.#encryption.decryptString(Buffer.from(target.encryptedToken, "base64"));
 			if (!token) return null;
 			const now = Date.now();
-			const updatedTarget: StoredSavedRemoteHost = { ...target, lastConnectedAt: now };
+			const updatedTarget: StoredSavedRemoteHost = { ...target, lastPairingCode: null, lastConnectedAt: now };
 			const nextList = [updatedTarget, ...saved.filter(item => item.id !== id)];
 			this.#store.set("savedHosts", nextList);
 			this.#store.set("botHost", { baseUrl: updatedTarget.baseUrl, encryptedToken: updatedTarget.encryptedToken });
 			return {
 				baseUrl: updatedTarget.baseUrl,
 				token,
-				lastPairingCode: updatedTarget.lastPairingCode ?? null,
+				lastPairingCode: null,
 				host: toPublicSavedHost(updatedTarget),
 			};
 		} catch {

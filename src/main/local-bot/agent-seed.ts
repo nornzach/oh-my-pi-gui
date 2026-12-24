@@ -1,20 +1,119 @@
-import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
-
-const execFileAsync = promisify(execFile);
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { redactBotSecretsDeep } from "../../shared/bot-core/secrets";
+import { agentDir as resolveAgentDir } from "../agent-paths";
 
 export interface AgentSeedFile {
-	name: "agent.db" | "models.yml" | "auth.json";
+	name: string;
 	content: Buffer;
 }
 
 const MAX_MODELS_YML_BYTES = 256 * 1024;
 const MAX_AUTH_JSON_BYTES = 512 * 1024;
 const MAX_AGENT_DB_BYTES = 2 * 1024 * 1024;
+const MAX_MCP_JSON_BYTES = 512 * 1024;
+const MAX_CONFIG_YML_BYTES = 128 * 1024;
+const MAX_SKILL_FILE_BYTES = 64 * 1024;
+const MAX_SEEDED_SKILLS = 40;
+const SENSITIVE_CONFIG_KEY_RE = /(?:key|token|secret|password|passwd|auth|credential|cookie)/i;
+
+function stripSensitiveConfigFields(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stripSensitiveConfigFields);
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			if (SENSITIVE_CONFIG_KEY_RE.test(k)) continue;
+			out[k] = stripSensitiveConfigFields(v);
+		}
+		return out;
+	}
+	return value;
+}
+
+export function sanitizePortableConfigYaml(rawYaml: string): string | null {
+	try {
+		const parsed = parseYaml(rawYaml);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const cleaned = redactBotSecretsDeep(stripSensitiveConfigFields(parsed));
+		if (!cleaned || typeof cleaned !== "object" || Object.keys(cleaned as Record<string, unknown>).length === 0) {
+			return null;
+		}
+		return stringifyYaml(cleaned);
+	} catch {
+		return null;
+	}
+}
+
+async function collectSkillSeedFiles(agentDir: string, folder: "skills" | "managed-skills"): Promise<AgentSeedFile[]> {
+	const results: AgentSeedFile[] = [];
+	const root = path.join(agentDir, folder);
+	try {
+		const entries = await fs.readdir(root, { withFileTypes: true });
+		for (const entry of entries) {
+			if (results.length >= MAX_SEEDED_SKILLS) break;
+			if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
+			const relName = `${folder}/${entry.name}/SKILL.md`;
+			if (Buffer.byteLength(relName, "utf8") > 96) continue;
+			const skillPath = path.join(root, entry.name, "SKILL.md");
+			try {
+				const raw = await fs.readFile(skillPath);
+				if (raw.byteLength > 0 && raw.byteLength <= MAX_SKILL_FILE_BYTES) {
+					results.push({ name: relName, content: raw });
+				}
+			} catch {
+				// skip missing SKILL.md
+			}
+		}
+	} catch {
+		// folder is optional
+	}
+	return results;
+}
+
+const HOST_SPECIFIC_STDIO_PATH_RE =
+	/^(?:\/Users\/|\/home\/|\/opt\/homebrew\/|\/Applications\/|\/Library\/|[A-Za-z]:[/\\]|\\\\)/;
+
+/**
+ * Filter host-specific absolute-path stdio MCP entries (e.g. `/Users/...`, `/opt/homebrew/...`, `C:\...`)
+ * that cannot execute inside a Linux bot container while preserving HTTP/SSE and portable stdio servers.
+ */
+export function sanitizePortableMcpJson(rawJson: string): string | null {
+	try {
+		const parsed = JSON.parse(rawJson) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const root = parsed as Record<string, unknown>;
+		const servers = root.mcpServers;
+		if (!servers || typeof servers !== "object" || Array.isArray(servers)) return null;
+		const kept: Record<string, unknown> = {};
+		for (const [name, entry] of Object.entries(servers as Record<string, unknown>)) {
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+			const rec = entry as Record<string, unknown>;
+			const command = typeof rec.command === "string" ? rec.command.trim() : "";
+			const hasUrl = typeof rec.url === "string" && rec.url.trim().length > 0;
+			if (!hasUrl && command && HOST_SPECIFIC_STDIO_PATH_RE.test(command)) {
+				continue;
+			}
+			const args = Array.isArray(rec.args) ? rec.args : [];
+			const hasHostSpecificArg =
+				!hasUrl && args.some(arg => typeof arg === "string" && HOST_SPECIFIC_STDIO_PATH_RE.test(arg.trim()));
+			if (hasHostSpecificArg) continue;
+			if (!hasUrl && typeof rec.cwd === "string" && HOST_SPECIFIC_STDIO_PATH_RE.test(rec.cwd.trim())) {
+				const { cwd: _droppedCwd, ...rest } = rec;
+				kept[name] = rest;
+			} else {
+				kept[name] = entry;
+			}
+		}
+		if (Object.keys(kept).length === 0) return null;
+		return `${JSON.stringify({ ...root, mcpServers: kept }, null, 2)}\n`;
+	} catch {
+		return null;
+	}
+}
 
 function escapeSqlString(value: string): string {
 	return value.replaceAll("'", "''");
@@ -26,49 +125,50 @@ function escapeSqlIdent(value: string): string {
 
 /**
  * Export a minimal, single-file SQLite snapshot of local `agent.db` containing only
- * active, unsealed `auth_credentials` (and auth metadata tables). Private local coding
- * history, threads, usage logs, and disabled/sealed entries are stripped before transfer.
+ * active, unsealed `auth_credentials` (and auth metadata tables) using in-process
+ * `node:sqlite` (zero external `sqlite3` CLI dependency across macOS/Windows/Linux).
  */
 async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> {
 	let tempDir: string | null = null;
+	let sourceDb: DatabaseSync | null = null;
+	let snapshotDb: DatabaseSync | null = null;
 	try {
 		await fs.access(sourceDbPath);
 		tempDir = await fs.mkdtemp(path.join(tmpdir(), "omp-agent-seed-"));
 		const snapshotPath = path.join(tempDir, "agent.db");
-		await execFileAsync("sqlite3", [sourceDbPath, `VACUUM INTO '${escapeSqlString(snapshotPath)}';`], {
-			timeout: 10_000,
-			maxBuffer: 1024 * 1024,
-		});
 
-		const { stdout: tablesOut } = await execFileAsync(
-			"sqlite3",
-			[
-				snapshotPath,
+		sourceDb = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
+		sourceDb.exec(`VACUUM INTO '${escapeSqlString(snapshotPath)}';`);
+		sourceDb.close();
+		sourceDb = null;
+
+		snapshotDb = new DatabaseSync(snapshotPath);
+		const tables = snapshotDb
+			.prepare(
 				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'auth_%' AND name != 'sqlite_sequence';",
-			],
-			{ timeout: 10_000, maxBuffer: 1024 * 1024 },
-		);
+			)
+			.all() as Array<{ name: string }>;
 
-		const cleanupStatements = [
-			"DELETE FROM auth_credentials WHERE disabled_cause IS NOT NULL OR salt IS NOT NULL;",
-			...tablesOut
-				.split(/\r?\n/)
-				.map(name => name.trim())
-				.filter(Boolean)
-				.map(name => `DELETE FROM "${escapeSqlIdent(name)}";`),
-			"VACUUM;",
-		];
-		await execFileAsync("sqlite3", [snapshotPath, cleanupStatements.join("\n")], {
-			timeout: 10_000,
-			maxBuffer: 1024 * 1024,
-		});
+		const hasAuthCreds = snapshotDb
+			.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials';")
+			.get() as { name: string } | undefined;
+		if (!hasAuthCreds) return null;
 
-		const { stdout: countOut } = await execFileAsync(
-			"sqlite3",
-			[snapshotPath, "SELECT COUNT(*) FROM auth_credentials;"],
-			{ timeout: 5_000, maxBuffer: 64 * 1024 },
-		);
-		const activeCount = Number.parseInt(countOut.trim(), 10);
+		snapshotDb.exec("DELETE FROM auth_credentials WHERE disabled_cause IS NOT NULL OR salt IS NOT NULL;");
+		for (const row of tables) {
+			if (row.name) {
+				snapshotDb.exec(`DELETE FROM "${escapeSqlIdent(row.name)}";`);
+			}
+		}
+		snapshotDb.exec("VACUUM;");
+
+		const countRow = snapshotDb.prepare("SELECT COUNT(*) AS cnt FROM auth_credentials;").get() as
+			| { cnt?: number }
+			| undefined;
+		const activeCount = Number(countRow?.cnt ?? 0);
+		snapshotDb.close();
+		snapshotDb = null;
+
 		if (!Number.isFinite(activeCount) || activeCount <= 0) {
 			return null;
 		}
@@ -81,15 +181,23 @@ async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> 
 	} catch {
 		return null;
 	} finally {
+		try {
+			sourceDb?.close();
+		} catch {
+			// ignore
+		}
+		try {
+			snapshotDb?.close();
+		} catch {
+			// ignore
+		}
 		if (tempDir) {
 			await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		}
 	}
 }
 
-export async function collectLocalAgentSeedFiles(
-	agentDir = path.join(homedir(), ".omp", "agent"),
-): Promise<AgentSeedFile[]> {
+export async function collectLocalAgentSeedFiles(agentDir = resolveAgentDir()): Promise<AgentSeedFile[]> {
 	const files: AgentSeedFile[] = [];
 
 	const prunedDb = await exportPrunedAuthDb(path.join(agentDir, "agent.db"));
@@ -113,6 +221,39 @@ export async function collectLocalAgentSeedFiles(
 		}
 	} catch {
 		// legacy auth.json is optional
+	}
+
+	// ECO-1: Portable ecosystem sync (filtered mcp.json, non-secret config.yml, skills/, managed-skills/).
+	try {
+		const rawMcp = await fs.readFile(path.join(agentDir, "mcp.json"), "utf8");
+		if (Buffer.byteLength(rawMcp, "utf8") > 0 && Buffer.byteLength(rawMcp, "utf8") <= MAX_MCP_JSON_BYTES) {
+			const sanitizedMcp = sanitizePortableMcpJson(rawMcp);
+			if (sanitizedMcp) {
+				files.push({ name: "mcp.json", content: Buffer.from(sanitizedMcp, "utf8") });
+			}
+		}
+	} catch {
+		// mcp.json is optional
+	}
+
+	try {
+		const rawConfig = await fs.readFile(path.join(agentDir, "config.yml"), "utf8");
+		if (rawConfig.length > 0 && rawConfig.length <= MAX_CONFIG_YML_BYTES) {
+			const sanitized = sanitizePortableConfigYaml(rawConfig);
+			if (sanitized) {
+				files.push({ name: "config.yml", content: Buffer.from(sanitized, "utf8") });
+			}
+		}
+	} catch {
+		// config.yml is optional
+	}
+
+	const [userSkills, managedSkills] = await Promise.all([
+		collectSkillSeedFiles(agentDir, "skills"),
+		collectSkillSeedFiles(agentDir, "managed-skills"),
+	]);
+	for (const skill of [...userSkills, ...managedSkills].slice(0, MAX_SEEDED_SKILLS)) {
+		files.push(skill);
 	}
 
 	return files;
@@ -164,23 +305,20 @@ export function packSeedTarGz(files: readonly AgentSeedFile[]): Buffer {
 	return gzipSync(Buffer.concat(chunks), { level: 9 });
 }
 
-export async function buildLocalAgentSeedTarGzBase64(
-	agentDir = path.join(homedir(), ".omp", "agent"),
-): Promise<string | null> {
+export async function buildLocalAgentSeedTarGzBase64(agentDir = resolveAgentDir()): Promise<string | null> {
 	const files = await collectLocalAgentSeedFiles(agentDir);
 	if (files.length === 0) return null;
 	return packSeedTarGz(files).toString("base64");
 }
 
-export async function materializeLocalAgentSeedDir(
-	targetDir: string,
-	agentDir = path.join(homedir(), ".omp", "agent"),
-): Promise<boolean> {
+export async function materializeLocalAgentSeedDir(targetDir: string, agentDir = resolveAgentDir()): Promise<boolean> {
 	const files = await collectLocalAgentSeedFiles(agentDir);
 	if (files.length === 0) return false;
 	await fs.mkdir(targetDir, { recursive: true, mode: 0o700 });
 	for (const file of files) {
-		await fs.writeFile(path.join(targetDir, file.name), file.content, { mode: 0o600 });
+		const dest = path.join(targetDir, ...file.name.split("/"));
+		await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+		await fs.writeFile(dest, file.content, { mode: 0o600 });
 	}
 	return true;
 }

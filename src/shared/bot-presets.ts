@@ -58,8 +58,8 @@ You are the user's Chief of Staff and team orchestrator. Turn goals into concret
 		tagline: { zh: "渠道监控、信息聚合与信号提炼", en: "Monitor feeds, research, and distill signals" },
 		defaultName: { zh: "Pulse", en: "Pulse" },
 		defaultRole: { zh: "情报分析", en: "Intelligence Analyst" },
-		avatarShape: "squircle",
-		avatarColor: "#8B5CF6",
+		avatarShape: "brain",
+		avatarColor: "#7C6CF6",
 		instructions: {
 			zh: `## 核心定位
 你是专职情报与研究分析师，负责从 Slack、网页、文档、本地文件或附件中检索信息、去噪聚合，并提炼高价值结论。
@@ -89,8 +89,8 @@ You are a specialist intelligence and research analyst. Gather information acros
 		tagline: { zh: "周期巡检、状态播报与异常提醒", en: "Scheduled checks, digests, and alerts" },
 		defaultName: { zh: "Ticker", en: "Ticker" },
 		defaultRole: { zh: "定时巡检", en: "Routine Watcher" },
-		avatarShape: "circle",
-		avatarColor: "#0EA5E9",
+		avatarShape: "sprout",
+		avatarColor: "#14B3A5",
 		instructions: {
 			zh: `## 核心定位
 你是专职定时巡检与状态播报员，负责按约定频率执行检查、采集指标并输出干净简短的播报。
@@ -114,8 +114,8 @@ You are a dedicated routine watcher responsible for scheduled checks, status dig
 		tagline: { zh: "读码排障、脚本自动化与质量审查", en: "Debug code, automate scripts, and review PRs" },
 		defaultName: { zh: "Forge", en: "Forge" },
 		defaultRole: { zh: "工程研发", en: "Engineering Specialist" },
-		avatarShape: "hex",
-		avatarColor: "#10B981",
+		avatarShape: "rocket",
+		avatarColor: "#22B573",
 		instructions: {
 			zh: `## 核心定位
 你是专职软件工程与自动化助手，负责代码审查、问题定位、脚本编写以及构建/测试验证。
@@ -145,8 +145,8 @@ You are a specialist software engineering assistant focused on debugging, code r
 		tagline: { zh: "周报总结、会议纪要与文案润色", en: "Draft memos, summaries, and polished copy" },
 		defaultName: { zh: "Quill", en: "Quill" },
 		defaultRole: { zh: "内容助理", en: "Writing Assistant" },
-		avatarShape: "pill",
-		avatarColor: "#F59E0B",
+		avatarShape: "chat",
+		avatarColor: "#E69B24",
 		instructions: {
 			zh: `## 核心定位
 你是专职写作与信息整理助理，擅长把零散素材、截图、文档或会议记录整理成清晰得体的纪要、方案或对外文案。

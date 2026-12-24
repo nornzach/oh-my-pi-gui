@@ -100,7 +100,7 @@ const initialState = {
 	steeringMode: "one-at-a-time" as const,
 	followUpMode: "one-at-a-time" as const,
 	interruptMode: "immediate" as const,
-	steeringTarget: "steer" as const,
+	steeringTarget: "aside" as const,
 	autoCompaction: true,
 	autoRetry: true,
 	// Schema defaults (settings-schema.ts): blocks shown, prose-only elision on.

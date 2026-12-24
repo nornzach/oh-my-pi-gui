@@ -1,8 +1,12 @@
+import { createHash, randomBytes } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
+	type ExecInitMessage,
 	isBotContainerName,
 	MAX_FILE_BODY_BYTES,
 	RequestBodyError,
@@ -13,22 +17,250 @@ import {
 } from "./supervisor-client";
 
 interface ExecSocket {
-	process?: Subprocess<"pipe", "pipe", "pipe">;
+	kind: "exec" | "vnc";
+	process?: Subprocess<"pipe", "pipe", "pipe" | "ignore">;
 	encoder: TextEncoder;
 	url?: string;
 	container?: string;
 	routineToken?: string;
+	initialized?: boolean;
+	initTimer?: NodeJS.Timeout;
+	pendingStdin?: string[];
+	pendingBinary?: Uint8Array[];
 	closed?: boolean;
 }
 
 const CONTAINER_PREFIX = "omp-bot-";
-const NETWORK = "omp-bot";
+const NETWORK = process.env.OMP_BOT_NETWORK?.trim() || "omp-bot";
 const COMMAND_TIMEOUT_SECS = "120";
 const DEFAULT_DOCKER_TIMEOUT_MS = 60_000;
+const EXEC_INIT_TIMEOUT_MS = 15_000;
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
-const ALLOWED_BOOLEANS = new Set(["true", "false"]);
 const ALLOWED_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
+const VNC_ASSET_PATH_RE = /^(?:vnc\.html|app\/|core\/|vendor\/|styles\/|images\/|favicon\.ico$)/;
+const VNC_ASSET_MIME: Record<string, string> = {
+	".html": "text/html; charset=utf-8",
+	".js": "application/javascript; charset=utf-8",
+	".mjs": "application/javascript; charset=utf-8",
+	".css": "text/css; charset=utf-8",
+	".svg": "image/svg+xml",
+	".png": "image/png",
+	".ico": "image/x-icon",
+	".json": "application/json; charset=utf-8",
+	".woff": "font/woff",
+	".woff2": "font/woff2",
+	".ttf": "font/ttf",
+};
+const vncAssetCache = new Map<string, { bytes: Uint8Array; contentType: string }>();
+
+const PYTHON_VNC_BRIDGE = [
+	"import os, select, socket, sys",
+	"s = socket.create_connection(('127.0.0.1', 5900), 10)",
+	"s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)",
+	"in_fd = sys.stdin.fileno()",
+	"out_fd = sys.stdout.fileno()",
+	"def write_all(fd, data):",
+	"  view = memoryview(data)",
+	"  while view:",
+	"    n = os.write(fd, view)",
+	"    if n <= 0: return False",
+	"    view = view[n:]",
+	"  return True",
+	"try:",
+	"  while True:",
+	"    r, _, _ = select.select([s, in_fd], [], [], 30)",
+	"    if s in r:",
+	"      data = s.recv(65536)",
+	"      if not data: break",
+	"      if not write_all(out_fd, data): break",
+	"    if in_fd in r:",
+	"      data = os.read(in_fd, 65536)",
+	"      if not data: break",
+	"      s.sendall(data)",
+	"finally:",
+	"  s.close()",
+].join("\n");
+
+const gatewayClientsLocks = new Map<string, Promise<unknown>>();
+const botGatewayTokens = new Map<string, string>();
+
+async function withGatewayFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+	const previous = gatewayClientsLocks.get(filePath) ?? Promise.resolve();
+	const next = previous.catch(() => undefined).then(fn);
+	gatewayClientsLocks.set(filePath, next);
+	try {
+		return await next;
+	} finally {
+		if (gatewayClientsLocks.get(filePath) === next) gatewayClientsLocks.delete(filePath);
+	}
+}
+
+export interface AuthGatewayClientEntry {
+	tokenSha256: string;
+	models?: string[];
+}
+
+/**
+ * Atomically add/update or revoke a per-bot scoped token in the `omp auth-gateway`
+ * `--clients` JSON file (storing only its SHA-256 hex digest with mode 0600).
+ */
+export async function updateAuthGatewayClientsFile(
+	clientsFilePath: string,
+	clientName: string,
+	entry: AuthGatewayClientEntry | null,
+): Promise<void> {
+	await withGatewayFileLock(clientsFilePath, async () => {
+		let current: Record<string, AuthGatewayClientEntry> = {};
+		try {
+			const raw = await fs.readFile(clientsFilePath, "utf8");
+			const parsed = JSON.parse(raw) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				current = { ...(parsed as Record<string, AuthGatewayClientEntry>) };
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+		if (entry === null) {
+			delete current[clientName];
+		} else {
+			current[clientName] = entry;
+		}
+		await fs.mkdir(path.dirname(clientsFilePath), { recursive: true, mode: 0o700 });
+		const tmpPath = `${clientsFilePath}.${randomBytes(6).toString("hex")}.tmp`;
+		await fs.writeFile(tmpPath, `${JSON.stringify(current, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+		await fs.rename(tmpPath, clientsFilePath);
+	});
+}
+
+/** Build a container-side `models.yml` routing model calls through the host `omp auth-gateway`. */
+export function buildGatewayModelsYaml(gatewayUrl: string, token: string): string {
+	const cleanUrl = gatewayUrl.replace(/\/+$/, "");
+	return [
+		"providers:",
+		"  gateway:",
+		'    transport: "pi-native"',
+		`    baseUrl: ${JSON.stringify(cleanUrl)}`,
+		`    apiKey: ${JSON.stringify(token)}`,
+		"",
+	].join("\n");
+}
+
+async function provisionBotGatewayAuth(container: string, botId: string): Promise<void> {
+	const gatewayUrl = process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim();
+	const clientsFile = process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim();
+	if (!gatewayUrl || !clientsFile) return;
+
+	// Verify container still exists before minting a gateway credential so DELETE races cannot orphan tokens.
+	const inspect = await docker(["inspect", "-f", "{{.State.Running}}", container], undefined, 10_000);
+	if (inspect.exitCode !== 0) {
+		throw new Error(`Bot container ${container} is not available for gateway auth provisioning.`);
+	}
+
+	let token = botGatewayTokens.get(botId);
+	if (!token) {
+		token = randomBytes(32).toString("base64url");
+		botGatewayTokens.set(botId, token);
+	}
+	const modelsAllowlistRaw = process.env.OMP_BOT_AUTH_GATEWAY_MODELS?.trim();
+	const models = modelsAllowlistRaw
+		? modelsAllowlistRaw
+				.split(",")
+				.map(item => item.trim())
+				.filter(Boolean)
+		: undefined;
+	const tokenSha256 = createHash("sha256").update(token).digest("hex");
+	await updateAuthGatewayClientsFile(clientsFile, `bot-${botId}`, {
+		tokenSha256,
+		...(models && models.length > 0 ? { models } : {}),
+	});
+	const modelsYaml = buildGatewayModelsYaml(gatewayUrl, token);
+	const written = await docker(
+		[
+			"exec",
+			"-i",
+			container,
+			"sh",
+			"-c",
+			"umask 077 && mkdir -p /data/.omp/agent && rm -f /data/.omp/agent/auth.json /data/.omp/agent/agent.db && cat > /data/.omp/agent/models.yml",
+		],
+		modelsYaml,
+		15_000,
+	);
+	if (written.exitCode !== 0) {
+		throw new Error(written.stderr.trim() || "Failed to write container gateway models.yml.");
+	}
+}
+
+async function revokeBotGatewayAuth(botId: string): Promise<void> {
+	botGatewayTokens.delete(botId);
+	const clientsFile = process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim();
+	if (!clientsFile) return;
+	await updateAuthGatewayClientsFile(clientsFile, `bot-${botId}`, null).catch(() => undefined);
+}
+
+export function validateExecInitMessage(
+	raw: unknown,
+): { ok: true; value: ExecInitMessage } | { ok: false; error: string } {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: "exec_init message must be a JSON object." };
+	}
+	const rec = raw as Record<string, unknown>;
+	if (rec.type !== "exec_init") {
+		return { ok: false, error: "First exec WebSocket frame must be exec_init." };
+	}
+	if (rec.model !== undefined && typeof rec.model !== "string") {
+		return { ok: false, error: "Invalid model." };
+	}
+	if (rec.instructions !== undefined && typeof rec.instructions !== "string") {
+		return { ok: false, error: "Invalid instructions." };
+	}
+	if (rec.approvalMode !== undefined && typeof rec.approvalMode !== "string") {
+		return { ok: false, error: "Invalid approvalMode." };
+	}
+	if (
+		rec.actMode !== undefined &&
+		(typeof rec.actMode !== "string" || !ALLOWED_ACT_MODES.has(rec.actMode as BotActMode))
+	) {
+		return { ok: false, error: "Invalid actMode." };
+	}
+	if (rec.computerEnabled !== undefined && typeof rec.computerEnabled !== "boolean") {
+		return { ok: false, error: "Invalid computerEnabled." };
+	}
+	if (
+		rec.computerTakeover !== undefined &&
+		(typeof rec.computerTakeover !== "string" ||
+			!ALLOWED_TAKEOVER_POLICIES.has(rec.computerTakeover as BotComputerTakeover))
+	) {
+		return { ok: false, error: "Invalid computerTakeover." };
+	}
+	if (rec.crossInstance !== undefined && typeof rec.crossInstance !== "boolean") {
+		return { ok: false, error: "Invalid crossInstance." };
+	}
+	return {
+		ok: true,
+		value: {
+			type: "exec_init",
+			...(typeof rec.model === "string" ? { model: rec.model } : {}),
+			...(typeof rec.instructions === "string" ? { instructions: rec.instructions } : {}),
+			...(typeof rec.approvalMode === "string" ? { approvalMode: rec.approvalMode } : {}),
+			...(typeof rec.actMode === "string" ? { actMode: rec.actMode as BotActMode } : {}),
+			...(typeof rec.computerEnabled === "boolean" ? { computerEnabled: rec.computerEnabled } : {}),
+			...(typeof rec.computerTakeover === "string"
+				? { computerTakeover: rec.computerTakeover as BotComputerTakeover }
+				: {}),
+			...(typeof rec.crossInstance === "boolean" ? { crossInstance: rec.crossInstance } : {}),
+		},
+	};
+}
+
+export function validateVncAssetPath(rawPath: string): string | null {
+	const cleaned = rawPath.replace(/^\/+/, "");
+	const target = cleaned === "" ? "vnc.html" : cleaned;
+	if (target.includes("\0") || target.includes("\\") || target.includes("..")) return null;
+	if (!VNC_ASSET_PATH_RE.test(target)) return null;
+	return target;
+}
 
 const containerLocks = new Map<string, Promise<unknown>>();
 
@@ -148,26 +380,6 @@ function resolveTrustedImage(profile: BotContainerProfile, requestedImage?: unkn
 		if (clean === desktopImage || clean === headlessImage) return clean;
 	}
 	return defaultForProfile;
-}
-
-function validateExecCapabilityParams(params: URLSearchParams): Response | null {
-	const actMode = params.get("actMode");
-	if (actMode !== null && !ALLOWED_ACT_MODES.has(actMode as BotActMode)) {
-		return Response.json({ error: "Invalid actMode." }, { status: 400 });
-	}
-	const computerEnabled = params.get("computerEnabled");
-	if (computerEnabled !== null && !ALLOWED_BOOLEANS.has(computerEnabled)) {
-		return Response.json({ error: "Invalid computerEnabled." }, { status: 400 });
-	}
-	const computerTakeover = params.get("computerTakeover");
-	if (computerTakeover !== null && !ALLOWED_TAKEOVER_POLICIES.has(computerTakeover as BotComputerTakeover)) {
-		return Response.json({ error: "Invalid computerTakeover." }, { status: 400 });
-	}
-	const crossInstance = params.get("crossInstance");
-	if (crossInstance !== null && !ALLOWED_BOOLEANS.has(crossInstance)) {
-		return Response.json({ error: "Invalid crossInstance." }, { status: 400 });
-	}
-	return null;
 }
 
 function containerName(id: string): string {
@@ -346,6 +558,41 @@ async function validateExecContainer(
 	return null;
 }
 
+const PROXY_ENV_KEYS = [
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"NO_PROXY",
+	"PI_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+	"no_proxy",
+] as const;
+
+async function ensureBotNetwork(): Promise<void> {
+	const inspected = await docker(["network", "inspect", NETWORK], undefined, 10_000);
+	if (inspected.exitCode === 0) return;
+	const created = await docker(
+		["network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.enable_icc=false", NETWORK],
+		undefined,
+		15_000,
+	);
+	if (created.exitCode !== 0) {
+		// Fall back for Podman / rootless bridge drivers that do not accept enable_icc.
+		await docker(["network", "create", NETWORK], undefined, 15_000);
+	}
+}
+
+async function isReadableLocalDir(dirPath: string): Promise<boolean> {
+	try {
+		const st = await fs.stat(dirPath);
+		return st.isDirectory();
+	} catch {
+		return false;
+	}
+}
+
 async function createContainer(
 	id: string,
 	options?: { profile?: unknown; image?: unknown; cpus?: unknown; memoryMb?: unknown; pull?: unknown },
@@ -353,6 +600,7 @@ async function createContainer(
 	if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Invalid bot id.");
 	const existing = await inspectContainer(id);
 	if (existing.state !== "missing") return existing;
+	await ensureBotNetwork();
 	const name = containerName(id);
 	const volume = `${name}-data`;
 	const profile: BotContainerProfile =
@@ -372,8 +620,19 @@ async function createContainer(
 	const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
 	const rawMem = Number(options?.memoryMb ?? defaultMem);
 	const memory = `${Number.isFinite(rawMem) && rawMem >= 256 && rawMem <= 32_768 ? Math.round(rawMem) : defaultMem}m`;
-	const authFile = process.env.OMP_BOT_AUTH_FILE?.trim();
+	const useAuthGateway = Boolean(
+		process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() && process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim(),
+	);
+	const authFile = useAuthGateway ? undefined : process.env.OMP_BOT_AUTH_FILE?.trim();
 	const agentSeedDir = process.env.OMP_BOT_AGENT_SEED_DIR?.trim();
+	// Prefer supervisor-mounted seed dir copied over `docker exec` (works on Windows, non-1000 Linux UID, and auth-gateway mode).
+	const localSupervisorSeed = agentSeedDir ? await isReadableLocalDir(agentSeedDir) : false;
+	const mountSeedIntoBot = Boolean(agentSeedDir && !localSupervisorSeed && !useAuthGateway);
+	const proxyRunArgs: string[] = [];
+	for (const key of PROXY_ENV_KEYS) {
+		const val = process.env[key]?.trim();
+		if (val) proxyRunArgs.push("-e", `${key}=${val}`);
+	}
 	await docker(["volume", "create", volume]);
 	const runArgs = [
 		"run",
@@ -382,6 +641,7 @@ async function createContainer(
 		name,
 		"--network",
 		NETWORK,
+		"--add-host=host.docker.internal:host-gateway",
 		"--restart",
 		"unless-stopped",
 		"--label",
@@ -410,30 +670,200 @@ async function createContainer(
 		"/tmp:rw,noexec,nosuid,size=512m",
 		"--tmpfs",
 		"/run:rw,noexec,nosuid,size=64m",
+		...proxyRunArgs,
 		"-v",
 		`${volume}:/data`,
-		...(authFile ? ["-v", `${authFile}:/data/.omp/agent/auth.json:ro`] : []),
-		...(agentSeedDir ? ["-v", `${agentSeedDir}:/omp-seed:ro`] : []),
+		...(authFile && !localSupervisorSeed ? ["-v", `${authFile}:/data/.omp/agent/auth.json:ro`] : []),
+		...(mountSeedIntoBot ? ["-v", `${agentSeedDir}:/omp-seed:ro`] : []),
 		image,
 	];
 	const created = await docker(runArgs, undefined, 120_000);
 	if (created.exitCode !== 0) throw new Error(created.stderr.trim() || "Could not create bot container.");
-	if (agentSeedDir) {
+	if (useAuthGateway) {
+		await provisionBotGatewayAuth(name, id);
+		if (localSupervisorSeed && agentSeedDir) {
+			await seedContainerAgentFilesFromSupervisor(name, agentSeedDir, { skipAuth: true });
+		}
+	} else if (localSupervisorSeed && agentSeedDir) {
+		await seedContainerAgentFilesFromSupervisor(name, agentSeedDir, { skipAuth: false });
+	} else if (mountSeedIntoBot) {
 		await seedContainerAgentFiles(name);
 	}
 	return await inspectContainer(id);
 }
 
-async function seedContainerAgentFiles(containerNameValue: string): Promise<void> {
+async function readContainerFileText(containerNameValue: string, containerPath: string): Promise<string | null> {
+	const res = await docker(["exec", containerNameValue, "cat", "--", containerPath], undefined, 10_000);
+	return res.exitCode === 0 ? res.stdout : null;
+}
+
+async function writeContainerFileBytes(
+	containerNameValue: string,
+	containerPath: string,
+	bytes: Uint8Array,
+	options?: { onlyIfMissing?: boolean },
+): Promise<void> {
+	const script = options?.onlyIfMissing
+		? 'mkdir -p "$(dirname -- "$1")" && if [ ! -s "$1" ]; then umask 077 && cat > "$1" && chmod 600 "$1"; fi'
+		: 'mkdir -p "$(dirname -- "$1")" && umask 077 && cat > "$1" && chmod 600 "$1"';
+	await dockerBytes(["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath], bytes, 15_000);
+}
+
+function mergeMcpJsonStrings(existingRaw: string | null, seedRaw: string): string {
+	try {
+		const seed = JSON.parse(seedRaw) as Record<string, unknown>;
+		if (!existingRaw?.trim()) return seedRaw;
+		const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+		const existingServers =
+			existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)
+				? (existing.mcpServers as Record<string, unknown>)
+				: {};
+		const seedServers =
+			seed.mcpServers && typeof seed.mcpServers === "object" && !Array.isArray(seed.mcpServers)
+				? (seed.mcpServers as Record<string, unknown>)
+				: {};
+		// Keep container-installed MCP entries intact while merging new/updated host entries.
+		return `${JSON.stringify({ ...seed, ...existing, mcpServers: { ...seedServers, ...existingServers } }, null, 2)}\n`;
+	} catch {
+		return existingRaw?.trim() ? existingRaw : seedRaw;
+	}
+}
+
+async function seedContainerAgentFilesFromSupervisor(
+	containerNameValue: string,
+	seedDir: string,
+	options?: { overwritePortable?: boolean; skipAuth?: boolean },
+): Promise<void> {
+	const overwrite = options?.overwritePortable === true;
+	const skipAuth = options?.skipAuth === true;
+	await docker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
+
+	if (!skipAuth) {
+		for (const name of ["agent.db", "models.yml", "auth.json"]) {
+			const src = path.join(seedDir, name);
+			try {
+				const bytes = await fs.readFile(src);
+				if (bytes.byteLength > 0) {
+					await writeContainerFileBytes(containerNameValue, `/data/.omp/agent/${name}`, bytes, {
+						onlyIfMissing: true,
+					});
+				}
+			} catch {
+				// optional seed file
+			}
+		}
+	}
+
+	// Merge mcp.json instead of overwriting container-local MCP servers (#19).
+	try {
+		const seedMcp = await fs.readFile(path.join(seedDir, "mcp.json"), "utf8");
+		if (seedMcp.trim()) {
+			const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json");
+			if (!existingMcp || overwrite) {
+				const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+				await writeContainerFileBytes(
+					containerNameValue,
+					"/data/.omp/agent/mcp.json",
+					new TextEncoder().encode(merged),
+				);
+			}
+		}
+	} catch {
+		// optional mcp.json
+	}
+
+	// Copy config.yml only when missing unless overwrite requested (browser.cdpUrl lives in /tmp/omp-bot-overlay.yml).
+	try {
+		const seedCfg = await fs.readFile(path.join(seedDir, "config.yml"));
+		if (seedCfg.byteLength > 0) {
+			await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/config.yml", seedCfg, {
+				onlyIfMissing: !overwrite,
+			});
+		}
+	} catch {
+		// optional config.yml
+	}
+
+	for (const folder of ["skills", "managed-skills"]) {
+		const dirPath = path.join(seedDir, folder);
+		try {
+			const entries = await fs.readdir(dirPath, { withFileTypes: true });
+			for (const entry of entries) {
+				if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
+				const skillFile = path.join(dirPath, entry.name, "SKILL.md");
+				try {
+					const bytes = await fs.readFile(skillFile);
+					if (bytes.byteLength > 0) {
+						await writeContainerFileBytes(
+							containerNameValue,
+							`/data/.omp/agent/${folder}/${entry.name}/SKILL.md`,
+							bytes,
+							{ onlyIfMissing: !overwrite },
+						);
+					}
+				} catch {
+					// optional SKILL.md
+				}
+			}
+		} catch {
+			// optional skills folder
+		}
+	}
+}
+
+async function seedContainerAgentFiles(
+	containerNameValue: string,
+	options?: { overwritePortable?: boolean },
+): Promise<void> {
+	const overwrite = options?.overwritePortable === true;
+	const useAuthGateway = Boolean(
+		process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() && process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim(),
+	);
+	const agentSeedDir = process.env.OMP_BOT_AGENT_SEED_DIR?.trim();
+	if (agentSeedDir && (await isReadableLocalDir(agentSeedDir))) {
+		await seedContainerAgentFilesFromSupervisor(containerNameValue, agentSeedDir, {
+			overwritePortable: overwrite,
+			skipAuth: useAuthGateway,
+		});
+		return;
+	}
 	const script = [
 		"mkdir -p /data/.omp/agent",
-		"for f in agent.db models.yml auth.json; do",
-		'  if [ -f "/omp-seed/$f" ] && [ ! -s "/data/.omp/agent/$f" ]; then',
-		'    cp "/omp-seed/$f" "/data/.omp/agent/$f" && chmod 600 "/data/.omp/agent/$f"',
+		...(useAuthGateway
+			? []
+			: [
+					"for f in agent.db models.yml auth.json; do",
+					'  if [ -f "/omp-seed/$f" ] && [ ! -s "/data/.omp/agent/$f" ]; then',
+					'    cp "/omp-seed/$f" "/data/.omp/agent/$f" && chmod 600 "/data/.omp/agent/$f"',
+					"  fi",
+					"done",
+				]),
+		'if [ -f "/omp-seed/config.yml" ] && ' +
+			(overwrite ? "true" : '[ ! -s "/data/.omp/agent/config.yml" ]') +
+			'; then cp "/omp-seed/config.yml" "/data/.omp/agent/config.yml" && chmod 600 "/data/.omp/agent/config.yml"; fi',
+		"for dir in skills managed-skills; do",
+		'  if [ -d "/omp-seed/$dir" ]; then',
+		'    mkdir -p "/data/.omp/agent/$dir"',
+		overwrite
+			? '    cp -R "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true'
+			: '    cp -Rn "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true',
 		"  fi",
 		"done",
 	].join("\n");
 	await docker(["exec", containerNameValue, "sh", "-c", script], undefined, 15_000);
+	// Merge mcp.json safely when mounted inside bot container.
+	const seedMcp = await readContainerFileText(containerNameValue, "/omp-seed/mcp.json");
+	if (seedMcp?.trim()) {
+		const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json");
+		if (!existingMcp || overwrite) {
+			const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+			await writeContainerFileBytes(
+				containerNameValue,
+				"/data/.omp/agent/mcp.json",
+				new TextEncoder().encode(merged),
+			);
+		}
+	}
 }
 
 async function getContainerStats(id: string): Promise<BotContainerStats> {
@@ -481,23 +911,28 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 				if (!token) return Response.json({ error: "Supervisor token is not configured." }, { status: 503 });
 				const authHeader = request.headers.get("authorization") ?? "";
 				const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-				const queryToken = url.searchParams.get("token") ?? "";
-				if (!timingSafeTokenEqual(bearerToken, token) && !timingSafeTokenEqual(queryToken, token)) {
+				if (!timingSafeTokenEqual(bearerToken, token)) {
 					return Response.json({ error: "Unauthorized." }, { status: 401 });
 				}
 				if (url.pathname === "/exec") {
 					const container = url.searchParams.get("container");
 					const execRejection = await validateExecContainer(container, dependencies);
 					if (execRejection) return execRejection;
-					const capRejection = validateExecCapabilityParams(url.searchParams);
-					if (capRejection) return capRejection;
-					const routineToken = request.headers.get("x-omp-bot-routine-token");
-					if (!routineToken || !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
-						return Response.json({ error: "A valid routine callback token is required." }, { status: 400 });
+					const routineToken = request.headers.get("x-omp-bot-routine-token") ?? undefined;
+					if (routineToken !== undefined && !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
+						return Response.json({ error: "Invalid routine callback token." }, { status: 400 });
 					}
 					if (
 						server.upgrade(request, {
-							data: { encoder: new TextEncoder(), url: request.url, container: container!, routineToken },
+							data: {
+								kind: "exec",
+								encoder: new TextEncoder(),
+								url: request.url,
+								container: container!,
+								routineToken,
+								initialized: false,
+								pendingStdin: [],
+							},
 						})
 					)
 						return;
@@ -525,8 +960,56 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						),
 					);
 				}
+				const vncMatch = /^\/containers\/([0-9a-f-]{36})\/vnc\/(asset|ws)$/.exec(url.pathname);
+				if (vncMatch) {
+					const id = vncMatch[1]!;
+					const vncAction = vncMatch[2]!;
+					const container = containerName(id);
+					const rejection = await validateExecContainer(container, dependencies);
+					if (rejection) return rejection;
+					if (vncAction === "asset" && request.method === "GET") {
+						const safeRel = validateVncAssetPath(url.searchParams.get("path") ?? "vnc.html");
+						if (!safeRel) return Response.json({ error: "Invalid VNC asset path." }, { status: 400 });
+						const cached = vncAssetCache.get(safeRel);
+						if (cached) {
+							return new Response(new Blob([Uint8Array.from(cached.bytes)]), {
+								headers: { "content-type": cached.contentType, "cache-control": "private, max-age=300" },
+							});
+						}
+						const result = await dockerBytes(
+							["exec", container, "cat", "--", `/usr/share/novnc/${safeRel}`],
+							undefined,
+							15_000,
+						);
+						if (result.exitCode !== 0) {
+							return Response.json({ error: "VNC asset not found." }, { status: 404 });
+						}
+						const ext = posixPath.extname(safeRel).toLowerCase();
+						const contentType = VNC_ASSET_MIME[ext] ?? "application/octet-stream";
+						if (vncAssetCache.size < 64 && result.stdout.byteLength <= 2 * 1024 * 1024) {
+							vncAssetCache.set(safeRel, { bytes: result.stdout, contentType });
+						}
+						return new Response(new Blob([Uint8Array.from(result.stdout)]), {
+							headers: { "content-type": contentType, "cache-control": "private, max-age=300" },
+						});
+					}
+					if (vncAction === "ws") {
+						if (
+							server.upgrade(request, {
+								data: {
+									kind: "vnc",
+									encoder: new TextEncoder(),
+									container,
+									pendingBinary: [],
+								},
+							})
+						)
+							return;
+						return Response.json({ error: "WebSocket upgrade failed" }, { status: 500 });
+					}
+				}
 				const match =
-					/^\/containers\/([0-9a-f-]{36})(?:\/(start|stop|restart|reset|stats|exec|command|file|files))?$/.exec(
+					/^\/containers\/([0-9a-f-]{36})(?:\/(start|stop|restart|reset|stats|exec|command|file|files|sync-seed))?$/.exec(
 						url.pathname,
 					);
 				if (match) {
@@ -536,6 +1019,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (request.method === "GET") return Response.json(await inspectContainer(id));
 						if (request.method === "DELETE") {
 							await withContainerLock(id, async () => {
+								await revokeBotGatewayAuth(id);
 								await docker(["rm", "-f", containerName(id)], undefined, 30_000);
 								await (
 									dependencies.deleteVolume ??
@@ -549,6 +1033,15 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 					}
 					if (action === "stats" && request.method === "GET") {
 						return Response.json(await getContainerStats(id));
+					}
+					if (action === "sync-seed" && request.method === "POST") {
+						const container = containerName(id);
+						const rejection = await validateExecContainer(container, dependencies);
+						if (rejection) return rejection;
+						await withContainerLock(id, async () => {
+							await seedContainerAgentFiles(container, { overwritePortable: true });
+						});
+						return Response.json({ ok: true });
 					}
 					if (action === "start" && request.method === "POST") {
 						return Response.json(
@@ -600,15 +1093,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
-						const result = await docker([
-							"exec",
-							container,
-							"sh",
-							"-c",
-							'for f in "$1"/* "$1"/.[!.]*; do [ -e "$f" ] || continue; name="${f##*/}"; [ "$name" = ".git" ] && continue; [ -d "$f" ] && kind=dir || kind=file; size=$(stat -c %s "$f" 2>/dev/null || echo 0); mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0); printf "%s\\t%s\\t%s\\t%s\\n" "$kind" "$name" "$size" "$mtime"; done',
-							"sh",
-							targetPath,
-						]);
+						const listScript = [
+							'for f in "$1"/* "$1"/.[!.]*; do [ -e "$f" ] || continue;',
+							'name=$(basename "$f");',
+							'[ "$name" = ".git" ] && continue;',
+							'[ -d "$f" ] && kind=dir || kind=file;',
+							'size=$(stat -c %s "$f" 2>/dev/null || echo 0);',
+							'mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0);',
+							'printf "%s\\t%s\\t%s\\t%s\\n" "$kind" "$name" "$size" "$mtime"; done',
+						].join(" ");
+						const result = await docker(["exec", container, "sh", "-c", listScript, "sh", targetPath]);
 						if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 						const entries: BotFileEntry[] = result.stdout
 							.split("\n")
@@ -636,7 +1130,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
 						if (request.method === "GET") {
-							const result = await dockerBytes(["exec", container, "cat", "--", safePath]);
+							// Canonicalize path inside container, forbid symlink escape / non-regular files, and enforce MAX_FILE_BODY_BYTES (P1-1).
+							const readScript = [
+								'target=$(realpath -e -- "$1" 2>/dev/null) || { echo "File not found." >&2; exit 2; }',
+								'case "$target" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
+								'[ -f "$target" ] && [ ! -L "$1" ] || { echo "Not a regular file." >&2; exit 4; }',
+								'size=$(stat -c %s "$target" 2>/dev/null || echo 0)',
+								`[ "$size" -le ${MAX_FILE_BODY_BYTES} ] || { echo "File too large." >&2; exit 5; }`,
+								`head -c ${MAX_FILE_BODY_BYTES} -- "$target"`,
+							].join("\n");
+							const result = await dockerBytes(["exec", container, "sh", "-c", readScript, "sh", safePath]);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 							return new Response(new Blob([Uint8Array.from(result.stdout)]), {
 								headers: { "content-type": "application/octet-stream" },
@@ -644,17 +1147,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						if (request.method === "POST") {
 							const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
+							const writeScript = [
+								'parent=$(dirname -- "$1")',
+								'mkdir -p -- "$parent"',
+								'real_parent=$(realpath -e -- "$parent" 2>/dev/null) || { echo "Invalid parent dir." >&2; exit 2; }',
+								'case "$real_parent" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
+								'[ ! -L "$1" ] || { echo "Refusing to write through symlink." >&2; exit 4; }',
+								'cat > "$1"',
+							].join("\n");
 							const result = await dockerBytes(
-								[
-									"exec",
-									"-i",
-									container,
-									"sh",
-									"-c",
-									'mkdir -p "$(dirname "$1")" && cat > "$1"',
-									"sh",
-									safePath,
-								],
+								["exec", "-i", container, "sh", "-c", writeScript, "sh", safePath],
 								body,
 							);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
@@ -690,15 +1192,21 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
-						const capRejection = validateExecCapabilityParams(url.searchParams);
-						if (capRejection) return capRejection;
-						const routineToken = request.headers.get("x-omp-bot-routine-token");
-						if (!routineToken || !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
-							return Response.json({ error: "A valid routine callback token is required." }, { status: 400 });
+						const routineToken = request.headers.get("x-omp-bot-routine-token") ?? undefined;
+						if (routineToken !== undefined && !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
+							return Response.json({ error: "Invalid routine callback token." }, { status: 400 });
 						}
 						if (
 							server.upgrade(request, {
-								data: { encoder: new TextEncoder(), url: request.url, container, routineToken },
+								data: {
+									kind: "exec",
+									encoder: new TextEncoder(),
+									url: request.url,
+									container,
+									routineToken,
+									initialized: false,
+									pendingStdin: [],
+								},
 							})
 						)
 							return;
@@ -715,73 +1223,169 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 		},
 		websocket: {
 			open: socket => {
-				void startExec(socket, socket.data.container ?? null);
+				if (socket.data.kind === "vnc") {
+					void startVncBridge(socket, socket.data.container ?? null);
+					return;
+				}
+				const timer = setTimeout(() => {
+					if (socket.data.initialized || socket.data.closed) return;
+					try {
+						socket.send(
+							JSON.stringify({ type: "log", level: "error", message: "Timed out waiting for exec_init." }),
+						);
+						socket.close(1008, "exec_init timeout");
+					} catch {
+						// ignore
+					}
+				}, EXEC_INIT_TIMEOUT_MS);
+				timer.unref?.();
+				socket.data.initTimer = timer;
 			},
 			message: (socket, message) => {
+				if (socket.data.kind === "vnc") {
+					const bytes = typeof message === "string" ? new TextEncoder().encode(message) : new Uint8Array(message);
+					const stdin = socket.data.process?.stdin;
+					if (stdin && typeof stdin !== "number" && "write" in stdin) {
+						stdin.write(bytes);
+					} else {
+						socket.data.pendingBinary = socket.data.pendingBinary ?? [];
+						if (socket.data.pendingBinary.length < 256) socket.data.pendingBinary.push(bytes);
+					}
+					return;
+				}
+				const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+				if (!socket.data.initialized) {
+					if (socket.data.initTimer) {
+						clearTimeout(socket.data.initTimer);
+						socket.data.initTimer = undefined;
+					}
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(text);
+					} catch {
+						socket.send(JSON.stringify({ type: "log", level: "error", message: "Invalid exec_init JSON." }));
+						socket.close(1008, "Invalid exec_init");
+						return;
+					}
+					const check = validateExecInitMessage(parsed);
+					if (!check.ok) {
+						socket.send(JSON.stringify({ type: "log", level: "error", message: check.error }));
+						socket.close(1008, check.error);
+						return;
+					}
+					socket.data.initialized = true;
+					void startExec(socket, socket.data.container ?? null, check.value);
+					return;
+				}
 				const stdin = socket.data.process?.stdin;
 				if (stdin && typeof stdin !== "number" && "write" in stdin) {
-					const text = typeof message === "string" ? message : new TextDecoder().decode(message);
 					stdin.write(`${text}\n`);
+				} else {
+					socket.data.pendingStdin = socket.data.pendingStdin ?? [];
+					if (socket.data.pendingStdin.length < 256) socket.data.pendingStdin.push(text);
 				}
 			},
 			close: socket => {
 				socket.data.closed = true;
+				if (socket.data.initTimer) {
+					clearTimeout(socket.data.initTimer);
+					socket.data.initTimer = undefined;
+				}
 				socket.data.process?.kill();
 			},
 		},
 	});
 }
 
-function requestUrl(socket: ServerWebSocket<ExecSocket>): string {
-	return (socket.data as ExecSocket & { url?: string }).url ?? "http://localhost";
+async function startVncBridge(socket: ServerWebSocket<ExecSocket>, container: string | null): Promise<void> {
+	if (!container || socket.data.closed) {
+		socket.close();
+		return;
+	}
+	const child = Bun.spawn(["docker", "exec", "-i", container, "python3", "-u", "-c", PYTHON_VNC_BRIDGE], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "ignore",
+	});
+	if (socket.data.closed) {
+		child.kill();
+		return;
+	}
+	socket.data.process = child;
+	const stdin = child.stdin;
+	if (stdin && typeof stdin !== "number" && "write" in stdin) {
+		for (const chunk of socket.data.pendingBinary?.splice(0) ?? []) {
+			stdin.write(chunk);
+		}
+	}
+	void (async () => {
+		const reader = child.stdout.getReader();
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done || socket.data.closed) break;
+				if (value && value.byteLength > 0) socket.sendBinary(value);
+			}
+		} catch {
+			// stream closed
+		} finally {
+			reader.releaseLock();
+		}
+	})();
+	void child.exited.then(() => {
+		if (!socket.data.closed) socket.close();
+	});
 }
 
-async function startExec(socket: ServerWebSocket<ExecSocket>, container: string | null): Promise<void> {
+async function startExec(
+	socket: ServerWebSocket<ExecSocket>,
+	container: string | null,
+	init: ExecInitMessage,
+): Promise<void> {
 	if (!container) {
 		socket.send(JSON.stringify({ type: "log", level: "error", message: "Missing container." }));
 		socket.close();
 		return;
 	}
-	const params = new URL(requestUrl(socket)).searchParams;
-	const model = params.get("model");
-	const instructions = params.get("instructions");
-	const approvalParam = params.get("approvalMode");
+	const model = init.model?.trim() || null;
+	const instructions = init.instructions?.trim() ? init.instructions : null;
+	const approvalParam = init.approvalMode;
 	const approvalMode =
 		approvalParam === "full-auto" || approvalParam === "yolo"
 			? "yolo"
 			: approvalParam === "ask" || approvalParam === "always-ask"
 				? "always-ask"
 				: "write";
-	const actParam = params.get("actMode");
-	const actMode: BotActMode =
-		actParam && ALLOWED_ACT_MODES.has(actParam as BotActMode) ? (actParam as BotActMode) : "auto";
-	const computerEnabled = params.get("computerEnabled") === "true";
-	const takeoverParam = params.get("computerTakeover");
+	const actMode: BotActMode = init.actMode && ALLOWED_ACT_MODES.has(init.actMode) ? init.actMode : "auto";
+	const computerEnabled = init.computerEnabled === true;
 	const computerTakeover: BotComputerTakeover =
-		takeoverParam && ALLOWED_TAKEOVER_POLICIES.has(takeoverParam as BotComputerTakeover)
-			? (takeoverParam as BotComputerTakeover)
+		init.computerTakeover && ALLOWED_TAKEOVER_POLICIES.has(init.computerTakeover)
+			? init.computerTakeover
 			: "fallback";
-	const crossInstance = params.get("crossInstance") === "true";
-	const routineToken = socket.data.routineToken;
-	if (!routineToken) {
-		socket.send(JSON.stringify({ type: "log", level: "error", message: "Missing routine callback token." }));
-		socket.close();
-		return;
+	const botId = container.replace(/^omp-bot-/, "");
+
+	if (process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() && process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim()) {
+		await withContainerLock(botId, () => provisionBotGatewayAuth(container, botId));
+		if (socket.data.closed) return;
 	}
+
+	const inspected = await inspectContainerByName(container).catch(() => null);
+	const isDesktop = (inspected?.container.profile ?? "desktop") === "desktop";
 	const overlayPath = "/tmp/omp-bot-overlay.yml";
 	const overlayYaml = [
+		...(isDesktop ? ["browser:", "  cdpUrl: http://127.0.0.1:9222"] : []),
 		"act:",
 		`  enabled: ${actMode}`,
 		"computer:",
-		`  enabled: ${computerEnabled}`,
+		`  enabled: ${isDesktop ? computerEnabled : false}`,
 		`  takeover: ${computerTakeover}`,
 		"task:",
-		`  crossInstance: ${crossInstance}`,
+		"  crossInstance: false",
 		BOT_SIDECAR_RETRY_YAML,
 		"",
 	].join("\n");
 	const overlayWrite = await docker(
-		["exec", "-i", container, "sh", "-c", 'cat > "$1"', "sh", overlayPath],
+		["exec", "-i", container, "sh", "-c", 'umask 077 && cat > "$1"', "sh", overlayPath],
 		overlayYaml,
 	);
 	if (socket.data.closed) return;
@@ -797,35 +1401,37 @@ async function startExec(socket: ServerWebSocket<ExecSocket>, container: string 
 		socket.close();
 		return;
 	}
-	const providerEnvFlags: string[] = [];
-	for (const key of [
-		"ANTHROPIC_API_KEY",
-		"OPENAI_API_KEY",
-		"GEMINI_API_KEY",
-		"GOOGLE_API_KEY",
-		"DEEPSEEK_API_KEY",
-		"OPENROUTER_API_KEY",
-		"XAI_API_KEY",
-		"GROQ_API_KEY",
-		"MISTRAL_API_KEY",
-	]) {
-		const value = process.env[key];
-		if (value) providerEnvFlags.push("-e", `${key}=${value}`);
+
+	const promptPath = "/tmp/omp-bot-prompt.md";
+	if (instructions) {
+		const promptWrite = await docker(
+			["exec", "-i", container, "sh", "-c", 'umask 077 && cat > "$1"', "sh", promptPath],
+			instructions,
+		);
+		if (socket.data.closed) return;
+		if (promptWrite.exitCode !== 0) {
+			const reason = promptWrite.stderr.trim() || `exit code ${promptWrite.exitCode}`;
+			socket.send(
+				JSON.stringify({
+					type: "log",
+					level: "error",
+					message: `Failed to write bot system prompt (${promptPath}): ${reason}`,
+				}),
+			);
+			socket.close();
+			return;
+		}
 	}
+
 	const args = [
 		"exec",
 		"-i",
 		"-e",
-		`OMP_BOT_ROUTINE_TOKEN=${routineToken}`,
-		"-e",
-		"OMP_BOT_HOST_URL=http://host:8080",
-		"-e",
-		`OMP_BOT_ID=${container.replace(/^omp-bot-/, "")}`,
+		`OMP_BOT_ID=${botId}`,
 		"-e",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/omp-dbus.sock",
 		"-e",
 		"ACCESSIBILITY_ENABLED=1",
-		...providerEnvFlags,
 		container,
 		"omp",
 		"--mode",
@@ -839,11 +1445,9 @@ async function startExec(socket: ServerWebSocket<ExecSocket>, container: string 
 		"--continue",
 		"--approval-mode",
 		approvalMode,
-		"--trusted-extension",
-		"/usr/local/lib/omp-bot-routines.js",
 	];
 	if (model) args.push(`--model=${model}`);
-	if (instructions) args.push(`--append-system-prompt=${instructions}`);
+	if (instructions) args.push("--append-system-prompt", promptPath);
 	if (socket.data.closed) return;
 	const child = Bun.spawn(["docker", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 	if (socket.data.closed) {
@@ -851,6 +1455,12 @@ async function startExec(socket: ServerWebSocket<ExecSocket>, container: string 
 		return;
 	}
 	socket.data.process = child;
+	const stdin = child.stdin;
+	if (stdin && typeof stdin !== "number" && "write" in stdin) {
+		for (const queued of socket.data.pendingStdin?.splice(0) ?? []) {
+			stdin.write(`${queued}\n`);
+		}
+	}
 	void readLines(child.stdout, line => {
 		try {
 			socket.send(JSON.stringify(JSON.parse(line)));
@@ -860,13 +1470,18 @@ async function startExec(socket: ServerWebSocket<ExecSocket>, container: string 
 	});
 	void readLines(child.stderr, line => socket.send(JSON.stringify({ type: "log", level: "error", message: line })));
 	void child.exited.then(code => {
-		socket.send(
-			JSON.stringify({
-				type: "log",
-				level: code === 0 ? "info" : "error",
-				message: `Bot process exited (${code}).`,
-			}),
-		);
-		socket.close();
+		if (socket.data.closed) return;
+		try {
+			socket.send(
+				JSON.stringify({
+					type: "log",
+					level: code === 0 ? "info" : "error",
+					message: `Bot process exited (${code}).`,
+				}),
+			);
+			socket.close();
+		} catch {
+			// socket already closed
+		}
 	});
 }

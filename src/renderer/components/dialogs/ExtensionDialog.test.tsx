@@ -939,4 +939,27 @@ describe("ExtensionDialog inline ask (#74)", () => {
 		await flush();
 		expect((apiKeyInput() as unknown as { value: string } | null)?.value).toBe("sk-kept");
 	});
+
+	it("renders multi-line select titles as heading plus full body so text-tool-call consent warnings are visible", async () => {
+		await mount();
+		await push({
+			type: "extension_ui_request",
+			id: "select-multiline",
+			method: "select",
+			title: "Dangerously enable in-band text tool calls?\n\nollama/qwen tried to run:\n  bash\n    command: rm -rf /tmp/demo",
+			options: ["Keep off (recommended)", "Dangerously enable for this model (saved)"],
+		});
+		const text = document.body.textContent ?? "";
+		expect(text).toContain("Dangerously enable in-band text tool calls?");
+		expect(text).toContain("ollama/qwen tried to run:");
+		expect(text).toContain("command: rm -rf /tmp/demo");
+		const keepOffBtn = buttonWithText("Keep off (recommended)");
+		expect(keepOffBtn).toBeDefined();
+		await click(keepOffBtn!);
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "select-multiline",
+			value: "Keep off (recommended)",
+		});
+	});
 });

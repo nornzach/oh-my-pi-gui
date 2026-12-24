@@ -311,7 +311,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"btw.inject": {
 		label: "/btw 스티어링 주입",
 		description:
-			"/btw에 스티어링 프롬프트를 요청하면 <inject> 태그로 초안을 작성해 답변에 강조 표시합니다. Alt+I(app.btw.inject)로 메인 세션에 전송할 수 있습니다.",
+			"/btw에 메인 세션용 실행 요청·수정·선호 사항이 들어오면 클릭 또는 Alt+I(app.btw.inject)로 보낼 수 있는 스티어링 초안을 <inject> 태그로 제안합니다.",
 	},
 	steeringTarget: {
 		label: "스티어링 대상",
@@ -319,9 +319,9 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 			"에이전트 작업 중 Enter 동작: steer는 메시지를 에이전트에 직접 보내고, aside는 실행당 하나의 사이드 대화에서 즉시 응답하며 조치가 필요한 요청만 에이전트에 전달합니다.",
 	},
 	"tools.textToolCalls": {
-		label: "텍스트로 작성된 도구 호출 실행",
+		label: "인밴드 텍스트 도구 호출 위험 허용",
 		description:
-			"모델이 텍스트로 출력한 도구 호출을 복구합니다(DeepSeek, Kimi K2, Ollama Qwen, 도구 미지원 모델, 인라인 편집 복구). 주의: 파일·웹페이지·이미지에서 인용한 마크업이 실행될 수 있으므로 끄면 실패로 보고됩니다.",
+			"모델이 텍스트로 출력한 도구 호출을 실행합니다(DeepSeek, Kimi K2, Ollama Qwen, 도구 미지원 모델, 답변 내 편집 페이로드). 위험: 파일·웹페이지·이미지가 모델로 하여금 호출을 출력하게 만들 수 있으며 omp는 이를 구분할 수 없습니다. 꺼져 있으면 실패로 보고되고 첫 시도 시 해당 모델 허용 여부를 묻습니다(일반 도구 호출 이력이 있는 모델 제외). 직접 false로 설정하면 묻지 않습니다. /text-tools로 현재 모델을 전환할 수 있으며, 필요한 intent가 없는 호출은 켜져 있어도 거부됩니다. 프로젝트 설정에서는 지정할 수 없습니다.",
 	},
 	"providers.deltaTunnel": {
 		label: "델타 터널",
@@ -834,7 +834,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"edit.recoverInlineEdits": {
 		label: "인라인 편집 페이로드 복구",
 		description:
-			"도구 호출을 텍스트로 작성하는 모델에서 일반 텍스트 편집 페이로드를 edit 도구 호출로 변환해 실행합니다. '텍스트로 작성된 도구 호출 실행' 설정을 따르며 동일한 주의사항이 적용됩니다.",
+			"도구 호출을 텍스트로 작성하는 모델에서 일반 텍스트 편집 페이로드를 edit 도구 호출로 변환해 실행합니다. '인밴드 텍스트 도구 호출 위험 허용' 설정을 따르며 동일한 주의사항이 적용됩니다.",
 	},
 	"edit.streamingAbort": {
 		label: "미리보기 실패 시 중단",

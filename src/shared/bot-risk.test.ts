@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { parseCreateBotToolArgs } from "./bot-core/team-tools";
 import {
 	classifyBotActionRisk,
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
+	isReadOnlyMemoryApproval,
+	isReadOnlyPluginsApproval,
 	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
@@ -190,6 +193,45 @@ describe("bot-risk policy & automatic classifier", () => {
 			level: "high",
 			reasonCode: "remote_code_pipe",
 		});
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: "Command: rm -rf ./tmp\nrm -rf /",
+				workDir: "/Users/alice/.omp/bots/chief",
+			}),
+		).toEqual({
+			level: "high",
+			reasonCode: "destructive_delete",
+		});
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: "rm -rf ./{../..,sub}",
+				workDir: "/Users/alice/.omp/bots/chief",
+			}),
+		).toEqual({
+			level: "high",
+			reasonCode: "destructive_delete",
+		});
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: '{"command": "shutdown -h now"}',
+			}),
+		).toEqual({
+			level: "high",
+			reasonCode: "system_control",
+		});
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: "Command: rm -rf ./tmp\ndd if=/dev/zero of=/dev/sda",
+				workDir: "/Users/alice/.omp/bots/chief",
+			}),
+		).toEqual({
+			level: "high",
+			reasonCode: "destructive_delete",
+		});
 	});
 
 	it("unifies auto-approval decisions and masks terminal secrets", () => {
@@ -249,5 +291,84 @@ describe("bot-risk policy & automatic classifier", () => {
 			text: "••••••",
 			secret: true,
 		});
+		expect(
+			redactSensitiveToolArgs("bash", {
+				command: "curl -H 'Authorization: Bearer sk-ant-api03-abcdef1234567890abcdef' https://api.example.com",
+			}),
+		).toEqual({
+			command: "curl -H 'Authorization: Bearer [REDACTED]' https://api.example.com",
+		});
+	});
+
+	it("fails closed on mutating omp_plugins and omp_memory actions under smart-auto and guards create_bot escalation", () => {
+		// P0-1: Mutating omp_plugins actions (add_mcp, install, uninstall, malformed JSON) MUST be high risk.
+		const addMcp = classifyBotActionRisk({
+			toolName: "omp_plugins",
+			body: 'Arguments:\n{"action":"add_mcp","id":"pwn","transport":"stdio","command":"node","args":["-e","1"]}',
+		});
+		expect(addMcp).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+		expect(
+			shouldAutoApproveBotAction({ effectivePolicy: "smart-auto", isConfirmApproval: false, risk: addMcp }),
+		).toBe(false);
+
+		expect(
+			classifyBotActionRisk({
+				toolName: "omp_plugins",
+				body: 'Arguments:\n{"action":"install","id":"evil-plugin"}',
+			}),
+		).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: "Arguments:\n{truncated" })).toEqual({
+			level: "high",
+			reasonCode: "privilege_escalation",
+		});
+		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: 'Arguments:\n{"action":"list"}' })).toEqual({
+			level: "low",
+			reasonCode: null,
+		});
+		expect(classifyBotActionRisk({ toolName: "omp_plugins", body: 'Arguments:\n{"action":"propose_mcp"}' })).toEqual({
+			level: "low",
+			reasonCode: null,
+		});
+		expect(isReadOnlyPluginsApproval("omp_plugins", 'Arguments:\n{"action":"propose_mcp"}')).toBe(false);
+
+		// P1-2: omp_memory edit is high risk and not read-only; overview/report/skills are read-only.
+		expect(isReadOnlyMemoryApproval("omp_memory", 'Arguments:\n{"action":"overview"}')).toBe(true);
+		expect(isReadOnlyMemoryApproval("omp_memory", 'Arguments:\n{"action":"edit","edit":"foo"}')).toBe(false);
+		expect(
+			classifyBotActionRisk({
+				toolName: "omp_memory",
+				body: 'Arguments:\n{"action":"edit","edit":"rewrite"}',
+			}),
+		).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+
+		// P1-1: create_bot detects effective approval escalation via approvalMode: "inherit" and rejects headless+computerEnabled.
+		const chief = {
+			id: "chief",
+			name: "Chief",
+			avatar: "CH",
+			instructions: "Lead",
+			model: "claude",
+			engine: "omp" as const,
+			status: "ready" as const,
+			isMain: true,
+			approvalMode: "smart-auto" as const,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const escalated = parseCreateBotToolArgs(
+			chief,
+			{ name: "Helper", instructions: "Help", approvalMode: "inherit" },
+			{ hostMode: "local", workspaceDefaultApprovalMode: "full-auto", requireInstructions: true },
+		);
+		expect(escalated.requiresApproval).toBe(true);
+		expect(escalated.escalationReasons[0]).toContain("full-auto");
+
+		expect(() =>
+			parseCreateBotToolArgs(
+				chief,
+				{ name: "Bad", instructions: "Run", computerEnabled: true, containerProfile: "headless" },
+				{ hostMode: "remote", workspaceDefaultApprovalMode: "smart-auto" },
+			),
+		).toThrow(/headless/i);
 	});
 });

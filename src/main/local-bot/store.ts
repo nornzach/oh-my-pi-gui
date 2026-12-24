@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+	BotMemoryEngine,
+	type BotMemoryScopeRef,
+	createNodeSqliteMemoryAdapter,
+} from "../../shared/bot-core/memory-db";
+import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
 import type {
@@ -12,24 +18,36 @@ import type {
 	BotComputer,
 	BotComputerTakeover,
 	BotDelegation,
+	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotLogEntry,
+	BotMemoryItem,
+	BotMemoryScope,
 	BotMessage,
+	BotMessageSearchHit,
 	BotProfile,
 	BotRoutine,
+	BotRoutineMisfirePolicy,
+	BotRoutineMode,
 	BotRoutineProposal,
 	BotRun,
 	BotRunState,
 	BotTargetSummary,
 	BotToolStep,
 	BotWorkspaceSettings,
+	CreateBotFileWatchInput,
 	CreateBotInput,
+	CreateBotMemoryInput,
 	CreateGroupInput,
 	CreateRoutineInput,
+	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMemoryInput,
 	UpdateGroupInput,
 } from "../../shared/bot-protocol";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
+import { nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 
 interface BotRow {
@@ -53,6 +71,8 @@ interface BotRow {
 	computer_takeover: BotComputerTakeover | null;
 	cross_instance: number | null;
 	approval_timeout_sec: number | null;
+	daily_budget_usd: number | null;
+	max_run_cost_usd: number | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -69,6 +89,7 @@ interface MessageRow {
 	work_ref: string | null;
 	view_card_json: string | null;
 	attachments_json: string | null;
+	client_message_id?: string | null;
 	created_at: number;
 }
 
@@ -93,6 +114,13 @@ interface RoutineRow {
 	schedule: string;
 	enabled: number;
 	next_run_at: number | null;
+	consecutive_failures?: number | null;
+	mode: BotRoutineMode | null;
+	model: string | null;
+	precheck_command: string | null;
+	gate_model: string | null;
+	suppress_noop: number | null;
+	misfire_policy: BotRoutineMisfirePolicy | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -128,6 +156,23 @@ interface RunRow {
 	started_at: number | null;
 	ended_at: number | null;
 	error: string | null;
+	model: string | null;
+	provider: string | null;
+	input_tokens: number | null;
+	output_tokens: number | null;
+	cache_read_tokens: number | null;
+	cache_write_tokens: number | null;
+	cost_usd: number | null;
+	turns: number | null;
+}
+
+interface LogRow {
+	id: string;
+	bot_id: string;
+	run_id: string | null;
+	level: BotLogEntry["level"];
+	message: string;
+	created_at: number;
 }
 
 interface ApprovalRow {
@@ -178,7 +223,9 @@ interface GroupMessageRow {
 	content: string;
 	mentions: string;
 	intent: BotGroupMessage["intent"];
+	view_card_json?: string | null;
 	attachments_json: string | null;
+	client_message_id?: string | null;
 	created_at: number;
 }
 
@@ -190,6 +237,8 @@ interface DelegationRow {
 	goal: string;
 	summary: string | null;
 	group_id?: string | null;
+	from_run_id?: string | null;
+	parent_work_ref?: string | null;
 	state: BotDelegation["state"];
 	result: string | null;
 	created_at: number;
@@ -206,6 +255,7 @@ export interface PersistedQueuedRun {
 	depth: number;
 	rootKey: string;
 	scheduledFor: number | null;
+	attachments?: BotAttachment[];
 	createdAt: number;
 }
 
@@ -219,6 +269,7 @@ interface QueuedRunRow {
 	depth: number;
 	root_key: string;
 	scheduled_for: number | null;
+	attachments_json: string | null;
 	created_at: number;
 }
 
@@ -241,6 +292,34 @@ interface CheckBackRow {
 	created_at: number;
 	fired_at: number | null;
 }
+
+interface FileWatchRow {
+	id: string;
+	bot_id: string;
+	name: string;
+	watch_path: string;
+	glob: string;
+	prompt_template: string;
+	enabled: number;
+	cooldown_sec: number;
+	last_fired_at: number | null;
+	created_at: number;
+	updated_at: number;
+}
+
+const fileWatchFromRow = (row: FileWatchRow): BotFileWatch => ({
+	id: row.id,
+	botId: row.bot_id,
+	name: row.name,
+	watchPath: row.watch_path,
+	glob: row.glob,
+	promptTemplate: row.prompt_template,
+	enabled: row.enabled === 1,
+	cooldownSec: row.cooldown_sec,
+	lastFiredAt: row.last_fired_at,
+	createdAt: row.created_at,
+	updatedAt: row.updated_at,
+});
 
 const MAX_PENDING_CHECK_BACKS_PER_BOT = 50;
 
@@ -265,6 +344,8 @@ const botFromRow = (row: BotRow): BotProfile => ({
 	computerTakeover: row.computer_takeover ?? "fallback",
 	crossInstance: row.cross_instance === 1,
 	approvalTimeoutSec: row.approval_timeout_sec ?? 600,
+	...(row.daily_budget_usd != null ? { dailyBudgetUsd: row.daily_budget_usd } : {}),
+	...(row.max_run_cost_usd != null ? { maxRunCostUsd: row.max_run_cost_usd } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -293,6 +374,7 @@ const messageFromRow = (row: MessageRow): BotMessage => {
 		workRef: row.work_ref,
 		viewCard: row.view_card_json ? (JSON.parse(row.view_card_json) as BotMessage["viewCard"]) : null,
 		...(attachments ? { attachments } : {}),
+		...(row.client_message_id ? { clientMessageId: row.client_message_id } : {}),
 		createdAt: row.created_at,
 	};
 };
@@ -318,6 +400,15 @@ const routineFromRow = (row: RoutineRow): BotRoutine => ({
 	schedule: JSON.parse(row.schedule) as TaskSchedule,
 	enabled: row.enabled === 1,
 	nextRunAt: row.next_run_at,
+	...(row.consecutive_failures && row.consecutive_failures > 0
+		? { consecutiveFailures: row.consecutive_failures }
+		: {}),
+	...(row.mode ? { mode: row.mode } : {}),
+	...(row.model != null ? { model: row.model } : {}),
+	...(row.precheck_command != null ? { precheckCommand: row.precheck_command } : {}),
+	...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
+	...(row.suppress_noop === 1 ? { suppressNoop: true } : {}),
+	...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -365,6 +456,14 @@ const runFromRow = (row: RunRow): BotRun => ({
 	startedAt: row.started_at,
 	endedAt: row.ended_at,
 	error: row.error,
+	...(row.model != null ? { model: row.model } : {}),
+	...(row.provider != null ? { provider: row.provider } : {}),
+	...(row.input_tokens ? { inputTokens: row.input_tokens } : {}),
+	...(row.output_tokens ? { outputTokens: row.output_tokens } : {}),
+	...(row.cache_read_tokens ? { cacheReadTokens: row.cache_read_tokens } : {}),
+	...(row.cache_write_tokens ? { cacheWriteTokens: row.cache_write_tokens } : {}),
+	...(row.cost_usd ? { costUsd: row.cost_usd } : {}),
+	...(row.turns ? { turns: row.turns } : {}),
 });
 
 const approvalFromRow = (row: ApprovalRow): BotApproval => ({
@@ -408,6 +507,7 @@ const groupFromRow = (row: GroupRow): BotGroup => ({
 
 const groupMessageFromRow = (row: GroupMessageRow): BotGroupMessage => {
 	const attachments = parseAttachmentsJson(row.attachments_json);
+	const viewCard = row.view_card_json ? (JSON.parse(row.view_card_json) as BotGroupMessage["viewCard"]) : null;
 	return {
 		id: row.id,
 		groupId: row.group_id,
@@ -417,7 +517,9 @@ const groupMessageFromRow = (row: GroupMessageRow): BotGroupMessage => {
 		content: row.content,
 		mentions: JSON.parse(row.mentions) as string[],
 		intent: row.intent,
+		...(viewCard ? { viewCard } : {}),
 		...(attachments ? { attachments } : {}),
+		...(row.client_message_id ? { clientMessageId: row.client_message_id } : {}),
 		createdAt: row.created_at,
 	};
 };
@@ -430,6 +532,8 @@ const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	goal: row.goal,
 	...(row.summary != null ? { summary: row.summary } : {}),
 	...(row.group_id != null ? { groupId: row.group_id } : {}),
+	...(row.from_run_id != null ? { fromRunId: row.from_run_id } : {}),
+	...(row.parent_work_ref != null ? { parentWorkRef: row.parent_work_ref } : {}),
 	state: row.state,
 	result: row.result,
 	createdAt: row.created_at,
@@ -446,6 +550,8 @@ function initials(name: string): string {
 
 export class LocalBotStore {
 	readonly #db: DatabaseSync;
+	readonly #memory: BotMemoryEngine;
+	readonly #stmtCache = new Map<string, StatementSync>();
 
 	constructor(dbPath: string) {
 		this.#db = new DatabaseSync(dbPath);
@@ -639,13 +745,54 @@ export class LocalBotStore {
 				target_key TEXT PRIMARY KEY,
 				last_read_at INTEGER NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS bot_logs (
+				id TEXT PRIMARY KEY,
+				bot_id TEXT NOT NULL,
+				run_id TEXT,
+				level TEXT NOT NULL,
+				message TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS bot_logs_bot_idx ON bot_logs(bot_id, created_at DESC);
+			CREATE TABLE IF NOT EXISTS bot_file_watches (
+				id TEXT PRIMARY KEY,
+				bot_id TEXT NOT NULL,
+				name TEXT NOT NULL,
+				watch_path TEXT NOT NULL,
+				glob TEXT NOT NULL DEFAULT '**/*',
+				prompt_template TEXT NOT NULL,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				cooldown_sec INTEGER NOT NULL DEFAULT 30,
+				last_fired_at INTEGER,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS bot_file_watches_bot_idx ON bot_file_watches(bot_id, created_at DESC);
 		`);
 		this.#ensureColumn("bots", "act_mode", "TEXT");
 		this.#ensureColumn("bots", "computer_enabled", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("bots", "computer_takeover", "TEXT");
 		this.#ensureColumn("bots", "cross_instance", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("bots", "approval_timeout_sec", "INTEGER");
+		this.#ensureColumn("bots", "daily_budget_usd", "REAL");
+		this.#ensureColumn("bots", "max_run_cost_usd", "REAL");
 		this.#ensureColumn("runs", "group_id", "TEXT");
+		this.#ensureColumn("runs", "model", "TEXT");
+		this.#ensureColumn("runs", "provider", "TEXT");
+		this.#ensureColumn("runs", "input_tokens", "INTEGER DEFAULT 0");
+		this.#ensureColumn("runs", "output_tokens", "INTEGER DEFAULT 0");
+		this.#ensureColumn("runs", "cache_read_tokens", "INTEGER DEFAULT 0");
+		this.#ensureColumn("runs", "cache_write_tokens", "INTEGER DEFAULT 0");
+		this.#ensureColumn("runs", "cost_usd", "REAL DEFAULT 0");
+		this.#ensureColumn("runs", "turns", "INTEGER DEFAULT 0");
+		this.#ensureColumn("routines", "mode", "TEXT DEFAULT 'full'");
+		this.#ensureColumn("routines", "model", "TEXT");
+		this.#ensureColumn("routines", "precheck_command", "TEXT");
+		this.#ensureColumn("routines", "gate_model", "TEXT");
+		this.#ensureColumn("routines", "suppress_noop", "INTEGER DEFAULT 0");
+		this.#ensureColumn("routines", "misfire_policy", "TEXT DEFAULT 'skip'");
+		this.#ensureColumn("routines", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("queued_runs", "attachments_json", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "risk_reason", "TEXT");
@@ -653,8 +800,30 @@ export class LocalBotStore {
 		this.#ensureColumn("routine_proposals", "previous_routine_json", "TEXT");
 		this.#ensureColumn("delegations", "summary", "TEXT");
 		this.#ensureColumn("delegations", "group_id", "TEXT");
+		this.#ensureColumn("delegations", "from_run_id", "TEXT");
+		this.#ensureColumn("delegations", "parent_work_ref", "TEXT");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
+		this.#ensureColumn("messages", "client_message_id", "TEXT");
+		this.#ensureColumn("group_messages", "view_card_json", "TEXT");
 		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
+		this.#ensureColumn("group_messages", "client_message_id", "TEXT");
+		if (!this.getSetting("migration.routine_failures_col_v1")) {
+			// Backfill consecutive_failures onto routines table so pruneOldData(30) cannot wipe failure counters (#14).
+			const rows = this.#db
+				.prepare(
+					`SELECT r.id, COALESCE((
+						SELECT e.consecutive_failures FROM routine_executions e
+						WHERE e.routine_id = r.id ORDER BY e.updated_at DESC LIMIT 1
+					), 0) AS cf FROM routines r`,
+				)
+				.all() as unknown as Array<{ id: string; cf: number }>;
+			for (const row of rows) {
+				if (row.cf > 0) {
+					this.#db.prepare("UPDATE routines SET consecutive_failures = ? WHERE id = ?").run(row.cf, row.id);
+				}
+			}
+			this.setSetting("migration.routine_failures_col_v1", "1");
+		}
 		if (!this.getSetting("migration.inherit_default_v1")) {
 			this.#db.prepare("UPDATE bots SET approval_mode = 'inherit' WHERE approval_mode = 'workspace-auto'").run();
 			this.setSetting("migration.inherit_default_v1", "1");
@@ -668,6 +837,7 @@ export class LocalBotStore {
 			}
 			this.setSetting("migration.chief_prompt_v1", "1");
 		}
+		this.#memory = new BotMemoryEngine(createNodeSqliteMemoryAdapter(this.#db));
 	}
 
 	#ensureColumn(table: string, column: string, def: string): void {
@@ -676,23 +846,45 @@ export class LocalBotStore {
 		this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
 	}
 
+	#stmt(sql: string): StatementSync {
+		let cached = this.#stmtCache.get(sql);
+		if (!cached) {
+			cached = this.#db.prepare(sql);
+			this.#stmtCache.set(sql, cached);
+		}
+		return cached;
+	}
+
+	#tx<T>(fn: () => T): T {
+		this.#db.exec("BEGIN IMMEDIATE");
+		try {
+			const res = fn();
+			this.#db.exec("COMMIT");
+			return res;
+		} catch (error) {
+			try {
+				this.#db.exec("ROLLBACK");
+			} catch {
+				// ignore rollback failure
+			}
+			throw error;
+		}
+	}
+
 	close(): void {
+		this.#stmtCache.clear();
 		this.#db.close();
 	}
 
 	getSetting(key: string): string | null {
-		const row = this.#db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as
-			| { value: string }
-			| undefined;
+		const row = this.#stmt("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
 		return row?.value ?? null;
 	}
 
 	setSetting(key: string, value: string): void {
-		this.#db
-			.prepare(
-				"INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-			)
-			.run(key, value);
+		this.#stmt(
+			"INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		).run(key, value);
 	}
 
 	getWorkspaceSettings(): BotWorkspaceSettings {
@@ -773,14 +965,14 @@ export class LocalBotStore {
 		const approvalTimeoutSec =
 			typeof input.approvalTimeoutSec === "number" &&
 			Number.isFinite(input.approvalTimeoutSec) &&
-			input.approvalTimeoutSec >= 0
-				? Math.round(input.approvalTimeoutSec)
+			input.approvalTimeoutSec > 0
+				? Math.max(30, Math.min(86_400, Math.round(input.approvalTimeoutSec)))
 				: 600;
 		const bot: BotProfile = {
 			id: randomUUID(),
 			name,
 			avatar: input.avatar?.trim() || initials(name),
-			role: input.role?.trim().slice(0, 24) || undefined,
+			role: input.role?.trim().slice(0, 48) || undefined,
 			isMain: input.isMain === true,
 			avatarShape: input.avatarShape?.trim() || undefined,
 			avatarColor: input.avatarColor?.trim() || undefined,
@@ -797,6 +989,14 @@ export class LocalBotStore {
 			computerTakeover: input.computerTakeover ?? "fallback",
 			crossInstance: input.crossInstance === true,
 			approvalTimeoutSec,
+			...(typeof input.dailyBudgetUsd === "number" &&
+			Number.isFinite(input.dailyBudgetUsd) &&
+			input.dailyBudgetUsd > 0
+				? { dailyBudgetUsd: input.dailyBudgetUsd }
+				: {}),
+			...(typeof input.maxRunCostUsd === "number" && Number.isFinite(input.maxRunCostUsd) && input.maxRunCostUsd > 0
+				? { maxRunCostUsd: input.maxRunCostUsd }
+				: {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -806,8 +1006,9 @@ export class LocalBotStore {
 					id, name, avatar, role, is_main, avatar_shape, avatar_color,
 					instructions, model, engine, status, section, pinned, approval_mode, work_dir,
 					act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
+					daily_budget_usd, max_run_cost_usd,
 					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				bot.id,
@@ -830,6 +1031,8 @@ export class LocalBotStore {
 				bot.computerTakeover ?? "fallback",
 				bot.crossInstance ? 1 : 0,
 				bot.approvalTimeoutSec ?? 600,
+				bot.dailyBudgetUsd ?? null,
+				bot.maxRunCostUsd ?? null,
 				bot.createdAt,
 				bot.updatedAt,
 			);
@@ -843,14 +1046,16 @@ export class LocalBotStore {
 		const approvalTimeoutSec =
 			patch.approvalTimeoutSec !== undefined &&
 			Number.isFinite(patch.approvalTimeoutSec) &&
-			patch.approvalTimeoutSec >= 0
-				? Math.round(patch.approvalTimeoutSec)
-				: (current.approvalTimeoutSec ?? 600);
+			patch.approvalTimeoutSec > 0
+				? Math.max(30, Math.min(86_400, Math.round(patch.approvalTimeoutSec)))
+				: patch.approvalTimeoutSec === 0
+					? 600
+					: (current.approvalTimeoutSec ?? 600);
 		const next: BotProfile = {
 			...current,
 			...patch,
 			name: nextName,
-			role: patch.role !== undefined ? patch.role.trim().slice(0, 24) || undefined : current.role,
+			role: patch.role !== undefined ? patch.role.trim().slice(0, 48) || undefined : current.role,
 			avatar: patch.avatar !== undefined ? patch.avatar.trim() || initials(nextName) : current.avatar,
 			instructions: patch.instructions !== undefined ? patch.instructions.trim() : current.instructions,
 			model: patch.model !== undefined ? patch.model.trim() : current.model,
@@ -862,6 +1067,22 @@ export class LocalBotStore {
 			crossInstance:
 				patch.crossInstance !== undefined ? Boolean(patch.crossInstance) : Boolean(current.crossInstance),
 			approvalTimeoutSec,
+			dailyBudgetUsd:
+				patch.dailyBudgetUsd !== undefined
+					? typeof patch.dailyBudgetUsd === "number" &&
+						Number.isFinite(patch.dailyBudgetUsd) &&
+						patch.dailyBudgetUsd > 0
+						? patch.dailyBudgetUsd
+						: null
+					: (current.dailyBudgetUsd ?? null),
+			maxRunCostUsd:
+				patch.maxRunCostUsd !== undefined
+					? typeof patch.maxRunCostUsd === "number" &&
+						Number.isFinite(patch.maxRunCostUsd) &&
+						patch.maxRunCostUsd > 0
+						? patch.maxRunCostUsd
+						: null
+					: (current.maxRunCostUsd ?? null),
 			updatedAt: Date.now(),
 		};
 		this.#db
@@ -870,6 +1091,7 @@ export class LocalBotStore {
 					name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
 					instructions = ?, model = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 					act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
+					daily_budget_usd = ?, max_run_cost_usd = ?,
 					updated_at = ?
 				WHERE id = ?`,
 			)
@@ -890,6 +1112,8 @@ export class LocalBotStore {
 				next.computerTakeover ?? "fallback",
 				next.crossInstance ? 1 : 0,
 				next.approvalTimeoutSec ?? 600,
+				next.dailyBudgetUsd ?? null,
+				next.maxRunCostUsd ?? null,
 				next.updatedAt,
 				next.id,
 			);
@@ -905,26 +1129,31 @@ export class LocalBotStore {
 	}
 
 	deleteBot(id: string): void {
-		this.#db.prepare("DELETE FROM messages WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM tool_steps WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM approvals WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM audit WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM runs WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM queued_runs WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM check_backs WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM routine_executions WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM routine_proposals WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM routines WHERE bot_id = ?").run(id);
-		this.#db.prepare("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
-		this.#db.prepare("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
-		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
-		this.#db.prepare("DELETE FROM bots WHERE id = ?").run(id);
-		for (const group of this.listGroups()) {
-			if (!group.memberIds.includes(id)) continue;
-			const memberIds = group.memberIds.filter(memberId => memberId !== id);
-			const adminBotId = group.adminBotId === id ? (memberIds[0] ?? null) : group.adminBotId;
-			this.updateGroup(group.id, { memberIds, adminBotId });
-		}
+		this.#tx(() => {
+			this.#stmt("DELETE FROM messages WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM tool_steps WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM approvals WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM audit WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM runs WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM queued_runs WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_logs WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_file_watches WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM check_backs WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM routine_executions WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM routine_proposals WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM routines WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
+			this.#memory.deleteScope("bot", id);
+			this.#stmt("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
+			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
+			this.#stmt("DELETE FROM bots WHERE id = ?").run(id);
+			for (const group of this.listGroups()) {
+				if (!group.memberIds.includes(id)) continue;
+				const memberIds = group.memberIds.filter(memberId => memberId !== id);
+				const adminBotId = group.adminBotId === id ? (memberIds[0] ?? null) : group.adminBotId;
+				this.updateGroup(group.id, { memberIds, adminBotId });
+			}
+		});
 	}
 
 	addMessage(
@@ -933,10 +1162,14 @@ export class LocalBotStore {
 		content: string,
 		runId: string | null = null,
 		meta?: Partial<
-			Pick<BotMessage, "source" | "routineName" | "senderBotId" | "workRef" | "viewCard" | "attachments">
+			Pick<
+				BotMessage,
+				"source" | "routineName" | "senderBotId" | "workRef" | "viewCard" | "attachments" | "clientMessageId"
+			>
 		>,
 	): BotMessage {
 		const attachments = meta?.attachments && meta.attachments.length > 0 ? meta.attachments : undefined;
+		const clientMessageId = meta?.clientMessageId?.trim() || null;
 		const message: BotMessage = {
 			id: randomUUID(),
 			botId,
@@ -949,47 +1182,93 @@ export class LocalBotStore {
 			workRef: meta?.workRef ?? null,
 			viewCard: meta?.viewCard ?? null,
 			...(attachments ? { attachments } : {}),
+			...(clientMessageId ? { clientMessageId } : {}),
 			createdAt: Date.now(),
 		};
-		this.#db
-			.prepare(
-				`INSERT INTO messages(
-					id, bot_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				message.id,
-				message.botId,
-				message.runId,
-				message.role,
-				message.content,
-				message.source ?? null,
-				message.routineName ?? null,
-				message.senderBotId ?? null,
-				message.workRef ?? null,
-				message.viewCard ? JSON.stringify(message.viewCard) : null,
-				attachments ? JSON.stringify(attachments) : null,
-				message.createdAt,
-			);
+		this.#stmt(
+			`INSERT INTO messages(
+				id, bot_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, client_message_id, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		).run(
+			message.id,
+			message.botId,
+			message.runId,
+			message.role,
+			message.content,
+			message.source ?? null,
+			message.routineName ?? null,
+			message.senderBotId ?? null,
+			message.workRef ?? null,
+			message.viewCard ? JSON.stringify(message.viewCard) : null,
+			attachments ? JSON.stringify(attachments) : null,
+			clientMessageId,
+			message.createdAt,
+		);
 		if (role === "user") {
 			this.markTargetRead(`bot:${botId}`, message.createdAt);
 		}
 		return message;
 	}
 
-	listMessages(botId: string, limit = 200): BotMessage[] {
-		const rows = this.#db
-			.prepare(
-				`SELECT m.* FROM messages m
-				LEFT JOIN runs r ON r.id = m.run_id
-				WHERE m.bot_id = ?
-				ORDER BY COALESCE(r.created_at, m.created_at) ASC,
-					COALESCE(r.rowid, m.rowid) ASC,
-					CASE WHEN m.role = 'user' THEN 0 ELSE 1 END ASC,
-					m.rowid ASC`,
-			)
-			.all(botId) as unknown as MessageRow[];
-		return rows.slice(-limit).map(messageFromRow);
+	updateMessageViewCard(
+		messageId: string,
+		patch: { state: "answered" | "dismissed"; answer?: string },
+	): BotMessage | null {
+		const row = this.#stmt("SELECT * FROM messages WHERE id = ?").get(messageId) as unknown as MessageRow | undefined;
+		if (!row) return null;
+		const msg = messageFromRow(row);
+		if (!msg.viewCard) return null;
+		const nextCard = {
+			...msg.viewCard,
+			state: patch.state,
+			...(patch.answer !== undefined ? { answer: patch.answer } : {}),
+		};
+		this.#stmt("UPDATE messages SET view_card_json = ? WHERE id = ?").run(JSON.stringify(nextCard), messageId);
+		return { ...msg, viewCard: nextCard };
+	}
+
+	hasAssistantMessageForRun(runId: string): boolean {
+		const row = this.#stmt("SELECT 1 AS hit FROM messages WHERE run_id = ? AND role = 'assistant' LIMIT 1").get(
+			runId,
+		) as { hit: number } | undefined;
+		return row !== undefined;
+	}
+
+	listMessages(botId: string, limit = 200, beforeCreatedAt?: number): BotMessage[] {
+		const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
+		const rows = (hasBefore
+			? this.#stmt(
+					`SELECT * FROM (
+							SELECT m.*,
+								COALESCE(r.created_at, m.created_at) AS _ord_ts,
+								COALESCE(r.rowid, m.rowid) AS _ord_r,
+								CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+								m.rowid AS _ord_m
+							FROM messages m
+							LEFT JOIN runs r ON r.id = m.run_id
+							WHERE m.bot_id = ? AND m.created_at < ?
+							ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+							LIMIT ?
+						)
+						ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+				).all(botId, beforeCreatedAt, safeLimit)
+			: this.#stmt(
+					`SELECT * FROM (
+							SELECT m.*,
+								COALESCE(r.created_at, m.created_at) AS _ord_ts,
+								COALESCE(r.rowid, m.rowid) AS _ord_r,
+								CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+								m.rowid AS _ord_m
+							FROM messages m
+							LEFT JOIN runs r ON r.id = m.run_id
+							WHERE m.bot_id = ?
+							ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+							LIMIT ?
+						)
+						ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+				).all(botId, safeLimit)) as unknown as MessageRow[];
+		return rows.map(messageFromRow);
 	}
 
 	clearMessages(botId: string): void {
@@ -1014,13 +1293,26 @@ export class LocalBotStore {
 		for (const row of cursorRows) cursors.set(row.target_key, row.last_read_at);
 
 		const summaries: Record<string, BotTargetSummary> = {};
-		const botMsgStmt = this.#db.prepare(
-			"SELECT * FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
-		);
+		const botMessagesByBot = new Map<string, BotMessage[]>();
+		const botMsgRows = this.#db
+			.prepare(
+				`SELECT * FROM (
+					SELECT m.*, ROW_NUMBER() OVER (PARTITION BY m.bot_id ORDER BY m.created_at DESC, m.rowid DESC) AS rn
+					FROM messages m
+				) WHERE rn <= 80
+				ORDER BY bot_id, rn ASC`,
+			)
+			.all() as unknown as MessageRow[];
+		for (const row of botMsgRows) {
+			const list = botMessagesByBot.get(row.bot_id);
+			const msg = messageFromRow(row);
+			if (list) list.push(msg);
+			else botMessagesByBot.set(row.bot_id, [msg]);
+		}
 		for (const bot of this.listBots()) {
 			const key = `bot:${bot.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
-			const rows = (botMsgStmt.all(bot.id) as unknown as MessageRow[]).map(messageFromRow);
+			const rows = botMessagesByBot.get(bot.id) ?? [];
 			let lastMessageAt: number | null = null;
 			let lastPreview: string | null = null;
 			let latestUserAt = 0;
@@ -1045,13 +1337,26 @@ export class LocalBotStore {
 			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
 		}
 
-		const groupMsgStmt = this.#db.prepare(
-			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
-		);
+		const groupMessagesByGroup = new Map<string, BotGroupMessage[]>();
+		const groupMsgRows = this.#db
+			.prepare(
+				`SELECT * FROM (
+					SELECT g.*, ROW_NUMBER() OVER (PARTITION BY g.group_id ORDER BY g.created_at DESC, g.rowid DESC) AS rn
+					FROM group_messages g
+				) WHERE rn <= 80
+				ORDER BY group_id, rn ASC`,
+			)
+			.all() as unknown as GroupMessageRow[];
+		for (const row of groupMsgRows) {
+			const list = groupMessagesByGroup.get(row.group_id);
+			const msg = groupMessageFromRow(row);
+			if (list) list.push(msg);
+			else groupMessagesByGroup.set(row.group_id, [msg]);
+		}
 		for (const group of this.listGroups()) {
 			const key = `group:${group.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
-			const rows = (groupMsgStmt.all(group.id) as unknown as GroupMessageRow[]).map(groupMessageFromRow);
+			const rows = groupMessagesByGroup.get(group.id) ?? [];
 			let lastMessageAt: number | null = null;
 			let lastPreview: string | null = null;
 			let latestUserAt = 0;
@@ -1161,6 +1466,9 @@ export class LocalBotStore {
 
 	createRoutine(input: CreateRoutineInput, nextRunAt: number | null): BotRoutine {
 		const now = Date.now();
+		const mode: BotRoutineMode = input.mode === "heartbeat" ? "heartbeat" : "full";
+		const misfirePolicy: BotRoutineMisfirePolicy =
+			input.misfirePolicy === "fire_once" || input.schedule.kind === "once" ? "fire_once" : "skip";
 		const routine: BotRoutine = {
 			id: randomUUID(),
 			botId: input.botId,
@@ -1169,13 +1477,23 @@ export class LocalBotStore {
 			schedule: input.schedule,
 			enabled: input.enabled ?? true,
 			nextRunAt,
+			mode,
+			...(input.model?.trim() ? { model: input.model.trim() } : {}),
+			...(input.precheckCommand?.trim() ? { precheckCommand: input.precheckCommand.trim() } : {}),
+			...(input.gateModel?.trim() ? { gateModel: input.gateModel.trim() } : {}),
+			...(input.suppressNoop || mode === "heartbeat" ? { suppressNoop: true } : {}),
+			misfirePolicy,
 			createdAt: now,
 			updatedAt: now,
 		};
 		this.#db
 			.prepare(
-				`INSERT INTO routines(id, bot_id, name, prompt, schedule, enabled, next_run_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO routines(
+					id, bot_id, name, prompt, schedule, enabled, next_run_at,
+					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					created_at, updated_at
+				)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				routine.id,
@@ -1185,6 +1503,12 @@ export class LocalBotStore {
 				JSON.stringify(routine.schedule),
 				routine.enabled ? 1 : 0,
 				routine.nextRunAt,
+				routine.mode ?? "full",
+				routine.model ?? null,
+				routine.precheckCommand ?? null,
+				routine.gateModel ?? null,
+				routine.suppressNoop ? 1 : 0,
+				routine.misfirePolicy ?? "skip",
 				routine.createdAt,
 				routine.updatedAt,
 			);
@@ -1212,14 +1536,33 @@ export class LocalBotStore {
 
 	updateRoutine(
 		id: string,
-		patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled" | "nextRunAt">>,
+		patch: Partial<
+			Pick<
+				BotRoutine,
+				| "name"
+				| "prompt"
+				| "schedule"
+				| "enabled"
+				| "nextRunAt"
+				| "mode"
+				| "model"
+				| "precheckCommand"
+				| "gateModel"
+				| "suppressNoop"
+				| "misfirePolicy"
+			>
+		>,
 	): BotRoutine | null {
 		const current = this.getRoutine(id);
 		if (!current) return null;
 		const next = { ...current, ...patch, updatedAt: Date.now() };
 		this.#db
 			.prepare(
-				"UPDATE routines SET name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+				`UPDATE routines SET
+					name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?,
+					mode = ?, model = ?, precheck_command = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
+					updated_at = ?
+				WHERE id = ?`,
 			)
 			.run(
 				next.name,
@@ -1227,6 +1570,12 @@ export class LocalBotStore {
 				JSON.stringify(next.schedule),
 				next.enabled ? 1 : 0,
 				next.nextRunAt,
+				next.mode ?? "full",
+				next.model ?? null,
+				next.precheckCommand ?? null,
+				next.gateModel ?? null,
+				next.suppressNoop ? 1 : 0,
+				next.misfirePolicy ?? "skip",
 				next.updatedAt,
 				next.id,
 			);
@@ -1242,8 +1591,12 @@ export class LocalBotStore {
 		const restored: BotRoutine = { ...routine, nextRunAt, updatedAt: now };
 		this.#db
 			.prepare(
-				`INSERT OR REPLACE INTO routines(id, bot_id, name, prompt, schedule, enabled, next_run_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO routines(
+					id, bot_id, name, prompt, schedule, enabled, next_run_at,
+					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					created_at, updated_at
+				)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				restored.id,
@@ -1253,6 +1606,12 @@ export class LocalBotStore {
 				JSON.stringify(restored.schedule),
 				restored.enabled ? 1 : 0,
 				restored.nextRunAt,
+				restored.mode ?? "full",
+				restored.model ?? null,
+				restored.precheckCommand ?? null,
+				restored.gateModel ?? null,
+				restored.suppressNoop ? 1 : 0,
+				restored.misfirePolicy ?? "skip",
 				restored.createdAt,
 				restored.updatedAt,
 			);
@@ -1380,14 +1739,129 @@ export class LocalBotStore {
 		return run;
 	}
 
-	updateRun(id: string, patch: Partial<Pick<BotRun, "state" | "startedAt" | "endedAt" | "error">>): BotRun | null {
+	updateRun(
+		id: string,
+		patch: Partial<
+			Pick<
+				BotRun,
+				| "state"
+				| "startedAt"
+				| "endedAt"
+				| "error"
+				| "model"
+				| "provider"
+				| "inputTokens"
+				| "outputTokens"
+				| "cacheReadTokens"
+				| "cacheWriteTokens"
+				| "costUsd"
+				| "turns"
+			>
+		>,
+	): BotRun | null {
 		const current = this.getRun(id);
 		if (!current) return null;
 		const next = { ...current, ...patch };
 		this.#db
-			.prepare("UPDATE runs SET state = ?, started_at = ?, ended_at = ?, error = ? WHERE id = ?")
-			.run(next.state, next.startedAt, next.endedAt, next.error, next.id);
+			.prepare(
+				`UPDATE runs SET
+					state = ?, started_at = ?, ended_at = ?, error = ?,
+					model = ?, provider = ?, input_tokens = ?, output_tokens = ?,
+					cache_read_tokens = ?, cache_write_tokens = ?, cost_usd = ?, turns = ?
+				WHERE id = ?`,
+			)
+			.run(
+				next.state,
+				next.startedAt,
+				next.endedAt,
+				next.error,
+				next.model ?? null,
+				next.provider ?? null,
+				next.inputTokens ?? 0,
+				next.outputTokens ?? 0,
+				next.cacheReadTokens ?? 0,
+				next.cacheWriteTokens ?? 0,
+				next.costUsd ?? 0,
+				next.turns ?? 0,
+				next.id,
+			);
 		return next;
+	}
+
+	getBotDailyCostUsd(botId: string, sinceMs: number): number {
+		const row = this.#db
+			.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE bot_id = ? AND created_at >= ?")
+			.get(botId, sinceMs) as { total: number } | undefined;
+		return Number(row?.total ?? 0);
+	}
+
+	getDailyCostByBot(sinceMs: number): Record<string, number> {
+		const rows = this.#db
+			.prepare("SELECT bot_id, COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE created_at >= ? GROUP BY bot_id")
+			.all(sinceMs) as unknown as Array<{ bot_id: string; total: number }>;
+		const out: Record<string, number> = {};
+		for (const row of rows) {
+			if (row.total > 0) out[row.bot_id] = Math.round(row.total * 1_000_000) / 1_000_000;
+		}
+		return out;
+	}
+
+	getDailyRoutineCountsByBot(sinceMs: number): Record<string, number> {
+		const rows = this.#db
+			.prepare(
+				"SELECT bot_id, COUNT(*) AS cnt FROM routine_executions WHERE created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed') GROUP BY bot_id",
+			)
+			.all(sinceMs) as unknown as Array<{ bot_id: string; cnt: number }>;
+		const out: Record<string, number> = {};
+		for (const row of rows) out[row.bot_id] = Number(row.cnt ?? 0);
+		return out;
+	}
+
+	addLog(
+		botId: string,
+		level: BotLogEntry["level"],
+		message: string,
+		runId: string | null = null,
+		now = Date.now(),
+	): BotLogEntry {
+		const entry: BotLogEntry = {
+			id: randomUUID(),
+			botId,
+			runId,
+			level,
+			message: redactBotSecrets(message).slice(0, 4_000),
+			createdAt: now,
+		};
+		this.#db
+			.prepare("INSERT INTO bot_logs(id, bot_id, run_id, level, message, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+			.run(entry.id, entry.botId, entry.runId, entry.level, entry.message, entry.createdAt);
+		this.#db
+			.prepare(
+				`DELETE FROM bot_logs WHERE bot_id = ? AND id NOT IN (
+					SELECT id FROM bot_logs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 500
+				)`,
+			)
+			.run(botId, botId);
+		return entry;
+	}
+
+	listLogs(botId?: string, limit = 200): BotLogEntry[] {
+		const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+		const rows = (botId
+			? this.#db
+					.prepare("SELECT * FROM bot_logs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+					.all(botId, safeLimit)
+			: this.#db
+					.prepare("SELECT * FROM bot_logs ORDER BY created_at DESC, rowid DESC LIMIT ?")
+					.all(safeLimit)) as unknown as LogRow[];
+		return rows.map(row => ({
+			id: row.id,
+			botId: row.bot_id,
+			runId: row.run_id,
+			level: row.level,
+			message: row.message,
+			createdAt: row.created_at,
+		}));
 	}
 
 	getRun(id: string): BotRun | null {
@@ -1504,7 +1978,16 @@ export class LocalBotStore {
 		detail: string | null,
 		runId: string | null = null,
 	): BotAuditEntry {
-		const entry: BotAuditEntry = { id: randomUUID(), botId, runId, action, decision, detail, createdAt: Date.now() };
+		const safeDetail = detail === null ? null : redactBotSecrets(detail);
+		const entry: BotAuditEntry = {
+			id: randomUUID(),
+			botId,
+			runId,
+			action,
+			decision,
+			detail: safeDetail,
+			createdAt: Date.now(),
+		};
 		this.#db
 			.prepare(
 				"INSERT INTO audit(id, bot_id, run_id, action, decision, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1602,14 +2085,17 @@ export class LocalBotStore {
 	}
 
 	deleteGroup(id: string): void {
-		this.#db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM tool_steps WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM approvals WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM delegations WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM queued_runs WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM runs WHERE group_id = ?").run(id);
-		this.#db.prepare("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
-		this.#db.prepare("DELETE FROM groups WHERE id = ?").run(id);
+		this.#tx(() => {
+			this.#stmt("DELETE FROM group_messages WHERE group_id = ?").run(id);
+			this.#stmt("DELETE FROM tool_steps WHERE group_id = ?").run(id);
+			this.#stmt("DELETE FROM approvals WHERE group_id = ?").run(id);
+			this.#stmt("DELETE FROM delegations WHERE group_id = ?").run(id);
+			this.#stmt("DELETE FROM queued_runs WHERE group_id = ?").run(id);
+			this.#stmt("DELETE FROM runs WHERE group_id = ?").run(id);
+			this.#memory.deleteScope("group", id);
+			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
+			this.#stmt("DELETE FROM groups WHERE id = ?").run(id);
+		});
 	}
 
 	addGroupMessage(
@@ -1621,8 +2107,11 @@ export class LocalBotStore {
 		intent: BotGroupMessage["intent"] = "visible",
 		runId: string | null = null,
 		attachments?: BotAttachment[],
+		meta?: { viewCard?: BotGroupMessage["viewCard"]; clientMessageId?: string | null },
 	): BotGroupMessage {
 		const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined;
+		const viewCard = meta?.viewCard ?? null;
+		const clientMessageId = meta?.clientMessageId?.trim() || null;
 		const message: BotGroupMessage = {
 			id: randomUUID(),
 			groupId,
@@ -1632,43 +2121,74 @@ export class LocalBotStore {
 			content,
 			mentions,
 			intent,
+			...(viewCard ? { viewCard } : {}),
 			...(cleanAttachments ? { attachments: cleanAttachments } : {}),
+			...(clientMessageId ? { clientMessageId } : {}),
 			createdAt: Date.now(),
 		};
-		this.#db
-			.prepare(
-				`INSERT INTO group_messages(id, group_id, run_id, sender_kind, sender_bot_id, content, mentions, intent, attachments_json, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				message.id,
-				message.groupId,
-				message.runId,
-				message.senderKind,
-				message.senderBotId,
-				message.content,
-				JSON.stringify(message.mentions),
-				message.intent,
-				cleanAttachments ? JSON.stringify(cleanAttachments) : null,
-				message.createdAt,
-			);
+		this.#stmt(
+			`INSERT INTO group_messages(id, group_id, run_id, sender_kind, sender_bot_id, content, mentions, intent, view_card_json, attachments_json, client_message_id, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		).run(
+			message.id,
+			message.groupId,
+			message.runId,
+			message.senderKind,
+			message.senderBotId,
+			message.content,
+			JSON.stringify(message.mentions),
+			message.intent,
+			viewCard ? JSON.stringify(viewCard) : null,
+			cleanAttachments ? JSON.stringify(cleanAttachments) : null,
+			clientMessageId,
+			message.createdAt,
+		);
 		if (senderKind === "user") {
 			this.markTargetRead(`group:${groupId}`, message.createdAt);
 		}
 		return message;
 	}
 
-	listGroupMessages(groupId?: string, limit = 250): BotGroupMessage[] {
+	updateGroupMessageViewCard(
+		messageId: string,
+		patch: { state: "answered" | "dismissed"; answer?: string },
+	): BotGroupMessage | null {
+		const row = this.#stmt("SELECT * FROM group_messages WHERE id = ?").get(messageId) as unknown as
+			| GroupMessageRow
+			| undefined;
+		if (!row) return null;
+		const msg = groupMessageFromRow(row);
+		if (!msg.viewCard) return null;
+		const nextCard = {
+			...msg.viewCard,
+			state: patch.state,
+			...(patch.answer !== undefined ? { answer: patch.answer } : {}),
+		};
+		this.#stmt("UPDATE group_messages SET view_card_json = ? WHERE id = ?").run(JSON.stringify(nextCard), messageId);
+		return { ...msg, viewCard: nextCard };
+	}
+
+	listGroupMessages(groupId?: string, limit = 250, beforeCreatedAt?: number): BotGroupMessage[] {
+		const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
 		if (groupId) {
-			const rows = this.#db
-				.prepare("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC")
-				.all(groupId) as unknown as GroupMessageRow[];
-			return rows.slice(-limit).map(groupMessageFromRow);
+			const rows = (hasBefore
+				? this.#stmt(
+						`SELECT * FROM (
+								SELECT *, rowid AS _ord_row FROM group_messages WHERE group_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+							) ORDER BY created_at ASC, _ord_row ASC`,
+					).all(groupId, beforeCreatedAt, safeLimit)
+				: this.#stmt(
+						`SELECT * FROM (
+								SELECT *, rowid AS _ord_row FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+							) ORDER BY created_at ASC, _ord_row ASC`,
+					).all(groupId, safeLimit)) as unknown as GroupMessageRow[];
+			return rows.map(groupMessageFromRow);
 		}
 		const groups = this.listGroups();
 		if (groups.length === 0) return [];
 		const perGroupLimit = Math.max(30, Math.min(limit, Math.floor(limit / groups.length)));
-		const stmt = this.#db.prepare(
+		const stmt = this.#stmt(
 			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
 		);
 		const collected: BotGroupMessage[] = [];
@@ -1688,31 +2208,36 @@ export class LocalBotStore {
 		goal: string,
 		summary?: string | null,
 		groupId?: string | null,
+		fromRunId?: string | null,
+		parentWorkRef?: string | null,
 	): BotDelegation {
-		const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
-		this.setSetting("delegation.seq", String(nextNum));
-		const now = Date.now();
-		const cleanSummary = summary?.trim() || null;
-		const cleanGroupId = groupId?.trim() || null;
-		const delegation: BotDelegation = {
-			id: randomUUID(),
-			workRef: `W${nextNum}`,
-			fromBotId,
-			toBotId,
-			goal,
-			...(cleanSummary ? { summary: cleanSummary } : {}),
-			...(cleanGroupId ? { groupId: cleanGroupId } : {}),
-			state: "queued",
-			result: null,
-			createdAt: now,
-			updatedAt: now,
-		};
-		this.#db
-			.prepare(
-				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, state, result, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
+		return this.#tx(() => {
+			const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
+			this.setSetting("delegation.seq", String(nextNum));
+			const now = Date.now();
+			const cleanSummary = summary?.trim() || null;
+			const cleanGroupId = groupId?.trim() || null;
+			const cleanFromRunId = fromRunId?.trim() || null;
+			const cleanParentWorkRef = parentWorkRef?.trim() || null;
+			const delegation: BotDelegation = {
+				id: randomUUID(),
+				workRef: `W${nextNum}`,
+				fromBotId,
+				toBotId,
+				goal,
+				...(cleanSummary ? { summary: cleanSummary } : {}),
+				...(cleanGroupId ? { groupId: cleanGroupId } : {}),
+				...(cleanFromRunId ? { fromRunId: cleanFromRunId } : {}),
+				...(cleanParentWorkRef ? { parentWorkRef: cleanParentWorkRef } : {}),
+				state: "queued",
+				result: null,
+				createdAt: now,
+				updatedAt: now,
+			};
+			this.#stmt(
+				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, from_run_id, parent_work_ref, state, result, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			).run(
 				delegation.id,
 				delegation.workRef,
 				delegation.fromBotId,
@@ -1720,12 +2245,103 @@ export class LocalBotStore {
 				delegation.goal,
 				cleanSummary,
 				cleanGroupId,
+				cleanFromRunId,
+				cleanParentWorkRef,
 				delegation.state,
 				delegation.result,
 				delegation.createdAt,
 				delegation.updatedAt,
 			);
-		return delegation;
+			return delegation;
+		});
+	}
+
+	searchMessages(query: string, limit = 30): BotMessageSearchHit[] {
+		const trimmed = query.trim();
+		if (trimmed.length < 2) return [];
+		const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(60, Math.round(limit))) : 24;
+		const escaped = trimmed.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+		const pattern = `%${escaped}%`;
+		const normalizedNeedle = trimmed.replace(/\s+/g, " ").toLowerCase();
+		const botMap = new Map(this.listBots().map(b => [b.id, b.name]));
+		const safeSlice = (text: string, rawStart: number, rawEnd: number): string => {
+			let s = Math.max(0, rawStart);
+			let e = Math.min(text.length, rawEnd);
+			if (s > 0 && s < text.length) {
+				const c = text.charCodeAt(s);
+				if (c >= 0xdc00 && c <= 0xdfff) s -= 1;
+			}
+			if (e > s && e < text.length) {
+				const c = text.charCodeAt(e - 1);
+				if (c >= 0xd800 && c <= 0xdbff) e += 1;
+			}
+			return text.slice(s, e);
+		};
+		const makeSnippet = (raw: string): string => {
+			const flat = raw.replace(/\s+/g, " ").trim();
+			const idx = flat.toLowerCase().indexOf(normalizedNeedle);
+			if (idx < 0) return safeSlice(flat, 0, 140);
+			const start = Math.max(0, idx - 40);
+			const end = Math.min(flat.length, idx + normalizedNeedle.length + 80);
+			return `${start > 0 ? "…" : ""}${safeSlice(flat, start, end)}${end < flat.length ? "…" : ""}`;
+		};
+		const dmRows = this.#db
+			.prepare(
+				`SELECT id, bot_id, run_id, role, sender_bot_id, content, created_at
+				FROM messages
+				WHERE content LIKE ? ESCAPE '\\' AND role IN ('user', 'assistant')
+				ORDER BY created_at DESC LIMIT ?`,
+			)
+			.all(pattern, safeLimit) as Array<{
+			id: string;
+			bot_id: string;
+			run_id: string | null;
+			role: string;
+			sender_bot_id: string | null;
+			content: string;
+			created_at: number;
+		}>;
+		const grpRows = this.#db
+			.prepare(
+				`SELECT id, group_id, run_id, sender_kind, sender_bot_id, content, created_at
+				FROM group_messages
+				WHERE content LIKE ? ESCAPE '\\' AND sender_kind IN ('user', 'bot')
+				ORDER BY created_at DESC LIMIT ?`,
+			)
+			.all(pattern, safeLimit) as Array<{
+			id: string;
+			group_id: string;
+			run_id: string | null;
+			sender_kind: string;
+			sender_bot_id: string | null;
+			content: string;
+			created_at: number;
+		}>;
+		const hits: BotMessageSearchHit[] = [
+			...dmRows.map(row => ({
+				targetKind: "bot" as const,
+				targetId: row.bot_id,
+				messageId: row.id,
+				runId: row.run_id,
+				senderName: row.role === "user" ? "You" : (botMap.get(row.sender_bot_id ?? row.bot_id) ?? "Bot"),
+				senderBotId: row.role === "user" ? null : (row.sender_bot_id ?? row.bot_id),
+				snippet: makeSnippet(row.content),
+				createdAt: row.created_at,
+			})),
+			...grpRows.map(row => ({
+				targetKind: "group" as const,
+				targetId: row.group_id,
+				messageId: row.id,
+				runId: row.run_id,
+				senderName:
+					row.sender_kind === "user" ? "You" : (row.sender_bot_id && botMap.get(row.sender_bot_id)) || "Bot",
+				senderBotId: row.sender_bot_id,
+				snippet: makeSnippet(row.content),
+				createdAt: row.created_at,
+			})),
+		];
+		hits.sort((a, b) => b.createdAt - a.createdAt);
+		return hits.slice(0, safeLimit);
 	}
 
 	updateDelegation(id: string, patch: Partial<Pick<BotDelegation, "state" | "result">>): BotDelegation | null {
@@ -1786,11 +2402,141 @@ export class LocalBotStore {
 		this.setSetting(`computer:${computer.botId}`, JSON.stringify(computer));
 	}
 
+	get memoryRevision(): number {
+		return this.#memory.revision;
+	}
+
+	addMemoryItem(input: CreateBotMemoryInput): {
+		item: BotMemoryItem;
+		count: number;
+		revision: number;
+		deduplicated: boolean;
+	} {
+		return this.#memory.add(input);
+	}
+
+	getMemoryItem(id: string): BotMemoryItem | null {
+		return this.#memory.get(id);
+	}
+
+	updateMemoryItem(id: string, patch: UpdateBotMemoryInput): BotMemoryItem | null {
+		return this.#memory.update(id, patch);
+	}
+
+	deleteMemoryItem(id: string): boolean {
+		return this.#memory.remove(id);
+	}
+
+	listMemories(filter?: {
+		scope?: BotMemoryScope;
+		scopeId?: string;
+		query?: string;
+		limit?: number;
+	}): BotMemoryItem[] {
+		return this.#memory.list(filter);
+	}
+
+	searchMemories(scopes: readonly BotMemoryScopeRef[], query: string, limit = 12): BotMemoryItem[] {
+		return this.#memory.search(scopes, query, limit);
+	}
+
+	pinnedMemorySummary(scopes: readonly BotMemoryScopeRef[], maxChars = 3_000): string {
+		return this.#memory.pinnedSummary(scopes, maxChars);
+	}
+
+	recentMemoryUpdates(scopes: readonly BotMemoryScopeRef[], sinceMs: number, limit = 15): BotMemoryItem[] {
+		return this.#memory.updatedSince(scopes, sinceMs, limit);
+	}
+
+	migrateLegacyMemoryRows(
+		rows: ReadonlyArray<{
+			scope: BotMemoryScope;
+			scopeId: string;
+			content: string;
+			author: string;
+			createdAt?: number;
+		}>,
+	): number {
+		return this.#memory.migrateLegacyRows(rows);
+	}
+
+	listFileWatches(botId?: string): BotFileWatch[] {
+		const rows = (botId
+			? this.#db.prepare("SELECT * FROM bot_file_watches WHERE bot_id = ? ORDER BY created_at DESC").all(botId)
+			: this.#db
+					.prepare("SELECT * FROM bot_file_watches ORDER BY created_at DESC")
+					.all()) as unknown as FileWatchRow[];
+		return rows.map(fileWatchFromRow);
+	}
+
+	getFileWatch(id: string): BotFileWatch | null {
+		const row = this.#db.prepare("SELECT * FROM bot_file_watches WHERE id = ?").get(id) as unknown as
+			| FileWatchRow
+			| undefined;
+		return row ? fileWatchFromRow(row) : null;
+	}
+
+	createFileWatch(input: CreateBotFileWatchInput): BotFileWatch {
+		const name = input.name.trim().slice(0, 80);
+		const watchPath = input.watchPath.trim();
+		if (!name || !watchPath) throw new Error("File watch name and watchPath are required.");
+		const now = Date.now();
+		const id = randomUUID();
+		const glob = input.glob?.trim() || "**/*";
+		const promptTemplate =
+			input.promptTemplate?.trim() || "Review the modified files and take the appropriate action concisely.";
+		const enabled = input.enabled !== false;
+		const cooldownSec =
+			typeof input.cooldownSec === "number" && Number.isFinite(input.cooldownSec)
+				? Math.max(5, Math.min(86_400, Math.round(input.cooldownSec)))
+				: 30;
+		this.#db
+			.prepare(
+				`INSERT INTO bot_file_watches(id, bot_id, name, watch_path, glob, prompt_template, enabled, cooldown_sec, last_fired_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+			)
+			.run(id, input.botId, name, watchPath, glob, promptTemplate, enabled ? 1 : 0, cooldownSec, now, now);
+		return this.getFileWatch(id)!;
+	}
+
+	updateFileWatch(id: string, patch: UpdateBotFileWatchInput): BotFileWatch | null {
+		const current = this.getFileWatch(id);
+		if (!current) return null;
+		const name = patch.name !== undefined ? patch.name.trim().slice(0, 80) || current.name : current.name;
+		const watchPath = patch.watchPath !== undefined ? patch.watchPath.trim() || current.watchPath : current.watchPath;
+		const glob = patch.glob !== undefined ? patch.glob.trim() || "**/*" : current.glob;
+		const promptTemplate =
+			patch.promptTemplate !== undefined
+				? patch.promptTemplate.trim() || current.promptTemplate
+				: current.promptTemplate;
+		const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled;
+		const cooldownSec =
+			patch.cooldownSec !== undefined && Number.isFinite(patch.cooldownSec)
+				? Math.max(5, Math.min(86_400, Math.round(patch.cooldownSec)))
+				: current.cooldownSec;
+		const now = Date.now();
+		this.#db
+			.prepare(
+				"UPDATE bot_file_watches SET name = ?, watch_path = ?, glob = ?, prompt_template = ?, enabled = ?, cooldown_sec = ?, updated_at = ? WHERE id = ?",
+			)
+			.run(name, watchPath, glob, promptTemplate, enabled ? 1 : 0, cooldownSec, now, id);
+		return this.getFileWatch(id);
+	}
+
+	deleteFileWatch(id: string): boolean {
+		const res = this.#db.prepare("DELETE FROM bot_file_watches WHERE id = ?").run(id);
+		return Number(res.changes) > 0;
+	}
+
+	markFileWatchFired(id: string, now = Date.now()): void {
+		this.#db.prepare("UPDATE bot_file_watches SET last_fired_at = ?, updated_at = ? WHERE id = ?").run(now, now, id);
+	}
+
 	saveQueuedRun(item: PersistedQueuedRun): void {
 		this.#db
 			.prepare(
-				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, depth, root_key, scheduled_for, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, depth, root_key, scheduled_for, attachments_json, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				item.runId,
@@ -1802,6 +2548,7 @@ export class LocalBotStore {
 				item.depth,
 				item.rootKey,
 				item.scheduledFor,
+				item.attachments && item.attachments.length > 0 ? JSON.stringify(item.attachments) : null,
 				item.createdAt,
 			);
 	}
@@ -1814,18 +2561,22 @@ export class LocalBotStore {
 		const rows = (botId
 			? this.#db.prepare("SELECT * FROM queued_runs WHERE bot_id = ? ORDER BY created_at ASC").all(botId)
 			: this.#db.prepare("SELECT * FROM queued_runs ORDER BY created_at ASC").all()) as unknown as QueuedRunRow[];
-		return rows.map(row => ({
-			runId: row.run_id,
-			botId: row.bot_id,
-			prompt: row.prompt,
-			source: row.source,
-			routineName: row.routine_name,
-			groupId: row.group_id,
-			depth: row.depth,
-			rootKey: row.root_key,
-			scheduledFor: row.scheduled_for,
-			createdAt: row.created_at,
-		}));
+		return rows.map(row => {
+			const attachments = parseAttachmentsJson(row.attachments_json);
+			return {
+				runId: row.run_id,
+				botId: row.bot_id,
+				prompt: row.prompt,
+				source: row.source,
+				routineName: row.routine_name,
+				groupId: row.group_id,
+				depth: row.depth,
+				rootKey: row.root_key,
+				scheduledFor: row.scheduled_for,
+				...(attachments ? { attachments } : {}),
+				createdAt: row.created_at,
+			};
+		});
 	}
 
 	createCheckBack(botId: string, note: string, fireAt: number): BotCheckBack {
@@ -1910,43 +2661,161 @@ export class LocalBotStore {
 	countBotRoutineRunsSince(botId: string, sinceMs: number): number {
 		const row = this.#db
 			.prepare(
-				"SELECT COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND created_at >= ? AND status NOT IN ('capped', 'skipped')",
+				"SELECT COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed')",
 			)
 			.get(botId, sinceMs) as { cnt: number };
 		return row.cnt;
 	}
 
-	getRoutineConsecutiveFailures(routineId: string): number {
-		const row = this.#db
+	recordUnattendedExecution(
+		key: string,
+		routineId: string,
+		botId: string,
+		runId: string | null,
+		now = Date.now(),
+	): void {
+		this.#db
 			.prepare(
-				"SELECT consecutive_failures FROM routine_executions WHERE routine_id = ? ORDER BY updated_at DESC LIMIT 1",
+				`INSERT OR IGNORE INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, 'succeeded', 0, ?, ?)`,
 			)
-			.get(routineId) as { consecutive_failures: number } | undefined;
+			.run(key, routineId, botId, now, runId, now, now);
+	}
+
+	resetRoutineFailures(routineId: string, now = Date.now()): void {
+		this.#stmt("UPDATE routines SET consecutive_failures = 0, updated_at = ? WHERE id = ?").run(now, routineId);
+		this.#stmt(
+			"UPDATE routine_executions SET consecutive_failures = 0, updated_at = ? WHERE routine_id = ? AND consecutive_failures > 0",
+		).run(now, routineId);
+	}
+
+	getRoutineConsecutiveFailures(routineId: string): number {
+		const row = this.#stmt("SELECT consecutive_failures FROM routines WHERE id = ?").get(routineId) as
+			| { consecutive_failures: number | null }
+			| undefined;
 		return row?.consecutive_failures ?? 0;
+	}
+
+	claimDueRoutine(
+		routine: BotRoutine,
+		now = Date.now(),
+		misfireGraceMs = 5 * 60_000,
+	): { action: "run" | "missed" | "duplicate"; routine: BotRoutine; scheduledFor: number } {
+		const scheduledFor = routine.nextRunAt ?? now;
+		const key = `${routine.id}:${scheduledFor}`;
+		const isOnce = routine.schedule.kind === "once";
+		const policy: BotRoutineMisfirePolicy = routine.misfirePolicy ?? (isOnce ? "fire_once" : "skip");
+		const isMisfire = !isOnce && policy === "skip" && now - scheduledFor > misfireGraceMs;
+		const nextRunAt = isOnce ? null : nextFireAfter(routine.schedule, now);
+		const nextEnabled = isOnce ? false : routine.enabled;
+		const prevFailures = this.getRoutineConsecutiveFailures(routine.id);
+		let claimed = false;
+		this.#db.exec("BEGIN IMMEDIATE");
+		try {
+			this.#db
+				.prepare("UPDATE routines SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?")
+				.run(nextEnabled ? 1 : 0, nextRunAt, now, routine.id);
+			const status = isMisfire ? "missed" : "claimed";
+			const info = this.#db
+				.prepare(
+					`INSERT OR IGNORE INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
+					VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+				)
+				.run(key, routine.id, routine.botId, scheduledFor, status, prevFailures, now, now);
+			claimed = Number(info.changes) > 0;
+			this.#db.exec("COMMIT");
+		} catch (error) {
+			try {
+				this.#db.exec("ROLLBACK");
+			} catch {
+				// ignore rollback failure
+			}
+			throw error;
+		}
+		const updatedRoutine = this.getRoutine(routine.id) ?? {
+			...routine,
+			enabled: nextEnabled,
+			nextRunAt,
+			updatedAt: now,
+		};
+		if (!claimed) return { action: "duplicate", routine: updatedRoutine, scheduledFor };
+		return { action: isMisfire ? "missed" : "run", routine: updatedRoutine, scheduledFor };
+	}
+
+	pruneOldData(
+		retainDays = 30,
+		now = Date.now(),
+	): {
+		runs: number;
+		toolSteps: number;
+		audit: number;
+		routineExecutions: number;
+		logs: number;
+		approvals: number;
+		routineProposals: number;
+		delegations: number;
+		checkBacks: number;
+	} {
+		const cutoff = now - Math.max(1, retainDays) * 24 * 60 * 60_000;
+		const runs = Number(
+			this.#stmt(
+				"DELETE FROM runs WHERE state NOT IN ('queued', 'running') AND COALESCE(ended_at, created_at) < ?",
+			).run(cutoff).changes,
+		);
+		const toolSteps = Number(
+			this.#stmt("DELETE FROM tool_steps WHERE state != 'running' AND COALESCE(ended_at, started_at) < ?").run(
+				cutoff,
+			).changes,
+		);
+		const audit = Number(this.#stmt("DELETE FROM audit WHERE created_at < ?").run(cutoff).changes);
+		const routineExecutions = Number(
+			this.#stmt("DELETE FROM routine_executions WHERE created_at < ?").run(cutoff).changes,
+		);
+		const logs = Number(this.#stmt("DELETE FROM bot_logs WHERE created_at < ?").run(cutoff).changes);
+		const approvals = Number(
+			this.#stmt("DELETE FROM approvals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?").run(
+				cutoff,
+			).changes,
+		);
+		const routineProposals = Number(
+			this.#stmt(
+				"DELETE FROM routine_proposals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?",
+			).run(cutoff).changes,
+		);
+		const delegations = Number(
+			this.#stmt(
+				"DELETE FROM delegations WHERE state NOT IN ('queued', 'running', 'waiting') AND updated_at < ?",
+			).run(cutoff).changes,
+		);
+		const checkBacks = Number(
+			this.#stmt("DELETE FROM check_backs WHERE status != 'pending' AND COALESCE(fired_at, created_at) < ?").run(
+				cutoff,
+			).changes,
+		);
+		return { runs, toolSteps, audit, routineExecutions, logs, approvals, routineProposals, delegations, checkBacks };
 	}
 
 	recordRoutineOutcome(
 		routineId: string,
 		botId: string,
 		scheduledFor: number,
-		status: "succeeded" | "failed" | "skipped" | "capped",
+		status: "succeeded" | "failed" | "skipped" | "capped" | "missed",
 		runId: string | null,
 		now = Date.now(),
 	): number {
 		const key = `${routineId}:${scheduledFor}`;
 		const prevFailures = this.getRoutineConsecutiveFailures(routineId);
 		const nextFailures = status === "failed" ? prevFailures + 1 : status === "succeeded" ? 0 : prevFailures;
-		this.#db
-			.prepare(
-				`INSERT INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(occurrence_key) DO UPDATE SET
-					run_id = excluded.run_id,
-					status = excluded.status,
-					consecutive_failures = excluded.consecutive_failures,
-					updated_at = excluded.updated_at`,
-			)
-			.run(key, routineId, botId, scheduledFor, runId, status, nextFailures, now, now);
+		this.#stmt("UPDATE routines SET consecutive_failures = ? WHERE id = ?").run(nextFailures, routineId);
+		this.#stmt(
+			`INSERT INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(occurrence_key) DO UPDATE SET
+				run_id = excluded.run_id,
+				status = excluded.status,
+				consecutive_failures = excluded.consecutive_failures,
+				updated_at = excluded.updated_at`,
+		).run(key, routineId, botId, scheduledFor, runId, status, nextFailures, now, now);
 		return nextFailures;
 	}
 }

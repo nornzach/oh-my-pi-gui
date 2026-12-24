@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
@@ -12,6 +12,7 @@ export interface CreateGroupDialogProps {
 
 export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 	const t = useT();
+	const fieldId = useId();
 	const bots = useBotHostStore(s => s.bots);
 	const createGroup = useBotHostStore(s => s.createGroup);
 
@@ -93,25 +94,31 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 					</div>
 				</div>
 
-				<label className="flex flex-col gap-1 text-omp-xs">
-					<span className="font-medium text-[var(--omp-text-secondary)]">{t("bots.groupName")}</span>
+				<div className="flex flex-col gap-1 text-omp-xs">
+					<label htmlFor={`${fieldId}-name`} className="font-medium text-(--omp-text-secondary)">
+						{t("bots.groupName")}
+					</label>
 					<Input
+						id={`${fieldId}-name`}
 						autoFocus
 						value={name}
 						onChange={event => setName(event.target.value)}
 						placeholder={t("bots.groupNamePlaceholder")}
 					/>
-				</label>
+				</div>
 
-				<label className="flex flex-col gap-1 text-omp-xs">
-					<span className="font-medium text-[var(--omp-text-secondary)]">{t("bots.groupDescription")}</span>
+				<div className="flex flex-col gap-1 text-omp-xs">
+					<label htmlFor={`${fieldId}-description`} className="font-medium text-(--omp-text-secondary)">
+						{t("bots.groupDescription")}
+					</label>
 					<TextArea
+						id={`${fieldId}-description`}
 						rows={2}
 						value={notice}
 						onChange={event => setNotice(event.target.value)}
 						placeholder={t("bots.groupDescriptionPlaceholder")}
 					/>
-				</label>
+				</div>
 
 				<label className="flex flex-col gap-1 text-omp-xs">
 					<span className="font-medium text-(--omp-text-secondary)">{t("bots.dispatchMode")}</span>

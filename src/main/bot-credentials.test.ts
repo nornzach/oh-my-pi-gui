@@ -143,6 +143,9 @@ describe("BotHostCredentialStore", () => {
 		expect(list.map(h => h.name)).toEqual(["Cloud VPS", "Ubuntu Tailscale"]);
 		expect(JSON.stringify(list)).not.toContain("token-a");
 		expect(JSON.stringify(list)).not.toContain("token-b");
+		// Pairing codes are short-lived one-time secrets and must never be persisted in plaintext.
+		expect(JSON.stringify(list)).not.toContain("1D08D6");
+		expect(list.every(h => h.lastPairingCode === null)).toBe(true);
 
 		const ubuntu = list.find(h => h.name === "Ubuntu Tailscale")!;
 		const selected = current.store.selectSavedHost(ubuntu.id);

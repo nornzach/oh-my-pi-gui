@@ -173,8 +173,10 @@ function FocusedSessionEffects() {
 	const titleRunState = useDisplayPreference("titleState");
 	const titleStreaming = useSessionStore(s => s.isStreaming);
 	const titleSessionName = useSessionStore(s => s.sessionName);
+	const activeTabId = useTabsStore(s => s.activeTabId);
 	const titleAwaiting = useAwaitingConfirmation();
 	const botsOpen = useUiStore(s => s.botsOpen);
+	const notificationBadges = useUiStore(s => s.notificationBadges);
 	const activeBotTitle = useBotHostStore(s => {
 		if (!s.activeTarget) return null;
 		if (s.activeTarget.kind === "group") return s.groups.find(g => g.id === s.activeTarget?.id)?.name ?? null;
@@ -188,15 +190,30 @@ function FocusedSessionEffects() {
 	const colorBlindMode = useUiStore(s => s.colorBlindMode);
 
 	useEffect(() => {
-		const attentionPrefix = botAttentionCount > 0 ? `(${botAttentionCount}) ` : "";
+		const attentionPrefix = notificationBadges && botAttentionCount > 0 ? `(${botAttentionCount}) ` : "";
 		if (botsOpen) {
 			document.title = `${attentionPrefix}${activeBotTitle ? `${activeBotTitle} · omp` : `${t("bots.title")} · omp`}`;
+			return;
+		}
+		if (!activeTabId && !titleSessionName) {
+			document.title = `${attentionPrefix}omp`;
 			return;
 		}
 		const name = titleSessionName ?? "omp";
 		const base = !titleRunState ? name : titleAwaiting ? `! ${name}` : titleStreaming ? `● ${name}` : `› ${name}`;
 		document.title = `${attentionPrefix}${base}`;
-	}, [titleRunState, titleAwaiting, titleStreaming, titleSessionName, botsOpen, activeBotTitle, botAttentionCount, t]);
+	}, [
+		titleRunState,
+		titleAwaiting,
+		titleStreaming,
+		titleSessionName,
+		activeTabId,
+		botsOpen,
+		notificationBadges,
+		activeBotTitle,
+		botAttentionCount,
+		t,
+	]);
 	useEffect(() => startVoiceAutoSpeak(), []);
 	useEffect(() => {
 		const state: RunProgressState = !progressEnabled

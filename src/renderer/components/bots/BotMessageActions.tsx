@@ -11,13 +11,16 @@ import {
 	RotateCw,
 	Search,
 	Shield,
+	Volume2,
+	VolumeX,
 	X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { BotApprovalMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { speakText, stopSpeaking } from "../../lib/voice";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useModelStore } from "../../stores/model";
 
@@ -30,7 +33,7 @@ export interface BotMessageActionBarProps {
 	disabled?: boolean;
 }
 
-export function BotMessageActionBar({
+export const BotMessageActionBar = memo(function BotMessageActionBar({
 	content,
 	align = "start",
 	onQuote,
@@ -40,14 +43,40 @@ export function BotMessageActionBar({
 }: BotMessageActionBarProps) {
 	const t = useT();
 	const [copied, setCopied] = useState(false);
+	const [reading, setReading] = useState(false);
+	const readingRef = useRef(false);
 	const copiedTimerRef = useRef<number | null>(null);
 
 	useEffect(
 		() => () => {
 			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			if (readingRef.current) {
+				readingRef.current = false;
+				stopSpeaking();
+			}
 		},
 		[],
 	);
+
+	const handleSpeak = () => {
+		if (!content) return;
+		if (reading) {
+			readingRef.current = false;
+			stopSpeaking();
+			setReading(false);
+			return;
+		}
+		readingRef.current = true;
+		setReading(true);
+		speakText(
+			content,
+			() => {
+				readingRef.current = false;
+				setReading(false);
+			},
+			{ interrupt: true },
+		);
+	};
 
 	const handleCopy = () => {
 		if (!content) return;
@@ -77,6 +106,20 @@ export function BotMessageActionBar({
 					className="omp-pressable flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
 				>
 					{copied ? <Check size={12} className="text-(--omp-success)" /> : <Copy size={12} />}
+				</button>
+			)}
+			{content && (
+				<button
+					type="button"
+					onClick={handleSpeak}
+					aria-label={reading ? t("bots.action.stopReading") : t("bots.action.readAloud")}
+					title={reading ? t("bots.action.stopReading") : t("bots.action.readAloud")}
+					className={cx(
+						"omp-pressable flex size-6 items-center justify-center rounded-md hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+						reading ? "text-(--omp-accent)" : "text-(--omp-dim)",
+					)}
+				>
+					{reading ? <VolumeX size={12} /> : <Volume2 size={12} />}
 				</button>
 			)}
 			{onQuote && content && (
@@ -116,7 +159,7 @@ export function BotMessageActionBar({
 			)}
 		</div>
 	);
-}
+});
 
 export interface BotInlineFindBarProps {
 	open: boolean;
@@ -152,7 +195,7 @@ export function BotInlineFindBar({
 	useEffect(() => {
 		if (!open) return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
 				if (document.querySelector('[role="dialog"]')) return;
 				event.preventDefault();
@@ -169,7 +212,7 @@ export function BotInlineFindBar({
 	return (
 		<div
 			data-bot-find-bar=""
-			className="omp-bot-card omp-msg-enter absolute top-3 right-6 z-20 flex items-center gap-1.5 px-2.5 py-1.5 shadow-(--omp-shadow-md)"
+			className="omp-bot-card omp-msg-enter absolute top-3 right-3 z-20 flex max-w-[calc(100%-24px)] items-center gap-1.5 px-2.5 py-1.5 shadow-(--omp-shadow-md) sm:right-6"
 		>
 			<Search size={13} className="shrink-0 text-(--omp-dim)" />
 			<input
@@ -190,7 +233,7 @@ export function BotInlineFindBar({
 				}}
 				placeholder={t("bots.findInChat")}
 				aria-label={t("bots.findInChat")}
-				className="w-44 bg-transparent text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none"
+				className="w-28 min-w-0 flex-1 bg-transparent text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none sm:w-44"
 			/>
 			{query.trim() && (
 				<span className="shrink-0 px-1 text-omp-xxs tabular-nums text-(--omp-muted)">
@@ -235,6 +278,9 @@ const APPROVAL_CYCLE: BotApprovalMode[] = ["inherit", "smart-auto", "ask", "full
 export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; onError: (message: string) => void }) {
 	const t = useT();
 	const availableModels = useModelStore(s => s.availableModels);
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const remoteModels = useBotHostStore(s => s.remoteModels);
+	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
 	const updateBot = useBotHostStore(s => s.updateBot);
@@ -270,10 +316,11 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 
 	const filteredModels = useMemo(() => {
 		const needle = modelFilter.trim().toLowerCase();
-		const list = availableModels.map(m => `${m.provider}/${m.id}`);
+		const source = hostMode !== "local" && remoteModels.length > 0 ? remoteModels : availableModels;
+		const list = source.map(m => (m.provider ? `${m.provider}/${m.id}` : m.id));
 		if (!needle) return list.slice(0, 40);
 		return list.filter(id => id.toLowerCase().includes(needle)).slice(0, 40);
-	}, [availableModels, modelFilter]);
+	}, [availableModels, hostMode, modelFilter, remoteModels]);
 
 	const currentModelShort = useMemo(() => {
 		const raw = bot.model?.trim();
@@ -327,7 +374,12 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 				<button
 					type="button"
 					disabled={saving}
-					onClick={() => setModelMenuOpen(prev => !prev)}
+					onClick={() => {
+						if (!modelMenuOpen && hostMode !== "local") {
+							void loadRemoteModels(bot.id);
+						}
+						setModelMenuOpen(prev => !prev);
+					}}
 					title={bot.model || t("bots.modelDefault")}
 					aria-expanded={modelMenuOpen}
 					data-bot-quick-model=""
@@ -401,6 +453,7 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 
 			<button
 				type="button"
+				aria-pressed={displayPrefs.showToolSteps}
 				onClick={() => setDisplayPrefs({ showToolSteps: !displayPrefs.showToolSteps })}
 				title={t("bots.settings.showToolSteps")}
 				className={cx(

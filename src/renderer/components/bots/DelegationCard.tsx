@@ -1,5 +1,6 @@
 import {
 	ArrowRight,
+	ArrowUp,
 	ArrowUpRight,
 	Check,
 	CheckCircle2,
@@ -11,7 +12,7 @@ import {
 	X,
 	XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type FormEvent, memo, useEffect, useState } from "react";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
@@ -25,28 +26,107 @@ export interface DelegationCardProps {
 	fromBot?: BotProfile;
 	toBot?: BotProfile;
 	mode?: BotDelegationDisplayMode;
+	livePhrase?: string;
 	pendingApproval?: BotApproval;
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
+	onAnswerDelegation?: (workRef: string, answer: string) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
 }
 
-export function DelegationCard({
+export const DelegationCard = memo(function DelegationCard({
 	delegation,
 	fromBot,
 	toBot,
 	mode = "compact",
+	livePhrase,
 	pendingApproval,
 	onResolveApproval,
+	onAnswerDelegation,
 	onSelectBot,
 }: DelegationCardProps) {
 	const t = useT();
 	const now = useMinuteTick(mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
+	const [askReply, setAskReply] = useState("");
+	const [askBusy, setAskBusy] = useState(false);
+	const [askError, setAskError] = useState<string | null>(null);
 	const pendingApprovalId = pendingApproval?.id ?? null;
 	useEffect(() => {
 		setResolvingId(prev => (prev && prev !== pendingApprovalId ? null : prev));
 	}, [pendingApprovalId]);
+	useEffect(() => {
+		if (delegation.state !== "waiting") {
+			setAskReply("");
+			setAskBusy(false);
+			setAskError(null);
+		}
+	}, [delegation.state]);
 	if (mode === "hidden") return null;
+
+	const handleSubmitAskReply = (event: FormEvent) => {
+		event.preventDefault();
+		const text = askReply.trim();
+		if (!text || askBusy || !onAnswerDelegation) return;
+		setAskBusy(true);
+		setAskError(null);
+		void Promise.resolve()
+			.then(() => onAnswerDelegation(delegation.workRef, text))
+			.then(res => {
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setAskError(typeof rawErr === "string" && rawErr ? rawErr : t("bots.error.generic"));
+					return;
+				}
+				setAskReply("");
+			})
+			.catch(err => {
+				setAskError(err instanceof Error ? err.message : String(err));
+			})
+			.finally(() => setAskBusy(false));
+	};
+
+	const inlineAskBackBar =
+		delegation.state === "waiting" && onAnswerDelegation ? (
+			<form
+				data-bot-ask-back={delegation.workRef}
+				onSubmit={handleSubmitAskReply}
+				className="mt-1.5 flex w-full flex-col gap-1.5 rounded-xl border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-2 text-omp-xxs"
+			>
+				<div className="flex items-start gap-1.5 text-(--omp-text)">
+					<HelpCircle size={12} className="mt-0.5 shrink-0 text-(--omp-warning)" />
+					<span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-medium">
+						{delegation.result || t("bots.delegation.waitingQuestionFallback")}
+					</span>
+				</div>
+				<div className="flex items-center gap-1.5">
+					<input
+						type="text"
+						aria-label={t("bots.delegation.answerPlaceholder", { name: toBot?.name ?? delegation.toBotId })}
+						value={askReply}
+						disabled={askBusy}
+						onChange={e => {
+							setAskReply(e.target.value);
+							if (askError) setAskError(null);
+						}}
+						placeholder={t("bots.delegation.answerPlaceholder", { name: toBot?.name ?? delegation.toBotId })}
+						className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-accent) focus:outline-none focus:ring-2 focus:ring-(--omp-accent)/25"
+					/>
+					<button
+						type="submit"
+						disabled={!askReply.trim() || askBusy}
+						className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-(--omp-accent) px-2.5 text-omp-xxs font-medium text-(--omp-bg-primary) transition-[filter,opacity] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+					>
+						<ArrowUp size={11} />
+						<span>{t("bots.delegation.answerSend")}</span>
+					</button>
+				</div>
+				{askError && (
+					<div data-bot-ask-error="" className="text-omp-xxs text-(--omp-error)">
+						{askError}
+					</div>
+				)}
+			</form>
+		) : null;
 
 	const stampTs = delegation.updatedAt || delegation.createdAt;
 	const stampText = formatBotMessageTimestamp(stampTs, now, {
@@ -87,7 +167,7 @@ export function DelegationCard({
 			});
 		};
 		return (
-			<div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs">
+			<div className="mt-1.5 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs">
 				<div className="flex min-w-0 flex-1 items-center gap-1.5">
 					<ShieldAlert size={12} className="shrink-0 text-(--omp-warning)" />
 					<span className="truncate font-medium text-(--omp-text)">{pendingApproval.title}</span>
@@ -163,6 +243,11 @@ export function DelegationCard({
 						{(delegation.state === "failed" || delegation.state === "cancelled") && <XCircle size={12} />}
 					</span>
 					<span className="min-w-0 truncate text-(--omp-text-secondary)">{statusPhrase}</span>
+					{delegation.state === "running" && livePhrase && (
+						<span className="hidden max-w-[140px] truncate rounded-full bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs text-(--omp-accent) sm:inline">
+							{livePhrase}
+						</span>
+					)}
 					<span title={stampTitle} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
 						{stampText}
 					</span>
@@ -181,6 +266,7 @@ export function DelegationCard({
 						</>
 					)}
 				</div>
+				{inlineAskBackBar}
 				{inlineApprovalBar}
 			</div>
 		);
@@ -241,12 +327,19 @@ export function DelegationCard({
 				</div>
 			</div>
 			<div className="line-clamp-2 text-omp-xs text-(--omp-text-secondary)">{delegation.goal}</div>
-			{delegation.result && (
+			{delegation.state === "running" && livePhrase && (
+				<div className="inline-flex w-fit items-center gap-1.5 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs text-(--omp-accent)">
+					<Loader2 size={10} className="animate-spin" />
+					<span className="truncate">{livePhrase}</span>
+				</div>
+			)}
+			{delegation.result && delegation.state !== "waiting" && (
 				<div className="omp-bot-surface-subtle line-clamp-3 rounded-lg px-2.5 py-1.5 text-omp-xxs text-(--omp-muted)">
 					{delegation.result}
 				</div>
 			)}
+			{inlineAskBackBar}
 			{inlineApprovalBar}
 		</div>
 	);
-}
+});

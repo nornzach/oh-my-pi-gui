@@ -1,3 +1,4 @@
+import { redactBotSecretsDeep } from "./bot-core/secrets";
 import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy } from "./bot-protocol";
 
 export const DEFAULT_GLOBAL_APPROVAL_POLICY: BotGlobalApprovalPolicy = "smart-auto";
@@ -76,21 +77,25 @@ export function shouldAutoApproveBotAction(input: {
 	return input.risk.level === "low";
 }
 
-/** Mask plaintext passwords/secret text in tool arguments before persisting steps or audit logs. */
+/** Mask plaintext passwords/secret text and credential-shaped tokens across ALL tool arguments before persisting. */
 export function redactSensitiveToolArgs(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
-	if (toolName !== "terminal") return args;
-	const hasPassword = typeof args.password === "string" && args.password.length > 0;
-	const hasSecretText =
-		args.action === "send" && args.secret === true && typeof args.text === "string" && args.text.length > 0;
-	if (!hasPassword && !hasSecretText) return args;
-	return {
-		...args,
-		...(hasPassword ? { password: "••••••" } : {}),
-		...(hasSecretText ? { text: "••••••" } : {}),
-	};
+	let base = args;
+	if (toolName === "terminal") {
+		const hasPassword = typeof args.password === "string" && args.password.length > 0;
+		const hasSecretText =
+			args.action === "send" && args.secret === true && typeof args.text === "string" && args.text.length > 0;
+		if (hasPassword || hasSecretText) {
+			base = {
+				...args,
+				...(hasPassword ? { password: "••••••" } : {}),
+				...(hasSecretText ? { text: "••••••" } : {}),
+			};
+		}
+	}
+	return redactBotSecretsDeep(base);
 }
 
-const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp }> = [
+const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSafeWorkDirRm?: boolean }> = [
 	// Remote script piped or substituted into a shell/interpreter
 	{
 		code: "remote_code_pipe",
@@ -108,6 +113,7 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp }> = [
 	// Destructive file/disk deletion (handles preceding/trailing flags, /bin/rm, \rm, quoted subshells, find -delete, rmSync/rmtree)
 	{
 		code: "destructive_delete",
+		allowSafeWorkDirRm: true,
 		pattern: /(?:^|[\s;&|("'`/\\])rm(?:\s+[^\n;&|]*?)?\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--(?:recursive|force)\b)/i,
 	},
 	{
@@ -135,11 +141,11 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp }> = [
 		code: "privilege_escalation",
 		pattern: /\b(?:chmod\s+(?:-R\s+)?0?777|chown\s+-R)\b/i,
 	},
-	// System/host power & kernel security control (anchored to command start / shell separators so commit messages or code identifiers don't false-positive)
+	// System/host power & kernel security control (anchored to command start / shell separators / JSON quotes)
 	{
 		code: "system_control",
 		pattern:
-			/(?:^|(?:Command:\s*|[\r\n;&|(`]\s*))(?:(?:sudo|env)\s+|(?:\/[\w.-]+)+\/)?(?:shutdown|reboot|halt|poweroff|init\s+[06]|csrutil|nvram)(?=\s|$|[;|&)`])/i,
+			/(?:^|(?:Command:\s*|[\r\n;&|(`"']\s*))(?:(?:sudo|env)\s+|(?:\/[\w.-]+)+\/)?(?:shutdown|reboot|halt|poweroff|init\s+[06]|csrutil|nvram)(?=\s|$|[;|&)`"'])/i,
 	},
 	{
 		code: "system_control",
@@ -195,25 +201,27 @@ function normalizePosixSegments(rawPath: string): string {
 	return `${leadingSlash ? "/" : ""}${stack.join("/")}`;
 }
 
-function extractBashCommand(body: string): string {
+function extractSingleLineBashCommand(body: string): string | null {
 	const lines = body
 		.split(/\r?\n/)
 		.map(line => line.trim())
 		.filter(Boolean);
-	for (const line of lines) {
-		if (/^Command:\s*/i.test(line)) return line.replace(/^Command:\s*/i, "").trim();
-	}
-	return body.trim();
+	if (lines.length === 0) return null;
+	// Only permit single-command payloads (allowing benign metadata lines like "Reason:" / "Cwd:" / "Timeout:" only, never arbitrary trailing shell lines).
+	const commandLines = lines.filter(line => !/^(?:Reason|Cwd|Working directory|Timeout|Directory):/i.test(line));
+	if (commandLines.length !== 1) return null;
+	const only = commandLines[0]!;
+	return /^Command:\s*/i.test(only) ? only.replace(/^Command:\s*/i, "").trim() : only;
 }
 
 function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 	if (!workDir) return false;
 	const normalizedWorkDir = normalizePosixSegments(workDir.replace(/\\/g, "/").replace(/\/+$/, ""));
 	if (!normalizedWorkDir || normalizedWorkDir === "/") return false;
-	const command = extractBashCommand(text);
-	// Only treat `rm -rf <target>` as safe when it is a single simple command with no shell chaining
-	// and every target resolves strictly inside the bot's own workspace directory.
-	if (/[;&|`$()<>]/.test(command)) return false;
+	const command = extractSingleLineBashCommand(text);
+	if (!command) return false;
+	// Reject any shell chaining, subshells, globs, brace expansion, or newlines.
+	if (/[;&|`$()<>{}?[\]\r\n]/.test(command)) return false;
 	const tokens = command.split(/\s+/);
 	if (tokens.length < 3 || tokens[0] !== "rm") return false;
 	const targets: string[] = [];
@@ -229,7 +237,7 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 	}
 	if (targets.length === 0) return false;
 	return targets.every(target => {
-		if (!target || target.includes("*") || target.startsWith("~")) return false;
+		if (!target || /[*?{}[\]]/.test(target) || target.startsWith("~")) return false;
 		// Reject Windows drive or UNC paths
 		if (/^[a-zA-Z]:|^\\\\/.test(target)) return false;
 		const slashTarget = target.replace(/\\/g, "/");
@@ -239,6 +247,45 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 		if (!resolved || resolved === normalizedWorkDir || resolved === "/") return false;
 		return resolved.startsWith(`${normalizedWorkDir}/`) && resolved.length > normalizedWorkDir.length + 1;
 	});
+}
+
+/**
+ * Strictly extracts the top-level JSON `action` string from an approval prompt body.
+ * Fails closed (`null`) on truncated payloads, non-JSON text, arrays, or nested injection.
+ */
+export function parseApprovalToolAction(body: string): string | null {
+	const trimmed = body.trim();
+	const argsMatch = /(?:^|\n)Arguments:\n([\s\S]+)$/.exec(trimmed);
+	const rawPayload = (argsMatch ? argsMatch[1] : trimmed).trim();
+	if (!rawPayload.startsWith("{") || !rawPayload.endsWith("}")) return null;
+	try {
+		const parsed: unknown = JSON.parse(rawPayload);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const action = (parsed as Record<string, unknown>).action;
+		return typeof action === "string" ? action : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Strict, fail-closed parser for `omp_plugins` approval prompts. Only auto-approves
+ * when the top-level JSON `action` property is literally `"list"` or `"search"`.
+ */
+export function isReadOnlyPluginsApproval(toolName: string, body: string): boolean {
+	if (toolName !== "omp_plugins") return false;
+	const action = parseApprovalToolAction(body);
+	return action === "list" || action === "search";
+}
+
+/**
+ * Strict, fail-closed parser for `omp_memory` approval prompts. Only auto-approves
+ * read-only queries (`"overview"`, `"report"`, `"skills"`); `"edit"` requires approval.
+ */
+export function isReadOnlyMemoryApproval(toolName: string, body: string): boolean {
+	if (toolName !== "omp_memory") return false;
+	const action = parseApprovalToolAction(body);
+	return action === "overview" || action === "report" || action === "skills";
 }
 
 /**
@@ -255,10 +302,29 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "foreground_control" };
 	}
 
+	// Host plugin/MCP mutations (add_mcp, install, uninstall, remove_mcp, upgrade) can persist
+	// arbitrary stdio commands or third-party code — fail closed to high risk unless strictly read-only
+	// or a passive propose_mcp card.
+	if (toolName === "omp_plugins") {
+		const action = parseApprovalToolAction(body);
+		if (action === "list" || action === "search" || action === "propose_mcp") {
+			return { level: "low", reasonCode: null };
+		}
+		return { level: "high", reasonCode: "privilege_escalation" };
+	}
+
+	// Host OMP memory mutations (`action: "edit"`) modify global/project memory — fail closed unless read-only.
+	if (toolName === "omp_memory") {
+		if (isReadOnlyMemoryApproval("omp_memory", body)) {
+			return { level: "low", reasonCode: null };
+		}
+		return { level: "high", reasonCode: "privilege_escalation" };
+	}
+
 	const combined = [toolName, title, body].filter(Boolean).join("\n");
 	for (const rule of HIGH_RISK_RULES) {
 		if (rule.pattern.test(combined)) {
-			if (rule.code === "destructive_delete" && isSafeRmInsideWorkDir(body, input.workDir)) {
+			if (rule.allowSafeWorkDirRm && !rule.pattern.test(title) && isSafeRmInsideWorkDir(body, input.workDir)) {
 				continue;
 			}
 			return { level: "high", reasonCode: rule.code };

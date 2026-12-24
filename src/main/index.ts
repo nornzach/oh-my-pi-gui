@@ -11,6 +11,7 @@ import {
 	BrowserWindow,
 	desktopCapturer,
 	globalShortcut,
+	Notification,
 	nativeImage,
 	powerMonitor,
 	protocol,
@@ -285,6 +286,12 @@ function installMainRuntimeLogging(): void {
 	powerMonitor.on("shutdown", () => {
 		markGpuShutdownInProgress();
 		approveSystemShutdown();
+	});
+	powerMonitor.on("resume", () => {
+		localBotRuntime?.tickScheduler();
+	});
+	powerMonitor.on("unlock-screen", () => {
+		localBotRuntime?.tickScheduler();
 	});
 }
 
@@ -592,10 +599,93 @@ if (gotLock) {
 						reportFailure: reportSidecarFailure,
 					}),
 				emit: event => {
-					for (const win of windowManager.getAllWindows()) {
-						if (!win.isDestroyed()) {
-							win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+					const windows = windowManager.getAllWindows().filter(win => !win.isDestroyed());
+					for (const win of windows) {
+						win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+					}
+					// When running headless (macOS Dock or close-to-tray with no live windows),
+					// surface critical bot events through native OS notifications so approvals,
+					// failures, and replies are not silently dropped (#20).
+					if (windows.length === 0 && Notification.isSupported()) {
+						let title: string | null = null;
+						let body = "";
+						let route: { kind: "bot" | "group"; id: string } | null = null;
+						if (event.type === "approval.requested") {
+							const bot = localBotStore?.getBot(event.approval.botId);
+							title = bot ? `${bot.name} · Approval required` : "Bot approval required";
+							body = event.approval.title || event.approval.body;
+							route = { kind: "bot", id: event.approval.botId };
+						} else if (event.type === "run.updated" && event.run.state === "failed") {
+							const bot = localBotStore?.getBot(event.run.botId);
+							title = bot ? `${bot.name} · Run failed` : "Bot run failed";
+							body = event.run.error || "Run failed.";
+							route = event.run.groupId
+								? { kind: "group", id: event.run.groupId }
+								: { kind: "bot", id: event.run.botId };
+						} else if (event.type === "message.created" && event.message.role === "assistant") {
+							const bot = localBotStore?.getBot(event.message.botId);
+							const preview = (event.message.content || event.message.viewCard?.title || "").trim();
+							if (preview) {
+								title = bot?.name ?? "Bot";
+								body = preview.slice(0, 180);
+								route = { kind: "bot", id: event.message.botId };
+							}
+						} else if (event.type === "group.message.created" && event.message.senderKind === "bot") {
+							const group = localBotStore?.getGroup(event.message.groupId);
+							const senderBot = event.message.senderBotId
+								? localBotStore?.getBot(event.message.senderBotId)
+								: null;
+							const senderLabel = senderBot?.name ?? "Bot";
+							const preview = (event.message.content || event.message.viewCard?.title || "").trim();
+							if (preview) {
+								title = group ? `${group.name} · ${senderLabel}` : senderLabel;
+								body = preview.slice(0, 180);
+								route = { kind: "group", id: event.message.groupId };
+							}
 						}
+						if (title) {
+							const notification = new Notification({ title, body });
+							notification.on("click", () => {
+								let win = windowManager.getTargetWindow();
+								let freshlySpawned = false;
+								if (!win || win.isDestroyed()) {
+									win = spawnWindow();
+									freshlySpawned = true;
+								}
+								if (!win || win.isDestroyed()) return;
+								if (win.isMinimized()) win.restore();
+								win.show();
+								win.focus();
+								if (route) {
+									const targetRoute = route;
+									if (freshlySpawned && win.webContents.isLoading()) {
+										win.webContents.once("did-finish-load", () => {
+											if (!win.isDestroyed()) win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
+										});
+									} else {
+										win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
+									}
+								}
+							});
+							notification.show();
+						}
+					}
+				},
+				getProcessMetrics: pid => {
+					try {
+						const metric = app.getAppMetrics().find(entry => entry.pid === pid);
+						if (!metric) return null;
+						const cpuPercent =
+							typeof metric.cpu?.percentCPUUsage === "number" && Number.isFinite(metric.cpu.percentCPUUsage)
+								? Math.round(metric.cpu.percentCPUUsage * 10) / 10
+								: null;
+						const memoryUsageMb =
+							typeof metric.memory?.workingSetSize === "number" && Number.isFinite(metric.memory.workingSetSize)
+								? Math.round((metric.memory.workingSetSize / 1024) * 10) / 10
+								: null;
+						return { cpuPercent, memoryUsageMb };
+					} catch {
+						return null;
 					}
 				},
 				ompEcosystem: {
@@ -652,6 +742,7 @@ if (gotLock) {
 			localDocker = new LocalDockerManager(
 				userData,
 				composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
+				{ getProxyEnv: resolveProxyEnvForSpawn },
 			);
 			const installerCandidate = [
 				join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
@@ -800,6 +891,6 @@ if (gotLock) {
 	installQuitGuard(
 		() => (sidecarPool ? sidecarPool.tabInventory() : []),
 		runMainTeardown,
-		() => schedulerHost?.scheduler.liveRunCount ?? 0,
+		() => (schedulerHost?.scheduler.liveRunCount ?? 0) + (localBotRuntime?.liveRunCount ?? 0),
 	);
 }

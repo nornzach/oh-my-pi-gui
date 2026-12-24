@@ -41,6 +41,7 @@ class FakeSupervisor {
 	readonly fileReads: Array<{ botId: string; path: string }> = [];
 	readonly fileWrites: Array<{ botId: string; path: string; content: Uint8Array }> = [];
 	readonly messageIds: string[] = [];
+	readonly nextReplies: string[] = [];
 	readonly routineTokens: string[] = [];
 	connectError: Error | null = null;
 	active = 0;
@@ -69,6 +70,12 @@ class FakeSupervisor {
 	async stopContainer(botId: string): Promise<SupervisorContainer> {
 		this.commands.push({ botId, args: ["stop-container"] });
 		this.containerState = "stopped";
+		return await this.getContainer();
+	}
+
+	async startContainer(botId: string): Promise<SupervisorContainer> {
+		this.commands.push({ botId, args: ["start-container"] });
+		this.containerState = "running";
 		return await this.getContainer();
 	}
 
@@ -145,6 +152,7 @@ class FakeSupervisor {
 	): Promise<ExecSession> {
 		if (this.connectError) throw this.connectError;
 		this.routineTokens.push(routineToken);
+		let sessionSeq = 1;
 		const session: FakeExecSession = {
 			botId: bot.id,
 			sent: [],
@@ -157,6 +165,22 @@ class FakeSupervisor {
 					this.aborts.push(prompt.id ?? "");
 					return;
 				}
+				if (
+					(prompt.type === "get_session_stats" ||
+						prompt.type === "get_state" ||
+						prompt.type === "switch_session" ||
+						prompt.type === "new_session" ||
+						prompt.type === "set_model") &&
+					prompt.id
+				) {
+					if (prompt.type === "new_session") sessionSeq += 1;
+					const data =
+						prompt.type === "get_state"
+							? { sessionFile: `/data/.omp/agent/sessions/${bot.id}-s${sessionSeq}.jsonl` }
+							: {};
+					queueMicrotask(() => onMessage({ type: "response", id: prompt.id, success: true, data }));
+					return;
+				}
 				if (prompt.type !== "prompt" || !prompt.message) return;
 				this.prompts.push(prompt.message);
 				this.active++;
@@ -164,12 +188,13 @@ class FakeSupervisor {
 				const gate = this.gates.shift() ?? Promise.resolve();
 				void gate.then(() => {
 					const id = this.messageIds.shift();
+					const text = this.nextReplies.shift() ?? `reply:${prompt.message}`;
 					onMessage({
 						type: "message_end",
 						message: {
 							...(id ? { id } : {}),
 							role: "assistant",
-							content: [{ type: "text", text: `reply:${prompt.message}` }],
+							content: [{ type: "text", text }],
 						},
 					});
 					onMessage({ type: "prompt_result", id: prompt.id, status: "completed" });
@@ -457,7 +482,7 @@ describe("BotRuntime", () => {
 
 	test("records audits for bot, file, clipboard, terminal, takeover, and release actions", async () => {
 		const { store, runtime, supervisor, emitted } = await fixture();
-		const bot = await runtime.createBot({ name: "Audit Bot" });
+		const bot = await runtime.createBot({ name: "Audit Bot", containerProfile: "desktop", computerEnabled: true });
 
 		await runtime.readFile(bot.id, "notes.txt");
 		await runtime.writeFile(bot.id, "notes.txt", new TextEncoder().encode("updated"));
@@ -1304,5 +1329,368 @@ describe("BotRuntime", () => {
 		expect(store.listGroupMessages(group.id)).toEqual([]);
 		expect(store.listRuns().filter(r => r.groupId === group.id)).toEqual([]);
 		expect(store.listDelegations().filter(d => d.groupId === group.id)).toEqual([]);
+	});
+
+	test("isolates DM vs routine session files, quiesces on stopComputer & restores ready, and persists group viewCard answers", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const group = runtime.createGroup({
+			name: "Cards",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+		});
+
+		// 1. DM -> Routine -> DM switches back to the original DM session file instead of wiping it.
+		const dm1 = await runtime.sendMessage(chief.id, "dm-turn-1");
+		await waitFor(() => store.getRun(dm1.id)?.state === "succeeded");
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Hourly",
+				prompt: "routine-turn-1",
+				schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+			},
+			Date.now() + 600_000,
+		);
+		const rRun = await runtime.runRoutine(routine);
+		await waitFor(() => store.getRun(rRun.id)?.state === "succeeded");
+		const dm2 = await runtime.sendMessage(chief.id, "dm-turn-2");
+		await waitFor(() => store.getRun(dm2.id)?.state === "succeeded");
+
+		const switchFrames = supervisor.sent.filter(s => s.frame.type === "switch_session");
+		expect(switchFrames.length).toBeGreaterThanOrEqual(1);
+		const newSessionFrames = supervisor.sent.filter(s => s.frame.type === "new_session");
+		expect(newSessionFrames.length).toBeGreaterThanOrEqual(1);
+
+		// 2. Group show_view attaches viewCard onto a group message and answerViewCard persists + emits group.message.updated.
+		const grpGate = Promise.withResolvers<void>();
+		supervisor.gates.push(grpGate.promise);
+		await runtime.sendGroupMessage(group.id, "show group card");
+		await waitFor(() => supervisor.prompts.some(p => p.includes("show group card")));
+		const activeSession = supervisor.sessions.at(-1)!;
+		activeSession.emit({
+			type: "host_tool_call",
+			id: "grp-card-1",
+			toolName: "show_view",
+			arguments: {
+				kind: "confirm",
+				title: "Deploy v2?",
+				spec: { prompt: "Proceed with release?", confirmLabel: "Ship it" },
+			},
+		});
+		await waitFor(() => activeSession.sent.some(f => f.type === "host_tool_result" && f.id === "grp-card-1"));
+		grpGate.resolve();
+		await waitFor(() => store.listGroupMessages(group.id).some(m => Boolean(m.viewCard)));
+		const cardMsg = store.listGroupMessages(group.id).find(m => Boolean(m.viewCard))!;
+		expect(cardMsg.viewCard?.title).toBe("Deploy v2?");
+
+		const ans = runtime.answerViewCard("group", cardMsg.id, "Ship it", false);
+		expect(ans.ok).toBe(true);
+		const updatedCardMsg = store.listGroupMessages(group.id).find(m => m.id === cardMsg.id);
+		expect(updatedCardMsg?.viewCard?.state).toBe("answered");
+		expect(updatedCardMsg?.viewCard?.answer).toBe("Ship it");
+		expect(emitted.some(e => e.type === "group.message.updated" && e.message.id === cardMsg.id)).toBe(true);
+
+		// 3. stopComputer marks bot stopped & cancels queued runs; startComputer restores ready.
+		const holdGate = Promise.withResolvers<void>();
+		supervisor.gates.push(holdGate.promise);
+		const activeRun = await runtime.sendMessage(chief.id, "hold-before-stop");
+		await waitFor(() => store.getRun(activeRun.id)?.state === "running");
+		const queuedRun = await runtime.sendMessage(chief.id, "queued-before-stop");
+		expect(store.getRun(queuedRun.id)?.state).toBe("queued");
+
+		const stopPromise = runtime.stopComputer(chief.id);
+		holdGate.resolve();
+		await stopPromise;
+		expect(store.getBot(chief.id)?.status).toBe("stopped");
+		expect(store.getRun(queuedRun.id)?.state).toBe("cancelled");
+
+		await runtime.startComputer(chief.id);
+		expect(store.getBot(chief.id)?.status).toBe("ready");
+	});
+
+	test("supports configure_self with approval-gated escalation, human answerDelegation, and cross-target searchMessages", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const worker = store.createBot({ name: "Worker" });
+		const group = runtime.createGroup({ name: "OpsRoom", memberIds: [chief.id, worker.id], adminBotId: chief.id });
+
+		// 1. Safe configure_self updates profile & persists a receipt viewCard.
+		const gate1 = Promise.withResolvers<void>();
+		supervisor.gates.push(gate1.promise);
+		const run1 = await runtime.sendMessage(chief.id, "self-config-safe");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const sess1 = supervisor.sessions[0]!;
+		sess1.emit({
+			type: "host_tool_call",
+			id: "rcfg-1",
+			toolName: "configure_self",
+			arguments: { name: "Atlas", role: "Lead", avatarColor: "#14B3A5", dailyBudgetUsd: 12 },
+		});
+		await waitFor(() => sess1.sent.some(f => f.type === "host_tool_result" && f.id === "rcfg-1"));
+		gate1.resolve();
+		await waitFor(() => store.getRun(run1.id)?.state === "succeeded");
+		expect(store.getBot(chief.id)?.name).toBe("Atlas");
+		expect(store.getBot(chief.id)?.dailyBudgetUsd).toBe(12);
+		expect(store.listMessages(chief.id).some(m => m.viewCard?.kind === "callout")).toBe(true);
+
+		// 2. Privilege escalation requires user approval right inside the chat.
+		// Note: changing name/role in step 1 deferred a session recycle after run1 drained, so run2 runs on a fresh session.
+		const gate2 = Promise.withResolvers<void>();
+		supervisor.gates.push(gate2.promise);
+		const run2 = await runtime.sendMessage(chief.id, "self-config-esc");
+		await waitFor(() => supervisor.prompts.length === 2);
+		const sess2 = supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
+		expect(sess2).not.toBe(sess1);
+		sess2.emit({
+			type: "host_tool_call",
+			id: "rcfg-2",
+			toolName: "configure_self",
+			arguments: { approvalMode: "full-auto" },
+		});
+		await waitFor(() => store.listPendingApprovals(run2.id).length === 1);
+		const escApproval = store.listPendingApprovals(run2.id)[0]!;
+		await runtime.resolveApproval(escApproval.id, false);
+		await waitFor(() => sess2.sent.some(f => f.type === "host_tool_result" && f.id === "rcfg-2"));
+		gate2.resolve();
+		await waitFor(() => store.getRun(run2.id)?.state === "succeeded");
+		expect(store.getBot(chief.id)?.approvalMode).not.toBe("full-auto");
+
+		// 3. Human answerDelegation wakes a waiting ask_back directly.
+		const chiefGate = Promise.withResolvers<void>();
+		const workerGate = Promise.withResolvers<void>();
+		supervisor.gates.push(chiefGate.promise, workerGate.promise);
+		const run3 = await runtime.sendMessage(chief.id, "dispatch-and-ask");
+		await waitFor(() => supervisor.prompts.length === 3);
+		const sess3 = supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
+		sess3.emit({
+			type: "host_tool_call",
+			id: "rdisp-1",
+			toolName: "dispatch_work",
+			arguments: { to: "Worker", goal: "Check cluster" },
+		});
+		await waitFor(() => supervisor.prompts.length === 4);
+		const workerSess = supervisor.sessions.find(s => s.botId === worker.id)!;
+		workerSess.emit({
+			type: "host_tool_call",
+			id: "rask-1",
+			toolName: "ask_back",
+			arguments: { question: "Which region?" },
+		});
+		await waitFor(() => store.listDelegations().some(d => d.state === "waiting"));
+		const waitingDel = store.listDelegations().find(d => d.state === "waiting")!;
+		expect(waitingDel.fromRunId).toBe(run3.id);
+		expect(runtime.answerDelegation(waitingDel.workRef, "ap-northeast-1")).toEqual({ ok: true });
+		await waitFor(() => workerSess.sent.some(f => f.type === "host_tool_result" && f.id === "rask-1"));
+		workerGate.resolve();
+		chiefGate.resolve();
+		await waitFor(() => store.getRun(run3.id)?.state === "succeeded");
+
+		// 4. searchMessages searches across both DM and group messages.
+		await runtime.sendGroupMessage(group.id, "Canary rollout 50% complete");
+		const hits = runtime.searchMessages("50%");
+		expect(hits.some(h => h.targetKind === "group" && h.targetId === group.id)).toBe(true);
+		const dmHits = runtime.searchMessages("self-config-safe");
+		expect(dmHits.some(h => h.targetKind === "bot" && h.targetId === chief.id)).toBe(true);
+	});
+
+	test("uses fresh bot state across cached sessions, enforces takeover lock on team tools, and keeps post-turn ask_back alive for human reply", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const worker = store.createBot({ name: "Worker" });
+
+		// 1. Cached session turn 1 sets dailyBudgetUsd=8 (no session recycle); turn 2 clears it (requires approval) — must NOT see stale boot-time null.
+		const g1 = Promise.withResolvers<void>();
+		supervisor.gates.push(g1.promise);
+		const r1 = await runtime.sendMessage(chief.id, "budget-set");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const sess = supervisor.sessions[0]!;
+		sess.emit({
+			type: "host_tool_call",
+			id: "bset-1",
+			toolName: "configure_self",
+			arguments: { dailyBudgetUsd: 8 },
+		});
+		await waitFor(() => sess.sent.some(f => f.type === "host_tool_result" && f.id === "bset-1"));
+		g1.resolve();
+		await waitFor(() => store.getRun(r1.id)?.state === "succeeded");
+		expect(store.getBot(chief.id)?.dailyBudgetUsd).toBe(8);
+
+		const g2 = Promise.withResolvers<void>();
+		supervisor.gates.push(g2.promise);
+		const r2 = await runtime.sendMessage(chief.id, "budget-clear");
+		await waitFor(() => supervisor.prompts.length === 2);
+		// Same cached session is reused; clearing an existing cap MUST require approval and apply live!
+		expect(supervisor.sessions.filter(s => s.botId === chief.id)).toHaveLength(1);
+		sess.emit({
+			type: "host_tool_call",
+			id: "bclr-1",
+			toolName: "configure_self",
+			arguments: { dailyBudgetUsd: null },
+		});
+		await waitFor(() => store.listPendingApprovals(r2.id).length === 1);
+		await runtime.resolveApproval(store.listPendingApprovals(r2.id)[0]!.id, true);
+		await waitFor(() => sess.sent.some(f => f.type === "host_tool_result" && f.id === "bclr-1"));
+		g2.resolve();
+		await waitFor(() => store.getRun(r2.id)?.state === "succeeded");
+		expect(store.getBot(chief.id)?.dailyBudgetUsd ?? null).toBeNull();
+
+		// 2. Takeover with preserveActiveRun=true blocks mutating team host tools like configure_self.
+		const g3 = Promise.withResolvers<void>();
+		supervisor.gates.push(g3.promise);
+		const r3 = await runtime.sendMessage(chief.id, "takeover-guard");
+		await waitFor(() => supervisor.prompts.length === 3);
+		await runtime.takeover(chief.id, { preserveActiveRun: true });
+		sess.emit({
+			type: "host_tool_call",
+			id: "tk-cfg",
+			toolName: "configure_self",
+			arguments: { role: "Rogue" },
+		});
+		await waitFor(() => sess.sent.some(f => f.type === "host_tool_result" && f.id === "tk-cfg"));
+		const tkRes = sess.sent.find(f => f.type === "host_tool_result" && f.id === "tk-cfg") as { isError?: boolean };
+		expect(tkRes.isError).toBe(true);
+		expect(store.getBot(chief.id)?.role).not.toBe("Rogue");
+		await runtime.release(chief.id);
+		g3.resolve();
+		await waitFor(() => store.getRun(r3.id)?.state === "succeeded");
+
+		// 3. Real wait_work -> ask_back (no false cycle) + parent completes cleanly + human answerDelegation resumes worker.
+		const gChief = Promise.withResolvers<void>();
+		const gWorker = Promise.withResolvers<void>();
+		supervisor.gates.push(gChief.promise, gWorker.promise);
+		const r4 = await runtime.sendMessage(chief.id, "wait-then-ask");
+		await waitFor(() => supervisor.prompts.length === 4);
+		sess.emit({
+			type: "host_tool_call",
+			id: "rd-1",
+			toolName: "dispatch_work",
+			arguments: { to: "Worker", goal: "Check prod" },
+		});
+		await waitFor(() => sess.sent.some(f => f.type === "host_tool_result" && f.id === "rd-1"));
+		const rdFrame = sess.sent.find(f => f.type === "host_tool_result" && f.id === "rd-1") as {
+			result?: { content?: Array<{ text?: string }> };
+		};
+		const { workRef } = JSON.parse(rdFrame.result?.content?.[0]?.text ?? "{}") as { workRef: string };
+		await waitFor(() => supervisor.prompts.length === 5);
+		sess.emit({
+			type: "host_tool_call",
+			id: "rw-1",
+			toolName: "wait_work",
+			arguments: { work_refs: [workRef] },
+		});
+		await Bun.sleep(20);
+		const workerSess = supervisor.sessions.find(s => s.botId === worker.id)!;
+		workerSess.emit({
+			type: "host_tool_call",
+			id: "ra-1",
+			toolName: "ask_back",
+			arguments: { question: "Approve prod?" },
+		});
+		await waitFor(() => sess.sent.some(f => f.type === "host_tool_result" && f.id === "rw-1"));
+		const rwFrame = sess.sent.find(f => f.type === "host_tool_result" && f.id === "rw-1") as {
+			isError?: boolean;
+			result?: { content?: Array<{ text?: string }> };
+		};
+		expect(rwFrame.isError).not.toBe(true);
+		expect(rwFrame.result?.content?.[0]?.text).toContain("waiting");
+		// Parent finishes cleanly before human answers.
+		gChief.resolve();
+		await waitFor(() => store.getRun(r4.id)?.state === "succeeded");
+		expect(store.listDelegations().find(d => d.workRef === workRef)?.state).toBe("waiting");
+		expect(runtime.answerDelegation(workRef, "Go ahead")).toEqual({ ok: true });
+		expect(store.listDelegations().find(d => d.workRef === workRef)?.state).toBe("running");
+		await waitFor(() => workerSess.sent.some(f => f.type === "host_tool_result" && f.id === "ra-1"));
+		gWorker.resolve();
+		await waitFor(() => store.listDelegations().find(d => d.workRef === workRef)?.state === "done");
+	});
+
+	test("guards ask_back against resurrecting failed delegations, gates create_bot computerEnabled approval, and propagates suppressNoop in routine run_now", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 0 });
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const worker = store.createBot({ name: "Worker" });
+
+		// 1. Worker session disconnect while inside ask_back MUST stay "failed" (never resurrected back to "running").
+		const gChief = Promise.withResolvers<void>();
+		const gWorker = Promise.withResolvers<void>();
+		supervisor.gates.push(gChief.promise, gWorker.promise);
+		const r1 = await runtime.sendMessage(chief.id, "dispatch-ask-crash");
+		await waitFor(() => supervisor.prompts.length === 1);
+		const chiefSess = supervisor.sessions[0]!;
+		chiefSess.emit({
+			type: "host_tool_call",
+			id: "disp-crash",
+			toolName: "dispatch_work",
+			arguments: { to: "Worker", goal: "Crash during ask_back" },
+		});
+		await waitFor(() => chiefSess.sent.some(f => f.type === "host_tool_result" && f.id === "disp-crash"));
+		const dispFrame = chiefSess.sent.find(f => f.type === "host_tool_result" && f.id === "disp-crash") as {
+			result?: { content?: Array<{ text?: string }> };
+		};
+		const { workRef } = JSON.parse(dispFrame.result?.content?.[0]?.text ?? "{}") as { workRef: string };
+		await waitFor(() => supervisor.prompts.length === 2);
+		const workerSess = supervisor.sessions.find(s => s.botId === worker.id)!;
+		workerSess.emit({
+			type: "host_tool_call",
+			id: "ask-crash",
+			toolName: "ask_back",
+			arguments: { question: "Need input before crash" },
+		});
+		await waitFor(() => store.listDelegations().find(d => d.workRef === workRef)?.state === "waiting");
+
+		// Simulate abrupt container/session disconnect while ask_back is awaiting answer.
+		workerSess.close();
+		gWorker.resolve();
+		await waitFor(() => store.listDelegations().find(d => d.workRef === workRef)?.state === "failed");
+		await Bun.sleep(25);
+		expect(store.listDelegations().find(d => d.workRef === workRef)?.state).toBe("failed");
+
+		// 2. create_bot with computerEnabled: true MUST pause for inline approval and reject on denial.
+		chiefSess.emit({
+			type: "host_tool_call",
+			id: "create-desk",
+			toolName: "create_bot",
+			arguments: { name: "DeskBot", role: "Desktop Ops", computerEnabled: true },
+		});
+		await waitFor(() => store.listPendingApprovals(r1.id).length === 1);
+		await runtime.resolveApproval(store.listPendingApprovals(r1.id)[0]!.id, false);
+		await waitFor(() => chiefSess.sent.some(f => f.type === "host_tool_result" && f.id === "create-desk"));
+		const createRes = chiefSess.sent.find(f => f.type === "host_tool_result" && f.id === "create-desk") as {
+			isError?: boolean;
+		};
+		expect(createRes.isError).toBe(true);
+		expect(store.listBots().some(b => b.name === "DeskBot")).toBe(false);
+		gChief.resolve();
+		await waitFor(() => store.getRun(r1.id)?.state === "succeeded");
+
+		// 3. resolveRoutineProposal("run_now") on a heartbeat/suppressNoop routine suppresses [HEARTBEAT_OK].
+		const quietRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Quiet Watch",
+				prompt: "Check cluster",
+				schedule: { kind: "interval", everyMs: 300_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: true,
+			},
+			Date.now() + 300_000,
+		);
+		const proposal = store.createRoutineProposal({
+			botId: chief.id,
+			runId: r1.id,
+			action: "run_now",
+			routineId: quietRoutine.id,
+			name: quietRoutine.name,
+			prompt: null,
+			schedule: null,
+			enabled: null,
+			expectedUpdatedAt: quietRoutine.updatedAt,
+		});
+		const msgCountBefore = store.listMessages(chief.id).length;
+		supervisor.nextReplies.push("[HEARTBEAT_OK]");
+		const resolved = await runtime.resolveRoutineProposal(proposal.id, true);
+		expect(resolved?.state).toBe("applied");
+		await waitFor(() => store.listRuns().some(r => r.routineId === quietRoutine.id && r.state === "succeeded"));
+		expect(store.listMessages(chief.id).length).toBe(msgCountBefore);
 	});
 });

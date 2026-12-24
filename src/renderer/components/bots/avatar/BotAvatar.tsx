@@ -1,6 +1,7 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { BotProfile } from "../../../../shared/bot-protocol";
 import { type MountedAvatar, mountAvatar } from "./engine/dom";
+import { canvasSupported } from "./engine/dom/paint";
 import type { AvatarMood, AvatarState } from "./engine/types";
 import { defaultAvatarForId, resolveAvatarDefinition } from "./presets";
 
@@ -50,12 +51,7 @@ function mapAvatarState(state: BotAvatarState): { state: AvatarState; mood: Avat
 
 function canUseCanvasMount(): boolean {
 	if (typeof window === "undefined" || typeof document === "undefined") return false;
-	try {
-		const canvas = document.createElement("canvas");
-		return typeof canvas.getContext === "function" && canvas.getContext("2d") !== null;
-	} catch {
-		return false;
-	}
+	return canvasSupported();
 }
 
 export interface BotAvatarProps {
@@ -76,7 +72,7 @@ function isActiveAvatarState(state: BotAvatarState): boolean {
 	return state === "working" || state === "thinking" || state === "waiting" || state === "done";
 }
 
-export function BotAvatar({
+export const BotAvatar = memo(function BotAvatar({
 	botId,
 	shape,
 	color,
@@ -203,9 +199,9 @@ export function BotAvatar({
 			style={{ width: size, height: size, aspectRatio: "1 / 1", ...style }}
 		/>
 	);
-}
+});
 
-export function RoomAvatar({
+export const RoomAvatar = memo(function RoomAvatar({
 	members,
 	size = 36,
 	className = "",
@@ -248,4 +244,4 @@ export function RoomAvatar({
 			))}
 		</div>
 	);
-}
+});

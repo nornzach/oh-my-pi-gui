@@ -11,17 +11,26 @@ import type {
 	BotConnectorActionInput,
 	BotConnectorActionResult,
 	BotConnectorSnapshot,
+	BotContainerStats,
 	BotEvent,
 	BotFileEntry,
+	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotLogEntry,
+	BotMemoryItem,
+	BotMemoryScope,
 	BotMessage,
+	BotMessageSearchHit,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotSkillItem,
 	BotWorkspaceSettings,
+	CreateBotFileWatchInput,
 	CreateBotInput,
+	CreateBotMemoryInput,
 	CreateGroupInput,
 	CreateRoutineInput,
 	LocalDockerStatus,
@@ -31,7 +40,9 @@ import type {
 	RemoteExposureMode,
 	RemotePreflightReport,
 	SavedRemoteHost,
+	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMemoryInput,
 	UpdateGroupInput,
 } from "./bot-protocol";
 import type { KeyEventLike } from "./chord";
@@ -462,8 +473,23 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
 	BOTS_LOCAL_MARK_READ: "bots:local-mark-read",
+	BOTS_LOCAL_GET_COMPUTER: "bots:local-get-computer",
+	BOTS_LOCAL_GET_STATS: "bots:local-get-stats",
+	BOTS_LOCAL_LIST_LOGS: "bots:local-list-logs",
+	BOTS_LOCAL_MEMORY_LIST: "bots:local-memory-list",
+	BOTS_LOCAL_MEMORY_ADD: "bots:local-memory-add",
+	BOTS_LOCAL_MEMORY_UPDATE: "bots:local-memory-update",
+	BOTS_LOCAL_MEMORY_DELETE: "bots:local-memory-delete",
+	BOTS_LOCAL_WATCHES_LIST: "bots:local-watches-list",
+	BOTS_LOCAL_WATCHES_CREATE: "bots:local-watches-create",
+	BOTS_LOCAL_WATCHES_UPDATE: "bots:local-watches-update",
+	BOTS_LOCAL_WATCHES_DELETE: "bots:local-watches-delete",
 	BOTS_LOCAL_CONNECTORS_SEARCH: "bots:local-connectors-search",
 	BOTS_LOCAL_CONNECTOR_ACTION: "bots:local-connector-action",
+	BOTS_LOCAL_LIST_SKILLS: "bots:local-list-skills",
+	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
+	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
+	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
@@ -1655,8 +1681,13 @@ export interface OmpApi {
 		createBot(input: CreateBotInput): Promise<BotProfile>;
 		updateBot(botId: string, patch: UpdateBotInput): Promise<BotProfile>;
 		deleteBot(botId: string): Promise<void>;
-		sendMessage(botId: string, content: string, attachments?: BotAttachment[]): Promise<BotRun>;
-		loadMessages(botId: string): Promise<BotMessage[]>;
+		sendMessage(
+			botId: string,
+			content: string,
+			attachments?: BotAttachment[],
+			clientMessageId?: string,
+		): Promise<BotRun>;
+		loadMessages(botId: string, options?: { limit?: number; beforeCreatedAt?: number }): Promise<BotMessage[]>;
 		resetSession(botId: string): Promise<void>;
 		createRoutine(input: CreateRoutineInput): Promise<BotRoutine>;
 		updateRoutine?(
@@ -1671,7 +1702,7 @@ export interface OmpApi {
 		updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): Promise<BotWorkspaceSettings>;
 		cancelRun(runId: string): Promise<BotRun | null>;
 		resolveApproval(approvalId: string, approved: boolean, choice?: string): Promise<BotApproval | null>;
-		takeover(botId: string): Promise<BotComputer>;
+		takeover(botId: string, options?: { preserveActiveRun?: boolean }): Promise<BotComputer>;
 		release(botId: string): Promise<BotComputer>;
 		listFiles(botId: string, path?: string): Promise<BotFileEntry[]>;
 		readFile(botId: string, path: string): Promise<string>;
@@ -1681,12 +1712,45 @@ export interface OmpApi {
 		createGroup(input: CreateGroupInput): Promise<BotGroup>;
 		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
 		deleteGroup(groupId: string): Promise<void>;
-		sendGroupMessage(groupId: string, content: string, attachments?: BotAttachment[]): Promise<BotGroupMessage>;
-		loadGroupMessages(groupId: string): Promise<BotGroupMessage[]>;
+		sendGroupMessage(
+			groupId: string,
+			content: string,
+			attachments?: BotAttachment[],
+			clientMessageId?: string,
+		): Promise<BotGroupMessage>;
+		loadGroupMessages(
+			groupId: string,
+			options?: { limit?: number; beforeCreatedAt?: number },
+		): Promise<BotGroupMessage[]>;
 		markRead(targetKey: string, readAt?: number): Promise<void>;
+		getComputer?(botId: string): Promise<BotComputer>;
+		getStats?(botId: string): Promise<BotContainerStats>;
+		listLogs?(botId?: string, limit?: number): Promise<BotLogEntry[]>;
+		listMemories?(filter?: {
+			scope?: BotMemoryScope;
+			scopeId?: string;
+			query?: string;
+			limit?: number;
+		}): Promise<BotMemoryItem[]>;
+		addMemory?(input: CreateBotMemoryInput): Promise<BotMemoryItem>;
+		updateMemory?(id: string, patch: UpdateBotMemoryInput): Promise<BotMemoryItem | null>;
+		deleteMemory?(id: string): Promise<{ ok: boolean }>;
+		listFileWatches?(botId?: string): Promise<BotFileWatch[]>;
+		createFileWatch?(input: CreateBotFileWatchInput): Promise<BotFileWatch>;
+		updateFileWatch?(id: string, patch: UpdateBotFileWatchInput): Promise<BotFileWatch | null>;
+		deleteFileWatch?(id: string): Promise<{ ok: boolean }>;
 		onOpenTarget?(callback: (target: BotOpenTarget) => void): () => void;
 		searchConnectors(query?: string, options?: { refresh?: boolean; botId?: string }): Promise<BotConnectorSnapshot>;
-		runConnectorAction(input: BotConnectorActionInput): Promise<BotConnectorActionResult>;
+		runConnectorAction(input: BotConnectorActionInput, botId?: string): Promise<BotConnectorActionResult>;
+		listSkills?(botId?: string): Promise<BotSkillItem[]>;
+		answerViewCard?(
+			targetKind: "bot" | "group",
+			messageId: string,
+			answer: string,
+			dismissed?: boolean,
+		): Promise<{ ok: boolean }>;
+		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
+		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		dockerStatus(): Promise<LocalDockerStatus>;
 		dockerStart(): Promise<LocalDockerStatus>;
 		dockerStop(): Promise<LocalDockerStatus>;

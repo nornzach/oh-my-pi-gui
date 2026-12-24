@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import type { BotEvent, BotRoutineProposal } from "./protocol";
 import { BotEventBus, type BotRuntime } from "./runtime";
-import { BotHostServer, PairingRateLimiter } from "./server";
+import { BotHostServer, corsOrigin, PairingRateLimiter } from "./server";
 import { BotStore } from "./store";
 import { MAX_FILE_BODY_BYTES, MAX_JSON_BODY_BYTES, readLimitedBody } from "./supervisor-client";
 
@@ -83,6 +84,12 @@ async function fixture(): Promise<Fixture> {
 		runManual: async (botId: string) => store.createRun(botId, "manual"),
 		createBot: async (input: Parameters<BotStore["createBot"]>[0]) => store.createBot(input),
 		updateBot: async (id: string, patch: Parameters<BotStore["updateBot"]>[1]) => store.updateBot(id, patch),
+		listMemories: (filter: Parameters<BotStore["listMemories"]>[0]) => store.listMemories(filter),
+		addMemory: (input: Parameters<BotStore["addMemoryItem"]>[0]) => store.addMemoryItem(input).item,
+		updateMemory: (id: string, patch: Parameters<BotStore["updateMemoryItem"]>[1]) =>
+			store.updateMemoryItem(id, patch),
+		deleteMemory: (id: string) => ({ ok: store.deleteMemoryItem(id) }),
+		triggerWebhook: async (webhook: { botId: string }) => store.createRun(webhook.botId, "routine"),
 	} as unknown as BotRuntime;
 	const host = new BotHostServer(store, runtime);
 	const server = host.start(0);
@@ -138,17 +145,66 @@ describe("BotHostServer security boundaries", () => {
 		expect(response.headers.get("vary")).toContain("Origin");
 	});
 
-	test("pairs native clients and rate limits repeated attempts per server", async () => {
+	test("rejects Origin: null on remote hosts and ignores untrusted x-forwarded-host", async () => {
+		expect(corsOrigin("null", "bots.example.com")).toEqual({ allowed: false, allowOrigin: null });
+		expect(corsOrigin("null", "127.0.0.1:8080")).toEqual({ allowed: true, allowOrigin: "null" });
+
 		const current = await fixture();
+		const spoofed = await fetch(`${current.baseUrl}/health`, {
+			headers: {
+				origin: "https://evil.example.com",
+				"x-forwarded-host": "evil.example.com",
+			},
+		});
+		expect(spoofed.status).toBe(403);
+	});
+
+	test("pairs once per code with unique device tokens, supports token rotation/revocation, and rate limits failures", async () => {
+		const current = await fixture();
+		expect(current.host.pairing.code).toHaveLength(8);
 		const paired = await fetch(`${current.baseUrl}/api/pair`, {
-			...jsonRequest({ code: current.host.pairing.code }),
+			...jsonRequest({ code: current.host.pairing.code, deviceName: "MacBook Pro" }),
 			headers: { "content-type": "application/json", origin: "null" },
 		});
 		expect(paired.status).toBe(200);
 		expect(paired.headers.get("access-control-allow-origin")).toBe("null");
-		expect(await paired.json()).toEqual({ token: current.token });
+		const pairedBody = (await paired.json()) as { token: string; tokenId: string };
+		expect(pairedBody.token).toBeTruthy();
+		expect(pairedBody.token).not.toBe(current.token);
+		expect(pairedBody.tokenId).toBeTruthy();
 
-		for (let attempt = 0; attempt < 9; attempt++) {
+		// Pairing code is strictly single-use: replaying the same code fails with 401.
+		const replay = await fetch(`${current.baseUrl}/api/pair`, jsonRequest({ code: current.host.pairing.code }));
+		expect(replay.status).toBe(401);
+
+		// Newly paired device token can list and revoke tokens.
+		const listRes = await fetch(`${current.baseUrl}/api/tokens`, {
+			headers: { authorization: `Bearer ${pairedBody.token}` },
+		});
+		expect(listRes.status).toBe(200);
+		const listData = (await listRes.json()) as { tokens: Array<{ id: string; name: string }> };
+		expect(listData.tokens.some(t => t.id === pairedBody.tokenId && t.name === "MacBook Pro")).toBe(true);
+
+		const rotatedRes = await api(current, `/api/tokens/${pairedBody.tokenId}/rotate`, { method: "POST" });
+		expect(rotatedRes.status).toBe(200);
+		const rotated = (await rotatedRes.json()) as { token: string };
+		expect(rotated.token).not.toBe(pairedBody.token);
+		// Old token immediately fails.
+		expect(
+			(await fetch(`${current.baseUrl}/api/bots`, { headers: { authorization: `Bearer ${pairedBody.token}` } }))
+				.status,
+		).toBe(401);
+		// Rotated token succeeds.
+		expect(
+			(await fetch(`${current.baseUrl}/api/bots`, { headers: { authorization: `Bearer ${rotated.token}` } })).status,
+		).toBe(200);
+		// Revoking disables it permanently.
+		expect((await api(current, `/api/tokens/${pairedBody.tokenId}`, { method: "DELETE" })).status).toBe(200);
+		expect(
+			(await fetch(`${current.baseUrl}/api/bots`, { headers: { authorization: `Bearer ${rotated.token}` } })).status,
+		).toBe(401);
+
+		for (let attempt = 0; attempt < 8; attempt++) {
 			const response = await fetch(`${current.baseUrl}/api/pair`, jsonRequest({ code: "wrong" }));
 			expect(response.status).toBe(401);
 		}
@@ -368,11 +424,13 @@ describe("BotHostServer security boundaries", () => {
 		expect(bootstrap.status).toBe(200);
 		const body = (await bootstrap.json()) as { computers?: Record<string, unknown>; pairingCode?: string };
 		expect(body.computers).toBeDefined();
-		expect(body.pairingCode).toBe(current.host.pairing.code);
+		expect(body.pairingCode).toBeUndefined();
 
-		const pairing = await api(current, "/api/pairing");
-		expect(pairing.status).toBe(200);
-		expect(await pairing.json()).toEqual({ pairingCode: current.host.pairing.code });
+		const pairing = await api(current, "/api/pairing/codes", { method: "POST" });
+		expect(pairing.status).toBe(201);
+		const pairingBody = (await pairing.json()) as { pairingCode: string; expiresAt: number };
+		expect(pairingBody.pairingCode).toMatch(/^[A-Z0-9]{8}$/);
+		expect(pairingBody.expiresAt).toBeGreaterThan(Date.now());
 		expect((await fetch(`${current.baseUrl}/api/pairing`)).status).toBe(401);
 	});
 
@@ -432,5 +490,154 @@ describe("BotHostServer security boundaries", () => {
 
 		const unauthStats = await fetch(`${current.baseUrl}/api/bots/${bot.id}/computer/stats`);
 		expect(unauthStats.status).toBe(401);
+	});
+
+	test("supports memory CRUD API and HMAC-verified inbound webhooks with dedup and rate limiting", async () => {
+		const current = await fixture();
+		const bot = current.store.createBot({ name: "Ops Bot" });
+
+		// Memory CRUD API
+		const memCreated = await api(
+			current,
+			"/api/memory",
+			jsonRequest({
+				scope: "bot",
+				scopeId: bot.id,
+				content: "Deploy window is Fridays 18:00 UTC",
+				kind: "decision",
+				pinned: true,
+			}),
+		);
+		expect(memCreated.status).toBe(201);
+		const { item } = (await memCreated.json()) as { item: { id: string; pinned: boolean } };
+		expect(item.pinned).toBe(true);
+
+		const memList = await api(current, `/api/memory?scope=bot&scopeId=${bot.id}&q=Deploy`);
+		expect(memList.status).toBe(200);
+		const listBody = (await memList.json()) as { items: Array<{ id: string }> };
+		expect(listBody.items.some(m => m.id === item.id)).toBe(true);
+
+		const memDeleted = await api(current, `/api/memory/${item.id}`, { method: "DELETE" });
+		expect(memDeleted.status).toBe(200);
+
+		// Webhook creation & HMAC-SHA256 enforcement
+		const hookRes = await api(
+			current,
+			`/api/bots/${bot.id}/webhooks`,
+			jsonRequest({ name: "Deploy Hook", rateLimitPerMin: 2 }),
+		);
+		expect(hookRes.status).toBe(201);
+		const { webhook, secret } = (await hookRes.json()) as { webhook: { id: string }; secret: string };
+		expect(secret.length).toBeGreaterThanOrEqual(32);
+
+		const payload = JSON.stringify({ event: "deploy.failed", service: "api" });
+		const badSig = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": "sha256=deadbeef" },
+			body: payload,
+		});
+		expect(badSig.status).toBe(401);
+
+		const sig = `sha256=${createHmac("sha256", secret).update(payload).digest("hex")}`;
+		const first = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": sig, "x-delivery-id": "del-1" },
+			body: payload,
+		});
+		expect(first.status).toBe(202);
+
+		// Duplicate X-Delivery-Id is deduplicated
+		const dup = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": sig, "x-delivery-id": "del-1" },
+			body: payload,
+		});
+		expect(dup.status).toBe(200);
+		expect(((await dup.json()) as { deduplicated?: boolean }).deduplicated).toBe(true);
+
+		// Replaying identical signed body with a different unsigned delivery header is also deduplicated
+		const bodyReplay = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": sig, "x-delivery-id": "del-spoof" },
+			body: payload,
+		});
+		expect(bodyReplay.status).toBe(200);
+		expect(((await bodyReplay.json()) as { deduplicated?: boolean }).deduplicated).toBe(true);
+
+		// Second distinct payload consumes slot 2/2
+		const payload2 = JSON.stringify({ event: "deploy.failed", service: "worker" });
+		const sig2 = `sha256=${createHmac("sha256", secret).update(payload2).digest("hex")}`;
+		const second = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": sig2, "x-delivery-id": "del-2" },
+			body: payload2,
+		});
+		expect(second.status).toBe(202);
+
+		// Third distinct request within 1 minute exceeds rateLimitPerMin=2
+		const payload3 = JSON.stringify({ event: "deploy.failed", service: "billing" });
+		const sig3 = `sha256=${createHmac("sha256", secret).update(payload3).digest("hex")}`;
+		const third = await fetch(`${current.baseUrl}/hooks/${webhook.id}`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-signature-256": sig3, "x-delivery-id": "del-3" },
+			body: payload3,
+		});
+		expect(third.status).toBe(429);
+		// A 429-rejected delivery MUST NOT be persisted into webhook_deliveries (so later retries succeed).
+		expect(current.store.hasWebhookDelivery(webhook.id, "hdr:del-3")).toBe(false);
+	});
+
+	test("deletes legacy plaintext pairing.token on migration, invalidates tickets on revoke, and resyncs when afterSeq > latestSeq", async () => {
+		const store = new BotStore(":memory:");
+		store.setSetting("pairing.token", "legacy-plaintext-token-value");
+		const imported = store.importLegacyApiToken("legacy-plaintext-token-value");
+		expect(imported.id).toBeTruthy();
+		expect(store.getSetting("pairing.token")).toBeNull();
+		expect(store.verifyApiToken("legacy-plaintext-token-value")?.id).toBe(imported.id);
+		store.close();
+
+		// Host restart resets BotEventBus seq to 0; clients with a higher afterSeq must get truncated=true
+		const bus = new BotEventBus();
+		expect(bus.replaySince(42)).toEqual({ events: [], truncated: true, latestSeq: 0 });
+
+		// Revoking a device token invalidates its previously minted event ticket
+		const current = await fixture();
+		const paired = await fetch(`${current.baseUrl}/api/pair`, {
+			...jsonRequest({ code: current.host.pairing.code, deviceName: "Tablet" }),
+			headers: { "content-type": "application/json", origin: "null" },
+		});
+		const { token: deviceToken, tokenId } = (await paired.json()) as { token: string; tokenId: string };
+		const ticketRes = await fetch(`${current.baseUrl}/api/events`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${deviceToken}` },
+		});
+		expect(ticketRes.status).toBe(200);
+		const { ticket } = (await ticketRes.json()) as { ticket: string };
+
+		// Also mint a VNC ticket with the device token before revoking it.
+		const bot = current.store.createBot({ name: "VncRevokeBot" });
+		current.store.setComputer({
+			botId: bot.id,
+			state: "running",
+			containerId: "container-1",
+			ip: "127.0.0.1",
+			takeover: true,
+		});
+		const vncTicketRes = await fetch(`${current.baseUrl}/api/bots/${bot.id}/computer/vnc/ticket`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${deviceToken}` },
+		});
+		expect(vncTicketRes.status).toBe(200);
+		const { ticket: vncTicket } = (await vncTicketRes.json()) as { ticket: string };
+
+		expect((await api(current, `/api/tokens/${tokenId}`, { method: "DELETE" })).status).toBe(200);
+
+		const wsUpgrade = await fetch(`${current.baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}`);
+		expect(wsUpgrade.status).toBe(401);
+		// Revoked token's VNC ticket MUST also fail on non-consuming vnc.html requests.
+		const vncPageRes = await fetch(
+			`${current.baseUrl}/api/bots/${bot.id}/computer/vnc/vnc.html?ticket=${encodeURIComponent(vncTicket)}`,
+		);
+		expect(vncPageRes.status).toBe(401);
 	});
 });

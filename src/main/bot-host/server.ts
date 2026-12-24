@@ -1,5 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
+import { startOfTodayMs } from "../../shared/bot-core/message-utils";
+import { RfbReadOnlyFilter } from "../../shared/bot-core/rfb-filter";
+import type { BotConnectorActionInput, BotMemoryKind, BotMemoryScope } from "../../shared/bot-protocol";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type {
 	BotActMode,
@@ -16,23 +19,44 @@ import type {
 } from "./protocol";
 import { type BotRuntime, wrapRoutinePrompt } from "./runtime";
 import type { BotStore } from "./store";
-import {
-	MAX_FILE_BODY_BYTES,
-	RequestBodyError,
-	readLimitedBody,
-	readLimitedJson,
-	timingSafeTokenEqual,
-} from "./supervisor-client";
+import { MAX_FILE_BODY_BYTES, RequestBodyError, readLimitedBody, readLimitedJson } from "./supervisor-client";
 
 interface EventSocket {
-	unsubscribe?: () => void;
 	pingTimer?: NodeJS.Timeout;
+	tokenId?: string;
+	afterSeq?: number;
 	botId?: string;
 	vnc?: boolean;
 	readOnly?: boolean;
-	rfbHandshakeDone?: boolean;
+	rfbFilter?: RfbReadOnlyFilter;
 	pendingRemote?: Array<string | Buffer | Uint8Array>;
 	remote?: WebSocket;
+}
+
+const WS_BACKPRESSURE_DROP_DELTA_BYTES = 1024 * 1024;
+const WS_BACKPRESSURE_CLOSE_BYTES = 4 * 1024 * 1024;
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+
+function verifyWebhookHmac(
+	secret: string,
+	rawBody: Uint8Array,
+	signatureHeader: string | null,
+	timestampHeader?: string | null,
+): boolean {
+	if (!signatureHeader) return false;
+	const clean = signatureHeader.trim().replace(/^sha256=/i, "");
+	if (!/^[a-fA-F0-9]{64}$/.test(clean)) return false;
+	const actual = Buffer.from(clean, "hex");
+	if (timestampHeader?.trim()) {
+		const tsSec = Number(timestampHeader.trim());
+		const nowSec = Math.floor(Date.now() / 1000);
+		if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) return false;
+		const signedPayload = Buffer.concat([Buffer.from(`${timestampHeader.trim()}.`, "utf8"), Buffer.from(rawBody)]);
+		const expectedTs = createHmac("sha256", secret).update(signedPayload).digest();
+		if (actual.length === expectedTs.length && timingSafeEqual(actual, expectedTs)) return true;
+	}
+	const expected = createHmac("sha256", secret).update(rawBody).digest();
+	return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 const json = (body: unknown, status = 200): Response =>
@@ -53,6 +77,21 @@ const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const ALLOWED_CONTAINER_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
 const MAX_APPROVAL_TIMEOUT_SEC = 86_400;
+const MIN_APPROVAL_TIMEOUT_SEC = 30;
+const DEFAULT_APPROVAL_TIMEOUT_SEC = 600;
+export const HOST_PROTOCOL_VERSION = "2";
+export const HOST_CAPABILITIES = [
+	"smart-auto",
+	"memory-fts",
+	"logs",
+	"skills",
+	"view-card-persist",
+	"message-pagination",
+	"oauth-url",
+	"self-config",
+	"ask-back-answer",
+	"message-search",
+] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,6 +132,8 @@ function validateBotCapabilityFields(
 	| "containerProfile"
 	| "containerCpus"
 	| "containerMemoryMb"
+	| "dailyBudgetUsd"
+	| "maxRunCostUsd"
 > {
 	const result: Pick<
 		UpdateBotInput,
@@ -105,6 +146,8 @@ function validateBotCapabilityFields(
 		| "containerProfile"
 		| "containerCpus"
 		| "containerMemoryMb"
+		| "dailyBudgetUsd"
+		| "maxRunCostUsd"
 	> = {};
 	if (record.approvalMode !== undefined) {
 		if (
@@ -142,7 +185,13 @@ function validateBotCapabilityFields(
 		) {
 			throw new RequestBodyError("approvalTimeoutSec must be a non-negative number.", 400);
 		}
-		result.approvalTimeoutSec = Math.min(MAX_APPROVAL_TIMEOUT_SEC, Math.round(record.approvalTimeoutSec));
+		result.approvalTimeoutSec =
+			record.approvalTimeoutSec === 0
+				? DEFAULT_APPROVAL_TIMEOUT_SEC
+				: Math.max(
+						MIN_APPROVAL_TIMEOUT_SEC,
+						Math.min(MAX_APPROVAL_TIMEOUT_SEC, Math.round(record.approvalTimeoutSec)),
+					);
 	}
 	if (record.containerProfile !== undefined) {
 		if (
@@ -174,6 +223,32 @@ function validateBotCapabilityFields(
 			throw new RequestBodyError("containerMemoryMb must be between 256 and 32768.", 400);
 		}
 		result.containerMemoryMb = Math.round(record.containerMemoryMb);
+	}
+	if (record.dailyBudgetUsd !== undefined) {
+		if (record.dailyBudgetUsd === null) {
+			result.dailyBudgetUsd = null;
+		} else if (
+			typeof record.dailyBudgetUsd !== "number" ||
+			!Number.isFinite(record.dailyBudgetUsd) ||
+			record.dailyBudgetUsd < 0
+		) {
+			throw new RequestBodyError("dailyBudgetUsd must be a non-negative number or null.", 400);
+		} else {
+			result.dailyBudgetUsd = record.dailyBudgetUsd > 0 ? record.dailyBudgetUsd : null;
+		}
+	}
+	if (record.maxRunCostUsd !== undefined) {
+		if (record.maxRunCostUsd === null) {
+			result.maxRunCostUsd = null;
+		} else if (
+			typeof record.maxRunCostUsd !== "number" ||
+			!Number.isFinite(record.maxRunCostUsd) ||
+			record.maxRunCostUsd < 0
+		) {
+			throw new RequestBodyError("maxRunCostUsd must be a non-negative number or null.", 400);
+		} else {
+			result.maxRunCostUsd = record.maxRunCostUsd > 0 ? record.maxRunCostUsd : null;
+		}
 	}
 	return result;
 }
@@ -247,9 +322,29 @@ export interface CorsDecision {
 	allowOrigin: string | null;
 }
 
-export function corsOrigin(origin: string | null, requestHost?: string | null): CorsDecision {
+export interface CorsOptions {
+	allowNullOrigin?: boolean;
+}
+
+function isLoopbackHost(host?: string | null): boolean {
+	if (!host) return false;
+	const clean = host.split(",")[0]?.trim().toLowerCase() ?? "";
+	if (!clean) return false;
+	if (/^\[::1\](?::\d+)?$/.test(clean)) return true;
+	const hostname = clean.replace(/:\d+$/, "");
+	return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+}
+
+export function corsOrigin(origin: string | null, requestHost?: string | null, options?: CorsOptions): CorsDecision {
 	if (origin === null) return { allowed: true, allowOrigin: null };
-	if (origin === "null" || origin === "file://") return { allowed: true, allowOrigin: origin };
+	if (origin === "file://") return { allowed: true, allowOrigin: origin };
+	if (origin === "null") {
+		const allowNull =
+			options?.allowNullOrigin === true ||
+			process.env.OMP_BOT_ALLOW_NULL_ORIGIN === "1" ||
+			isLoopbackHost(requestHost);
+		return allowNull ? { allowed: true, allowOrigin: "null" } : { allowed: false, allowOrigin: null };
+	}
 	try {
 		const parsed = new URL(origin);
 		if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.origin === origin) {
@@ -325,37 +420,161 @@ export class PairingRateLimiter {
 	}
 }
 
+const GLOBAL_PAIR_CIRCUIT_THRESHOLD = 15;
+const GLOBAL_PAIR_CIRCUIT_LOCK_MS = 60_000;
+const VNC_STATIC_SESSION_TTL_MS = 15 * 60_000;
+
 export class BotHostServer {
 	readonly #store: BotStore;
 	readonly #runtime: BotRuntime;
-	readonly #code: string;
-	readonly #token: string;
+	#code: string;
+	#codeExpiresAt: number;
+	readonly #bootstrapToken: string;
 	readonly #pairingAttempts = new PairingRateLimiter();
-	readonly #eventTickets = new Set<string>();
+	#consecutivePairFailures = 0;
+	#pairCircuitLockedUntil = 0;
+	readonly #eventTickets = new Map<string, { tokenId: string; expiresAt: number }>();
+	readonly #eventSockets = new Set<ServerWebSocket<EventSocket>>();
 	readonly #vncSockets = new Set<ServerWebSocket<EventSocket>>();
+	readonly #consumedVncWsTickets = new Map<string, number>();
+	readonly #vncTicketOwners = new Map<string, { tokenId: string; expiresAt: number }>();
+	readonly #recentVncAccess = new Map<string, number>();
+	readonly #webhookRateWindows = new Map<string, number[]>();
 	#unsubscribe: (() => void) | null = null;
 	#server: Server<EventSocket> | null = null;
 
 	constructor(store: BotStore, runtime: BotRuntime) {
 		this.#store = store;
 		this.#runtime = runtime;
-		this.#code = store.getSetting("pairing.code") ?? randomBytes(3).toString("hex").toUpperCase();
-		this.#token = store.getSetting("pairing.token") ?? randomBytes(32).toString("base64url");
-		store.setSetting("pairing.code", this.#code);
-		store.setSetting("pairing.token", this.#token);
+		// Migrate any legacy single static pairing token into api_tokens so already-paired clients survive upgrade.
+		const legacyToken = store.getSetting("pairing.token");
+		if (legacyToken) {
+			store.importLegacyApiToken(legacyToken, "Primary Client");
+			this.#bootstrapToken = legacyToken;
+		} else {
+			const existingActive = store.listApiTokens().some(item => item.revokedAt === null);
+			if (!existingActive) {
+				const issued = store.issueApiToken("Primary Client");
+				this.#bootstrapToken = issued.token;
+			} else {
+				this.#bootstrapToken = "";
+			}
+		}
+		const initialTtlMs = Math.max(
+			60_000,
+			Number(process.env.OMP_BOT_INITIAL_PAIRING_TTL_MS ?? 10 * 60_000) || 10 * 60_000,
+		);
+		const created = store.createPairingCode(initialTtlMs);
+		this.#code = created.code;
+		this.#codeExpiresAt = created.expiresAt;
 	}
 
-	get pairing(): { code: string; token: string } {
-		return { code: this.#code, token: this.#token };
+	get pairing(): { code: string; expiresAt: number; token: string } {
+		return { code: this.#code, expiresAt: this.#codeExpiresAt, token: this.#bootstrapToken };
+	}
+
+	#authenticate(request: Request): { id: string; name: string } | null {
+		const authHeader = request.headers.get("authorization") ?? "";
+		const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+		if (!bearer) return null;
+		return this.#store.verifyApiToken(bearer);
+	}
+
+	#disconnectTokenSockets(tokenId: string): void {
+		// Purge pending tickets minted by the revoked/rotated token so they cannot open new sockets (P0-3).
+		for (const [ticket, entry] of this.#eventTickets) {
+			if (entry.tokenId === tokenId) this.#eventTickets.delete(ticket);
+		}
+		for (const [ticket, entry] of this.#vncTicketOwners) {
+			if (entry.tokenId === tokenId) {
+				this.#vncTicketOwners.delete(ticket);
+				this.#consumedVncWsTickets.set(ticket, Date.now() + VNC_STATIC_SESSION_TTL_MS);
+				this.#runtime.revokeVncTicket?.(ticket);
+			}
+		}
+		for (const socket of this.#eventSockets) {
+			if (socket.data.tokenId === tokenId) {
+				try {
+					socket.close(4001, "Token revoked");
+				} catch {
+					// ignore
+				}
+			}
+		}
+		for (const socket of this.#vncSockets) {
+			if (socket.data.tokenId === tokenId) {
+				try {
+					socket.close(4001, "Token revoked");
+				} catch {
+					// ignore
+				}
+			}
+		}
+	}
+
+	#markRecentVncAccess(botId: string): void {
+		const now = Date.now();
+		this.#recentVncAccess.set(botId, now + VNC_STATIC_SESSION_TTL_MS);
+		if (this.#recentVncAccess.size > 256) {
+			for (const [id, exp] of this.#recentVncAccess) {
+				if (exp <= now) this.#recentVncAccess.delete(id);
+			}
+		}
+	}
+
+	#hasRecentVncAccess(botId: string): boolean {
+		const exp = this.#recentVncAccess.get(botId);
+		if (!exp) return false;
+		if (exp <= Date.now()) {
+			this.#recentVncAccess.delete(botId);
+			return false;
+		}
+		return true;
+	}
+
+	#recordVncTicketOwner(ticket: string, tokenId: string): void {
+		const now = Date.now();
+		if (this.#vncTicketOwners.size >= 128) {
+			for (const [key, entry] of this.#vncTicketOwners) {
+				if (entry.expiresAt <= now) this.#vncTicketOwners.delete(key);
+			}
+		}
+		this.#vncTicketOwners.set(ticket, { tokenId, expiresAt: now + VNC_STATIC_SESSION_TTL_MS });
+	}
+
+	#resolveVncTicket(ticket: string, botId: string, consume: boolean): "control" | "watch" | null {
+		if (!ticket) return null;
+		const now = Date.now();
+		for (const [key, exp] of this.#consumedVncWsTickets) {
+			if (exp <= now) this.#consumedVncWsTickets.delete(key);
+		}
+		// Reject consumed or revoked tickets unconditionally (even on non-consuming vnc.html loads).
+		if (this.#consumedVncWsTickets.has(ticket)) return null;
+		const controlMatch = this.#runtime.resolveVncTicket(ticket, consume ? { consume: true } : undefined) === botId;
+		if (controlMatch) {
+			if (consume) this.#consumedVncWsTickets.set(ticket, now + VNC_STATIC_SESSION_TTL_MS);
+			return "control";
+		}
+		const watchMatch =
+			typeof this.#runtime.resolveWatchVncTicket === "function" &&
+			this.#runtime.resolveWatchVncTicket(ticket, consume ? { consume: true } : undefined) === botId;
+		if (watchMatch) {
+			if (consume) this.#consumedVncWsTickets.set(ticket, now + VNC_STATIC_SESSION_TTL_MS);
+			return "watch";
+		}
+		return null;
 	}
 
 	start(port: number): Server<EventSocket> {
+		const trustProxy = process.env.OMP_BOT_TRUST_PROXY === "1";
 		const server = Bun.serve<EventSocket>({
 			port,
 			hostname: "0.0.0.0",
 			fetch: async (request, server) => {
 				const url = new URL(request.url);
-				const requestHost = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
+				const requestHost = trustProxy
+					? (request.headers.get("x-forwarded-host") ?? request.headers.get("host"))
+					: request.headers.get("host");
 				const cors = corsOrigin(request.headers.get("origin"), requestHost);
 				if (!cors.allowed) return withCors(error("Origin not allowed.", 403), cors);
 				const respond = (response: Response) => withCors(response, cors);
@@ -370,7 +589,77 @@ export class BotHostServer {
 						}),
 					);
 				}
-				if (url.pathname === "/health") return respond(json({ ok: true }));
+				if (url.pathname === "/health") {
+					return respond(
+						json({
+							ok: true,
+							hostVersion: HOST_PROTOCOL_VERSION,
+							capabilities: [...HOST_CAPABILITIES],
+						}),
+					);
+				}
+				const hookMatch = /^\/hooks\/([a-zA-Z0-9_-]{8,80})$/.exec(url.pathname);
+				if (hookMatch && request.method === "POST") {
+					const webhookId = hookMatch[1]!;
+					const stored = this.#store.getWebhook(webhookId);
+					if (!stored?.enabled) return respond(error("Webhook not found.", 404));
+					let rawBody: Uint8Array;
+					try {
+						rawBody = await readLimitedBody(request, MAX_WEBHOOK_BODY_BYTES);
+					} catch (cause) {
+						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
+						return respond(error("Invalid webhook body.", 400));
+					}
+					const sigHeader =
+						request.headers.get("x-signature-256") ??
+						request.headers.get("x-hub-signature-256") ??
+						request.headers.get("x-omp-signature-256");
+					const tsHeader = request.headers.get("x-webhook-timestamp");
+					if (!verifyWebhookHmac(stored.secret, rawBody, sigHeader, tsHeader)) {
+						return respond(error("Invalid webhook signature.", 401));
+					}
+					const now = Date.now();
+					// Check already-recorded dedup keys (read-only) BEFORE rate-limit counting so retries of
+					// already-delivered events return 200 without consuming quota, while 429-rejected bursts
+					// are NOT persisted into webhook_deliveries and can be safely retried later.
+					const bodyHash = createHash("sha256").update(rawBody).digest("hex");
+					const deliveryHeader =
+						request.headers.get("x-delivery-id") ??
+						request.headers.get("x-github-delivery") ??
+						request.headers.get("x-webhook-id") ??
+						request.headers.get("idempotency-key");
+					const bodyKey = `body:${bodyHash}`;
+					const hdrKey = deliveryHeader?.trim() ? `hdr:${deliveryHeader.trim().slice(0, 128)}` : null;
+					if (
+						this.#store.hasWebhookDelivery(webhookId, bodyKey, now) ||
+						(hdrKey && this.#store.hasWebhookDelivery(webhookId, hdrKey, now))
+					) {
+						return respond(json({ ok: true, deduplicated: true }, 200));
+					}
+					const windowHits = (this.#webhookRateWindows.get(webhookId) ?? []).filter(ts => now - ts < 60_000);
+					if (windowHits.length >= stored.rateLimitPerMin) {
+						return respond(error("Webhook rate limit exceeded.", 429));
+					}
+					const bodyFresh = this.#store.tryRecordWebhookDelivery(webhookId, bodyKey, now);
+					const hdrFresh = hdrKey ? this.#store.tryRecordWebhookDelivery(webhookId, hdrKey, now) : true;
+					if (!bodyFresh || !hdrFresh) {
+						return respond(json({ ok: true, deduplicated: true }, 200));
+					}
+					windowHits.push(now);
+					this.#webhookRateWindows.set(webhookId, windowHits);
+					try {
+						const payloadText = new TextDecoder().decode(rawBody);
+						const run = await this.#runtime.triggerWebhook(stored, payloadText);
+						return respond(json({ ok: true, runId: run.id }, 202));
+					} catch (cause) {
+						// Roll back dedup keys & rate-limit slot if triggerWebhook rejected (e.g. daily cap).
+						this.#store.deleteWebhookDelivery(webhookId, bodyKey);
+						if (hdrKey) this.#store.deleteWebhookDelivery(webhookId, hdrKey);
+						const idx = windowHits.lastIndexOf(now);
+						if (idx >= 0) windowHits.splice(idx, 1);
+						return respond(error(cause instanceof Error ? cause.message : String(cause), 429));
+					}
+				}
 				if (url.pathname === "/internal/routine-requests" && request.method === "POST") {
 					const token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
 					if (!token || !this.#runtime.hasRoutineToken(token)) return respond(error("Unauthorized.", 401));
@@ -416,6 +705,13 @@ export class BotHostServer {
 					}
 				}
 				if (url.pathname === "/api/pair" && request.method === "POST") {
+					const now = Date.now();
+					if (now < this.#pairCircuitLockedUntil) {
+						const retrySec = Math.max(1, Math.ceil((this.#pairCircuitLockedUntil - now) / 1000));
+						const response = error("Pairing temporarily locked due to repeated failures.", 429);
+						response.headers.set("retry-after", String(retrySec));
+						return respond(response);
+					}
 					const remoteIp = server.requestIP(request)?.address ?? "unknown";
 					const attempt = this.#pairingAttempts.check(remoteIp);
 					if (!attempt.allowed) {
@@ -423,38 +719,68 @@ export class BotHostServer {
 						response.headers.set("retry-after", String(attempt.retryAfterSeconds));
 						return respond(response);
 					}
-					let body: { code?: unknown } | null;
+					let body: { code?: unknown; deviceName?: unknown } | null;
 					try {
-						body = await readLimitedJson<{ code?: unknown } | null>(request);
+						body = await readLimitedJson<{ code?: unknown; deviceName?: unknown } | null>(request);
 					} catch (cause) {
 						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
 						return respond(error("Invalid pairing code.", 401));
 					}
-					if (typeof body?.code !== "string" || !timingSafeTokenEqual(body.code, this.#code)) {
-						return respond(error("Invalid pairing code.", 401));
+					if (typeof body?.code !== "string" || !this.#store.consumePairingCode(body.code, now)) {
+						this.#consecutivePairFailures++;
+						if (this.#consecutivePairFailures >= GLOBAL_PAIR_CIRCUIT_THRESHOLD) {
+							this.#pairCircuitLockedUntil = now + GLOBAL_PAIR_CIRCUIT_LOCK_MS;
+							this.#consecutivePairFailures = 0;
+						}
+						return respond(error("Invalid or expired pairing code.", 401));
 					}
-					return respond(json({ token: this.#token }));
+					this.#consecutivePairFailures = 0;
+					this.#pairCircuitLockedUntil = 0;
+					const deviceName =
+						typeof body.deviceName === "string" && body.deviceName.trim()
+							? body.deviceName.trim()
+							: "Desktop Client";
+					const issued = this.#store.issueApiToken(deviceName, now);
+					return respond(json({ token: issued.token, tokenId: issued.id }));
 				}
 				if (url.pathname === "/api/events" && request.method === "GET") {
 					const ticket = url.searchParams.get("ticket") ?? "";
-					if (!this.#eventTickets.has(ticket)) return respond(error("Unauthorized.", 401));
+					const entry = this.#eventTickets.get(ticket);
+					if (!entry || entry.expiresAt <= Date.now()) {
+						this.#eventTickets.delete(ticket);
+						return respond(error("Unauthorized.", 401));
+					}
 					this.#eventTickets.delete(ticket);
-					if (server.upgrade(request, { data: {}, headers: upgradeHeaders })) return;
+					const rawAfterSeq = url.searchParams.get("afterSeq");
+					const parsedAfterSeq =
+						rawAfterSeq !== null && /^\d+$/.test(rawAfterSeq) ? Number.parseInt(rawAfterSeq, 10) : undefined;
+					if (
+						server.upgrade(request, {
+							data: { tokenId: entry.tokenId, afterSeq: parsedAfterSeq },
+							headers: upgradeHeaders,
+						})
+					)
+						return;
 					return respond(error("WebSocket upgrade failed.", 500));
 				}
 				const vncSocket = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/websockify$/.exec(url.pathname);
 				if (vncSocket) {
 					const ticket = url.searchParams.get("ticket") ?? "";
 					const botId = vncSocket[1]!;
-					const controlMatch = this.#runtime.resolveVncTicket(ticket) === botId;
-					const watchMatch =
-						!controlMatch &&
-						typeof this.#runtime.resolveWatchVncTicket === "function" &&
-						this.#runtime.resolveWatchVncTicket(ticket) === botId;
-					if (!controlMatch && !watchMatch) return respond(error("Unauthorized.", 401));
+					const ticketMode = this.#resolveVncTicket(ticket, botId, true);
+					if (!ticketMode) return respond(error("Unauthorized.", 401));
+					const ownerTokenId = this.#vncTicketOwners.get(ticket)?.tokenId;
+					this.#vncTicketOwners.delete(ticket);
+					this.#markRecentVncAccess(botId);
 					if (
 						server.upgrade(request, {
-							data: { botId, vnc: true, readOnly: watchMatch },
+							data: {
+								botId,
+								tokenId: ownerTokenId,
+								vnc: true,
+								readOnly: ticketMode === "watch",
+								rfbFilter: ticketMode === "watch" ? new RfbReadOnlyFilter() : undefined,
+							},
 							headers: upgradeHeaders,
 						})
 					)
@@ -463,25 +789,30 @@ export class BotHostServer {
 				}
 				const vncTicket = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/ticket$/.exec(url.pathname);
 				if (vncTicket && request.method === "POST") {
-					const authHeader = request.headers.get("authorization") ?? "";
-					const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-					if (!timingSafeTokenEqual(bearer, this.#token)) return respond(error("Unauthorized.", 401));
-					const computer = await this.#runtime.getComputer(vncTicket[1]!);
+					const auth = this.#authenticate(request);
+					if (!auth) return respond(error("Unauthorized.", 401));
+					const botId = vncTicket[1]!;
+					const computer = await this.#runtime.getComputer(botId);
 					if (computer.profile === "headless") {
 						return respond(error("Desktop view is unavailable in headless container mode.", 409));
 					}
 					const body = await readLimitedJson<{ mode?: unknown }>(request).catch(() => ({}) as { mode?: unknown });
 					const watch = body?.mode === "watch";
 					if (watch && typeof this.#runtime.issueWatchVncTicket === "function") {
-						const ticket = this.#runtime.issueWatchVncTicket(vncTicket[1]!);
+						const ticket = this.#runtime.issueWatchVncTicket(botId);
+						this.#recordVncTicketOwner(ticket, auth.id);
+						this.#markRecentVncAccess(botId);
 						return respond(json({ ticket, mode: "watch" }));
 					}
 					if (!computer.takeover) return respond(error("Take control before opening the bot desktop.", 409));
-					const ticket = this.#runtime.issueVncTicket(vncTicket[1]!);
+					const ticket = this.#runtime.issueVncTicket(botId);
+					this.#recordVncTicketOwner(ticket, auth.id);
+					this.#markRecentVncAccess(botId);
 					return respond(json({ ticket, mode: "control" }));
 				}
 				const vncPage = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/(.*)$/.exec(url.pathname);
 				if (vncPage) {
+					const botId = vncPage[1]!;
 					const path = vncPage[2] ?? "";
 					if (path.includes("..") || path.includes("\\")) return respond(error("Invalid VNC path.", 400));
 					const isPage = path === "" || path === "vnc.html";
@@ -490,19 +821,28 @@ export class BotHostServer {
 					let watchTicket = false;
 					if (isPage) {
 						const ticket = url.searchParams.get("ticket") ?? "";
-						const botId = vncPage[1]!;
-						const controlMatch = this.#runtime.resolveVncTicket(ticket) === botId;
-						const watchMatch =
-							!controlMatch &&
-							typeof this.#runtime.resolveWatchVncTicket === "function" &&
-							this.#runtime.resolveWatchVncTicket(ticket) === botId;
-						if (!controlMatch && !watchMatch) return respond(error("Unauthorized.", 401));
-						watchTicket = watchMatch;
+						const ticketMode = this.#resolveVncTicket(ticket, botId, false);
+						if (!ticketMode) return respond(error("Unauthorized.", 401));
+						watchTicket = ticketMode === "watch";
+						this.#markRecentVncAccess(botId);
 					}
-					const computer = await this.#runtime.getComputer(vncPage[1]!);
-					if (!computer.ip || (isPage && !watchTicket && !computer.takeover))
+					// Static noVNC subresources NEVER trigger an unauthenticated docker inspect via supervisor.
+					const computer = isPage ? await this.#runtime.getComputer(botId) : this.#store.getComputer(botId);
+					if (computer.profile === "headless") {
+						return respond(error("Desktop view is unavailable in headless container mode.", 409));
+					}
+					if (!isPage && !computer.takeover && !this.#hasRecentVncAccess(botId)) {
+						return respond(error("Unauthorized.", 401));
+					}
+					if (isPage && !watchTicket && !computer.takeover) {
 						return respond(error("Bot computer is not ready.", 503));
+					}
 					try {
+						if (typeof this.#runtime.fetchVncAsset === "function") {
+							const asset = await this.#runtime.fetchVncAsset(botId, path || "vnc.html");
+							return respond(new Response(asset.body, { status: asset.status, headers: asset.headers }));
+						}
+						if (!computer.ip) return respond(error("Bot computer is not ready.", 503));
 						const upstream = await fetch(`http://${computer.ip}:6080/${path}`);
 						return respond(new Response(upstream.body, { status: upstream.status, headers: upstream.headers }));
 					} catch {
@@ -510,10 +850,9 @@ export class BotHostServer {
 					}
 				}
 				if (url.pathname.startsWith("/api/")) {
-					const authHeader = request.headers.get("authorization") ?? "";
-					const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-					if (!timingSafeTokenEqual(bearer, this.#token)) return respond(error("Unauthorized.", 401));
-					return respond(await this.#api(request, url));
+					const auth = this.#authenticate(request);
+					if (!auth) return respond(error("Unauthorized.", 401));
+					return respond(await this.#api(request, url, auth.id));
 				}
 				return respond(error("Not found.", 404));
 			},
@@ -524,7 +863,25 @@ export class BotHostServer {
 						void this.#openVnc(socket);
 						return;
 					}
-					socket.data.unsubscribe = this.#runtime.events.subscribe(event => socket.send(JSON.stringify(event)));
+					this.#eventSockets.add(socket);
+					if (socket.data.afterSeq !== undefined) {
+						const replay = this.#runtime.events.replaySince(socket.data.afterSeq);
+						if (replay.truncated) {
+							try {
+								socket.send(JSON.stringify({ type: "resync_required", latestSeq: replay.latestSeq }));
+							} catch {
+								// ignore
+							}
+						} else {
+							for (const entry of replay.events) {
+								try {
+									socket.send(JSON.stringify({ ...entry.event, seq: entry.seq }));
+								} catch {
+									break;
+								}
+							}
+						}
+					}
 					const pingTimer = setInterval(() => {
 						try {
 							socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
@@ -536,43 +893,68 @@ export class BotHostServer {
 					socket.data.pingTimer = pingTimer;
 				},
 				close: socket => {
+					this.#eventSockets.delete(socket);
 					this.#vncSockets.delete(socket);
 					if (socket.data.pingTimer) {
 						clearInterval(socket.data.pingTimer);
 						socket.data.pingTimer = undefined;
 					}
-					socket.data.unsubscribe?.();
 					socket.data.remote?.close();
 				},
 				message: (socket, message) => {
+					let outbound: string | Buffer | Uint8Array = message;
 					if (socket.data.readOnly) {
-						// Allow RFB handshake & framebuffer update requests (0, 2, 3), block client input opcodes (4=KeyEvent, 5=PointerEvent, 6=ClientCutText) once initialized.
+						const filter = socket.data.rfbFilter ?? new RfbReadOnlyFilter();
+						socket.data.rfbFilter = filter;
 						const bytes =
 							typeof message === "string" ? new TextEncoder().encode(message) : new Uint8Array(message);
-						if (!socket.data.rfbHandshakeDone) {
-							// ClientInit is a 1-byte shared-flag frame; SetPixelFormat(0)/SetEncodings(2)/FramebufferUpdateRequest(3) mark post-handshake.
-							if (bytes.byteLength >= 4 && (bytes[0] === 0 || bytes[0] === 2 || bytes[0] === 3)) {
-								socket.data.rfbHandshakeDone = true;
+						const decision = filter.filterClientFrame(bytes);
+						if (decision.action === "close") {
+							try {
+								socket.close(1008, decision.reason);
+							} catch {
+								// ignore
 							}
-						} else if (bytes.byteLength > 0 && (bytes[0] === 4 || bytes[0] === 5 || bytes[0] === 6)) {
+							socket.data.remote?.close();
 							return;
 						}
+						if (decision.payload.byteLength === 0) return;
+						outbound = decision.payload;
 					}
 					const remote = socket.data.remote;
 					if (remote && remote.readyState === WebSocket.OPEN) {
-						remote.send(message);
+						remote.send(outbound);
 					} else if (socket.data.botId) {
 						socket.data.pendingRemote = socket.data.pendingRemote ?? [];
-						if (socket.data.pendingRemote.length < 128) socket.data.pendingRemote.push(message);
+						if (socket.data.pendingRemote.length < 128) socket.data.pendingRemote.push(outbound);
 					}
 				},
 			},
 		});
 		this.#server = server;
-		this.#unsubscribe = this.#runtime.events.subscribe(event => {
-			if (event.type !== "computer.updated" || event.computer.takeover) return;
-			for (const socket of this.#vncSockets) {
-				if (socket.data.botId === event.computer.botId && !socket.data.readOnly) socket.close();
+		this.#unsubscribe = this.#runtime.events.subscribeWithSeq(({ seq, event }) => {
+			if (event.type === "computer.updated" && !event.computer.takeover) {
+				for (const socket of this.#vncSockets) {
+					if (socket.data.botId === event.computer.botId && !socket.data.readOnly) socket.close();
+				}
+			}
+			if (this.#eventSockets.size === 0) return;
+			const isDelta = event.type === "message.delta" || event.type === "group.delta";
+			const serialized = JSON.stringify({ ...event, seq });
+			for (const socket of this.#eventSockets) {
+				try {
+					const buffered = typeof socket.getBufferedAmount === "function" ? socket.getBufferedAmount() : 0;
+					if (buffered > WS_BACKPRESSURE_CLOSE_BYTES) {
+						socket.close(1008, "Slow consumer backpressure limit exceeded");
+						continue;
+					}
+					if (isDelta && buffered > WS_BACKPRESSURE_DROP_DELTA_BYTES) {
+						continue;
+					}
+					socket.send(serialized);
+				} catch {
+					// socket closing
+				}
 			}
 		});
 		return server;
@@ -584,17 +966,29 @@ export class BotHostServer {
 		this.#server?.stop(true);
 		this.#server = null;
 		this.#eventTickets.clear();
+		this.#eventSockets.clear();
 		this.#vncSockets.clear();
+		this.#vncTicketOwners.clear();
+		this.#consumedVncWsTickets.clear();
+		this.#recentVncAccess.clear();
 	}
 
 	async #openVnc(socket: ServerWebSocket<EventSocket>): Promise<void> {
 		try {
-			const computer = await this.#runtime.getComputer(socket.data.botId ?? "");
+			const botId = socket.data.botId ?? "";
+			const computer = await this.#runtime.getComputer(botId);
 			if (!this.#vncSockets.has(socket) || socket.readyState !== 1) return;
-			if (!computer.ip || (!socket.data.readOnly && !computer.takeover))
+			if (!socket.data.readOnly && !computer.takeover) {
 				throw new Error("Bot computer is not under user control.");
-			const remote = new WebSocket(`ws://${computer.ip}:6080/websockify`);
-			remote.binaryType = "arraybuffer";
+			}
+			let remote: WebSocket;
+			if (typeof this.#runtime.openVncSocket === "function") {
+				remote = this.#runtime.openVncSocket(botId);
+			} else {
+				if (!computer.ip) throw new Error("Bot computer is not ready.");
+				remote = new WebSocket(`ws://${computer.ip}:6080/websockify`);
+				remote.binaryType = "arraybuffer";
+			}
 			socket.data.remote = remote;
 			remote.addEventListener("open", () => {
 				if (!this.#vncSockets.has(socket) || socket.readyState !== 1) {
@@ -606,6 +1000,13 @@ export class BotHostServer {
 				}
 			});
 			remote.addEventListener("message", event => {
+				if (socket.data.rfbFilter && event.data instanceof ArrayBuffer) {
+					socket.data.rfbFilter.onServerBytes(new Uint8Array(event.data));
+				} else if (socket.data.rfbFilter && ArrayBuffer.isView(event.data)) {
+					socket.data.rfbFilter.onServerBytes(
+						new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength),
+					);
+				}
 				if (socket.readyState === 1) socket.send(event.data);
 			});
 			remote.addEventListener("close", () => {
@@ -619,18 +1020,46 @@ export class BotHostServer {
 		}
 	}
 
-	async #api(request: Request, url: URL): Promise<Response> {
+	async #api(request: Request, url: URL, currentTokenId: string): Promise<Response> {
 		try {
 			const parts = url.pathname.split("/").filter(Boolean);
 			const route = parts.slice(1);
 			if (route.length === 1 && route[0] === "events" && request.method === "POST") {
 				const ticket = randomBytes(32).toString("base64url");
-				this.#eventTickets.add(ticket);
+				this.#eventTickets.set(ticket, { tokenId: currentTokenId, expiresAt: Date.now() + 30_000 });
 				setTimeout(() => this.#eventTickets.delete(ticket), 30_000).unref();
 				return json({ ticket });
 			}
 			if (route.length === 1 && route[0] === "pairing" && request.method === "GET") {
-				return json({ pairingCode: this.#code });
+				if (Date.now() >= this.#codeExpiresAt) {
+					const created = this.#store.createPairingCode(10 * 60_000);
+					this.#code = created.code;
+					this.#codeExpiresAt = created.expiresAt;
+				}
+				return json({ pairingCode: this.#code, expiresAt: this.#codeExpiresAt }, 200);
+			}
+			if (route.length === 2 && route[0] === "pairing" && route[1] === "codes" && request.method === "POST") {
+				const created = this.#store.createPairingCode(10 * 60_000);
+				this.#code = created.code;
+				this.#codeExpiresAt = created.expiresAt;
+				return json({ pairingCode: created.code, expiresAt: created.expiresAt }, 201);
+			}
+			if (route[0] === "tokens") {
+				if (route.length === 1 && request.method === "GET") {
+					return json({ tokens: this.#store.listApiTokens(), currentTokenId });
+				}
+				if (route.length === 3 && route[2] === "rotate" && request.method === "POST") {
+					const rotated = this.#store.rotateApiToken(route[1]!);
+					if (!rotated) return error("Token not found or already revoked.", 404);
+					this.#disconnectTokenSockets(route[1]!);
+					return json(rotated);
+				}
+				if (route.length === 2 && request.method === "DELETE") {
+					const revoked = this.#store.revokeApiToken(route[1]!);
+					if (!revoked) return error("Token not found or already revoked.", 404);
+					this.#disconnectTokenSockets(route[1]!);
+					return json({ ok: true });
+				}
 			}
 			if (route.length === 1 && route[0] === "bootstrap" && request.method === "GET") {
 				const bots = this.#store.listBots();
@@ -652,7 +1081,11 @@ export class BotHostServer {
 					computers,
 					targetSummaries: this.#store.listTargetSummaries(),
 					workspaceSettings: this.#store.getWorkspaceSettings(),
-					pairingCode: this.#code,
+					latestSeq: this.#runtime.events.latestSeq,
+					dailyRoutineRunsByBot: this.#store.getDailyRoutineCountsByBot(Date.now() - 24 * 60 * 60_000),
+					dailyCostByBot: this.#store.getDailyCostByBot(startOfTodayMs()),
+					hostVersion: HOST_PROTOCOL_VERSION,
+					capabilities: [...HOST_CAPABILITIES],
 				});
 			}
 			if (route.length === 1 && route[0] === "read" && request.method === "POST") {
@@ -716,16 +1149,77 @@ export class BotHostServer {
 					await this.#runtime.resetSession(botId);
 					return json({ ok: true });
 				}
-				if (route[2] === "messages") {
-					if (request.method === "GET") return json({ messages: this.#store.listMessages(botId) });
+				if (route[2] === "logs" && request.method === "GET") {
+					const rawLimit = Number(url.searchParams.get("limit") ?? 200);
+					const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
+					return json({ logs: this.#store.listLogs(botId, limit) });
+				}
+				if (route[2] === "skills" && request.method === "GET") {
+					return json({ skills: await this.#runtime.listSkills(botId) });
+				}
+				if (route[2] === "connectors") {
+					if (route.length === 3 && request.method === "GET") {
+						const q = url.searchParams.get("q") ?? "";
+						const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+						return json(await this.#runtime.searchConnectors(botId, q, { refresh }));
+					}
+					if (route.length === 4 && route[3] === "action" && request.method === "POST") {
+						const body = await readLimitedJson<BotConnectorActionInput>(request);
+						return json(await this.#runtime.runConnectorAction(botId, body));
+					}
+				}
+				if (route[2] === "webhooks") {
+					if (request.method === "GET") {
+						return json({ webhooks: this.#store.listWebhooks(botId) });
+					}
 					if (request.method === "POST") {
-						const body = await readLimitedJson<{ content?: unknown; attachments?: unknown }>(request);
+						const body = await readLimitedJson<unknown>(request);
+						if (!isPlainRecord(body)) return error("Webhook payload must be a JSON object.", 400);
+						const created = this.#store.createWebhook({
+							botId,
+							name: typeof body.name === "string" ? body.name : "",
+							promptTemplate: typeof body.promptTemplate === "string" ? body.promptTemplate : undefined,
+							enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+							rateLimitPerMin: typeof body.rateLimitPerMin === "number" ? body.rateLimitPerMin : undefined,
+						});
+						this.#audit(botId, "webhook.create", created.webhook.name);
+						return json(created, 201);
+					}
+				}
+				if (route[2] === "messages") {
+					if (route.length === 5 && route[4] === "view-card" && request.method === "PATCH") {
+						const body = await readLimitedJson<{ answer?: unknown; dismissed?: unknown }>(request);
+						const answer = typeof body.answer === "string" ? body.answer : "";
+						const result = this.#runtime.answerViewCard("bot", route[3]!, answer, body.dismissed === true);
+						return result.ok ? json(result) : error("Message or view card not found.", 404);
+					}
+					if (request.method === "GET") {
+						const rawLimit = Number(url.searchParams.get("limit") ?? 200);
+						const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 200;
+						const rawBefore = url.searchParams.get("before");
+						const parsedBefore = rawBefore !== null ? Number(rawBefore) : Number.NaN;
+						const beforeCreatedAt = Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
+						return json({ messages: this.#store.listMessages(botId, limit, beforeCreatedAt) });
+					}
+					if (request.method === "POST") {
+						const body = await readLimitedJson<{
+							content?: unknown;
+							attachments?: unknown;
+							clientMessageId?: unknown;
+						}>(request);
 						const content = typeof body.content === "string" ? body.content : "";
 						const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+						const clientMessageId =
+							typeof body.clientMessageId === "string" && body.clientMessageId.trim()
+								? body.clientMessageId.trim().slice(0, 128)
+								: undefined;
 						if (!content.trim() && (!attachments || attachments.length === 0)) {
 							return error("Message or attachment is required.");
 						}
-						return json({ run: await this.#runtime.sendMessage(botId, content, attachments) }, 201);
+						return json(
+							{ run: await this.#runtime.sendMessage(botId, content, attachments, clientMessageId) },
+							201,
+						);
 					}
 				}
 				if (route[2] === "routines") {
@@ -848,9 +1342,24 @@ export class BotHostServer {
 						...(typeof body.prompt === "string" && body.prompt.trim() ? { prompt: body.prompt.trim() } : {}),
 						...(scheduleChanged ? { schedule: nextSchedule } : {}),
 						...(typeof body.enabled === "boolean" ? { enabled: nextEnabled } : {}),
+						...(body.mode === "full" || body.mode === "heartbeat" ? { mode: body.mode } : {}),
+						...(typeof body.model === "string" || body.model === null ? { model: body.model } : {}),
+						...(typeof body.precheckCommand === "string" || body.precheckCommand === null
+							? { precheckCommand: body.precheckCommand }
+							: {}),
+						...(typeof body.gateModel === "string" || body.gateModel === null
+							? { gateModel: body.gateModel }
+							: {}),
+						...(typeof body.suppressNoop === "boolean" ? { suppressNoop: body.suppressNoop } : {}),
+						...(body.misfirePolicy === "skip" || body.misfirePolicy === "fire_once"
+							? { misfirePolicy: body.misfirePolicy }
+							: {}),
 						...(shouldRecomputeNext ? { nextRunAt } : {}),
 					});
 					if (updated) {
+						if (updated.enabled && !routine.enabled) {
+							this.#store.resetRoutineFailures(updated.id);
+						}
 						this.#runtime.events.emit({ type: "routine.updated", routine: updated });
 						this.#audit(updated.botId, "routine.update", updated.name);
 					}
@@ -863,11 +1372,14 @@ export class BotHostServer {
 					return json({ ok: true });
 				}
 				if (route[2] === "run" && request.method === "POST") {
+					const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
+					const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
 					const run = await this.#runtime.runManual(
 						routine.botId,
 						wrapRoutinePrompt(routine),
 						routine.id,
 						routine.name,
+						{ suppressNoop, modelOverride },
 					);
 					this.#audit(routine.botId, "routine.run", routine.name, run.id);
 					return json({ run }, 201);
@@ -883,6 +1395,9 @@ export class BotHostServer {
 						enabled: nextEnabled,
 						nextRunAt,
 					});
+					if (updated?.enabled && !routine.enabled) {
+						this.#store.resetRoutineFailures(updated.id);
+					}
 					if (updated) {
 						this.#runtime.events.emit({ type: "routine.updated", routine: updated });
 						this.#audit(updated.botId, updated.enabled ? "routine.resume" : "routine.pause", updated.name);
@@ -912,6 +1427,19 @@ export class BotHostServer {
 				const choice = typeof body.choice === "string" ? body.choice : undefined;
 				const approval = await this.#runtime.resolveApproval(route[1], body.approved === true, choice);
 				return approval ? json({ approval }) : error("Approval not found.", 404);
+			}
+			if (route[0] === "delegations" && route[1] && route[2] === "answer" && request.method === "POST") {
+				const body = await readLimitedJson<{ answer?: unknown }>(request);
+				const answer = typeof body.answer === "string" ? body.answer.trim() : "";
+				if (!answer) return error("answer is required.", 400);
+				const result = this.#runtime.answerDelegation(route[1], answer);
+				return result.ok ? json(result) : error(result.error || "Waiting delegation not found.", 404);
+			}
+			if (route[0] === "search" && route[1] === "messages" && request.method === "GET") {
+				const q = url.searchParams.get("q") ?? "";
+				const rawLimit = Number(url.searchParams.get("limit") ?? 30);
+				const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(60, Math.round(rawLimit))) : 30;
+				return json({ hits: this.#runtime.searchMessages(q, limit) });
 			}
 			if (route[0] === "groups") {
 				if (route.length === 1) {
@@ -975,21 +1503,157 @@ export class BotHostServer {
 						}
 					}
 					if (route[2] === "messages") {
-						if (request.method === "GET") return json({ messages: this.#store.listGroupMessages(groupId) });
+						if (route.length === 5 && route[4] === "view-card" && request.method === "PATCH") {
+							const body = await readLimitedJson<{ answer?: unknown; dismissed?: unknown }>(request);
+							const answer = typeof body.answer === "string" ? body.answer : "";
+							const result = this.#runtime.answerViewCard("group", route[3]!, answer, body.dismissed === true);
+							return result.ok ? json(result) : error("Group message or view card not found.", 404);
+						}
+						if (request.method === "GET") {
+							const rawLimit = Number(url.searchParams.get("limit") ?? 250);
+							const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 250;
+							const rawBefore = url.searchParams.get("before");
+							const parsedBefore = rawBefore !== null ? Number(rawBefore) : Number.NaN;
+							const beforeCreatedAt =
+								Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
+							return json({ messages: this.#store.listGroupMessages(groupId, limit, beforeCreatedAt) });
+						}
 						if (request.method === "POST") {
-							const body = await readLimitedJson<{ content?: unknown; attachments?: unknown }>(request);
+							const body = await readLimitedJson<{
+								content?: unknown;
+								attachments?: unknown;
+								clientMessageId?: unknown;
+							}>(request);
 							const content = typeof body.content === "string" ? body.content : "";
 							const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+							const clientMessageId =
+								typeof body.clientMessageId === "string" && body.clientMessageId.trim()
+									? body.clientMessageId.trim().slice(0, 128)
+									: undefined;
 							if (!content.trim() && (!attachments || attachments.length === 0)) {
 								return error("Message or attachment is required.");
 							}
-							return json({ message: await this.#runtime.sendGroupMessage(groupId, content, attachments) }, 201);
+							return json(
+								{
+									message: await this.#runtime.sendGroupMessage(
+										groupId,
+										content,
+										attachments,
+										clientMessageId,
+									),
+								},
+								201,
+							);
 						}
 					}
 				}
 			}
 			if (route.length === 1 && route[0] === "audit" && request.method === "GET")
 				return json({ audit: this.#store.listAudit() });
+			if (route.length === 1 && route[0] === "logs" && request.method === "GET") {
+				const rawLimit = Number(url.searchParams.get("limit") ?? 200);
+				return json({ logs: this.#store.listLogs(undefined, Number.isFinite(rawLimit) ? rawLimit : 200) });
+			}
+			if (route.length === 1 && route[0] === "models" && request.method === "GET") {
+				const botId = url.searchParams.get("botId") ?? undefined;
+				return json({ models: await this.#runtime.listModels(botId) });
+			}
+			if (route.length === 1 && route[0] === "sync-seed" && request.method === "POST") {
+				const body = await readLimitedJson<{ botId?: unknown }>(request).catch(() => ({ botId: undefined }));
+				const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+				return json(await this.#runtime.syncSeed(botId));
+			}
+			if (route[0] === "webhooks" && route.length === 2 && route[1]) {
+				const hookId = route[1];
+				if (request.method === "PATCH") {
+					const body = await readLimitedJson<unknown>(request);
+					if (!isPlainRecord(body)) return error("Webhook update payload must be a JSON object.", 400);
+					const updated = this.#store.updateWebhook(hookId, {
+						...(typeof body.name === "string" ? { name: body.name } : {}),
+						...(typeof body.promptTemplate === "string" ? { promptTemplate: body.promptTemplate } : {}),
+						...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+						...(typeof body.rateLimitPerMin === "number" ? { rateLimitPerMin: body.rateLimitPerMin } : {}),
+					});
+					return updated ? json({ webhook: updated }) : error("Webhook not found.", 404);
+				}
+				if (request.method === "DELETE") {
+					this.#webhookRateWindows.delete(hookId);
+					return this.#store.deleteWebhook(hookId) ? json({ ok: true }) : error("Webhook not found.", 404);
+				}
+			}
+			if (route[0] === "memory") {
+				if (route.length === 1 && request.method === "GET") {
+					const rawScope = url.searchParams.get("scope");
+					const scope: BotMemoryScope | undefined =
+						rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot"
+							? rawScope
+							: undefined;
+					const scopeId = url.searchParams.get("scopeId") ?? undefined;
+					const query = url.searchParams.get("q") ?? undefined;
+					const rawLimit = Number(url.searchParams.get("limit") ?? 100);
+					const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+					return json({ items: this.#runtime.listMemories({ scope, scopeId, query, limit }) });
+				}
+				if (route.length === 1 && request.method === "POST") {
+					const body = await readLimitedJson<unknown>(request);
+					if (!isPlainRecord(body)) return error("Memory payload must be a JSON object.", 400);
+					const rawScope = typeof body.scope === "string" ? body.scope : "bot";
+					const scope: BotMemoryScope =
+						rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot"
+							? rawScope
+							: "bot";
+					const scopeId =
+						typeof body.scopeId === "string"
+							? body.scopeId
+							: scope === "user" || scope === "team"
+								? "global"
+								: "";
+					const content = typeof body.content === "string" ? body.content : "";
+					const rawKind = typeof body.kind === "string" ? body.kind : undefined;
+					const kind: BotMemoryKind | undefined =
+						rawKind === "fact" ||
+						rawKind === "preference" ||
+						rawKind === "procedure" ||
+						rawKind === "decision" ||
+						rawKind === "note"
+							? rawKind
+							: undefined;
+					const item = this.#runtime.addMemory({
+						scope,
+						scopeId,
+						content,
+						kind,
+						pinned: body.pinned === true,
+						author: typeof body.author === "string" ? body.author : "user",
+					});
+					return json({ item }, 201);
+				}
+				if (route.length === 2 && route[1]) {
+					const memId = route[1];
+					if (request.method === "PATCH") {
+						const body = await readLimitedJson<Record<string, unknown>>(request);
+						const rawKind = typeof body.kind === "string" ? body.kind : undefined;
+						const kind: BotMemoryKind | undefined =
+							rawKind === "fact" ||
+							rawKind === "preference" ||
+							rawKind === "procedure" ||
+							rawKind === "decision" ||
+							rawKind === "note"
+								? rawKind
+								: undefined;
+						const updated = this.#runtime.updateMemory(memId, {
+							...(typeof body.content === "string" ? { content: body.content } : {}),
+							...(kind ? { kind } : {}),
+							...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+						});
+						return updated ? json({ item: updated }) : error("Memory not found.", 404);
+					}
+					if (request.method === "DELETE") {
+						const res = this.#runtime.deleteMemory(memId);
+						return res.ok ? json({ ok: true }) : error("Memory not found.", 404);
+					}
+				}
+			}
 			return error("Not found.", 404);
 		} catch (cause) {
 			if (cause instanceof RequestBodyError) return error(cause.message, cause.status);

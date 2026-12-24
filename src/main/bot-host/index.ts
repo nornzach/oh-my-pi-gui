@@ -28,6 +28,11 @@ if (role === "supervisor") {
 			});
 		},
 		events,
+		checkBack => {
+			void runtime.runCheckBack(checkBack).catch(error => {
+				events.emit({ type: "log", botId: checkBack.botId, level: "error", message: String(error) });
+			});
+		},
 	);
 	const server = new BotHostServer(store, runtime);
 	void runtime

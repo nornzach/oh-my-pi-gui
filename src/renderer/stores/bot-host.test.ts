@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BotMessage, BotProfile, BotRoutine, BotRoutineProposal } from "../../shared/bot-protocol";
-import { useBotHostStore } from "./bot-host";
+import type {
+	BotGroupMessage,
+	BotMessage,
+	BotProfile,
+	BotRoutine,
+	BotRoutineProposal,
+} from "../../shared/bot-protocol";
+import { mergeGroupMessages, mergeMessages, useBotHostStore } from "./bot-host";
 import { useToastStore } from "./toast";
 import { useUiStore } from "./ui";
 
@@ -889,5 +895,117 @@ describe("Bot Host store", () => {
 		expect(useBotHostStore.getState().targetSummaries[`bot:${ops.id}`]?.unreadCount).toBe(0);
 		await useBotHostStore.getState().loadMessages(ops.id);
 		expect(useBotHostStore.getState().unreadDividerMessageIdByTarget[`bot:${ops.id}`]).toBe("m-new-1");
+	});
+
+	it("preserves paginated older history in mergeMessages/mergeGroupMessages and matches optimistic sends by clientMessageId", () => {
+		const older: BotMessage = { id: "m-1", botId: "b1", runId: null, role: "user", content: "Old", createdAt: 10 };
+		const mid: BotMessage = { id: "m-2", botId: "b1", runId: null, role: "assistant", content: "Mid", createdAt: 20 };
+		const optimistic: BotMessage = {
+			id: "optimistic:cid-1",
+			clientMessageId: "cid-1",
+			botId: "b1",
+			runId: null,
+			role: "user",
+			content: "Same text",
+			createdAt: 30,
+		};
+		const persisted: BotMessage = {
+			id: "m-3",
+			clientMessageId: "cid-1",
+			botId: "b1",
+			runId: "r-3",
+			role: "user",
+			content: "Same text",
+			createdAt: 31,
+		};
+		const merged = mergeMessages([older, mid, optimistic], [mid, persisted]);
+		expect(merged.map(m => m.id)).toEqual(["m-1", "m-2", "m-3"]);
+
+		const gOld: BotGroupMessage = {
+			id: "g-1",
+			groupId: "grp",
+			runId: null,
+			senderKind: "user",
+			senderBotId: null,
+			content: "Earlier group msg",
+			mentions: [],
+			intent: "visible",
+			createdAt: 10,
+		};
+		const gMid: BotGroupMessage = {
+			...gOld,
+			id: "g-2",
+			content: "Window start",
+			createdAt: 20,
+		};
+		const gOpt: BotGroupMessage = {
+			...gOld,
+			id: "optimistic:gcid-9",
+			clientMessageId: "gcid-9",
+			content: "Hello team",
+			createdAt: 30,
+		};
+		const gNew: BotGroupMessage = {
+			...gOld,
+			id: "g-3",
+			clientMessageId: "gcid-9",
+			content: "Hello team",
+			createdAt: 31,
+		};
+		expect(mergeGroupMessages([gOld, gMid, gOpt], [gMid, gNew]).map(m => m.id)).toEqual(["g-1", "g-2", "g-3"]);
+	});
+
+	it("downgrades smart-auto to workspace-auto on legacy remote hosts and revokes draft blob URLs on clear", async () => {
+		const fetchMock = vi
+			.fn()
+			.mockImplementation(async () =>
+				jsonResponse({ bot: bot("b1"), settings: { defaultApprovalMode: "workspace-auto" } }),
+			);
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+		const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connectionState: "connected",
+				connected: true,
+				hostVersion: "1",
+				hostCapabilities: [],
+				bots: [bot("b1")],
+			});
+
+			await useBotHostStore.getState().updateBot("b1", { approvalMode: "smart-auto" });
+			const botPatchBody = JSON.parse(
+				String((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.body ?? "{}"),
+			) as {
+				approvalMode?: string;
+			};
+			expect(botPatchBody.approvalMode).toBe("workspace-auto");
+
+			await useBotHostStore.getState().updateWorkspaceSettings({ defaultApprovalMode: "smart-auto" });
+			const wsPatchBody = JSON.parse(
+				String((fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.body ?? "{}"),
+			) as {
+				defaultApprovalMode?: string;
+			};
+			expect(wsPatchBody.defaultApprovalMode).toBe("ask");
+
+			useBotHostStore.getState().setTargetDraft("bot:b1", {
+				text: "draft",
+				attachments: [
+					{
+						id: "att-1",
+						kind: "image",
+						name: "shot.png",
+						mimeType: "image/png",
+						size: 100,
+						previewUrl: "blob:https://bot.example/abc-123",
+					},
+				],
+			});
+			useBotHostStore.getState().clearTargetDraft("bot:b1");
+			expect(revokeSpy).toHaveBeenCalledWith("blob:https://bot.example/abc-123");
+		} finally {
+			revokeSpy.mockRestore();
+		}
 	});
 });

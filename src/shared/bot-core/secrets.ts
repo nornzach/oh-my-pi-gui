@@ -1,0 +1,187 @@
+/**
+ * Unified linear-time credential & secret redaction for all Bot subsystems
+ * (local-bot, bot-host, shared tool args, memory, audit logs, and runtime logs).
+ *
+ * Mirrors Core's `memory-backend/redact.ts` linear-time strategy (no catastrophic
+ * backtracking) and extends coverage to PEM blocks, HTTP Basic/Bearer headers,
+ * Anthropic/OpenAI/GitLab prefixes, and URL userinfo passwords.
+ */
+
+const FIXED_PREFIX_PATTERNS: readonly RegExp[] = [
+	/(?:AKIA|ASIA)[A-Z0-9]{16}/g,
+	/(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
+	/github_pat_[A-Za-z0-9_]{20,}/g,
+	/glpat-[A-Za-z0-9_-]{16,}/g,
+	/npm_[A-Za-z0-9]{30,}/g,
+	/xox[baprs]-[A-Za-z0-9-]{10,}/g,
+	/AIza[A-Za-z0-9_-]{30,}/g,
+	/sk-ant-[A-Za-z0-9_-]{16,}/g,
+	/sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}/g,
+];
+
+const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+const AUTH_HEADER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+
+const KV_SECRET_PATTERN =
+	/(\b(?:[A-Z0-9_]*_)?(?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|x-api-key|authorization)\b["']?\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{8,})(["']?)/gi;
+
+const SENSITIVE_OBJECT_KEY_RE =
+	/(?:^|[_-])(?:api[_-]?key|password|passwd|secret|token|authorization|cookie|private[_-]?key)$/i;
+
+const URL_USERINFO_PATTERN = /([a-z][a-z0-9+.-]{1,15}:\/\/)([^:@/\s]{1,128}):([^@/\s]{1,256})@/gi;
+
+// Longest first so `token_` wins over `tok` and reports the full match start.
+const KEYWORDS = ["password", "secret", "token", "key", "tok", "sk", "pk", "rk"];
+const MIN_MIXED_SEGMENT = 12;
+const MIN_LETTERS_SEGMENT = 16;
+const MIN_JWT_SEGMENT = 16;
+
+const isDelimiter = (code: number): boolean => code === 45 || code === 95;
+
+const isTokenChar = (code: number): boolean =>
+	(code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || isDelimiter(code);
+
+function isCredentialSegment(length: number, letter: boolean, digit: boolean): boolean {
+	if (!letter && !digit) return false;
+	if (letter && digit) return length >= MIN_MIXED_SEGMENT;
+	return length >= MIN_LETTERS_SEGMENT;
+}
+
+function keywordStart(input: string, delimiter: number): number {
+	const lower = input.slice(Math.max(0, delimiter - 8), delimiter).toLowerCase();
+	for (const keyword of KEYWORDS) {
+		if (lower.endsWith(keyword)) {
+			const start = delimiter - keyword.length;
+			if (start >= 0) return start;
+		}
+	}
+	return -1;
+}
+
+function redactKeywordSecrets(input: string): string {
+	let out = "";
+	let copied = 0;
+	let index = 0;
+	while (index < input.length) {
+		if (!isTokenChar(input.charCodeAt(index))) {
+			index++;
+			continue;
+		}
+		const runStart = index;
+		const starts: number[] = [runStart];
+		const credential: boolean[] = [];
+		let length = 0;
+		let letter = false;
+		let digit = false;
+		while (index < input.length && isTokenChar(input.charCodeAt(index))) {
+			const current = input.charCodeAt(index);
+			if (isDelimiter(current)) {
+				credential.push(isCredentialSegment(length, letter, digit));
+				starts.push(index + 1);
+				length = 0;
+				letter = false;
+				digit = false;
+			} else {
+				length++;
+				if (current >= 48 && current <= 57) digit = true;
+				else letter = true;
+			}
+			index++;
+		}
+		credential.push(isCredentialSegment(length, letter, digit));
+		const runEnd = index;
+
+		const suffix: boolean[] = Array.from({ length: credential.length + 1 }, () => false);
+		for (let k = credential.length - 1; k >= 0; k--) suffix[k] = suffix[k + 1] || credential[k]!;
+
+		for (let k = 1; k < starts.length; k++) {
+			if (!suffix[k]) continue;
+			const start = keywordStart(input, starts[k]! - 1);
+			if (start < 0 || start < copied || start < runStart) continue;
+			out += `${input.slice(copied, start)}[REDACTED]`;
+			copied = runEnd;
+			break;
+		}
+	}
+	return copied === 0 ? input : out + input.slice(copied);
+}
+
+function redactJwts(input: string): string {
+	let out = "";
+	let copied = 0;
+	let dot = input.indexOf(".");
+	while (dot > 0) {
+		let start = dot;
+		while (start > copied && isTokenChar(input.charCodeAt(start - 1))) start--;
+		let middle = dot + 1;
+		while (middle < input.length && isTokenChar(input.charCodeAt(middle))) middle++;
+		let end = middle + 1;
+		while (end < input.length && isTokenChar(input.charCodeAt(end))) end++;
+		const looksLikeJwt =
+			dot - start >= MIN_JWT_SEGMENT &&
+			input.charCodeAt(middle) === 46 &&
+			middle - dot - 1 >= MIN_JWT_SEGMENT &&
+			end - middle - 1 >= MIN_JWT_SEGMENT;
+		if (looksLikeJwt) {
+			out += `${input.slice(copied, start)}[REDACTED]`;
+			copied = end;
+			dot = input.indexOf(".", end);
+			continue;
+		}
+		dot = input.indexOf(".", dot + 1);
+	}
+	return copied === 0 ? input : out + input.slice(copied);
+}
+
+/**
+ * Redact credential-shaped tokens, auth headers, private keys, JWTs, and URL passwords.
+ * Linear-time and safe to run synchronously on tool outputs, audit details, logs, and memory.
+ */
+export function redactBotSecrets(input: string): string {
+	if (!input) return input;
+	let out = input.replace(PEM_PRIVATE_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
+	out = out.replace(URL_USERINFO_PATTERN, "$1$2:[REDACTED]@");
+	out = out.replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]");
+	out = out.replace(KV_SECRET_PATTERN, "$1[REDACTED]$3");
+	out = redactJwts(redactKeywordSecrets(out));
+	for (const pattern of FIXED_PREFIX_PATTERNS) {
+		out = out.replace(pattern, "[REDACTED]");
+	}
+	return out;
+}
+
+/**
+ * Recursively redact all string values inside an object or array.
+ * Returns the original reference unchanged when nothing needed redaction.
+ */
+export function redactBotSecretsDeep<T>(value: T): T {
+	if (typeof value === "string") return redactBotSecrets(value) as T;
+	if (Array.isArray(value)) {
+		let changed = false;
+		const out = value.map(item => {
+			const next = redactBotSecretsDeep(item);
+			if (next !== item) changed = true;
+			return next;
+		});
+		return (changed ? out : value) as T;
+	}
+	if (!value || typeof value !== "object") return value;
+	const source = value as Record<string, unknown>;
+	let out: Record<string, unknown> | undefined;
+	for (const [key, item] of Object.entries(source)) {
+		const normalizedKey = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+		const next =
+			typeof item === "string" &&
+			item.length > 0 &&
+			item !== "••••••" &&
+			item !== "[REDACTED]" &&
+			SENSITIVE_OBJECT_KEY_RE.test(normalizedKey)
+				? "[REDACTED]"
+				: redactBotSecretsDeep(item);
+		if (next === item) continue;
+		out ??= { ...source };
+		out[key] = next;
+	}
+	return (out ?? value) as T;
+}

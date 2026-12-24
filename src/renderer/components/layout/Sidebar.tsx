@@ -1557,7 +1557,7 @@ export function Sidebar() {
 			icon: BotBrandLogo,
 			label: t("bots.title"),
 			title: botAttentionCount > 0 ? t("bots.unreadHint", { count: botAttentionCount }) : t("bots.subtitle"),
-			badge: botAttentionCount,
+			badge: notificationBadges ? botAttentionCount : 0,
 			onClick: () => useUiStore.getState().openBots(),
 		},
 		{

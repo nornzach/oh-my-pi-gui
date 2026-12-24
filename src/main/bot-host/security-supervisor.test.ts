@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
+	buildGatewayModelsYaml,
 	parseDockerMemoryMb,
 	parseDockerStatsJson,
 	type SupervisorContainerInspection,
 	startSupervisor,
+	updateAuthGatewayClientsFile,
 	validateContainerFilePath,
+	validateExecInitMessage,
+	validateVncAssetPath,
 } from "./supervisor";
 import { isBotContainerName, timingSafeTokenEqual } from "./supervisor-client";
 
@@ -22,24 +29,34 @@ function supervisorUrl(inspect: (name: string) => Promise<SupervisorContainerIns
 	baseUrl: string;
 	token: string;
 } {
-	const server = startSupervisor(0, { inspectContainer: inspect, token: "s".repeat(43) });
-	// Keep the helper's URL credential aligned with the server's configured token.
+	const token = "s".repeat(43);
+	const server = startSupervisor(0, { inspectContainer: inspect, token });
 	cleanups.push(() => server.stop(true));
 	return {
 		baseUrl: `http://127.0.0.1:${server.port}`,
-		token: encodeURIComponent("s".repeat(43)),
+		token,
 	};
 }
 
 const ROUTINE_TOKEN = "r".repeat(43);
 
-function execUrl(inspect: (name: string) => Promise<SupervisorContainerInspection>, container: string): string {
-	const { baseUrl, token } = supervisorUrl(inspect);
-	return `${baseUrl}/exec?token=${token}&container=${encodeURIComponent(container)}`;
+function bearerHeaders(token: string, extra?: Record<string, string>): HeadersInit {
+	return {
+		authorization: `Bearer ${token}`,
+		...(extra ?? {}),
+	};
 }
 
-function execHeaders(): HeadersInit {
-	return { "x-omp-bot-routine-token": ROUTINE_TOKEN };
+function execRequest(
+	inspect: (name: string) => Promise<SupervisorContainerInspection>,
+	container: string,
+	extraHeaders?: Record<string, string>,
+): { url: string; headers: HeadersInit } {
+	const { baseUrl, token } = supervisorUrl(inspect);
+	return {
+		url: `${baseUrl}/exec?container=${encodeURIComponent(container)}`,
+		headers: bearerHeaders(token, extraHeaders),
+	};
 }
 
 describe("supervisor exec container boundary", () => {
@@ -57,14 +74,24 @@ describe("supervisor exec container boundary", () => {
 		}
 	});
 
+	test("rejects query-string token authentication and requires Authorization Bearer header", async () => {
+		const { baseUrl, token } = supervisorUrl(async () => ({ exists: true, attached: true }));
+		const id = "a".repeat(36);
+		const queryOnly = await fetch(`${baseUrl}/containers/${id}?token=${encodeURIComponent(token)}`);
+		expect(queryOnly.status).toBe(401);
+		const execQueryOnly = await fetch(
+			`${baseUrl}/exec?token=${encodeURIComponent(token)}&container=${encodeURIComponent(`omp-bot-${id}`)}`,
+		);
+		expect(execQueryOnly.status).toBe(401);
+	});
+
 	test("rejects an arbitrary container before inspection", async () => {
 		let inspections = 0;
-		const response = await fetch(
-			execUrl(async () => {
-				inspections++;
-				return { exists: true, attached: true };
-			}, "default"),
-		);
+		const req = execRequest(async () => {
+			inspections++;
+			return { exists: true, attached: true };
+		}, "default");
+		const response = await fetch(req.url, { headers: req.headers });
 		expect(response.status).toBe(400);
 		expect(inspections).toBe(0);
 	});
@@ -76,62 +103,112 @@ describe("supervisor exec container boundary", () => {
 			return { exists: true, attached: true };
 		});
 		const id = "a".repeat(36);
-		const response = await fetch(`${baseUrl}/containers/${id}/exec?token=${token}&container=default`);
+		const response = await fetch(`${baseUrl}/containers/${id}/exec?container=default`, {
+			headers: bearerHeaders(token),
+		});
 		expect(response.status).toBe(400);
 		expect(inspections).toBe(0);
 	});
 
 	test("rejects missing containers", async () => {
-		const response = await fetch(
-			execUrl(async () => ({ exists: false, attached: false }), `omp-bot-${"a".repeat(36)}`),
-		);
+		const req = execRequest(async () => ({ exists: false, attached: false }), `omp-bot-${"a".repeat(36)}`);
+		const response = await fetch(req.url, { headers: req.headers });
 		expect(response.status).toBe(404);
 	});
 
 	test("rejects containers outside the omp-bot network", async () => {
-		const response = await fetch(
-			execUrl(async () => ({ exists: true, attached: false }), `omp-bot-${"a".repeat(36)}`),
-		);
+		const req = execRequest(async () => ({ exists: true, attached: false }), `omp-bot-${"a".repeat(36)}`);
+		const response = await fetch(req.url, { headers: req.headers });
 		expect(response.status).toBe(403);
 	});
 
 	test("rejects command and file exec outside the omp-bot network", async () => {
 		const { baseUrl, token } = supervisorUrl(async () => ({ exists: true, attached: false }));
 		const id = "a".repeat(36);
-		const command = await fetch(`${baseUrl}/containers/${id}/command?token=${token}`, {
+		const command = await fetch(`${baseUrl}/containers/${id}/command`, {
 			method: "POST",
-			headers: { "content-type": "application/json" },
+			headers: bearerHeaders(token, { "content-type": "application/json" }),
 			body: JSON.stringify({ args: ["true"] }),
 		});
 		expect(command.status).toBe(403);
-		const file = await fetch(`${baseUrl}/containers/${id}/file?token=${token}&path=%2Fdata%2Ftest`, {
+		const file = await fetch(`${baseUrl}/containers/${id}/file?path=%2Fdata%2Ftest`, {
 			method: "POST",
+			headers: bearerHeaders(token),
 			body: "test",
 		});
 		expect(file.status).toBe(403);
 	});
 
-	test("allows an attached container to reach the WebSocket upgrade", async () => {
+	test("allows an attached container to reach the WebSocket upgrade with Bearer auth", async () => {
 		const container = `omp-bot-${"b".repeat(36)}`;
 		let inspected = "";
-		const response = await fetch(
-			execUrl(async name => {
+		const req = execRequest(
+			async name => {
 				inspected = name;
 				return { exists: true, attached: true };
-			}, container),
-			{ headers: execHeaders() },
+			},
+			container,
+			{ "x-omp-bot-routine-token": ROUTINE_TOKEN },
 		);
+		const response = await fetch(req.url, { headers: req.headers });
 		expect(inspected).toBe(container);
 		expect(response.status).toBe(500);
 		expect(await response.json()).toEqual({ error: "WebSocket upgrade failed" });
 	});
 
-	test("rejects an attached container without a routine callback token", async () => {
-		const response = await fetch(
-			execUrl(async () => ({ exists: true, attached: true }), `omp-bot-${"c".repeat(36)}`),
-		);
+	test("rejects malformed routine callback token header when provided", async () => {
+		const req = execRequest(async () => ({ exists: true, attached: true }), `omp-bot-${"c".repeat(36)}`, {
+			"x-omp-bot-routine-token": "bad!",
+		});
+		const response = await fetch(req.url, { headers: req.headers });
 		expect(response.status).toBe(400);
-		expect(await response.json()).toEqual({ error: "A valid routine callback token is required." });
+		expect(await response.json()).toEqual({ error: "Invalid routine callback token." });
+	});
+
+	test("validates exec_init payload fields and VNC asset paths", () => {
+		expect(
+			validateExecInitMessage({
+				type: "exec_init",
+				model: "claude-sonnet-4",
+				instructions: "A".repeat(12_000),
+				actMode: "on",
+				computerEnabled: true,
+				computerTakeover: "fallback",
+				crossInstance: false,
+			}),
+		).toMatchObject({ ok: true });
+		expect(validateExecInitMessage({ type: "prompt" })).toMatchObject({ ok: false });
+		expect(validateExecInitMessage({ type: "exec_init", actMode: "invalid" })).toMatchObject({ ok: false });
+		expect(validateExecInitMessage({ type: "exec_init", computerTakeover: "bogus" })).toMatchObject({ ok: false });
+
+		expect(validateVncAssetPath("")).toBe("vnc.html");
+		expect(validateVncAssetPath("app/ui.js")).toBe("app/ui.js");
+		expect(validateVncAssetPath("../etc/passwd")).toBeNull();
+		expect(validateVncAssetPath("secret.txt")).toBeNull();
+	});
+
+	test("atomically mints and revokes per-bot scoped tokens in auth-gateway clients file", async () => {
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gw-test-"));
+		try {
+			const clientsFile = path.join(tmpDir, "gateway-clients.json");
+			const digest = "a".repeat(64);
+			await updateAuthGatewayClientsFile(clientsFile, "bot-1", {
+				tokenSha256: digest,
+				models: ["anthropic/*"],
+			});
+			const first = JSON.parse(await fs.readFile(clientsFile, "utf8")) as Record<string, unknown>;
+			expect(first["bot-1"]).toEqual({ tokenSha256: digest, models: ["anthropic/*"] });
+
+			await updateAuthGatewayClientsFile(clientsFile, "bot-1", null);
+			const second = JSON.parse(await fs.readFile(clientsFile, "utf8")) as Record<string, unknown>;
+			expect(second["bot-1"]).toBeUndefined();
+
+			const yaml = buildGatewayModelsYaml("http://gateway:4000/", "tok-123");
+			expect(yaml).toContain('transport: "pi-native"');
+			expect(yaml).toContain('baseUrl: "http://gateway:4000"');
+		} finally {
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
 	});
 
 	test("fails closed when no supervisor token is configured", async () => {
@@ -153,8 +230,9 @@ describe("supervisor exec container boundary", () => {
 		});
 		cleanups.push(() => server.stop(true));
 		const id = "d".repeat(36);
-		const response = await fetch(`http://127.0.0.1:${server.port}/containers/${id}?token=${token}`, {
+		const response = await fetch(`http://127.0.0.1:${server.port}/containers/${id}`, {
 			method: "DELETE",
+			headers: bearerHeaders(token),
 		});
 		expect(response.status).toBe(200);
 		expect(removed).toEqual([`omp-bot-${id}-data`]);
@@ -171,12 +249,13 @@ describe("supervisor exec container boundary", () => {
 		const { baseUrl, token } = supervisorUrl(async () => ({ exists: true, attached: true }));
 		const id = "e".repeat(36);
 		const traversalRead = await fetch(
-			`${baseUrl}/containers/${id}/file?token=${token}&path=${encodeURIComponent("/data/../etc/passwd")}`,
+			`${baseUrl}/containers/${id}/file?path=${encodeURIComponent("/data/../etc/passwd")}`,
+			{ headers: bearerHeaders(token) },
 		);
 		expect(traversalRead.status).toBe(400);
-		const traversalList = await fetch(
-			`${baseUrl}/containers/${id}/files?token=${token}&path=${encodeURIComponent("/etc")}`,
-		);
+		const traversalList = await fetch(`${baseUrl}/containers/${id}/files?path=${encodeURIComponent("/etc")}`, {
+			headers: bearerHeaders(token),
+		});
 		expect(traversalList.status).toBe(400);
 	});
 

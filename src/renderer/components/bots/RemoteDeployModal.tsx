@@ -13,7 +13,7 @@ import {
 	Terminal,
 	XCircle,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import type { RemoteDeployRequest, RemoteExposureMode, RemotePreflightCheckId } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -50,6 +50,7 @@ const CHECK_TITLE_KEYS: Record<
 
 export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployModalProps) {
 	const t = useT();
+	const fieldId = useId();
 	const remotePreflighting = useBotHostStore(s => s.remotePreflighting);
 	const remotePreflightReport = useBotHostStore(s => s.remotePreflightReport);
 	const preflightRemoteHost = useBotHostStore(s => s.preflightRemoteHost);
@@ -73,6 +74,15 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 	const [showLogs, setShowLogs] = useState(true);
 	const [copied, setCopied] = useState(false);
 	const [copiedFixId, setCopiedFixId] = useState<string | null>(null);
+	const copiedTimerRef = useRef<number | null>(null);
+	const copiedFixTimerRef = useRef<number | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			if (copiedFixTimerRef.current !== null) window.clearTimeout(copiedFixTimerRef.current);
+		};
+	}, []);
 	const [checkedFingerprint, setCheckedFingerprint] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 
@@ -108,14 +118,14 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 	const buildRequest = (): RemoteDeployRequest | null => {
 		const parsedPort = Number.parseInt(port.trim() || "22", 10);
 		if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-			setError("SSH port must be between 1 and 65535.");
+			setError(t("bots.remoteDeploy.invalidSshPort"));
 			return null;
 		}
 		let parsedHostPort: number | undefined;
 		if (hostPort.trim()) {
 			const candidate = Number.parseInt(hostPort.trim(), 10);
 			if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65535) {
-				setError("Host HTTP port must be between 1 and 65535.");
+				setError(t("bots.remoteDeploy.invalidHostPort"));
 				return null;
 			}
 			parsedHostPort = candidate;
@@ -169,7 +179,8 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
 			void navigator.clipboard.writeText(cmd).then(() => {
 				setCopied(true);
-				setTimeout(() => setCopied(false), 1800);
+				if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+				copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
 			});
 		}
 	};
@@ -178,7 +189,11 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
 			void navigator.clipboard.writeText(text).then(() => {
 				setCopiedFixId(id);
-				setTimeout(() => setCopiedFixId(prev => (prev === id ? null : prev)), 1800);
+				if (copiedFixTimerRef.current !== null) window.clearTimeout(copiedFixTimerRef.current);
+				copiedFixTimerRef.current = window.setTimeout(
+					() => setCopiedFixId(prev => (prev === id ? null : prev)),
+					1800,
+				);
 			});
 		}
 	};
@@ -201,46 +216,58 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 				</div>
 
 				<div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-					<label className="flex flex-col gap-1 text-omp-xxs sm:col-span-2">
-						<span className="font-medium text-(--omp-text-secondary)">{t("bots.remoteDeploy.host")}</span>
+					<div className="flex flex-col gap-1 text-omp-xxs sm:col-span-2">
+						<label htmlFor={`${fieldId}-host`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.remoteDeploy.host")}
+						</label>
 						<Input
+							id={`${fieldId}-host`}
 							autoFocus
 							disabled={busy}
 							value={host}
 							onChange={event => setHost(event.target.value)}
 							placeholder="203.0.113.10 or vps.example.com"
 						/>
-					</label>
-					<label className="flex flex-col gap-1 text-omp-xxs">
-						<span className="font-medium text-(--omp-text-secondary)">{t("bots.remoteDeploy.port")}</span>
+					</div>
+					<div className="flex flex-col gap-1 text-omp-xxs">
+						<label htmlFor={`${fieldId}-port`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.remoteDeploy.port")}
+						</label>
 						<Input
+							id={`${fieldId}-port`}
 							disabled={busy}
 							value={port}
 							onChange={event => setPort(event.target.value)}
 							placeholder="22"
 						/>
-					</label>
+					</div>
 				</div>
 
 				<div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-					<label className="flex flex-col gap-1 text-omp-xxs">
-						<span className="font-medium text-(--omp-text-secondary)">{t("bots.remoteDeploy.username")}</span>
+					<div className="flex flex-col gap-1 text-omp-xxs">
+						<label htmlFor={`${fieldId}-username`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.remoteDeploy.username")}
+						</label>
 						<Input
+							id={`${fieldId}-username`}
 							disabled={busy}
 							value={username}
 							onChange={event => setUsername(event.target.value)}
 							placeholder="root"
 						/>
-					</label>
-					<label className="flex flex-col gap-1 text-omp-xxs">
-						<span className="font-medium text-(--omp-text-secondary)">{t("bots.remoteDeploy.identityFile")}</span>
+					</div>
+					<div className="flex flex-col gap-1 text-omp-xxs">
+						<label htmlFor={`${fieldId}-identity`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.remoteDeploy.identityFile")}
+						</label>
 						<Input
+							id={`${fieldId}-identity`}
 							disabled={busy}
 							value={identityFile}
 							onChange={event => setIdentityFile(event.target.value)}
 							placeholder={t("bots.remoteDeploy.identityPlaceholder")}
 						/>
-					</label>
+					</div>
 				</div>
 
 				{/* Exposure mode selection */}
@@ -252,6 +279,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 						<button
 							type="button"
 							disabled={busy}
+							aria-pressed={exposureMode === "cloudflare-tunnel"}
 							onClick={() => setExposureMode("cloudflare-tunnel")}
 							className={cx(
 								"flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors",
@@ -280,6 +308,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 						<button
 							type="button"
 							disabled={busy}
+							aria-pressed={exposureMode === "direct"}
 							onClick={() => setExposureMode("direct")}
 							className={cx(
 								"flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors",
@@ -326,6 +355,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 				<div>
 					<button
 						type="button"
+						aria-expanded={showAdvanced}
 						onClick={() => setShowAdvanced(prev => !prev)}
 						className="inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-muted) hover:text-(--omp-text)"
 					>
@@ -335,35 +365,44 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 					{showAdvanced && (
 						<div className="omp-bot-surface-subtle mt-2 flex flex-col gap-2 p-2.5">
 							{exposureMode === "cloudflare-tunnel" && (
-								<label className="flex flex-col gap-1 text-omp-xxs">
-									<span className="text-(--omp-muted)">{t("bots.remoteDeploy.tunnelToken")}</span>
+								<div className="flex flex-col gap-1 text-omp-xxs">
+									<label htmlFor={`${fieldId}-tunnel-token`} className="text-(--omp-muted)">
+										{t("bots.remoteDeploy.tunnelToken")}
+									</label>
 									<Input
+										id={`${fieldId}-tunnel-token`}
 										disabled={busy}
 										value={tunnelToken}
 										onChange={event => setTunnelToken(event.target.value)}
 										placeholder={t("bots.remoteDeploy.tunnelTokenPlaceholder")}
 									/>
-								</label>
+								</div>
 							)}
 							<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-								<label className="flex flex-col gap-1 text-omp-xxs sm:col-span-2">
-									<span className="text-(--omp-muted)">{t("bots.remoteDeploy.publicUrl")}</span>
+								<div className="flex flex-col gap-1 text-omp-xxs sm:col-span-2">
+									<label htmlFor={`${fieldId}-public-url`} className="text-(--omp-muted)">
+										{t("bots.remoteDeploy.publicUrl")}
+									</label>
 									<Input
+										id={`${fieldId}-public-url`}
 										disabled={busy}
 										value={publicUrl}
 										onChange={event => setPublicUrl(event.target.value)}
 										placeholder="https://bots.example.com"
 									/>
-								</label>
-								<label className="flex flex-col gap-1 text-omp-xxs">
-									<span className="text-(--omp-muted)">{t("bots.remoteDeploy.hostPort")}</span>
+								</div>
+								<div className="flex flex-col gap-1 text-omp-xxs">
+									<label htmlFor={`${fieldId}-host-port`} className="text-(--omp-muted)">
+										{t("bots.remoteDeploy.hostPort")}
+									</label>
 									<Input
+										id={`${fieldId}-host-port`}
 										disabled={busy}
 										value={hostPort}
 										onChange={event => setHostPort(event.target.value)}
 										placeholder="8080"
 									/>
-								</label>
+								</div>
 							</div>
 						</div>
 					)}
@@ -486,6 +525,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed }: RemoteDeployMod
 							<div>
 								<button
 									type="button"
+									aria-expanded={showLogs}
 									onClick={() => setShowLogs(prev => !prev)}
 									className="inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
 								>

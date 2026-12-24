@@ -1,9 +1,32 @@
-import { AlertTriangle, ChevronLeft, ChevronRight, Cloud, Container, Cpu, Plus, Search, Settings2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+	AlertTriangle,
+	ChevronLeft,
+	ChevronRight,
+	Cloud,
+	Container,
+	Cpu,
+	MessageSquare,
+	Plus,
+	Search,
+	Settings,
+	Settings2,
+	Users,
+	X,
+} from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { type BotPreviewInput, summarizeBotMessagePreview } from "../../../shared/bot-message-preview";
-import type { BotApproval, BotComputer, BotHostMode, BotProfile, BotRun } from "../../../shared/bot-protocol";
+import type {
+	BotApproval,
+	BotComputer,
+	BotHostMode,
+	BotMessageSearchHit,
+	BotProfile,
+	BotRoutineProposal,
+	BotRun,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { BotAvatar, type BotAvatarState, RoomAvatar } from "./avatar/BotAvatar";
@@ -14,6 +37,12 @@ export interface BotRosterSidebarProps {
 	onOpenCreateBot: () => void;
 	onOpenCreateGroup: () => void;
 	onOpenSettings: () => void;
+	onSelectTarget?: (target: { kind: "bot" | "group"; id: string }) => void;
+	onJumpToMessage?: (
+		target: { kind: "bot" | "group"; id: string },
+		runId: string | null,
+		messageId: string | null,
+	) => void;
 	onEditTarget?: (target: { kind: "bot" | "group"; id: string }) => void;
 }
 
@@ -54,19 +83,218 @@ function ModeIcon({ mode }: { mode: BotHostMode }) {
 	return <Cpu size={12} className="shrink-0 text-(--omp-success)" />;
 }
 
+interface BotRosterRowProps {
+	bot: BotProfile;
+	tierKind: "chief" | "sub";
+	collapsed: boolean;
+	selected: boolean;
+	unread: number;
+	pendingCount: number;
+	pendingProposals: number;
+	logErrors: number;
+	working: boolean;
+	tier: AttentionTier;
+	avatarState: BotAvatarState;
+	subtitle: string;
+	errorSubtitle: string | null;
+	lastMsgAt: number | undefined;
+	now: number;
+	timeLabels: {
+		today: string;
+		yesterday: string;
+		justNow: string;
+		minutesAgo: (count: number) => string;
+	};
+	onSelect: (botId: string) => void;
+	onEdit?: (botId: string) => void;
+}
+
+const BotRosterRow = memo(function BotRosterRow({
+	bot,
+	tierKind,
+	collapsed,
+	selected,
+	unread,
+	pendingCount,
+	pendingProposals,
+	logErrors,
+	working,
+	tier,
+	avatarState,
+	subtitle,
+	errorSubtitle,
+	lastMsgAt,
+	now,
+	timeLabels,
+	onSelect,
+	onEdit,
+}: BotRosterRowProps) {
+	const t = useT();
+	const attentionTotal = pendingCount + pendingProposals;
+	const hasAnyAlert = attentionTotal > 0 || unread > 0 || logErrors > 0 || tier <= 3;
+
+	if (collapsed) {
+		return (
+			<button
+				type="button"
+				title={`${bot.name}${bot.role ? ` · ${bot.role}` : ""}`}
+				aria-label={bot.name}
+				aria-current={selected ? "page" : undefined}
+				onClick={() => onSelect(bot.id)}
+				className={cx(
+					"omp-bot-row relative mx-auto flex size-11 items-center justify-center",
+					selected && "omp-bot-row-active",
+				)}
+			>
+				<BotAvatar
+					botId={bot.id}
+					color={bot.avatarColor}
+					interactive={false}
+					shape={bot.avatarShape}
+					size={tierKind === "chief" ? 36 : 30}
+					state={avatarState}
+					still={!working}
+				/>
+				{hasAnyAlert && (
+					<span
+						className={cx(
+							"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
+							tier === 1 || tier === 3 || logErrors > 0
+								? "bg-(--omp-error)"
+								: tier === 2 || attentionTotal > 0
+									? "bg-(--omp-warning)"
+									: "bg-(--omp-accent)",
+						)}
+					/>
+				)}
+			</button>
+		);
+	}
+
+	const isChief = tierKind === "chief";
+
+	return (
+		<div className="group/row relative">
+			<button
+				type="button"
+				aria-current={selected ? "page" : undefined}
+				onClick={() => onSelect(bot.id)}
+				className={cx(
+					"omp-bot-row flex w-full items-center text-left",
+					isChief ? "gap-3 px-2.5 py-2.5" : "gap-2.5 px-2 py-2",
+					onEdit && "pr-7",
+					selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
+				)}
+			>
+				<BotAvatar
+					botId={bot.id}
+					color={bot.avatarColor}
+					interactive={selected}
+					shape={bot.avatarShape}
+					size={isChief ? 40 : 32}
+					state={avatarState}
+					still={!working}
+				/>
+				<div className="min-w-0 flex-1">
+					<div className="flex items-center justify-between gap-1.5">
+						<div className="flex min-w-0 items-center gap-1.5">
+							<span
+								className={cx(
+									"truncate text-(--omp-text)",
+									isChief ? "text-omp-sm font-semibold" : "text-omp-xs font-medium",
+								)}
+							>
+								{bot.name}
+							</span>
+							{isChief && bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
+								<span className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
+									{t("bots.chiefBadge")}
+								</span>
+							)}
+						</div>
+						{lastMsgAt ? (
+							<span
+								title={formatBotExactDateTime(lastMsgAt)}
+								className={cx(
+									"shrink-0 text-omp-xxs tabular-nums",
+									unread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
+								)}
+							>
+								{formatBotRosterTime(lastMsgAt, now, timeLabels)}
+							</span>
+						) : null}
+					</div>
+					<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
+						<div className="flex min-w-0 items-center gap-1.5">
+							{working && <WorkingDots />}
+							<span
+								className={cx(
+									"truncate",
+									errorSubtitle
+										? "font-medium text-(--omp-error)"
+										: unread > 0 && "font-medium text-(--omp-text)",
+								)}
+							>
+								{subtitle}
+							</span>
+						</div>
+						{tier === 1 || tier === 3 ? (
+							<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+						) : attentionTotal > 0 ? (
+							<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+								{attentionTotal}
+							</span>
+						) : unread > 0 ? (
+							<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
+								{unread}
+							</span>
+						) : logErrors > 0 ? (
+							<span
+								title={t("bots.logs")}
+								className="shrink-0 rounded-full bg-(--omp-error-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-error)"
+							>
+								{logErrors > 99 ? "99+" : logErrors}
+							</span>
+						) : null}
+					</div>
+				</div>
+			</button>
+			{onEdit && (
+				<button
+					type="button"
+					aria-label={t("bots.settings")}
+					title={t("bots.settings")}
+					onClick={event => {
+						event.stopPropagation();
+						onEdit(bot.id);
+					}}
+					className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
+				>
+					<Settings2 size={12} />
+				</button>
+			)}
+		</div>
+	);
+});
+
 export function BotRosterSidebar({
 	onOpenCreateBot,
 	onOpenCreateGroup,
 	onOpenSettings,
+	onSelectTarget,
+	onJumpToMessage,
 	onEditTarget,
 }: BotRosterSidebarProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const bots = useBotHostStore(s => s.bots);
 	const groups = useBotHostStore(s => s.groups);
 	const runs = useBotHostStore(s => s.runs);
 	const approvals = useBotHostStore(s => s.approvals);
+	const routineProposals = useBotHostStore(s => s.routineProposals);
+	const unreadLogErrorsByBot = useBotHostStore(s => s.unreadLogErrorsByBot);
 	const computers = useBotHostStore(s => s.computers);
 	const messagesByBot = useBotHostStore(s => s.messages);
 	const groupMessagesById = useBotHostStore(s => s.groupMessages);
@@ -78,19 +306,66 @@ export function BotRosterSidebar({
 	const targetSummaries = useBotHostStore(s => s.targetSummaries);
 	const activeTarget = useBotHostStore(s => s.activeTarget);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
+	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
+	const searchMessages = useBotHostStore(s => s.searchMessages);
 
-	const [collapsed, setCollapsed] = useState(false);
+	const [collapsed, setCollapsed] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 900 : false));
+	const userToggledCollapseRef = useRef(false);
 	const [query, setQuery] = useState("");
-	const [now, setNow] = useState(() => Date.now());
+	const [messageHits, setMessageHits] = useState<BotMessageSearchHit[]>([]);
+	const [searchingMessages, setSearchingMessages] = useState(false);
+	const [searchError, setSearchError] = useState<string | null>(null);
+	const searchSeqRef = useRef(0);
+	const now = useMinuteTick(true);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: invalidate & re-run message search when switching hosts
 	useEffect(() => {
-		const timer = setInterval(() => setNow(Date.now()), 60_000);
-		return () => clearInterval(timer);
+		const trimmed = query.trim();
+		if (trimmed.length < 2) {
+			searchSeqRef.current += 1;
+			setMessageHits([]);
+			setSearchingMessages(false);
+			setSearchError(null);
+			return;
+		}
+		const seq = ++searchSeqRef.current;
+		setSearchingMessages(true);
+		setSearchError(null);
+		const timer = window.setTimeout(() => {
+			void searchMessages(trimmed, 16)
+				.then(hits => {
+					if (seq !== searchSeqRef.current) return;
+					setMessageHits(hits);
+				})
+				.catch(err => {
+					if (seq !== searchSeqRef.current) return;
+					setMessageHits([]);
+					setSearchError(err instanceof Error ? err.message : String(err));
+				})
+				.finally(() => {
+					if (seq === searchSeqRef.current) setSearchingMessages(false);
+				});
+		}, 180);
+		return () => {
+			searchSeqRef.current += 1;
+			window.clearTimeout(timer);
+		};
+	}, [query, searchMessages, hostMode, connectionBaseUrl]);
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const onResize = () => {
+			if (userToggledCollapseRef.current) return;
+			setCollapsed(window.innerWidth < 900);
+		};
+		window.addEventListener("resize", onResize);
+		return () => window.removeEventListener("resize", onResize);
 	}, []);
 
 	useEffect(() => {
 		const onFocusSearch = () => {
+			userToggledCollapseRef.current = true;
 			setCollapsed(false);
 			requestAnimationFrame(() => {
 				searchInputRef.current?.focus();
@@ -120,6 +395,16 @@ export function BotRosterSidebar({
 		}
 		return counts;
 	}, [approvals]);
+
+	const pendingProposalsByBot = useMemo(() => {
+		const counts = new Map<string, number>();
+		for (const item of routineProposals as BotRoutineProposal[]) {
+			if (item.state === "pending") {
+				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
+			}
+		}
+		return counts;
+	}, [routineProposals]);
 
 	const pendingApprovalsByGroup = useMemo(() => {
 		const counts = new Map<string, number>();
@@ -347,18 +632,33 @@ export function BotRosterSidebar({
 				? t("bots.mode.remote")
 				: t("bots.mode.local");
 
+	const selectTarget = useMemo(
+		() => (target: { kind: "bot" | "group"; id: string }) => {
+			if (onSelectTarget) onSelectTarget(target);
+			else setActiveTarget(target);
+		},
+		[onSelectTarget, setActiveTarget],
+	);
+	const handleSelectBot = useMemo(() => (botId: string) => selectTarget({ kind: "bot", id: botId }), [selectTarget]);
+	const handleEditBot = useMemo(
+		() => (onEditTarget ? (botId: string) => onEditTarget({ kind: "bot", id: botId }) : undefined),
+		[onEditTarget],
+	);
+
 	const renderBotRow = (bot: BotProfile, tierKind: "chief" | "sub") => {
 		const selected = activeTarget?.kind === "bot" && activeTarget.id === bot.id;
 		const targetKey = `bot:${bot.id}`;
 		const unread = unreadCounts[targetKey] ?? 0;
 		const pendingCount = pendingApprovalsByBot.get(bot.id) ?? 0;
+		const pendingProposals = pendingProposalsByBot.get(bot.id) ?? 0;
+		const logErrors = unreadLogErrorsByBot[bot.id] ?? 0;
 		const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
 		const failedRun = failedRunByBot.get(bot.id);
 		const hasFailed = Boolean(failedRun || failedAttention[targetKey]);
 		const { tier, avatarState } = computeBotAttention(
 			bot,
 			computers[bot.id],
-			pendingCount,
+			pendingCount + pendingProposals,
 			unread,
 			working,
 			hasFailed,
@@ -373,151 +673,45 @@ export function BotRosterSidebar({
 				summary?.lastMessageAt ?? 0,
 				latestRunAtByBot.get(bot.id) ?? 0,
 			) || undefined;
-
-		if (collapsed) {
-			return (
-				<button
-					key={bot.id}
-					type="button"
-					title={`${bot.name}${bot.role ? ` · ${bot.role}` : ""}`}
-					aria-label={bot.name}
-					aria-current={selected ? "page" : undefined}
-					onClick={() => setActiveTarget({ kind: "bot", id: bot.id })}
-					className={cx(
-						"omp-bot-row relative mx-auto flex size-11 items-center justify-center",
-						selected && "omp-bot-row-active",
-					)}
-				>
-					<BotAvatar
-						botId={bot.id}
-						color={bot.avatarColor}
-						interactive={false}
-						shape={bot.avatarShape}
-						size={tierKind === "chief" ? 36 : 30}
-						state={avatarState}
-						still={!working}
-					/>
-					{(pendingCount > 0 || unread > 0 || tier <= 3) && (
-						<span
-							className={cx(
-								"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
-								tier === 1 || tier === 3
-									? "bg-(--omp-error)"
-									: tier === 2 || pendingCount > 0
-										? "bg-(--omp-warning)"
-										: "bg-(--omp-accent)",
-							)}
-						/>
-					)}
-				</button>
-			);
-		}
-
 		const errorSubtitle = !working ? failedRun?.error || null : null;
 		const subtitle = working
 			? (displayPrefs.showToolSteps ? phrase : undefined) || t("bots.thinking")
 			: errorSubtitle || lastSnippet || bot.role || t("bots.idle");
-		const isChief = tierKind === "chief";
 
 		return (
-			<div key={bot.id} className="group/row relative">
-				<button
-					type="button"
-					aria-current={selected ? "page" : undefined}
-					onClick={() => setActiveTarget({ kind: "bot", id: bot.id })}
-					className={cx(
-						"omp-bot-row flex w-full items-center text-left",
-						isChief ? "gap-3 px-2.5 py-2.5" : "gap-2.5 px-2 py-2",
-						onEditTarget && "pr-7",
-						selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
-					)}
-				>
-					<BotAvatar
-						botId={bot.id}
-						color={bot.avatarColor}
-						interactive={selected}
-						shape={bot.avatarShape}
-						size={isChief ? 40 : 32}
-						state={avatarState}
-						still={!working}
-					/>
-					<div className="min-w-0 flex-1">
-						<div className="flex items-center justify-between gap-1.5">
-							<div className="flex min-w-0 items-center gap-1.5">
-								<span
-									className={cx(
-										"truncate text-(--omp-text)",
-										isChief ? "text-omp-sm font-semibold" : "text-omp-xs font-medium",
-									)}
-								>
-									{bot.name}
-								</span>
-								{isChief && bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
-									<span className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
-										{t("bots.chiefBadge")}
-									</span>
-								)}
-							</div>
-							{lastMsgAt ? (
-								<span
-									title={formatBotExactDateTime(lastMsgAt)}
-									className={cx(
-										"shrink-0 text-omp-xxs tabular-nums",
-										unread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
-									)}
-								>
-									{formatBotRosterTime(lastMsgAt, now, timeLabels)}
-								</span>
-							) : null}
-						</div>
-						<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
-							<div className="flex min-w-0 items-center gap-1.5">
-								{working && <WorkingDots />}
-								<span
-									className={cx(
-										"truncate",
-										errorSubtitle
-											? "font-medium text-(--omp-error)"
-											: unread > 0 && "font-medium text-(--omp-text)",
-									)}
-								>
-									{subtitle}
-								</span>
-							</div>
-							{tier === 1 || tier === 3 ? (
-								<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
-							) : pendingCount > 0 ? (
-								<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
-									{pendingCount}
-								</span>
-							) : unread > 0 ? (
-								<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
-									{unread}
-								</span>
-							) : null}
-						</div>
-					</div>
-				</button>
-				{onEditTarget && (
-					<button
-						type="button"
-						aria-label={t("bots.settings")}
-						title={t("bots.settings")}
-						onClick={event => {
-							event.stopPropagation();
-							onEditTarget({ kind: "bot", id: bot.id });
-						}}
-						className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
-					>
-						<Settings2 size={12} />
-					</button>
-				)}
-			</div>
+			<BotRosterRow
+				key={bot.id}
+				bot={bot}
+				tierKind={tierKind}
+				collapsed={collapsed}
+				selected={selected}
+				unread={unread}
+				pendingCount={pendingCount}
+				pendingProposals={pendingProposals}
+				logErrors={logErrors}
+				working={working}
+				tier={tier}
+				avatarState={avatarState}
+				subtitle={subtitle}
+				errorSubtitle={errorSubtitle}
+				lastMsgAt={lastMsgAt}
+				now={now}
+				timeLabels={timeLabels}
+				onSelect={handleSelectBot}
+				onEdit={handleEditBot}
+			/>
 		);
 	};
 
 	const hasSearchQuery = query.trim().length > 0;
-	const searchEmpty = hasSearchQuery && !chiefBot && subBots.length === 0 && filteredGroups.length === 0;
+	const searchEmpty =
+		hasSearchQuery &&
+		!searchingMessages &&
+		!searchError &&
+		!chiefBot &&
+		subBots.length === 0 &&
+		filteredGroups.length === 0 &&
+		messageHits.length === 0;
 
 	return (
 		<aside
@@ -552,7 +746,10 @@ export function BotRosterSidebar({
 							type="button"
 							aria-label={t("bots.collapseRoster")}
 							title={t("bots.collapseRoster")}
-							onClick={() => setCollapsed(true)}
+							onClick={() => {
+								userToggledCollapseRef.current = true;
+								setCollapsed(true);
+							}}
 							className="omp-bot-row flex size-7 shrink-0 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
 						>
 							<ChevronLeft size={14} />
@@ -563,7 +760,10 @@ export function BotRosterSidebar({
 						type="button"
 						aria-label={t("bots.expandRoster")}
 						title={t("bots.expandRoster")}
-						onClick={() => setCollapsed(false)}
+						onClick={() => {
+							userToggledCollapseRef.current = true;
+							setCollapsed(false);
+						}}
 						className="omp-bot-row mx-auto flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
 					>
 						<ChevronRight size={14} />
@@ -584,8 +784,21 @@ export function BotRosterSidebar({
 							onChange={event => setQuery(event.target.value)}
 							placeholder={t("bots.searchPlaceholder")}
 							aria-label={t("bots.searchPlaceholder")}
-							className="h-8 w-full rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-input-bg) pr-2.5 pl-8 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) transition-colors focus:border-(--omp-input-focus-border) focus:outline-none"
+							className="h-8 w-full rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-input-bg) pr-7 pl-8 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) transition-colors focus:border-(--omp-input-focus-border) focus:outline-none [&::-webkit-search-cancel-button]:appearance-none"
 						/>
+						{query.length > 0 && (
+							<button
+								type="button"
+								aria-label={t("common.clear")}
+								onClick={() => {
+									setQuery("");
+									searchInputRef.current?.focus();
+								}}
+								className="absolute right-1.5 flex size-5 items-center justify-center rounded-md text-(--omp-dim) transition-colors hover:bg-(--omp-bg-elevated) hover:text-(--omp-text)"
+							>
+								<X size={12} />
+							</button>
+						)}
 					</div>
 				</div>
 			)}
@@ -711,7 +924,7 @@ export function BotRosterSidebar({
 										title={group.name}
 										aria-label={group.name}
 										aria-current={selected ? "page" : undefined}
-										onClick={() => setActiveTarget({ kind: "group", id: group.id })}
+										onClick={() => selectTarget({ kind: "group", id: group.id })}
 										className={cx(
 											"omp-bot-row relative mx-auto flex size-11 items-center justify-center",
 											selected && "omp-bot-row-active",
@@ -738,7 +951,7 @@ export function BotRosterSidebar({
 									<button
 										type="button"
 										aria-current={selected ? "page" : undefined}
-										onClick={() => setActiveTarget({ kind: "group", id: group.id })}
+										onClick={() => selectTarget({ kind: "group", id: group.id })}
 										className={cx(
 											"omp-bot-row flex w-full items-center gap-3 px-2.5 py-2.5 text-left",
 											onEditTarget && "pr-7",
@@ -810,11 +1023,66 @@ export function BotRosterSidebar({
 						})}
 					</div>
 				</div>
+
+				{/* Cross-Bot Message Search Results (shown when searching >= 2 chars) */}
+				{!collapsed && query.trim().length >= 2 && (messageHits.length > 0 || searchingMessages || searchError) && (
+					<div className="border-t border-(--omp-border-muted)/70 pt-2.5" data-bot-message-search-results="">
+						<div className="mb-1 flex items-center justify-between px-2">
+							<span className="inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-dim)">
+								<MessageSquare size={11} />
+								{t("bots.searchMessagesSection")}
+							</span>
+							{!searchingMessages && !searchError && (
+								<span className="text-omp-xxs tabular-nums text-(--omp-dim)">{messageHits.length}</span>
+							)}
+						</div>
+						{searchError ? (
+							<div className="px-2 py-1.5 text-omp-xxs text-(--omp-error)">{searchError}</div>
+						) : searchingMessages && messageHits.length === 0 ? (
+							<div className="px-2 py-2 text-omp-xxs text-(--omp-muted)">{t("common.loading")}</div>
+						) : (
+							<div className="flex flex-col gap-0.5">
+								{messageHits.map(hit => {
+									const targetName =
+										hit.targetKind === "group"
+											? (groups.find(g => g.id === hit.targetId)?.name ?? hit.targetId)
+											: (botsById.get(hit.targetId)?.name ?? hit.targetId);
+									return (
+										<button
+											key={`${hit.targetKind}:${hit.targetId}:${hit.messageId}`}
+											type="button"
+											onClick={() => {
+												const target = { kind: hit.targetKind, id: hit.targetId };
+												if (onJumpToMessage) {
+													onJumpToMessage(target, hit.runId, hit.messageId);
+												} else {
+													requestJumpToRun(target, hit.runId, hit.messageId);
+												}
+											}}
+											className="omp-bot-row flex w-full min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left"
+										>
+											<div className="flex w-full min-w-0 items-center justify-between gap-1.5 text-omp-xxs">
+												<span className="min-w-0 truncate font-medium text-(--omp-text)">{targetName}</span>
+												<span className="shrink-0 tabular-nums text-(--omp-dim)">
+													{formatBotRosterTime(hit.createdAt, now, timeLabels)}
+												</span>
+											</div>
+											<div className="line-clamp-2 w-full min-w-0 break-words text-omp-xxs leading-snug text-(--omp-muted) [overflow-wrap:anywhere]">
+												<span className="font-medium text-(--omp-text-secondary)">{hit.senderName}: </span>
+												{hit.snippet}
+											</div>
+										</button>
+									);
+								})}
+							</div>
+						)}
+					</div>
+				)}
 			</div>
 
-			{/* Compact collapsed-only add button */}
+			{/* Compact collapsed-only rail actions: keep + Bot, + Group, and Host Settings reachable (#37) */}
 			{collapsed && (
-				<div className="flex items-center justify-center border-t border-(--omp-border-muted) p-2">
+				<div className="flex flex-col items-center gap-1 border-t border-(--omp-border-muted) p-2">
 					<button
 						type="button"
 						aria-label={t("bots.newBotShort")}
@@ -823,6 +1091,32 @@ export function BotRosterSidebar({
 						className="omp-bot-row flex size-9 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
 					>
 						<Plus size={16} />
+					</button>
+					<button
+						type="button"
+						aria-label={t("bots.newGroupShort")}
+						title={t("bots.newGroupShort")}
+						onClick={onOpenCreateGroup}
+						className="omp-bot-row flex size-9 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						<Users size={15} />
+					</button>
+					<button
+						type="button"
+						aria-label={t("bots.hostSettings")}
+						title={t("bots.hostSettings")}
+						onClick={onOpenSettings}
+						className="omp-bot-row relative flex size-9 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						<Settings size={15} />
+						{hostMode !== "local" && (
+							<span
+								className={cx(
+									"absolute top-2 right-2 size-1.5 rounded-full",
+									connectionState === "connected" ? "bg-(--omp-success)" : "bg-(--omp-warning)",
+								)}
+							/>
+						)}
 					</button>
 				</div>
 			)}

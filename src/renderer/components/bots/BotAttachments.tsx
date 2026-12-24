@@ -1,7 +1,8 @@
 import { ExternalLink, FileText, Film, Image as ImageIcon, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { BotAttachment, BotAttachmentKind } from "../../../shared/bot-protocol";
 import { useT } from "../../lib/i18n";
+import { useBotHostStore } from "../../stores/bot-host";
 import { ZoomableImage } from "../common/ImageViewer";
 
 const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v|ogv)$/i;
@@ -68,11 +69,23 @@ export async function readBotAttachmentsFromFiles(
 		let previewUrl: string | undefined;
 
 		if (kind === "image" && file.size <= MAX_INLINE_DATA_BYTES) {
-			const dataUrl = await fileToDataUrl(file).catch(() => "");
-			if (dataUrl) {
-				previewUrl = dataUrl;
-				const comma = dataUrl.indexOf(",");
-				if (comma !== -1) data = dataUrl.slice(comma + 1);
+			if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+				try {
+					previewUrl = URL.createObjectURL(file);
+				} catch {
+					// fall back to data URL below
+				}
+			}
+			// Only inline base64 when no local path exists or when targeting a remote/Docker host (#26).
+			if (!localPath || requireInlineData || !previewUrl) {
+				const dataUrl = await fileToDataUrl(file).catch(() => "");
+				if (dataUrl) {
+					if (!previewUrl) previewUrl = dataUrl;
+					if (!localPath || requireInlineData) {
+						const comma = dataUrl.indexOf(",");
+						if (comma !== -1) data = dataUrl.slice(comma + 1);
+					}
+				}
 			}
 		} else if ((!localPath || requireInlineData) && file.size <= MAX_INLINE_DATA_BYTES) {
 			const dataUrl = await fileToDataUrl(file).catch(() => "");
@@ -160,8 +173,9 @@ export function BotAttachmentTray({
 	);
 }
 
-function BotImageAttachment({ attachment }: { attachment: BotAttachment }) {
+function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; botId?: string }) {
 	const t = useT();
+	const hostMode = useBotHostStore(s => s.hostMode);
 	const [resolvedUrl, setResolvedUrl] = useState<string | null>(attachment.previewUrl ?? null);
 
 	useEffect(() => {
@@ -169,11 +183,35 @@ function BotImageAttachment({ attachment }: { attachment: BotAttachment }) {
 			setResolvedUrl(attachment.previewUrl);
 			return;
 		}
-		if (!attachment.path || typeof window === "undefined" || !window.omp?.fs?.readImage) {
+		if (!attachment.path) {
 			setResolvedUrl(null);
 			return;
 		}
 		let cancelled = false;
+		let objectUrl: string | null = null;
+		if (hostMode !== "local" && botId) {
+			void useBotHostStore
+				.getState()
+				.downloadFile(botId, attachment.path)
+				.then(blob => {
+					if (cancelled) return;
+					if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+						objectUrl = URL.createObjectURL(blob);
+						setResolvedUrl(objectUrl);
+					}
+				})
+				.catch(() => {
+					if (!cancelled) setResolvedUrl(null);
+				});
+			return () => {
+				cancelled = true;
+				if (objectUrl) revokeBlobUrl(objectUrl);
+			};
+		}
+		if (typeof window === "undefined" || !window.omp?.fs?.readImage) {
+			setResolvedUrl(null);
+			return;
+		}
 		void window.omp.fs
 			.readImage(attachment.path)
 			.then(res => {
@@ -187,7 +225,7 @@ function BotImageAttachment({ attachment }: { attachment: BotAttachment }) {
 		return () => {
 			cancelled = true;
 		};
-	}, [attachment.previewUrl, attachment.path]);
+	}, [attachment.previewUrl, attachment.path, botId, hostMode]);
 
 	if (resolvedUrl) {
 		return (
@@ -197,11 +235,12 @@ function BotImageAttachment({ attachment }: { attachment: BotAttachment }) {
 		);
 	}
 
-	return <BotFileAttachmentPill attachment={attachment} openLabel={t("bots.openFile")} />;
+	return <BotFileAttachmentPill attachment={attachment} botId={botId} openLabel={t("bots.openFile")} />;
 }
 
-function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
+function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; botId?: string }) {
 	const t = useT();
+	const hostMode = useBotHostStore(s => s.hostMode);
 	const inlinePreview =
 		attachment.previewUrl && !(attachment.previewUrl.startsWith("blob:") && attachment.path)
 			? attachment.previewUrl
@@ -211,12 +250,39 @@ function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
 	const shouldLoadFromDisk = Boolean(attachment.path && (!inlinePreview || fallbackAttempted));
 
 	useEffect(() => {
-		if (!shouldLoadFromDisk || !attachment.path || typeof window === "undefined" || !window.omp?.fs?.openVideo) {
+		if (!shouldLoadFromDisk || !attachment.path) {
 			setDiskVideoUrl(null);
 			return;
 		}
 		let cancelled = false;
 		let openedUrl: string | null = null;
+		let objectUrl: string | null = null;
+		// Remote/Docker containers store attachments inside container paths; fetch via authenticated downloadFile (#26).
+		if (hostMode !== "local" && botId) {
+			void useBotHostStore
+				.getState()
+				.downloadFile(botId, attachment.path)
+				.then(blob => {
+					if (cancelled) return;
+					if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+						const typed =
+							attachment.mimeType && !blob.type ? new Blob([blob], { type: attachment.mimeType }) : blob;
+						objectUrl = URL.createObjectURL(typed);
+						setDiskVideoUrl(objectUrl);
+					}
+				})
+				.catch(() => {
+					if (!cancelled) setDiskVideoUrl(null);
+				});
+			return () => {
+				cancelled = true;
+				if (objectUrl) revokeBlobUrl(objectUrl);
+			};
+		}
+		if (typeof window === "undefined" || !window.omp?.fs?.openVideo) {
+			setDiskVideoUrl(null);
+			return;
+		}
 		void window.omp.fs
 			.openVideo(attachment.path)
 			.then(res => {
@@ -236,12 +302,27 @@ function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
 			cancelled = true;
 			if (openedUrl) void window.omp?.fs?.releaseVideo?.(openedUrl);
 		};
-	}, [attachment.path, shouldLoadFromDisk]);
+	}, [attachment.mimeType, attachment.path, botId, hostMode, shouldLoadFromDisk]);
 
 	const activeVideoUrl = diskVideoUrl ?? (fallbackAttempted ? null : inlinePreview);
 
-	const openLocalPath = () => {
+	const openAttachment = () => {
 		if (!attachment.path) return;
+		if (hostMode !== "local" && botId) {
+			void useBotHostStore
+				.getState()
+				.downloadFile(botId, attachment.path)
+				.then(blob => {
+					const url = URL.createObjectURL(blob);
+					const a = document.createElement("a");
+					a.href = url;
+					a.download = attachment.name;
+					a.click();
+					setTimeout(() => URL.revokeObjectURL(url), 1000);
+				})
+				.catch(() => undefined);
+			return;
+		}
 		void window.omp?.system?.openPath?.(attachment.path);
 	};
 
@@ -269,7 +350,7 @@ function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
 				{attachment.path && (
 					<button
 						type="button"
-						onClick={openLocalPath}
+						onClick={openAttachment}
 						title={t("bots.openFile")}
 						aria-label={t("bots.openFile")}
 						className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
@@ -282,8 +363,21 @@ function BotVideoAttachment({ attachment }: { attachment: BotAttachment }) {
 	);
 }
 
-function BotFileAttachmentPill({ attachment, openLabel }: { attachment: BotAttachment; openLabel: string }) {
-	const canOpen = Boolean(attachment.path && typeof window !== "undefined" && window.omp?.system?.openPath);
+function BotFileAttachmentPill({
+	attachment,
+	botId,
+	openLabel,
+}: {
+	attachment: BotAttachment;
+	botId?: string;
+	openLabel: string;
+}) {
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const canOpenRemote = Boolean(hostMode !== "local" && botId && attachment.path);
+	const canOpenLocal = Boolean(
+		hostMode === "local" && attachment.path && typeof window !== "undefined" && window.omp?.system?.openPath,
+	);
+	const canOpen = canOpenRemote || canOpenLocal;
 	const icon =
 		attachment.kind === "image" ? (
 			<ImageIcon size={13} className="shrink-0 text-(--omp-accent)" />
@@ -296,7 +390,23 @@ function BotFileAttachmentPill({ attachment, openLabel }: { attachment: BotAttac
 			<button
 				type="button"
 				onClick={() => {
-					if (attachment.path) void window.omp?.system?.openPath?.(attachment.path);
+					if (!attachment.path) return;
+					if (canOpenRemote && botId) {
+						void useBotHostStore
+							.getState()
+							.downloadFile(botId, attachment.path)
+							.then(blob => {
+								const url = URL.createObjectURL(blob);
+								const a = document.createElement("a");
+								a.href = url;
+								a.download = attachment.name;
+								a.click();
+								setTimeout(() => URL.revokeObjectURL(url), 1000);
+							})
+							.catch(() => undefined);
+						return;
+					}
+					void window.omp?.system?.openPath?.(attachment.path);
 				}}
 				title={`${openLabel}: ${attachment.path || attachment.name}`}
 				className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-omp-xs transition-colors hover:border-(--omp-accent)/60 hover:bg-(--omp-selected-bg)"
@@ -321,7 +431,13 @@ function BotFileAttachmentPill({ attachment, openLabel }: { attachment: BotAttac
 	);
 }
 
-export function BotMessageAttachments({ attachments }: { attachments?: BotAttachment[] }) {
+export const BotMessageAttachments = memo(function BotMessageAttachments({
+	attachments,
+	botId,
+}: {
+	attachments?: BotAttachment[];
+	botId?: string;
+}) {
 	const t = useT();
 	if (!attachments || attachments.length === 0) return null;
 	const images = attachments.filter(a => a.kind === "image");
@@ -333,20 +449,20 @@ export function BotMessageAttachments({ attachments }: { attachments?: BotAttach
 			{images.length > 0 && (
 				<div className="flex flex-wrap gap-2">
 					{images.map(img => (
-						<BotImageAttachment key={img.id} attachment={img} />
+						<BotImageAttachment key={img.id} attachment={img} botId={botId} />
 					))}
 				</div>
 			)}
 			{videos.map(vid => (
-				<BotVideoAttachment key={vid.id} attachment={vid} />
+				<BotVideoAttachment key={vid.id} attachment={vid} botId={botId} />
 			))}
 			{files.length > 0 && (
 				<div className="flex flex-wrap gap-1.5">
 					{files.map(file => (
-						<BotFileAttachmentPill key={file.id} attachment={file} openLabel={t("bots.openFile")} />
+						<BotFileAttachmentPill key={file.id} attachment={file} botId={botId} openLabel={t("bots.openFile")} />
 					))}
 				</div>
 			)}
 		</div>
 	);
-}
+});

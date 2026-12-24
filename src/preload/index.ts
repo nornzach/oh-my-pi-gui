@@ -502,9 +502,9 @@ const api: OmpApi = {
 		createBot: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, input),
 		updateBot: (botId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, botId, patch),
 		deleteBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, botId),
-		sendMessage: (botId, content, attachments) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content, attachments),
-		loadMessages: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId),
+		sendMessage: (botId, content, attachments, clientMessageId) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content, attachments, clientMessageId),
+		loadMessages: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId, options),
 		resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
 		createRoutine: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, input),
 		updateRoutine: (routineId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, routineId, patch),
@@ -518,7 +518,7 @@ const api: OmpApi = {
 		cancelRun: runId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, runId),
 		resolveApproval: (approvalId, approved, choice) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL, approvalId, approved, choice),
-		takeover: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, botId),
+		takeover: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, botId, options),
 		release: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RELEASE, botId),
 		listFiles: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, botId, path),
 		readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
@@ -528,14 +528,32 @@ const api: OmpApi = {
 		createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
 		updateGroup: (groupId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, groupId, patch),
 		deleteGroup: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, groupId),
-		sendGroupMessage: (groupId, content, attachments) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments),
-		loadGroupMessages: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId),
+		sendGroupMessage: (groupId, content, attachments, clientMessageId) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments, clientMessageId),
+		loadGroupMessages: (groupId, options) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId, options),
 		markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
+		getComputer: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, botId),
+		getStats: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, botId),
+		listLogs: (botId, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, botId, limit),
+		listMemories: filter => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, filter),
+		addMemory: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, input),
+		updateMemory: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, id, patch),
+		deleteMemory: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, id),
+		listFileWatches: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, botId),
+		createFileWatch: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, input),
+		updateFileWatch: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, id, patch),
+		deleteFileWatch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, id),
 		onOpenTarget: callback => subscribe<{ kind: "bot" | "group"; id: string }>(IPC_EVENTS.BOT_OPEN_TARGET, callback),
 		searchConnectors: (query, options) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
-		runConnectorAction: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input),
+		runConnectorAction: (input, botId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input, botId),
+		listSkills: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, botId),
+		answerViewCard: (targetKind, messageId, answer, dismissed) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),
+		answerDelegation: (workRef, answer) =>
+			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
+		searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
 		dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
 		dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
 		dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),

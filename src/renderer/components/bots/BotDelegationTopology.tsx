@@ -1,0 +1,878 @@
+import {
+	ArrowUp,
+	ArrowUpRight,
+	Check,
+	CheckCircle2,
+	ChevronDown,
+	ChevronRight,
+	Clock,
+	GitBranch,
+	HelpCircle,
+	Loader2,
+	Network,
+	ShieldAlert,
+	X,
+	XCircle,
+} from "lucide-react";
+import { type FormEvent, type KeyboardEvent, memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { partitionApprovalOptions } from "../../../shared/approval-prompt";
+import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
+import { cx } from "../../lib/format";
+import { useT } from "../../lib/i18n";
+import { useBotHostStore } from "../../stores/bot-host";
+import { BotAvatar } from "./avatar/BotAvatar";
+import { formatDelegationSummary } from "./delegation-format";
+
+function isDelegationLive(state: BotDelegation["state"]): boolean {
+	return state === "running" || state === "queued" || state === "waiting";
+}
+
+function edgeColorVar(state: BotDelegation["state"]): string {
+	switch (state) {
+		case "done":
+			return "var(--omp-success)";
+		case "failed":
+			return "var(--omp-error)";
+		case "waiting":
+			return "var(--omp-warning)";
+		case "running":
+			return "var(--omp-accent)";
+		default:
+			return "var(--omp-border)";
+	}
+}
+
+function StateGlyph({ state, size = 12 }: { state: BotDelegation["state"]; size?: number }) {
+	switch (state) {
+		case "running":
+			return <Loader2 size={size} className="shrink-0 animate-spin text-(--omp-accent)" />;
+		case "queued":
+			return <Clock size={size} className="shrink-0 text-(--omp-muted)" />;
+		case "waiting":
+			return <HelpCircle size={size} className="shrink-0 text-(--omp-warning)" />;
+		case "done":
+			return <CheckCircle2 size={size} className="shrink-0 text-(--omp-success)" />;
+		case "failed":
+			return <XCircle size={size} className="shrink-0 text-(--omp-error)" />;
+		case "cancelled":
+			return <XCircle size={size} className="shrink-0 text-(--omp-muted)" />;
+	}
+}
+
+function LiveToolBadge({ botId }: { botId: string }) {
+	const phrase = useBotHostStore(s => s.workingPhrases[botId]);
+	if (!phrase) return null;
+	return (
+		<span className="max-w-[160px] truncate rounded-full bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs text-(--omp-accent)">
+			{phrase}
+		</span>
+	);
+}
+
+function truncateDisplayWidth(text: string, maxUnits: number): string {
+	let units = 0;
+	let out = "";
+	for (const ch of text) {
+		const cp = ch.codePointAt(0) ?? 0;
+		const isWide =
+			(cp >= 0x1100 && cp <= 0x11ff) ||
+			(cp >= 0x2e80 && cp <= 0xa4cf) ||
+			(cp >= 0xac00 && cp <= 0xd7af) ||
+			(cp >= 0xf900 && cp <= 0xfaff) ||
+			(cp >= 0xfe10 && cp <= 0xfe6f) ||
+			(cp >= 0xff00 && cp <= 0xff60) ||
+			(cp >= 0xffe0 && cp <= 0xffe6) ||
+			cp >= 0x20000;
+		const w = isWide ? 2 : 1;
+		if (units + w > maxUnits) {
+			return `${out}…`;
+		}
+		units += w;
+		out += ch;
+	}
+	return out;
+}
+
+interface TreeNode {
+	delegation: BotDelegation;
+	children: TreeNode[];
+}
+
+function buildDelegationForest(delegations: readonly BotDelegation[]): TreeNode[] {
+	const byId = new Map<string, TreeNode>();
+	const firstByRef = new Map<string, TreeNode>();
+	for (const d of delegations) {
+		const node: TreeNode = { delegation: d, children: [] };
+		byId.set(d.id, node);
+		if (!firstByRef.has(d.workRef)) {
+			firstByRef.set(d.workRef, node);
+		}
+	}
+	const parentOf = new Map<string, TreeNode>();
+	for (const d of delegations) {
+		const node = byId.get(d.id)!;
+		const parent = d.parentWorkRef ? firstByRef.get(d.parentWorkRef) : undefined;
+		if (!parent || parent === node) continue;
+		// Walk existing parent chain to guarantee acyclicity before attaching.
+		let cursor: TreeNode | undefined = parent;
+		let createsCycle = false;
+		const seen = new Set<string>([node.delegation.id]);
+		while (cursor) {
+			if (seen.has(cursor.delegation.id)) {
+				createsCycle = true;
+				break;
+			}
+			seen.add(cursor.delegation.id);
+			cursor = parentOf.get(cursor.delegation.id);
+		}
+		if (!createsCycle) {
+			parentOf.set(node.delegation.id, parent);
+			parent.children.push(node);
+		}
+	}
+	const roots: TreeNode[] = [];
+	for (const d of delegations) {
+		if (!parentOf.has(d.id)) {
+			roots.push(byId.get(d.id)!);
+		}
+	}
+	return roots;
+}
+
+export interface DelegationChainCardProps {
+	delegations: readonly BotDelegation[];
+	botsById: ReadonlyMap<string, BotProfile>;
+	mode: BotDelegationDisplayMode;
+	approvals: readonly BotApproval[];
+	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
+	onAnswerDelegation?: (workRef: string, answer: string) => void | { ok: boolean; error?: string } | Promise<unknown>;
+	onSelectBot?: (botId: string) => void;
+}
+
+function InlineAskBackInput({
+	delegation,
+	toBotName,
+	onAnswerDelegation,
+}: {
+	delegation: BotDelegation;
+	toBotName: string;
+	onAnswerDelegation: (workRef: string, answer: string) => void | { ok: boolean; error?: string } | Promise<unknown>;
+}) {
+	const t = useT();
+	const [draft, setDraft] = useState("");
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+
+	const submit = (event: FormEvent) => {
+		event.preventDefault();
+		const text = draft.trim();
+		if (!text || busy) return;
+		setBusy(true);
+		setError(null);
+		void Promise.resolve()
+			.then(() => onAnswerDelegation(delegation.workRef, text))
+			.then(res => {
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setError(typeof rawErr === "string" && rawErr ? rawErr : t("bots.error.generic"));
+					return;
+				}
+				setDraft("");
+			})
+			.catch(err => {
+				setError(err instanceof Error ? err.message : String(err));
+			})
+			.finally(() => setBusy(false));
+	};
+
+	return (
+		<form
+			data-bot-ask-back={delegation.workRef}
+			onSubmit={submit}
+			className="mt-1.5 flex w-full flex-col gap-1.5 rounded-xl border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-2 text-omp-xxs"
+		>
+			<div className="flex items-start gap-1.5 text-(--omp-text)">
+				<HelpCircle size={12} className="mt-0.5 shrink-0 text-(--omp-warning)" />
+				<span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-medium">
+					{delegation.result || t("bots.delegation.waitingQuestionFallback")}
+				</span>
+			</div>
+			<div className="flex items-center gap-1.5">
+				<input
+					type="text"
+					aria-label={t("bots.delegation.answerPlaceholder", { name: toBotName })}
+					value={draft}
+					disabled={busy}
+					onChange={e => {
+						setDraft(e.target.value);
+						if (error) setError(null);
+					}}
+					placeholder={t("bots.delegation.answerPlaceholder", { name: toBotName })}
+					className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-accent) focus:outline-none focus:ring-2 focus:ring-(--omp-accent)/25"
+				/>
+				<button
+					type="submit"
+					disabled={!draft.trim() || busy}
+					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-(--omp-accent) px-2.5 text-omp-xxs font-medium text-(--omp-bg-primary) transition-[filter,opacity] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					<ArrowUp size={11} />
+					<span>{t("bots.delegation.answerSend")}</span>
+				</button>
+			</div>
+			{error && (
+				<div data-bot-ask-error="" className="text-omp-xxs text-(--omp-error)">
+					{error}
+				</div>
+			)}
+		</form>
+	);
+}
+
+function InlineApprovalStrip({
+	approval,
+	onResolveApproval,
+}: {
+	approval: BotApproval;
+	onResolveApproval: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
+}) {
+	const t = useT();
+	const [busy, setBusy] = useState(false);
+	const { allowOptions, denyLabel, hasExplicitOptions } = partitionApprovalOptions(
+		approval.options,
+		t("bots.allow"),
+		t("bots.deny"),
+	);
+	const trigger = (approved: boolean, choice?: string) => {
+		if (busy) return;
+		setBusy(true);
+		void Promise.resolve(onResolveApproval(approval.id, approved, choice)).finally(() => setBusy(false));
+	};
+	return (
+		<div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs">
+			<div className="flex min-w-0 flex-1 items-center gap-1.5">
+				<ShieldAlert size={12} className="shrink-0 text-(--omp-warning)" />
+				<span className="truncate font-medium text-(--omp-text)">{approval.title}</span>
+			</div>
+			<div className="flex shrink-0 flex-wrap items-center gap-1">
+				<button
+					type="button"
+					disabled={busy}
+					onClick={() => trigger(false, hasExplicitOptions ? denyLabel : undefined)}
+					className="inline-flex items-center gap-0.5 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 font-medium text-(--omp-text) hover:bg-(--omp-selected-bg) disabled:opacity-50"
+				>
+					<X size={10} />
+					{denyLabel}
+				</button>
+				{allowOptions.map((option, idx) => (
+					<button
+						key={option}
+						type="button"
+						disabled={busy}
+						onClick={() => trigger(true, hasExplicitOptions ? option : undefined)}
+						className={cx(
+							"inline-flex items-center gap-0.5 rounded-md px-2 py-0.5 font-medium disabled:opacity-50",
+							idx === 0
+								? "bg-(--omp-accent) text-(--omp-bg-primary) hover:brightness-110"
+								: "border border-(--omp-border) bg-(--omp-bg-elevated) text-(--omp-text) hover:bg-(--omp-selected-bg)",
+						)}
+					>
+						{idx === 0 && <Check size={10} />}
+						{option}
+					</button>
+				))}
+			</div>
+		</div>
+	);
+}
+
+/**
+ * In-conversation animated Delegation Chain & Mini-Topology card.
+ * Groups parallel and multi-hop delegations spawned from a turn into a single kinetic visual flow,
+ * keeping chat clean while revealing live progress, tool pulse, inline approvals, and ask_back replies.
+ */
+export const DelegationChainCard = memo(function DelegationChainCard({
+	delegations,
+	botsById,
+	mode,
+	approvals,
+	onResolveApproval,
+	onAnswerDelegation,
+	onSelectBot,
+}: DelegationChainCardProps) {
+	const t = useT();
+	const hasLive = delegations.some(d => isDelegationLive(d.state));
+	const hasWaiting = delegations.some(d => d.state === "waiting");
+	const [expanded, setExpanded] = useState(mode === "detailed" || hasLive || hasWaiting);
+	const prevAttentionRef = useRef(hasLive || hasWaiting);
+	useEffect(() => {
+		const attention = hasLive || hasWaiting;
+		if (attention && !prevAttentionRef.current) {
+			setExpanded(true);
+		}
+		prevAttentionRef.current = attention;
+	}, [hasLive, hasWaiting]);
+
+	const forest = useMemo(() => buildDelegationForest(delegations), [delegations]);
+	if (mode === "hidden" || delegations.length === 0) return null;
+
+	const doneCount = delegations.filter(d => d.state === "done").length;
+	const failedCount = delegations.filter(d => d.state === "failed").length;
+	const rootBot = botsById.get(forest[0]?.delegation.fromBotId ?? delegations[0]!.fromBotId);
+	const showBody = expanded;
+	const claimedApprovalIds = new Set<string>();
+
+	const renderBranch = (node: TreeNode, depth: number, isLast: boolean, visited: Set<string>) => {
+		const { delegation, children } = node;
+		if (visited.has(delegation.id) || depth > 6) return null;
+		const nextVisited = new Set(visited);
+		nextVisited.add(delegation.id);
+		const toBot = botsById.get(delegation.toBotId);
+		const targetName = toBot?.name ?? delegation.toBotId;
+		const live = isDelegationLive(delegation.state);
+		const summary = formatDelegationSummary(delegation, t);
+		const pendingApproval = live
+			? approvals.find(a => a.state === "pending" && a.botId === delegation.toBotId && !claimedApprovalIds.has(a.id))
+			: undefined;
+		if (pendingApproval) claimedApprovalIds.add(pendingApproval.id);
+		const indentClass = depth === 0 ? "" : depth === 1 ? "ml-4" : "ml-5";
+
+		return (
+			<div key={delegation.id} className={cx("relative", indentClass)}>
+				{!isLast && (
+					<span
+						aria-hidden="true"
+						className="pointer-events-none absolute top-0.5 bottom-[-8px] left-[3.25px] w-[1.75px] bg-(--omp-border)"
+					/>
+				)}
+				<div className="flex items-start gap-2">
+					{/* Animated SVG branch elbow */}
+					<svg
+						aria-hidden="true"
+						width="18"
+						height="28"
+						viewBox="0 0 18 28"
+						className="mt-0.5 shrink-0 overflow-visible"
+					>
+						<path
+							d="M 4 0 V 14 Q 4 18 8 18 H 17"
+							fill="none"
+							stroke={edgeColorVar(delegation.state)}
+							strokeWidth="1.75"
+							strokeLinecap="round"
+							className={cx(live && "omp-bot-flow-edge-live")}
+						/>
+						<circle cx="16.5" cy="18" r="2.2" fill={edgeColorVar(delegation.state)} />
+					</svg>
+
+					<div
+						data-bot-delegation={delegation.workRef}
+						data-state={delegation.state}
+						className={cx(
+							"omp-bot-surface-subtle min-w-0 flex-1 rounded-xl px-2.5 py-2 transition-colors",
+							delegation.state === "running" && "border border-(--omp-accent)/30",
+							delegation.state === "waiting" && "border border-(--omp-warning)/40",
+						)}
+					>
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex min-w-0 items-center gap-2">
+								<div className={cx("inline-flex shrink-0 rounded-full", live && "omp-bot-node-live")}>
+									<BotAvatar
+										botId={toBot?.id ?? delegation.toBotId}
+										color={toBot?.avatarColor}
+										interactive={false}
+										shape={toBot?.avatarShape}
+										size={22}
+										state={
+											delegation.state === "running"
+												? "working"
+												: delegation.state === "waiting"
+													? "waiting"
+													: delegation.state === "failed"
+														? "error"
+														: "done"
+										}
+										still={!live}
+									/>
+								</div>
+								<span className="font-mono text-omp-xxs font-semibold text-(--omp-accent)">
+									#{delegation.workRef}
+								</span>
+								{onSelectBot && toBot ? (
+									<button
+										type="button"
+										onClick={() => onSelectBot(toBot.id)}
+										className="inline-flex min-w-0 items-center gap-0.5 truncate text-omp-xs font-semibold text-(--omp-text) hover:text-(--omp-accent)"
+									>
+										<span className="truncate">{targetName}</span>
+										<ArrowUpRight size={11} className="shrink-0 text-(--omp-muted)" />
+									</button>
+								) : (
+									<span className="truncate text-omp-xs font-semibold text-(--omp-text)">{targetName}</span>
+								)}
+								{delegation.state === "running" && <LiveToolBadge botId={delegation.toBotId} />}
+							</div>
+							<div className="flex shrink-0 items-center gap-1.5 text-omp-xxs">
+								<StateGlyph state={delegation.state} size={12} />
+								<span className="text-(--omp-muted)">
+									{t(`bots.delegation.${delegation.state}` as Parameters<typeof t>[0])}
+								</span>
+							</div>
+						</div>
+
+						<div className="mt-1 line-clamp-2 text-omp-xs text-(--omp-text-secondary)">
+							{mode === "detailed" ? delegation.goal : summary}
+						</div>
+
+						{mode === "detailed" && delegation.result && delegation.state !== "waiting" && (
+							<div className="mt-1.5 line-clamp-3 rounded-lg border border-(--omp-border-muted)/60 bg-(--omp-input-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)">
+								{delegation.result}
+							</div>
+						)}
+
+						{delegation.state === "waiting" && onAnswerDelegation && (
+							<InlineAskBackInput
+								delegation={delegation}
+								toBotName={targetName}
+								onAnswerDelegation={onAnswerDelegation}
+							/>
+						)}
+
+						{pendingApproval && onResolveApproval && (
+							<InlineApprovalStrip approval={pendingApproval} onResolveApproval={onResolveApproval} />
+						)}
+					</div>
+				</div>
+
+				{children.length > 0 && (
+					<div className="mt-1.5 space-y-1.5">
+						{children.map((child, idx) =>
+							renderBranch(child, depth + 1, idx === children.length - 1, nextVisited),
+						)}
+					</div>
+				)}
+			</div>
+		);
+	};
+
+	return (
+		<div
+			data-bot-delegation-chain=""
+			data-live={hasLive ? "true" : "false"}
+			className="omp-bot-card flex flex-col gap-2 px-3 py-2.5"
+		>
+			<button
+				type="button"
+				aria-expanded={showBody}
+				onClick={() => setExpanded(prev => !prev)}
+				className="flex w-full items-center justify-between gap-2 text-left"
+			>
+				<div className="flex min-w-0 items-center gap-2">
+					<span className="text-(--omp-muted)">
+						{showBody ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+					</span>
+					{rootBot && (
+						<BotAvatar
+							botId={rootBot.id}
+							color={rootBot.avatarColor}
+							interactive={false}
+							shape={rootBot.avatarShape}
+							size={20}
+							state={hasLive ? "working" : "done"}
+							still={!hasLive}
+						/>
+					)}
+					<GitBranch size={12} className="shrink-0 text-(--omp-accent)" />
+					<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
+						{t("bots.topology.chainTitle", {
+							from: rootBot?.name ?? forest[0]?.delegation.fromBotId ?? "Bot",
+							count: delegations.length,
+						})}
+					</span>
+				</div>
+				<div className="flex shrink-0 items-center gap-1.5 text-omp-xxs">
+					{hasLive && (
+						<span className="inline-flex items-center gap-1 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 font-medium text-(--omp-accent)">
+							<Loader2 size={10} className="animate-spin" />
+							{t("bots.topology.live")}
+						</span>
+					)}
+					<span
+						className={cx(
+							"rounded-full px-2 py-0.5 font-mono tabular-nums",
+							failedCount > 0
+								? "bg-(--omp-error-dim) text-(--omp-error)"
+								: doneCount === delegations.length
+									? "bg-(--omp-success-dim) text-(--omp-success)"
+									: "bg-(--omp-selected-bg) text-(--omp-muted)",
+						)}
+					>
+						{doneCount}/{delegations.length}
+					</span>
+				</div>
+			</button>
+
+			{showBody && (
+				<div className="flex flex-col gap-1.5 pl-1">
+					{forest.map((root, idx) => renderBranch(root, 0, idx === forest.length - 1, new Set()))}
+				</div>
+			)}
+		</div>
+	);
+});
+
+export interface BotTeamTopologyGraphProps {
+	delegations: readonly BotDelegation[];
+	bots: readonly BotProfile[];
+	onSelectBot?: (botId: string) => void;
+}
+
+/**
+ * Interactive SVG + layered DAG Topology Canvas for BotActivityPanel.
+ * Visualizes multi-bot delegation flow (depth columns, animated Bezier links, live pulsing nodes).
+ */
+export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
+	delegations,
+	bots,
+	onSelectBot,
+}: BotTeamTopologyGraphProps) {
+	const t = useT();
+	const svgUid = useId().replace(/:/g, "");
+	const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+
+	const recentDelegations = useMemo(() => delegations.slice(0, 18), [delegations]);
+	const botsById = useMemo(() => new Map(bots.map(b => [b.id, b])), [bots]);
+
+	const graph = useMemo(() => {
+		if (recentDelegations.length === 0) return null;
+		const nodeIds = new Set<string>();
+		const incoming = new Map<string, Set<string>>();
+		const outgoing = new Map<string, Set<string>>();
+		for (const d of recentDelegations) {
+			nodeIds.add(d.fromBotId);
+			nodeIds.add(d.toBotId);
+			if (!incoming.has(d.toBotId)) incoming.set(d.toBotId, new Set());
+			incoming.get(d.toBotId)!.add(d.fromBotId);
+			if (!outgoing.has(d.fromBotId)) outgoing.set(d.fromBotId, new Set());
+			outgoing.get(d.fromBotId)!.add(d.toBotId);
+		}
+
+		// Assign columns via BFS from roots (Chief or zero-in-degree nodes)
+		const depthById = new Map<string, number>();
+		const roots = [...nodeIds].filter(id => {
+			const bot = botsById.get(id);
+			return bot?.isMain || (incoming.get(id)?.size ?? 0) === 0;
+		});
+		if (roots.length === 0) roots.push(recentDelegations[0]!.fromBotId);
+
+		const queue: Array<{ id: string; depth: number }> = [];
+		for (const id of roots) {
+			depthById.set(id, 0);
+			queue.push({ id, depth: 0 });
+		}
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			for (const nextId of outgoing.get(cur.id) ?? []) {
+				const candidate = Math.min(3, cur.depth + 1);
+				if (!depthById.has(nextId)) {
+					depthById.set(nextId, candidate);
+					queue.push({ id: nextId, depth: candidate });
+				}
+			}
+		}
+		for (const id of nodeIds) {
+			if (!depthById.has(id)) depthById.set(id, 1);
+		}
+
+		const columns = new Map<number, string[]>();
+		for (const [id, depth] of depthById) {
+			const list = columns.get(depth) ?? [];
+			list.push(id);
+			columns.set(depth, list);
+		}
+		const colIndices = [...columns.keys()].sort((a, b) => a - b);
+
+		// Deduplicate edges by (from, to) keeping most-active/latest delegation
+		const edgeMap = new Map<string, { delegation: BotDelegation; count: number }>();
+		for (const d of recentDelegations) {
+			const key = `${d.fromBotId}->${d.toBotId}`;
+			const prev = edgeMap.get(key);
+			if (!prev) {
+				edgeMap.set(key, { delegation: d, count: 1 });
+			} else {
+				const preferNew = isDelegationLive(d.state) && !isDelegationLive(prev.delegation.state);
+				edgeMap.set(key, {
+					delegation: preferNew ? d : prev.delegation,
+					count: prev.count + 1,
+				});
+			}
+		}
+		const edges = [...edgeMap.values()];
+		const edgeKeySet = new Set(edgeMap.keys());
+
+		const pillHalfW = 48;
+		const colWidth = 148;
+		const rowHeight = 58;
+		const padX = 20;
+		const padTop = 24;
+		const padBottom = 24;
+		const hasRightmostSameCol = edges.some(
+			({ delegation }) =>
+				delegation.fromBotId !== delegation.toBotId &&
+				depthById.get(delegation.fromBotId) === depthById.get(delegation.toBotId) &&
+				depthById.get(delegation.fromBotId) === colIndices[colIndices.length - 1],
+		);
+		const extraRight = hasRightmostSameCol ? 48 : 0;
+		const maxRows = Math.max(...[...columns.values()].map(c => c.length), 1);
+		const width = Math.max(300, colIndices.length * colWidth + padX * 2 + extraRight);
+		const height = Math.max(116, maxRows * rowHeight + padTop + padBottom);
+
+		const positions = new Map<string, { x: number; y: number; col: number }>();
+		const usableRight = width - extraRight;
+		colIndices.forEach((colKey, colIdx) => {
+			const list = columns.get(colKey) ?? [];
+			const totalH = list.length * rowHeight;
+			const startY = (height - totalH) / 2 + rowHeight / 2;
+			const x =
+				colIndices.length === 1
+					? usableRight / 2
+					: padX + pillHalfW + (colIdx * (usableRight - (padX + pillHalfW) * 2)) / (colIndices.length - 1);
+			list.forEach((id, rowIdx) => {
+				positions.set(id, { x, y: startY + rowIdx * rowHeight, col: colIdx });
+			});
+		});
+
+		const liveNodes = new Set<string>();
+		for (const d of recentDelegations) {
+			if (isDelegationLive(d.state)) {
+				liveNodes.add(d.fromBotId);
+				liveNodes.add(d.toBotId);
+			}
+		}
+
+		return { width, height, pillHalfW, positions, edges, edgeKeySet, liveNodes };
+	}, [recentDelegations, botsById]);
+
+	if (!graph) return null;
+
+	const selectedBot = selectedBotId ? botsById.get(selectedBotId) : null;
+	const pillClipId = `${svgUid}-pill-clip`;
+	const markerStates: BotDelegation["state"][] = ["queued", "running", "waiting", "done", "failed", "cancelled"];
+
+	const handleNodeKeyDown = (event: KeyboardEvent<SVGGElement>, id: string) => {
+		if (event.key === "Enter" || event.key === " ") {
+			event.preventDefault();
+			setSelectedBotId(prev => (prev === id ? null : id));
+		}
+	};
+
+	return (
+		<div className="omp-bot-card p-3" data-bot-topology-graph="">
+			<div className="mb-2 flex items-center justify-between gap-2">
+				<div className="flex min-w-0 items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+					<Network size={13} className="shrink-0 text-(--omp-accent)" />
+					<span className="truncate">{t("bots.topology.title")}</span>
+				</div>
+				<div className="flex shrink-0 items-center gap-2">
+					{selectedBot && onSelectBot && (
+						<button
+							type="button"
+							onClick={() => onSelectBot(selectedBot.id)}
+							className="inline-flex items-center gap-0.5 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:brightness-110"
+						>
+							<span className="max-w-[96px] truncate">{selectedBot.name}</span>
+							<ArrowUpRight size={10} className="shrink-0" />
+						</button>
+					)}
+					<span className="text-omp-xxs tabular-nums text-(--omp-dim)">
+						{t("bots.topology.edgeCount", { count: recentDelegations.length })}
+					</span>
+				</div>
+			</div>
+
+			<div className="omp-bot-surface-subtle relative overflow-x-auto rounded-xl p-1">
+				<svg
+					viewBox={`0 0 ${graph.width} ${graph.height}`}
+					style={{ minWidth: `${graph.width}px` }}
+					className="block h-auto w-full"
+					role="img"
+					aria-label={t("bots.topology.title")}
+				>
+					<defs>
+						<clipPath id={pillClipId}>
+							<rect x="-25" y="-12" width="66" height="24" />
+						</clipPath>
+						{markerStates.map(state => (
+							<marker
+								key={state}
+								id={`${svgUid}-arrow-${state}`}
+								viewBox="0 0 8 8"
+								refX="6.5"
+								refY="4"
+								markerWidth="6"
+								markerHeight="6"
+								orient="auto"
+							>
+								<path d="M 0.5 1 L 7 4 L 0.5 7 z" fill={edgeColorVar(state)} />
+							</marker>
+						))}
+					</defs>
+
+					{graph.edges.map(({ delegation, count }) => {
+						const from = graph.positions.get(delegation.fromBotId);
+						const to = graph.positions.get(delegation.toBotId);
+						if (!from || !to) return null;
+						const live = isDelegationLive(delegation.state);
+						const dimmed =
+							selectedBotId !== null &&
+							delegation.fromBotId !== selectedBotId &&
+							delegation.toBotId !== selectedBotId;
+						const halfW = graph.pillHalfW;
+						const isSelf = delegation.fromBotId === delegation.toBotId;
+						const sameCol = !isSelf && Math.abs(to.x - from.x) < 4;
+						const isReverse = !isSelf && !sameCol && to.x < from.x;
+						const hasBidirectional =
+							!isSelf && graph.edgeKeySet.has(`${delegation.toBotId}->${delegation.fromBotId}`);
+
+						let dPath: string;
+						let labelX: number;
+						let labelY: number;
+
+						if (isSelf) {
+							dPath = `M ${from.x - 16} ${from.y - 14} C ${from.x - 24} ${from.y - 36}, ${from.x + 24} ${from.y - 36}, ${from.x + 16} ${from.y - 16}`;
+							labelX = from.x;
+							labelY = from.y - 30;
+						} else if (sameCol) {
+							const arcOut = hasBidirectional && from.y > to.y ? 44 : 30;
+							const startX = from.x + halfW;
+							const endX = to.x + halfW + 3;
+							dPath = `M ${startX} ${from.y} C ${startX + arcOut} ${from.y}, ${endX + arcOut} ${to.y}, ${endX} ${to.y}`;
+							labelX = startX + arcOut * 0.78;
+							labelY = (from.y + to.y) / 2 + (hasBidirectional ? (from.y > to.y ? 9 : -9) : 0);
+						} else if (isReverse) {
+							const startX = from.x - halfW;
+							const endX = to.x + halfW + 3;
+							const span = Math.max(24, Math.abs(startX - endX) * 0.42);
+							const bowY = hasBidirectional ? 18 : -16;
+							dPath = `M ${startX} ${from.y} C ${startX - span} ${from.y + bowY}, ${endX + span} ${to.y + bowY}, ${endX} ${to.y}`;
+							labelX = (startX + endX) / 2;
+							labelY = (from.y + to.y) / 2 + bowY * 0.78;
+						} else {
+							const startX = from.x + halfW;
+							const endX = to.x - halfW - 3;
+							const span = Math.max(24, Math.abs(endX - startX) * 0.45);
+							const bowY = hasBidirectional ? -16 : 0;
+							dPath = `M ${startX} ${from.y} C ${startX + span} ${from.y + bowY}, ${endX - span} ${to.y + bowY}, ${endX} ${to.y}`;
+							labelX = (startX + endX) / 2;
+							labelY = (from.y + to.y) / 2 + (hasBidirectional ? bowY * 0.78 : -8);
+						}
+
+						const stroke = edgeColorVar(delegation.state);
+						const labelText = `#${delegation.workRef}${count > 1 ? ` ×${count}` : ""}`;
+						const labelW = Math.max(28, labelText.length * 5.8 + 8);
+						return (
+							<g key={`${delegation.fromBotId}-${delegation.toBotId}`} opacity={dimmed ? 0.22 : 1}>
+								<path
+									d={dPath}
+									fill="none"
+									stroke={stroke}
+									strokeWidth={live ? 2.1 : 1.5}
+									strokeLinecap="round"
+									markerEnd={`url(#${svgUid}-arrow-${delegation.state})`}
+									className={cx(live && "omp-bot-flow-edge-live")}
+								/>
+								<rect
+									x={labelX - labelW / 2}
+									y={labelY - 7}
+									width={labelW}
+									height={13}
+									rx={4}
+									fill="var(--omp-bg-elevated)"
+									opacity="0.92"
+								/>
+								<text
+									x={labelX}
+									y={labelY + 2.5}
+									textAnchor="middle"
+									fill="var(--omp-muted)"
+									fontSize="8.5"
+									fontFamily="var(--font-mono)"
+								>
+									{labelText}
+								</text>
+							</g>
+						);
+					})}
+
+					{[...graph.positions.entries()].map(([id, pos]) => {
+						const bot = botsById.get(id);
+						const name = bot?.name ?? id;
+						const displayLabel = truncateDisplayWidth(name, 11);
+						const live = graph.liveNodes.has(id);
+						const isSelected = selectedBotId === id;
+						return (
+							<g
+								key={id}
+								role="button"
+								tabIndex={0}
+								aria-pressed={isSelected}
+								aria-label={name}
+								transform={`translate(${pos.x}, ${pos.y})`}
+								onClick={() => setSelectedBotId(prev => (prev === id ? null : id))}
+								onDoubleClick={() => onSelectBot?.(id)}
+								onKeyDown={event => handleNodeKeyDown(event, id)}
+								className="group cursor-pointer focus:outline-none"
+							>
+								<title>{name}</title>
+								<rect
+									x="-51"
+									y="-17"
+									width="102"
+									height="34"
+									rx="17"
+									fill="none"
+									stroke="var(--omp-accent)"
+									strokeWidth="2"
+									className="pointer-events-none opacity-0 transition-opacity group-focus-visible:opacity-100"
+								/>
+								{live && (
+									<rect
+										x="-51"
+										y="-17"
+										width="102"
+										height="34"
+										rx="17"
+										fill="none"
+										stroke="var(--omp-accent)"
+										strokeWidth="1.5"
+										className="omp-bot-svg-halo-live"
+									/>
+								)}
+								<rect
+									x="-48"
+									y="-14"
+									width="96"
+									height="28"
+									rx="14"
+									fill="var(--omp-bg-elevated)"
+									stroke={isSelected || live ? "var(--omp-accent)" : "var(--omp-border)"}
+									strokeWidth={isSelected ? 1.8 : 1.1}
+								/>
+								<circle cx="-34" cy="0" r="5" fill={bot?.avatarColor || "var(--omp-accent)"} />
+								<text
+									x="-25"
+									y="3.5"
+									fill="var(--omp-text)"
+									fontSize="10"
+									fontWeight="600"
+									clipPath={`url(#${pillClipId})`}
+								>
+									{displayLabel}
+								</text>
+							</g>
+						);
+					})}
+				</svg>
+			</div>
+		</div>
+	);
+});

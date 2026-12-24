@@ -2,12 +2,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
 	BotConnectorActionInput,
+	BotConnectorActionKind,
 	BotConnectorActionResult,
 	BotConnectorItem,
 	BotConnectorSnapshot,
-} from "../../shared/bot-protocol";
-import type { ConversationSearchResponse, SessionInfo } from "../../shared/ipc-types";
-import { pluginLogoOwner } from "../../shared/plugin-source";
+} from "../bot-protocol";
+import type { ConversationSearchResponse, SessionInfo } from "../ipc-types";
+import { pluginLogoOwner } from "../plugin-source";
 import type {
 	RpcCommand,
 	RpcMarketplaceInfo,
@@ -20,7 +21,7 @@ import type {
 	RpcPluginInfo,
 	RpcPluginsResult,
 	RpcResponse,
-} from "../../shared/rpc-types";
+} from "../rpc-types";
 
 /** Core official plugin catalogs seeded automatically on first search when no catalogs exist yet. */
 const AUTO_SEED_CATALOGS: readonly { source: string; name: string }[] = [
@@ -43,6 +44,31 @@ const DEFAULT_SESSION_TURNS = 24;
 const MAX_SESSION_TURNS = 60;
 const MAX_TURN_CHARS = 1500;
 
+const MCP_ONLY_ACTIONS = new Set<string>([
+	"connect",
+	"disconnect",
+	"reconnect",
+	"reauth",
+	"test",
+	"add_mcp",
+	"remove_mcp",
+]);
+
+const MUTATING_CONNECTOR_ACTIONS = new Set<BotConnectorActionKind>([
+	"install",
+	"uninstall",
+	"upgrade",
+	"enable",
+	"disable",
+	"connect",
+	"disconnect",
+	"reconnect",
+	"reauth",
+	"test",
+	"add_mcp",
+	"remove_mcp",
+]);
+
 export interface OmpBridgeDeps {
 	runRpc: (command: RpcCommand, timeoutMs?: number) => Promise<RpcResponse>;
 	reloadAllSidecars?: () => Promise<void>;
@@ -62,6 +88,85 @@ interface MarketplaceActionData {
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function stringMap(value: unknown): Record<string, string> | undefined {
+	const rec = asRecord(value);
+	if (!rec) return undefined;
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(rec)) {
+		if (typeof v === "string") out[k] = v;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Normalize raw `omp_plugins` host-tool arguments into a typed `BotConnectorActionInput`.
+ * Shared by both `local-bot` and `bot-host` so remote `add_mcp` and inferred MCP actions behave identically.
+ */
+export function normalizePluginToolActionInput(args: Record<string, unknown>): BotConnectorActionInput | null {
+	const rawAction = typeof args.action === "string" ? args.action.trim() : "";
+	if (!MUTATING_CONNECTOR_ACTIONS.has(rawAction as BotConnectorActionKind)) return null;
+	const action = rawAction as BotConnectorActionKind;
+	const id = typeof args.id === "string" ? args.id.trim() : "";
+	if (!id) return null;
+
+	const rawUrl = typeof args.url === "string" ? args.url.trim() : undefined;
+	const rawCommand = typeof args.command === "string" ? args.command.trim() : undefined;
+	const rawTransport =
+		args.transport === "http" || args.transport === "sse" || args.transport === "stdio" ? args.transport : undefined;
+	const rawArgs = Array.isArray(args.args)
+		? args.args.filter((item): item is string => typeof item === "string")
+		: undefined;
+	const rawHeaders = stringMap(args.headers);
+	const rawEnv = stringMap(args.env);
+	const nestedMcp = asRecord(args.mcpConfig ?? args.mcp_config);
+
+	const explicitType = args.item_type === "plugin" || args.item_type === "mcp" ? args.item_type : undefined;
+	const inferredType: "plugin" | "mcp" =
+		explicitType ??
+		(MCP_ONLY_ACTIONS.has(action) || rawUrl || rawCommand || rawTransport || nestedMcp ? "mcp" : "plugin");
+
+	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
+	const marketplace =
+		typeof args.marketplace === "string" && args.marketplace.trim() ? args.marketplace.trim() : undefined;
+
+	let mcpConfig: BotConnectorActionInput["mcpConfig"];
+	if (action === "add_mcp") {
+		const nestedType =
+			nestedMcp?.type === "http" || nestedMcp?.type === "sse" || nestedMcp?.type === "stdio"
+				? nestedMcp.type
+				: nestedMcp?.transport === "http" || nestedMcp?.transport === "sse" || nestedMcp?.transport === "stdio"
+					? nestedMcp.transport
+					: undefined;
+		const url = rawUrl || (typeof nestedMcp?.url === "string" ? nestedMcp.url.trim() : undefined);
+		const command = rawCommand || (typeof nestedMcp?.command === "string" ? nestedMcp.command.trim() : undefined);
+		const transport = rawTransport ?? nestedType ?? (url ? "http" : "stdio");
+		const cmdArgs =
+			rawArgs ??
+			(Array.isArray(nestedMcp?.args)
+				? nestedMcp.args.filter((item): item is string => typeof item === "string")
+				: undefined);
+		const headers = rawHeaders ?? stringMap(nestedMcp?.headers);
+		const env = rawEnv ?? stringMap(nestedMcp?.env);
+		mcpConfig = {
+			type: transport,
+			...(url ? { url } : {}),
+			...(command ? { command } : {}),
+			...(cmdArgs && cmdArgs.length > 0 ? { args: cmdArgs } : {}),
+			...(headers ? { headers } : {}),
+			...(env ? { env } : {}),
+		};
+	}
+
+	return {
+		itemType: inferredType,
+		action,
+		id,
+		...(marketplace ? { marketplace } : {}),
+		...(scope ? { scope } : {}),
+		...(mcpConfig ? { mcpConfig } : {}),
+	};
 }
 
 function mcpToConnectorItem(server: RpcMcpServerInfo): BotConnectorItem {
@@ -165,16 +270,18 @@ export class OmpEcosystemBridge {
 			? (marketsRes.data as RpcMarketplacesResult | undefined)?.marketplaces
 			: undefined) ?? []) as RpcMarketplaceInfo[];
 
-		// If the user hasn't opened the Plugins page yet and asks to search plugins, seed core official catalogs once.
+		// If the user hasn't opened the Plugins page yet and asks to search plugins, seed core official catalogs in parallel once.
 		const alreadySeeded = this.#deps.seededCatalogsState ? this.#deps.seededCatalogsState.done : this.#seededCatalogs;
 		if (marketplaces.length === 0 && !alreadySeeded && options?.seedIfEmpty !== false) {
 			this.#seededCatalogs = true;
 			if (this.#deps.seededCatalogsState) this.#deps.seededCatalogsState.done = true;
-			for (const catalog of AUTO_SEED_CATALOGS) {
-				await this.#deps
-					.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000)
-					.catch(() => null);
-			}
+			await Promise.allSettled(
+				AUTO_SEED_CATALOGS.map(catalog =>
+					this.#deps
+						.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000)
+						.catch(() => null),
+				),
+			);
 			const reloaded = await this.#deps.runRpc({ type: "get_marketplaces" }, 20_000).catch(() => null);
 			marketplaces = ((reloaded?.success
 				? (reloaded.data as RpcMarketplacesResult | undefined)?.marketplaces
@@ -630,8 +737,9 @@ export class OmpEcosystemBridge {
 		if (action === "read") {
 			const rawPath = params?.sessionPath?.trim() ?? "";
 			if (!rawPath) throw new Error("session_path is required to read a session.");
-			const root = this.#deps.sessionsDir ? path.resolve(this.#deps.sessionsDir) : null;
-			const resolved = path.resolve(rawPath);
+			const rootRaw = this.#deps.sessionsDir ? path.resolve(this.#deps.sessionsDir) : null;
+			const root = rootRaw ? await fs.realpath(rootRaw).catch(() => rootRaw) : null;
+			const resolved = await fs.realpath(path.resolve(rawPath)).catch(() => path.resolve(rawPath));
 			if (!root || (resolved !== root && !resolved.startsWith(`${root}${path.sep}`))) {
 				throw new Error("Session path must be inside the OMP sessions directory.");
 			}

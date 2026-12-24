@@ -15,7 +15,7 @@ import {
 	Terminal,
 	Wrench,
 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { BotToolStep } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -109,7 +109,11 @@ function summarizeArgs(args: Record<string, unknown>): string {
 	return Object.keys(args).slice(0, 3).join(", ");
 }
 
-export function ToolRunGroup({ steps, defaultExpanded = false, embedded = false }: ToolRunGroupProps) {
+export const ToolRunGroup = memo(function ToolRunGroup({
+	steps,
+	defaultExpanded = false,
+	embedded = false,
+}: ToolRunGroupProps) {
 	const t = useT();
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const runningStep = steps.find(step => step.state === "running");
@@ -127,52 +131,55 @@ export function ToolRunGroup({ steps, defaultExpanded = false, embedded = false 
 			: t("bots.toolsCompleted", { count: doneCount });
 	const runningElapsed = runningStep ? formatDurationMs(runningStep.startedAt, null, liveNow) : null;
 
-	const stepList = (
-		<div
-			className={cx(
-				embedded
-					? "divide-y divide-(--omp-border-muted)/70"
-					: "mt-1.5 ml-3 divide-y divide-(--omp-border-muted)/60 border-l border-(--omp-border-muted) pl-3",
-			)}
-		>
-			{steps.map(step => {
-				const duration = formatDurationMs(
-					step.startedAt,
-					step.endedAt,
-					step.state === "running" ? liveNow : undefined,
-				);
-				const argSummary = summarizeArgs(step.args);
-				return (
-					<div key={step.id} className="py-1.5 first:pt-0.5 last:pb-0.5">
-						<div className="flex items-center justify-between gap-2">
-							<div className="flex min-w-0 items-center gap-1.5">
-								{step.state === "running" ? (
-									<WorkingDots />
-								) : step.state === "failed" ? (
-									<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
-								) : (
-									<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
+	const stepList =
+		embedded || expanded ? (
+			<div
+				className={cx(
+					embedded
+						? "divide-y divide-(--omp-border-muted)/70"
+						: "mt-1.5 ml-3 divide-y divide-(--omp-border-muted)/60 border-l border-(--omp-border-muted) pl-3",
+				)}
+			>
+				{steps.map(step => {
+					const duration = formatDurationMs(
+						step.startedAt,
+						step.endedAt,
+						step.state === "running" ? liveNow : undefined,
+					);
+					const argSummary = summarizeArgs(step.args);
+					return (
+						<div key={step.id} className="py-1.5 first:pt-0.5 last:pb-0.5">
+							<div className="flex items-center justify-between gap-2">
+								<div className="flex min-w-0 items-center gap-1.5">
+									{step.state === "running" ? (
+										<WorkingDots />
+									) : step.state === "failed" ? (
+										<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
+									) : (
+										<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
+									)}
+									<ToolGlyph toolName={step.toolName} args={step.args} />
+									<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">{step.toolName}</span>
+									{argSummary && (
+										<span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>
+									)}
+								</div>
+								{duration && (
+									<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
+										{duration}
+									</span>
 								)}
-								<ToolGlyph toolName={step.toolName} args={step.args} />
-								<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">{step.toolName}</span>
-								{argSummary && <span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>}
 							</div>
-							{duration && (
-								<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
-									{duration}
-								</span>
+							{step.outputPreview && (
+								<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
+									{step.outputPreview}
+								</pre>
 							)}
 						</div>
-						{step.outputPreview && (
-							<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
-								{step.outputPreview}
-							</pre>
-						)}
-					</div>
-				);
-			})}
-		</div>
-	);
+					);
+				})}
+			</div>
+		) : null;
 
 	if (embedded) {
 		return <div className="text-omp-xs">{stepList}</div>;
@@ -221,4 +228,4 @@ export function ToolRunGroup({ steps, defaultExpanded = false, embedded = false 
 			<Collapse open={expanded}>{stepList}</Collapse>
 		</div>
 	);
-}
+});

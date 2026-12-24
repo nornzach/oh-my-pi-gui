@@ -96,6 +96,36 @@ describe("cron fire times", () => {
 	it("returns null for a date that never comes", () => {
 		expect(nextFireAfter({ kind: "cron", expr: "0 0 31 2 *", tz: "UTC" }, at("2026-01-01T00:00:00Z"))).toBeNull();
 	});
+
+	it("treats stepped day-of-month and weekday fields (*/2) as restricted under vixie cron", () => {
+		// */2 on day-of-month fires on odd days (1, 3, 5...).
+		const oddDays = nextFires({ kind: "cron", expr: "0 0 */2 * *", tz: "UTC" }, at("2026-10-01T00:00:00Z"), 3);
+		expect(oddDays.map(iso)).toEqual([
+			"2026-10-03T00:00:00.000Z",
+			"2026-10-05T00:00:00.000Z",
+			"2026-10-07T00:00:00.000Z",
+		]);
+		// Both */2 (day-of-month) and 1 (Monday) are restricted → OR union:
+		// Oct 2026: Thu 1 (dom=1), Sat 3 (dom=3), Sun 4 (skip), Mon 5 (dom=5 & Mon), Wed 7 (dom=7), Mon 12 (Mon).
+		const unionFires = nextFires({ kind: "cron", expr: "0 0 */2 * 1", tz: "UTC" }, at("2026-10-09T12:00:00Z"), 3);
+		expect(unionFires.map(iso)).toEqual([
+			"2026-10-11T00:00:00.000Z",
+			"2026-10-12T00:00:00.000Z",
+			"2026-10-13T00:00:00.000Z",
+		]);
+	});
+
+	it("fires wildcard-hour crons during BOTH halves of a DST fall-back repeated hour", () => {
+		// On 2026-11-01 in America/New_York, 01:30 occurs at 05:30Z (EDT) and again at 06:30Z (EST).
+		const hourly = { kind: "cron", expr: "30 * * * *", tz: NY } as const;
+		const fires = nextFires(hourly, at("2026-11-01T04:00:00Z"), 4);
+		expect(fires.map(iso)).toEqual([
+			"2026-11-01T04:30:00.000Z",
+			"2026-11-01T05:30:00.000Z",
+			"2026-11-01T06:30:00.000Z",
+			"2026-11-01T07:30:00.000Z",
+		]);
+	});
 });
 
 describe("interval and one-shot fire times", () => {

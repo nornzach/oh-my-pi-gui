@@ -198,7 +198,43 @@ export function computerHostToolDefinitions(): HostToolDefinition[] {
 	];
 }
 
-export const COMPUTER_TOOL_NAMES = new Set(computerHostToolDefinitions().map(tool => tool.name));
+export function workspaceBgHostToolDefinitions(): HostToolDefinition[] {
+	return [
+		{
+			name: "workspace_exec_bg",
+			label: "Start background command",
+			description:
+				"Start a long-running shell command in the background inside the bot workspace (max 6 per bot) and poll its logs with workspace_exec_status.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+				},
+				required: ["command"],
+			},
+		},
+		{
+			name: "workspace_exec_status",
+			label: "Check background command",
+			description: "Inspect running state, exit code, and recent output of a background command.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					processId: { type: "string" },
+				},
+				required: ["processId"],
+			},
+		},
+	];
+}
+
+export const WORKSPACE_BG_TOOL_NAMES = new Set(workspaceBgHostToolDefinitions().map(tool => tool.name));
+export const COMPUTER_TOOL_NAMES = new Set([
+	...computerHostToolDefinitions().map(tool => tool.name),
+	...WORKSPACE_BG_TOOL_NAMES,
+]);
 
 export class ComputerToolExecutor {
 	readonly #runner: ComputerCommandRunner;
@@ -221,7 +257,10 @@ export class ComputerToolExecutor {
 	}
 
 	async execute(botId: string, toolName: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
-		const isReadOnly = toolName === "computer_screenshot" || toolName === "computer_exec_status";
+		const isReadOnly =
+			toolName === "computer_screenshot" ||
+			toolName === "computer_exec_status" ||
+			toolName === "workspace_exec_status";
 		if (!isReadOnly && this.#isTakeoverHeld(botId)) {
 			return {
 				isError: true,
@@ -252,7 +291,10 @@ export class ComputerToolExecutor {
 					return await this.#openUrl(botId, args);
 				case "computer_exec":
 					return await this.#exec(botId, args);
+				case "workspace_exec_bg":
+					return await this.#exec(botId, { command: args.command, background: true });
 				case "computer_exec_status":
+				case "workspace_exec_status":
 					return await this.#execStatus(botId, args);
 				default:
 					return { isError: true, content: [{ type: "text", text: `Unknown computer tool: ${toolName}` }] };

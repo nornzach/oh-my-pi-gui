@@ -30,6 +30,7 @@ const mayPark = new WeakMap<FrameSubscriber, () => boolean>();
 const parked = new Set<FrameSubscriber>();
 const ready: FrameSubscriber[] = [];
 let frame = 0;
+let sleepTimer: ReturnType<typeof setTimeout> | null = null;
 let visibilityBound = false;
 /** Animation time before which a subscriber that asked to wait is skipped (neither measured nor drawn). */
 const due = new WeakMap<FrameSubscriber, number>();
@@ -44,12 +45,20 @@ function isHidden(): boolean {
 	return typeof document !== "undefined" && document.hidden === true;
 }
 
+function cancelPendingWake() {
+	if (frame) {
+		cancelAnimationFrame(frame);
+		frame = 0;
+	}
+	if (sleepTimer !== null) {
+		clearTimeout(sleepTimer);
+		sleepTimer = null;
+	}
+}
+
 function onVisibilityChange() {
 	if (isHidden()) {
-		if (frame) {
-			cancelAnimationFrame(frame);
-			frame = 0;
-		}
+		cancelPendingWake();
 		lastTickNow = 0;
 	} else {
 		requestFrame();
@@ -67,11 +76,17 @@ function tick(now: number) {
 	lastTickNow = now;
 	const time = (now - startedAt) / 1000;
 	let busy = false;
+	let hasImmediate = false;
+	let nextDue = Number.POSITIVE_INFINITY;
 	ready.length = 0;
 	for (const s of subscribers) {
 		const at = due.get(s);
-		if (at !== undefined && at - time > DUE_TOLERANCE) busy = true;
-		else ready.push(s);
+		if (at !== undefined && at - time > DUE_TOLERANCE) {
+			busy = true;
+			if (at < nextDue) nextDue = at;
+		} else {
+			ready.push(s);
+		}
 	}
 	for (let i = 0; i < ready.length; i++) {
 		const s = ready[i];
@@ -85,20 +100,45 @@ function tick(now: number) {
 		if (typeof next === "number") {
 			// Carry the deadline forward so jitter does not accumulate and 144 Hz stays at 60 fps.
 			const carried = prevDue !== undefined ? prevDue + next : time + next;
-			due.set(s, carried > time + DUE_TOLERANCE ? carried : time + next);
+			const target = carried > time + DUE_TOLERANCE ? carried : time + next;
+			due.set(s, target);
+			if (target < nextDue) nextDue = target;
+			busy = true;
 		} else {
 			due.delete(s);
 			// A request made during draw already queued another frame; don't lose that invalidation.
 			if (next === false && !frame && mayPark.get(s)?.() && subscribers.delete(s)) parked.add(s);
+			if (next !== false) {
+				hasImmediate = true;
+				busy = true;
+			}
 		}
-		busy = next !== false || busy;
 	}
 	ready.length = 0;
-	if (busy) wake();
-	else lastTickNow = 0;
+	if (!busy) {
+		lastTickNow = 0;
+		return;
+	}
+	// When every active subscriber is throttled to a future deadline (e.g. 30fps on a 120Hz display),
+	// wait with a single timeout instead of spinning requestAnimationFrame on empty frames (#27).
+	if (!hasImmediate && Number.isFinite(nextDue)) {
+		const waitMs = Math.floor((nextDue - time) * 1000) - 4;
+		if (waitMs >= 12 && !frame && sleepTimer === null) {
+			sleepTimer = setTimeout(() => {
+				sleepTimer = null;
+				wake();
+			}, waitMs);
+			return;
+		}
+	}
+	wake();
 }
 
 function wake() {
+	if (sleepTimer !== null) {
+		clearTimeout(sleepTimer);
+		sleepTimer = null;
+	}
 	if (!frame && subscribers.size > 0 && !isHidden() && typeof requestAnimationFrame !== "undefined")
 		frame = requestAnimationFrame(tick);
 }
@@ -123,8 +163,7 @@ export function subscribeFrames(subscriber: FrameSubscriber): () => void {
 		subscribers.delete(subscriber);
 		parked.delete(subscriber);
 		if (subscribers.size === 0) {
-			if (frame) cancelAnimationFrame(frame);
-			frame = 0;
+			cancelPendingWake();
 		}
 	};
 }

@@ -49,6 +49,23 @@ export function formatBotExactDateTime(ts: number): string {
 	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+const dateDividerFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateDividerFormatter(locale: string, sameYear: boolean): Intl.DateTimeFormat {
+	const key = `${locale}|${sameYear ? "1" : "0"}`;
+	let formatter = dateDividerFormatterCache.get(key);
+	if (!formatter) {
+		formatter = new Intl.DateTimeFormat(locale, {
+			...(sameYear ? {} : { year: "numeric" }),
+			month: "short",
+			day: "numeric",
+		});
+		if (dateDividerFormatterCache.size > 32) dateDividerFormatterCache.clear();
+		dateDividerFormatterCache.set(key, formatter);
+	}
+	return formatter;
+}
+
 export function formatBotDateDivider(
 	ts: number,
 	now: number,
@@ -61,11 +78,7 @@ export function formatBotDateDivider(
 	const nowDate = new Date(now);
 	const sameYear = d.getFullYear() === nowDate.getFullYear();
 	try {
-		return new Intl.DateTimeFormat(locale, {
-			...(sameYear ? {} : { year: "numeric" }),
-			month: "short",
-			day: "numeric",
-		}).format(d);
+		return getDateDividerFormatter(locale, sameYear).format(d);
 	} catch {
 		return sameYear
 			? `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`

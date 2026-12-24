@@ -20,19 +20,29 @@ import {
 	Trash2,
 	Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotFileEntry, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { useNowTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, Spinner, TextArea } from "../common";
+import { ZoomableImage } from "../common/ImageViewer";
+import { formatAttachmentSize } from "./BotAttachments";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 
 export interface BotComputerPanelProps {
 	bot: BotProfile;
 	onOpenSettings: () => void;
 }
+
+const MAX_EDITABLE_FILE_BYTES = 512 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024;
+const MAX_TERMINAL_OUTPUT_CHARS = 128 * 1024;
+const BINARY_FILE_EXT_RE =
+	/\.(?:png|jpe?g|gif|webp|bmp|ico|avif|heic|mp4|mov|webm|mkv|avi|mp3|wav|ogg|flac|pdf|zip|tar|gz|bz2|xz|7z|rar|dmg|exe|dll|so|dylib|wasm|sqlite|sqlite3|db|bin|dat|woff2?|ttf|otf|eot|class|jar|pyc|o|a)$/i;
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 
 function displayWorkspacePath(raw: string): string {
 	return raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
@@ -46,6 +56,24 @@ function formatElapsedTime(ms: number): string {
 	if (hours > 0) return `${hours}h ${String(mins).padStart(2, "0")}m`;
 	return `${mins}:${String(secs).padStart(2, "0")}`;
 }
+
+/** Leaf 1Hz badge so takeover timer ticks never re-render the file editor/VNC tree (#25, #29). */
+const TakeoverElapsedBadge = memo(function TakeoverElapsedBadge({
+	startedAt,
+	iconSize = 11,
+}: {
+	startedAt: number;
+	iconSize?: number;
+}) {
+	const t = useT();
+	const now = useNowTick(true);
+	return (
+		<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
+			<Hand size={iconSize} />
+			{t("bots.computer.takeoverElapsed", { time: formatElapsedTime(now - startedAt) })}
+		</span>
+	);
+});
 
 export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps) {
 	const t = useT();
@@ -70,7 +98,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const downloadFile = useBotHostStore(s => s.downloadFile);
 	const runTerminal = useBotHostStore(s => s.runTerminal);
 
-	const [vncUrl, setVncUrl] = useState<string | null>(null);
+	const [vncTicket, setVncTicket] = useState<{ url: string; expanded: boolean; takeover: boolean } | null>(null);
 	const [vncLoading, setVncLoading] = useState(false);
 	const [vncExpanded, setVncExpanded] = useState(false);
 	const [takeoverConfirmOpen, setTakeoverConfirmOpen] = useState(false);
@@ -85,10 +113,17 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 
 	const [currentDir, setCurrentDir] = useState(".");
 	const [selectedFile, setSelectedFile] = useState("");
+	const [selectedFileSize, setSelectedFileSize] = useState<number | null>(null);
 	const [fileContent, setFileContent] = useState("");
+	const [fileUneditableReason, setFileUneditableReason] = useState<"binary" | "large" | null>(null);
+	const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+	const imagePreviewUrlRef = useRef<string | null>(null);
 	const [fileDirty, setFileDirty] = useState(false);
 	const [fileLoading, setFileLoading] = useState(false);
 	const [fileError, setFileError] = useState<string | null>(null);
+	const [imagePreviewStatus, setImagePreviewStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+	const [pendingSwitchAction, setPendingSwitchAction] = useState<(() => void) | null>(null);
+	const openFileSeqRef = useRef(0);
 	const uploadInputRef = useRef<HTMLInputElement>(null);
 
 	const [clipboardOpen, setClipboardOpen] = useState(false);
@@ -98,8 +133,21 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 
 	useEffect(() => {
 		return () => {
+			openFileSeqRef.current += 1;
 			if (clipboardSavedTimerRef.current !== null) window.clearTimeout(clipboardSavedTimerRef.current);
+			if (imagePreviewUrlRef.current) {
+				URL.revokeObjectURL(imagePreviewUrlRef.current);
+				imagePreviewUrlRef.current = null;
+			}
 		};
+	}, []);
+
+	const replaceImagePreviewUrl = useCallback((nextUrl: string | null) => {
+		if (imagePreviewUrlRef.current) {
+			URL.revokeObjectURL(imagePreviewUrlRef.current);
+		}
+		imagePreviewUrlRef.current = nextUrl;
+		setImagePreviewUrl(nextUrl);
 	}, []);
 
 	const [command, setCommand] = useState("");
@@ -133,7 +181,6 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const computerTakeover = Boolean(computer?.takeover);
 	const takeoverStartedAt = computer?.takeoverStartedAt ?? null;
 	const [localTakeoverStart, setLocalTakeoverStart] = useState<number | null>(null);
-	const [takeoverNow, setTakeoverNow] = useState(() => Date.now());
 
 	useEffect(() => {
 		if (!computerTakeover) {
@@ -141,29 +188,23 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			return;
 		}
 		setLocalTakeoverStart(prev => takeoverStartedAt ?? prev ?? Date.now());
-		setTakeoverNow(Date.now());
-		const timer = setInterval(() => setTakeoverNow(Date.now()), 1000);
-		return () => clearInterval(timer);
 	}, [computerTakeover, takeoverStartedAt]);
 
-	const effectiveTakeoverStart = takeoverStartedAt ?? localTakeoverStart;
-	const takeoverElapsedLabel =
-		computerTakeover && effectiveTakeoverStart != null
-			? formatElapsedTime(takeoverNow - effectiveTakeoverStart)
-			: null;
+	const effectiveTakeoverStart = computerTakeover ? (takeoverStartedAt ?? localTakeoverStart) : null;
 
 	const capabilities = useMemo(
 		() => [
 			{ id: "browser", label: t("bots.computer.capBrowser"), active: !isHeadless },
 			{ id: "desktop", label: t("bots.computer.capDesktop"), active: !isHeadless && Boolean(bot.computerEnabled) },
 			{ id: "act", label: t("bots.computer.capAct"), active: (bot.actMode ?? "auto") !== "off" },
-			{ id: "mesh", label: t("bots.computer.capMesh"), active: Boolean(bot.crossInstance) },
+			...(isLocalMode
+				? [{ id: "mesh", label: t("bots.computer.capMesh"), active: Boolean(bot.crossInstance) }]
+				: []),
 		],
-		[t, isHeadless, bot.computerEnabled, bot.actMode, bot.crossInstance],
+		[t, isHeadless, isLocalMode, bot.computerEnabled, bot.actMode, bot.crossInstance],
 	);
 
 	const loadStats = useCallback(async () => {
-		if (isLocalMode) return;
 		setStatsLoading(true);
 		try {
 			await refreshContainerStats(bot.id);
@@ -172,25 +213,31 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		} finally {
 			setStatsLoading(false);
 		}
-	}, [bot.id, isLocalMode, refreshContainerStats]);
+	}, [bot.id, refreshContainerStats]);
 
 	useEffect(() => {
-		if (isLocalMode || computerState !== "running") return;
+		if (!isLocalMode && computerState !== "running") return;
 		void loadStats();
 	}, [isLocalMode, computerState, loadStats]);
 
 	useEffect(() => {
+		setVncTicket(null);
 		if (isLocalMode || isHeadless || computerState !== "running") {
-			setVncUrl(null);
+			setVncLoading(false);
+			setVncError(null);
 			return;
 		}
 		let cancelled = false;
 		setVncLoading(true);
 		setVncError(null);
-		const loader = computerTakeover ? createVncUrl(bot.id) : createWatchVncUrl(bot.id);
+		const targetExpanded = vncExpanded;
+		const targetTakeover = computerTakeover;
+		const loader = targetTakeover ? createVncUrl(bot.id) : createWatchVncUrl(bot.id);
 		void loader
 			.then(url => {
-				if (!cancelled) setVncUrl(url);
+				if (!cancelled) {
+					setVncTicket({ url, expanded: targetExpanded, takeover: targetTakeover });
+				}
 			})
 			.catch(err => {
 				if (!cancelled) setVncError(err instanceof Error ? err.message : String(err));
@@ -201,7 +248,16 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		return () => {
 			cancelled = true;
 		};
-	}, [bot.id, isLocalMode, isHeadless, computerState, computerTakeover, createVncUrl, createWatchVncUrl]);
+	}, [bot.id, isLocalMode, isHeadless, computerState, computerTakeover, vncExpanded, createVncUrl, createWatchVncUrl]);
+
+	const inlineVncUrl =
+		!vncExpanded && !vncLoading && vncTicket && !vncTicket.expanded && vncTicket.takeover === computerTakeover
+			? vncTicket.url
+			: null;
+	const modalVncUrl =
+		vncExpanded && !vncLoading && vncTicket?.expanded && vncTicket.takeover === computerTakeover
+			? vncTicket.url
+			: null;
 
 	const handleContainerAction = async (action: "start" | "stop" | "restart" | "recreate", pull = false) => {
 		if (containerBusy) return;
@@ -239,27 +295,115 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		}
 	};
 
-	const handleOpenEntry = async (entry: BotFileEntry) => {
+	const openEntryNow = async (entry: BotFileEntry) => {
 		if (entry.kind === "dir") {
 			setCurrentDir(entry.path);
 			return;
 		}
+		const reqSeq = ++openFileSeqRef.current;
 		setSelectedFile(entry.path);
-		setFileLoading(true);
+		setSelectedFileSize(typeof entry.size === "number" ? entry.size : null);
+		setFileDirty(false);
 		setFileError(null);
+		replaceImagePreviewUrl(null);
+		setImagePreviewStatus("idle");
+		if (BINARY_FILE_EXT_RE.test(entry.name)) {
+			setFileContent("");
+			setFileUneditableReason("binary");
+			setFileLoading(false);
+			const withinCap = typeof entry.size !== "number" || entry.size <= MAX_IMAGE_PREVIEW_BYTES;
+			if (IMAGE_FILE_EXT_RE.test(entry.name) && withinCap && typeof downloadFile === "function") {
+				setImagePreviewStatus("loading");
+				void downloadFile(bot.id, entry.path)
+					.then(blob => {
+						if (reqSeq !== openFileSeqRef.current) return;
+						if (blob && blob.size > 0 && typeof URL.createObjectURL === "function") {
+							replaceImagePreviewUrl(URL.createObjectURL(blob));
+							setImagePreviewStatus("ready");
+						} else {
+							setImagePreviewStatus("idle");
+						}
+					})
+					.catch(() => {
+						if (reqSeq === openFileSeqRef.current) setImagePreviewStatus("error");
+					});
+			}
+			return;
+		}
+		if (typeof entry.size === "number" && entry.size > MAX_EDITABLE_FILE_BYTES) {
+			setFileContent("");
+			setFileUneditableReason("large");
+			setFileLoading(false);
+			return;
+		}
+		setFileUneditableReason(null);
+		setFileContent("");
+		setFileLoading(true);
 		try {
 			const content = await readFile(bot.id, entry.path);
+			if (reqSeq !== openFileSeqRef.current) return;
+			if (content.includes("\0")) {
+				setFileContent("");
+				setFileUneditableReason("binary");
+				setFileDirty(false);
+				return;
+			}
+			if (content.length > MAX_EDITABLE_FILE_BYTES) {
+				setFileContent("");
+				setFileUneditableReason("large");
+				setFileDirty(false);
+				return;
+			}
 			setFileContent(content);
+			setFileUneditableReason(null);
 			setFileDirty(false);
 		} catch (err) {
+			if (reqSeq !== openFileSeqRef.current) return;
 			setFileError(err instanceof Error ? err.message : String(err));
 		} finally {
-			setFileLoading(false);
+			if (reqSeq === openFileSeqRef.current) setFileLoading(false);
 		}
 	};
 
+	const clearSelectedFile = () => {
+		openFileSeqRef.current += 1;
+		setSelectedFile("");
+		setSelectedFileSize(null);
+		setFileContent("");
+		setFileUneditableReason(null);
+		setFileDirty(false);
+		replaceImagePreviewUrl(null);
+		setImagePreviewStatus("idle");
+	};
+
+	const handleOpenEntry = (entry: BotFileEntry) => {
+		if (entry.kind !== "dir" && entry.path === selectedFile) return;
+		if (entry.kind === "dir") {
+			void openEntryNow(entry);
+			return;
+		}
+		if (fileDirty) {
+			setPendingSwitchAction(() => () => {
+				void openEntryNow(entry);
+			});
+			return;
+		}
+		void openEntryNow(entry);
+	};
+
+	const handleNavigateDir = (dir: string) => {
+		if (fileDirty) {
+			setPendingSwitchAction(() => () => {
+				clearSelectedFile();
+				setCurrentDir(dir);
+			});
+			return;
+		}
+		setCurrentDir(dir);
+	};
+
 	const handleSaveFile = async () => {
-		if (!selectedFile) return;
+		if (!selectedFile || fileUneditableReason) return;
 		setFileLoading(true);
 		setFileError(null);
 		try {
@@ -283,7 +427,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			a.href = url;
 			a.download = selectedFile.split("/").pop() || "file.txt";
 			a.click();
-			URL.revokeObjectURL(url);
+			window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 		} catch (err) {
 			setFileError(botErrorMessage(err));
 		}
@@ -302,11 +446,25 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					/\.(?:txt|md|json|ya?ml|toml|jsx?|tsx?|mjs|cjs|py|rb|go|rs|sh|zsh|bash|css|html|xml|svg|csv|log|ini|conf|env)$/i.test(
 						file.name,
 					)) &&
-				file.size <= 512 * 1024;
-			if (isTextLike) {
+				file.size <= 512 * 1024 &&
+				!bytes.includes(0);
+			if (isTextLike && (!fileDirty || targetPath === selectedFile)) {
+				openFileSeqRef.current += 1;
+				replaceImagePreviewUrl(null);
+				setImagePreviewStatus("idle");
 				setSelectedFile(targetPath);
+				setSelectedFileSize(file.size);
+				setFileUneditableReason(null);
 				setFileContent(new TextDecoder("utf-8").decode(bytes));
 				setFileDirty(false);
+			} else if (targetPath === selectedFile) {
+				await openEntryNow({
+					name: file.name,
+					path: targetPath,
+					kind: "file",
+					size: file.size,
+					updatedAt: Date.now(),
+				});
 			}
 			await refreshDir(currentDir);
 		} catch (err) {
@@ -331,12 +489,15 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			]
 				.filter(Boolean)
 				.join("\n");
-			setTerminalOutput(prev => (prev ? `${prev}\n\n${nextChunk}` : nextChunk));
+			setTerminalOutput(prev => {
+				const combined = prev ? `${prev}\n\n${nextChunk}` : nextChunk;
+				return combined.length > MAX_TERMINAL_OUTPUT_CHARS ? combined.slice(-MAX_TERMINAL_OUTPUT_CHARS) : combined;
+			});
 		} catch (err) {
-			setTerminalOutput(
-				prev =>
-					`${prev ? `${prev}\n\n` : ""}$ ${trimmed}\n[error] ${err instanceof Error ? err.message : String(err)}`,
-			);
+			setTerminalOutput(prev => {
+				const combined = `${prev ? `${prev}\n\n` : ""}$ ${trimmed}\n[error] ${err instanceof Error ? err.message : String(err)}`;
+				return combined.length > MAX_TERMINAL_OUTPUT_CHARS ? combined.slice(-MAX_TERMINAL_OUTPUT_CHARS) : combined;
+			});
 		} finally {
 			setRunningCmd(false);
 		}
@@ -368,13 +529,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						</div>
 					</div>
 					<div className="flex flex-wrap items-center gap-1.5">
-						{takeoverElapsedLabel && (
-							<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
-								<Hand size={11} />
-								{t("bots.computer.takeoverElapsed", { time: takeoverElapsedLabel })}
-							</span>
-						)}
-						{!isLocalMode && !isHeadless && vncUrl && (
+						{effectiveTakeoverStart != null && <TakeoverElapsedBadge startedAt={effectiveTakeoverStart} />}
+						{!isLocalMode && !isHeadless && computerState === "running" && (
 							<Button
 								size="sm"
 								variant="ghost"
@@ -544,20 +700,23 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					</div>
 				)}
 
-				{/* VNC Viewport (Docker/Remote) OR Headless Card OR Local Workspace Explanation */}
+				{/* VNC Viewport (Docker/Remote) OR Headless Card OR Compact Local Workspace Strip */}
 				<div className="mt-2.5 flex flex-col gap-2.5">
 					{isLocalMode ? (
-						<div className="omp-bot-surface-subtle flex flex-col gap-2.5 p-3 text-omp-xs">
-							<div className="flex items-center gap-2 font-medium text-(--omp-text)">
-								<Container size={14} className="text-(--omp-accent)" />
-								<span>{t("bots.localWorkspaceReady")}</span>
+						<div className="omp-bot-surface-subtle flex items-center justify-between gap-2 px-2.5 py-2 text-omp-xxs">
+							<div className="flex min-w-0 items-center gap-1.5 text-(--omp-text-secondary)">
+								<Container size={12} className="shrink-0 text-(--omp-accent)" />
+								<span className="truncate font-mono" title={bot.workDir || undefined}>
+									{bot.workDir ? displayWorkspacePath(bot.workDir) : t("bots.localWorkspaceReady")}
+								</span>
 							</div>
-							<p className="text-omp-xxs text-(--omp-muted)">{t("bots.localVncHint")}</p>
-							<div>
-								<Button size="sm" variant="secondary" onClick={onOpenSettings}>
-									{t("bots.openDockerSettings")}
-								</Button>
-							</div>
+							<button
+								type="button"
+								onClick={onOpenSettings}
+								className="shrink-0 rounded-md px-1.5 py-0.5 font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim)"
+							>
+								{t("bots.openDockerSettings")}
+							</button>
 						</div>
 					) : isHeadless ? (
 						<div className="omp-bot-surface-subtle flex flex-col gap-1.5 p-3 text-omp-xs">
@@ -573,6 +732,18 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						<div className="rounded-lg border border-dashed border-(--omp-border-muted) p-4 text-center text-omp-xs text-(--omp-muted)">
 							{t("bots.computerOffline")}
 						</div>
+					) : vncExpanded ? (
+						<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
+							<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
+								<span className="inline-flex items-center gap-1">
+									<Eye size={11} />
+									{computer.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}
+								</span>
+							</div>
+							<div className="flex h-48 items-center justify-center bg-(--omp-panel-bg) text-omp-xs text-(--omp-muted)">
+								{t("bots.desktopTitle", { name: bot.name })}
+							</div>
+						</div>
 					) : vncLoading ? (
 						<div className="omp-bot-surface-subtle flex h-44 items-center justify-center">
 							<Spinner size="sm" />
@@ -581,7 +752,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
 							{vncError}
 						</div>
-					) : vncUrl ? (
+					) : inlineVncUrl ? (
 						<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
 							<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
 								<span className="inline-flex items-center gap-1">
@@ -591,7 +762,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							</div>
 							<iframe
 								className={cx("h-48 w-full border-0", !computer.takeover && "pointer-events-none")}
-								src={vncUrl}
+								src={inlineVncUrl}
 								title={t("bots.desktopTitle", { name: bot.name })}
 							/>
 						</div>
@@ -637,7 +808,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								size="sm"
 								variant="ghost"
 								aria-label={t("bots.parentDir")}
-								onClick={() => setCurrentDir(parentDir)}
+								onClick={() => handleNavigateDir(parentDir)}
 							>
 								<FolderUp size={13} />
 							</Button>
@@ -667,11 +838,18 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					</div>
 				</div>
 
-				<div className="mt-1.5 font-mono text-omp-xxs text-[var(--omp-muted)]">{currentDir}</div>
+				<div title={currentDir} className="mt-1.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
+					{currentDir}
+				</div>
 
-				<div className="mt-2 flex max-h-36 flex-col divide-y divide-[var(--omp-border-muted)] overflow-y-auto rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)]">
+				<div
+					className={cx(
+						"mt-2 flex flex-col divide-y divide-(--omp-border-muted) overflow-y-auto rounded-lg border border-(--omp-border) bg-(--omp-input-bg)",
+						isLocalMode ? "max-h-72" : "max-h-36",
+					)}
+				>
 					{entries.length === 0 ? (
-						<div className="p-2.5 text-center text-omp-xs text-[var(--omp-muted)]">{t("bots.noFiles")}</div>
+						<div className="p-2.5 text-center text-omp-xs text-(--omp-muted)">{t("bots.noFiles")}</div>
 					) : (
 						entries.map(entry => (
 							<button
@@ -679,7 +857,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								type="button"
 								onClick={() => void handleOpenEntry(entry)}
 								className={cx(
-									"flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-omp-xs hover:bg-[var(--omp-selected-bg)]",
+									"flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-omp-xs hover:bg-(--omp-selected-bg)",
 									selectedFile === entry.path && "bg-(--omp-accent-dim) text-(--omp-accent)",
 								)}
 							>
@@ -687,12 +865,14 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 									{entry.kind === "dir" ? (
 										<Folder size={13} className="shrink-0 text-(--omp-accent)" />
 									) : (
-										<FileText size={13} className="shrink-0 text-[var(--omp-muted)]" />
+										<FileText size={13} className="shrink-0 text-(--omp-muted)" />
 									)}
 									<span className="truncate font-mono">{entry.name}</span>
 								</span>
 								{entry.kind !== "dir" && (
-									<span className="shrink-0 font-mono text-omp-xxs text-[var(--omp-dim)]">{entry.size}B</span>
+									<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)">
+										{formatAttachmentSize(entry.size)}
+									</span>
 								)}
 							</button>
 						))
@@ -708,10 +888,14 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				{selectedFile && (
 					<div className="mt-2.5 flex flex-col gap-1.5">
 						<div className="flex items-center justify-between gap-2">
-							<span className="truncate font-mono text-omp-xxs text-[var(--omp-text-secondary)]">
+							<span
+								title={selectedFile}
+								className="min-w-0 flex-1 truncate font-mono text-omp-xxs text-(--omp-text-secondary)"
+							>
 								{selectedFile}
+								{fileDirty && " *"}
 							</span>
-							<div className="flex items-center gap-1">
+							<div className="flex shrink-0 items-center gap-1">
 								<Button
 									size="sm"
 									variant="ghost"
@@ -720,25 +904,63 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								>
 									<Download size={12} />
 								</Button>
-								<Button
-									size="sm"
-									variant="primary"
-									disabled={!fileDirty || fileLoading}
-									onClick={() => void handleSaveFile()}
-								>
-									{t("bots.write")}
-								</Button>
+								{!fileUneditableReason && (
+									<Button
+										size="sm"
+										variant="primary"
+										disabled={!fileDirty || fileLoading}
+										onClick={() => void handleSaveFile()}
+									>
+										{t("bots.write")}
+									</Button>
+								)}
 							</div>
 						</div>
-						<TextArea
-							rows={5}
-							value={fileContent}
-							onChange={event => {
-								setFileContent(event.target.value);
-								setFileDirty(true);
-							}}
-							className="font-mono text-omp-xxs"
-						/>
+						{fileUneditableReason ? (
+							<div
+								data-bot-file-uneditable={fileUneditableReason}
+								className="omp-bot-surface-subtle flex flex-col gap-2 rounded-lg p-3 text-omp-xs text-(--omp-muted)"
+							>
+								{imagePreviewStatus === "loading" && (
+									<div className="omp-bot-checkerboard flex h-32 items-center justify-center rounded-lg border border-(--omp-border-muted)">
+										<Spinner size="sm" />
+									</div>
+								)}
+								{imagePreviewStatus === "ready" && imagePreviewUrl && (
+									<div className="omp-bot-checkerboard overflow-hidden rounded-lg border border-(--omp-border-muted) p-1.5">
+										<ZoomableImage
+											src={imagePreviewUrl}
+											alt={selectedFile}
+											className="mx-auto max-h-56 max-w-full rounded object-contain"
+										/>
+									</div>
+								)}
+								<div>
+									{fileUneditableReason === "binary"
+										? t("bots.computer.binaryFileHint")
+										: t("bots.computer.largeFileHint", {
+												size: formatAttachmentSize(selectedFileSize ?? MAX_EDITABLE_FILE_BYTES),
+											})}
+								</div>
+								<div>
+									<Button size="sm" variant="secondary" onClick={() => void handleDownload()}>
+										<Download size={12} className="mr-1" />
+										{t("bots.download")}
+									</Button>
+								</div>
+							</div>
+						) : (
+							<TextArea
+								aria-label={selectedFile || t("bots.files")}
+								rows={5}
+								value={fileContent}
+								onChange={event => {
+									setFileContent(event.target.value);
+									setFileDirty(true);
+								}}
+								className="font-mono text-omp-xxs"
+							/>
+						)}
 					</div>
 				)}
 			</div>
@@ -748,6 +970,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				<div className="omp-bot-card p-3">
 					<button
 						type="button"
+						aria-expanded={clipboardOpen}
 						onClick={() => setClipboardOpen(prev => !prev)}
 						className="flex w-full items-center justify-between text-omp-xs font-semibold text-(--omp-text)"
 					>
@@ -760,6 +983,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					{clipboardOpen && (
 						<div className="mt-2 flex flex-col gap-2">
 							<TextArea
+								aria-label={t("bots.clipboard")}
 								rows={2}
 								value={clipboardText}
 								onChange={event => setClipboardText(event.target.value)}
@@ -825,6 +1049,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				</div>
 				<div className="mt-2 flex items-center gap-1.5">
 					<Input
+						fieldSize="xs"
+						aria-label={t("bots.terminal")}
+						wrapperClassName="min-w-0 flex-1"
 						value={command}
 						placeholder={isLocalMode ? t("bots.commandPlaceholderLocal") : t("bots.commandPlaceholder")}
 						onChange={event => {
@@ -853,11 +1080,12 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								}
 							}
 						}}
-						className="font-mono text-omp-xs"
+						className="min-h-7 font-mono"
 					/>
 					<Button
 						size="sm"
 						variant="primary"
+						className="shrink-0"
 						disabled={!command.trim() || runningCmd}
 						onClick={() => void handleRunCommand()}
 					>
@@ -865,7 +1093,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 					</Button>
 				</div>
 				{terminalOutput && (
-					<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--omp-border)] bg-[var(--omp-input-bg)] p-2 font-mono text-omp-xxs text-[var(--omp-text)]">
+					<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border) bg-(--omp-input-bg) p-2 font-mono text-omp-xxs text-(--omp-text)">
 						{terminalOutput}
 					</pre>
 				)}
@@ -895,6 +1123,21 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				cancelLabel={t("common.cancel")}
 			/>
 
+			<ConfirmDialog
+				open={pendingSwitchAction !== null}
+				onCancel={() => setPendingSwitchAction(null)}
+				onConfirm={() => {
+					const action = pendingSwitchAction;
+					setPendingSwitchAction(null);
+					setFileDirty(false);
+					action?.();
+				}}
+				title={t("bots.unsavedChangesTitle")}
+				message={t("bots.unsavedFileChangesMessage")}
+				confirmLabel={t("bots.discardChanges")}
+				cancelLabel={t("common.cancel")}
+			/>
+
 			<Modal
 				open={vncExpanded}
 				onClose={() => setVncExpanded(false)}
@@ -906,11 +1149,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						<div className="flex items-center gap-2 text-(--omp-muted)">
 							<Eye size={13} />
 							<span>{computer?.takeover ? t("bots.mode.interactive") : t("bots.mode.watchOnly")}</span>
-							{takeoverElapsedLabel && (
-								<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
-									<Hand size={10} />
-									{t("bots.computer.takeoverElapsed", { time: takeoverElapsedLabel })}
-								</span>
+							{effectiveTakeoverStart != null && (
+								<TakeoverElapsedBadge startedAt={effectiveTakeoverStart} iconSize={10} />
 							)}
 						</div>
 						<div className="flex items-center gap-1.5">
@@ -927,15 +1167,23 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							)}
 						</div>
 					</div>
-					{vncUrl && (
+					{vncError ? (
+						<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
+							{vncError}
+						</div>
+					) : modalVncUrl ? (
 						<iframe
 							className={cx(
 								"h-[70vh] w-full rounded-lg border border-(--omp-border) bg-black",
 								!computer?.takeover && "pointer-events-none",
 							)}
-							src={vncUrl}
+							src={modalVncUrl}
 							title={t("bots.desktopTitle", { name: bot.name })}
 						/>
+					) : (
+						<div className="omp-bot-surface-subtle flex h-[70vh] items-center justify-center rounded-lg border border-(--omp-border)">
+							<Spinner size="sm" />
+						</div>
 					)}
 				</div>
 			</Modal>

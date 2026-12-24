@@ -43,8 +43,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY resources/omp.linux-${TARGETARCH} /usr/local/bin/omp
 COPY src/main/bot-host/bot-image/supervisord.conf /etc/supervisor/conf.d/omp-bot-desktop.conf
 COPY src/main/bot-host/bot-image/start-desktop.sh /usr/local/bin/start-desktop
-COPY src/main/bot-host/bot-image/omp-bot-routines.js /usr/local/lib/omp-bot-routines.js
-COPY src/main/bot-host/bot-image/omp-bot-routines.md /usr/local/lib/omp-bot-routines.md
 RUN chmod +x /usr/local/bin/start-desktop /usr/local/bin/omp
 
 USER bot
