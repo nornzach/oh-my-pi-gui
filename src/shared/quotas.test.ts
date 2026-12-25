@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import type { TrayQuota } from "./ipc-types";
-import { fullestWindow, quotaLevel, splitQuotaRows } from "./quotas";
+import { fullestWindow, quotaLevel, quotaPercentText, remainingQuotaFraction, splitQuotaRows } from "./quotas";
 
 const window = (name: string, fraction: number, exhausted = false) => ({
 	window: name,
@@ -42,5 +42,15 @@ describe("quota ranking", () => {
 		expect(top.map(quota => quota.name)).toEqual(["A", "B", "C", "E", "G"]);
 		expect(more.map(quota => quota.name)).toEqual(["D", "F", "H"]);
 		expect(splitQuotaRows(rows.slice(0, 5), 5)).toEqual({ top: rows.slice(0, 5), more: [] });
+	});
+
+	it("handles NaN/non-finite fractions and non-positive shown limits without producing NaN", () => {
+		expect(fullestWindow({ name: "Bad", windows: [window("5h", Number.NaN), window("7d", 0.4)] })?.window).toBe("7d");
+		expect(quotaPercentText(Number.NaN)).toBe("0%");
+		expect(quotaPercentText(-0.2)).toBe("0%");
+		expect(remainingQuotaFraction(Number.NaN)).toBe(0);
+		expect(quotaLevel(window("5h", Number.NaN))).toBe("ok");
+		const rows: TrayQuota[] = [{ name: "A", windows: [window("5h", 0.5)] }];
+		expect(splitQuotaRows(rows, 0)).toEqual({ top: [], more: rows });
 	});
 });

@@ -34,6 +34,19 @@ interface LinkMenu {
 }
 
 const useLinkMenuStore = create<{ menu: LinkMenu | null }>(() => ({ menu: null }));
+let pathMenuSeq = 0;
+
+/** Returns trimmed URL when it parses as http: or https:; null otherwise. */
+export function safeHttpUrl(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : null;
+	} catch {
+		return null;
+	}
+}
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const IS_WINDOWS = typeof navigator !== "undefined" && /Win/.test(navigator.platform);
@@ -52,6 +65,7 @@ export function showLinkMenu(
 ): void {
 	event.preventDefault();
 	event.stopPropagation();
+	pathMenuSeq += 1;
 	useLinkMenuStore.setState({ menu: { x: event.clientX, y: event.clientY, target, selection: selectedText() } });
 }
 
@@ -67,11 +81,15 @@ export function showPathMenu(
 ): void {
 	event.preventDefault();
 	event.stopPropagation();
+	const seq = ++pathMenuSeq;
 	const { clientX: x, clientY: y } = event;
 	const selection = selectedText();
-	void resolvePath(path, tabId).then(resolved => {
-		useLinkMenuStore.setState({ menu: { x, y, target: { kind: "path", target: { path }, resolved }, selection } });
-	});
+	void resolvePath(path, tabId)
+		.then(resolved => {
+			if (pathMenuSeq !== seq) return;
+			useLinkMenuStore.setState({ menu: { x, y, target: { kind: "path", target: { path }, resolved }, selection } });
+		})
+		.catch(() => {});
 }
 
 function copyWithNotice(text: string, notice: string): void {
@@ -90,21 +108,21 @@ export function linkMenuItems(menu: Pick<LinkMenu, "target" | "selection">, t: T
 	}
 	const target = menu.target;
 	if (target?.kind === "url") {
-		const web = /^https?:\/\//i.test(target.url);
-		if (web && browserPanelAvailable()) {
+		const webUrl = safeHttpUrl(target.url);
+		if (webUrl && browserPanelAvailable()) {
 			items.push({
 				id: "open-panel",
 				label: t("links.openInPanel"),
 				icon: PanelRight,
-				onSelect: () => openLink(target.url, undefined, { destination: "panel" }),
+				onSelect: () => openLink(webUrl, undefined, { destination: "panel" }),
 			});
 		}
-		if (web) {
+		if (webUrl) {
 			items.push({
 				id: "open-external",
 				label: t("links.openExternally"),
 				icon: ExternalLink,
-				onSelect: () => openLink(target.url, undefined, { destination: "external" }),
+				onSelect: () => openLink(webUrl, undefined, { destination: "external" }),
 			});
 		}
 		items.push({
@@ -202,6 +220,7 @@ function onDocumentContextMenu(event: MouseEvent): void {
 	const selection = selectedText();
 	if (!selection.trim()) return;
 	event.preventDefault();
+	pathMenuSeq += 1;
 	useLinkMenuStore.setState({ menu: { x: event.clientX, y: event.clientY, target: null, selection } });
 }
 
@@ -210,10 +229,17 @@ export function LinkMenuHost() {
 	const menu = useLinkMenuStore(state => state.menu);
 	useEffect(() => {
 		document.addEventListener("contextmenu", onDocumentContextMenu);
-		return () => document.removeEventListener("contextmenu", onDocumentContextMenu);
+		return () => {
+			document.removeEventListener("contextmenu", onDocumentContextMenu);
+			pathMenuSeq += 1;
+			useLinkMenuStore.setState({ menu: null });
+		};
 	}, []);
 	if (!menu) return null;
-	const close = () => useLinkMenuStore.setState({ menu: null });
+	const close = () => {
+		pathMenuSeq += 1;
+		useLinkMenuStore.setState({ menu: null });
+	};
 	const items = linkMenuItems(menu, t).map(item => ({
 		...item,
 		onSelect: () => {

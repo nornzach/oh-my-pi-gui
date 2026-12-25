@@ -13,15 +13,20 @@ function boundedInteger(name: string, value: number, min: number, max: number): 
 }
 
 export function benchmarkArgs(options: IpcBenchmarkRunOptions): string[] {
-	if (options.models.length < 1 || options.models.length > 8) throw new Error("Select between 1 and 8 models");
+	if (!options || !Array.isArray(options.models) || options.models.length < 1 || options.models.length > 8) {
+		throw new Error("Select between 1 and 8 models");
+	}
 	if (!(["mix", "chat", "prefill", "generation"] as const).includes(options.profile)) {
 		throw new Error("Invalid benchmark profile");
 	}
 	const models = [
 		...new Set(
 			options.models.map(model => {
+				if (typeof model !== "string") throw new Error("Invalid model selector");
 				const value = model.trim();
-				if (!value || value.length > 200 || value.startsWith("-")) throw new Error("Invalid model selector");
+				if (!value || value.length > 200 || value.startsWith("-") || /[\r\n\0]/.test(value)) {
+					throw new Error("Invalid model selector");
+				}
 				return value;
 			}),
 		),
@@ -80,9 +85,15 @@ export function parseBenchmarkSummary(stdout: string): IpcBenchmarkSummary {
 	return parsed.data;
 }
 
+export interface BenchmarkRunLimits {
+	timeoutMs?: number;
+	maxOutputBytes?: number;
+}
+
 export class BenchmarkRunner {
 	#child: ChildProcess | null = null;
 	#terminationReason: string | null = null;
+	#killTimer: NodeJS.Timeout | null = null;
 
 	get running(): boolean {
 		return this.#child !== null;
@@ -95,12 +106,23 @@ export class BenchmarkRunner {
 	#terminate(reason: string): boolean {
 		const child = this.#child;
 		if (!child) return false;
+		if (this.#terminationReason !== null) return true;
 		this.#terminationReason = reason;
-		child.kill("SIGTERM");
-		const killTimer = setTimeout(() => {
-			if (this.#child === child) child.kill("SIGKILL");
+		try {
+			child.kill("SIGTERM");
+		} catch {
+			// Process may have already exited before signal delivery.
+		}
+		this.#killTimer = setTimeout(() => {
+			if (this.#child === child) {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// Already gone.
+				}
+			}
 		}, 2_000);
-		killTimer.unref();
+		this.#killTimer.unref();
 		return true;
 	}
 
@@ -109,6 +131,7 @@ export class BenchmarkRunner {
 		cwd: string,
 		options: IpcBenchmarkRunOptions,
 		env: NodeJS.ProcessEnv,
+		limits?: BenchmarkRunLimits,
 	): Promise<IpcBenchmarkRunResult> {
 		if (this.#child) return { success: false, error: "A benchmark is already running" };
 		let args: string[];
@@ -117,56 +140,100 @@ export class BenchmarkRunner {
 		} catch (error) {
 			return { success: false, error: error instanceof Error ? error.message : String(error) };
 		}
+		const maxOutputBytes = limits?.maxOutputBytes ?? MAX_OUTPUT_BYTES;
+		const timeoutMs = limits?.timeoutMs ?? BENCHMARK_TIMEOUT_MS;
 		this.#terminationReason = null;
-		const child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+		let child: ChildProcess;
+		try {
+			child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+		} catch (error) {
+			return { success: false, error: error instanceof Error ? error.message : String(error) };
+		}
 		this.#child = child;
-		let stdout = "";
-		let stderr = "";
+		const stdoutChunks: Buffer[] = [];
+		const stderrChunks: Buffer[] = [];
 		let outputBytes = 0;
 		let settled = false;
+		let timeout: NodeJS.Timeout | null = null;
 		const { promise, resolve } = Promise.withResolvers<IpcBenchmarkRunResult>();
 		const finish = (result: IpcBenchmarkRunResult) => {
 			if (settled) return;
 			settled = true;
-			if (timeout) clearTimeout(timeout);
+			if (timeout) {
+				clearTimeout(timeout);
+				timeout = null;
+			}
+			if (this.#killTimer) {
+				clearTimeout(this.#killTimer);
+				this.#killTimer = null;
+			}
 			this.#child = null;
+			this.#terminationReason = null;
 			resolve(result);
 		};
 		const append = (target: "stdout" | "stderr", chunk: Buffer) => {
+			if (settled || this.#terminationReason !== null) return;
 			outputBytes += chunk.byteLength;
-			if (outputBytes > MAX_OUTPUT_BYTES) {
+			if (outputBytes > maxOutputBytes) {
 				this.#terminate("Benchmark output exceeded 8 MiB");
 				return;
 			}
-			if (target === "stdout") stdout += chunk.toString("utf8");
-			else stderr += chunk.toString("utf8");
+			if (target === "stdout") stdoutChunks.push(chunk);
+			else stderrChunks.push(chunk);
 		};
 		child.stdout?.on("data", (chunk: Buffer) => append("stdout", chunk));
 		child.stderr?.on("data", (chunk: Buffer) => append("stderr", chunk));
-		child.once("error", error => finish({ success: false, error: error.message, stderr: stderr || undefined }));
-		child.once("close", exitCode => {
-			if (this.#terminationReason) {
-				finish({ success: false, error: this.#terminationReason, stderr: stderr || undefined });
+		child.once("error", error => {
+			const stderr = Buffer.concat(stderrChunks).toString("utf8").trim() || undefined;
+			finish({ success: false, error: error.message, stderr });
+		});
+		child.once("close", (exitCode, signal) => {
+			const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+			const stderr = Buffer.concat(stderrChunks).toString("utf8").trim() || undefined;
+			const terminationReason = this.#terminationReason;
+			if (terminationReason) {
+				finish({ success: false, error: terminationReason, stderr });
 				return;
 			}
-			try {
-				finish({
-					success: true,
-					summary: parseBenchmarkSummary(stdout),
-					exitCode,
-					stderr: stderr.trim() || undefined,
-				});
-			} catch (error) {
-				finish({
-					success: false,
-					error: error instanceof Error ? error.message : String(error),
-					stderr: stderr.trim() || undefined,
-				});
+			if (stdout.trim()) {
+				try {
+					finish({
+						success: true,
+						summary: parseBenchmarkSummary(stdout),
+						exitCode,
+						stderr,
+					});
+					return;
+				} catch (error) {
+					if (signal) {
+						finish({ success: false, error: `Benchmark terminated by signal ${signal}`, stderr });
+						return;
+					}
+					if (exitCode !== null && exitCode !== 0) {
+						finish({ success: false, error: stderr ?? `Benchmark exited with code ${exitCode}`, stderr });
+						return;
+					}
+					finish({
+						success: false,
+						error: error instanceof Error ? error.message : String(error),
+						stderr,
+					});
+					return;
+				}
 			}
+			if (signal) {
+				finish({ success: false, error: `Benchmark terminated by signal ${signal}`, stderr });
+				return;
+			}
+			if (exitCode !== null && exitCode !== 0) {
+				finish({ success: false, error: stderr ?? `Benchmark exited with code ${exitCode}`, stderr });
+				return;
+			}
+			finish({ success: false, error: "Benchmark returned empty output", stderr });
 		});
-		const timeout = setTimeout(() => {
+		timeout = setTimeout(() => {
 			this.#terminate("Benchmark timed out after 15 minutes");
-		}, BENCHMARK_TIMEOUT_MS);
+		}, timeoutMs);
 		timeout.unref();
 		return promise;
 	}

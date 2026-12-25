@@ -137,7 +137,10 @@ export function ModelValueSelect({
 		}
 		setFetchState("loading");
 		setFetchError(null);
-		const load = kind === "model" ? modelOptions(refreshAvailableModels) : providerOptions(refreshProviders);
+		const load =
+			kind === "model"
+				? modelOptions(() => refreshAvailableModels(true))
+				: providerOptions(() => refreshProviders(true));
 		return load
 			.then(result => {
 				if (requestIdRef.current !== requestId) return;
@@ -193,11 +196,17 @@ export function ModelValueSelect({
 	const openPanel = () => {
 		const rect = triggerRef.current?.getBoundingClientRect();
 		if (rect) {
-			const openUp = window.innerHeight - rect.bottom < PANEL_MAX_HEIGHT + 16 && rect.top > PANEL_MAX_HEIGHT + 16;
-			const left = Math.max(8, Math.min(rect.right - PANEL_WIDTH, window.innerWidth - PANEL_WIDTH - 8));
+			const vw = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : PANEL_WIDTH + 16;
+			const vh =
+				Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : PANEL_MAX_HEIGHT + 32;
+			const rectTop = Number.isFinite(rect.top) ? rect.top : 0;
+			const rectBottom = Number.isFinite(rect.bottom) ? rect.bottom : 0;
+			const rectRight = Number.isFinite(rect.right) ? rect.right : PANEL_WIDTH + 8;
+			const openUp = vh - rectBottom < PANEL_MAX_HEIGHT + 16 && rectTop > PANEL_MAX_HEIGHT + 16;
+			const left = Math.max(8, Math.min(rectRight - PANEL_WIDTH, vw - PANEL_WIDTH - 8));
 			setPlacement({
 				left,
-				top: openUp ? Math.max(8, rect.top - PANEL_MAX_HEIGHT - 4) : rect.bottom + 4,
+				top: openUp ? Math.max(8, rectTop - PANEL_MAX_HEIGHT - 4) : rectBottom + 4,
 			});
 		}
 		setOpen(true);

@@ -5,6 +5,7 @@
 import type { RpcCommand, RpcResponse } from "../shared/rpc-types";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Raised when a command fails validation/framing before reaching sidecar stdin. */
 export class RpcPreSendError extends Error {
@@ -20,7 +21,7 @@ export class RpcPreSendError extends Error {
 interface PendingRequest {
 	resolve: (response: RpcResponse) => void;
 	reject: (error: Error) => void;
-	timer: ReturnType<typeof setTimeout>;
+	timer: NodeJS.Timeout;
 }
 
 export class RpcClient {
@@ -38,7 +39,11 @@ export class RpcClient {
 	async command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
 		const id = `gui-${++this.#nextId}`;
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
-		const timeout = timeoutMs ?? this.#timeout;
+		const rawTimeout = timeoutMs ?? this.#timeout;
+		const timeout =
+			typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+				? Math.min(Math.floor(rawTimeout), MAX_TIMEOUT_MS)
+				: this.#timeout;
 
 		const timer = setTimeout(() => {
 			this.#pending.delete(id);
@@ -79,11 +84,13 @@ export class RpcClient {
 
 	/** Reject all pending requests (sidecar died). */
 	rejectAll(reason: string): void {
-		for (const entry of this.#pending.values()) {
-			clearTimeout(entry.timer);
-			entry.reject(new Error(reason));
-		}
+		const entries = [...this.#pending.values()];
 		this.#pending.clear();
+		const error = new Error(reason);
+		for (const entry of entries) {
+			clearTimeout(entry.timer);
+			entry.reject(error);
+		}
 	}
 
 	get pendingCount(): number {

@@ -200,6 +200,27 @@ describe("AddMarketplaceForm", () => {
 		expect(omp.marketplaceAction).toHaveBeenCalledWith({ action: "add", source: "owner/repo" });
 		expect(onAdded).toHaveBeenCalledTimes(1);
 	});
+
+	it("ignores a rapid double-submit while add is already in flight", async () => {
+		const gate = Promise.withResolvers<RpcResult>();
+		const omp = installOmpMock({ marketplaceAction: vi.fn(() => gate.promise) });
+		const onAdded = vi.fn(async () => {});
+		await mount(<AddMarketplaceForm onAdded={onAdded} />);
+		await typeInto(queryAll('input[aria-label="Add a marketplace"]')[0], "owner/repo");
+		const addBtn = byText("button", "Add");
+		await act(async () => {
+			const e1 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e1, "eventPhase", { value: 0, writable: true, configurable: true });
+			const e2 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e2, "eventPhase", { value: 0, writable: true, configurable: true });
+			addBtn.dispatchEvent(e1);
+			addBtn.dispatchEvent(e2);
+		});
+		gate.resolve(ok({ ok: true }));
+		await flush();
+		expect(omp.marketplaceAction).toHaveBeenCalledTimes(1);
+		expect(onAdded).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("MarketplaceCard", () => {
@@ -337,6 +358,60 @@ describe("MarketplaceCard", () => {
 		expect(omp.marketplaceAction).toHaveBeenCalledWith({ action: "remove", marketplace: "official" });
 		expect(reload).toHaveBeenCalledTimes(1);
 	});
+
+	it("blocks double installs, disables card actions while installing, notifies onPluginChanged, and drops non-http links", async () => {
+		const installGate = Promise.withResolvers<RpcResult>();
+		const omp = installOmpMock({
+			marketplaceAction: vi.fn(async (payload: { action: string }) => {
+				if (payload.action === "list_available") {
+					return ok({
+						ok: true,
+						plugins: [
+							{
+								name: "beta",
+								installed: false,
+								repository: "git@github.com:example/beta.git",
+								homepage: "javascript:alert(1)",
+							},
+						],
+					});
+				}
+				if (payload.action === "install") return installGate.promise;
+				return ok({ ok: true });
+			}),
+		});
+		const reload = vi.fn(async () => {});
+		const onPluginChanged = vi.fn(async () => {});
+		await mount(<MarketplaceCard marketplace={marketplace} onPluginChanged={onPluginChanged} reload={reload} />);
+		await click(queryAll('button[aria-label="Browse available plugins"]')[0]);
+		await flush();
+
+		// Non-http links are not rendered as broken buttons.
+		expect(queryAll("button").some(b => b.textContent?.trim() === "Repository")).toBe(false);
+		expect(queryAll("button").some(b => b.textContent?.trim() === "Homepage")).toBe(false);
+
+		await click(byText("button", "Install"));
+		const confirmBtn = queryAll('button[aria-label="Confirm install"]')[0];
+		await act(async () => {
+			const e1 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e1, "eventPhase", { value: 0, writable: true, configurable: true });
+			const e2 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e2, "eventPhase", { value: 0, writable: true, configurable: true });
+			confirmBtn.dispatchEvent(e1);
+			confirmBtn.dispatchEvent(e2);
+		});
+		// Card-level refresh & remove are disabled while a plugin install is in flight.
+		expect(queryAll('button[aria-label="Refresh catalog"]')[0].getAttribute("disabled")).not.toBeNull();
+		expect(queryAll('button[aria-label="Remove marketplace"]')[0].getAttribute("disabled")).not.toBeNull();
+
+		installGate.resolve(ok({ ok: true }));
+		await flush();
+		const installCalls = omp.marketplaceAction.mock.calls.filter(
+			([payload]) => (payload as { action: string }).action === "install",
+		);
+		expect(installCalls).toHaveLength(1);
+		expect(onPluginChanged).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("PluginDetailDrawer", () => {
@@ -473,5 +548,134 @@ describe("PluginDetailDrawer", () => {
 		await click(byText("button", "Save features"));
 		await flush();
 		expect(omp.setPluginFeatures).toHaveBeenCalledWith("demo", ["extras"]);
+	});
+
+	it("allows toggling and saving a boolean setting whose key matches the masked-key pattern", async () => {
+		const secretBoolDetail: RpcPluginDetail = {
+			...detail,
+			settingsSchema: { requirePassword: { type: "boolean", description: "Require password" } },
+			values: {},
+			configuredKeys: [],
+		};
+		const omp = installOmpMock({ getPluginDetail: vi.fn(async () => ok(secretBoolDetail)) });
+		await mount(<PluginDetailDrawer onChanged={vi.fn(async () => {})} onClose={() => {}} plugin={plugin} />);
+		await flush();
+
+		await click(queryAll('button[aria-label="requirePassword"]')[0]);
+		await click(byText("button", "Save settings"));
+		await flush();
+		expect(omp.setPluginSetting).toHaveBeenCalledWith("demo", "requirePassword", true);
+	});
+
+	it("clears a field's validation error when reset succeeds and skips refetch when only client validation fails", async () => {
+		const omp = installOmpMock({
+			getPluginDetail: vi.fn(async () => ok(detail)),
+			setPluginSetting: vi.fn(async () => ok({ ok: false, error: "must be >= 1" })),
+		});
+		await mount(<PluginDetailDrawer onChanged={vi.fn(async () => {})} onClose={() => {}} plugin={plugin} />);
+		await flush();
+
+		// Invalid number fails client-side assembly and should not refetch getPluginDetail.
+		await typeInto(queryAll('input[type="number"]')[0], "abc");
+		await click(byText("button", "Save settings"));
+		await flush();
+		expect(omp.setPluginSetting).not.toHaveBeenCalled();
+		expect(omp.getPluginDetail).toHaveBeenCalledTimes(1);
+
+		// Server error appears, then resetting the field clears that error.
+		await typeInto(queryAll('input[type="number"]')[0], "0");
+		await click(byText("button", "Save settings"));
+		await flush();
+		expect((container as unknown as TestElement).textContent).toContain("must be >= 1");
+
+		await click(queryAll('button[aria-label="Reset to default"]')[0]);
+		await click(queryAll('button[aria-label="Confirm reset"]')[0]);
+		await flush();
+		expect(omp.deletePluginSetting).toHaveBeenCalledWith("demo", "workers");
+		expect((container as unknown as TestElement).textContent).not.toContain("must be >= 1");
+	});
+
+	it("ignores Escape during IME composition and when another dialog overlays the drawer", async () => {
+		const onClose = vi.fn();
+		installOmpMock({ getPluginDetail: vi.fn(async () => ok(detail)) });
+		await mount(<PluginDetailDrawer onChanged={vi.fn(async () => {})} onClose={onClose} plugin={plugin} />);
+		await flush();
+
+		const imeEsc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+		Object.defineProperty(imeEsc, "key", { value: "Escape" });
+		Object.defineProperty(imeEsc, "isComposing", { value: true });
+		await act(async () => {
+			window.dispatchEvent(imeEsc);
+		});
+		expect(onClose).not.toHaveBeenCalled();
+
+		const overlay = document.createElement("div");
+		overlay.setAttribute("role", "dialog");
+		document.body.appendChild(overlay as never);
+		const overlayEsc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+		Object.defineProperty(overlayEsc, "key", { value: "Escape" });
+		await act(async () => {
+			window.dispatchEvent(overlayEsc);
+		});
+		expect(onClose).not.toHaveBeenCalled();
+		overlay.remove();
+
+		const plainEsc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+		Object.defineProperty(plainEsc, "key", { value: "Escape" });
+		await act(async () => {
+			window.dispatchEvent(plainEsc);
+		});
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("ignores Escape when a menu, listbox, [data-owns-escape] target, or defaultPrevented event is active", async () => {
+		const onClose = vi.fn();
+		installOmpMock({ getPluginDetail: vi.fn(async () => ok(detail)) });
+		await mount(<PluginDetailDrawer onChanged={vi.fn(async () => {})} onClose={onClose} plugin={plugin} />);
+		await flush();
+
+		const fireEsc = async (opts: { target?: EventTarget; preventDefault?: boolean } = {}) => {
+			const esc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+			Object.defineProperty(esc, "key", { value: "Escape" });
+			if (opts.preventDefault) esc.preventDefault();
+			await act(async () => {
+				(opts.target ?? window).dispatchEvent(esc);
+			});
+		};
+
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		document.body.appendChild(menu as never);
+		await fireEsc();
+		expect(onClose).not.toHaveBeenCalled();
+		menu.remove();
+
+		const listbox = document.createElement("div");
+		listbox.setAttribute("role", "listbox");
+		document.body.appendChild(listbox as never);
+		await fireEsc();
+		expect(onClose).not.toHaveBeenCalled();
+		listbox.remove();
+
+		const owned = document.createElement("div");
+		owned.setAttribute("data-owns-escape", "");
+		const inner = document.createElement("input");
+		owned.appendChild(inner as never);
+		document.body.appendChild(owned as never);
+		await fireEsc({ target: inner as unknown as EventTarget });
+		expect(onClose).not.toHaveBeenCalled();
+		owned.remove();
+
+		await fireEsc({ preventDefault: true });
+		expect(onClose).not.toHaveBeenCalled();
+
+		// A dialog-yielding background menu or listbox must NOT block the drawer from closing on Escape.
+		const yieldingMenu = document.createElement("div");
+		yieldingMenu.setAttribute("role", "menu");
+		yieldingMenu.setAttribute("data-yields-to-dialog", "");
+		document.body.appendChild(yieldingMenu as never);
+		await fireEsc();
+		yieldingMenu.remove();
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });

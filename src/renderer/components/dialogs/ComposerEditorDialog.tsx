@@ -24,9 +24,18 @@ export function ComposerEditorDialog() {
 	const hostRef = useRef<HTMLDivElement>(null);
 	const viewRef = useRef<EditorView | null>(null);
 	const dirtyRef = useRef(false);
+	const mountedRef = useRef(true);
+	const externalBusyRef = useRef(false);
 	const [discardArmed, setDiscardArmed] = useState(false);
 	const [externalBusy, setExternalBusy] = useState(false);
 	const [externalError, setExternalError] = useState<string | null>(null);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const save = () => {
 		const text = viewRef.current?.state.doc.toString() ?? "";
@@ -48,11 +57,14 @@ export function ComposerEditorDialog() {
 	};
 
 	const openExternal = async () => {
-		if (externalBusy) return;
+		if (externalBusyRef.current || externalBusy) return;
+		externalBusyRef.current = true;
 		setExternalBusy(true);
 		setExternalError(null);
 		try {
-			const response = await window.omp.editor.openExternal(viewRef.current?.state.doc.toString() ?? "");
+			const previousText = viewRef.current?.state.doc.toString() ?? "";
+			const response = await window.omp.editor.openExternal(previousText);
+			if (!mountedRef.current) return;
 			if (!response.ok) {
 				setExternalError(response.error ? describeError(response.error) : t("editor.externalFailed"));
 				return;
@@ -60,13 +72,16 @@ export function ComposerEditorDialog() {
 			// null text = the editor exited non-zero; keep the dialog content.
 			if (response.text === null) return;
 			const view = viewRef.current;
-			if (view) {
+			if (view && response.text !== view.state.doc.toString()) {
 				view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: response.text } });
+				dirtyRef.current = true;
+				setDiscardArmed(false);
 			}
-			dirtyRef.current = true;
-			setDiscardArmed(false);
+		} catch (cause) {
+			if (mountedRef.current) setExternalError(describeError(cause));
 		} finally {
-			setExternalBusy(false);
+			externalBusyRef.current = false;
+			if (mountedRef.current) setExternalBusy(false);
 		}
 	};
 

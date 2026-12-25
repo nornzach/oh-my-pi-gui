@@ -213,7 +213,7 @@ function artifactIdFromPath(path: string): string {
 /** Bash: command line, terminal-style output, exit-code badge, stats footer. */
 export function BashRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
-	const command = typeof args.command === "string" ? args.command : "";
+	const command = typeof args.command === "string" ? args.command : typeof args.cmd === "string" ? args.cmd : "";
 	const effective = isPartial ? partialResult : result;
 	const parsed = parseBashResult(effective, isError);
 	const images = extractImageDataUrls(effective);

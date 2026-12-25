@@ -29,6 +29,7 @@ export function TabSearchMenu({
 	x,
 	y,
 	title,
+	trigger,
 	entries,
 	onPick,
 	onClose,
@@ -37,12 +38,14 @@ export function TabSearchMenu({
 	x: number;
 	y: number;
 	title?: string;
+	trigger?: HTMLElement | null;
 	entries: readonly TabSearchEntry[];
 	onPick: (tabId: string) => void;
 	onClose: () => void;
 }) {
 	const t = useT();
 	const menuRef = useRef<HTMLDivElement>(null);
+	const restoreFocusOnUnmountRef = useRef(false);
 	const [query, setQuery] = useState("");
 	const [activeIndex, setActiveIndex] = useState(0);
 	const [pos, setPos] = useState({ left: x, top: y });
@@ -51,6 +54,7 @@ export function TabSearchMenu({
 		if (!needle) return entries;
 		return entries.filter(entry => [...entry.labels, entry.detail].some(text => text.toLowerCase().includes(needle)));
 	}, [entries, query]);
+	const clampedIndex = Math.min(activeIndex, Math.max(0, matches.length - 1));
 
 	useLayoutEffect(() => {
 		const menu = menuRef.current;
@@ -68,20 +72,26 @@ export function TabSearchMenu({
 	useEffect(() => {
 		const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const onDown = (event: PointerEvent) => {
-			if (!menuRef.current?.contains(event.target as globalThis.Node | null)) onCloseRef.current();
+			const target = event.target as globalThis.Node | null;
+			if (!menuRef.current?.contains(target) && !trigger?.contains(target)) onCloseRef.current();
 		};
 		document.addEventListener("pointerdown", onDown);
 		return () => {
 			document.removeEventListener("pointerdown", onDown);
-			if (restore?.isConnected) restore.focus();
+			if (restoreFocusOnUnmountRef.current && restore?.isConnected) restore.focus();
 		};
-	}, []);
+	}, [trigger]);
 
 	useEffect(() => {
 		menuRef.current
-			?.querySelector<HTMLElement>(`[data-tab-search-index="${activeIndex}"]`)
+			?.querySelector<HTMLElement>(`[data-tab-search-index="${clampedIndex}"]`)
 			?.scrollIntoView?.({ block: "nearest" });
-	}, [activeIndex]);
+	}, [clampedIndex]);
+
+	const closeWithRestore = () => {
+		restoreFocusOnUnmountRef.current = true;
+		onClose();
+	};
 
 	const pick = (entry: TabSearchEntry | undefined) => {
 		if (!entry) return;
@@ -99,21 +109,23 @@ export function TabSearchMenu({
 				if (isImeKeyEvent(event)) return;
 				// Escape closes the list, and the list owns it: unclaimed, App
 				// would abort the focused session's run.
-				if (onEscape(event, onClose)) {
+				if (onEscape(event, closeWithRestore)) {
 					event.stopPropagation();
 					return;
 				}
 				if (event.key === "Tab") {
 					event.preventDefault();
-					onClose();
+					closeWithRestore();
 				} else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
 					event.preventDefault();
 					if (matches.length === 0) return;
 					const delta = event.key === "ArrowDown" ? 1 : -1;
-					setActiveIndex(current => (current + delta + matches.length) % matches.length);
+					setActiveIndex(
+						current => (Math.min(current, matches.length - 1) + delta + matches.length) % matches.length,
+					);
 				} else if (event.key === "Enter") {
 					event.preventDefault();
-					pick(matches[activeIndex]);
+					pick(matches[clampedIndex]);
 				}
 			}}
 			className="omp-pop-in fixed z-50 flex max-h-[min(28rem,70vh)] w-80 flex-col overflow-hidden rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] shadow-xl"
@@ -144,14 +156,14 @@ export function TabSearchMenu({
 								key={entry.tabId}
 								role="option"
 								tabIndex={-1}
-								aria-selected={index === activeIndex}
+								aria-selected={index === clampedIndex}
 								data-tab-search-index={index}
 								onPointerMove={() => setActiveIndex(index)}
 								onClick={() => pick(entry)}
 								onKeyDown={() => {}}
 								className={cx(
 									"mx-1 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-omp-md",
-									index === activeIndex ? "bg-[var(--omp-selected-bg)]" : "",
+									index === clampedIndex ? "bg-[var(--omp-selected-bg)]" : "",
 								)}
 							>
 								{entry.axis ? (

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CONFIG_EDITOR_PREF, CONFIG_EDITORS, type ConfigEditor, readConfigEditor } from "../../../shared/config-editor";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { useT } from "../../lib/i18n";
@@ -8,22 +8,29 @@ export function ConfigEditorSetting() {
 	const t = useT();
 	const [editor, setEditor] = useState<ConfigEditor | null>(null);
 	const [saving, setSaving] = useState(false);
+	const mountedRef = useRef(true);
 	useEffect(() => {
-		let active = true;
+		mountedRef.current = true;
 		const update = (value?: unknown) => {
-			if (active) setEditor(readConfigEditor(value));
+			if (mountedRef.current) setEditor(readConfigEditor(value));
 		};
 		void window.omp.prefs.get(CONFIG_EDITOR_PREF).then(update, () => update());
 		return () => {
-			active = false;
+			mountedRef.current = false;
 		};
 	}, []);
 
 	const select = async (value: string) => {
+		if (saving) return;
 		const next = readConfigEditor(value);
 		setSaving(true);
-		await saveGuiPreference(CONFIG_EDITOR_PREF, next, () => setEditor(next));
-		setSaving(false);
+		try {
+			await saveGuiPreference(CONFIG_EDITOR_PREF, next, () => {
+				if (mountedRef.current) setEditor(next);
+			});
+		} finally {
+			if (mountedRef.current) setSaving(false);
+		}
 	};
 
 	const label = t("settings.gui.configEditor");

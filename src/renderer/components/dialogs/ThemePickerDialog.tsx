@@ -71,17 +71,21 @@ export function ThemePickerDialog() {
 	const [query, setQuery] = useState("");
 	const [current, setCurrent] = useState<ThemeSelection>("system");
 	const [active, setActive] = useState(0);
+	const [openingFolder, setOpeningFolder] = useState(false);
 	const [prevOpen, setPrevOpen] = useState(open);
 	if (open !== prevOpen) {
 		setPrevOpen(open);
 		if (open) {
 			setQuery("");
 			setActive(0);
+			setOpeningFolder(false);
 		}
 	}
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const landingRef = useRef<NoticeLanding>("none");
+	const userInteractedRef = useRef(false);
+	const openingFolderRef = useRef(false);
 
 	const entries = useMemo<ThemeEntry[]>(
 		() => [
@@ -132,21 +136,29 @@ export function ThemePickerDialog() {
 		if (!open) return;
 		let cancelled = false;
 		landingRef.current = "none";
-		void getPersistedThemeSelection().then(sel => {
-			if (cancelled) return;
-			setCurrent(sel);
-			// Read once per open: the custom list changing underneath keeps the cursor where it is.
-			const index = entriesRef.current.findIndex(e => e.selection === sel);
-			if (index < 0 && isCustomThemeSelection(sel)) landingRef.current = "pending";
-			setActive(Math.max(0, index));
-			// Reopened on the same theme, nothing re-renders, so the effect below would not run.
-			requestAnimationFrame(() => landOnNotice(landingRef, listRef.current));
-		});
+		userInteractedRef.current = false;
+		void getPersistedThemeSelection()
+			.then(sel => {
+				if (cancelled) return;
+				setCurrent(sel);
+				if (userInteractedRef.current) return;
+				// Read once per open: the custom list changing underneath keeps the cursor where it is.
+				const index = entriesRef.current.findIndex(e => e.selection === sel);
+				if (index < 0 && isCustomThemeSelection(sel)) landingRef.current = "pending";
+				setActive(Math.max(0, index));
+				// Reopened on the same theme, nothing re-renders, so the effect below would not run.
+				requestAnimationFrame(() => landOnNotice(landingRef, listRef.current));
+			})
+			.catch(() => {});
 		requestAnimationFrame(() => inputRef.current?.focus());
 		return () => {
 			cancelled = true;
 		};
 	}, [open]);
+
+	useEffect(() => {
+		setActive(i => Math.min(i, Math.max(0, filtered.length - 1)));
+	}, [filtered.length]);
 
 	const select = (entry: ThemeEntry) => {
 		const sel = entry.selection;
@@ -159,10 +171,13 @@ export function ThemePickerDialog() {
 
 	const onKey = (e: React.KeyboardEvent) => {
 		if (isImeKeyEvent(e)) return;
-		if (e.key === "ArrowDown" || e.key === "ArrowUp") landingRef.current = "none";
+		if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+			landingRef.current = "none";
+			userInteractedRef.current = true;
+		}
 		if (e.key === "ArrowDown") {
 			e.preventDefault();
-			setActive(i => Math.min(filtered.length - 1, i + 1));
+			setActive(i => Math.min(Math.max(0, filtered.length - 1), i + 1));
 		} else if (e.key === "ArrowUp") {
 			e.preventDefault();
 			setActive(i => Math.max(0, i - 1));
@@ -201,6 +216,7 @@ export function ThemePickerDialog() {
 						value={query}
 						onChange={e => {
 							landingRef.current = "none";
+							userInteractedRef.current = true;
 							setQuery(e.target.value);
 							setActive(0);
 						}}
@@ -357,7 +373,12 @@ export function ThemePickerDialog() {
 					<Button
 						size="sm"
 						variant="secondary"
+						disabled={openingFolder}
+						loading={openingFolder}
 						onClick={() => {
+							if (openingFolderRef.current) return;
+							openingFolderRef.current = true;
+							setOpeningFolder(true);
 							void window.omp.themes
 								.openFolder()
 								.then(result => {
@@ -372,7 +393,11 @@ export function ThemePickerDialog() {
 										variant: "error",
 										message: t("themePicker.custom.openFailed", { error: describeError(cause) }),
 									}),
-								);
+								)
+								.finally(() => {
+									openingFolderRef.current = false;
+									setOpeningFolder(false);
+								});
 						}}
 					>
 						<FolderOpen size={13} />

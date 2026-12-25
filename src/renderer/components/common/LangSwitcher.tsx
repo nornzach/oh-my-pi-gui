@@ -8,7 +8,7 @@
  */
 
 import { Globe } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { LANGUAGES, languageDetails } from "../../../shared/languages";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
@@ -21,10 +21,12 @@ export interface LangSwitcherProps {
 export function LangSwitcher({ className }: LangSwitcherProps) {
 	const { lang, setLang } = useLang();
 	const t = useT();
+	const buttonRef = useRef<HTMLButtonElement>(null);
 	const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
 	return (
 		<>
 			<button
+				ref={buttonRef}
 				type="button"
 				onClick={event => {
 					const rect = event.currentTarget.getBoundingClientRect();
@@ -40,6 +42,7 @@ export function LangSwitcher({ className }: LangSwitcherProps) {
 			</button>
 			{anchor && (
 				<ContextMenu
+					trigger={buttonRef.current}
 					x={anchor.x}
 					y={anchor.y}
 					onClose={() => setAnchor(null)}

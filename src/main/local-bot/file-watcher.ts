@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import type { BotFileWatch } from "../../shared/bot-protocol";
 
@@ -86,12 +87,18 @@ export class LocalBotFileWatcher {
 		const targetPath = config.watchPath.trim();
 		if (!targetPath) return;
 		const matcher = globToRegex(config.glob);
+		const isIgnoredRelPath = (filePath: string): boolean => {
+			const rel = path.relative(targetPath, filePath);
+			if (!rel) return false;
+			return IGNORED_PATH_RE.test(rel);
+		};
 		try {
 			const watcher = watch(targetPath, {
 				ignoreInitial: true,
 				persistent: false,
+				followSymlinks: false,
 				depth: 6,
-				ignored: filePath => IGNORED_PATH_RE.test(filePath),
+				ignored: isIgnoredRelPath,
 			});
 			const entry: ActiveWatch = {
 				config,
@@ -103,7 +110,7 @@ export class LocalBotFileWatcher {
 			};
 			const onFsEvent = (filePath: string) => {
 				if (this.#disposed || this.#active.get(config.id) !== entry) return;
-				if (IGNORED_PATH_RE.test(filePath)) return;
+				if (isIgnoredRelPath(filePath)) return;
 				if (matcher && !matcher.test(filePath)) return;
 				if (entry.pendingPaths.size < MAX_BATCHED_EVENTS) {
 					entry.pendingPaths.add(filePath);
@@ -154,7 +161,11 @@ export class LocalBotFileWatcher {
 		const changedPaths = [...entry.pendingPaths];
 		entry.pendingPaths.clear();
 		entry.lastFiredAt = now;
-		this.#onTrigger(entry.config, changedPaths);
+		try {
+			this.#onTrigger(entry.config, changedPaths);
+		} catch {
+			// isolate trigger callback errors inside timer context
+		}
 	}
 
 	#stopOne(id: string): void {
@@ -163,7 +174,9 @@ export class LocalBotFileWatcher {
 		this.#active.delete(id);
 		if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
 		if (entry.cooldownTimer) clearTimeout(entry.cooldownTimer);
-		entry.watcher.removeAllListeners();
+		entry.watcher.removeAllListeners("add");
+		entry.watcher.removeAllListeners("change");
+		entry.watcher.removeAllListeners("unlink");
 		void entry.watcher.close().catch(() => {});
 	}
 }

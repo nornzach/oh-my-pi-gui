@@ -1,6 +1,6 @@
 import { CircleDot, ExternalLink, GitPullRequest } from "lucide-react";
 import { OutputText } from "../../lib/ansi";
-import { resultText } from "../../lib/format";
+import { cx, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { openLink } from "../../lib/open-link";
 import { resultDetails } from "./result";
@@ -207,8 +207,12 @@ function extractEntity(
 const ENTITY_LINE_RE =
 	/^#\s+(?:Created\s+|Checked\s+Out\s+)?(?:Issue|Pull\s+Request)(?:\s+Worktree)?\s+#\d+|^(?:State|URL):\s*.*$/;
 
+function safeHttpUrl(url: string | undefined): string | undefined {
+	return typeof url === "string" && /^https?:\/\//i.test(url) ? url : undefined;
+}
+
 /** GitHub: op title + entity card (issue/PR) or run-watch jobs; open-external button. */
-export function GithubRenderer({ args, result, isPartial, partialResult }: ToolRendererProps) {
+export function GithubRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
 	const effective = isPartial ? partialResult : result;
 	const details = resultDetails(effective);
@@ -218,8 +222,8 @@ export function GithubRenderer({ args, result, isPartial, partialResult }: ToolR
 	const watch = extractWatch(details);
 	const entity = extractEntity(args, text, details);
 	const externalUrl =
-		entity.url ??
-		watch?.runs.find(r => r.url)?.url ??
+		safeHttpUrl(entity.url) ??
+		safeHttpUrl(watch?.runs.find(r => safeHttpUrl(r.url))?.url) ??
 		(entity.repo && entity.number != null
 			? `https://github.com/${entity.repo}/${entity.kind === "pr" ? "pull" : "issues"}/${entity.number}`
 			: undefined);
@@ -314,8 +318,8 @@ export function GithubRenderer({ args, result, isPartial, partialResult }: ToolR
 							{run.jobs.length === 0 && (
 								<div className="text-omp-xs text-[var(--omp-dim)]">{t("tools.github.waitingJobs")}</div>
 							)}
-							{run.jobs.map(job => (
-								<div key={job.id ?? job.name} className="flex items-center gap-2">
+							{run.jobs.map((job, ji) => (
+								<div key={`${job.id ?? job.name}-${ji}`} className="flex items-center gap-2">
 									<span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: jobColor(job) }} />
 									<span className="min-w-0 flex-1 truncate text-[var(--omp-muted)]">{job.name}</span>
 									{job.durationSeconds != null && (
@@ -346,8 +350,15 @@ export function GithubRenderer({ args, result, isPartial, partialResult }: ToolR
 			)}
 
 			{body && (
-				<pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-[var(--omp-code-bg)] px-2 py-1.5 font-mono text-omp-sm leading-[1.45] text-[var(--omp-tool-output)]">
-					{body}
+				<pre
+					className={cx(
+						"max-h-48 overflow-auto whitespace-pre-wrap rounded px-2 py-1.5 font-mono text-omp-sm leading-[1.45]",
+						isError
+							? "bg-[var(--omp-tool-error-bg)] text-[var(--omp-error)]"
+							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
+					)}
+				>
+					<OutputText text={body} />
 				</pre>
 			)}
 

@@ -97,7 +97,7 @@ import {
 	type SettingsTransferPreview,
 } from "../shared/settings-transfer";
 import { agentDir } from "./agent-paths";
-import { requestQuit, requestQuitWithTrigger } from "./app-quit";
+import { requestQuitWithTrigger } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
 import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
@@ -273,6 +273,28 @@ const BROWSER_ACTIONS: ReadonlySet<string> = new Set<IpcBrowserActionPayload["ac
 	"find",
 	"stopFind",
 ]);
+
+/** Validate an external URL before handing it to OS `shell.openExternal`. */
+export function parseSafeExternalHttpUrl(raw: unknown): string | null {
+	if (typeof raw !== "string" || !raw.trim() || /[\x00-\x1f\x7f]/.test(raw)) return null;
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+		return parsed.href;
+	} catch {
+		return null;
+	}
+}
+
+/** True when `target`'s realpath stays contained inside `root`'s realpath (blocks symlink escape). */
+async function isWithinRealRoot(root: string, target: string): Promise<boolean> {
+	try {
+		const [realRoot, realTarget] = await Promise.all([fsp.realpath(root), fsp.realpath(target)]);
+		return resolveWithin(realRoot, realTarget) !== null;
+	} catch {
+		return false;
+	}
+}
 
 interface PrefsSchema {
 	[key: string]: unknown;
@@ -511,7 +533,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, async (event, payload: { path: string; tabId?: string }) => {
 		try {
 			if (typeof payload?.path !== "string" || !payload.path) return { url: null, error: "Invalid path" };
-			const absolute = await previewPathFor(deps, event, payload.path, payload.tabId);
+			const tabId = typeof payload.tabId === "string" ? payload.tabId : undefined;
+			const absolute = await previewPathFor(deps, event, payload.path, tabId);
 			if ("error" in absolute) return { url: null, error: absolute.error };
 			const owner = event.sender.id;
 			if (!videoOwners.has(owner)) {
@@ -537,6 +560,28 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	const benchmarkRunners = new Map<number, BenchmarkRunner>();
 	const fileSearches = new Map<number, AbortController>();
+	const approvedSavePaths = new Map<number, Set<string>>();
+	const savePathOwners = new Set<number>();
+	const recordApprovedSavePath = (sender: Electron.WebContents, filePath: string) => {
+		const ownerId = sender.id;
+		let paths = approvedSavePaths.get(ownerId);
+		if (!paths) {
+			paths = new Set<string>();
+			approvedSavePaths.set(ownerId, paths);
+		}
+		paths.add(path.resolve(filePath));
+		if (paths.size > 32) {
+			const oldest = paths.values().next().value;
+			if (oldest) paths.delete(oldest);
+		}
+		if (!savePathOwners.has(ownerId)) {
+			savePathOwners.add(ownerId);
+			sender.once("destroyed", () => {
+				approvedSavePaths.delete(ownerId);
+				savePathOwners.delete(ownerId);
+			});
+		}
+	};
 	const { sidecarPool, sessionIndex, statsClient, logWatcher, memoryWatcher, customThemesWatcher, windowManager } =
 		deps;
 	const prefsStore = new Store<PrefsSchema>({ name: "prefs" });
@@ -566,18 +611,33 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			baseUrl: credential.baseUrl,
 			token: credential.token,
 			name: typeof rec.name === "string" ? rec.name : undefined,
-			lastPairingCode: typeof rec.lastPairingCode === "string" ? rec.lastPairingCode : undefined,
-			sshHost: typeof rec.sshHost === "string" ? rec.sshHost : undefined,
-			sshPort: typeof rec.sshPort === "number" ? rec.sshPort : undefined,
-			sshUser: typeof rec.sshUser === "string" ? rec.sshUser : undefined,
-			sshIdentityFile: typeof rec.sshIdentityFile === "string" ? rec.sshIdentityFile : undefined,
-			hostPort: typeof rec.hostPort === "number" ? rec.hostPort : undefined,
-			remoteDir: typeof rec.remoteDir === "string" ? rec.remoteDir : undefined,
-			publicUrl: typeof rec.publicUrl === "string" ? rec.publicUrl : undefined,
-			backend: rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
-			hostVersion: typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
+			lastPairingCode:
+				rec.lastPairingCode === null || typeof rec.lastPairingCode === "string" ? rec.lastPairingCode : undefined,
+			sshHost: rec.sshHost === null || typeof rec.sshHost === "string" ? rec.sshHost : undefined,
+			sshPort:
+				rec.sshPort === null || rec.sshPort === ""
+					? null
+					: typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort)
+						? rec.sshPort
+						: undefined,
+			sshUser: rec.sshUser === null || typeof rec.sshUser === "string" ? rec.sshUser : undefined,
+			sshIdentityFile:
+				rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string" ? rec.sshIdentityFile : undefined,
+			hostPort:
+				rec.hostPort === null || rec.hostPort === ""
+					? null
+					: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
+						? rec.hostPort
+						: undefined,
+			remoteDir: rec.remoteDir === null || typeof rec.remoteDir === "string" ? rec.remoteDir : undefined,
+			publicUrl: rec.publicUrl === null || typeof rec.publicUrl === "string" ? rec.publicUrl : undefined,
+			backend:
+				rec.backend === null || rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
+			hostVersion: rec.hostVersion === null || typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
 			exposureMode:
-				rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct" ? rec.exposureMode : undefined,
+				rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
+					? rec.exposureMode
+					: undefined,
 			saveToSavedHosts: typeof rec.saveToSavedHosts === "boolean" ? rec.saveToSavedHosts : undefined,
 			replaceSavedHostId: typeof rec.replaceSavedHostId === "string" ? rec.replaceSavedHostId : undefined,
 		});
@@ -606,12 +666,18 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return botHostCredentials.updateSavedHost(id.trim(), {
 			...(typeof rec.name === "string" ? { name: rec.name } : {}),
 			...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
-			...(rec.sshPort === null || typeof rec.sshPort === "number" ? { sshPort: rec.sshPort } : {}),
+			...(rec.sshPort === null || (typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort))
+				? { sshPort: rec.sshPort }
+				: {}),
 			...(rec.sshUser === null || typeof rec.sshUser === "string" ? { sshUser: rec.sshUser } : {}),
 			...(rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string"
 				? { sshIdentityFile: rec.sshIdentityFile }
 				: {}),
-			...(rec.hostPort === null || typeof rec.hostPort === "number" ? { hostPort: rec.hostPort } : {}),
+			...(rec.hostPort === null || rec.hostPort === ""
+				? { hostPort: null }
+				: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
+					? { hostPort: rec.hostPort }
+					: {}),
 			...(rec.remoteDir === null || typeof rec.remoteDir === "string" ? { remoteDir: rec.remoteDir } : {}),
 			...(rec.publicUrl === null || typeof rec.publicUrl === "string" ? { publicUrl: rec.publicUrl } : {}),
 			...(rec.backend === null || rec.backend === "native" || rec.backend === "docker"
@@ -870,7 +936,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			return true;
 		}
 		// Unknown host tools → forward to the owning renderer.
-		if (!win.isDestroyed()) win.webContents.send(IPC_EVENTS.HOST_TOOL_CALL, { request });
+		if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+			win.webContents.send(IPC_EVENTS.HOST_TOOL_CALL, { request });
+		}
 		return false;
 	};
 
@@ -901,6 +969,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.THEMES_SAVE,
 		async (_event, request: IpcSaveCustomThemeRequest): Promise<IpcSaveCustomThemeResult> => {
+			if (!request || typeof request !== "object") return { ok: false, error: "Invalid theme payload" };
 			const dir = customThemesWatcher.dir;
 			try {
 				const fileName = await saveCustomTheme(dir, request);
@@ -913,6 +982,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.THEMES_DELETE,
 		async (_event, request: { fileName: string }): Promise<IpcDeleteCustomThemeResult> => {
+			if (typeof request?.fileName !== "string" || !request.fileName) {
+				return { ok: false, error: "Invalid theme file name" };
+			}
 			const dir = customThemesWatcher.dir;
 			try {
 				await deleteCustomTheme(dir, request.fileName, filePath => shell.trashItem(filePath));
@@ -942,7 +1014,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// Feedback dialog: last few runtime-error lines for the opt-in diagnostics
 	// block. Tail-read so a large log doesn't have to be parsed end to end.
 	ipcMain.handle(IPC_COMMANDS.RUNTIME_LOG_TAIL, async (_event, maxLines: unknown) => {
-		const limit = typeof maxLines === "number" && maxLines > 0 ? Math.min(Math.floor(maxLines), 50) : 20;
+		const limit =
+			typeof maxLines === "number" && Number.isFinite(maxLines) && maxLines >= 1
+				? Math.min(Math.floor(maxLines), 50)
+				: 20;
 		try {
 			const stat = await fsp.stat(runtimeLogPath());
 			const fd = await fsp.open(runtimeLogPath(), "r");
@@ -968,6 +1043,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// > idle; the displayed blob is the most recently pushed one, with its
 	// status replaced by the aggregate.
 	ipcMain.on(IPC_EVENTS.TRAY_STATE_PUSH, (event, state: TrayState) => {
+		if (!state || typeof state !== "object") return;
 		const winId = BrowserWindow.fromWebContents(event.sender)?.webContents.id;
 		if (winId === undefined) return;
 		trayStates.set(winId, state);
@@ -977,6 +1053,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// Run-progress (terminal.showProgress): aggregate per-window the same way —
 	// any window working → working, else any waiting → waiting, else idle.
 	ipcMain.on(IPC_EVENTS.PROGRESS_SET, (event, state: RunProgressState) => {
+		if (state !== "working" && state !== "waiting" && state !== "idle") return;
 		const winId = BrowserWindow.fromWebContents(event.sender)?.webContents.id;
 		if (winId === undefined) return;
 		progressStates.set(winId, state);
@@ -990,11 +1067,29 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.on(IPC_EVENTS.WINDOW_CAPTION_COLORS, (event, colors: CaptionColors) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
 		const hex = /^#[0-9a-f]{6}$/i;
-		if (win && hex.test(colors?.color) && hex.test(colors?.symbolColor)) windowManager.setCaptionColors(win, colors);
+		if (
+			win &&
+			!win.isDestroyed() &&
+			typeof colors?.color === "string" &&
+			typeof colors?.symbolColor === "string" &&
+			hex.test(colors.color) &&
+			hex.test(colors.symbolColor)
+		) {
+			windowManager.setCaptionColors(win, colors);
+		}
 	});
 	ipcMain.on(IPC_EVENTS.WINDOW_APP_MENU, (event, anchor: { x: number; y: number }) => {
 		const win = BrowserWindow.fromWebContents(event.sender);
-		if (!win) return;
+		if (
+			!win ||
+			win.isDestroyed() ||
+			!anchor ||
+			typeof anchor !== "object" ||
+			!Number.isFinite(anchor.x) ||
+			!Number.isFinite(anchor.y)
+		) {
+			return;
+		}
 		Menu.getApplicationMenu()?.popup({ window: win, x: Math.round(anchor.x), y: Math.round(anchor.y) });
 	});
 
@@ -1024,6 +1119,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		// to the owner; this catches the race.
 		let switchClaimPath: string | null = null;
 		if (cmd.type === "switch_session") {
+			if (typeof cmd.sessionPath !== "string" || !cmd.sessionPath) {
+				return {
+					id: _id,
+					type: "response",
+					command: "switch_session",
+					success: false,
+					error: "Invalid session path",
+				};
+			}
 			const blocker = sidecarPool.foreignSessionOwner(issuerTabId, cmd.sessionPath);
 			if (blocker) {
 				return {
@@ -1076,6 +1180,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					if (
 						state?.cwd &&
 						sidecarPool.adoptSessionCwd(issuerTabId, state.cwd) &&
+						!win.isDestroyed() &&
 						issuerTabId === sidecarPool.activeTabForWindow(win)
 					) {
 						windowManager.setRecordCwd(win, state.cwd);
@@ -1108,6 +1213,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	};
 
 	ipcMain.handle(IPC_COMMANDS.RPC_COMMAND, async (event, payload: IpcRpcCommandPayload) => {
+		if (!payload?.command || typeof payload.command !== "object" || typeof payload.command.type !== "string") {
+			return { id: payload?.command?.id, type: "response", success: false, error: "Invalid RPC payload" };
+		}
 		const win = BrowserWindow.fromWebContents(event.sender);
 		if (!win) return { id: payload.command.id, type: "response", success: false, error: "No window" };
 		const issuerTabId = sidecarPool.activeTabForWindow(win);
@@ -1134,8 +1242,17 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// the shared dispatcher preserves the same ownership/cwd bookkeeping as the
 	// focused-tab path.
 	ipcMain.handle(IPC_COMMANDS.RPC_COMMAND_FOR_TAB, async (event, payload: IpcRpcCommandForTabPayload) => {
+		if (
+			typeof payload?.tabId !== "string" ||
+			!payload.tabId ||
+			!payload?.command ||
+			typeof payload.command !== "object" ||
+			typeof payload.command.type !== "string"
+		) {
+			return { id: payload?.command?.id, type: "response", success: false, error: "Invalid RPC payload" };
+		}
 		const win = BrowserWindow.fromWebContents(event.sender);
-		if (!win) return { id: payload?.command?.id, type: "response", success: false, error: "No window" };
+		if (!win) return { id: payload.command.id, type: "response", success: false, error: "No window" };
 		const sidecar = sidecarPool.sidecarForTab(win, payload.tabId);
 		return dispatchRpcCommand(win, sidecar, payload.tabId, payload);
 	});
@@ -1145,13 +1262,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// may have switched tabs while the dialog was open. Unknown ids (raised
 	// before tracking, or after a restart) fall back to the active sidecar.
 	ipcMain.handle(IPC_COMMANDS.EXTENSION_UI_RESPOND, (event, payload: IpcExtensionUiRespondPayload) => {
-		const { response } = payload;
+		const response = payload?.response;
+		if (!response || typeof response !== "object") return;
 		if (
-			typeof response?.id === "string" &&
+			typeof response.id === "string" &&
 			sidecarPool.routeSideChannel(response.id, response, !("actionId" in response))
 		)
 			return;
-		if (response && "actionId" in response) return;
+		if ("actionId" in response) return;
 		sidecarFor(deps, event)?.sendSideChannel(response);
 	});
 
@@ -1159,29 +1277,32 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// raise path is per-sidecar, but a naive sidecarFor response route would
 	// misroute to the active tab after a switch).
 	ipcMain.handle(IPC_COMMANDS.HOST_TOOL_RESULT, (event, payload: IpcHostToolResultPayload) => {
-		const { result } = payload;
-		if (typeof result?.id === "string" && sidecarPool.routeSideChannel(result.id, result, true)) return;
+		const result = payload?.result;
+		if (!result || typeof result !== "object") return;
+		if (typeof result.id === "string" && sidecarPool.routeSideChannel(result.id, result, true)) return;
 		sidecarFor(deps, event)?.sendSideChannel(result);
 	});
 
 	// Host tool update — origin routing without unregistering: the result
 	// frame follows and still needs the route.
 	ipcMain.handle(IPC_COMMANDS.HOST_TOOL_UPDATE, (event, payload: IpcHostToolUpdatePayload) => {
-		const { update } = payload;
-		if (typeof update?.id === "string" && sidecarPool.routeSideChannel(update.id, update, false)) return;
+		const update = payload?.update;
+		if (!update || typeof update !== "object") return;
+		if (typeof update.id === "string" && sidecarPool.routeSideChannel(update.id, update, false)) return;
 		sidecarFor(deps, event)?.sendSideChannel(update);
 	});
 
 	// Host URI result — same origin routing as extension UI.
 	ipcMain.handle(IPC_COMMANDS.HOST_URI_RESULT, (event, payload: IpcHostUriResultPayload) => {
-		const { result } = payload;
-		if (typeof result?.id === "string" && sidecarPool.routeSideChannel(result.id, result, true)) return;
+		const result = payload?.result;
+		if (!result || typeof result !== "object") return;
+		if (typeof result.id === "string" && sidecarPool.routeSideChannel(result.id, result, true)) return;
 		sidecarFor(deps, event)?.sendSideChannel(result);
 	});
 
 	// Sessions
 	ipcMain.handle(IPC_COMMANDS.SESSIONS_LIST, async (event, payload: IpcSessionsListPayload) => {
-		const scope = payload.scope === "local" ? "local" : "global";
+		const scope = payload?.scope === "local" ? "local" : "global";
 		const sessions = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
 		// Scheduled runs write ordinary session files; they open from the Tasks window instead.
 		const runSessions = deps.schedulerHost?.runSessionPaths();
@@ -1189,7 +1310,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.SESSIONS_DELETE, async (_event, payload: IpcSessionsDeletePayload) => {
-		if (typeof payload.sessionPath !== "string" || !payload.sessionPath.endsWith(".jsonl")) {
+		if (typeof payload?.sessionPath !== "string" || !payload.sessionPath.endsWith(".jsonl")) {
 			throw new Error("Invalid session path");
 		}
 		const owner = sidecarPool.sessionOwner(payload.sessionPath);
@@ -1210,7 +1331,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.SESSIONS_RENAME, async (event, payload: IpcSessionsRenamePayload) => {
-		if (typeof payload.sessionPath !== "string" || !payload.sessionPath.endsWith(".jsonl")) {
+		if (typeof payload?.sessionPath !== "string" || !payload.sessionPath.endsWith(".jsonl")) {
 			throw new Error("Invalid session path");
 		}
 		const name = typeof payload.name === "string" ? payload.name.trim() : "";
@@ -1250,7 +1371,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					deps.windowManager.focusWindowById(
 						owner.winId,
 						owner.tabId,
-						payload.folderId,
+						payload?.folderId,
 						messageId ? { sessionPath, messageId } : undefined,
 					)
 				) {
@@ -1266,7 +1387,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 						deps.windowManager.focusWindowById(
 							blocker.winId,
 							blocker.tabId,
-							payload.folderId,
+							payload?.folderId,
 							messageId ? { sessionPath, messageId } : undefined,
 						)
 					) {
@@ -1427,8 +1548,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.SESSIONS_SEARCH,
 		async (event, payload: IpcSessionsSearchPayload): Promise<SessionContentMatch[]> => {
-			const scope = payload.scope === "local" ? "local" : "global";
-			const query = typeof payload.query === "string" ? payload.query : "";
+			const scope = payload?.scope === "local" ? "local" : "global";
+			const query = typeof payload?.query === "string" ? payload.query : "";
 			const candidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
 			const matchedPaths = await sessionIndex.searchContent(
 				query,
@@ -1483,7 +1604,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	// Stats
 	ipcMain.handle(IPC_COMMANDS.STATS_FETCH, async (_event, payload: IpcStatsFetchPayload) => {
-		if (typeof payload.path !== "string") {
+		if (typeof payload?.path !== "string") {
 			throw new Error("Invalid stats path");
 		}
 		if (!statsClient.port) {
@@ -1525,13 +1646,33 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const cwd = cwdFor(deps, event);
 			if (!binaryPath) return { success: false, error: "Bundled omp is unavailable" };
 			if (!cwd) return { success: false, error: "No active workspace" };
-			const senderId = event.sender.id;
-			const runner = benchmarkRunners.get(senderId) ?? new BenchmarkRunner();
+			const sender = event.sender;
+			const senderId = sender.id;
+			if (benchmarkRunners.has(senderId)) {
+				return { success: false, error: "A benchmark is already running" };
+			}
+			const runner = new BenchmarkRunner();
 			benchmarkRunners.set(senderId, runner);
+			const onDestroyed = () => {
+				runner.abort();
+				if (benchmarkRunners.get(senderId) === runner && !runner.running) {
+					benchmarkRunners.delete(senderId);
+				}
+			};
+			sender.once("destroyed", onDestroyed);
 			try {
-				return await runner.run(binaryPath, cwd, options, await deps.benchmarkEnv());
+				const env = await deps.benchmarkEnv();
+				if (sender.isDestroyed()) {
+					return { success: false, error: "Window closed" };
+				}
+				return await runner.run(binaryPath, cwd, options, env);
+			} catch (err) {
+				return { success: false, error: err instanceof Error ? err.message : String(err) };
 			} finally {
-				if (!runner.running) benchmarkRunners.delete(senderId);
+				if (!sender.isDestroyed()) sender.removeListener("destroyed", onDestroyed);
+				if (benchmarkRunners.get(senderId) === runner && !runner.running) {
+					benchmarkRunners.delete(senderId);
+				}
 			}
 		},
 	);
@@ -1544,11 +1685,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		event.returnValue = null;
 	});
 
-	// Renderer-initiated quit (the `quit` command). Straight to the guard, never
-	// `window.close()`: closing the focused window only hides the rest of the
-	// session behind it.
+	// Renderer-initiated quit (the `quit` command). Straight to `app.quit()` so
+	// `before-quit` runs the active-sessions / running-tasks / unsaved-drafts guard,
+	// never `window.close()` (which only closes the focused window).
 	ipcMain.on(IPC_COMMANDS.APP_QUIT, () => {
-		requestQuit();
+		app.quit();
 	});
 
 	// System
@@ -1572,8 +1713,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return { restarted };
 	});
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_OPEN_EXTERNAL, async (_event, url: string) => {
-		if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
-			await shell.openExternal(url);
+		const safeUrl = parseSafeExternalHttpUrl(url);
+		if (safeUrl) {
+			await shell.openExternal(safeUrl);
 		}
 	});
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_FETCH_REMOTE_IMAGE, (_event, url: unknown) => fetchRemoteImage(url));
@@ -1630,12 +1772,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		IPC_COMMANDS.SYSTEM_SAVE_DIALOG,
 		async (event, defaultPath?: string, filters?: { name: string; extensions: string[] }[]) => {
 			const win = BrowserWindow.fromWebContents(event.sender);
-			if (!win) return null;
+			if (!win || win.isDestroyed()) return null;
 			const result = await dialog.showSaveDialog(win, {
-				defaultPath: defaultPath ?? "session.html",
-				filters: filters ?? [{ name: "HTML", extensions: ["html"] }],
+				defaultPath: typeof defaultPath === "string" && defaultPath ? defaultPath : "session.html",
+				filters: Array.isArray(filters) ? filters : [{ name: "HTML", extensions: ["html"] }],
 			});
-			return result.canceled ? null : (result.filePath ?? null);
+			if (result.canceled || !result.filePath) return null;
+			if (!event.sender.isDestroyed()) {
+				recordApprovedSavePath(event.sender, result.filePath);
+			}
+			return result.filePath;
 		},
 	);
 
@@ -1768,10 +1914,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		IPC_COMMANDS.SYSTEM_OPEN_DIALOG,
 		async (event, filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) => {
 			const win = BrowserWindow.fromWebContents(event.sender);
-			if (!win) return null;
+			if (!win || win.isDestroyed()) return null;
 			const result = await dialog.showOpenDialog(win, {
 				properties: options?.directory ? ["openDirectory", "createDirectory"] : ["openFile", "multiSelections"],
-				filters: filters ?? [],
+				filters: Array.isArray(filters) ? filters : [],
 			});
 			return result.canceled ? null : result.filePaths;
 		},
@@ -1781,21 +1927,38 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return clipboard.readText();
 	});
 
-	// /record output: the path comes from the user's own save dialog.
-	ipcMain.handle(IPC_COMMANDS.RECORDER_SAVE, async (_event, payload: { path?: string; data?: ArrayBuffer }) => {
-		if (typeof payload?.path !== "string" || payload.path.length === 0) return { ok: false, error: "No path" };
-		if (!(payload.data instanceof ArrayBuffer)) return { ok: false, error: "No recording data" };
-		try {
-			await fsp.writeFile(payload.path, Buffer.from(payload.data));
-			return { ok: true };
-		} catch (err) {
-			return { ok: false, error: err instanceof Error ? err.message : String(err) };
-		}
-	});
+	// /record output: only write to a path explicitly chosen by the user in this
+	// window's own save dialog, preventing arbitrary file overwrites via IPC.
+	ipcMain.handle(
+		IPC_COMMANDS.RECORDER_SAVE,
+		async (event, payload: { path?: string; data?: ArrayBuffer | ArrayBufferView }) => {
+			if (typeof payload?.path !== "string" || payload.path.length === 0) return { ok: false, error: "No path" };
+			const resolved = path.resolve(payload.path);
+			const granted = approvedSavePaths.get(event.sender.id);
+			if (!granted?.has(resolved)) {
+				return { ok: false, error: "Save path was not approved by save dialog" };
+			}
+			let bytes: Buffer;
+			if (payload.data instanceof ArrayBuffer) {
+				bytes = Buffer.from(payload.data);
+			} else if (ArrayBuffer.isView(payload.data)) {
+				bytes = Buffer.from(payload.data.buffer, payload.data.byteOffset, payload.data.byteLength);
+			} else {
+				return { ok: false, error: "No recording data" };
+			}
+			granted.delete(resolved);
+			try {
+				await fsp.writeFile(resolved, bytes);
+				return { ok: true };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		},
+	);
 
 	const recentNotifyKeys = new Map<string, number>();
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_NOTIFY, (event, payload: IpcNotifyPayload) => {
-		if (typeof payload.title === "string") {
+		if (typeof payload?.title === "string" && Notification.isSupported()) {
 			// Dedupe within a window by default; when payload.dedupeKey is provided
 			// (e.g. shared Bot events broadcast to every window), dedupe across windows.
 			const senderWin = BrowserWindow.fromWebContents(event.sender);
@@ -1816,7 +1979,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			}
 			lastNotifyKey = key;
 			lastNotifyAt = now;
-			const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
+			const notification = new Notification({
+				title: payload.title,
+				body: typeof payload.body === "string" ? payload.body : "",
+			});
 			notification.on("click", () => {
 				const targetWin =
 					(senderWin && !senderWin.isDestroyed() && !isQuickLauncherWindow(senderWin) ? senderWin : null) ??
@@ -1825,11 +1991,17 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 						win => !win.isDestroyed() && !isQuickLauncherWindow(win) && win.isFocusable(),
 					) ??
 					null;
-				if (!targetWin) return;
+				if (!targetWin || targetWin.isDestroyed()) return;
 				if (targetWin.isMinimized()) targetWin.restore();
 				targetWin.show();
 				targetWin.focus();
-				if (payload.route && (payload.route.kind === "bot" || payload.route.kind === "group") && payload.route.id) {
+				if (
+					!targetWin.webContents.isDestroyed() &&
+					payload.route &&
+					(payload.route.kind === "bot" || payload.route.kind === "group") &&
+					typeof payload.route.id === "string" &&
+					payload.route.id
+				) {
 					targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, payload.route);
 				}
 			});
@@ -1839,14 +2011,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	// Preferences
 	ipcMain.handle(IPC_COMMANDS.PREFS_GET, (_event, payload: IpcPrefsGetPayload) => {
-		if (payload.key) {
+		if (typeof payload?.key === "string" && payload.key.length > 0) {
 			return prefsStore.get(payload.key);
 		}
 		return prefsStore.store;
 	});
 
 	ipcMain.handle(IPC_COMMANDS.PREFS_SET, (event, payload: IpcPrefsSetPayload) => {
-		if (typeof payload.key !== "string") {
+		if (typeof payload?.key !== "string" || payload.key.length === 0) {
 			throw new Error("Invalid preference key");
 		}
 		prefsStore.set(payload.key, payload.value);
@@ -1997,11 +2169,22 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		) {
 			sidecarPool.refreshSpare();
 		}
+		let menuRebuilt = false;
 		if (isLanguage(result.appliedGuiPrefs.language)) {
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
+			menuRebuilt = true;
 			for (const window of BrowserWindow.getAllWindows()) {
 				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
 					window.webContents.send(IPC_EVENTS.LANGUAGE_CHANGED, result.appliedGuiPrefs.language);
+				}
+			}
+		}
+		if (KEYMAP_OVERRIDES_PREF in result.appliedGuiPrefs || KEYMAP_DISABLED_PREF in result.appliedGuiPrefs) {
+			applyWindowToggle();
+			if (!menuRebuilt) createMenu(windowManager, deps.spawnWindow, deps.browserHost);
+			for (const window of BrowserWindow.getAllWindows()) {
+				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+					window.webContents.send(IPC_EVENTS.KEYMAP_CHANGED);
 				}
 			}
 		}
@@ -2037,7 +2220,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			defaultPath: sidecar.cwd,
 			properties: ["openDirectory", "createDirectory"],
 		});
-		if (result.canceled || !result.filePaths[0] || win.isDestroyed()) return null;
+		if (result.canceled || !result.filePaths[0] || win.isDestroyed() || sidecarFor(deps, event) !== sidecar) {
+			return null;
+		}
 
 		const cwd = result.filePaths[0];
 		prefsStore.set("lastProject", cwd);
@@ -2062,12 +2247,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		} catch {
 			return false;
 		}
-		prefsStore.set("lastProject", cwd);
 		const win = BrowserWindow.fromWebContents(event.sender);
-		if (win && !win.isDestroyed()) {
-			windowManager.setRecordCwd(win, cwd);
-			deps.sidecarPool.resetTabForProjectSwitch(win);
-		}
+		if (!win || win.isDestroyed() || sidecarFor(deps, event) !== sidecar) return false;
+		prefsStore.set("lastProject", cwd);
+		windowManager.setRecordCwd(win, cwd);
+		deps.sidecarPool.resetTabForProjectSwitch(win);
 		sidecar.restart(cwd);
 		return true;
 	});
@@ -2116,9 +2300,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// Workspace filesystem — node:fs against the calling window's cwd; works
 	// without a live sidecar session and never throws (renderer reads ok/error).
 	ipcMain.handle(IPC_COMMANDS.FS_LIST, async (event, payload: IpcFsListPayload) => {
-		const rootAbs = cwdFor(deps, event, payload.tabId);
+		const rootAbs = cwdFor(deps, event, payload?.tabId);
 		if (!rootAbs) return { ok: false, entries: [], truncated: false, error: "No workspace" };
-		const prefix = (typeof payload.path === "string" ? payload.path : "")
+		const prefix = (typeof payload?.path === "string" ? payload.path : "")
 			.replace(/\\/g, "/")
 			.replace(/^\.\//, "")
 			.replace(/^\/+|\/+$/g, "");
@@ -2128,8 +2312,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		const state: WalkState = {
 			rules: await loadIgnoreRules(rootAbs),
-			maxDepth: clampInt(payload.maxDepth, 1, FS_LIST_MAX_DEPTH, FS_LIST_DEFAULT_DEPTH),
-			maxFiles: clampInt(payload.maxEntries, 1, FS_LIST_MAX_FILES_CAP, FS_LIST_DEFAULT_MAX_FILES),
+			maxDepth: clampInt(payload?.maxDepth, 1, FS_LIST_MAX_DEPTH, FS_LIST_DEFAULT_DEPTH),
+			maxFiles: clampInt(payload?.maxEntries, 1, FS_LIST_MAX_FILES_CAP, FS_LIST_DEFAULT_MAX_FILES),
 			fileCount: 0,
 			truncated: false,
 		};
@@ -2137,6 +2321,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const stat = await fsp.stat(dirAbs);
 			if (!stat.isDirectory()) {
 				return { ok: false, entries: [], truncated: false, error: "Not a directory" };
+			}
+			if (!(await isWithinRealRoot(rootAbs, dirAbs))) {
+				return { ok: false, entries: [], truncated: false, error: "Path escapes the workspace" };
 			}
 			const entries = await walkWorkspace(dirAbs, prefix, 0, state);
 			return { ok: true, entries, truncated: state.truncated };
@@ -2180,7 +2367,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			};
 		} finally {
 			if (search) {
-				event.sender.removeListener("destroyed", cancel);
+				if (!event.sender.isDestroyed()) event.sender.removeListener("destroyed", cancel);
 				if (fileSearches.get(senderId) === search) fileSearches.delete(senderId);
 			}
 		}
@@ -2332,7 +2519,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.FS_READ, async (event, payload: IpcFsReadPayload) => {
 		const fail = (error: string) => ({ ok: false, content: "", truncated: false, binary: false, size: 0, error });
-		if (typeof payload.path !== "string" || payload.path.length === 0) {
+		if (typeof payload?.path !== "string" || payload.path.length === 0) {
 			return fail("Invalid path");
 		}
 		const absolute = await previewPathFor(deps, event, payload.path, payload.tabId);
@@ -2430,6 +2617,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			try {
 				const picked = (await statFile(target)) ?? (localRoot ? await newestPlanFile(localRoot) : null);
 				if (!picked) return { ok: true, path: null, content: null };
+				const allowedReal =
+					(await isWithinRealRoot(cwd, picked)) || (await isWithinRealRoot(sessionIndex.sessionsDir, picked));
+				if (!allowedReal) return fail("Path escapes allowed roots");
+				const pickedStat = await fsp.stat(picked);
+				if (pickedStat.size > FS_READ_MAX_BYTES_CAP) return fail("Plan file exceeds maximum readable size");
 				return { ok: true, path: picked, content: await fsp.readFile(picked, "utf8") };
 			} catch (err) {
 				return fail(err instanceof Error ? err.message : String(err));
@@ -2501,9 +2693,11 @@ function broadcastVisible(windowManager: WindowManager, channel: string, data: u
 function executeGuiHostTool(name: string, args: Record<string, unknown>): string | undefined {
 	switch (name) {
 		case "gui_notify": {
-			const title = typeof args.title === "string" ? args.title : "Notification";
-			const body = typeof args.body === "string" ? args.body : "";
-			new Notification({ title, body }).show();
+			const title = typeof args?.title === "string" ? args.title : "Notification";
+			const body = typeof args?.body === "string" ? args.body : "";
+			if (Notification.isSupported()) {
+				new Notification({ title, body }).show();
+			}
 			return "Notification shown";
 		}
 		case "gui_clipboard_read": {

@@ -289,3 +289,56 @@ describe("RepositoryChanges right-click", () => {
 		expect(writeText).toHaveBeenCalledWith("/repo/app/old.ts");
 	});
 });
+
+describe("RepositoryChanges native git controls", () => {
+	it("renders action buttons as siblings of the toggle button (no nested buttons) and guards double-clicks", async () => {
+		const pendingStage = Promise.withResolvers<{ ok: boolean }>();
+		const stage = vi.fn(() => pendingStage.promise);
+		installMockOmp(async () => ({
+			type: "response",
+			command: "get_git_changes",
+			success: true,
+			data: changes("src/a.ts"),
+		}));
+		const omp = (window as unknown as { omp: Record<string, unknown> }).omp;
+		omp.git = {
+			status: vi.fn(async () => ({
+				isRepo: true,
+				branch: "main",
+				ahead: 0,
+				behind: 0,
+				staged: [],
+				unstaged: [{ path: "src/a.ts", status: "M" }],
+				branches: ["main"],
+				stashes: [],
+			})),
+			stage,
+			unstage: vi.fn(async () => ({ ok: true })),
+			discard: vi.fn(async () => ({ ok: true })),
+			commit: vi.fn(async () => ({ ok: true })),
+			checkout: vi.fn(async () => ({ ok: true })),
+			stash: vi.fn(async () => ({ ok: true })),
+			sync: vi.fn(async () => ({ ok: true })),
+		};
+		await mount();
+
+		// No <button> may ever be nested inside another <button>.
+		expect(document.querySelectorAll("button button")).toHaveLength(0);
+
+		const stageBtn = queryAll('button[aria-label="Stage file"]')[0];
+		if (!stageBtn) throw new Error("stage button missing");
+		// Synchronous double-click before React re-renders disabled state.
+		await act(async () => {
+			const e1 = new Event("click", { bubbles: true, cancelable: true });
+			const e2 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e1, "eventPhase", { value: 0, writable: true, configurable: true });
+			Object.defineProperty(e2, "eventPhase", { value: 0, writable: true, configurable: true });
+			stageBtn.dispatchEvent(e1);
+			stageBtn.dispatchEvent(e2);
+		});
+		expect(stage).toHaveBeenCalledTimes(1);
+
+		pendingStage.resolve({ ok: true });
+		await flush();
+	});
+});

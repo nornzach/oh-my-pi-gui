@@ -296,6 +296,16 @@ function PhaseSection({
 	const done = countSource.tasks.filter(task => task.status === "completed").length;
 	const total = countSource.tasks.length;
 
+	const cancelAdd = () => {
+		if (committingRef.current) return;
+		committingRef.current = true;
+		setAdding(false);
+		setNewTask("");
+		queueMicrotask(() => {
+			committingRef.current = false;
+		});
+	};
+
 	const commitAdd = () => {
 		if (committingRef.current) return;
 		committingRef.current = true;
@@ -365,10 +375,8 @@ function PhaseSection({
 											if (e.key === "Enter") {
 												e.preventDefault();
 												commitAdd();
-											} else if (e.key === "Escape") {
-												e.preventDefault();
-												setAdding(false);
-												setNewTask("");
+											} else if (onEscape(e, cancelAdd)) {
+												e.stopPropagation();
 											}
 										}}
 										placeholder={t("todoPanel.addTaskPlaceholder")}
@@ -428,11 +436,17 @@ export function TodoDockCard() {
 	);
 
 	const applyPhases = useCallback(
-		(next: UiTodoPhase[]) => {
+		(updater: (current: UiTodoPhase[]) => UiTodoPhase[]) => {
+			let payload: TodoPhase[] | null = null;
 			void optimisticWrite({
 				store: writes,
-				mutate: () => ({ phases: next }),
-				persist: () => rpc.setTodos(todoPayload(next)),
+				mutate: state => {
+					const next = updater(state.phases);
+					if (next === state.phases) return {};
+					payload = todoPayload(next);
+					return { phases: next };
+				},
+				persist: () => rpc.setTodos(payload ?? todoPayload(writes.getState().phases)),
 				onFailure: message => toast({ variant: "error", title: t("todoPanel.updateFailed"), message }),
 			});
 		},
@@ -441,78 +455,86 @@ export function TodoDockCard() {
 
 	const patchTask = useCallback(
 		(phaseId: string, taskId: string, patch: Partial<UiTodoTask>) => {
-			const next = phases.map(phase =>
-				phase.id !== phaseId
-					? phase
-					: {
-							...phase,
-							tasks: phase.tasks.map(task => (task.id === taskId ? { ...task, ...patch } : task)),
-						},
-			);
-			applyPhases(next);
+			applyPhases(current => {
+				let changed = false;
+				const next = current.map(phase => {
+					if (phase.id !== phaseId) return phase;
+					let phaseChanged = false;
+					const tasks = phase.tasks.map(task => {
+						if (task.id !== taskId) return task;
+						phaseChanged = true;
+						return { ...task, ...patch };
+					});
+					if (!phaseChanged) return phase;
+					changed = true;
+					return { ...phase, tasks };
+				});
+				return changed ? next : current;
+			});
 		},
-		[phases, applyPhases],
+		[applyPhases],
 	);
 
 	const addTask = useCallback(
 		(phaseId: string, content: string) => {
 			const id = `task-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-			const next = phases.map(phase =>
-				phase.id !== phaseId
-					? phase
-					: {
-							...phase,
-							tasks: [...phase.tasks, { id, content, status: "pending" as const }],
-						},
-			);
-			applyPhases(next);
+			applyPhases(current => {
+				if (!current.some(phase => phase.id === phaseId)) return current;
+				return current.map(phase =>
+					phase.id !== phaseId
+						? phase
+						: {
+								...phase,
+								tasks: [...phase.tasks, { id, content, status: "pending" as const }],
+							},
+				);
+			});
 		},
-		[phases, applyPhases],
+		[applyPhases],
 	);
 
 	const deleteTask = useCallback(
 		(phaseId: string, taskId: string) => {
-			const next = phases.map(phase =>
-				phase.id !== phaseId
-					? phase
-					: {
-							...phase,
-							tasks: phase.tasks.filter(task => task.id !== taskId),
-						},
-			);
-			applyPhases(next);
+			applyPhases(current => {
+				let changed = false;
+				const next = current.map(phase => {
+					if (phase.id !== phaseId) return phase;
+					const tasks = phase.tasks.filter(task => task.id !== taskId);
+					if (tasks.length === phase.tasks.length) return phase;
+					changed = true;
+					return { ...phase, tasks };
+				});
+				return changed ? next : current;
+			});
 		},
-		[phases, applyPhases],
+		[applyPhases],
 	);
 
 	const onDragEnd = useCallback(
 		(event: DragEndEvent) => {
 			const { active, over } = event;
 			if (!over || active.id === over.id) return;
-			const sourcePhase = phases.find(p => p.tasks.some(task => task.id === active.id));
-			if (!sourcePhase) return;
-			const from = sourcePhase.tasks.findIndex(task => task.id === active.id);
-			if (from < 0) return;
 			const overId = String(over.id);
-			if (overId.startsWith("phase:") || overId.startsWith("phase-empty:")) {
-				const targetPhaseId = overId.startsWith("phase-empty:")
-					? overId.slice("phase-empty:".length)
-					: overId.slice("phase:".length);
-				const targetPhase = phases.find(p => p.id === targetPhaseId);
-				if (!targetPhase) return;
-				if (sourcePhase.id === targetPhase.id) {
-					if (from === sourcePhase.tasks.length - 1) return;
-					applyPhases(
-						phases.map(p =>
+			applyPhases(current => {
+				const sourcePhase = current.find(p => p.tasks.some(task => task.id === active.id));
+				if (!sourcePhase) return current;
+				const from = sourcePhase.tasks.findIndex(task => task.id === active.id);
+				if (from < 0) return current;
+				if (overId.startsWith("phase:") || overId.startsWith("phase-empty:")) {
+					const targetPhaseId = overId.startsWith("phase-empty:")
+						? overId.slice("phase-empty:".length)
+						: overId.slice("phase:".length);
+					const targetPhase = current.find(p => p.id === targetPhaseId);
+					if (!targetPhase) return current;
+					if (sourcePhase.id === targetPhase.id) {
+						if (from === sourcePhase.tasks.length - 1) return current;
+						return current.map(p =>
 							p.id === sourcePhase.id ? { ...p, tasks: arrayMove(p.tasks, from, p.tasks.length - 1) } : p,
-						),
-					);
-					return;
-				}
-				const moved = sourcePhase.tasks[from];
-				if (!moved) return;
-				applyPhases(
-					phases.map(p => {
+						);
+					}
+					const moved = sourcePhase.tasks[from];
+					if (!moved) return current;
+					return current.map(p => {
 						if (p.id === sourcePhase.id) {
 							return { ...p, tasks: p.tasks.filter(task => task.id !== moved.id) };
 						}
@@ -520,22 +542,19 @@ export function TodoDockCard() {
 							return { ...p, tasks: [...p.tasks, moved] };
 						}
 						return p;
-					}),
-				);
-				return;
-			}
-			const targetPhase = phases.find(p => p.tasks.some(task => task.id === over.id));
-			if (!targetPhase) return;
-			const to = targetPhase.tasks.findIndex(task => task.id === over.id);
-			if (to < 0) return;
-			if (sourcePhase.id === targetPhase.id) {
-				applyPhases(phases.map(p => (p.id === sourcePhase.id ? { ...p, tasks: arrayMove(p.tasks, from, to) } : p)));
-				return;
-			}
-			const moved = sourcePhase.tasks[from];
-			if (!moved) return;
-			applyPhases(
-				phases.map(p => {
+					});
+				}
+				const targetPhase = current.find(p => p.tasks.some(task => task.id === over.id));
+				if (!targetPhase) return current;
+				const to = targetPhase.tasks.findIndex(task => task.id === over.id);
+				if (to < 0) return current;
+				if (sourcePhase.id === targetPhase.id) {
+					if (from === to) return current;
+					return current.map(p => (p.id === sourcePhase.id ? { ...p, tasks: arrayMove(p.tasks, from, to) } : p));
+				}
+				const moved = sourcePhase.tasks[from];
+				if (!moved) return current;
+				return current.map(p => {
 					if (p.id === sourcePhase.id) {
 						return { ...p, tasks: p.tasks.filter(task => task.id !== moved.id) };
 					}
@@ -545,10 +564,10 @@ export function TodoDockCard() {
 						return { ...p, tasks: nextTasks };
 					}
 					return p;
-				}),
-			);
+				});
+			});
 		},
-		[phases, applyPhases],
+		[applyPhases],
 	);
 
 	const togglePhase = useCallback((id: string) => {

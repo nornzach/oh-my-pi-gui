@@ -23,6 +23,7 @@ export interface ExecInitMessage {
 }
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+export const MAX_MESSAGE_JSON_BODY_BYTES = 16 * 1024 * 1024;
 export const MAX_FILE_BODY_BYTES = 25 * 1024 * 1024;
 
 export const BOT_EVENT_FILTER_TYPES = [
@@ -64,6 +65,16 @@ export class RequestBodyError extends Error {
 	}
 }
 
+export class SupervisorHttpError extends Error {
+	readonly status: number;
+
+	constructor(status: number, bodyText: string) {
+		super(`Supervisor ${status}: ${bodyText}`);
+		this.name = "SupervisorHttpError";
+		this.status = status;
+	}
+}
+
 export async function readLimitedBody(request: Request, maxBytes: number): Promise<Uint8Array> {
 	const contentLength = request.headers.get("content-length");
 	if (contentLength !== null) {
@@ -101,9 +112,13 @@ export async function readLimitedBody(request: Request, maxBytes: number): Promi
 	return body;
 }
 
-export async function readLimitedJson<T>(request: Request): Promise<T> {
-	const body = await readLimitedBody(request, MAX_JSON_BODY_BYTES);
-	return JSON.parse(new TextDecoder().decode(body)) as T;
+export async function readLimitedJson<T>(request: Request, maxBytes = MAX_JSON_BODY_BYTES): Promise<T> {
+	const body = await readLimitedBody(request, maxBytes);
+	try {
+		return JSON.parse(new TextDecoder().decode(body)) as T;
+	} catch {
+		throw new RequestBodyError("Invalid JSON request body.", 400);
+	}
 }
 
 export interface SupervisorContainer {
@@ -195,7 +210,7 @@ export class SupervisorClient implements BotHostSupervisor {
 			}
 			if (!response.ok) {
 				const text = await response.text();
-				const err = new Error(`Supervisor ${response.status}: ${text}`);
+				const err = new SupervisorHttpError(response.status, text);
 				if (
 					attempt + 1 < maxAttempts &&
 					(response.status === 502 || response.status === 503 || response.status === 504)
@@ -251,15 +266,19 @@ export class SupervisorClient implements BotHostSupervisor {
 		const profile: BotContainerProfile = bot.containerProfile === "headless" ? "headless" : "desktop";
 		const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
 		const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
-		const response = await this.#request(`/containers/${encodeURIComponent(bot.id)}/reset`, {
-			method: "POST",
-			body: JSON.stringify({
-				profile,
-				cpus: bot.containerCpus ?? defaultCpus,
-				memoryMb: bot.containerMemoryMb ?? defaultMem,
-				pull: options?.pull === true,
-			}),
-		});
+		const response = await this.#request(
+			`/containers/${encodeURIComponent(bot.id)}/reset`,
+			{
+				method: "POST",
+				body: JSON.stringify({
+					profile,
+					cpus: bot.containerCpus ?? defaultCpus,
+					memoryMb: bot.containerMemoryMb ?? defaultMem,
+					pull: options?.pull === true,
+				}),
+			},
+			options?.pull ? 450_000 : 180_000,
+		);
 		return (await response.json()) as SupervisorContainer;
 	}
 
@@ -278,13 +297,16 @@ export class SupervisorClient implements BotHostSupervisor {
 		stdin?: string,
 		options?: { timeoutMs?: number },
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+		const payload: { args: string[]; stdin?: string; timeoutMs?: number } = { args };
+		if (stdin !== undefined) payload.stdin = stdin;
+		if (options?.timeoutMs !== undefined) payload.timeoutMs = options.timeoutMs;
 		const response = await this.#request(
 			`/containers/${encodeURIComponent(botId)}/command`,
 			{
 				method: "POST",
-				body: JSON.stringify({ args, stdin }),
+				body: JSON.stringify(payload),
 			},
-			options?.timeoutMs ? Math.max(options.timeoutMs + 10_000, 30_000) : 180_000,
+			options?.timeoutMs ? Math.max(options.timeoutMs + 15_000, 30_000) : 180_000,
 		);
 		return (await response.json()) as { stdout: string; stderr: string; exitCode: number };
 	}
@@ -330,13 +352,27 @@ export class SupervisorClient implements BotHostSupervisor {
 
 	async applyAgentSeed(tarGzBase64: string, botIds?: readonly string[]): Promise<void> {
 		const raw = Buffer.from(tarGzBase64, "base64");
-		if (raw.byteLength === 0 || !botIds || botIds.length === 0) return;
+		if (raw.byteLength === 0) return;
+		// Always update host-level /omp-seed so future bots receive synced credentials even when 0 bots exist yet.
+		await this.#request("/seed/apply", {
+			method: "POST",
+			headers: { "content-type": "application/gzip" },
+			body: new Blob([Uint8Array.from(raw)]),
+		});
+		if (!botIds || botIds.length === 0) return;
 		for (const botId of botIds) {
-			await this.#request(`/containers/${encodeURIComponent(botId)}/apply-seed`, {
-				method: "POST",
-				headers: { "content-type": "application/gzip" },
-				body: new Blob([Uint8Array.from(raw)]),
-			});
+			try {
+				await this.#request(`/containers/${encodeURIComponent(botId)}/apply-seed`, {
+					method: "POST",
+					headers: { "content-type": "application/gzip" },
+					body: new Blob([Uint8Array.from(raw)]),
+				});
+			} catch (err) {
+				if (err instanceof SupervisorHttpError && (err.status === 404 || err.status === 409)) {
+					continue;
+				}
+				throw err;
+			}
 		}
 	}
 
@@ -396,7 +432,27 @@ export class SupervisorClient implements BotHostSupervisor {
 		const reassembler = new ChunkReassembler();
 		let readySeen = false;
 		let negotiated = false;
+		let openSettled = false;
+		let wasOpened = false;
+		let lastErrorLog: string | null = null;
+		const captureErrorLog = (frame: unknown) => {
+			if (typeof frame !== "object" || frame === null || !("type" in frame) || frame.type !== "log") return;
+			const rec = frame as { level?: unknown; message?: unknown };
+			if (rec.level !== "error" || typeof rec.message !== "string") return;
+			const trimmed = rec.message.trim();
+			if (!trimmed || /^Bot process exited \(0\)\.$/.test(trimmed)) return;
+			const isGenericExit = /^Bot process exited \(\d+\)\.$/.test(trimmed);
+			if (!isGenericExit || !lastErrorLog) {
+				lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+			}
+		};
 		const dispatchFrame = (frame: unknown) => {
+			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "log") {
+				captureErrorLog(frame);
+				// Always forward log frames immediately (even pre-negotiation) so boot crash stderr is never dropped.
+				onMessage(frame);
+				return;
+			}
 			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "ready" && !readySeen) {
 				readySeen = true;
 				socket.send(JSON.stringify({ type: "negotiate_protocol", id: "bot-negotiate", protocolVersion: 2 }));
@@ -432,7 +488,10 @@ export class SupervisorClient implements BotHostSupervisor {
 			else pending.push(frame);
 		};
 		const openTimer = setTimeout(() => {
-			opened.reject(new Error("Supervisor exec socket timed out before opening"));
+			if (!openSettled) {
+				openSettled = true;
+				opened.reject(new Error("Supervisor exec socket timed out before opening"));
+			}
 			try {
 				socket.close();
 			} catch {
@@ -444,16 +503,28 @@ export class SupervisorClient implements BotHostSupervisor {
 			"open",
 			() => {
 				clearTimeout(openTimer);
-				socket.send(JSON.stringify(initMessage));
-				opened.resolve();
+				if (!openSettled) {
+					openSettled = true;
+					wasOpened = true;
+					socket.send(JSON.stringify(initMessage));
+					opened.resolve();
+				}
 			},
 			{ once: true },
 		);
 		socket.addEventListener(
 			"error",
-			() => {
+			event => {
 				clearTimeout(openTimer);
-				opened.reject(new Error("Supervisor exec socket failed"));
+				if (!openSettled) {
+					openSettled = true;
+					const rawMsg = (event as { message?: unknown }).message;
+					const errMsg = typeof rawMsg === "string" && rawMsg.trim() ? rawMsg.trim() : "";
+					const detail = [lastErrorLog, errMsg].filter(Boolean).join(" — ");
+					opened.reject(
+						new Error(detail ? `Supervisor exec socket failed: ${detail}` : "Supervisor exec socket failed"),
+					);
+				}
 			},
 			{ once: true },
 		);
@@ -487,11 +558,34 @@ export class SupervisorClient implements BotHostSupervisor {
 		});
 		socket.addEventListener(
 			"close",
-			() => {
+			event => {
 				clearTimeout(openTimer);
-				opened.reject(new Error("Supervisor exec socket closed before opening"));
+				const closeReason =
+					typeof event.reason === "string" && event.reason.trim()
+						? event.reason.trim()
+						: event.code && event.code !== 1000 && event.code !== 1005
+							? `close code ${event.code}`
+							: "";
+				if (!openSettled) {
+					openSettled = true;
+					const detail = [lastErrorLog, closeReason].filter(Boolean).join(" — ");
+					opened.reject(
+						new Error(
+							detail
+								? `Supervisor exec socket closed before opening: ${detail}`
+								: "Supervisor exec socket closed before opening",
+						),
+					);
+				} else if (!negotiated && !lastErrorLog && closeReason) {
+					onMessage({
+						type: "log",
+						level: "error",
+						message: `Supervisor exec closed before ready (${closeReason}).`,
+					});
+				}
+				pending.length = 0;
 				reassembler.clear();
-				onClose();
+				if (wasOpened) onClose();
 			},
 			{ once: true },
 		);

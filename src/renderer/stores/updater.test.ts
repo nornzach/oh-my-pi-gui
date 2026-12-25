@@ -4,8 +4,9 @@
  * update feed re-reports the same failure on every four-hour poll. Status itself
  * is replaced wholesale (the main process owns the machine).
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadDismissal, useUpdaterStore } from "./updater";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { UpdateStatus } from "../../shared/ipc-types";
+import { loadDismissal, subscribeUpdaterStatus, useUpdaterStore } from "./updater";
 
 const globals = globalThis as Record<string, unknown>;
 let storage: Record<string, string>;
@@ -89,5 +90,40 @@ describe("useUpdaterStore", () => {
 		expect(loadDismissal()).toEqual({});
 		storage[key] = JSON.stringify({ version: 42, error: "yes" });
 		expect(loadDismissal()).toEqual({});
+	});
+
+	it("subscribeUpdaterStatus ignores stale getStatus after a live push or after unsubscribe", async () => {
+		let onStatus: ((status: UpdateStatus) => void) | undefined;
+		const boot = Promise.withResolvers<UpdateStatus>();
+		const unsubSpy = vi.fn();
+		globals.window = {
+			omp: {
+				events: {
+					onUpdaterStatus: (cb: (status: UpdateStatus) => void) => {
+						onStatus = cb;
+						return unsubSpy;
+					},
+				},
+				updater: {
+					getStatus: () => boot.promise,
+				},
+			},
+		};
+		try {
+			const unsub = subscribeUpdaterStatus();
+			// A live push arrives before initial getStatus resolves.
+			onStatus?.({ state: "available", version: "0.9.0", mode: "automatic" });
+			expect(useUpdaterStore.getState().status).toEqual({ state: "available", version: "0.9.0", mode: "automatic" });
+
+			boot.resolve({ state: "idle" });
+			await Promise.resolve();
+			// Stale boot replay must not overwrite the live push.
+			expect(useUpdaterStore.getState().status).toEqual({ state: "available", version: "0.9.0", mode: "automatic" });
+
+			unsub();
+			expect(unsubSpy).toHaveBeenCalledOnce();
+		} finally {
+			delete globals.window;
+		}
 	});
 });

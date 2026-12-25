@@ -5,7 +5,7 @@
 import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { useToastStore } from "../../stores/toast";
 import { ToastStack } from "./Toast";
@@ -68,5 +68,27 @@ describe("ToastStack placement", () => {
 
 	it("stays put when a window has no banners at all", async () => {
 		expect(await stackTop()).toContain("top:112px");
+	});
+
+	it("does not invoke onClick on an already exiting toast", async () => {
+		const onClick = vi.fn();
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		added.push(host);
+		const id = useToastStore.getState().push({ message: "Open chat", onClick });
+		useToastStore.getState().dismiss(id);
+		root = createRoot(host as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<ToastStack />
+				</I18nProvider>,
+			);
+		});
+		const btn = [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Open chat"));
+		await act(async () => {
+			btn?.dispatchEvent(new Event("click", { bubbles: true }));
+		});
+		expect(onClick).not.toHaveBeenCalled();
 	});
 });

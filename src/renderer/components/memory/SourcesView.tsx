@@ -4,7 +4,7 @@
  * a session takes it out of memory for good (until restored) and rebuilds.
  */
 import { AlertTriangle, ArrowUpRight, ChevronRight, Clock, EyeOff, History, RotateCcw } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionInfo } from "../../../shared/ipc-types";
 import type { RpcMemoryOverview, RpcMemorySource } from "../../../shared/rpc-types";
 import { useSessionList } from "../../hooks/use-session-list";
@@ -18,7 +18,7 @@ import { groupSources, sourceTitle } from "./memory-model";
 import type { MemoryProject } from "./use-memory-project";
 
 function iso(ms: number | undefined): string | undefined {
-	return ms ? new Date(ms).toISOString() : undefined;
+	return ms !== undefined && Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
 }
 
 function Group({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
@@ -88,6 +88,7 @@ function SourceRow({
 	session,
 	idleHours,
 	armed,
+	busy,
 	onForget,
 	onRestore,
 	onOpen,
@@ -97,6 +98,7 @@ function SourceRow({
 	session: SessionInfo | undefined;
 	idleHours: number;
 	armed: boolean;
+	busy: boolean;
 	onForget?: () => void;
 	onRestore?: () => void;
 	onOpen: (session: SessionInfo) => void;
@@ -155,12 +157,17 @@ function SourceRow({
 						</RowButton>
 					)}
 					{onRestore && (
-						<RowButton icon={<RotateCcw size={12} />} onClick={onRestore}>
+						<RowButton disabled={busy} icon={<RotateCcw size={12} />} onClick={onRestore}>
 							{t("memory.source.restore")}
 						</RowButton>
 					)}
 					{onForget && (
-						<RowButton danger={armed} icon={armed ? undefined : <EyeOff size={12} />} onClick={onForget}>
+						<RowButton
+							danger={armed}
+							disabled={busy}
+							icon={armed ? undefined : <EyeOff size={12} />}
+							onClick={onForget}
+						>
 							{armed ? t("memory.source.confirmForget") : t("memory.source.forget")}
 						</RowButton>
 					)}
@@ -180,22 +187,25 @@ function SourceRow({
 function RowButton({
 	icon,
 	danger,
+	disabled = false,
 	onClick,
 	children,
 }: {
 	icon?: ReactNode;
 	danger?: boolean;
+	disabled?: boolean;
 	onClick: () => void;
 	children: ReactNode;
 }) {
 	return (
 		<button
 			className={cx(
-				"inline-flex h-6 items-center gap-1 rounded-md px-2 text-omp-xs font-medium transition-colors",
+				"inline-flex h-6 items-center gap-1 rounded-md px-2 text-omp-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-40",
 				danger
 					? "text-(--omp-error) hover:bg-(--omp-error-dim)"
 					: "text-(--omp-muted) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)",
 			)}
+			disabled={disabled}
 			onClick={onClick}
 			type="button"
 		>
@@ -217,24 +227,47 @@ export function SourcesView({
 	const t = useT();
 	const { sessions } = useSessionList("global");
 	const { armed, arm } = useArmed();
+	const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+	const busyRef = useRef(new Set<string>());
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
 	const byPath = useMemo(() => new Map(sessions.map(session => [session.path, session])), [sessions]);
 	const groups = useMemo(() => groupSources(overview.sources), [overview.sources]);
 	const idleHours = overview.limits.idleHours;
+
+	const runSourceAction = async (threadId: string, action: "forget" | "restore") => {
+		if (busyRef.current.has(threadId)) return;
+		busyRef.current.add(threadId);
+		setBusyIds(new Set(busyRef.current));
+		try {
+			await project.edit({ kind: "source", action, threadId });
+		} finally {
+			busyRef.current.delete(threadId);
+			if (mountedRef.current) setBusyIds(new Set(busyRef.current));
+		}
+	};
 
 	const open = (session: SessionInfo) => {
 		onOpenSession();
 		requestSessionSwitch(session);
 	};
 	const forget = (source: RpcMemorySource) => {
-		if (!arm(`forget:${source.threadId}`)) return;
-		void project.edit({ kind: "source", action: "forget", threadId: source.threadId });
+		if (busyRef.current.has(source.threadId) || !arm(`forget:${source.threadId}`)) return;
+		void runSourceAction(source.threadId, "forget");
 	};
-	const restore = (source: RpcMemorySource) =>
-		void project.edit({ kind: "source", action: "restore", threadId: source.threadId });
+	const restore = (source: RpcMemorySource) => void runSourceAction(source.threadId, "restore");
 
 	const row = (source: RpcMemorySource, actions: { forget?: boolean; restore?: boolean }) => (
 		<SourceRow
 			armed={armed === `forget:${source.threadId}`}
+			busy={busyIds.has(source.threadId)}
 			idleHours={idleHours}
 			key={source.threadId}
 			onForget={actions.forget ? () => forget(source) : undefined}

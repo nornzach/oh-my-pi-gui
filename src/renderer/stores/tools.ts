@@ -36,6 +36,10 @@ export interface ToolsStore {
 	reset: () => void;
 }
 
+function asArgsRecord(value: unknown): Record<string, unknown> {
+	return value != null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
 function timestampMs(value: string | number | undefined, fallback: number): number {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	if (typeof value === "string") {
@@ -221,7 +225,7 @@ export const createToolsStore = () => {
 					tools.set(key, {
 						toolName: block.name,
 						intent: block.intent,
-						args: block.arguments,
+						args: asArgsRecord(block.arguments),
 						status: result ? (result.isError ? "error" : "done") : "aborted",
 						partialResult: null,
 						streamingArgs: "",
@@ -272,7 +276,7 @@ export const createToolsStore = () => {
 							const block = ame.type === "toolcall_start" ? (ame.block ?? snapshot) : snapshot;
 							const delta = ame.type === "toolcall_delta" ? ame.delta : "";
 							let key = streamEntryKeysByIndex.get(ame.contentIndex);
-							if (ame.type === "toolcall_delta" && block?.type === "toolCall" && block.id) {
+							if (block?.type === "toolCall" && block.id) {
 								key = nameStreamEntry(ame.contentIndex, block, map);
 							} else if (key === undefined) {
 								key = `\u0000omp-tool-stream:${++unnamedStreamSeq}`;
@@ -285,12 +289,12 @@ export const createToolsStore = () => {
 									...existing,
 									toolName: (block?.type === "toolCall" && block.name) || existing.toolName,
 									streamingArgs: existing.streamingArgs + delta,
-									args: block?.type === "toolCall" ? block.arguments : existing.args,
+									args: block?.type === "toolCall" ? asArgsRecord(block.arguments) : existing.args,
 								});
 							} else {
 								map.set(key, {
 									toolName: block?.type === "toolCall" ? block.name : "",
-									args: block?.type === "toolCall" ? block.arguments : {},
+									args: block?.type === "toolCall" ? asArgsRecord(block.arguments) : {},
 									intent: block?.type === "toolCall" ? block.intent : undefined,
 									status: "pending",
 									partialResult: null,
@@ -305,7 +309,12 @@ export const createToolsStore = () => {
 							const map = writable();
 							const key = nameStreamEntry(ame.contentIndex, ame.toolCall, map);
 							const entry = map.get(key);
-							if (entry) map.set(key, { ...entry, args: ame.toolCall.arguments, intent: ame.toolCall.intent });
+							if (entry)
+								map.set(key, {
+									...entry,
+									args: asArgsRecord(ame.toolCall.arguments),
+									intent: ame.toolCall.intent,
+								});
 						}
 						break;
 					}
@@ -321,14 +330,14 @@ export const createToolsStore = () => {
 								map.set(key, {
 									...existing,
 									toolName: block.name,
-									args: block.arguments,
+									args: asArgsRecord(block.arguments),
 									intent: block.intent ?? existing.intent,
 								});
 							} else {
 								map.set(key, {
 									toolName: block.name,
 									intent: block.intent,
-									args: block.arguments,
+									args: asArgsRecord(block.arguments),
 									status: "pending",
 									partialResult: null,
 									streamingArgs: "",
@@ -352,7 +361,7 @@ export const createToolsStore = () => {
 						map.set(key, {
 							toolName: event.toolName,
 							intent: event.intent ?? prev?.intent,
-							args: event.args,
+							args: asArgsRecord(event.args),
 							status: "running",
 							partialResult: prev?.partialResult ?? null,
 							streamingArgs: "",

@@ -72,4 +72,15 @@ describe("queue store", () => {
 		await useQueueStore.getState().refresh();
 		expect(useQueueStore.getState().followUp.map(entry => entry.id)).toEqual(["f9"]);
 	});
+
+	it("ignores malformed get_queue payloads where steering or followUp is not an array", async () => {
+		useQueueStore.getState().setFromFrame({ steering: [queued("s1", "keep")], followUp: [] });
+		getQueue.mockResolvedValueOnce(ok(null));
+		await useQueueStore.getState().refresh();
+		expect(useQueueStore.getState().steering.map(entry => entry.id)).toEqual(["s1"]);
+
+		getQueue.mockResolvedValueOnce(ok({ steering: "bad", followUp: [] }));
+		await useQueueStore.getState().refresh();
+		expect(useQueueStore.getState().steering.map(entry => entry.id)).toEqual(["s1"]);
+	});
 });

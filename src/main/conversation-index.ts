@@ -388,6 +388,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	}
 
 	close(): void {
+		if (this.#closed) return;
 		this.#closed = true;
 		this.#db.close();
 	}
@@ -397,14 +398,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	 * waited out: the answer then carries `indexing` progress and the caller asks again.
 	 */
 	async searchFresh(query: string, options: ConversationSearchOptions = {}): Promise<ConversationSearchResponse> {
+		if (this.#closed) return { results: [], indexed: 0, indexing: null, unavailable: true };
 		// A failed pass still leaves what was indexed before it searchable.
 		const pass = this.refresh({ maxAgeMs: FRESH_MAX_AGE_MS }).catch(() => undefined);
-		await Promise.race([pass, sleep(FRESH_WAIT_MS)]);
+		const timerAbort = new AbortController();
+		try {
+			await Promise.race([
+				pass,
+				sleep(FRESH_WAIT_MS, undefined, { signal: timerAbort.signal, ref: false }).catch(() => undefined),
+			]);
+		} finally {
+			timerAbort.abort();
+		}
 		return this.search(query, options);
 	}
 
 	/** Bring the index up to date with the sessions folder; concurrent calls share one pass. */
 	refresh(options: { maxAgeMs?: number } = {}): Promise<void> {
+		if (this.#closed) return Promise.resolve();
 		if (this.#refreshing) return this.#refreshing;
 		if (options.maxAgeMs !== undefined && Date.now() - this.#lastRefresh < options.maxAgeMs) return Promise.resolve();
 		this.#refreshing = this.#refresh().finally(() => {
@@ -416,6 +427,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	}
 
 	search(query: string, options: ConversationSearchOptions = {}): ConversationSearchResponse {
+		if (this.#closed) return { results: [], indexed: 0, indexing: null, unavailable: true };
 		const indexed = (this.#db.prepare("SELECT COUNT(*) AS n FROM files").get() as { n: number }).n;
 		const status = { indexed, indexing: this.#progress ? { ...this.#progress } : null };
 		if (!query.trim()) return { results: [], ...status };
@@ -626,6 +638,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 	 */
 	snippetsForPaths(query: string, paths: readonly string[]): Map<string, string> {
 		const snippets = new Map<string, string>();
+		if (this.#closed) return snippets;
 		const terms = searchTerms(query);
 		if (terms.length === 0 || paths.length === 0) return snippets;
 		if (terms.some(term => term.includes("\0"))) return snippets;
@@ -672,6 +685,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 
 	async #refresh(): Promise<void> {
 		const files = await this.#scan();
+		if (this.#closed) return;
 		const known = new Map(
 			(
 				this.#db
@@ -769,6 +783,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 			}
 			const indexedBytes = info.size - Buffer.byteLength(carry, "utf8");
 			const tail = await tailAt(handle, indexedBytes);
+			if (this.#closed) return;
 			this.#db.exec("BEGIN");
 			try {
 				if (!append) this.#db.prepare("DELETE FROM entries WHERE path = ?").run(path);

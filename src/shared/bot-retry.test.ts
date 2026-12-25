@@ -139,4 +139,13 @@ describe("bot-retry", () => {
 		expect(wouldCreateWaitCycle(graph, "b", "chief")).toBe(true);
 		expect(wouldCreateWaitCycle(graph, "b", "c")).toBe(false);
 	});
+
+	it("handles HTTP 422 non-retryable text, NaN backoff attempts, and invalid sleep stepMs", async () => {
+		expect(isRetryableBotRunError(new Error("HTTP 422 Unprocessable Entity"))).toBe(false);
+		expect(isRetryableBotRunError(new Error("422 validation failed"))).toBe(false);
+		expect(botRetryDelayMs(Number.NaN)).toBe(BOT_RUN_RETRY_BASE_MS);
+		expect(botRetryDelayMs(Number.POSITIVE_INFINITY)).toBe(BOT_RUN_RETRY_BASE_MS);
+		expect(await cancellableSleep(5, () => false, 0)).toBe(true);
+		expect(await cancellableSleep(5, () => false, Number.NaN)).toBe(true);
+	});
 });

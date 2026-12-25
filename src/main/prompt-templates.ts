@@ -7,11 +7,12 @@
  */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { IpcPromptTemplate, IpcPromptTemplateSavePayload } from "../shared/ipc-types";
+import { agentDir } from "./agent-paths";
 import { resolveWithin } from "./workspace-paths";
 
+const MAX_TEMPLATE_BYTES = 512_000;
 const TEMPLATE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const YAML_KEY_LINE_RE = /^[a-zA-Z_][a-zA-Z0-9_-]*\s*:/;
@@ -20,8 +21,30 @@ function isValidTemplateName(name: string): boolean {
 	return TEMPLATE_NAME_RE.test(name) && !WINDOWS_RESERVED_RE.test(name);
 }
 
-function userPromptsDir(): string {
-	return path.join(os.homedir(), ".omp", "agent", "prompts");
+/**
+ * Resolve `<agentDir>/prompts` while ensuring `prompts` (and `agentDir` itself
+ * if present) is not a symlink escaping the agent profile directory.
+ */
+async function resolveUserPromptsDir(): Promise<string | null> {
+	const root = agentDir();
+	try {
+		const rootStat = await fs.lstat(root);
+		if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+		const realRoot = await fs.realpath(root);
+		const promptsDir = path.join(realRoot, "prompts");
+		try {
+			const promptsStat = await fs.lstat(promptsDir);
+			if (promptsStat.isSymbolicLink() || !promptsStat.isDirectory()) return null;
+			const realPrompts = await fs.realpath(promptsDir);
+			if (!resolveWithin(realRoot, realPrompts)) return null;
+		} catch {
+			// `prompts` does not exist yet; `realRoot` is verified.
+		}
+		return promptsDir;
+	} catch {
+		// `agentDir` does not exist yet (e.g. fresh isolated profile).
+		return path.join(root, "prompts");
+	}
 }
 
 /**
@@ -77,36 +100,56 @@ interface ParsedTemplate {
 }
 
 function parseTemplateMarkdown(raw: string): ParsedTemplate {
-	const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
-	if (!match) return { description: "", argumentHint: "", body: raw, extraFrontmatter: [] };
+	const normalized = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+	const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*)|$)/.exec(normalized);
+	if (!match) return { description: "", argumentHint: "", body: normalized, extraFrontmatter: [] };
 	const header = match[1] ?? "";
 	const body = match[2] ?? "";
 	const lines = header.split(/\r?\n/);
 	let description = "";
 	let argumentHint = "";
 	let recognizedMeta = false;
+	let inSkippedBlock = false;
+	let inExtraKey = false;
 	const extraFrontmatter: string[] = [];
 	let allValidFrontmatterLines = true;
 
 	for (const line of lines) {
 		const trimmed = line.trim();
 		if (!trimmed || trimmed.startsWith("#")) {
-			extraFrontmatter.push(line);
+			if (!inSkippedBlock) extraFrontmatter.push(line);
 			continue;
+		}
+		if (/^\s+/.test(line)) {
+			if (inSkippedBlock) continue;
+			if (inExtraKey) {
+				extraFrontmatter.push(line);
+				continue;
+			}
+			allValidFrontmatterLines = false;
+			break;
 		}
 		const descMatch = /^description\s*:\s*(.*)$/i.exec(trimmed);
 		if (descMatch) {
 			description = parseYamlScalar(descMatch[1] ?? "");
 			recognizedMeta = true;
+			inSkippedBlock = true;
+			inExtraKey = false;
 			continue;
 		}
 		const hintMatch = /^argument-hint\s*:\s*(.*)$/i.exec(trimmed);
 		if (hintMatch) {
 			argumentHint = parseYamlScalar(hintMatch[1] ?? "");
 			recognizedMeta = true;
+			inSkippedBlock = true;
+			inExtraKey = false;
 			continue;
 		}
-		if (YAML_KEY_LINE_RE.test(trimmed) || /^\s+/.test(line)) {
+		if (YAML_KEY_LINE_RE.test(trimmed)) {
+			inSkippedBlock = false;
+			inExtraKey = true;
+			extraFrontmatter.push(line);
+		} else if (/^-\s+/.test(trimmed) && inExtraKey) {
 			extraFrontmatter.push(line);
 		} else {
 			allValidFrontmatterLines = false;
@@ -116,7 +159,7 @@ function parseTemplateMarkdown(raw: string): ParsedTemplate {
 	// If the leading `---` block is empty or contains non-YAML prose, treat it as literal body text.
 	const hasAnyYamlKey = recognizedMeta || extraFrontmatter.some(l => YAML_KEY_LINE_RE.test(l.trim()));
 	if (!allValidFrontmatterLines || !hasAnyYamlKey) {
-		return { description: "", argumentHint: "", body: raw, extraFrontmatter: [] };
+		return { description: "", argumentHint: "", body: normalized, extraFrontmatter: [] };
 	}
 	// Drop empty leading/trailing extra lines if nothing non-comment remains.
 	const cleanedExtra = extraFrontmatter.some(l => l.trim().length > 0) ? extraFrontmatter : [];
@@ -157,14 +200,16 @@ async function readScopeDir(dir: string, scope: "user" | "project"): Promise<Ipc
 	const results: IpcPromptTemplate[] = [];
 	for (const entry of entries) {
 		if (!entry.toLowerCase().endsWith(".md")) continue;
+		const baseName = entry.slice(0, -3);
+		if (!baseName.trim()) continue;
 		const fullPath = path.join(realDir, entry);
 		try {
 			const stat = await fs.lstat(fullPath);
-			if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 512_000) continue;
+			if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_TEMPLATE_BYTES) continue;
 			const raw = await fs.readFile(fullPath, "utf-8");
 			const parsed = parseTemplateMarkdown(raw);
 			results.push({
-				name: entry.slice(0, -3),
+				name: baseName,
 				scope,
 				path: fullPath,
 				description: parsed.description,
@@ -179,10 +224,10 @@ async function readScopeDir(dir: string, scope: "user" | "project"): Promise<Ipc
 }
 
 export async function listPromptTemplates(cwd: string | null): Promise<IpcPromptTemplate[]> {
-	const projDir = await resolveProjectPromptsDir(cwd);
+	const [projDir, userDir] = await Promise.all([resolveProjectPromptsDir(cwd), resolveUserPromptsDir()]);
 	const [projectTemplates, userTemplates] = await Promise.all([
 		projDir ? readScopeDir(projDir, "project") : Promise.resolve([]),
-		readScopeDir(userPromptsDir(), "user"),
+		userDir ? readScopeDir(userDir, "user") : Promise.resolve([]),
 	]);
 	return [...projectTemplates, ...userTemplates];
 }
@@ -208,8 +253,16 @@ export async function savePromptTemplate(
 	if (prevName && !isValidTemplateName(prevName)) {
 		return { ok: false, error: "Invalid previous template name." };
 	}
-	const dir = payload.scope === "project" ? await resolveProjectPromptsDir(cwd) : userPromptsDir();
-	if (!dir) return { ok: false, error: "No valid workspace directory for project template." };
+	const dir = payload.scope === "project" ? await resolveProjectPromptsDir(cwd) : await resolveUserPromptsDir();
+	if (!dir) {
+		return {
+			ok: false,
+			error:
+				payload.scope === "project"
+					? "No valid workspace directory for project template."
+					: "Templates directory is not a regular directory.",
+		};
+	}
 	const target = path.join(dir, `${name}.md`);
 	const oldPath = prevName && prevName !== name ? path.join(dir, `${prevName}.md`) : null;
 	const tmpPath = path.join(dir, `.${name}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
@@ -260,6 +313,9 @@ export async function savePromptTemplate(
 			body: payload.body,
 			extraFrontmatter,
 		});
+		if (Buffer.byteLength(serialized, "utf-8") > MAX_TEMPLATE_BYTES) {
+			return { ok: false, error: `Template exceeds the ${MAX_TEMPLATE_BYTES} byte size limit.` };
+		}
 
 		await fs.writeFile(tmpPath, serialized, { encoding: "utf-8", flag: "wx" });
 		if (isSameFileCaseRename && oldPath) {
@@ -312,8 +368,14 @@ export async function deletePromptTemplate(
 	if (!isValidTemplateName(clean)) {
 		return { ok: false, error: "Invalid template name." };
 	}
-	const dir = scope === "project" ? await resolveProjectPromptsDir(cwd) : userPromptsDir();
-	if (!dir) return { ok: false, error: "No valid workspace directory." };
+	const dir = scope === "project" ? await resolveProjectPromptsDir(cwd) : await resolveUserPromptsDir();
+	if (!dir) {
+		return {
+			ok: false,
+			error:
+				scope === "project" ? "No valid workspace directory." : "Templates directory is not a regular directory.",
+		};
+	}
 	const target = path.join(dir, `${clean}.md`);
 	try {
 		// Verify directory itself is not a symlink for BOTH user and project scopes.

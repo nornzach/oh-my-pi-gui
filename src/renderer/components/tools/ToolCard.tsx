@@ -87,8 +87,11 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 		entry?.status === "pending" && typeof entry.streamingArgs === "string"
 			? maskStreamingToolArgs(toolName, entry.streamingArgs)
 			: undefined;
+	const safeArgs = args != null && typeof args === "object" && !Array.isArray(args) ? args : {};
+	const entryArgs =
+		entry?.args != null && typeof entry.args === "object" && !Array.isArray(entry.args) ? entry.args : undefined;
 	const Renderer = getToolRenderer(toolName);
-	const summary = getToolSummary(toolName, entry?.args ?? args, entry?.result, entry?.intent ?? intent);
+	const summary = getToolSummary(toolName, entryArgs ?? safeArgs, entry?.result, entry?.intent ?? intent);
 
 	const railColor =
 		status === "error" || isError
@@ -217,14 +220,14 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 					 * returned, so an output-less abort shows only what was asked for. */}
 					{isAborted && entry?.result == null && entry?.partialResult == null ? (
 						<GenericRenderer
-							args={toolName === "terminal" ? maskTerminalArgs(args) : args}
+							args={toolName === "terminal" ? maskTerminalArgs(safeArgs) : safeArgs}
 							result={null}
 							interrupted
 						/>
 					) : (
 						<Renderer
 							toolCallId={toolCallId}
-							args={args}
+							args={safeArgs}
 							result={entry?.result}
 							isError={isError}
 							isPartial={isPartial}

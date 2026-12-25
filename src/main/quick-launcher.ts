@@ -84,7 +84,14 @@ function ensureQuickLauncherWindow(): BrowserWindow {
 	win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 	// Lock down navigation and popups identically to main windows (privileged preload).
 	win.webContents.setWindowOpenHandler(({ url }) => {
-		if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+		try {
+			const parsed = new URL(url);
+			if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+				void shell.openExternal(parsed.href).catch(() => {});
+			}
+		} catch {
+			// Ignore malformed external URLs.
+		}
 		return { action: "deny" };
 	});
 	win.webContents.on("will-navigate", event => event.preventDefault());
@@ -116,9 +123,11 @@ function ensureQuickLauncherWindow(): BrowserWindow {
 	const devUrl = process.env.ELECTRON_RENDERER_URL;
 	if (devUrl) {
 		const separator = devUrl.includes("?") ? "&" : "?";
-		void win.loadURL(`${devUrl}${separator}quickLauncher=1`);
+		void win.loadURL(`${devUrl}${separator}quickLauncher=1`).catch(() => {});
 	} else {
-		void win.loadFile(path.join(__dirname, "../renderer/index.html"), { query: { quickLauncher: "1" } });
+		void win
+			.loadFile(path.join(__dirname, "../renderer/index.html"), { query: { quickLauncher: "1" } })
+			.catch(() => {});
 	}
 
 	launcherWin = win;
@@ -190,7 +199,8 @@ export function submitQuickLauncherPrompt(
 
 	let target = windowManager.getTargetWindow();
 	if (!target || target.isDestroyed()) {
-		target = spawnWindow(typeof payload.cwd === "string" ? payload.cwd : undefined);
+		const cwd = typeof payload?.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : undefined;
+		target = spawnWindow(cwd);
 	}
 	if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
 
@@ -199,7 +209,7 @@ export function submitQuickLauncherPrompt(
 	const message: PendingQuickPrompt = {
 		action: "quick-prompt",
 		prompt,
-		autoSend: payload.autoSend !== false,
+		autoSend: payload?.autoSend !== false,
 	};
 	const id = target.webContents.id;
 	if (bootedWebContents.has(id) && !target.webContents.isLoading()) {

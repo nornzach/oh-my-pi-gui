@@ -101,7 +101,7 @@ describe("buildMcpServerInput", () => {
 				transport: "stdio",
 				command: "  npx  ",
 				args: ["-y", "server"],
-				env: { TOKEN: "abc", "  SPACED ": "v", key1: "", EMPTY: "" },
+				env: { TOKEN: "abc", "  SPACED ": "v", key1: "", EMPTY: "", UNSET: undefined, NIL: null },
 			}),
 		);
 		expect(input).toEqual({
@@ -245,6 +245,7 @@ describe("McpTestResultView SSR", () => {
 		);
 		expect(html).toContain("Connection test failed");
 		expect(html).toContain("connection refused");
+		expect(html).toContain("Copy");
 	});
 });
 

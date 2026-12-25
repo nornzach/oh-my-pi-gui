@@ -19,6 +19,7 @@ import {
 	type ReactNode,
 	useContext,
 	useEffect,
+	useRef,
 	useState,
 	useSyncExternalStore,
 } from "react";
@@ -550,6 +551,13 @@ function InternalUriChip({
 	text: string;
 }) {
 	const [copied, setCopied] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
+	useEffect(
+		() => () => {
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+		},
+		[],
+	);
 	const Icon =
 		scheme === "git"
 			? GitBranch
@@ -581,7 +589,11 @@ function InternalUriChip({
 		void copyText(text).then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1500);
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = window.setTimeout(() => {
+				copiedTimerRef.current = null;
+				setCopied(false);
+			}, 1500);
 		});
 	};
 	return (
@@ -605,11 +617,22 @@ function InternalUriChip({
 
 function CommitHashChip({ hash }: { hash: string }) {
 	const [copied, setCopied] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
+	useEffect(
+		() => () => {
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+		},
+		[],
+	);
 	const handleCopy = () => {
 		void copyText(hash).then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1500);
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = window.setTimeout(() => {
+				copiedTimerRef.current = null;
+				setCopied(false);
+			}, 1500);
 		});
 	};
 	return (

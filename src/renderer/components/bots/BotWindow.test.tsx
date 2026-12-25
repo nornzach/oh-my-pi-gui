@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotMessage, BotProfile, BotRoutine, BotRoutineProposal, BotRun } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
+import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { BotWindow } from "./BotWindow";
 
@@ -113,6 +114,7 @@ function seedBot(bot = makeBot()): void {
 	useBotHostStore.setState({
 		...initialBotState,
 		connection: { baseUrl: "http://bot.fixture", token: "fixture-token" },
+		connectionState: "connected",
 		connected: true,
 		connecting: false,
 		error: null,
@@ -126,6 +128,7 @@ function seedBot(bot = makeBot()): void {
 		audit: [],
 		computers: {},
 		streaming: {},
+		restoreConnection: vi.fn(async () => {}),
 		refresh: vi.fn(async () => {}),
 	});
 }
@@ -167,6 +170,7 @@ afterEach(async () => {
 	document.body.innerHTML = "";
 	activeElement = null;
 	useBotHostStore.setState(initialBotState, true);
+	useToastStore.setState({ toasts: [] });
 	useUiStore.setState({ botsOpen: false });
 	vi.restoreAllMocks();
 });
@@ -966,5 +970,301 @@ describe("BotWindow", () => {
 			prompt: "Audit midnight logs",
 			schedule: { kind: "cron", expr: "45 0 * * *", tz: "UTC" },
 		});
+	});
+
+	it("surfaces reset session failures inside ConfirmDialog without closing and prevents duplicate reset calls", async () => {
+		const bot = makeBot({ id: "bot-1", name: "Chief" });
+		const pending = Promise.withResolvers<void>();
+		const resetBotSession = vi.fn(() => pending.promise);
+
+		seedBot(bot);
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: bot.id },
+			resetBotSession,
+		});
+
+		await mount();
+
+		await click(button("Clear conversation session"));
+		const dialog = document.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+
+		const confirmBtn = [...(dialog?.querySelectorAll("button") ?? [])].find(
+			item => item.textContent?.trim() === "Confirm reset",
+		);
+		expect(confirmBtn).toBeDefined();
+
+		await act(async () => {
+			confirmBtn?.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+			confirmBtn?.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		expect(resetBotSession).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			pending.reject(new Error("Reset timed out"));
+			await pending.promise.catch(() => undefined);
+		});
+
+		// Dialog stays open and displays the failure alert so the user can see what failed.
+		const alertEl = document.querySelector('[role="dialog"] [data-bot-action-error]');
+		expect(alertEl?.textContent).toContain("Reset timed out");
+	});
+
+	it("does not steal focus on Cmd+K while a modal dialog is open and resets Activity initialTab after logs focus", async () => {
+		const bot = makeBot({ id: "bot-1", name: "Chief" });
+		const focusSearchSpy = vi.fn();
+		window.addEventListener("omp:bots-focus-search", focusSearchSpy);
+
+		seedBot(bot);
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: bot.id },
+			loadLogs: vi.fn(async () => []),
+		});
+
+		await mount();
+
+		// Open reset dialog (role="dialog"), then press Cmd+K -> must NOT dispatch focus-search.
+		await click(button("Clear conversation session"));
+		expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+		await act(async () => {
+			const ev = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+				key: "k",
+				metaKey: true,
+			});
+			window.dispatchEvent(ev);
+		});
+		expect(focusSearchSpy).not.toHaveBeenCalled();
+		window.removeEventListener("omp:bots-focus-search", focusSearchSpy);
+
+		// Cancel dialog, then test Escape cancels queued DM run and surfaces cancelRun errors via toast.
+		const cancelBtn = [...(document.querySelector('[role="dialog"]')?.querySelectorAll("button") ?? [])].find(
+			item => item.textContent?.trim() === "Cancel",
+		);
+		await click(cancelBtn ?? null);
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 220));
+		});
+
+		const cancelRun = vi.fn(async () => {
+			throw new Error("Cancel rejected");
+		});
+		await act(async () => {
+			useBotHostStore.setState({
+				runs: [makeRun("queued-only-1", "queued", Date.now())],
+				cancelRun,
+			});
+		});
+
+		await act(async () => {
+			const esc = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+			window.dispatchEvent(esc);
+			await Promise.resolve();
+		});
+		expect(cancelRun).toHaveBeenCalledWith("queued-only-1");
+		expect(useToastStore.getState().toasts.some(item => item.message.includes("Cancel rejected"))).toBe(true);
+	});
+
+	it("preserves unsaved settings across opening/cancelling New Bot, resets dirty panel on discard, and resets Activity initialTab after logs focus", async () => {
+		const bot = makeBot({ id: "bot-1", name: "Chief", isMain: true });
+		seedBot(bot);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			activeBotId: bot.id,
+			activeTarget: null,
+			unreadLogErrorsByBot: { [bot.id]: 2 },
+			restoreConnection: vi.fn(async () => {}),
+			loadMessages: vi.fn(async () => {}),
+			loadLogs: vi.fn(async () => []),
+		});
+
+		await mount();
+
+		// Open Settings and edit bot name so settingsDirtyRef becomes true.
+		await click(button("Settings"));
+		const nameInput = document.querySelector<HTMLInputElement>("aside[data-bot-inspector-drawer] input");
+		expect(nameInput).not.toBeNull();
+		await typeInto(nameInput, "Chief Renamed");
+
+		// Clicking the already-displayed fallback bot in sidebar MUST NOT trigger unsaved changes dialog.
+		const chiefRow = [
+			...document.querySelectorAll<HTMLButtonElement>('aside[aria-label="Bot team roster"] button'),
+		].find(b => b.getAttribute("aria-current") === "page");
+		expect(chiefRow).toBeDefined();
+		await click(chiefRow ?? null);
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+		// Clicking New Bot opens CreateBotDialog directly without wiping unsaved settings state.
+		await click(button("New Bot"));
+		expect(document.body.textContent).toContain("Create a bot");
+
+		// Cancelling CreateBotDialog leaves Settings dirty so closing the drawer still prompts!
+		const cancelCreateBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(
+			b => b.textContent?.trim() === "Cancel",
+		);
+		await click(cancelCreateBtn ?? null);
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+		await click(button("Close"));
+		const unsavedDialog = document.querySelector('[role="dialog"]');
+		expect(unsavedDialog?.textContent).toContain("Unsaved changes");
+
+		// Confirming Discard changes resets the dirty Settings panel via discardNonce even if reopened during exit transition.
+		const discardBtn = [...(unsavedDialog?.querySelectorAll("button") ?? [])].find(
+			b => b.textContent?.trim() === "Discard changes",
+		);
+		await click(discardBtn ?? null);
+		await click(button("Settings"));
+		const reopenedInput = document.querySelector<HTMLInputElement>("aside[data-bot-inspector-drawer] input");
+		expect(reopenedInput?.value).toBe("Chief");
+
+		// Close clean Settings drawer, then open Activity via /logs slash command -> Logs tab active;
+		// close drawer, then open Activity normally from header -> Runs tab (not stuck on Logs).
+		await click(button("Close"));
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 220));
+		});
+
+		const composer = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Chief…"]');
+		await typeInto(composer, "/logs");
+		const rec = composer as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(rec).find(k => k.startsWith("__reactProps$"));
+		const props = propsKey ? (rec[propsKey] as { onKeyDown?: (event: object) => void } | undefined) : undefined;
+		await act(async () =>
+			props?.onKeyDown?.({
+				key: "Enter",
+				shiftKey: false,
+				nativeEvent: { key: "Enter", isComposing: false },
+				preventDefault: () => {},
+			}),
+		);
+		expect(document.querySelector("aside[data-bot-inspector-drawer]")?.textContent).toContain("No runtime logs yet.");
+
+		// Close Activity drawer, wait for exit unmount, then re-open Activity normally from header.
+		await click(button("Activity"));
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 220));
+		});
+		await click(button("Activity"));
+		expect(document.querySelector("aside[data-bot-inspector-drawer]")?.textContent).toContain("No runs yet.");
+	});
+
+	it("prompts before discarding unsaved workspace file edits when closing the drawer or switching bots", async () => {
+		const botA = makeBot({ id: "bot-a", name: "Chief", isMain: true });
+		const botB = makeBot({ id: "bot-b", name: "Helper" });
+		useUiStore.setState({ botsOpen: true });
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connection: null,
+			connectionState: "connected",
+			connected: true,
+			connecting: false,
+			bots: [botA, botB],
+			activeBotId: botA.id,
+			activeTarget: { kind: "bot", id: botA.id },
+			filesCache: {
+				[botA.id]: {
+					".": [{ name: "readme.md", path: "readme.md", kind: "file", size: 10, updatedAt: 1 }],
+				},
+			},
+			restoreConnection: vi.fn(async () => {}),
+			loadMessages: vi.fn(async () => {}),
+			listFiles: vi.fn(async () => []),
+			readFile: vi.fn(async () => "original"),
+		});
+
+		await mount();
+
+		// Open Workspace drawer, open readme.md, and make an unsaved edit.
+		await click(button("Workspace"));
+		const fileBtn = [...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
+			b => b.textContent?.includes("readme.md"),
+		);
+		expect(fileBtn).toBeDefined();
+		await click(fileBtn ?? null);
+
+		const editor = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="readme.md"]');
+		expect(editor).not.toBeNull();
+		await typeInto(editor, "unsaved edits");
+
+		// Trying to close the Workspace drawer prompts for confirmation.
+		await click(button("Close"));
+		let dialog = document.querySelector('[role="dialog"]');
+		expect(dialog?.textContent).toContain("Unsaved changes");
+
+		// Cancelling keeps the drawer open.
+		const cancelBtn = [...(dialog?.querySelectorAll("button") ?? [])].find(b => b.textContent?.trim() === "Cancel");
+		await click(cancelBtn ?? null);
+		expect(document.querySelector("aside[data-bot-inspector-drawer]")?.getAttribute("data-open")).toBe("true");
+
+		// Trying to switch to Helper bot also prompts; confirming discards and switches.
+		const helperBtn = [
+			...document.querySelectorAll<HTMLButtonElement>('aside[aria-label="Bot team roster"] button'),
+		].find(b => b.textContent?.includes("Helper"));
+		expect(helperBtn).toBeDefined();
+		await click(helperBtn ?? null);
+		dialog = document.querySelector('[role="dialog"]');
+		expect(dialog?.textContent).toContain("Unsaved changes");
+
+		const discardBtn = [...(dialog?.querySelectorAll("button") ?? [])].find(
+			b => b.textContent?.trim() === "Discard changes",
+		);
+		await click(discardBtn ?? null);
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: botB.id });
+	});
+
+	it("allows cancelling an in-flight reset session ConfirmDialog while keeping Confirm disabled", async () => {
+		const bot = makeBot({ id: "bot-reset-cancel", name: "Chief", isMain: true });
+		const pendingReset = Promise.withResolvers<void>();
+		const resetBotSession = vi.fn(() => pendingReset.promise);
+		seedBot(bot);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			activeBotId: bot.id,
+			activeTarget: { kind: "bot", id: bot.id },
+			resetBotSession,
+			restoreConnection: vi.fn(async () => {}),
+			loadMessages: vi.fn(async () => {}),
+		});
+
+		await mount();
+
+		const resetHeaderBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label="Clear conversation session"]',
+		);
+		await click(resetHeaderBtn);
+
+		const dialog = document.querySelector('[role="dialog"]');
+		expect(dialog).not.toBeNull();
+		const confirmBtn = [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+			b => b.textContent?.trim() === "Confirm reset",
+		);
+		const cancelBtn = [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+			b => b.textContent?.trim() === "Cancel",
+		);
+		expect(confirmBtn).toBeDefined();
+		expect(cancelBtn).toBeDefined();
+
+		// Start hung reset: Confirm disables while Cancel remains enabled via allowCancelWhileBusy.
+		await click(confirmBtn ?? null);
+		expect(resetBotSession).toHaveBeenCalledTimes(1);
+		expect(confirmBtn?.disabled).toBe(true);
+		expect(cancelBtn?.disabled).toBe(false);
+
+		// Cancel dismisses the hung reset dialog cleanly and ignores late rejection.
+		await click(cancelBtn ?? null);
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+		expect(resetHeaderBtn?.disabled).toBe(false);
+
+		await act(async () => {
+			pendingReset.reject(new Error("late failure"));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
 	});
 });

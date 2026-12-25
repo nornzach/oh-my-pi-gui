@@ -22,7 +22,7 @@ const REPO_PATTERN = new RegExp(`^${REPO}$`);
 const REF_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
 const SHORTHAND_PATTERN = new RegExp(`^(${OWNER})/(${REPO})$`);
 const GITHUB_URL_PATTERN = new RegExp(
-	`^(?:https?://(?:www\\.)?github\\.com/|ssh://git@github\\.com/|git@github\\.com:)(${OWNER})/(${REPO})(?:/.*)?$`,
+	`^(?:https?://(?:www\\.)?github\\.com/|ssh://git@github\\.com/|git@github\\.com:)(${OWNER})/(${REPO})(?:[/?#].*)?$`,
 	"i",
 );
 
@@ -103,6 +103,18 @@ export function resolvePluginLocation(
 		}
 		default:
 			return null;
+	}
+}
+
+/** Returns a trimmed http(s) URL safe for `openExternal`, or undefined for anything else. */
+export function safeExternalUrl(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	const trimmed = url.trim();
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : undefined;
+	} catch {
+		return undefined;
 	}
 }
 

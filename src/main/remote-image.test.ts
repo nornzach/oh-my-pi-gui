@@ -115,3 +115,35 @@ it("rejects non-images and cancels a response that exceeds the image size limit"
 	expect(await fetchRemoteImage("https://example.com/oversized.png", transport)).toBeNull();
 	expect(oversized.cancel).toHaveBeenCalledOnce();
 });
+
+it("fails fast on >512B non-image streams and cancels active response on mid-stream error", async () => {
+	let chunksYielded = 0;
+	const cancelFast = vi.fn();
+	const nonImageStream: RemoteImageResponse = {
+		statusCode: 200,
+		headers: {},
+		body: (async function* () {
+			chunksYielded++;
+			yield new Uint8Array(600).fill(0x41);
+			chunksYielded++;
+			yield new Uint8Array(600).fill(0x42);
+		})(),
+		cancel: cancelFast,
+	};
+	expect(await fetchRemoteImage("https://example.com/not-image.bin", network([nonImageStream]))).toBeNull();
+	expect(chunksYielded).toBe(1);
+	expect(cancelFast).toHaveBeenCalledOnce();
+
+	const cancelErr = vi.fn();
+	const failingStream: RemoteImageResponse = {
+		statusCode: 200,
+		headers: {},
+		body: (async function* () {
+			yield png;
+			throw new Error("socket reset");
+		})(),
+		cancel: cancelErr,
+	};
+	expect(await fetchRemoteImage("https://example.com/reset.png", network([failingStream]))).toBeNull();
+	expect(cancelErr).toHaveBeenCalledOnce();
+});

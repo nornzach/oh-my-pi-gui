@@ -219,9 +219,14 @@ export interface ParsedBotConfigUpdate {
 export function parseBotConfigToolArgs(
 	target: BotProfile,
 	args: Record<string, unknown>,
-	options?: { hostMode?: BotRuntimeMode; workspaceDefaultApprovalMode?: BotGlobalApprovalPolicy },
+	options?: {
+		hostMode?: BotRuntimeMode;
+		hostBackend?: "docker" | "native";
+		workspaceDefaultApprovalMode?: BotGlobalApprovalPolicy;
+	},
 ): ParsedBotConfigUpdate {
 	const hostMode = options?.hostMode ?? "local";
+	const hostBackend = options?.hostBackend ?? (hostMode === "remote" ? "docker" : "native");
 	const workspaceDefault: BotGlobalApprovalPolicy =
 		options?.workspaceDefaultApprovalMode ?? DEFAULT_GLOBAL_APPROVAL_POLICY;
 	const patch: UpdateBotInput = {};
@@ -312,6 +317,8 @@ export function parseBotConfigToolArgs(
 			const nextEffective = resolveEffectiveApprovalMode(normalized, workspaceDefault);
 			if (APPROVAL_POLICY_RANK[nextEffective] > APPROVAL_POLICY_RANK[currentEffective]) {
 				escalationReasons.push(`Relax approval policy (${currentEffective} → ${nextEffective})`);
+			} else if (normalized === "full-auto" && currentNorm !== "full-auto") {
+				escalationReasons.push("Pin bot to explicit full-auto approval policy");
 			}
 		}
 	}
@@ -333,7 +340,12 @@ export function parseBotConfigToolArgs(
 		if (typeof args.computerEnabled !== "boolean") {
 			throw new Error("computerEnabled must be a boolean.");
 		}
-		if (hostMode === "remote" && target.containerProfile === "headless" && args.computerEnabled) {
+		if (
+			hostMode === "remote" &&
+			hostBackend === "docker" &&
+			target.containerProfile === "headless" &&
+			args.computerEnabled
+		) {
 			throw new Error("Desktop control cannot be enabled on a headless container.");
 		}
 		if (args.computerEnabled !== Boolean(target.computerEnabled)) {

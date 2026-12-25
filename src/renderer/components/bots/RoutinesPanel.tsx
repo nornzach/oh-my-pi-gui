@@ -17,9 +17,11 @@ import {
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotFileWatch, BotProfile, BotRoutine, BotRun, BotWebhook } from "../../../shared/bot-protocol";
+import { isValidTimeZone, validateRoutineSchedule } from "../../../shared/schedule";
 import type { TaskSchedule } from "../../../shared/scheduler-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, TextArea } from "../common";
@@ -44,13 +46,17 @@ function inferPreset(schedule: TaskSchedule): { preset: SchedulePreset; time: st
 	if (schedule.kind === "cron") {
 		const parts = schedule.expr.trim().split(/\s+/);
 		if (parts.length === 5 && /^\d+$/.test(parts[0]!) && /^\d+$/.test(parts[1]!)) {
-			const time = `${String(Number(parts[1])).padStart(2, "0")}:${String(Number(parts[0])).padStart(2, "0")}`;
-			if (parts[2] === "*" && parts[3] === "*" && parts[4] === "*")
-				return { preset: "daily", time, cron: schedule.expr };
-			if (parts[2] === "*" && parts[3] === "*" && parts[4] === "1-5")
-				return { preset: "weekdays", time, cron: schedule.expr };
-			if (parts[2] === "*" && parts[3] === "*" && parts[4] === "1")
-				return { preset: "weekly", time, cron: schedule.expr };
+			const minute = Number(parts[0]);
+			const hour = Number(parts[1]);
+			if (minute >= 0 && minute <= 59 && hour >= 0 && hour <= 23) {
+				const time = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+				if (parts[2] === "*" && parts[3] === "*" && parts[4] === "*")
+					return { preset: "daily", time, cron: schedule.expr };
+				if (parts[2] === "*" && parts[3] === "*" && parts[4] === "1-5")
+					return { preset: "weekdays", time, cron: schedule.expr };
+				if (parts[2] === "*" && parts[3] === "*" && parts[4] === "1")
+					return { preset: "weekly", time, cron: schedule.expr };
+			}
 		}
 		return { preset: "cron", time: "09:00", cron: schedule.expr };
 	}
@@ -63,7 +69,8 @@ function buildScheduleFromPreset(
 	cronExpr: string,
 	preferredTz?: string,
 ): TaskSchedule {
-	const tz = preferredTz || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+	const fallbackTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+	const tz = preferredTz && isValidTimeZone(preferredTz) ? preferredTz : fallbackTz;
 	const [hhRaw, mmRaw] = time.split(":");
 	const parsedHh = Number.parseInt(hhRaw ?? "", 10);
 	const parsedMm = Number.parseInt(mmRaw ?? "", 10);
@@ -90,8 +97,8 @@ function buildScheduleFromPreset(
 }
 
 function inferConsecutiveFailures(routine: BotRoutine, runs: BotRun[]): number {
-	if (typeof routine.consecutiveFailures === "number" && routine.consecutiveFailures > 0) {
-		return routine.consecutiveFailures;
+	if (typeof routine.consecutiveFailures === "number") {
+		return Math.max(0, routine.consecutiveFailures);
 	}
 	let count = 0;
 	for (const run of runs) {
@@ -106,7 +113,9 @@ function inferConsecutiveFailures(routine: BotRoutine, runs: BotRun[]): number {
 export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () => void }) {
 	const t = useT();
 	const hostMode = useBotHostStore(state => state.hostMode);
+	const connected = useBotHostStore(state => state.connected);
 	const connectionState = useBotHostStore(state => state.connectionState);
+	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
 	const connection = useBotHostStore(state => state.connection);
 	const allRoutines = useBotHostStore(state => state.routines);
 	const allProposals = useBotHostStore(state => state.routineProposals);
@@ -170,7 +179,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	const [triggerGlob, setTriggerGlob] = useState("**/*");
 	const [triggerPrompt, setTriggerPrompt] = useState("");
 	const [triggerBusy, setTriggerBusy] = useState(false);
-	const [busyTriggerId, setBusyTriggerId] = useState<string | null>(null);
+	const [busyTriggerIds, setBusyTriggerIds] = useState<Record<string, boolean>>({});
 	const [createdSecret, setCreatedSecret] = useState<{ id: string; secret: string } | null>(null);
 	const [copiedSecretPart, setCopiedSecretPart] = useState<"url" | "secret" | null>(null);
 	const [deleteTriggerTarget, setDeleteTriggerTarget] = useState<{
@@ -179,40 +188,72 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		name: string;
 	} | null>(null);
 	const [deletingTrigger, setDeletingTrigger] = useState(false);
+	const [deleteTriggerError, setDeleteTriggerError] = useState<string | null>(null);
 	const copySecretTimerRef = useRef<number | null>(null);
 	const triggerReqIdRef = useRef(0);
+	const mountedRef = useRef(true);
+	const botIdRef = useRef(bot.id);
+	botIdRef.current = bot.id;
+	const triggerBusyRef = useRef(false);
+	const busyTriggersRef = useRef<Set<string>>(new Set());
+	const busyRoutinesRef = useRef<Set<string>>(new Set());
+	const savingEditorRef = useRef(false);
+	const sendingRef = useRef(false);
+	const deletingRef = useRef(false);
+	const deletingTriggerRef = useRef(false);
 
 	useEffect(() => {
+		mountedRef.current = true;
 		return () => {
+			mountedRef.current = false;
 			if (copySecretTimerRef.current !== null) window.clearTimeout(copySecretTimerRef.current);
 		};
 	}, []);
 
 	const copyWebhookPart = (kind: "url" | "secret", text: string) => {
 		if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-		void navigator.clipboard.writeText(text).then(() => {
-			setCopiedSecretPart(kind);
-			if (copySecretTimerRef.current !== null) window.clearTimeout(copySecretTimerRef.current);
-			copySecretTimerRef.current = window.setTimeout(() => setCopiedSecretPart(null), 1800);
-		});
+		void navigator.clipboard
+			.writeText(text)
+			.then(() => {
+				if (!mountedRef.current) return;
+				setCopiedSecretPart(kind);
+				if (copySecretTimerRef.current !== null) window.clearTimeout(copySecretTimerRef.current);
+				copySecretTimerRef.current = window.setTimeout(() => {
+					if (mountedRef.current) setCopiedSecretPart(null);
+				}, 1800);
+			})
+			.catch(cause => {
+				if (mountedRef.current) setError(botErrorMessage(cause));
+			});
 	};
 
 	const confirmDeleteTrigger = async () => {
-		if (!deleteTriggerTarget || deletingTrigger) return;
+		if (!deleteTriggerTarget || deletingTriggerRef.current) return;
+		if (isRemoteDisconnected) {
+			setDeleteTriggerError(t("bots.error.notConnected"));
+			return;
+		}
+		const target = deleteTriggerTarget;
+		const targetBotId = bot.id;
+		deletingTriggerRef.current = true;
 		setDeletingTrigger(true);
-		setError(null);
+		setDeleteTriggerError(null);
 		try {
-			if (deleteTriggerTarget.kind === "watch") {
-				await deleteFileWatch(deleteTriggerTarget.id);
+			if (target.kind === "watch") {
+				await deleteFileWatch(target.id);
 			} else {
-				await deleteWebhook(deleteTriggerTarget.id);
+				await deleteWebhook(target.id);
 			}
+			if (!mountedRef.current || botIdRef.current !== targetBotId) return;
 			setDeleteTriggerTarget(null);
 			await loadTriggers();
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setDeleteTriggerError(botErrorMessage(cause));
+			}
 		} finally {
-			setDeletingTrigger(false);
+			deletingTriggerRef.current = false;
+			if (mountedRef.current) setDeletingTrigger(false);
 		}
 	};
 
@@ -221,12 +262,12 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		try {
 			if (hostMode === "local") {
 				const list = await listFileWatches(bot.id);
-				if (reqId !== triggerReqIdRef.current) return;
+				if (!mountedRef.current || reqId !== triggerReqIdRef.current) return;
 				setFileWatches(list);
 				setWebhooks([]);
-			} else if (connectionState === "connected") {
+			} else if (connected || connectionState === "connected") {
 				const list = await listWebhooks(bot.id);
-				if (reqId !== triggerReqIdRef.current) return;
+				if (!mountedRef.current || reqId !== triggerReqIdRef.current) return;
 				setWebhooks(list);
 				setFileWatches([]);
 			} else {
@@ -236,36 +277,61 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		} catch {
 			// non-fatal
 		}
-	}, [bot.id, connectionState, hostMode, listFileWatches, listWebhooks]);
+	}, [bot.id, connected, connectionState, hostMode, listFileWatches, listWebhooks]);
 
 	useEffect(() => {
 		void loadTriggers();
 	}, [loadTriggers]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset one-time webhook secret and path only when switching bots or workDir
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset bot-scoped dialogs, drafts, and one-time secrets when switching bots or host mode
 	useEffect(() => {
 		setTriggerPath(bot.workDir ?? "");
 		setCreatedSecret(null);
-	}, [bot.id, bot.workDir]);
+		setCopiedSecretPart(null);
+		setTriggerFormOpen(false);
+		setEditorOpen(false);
+		setEditingRoutine(null);
+		setDeleteTarget(null);
+		setDeleteTriggerTarget(null);
+		setError(null);
+		setEditorError(null);
+		setDeleteRoutineError(null);
+		setDeleteTriggerError(null);
+	}, [bot.id, bot.workDir, hostMode]);
 
 	const runTriggerAction = async (id: string, fn: () => Promise<unknown>) => {
-		if (busyTriggerId) return;
-		setBusyTriggerId(id);
+		if (isRemoteDisconnected || busyTriggersRef.current.has(id)) return;
+		const targetBotId = bot.id;
+		busyTriggersRef.current.add(id);
+		setBusyTriggerIds(prev => ({ ...prev, [id]: true }));
 		setError(null);
 		try {
 			await fn();
-			await loadTriggers();
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				await loadTriggers();
+			}
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setError(botErrorMessage(cause));
+			}
 		} finally {
-			setBusyTriggerId(null);
+			busyTriggersRef.current.delete(id);
+			if (mountedRef.current) {
+				setBusyTriggerIds(prev => {
+					const next = { ...prev };
+					delete next[id];
+					return next;
+				});
+			}
 		}
 	};
 
 	const handleCreateTrigger = async (event: FormEvent) => {
 		event.preventDefault();
 		const name = triggerName.trim();
-		if (!name || triggerBusy) return;
+		if (!name || isRemoteDisconnected || triggerBusyRef.current) return;
+		const targetBotId = bot.id;
+		triggerBusyRef.current = true;
 		setTriggerBusy(true);
 		setError(null);
 		try {
@@ -273,7 +339,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				const watchPath = triggerPath.trim() || bot.workDir || "";
 				if (!watchPath) throw new Error(t("bots.triggers.pathRequired"));
 				await createFileWatch({
-					botId: bot.id,
+					botId: targetBotId,
 					name,
 					watchPath,
 					glob: triggerGlob.trim() || "**/*",
@@ -281,28 +347,35 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				});
 			} else {
 				const res = await createWebhook({
-					botId: bot.id,
+					botId: targetBotId,
 					name,
 					promptTemplate: triggerPrompt.trim() || undefined,
 				});
-				setCreatedSecret({ id: res.webhook.id, secret: res.secret });
+				if (mountedRef.current && botIdRef.current === targetBotId) {
+					setCreatedSecret({ id: res.webhook.id, secret: res.secret });
+				}
 			}
+			if (!mountedRef.current || botIdRef.current !== targetBotId) return;
 			setTriggerName("");
 			setTriggerPrompt("");
 			setTriggerFormOpen(false);
 			await loadTriggers();
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setError(botErrorMessage(cause));
+			}
 		} finally {
-			setTriggerBusy(false);
+			triggerBusyRef.current = false;
+			if (mountedRef.current) setTriggerBusy(false);
 		}
 	};
 
 	const [request, setRequest] = useState("");
 	const [sending, setSending] = useState(false);
-	const [busyRoutineId, setBusyRoutineId] = useState<string | null>(null);
+	const [busyRoutineActions, setBusyRoutineActions] = useState<Record<string, "run" | "toggle">>({});
 	const [deleting, setDeleting] = useState(false);
 	const [deleteTarget, setDeleteTarget] = useState<BotRoutine | null>(null);
+	const [deleteRoutineError, setDeleteRoutineError] = useState<string | null>(null);
 	const [expandedRoutineIds, setExpandedRoutineIds] = useState<Record<string, boolean>>({});
 	const [editorOpen, setEditorOpen] = useState(false);
 	const [editingRoutine, setEditingRoutine] = useState<BotRoutine | null>(null);
@@ -345,12 +418,35 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 		event.preventDefault();
 		const name = editName.trim();
 		const prompt = editPrompt.trim();
-		if (!name || !prompt || savingEditor) return;
+		if (!name || !prompt || savingEditorRef.current) return;
+		if (isRemoteDisconnected) {
+			setEditorError(t("bots.error.notConnected"));
+			return;
+		}
 		if (editPreset === "cron" && !editCron.trim()) return;
+		const liveEditing = editingRoutine ? (routines.find(r => r.id === editingRoutine.id) ?? editingRoutine) : null;
+		let computedSchedule: TaskSchedule | null = null;
+		if (!liveEditing || editPreset !== "keep") {
+			const preset = editPreset === "keep" ? "daily" : editPreset;
+			const existingTz = liveEditing?.schedule.kind === "cron" ? liveEditing.schedule.tz : undefined;
+			computedSchedule = buildScheduleFromPreset(preset, editTime, editCron, existingTz);
+			if (preset === "cron") {
+				const check = validateRoutineSchedule(
+					computedSchedule,
+					Date.now(),
+					liveEditing ? liveEditing.enabled : true,
+				);
+				if (!check.ok) {
+					setEditorError(check.error);
+					return;
+				}
+			}
+		}
+		const targetBotId = bot.id;
+		savingEditorRef.current = true;
 		setSavingEditor(true);
 		setEditorError(null);
 		try {
-			const liveEditing = editingRoutine ? (routines.find(r => r.id === editingRoutine.id) ?? editingRoutine) : null;
 			if (liveEditing) {
 				const initialQuietOnOk = Boolean(liveEditing.suppressNoop || liveEditing.mode === "heartbeat");
 				const quietPatch: Partial<Pick<BotRoutine, "mode" | "suppressNoop">> =
@@ -360,69 +456,97 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 								suppressNoop: editQuietOnOk,
 							}
 						: {};
-				if (editPreset === "keep") {
+				if (editPreset === "keep" || !computedSchedule) {
 					await updateRoutine(liveEditing.id, { name, prompt, ...quietPatch });
 				} else {
-					const existingTz = liveEditing.schedule.kind === "cron" ? liveEditing.schedule.tz : undefined;
-					const schedule = buildScheduleFromPreset(editPreset, editTime, editCron, existingTz);
 					const sameAsExisting =
-						(schedule.kind === "interval" &&
+						(computedSchedule.kind === "interval" &&
 							liveEditing.schedule.kind === "interval" &&
-							schedule.everyMs === liveEditing.schedule.everyMs) ||
-						(schedule.kind === "cron" &&
+							computedSchedule.everyMs === liveEditing.schedule.everyMs) ||
+						(computedSchedule.kind === "cron" &&
 							liveEditing.schedule.kind === "cron" &&
-							schedule.expr === liveEditing.schedule.expr &&
-							schedule.tz === liveEditing.schedule.tz);
+							computedSchedule.expr === liveEditing.schedule.expr &&
+							computedSchedule.tz === liveEditing.schedule.tz);
 					await updateRoutine(
 						liveEditing.id,
-						sameAsExisting ? { name, prompt, ...quietPatch } : { name, prompt, schedule, ...quietPatch },
+						sameAsExisting
+							? { name, prompt, ...quietPatch }
+							: { name, prompt, schedule: computedSchedule, ...quietPatch },
 					);
 				}
-			} else {
-				const preset = editPreset === "keep" ? "daily" : editPreset;
-				const schedule = buildScheduleFromPreset(preset, editTime, editCron);
+			} else if (computedSchedule) {
 				await createRoutine({
-					botId: bot.id,
+					botId: targetBotId,
 					name,
 					prompt,
-					schedule,
+					schedule: computedSchedule,
 					...(editQuietOnOk ? { mode: "heartbeat" as const, suppressNoop: true } : {}),
 				});
 			}
-			setEditorOpen(false);
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setEditorOpen(false);
+			}
 		} catch (cause) {
-			setEditorError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setEditorError(botErrorMessage(cause));
+			}
 		} finally {
-			setSavingEditor(false);
+			savingEditorRef.current = false;
+			if (mountedRef.current) setSavingEditor(false);
 		}
 	};
 
-	const perform = async (routineId: string, action: () => Promise<void>) => {
-		if (busyRoutineId) return;
-		setBusyRoutineId(routineId);
+	const perform = async (routineId: string, kind: "run" | "toggle", action: () => Promise<void>) => {
+		if (busyRoutinesRef.current.has(routineId)) return;
+		if (isRemoteDisconnected) {
+			setError(t("bots.error.notConnected"));
+			return;
+		}
+		const targetBotId = bot.id;
+		busyRoutinesRef.current.add(routineId);
+		setBusyRoutineActions(prev => ({ ...prev, [routineId]: kind }));
 		setError(null);
 		try {
 			await action();
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setError(botErrorMessage(cause));
+			}
 		} finally {
-			setBusyRoutineId(null);
+			busyRoutinesRef.current.delete(routineId);
+			if (mountedRef.current) {
+				setBusyRoutineActions(prev => {
+					const next = { ...prev };
+					delete next[routineId];
+					return next;
+				});
+			}
 		}
 	};
 
 	const submitRequest = async () => {
 		const content = request.trim();
-		if (!content || sending) return;
+		if (!content || sendingRef.current) return;
+		if (isRemoteDisconnected) {
+			setError(t("bots.error.notConnected"));
+			return;
+		}
+		const targetBotId = bot.id;
+		sendingRef.current = true;
 		setSending(true);
 		setError(null);
 		try {
-			await sendMessage(bot.id, content);
+			await sendMessage(targetBotId, content);
+			if (!mountedRef.current || botIdRef.current !== targetBotId) return;
 			setRequest("");
 			onClose?.();
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setError(botErrorMessage(cause));
+			}
 		} finally {
-			setSending(false);
+			sendingRef.current = false;
+			if (mountedRef.current) setSending(false);
 		}
 	};
 
@@ -432,16 +556,28 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	};
 
 	const confirmDelete = async () => {
-		if (!deleteTarget || deleting) return;
+		if (!deleteTarget || deletingRef.current) return;
+		if (isRemoteDisconnected) {
+			setDeleteRoutineError(t("bots.error.notConnected"));
+			return;
+		}
+		const target = deleteTarget;
+		const targetBotId = bot.id;
+		deletingRef.current = true;
 		setDeleting(true);
-		setError(null);
+		setDeleteRoutineError(null);
 		try {
-			await deleteRoutine(deleteTarget.id);
-			setDeleteTarget(null);
+			await deleteRoutine(target.id);
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setDeleteTarget(null);
+			}
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current && botIdRef.current === targetBotId) {
+				setDeleteRoutineError(botErrorMessage(cause));
+			}
 		} finally {
-			setDeleting(false);
+			deletingRef.current = false;
+			if (mountedRef.current) setDeleting(false);
 		}
 	};
 
@@ -459,24 +595,24 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 					)}
 					<button
 						type="button"
+						disabled={isRemoteDisconnected}
 						onClick={openCreateEditor}
 						title={t("bots.routines.newStructured")}
-						className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-1 text-omp-xxs font-medium text-(--omp-text)"
+						className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-1 text-omp-xxs font-medium text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<Plus size={12} />
 						<span>{t("bots.routines.newShort")}</span>
 					</button>
 				</div>
 			</div>
-			{!deleteTarget && (
-				<BotActionError className="mb-2.5 shrink-0" message={error} onDismiss={() => setError(null)} />
-			)}
+			<BotActionError className="mb-2.5 shrink-0" message={error} onDismiss={() => setError(null)} />
 			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1">
 				{proposals.map(proposal => (
 					<RoutineProposalCard key={proposal.id} proposal={proposal} />
 				))}
 				{routines.map(routine => {
-					const busy = busyRoutineId === routine.id;
+					const busyAction = busyRoutineActions[routine.id];
+					const busy = Boolean(busyAction);
 					const cadence = scheduleLabel(t, routine.schedule);
 					const consecutiveFailures = inferConsecutiveFailures(routine, botRoutineRuns);
 					const routineRuns = botRoutineRuns.filter(run => run.routineId === routine.id);
@@ -579,17 +715,17 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 									<Button
 										aria-label={t("bots.runNow")}
 										title={t("bots.runNow")}
-										disabled={busy}
+										disabled={busy || isRemoteDisconnected}
 										icon={<Play size={12} />}
-										loading={busy}
-										onClick={() => void perform(routine.id, () => runRoutine(routine.id))}
+										loading={busyAction === "run"}
+										onClick={() => void perform(routine.id, "run", () => runRoutine(routine.id))}
 										size="sm"
 										variant="ghost"
 									/>
 									<Button
 										aria-label={t("bots.routines.edit")}
 										title={t("bots.routines.edit")}
-										disabled={busy}
+										disabled={busy || isRemoteDisconnected}
 										icon={<Pencil size={12} />}
 										onClick={() => openEditEditor(routine)}
 										size="sm"
@@ -598,19 +734,20 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 									<Button
 										aria-label={routine.enabled ? t("bots.pause") : t("bots.resume")}
 										title={routine.enabled ? t("bots.pause") : t("bots.resume")}
-										disabled={busy}
+										disabled={busy || isRemoteDisconnected}
 										icon={routine.enabled ? <Pause size={12} /> : <Play size={12} />}
-										onClick={() => void perform(routine.id, () => toggleRoutine(routine.id))}
+										loading={busyAction === "toggle"}
+										onClick={() => void perform(routine.id, "toggle", () => toggleRoutine(routine.id))}
 										size="sm"
 										variant="ghost"
 									/>
 									<Button
 										aria-label={t("common.delete")}
 										title={t("common.delete")}
-										disabled={busy}
+										disabled={busy || isRemoteDisconnected}
 										icon={<Trash2 size={12} />}
 										onClick={() => {
-											setError(null);
+											setDeleteRoutineError(null);
 											setDeleteTarget(routine);
 										}}
 										size="sm"
@@ -699,8 +836,9 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 						<button
 							type="button"
 							aria-expanded={triggerFormOpen}
+							disabled={isRemoteDisconnected}
 							onClick={() => setTriggerFormOpen(prev => !prev)}
-							className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text)"
+							className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							<Plus size={11} />
 							<span>{t("bots.triggers.add")}</span>
@@ -815,7 +953,9 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 									variant="primary"
 									loading={triggerBusy}
 									disabled={
-										!triggerName.trim() || (hostMode === "local" && !triggerPath.trim() && !bot.workDir)
+										isRemoteDisconnected ||
+										!triggerName.trim() ||
+										(hostMode === "local" && !triggerPath.trim() && !bot.workDir)
 									}
 								>
 									{t("common.save")}
@@ -829,100 +969,108 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 							fileWatches.length === 0 ? (
 								<div className="text-omp-xxs text-(--omp-muted)">{t("bots.triggers.emptyWatches")}</div>
 							) : (
-								fileWatches.map(watchItem => (
+								fileWatches.map(watchItem => {
+									const isTriggerBusy = Boolean(busyTriggerIds[watchItem.id]);
+									return (
+										<div
+											key={watchItem.id}
+											className="omp-bot-surface-subtle flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-omp-xxs"
+										>
+											<div className="min-w-0 flex-1">
+												<div className="flex items-center gap-1.5 font-medium text-(--omp-text)">
+													<span className="truncate">{watchItem.name}</span>
+													<span
+														className={watchItem.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}
+													>
+														{watchItem.enabled ? t("bots.enabled") : t("bots.paused")}
+													</span>
+												</div>
+												<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
+													{watchItem.watchPath} ({watchItem.glob})
+												</div>
+											</div>
+											<div className="flex shrink-0 items-center gap-0.5">
+												<Button
+													size="sm"
+													variant="ghost"
+													disabled={isTriggerBusy || isRemoteDisconnected}
+													aria-label={watchItem.enabled ? t("bots.pause") : t("bots.resume")}
+													icon={watchItem.enabled ? <Pause size={11} /> : <Play size={11} />}
+													onClick={() =>
+														void runTriggerAction(watchItem.id, () =>
+															updateFileWatch(watchItem.id, { enabled: !watchItem.enabled }),
+														)
+													}
+												/>
+												<Button
+													size="sm"
+													variant="ghost"
+													disabled={isTriggerBusy || isRemoteDisconnected}
+													aria-label={t("common.delete")}
+													icon={<Trash2 size={11} />}
+													onClick={() => {
+														setDeleteTriggerError(null);
+														setDeleteTriggerTarget({
+															kind: "watch",
+															id: watchItem.id,
+															name: watchItem.name,
+														});
+													}}
+												/>
+											</div>
+										</div>
+									);
+								})
+							)
+						) : webhooks.length === 0 ? (
+							<div className="text-omp-xxs text-(--omp-muted)">{t("bots.triggers.emptyWebhooks")}</div>
+						) : (
+							webhooks.map(hook => {
+								const isTriggerBusy = Boolean(busyTriggerIds[hook.id]);
+								return (
 									<div
-										key={watchItem.id}
+										key={hook.id}
 										className="omp-bot-surface-subtle flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-omp-xxs"
 									>
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-1.5 font-medium text-(--omp-text)">
-												<span className="truncate">{watchItem.name}</span>
-												<span className={watchItem.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}>
-													{watchItem.enabled ? t("bots.enabled") : t("bots.paused")}
+												<span className="truncate">{hook.name}</span>
+												<span className={hook.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}>
+													{hook.enabled ? t("bots.enabled") : t("bots.paused")}
 												</span>
 											</div>
 											<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
-												{watchItem.watchPath} ({watchItem.glob})
+												POST /hooks/{hook.id} · {hook.secretPreview}
 											</div>
 										</div>
 										<div className="flex shrink-0 items-center gap-0.5">
 											<Button
 												size="sm"
 												variant="ghost"
-												disabled={busyTriggerId === watchItem.id}
-												aria-label={watchItem.enabled ? t("bots.pause") : t("bots.resume")}
-												icon={watchItem.enabled ? <Pause size={11} /> : <Play size={11} />}
+												disabled={isTriggerBusy || isRemoteDisconnected}
+												aria-label={hook.enabled ? t("bots.pause") : t("bots.resume")}
+												icon={hook.enabled ? <Pause size={11} /> : <Play size={11} />}
 												onClick={() =>
-													void runTriggerAction(watchItem.id, () =>
-														updateFileWatch(watchItem.id, { enabled: !watchItem.enabled }),
+													void runTriggerAction(hook.id, () =>
+														updateWebhook(hook.id, { enabled: !hook.enabled }),
 													)
 												}
 											/>
 											<Button
 												size="sm"
 												variant="ghost"
-												disabled={busyTriggerId === watchItem.id}
+												disabled={isTriggerBusy || isRemoteDisconnected}
 												aria-label={t("common.delete")}
 												icon={<Trash2 size={11} />}
 												onClick={() => {
-													setError(null);
-													setDeleteTriggerTarget({
-														kind: "watch",
-														id: watchItem.id,
-														name: watchItem.name,
-													});
+													setDeleteTriggerError(null);
+													setDeleteTriggerTarget({ kind: "webhook", id: hook.id, name: hook.name });
 												}}
 											/>
 										</div>
 									</div>
-								))
-							)
-						) : webhooks.length === 0 ? (
-							<div className="text-omp-xxs text-(--omp-muted)">{t("bots.triggers.emptyWebhooks")}</div>
-						) : (
-							webhooks.map(hook => (
-								<div
-									key={hook.id}
-									className="omp-bot-surface-subtle flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-omp-xxs"
-								>
-									<div className="min-w-0 flex-1">
-										<div className="flex items-center gap-1.5 font-medium text-(--omp-text)">
-											<span className="truncate">{hook.name}</span>
-											<span className={hook.enabled ? "text-(--omp-success)" : "text-(--omp-dim)"}>
-												{hook.enabled ? t("bots.enabled") : t("bots.paused")}
-											</span>
-										</div>
-										<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
-											POST /hooks/{hook.id} · {hook.secretPreview}
-										</div>
-									</div>
-									<div className="flex shrink-0 items-center gap-0.5">
-										<Button
-											size="sm"
-											variant="ghost"
-											disabled={busyTriggerId === hook.id}
-											aria-label={hook.enabled ? t("bots.pause") : t("bots.resume")}
-											icon={hook.enabled ? <Pause size={11} /> : <Play size={11} />}
-											onClick={() =>
-												void runTriggerAction(hook.id, () =>
-													updateWebhook(hook.id, { enabled: !hook.enabled }),
-												)
-											}
-										/>
-										<Button
-											size="sm"
-											variant="ghost"
-											disabled={busyTriggerId === hook.id}
-											aria-label={t("common.delete")}
-											icon={<Trash2 size={11} />}
-											onClick={() => {
-												setError(null);
-												setDeleteTriggerTarget({ kind: "webhook", id: hook.id, name: hook.name });
-											}}
-										/>
-									</div>
-								</div>
-							))
+								);
+							})
 						)}
 					</div>
 				</div>
@@ -933,6 +1081,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 					className="min-h-16 max-h-36 w-full resize-y rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xs leading-relaxed text-(--omp-text) outline-none focus:border-(--omp-accent)"
 					onChange={event => setRequest(event.target.value)}
 					onKeyDown={event => {
+						if (isImeKeyEvent(event)) return;
 						if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
 							event.preventDefault();
 							void submitRequest();
@@ -944,7 +1093,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				/>
 				<div className="flex justify-end">
 					<Button
-						disabled={!request.trim()}
+						disabled={!request.trim() || sending || isRemoteDisconnected}
 						icon={<ArrowUp size={13} />}
 						loading={sending}
 						size="sm"
@@ -964,7 +1113,10 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				size="md"
 			>
 				<form className="space-y-3" onSubmit={handleSaveEditor}>
-					<BotActionError message={editorError} onDismiss={() => setEditorError(null)} />
+					<BotActionError
+						message={isRemoteDisconnected ? t("bots.error.notConnected") : editorError}
+						onDismiss={isRemoteDisconnected ? undefined : () => setEditorError(null)}
+					/>
 					<div className="space-y-1">
 						<label className="block text-omp-xs font-medium text-(--omp-text)" htmlFor="routine-edit-name">
 							{t("bots.name")}
@@ -1014,7 +1166,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 						</div>
 						{editPreset === "cron" && (
 							<Input
-								aria-label={t("bots.routines.scheduleLabel")}
+								aria-label={t("bots.routines.presetCron")}
 								value={editCron}
 								onChange={e => setEditCron(e.target.value)}
 								placeholder="0 9 * * 1-5"
@@ -1066,7 +1218,12 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 							variant="primary"
 							size="sm"
 							loading={savingEditor}
-							disabled={!editName.trim() || !editPrompt.trim() || (editPreset === "cron" && !editCron.trim())}
+							disabled={
+								isRemoteDisconnected ||
+								!editName.trim() ||
+								!editPrompt.trim() ||
+								(editPreset === "cron" && !editCron.trim())
+							}
 						>
 							{t("common.save")}
 						</Button>
@@ -1075,27 +1232,35 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 			</Modal>
 			<ConfirmDialog
 				busy={deleting}
+				confirmDisabled={isRemoteDisconnected}
 				confirmLabel={t("common.delete")}
 				message={t("bots.deleteRoutineConfirm", { name: deleteTarget?.name ?? "" })}
 				onCancel={() => {
-					if (!deleting) setDeleteTarget(null);
+					if (!deleting) {
+						setDeleteRoutineError(null);
+						setDeleteTarget(null);
+					}
 				}}
 				onConfirm={() => void confirmDelete()}
 				open={deleteTarget !== null}
 				title={t("bots.deleteRoutineTitle")}
-				warning={error}
+				warning={isRemoteDisconnected ? t("bots.error.notConnected") : deleteRoutineError}
 			/>
 			<ConfirmDialog
 				busy={deletingTrigger}
+				confirmDisabled={isRemoteDisconnected}
 				confirmLabel={t("common.delete")}
 				message={t("bots.triggers.deleteConfirm", { name: deleteTriggerTarget?.name ?? "" })}
 				onCancel={() => {
-					if (!deletingTrigger) setDeleteTriggerTarget(null);
+					if (!deletingTrigger) {
+						setDeleteTriggerError(null);
+						setDeleteTriggerTarget(null);
+					}
 				}}
 				onConfirm={() => void confirmDeleteTrigger()}
 				open={deleteTriggerTarget !== null}
 				title={t("bots.triggers.deleteTitle")}
-				warning={error}
+				warning={isRemoteDisconnected ? t("bots.error.notConnected") : deleteTriggerError}
 			/>
 		</div>
 	);

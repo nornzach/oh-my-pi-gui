@@ -25,7 +25,15 @@ import type {
 } from "./protocol";
 import { type BotRuntime, wrapRoutinePrompt } from "./runtime";
 import type { BotStore } from "./store";
-import { MAX_FILE_BODY_BYTES, RequestBodyError, readLimitedBody, readLimitedJson } from "./supervisor-client";
+import {
+	MAX_FILE_BODY_BYTES,
+	MAX_JSON_BODY_BYTES,
+	MAX_MESSAGE_JSON_BODY_BYTES,
+	RequestBodyError,
+	readLimitedBody,
+	readLimitedJson,
+	SupervisorHttpError,
+} from "./supervisor-client";
 
 interface EventSocket {
 	pingTimer?: NodeJS.Timeout;
@@ -103,6 +111,53 @@ export const HOST_CAPABILITIES = [
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function readJsonRecord(request: Request, maxBytes?: number): Promise<Record<string, unknown>> {
+	const parsed = await readLimitedJson<unknown>(request, maxBytes);
+	if (!isPlainRecord(parsed)) {
+		throw new RequestBodyError("Request body must be a JSON object.", 400);
+	}
+	return parsed;
+}
+
+async function readOptionalJsonRecord(
+	request: Request,
+	maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+	const raw = await readLimitedBody(request, maxBytes);
+	if (raw.byteLength === 0) return {};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(raw)) as unknown;
+	} catch {
+		throw new RequestBodyError("Invalid JSON request body.", 400);
+	}
+	if (!isPlainRecord(parsed)) {
+		throw new RequestBodyError("Request body must be a JSON object.", 400);
+	}
+	return parsed;
+}
+
+function validateAttachmentsArray(raw: unknown): Array<Record<string, unknown>> | undefined {
+	if (raw === undefined) return undefined;
+	if (!Array.isArray(raw)) throw new RequestBodyError("attachments must be an array.", 400);
+	for (const item of raw) {
+		if (!isPlainRecord(item)) {
+			throw new RequestBodyError("Each attachment must be an object.", 400);
+		}
+	}
+	return raw;
+}
+
+function extractClientIp(request: Request, server: Server<EventSocket>, trustProxy: boolean): string {
+	if (trustProxy) {
+		const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+		if (cfIp) return cfIp;
+		const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+		if (forwarded) return forwarded;
+	}
+	return server.requestIP(request)?.address ?? "unknown";
 }
 
 function validateOptionalString(record: Record<string, unknown>, key: string): string | undefined {
@@ -693,8 +748,8 @@ export class BotHostServer {
 					const token = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
 					if (!token || !this.#runtime.hasRoutineToken(token)) return respond(error("Unauthorized.", 401));
 					try {
-						const body = await readLimitedJson<{ action?: unknown }>(request);
-						if (body?.action === "list") {
+						const body = await readJsonRecord(request);
+						if (body.action === "list") {
 							const result = this.#runtime.listRoutinesForToken(token);
 							return respond(
 								json({
@@ -741,21 +796,21 @@ export class BotHostServer {
 						response.headers.set("retry-after", String(retrySec));
 						return respond(response);
 					}
-					const remoteIp = server.requestIP(request)?.address ?? "unknown";
+					const remoteIp = extractClientIp(request, server, trustProxy);
 					const attempt = this.#pairingAttempts.check(remoteIp);
 					if (!attempt.allowed) {
 						const response = error("Too many pairing attempts.", 429);
 						response.headers.set("retry-after", String(attempt.retryAfterSeconds));
 						return respond(response);
 					}
-					let body: { code?: unknown; deviceName?: unknown } | null;
+					let body: Record<string, unknown>;
 					try {
-						body = await readLimitedJson<{ code?: unknown; deviceName?: unknown } | null>(request);
+						body = await readJsonRecord(request);
 					} catch (cause) {
 						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
 						return respond(error("Invalid pairing code.", 401));
 					}
-					if (typeof body?.code !== "string" || !this.#store.consumePairingCode(body.code, now)) {
+					if (typeof body.code !== "string" || !this.#store.consumePairingCode(body.code, now)) {
 						this.#consecutivePairFailures++;
 						if (this.#consecutivePairFailures >= GLOBAL_PAIR_CIRCUIT_THRESHOLD) {
 							this.#pairCircuitLockedUntil = now + GLOBAL_PAIR_CIRCUIT_LOCK_MS;
@@ -793,7 +848,7 @@ export class BotHostServer {
 					return respond(error("WebSocket upgrade failed.", 500));
 				}
 				const vncSocket = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/websockify$/.exec(url.pathname);
-				if (vncSocket) {
+				if (vncSocket && request.method === "GET") {
 					if (this.#runtime.hostBackend === "native") {
 						return respond(error("Container VNC is unavailable in native host mode.", 409));
 					}
@@ -827,12 +882,19 @@ export class BotHostServer {
 						return respond(error("Container VNC is unavailable in native host mode.", 409));
 					}
 					const botId = vncTicket[1]!;
+					if (!this.#store.getBot(botId)) return respond(error("Bot not found.", 404));
 					const computer = await this.#runtime.getComputer(botId);
 					if (computer.profile === "headless") {
 						return respond(error("Desktop view is unavailable in headless container mode.", 409));
 					}
-					const body = await readLimitedJson<{ mode?: unknown }>(request).catch(() => ({}) as { mode?: unknown });
-					const watch = body?.mode === "watch";
+					let body: Record<string, unknown>;
+					try {
+						body = await readOptionalJsonRecord(request);
+					} catch (cause) {
+						if (cause instanceof RequestBodyError) return respond(error(cause.message, cause.status));
+						return respond(error("Invalid VNC ticket payload.", 400));
+					}
+					const watch = body.mode === "watch";
 					if (watch && typeof this.#runtime.issueWatchVncTicket === "function") {
 						const ticket = this.#runtime.issueWatchVncTicket(botId);
 						this.#recordVncTicketOwner(ticket, auth.id);
@@ -846,15 +908,31 @@ export class BotHostServer {
 					return respond(json({ ticket, mode: "control" }));
 				}
 				const vncPage = /^\/api\/bots\/([0-9a-f-]{36})\/computer\/vnc\/(.*)$/.exec(url.pathname);
-				if (vncPage) {
+				if (vncPage && (request.method === "GET" || request.method === "HEAD")) {
 					if (this.#runtime.hostBackend === "native") {
 						return respond(error("Container VNC is unavailable in native host mode.", 409));
 					}
 					const botId = vncPage[1]!;
-					const path = vncPage[2] ?? "";
-					if (path.includes("..") || path.includes("\\")) return respond(error("Invalid VNC path.", 400));
-					const isPage = path === "" || path === "vnc.html";
-					const isStatic = VNC_STATIC_PATH.test(path);
+					const rawPath = vncPage[2] ?? "";
+					let decodedPath: string;
+					try {
+						decodedPath = decodeURIComponent(rawPath);
+					} catch {
+						return respond(error("Invalid VNC path.", 400));
+					}
+					if (
+						decodedPath.includes("..") ||
+						decodedPath.includes("\\") ||
+						decodedPath.includes("\0") ||
+						decodedPath.includes("%") ||
+						rawPath.includes("..") ||
+						rawPath.includes("\\")
+					) {
+						return respond(error("Invalid VNC path.", 400));
+					}
+					if (!this.#store.getBot(botId)) return respond(error("Bot not found.", 404));
+					const isPage = decodedPath === "" || decodedPath === "vnc.html";
+					const isStatic = VNC_STATIC_PATH.test(decodedPath);
 					if (!isPage && !isStatic) return respond(error("Not found.", 404));
 					let watchTicket = false;
 					if (isPage) {
@@ -877,11 +955,11 @@ export class BotHostServer {
 					}
 					try {
 						if (typeof this.#runtime.fetchVncAsset === "function") {
-							const asset = await this.#runtime.fetchVncAsset(botId, path || "vnc.html");
+							const asset = await this.#runtime.fetchVncAsset(botId, decodedPath || "vnc.html");
 							return respond(new Response(asset.body, { status: asset.status, headers: asset.headers }));
 						}
 						if (!computer.ip) return respond(error("Bot computer is not ready.", 503));
-						const upstream = await fetch(`http://${computer.ip}:6080/${path}`);
+						const upstream = await fetch(`http://${computer.ip}:6080/${decodedPath}`);
 						return respond(new Response(upstream.body, { status: upstream.status, headers: upstream.headers }));
 					} catch {
 						return respond(error("Bot desktop is temporarily unavailable.", 503));
@@ -1001,6 +1079,19 @@ export class BotHostServer {
 	stop(): void {
 		this.#unsubscribe?.();
 		this.#unsubscribe = null;
+		for (const socket of this.#eventSockets) {
+			if (socket.data.pingTimer) {
+				clearInterval(socket.data.pingTimer);
+				socket.data.pingTimer = undefined;
+			}
+		}
+		for (const socket of this.#vncSockets) {
+			try {
+				socket.data.remote?.close();
+			} catch {
+				// ignore
+			}
+		}
 		this.#server?.stop(true);
 		this.#server = null;
 		this.#eventTickets.clear();
@@ -1063,8 +1154,14 @@ export class BotHostServer {
 			const parts = url.pathname.split("/").filter(Boolean);
 			const route = parts.slice(1);
 			if (route.length === 1 && route[0] === "events" && request.method === "POST") {
+				const now = Date.now();
+				if (this.#eventTickets.size >= 128) {
+					for (const [key, entry] of this.#eventTickets) {
+						if (entry.expiresAt <= now) this.#eventTickets.delete(key);
+					}
+				}
 				const ticket = randomBytes(32).toString("base64url");
-				this.#eventTickets.set(ticket, { tokenId: currentTokenId, expiresAt: Date.now() + 30_000 });
+				this.#eventTickets.set(ticket, { tokenId: currentTokenId, expiresAt: now + 30_000 });
 				setTimeout(() => this.#eventTickets.delete(ticket), 30_000).unref();
 				return json({ ticket });
 			}
@@ -1213,16 +1310,16 @@ export class BotHostServer {
 						return json({ ok: true });
 					}
 				}
-				if (route[2] === "reset-session" && request.method === "POST") {
+				if (route.length === 3 && route[2] === "reset-session" && request.method === "POST") {
 					await this.#runtime.resetSession(botId);
 					return json({ ok: true });
 				}
-				if (route[2] === "logs" && request.method === "GET") {
+				if (route.length === 3 && route[2] === "logs" && request.method === "GET") {
 					const rawLimit = Number(url.searchParams.get("limit") ?? 200);
-					const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 200;
 					return json({ logs: this.#store.listLogs(botId, limit) });
 				}
-				if (route[2] === "skills" && request.method === "GET") {
+				if (route.length === 3 && route[2] === "skills" && request.method === "GET") {
 					return json({ skills: await this.#runtime.listSkills(botId) });
 				}
 				if (route[2] === "connectors") {
@@ -1246,11 +1343,13 @@ export class BotHostServer {
 						);
 					}
 					if (route.length === 4 && route[3] === "action" && request.method === "POST") {
-						const body = await readLimitedJson<BotConnectorActionInput>(request);
-						return json(await this.#runtime.runConnectorAction(botId, body));
+						const body = await readJsonRecord(request);
+						return json(
+							await this.#runtime.runConnectorAction(botId, body as unknown as BotConnectorActionInput),
+						);
 					}
 					if (route.length === 5 && route[3] === "oauth" && route[4] === "submit" && request.method === "POST") {
-						const body = await readLimitedJson<{ requestId?: unknown; code?: unknown }>(request);
+						const body = await readJsonRecord(request);
 						const requestId = typeof body.requestId === "string" ? body.requestId.trim() : "";
 						const code = typeof body.code === "string" ? body.code : "";
 						if (!requestId) return error("requestId is required.", 400);
@@ -1259,24 +1358,31 @@ export class BotHostServer {
 						return result.ok ? json(result) : error(result.error ?? "Pending OAuth request not found.", 404);
 					}
 					if (route.length === 5 && route[3] === "oauth" && route[4] === "cancel" && request.method === "POST") {
-						const body = await readLimitedJson<{ connectorId?: unknown; requestId?: unknown }>(request).catch(
-							() => ({}) as { connectorId?: unknown; requestId?: unknown },
-						);
+						const body = await readOptionalJsonRecord(request);
 						const connectorId = typeof body.connectorId === "string" ? body.connectorId.trim() : undefined;
 						const requestId = typeof body.requestId === "string" ? body.requestId.trim() : undefined;
 						return json(await this.#runtime.cancelConnectorOAuth(botId, connectorId, requestId));
 					}
 				}
-				if (route[2] === "webhooks") {
+				if (route.length === 3 && route[2] === "webhooks") {
 					if (request.method === "GET") {
 						return json({ webhooks: this.#store.listWebhooks(botId) });
 					}
 					if (request.method === "POST") {
-						const body = await readLimitedJson<unknown>(request);
-						if (!isPlainRecord(body)) return error("Webhook payload must be a JSON object.", 400);
+						const body = await readJsonRecord(request);
+						const name = typeof body.name === "string" ? body.name.trim() : "";
+						if (!name) return error("Webhook name is required.", 400);
+						if (
+							body.rateLimitPerMin !== undefined &&
+							(typeof body.rateLimitPerMin !== "number" ||
+								!Number.isFinite(body.rateLimitPerMin) ||
+								body.rateLimitPerMin < 1)
+						) {
+							return error("rateLimitPerMin must be a positive number.", 400);
+						}
 						const created = this.#store.createWebhook({
 							botId,
-							name: typeof body.name === "string" ? body.name : "",
+							name,
 							promptTemplate: typeof body.promptTemplate === "string" ? body.promptTemplate : undefined,
 							enabled: typeof body.enabled === "boolean" ? body.enabled : true,
 							rateLimitPerMin: typeof body.rateLimitPerMin === "number" ? body.rateLimitPerMin : undefined,
@@ -1287,12 +1393,12 @@ export class BotHostServer {
 				}
 				if (route[2] === "messages") {
 					if (route.length === 5 && route[4] === "view-card" && request.method === "PATCH") {
-						const body = await readLimitedJson<{ answer?: unknown; dismissed?: unknown }>(request);
+						const body = await readJsonRecord(request);
 						const answer = typeof body.answer === "string" ? body.answer : "";
-						const result = this.#runtime.answerViewCard("bot", route[3]!, answer, body.dismissed === true);
+						const result = this.#runtime.answerViewCard("bot", route[3]!, answer, body.dismissed === true, botId);
 						return result.ok ? json(result) : error("Message or view card not found.", 404);
 					}
-					if (request.method === "GET") {
+					if (route.length === 3 && request.method === "GET") {
 						const rawLimit = Number(url.searchParams.get("limit") ?? 200);
 						const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 200;
 						const rawBefore = url.searchParams.get("before");
@@ -1300,14 +1406,10 @@ export class BotHostServer {
 						const beforeCreatedAt = Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
 						return json({ messages: this.#store.listMessages(botId, limit, beforeCreatedAt) });
 					}
-					if (request.method === "POST") {
-						const body = await readLimitedJson<{
-							content?: unknown;
-							attachments?: unknown;
-							clientMessageId?: unknown;
-						}>(request);
+					if (route.length === 3 && request.method === "POST") {
+						const body = await readJsonRecord(request, MAX_MESSAGE_JSON_BODY_BYTES);
 						const content = typeof body.content === "string" ? body.content : "";
-						const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+						const attachments = validateAttachmentsArray(body.attachments);
 						const clientMessageId =
 							typeof body.clientMessageId === "string" && body.clientMessageId.trim()
 								? body.clientMessageId.trim().slice(0, 128)
@@ -1316,17 +1418,23 @@ export class BotHostServer {
 							return error("Message or attachment is required.");
 						}
 						return json(
-							{ run: await this.#runtime.sendMessage(botId, content, attachments, clientMessageId) },
+							{
+								run: await this.#runtime.sendMessage(
+									botId,
+									content,
+									attachments as Parameters<BotRuntime["sendMessage"]>[2],
+									clientMessageId,
+								),
+							},
 							201,
 						);
 					}
 				}
-				if (route[2] === "routines") {
+				if (route.length === 3 && route[2] === "routines") {
 					if (request.method === "GET") return json({ routines: this.#store.listRoutines(botId) });
 					if (request.method === "POST") {
-						const body = await readLimitedJson<Omit<CreateRoutineInput, "botId">>(request);
+						const body = await readJsonRecord(request);
 						if (
-							!isPlainRecord(body) ||
 							typeof body.name !== "string" ||
 							!body.name.trim() ||
 							typeof body.prompt !== "string" ||
@@ -1335,46 +1443,74 @@ export class BotHostServer {
 						) {
 							return error("Routine name, prompt, and schedule are required.");
 						}
+						if (body.mode !== undefined && body.mode !== "full" && body.mode !== "heartbeat") {
+							return error("Invalid routine mode.", 400);
+						}
+						if (
+							body.misfirePolicy !== undefined &&
+							body.misfirePolicy !== "skip" &&
+							body.misfirePolicy !== "fire_once"
+						) {
+							return error("Invalid misfirePolicy.", 400);
+						}
 						const enabled = body.enabled !== false;
 						const check = validateRoutineSchedule(body.schedule, Date.now(), enabled);
 						if (!check.ok) return error(check.error, 400);
-						const routine = this.#store.createRoutine(
-							{ ...body, name: body.name.trim(), prompt: body.prompt.trim(), schedule: check.schedule, botId },
-							check.nextRunAt,
-						);
+						const routineInput: CreateRoutineInput = {
+							botId,
+							name: body.name.trim(),
+							prompt: body.prompt.trim(),
+							schedule: check.schedule,
+							enabled,
+							...(body.mode === "full" || body.mode === "heartbeat" ? { mode: body.mode } : {}),
+							...(typeof body.model === "string" || body.model === null ? { model: body.model } : {}),
+							...(typeof body.precheckCommand === "string" || body.precheckCommand === null
+								? { precheckCommand: body.precheckCommand }
+								: {}),
+							...(typeof body.gateModel === "string" || body.gateModel === null
+								? { gateModel: body.gateModel }
+								: {}),
+							...(typeof body.suppressNoop === "boolean" ? { suppressNoop: body.suppressNoop } : {}),
+							...(body.misfirePolicy === "skip" || body.misfirePolicy === "fire_once"
+								? { misfirePolicy: body.misfirePolicy }
+								: {}),
+						};
+						const routine = this.#store.createRoutine(routineInput, check.nextRunAt);
 						this.#runtime.events.emit({ type: "routine.updated", routine });
 						this.#audit(routine.botId, "routine.create", routine.name);
 						return json({ routine }, 201);
 					}
 				}
 				if (route[2] === "files") {
-					if (route[3] === "list" && request.method === "GET") {
+					if (route.length === 4 && route[3] === "list" && request.method === "GET") {
 						const dir = url.searchParams.get("path") ?? "";
 						return json({ entries: await this.#runtime.listFiles(botId, dir) });
 					}
-					const path = url.searchParams.get("path") ?? "";
-					if (!path) return error("File path is required.");
-					if (request.method === "GET") {
-						const bytes = await this.#runtime.readFile(botId, path);
-						return new Response(new Blob([Uint8Array.from(bytes)]), {
-							headers: { "content-type": "application/octet-stream" },
-						});
-					}
-					if (request.method === "POST") {
-						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
-						await this.#runtime.writeFile(botId, path, body);
-						return json({ ok: true });
+					if (route.length === 3) {
+						const path = url.searchParams.get("path") ?? "";
+						if (!path) return error("File path is required.");
+						if (request.method === "GET") {
+							const bytes = await this.#runtime.readFile(botId, path);
+							return new Response(new Blob([Uint8Array.from(bytes)]), {
+								headers: { "content-type": "application/octet-stream" },
+							});
+						}
+						if (request.method === "POST") {
+							const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
+							await this.#runtime.writeFile(botId, path, body);
+							return json({ ok: true });
+						}
 					}
 				}
-				if (route[2] === "terminal" && request.method === "POST") {
-					const body = await readLimitedJson<{ command?: unknown }>(request);
-					if (typeof body.command !== "string") return error("Command is required.");
+				if (route.length === 3 && route[2] === "terminal" && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					if (typeof body.command !== "string" || !body.command.trim()) return error("Command is required.");
 					return json(await this.#runtime.runTerminal(botId, body.command));
 				}
-				if (route[2] === "clipboard") {
+				if (route.length === 3 && route[2] === "clipboard") {
 					if (request.method === "GET") return json({ text: await this.#runtime.readClipboard(botId) });
 					if (request.method === "POST") {
-						const body = await readLimitedJson<{ text?: unknown }>(request);
+						const body = await readJsonRecord(request);
 						if (typeof body.text !== "string") return error("Clipboard text is required.");
 						await this.#runtime.writeClipboard(botId, body.text);
 						return json({ ok: true });
@@ -1384,35 +1520,31 @@ export class BotHostServer {
 					if (route.length === 3 && request.method === "GET") {
 						return json({ computer: await this.#runtime.getComputer(botId) });
 					}
-					if (route[3] === "stats" && request.method === "GET") {
+					if (route.length === 4 && route[3] === "stats" && request.method === "GET") {
 						return json({ stats: await this.#runtime.getContainerStats(botId) });
 					}
-					if (route[3] === "start" && request.method === "POST") {
+					if (route.length === 4 && route[3] === "start" && request.method === "POST") {
 						return json({ computer: await this.#runtime.startComputer(botId) });
 					}
-					if (route[3] === "stop" && request.method === "POST") {
+					if (route.length === 4 && route[3] === "stop" && request.method === "POST") {
 						return json({ computer: await this.#runtime.stopComputer(botId) });
 					}
-					if (route[3] === "restart" && request.method === "POST") {
+					if (route.length === 4 && route[3] === "restart" && request.method === "POST") {
 						return json({ computer: await this.#runtime.restartComputer(botId) });
 					}
-					if (route[3] === "recreate" && request.method === "POST") {
-						const body = await readLimitedJson<{ pull?: unknown }>(request).catch(
-							() => ({}) as { pull?: unknown },
-						);
-						return json({ computer: await this.#runtime.recreateComputer(botId, { pull: body?.pull === true }) });
+					if (route.length === 4 && route[3] === "recreate" && request.method === "POST") {
+						const body = await readOptionalJsonRecord(request);
+						return json({ computer: await this.#runtime.recreateComputer(botId, { pull: body.pull === true }) });
 					}
-					if (route[3] === "takeover" && request.method === "POST") {
-						const body = await readLimitedJson<{ preserveActiveRun?: unknown }>(request).catch(
-							() => ({}) as { preserveActiveRun?: unknown },
-						);
+					if (route.length === 4 && route[3] === "takeover" && request.method === "POST") {
+						const body = await readOptionalJsonRecord(request);
 						return json({
 							computer: await this.#runtime.takeover(botId, {
-								preserveActiveRun: body?.preserveActiveRun === true,
+								preserveActiveRun: body.preserveActiveRun === true,
 							}),
 						});
 					}
-					if (route[3] === "release" && request.method === "POST")
+					if (route.length === 4 && route[3] === "release" && request.method === "POST")
 						return json({ computer: await this.#runtime.release(botId) });
 				}
 			}
@@ -1420,8 +1552,13 @@ export class BotHostServer {
 				const routine = this.#store.getRoutine(route[1]);
 				if (!routine) return error("Routine not found.", 404);
 				if (route.length === 2 && request.method === "PATCH") {
-					const body = await readLimitedJson<Record<string, unknown>>(request);
-					if (!isPlainRecord(body)) return error("Invalid routine update.", 400);
+					const body = await readJsonRecord(request);
+					if (body.name !== undefined && (typeof body.name !== "string" || !body.name.trim())) {
+						return error("Routine name cannot be empty.", 400);
+					}
+					if (body.prompt !== undefined && (typeof body.prompt !== "string" || !body.prompt.trim())) {
+						return error("Routine prompt cannot be empty.", 400);
+					}
 					const nextEnabled = typeof body.enabled === "boolean" ? body.enabled : routine.enabled;
 					const scheduleChanged = body.schedule !== undefined;
 					const enabledChanged = typeof body.enabled === "boolean" && body.enabled !== routine.enabled;
@@ -1436,7 +1573,7 @@ export class BotHostServer {
 						nextSchedule = check.schedule;
 						nextRunAt = check.nextRunAt;
 					}
-					const updated = this.#store.updateRoutine(routine.id, {
+					let updated = this.#store.updateRoutine(routine.id, {
 						...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
 						...(typeof body.prompt === "string" && body.prompt.trim() ? { prompt: body.prompt.trim() } : {}),
 						...(scheduleChanged ? { schedule: nextSchedule } : {}),
@@ -1458,6 +1595,7 @@ export class BotHostServer {
 					if (updated) {
 						if (updated.enabled && !routine.enabled) {
 							this.#store.resetRoutineFailures(updated.id);
+							updated = this.#store.getRoutine(updated.id) ?? updated;
 						}
 						this.#runtime.events.emit({ type: "routine.updated", routine: updated });
 						this.#audit(updated.botId, "routine.update", updated.name);
@@ -1470,7 +1608,7 @@ export class BotHostServer {
 					this.#audit(routine.botId, "routine.delete", routine.name);
 					return json({ ok: true });
 				}
-				if (route[2] === "run" && request.method === "POST") {
+				if (route.length === 3 && route[2] === "run" && request.method === "POST") {
 					const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
 					const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
 					const run = await this.#runtime.runManual(
@@ -1483,19 +1621,20 @@ export class BotHostServer {
 					this.#audit(routine.botId, "routine.run", routine.name, run.id);
 					return json({ run }, 201);
 				}
-				if (route[2] === "pause" && request.method === "POST") {
+				if (route.length === 3 && route[2] === "pause" && request.method === "POST") {
 					const nextEnabled = !routine.enabled;
 					let nextRunAt: number | null = null;
 					if (nextEnabled) {
 						nextRunAt = nextFireAfter(routine.schedule, Date.now());
 						if (nextRunAt === null) return error("Invalid or expired schedule.", 400);
 					}
-					const updated = this.#store.updateRoutine(routine.id, {
+					let updated = this.#store.updateRoutine(routine.id, {
 						enabled: nextEnabled,
 						nextRunAt,
 					});
 					if (updated?.enabled && !routine.enabled) {
 						this.#store.resetRoutineFailures(updated.id);
+						updated = this.#store.getRoutine(updated.id) ?? updated;
 					}
 					if (updated) {
 						this.#runtime.events.emit({ type: "routine.updated", routine: updated });
@@ -1504,37 +1643,67 @@ export class BotHostServer {
 					return json({ routine: updated });
 				}
 			}
-			if (route[0] === "routine-proposals" && route[1] && route[2] === "resolve" && request.method === "POST") {
-				const body = await readLimitedJson<{ approved?: unknown }>(request);
+			if (
+				route.length === 3 &&
+				route[0] === "routine-proposals" &&
+				route[1] &&
+				route[2] === "resolve" &&
+				request.method === "POST"
+			) {
+				const body = await readJsonRecord(request);
 				const proposal = await this.#runtime.resolveRoutineProposal(route[1], body.approved === true);
 				return proposal ? json({ proposal }) : error("Routine proposal not found.", 404);
 			}
-			if (route[0] === "routine-proposals" && route[1] && route[2] === "undo" && request.method === "POST") {
+			if (
+				route.length === 3 &&
+				route[0] === "routine-proposals" &&
+				route[1] &&
+				route[2] === "undo" &&
+				request.method === "POST"
+			) {
 				const proposal = await this.#runtime.undoRoutineProposal(route[1]);
 				return proposal ? json({ proposal }) : error("Routine proposal not found.", 404);
 			}
 			if (route.length === 1 && route[0] === "runs" && request.method === "GET")
 				return json({ runs: this.#store.listRuns() });
-			if (route[0] === "runs" && route[1] && route[2] === "cancel" && request.method === "POST") {
+			if (
+				route.length === 3 &&
+				route[0] === "runs" &&
+				route[1] &&
+				route[2] === "cancel" &&
+				request.method === "POST"
+			) {
 				const run = await this.#runtime.cancelRun(route[1]);
 				return run ? json({ run }) : error("Run not found.", 404);
 			}
 			if (route.length === 1 && route[0] === "approvals" && request.method === "GET")
 				return json({ approvals: this.#store.listApprovals() });
-			if (route[0] === "approvals" && route[1] && route[2] === "resolve" && request.method === "POST") {
-				const body = await readLimitedJson<{ approved?: unknown; choice?: unknown }>(request);
+			if (
+				route.length === 3 &&
+				route[0] === "approvals" &&
+				route[1] &&
+				route[2] === "resolve" &&
+				request.method === "POST"
+			) {
+				const body = await readJsonRecord(request);
 				const choice = typeof body.choice === "string" ? body.choice : undefined;
 				const approval = await this.#runtime.resolveApproval(route[1], body.approved === true, choice);
 				return approval ? json({ approval }) : error("Approval not found.", 404);
 			}
-			if (route[0] === "delegations" && route[1] && route[2] === "answer" && request.method === "POST") {
-				const body = await readLimitedJson<{ answer?: unknown }>(request);
+			if (
+				route.length === 3 &&
+				route[0] === "delegations" &&
+				route[1] &&
+				route[2] === "answer" &&
+				request.method === "POST"
+			) {
+				const body = await readJsonRecord(request);
 				const answer = typeof body.answer === "string" ? body.answer.trim() : "";
 				if (!answer) return error("answer is required.", 400);
 				const result = this.#runtime.answerDelegation(route[1], answer);
 				return result.ok ? json(result) : error(result.error || "Waiting delegation not found.", 404);
 			}
-			if (route[0] === "search" && route[1] === "messages" && request.method === "GET") {
+			if (route.length === 2 && route[0] === "search" && route[1] === "messages" && request.method === "GET") {
 				const q = url.searchParams.get("q") ?? "";
 				const rawLimit = Number(url.searchParams.get("limit") ?? 30);
 				const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(60, Math.round(rawLimit))) : 30;
@@ -1572,9 +1741,9 @@ export class BotHostServer {
 					if (!group) return error("Group not found.", 404);
 					if (route.length === 2) {
 						if (request.method === "PATCH") {
-							const raw = await readLimitedJson<Record<string, unknown>>(request);
-							if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-								return error("Invalid group update payload.");
+							const raw = await readJsonRecord(request);
+							if (raw.name !== undefined && (typeof raw.name !== "string" || !raw.name.trim())) {
+								return error("Group name cannot be empty.", 400);
 							}
 							const patch: UpdateGroupInput = {
 								...(typeof raw.name === "string" ? { name: raw.name } : {}),
@@ -1603,12 +1772,18 @@ export class BotHostServer {
 					}
 					if (route[2] === "messages") {
 						if (route.length === 5 && route[4] === "view-card" && request.method === "PATCH") {
-							const body = await readLimitedJson<{ answer?: unknown; dismissed?: unknown }>(request);
+							const body = await readJsonRecord(request);
 							const answer = typeof body.answer === "string" ? body.answer : "";
-							const result = this.#runtime.answerViewCard("group", route[3]!, answer, body.dismissed === true);
+							const result = this.#runtime.answerViewCard(
+								"group",
+								route[3]!,
+								answer,
+								body.dismissed === true,
+								groupId,
+							);
 							return result.ok ? json(result) : error("Group message or view card not found.", 404);
 						}
-						if (request.method === "GET") {
+						if (route.length === 3 && request.method === "GET") {
 							const rawLimit = Number(url.searchParams.get("limit") ?? 250);
 							const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 250;
 							const rawBefore = url.searchParams.get("before");
@@ -1617,14 +1792,10 @@ export class BotHostServer {
 								Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
 							return json({ messages: this.#store.listGroupMessages(groupId, limit, beforeCreatedAt) });
 						}
-						if (request.method === "POST") {
-							const body = await readLimitedJson<{
-								content?: unknown;
-								attachments?: unknown;
-								clientMessageId?: unknown;
-							}>(request);
+						if (route.length === 3 && request.method === "POST") {
+							const body = await readJsonRecord(request, MAX_MESSAGE_JSON_BODY_BYTES);
 							const content = typeof body.content === "string" ? body.content : "";
-							const attachments = Array.isArray(body.attachments) ? body.attachments : undefined;
+							const attachments = validateAttachmentsArray(body.attachments);
 							const clientMessageId =
 								typeof body.clientMessageId === "string" && body.clientMessageId.trim()
 									? body.clientMessageId.trim().slice(0, 128)
@@ -1637,7 +1808,7 @@ export class BotHostServer {
 									message: await this.#runtime.sendGroupMessage(
 										groupId,
 										content,
-										attachments,
+										attachments as Parameters<BotRuntime["sendGroupMessage"]>[2],
 										clientMessageId,
 									),
 								},
@@ -1651,22 +1822,33 @@ export class BotHostServer {
 				return json({ audit: this.#store.listAudit() });
 			if (route.length === 1 && route[0] === "logs" && request.method === "GET") {
 				const rawLimit = Number(url.searchParams.get("limit") ?? 200);
-				return json({ logs: this.#store.listLogs(undefined, Number.isFinite(rawLimit) ? rawLimit : 200) });
+				const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 200;
+				return json({ logs: this.#store.listLogs(undefined, limit) });
 			}
 			if (route.length === 1 && route[0] === "models" && request.method === "GET") {
 				const botId = url.searchParams.get("botId") ?? undefined;
 				return json({ models: await this.#runtime.listModels(botId) });
 			}
 			if (route.length === 1 && route[0] === "sync-seed" && request.method === "POST") {
-				const body = await readLimitedJson<{ botId?: unknown }>(request).catch(() => ({ botId: undefined }));
+				const body = await readOptionalJsonRecord(request);
 				const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
 				return json(await this.#runtime.syncSeed(botId));
 			}
 			if (route[0] === "webhooks" && route.length === 2 && route[1]) {
 				const hookId = route[1];
 				if (request.method === "PATCH") {
-					const body = await readLimitedJson<unknown>(request);
-					if (!isPlainRecord(body)) return error("Webhook update payload must be a JSON object.", 400);
+					const body = await readJsonRecord(request);
+					if (body.name !== undefined && (typeof body.name !== "string" || !body.name.trim())) {
+						return error("Webhook name cannot be empty.", 400);
+					}
+					if (
+						body.rateLimitPerMin !== undefined &&
+						(typeof body.rateLimitPerMin !== "number" ||
+							!Number.isFinite(body.rateLimitPerMin) ||
+							body.rateLimitPerMin < 1)
+					) {
+						return error("rateLimitPerMin must be a positive number.", 400);
+					}
 					const updated = this.#store.updateWebhook(hookId, {
 						...(typeof body.name === "string" ? { name: body.name } : {}),
 						...(typeof body.promptTemplate === "string" ? { promptTemplate: body.promptTemplate } : {}),
@@ -1690,12 +1872,11 @@ export class BotHostServer {
 					const scopeId = url.searchParams.get("scopeId") ?? undefined;
 					const query = url.searchParams.get("q") ?? undefined;
 					const rawLimit = Number(url.searchParams.get("limit") ?? 100);
-					const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
 					return json({ items: this.#runtime.listMemories({ scope, scopeId, query, limit }) });
 				}
 				if (route.length === 1 && request.method === "POST") {
-					const body = await readLimitedJson<unknown>(request);
-					if (!isPlainRecord(body)) return error("Memory payload must be a JSON object.", 400);
+					const body = await readJsonRecord(request);
 					const rawScope = typeof body.scope === "string" ? body.scope : "bot";
 					const scope: BotMemoryScope =
 						rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot"
@@ -1703,11 +1884,15 @@ export class BotHostServer {
 							: "bot";
 					const scopeId =
 						typeof body.scopeId === "string"
-							? body.scopeId
+							? body.scopeId.trim()
 							: scope === "user" || scope === "team"
 								? "global"
 								: "";
+					if ((scope === "bot" || scope === "group") && !scopeId) {
+						return error(`scopeId is required for scope "${scope}".`, 400);
+					}
 					const content = typeof body.content === "string" ? body.content : "";
+					if (!content.trim()) return error("Memory content cannot be empty.", 400);
 					const rawKind = typeof body.kind === "string" ? body.kind : undefined;
 					const kind: BotMemoryKind | undefined =
 						rawKind === "fact" ||
@@ -1730,7 +1915,10 @@ export class BotHostServer {
 				if (route.length === 2 && route[1]) {
 					const memId = route[1];
 					if (request.method === "PATCH") {
-						const body = await readLimitedJson<Record<string, unknown>>(request);
+						const body = await readJsonRecord(request);
+						if (body.content !== undefined && (typeof body.content !== "string" || !body.content.trim())) {
+							return error("Memory content cannot be empty.", 400);
+						}
 						const rawKind = typeof body.kind === "string" ? body.kind : undefined;
 						const kind: BotMemoryKind | undefined =
 							rawKind === "fact" ||
@@ -1756,6 +1944,12 @@ export class BotHostServer {
 			return error("Not found.", 404);
 		} catch (cause) {
 			if (cause instanceof RequestBodyError) return error(cause.message, cause.status);
+			if (
+				cause instanceof SupervisorHttpError &&
+				(cause.status === 400 || cause.status === 404 || cause.status === 409 || cause.status === 413)
+			) {
+				return error(cause.message, cause.status);
+			}
 			return error(cause instanceof Error ? cause.message : String(cause), 500);
 		}
 	}

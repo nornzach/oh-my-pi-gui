@@ -185,6 +185,7 @@ export function ToolbarButton({
 }) {
 	return (
 		<button
+			aria-label={title}
 			className="flex h-6 w-6 items-center justify-center rounded text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:opacity-40"
 			disabled={disabled}
 			onClick={onClick}

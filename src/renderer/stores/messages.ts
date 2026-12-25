@@ -30,6 +30,7 @@ export interface MessagesSnapshot {
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
+	needsTranscriptSync?: boolean;
 }
 
 export interface MessagesStore {
@@ -813,6 +814,7 @@ export const createMessagesStore = () => {
 				totalMessages: state.totalMessages,
 				nextCursor: state.nextCursor,
 				isLoadingPage: state.isLoadingPage,
+				needsTranscriptSync: state.needsTranscriptSync,
 			};
 		},
 		restoreSnapshot: snapshot => {
@@ -841,6 +843,7 @@ export const createMessagesStore = () => {
 				totalMessages: snapshot.totalMessages,
 				nextCursor: snapshot.nextCursor,
 				isLoadingPage: snapshot.isLoadingPage,
+				needsTranscriptSync: snapshot.needsTranscriptSync ?? false,
 			});
 		},
 		reset: () => {

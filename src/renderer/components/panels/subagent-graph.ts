@@ -160,8 +160,9 @@ export function subagentPrimaryLabel(agent: SubagentSnapshot, maxLength = 60): s
 	const usableDescription = description && !isStepScaffoldingHeading(description) ? description : "";
 	const headline = assignmentHeadline(agent.assignment ?? agent.task ?? "");
 	const usableHeadline = headline && !isStepScaffoldingHeading(headline) ? headline : "";
-	const text = usableDescription || usableHeadline || agent.id.trim() || agent.agent;
-	return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
+	const limit = Math.max(1, maxLength);
+	const text = usableDescription || usableHeadline || agent.id?.trim() || agent.agent;
+	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
 /** What an agent runs as, under its title. The agents card and the Agents tab show the same facts. */
@@ -406,15 +407,15 @@ export function buildSubagentList(
 
 	const rows: SubagentListRow[] = [];
 	const visited = new Set<string>();
-	const visit = (parentId: string): void => {
-		for (const id of children.get(parentId) ?? []) {
-			if (visited.has(id)) continue;
-			visited.add(id);
-			const agent = agentById.get(id);
-			if (agent) rows.push({ agent, depth: Math.max(0, (depthById.get(id) ?? 1) - 1) });
-			visit(id);
-		}
-	};
-	visit(MAIN_NODE_ID);
+	const stack: string[] = [...(children.get(MAIN_NODE_ID) ?? [])].reverse();
+	while (stack.length > 0) {
+		const id = stack.pop()!;
+		if (visited.has(id)) continue;
+		visited.add(id);
+		const agent = agentById.get(id);
+		if (agent) rows.push({ agent, depth: Math.max(0, (depthById.get(id) ?? 1) - 1) });
+		const kids = children.get(id) ?? [];
+		for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);
+	}
 	return rows;
 }

@@ -628,5 +628,52 @@ providers:
 			).not.toThrow();
 			expect(listModelsProviders().find(p => p.id === "alias-srv")?.type).toBe("llama-server");
 		});
+
+		test("masks short API keys without disclosing the full secret and rejects invalid ids/numbers", () => {
+			upsertModelsProvider({
+				id: "short-key-srv",
+				api: "openai-completions",
+				baseUrl: "http://localhost:8080/v1",
+				apiKey: "abc1",
+				models: [{ id: "m1" }],
+			});
+			const view = listModelsProviders().find(p => p.id === "short-key-srv");
+			expect(view?.hasApiKey).toBe(true);
+			expect(view?.apiKeyPreview).toBe("••••");
+			expect(view?.apiKeyPreview).not.toContain("abc1");
+
+			for (const badId of ["", "  ", "__proto__", "constructor", "prototype"]) {
+				expect(() =>
+					upsertModelsProvider({
+						id: badId,
+						api: "openai-completions",
+						baseUrl: "http://localhost:8080/v1",
+						auth: "none",
+						models: [],
+					}),
+				).toThrow(/Invalid provider id/);
+				expect(() => deleteModelsProvider(badId)).toThrow(/Invalid provider id/);
+			}
+
+			expect(() =>
+				upsertModelsProvider({
+					id: "bad-num",
+					api: "openai-completions",
+					baseUrl: "http://localhost:8080/v1",
+					auth: "none",
+					models: [{ id: "m1", contextWindow: -100 }],
+				}),
+			).toThrow(/contextWindow/);
+
+			expect(() =>
+				upsertModelsProvider({
+					id: "bad-cost",
+					api: "openai-completions",
+					baseUrl: "http://localhost:8080/v1",
+					auth: "none",
+					models: [{ id: "m1", cost: { input: Number.NaN } }],
+				}),
+			).toThrow(/cost\.input/);
+		});
 	});
 });

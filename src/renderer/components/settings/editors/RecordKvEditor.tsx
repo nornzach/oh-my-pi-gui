@@ -79,7 +79,7 @@ export function RecordKvEditor({
 
 	const addEntry = () => {
 		setCollision(null);
-		setDraft({ key: "", value: valueOptions ? valueOptions[0].value : "" });
+		setDraft({ key: "", value: valueOptions?.[0]?.value ?? "" });
 	};
 
 	/** Keep the draft until it is a whole entry; then commit it as one. */
@@ -87,7 +87,8 @@ export function RecordKvEditor({
 		setDraft(next);
 		const key = next.key.trim();
 		if (!key || next.value.trim() === "") return;
-		if (key in value) {
+		if (key === "__proto__" || key === "constructor" || key === "prototype") return;
+		if (Object.hasOwn(value, key)) {
 			setCollision({ row: DRAFT_ROW, typed: key });
 			return;
 		}
@@ -148,6 +149,7 @@ export function RecordKvEditor({
 							</select>
 						) : (
 							<input
+								key={typeof v === "string" ? v : String(v)}
 								className={`${INPUT_CLASS} flex-1`}
 								defaultValue={typeof v === "string" ? v : String(v)}
 								disabled={disabled}

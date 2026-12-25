@@ -67,4 +67,18 @@ describe("runtime crash log", () => {
 			details: { launchInode: 100, currentInode: 101 },
 		});
 	});
+
+	it("preserves memory-watcher reports and drops non-finite numeric detail values", () => {
+		const report = normalizeRuntimeErrorReport({
+			source: "memory-watcher",
+			message: "watcher error",
+			details: { code: 1, badNan: Number.NaN, badInf: Number.POSITIVE_INFINITY },
+		});
+
+		expect(report).toMatchObject({
+			source: "memory-watcher",
+			message: "watcher error",
+			details: { code: 1 },
+		});
+	});
 });

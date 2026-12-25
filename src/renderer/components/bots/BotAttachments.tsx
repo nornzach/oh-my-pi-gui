@@ -1,13 +1,16 @@
 import { ExternalLink, FileText, Film, Image as ImageIcon, X } from "lucide-react";
-import { memo, useEffect, useState } from "react";
-import type { BotAttachment, BotAttachmentKind } from "../../../shared/bot-protocol";
-import { useT } from "../../lib/i18n";
+import { memo, useEffect, useRef, useState } from "react";
+import type { BotAttachment, BotAttachmentKind, BotHostMode } from "../../../shared/bot-protocol";
+import { describeError } from "../../lib/errors";
+import { translate, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
+import { toast } from "../../stores/toast";
 import { ZoomableImage } from "../common/ImageViewer";
 
 const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v|ogv)$/i;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic)$/i;
-const MAX_INLINE_DATA_BYTES = 10 * 1024 * 1024;
+export const MAX_REMOTE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_INLINE_DATA_BYTES = MAX_REMOTE_ATTACHMENT_BYTES;
 const MAX_VIDEO_OBJECT_PREVIEW_BYTES = 100 * 1024 * 1024;
 
 export function inferAttachmentKind(file: { type?: string; name: string }): BotAttachmentKind {
@@ -24,7 +27,15 @@ export function formatAttachmentSize(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function fileToDataUrl(file: File): Promise<string> {
+async function fileToDataUrl(file: File): Promise<string> {
+	if (typeof FileReader === "undefined") {
+		const buf = await file.arrayBuffer();
+		const bytes = new Uint8Array(buf);
+		let binary = "";
+		for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]!);
+		const mime = file.type || "application/octet-stream";
+		return `data:${mime};base64,${btoa(binary)}`;
+	}
 	const deferred = Promise.withResolvers<string>();
 	const reader = new FileReader();
 	reader.onload = () => deferred.resolve(typeof reader.result === "string" ? reader.result : "");
@@ -58,11 +69,19 @@ export function revokeAttachmentBlobUrls(attachments?: BotAttachment[]): void {
 export async function readBotAttachmentsFromFiles(
 	files: Iterable<File>,
 	requireInlineData = false,
+	options?: { onOversized?: (files: Array<{ name: string; size: number }>) => void },
 ): Promise<BotAttachment[]> {
 	const results: BotAttachment[] = [];
+	const oversized: Array<{ name: string; size: number }> = [];
 	for (const file of files) {
 		const kind = inferAttachmentKind(file);
+		const fallbackName = file.name || (kind === "image" ? "image.png" : kind === "video" ? "video.mp4" : "file");
 		const localPath = typeof window !== "undefined" ? window.omp?.app?.pathForFile?.(file) || undefined : undefined;
+		const needsInlineData = requireInlineData || !localPath;
+		if (needsInlineData && file.size > MAX_INLINE_DATA_BYTES) {
+			oversized.push({ name: fallbackName, size: file.size });
+			continue;
+		}
 		const mimeType =
 			file.type || (kind === "image" ? "image/png" : kind === "video" ? "video/mp4" : "application/octet-stream");
 		let data: string | undefined;
@@ -77,20 +96,27 @@ export async function readBotAttachmentsFromFiles(
 				}
 			}
 			// Only inline base64 when no local path exists or when targeting a remote/Docker host (#26).
-			if (!localPath || requireInlineData || !previewUrl) {
+			if (needsInlineData || !previewUrl) {
 				const dataUrl = await fileToDataUrl(file).catch(() => "");
 				if (dataUrl) {
 					if (!previewUrl) previewUrl = dataUrl;
-					if (!localPath || requireInlineData) {
+					if (needsInlineData) {
 						const comma = dataUrl.indexOf(",");
 						if (comma !== -1) data = dataUrl.slice(comma + 1);
 					}
 				}
 			}
-		} else if ((!localPath || requireInlineData) && file.size <= MAX_INLINE_DATA_BYTES) {
+		} else if (needsInlineData && file.size <= MAX_INLINE_DATA_BYTES) {
 			const dataUrl = await fileToDataUrl(file).catch(() => "");
 			const comma = dataUrl.indexOf(",");
 			if (comma !== -1) data = dataUrl.slice(comma + 1);
+		}
+
+		// Never stage a phantom attachment without either a local disk path or inline payload bytes.
+		if (needsInlineData && data === undefined) {
+			revokeBlobUrl(previewUrl);
+			revokeAttachmentBlobUrls(results);
+			throw new Error(`Failed to read ${fallbackName}.`);
 		}
 
 		if (
@@ -109,13 +135,26 @@ export async function readBotAttachmentsFromFiles(
 		results.push({
 			id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
 			kind,
-			name: file.name || (kind === "image" ? "image.png" : kind === "video" ? "video.mp4" : "file"),
+			name: fallbackName,
 			mimeType,
 			size: file.size,
 			...(localPath ? { path: localPath } : {}),
-			...(data ? { data } : {}),
+			...(data !== undefined ? { data } : {}),
 			...(previewUrl ? { previewUrl } : {}),
 		});
+	}
+	if (oversized.length > 0) {
+		if (options?.onOversized) {
+			options.onOversized(oversized);
+		} else {
+			revokeAttachmentBlobUrls(results);
+			throw new Error(
+				translate("bots.attachmentTooLarge", {
+					names: oversized.map(item => item.name).join(", "),
+					max: formatAttachmentSize(MAX_INLINE_DATA_BYTES),
+				}),
+			);
+		}
 	}
 	return results;
 }
@@ -173,20 +212,62 @@ export function BotAttachmentTray({
 	);
 }
 
+const DOWNLOAD_REVOKE_DELAY_MS = 15_000;
+
+async function openOrDownloadAttachment(
+	attachment: BotAttachment,
+	hostMode: BotHostMode,
+	botId?: string,
+): Promise<void> {
+	if (!attachment.path) return;
+	if (hostMode !== "local" && botId) {
+		try {
+			const blob = await useBotHostStore.getState().downloadFile(botId, attachment.path);
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement("a");
+			a.href = url;
+			a.download = attachment.name;
+			a.click();
+			setTimeout(() => revokeBlobUrl(url), DOWNLOAD_REVOKE_DELAY_MS);
+		} catch (err) {
+			toast({ variant: "error", title: translate("bots.actionFailed"), message: describeError(err) });
+		}
+		return;
+	}
+	try {
+		const res = await window.omp?.system?.openPath?.(attachment.path);
+		if (res && !res.ok && res.error) {
+			toast({ variant: "error", title: translate("bots.actionFailed"), message: res.error });
+		}
+	} catch (err) {
+		toast({ variant: "error", title: translate("bots.actionFailed"), message: describeError(err) });
+	}
+}
+
 function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; botId?: string }) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
-	const [resolvedUrl, setResolvedUrl] = useState<string | null>(attachment.previewUrl ?? null);
+	const inlinePreview =
+		attachment.previewUrl ??
+		(attachment.data ? `data:${attachment.mimeType || "image/png"};base64,${attachment.data}` : null);
+	const [diskImageUrl, setDiskImageUrl] = useState<string | null>(null);
+	const [fallbackAttempted, setFallbackAttempted] = useState(false);
+	const [loadFailed, setLoadFailed] = useState(false);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset recovery state when switching attachment or host mode
+	useEffect(() => {
+		setFallbackAttempted(false);
+		setLoadFailed(false);
+	}, [attachment.id, attachment.path, attachment.previewUrl, attachment.data, hostMode]);
+
+	const shouldLoadFromDisk = Boolean(attachment.path && (!inlinePreview || fallbackAttempted));
 
 	useEffect(() => {
-		if (attachment.previewUrl) {
-			setResolvedUrl(attachment.previewUrl);
+		if (!shouldLoadFromDisk || !attachment.path) {
+			setDiskImageUrl(null);
 			return;
 		}
-		if (!attachment.path) {
-			setResolvedUrl(null);
-			return;
-		}
+		setDiskImageUrl(null);
 		let cancelled = false;
 		let objectUrl: string | null = null;
 		if (hostMode !== "local" && botId) {
@@ -196,12 +277,14 @@ function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; 
 				.then(blob => {
 					if (cancelled) return;
 					if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-						objectUrl = URL.createObjectURL(blob);
-						setResolvedUrl(objectUrl);
+						const typed =
+							attachment.mimeType && !blob.type ? new Blob([blob], { type: attachment.mimeType }) : blob;
+						objectUrl = URL.createObjectURL(typed);
+						setDiskImageUrl(objectUrl);
 					}
 				})
 				.catch(() => {
-					if (!cancelled) setResolvedUrl(null);
+					if (!cancelled) setDiskImageUrl(null);
 				});
 			return () => {
 				cancelled = true;
@@ -209,14 +292,14 @@ function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; 
 			};
 		}
 		if (typeof window === "undefined" || !window.omp?.fs?.readImage) {
-			setResolvedUrl(null);
+			setDiskImageUrl(null);
 			return;
 		}
 		void window.omp.fs
 			.readImage(attachment.path)
 			.then(res => {
 				if (!cancelled && res?.ok && res.dataUrl) {
-					setResolvedUrl(res.dataUrl);
+					setDiskImageUrl(res.dataUrl);
 				}
 			})
 			.catch(() => {
@@ -225,12 +308,25 @@ function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; 
 		return () => {
 			cancelled = true;
 		};
-	}, [attachment.previewUrl, attachment.path, botId, hostMode]);
+	}, [attachment.mimeType, attachment.path, botId, hostMode, shouldLoadFromDisk]);
+
+	const resolvedUrl = loadFailed ? null : (diskImageUrl ?? (fallbackAttempted ? null : inlinePreview));
 
 	if (resolvedUrl) {
 		return (
 			<div className="overflow-hidden rounded-xl border border-(--omp-border-muted)/70">
-				<ZoomableImage src={resolvedUrl} alt={attachment.name} className="max-h-48 max-w-[240px] object-cover" />
+				<ZoomableImage
+					src={resolvedUrl}
+					alt={attachment.name}
+					onError={() => {
+						if (!fallbackAttempted && attachment.path && resolvedUrl === inlinePreview) {
+							setFallbackAttempted(true);
+						} else {
+							setLoadFailed(true);
+						}
+					}}
+					className="max-h-48 max-w-[240px] object-cover"
+				/>
 			</div>
 		);
 	}
@@ -247,6 +343,14 @@ function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; 
 			: null;
 	const [diskVideoUrl, setDiskVideoUrl] = useState<string | null>(null);
 	const [fallbackAttempted, setFallbackAttempted] = useState(false);
+	const [opening, setOpening] = useState(false);
+	const openingRef = useRef(false);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset fallback state when switching attachment or host mode
+	useEffect(() => {
+		setFallbackAttempted(false);
+	}, [attachment.id, attachment.path, attachment.previewUrl, hostMode]);
+
 	const shouldLoadFromDisk = Boolean(attachment.path && (!inlinePreview || fallbackAttempted));
 
 	useEffect(() => {
@@ -254,6 +358,7 @@ function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; 
 			setDiskVideoUrl(null);
 			return;
 		}
+		setDiskVideoUrl(null);
 		let cancelled = false;
 		let openedUrl: string | null = null;
 		let objectUrl: string | null = null;
@@ -305,25 +410,20 @@ function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; 
 	}, [attachment.mimeType, attachment.path, botId, hostMode, shouldLoadFromDisk]);
 
 	const activeVideoUrl = diskVideoUrl ?? (fallbackAttempted ? null : inlinePreview);
+	const canOpenRemote = Boolean(hostMode !== "local" && botId && attachment.path);
+	const canOpenLocal = Boolean(
+		hostMode === "local" && attachment.path && typeof window !== "undefined" && window.omp?.system?.openPath,
+	);
+	const canOpen = canOpenRemote || canOpenLocal;
 
 	const openAttachment = () => {
-		if (!attachment.path) return;
-		if (hostMode !== "local" && botId) {
-			void useBotHostStore
-				.getState()
-				.downloadFile(botId, attachment.path)
-				.then(blob => {
-					const url = URL.createObjectURL(blob);
-					const a = document.createElement("a");
-					a.href = url;
-					a.download = attachment.name;
-					a.click();
-					setTimeout(() => URL.revokeObjectURL(url), 1000);
-				})
-				.catch(() => undefined);
-			return;
-		}
-		void window.omp?.system?.openPath?.(attachment.path);
+		if (!canOpen || openingRef.current) return;
+		openingRef.current = true;
+		setOpening(true);
+		void openOrDownloadAttachment(attachment, hostMode, botId).finally(() => {
+			openingRef.current = false;
+			setOpening(false);
+		});
 	};
 
 	return (
@@ -347,13 +447,14 @@ function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; 
 					<span className="truncate font-medium text-(--omp-text)">{attachment.name}</span>
 					<span className="shrink-0 text-omp-xxs text-(--omp-dim)">{formatAttachmentSize(attachment.size)}</span>
 				</div>
-				{attachment.path && (
+				{canOpen && (
 					<button
 						type="button"
+						disabled={opening}
 						onClick={openAttachment}
 						title={t("bots.openFile")}
 						aria-label={t("bots.openFile")}
-						className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
 					>
 						<ExternalLink size={11} />
 					</button>
@@ -373,6 +474,8 @@ function BotFileAttachmentPill({
 	openLabel: string;
 }) {
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const [opening, setOpening] = useState(false);
+	const openingRef = useRef(false);
 	const canOpenRemote = Boolean(hostMode !== "local" && botId && attachment.path);
 	const canOpenLocal = Boolean(
 		hostMode === "local" && attachment.path && typeof window !== "undefined" && window.omp?.system?.openPath,
@@ -389,27 +492,18 @@ function BotFileAttachmentPill({
 		return (
 			<button
 				type="button"
+				disabled={opening}
 				onClick={() => {
-					if (!attachment.path) return;
-					if (canOpenRemote && botId) {
-						void useBotHostStore
-							.getState()
-							.downloadFile(botId, attachment.path)
-							.then(blob => {
-								const url = URL.createObjectURL(blob);
-								const a = document.createElement("a");
-								a.href = url;
-								a.download = attachment.name;
-								a.click();
-								setTimeout(() => URL.revokeObjectURL(url), 1000);
-							})
-							.catch(() => undefined);
-						return;
-					}
-					void window.omp?.system?.openPath?.(attachment.path);
+					if (openingRef.current) return;
+					openingRef.current = true;
+					setOpening(true);
+					void openOrDownloadAttachment(attachment, hostMode, botId).finally(() => {
+						openingRef.current = false;
+						setOpening(false);
+					});
 				}}
 				title={`${openLabel}: ${attachment.path || attachment.name}`}
-				className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-omp-xs transition-colors hover:border-(--omp-accent)/60 hover:bg-(--omp-selected-bg)"
+				className="omp-bot-surface-subtle inline-flex max-w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-omp-xs transition-colors hover:border-(--omp-accent)/60 hover:bg-(--omp-selected-bg) disabled:opacity-50"
 			>
 				{icon}
 				<span className="truncate font-medium text-(--omp-text)">{attachment.name}</span>

@@ -1,7 +1,16 @@
 import { ChevronDown, ChevronRight, FilePlus2 } from "lucide-react";
 import { useState } from "react";
 import { DiffView } from "../../lib/diff";
-import { basename, cx, dirname, headLines, languageFromPath, resultDetails, resultText } from "../../lib/format";
+import {
+	basename,
+	cx,
+	dirname,
+	headLines,
+	languageFromPath,
+	resultDetails,
+	resultText,
+	sanitizeToolText,
+} from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { CodeBlock } from "../chat/CodeBlock";
@@ -104,7 +113,7 @@ export function WriteRenderer({ args, result, isError, isPartial, partialResult,
 			</div>
 			{open && isError && errorText?.head && (
 				<div className="max-h-72 overflow-y-auto rounded-lg border border-[var(--omp-error)]/35 bg-[var(--omp-error-dim)] px-3 py-2 font-mono text-omp-sm break-words whitespace-pre-wrap text-[var(--omp-error)]">
-					{errorText.head}
+					{sanitizeToolText(errorText.head)}
 				</div>
 			)}
 			{!isError && open && diff && (

@@ -50,6 +50,7 @@ import { useSessionList } from "../../hooks/use-session-list";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { actionChords, KEYMAP_ACTION_BY_ID, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
 import { copySessionId, copySessionLink, insertSessionReference } from "../../lib/session-reference";
@@ -363,7 +364,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 	const tabWidth = useUiStore(s => s.tabWidth);
 	const tabRows = useUiStore(s => s.tabRows);
 	const hasLiveDraft = useComposerStore(s => s.draft.trim().length > 0);
-	const liveAttachmentCount = useComposerStore(s => s.images.length + s.files.length);
+	const liveAttachmentCount = useComposerStore(s => s.images.length + s.audios.length + s.files.length);
 	const liveMessageCount = useSessionStore(s => s.messageCount);
 	const liveStreaming = useSessionStore(s => s.isStreaming);
 	const liveCompacting = useSessionStore(s => s.isCompacting || s.isBackgroundCompacting);
@@ -379,10 +380,18 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 	const armedCloseTab = useUiStore(s => s.armedCloseTab);
 	const armCloseTab = useUiStore(s => s.armCloseTab);
 	const cancelCloseTab = useUiStore(s => s.cancelCloseTab);
-	const [tabMenu, setTabMenu] = useState<{ anchor: ContextMenuAnchor; tabId: string } | null>(null);
+	const [tabMenu, setTabMenu] = useState<{
+		anchor: ContextMenuAnchor;
+		tabId: string;
+		trigger?: HTMLElement | null;
+	} | null>(null);
 	const [folderPicker, setFolderPicker] = useState<FolderPicker | null>(null);
 	/** The all-tabs list ("switch"), or the partner picker for one tab's "Split with…". */
-	const [searchMenu, setSearchMenu] = useState<{ anchor: ContextMenuAnchor; pairWith: string | null } | null>(null);
+	const [searchMenu, setSearchMenu] = useState<{
+		anchor: ContextMenuAnchor;
+		pairWith: string | null;
+		trigger?: HTMLElement | null;
+	} | null>(null);
 	const [dragTabId, setDragTabId] = useState<string | null>(null);
 	const [dropMark, setDropMark] = useState<{ tabId: string; side: TabDropSide } | null>(null);
 	const [overflow, setOverflow] = useState({ hidden: 0, start: false, end: false });
@@ -459,9 +468,13 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 		if (!armedCloseTab) return;
 		const timer = window.setTimeout(cancelCloseTab, confirmCloseMs);
 		// Escape backs out of the close, and must claim the key: unclaimed, App
-		// aborts the active turn — the very run the confirm is protecting.
+		// aborts the active turn — the very run the confirm is protecting. Yield
+		// to any open dialog, menu, listbox, or [data-owns-escape] control.
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (!event.defaultPrevented && onEscape(event, cancelCloseTab)) event.stopPropagation();
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			if (document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return;
+			if (onEscape(event, cancelCloseTab)) event.stopPropagation();
 		};
 		window.addEventListener("keydown", onKeyDown, true);
 		return () => {
@@ -526,6 +539,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 				queue.followUp.length === 0 &&
 				composer.draft.trim().length === 0 &&
 				composer.images.length === 0 &&
+				composer.audios.length === 0 &&
 				composer.files.length === 0
 			);
 		});
@@ -772,8 +786,20 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 						aria-label={
 							overflow.hidden > 0 ? t("tabs.allTabsHidden", { count: overflow.hidden }) : t("tabs.allTabs")
 						}
+						aria-expanded={searchMenu !== null && searchMenu.pairWith === null}
+						aria-haspopup="dialog"
 						title={overflow.hidden > 0 ? t("tabs.allTabsHidden", { count: overflow.hidden }) : t("tabs.allTabs")}
-						onClick={event => setSearchMenu({ anchor: anchorBelow(event.currentTarget), pairWith: null })}
+						onClick={event => {
+							if (searchMenu && searchMenu.pairWith === null) {
+								setSearchMenu(null);
+								return;
+							}
+							setSearchMenu({
+								anchor: anchorBelow(event.currentTarget),
+								pairWith: null,
+								trigger: event.currentTarget,
+							});
+						}}
 						className={cx(iconButtonClass, overflow.hidden > 0 ? "px-1.5" : "w-6", multiRow && "mt-1")}
 					>
 						<ChevronDown aria-hidden="true" size={14} />
@@ -786,8 +812,20 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					<button
 						type="button"
 						aria-label={t("tabs.actions")}
+						aria-expanded={tabMenu !== null && tabMenu.trigger != null}
+						aria-haspopup="menu"
 						title={t("tabs.actions")}
-						onClick={event => setTabMenu({ anchor: anchorBelow(event.currentTarget), tabId: actionTabId })}
+						onClick={event => {
+							if (tabMenu && tabMenu.trigger === event.currentTarget) {
+								setTabMenu(null);
+								return;
+							}
+							setTabMenu({
+								anchor: anchorBelow(event.currentTarget),
+								tabId: actionTabId,
+								trigger: event.currentTarget,
+							});
+						}}
 						className={cx(iconButtonClass, "w-6", multiRow && "mt-1")}
 					>
 						<MoreHorizontal aria-hidden="true" size={14} />
@@ -799,6 +837,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 				<TabSearchMenu
 					x={searchMenu.anchor.x}
 					y={searchMenu.anchor.y}
+					trigger={searchMenu.trigger}
 					title={(() => {
 						const anchorTab = searchMenu.pairWith ? tabs.find(tab => tab.id === searchMenu.pairWith) : undefined;
 						return anchorTab ? t("tabs.pickPartner", { title: labelOf(anchorTab) }) : undefined;
@@ -981,6 +1020,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 						<ContextMenu
 							x={tabMenu.anchor.x}
 							y={tabMenu.anchor.y}
+							trigger={tabMenu.trigger}
 							onClose={() => setTabMenu(null)}
 							items={items}
 						/>

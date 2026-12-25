@@ -195,7 +195,7 @@ export function PrCenterWindow() {
 										{t("common.retry")}
 									</Button>
 								</div>
-							) : error ? null : listLoading && list.length === 0 ? (
+							) : listLoading && list.length === 0 ? (
 								<div className="flex flex-1 items-center justify-center gap-2 text-omp-md text-(--omp-dim)">
 									<Spinner size="sm" /> {t("prCenter.loading")}
 								</div>

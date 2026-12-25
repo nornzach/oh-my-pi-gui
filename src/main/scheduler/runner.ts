@@ -238,6 +238,7 @@ class RunStop extends Error {
 }
 
 function waitForReady(sidecar: RunSidecar, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(new RunStop("cancelled", "Cancelled"));
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	const timer = setTimeout(
 		() => finish(new RunStop("failed", "The agent did not start in time", "transient")),
@@ -414,6 +415,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		if (!(await deps.cwdExists(config.cwd))) {
 			throw new RunStop("blocked_config", `The workspace folder no longer exists: ${config.cwd}`, "config");
 		}
+		if (input.signal.aborted) throw new RunStop("cancelled", "Cancelled");
 		sidecar = deps.createSidecar({
 			cwd: config.cwd,
 			flags: runPolicyFlags(config.tools, config.model),
@@ -474,11 +476,13 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		for (;;) {
 			roundReport = null;
 			reportCalls = 0;
+			const remaining = deadline - deps.now();
 			try {
+				if (remaining <= 0) throw new RunStop("timed_out", "The run hit its time limit");
 				end = await promptAndWait(
 					sidecar,
 					message,
-					deadline - deps.now(),
+					remaining,
 					input.signal,
 					config.tools === "read_only" || (config.tools === "workspace" && worktree !== null),
 				);
@@ -614,6 +618,7 @@ function promptAndWait(
 	signal: AbortSignal,
 	allowMidRunRetry = false,
 ): Promise<PromptEnd> {
+	if (signal.aborted) return Promise.reject(new RunStop("cancelled", "Cancelled"));
 	const client = sidecar.rpcClient;
 	if (!client) return Promise.reject(new RunStop("failed", "The agent is not connected", "transient"));
 	const { promise, resolve, reject } = Promise.withResolvers<PromptEnd>();

@@ -52,7 +52,7 @@ export function formatDelegationSummary(delegation: BotDelegation, t: TranslateF
 		if (cleaned) return cleaned;
 	}
 
-	const goal = delegation.goal.trim();
+	const goal = typeof delegation.goal === "string" ? delegation.goal.trim() : "";
 	if (!goal) return t("bots.delegation.summaryFallback");
 
 	if (/\bbot_routine\b|\brecurring\s+routine\b|定时任务|周期任务/i.test(goal)) {
@@ -100,20 +100,17 @@ export function friendlyToolProgressLabel(
 	t: TranslateFn,
 ): string | null {
 	if (!step) return null;
-	const name = step.toolName.toLowerCase();
+	const name = (step.toolName ?? "").toLowerCase();
+	const args = step.args && typeof step.args === "object" ? step.args : undefined;
 	if (name.includes("routine") || name.includes("check_back")) {
 		return t("bots.progress.routine");
 	}
 	if (name === "create_bot" || name === "update_bot" || name === "configure_self") {
 		return t("bots.progress.configuringBot");
 	}
-	if (name === "delegate_work" || name === "dispatch_work" || name === "wait_work") {
+	if (/(?:^|[._:/-])(delegate_work|dispatch_work|wait_work)$/.test(name)) {
 		const rawTarget =
-			typeof step.args.to === "string"
-				? step.args.to.trim()
-				: typeof step.args.toBotId === "string"
-					? step.args.toBotId.trim()
-					: "";
+			typeof args?.to === "string" ? args.to.trim() : typeof args?.toBotId === "string" ? args.toBotId.trim() : "";
 		const targetBot = rawTarget
 			? (botsById.get(rawTarget) ??
 				Array.from(botsById.values()).find(b => b.name.toLowerCase() === rawTarget.toLowerCase()))

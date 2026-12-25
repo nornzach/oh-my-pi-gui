@@ -565,7 +565,10 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	}, []);
 
 	const handleScroll = useCallback(() => {
-		if (!userScrollIntentRef.current) return;
+		// Allow tailward scroll gestures to re-pin even after revealRow/endScrollGesture
+		// cleared `userScrollIntentRef` while the transcript remained unpinned.
+		const unpinnedTailward = !viewRef.current.pinned && gestureTowardTailRef.current === true;
+		if (!userScrollIntentRef.current && !unpinnedTailward) return;
 		const el = parentRef.current;
 		if (!el) return;
 		const anchor = readingAnchor(el);
@@ -599,9 +602,18 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const headForTail = useCallback((distance: number) => {
 		const el = parentRef.current;
 		if (gestureTowardTailRef.current !== true) aimedEndRef.current = null;
+		gestureAnchorRef.current = null;
 		gestureTowardTailRef.current = true;
 		// A trip made of several gestures keeps the end it first aimed for; a streaming reply has moved it on since.
-		if (el) aimedEndRef.current ??= aimedTranscriptEnd(el, distance);
+		if (el) {
+			aimedEndRef.current ??= aimedTranscriptEnd(el, distance);
+			// Already sitting at the live edge while unpinned (e.g. after revealRow on
+			// the last row): no scroll delta can fire, so re-pin immediately.
+			if (!viewRef.current.pinned && isTranscriptAtLiveEdge(el)) {
+				userScrollIntentRef.current = false;
+				setPinned(true);
+			}
+		}
 	}, []);
 
 	// A gesture can end without ever producing a scroll delta: a downward flick
@@ -1371,7 +1383,8 @@ export function TurnStatusRow() {
 		return last?.role === "assistant" && typeof last.errorMessage === "string" ? last.errorMessage : null;
 	});
 	const now = useNowTick(true);
-	const stop = () => void abortActiveTurn(rpc, tabId);
+	const stop = () =>
+		void abortActiveTurn(rpc, tabId).catch(cause => toast({ variant: "error", message: describeError(cause) }));
 
 	if (retryInfo) {
 		const remainingSeconds = Math.max(0, Math.ceil((retryInfo.startedAt + retryInfo.delayMs - now) / 1000));
@@ -1423,7 +1436,14 @@ export function TurnStatusRow() {
 						detail: t(`chat.maintenance.detail.${manualMaintenance.kind}`),
 					}}
 					label={t(`chat.maintenance.${manualMaintenance.kind}`)}
-					onStop={() => void rpc.abortCompaction()}
+					onStop={() =>
+						void rpc
+							.abortCompaction()
+							.then(response => {
+								if (!response.success) toast({ variant: "error", message: describeError(response.error) });
+							})
+							.catch(cause => toast({ variant: "error", message: describeError(cause) }))
+					}
 					slowHint={t("chat.maintenance.slow")}
 					startedAt={manualMaintenance.startedAt}
 				/>
@@ -1543,8 +1563,18 @@ function QueuedMessageBubble({ item, lane }: { item: RpcQueuedMessage; lane: Que
 	const rpc = useTabRpc();
 	const refreshQueue = useQueueStore(state => state.refresh);
 	const [removing, setRemoving] = useState(false);
+	const removingRef = useRef(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const remove = async () => {
+		if (removingRef.current) return;
+		removingRef.current = true;
 		setRemoving(true);
 		let failure: string | undefined;
 		try {
@@ -1554,7 +1584,8 @@ function QueuedMessageBubble({ item, lane }: { item: RpcQueuedMessage; lane: Que
 		} catch (cause) {
 			failure = describeError(cause);
 		}
-		setRemoving(false);
+		removingRef.current = false;
+		if (mountedRef.current) setRemoving(false);
 		toast({ variant: "error", title: t("pendingBubble.removeFailed"), message: failure });
 		await refreshQueue();
 	};

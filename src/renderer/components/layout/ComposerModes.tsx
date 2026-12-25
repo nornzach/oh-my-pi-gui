@@ -97,6 +97,7 @@ export function ComposerModes() {
 			setMenuOpen(false);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
+			if (document.querySelector('[role="dialog"]')) return;
 			onEscape(event, () => setMenuOpen(false));
 		};
 		document.addEventListener("pointerdown", onDown);
@@ -187,7 +188,8 @@ export function ComposerModes() {
 								"fixed z-[100] w-72 overflow-hidden rounded-xl border border-[var(--omp-border)] bg-[var(--omp-panel-bg)] p-1 shadow-[var(--omp-shadow-md)]",
 								menuClosing ? "omp-scale-out pointer-events-none" : "omp-pop-in",
 							)}
-							role="menu"
+							data-yields-to-dialog=""
+							role={menuClosing ? "presentation" : "menu"}
 							aria-busy={pending}
 							inert={pending || menuClosing}
 						>

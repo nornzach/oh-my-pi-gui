@@ -63,12 +63,13 @@ export function asTaskConfig(value: unknown): TaskConfig | null {
 		}
 		verify = { command: value.verify.command, timeoutMs: value.verify.timeoutMs };
 	}
+	const model = typeof value.model === "string" ? value.model.trim() || null : null;
 	return {
 		title: value.title,
 		prompt: value.prompt,
 		cwd: value.cwd,
 		schedule,
-		model: value.model === "" ? null : (value.model as string | null),
+		model,
 		tools: value.tools as TaskToolPolicy,
 		useWorktree: value.useWorktree,
 		depth,

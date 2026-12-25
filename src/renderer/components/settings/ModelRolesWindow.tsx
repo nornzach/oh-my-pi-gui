@@ -21,6 +21,7 @@ import type {
 } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -138,7 +139,9 @@ function RoleRow({
 				event.preventDefault();
 				moveOptionFocus(-1, "last");
 			} else if (event.key === "Escape") {
+				if (isImeKeyEvent(event)) return;
 				event.preventDefault();
+				event.stopPropagation();
 				closePicker();
 			}
 		},
@@ -220,6 +223,7 @@ function RoleRow({
 				{open && (
 					<div
 						className="absolute right-0 z-30 mt-1 max-h-72 w-[min(30rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-[var(--omp-border)] bg-[var(--omp-panel-bg)] p-1 shadow-[var(--omp-shadow-lg)]"
+						data-owns-escape
 						id={listId}
 						role="listbox"
 					>
@@ -230,8 +234,10 @@ function RoleRow({
 								className="min-w-0 flex-1 bg-transparent text-omp-sm text-[var(--omp-text)] outline-none"
 								onChange={event => setQuery(event.target.value)}
 								onKeyDown={event => {
+									if (isImeKeyEvent(event)) return;
 									if (event.key === "Escape") {
 										event.preventDefault();
+										event.stopPropagation();
 										closePicker();
 									} else if (event.key === "ArrowDown") {
 										event.preventDefault();
@@ -666,6 +672,7 @@ export function ModelRolesWindow() {
 									size="sm"
 									variant="ghost"
 									icon={<Trash2 size={12} />}
+									aria-label={t("modelRoles.presets.delete")}
 									disabled={!sidecarReady || presetBusy}
 									onClick={() => void handleDeletePreset(activePreset.name)}
 									title={t("modelRoles.presets.delete")}
@@ -677,12 +684,16 @@ export function ModelRolesWindow() {
 								<input
 									aria-label={t("modelRoles.presets.namePlaceholder")}
 									className="h-7 min-w-0 flex-1 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2 text-omp-sm text-[var(--omp-text)] focus:border-[var(--omp-border-accent)] focus:outline-none"
+									data-owns-escape
 									onChange={event => setSaveDraftName(event.target.value)}
 									onKeyDown={event => {
+										if (isImeKeyEvent(event)) return;
 										if (event.key === "Enter" && saveDraftName.trim()) {
 											event.preventDefault();
 											void handleSavePreset(saveDraftName);
 										} else if (event.key === "Escape") {
+											event.preventDefault();
+											event.stopPropagation();
 											setSavingAsNew(false);
 										}
 									}}

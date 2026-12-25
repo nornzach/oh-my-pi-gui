@@ -7,6 +7,7 @@
  */
 
 import type { HostToolDefinition } from "../../shared/rpc-types";
+import { isValidCalendarDatePrefix } from "../../shared/schedule";
 import type {
 	DraftProblem,
 	SchedulerLimits,
@@ -100,14 +101,15 @@ export function parseScheduleArgs(
 		}
 		case "interval": {
 			const minutes = typeof args.everyMinutes === "number" ? args.everyMinutes : Number(args.everyMinutes);
-			if (!Number.isFinite(minutes) || minutes <= 0) {
+			if (!Number.isFinite(minutes) || Math.round(minutes) <= 0) {
 				return { ok: false, error: "everyMinutes must be a positive number when scheduleKind is interval" };
 			}
 			const everyMs = Math.round(minutes) * 60_000;
 			return { ok: true, schedule: { kind: "interval", everyMs, anchor: context.now + everyMs } };
 		}
 		case "once": {
-			const at = Date.parse(text(args.at));
+			const rawAt = text(args.at);
+			const at = isValidCalendarDatePrefix(rawAt) ? Date.parse(rawAt) : Number.NaN;
 			if (!Number.isFinite(at))
 				return { ok: false, error: "at must be an ISO 8601 date-time when scheduleKind is once" };
 			return { ok: true, schedule: { kind: "once", at } };

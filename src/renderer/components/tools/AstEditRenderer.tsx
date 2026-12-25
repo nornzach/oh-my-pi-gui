@@ -1,6 +1,7 @@
 import { FileCode2 } from "lucide-react";
 import type { ReactNode } from "react";
-import { cx, resultDetails, resultText } from "../../lib/format";
+import { OutputText } from "../../lib/ansi";
+import { cx, resultDetails, resultText, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import type { ToolRendererProps } from "./ToolCard";
 
@@ -192,7 +193,7 @@ export function AstEditRenderer({ args, result, isError, isPartial, partialResul
 								if (row.type === "context") {
 									return (
 										<div key={ri} className="whitespace-pre-wrap px-2 text-[var(--omp-tool-output)]">
-											{row.content}
+											{sanitizeToolText(row.content)}
 										</div>
 									);
 								}
@@ -211,7 +212,9 @@ export function AstEditRenderer({ args, result, isError, isPartial, partialResul
 											{row.lineNo}
 										</span>
 										<span className="shrink-0 select-none opacity-60">{added ? "+" : "-"}</span>
-										<span className="min-w-0 flex-1 whitespace-pre-wrap">{row.content}</span>
+										<span className="min-w-0 flex-1 whitespace-pre-wrap">
+											{sanitizeToolText(row.content)}
+										</span>
 									</div>
 								);
 							})}
@@ -231,7 +234,7 @@ export function AstEditRenderer({ args, result, isError, isPartial, partialResul
 					<div className="text-[var(--omp-warning)]">{parseLabel}</div>
 					{parseErrors.map((err, i) => (
 						<div key={i} className="whitespace-pre-wrap text-[var(--omp-warning)]">
-							- {err}
+							- {sanitizeToolText(err)}
 						</div>
 					))}
 					{parseErrorsTotal > parseErrors.length && (
@@ -246,7 +249,7 @@ export function AstEditRenderer({ args, result, isError, isPartial, partialResul
 			{isPartial && <div className="text-omp-sm italic text-[var(--omp-dim)]">{t("tools.astedit.editing")}</div>}
 			{isError && (
 				<pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 font-mono text-omp-sm leading-[1.45] text-[var(--omp-error)]">
-					{text || t("tools.astedit.failed")}
+					{text ? <OutputText text={text} /> : t("tools.astedit.failed")}
 				</pre>
 			)}
 			{!isPartial && !isError && zeroResult && parseErrors.length === 0 && (

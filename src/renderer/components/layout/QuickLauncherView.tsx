@@ -16,11 +16,13 @@ export function QuickLauncherView() {
 	const [prompt, setPrompt] = useState("");
 	const [themeSelection, setThemeSelection] = useState<ThemeSelection>("light");
 	const inputRef = useRef<HTMLTextAreaElement>(null);
+	const submittingRef = useRef(false);
 
 	useEffect(() => initCustomThemes(), []);
 
 	useEffect(() => {
 		let cancelled = false;
+		let focusFrame = 0;
 		const syncTheme = () => {
 			void getPersistedThemeSelection()
 				.then(selection => {
@@ -32,13 +34,17 @@ export function QuickLauncherView() {
 		};
 		const focusInput = () => {
 			syncTheme();
-			requestAnimationFrame(() => inputRef.current?.focus());
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(focusFrame);
+			focusFrame = requestAnimationFrame(() => {
+				if (!cancelled) inputRef.current?.focus();
+			});
 		};
 		focusInput();
 		window.addEventListener("focus", focusInput);
 		window.addEventListener("storage", syncTheme);
 		return () => {
 			cancelled = true;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(focusFrame);
 			window.removeEventListener("focus", focusInput);
 			window.removeEventListener("storage", syncTheme);
 		};
@@ -54,14 +60,21 @@ export function QuickLauncherView() {
 
 	const dismiss = () => {
 		setPrompt("");
-		void window.omp?.quickLauncher?.toggle();
+		void Promise.resolve(window.omp?.quickLauncher?.toggle()).catch(() => {});
 	};
 
 	const submit = (autoSend: boolean) => {
 		const trimmed = prompt.trim();
-		if (!trimmed) return;
+		if (!trimmed || submittingRef.current) return;
+		submittingRef.current = true;
 		setPrompt("");
-		void window.omp?.quickLauncher?.submit({ prompt: trimmed, autoSend });
+		void Promise.resolve(window.omp?.quickLauncher?.submit({ prompt: trimmed, autoSend }))
+			.catch(() => {
+				setPrompt(current => current || trimmed);
+			})
+			.finally(() => {
+				submittingRef.current = false;
+			});
 	};
 
 	const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {

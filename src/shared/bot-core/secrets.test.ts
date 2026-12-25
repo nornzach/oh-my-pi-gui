@@ -75,4 +75,27 @@ describe("redactBotSecrets", () => {
 		expect(scrubbed.nested.clientSecret).toBe("[REDACTED]");
 		expect(scrubbed.nested.count).toBe(3);
 	});
+
+	it("redacts JWTs after a leading dot, escaped JSON/special-char passwords, secretKey, truncated PEM, and circular objects (R8)", () => {
+		const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789";
+		expect(redactBotSecrets(`.env ${jwt}`)).toBe(".env [REDACTED]");
+		expect(redactBotSecrets(`./config ${jwt}`)).toBe("./config [REDACTED]");
+
+		expect(redactBotSecrets('\\"password\\":\\"MySuperSecret123\\"')).not.toContain("MySuperSecret123");
+		expect(redactBotSecrets("password=Ab1!Cd2@Ef3#Gh4$")).toBe("password=[REDACTED]");
+		expect(redactBotSecrets("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtruncated")).toBe(
+			"[REDACTED_PRIVATE_KEY]",
+		);
+
+		const awsObj = { awsSecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", region: "us-east-1" };
+		const scrubbedAws = redactBotSecretsDeep(awsObj);
+		expect(scrubbedAws.awsSecretAccessKey).toBe("[REDACTED]");
+		expect(scrubbedAws.region).toBe("us-east-1");
+
+		const circular: Record<string, unknown> = { token: "plain-secret-value" };
+		circular.self = circular;
+		const scrubbedCirc = redactBotSecretsDeep(circular);
+		expect(scrubbedCirc.token).toBe("[REDACTED]");
+		expect(scrubbedCirc.self).toBe("[Circular]");
+	});
 });

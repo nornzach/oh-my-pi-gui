@@ -148,6 +148,7 @@ function SchemaSettingRow({
 	// The last save was written globally but a higher layer kept the old value.
 	const [overriddenSave, setOverriddenSave] = useState(false);
 	const savedTimer = useRef<number | undefined>(undefined);
+	const cancelledTextRef = useRef(false);
 	const tabId = useRuntimeTabId();
 	const restartPending = usePendingRestarts(tabId).some(pending => pending.path === entry.path);
 
@@ -252,6 +253,12 @@ function SchemaSettingRow({
 	);
 
 	const commitText = useCallback(() => {
+		if (cancelledTextRef.current) {
+			cancelledTextRef.current = false;
+			setDraft(null);
+			setError(null);
+			return;
+		}
 		if (draft === null || draft === baseDraft) {
 			setDraft(null);
 			setError(null);
@@ -294,6 +301,11 @@ function SchemaSettingRow({
 		if (isImeKeyEvent(event)) return;
 		if (event.key === "Enter") event.currentTarget.blur();
 		if (event.key === "Escape") {
+			if (dirty) {
+				event.preventDefault();
+				event.stopPropagation();
+			}
+			cancelledTextRef.current = true;
 			setDraft(null);
 			setError(null);
 			event.currentTarget.blur();
@@ -404,6 +416,14 @@ function SchemaSettingRow({
 								}))}
 								values={value as string[]}
 							/>
+							{entry.secret === true && (
+								<div className="mt-1.5 flex justify-end">
+									<Button onClick={() => setRevealed(false)} size="sm" type="button" variant="ghost">
+										<EyeOff size={12} className="mr-1 inline" />
+										{t("common.hide")}
+									</Button>
+								</div>
+							)}
 						</div>
 					) : bashPatterns ? (
 						<div className="mt-2">
@@ -431,6 +451,14 @@ function SchemaSettingRow({
 								valueKind={modelValued ? "model" : undefined}
 								valueOptions={approvalOptions}
 							/>
+							{entry.secret === true && (
+								<div className="mt-1.5 flex justify-end">
+									<Button onClick={() => setRevealed(false)} size="sm" type="button" variant="ghost">
+										<EyeOff size={12} className="mr-1 inline" />
+										{t("common.hide")}
+									</Button>
+								</div>
+							)}
 						</div>
 					) : (
 						<>
@@ -560,6 +588,7 @@ function SchemaSettingRow({
 				control = (
 					<Input
 						compact
+						data-owns-escape={dirty || undefined}
 						disabled={saving}
 						onBlur={commitText}
 						onChange={event => setDraft(event.target.value)}
@@ -610,6 +639,7 @@ function SchemaSettingRow({
 			control = (
 				<Input
 					compact
+					data-owns-escape={dirty || undefined}
 					disabled={saving}
 					error={error ?? undefined}
 					onBlur={commitText}
@@ -665,7 +695,9 @@ function SchemaSettingRow({
 				control = (
 					<div className="relative">
 						<Input
+							className={entry.secret === true ? "pr-8" : undefined}
 							compact
+							data-owns-escape={dirty || undefined}
 							disabled={saving}
 							onBlur={commitText}
 							onChange={event => setDraft(event.target.value)}

@@ -11,16 +11,20 @@ import type { SpawnWindow, WindowManager } from "./window";
 
 function sendMenuAction(windowManager: WindowManager, spawnWindow: SpawnWindow, action: MenuAction): void {
 	const win = windowManager.getTargetWindow();
-	if (win) {
+	if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
 		windowManager.revealWindow(win);
-		win.webContents.send(IPC_EVENTS.MENU_ACTION, { action });
+		if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+			win.webContents.send(IPC_EVENTS.MENU_ACTION, { action });
+		}
 		return;
 	}
 	// No windows open (macOS keep-running): spawn one and deliver once its
 	// renderer is up, instead of dropping the action silently.
 	const created = spawnWindow();
 	created?.once("ready-to-show", () => {
-		if (!created.isDestroyed()) created.webContents.send(IPC_EVENTS.MENU_ACTION, { action });
+		if (!created.isDestroyed() && !created.webContents.isDestroyed()) {
+			created.webContents.send(IPC_EVENTS.MENU_ACTION, { action });
+		}
 	});
 }
 
@@ -96,7 +100,7 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 						// the GUI-owned workspace, whereas the process cwd is "/" for an
 						// app launched from Finder.
 						const win = windowManager.getTargetWindow();
-						spawnWindow(win ? windowManager.recordFor(win)?.cwd : undefined);
+						spawnWindow(win && !win.isDestroyed() ? windowManager.recordFor(win)?.cwd : undefined);
 					},
 				},
 				...(process.platform === "darwin"
@@ -187,7 +191,15 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 					accelerator: "CmdOrCtrl+R",
 					click: () => {
 						const win = windowManager.getTargetWindow();
-						if (win && confirmDiscardFileDrafts(win)) win.webContents.reload();
+						if (
+							win &&
+							!win.isDestroyed() &&
+							confirmDiscardFileDrafts(win) &&
+							!win.isDestroyed() &&
+							!win.webContents.isDestroyed()
+						) {
+							win.webContents.reload();
+						}
 					},
 				},
 				{
@@ -195,7 +207,15 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 					accelerator: "CmdOrCtrl+Shift+R",
 					click: () => {
 						const win = windowManager.getTargetWindow();
-						if (win && confirmDiscardFileDrafts(win)) win.webContents.reloadIgnoringCache();
+						if (
+							win &&
+							!win.isDestroyed() &&
+							confirmDiscardFileDrafts(win) &&
+							!win.isDestroyed() &&
+							!win.webContents.isDestroyed()
+						) {
+							win.webContents.reloadIgnoringCache();
+						}
 					},
 				},
 				{ role: "toggleDevTools" },
@@ -238,7 +258,10 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 				{
 					label: mainT("menu.closeWindow", language),
 					accelerator: nativeShortcut("window.close"),
-					click: () => windowManager.getTargetWindow()?.close(),
+					click: () => {
+						const win = windowManager.getTargetWindow();
+						if (win && !win.isDestroyed()) win.close();
+					},
 				},
 				{ type: "separator" },
 				{ role: "minimize" },
@@ -366,7 +389,7 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 				},
 				{
 					label: mainT("menu.documentation", language),
-					click: () => void shell.openExternal("https://github.com/nornzach/oh-my-pi-gui"),
+					click: () => void shell.openExternal("https://github.com/nornzach/oh-my-pi-gui").catch(() => {}),
 				},
 			],
 		},

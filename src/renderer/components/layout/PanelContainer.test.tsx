@@ -314,4 +314,26 @@ describe("PanelContainer chat tab filter", () => {
 		expect(document.querySelector("aside pre")?.textContent).toContain("## Usage");
 		expect(document.querySelector("aside [data-marked]")?.textContent).toBe("5");
 	});
+
+	it("gives the close button an accessible label and stops resizing on pointercancel", async () => {
+		Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+		seedActiveTab("agent");
+		await mount(<PanelContainer />);
+
+		expect(document.querySelector('aside button[aria-label="Close panel"]')).not.toBeNull();
+
+		const aside = document.querySelector("aside") as HTMLElement;
+		const separator = document.querySelector('[role="separator"]') as HTMLElement & {
+			setPointerCapture: (pointerId: number) => void;
+		};
+		separator.setPointerCapture = vi.fn();
+
+		await act(async () => {
+			dispatchPointer(separator, "pointerdown", 1037);
+			dispatchPointer(separator, "pointermove", 900);
+			dispatchPointer(separator, "pointercancel", 900);
+			dispatchPointer(separator, "pointermove", 700);
+		});
+		expect(aside.style.width).toBe("540px");
+	});
 });

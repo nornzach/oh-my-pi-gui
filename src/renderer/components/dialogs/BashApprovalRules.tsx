@@ -121,6 +121,8 @@ export function BashApprovalRules({
 	const t = useT();
 	const mountedRef = useRef(true);
 	const savingRef = useRef(false);
+	const onSavingChangeRef = useRef(onSavingChange);
+	onSavingChangeRef.current = onSavingChange;
 	const [effectiveRules, setEffectiveRules] = useState<BashPatternRule[]>([]);
 	const [globalRules, setGlobalRules] = useState<BashPatternRule[]>([]);
 	const [allowedEnvVars, setAllowedEnvVars] = useState<string[]>([]);
@@ -145,6 +147,10 @@ export function BashApprovalRules({
 		mountedRef.current = true;
 		return () => {
 			mountedRef.current = false;
+			if (savingRef.current) {
+				savingRef.current = false;
+				onSavingChangeRef.current(false);
+			}
 		};
 	}, []);
 
@@ -212,7 +218,14 @@ export function BashApprovalRules({
 	) => {
 		const validAdditions = additions
 			.map(rule => ({ ...rule, match: normalizeBashPattern(rule.match) }))
-			.filter(rule => rule.match.length > 0 && !(rule.approval === "allow" && isWildcardOnlyPattern(rule.match)));
+			.filter(
+				rule =>
+					rule.match.length > 0 &&
+					!(
+						rule.approval === "allow" &&
+						(isWildcardOnlyPattern(rule.match) || hasUnsafeAllowShellSyntax(rule.match))
+					),
+			);
 		if (validAdditions.length === 0 || saving || savingRef.current) return;
 
 		savingRef.current = true;
@@ -610,7 +623,14 @@ export function BashApprovalRules({
 									<button
 										className="shrink-0 rounded border border-(--omp-border-muted) px-1.5 py-1 font-mono text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text) disabled:opacity-40"
 										disabled={saving}
-										onClick={() => updateDraft(index, { pattern: nextSuggestion.pattern })}
+										onClick={() => {
+											const clearAllow =
+												draft.decision === "allow" && !segmentAllowEligible(index, nextSuggestion.pattern);
+											updateDraft(index, {
+												pattern: nextSuggestion.pattern,
+												...(clearAllow ? { decision: "none" } : {}),
+											});
+										}}
 										title={nextSuggestion.pattern}
 										type="button"
 									>

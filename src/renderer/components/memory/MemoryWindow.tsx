@@ -11,7 +11,7 @@ import {
 	Settings2,
 	Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSessionList } from "../../hooks/use-session-list";
 import { describeError } from "../../lib/errors";
 import { cx, formatTimeAgo } from "../../lib/format";
@@ -33,7 +33,7 @@ import { SourcesView } from "./SourcesView";
 import { type MemoryProject, useMemoryProject } from "./use-memory-project";
 
 function iso(ms: number | undefined): string | undefined {
-	return ms === undefined ? undefined : new Date(ms).toISOString();
+	return ms !== undefined && Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
 /** A choice closes its menu before it acts (the menu leaves closing to its owner). */
@@ -110,6 +110,7 @@ function ProjectPicker({
 	projects: readonly MemoryProjectOption[];
 }) {
 	const t = useT();
+	const buttonRef = useRef<HTMLButtonElement>(null);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const current = projects.find(project => project.cwd === cwd);
 	const scopeLabel = current?.label ?? cwd ?? t("memory.project.all");
@@ -133,6 +134,7 @@ function ProjectPicker({
 	return (
 		<>
 			<button
+				ref={buttonRef}
 				aria-expanded={menu !== null}
 				aria-haspopup="menu"
 				className="no-drag omp-pressable inline-flex h-7 min-w-0 max-w-72 items-center gap-1.5 rounded-lg border border-(--omp-border-muted) px-2 text-omp-sm font-normal tracking-normal text-(--omp-text-secondary) hover:border-(--omp-border-strong) hover:text-(--omp-text)"
@@ -151,6 +153,7 @@ function ProjectPicker({
 				<ContextMenu
 					items={closing(items, () => setMenu(null))}
 					onClose={() => setMenu(null)}
+					trigger={buttonRef.current}
 					x={menu.x}
 					y={menu.y}
 				/>
@@ -161,9 +164,18 @@ function ProjectPicker({
 
 function ProjectActions({ project, onErase }: { project: MemoryProject; onErase: () => void }) {
 	const t = useT();
+	const buttonRef = useRef<HTMLButtonElement>(null);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const overview = project.overview;
 	const running = overview?.activity !== undefined;
+	const hasFiles = Boolean(
+		overview &&
+			(overview.summary ||
+				overview.full ||
+				overview.notes.length > 0 ||
+				overview.lessons.length > 0 ||
+				overview.playbooks.length > 0),
+	);
 	const items: ContextMenuItem[] = [
 		{
 			id: "settings",
@@ -175,7 +187,7 @@ function ProjectActions({ project, onErase }: { project: MemoryProject; onErase:
 			id: "folder",
 			label: t("memory.menu.folder"),
 			icon: FolderOpen,
-			disabled: !overview || (!overview.summary && overview.notes.length === 0 && overview.lessons.length === 0),
+			disabled: !hasFiles,
 			onSelect: () => {
 				if (overview) void window.omp.system.openPath(overview.root);
 			},
@@ -206,13 +218,15 @@ function ProjectActions({ project, onErase }: { project: MemoryProject; onErase:
 	return (
 		<>
 			<button
+				ref={buttonRef}
+				aria-expanded={menu !== null}
 				aria-haspopup="menu"
 				aria-label={t("memory.menu.label")}
 				className="rounded-lg p-1.5 text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:opacity-40"
 				disabled={!project.connected}
 				onClick={event => {
 					const box = event.currentTarget.getBoundingClientRect();
-					setMenu({ x: box.right - 240, y: box.bottom + 4 });
+					setMenu(current => (current ? null : { x: Math.max(8, box.right - 240), y: box.bottom + 4 }));
 				}}
 				type="button"
 			>
@@ -222,6 +236,7 @@ function ProjectActions({ project, onErase }: { project: MemoryProject; onErase:
 				<ContextMenu
 					items={closing(items, () => setMenu(null))}
 					onClose={() => setMenu(null)}
+					trigger={buttonRef.current}
 					x={menu.x}
 					y={menu.y}
 				/>
@@ -240,7 +255,23 @@ export function MemoryWindow() {
 	const [cwd, setCwd] = useState<string | null>(null);
 	const [eraseOpen, setEraseOpen] = useState(false);
 	const [erasing, setErasing] = useState(false);
-	const [updating, setUpdating] = useState(false);
+	const [updatingCwd, setUpdatingCwd] = useState<string | null>(null);
+	const erasingRef = useRef(false);
+	const updatingCwdRef = useRef<string | null>(null);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	// Close any pending erase confirmation if the project or modal visibility changes.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset dialog whenever scope or visibility changes
+	useEffect(() => {
+		setEraseOpen(false);
+	}, [cwd, open]);
 
 	const { sessions, isLoading, error: projectsError, refresh: refreshProjects } = useSessionList("global");
 	const aliases = useSidebarPrefs(state => state.groupAliases);
@@ -290,23 +321,34 @@ export function MemoryWindow() {
 		[pendingSkills, t],
 	);
 
+	const updating = cwd !== null && updatingCwd === cwd;
+
 	const runUpdate = async () => {
-		setUpdating(true);
+		if (!cwd || updatingCwdRef.current === cwd) return;
+		const target = cwd;
+		updatingCwdRef.current = target;
+		setUpdatingCwd(target);
 		try {
 			await project.update();
 		} finally {
-			setUpdating(false);
+			if (updatingCwdRef.current === target) updatingCwdRef.current = null;
+			if (mountedRef.current) setUpdatingCwd(current => (current === target ? null : current));
 		}
 	};
 
 	const erase = async () => {
+		if (!cwd || erasingRef.current) return;
+		erasingRef.current = true;
 		setErasing(true);
 		try {
 			const result = await project.edit({ kind: "erase" });
 			if (result?.ok) toast({ variant: "success", message: t("memory.toast.erased") });
 		} finally {
-			setErasing(false);
-			setEraseOpen(false);
+			erasingRef.current = false;
+			if (mountedRef.current) {
+				setErasing(false);
+				setEraseOpen(false);
+			}
 		}
 	};
 
@@ -349,7 +391,7 @@ export function MemoryWindow() {
 				</div>
 			);
 		}
-		if (!local) return <OtherBackend backend={overview.backend} onSwitch={() => void project.setEnabled(true)} />;
+		if (!local) return <OtherBackend backend={overview.backend} onSwitch={() => project.setEnabled(true)} />;
 		if (!overview.enabled) return <MemoryIntro overview={overview} onEnable={() => project.setEnabled(true)} />;
 		if (tab === "sources") return <SourcesView onOpenSession={close} overview={overview} project={project} />;
 		return (
@@ -427,7 +469,9 @@ export function MemoryWindow() {
 				busy={erasing}
 				confirmLabel={t("memory.erase.confirm")}
 				message={t("memory.erase.message")}
-				onCancel={() => setEraseOpen(false)}
+				onCancel={() => {
+					if (!erasingRef.current) setEraseOpen(false);
+				}}
 				onConfirm={() => void erase()}
 				open={eraseOpen}
 				title={t("memory.erase.title")}

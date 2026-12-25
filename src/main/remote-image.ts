@@ -113,7 +113,7 @@ async function requestPublicAddress(
 				});
 			},
 		);
-		request.once("error", pending.reject);
+		request.on("error", pending.reject);
 		request.end();
 	} catch (error) {
 		pending.reject(error);
@@ -156,45 +156,65 @@ export async function fetchRemoteImage(
 
 	const abort = new AbortController();
 	const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
+	let activeResponse: RemoteImageResponse | null = null;
 	try {
 		for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
 			signal.throwIfAborted();
 			const addresses = await raceAbort(network.resolve(url.hostname), signal);
 			if (addresses.length === 0 || addresses.some(({ address: ip }) => !isPublicAddress(ip))) return null;
 			const response = await network.request(url, addresses[0], signal);
+			activeResponse = response;
 			const status = response.statusCode ?? 0;
 			if ([301, 302, 303, 307, 308].includes(status)) {
 				response.cancel();
-				if (redirects === MAX_REDIRECTS || !response.headers.location) return null;
-				url = parseHttpUrl(new URL(response.headers.location, url).href);
+				activeResponse = null;
+				const location = response.headers.location;
+				if (redirects === MAX_REDIRECTS || typeof location !== "string" || !location) return null;
+				url = parseHttpUrl(new URL(location, url).href);
 				if (!url) return null;
 				continue;
 			}
-			if (status < 200 || status >= 300 || /^(?!identity$).+/i.test(response.headers["content-encoding"] ?? "")) {
+			const encoding = (response.headers["content-encoding"] ?? "").trim();
+			if (status < 200 || status >= 300 || /^(?!identity$).+/i.test(encoding)) {
 				response.cancel();
+				activeResponse = null;
 				return null;
 			}
 			const contentLength = Number(response.headers["content-length"]);
 			if (Number.isFinite(contentLength) && contentLength > FS_IMAGE_MAX_BYTES) {
 				response.cancel();
+				activeResponse = null;
 				return null;
 			}
 
 			const chunks: Uint8Array[] = [];
 			let size = 0;
+			let sniffedHeader = false;
 			for await (const chunk of response.body) {
 				size += chunk.byteLength;
 				if (size > FS_IMAGE_MAX_BYTES) {
 					response.cancel();
+					activeResponse = null;
 					return null;
 				}
 				chunks.push(chunk);
+				if (!sniffedHeader && size >= 512) {
+					sniffedHeader = true;
+					const prefix = Buffer.concat(chunks, size).subarray(0, 512);
+					if (!sniffImageMime(prefix)) {
+						response.cancel();
+						activeResponse = null;
+						return null;
+					}
+				}
 			}
+			activeResponse = null;
 			const bytes = Buffer.concat(chunks, size);
 			const mime = sniffImageMime(bytes.subarray(0, 512));
 			return mime ? `data:${mime};base64,${bytes.toString("base64")}` : null;
 		}
 	} catch {
+		activeResponse?.cancel();
 		return null;
 	} finally {
 		abort.abort();

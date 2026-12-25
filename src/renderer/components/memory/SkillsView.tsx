@@ -4,7 +4,7 @@
  * last looked, and keeps, edits, switches off, or removes each one.
  */
 import { Check, ChevronRight, Pencil, Sparkles, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcSkillDetail, RpcSkillInfo } from "../../../shared/rpc-types";
 import { refreshLearnedSkills } from "../../hooks/use-learned-skills";
 import { DiffView } from "../../lib/diff";
@@ -32,7 +32,7 @@ const AUTOLEARN = "autolearn.enabled";
 const STATE_ORDER: Record<SkillReviewState, number> = { new: 0, changed: 1, reviewed: 2 };
 
 function iso(ms: number | undefined): string | undefined {
-	return ms === undefined ? undefined : new Date(ms).toISOString();
+	return ms !== undefined && Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
 function Switch({
@@ -97,6 +97,15 @@ function SkillCard({
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [editing, setEditing] = useState<{ description: string; body: string } | null>(null);
 	const [busy, setBusy] = useState<"save" | "remove" | "review" | "toggle" | null>(null);
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 	// Only the read of the skill as it is now counts: once omp rewrites it, an
 	// older read would review — or diff — words the person never saw.
 	const detail = loaded && loaded.modifiedAt === skill.modifiedAt ? loaded : null;
@@ -130,14 +139,21 @@ function SkillCard({
 	}, [detail, diff, markReviewed, reviewed, state]);
 
 	const review = async () => {
-		if (!detail) return;
+		if (!detail || busyRef.current) return;
+		busyRef.current = true;
 		setBusy("review");
-		await markReviewed(detail);
-		setBusy(null);
-		onToggleExpanded();
+		try {
+			await markReviewed(detail);
+			if (mountedRef.current) onToggleExpanded();
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(null);
+		}
 	};
 
 	const setActive = async (enabled: boolean) => {
+		if (busyRef.current) return;
+		busyRef.current = true;
 		setBusy("toggle");
 		try {
 			const response = await rpc.setSkillEnabled(skill.name, enabled);
@@ -146,35 +162,40 @@ function SkillCard({
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
 		} finally {
-			setBusy(null);
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(null);
 		}
 	};
 
 	const save = async () => {
-		if (!editing) return;
+		if (!editing || busyRef.current) return;
+		const description = editing.description.trim();
+		if (!description || !editing.body.trim()) return;
+		busyRef.current = true;
 		setBusy("save");
 		try {
 			const response = await rpc.manageSkill({
 				action: "update",
 				name: skill.name,
-				description: editing.description.trim(),
+				description,
 				body: editing.body,
 			});
 			if (!response.success) throw new Error(response.error);
 			const fresh = await rpc.getSkillDetail(skill.name);
 			if (fresh.success) {
 				const next = fresh.data as RpcSkillDetail;
-				setLoaded(next);
+				if (mountedRef.current) setLoaded(next);
 				// The person's own words are reviewed by definition.
 				await markReviewed(next);
 			}
-			setEditing(null);
+			if (mountedRef.current) setEditing(null);
 			await onChanged();
 			toast({ variant: "success", message: t("memory.skills.saved") });
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
 		} finally {
-			setBusy(null);
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(null);
 		}
 	};
 
@@ -183,7 +204,8 @@ function SkillCard({
 	const provenanceMeta = provenance ? formatSkillProvenanceMeta(provenance, t) : null;
 
 	const remove = async () => {
-		if (!arm("remove")) return;
+		if (busyRef.current || !arm("remove")) return;
+		busyRef.current = true;
 		setBusy("remove");
 		try {
 			const response = await rpc.manageSkill({ action: "delete", name: skill.name });
@@ -198,7 +220,9 @@ function SkillCard({
 			});
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
-			setBusy(null);
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(null);
 		}
 	};
 
@@ -264,10 +288,11 @@ function SkillCard({
 						<div className="flex flex-col gap-3" data-owns-escape="">
 							<Input
 								aria-label={t("memory.skills.description")}
+								disabled={busy === "save"}
 								label={t("memory.skills.description")}
 								onChange={event => setEditing({ ...editing, description: event.target.value })}
 								onKeyDown={event => {
-									if (!isImeKeyEvent(event) && event.key === "Escape") setEditing(null);
+									if (!isImeKeyEvent(event) && event.key === "Escape" && !busyRef.current) setEditing(null);
 								}}
 								value={editing.description}
 							/>
@@ -275,19 +300,20 @@ function SkillCard({
 								aria-label={t("memory.skills.instructions")}
 								autoGrow
 								className="max-h-[40vh] min-h-40 overflow-y-auto text-omp-sm"
+								disabled={busy === "save"}
 								label={t("memory.skills.instructions")}
 								mono
 								onChange={event => setEditing({ ...editing, body: event.target.value })}
 								onKeyDown={event => {
 									if (isImeKeyEvent(event)) return;
-									if (event.key === "Escape") setEditing(null);
+									if (event.key === "Escape" && !busyRef.current) setEditing(null);
 									if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void save();
 								}}
 								value={editing.body}
 							/>
 							<div className="flex items-center gap-2">
 								<Button
-									disabled={!editing.description.trim() || !editing.body.trim()}
+									disabled={!editing.description.trim() || !editing.body.trim() || busy !== null}
 									icon={<Check size={12} />}
 									loading={busy === "save"}
 									onClick={() => void save()}
@@ -296,7 +322,13 @@ function SkillCard({
 								>
 									{t("common.save")}
 								</Button>
-								<Button icon={<X size={12} />} onClick={() => setEditing(null)} size="sm" variant="ghost">
+								<Button
+									disabled={busy !== null}
+									icon={<X size={12} />}
+									onClick={() => setEditing(null)}
+									size="sm"
+									variant="ghost"
+								>
 									{t("common.cancel")}
 								</Button>
 								<span className="ml-auto text-omp-xs text-(--omp-dim)">{t("memory.skills.editHint")}</span>
@@ -325,6 +357,7 @@ function SkillCard({
 							<div className="flex items-center gap-2 border-t border-(--omp-border-muted) pt-3">
 								{state !== "reviewed" && (
 									<Button
+										disabled={busy !== null}
 										icon={<Check size={12} />}
 										loading={busy === "review"}
 										onClick={() => void review()}
@@ -335,6 +368,7 @@ function SkillCard({
 									</Button>
 								)}
 								<Button
+									disabled={busy !== null}
 									icon={<Pencil size={12} />}
 									onClick={() => setEditing({ description: detail.description, body: detail.body })}
 									size="sm"
@@ -344,6 +378,7 @@ function SkillCard({
 								</Button>
 								<span className="flex-1" />
 								<Button
+									disabled={busy !== null}
 									icon={armed ? undefined : <Trash2 size={12} />}
 									loading={busy === "remove"}
 									onClick={() => void remove()}
@@ -374,33 +409,57 @@ export function SkillsView({ open }: { open: boolean }) {
 	const reviewed = useSkillReviewStore(state => state.reviewed);
 	const hydrated = useSkillReviewStore(state => state.hydrated);
 	const [autolearn, setAutolearn] = useState<boolean | null>(null);
+	const [autolearnSaving, setAutolearnSaving] = useState(false);
+	const [reviewingAll, setReviewingAll] = useState(false);
 	const [expanded, setExpanded] = useState<string | null>(null);
+	const autolearnSavingRef = useRef(false);
+	const reviewingAllRef = useRef(false);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const refresh = useCallback(() => refreshLearnedSkills(rpc), [rpc]);
 
 	useEffect(() => {
 		if (!open || !connected) return;
+		let cancelled = false;
 		void useSkillReviewStore.getState().hydrate();
 		void refresh();
 		void rpc
 			.getSettings([AUTOLEARN])
 			.then(response => {
-				if (!response.success) return;
+				if (cancelled || !response.success) return;
 				const values = (response.data as { values?: Record<string, unknown> } | undefined)?.values;
 				setAutolearn(values?.[AUTOLEARN] === true);
 			})
 			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
 	}, [connected, open, refresh, rpc]);
 
 	const setAutolearnOn = async (on: boolean) => {
+		if (autolearnSavingRef.current) return;
+		autolearnSavingRef.current = true;
+		setAutolearnSaving(true);
 		setAutolearn(on);
 		try {
 			const response = await rpc.setSetting(AUTOLEARN, on);
 			if (!response.success) throw new Error(response.error);
-			setAutolearn((response.data as { value?: unknown } | undefined)?.value === true);
+			if (mountedRef.current) {
+				setAutolearn((response.data as { value?: unknown } | undefined)?.value === true);
+			}
 		} catch (cause) {
-			setAutolearn(!on);
+			if (mountedRef.current) setAutolearn(!on);
 			toast({ variant: "error", message: describeError(cause) });
+		} finally {
+			autolearnSavingRef.current = false;
+			if (mountedRef.current) setAutolearnSaving(false);
 		}
 	};
 
@@ -416,14 +475,23 @@ export function SkillsView({ open }: { open: boolean }) {
 	const pending = cards.filter(card => card.state !== "reviewed").length;
 
 	const reviewAll = async () => {
-		for (const { skill, state } of cards) {
-			if (state === "reviewed") continue;
-			try {
-				const response = await rpc.getSkillDetail(skill.name);
-				if (response.success) await useSkillReviewStore.getState().markReviewed(response.data as RpcSkillDetail);
-			} catch {
-				// A skill that cannot be read stays unreviewed.
+		if (reviewingAllRef.current) return;
+		reviewingAllRef.current = true;
+		setReviewingAll(true);
+		try {
+			for (const { skill, state } of cards) {
+				if (!mountedRef.current) break;
+				if (state === "reviewed") continue;
+				try {
+					const response = await rpc.getSkillDetail(skill.name);
+					if (response.success) await useSkillReviewStore.getState().markReviewed(response.data as RpcSkillDetail);
+				} catch {
+					// A skill that cannot be read stays unreviewed.
+				}
 			}
+		} finally {
+			reviewingAllRef.current = false;
+			if (mountedRef.current) setReviewingAll(false);
 		}
 	};
 
@@ -444,7 +512,13 @@ export function SkillsView({ open }: { open: boolean }) {
 					<p className="mt-1 text-omp-sm leading-relaxed text-(--omp-muted)">{t("memory.skills.caption")}</p>
 				</div>
 				{pending > 1 && (
-					<Button className="shrink-0" onClick={() => void reviewAll()} size="sm" variant="ghost">
+					<Button
+						className="shrink-0"
+						loading={reviewingAll}
+						onClick={() => void reviewAll()}
+						size="sm"
+						variant="ghost"
+					>
 						{t("memory.skills.reviewAll", { count: pending })}
 					</Button>
 				)}
@@ -454,7 +528,7 @@ export function SkillsView({ open }: { open: boolean }) {
 				<Toggle
 					checked={autolearn === true}
 					description={t("memory.skills.autolearnHint")}
-					disabled={autolearn === null}
+					disabled={autolearn === null || autolearnSaving}
 					label={t("memory.skills.autolearn")}
 					onChange={on => void setAutolearnOn(on)}
 				/>

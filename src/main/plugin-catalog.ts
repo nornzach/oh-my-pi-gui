@@ -114,6 +114,7 @@ export class PluginCatalog {
 	#activeLogos = 0;
 	#logoQueue: Array<() => void> = [];
 	#inspections = new Map<string, IpcPluginInspection>();
+	#inspectionRequests = new Map<string, Promise<IpcPluginInspection>>();
 
 	constructor(deps: PluginCatalogDeps) {
 		this.#deps = deps;
@@ -183,26 +184,35 @@ export class PluginCatalog {
 
 	/** One request at a time. Whoever arrives during a request or a pause goes in the next one. */
 	async #runAccountLookups(): Promise<void> {
-		await this.#sleep(LOOKUP_GATHER_MS);
-		let failures = 0;
-		while (this.#waitingAccounts.size > 0) {
-			await this.#sleep(this.#accountLookupsPausedUntil - this.#now());
-			const keys = [...this.#waitingAccounts.keys()].slice(0, MAX_ACCOUNTS_PER_LOOKUP);
-			const answers = await this.#searchAccounts(keys);
-			if (!answers && ++failures < LOOKUP_ATTEMPTS) {
-				this.#accountLookupsPausedUntil = Math.max(
-					this.#accountLookupsPausedUntil,
-					this.#now() + LOOKUP_RETRY_WAIT_MS,
-				);
-				continue;
+		try {
+			await this.#sleep(LOOKUP_GATHER_MS);
+			let failures = 0;
+			while (this.#waitingAccounts.size > 0) {
+				await this.#sleep(this.#accountLookupsPausedUntil - this.#now());
+				const keys = [...this.#waitingAccounts.keys()].slice(0, MAX_ACCOUNTS_PER_LOOKUP);
+				const answers = await this.#searchAccounts(keys);
+				if (!answers && ++failures < LOOKUP_ATTEMPTS) {
+					this.#accountLookupsPausedUntil = Math.max(
+						this.#accountLookupsPausedUntil,
+						this.#now() + LOOKUP_RETRY_WAIT_MS,
+					);
+					continue;
+				}
+				failures = 0;
+				for (const key of keys) {
+					this.#waitingAccounts.get(key)?.(answers?.get(key) ?? null);
+					this.#waitingAccounts.delete(key);
+				}
 			}
-			failures = 0;
-			for (const key of keys) {
-				this.#waitingAccounts.get(key)?.(answers?.get(key) ?? null);
+		} catch {
+			// Any unexpected timer/fetch failure falls through to finally so waiting callers resolve cleanly.
+		} finally {
+			for (const [key, resolve] of this.#waitingAccounts) {
+				resolve(null);
 				this.#waitingAccounts.delete(key);
 			}
+			this.#accountLookupsRunning = false;
 		}
-		this.#accountLookupsRunning = false;
 	}
 
 	/**
@@ -311,7 +321,8 @@ export class PluginCatalog {
 	async inspect(payload: IpcPluginInspectPayload): Promise<IpcPluginInspection> {
 		const owner = payload?.owner;
 		const repo = payload?.repo;
-		const rootPath = payload?.path === undefined ? "" : normalizeRepoPath(String(payload.path));
+		const rootPath =
+			payload?.path === undefined ? "" : typeof payload.path === "string" ? normalizeRepoPath(payload.path) : null;
 		const ref = payload?.ref;
 		if (
 			typeof owner !== "string" ||
@@ -327,16 +338,25 @@ export class PluginCatalog {
 		const key = JSON.stringify([owner, repo, resolvedRef, rootPath, payload.components ?? null]);
 		const remembered = this.#inspections.get(key);
 		if (remembered) return remembered;
+		const pending = this.#inspectionRequests.get(key);
+		if (pending) return pending;
 
-		const result = await this.#inspectRepository(owner, repo, resolvedRef, rootPath, payload);
-		if (result.status === "ok") {
-			if (this.#inspections.size >= MAX_CACHED_INSPECTIONS) {
-				const oldest = this.#inspections.keys().next().value;
-				if (oldest !== undefined) this.#inspections.delete(oldest);
-			}
-			this.#inspections.set(key, result);
-		}
-		return result;
+		const request = this.#inspectRepository(owner, repo, resolvedRef, rootPath, payload)
+			.then(result => {
+				if (result.status === "ok") {
+					if (this.#inspections.size >= MAX_CACHED_INSPECTIONS) {
+						const oldest = this.#inspections.keys().next().value;
+						if (oldest !== undefined) this.#inspections.delete(oldest);
+					}
+					this.#inspections.set(key, result);
+				}
+				return result;
+			})
+			.finally(() => {
+				this.#inspectionRequests.delete(key);
+			});
+		this.#inspectionRequests.set(key, request);
+		return request;
 	}
 
 	async #inspectRepository(
@@ -359,7 +379,16 @@ export class PluginCatalog {
 			if (response.status === 403 || response.status === 429) return { status: "rate-limited" };
 			if (response.status === 404) return { status: "not-found" };
 			if (!response.ok) return { status: "unavailable" };
-			tree = (await response.json()) as TreeResponse;
+			const parsed: unknown = await response.json();
+			if (
+				typeof parsed !== "object" ||
+				parsed === null ||
+				Array.isArray(parsed) ||
+				((parsed as TreeResponse).tree !== undefined && !Array.isArray((parsed as TreeResponse).tree))
+			) {
+				return { status: "unavailable" };
+			}
+			tree = parsed as TreeResponse;
 		} catch {
 			return { status: "unavailable" };
 		}

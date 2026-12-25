@@ -11,7 +11,11 @@ export function projectRelativeFile(cwd: string, file: string): string | null {
 	if (isSessionOutputPath(file)) return null;
 	const path = file.replace(/\\/g, "/");
 	const root = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
-	const relative = root && path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+	const winDrive = /^[A-Za-z]:\//.test(root);
+	const matchesRoot =
+		Boolean(root) &&
+		(winDrive ? path.toLowerCase().startsWith(`${root.toLowerCase()}/`) : path.startsWith(`${root}/`));
+	const relative = matchesRoot ? path.slice(root.length + 1) : path;
 	if (ABSOLUTE_PATH.test(relative) || relative.startsWith("~/")) return null;
 	const parts: string[] = [];
 	for (const part of relative.split("/")) {

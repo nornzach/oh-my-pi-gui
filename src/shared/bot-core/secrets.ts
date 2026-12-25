@@ -20,14 +20,18 @@ const FIXED_PREFIX_PATTERNS: readonly RegExp[] = [
 ];
 
 const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_TRUNCATED_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
 
 const AUTH_HEADER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi;
 
-const KV_SECRET_PATTERN =
-	/(\b(?:[A-Z0-9_]*_)?(?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|x-api-key|authorization)\b["']?\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{8,})(["']?)/gi;
+const KV_SECRET_QUOTED_PATTERN =
+	/(\b(?:[A-Z0-9_]*_)?(?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|x-api-key|authorization)\b(?:\\?["'])?\s*[:=]\s*\\?(["']))([^"'\r\n\\]{8,})(\\?\2)/gi;
+
+const KV_SECRET_UNQUOTED_PATTERN =
+	/(\b(?:[A-Z0-9_]*_)?(?:api[_-]?key|password|passwd|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|x-api-key|authorization)\b\s*[:=]\s*)([^\s"',;{}[\]]{8,})/gi;
 
 const SENSITIVE_OBJECT_KEY_RE =
-	/(?:^|[_-])(?:api[_-]?key|password|passwd|secret|token|authorization|cookie|private[_-]?key)$/i;
+	/(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|private[_-]?key)$/i;
 
 const SENSITIVE_HEADER_KEY_RE =
 	/^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token)$/i;
@@ -134,23 +138,25 @@ function redactJwts(input: string): string {
 	let out = "";
 	let copied = 0;
 	let dot = input.indexOf(".");
-	while (dot > 0) {
-		let start = dot;
-		while (start > copied && isTokenChar(input.charCodeAt(start - 1))) start--;
-		let middle = dot + 1;
-		while (middle < input.length && isTokenChar(input.charCodeAt(middle))) middle++;
-		let end = middle + 1;
-		while (end < input.length && isTokenChar(input.charCodeAt(end))) end++;
-		const looksLikeJwt =
-			dot - start >= MIN_JWT_SEGMENT &&
-			input.charCodeAt(middle) === 46 &&
-			middle - dot - 1 >= MIN_JWT_SEGMENT &&
-			end - middle - 1 >= MIN_JWT_SEGMENT;
-		if (looksLikeJwt) {
-			out += `${input.slice(copied, start)}[REDACTED]`;
-			copied = end;
-			dot = input.indexOf(".", end);
-			continue;
+	while (dot !== -1) {
+		if (dot > copied) {
+			let start = dot;
+			while (start > copied && isTokenChar(input.charCodeAt(start - 1))) start--;
+			let middle = dot + 1;
+			while (middle < input.length && isTokenChar(input.charCodeAt(middle))) middle++;
+			let end = middle + 1;
+			while (end < input.length && isTokenChar(input.charCodeAt(end))) end++;
+			const looksLikeJwt =
+				dot - start >= MIN_JWT_SEGMENT &&
+				input.charCodeAt(middle) === 46 &&
+				middle - dot - 1 >= MIN_JWT_SEGMENT &&
+				end - middle - 1 >= MIN_JWT_SEGMENT;
+			if (looksLikeJwt) {
+				out += `${input.slice(copied, start)}[REDACTED]`;
+				copied = end;
+				dot = input.indexOf(".", end);
+				continue;
+			}
 		}
 		dot = input.indexOf(".", dot + 1);
 	}
@@ -164,9 +170,11 @@ function redactJwts(input: string): string {
 export function redactBotSecrets(input: string): string {
 	if (!input) return input;
 	let out = input.replace(PEM_PRIVATE_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
+	out = out.replace(PEM_TRUNCATED_KEY_PATTERN, "[REDACTED_PRIVATE_KEY]");
 	out = out.replace(URL_USERINFO_PATTERN, "$1$2:[REDACTED]@");
 	out = out.replace(AUTH_HEADER_PATTERN, "$1 [REDACTED]");
-	out = out.replace(KV_SECRET_PATTERN, "$1[REDACTED]$3");
+	out = out.replace(KV_SECRET_QUOTED_PATTERN, "$1[REDACTED]$4");
+	out = out.replace(KV_SECRET_UNQUOTED_PATTERN, "$1[REDACTED]");
 	out = redactJwts(redactKeywordSecrets(out));
 	for (const pattern of FIXED_PREFIX_PATTERNS) {
 		out = out.replace(pattern, "[REDACTED]");
@@ -174,37 +182,47 @@ export function redactBotSecrets(input: string): string {
 	return out;
 }
 
+function redactBotSecretsDeepInner<T>(value: T, ancestors: WeakSet<object>): T {
+	if (typeof value === "string") return redactBotSecrets(value) as T;
+	if (!value || typeof value !== "object") return value;
+	if (ancestors.has(value)) return "[Circular]" as T;
+	ancestors.add(value);
+	try {
+		if (Array.isArray(value)) {
+			let changed = false;
+			const out = value.map(item => {
+				const next = redactBotSecretsDeepInner(item, ancestors);
+				if (next !== item) changed = true;
+				return next;
+			});
+			return (changed ? out : value) as T;
+		}
+		const source = value as Record<string, unknown>;
+		let out: Record<string, unknown> | undefined;
+		for (const [key, item] of Object.entries(source)) {
+			const normalizedKey = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+			const next =
+				typeof item === "string" &&
+				item.length > 0 &&
+				item !== "••••••" &&
+				item !== "[REDACTED]" &&
+				SENSITIVE_OBJECT_KEY_RE.test(normalizedKey)
+					? "[REDACTED]"
+					: redactBotSecretsDeepInner(item, ancestors);
+			if (next === item) continue;
+			out ??= { ...source };
+			out[key] = next;
+		}
+		return (out ?? value) as T;
+	} finally {
+		ancestors.delete(value);
+	}
+}
+
 /**
  * Recursively redact all string values inside an object or array.
  * Returns the original reference unchanged when nothing needed redaction.
  */
 export function redactBotSecretsDeep<T>(value: T): T {
-	if (typeof value === "string") return redactBotSecrets(value) as T;
-	if (Array.isArray(value)) {
-		let changed = false;
-		const out = value.map(item => {
-			const next = redactBotSecretsDeep(item);
-			if (next !== item) changed = true;
-			return next;
-		});
-		return (changed ? out : value) as T;
-	}
-	if (!value || typeof value !== "object") return value;
-	const source = value as Record<string, unknown>;
-	let out: Record<string, unknown> | undefined;
-	for (const [key, item] of Object.entries(source)) {
-		const normalizedKey = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
-		const next =
-			typeof item === "string" &&
-			item.length > 0 &&
-			item !== "••••••" &&
-			item !== "[REDACTED]" &&
-			SENSITIVE_OBJECT_KEY_RE.test(normalizedKey)
-				? "[REDACTED]"
-				: redactBotSecretsDeep(item);
-		if (next === item) continue;
-		out ??= { ...source };
-		out[key] = next;
-	}
-	return (out ?? value) as T;
+	return redactBotSecretsDeepInner(value, new WeakSet<object>());
 }

@@ -117,6 +117,7 @@ import { BotBrandLogo } from "../bots/avatar/BotBrandLogo";
 import { Button } from "../common";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { anchorFromEvent, ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
+import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { Glide } from "../common/Glide";
 import { InlineConfirm } from "../common/InlineConfirm";
 import { LangSwitcher } from "../common/LangSwitcher";
@@ -362,6 +363,7 @@ export function Sidebar() {
 		[sidebarLimit],
 	);
 	const endSidebarDrag = useCallback(() => {
+		if (!sidebarDragging.current) return;
 		sidebarDragging.current = false;
 		void window.omp.prefs.set("sidebarWidth", sidebarWidthRef.current).catch(() => {});
 	}, []);
@@ -384,15 +386,21 @@ export function Sidebar() {
 	const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
 	const [renamingSessionPath, setRenamingSessionPath] = useState<string | null>(null);
 	const [renameDraft, setRenameDraft] = useState("");
+	const renameSettledRef = useRef(false);
 	// App, project and session menus.
 	const [moreMenu, setMoreMenu] = useState<ContextMenuAnchor | null>(null);
+	const moreButtonRef = useRef<HTMLButtonElement>(null);
 	const [navMenu, setNavMenu] = useState<{ itemId: string; anchor: ContextMenuAnchor } | null>(null);
 	const [draggingNavId, setDraggingNavId] = useState<string | null>(null);
 	const [navDropTarget, setNavDropTarget] = useState<
 		{ kind: "item"; id: string; side: NavDropPlacement } | { kind: "end" } | { kind: "more" } | null
 	>(null);
 	const moreMenuRef = useRef<HTMLDivElement>(null);
-	const [groupMenu, setGroupMenu] = useState<{ anchor: ContextMenuAnchor; group: WorkspaceGroup } | null>(null);
+	const [groupMenu, setGroupMenu] = useState<{
+		anchor: ContextMenuAnchor;
+		group: WorkspaceGroup;
+		trigger?: HTMLElement | null;
+	} | null>(null);
 	const [sessionMenu, setSessionMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
 	const [tagMenu, setTagMenu] = useState<{ anchor: ContextMenuAnchor; session: SessionInfo } | null>(null);
 	const [tagDraft, setTagDraft] = useState("");
@@ -430,11 +438,13 @@ export function Sidebar() {
 		if (!moreMenu) return;
 		const onDown = (event: PointerEvent) => {
 			if (draggingNavId) return;
-			if (!moreMenuRef.current?.contains(event.target as globalThis.Node | null)) setMoreMenu(null);
+			const target = event.target as globalThis.Node | null;
+			if (!moreMenuRef.current?.contains(target) && !moreButtonRef.current?.contains(target)) setMoreMenu(null);
 		};
 		const onKey = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
 			if (event.key === "Escape" || event.key === "Tab") {
+				if (document.querySelector('[role="dialog"]')) return;
 				event.preventDefault();
 				setMoreMenu(null);
 			}
@@ -463,19 +473,24 @@ export function Sidebar() {
 	}, [sessionTags]);
 	useEffect(() => {
 		if (!tagMenu) return;
+		const panel = tagMenuRef.current;
+		const unregister = registerDialogLayer(panel);
 		const onDown = (event: PointerEvent) => {
 			if (!tagMenuRef.current?.contains(event.target as globalThis.Node | null)) setTagMenu(null);
 		};
 		const onKey = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
-			if (event.key === "Escape") {
-				event.preventDefault();
-				setTagMenu(null);
-			}
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			const ownPanel = tagMenuRef.current;
+			if (ownPanel && !isTopmostDialog(ownPanel)) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			if (hasBlockingPopup(ownPanel)) return;
+			event.preventDefault();
+			setTagMenu(null);
 		};
 		document.addEventListener("pointerdown", onDown);
 		document.addEventListener("keydown", onKey, true);
 		return () => {
+			unregister();
 			document.removeEventListener("pointerdown", onDown);
 			document.removeEventListener("keydown", onKey, true);
 		};
@@ -837,7 +852,10 @@ export function Sidebar() {
 		useSessionFolders.getState().remove(session.path, activeFolder);
 		const tabs = useTabsStore.getState();
 		const tab = tabs.tabs.find(entry => tabFolderKey(entry) === session.path);
-		void tabs.refreshFolderView().then(() => tab && tabs.releaseUnreferencedTab(tab.id));
+		void tabs
+			.refreshFolderView()
+			.then(() => (tab ? tabs.releaseUnreferencedTab(tab.id) : undefined))
+			.catch(() => {});
 	};
 	const startNew = () => {
 		useUiStore.getState().returnToConversation();
@@ -851,7 +869,12 @@ export function Sidebar() {
 	// Explicit parallel action: open this session in a NEW window with its own
 	// sidecar, leaving the current window's running session untouched.
 	const openSessionInNewWindow = async (session: SessionInfo) => {
-		const ok = await window.omp.sessions.openInNewWindow({ sessionPath: session.path, cwd: session.cwd });
+		let ok = false;
+		try {
+			ok = await window.omp.sessions.openInNewWindow({ sessionPath: session.path, cwd: session.cwd });
+		} catch {
+			ok = false;
+		}
 		if (!ok) {
 			toast({ variant: "error", message: t("sidebar.newWindowFailed") });
 			return;
@@ -860,17 +883,20 @@ export function Sidebar() {
 	};
 
 	const startRename = (session: SessionInfo) => {
+		renameSettledRef.current = false;
 		setRenameDraft(session.title || session.firstMessage || "");
 		setRenamingSessionPath(session.path);
 		requestAnimationFrame(() => renameRef.current?.select());
 	};
 	const commitRename = (session: SessionInfo, value = renameDraft) => {
+		if (renameSettledRef.current) return;
+		renameSettledRef.current = true;
 		setRenamingSessionPath(null);
 		const name = value.trim();
 		if (!name || name === session.title) return;
 		void renameSession(session.path, name)
 			.then(() => {
-				if (session.id === sessionId) useSessionStore.setState({ sessionName: name });
+				if (useSessionStore.getState().sessionId === session.id) useSessionStore.setState({ sessionName: name });
 			})
 			.catch(error => toast({ variant: "error", title: t("sidebar.renameFailed"), message: String(error) }));
 	};
@@ -1073,7 +1099,9 @@ export function Sidebar() {
 							name: sessionDisplayTitle(spec.session, t("sidebar.untitled")),
 						})}
 						busy={deleting}
-						onCancel={() => setPendingDelete(null)}
+						onCancel={() => {
+							if (!deleting) setPendingDelete(null);
+						}}
 						onConfirm={() => void confirmDeleteSession(spec.session)}
 					/>
 				)}
@@ -1340,7 +1368,10 @@ export function Sidebar() {
 						onKeyDown={event => {
 							if (isImeKeyEvent(event)) return;
 							if (event.key === "Enter") commitRename(session, event.currentTarget.value);
-							onEscape(event, () => setRenamingSessionPath(null));
+							onEscape(event, () => {
+								renameSettledRef.current = true;
+								setRenamingSessionPath(null);
+							});
 						}}
 						onClick={event => event.stopPropagation()}
 						className="min-w-0 flex-1 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-1.5 py-0.5 text-omp-md text-[var(--omp-text)] outline-none"
@@ -1839,6 +1870,7 @@ export function Sidebar() {
 					</div>
 					{(secondaryNavigation.length > 0 || draggingNavId !== null) && (
 						<button
+							ref={moreButtonRef}
 							type="button"
 							aria-haspopup="menu"
 							aria-expanded={moreMenu !== null}
@@ -1950,6 +1982,9 @@ export function Sidebar() {
 							aria-label={t("sidebar.filterPlaceholder")}
 							className="min-w-0 flex-1 bg-transparent text-omp-xs text-[var(--omp-text)] outline-none placeholder:text-[var(--omp-dim)]"
 							onChange={e => setQuickFilter(e.target.value)}
+							onKeyDown={e => {
+								if (quickFilter) onEscape(e, () => setQuickFilter(""));
+							}}
 							placeholder={t("sidebar.filterPlaceholder")}
 							type="text"
 							value={quickFilter}
@@ -2066,7 +2101,13 @@ export function Sidebar() {
 												onClick={event => {
 													const rect = event.currentTarget.getBoundingClientRect();
 													setGroupMenu(
-														menuOpen ? null : { anchor: { x: rect.left, y: rect.bottom + 4 }, group },
+														menuOpen
+															? null
+															: {
+																	anchor: { x: rect.left, y: rect.bottom + 4 },
+																	group,
+																	trigger: event.currentTarget,
+																},
 													);
 												}}
 											>
@@ -2250,6 +2291,8 @@ export function Sidebar() {
 					onPointerDown={startSidebarDrag}
 					onPointerMove={onSidebarDrag}
 					onPointerUp={endSidebarDrag}
+					onPointerCancel={endSidebarDrag}
+					onLostPointerCapture={endSidebarDrag}
 					className="absolute inset-y-0 right-0 z-10 w-1 translate-x-1/2 cursor-col-resize transition-colors hover:bg-[var(--omp-accent)]/40 active:bg-[var(--omp-accent)] max-[1000px]:hidden"
 				/>
 			</aside>
@@ -2261,6 +2304,7 @@ export function Sidebar() {
 						ref={moreMenuRef}
 						role="menu"
 						data-sidebar-more-menu=""
+						data-yields-to-dialog=""
 						style={{
 							left: Math.max(
 								8,
@@ -2394,6 +2438,7 @@ export function Sidebar() {
 						<ContextMenu
 							x={groupMenu.anchor.x}
 							y={groupMenu.anchor.y}
+							trigger={groupMenu.trigger}
 							onClose={() => setGroupMenu(null)}
 							items={[
 								{
@@ -2598,11 +2643,16 @@ export function Sidebar() {
 										const pinned = !pinnedSessions.includes(sessionMenu.session.path);
 										useSidebarPrefs.getState().toggleSessionPin(sessionMenu.session.path);
 										setSessionMenu(null);
-										void tabRpc.setSessionPinned(sessionMenu.session.id, pinned).then(response => {
-											if (!response.success) {
+										void tabRpc
+											.setSessionPinned(sessionMenu.session.id, pinned)
+											.then(response => {
+												if (!response.success) {
+													toast({ variant: "warning", message: t("sidebar.pinSyncFailed") });
+												}
+											})
+											.catch(() => {
 												toast({ variant: "warning", message: t("sidebar.pinSyncFailed") });
-											}
-										});
+											});
 									},
 								},
 								{
@@ -2790,7 +2840,9 @@ export function Sidebar() {
 					if (pendingDelete?.kind === "group") void confirmDeleteGroup(pendingDelete.group);
 					else if (pendingDelete?.kind === "selection") void confirmDeleteSelection(pendingDelete.sessions);
 				}}
-				onCancel={() => setPendingDelete(null)}
+				onCancel={() => {
+					if (!deleting) setPendingDelete(null);
+				}}
 			/>
 		</>
 	);

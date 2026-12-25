@@ -205,4 +205,32 @@ describe("BashPatternsEditor (#125)", () => {
 		});
 		expect(committed[3]).toEqual([{ match: "git *", approval: "allow", env: ["CI", "GIT_PAGER"] }]);
 	});
+
+	it("commits an edited pattern only once when Enter triggers a synchronous blur", async () => {
+		await mount([{ match: "git status*", approval: "allow" }]);
+
+		const input = document.body.querySelector("input") as unknown as HTMLInputElement;
+		await act(async () => {
+			reactProps(input).onFocus?.({ target: input, currentTarget: input });
+		});
+		await setInputValue(input, "git diff*");
+
+		const currentTarget = {
+			blur: () => {
+				reactProps(input).onBlur?.({ target: input, currentTarget: input });
+			},
+		};
+		await act(async () => {
+			reactProps(input).onKeyDown?.({
+				key: "Enter",
+				isComposing: false,
+				keyCode: 13,
+				preventDefault: () => {},
+				currentTarget,
+			});
+		});
+
+		expect(onCommit).toHaveBeenCalledTimes(1);
+		expect(committed).toEqual([[{ match: "git diff*", approval: "allow" }]]);
+	});
 });

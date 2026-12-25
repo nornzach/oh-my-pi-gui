@@ -175,6 +175,7 @@ const CHANGE_STATUS_CLASS: Record<string, string> = {
 function ChangesCard() {
 	const t = useT();
 	const setPanelTab = useUiStore(state => state.setPanelTab);
+	const setDiffScope = useUiStore(state => state.setDiffScope);
 	const changes = useWorkingTreeChanges(true);
 	const files = changes?.files ?? [];
 
@@ -182,7 +183,13 @@ function ChangesCard() {
 		<Card
 			action={
 				files.length > 0 ? (
-					<CardLink label={t("overview.changes.review")} onClick={() => setPanelTab("diff")} />
+					<CardLink
+						label={t("overview.changes.review")}
+						onClick={() => {
+							setDiffScope("repository");
+							setPanelTab("diff");
+						}}
+					/>
 				) : undefined
 			}
 			icon={GitCompare}
@@ -304,6 +311,11 @@ function RunningCard() {
 							</button>
 						</li>
 					))}
+					{sideQuestions.length > RUNNING_PREVIEW && (
+						<li className="text-omp-sm text-(--omp-dim)">
+							{t("overview.more", { count: sideQuestions.length - RUNNING_PREVIEW })}
+						</li>
+					)}
 					{tasks.length > 0 && (
 						<li>
 							<div className="text-(--omp-text)">
@@ -338,6 +350,14 @@ function ServersCard() {
 	const [servers, setServers] = useState<RpcMcpServerInfo[] | null>(null);
 	const [failed, setFailed] = useState(false);
 	const [attempt, setAttempt] = useState(0);
+
+	// Reset stale server list when switching tabs or sessions so the previous tab's
+	// servers never leak across contexts and failures surface Retry.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: rpc/sessionId identify the owning session.
+	useEffect(() => {
+		setServers(null);
+		setFailed(false);
+	}, [rpc, sessionId]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a new session or a retry re-reads the server list.
 	useEffect(() => {

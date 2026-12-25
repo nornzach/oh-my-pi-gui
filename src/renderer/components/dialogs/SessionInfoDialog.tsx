@@ -20,6 +20,7 @@ import { contextUsageView } from "../../lib/context-usage";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { promptCacheRows } from "../../lib/prompt-cache";
 import { accessLocalDirectory } from "../../lib/session-directory";
 import { copySessionFilePath, copySessionId, copySessionLink } from "../../lib/session-reference";
@@ -96,6 +97,10 @@ export function SessionInfoDialog() {
 	});
 	const [samplingBusy, setSamplingBusy] = useState<"temperature" | "topP" | "topK" | null>(null);
 	const reloadGenRef = useRef(0);
+	const slowBusyRef = useRef(false);
+	const pinBusyRef = useRef(false);
+	const warmingBusyRef = useRef(false);
+	const samplingBusyRef = useRef(false);
 	const activeTabRef = useRef(tabId);
 	activeTabRef.current = tabId;
 	const prevSamplingRef = useRef<RpcSamplingState | null | undefined>(undefined);
@@ -133,6 +138,7 @@ export function SessionInfoDialog() {
 			setStats(null);
 			setOauthAccounts(null);
 			setWarmingMode("");
+			setLoading(false);
 			setError(t("common.notConnected"));
 			return;
 		}
@@ -149,9 +155,11 @@ export function SessionInfoDialog() {
 			if (reloadGenRef.current !== gen) return;
 			if (response.success) setStats(response.data as SessionStats);
 			else setError(describeError(response.error));
-			if (accountsResponse?.success) {
-				setOauthAccounts((accountsResponse.data as RpcSessionOAuthAccountsResult | null) ?? null);
-			}
+			setOauthAccounts(
+				accountsResponse?.success
+					? ((accountsResponse.data as RpcSessionOAuthAccountsResult | null) ?? null)
+					: null,
+			);
 			if (stateResponse?.success && stateResponse.data) {
 				const liveState = stateResponse.data as RpcSessionState;
 				const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
@@ -177,9 +185,10 @@ export function SessionInfoDialog() {
 	}, [sidecarReady, t, tabId, tabRpc]);
 
 	const toggleSlowMode = async () => {
-		if (slowBusy || !slowModeSupported) return;
+		if (!sidecarReady || slowBusyRef.current || slowBusy || !slowModeSupported) return;
 		const originTabId = tabId;
 		const originSessionId = sessionId;
+		slowBusyRef.current = true;
 		setSlowBusy(true);
 		try {
 			const next = !slowModeEnabled;
@@ -197,13 +206,15 @@ export function SessionInfoDialog() {
 		} catch (cause) {
 			toast({ variant: "error", title: t("cmd.slow"), message: describeError(cause) });
 		} finally {
+			slowBusyRef.current = false;
 			setSlowBusy(false);
 		}
 	};
 
 	const updateAccountPin = async (credentialId: number | null) => {
-		if (pinBusy || isStreaming) return;
+		if (!sidecarReady || pinBusyRef.current || pinBusy || isStreaming) return;
 		const gen = reloadGenRef.current;
+		pinBusyRef.current = true;
 		setPinBusy(true);
 		try {
 			const res = await tabRpc.setSessionOAuthAccount(credentialId);
@@ -228,12 +239,13 @@ export function SessionInfoDialog() {
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionInfo.accountPin"), message: describeError(cause) });
 		} finally {
+			pinBusyRef.current = false;
 			setPinBusy(false);
 		}
 	};
 
 	const commitSampling = async (parameter: "temperature" | "topP" | "topK", raw: string | null) => {
-		if (samplingBusy) return;
+		if (!sidecarReady || samplingBusyRef.current || samplingBusy) return;
 		let parsed: number | null = null;
 		if (raw !== null && raw.trim() !== "") {
 			const num = Number(raw.trim());
@@ -249,6 +261,7 @@ export function SessionInfoDialog() {
 		}
 		const originTabId = tabId;
 		const originSessionId = sessionId;
+		samplingBusyRef.current = true;
 		setSamplingBusy(parameter);
 		try {
 			const res = await tabRpc.setSamplingOverride(parameter, parsed);
@@ -271,6 +284,7 @@ export function SessionInfoDialog() {
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionInfo.sampling.title"), message: describeError(cause) });
 		} finally {
+			samplingBusyRef.current = false;
 			setSamplingBusy(null);
 		}
 	};
@@ -278,17 +292,23 @@ export function SessionInfoDialog() {
 	useEffect(() => {
 		if (!open) return;
 		setStats(null);
+		setOauthAccounts(null);
 		setWarmingMode("");
+		setError(null);
 		// Reset and reload whenever the active session or tab changes.
 		void sessionId;
 		void tabId;
 		void reload();
+		return () => {
+			reloadGenRef.current += 1;
+		};
 	}, [open, reload, sessionId, tabId]);
 
 	const updateCacheWarming = async (mode: "off" | "streaming" | "idle") => {
-		if (warmingBusy || !sidecarReady) return;
+		if (warmingBusyRef.current || warmingBusy || !sidecarReady) return;
 		const originTabId = tabId;
 		const originSessionId = sessionId;
+		warmingBusyRef.current = true;
 		setWarmingBusy(true);
 		try {
 			const res = await tabRpc.setCacheWarming(mode);
@@ -308,6 +328,7 @@ export function SessionInfoDialog() {
 		} catch (cause) {
 			toast({ variant: "error", message: describeError(cause) });
 		} finally {
+			warmingBusyRef.current = false;
 			setWarmingBusy(false);
 		}
 	};
@@ -350,7 +371,9 @@ export function SessionInfoDialog() {
 									...copilotBillingRows(stats.history.premiumRequests),
 									{
 										label: t("sessionInfo.sampledAt"),
-										value: new Date(stats.history.sampledAt).toLocaleTimeString(getFormattingLocale()),
+										value: Number.isNaN(Date.parse(String(stats.history.sampledAt)))
+											? String(stats.history.sampledAt)
+											: new Date(stats.history.sampledAt).toLocaleTimeString(getFormattingLocale()),
 									},
 								]}
 							/>
@@ -465,6 +488,7 @@ export function SessionInfoDialog() {
 												size="sm"
 												variant={slowModeEnabled ? "primary" : "secondary"}
 												loading={slowBusy}
+												disabled={!sidecarReady}
 												onClick={() => void toggleSlowMode()}
 											>
 												{slowModeEnabled ? t("common.on") : t("common.off")}
@@ -524,7 +548,7 @@ export function SessionInfoDialog() {
 												{oauthAccounts.accounts.length > 1 && (
 													<select
 														aria-label={t("sessionInfo.accountPin")}
-														disabled={pinBusy || isStreaming}
+														disabled={!sidecarReady || pinBusy || isStreaming}
 														value={
 															oauthAccounts.pinned
 																? String(oauthAccounts.accounts.find(a => a.active)?.credentialId ?? "")
@@ -532,7 +556,12 @@ export function SessionInfoDialog() {
 														}
 														onChange={event => {
 															const raw = event.target.value;
-															void updateAccountPin(raw === "" ? null : Number(raw));
+															if (raw === "") {
+																void updateAccountPin(null);
+																return;
+															}
+															const id = Number(raw);
+															if (Number.isFinite(id)) void updateAccountPin(id);
 														}}
 														className="h-7 max-w-[220px] truncate rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
 													>
@@ -549,7 +578,7 @@ export function SessionInfoDialog() {
 														size="sm"
 														variant="ghost"
 														icon={<PinOff size={12} />}
-														disabled={pinBusy || isStreaming}
+														disabled={!sidecarReady || pinBusy || isStreaming}
 														onClick={() => void updateAccountPin(null)}
 													>
 														{t("sessionInfo.unpinAccount")}
@@ -619,6 +648,7 @@ export function SessionInfoDialog() {
 														setSamplingDraft(prev => ({ ...prev, [param.key]: e.target.value }))
 													}
 													onKeyDown={e => {
+														if (isImeKeyEvent(e)) return;
 														if (e.key === "Enter") {
 															e.preventDefault();
 															void commitSampling(param.key, samplingDraft[param.key]);
@@ -629,7 +659,7 @@ export function SessionInfoDialog() {
 													size="sm"
 													variant="secondary"
 													loading={samplingBusy === param.key}
-													disabled={!sidecarReady}
+													disabled={!sidecarReady || samplingBusy !== null}
 													onClick={() => void commitSampling(param.key, samplingDraft[param.key])}
 												>
 													{t("common.apply")}

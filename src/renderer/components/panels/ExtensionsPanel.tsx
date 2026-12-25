@@ -66,6 +66,7 @@ interface TabRpc<T> {
 	error: string | null;
 	loading: boolean;
 	ready: boolean;
+	routeKey: string;
 	/** Re-fetch; awaited by row mutations so fresh state replaces optimistic overlays. */
 	refresh: () => Promise<void>;
 }
@@ -133,16 +134,16 @@ function useTabRpc<T>(
 	}, [routeKey]);
 
 	useEffect(() => {
-		if (!open || !active || !routeReady || attemptedRef.current) return;
+		if (!open || !active || !sidecarReady || !routeReady || attemptedRef.current) return;
 		attemptedRef.current = true;
 		void load();
-	}, [open, active, load, routeReady]);
+	}, [open, active, load, sidecarReady, routeReady]);
 
 	const refresh = useCallback(async (): Promise<void> => {
 		await load();
 	}, [load]);
 
-	return { data, error, loading, ready: sidecarReady && routeReady, refresh };
+	return { data, error, loading, ready: sidecarReady && routeReady, routeKey, refresh };
 }
 
 /**
@@ -282,15 +283,24 @@ interface RowMutation {
 	run: (key: string, next: boolean | null, action: () => Promise<RpcResponse>, errorTitle: string) => Promise<void>;
 }
 
-function useRowMutation(refresh: () => Promise<void>, ready = true): RowMutation {
+function useRowMutation(refresh: () => Promise<void>, ready = true, routeKey = ""): RowMutation {
 	const [busyKey, setBusyKey] = useState<string | null>(null);
+	const busyKeyRef = useRef<string | null>(null);
+	const routeRef = useRef(routeKey);
 	const [overrides, setOverrides] = useState<Readonly<Record<string, boolean>>>({});
+
+	useEffect(() => {
+		routeRef.current = routeKey;
+		setOverrides({});
+	}, [routeKey]);
 
 	const effective = useCallback((key: string, base: boolean): boolean => overrides[key] ?? base, [overrides]);
 
 	const run = useCallback(
 		async (key: string, next: boolean | null, action: () => Promise<RpcResponse>, errorTitle: string) => {
-			if (!ready) return;
+			if (!ready || busyKeyRef.current !== null) return;
+			const startRoute = routeRef.current;
+			busyKeyRef.current = key;
 			setBusyKey(key);
 			if (next !== null) setOverrides(prev => ({ ...prev, [key]: next }));
 			const clearOverride = (): void =>
@@ -302,6 +312,7 @@ function useRowMutation(refresh: () => Promise<void>, ready = true): RowMutation
 				});
 			try {
 				const res = await action();
+				if (routeRef.current !== startRoute) return;
 				if (!res.success) {
 					clearOverride();
 					toast({ variant: "error", title: errorTitle, message: res.error });
@@ -309,11 +320,14 @@ function useRowMutation(refresh: () => Promise<void>, ready = true): RowMutation
 				}
 				// Fresh server state replaces the optimistic overlay.
 				await refresh();
-				clearOverride();
+				if (routeRef.current === startRoute) clearOverride();
 			} catch (cause) {
-				clearOverride();
-				toast({ variant: "error", title: errorTitle, message: String(cause) });
+				if (routeRef.current === startRoute) {
+					clearOverride();
+					toast({ variant: "error", title: errorTitle, message: String(cause) });
+				}
 			} finally {
+				busyKeyRef.current = null;
 				setBusyKey(null);
 			}
 		},
@@ -391,6 +405,12 @@ function TabFrame({
 					>
 						{t("extPanel.retry")}
 					</Button>
+				</div>
+			);
+		} else if (!ready) {
+			body = (
+				<div className="m-auto w-full rounded-md border border-(--omp-border-muted) px-3 py-4 text-center text-omp-md text-(--omp-dim)">
+					{t("extPanel.notConnected")}
 				</div>
 			);
 		}
@@ -505,7 +525,7 @@ function HooksTab({
 }) {
 	const tabRpc = useSessionRpc();
 	const t = useT();
-	const mutation = useRowMutation(rpc.refresh, rpc.ready);
+	const mutation = useRowMutation(rpc.refresh, rpc.ready, rpc.routeKey);
 	useConnectorsUpdatedRefresh(rpc.ready, mutation.busyKey !== null, rpc.refresh);
 	const { groups, visibleCount } = useMemo(() => {
 		const visible = filterList(rpc.data, query, hook => [hook.name, hook.event, hook.source]);
@@ -585,7 +605,7 @@ function McpTab({
 }) {
 	const tabRpc = useSessionRpc();
 	const t = useT();
-	const mutation = useRowMutation(rpc.refresh, rpc.ready);
+	const mutation = useRowMutation(rpc.refresh, rpc.ready, rpc.routeKey);
 	const [menuFor, setMenuFor] = useState<string | null>(null);
 	const [confirmRemoveFor, setConfirmRemoveFor] = useState<string | null>(null);
 	const [wizardOpen, setWizardOpen] = useState(false);
@@ -594,14 +614,39 @@ function McpTab({
 	// Mirrors `reauths` so the async reauth body can tell an intentional cancel
 	// (suppress its failure toast) from a genuine one after the await.
 	const reauthPhaseRef = useRef<Record<string, McpReauthPhase>>({});
+	const testingRef = useRef<Set<string>>(new Set());
+	const mountedRef = useRef(true);
+	const routeGenRef = useRef(0);
+	const knownServersRef = useRef<Set<string>>(new Set());
 	const localActionInFlight =
 		mutation.busyKey !== null || Object.keys(reauths).length > 0 || Object.values(tests).some(entry => entry.testing);
 	useConnectorsUpdatedRefresh(rpc.ready, localActionInFlight, rpc.refresh);
+
+	useEffect(
+		() => () => {
+			mountedRef.current = false;
+			routeGenRef.current += 1;
+		},
+		[],
+	);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear per-server transient state whenever the active tab/folder route changes.
+	useEffect(() => {
+		routeGenRef.current += 1;
+		setMenuFor(null);
+		setConfirmRemoveFor(null);
+		testingRef.current.clear();
+		reauthPhaseRef.current = {};
+		setReauths({});
+		setTests({});
+	}, [rpc.routeKey]);
+
 	// Prune stale per-server test/reauth entries whenever the server set
 	// changes: a removed server's result must not leak onto a same-name
 	// re-add after the next refetch (state is keyed by name, not identity).
 	useEffect(() => {
 		const names = new Set((rpc.data ?? []).map(s => s.name));
+		knownServersRef.current = names;
 		let phaseDirty = false;
 		for (const n of Object.keys(reauthPhaseRef.current)) {
 			if (!names.has(n)) {
@@ -637,15 +682,17 @@ function McpTab({
 			const rest = { ...reauthPhaseRef.current };
 			delete rest[name];
 			reauthPhaseRef.current = rest;
-			setReauths(rest);
+			if (mountedRef.current) setReauths(rest);
 		} else {
 			reauthPhaseRef.current = { ...reauthPhaseRef.current, [name]: phase };
-			setReauths(reauthPhaseRef.current);
+			if (mountedRef.current) setReauths(reauthPhaseRef.current);
 		}
 	};
 
 	const runTest = async (server: RpcMcpServerInfo): Promise<void> => {
-		if (!rpc.ready) return;
+		if (!rpc.ready || testingRef.current.has(server.name)) return;
+		const startRouteGen = routeGenRef.current;
+		testingRef.current.add(server.name);
 		setTests(prev => ({ ...prev, [server.name]: { testing: true, view: null } }));
 		let view: McpTestView;
 		try {
@@ -653,17 +700,23 @@ function McpTab({
 			view = res.success ? summarizeMcpTestData(res.data) : { kind: "error", error: describeError(res.error) };
 		} catch (cause) {
 			view = { kind: "error", error: describeError(cause) };
+		} finally {
+			if (routeGenRef.current === startRouteGen) testingRef.current.delete(server.name);
 		}
+		if (!mountedRef.current || routeGenRef.current !== startRouteGen || !knownServersRef.current.has(server.name))
+			return;
 		setTests(prev => ({ ...prev, [server.name]: { testing: false, view } }));
 	};
 
 	const runReauth = async (server: RpcMcpServerInfo): Promise<void> => {
-		if (!rpc.ready) return;
+		if (!rpc.ready || reauthPhaseRef.current[server.name]) return;
+		const startRouteGen = routeGenRef.current;
 		setReauthPhase(server.name, "running");
 		try {
 			// Long-timeout call; the extension_ui open_url/input dialogs render the
 			// OAuth flow while this is in flight.
 			const res = await tabRpc.mcpReauth(server.name);
+			if (routeGenRef.current !== startRouteGen) return;
 			const cancelling = reauthPhaseRef.current[server.name] === "cancelling";
 			if (!res.success) {
 				if (cancelling) return;
@@ -690,31 +743,36 @@ function McpTab({
 			// Reload can change authState/toolCount — refetch rather than derive.
 			await rpc.refresh();
 		} catch (cause) {
-			if (reauthPhaseRef.current[server.name] !== "cancelling") {
+			if (routeGenRef.current === startRouteGen && reauthPhaseRef.current[server.name] !== "cancelling") {
 				toast({ variant: "error", title: t("mcp.reauth.failed"), message: String(cause) });
 			}
 		} finally {
-			setReauthPhase(server.name, null);
+			if (routeGenRef.current === startRouteGen) setReauthPhase(server.name, null);
 		}
 	};
 
 	const runReauthCancel = async (server: RpcMcpServerInfo): Promise<void> => {
-		if (!rpc.ready) return;
+		if (!rpc.ready || reauthPhaseRef.current[server.name] !== "running") return;
+		const startRouteGen = routeGenRef.current;
 		setReauthPhase(server.name, "cancelling");
 		const restore = (): void => {
 			// Cancel failed: the flow is presumably still alive — re-arm the button.
-			if (reauthPhaseRef.current[server.name] === "cancelling") setReauthPhase(server.name, "running");
+			if (routeGenRef.current === startRouteGen && reauthPhaseRef.current[server.name] === "cancelling")
+				setReauthPhase(server.name, "running");
 		};
 		try {
 			const res = await tabRpc.mcpReauthCancel(server.name);
+			if (routeGenRef.current !== startRouteGen) return;
 			// On success the pending mcpReauth settles and runReauth clears the phase.
 			if (!res.success) {
 				toast({ variant: "error", title: t("mcp.reauth.cancelFailed"), message: res.error });
 				restore();
 			}
 		} catch (cause) {
-			toast({ variant: "error", title: t("mcp.reauth.cancelFailed"), message: String(cause) });
-			restore();
+			if (routeGenRef.current === startRouteGen) {
+				toast({ variant: "error", title: t("mcp.reauth.cancelFailed"), message: String(cause) });
+				restore();
+			}
 		}
 	};
 
@@ -751,13 +809,15 @@ function McpTab({
 		if (!rpc.ready) return;
 		setConfirmRemoveFor(null);
 		// Drop any inline test/reauth state so nothing survives onto a re-add.
+		testingRef.current.delete(server.name);
+		knownServersRef.current.delete(server.name);
 		setTests(prev => {
 			if (!(server.name in prev)) return prev;
 			const rest = { ...prev };
 			delete rest[server.name];
 			return rest;
 		});
-		delete reauthPhaseRef.current[server.name];
+		setReauthPhase(server.name, null);
 		void mutation.run(
 			server.name,
 			null,

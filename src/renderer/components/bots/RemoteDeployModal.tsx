@@ -27,7 +27,7 @@ import type {
 import { formatSshTarget, parseSshTarget } from "../../../shared/ssh-target";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { useBotHostStore } from "../../stores/bot-host";
+import { type SavedHostClearableField, useBotHostStore } from "../../stores/bot-host";
 import { Button, Input, Modal, Spinner } from "../common";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 
@@ -88,6 +88,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 	const [syncAuth, setSyncAuth] = useState(true);
 	const [showAdvanced, setShowAdvanced] = useState(false);
 	const [showLogs, setShowLogs] = useState(true);
+	const [deploySubmitting, setDeploySubmitting] = useState(false);
 	const [savingSshOnly, setSavingSshOnly] = useState(false);
 	const [copied, setCopied] = useState(false);
 	const [copiedFixId, setCopiedFixId] = useState<string | null>(null);
@@ -97,6 +98,9 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 	const copiedFixTimerRef = useRef<number | null>(null);
 	const logPreRef = useRef<HTMLPreElement | null>(null);
 	const wasOpenRef = useRef(false);
+	const modalSessionRef = useRef(0);
+	const submitGenRef = useRef(0);
+	const deployCancelledRef = useRef(false);
 
 	useEffect(() => {
 		return () => {
@@ -115,7 +119,9 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 	useEffect(() => {
 		const becameOpen = open && !wasOpenRef.current;
 		wasOpenRef.current = open;
+		modalSessionRef.current += 1;
 		if (!open) {
+			deployCancelledRef.current = false;
 			setError(null);
 			setCopied(false);
 			setCopiedFixId(null);
@@ -123,6 +129,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 			setTunnelToken("");
 			setSyncAuth(true);
 			setShowAdvanced(false);
+			setDeploySubmitting(false);
 			resetRemoteDeploy();
 			return;
 		}
@@ -154,7 +161,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		}
 	}, [open, initialHost, resetRemoteDeploy]);
 
-	const busy = remoteDeploying || remotePreflighting || savingSshOnly;
+	const busy = remoteDeploying || deploySubmitting || remotePreflighting || savingSshOnly;
 	const parsedTarget = parseSshTarget(sshTarget, "root");
 
 	const currentFingerprint = JSON.stringify({
@@ -174,7 +181,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		remotePreflightReport !== null && checkedFingerprint !== null && checkedFingerprint !== currentFingerprint;
 	const blockedByPreflight = preflightIsCurrent && remotePreflightReport !== null && !remotePreflightReport.ok;
 
-	const buildRequest = (): RemoteDeployRequest | null => {
+	const buildRequest = (): { request: RemoteDeployRequest; clearFields: SavedHostClearableField[] } | null => {
 		const target = parseSshTarget(sshTarget, "root");
 		if (!target.host || !target.username) {
 			setError(t("bots.remoteDeploy.targetHint"));
@@ -185,47 +192,90 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 			return null;
 		}
 		let parsedHostPort: number | undefined;
-		if (hostPort.trim()) {
-			const candidate = Number.parseInt(hostPort.trim(), 10);
+		const trimmedHostPort = hostPort.trim();
+		if (trimmedHostPort) {
+			if (!/^\d{1,5}$/.test(trimmedHostPort)) {
+				setError(t("bots.remoteDeploy.invalidHostPort"));
+				return null;
+			}
+			const candidate = Number.parseInt(trimmedHostPort, 10);
 			if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65535) {
 				setError(t("bots.remoteDeploy.invalidHostPort"));
 				return null;
 			}
 			parsedHostPort = candidate;
 		}
+		const resolvedIdentityFile = identityFile.trim() || target.identityFile || undefined;
+		const trimmedPublicUrl = publicUrl.trim();
+		let resolvedPublicUrl: string | undefined;
+		if (trimmedPublicUrl) {
+			if (/[\r\n\t\s]/.test(trimmedPublicUrl)) {
+				setError(t("bots.remoteDeploy.invalidPublicUrl"));
+				return null;
+			}
+			try {
+				const parsedUrl = new URL(trimmedPublicUrl);
+				if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+					setError(t("bots.remoteDeploy.invalidPublicUrl"));
+					return null;
+				}
+				resolvedPublicUrl = parsedUrl.toString().replace(/\/+$/, "");
+			} catch {
+				setError(t("bots.remoteDeploy.invalidPublicUrl"));
+				return null;
+			}
+		}
+		const resolvedRemoteDir = remoteDir.trim() || undefined;
+		const clearFields: SavedHostClearableField[] = [];
+		if (initialHost) {
+			if (initialHost.publicUrl && !resolvedPublicUrl) clearFields.push("publicUrl");
+			if (initialHost.remoteDir && !resolvedRemoteDir) clearFields.push("remoteDir");
+			if (initialHost.sshIdentityFile && !resolvedIdentityFile) clearFields.push("sshIdentityFile");
+			if (initialHost.hostPort != null && parsedHostPort === undefined) clearFields.push("hostPort");
+		}
 		return {
-			host: target.host,
-			port: target.port,
-			username: target.username,
-			identityFile: identityFile.trim() || target.identityFile || undefined,
-			backend,
-			exposureMode,
-			tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken.trim() || undefined : undefined,
-			publicUrl: publicUrl.trim() || undefined,
-			remoteDir: remoteDir.trim() || undefined,
-			hostPort: parsedHostPort,
-			syncAuth,
+			request: {
+				host: target.host,
+				port: target.port,
+				username: target.username,
+				identityFile: resolvedIdentityFile,
+				backend,
+				exposureMode,
+				tunnelToken: exposureMode === "cloudflare-tunnel" ? tunnelToken.trim() || undefined : undefined,
+				publicUrl: resolvedPublicUrl,
+				remoteDir: resolvedRemoteDir,
+				hostPort: parsedHostPort,
+				syncAuth,
+			},
+			clearFields,
 		};
 	};
 
 	const handlePreflight = async () => {
 		if (!parsedTarget.host || busy) return;
 		setError(null);
-		const request = buildRequest();
-		if (!request) return;
+		const built = buildRequest();
+		if (!built) return;
+		const sessionId = modalSessionRef.current;
 		try {
-			await preflightRemoteHost(request);
-			setCheckedFingerprint(currentFingerprint);
+			await preflightRemoteHost(built.request);
+			if (sessionId === modalSessionRef.current) {
+				setCheckedFingerprint(currentFingerprint);
+			}
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (sessionId === modalSessionRef.current) {
+				setError(botErrorMessage(cause));
+			}
 		}
 	};
 
 	const handleSaveSshOnly = async () => {
 		if (!initialHost || !parsedTarget.host || busy) return;
 		setError(null);
-		const request = buildRequest();
-		if (!request) return;
+		const built = buildRequest();
+		if (!built) return;
+		const { request } = built;
+		const sessionId = modalSessionRef.current;
 		setSavingSshOnly(true);
 		try {
 			await updateSavedRemoteHost(initialHost.id, {
@@ -242,9 +292,13 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 				remoteDir: request.remoteDir ?? null,
 				hostPort: request.hostPort ?? null,
 			});
-			onClose();
+			if (sessionId === modalSessionRef.current) {
+				onClose();
+			}
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (sessionId === modalSessionRef.current) {
+				setError(botErrorMessage(cause));
+			}
 		} finally {
 			setSavingSshOnly(false);
 		}
@@ -254,15 +308,34 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		event.preventDefault();
 		if (!parsedTarget.host || busy || blockedByPreflight) return;
 		setError(null);
-		const request = buildRequest();
-		if (!request) return;
+		const built = buildRequest();
+		if (!built) return;
+		const { request, clearFields } = built;
+		const sessionId = modalSessionRef.current;
+		const submitGen = ++submitGenRef.current;
+		deployCancelledRef.current = false;
+		setDeploySubmitting(true);
 		try {
-			const meta = initialHost ? { name: initialHost.name, replaceSavedHostId: initialHost.id } : undefined;
+			const meta = initialHost
+				? {
+						name: initialHost.name,
+						replaceSavedHostId: initialHost.id,
+						...(clearFields.length > 0 ? { clearFields } : {}),
+					}
+				: undefined;
 			const result = meta ? await deployRemoteHost(request, meta) : await deployRemoteHost(request);
 			onDeployed?.(result.hostUrl);
-			onClose();
+			if (sessionId === modalSessionRef.current) {
+				onClose();
+			}
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (sessionId === modalSessionRef.current && !deployCancelledRef.current) {
+				setError(botErrorMessage(cause));
+			}
+		} finally {
+			if (submitGen === submitGenRef.current) {
+				setDeploySubmitting(false);
+			}
 		}
 	};
 
@@ -271,29 +344,41 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		if (backend !== "auto") args.push(`--backend ${backend}`);
 		if (remoteDir.trim()) args.push(`--dir ${shellSingleQuote(remoteDir.trim())}`);
 		if (publicUrl.trim()) args.push(`--public-url ${shellSingleQuote(publicUrl.trim())}`);
-		if (hostPort.trim()) {
-			args.push(`--bind ${exposureMode === "direct" ? "0.0.0.0" : "127.0.0.1"}:${hostPort.trim()}`);
+		const trimmedPort = hostPort.trim();
+		if (/^\d{1,5}$/.test(trimmedPort)) {
+			const portNum = Number.parseInt(trimmedPort, 10);
+			if (portNum >= 1 && portNum <= 65535) {
+				args.push(
+					`--bind ${shellSingleQuote(`${exposureMode === "direct" ? "0.0.0.0" : "127.0.0.1"}:${portNum}`)}`,
+				);
+			}
 		}
 		const cmd = `curl -fsSL ${MANUAL_INSTALL_URL} | bash -s -- ${args.join(" ")}`;
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(cmd).then(() => {
-				setCopied(true);
-				if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-				copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
-			});
+			void navigator.clipboard
+				.writeText(cmd)
+				.then(() => {
+					setCopied(true);
+					if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+					copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+				})
+				.catch(() => undefined);
 		}
 	};
 
 	const handleCopyFix = (id: string, text: string) => {
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(text).then(() => {
-				setCopiedFixId(id);
-				if (copiedFixTimerRef.current !== null) window.clearTimeout(copiedFixTimerRef.current);
-				copiedFixTimerRef.current = window.setTimeout(
-					() => setCopiedFixId(prev => (prev === id ? null : prev)),
-					1800,
-				);
-			});
+			void navigator.clipboard
+				.writeText(text)
+				.then(() => {
+					setCopiedFixId(id);
+					if (copiedFixTimerRef.current !== null) window.clearTimeout(copiedFixTimerRef.current);
+					copiedFixTimerRef.current = window.setTimeout(
+						() => setCopiedFixId(prev => (prev === id ? null : prev)),
+						1800,
+					);
+				})
+				.catch(() => undefined);
 		}
 	};
 
@@ -686,11 +771,19 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 					</Button>
 					<div className="flex items-center gap-2">
 						{remoteDeploying ? (
-							<Button type="button" size="sm" variant="secondary" onClick={() => void cancelRemoteDeploy()}>
+							<Button
+								type="button"
+								size="sm"
+								variant="secondary"
+								onClick={() => {
+									deployCancelledRef.current = true;
+									void cancelRemoteDeploy();
+								}}
+							>
 								{t("common.cancel")}
 							</Button>
 						) : (
-							<Button type="button" size="sm" variant="ghost" onClick={onClose}>
+							<Button type="button" size="sm" variant="ghost" disabled={savingSshOnly} onClick={onClose}>
 								{t("common.cancel")}
 							</Button>
 						)}

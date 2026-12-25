@@ -70,7 +70,7 @@ function AskFallback({ text, isError }: { text: string; isError: boolean | undef
 	if (!text) return null;
 	return (
 		<div className={`whitespace-pre-wrap text-omp-sm ${isError ? "text-(--omp-error)" : "text-(--omp-muted)"}`}>
-			{text}
+			{sanitizeToolText(text)}
 		</div>
 	);
 }
@@ -256,7 +256,9 @@ function AskFormCall({ args, result, isPartial, isError }: ToolRendererProps) {
 						{field && field.options.length > 0 && (
 							<AskOptionList
 								options={field.options.map(label => ({ label: sanitizeToolText(label) }))}
-								isChosen={label => answer !== undefined && answerNamesOption(field, label, answer)}
+								isChosen={label =>
+									answer !== undefined && answerNamesOption(field, label, sanitizeToolText(answer))
+								}
 							/>
 						)}
 						{answer !== undefined && (
@@ -317,13 +319,18 @@ function AskQuestionsCall({ args, result, isPartial, isError }: ToolRendererProp
 					(questions.length === 1 ? details : undefined);
 				const text = asString(question.question) ?? asString(question.message) ?? asString(answer?.question);
 				const originalOptions = optionsFrom(question.options);
-				const options = originalOptions.length > 0 ? originalOptions : optionsFrom(answer?.options);
+				const options = (originalOptions.length > 0 ? originalOptions : optionsFrom(answer?.options)).map(opt => ({
+					label: sanitizeToolText(opt.label),
+					description: opt.description ? sanitizeToolText(opt.description) : undefined,
+				}));
 				const selected = new Set(
-					asArray(answer?.selectedOptions).filter((item): item is string => typeof item === "string"),
+					asArray(answer?.selectedOptions)
+						.filter((item): item is string => typeof item === "string")
+						.map(sanitizeToolText),
 				);
 				return (
 					<section className="flex flex-col gap-1.5" key={asString(question.id) ?? index}>
-						<AskQuestion text={text} />
+						<AskQuestion text={text ? sanitizeToolText(text) : undefined} />
 						{options.length > 0 && <AskOptionList options={options} isChosen={label => selected.has(label)} />}
 						{selected.size > 0 && (
 							<div className="pl-5 text-omp-sm text-(--omp-text)">
@@ -331,10 +338,14 @@ function AskQuestionsCall({ args, result, isPartial, isError }: ToolRendererProp
 							</div>
 						)}
 						{typeof answer?.customInput === "string" && (
-							<div className="pl-5 whitespace-pre-wrap text-omp-sm text-(--omp-text)">{answer.customInput}</div>
+							<div className="pl-5 whitespace-pre-wrap text-omp-sm text-(--omp-text)">
+								{sanitizeToolText(answer.customInput)}
+							</div>
 						)}
 						{typeof answer?.note === "string" && (
-							<div className="pl-5 whitespace-pre-wrap text-omp-xs text-(--omp-muted)">{answer.note}</div>
+							<div className="pl-5 whitespace-pre-wrap text-omp-xs text-(--omp-muted)">
+								{sanitizeToolText(answer.note)}
+							</div>
 						)}
 						{answer?.timedOut === true && (
 							<div className="pl-5 text-omp-xs text-(--omp-warning)">{t("tools.ask.timedOut")}</div>

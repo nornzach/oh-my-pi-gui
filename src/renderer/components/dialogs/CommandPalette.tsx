@@ -34,7 +34,14 @@ import { useActiveTabKind } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Kbd, kbdClass, Spinner } from "../common";
-import { DIALOG_OVERLAY_Z, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
+import {
+	DIALOG_OVERLAY_Z,
+	handOffRestoreTarget,
+	hasBlockingPopup,
+	isTopmostDialog,
+	registerDialogLayer,
+	trapDialogTab,
+} from "../common/dialog-layer";
 import { commandIcon } from "./command-icons";
 
 const RECENT_KEY = "omp.palette.recent";
@@ -48,10 +55,16 @@ function sidecarBlocked(item: CommandMenuItem, ready: boolean): boolean {
 	return item.affordance.kind === "action" || item.affordance.kind === "toggle" || item.affordance.kind === "prompt";
 }
 
+function isItemDisabled(item: CommandMenuItem, ready: boolean): boolean {
+	return item.affordance.kind === "unavailable" || sidecarBlocked(item, ready);
+}
+
 function loadRecent(): string[] {
 	try {
 		const raw = localStorage.getItem(RECENT_KEY);
-		return raw ? (JSON.parse(raw) as string[]) : [];
+		if (!raw) return [];
+		const parsed: unknown = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === "string") : [];
 	} catch {
 		return [];
 	}
@@ -83,7 +96,7 @@ async function runAffordance(
 			try {
 				await affordance.run();
 			} catch (error) {
-				toast({ variant: "error", title: t("palette.failed"), message: String(error) });
+				toast({ variant: "error", title: t("palette.failed"), message: describeError(error) });
 			}
 			return;
 		case "toggle":
@@ -91,7 +104,7 @@ async function runAffordance(
 			try {
 				await affordance.set(!affordance.get());
 			} catch (error) {
-				toast({ variant: "error", title: t("palette.failed"), message: String(error) });
+				toast({ variant: "error", title: t("palette.failed"), message: describeError(error) });
 			}
 			return;
 		case "picker":
@@ -108,7 +121,7 @@ async function runAffordance(
 				const response = await rpc.prompt(affordance.text.trim());
 				if (!response.success) throw new Error(response.error);
 			} catch (error) {
-				toast({ variant: "error", title: t("palette.failed"), message: String(error) });
+				toast({ variant: "error", title: t("palette.failed"), message: describeError(error) });
 			}
 			return;
 		case "submenu":
@@ -210,41 +223,54 @@ export function CommandPalette() {
 			});
 	}, [sidecarReady, t, tabRpc.getAvailableCommands]);
 
+	const handleEscapeRef = useRef<() => void>(() => {});
+	handleEscapeRef.current = () => {
+		if (submenu) {
+			setSubmenu(null);
+			setQuery("");
+			setActiveIndex(0);
+			requestAnimationFrame(() => inputRef.current?.focus());
+		} else {
+			close();
+		}
+	};
+
 	useEffect(() => {
 		if (!open) return;
 		const panel = dialogRef.current;
 		const unregisterLayer = registerDialogLayer(panel);
 		// Trap + restore: without this, Tab reaches controls behind the
 		// aria-modal overlay and Escape stops working once focus escapes.
-		const restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const restoreFocus = handOffRestoreTarget(
+			panel,
+			document.activeElement instanceof HTMLElement ? document.activeElement : null,
+		);
 		setQuery("");
 		setActiveIndex(0);
 		setSubmenu(null);
-		requestAnimationFrame(() => inputRef.current?.focus());
+		let cancelled = false;
+		const rafId = requestAnimationFrame(() => {
+			if (!cancelled) inputRef.current?.focus();
+		});
 		const onKey = (event: KeyboardEvent) => {
-			if (event.key !== "Tab") return;
-			if (!panel) return;
-			const focusables = [
-				...panel.querySelectorAll<HTMLElement>("button, input, [tabindex]:not([tabindex='-1'])"),
-			].filter(el => !el.hasAttribute("disabled"));
-			if (focusables.length === 0) {
+			if (event.defaultPrevented || isImeKeyEvent(event) || !isTopmostDialog(panel)) return;
+			if (event.key === "Escape") {
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(panel)) return;
 				event.preventDefault();
-				inputRef.current?.focus();
+				event.stopImmediatePropagation();
+				event.stopPropagation();
+				handleEscapeRef.current();
 				return;
 			}
-			const first = focusables[0]!;
-			const last = focusables[focusables.length - 1]!;
-			if (event.shiftKey && document.activeElement === first) {
-				event.preventDefault();
-				last.focus();
-			} else if (!event.shiftKey && document.activeElement === last) {
-				event.preventDefault();
-				first.focus();
-			}
+			trapDialogTab(event, panel);
 		};
 		document.addEventListener("keydown", onKey, true);
 		refreshCommands();
 		return () => {
+			cancelled = true;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+			fetchSeq.current++;
 			document.removeEventListener("keydown", onKey, true);
 			// Restore only while this palette is still the top surface: closing
 			// it beneath a newer modal must not yank focus out of that modal.
@@ -496,7 +522,7 @@ export function CommandPalette() {
 		(delta: number) => {
 			setActiveIndex(current => {
 				for (let i = current + delta; i >= 0 && i < flatList.length; i += delta) {
-					if (!sidecarBlocked(flatList[i], sidecarReady)) return i;
+					if (!isItemDisabled(flatList[i], sidecarReady)) return i;
 				}
 				return current;
 			});
@@ -507,7 +533,7 @@ export function CommandPalette() {
 	// Bound to the dialog panel, not the input: after clicking a row, focus sits
 	// on that button, and Escape/arrow keys held only by the input stop working.
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-		if (isImeKeyEvent(event)) return;
+		if (event.defaultPrevented || isImeKeyEvent(event)) return;
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
@@ -519,9 +545,20 @@ export function CommandPalette() {
 				break;
 			case "ArrowLeft":
 				if (submenu) {
+					const input = inputRef.current;
+					if (
+						event.target === input &&
+						input &&
+						query.length > 0 &&
+						((input.selectionStart ?? query.length) !== 0 || (input.selectionEnd ?? query.length) !== 0)
+					) {
+						break;
+					}
 					event.preventDefault();
 					setSubmenu(null);
+					setQuery("");
 					setActiveIndex(0);
+					requestAnimationFrame(() => inputRef.current?.focus());
 				}
 				break;
 			case "Enter": {
@@ -534,9 +571,11 @@ export function CommandPalette() {
 				break;
 			}
 			case "Escape":
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) break;
+				if (hasBlockingPopup(dialogRef.current)) break;
 				event.preventDefault();
-				if (submenu) setSubmenu(null);
-				else close();
+				event.stopPropagation();
+				handleEscapeRef.current();
 				break;
 		}
 	};
@@ -550,9 +589,9 @@ export function CommandPalette() {
 		setActiveIndex(current => {
 			if (resultCount === 0) return 0;
 			const clamped = Math.min(Math.max(current, 0), resultCount - 1);
-			if (!sidecarBlocked(flatList[clamped], sidecarReady)) return clamped;
+			if (!isItemDisabled(flatList[clamped], sidecarReady)) return clamped;
 			// Never rest on a disabled row: Enter would otherwise be a no-op.
-			const first = flatList.findIndex(item => !sidecarBlocked(item, sidecarReady));
+			const first = flatList.findIndex(item => !isItemDisabled(item, sidecarReady));
 			return first === -1 ? clamped : first;
 		});
 	}, [resultCount, flatList, open, sidecarReady]);
@@ -569,8 +608,7 @@ export function CommandPalette() {
 		flatIndex++;
 		const index = flatIndex;
 		const isActive = index === activeIndex;
-		const blocked = sidecarBlocked(item, sidecarReady);
-		const disabled = item.affordance.kind === "unavailable" || blocked;
+		const disabled = isItemDisabled(item, sidecarReady);
 		const isSubmenu = item.affordance.kind === "submenu";
 		const toggleOn = item.affordance.kind === "toggle" ? item.affordance.get() : null;
 		const CommandIcon = commandIcon(item);
@@ -588,7 +626,9 @@ export function CommandPalette() {
 				disabled={disabled}
 				key={item.name}
 				onClick={() => execute(item)}
-				onMouseEnter={() => setActiveIndex(index)}
+				onMouseEnter={() => {
+					if (!disabled) setActiveIndex(index);
+				}}
 				type="button"
 			>
 				{options?.recent ? (
@@ -657,6 +697,8 @@ export function CommandPalette() {
 							type="button"
 							onClick={() => {
 								setSubmenu(null);
+								setQuery("");
+								setActiveIndex(0);
 								requestAnimationFrame(() => inputRef.current?.focus());
 							}}
 							className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-omp-sm font-medium text-(--omp-accent) hover:bg-(--omp-bg-tertiary)"
@@ -681,14 +723,7 @@ export function CommandPalette() {
 							kbdClass("hint"),
 							"cursor-pointer transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text)",
 						)}
-						onClick={() => {
-							if (submenu) {
-								setSubmenu(null);
-								requestAnimationFrame(() => inputRef.current?.focus());
-							} else {
-								close();
-							}
-						}}
+						onClick={() => handleEscapeRef.current()}
 						title={submenu ? t("common.back") : t("common.close")}
 						type="button"
 					>

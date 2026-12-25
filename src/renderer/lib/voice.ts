@@ -152,6 +152,8 @@ export function speakText(text: string, onDone?: () => void, options?: { interru
 						activeAudioUrl = url;
 						const playback = Promise.withResolvers<void>();
 						const finish = (): void => {
+							audio.onended = null;
+							audio.onerror = null;
 							if (activeAudio === audio) activeAudio = null;
 							if (activeAudioUrl === url) {
 								URL.revokeObjectURL(url);
@@ -188,13 +190,16 @@ export function speakText(text: string, onDone?: () => void, options?: { interru
 				const playback = Promise.withResolvers<void>();
 				let settled = false;
 				const maxWaitMs = Math.max(15_000, Math.min(180_000, snippet.length * 140));
-				const stallTimer = window.setTimeout(() => finish(), maxWaitMs);
+				let stallTimer: number | undefined;
 				const finish = (): void => {
 					if (settled) return;
 					settled = true;
-					window.clearTimeout(stallTimer);
+					utterance.onend = null;
+					utterance.onerror = null;
+					if (stallTimer !== undefined) window.clearTimeout(stallTimer);
 					playback.resolve();
 				};
+				stallTimer = window.setTimeout(finish, maxWaitMs);
 				currentCancel = () => {
 					try {
 						window.speechSynthesis.cancel();
@@ -243,8 +248,10 @@ export function startVoiceAutoSpeak(): () => void {
 	// async mode read: agent_end flips isStreaming in the same batch tick as
 	// the final message_end append, ahead of any awaited continuation.
 	let lastRunAssistantText: string | null = null;
+	let disposed = false;
 
 	const unsubscribeMessages = useMessagesStore.subscribe((state, previous) => {
+		if (disposed) return;
 		// lastAppended changes only on genuinely new finalized messages —
 		// hydration/pagination replaces `messages` without touching it, so
 		// history is never spoken.
@@ -258,8 +265,9 @@ export function startVoiceAutoSpeak(): () => void {
 			}
 		}
 		void (async () => {
-			if (!useSettingsStore.getState().speechEnabled) return;
+			if (disposed || !useSettingsStore.getState().speechEnabled) return;
 			const modeValue = await readSetting("speech.mode");
+			if (disposed || !useSettingsStore.getState().speechEnabled) return;
 			// Yield messages are spoken by the run-end watcher below.
 			if (modeValue === "yield") return;
 			const all = modeValue === "all";
@@ -274,19 +282,23 @@ export function startVoiceAutoSpeak(): () => void {
 	});
 
 	const unsubscribeSession = useSessionStore.subscribe((state, previous) => {
+		if (disposed) return;
 		// Run end (agent_end): yield mode speaks the run's final assistant text.
 		if (!previous.isStreaming || state.isStreaming) return;
 		const pending = lastRunAssistantText;
 		lastRunAssistantText = null;
 		if (!pending) return;
 		void (async () => {
-			if (!useSettingsStore.getState().speechEnabled) return;
+			if (disposed || !useSettingsStore.getState().speechEnabled) return;
 			if ((await readSetting("speech.mode")) !== "yield") return;
+			if (disposed || !useSettingsStore.getState().speechEnabled) return;
 			speakText(pending);
 		})();
 	});
 
 	return () => {
+		disposed = true;
+		lastRunAssistantText = null;
 		unsubscribeMessages();
 		unsubscribeSession();
 	};

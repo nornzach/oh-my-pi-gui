@@ -819,6 +819,8 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Windows Projected File System": "Windows 投影文件系统",
 	"Block clone": "块克隆",
 	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)": "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE（NTFS/ReFS）",
+	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)":
+		"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE（ReFS / Dev Drive）",
 	"Recursive copy": "递归复制",
 	"git worktree if available, otherwise recursive copy": "若可用则使用 git worktree，否则递归复制",
 	Patch: "补丁",

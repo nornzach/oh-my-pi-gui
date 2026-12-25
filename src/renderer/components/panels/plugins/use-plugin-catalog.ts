@@ -83,13 +83,21 @@ export interface PluginCatalogState {
 }
 
 async function readSources(pref: string): Promise<string[]> {
-	const stored = await window.omp.prefs.get(pref);
-	return Array.isArray(stored) ? stored.filter((entry): entry is string => typeof entry === "string") : [];
+	try {
+		const stored = await window.omp.prefs.get(pref);
+		return Array.isArray(stored) ? stored.filter((entry): entry is string => typeof entry === "string") : [];
+	} catch {
+		return [];
+	}
 }
 
 async function rememberSources(pref: string, sources: readonly string[]): Promise<string[]> {
 	const next = [...new Set([...(await readSources(pref)), ...sources])];
-	await window.omp.prefs.set(pref, next);
+	try {
+		await window.omp.prefs.set(pref, next);
+	} catch {
+		// Best-effort persistence: in-memory state stays authoritative for the current session.
+	}
 	return next;
 }
 
@@ -132,9 +140,21 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 
 	// Answers from a tab the person has since left, or a load since replaced, are dropped.
 	const requestRef = useRef(0);
+	const routeRef = useRef(routeKey);
+	routeRef.current = routeKey;
+	const mountedRef = useRef(true);
 	const loadedRouteRef = useRef<string | null>(null);
 	const busyRef = useRef(false);
 	const seedingRef = useRef(false);
+	const refreshRequestRef = useRef<number | null>(null);
+
+	useEffect(
+		() => () => {
+			mountedRef.current = false;
+			requestRef.current += 1;
+		},
+		[],
+	);
 
 	const fallbackError = t("marketplace.unknownError");
 
@@ -187,15 +207,21 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 	/** One at a time, so the order is predictable and the page fills in as each one arrives. */
 	const addDefaults = useCallback(
 		async (pending: readonly DefaultCatalog[]): Promise<void> => {
-			if (seedingRef.current) return;
+			if (seedingRef.current || pending.length === 0) return;
+			const startRoute = routeRef.current;
 			seedingRef.current = true;
 			setSeedError(null);
 			setSeeding({ done: 0, total: pending.length });
 			let firstFailure: PluginCatalogError | null = null;
 			let failuresInARow = 0;
 			let latest: RpcMarketplaceInfo[] | null = null;
+			let aborted = false;
 			try {
 				for (const [index, entry] of pending.entries()) {
+					if (!mountedRef.current || routeRef.current !== startRoute) {
+						aborted = true;
+						break;
+					}
 					let failure: PluginCatalogError | null;
 					try {
 						const res = await tabRpc.marketplaceAction({ action: "add", source: entry.source });
@@ -203,7 +229,15 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 					} catch (cause) {
 						failure = failureFrom(cause);
 					}
+					if (!mountedRef.current || routeRef.current !== startRoute) {
+						aborted = true;
+						break;
+					}
 					latest = await showLatest().catch(() => latest);
+					if (!mountedRef.current || routeRef.current !== startRoute) {
+						aborted = true;
+						break;
+					}
 					// Another window adding it first also reports a failure, so go by what's listed now.
 					if (failure === null || (latest !== null && isCatalogListed(latest, entry))) {
 						failuresInARow = 0;
@@ -217,9 +251,9 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 				}
 			} finally {
 				seedingRef.current = false;
-				setSeeding(null);
+				if (mountedRef.current) setSeeding(null);
 			}
-			if (firstFailure === null) return;
+			if (aborted || !mountedRef.current || routeRef.current !== startRoute || firstFailure === null) return;
 			if (latest === null || latest.length === 0) {
 				setError(firstFailure);
 				setStatus("error");
@@ -238,12 +272,18 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 			const catalogs = await readCatalogs(request);
 			if (catalogs === null) return;
 			const pending = seedingRef.current ? [] : await pendingDefaults(catalogs);
-			// Before the page counts as ready, so an empty list doesn't flash "no catalogs".
-			if (pending.length > 0) setSeeding({ done: 0, total: pending.length });
+			if (request !== requestRef.current) return;
 			await readPlugins(request, catalogs);
-			if (request === requestRef.current) setStatus("ready");
+			if (request !== requestRef.current) return;
+			// Set seeding in the same commit as "ready" so an empty list never flashes "no catalogs",
+			// and only once addDefaults is guaranteed to run and own clearing it.
+			if (pending.length > 0 && !seedingRef.current) {
+				setSeeding({ done: 0, total: pending.length });
+			}
+			setStatus("ready");
 			if (pending.length > 0) void addDefaults(pending);
 		} catch (cause) {
+			if (!seedingRef.current && mountedRef.current) setSeeding(null);
 			if (request !== requestRef.current) return;
 			setError(failureFrom(cause));
 			setStatus("error");
@@ -253,51 +293,71 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 	useEffect(() => {
 		if (!open) {
 			loadedRouteRef.current = null;
+			requestRef.current += 1;
+			if (!seedingRef.current) setSeeding(null);
 			return;
 		}
 		// A plugin's activation can restart the agent, so what's on screen stays up
 		// while it reconnects; only a different tab or folder needs a fresh read.
 		if (!canAct) {
-			if (loadedRouteRef.current === null) setStatus("connecting");
+			if (loadedRouteRef.current !== routeKey) {
+				loadedRouteRef.current = null;
+				requestRef.current += 1;
+				if (!seedingRef.current) setSeeding(null);
+				setStatus("connecting");
+			}
 			return;
 		}
 		if (loadedRouteRef.current === routeKey) return;
 		loadedRouteRef.current = routeKey;
 		setActionErrors({});
 		void load();
-		void readSources(TRUSTED_PREF).then(setTrusted, () => {});
+		void readSources(TRUSTED_PREF).then(sources => {
+			if (mountedRef.current) setTrusted(prev => [...new Set([...prev, ...sources])]);
+		});
 	}, [canAct, load, open, routeKey]);
 
 	const addDefaultCatalogs = useCallback(async (): Promise<void> => {
+		if (!canAct || busyRef.current || seedingRef.current) return;
+		const pending = DEFAULT_CATALOGS.filter(entry => !isCatalogListed(marketplaces, entry));
+		if (pending.length === 0) return;
 		setError(null);
 		setStatus("ready");
-		await addDefaults(DEFAULT_CATALOGS.filter(entry => !isCatalogListed(marketplaces, entry)));
-	}, [addDefaults, marketplaces]);
+		await addDefaults(pending);
+	}, [addDefaults, canAct, marketplaces]);
 
 	const refresh = useCallback(async (): Promise<void> => {
-		if (!canAct || busyRef.current || seedingRef.current) return;
+		if (!canAct || busyRef.current || seedingRef.current || refreshRequestRef.current !== null) return;
 		const request = ++requestRef.current;
+		refreshRequestRef.current = request;
 		setRefreshing(true);
 		setRefreshError(null);
+		const failures: string[] = [];
 		try {
 			for (const marketplace of marketplaces) {
 				const res = await tabRpc.marketplaceAction({ action: "update", marketplace: marketplace.name });
 				if (request !== requestRef.current) return;
 				const failure = mutationError(res, fallbackError);
-				if (failure !== null) setRefreshError(failure);
+				if (failure !== null && !failures.includes(failure)) {
+					failures.push(failure);
+					setRefreshError(failures.join("\n"));
+				}
 			}
 			const catalogs = await readCatalogs(request);
 			if (catalogs !== null) await readPlugins(request, catalogs);
 		} catch (cause) {
 			if (request === requestRef.current) setRefreshError(describeError(cause));
 		} finally {
-			setRefreshing(false);
+			if (refreshRequestRef.current === request) {
+				refreshRequestRef.current = null;
+				if (mountedRef.current) setRefreshing(false);
+			}
 		}
 	}, [canAct, fallbackError, marketplaces, readCatalogs, readPlugins, tabRpc]);
 
 	const runAction = useCallback(
 		async (plugin: CatalogPlugin, action: PluginAction): Promise<void> => {
-			if (!canAct || busyRef.current) return;
+			if (!canAct || busyRef.current || seedingRef.current) return;
 			const fail = (failure: PluginCatalogError): void =>
 				setActionErrors(prev => ({ ...prev, [plugin.id]: failure }));
 			const origin = capturePluginActivationOrigin();
@@ -348,7 +408,8 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 
 	const trustCatalog = useCallback(async (source: string): Promise<void> => {
 		setTrusted(prev => [...new Set([...prev, source])]);
-		setTrusted(await rememberSources(TRUSTED_PREF, [source]));
+		const next = await rememberSources(TRUSTED_PREF, [source]);
+		if (mountedRef.current) setTrusted(prev => [...new Set([...prev, ...next])]);
 	}, []);
 
 	return {

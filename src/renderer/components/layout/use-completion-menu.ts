@@ -267,14 +267,19 @@ export function useCompletionMenu({
 				}
 				if (command.hasDynamicArgCompletion) {
 					timer = window.setTimeout(() => {
-						void rpc.getCommandArgCompletions(command.name, argPrefix).then(response => {
-							if (!response.success) {
-								apply(null);
-								return;
-							}
-							const data = response.data as { items?: CompletionItem[] } | undefined;
-							apply(data?.items?.length ? { source: "slash-arg", rangeStart, items: data.items } : null);
-						});
+						void rpc
+							.getCommandArgCompletions(command.name, argPrefix)
+							.then(response => {
+								if (!response.success) {
+									apply(null);
+									return;
+								}
+								const data = response.data as { items?: CompletionItem[] } | undefined;
+								apply(data?.items?.length ? { source: "slash-arg", rangeStart, items: data.items } : null);
+							})
+							.catch(() => {
+								if (!cancelled) apply(null);
+							});
 					}, 120);
 					return () => {
 						cancelled = true;
@@ -458,13 +463,17 @@ export function useCompletionMenu({
 
 		// 6. Emoji (async; the bucket JSON lazy-loads on first trigger).
 		if (emojiAutocomplete) {
-			void getEmojiSuggestions(before).then(result => {
-				if (!result) {
-					apply(null);
-					return;
-				}
-				apply({ source: "emoji", rangeStart: cursor - result.prefix.length, items: result.items });
-			});
+			void getEmojiSuggestions(before)
+				.then(result => {
+					if (!result) {
+						apply(null);
+						return;
+					}
+					apply({ source: "emoji", rangeStart: cursor - result.prefix.length, items: result.items });
+				})
+				.catch(() => {
+					if (!cancelled) apply(null);
+				});
 			return () => {
 				cancelled = true;
 			};

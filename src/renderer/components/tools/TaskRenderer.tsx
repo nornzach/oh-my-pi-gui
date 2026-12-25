@@ -1,5 +1,6 @@
 import { Bot, Check, ChevronRight, Wrench, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { OutputText } from "../../lib/ansi";
 import { describeProviderError } from "../../lib/errors";
 import { basename, cx, formatDuration, formatTokens, headLines, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -650,7 +651,7 @@ function ResultOutputPreview({ text }: { text: string }) {
 	return (
 		<div className="rounded bg-[var(--omp-code-bg)] px-2 py-1">
 			<pre className="max-h-24 overflow-auto whitespace-pre-wrap font-mono text-omp-xs leading-[1.45] text-[var(--omp-tool-output)]">
-				{head}
+				<OutputText text={head} />
 			</pre>
 			{omitted > 0 && (
 				<div className="font-mono text-omp-xs text-[var(--omp-dim)]">
@@ -892,7 +893,7 @@ export function TaskRenderer({ args, result, isError, isPartial, partialResult }
 							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
 					)}
 				>
-					{text}
+					<OutputText text={text} />
 				</pre>
 			)}
 		</div>

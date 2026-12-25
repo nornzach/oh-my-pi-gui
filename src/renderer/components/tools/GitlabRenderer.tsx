@@ -50,9 +50,12 @@ function GitlabDiffPreview({ url }: { url: string }) {
 			.getGitlabDiffSlice(url)
 			.then(response => {
 				if (!active) return;
-				setResult(
-					response.success ? { text: (response.data as { text: string }).text } : { error: response.error },
-				);
+				if (!response.success) {
+					setResult({ error: response.error });
+					return;
+				}
+				const text = (response.data as { text?: unknown } | undefined)?.text;
+				setResult(typeof text === "string" ? { text } : { error: t("common.unknownError") });
 			})
 			.catch(reason => {
 				if (active) setResult({ error: String(reason) });
@@ -60,7 +63,7 @@ function GitlabDiffPreview({ url }: { url: string }) {
 		return () => {
 			active = false;
 		};
-	}, [rpc, url]);
+	}, [rpc, t, url]);
 	if (!result) return <span role="status">{t("common.loading")}</span>;
 	if ("error" in result) return <p role="alert">{result.error}</p>;
 	return <CodeBlock code={result.text} language="diff" />;
@@ -76,7 +79,7 @@ export function GitlabRenderer({ args, result, partialResult, isPartial, isError
 	const raw = display?.text ?? resultText(value);
 	const body = sanitizeToolText(raw);
 	const file =
-		(args.op === "file_read" || String(args.path).startsWith("mr://")) && typeof args.path === "string"
+		typeof args.path === "string" && (args.op === "file_read" || args.path.startsWith("mr://"))
 			? args.path
 			: undefined;
 	const image = extractImageDataUrl(value);

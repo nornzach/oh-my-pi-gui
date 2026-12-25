@@ -1,15 +1,26 @@
 import * as fs from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { isSensitiveSecretKey, redactBotSecretsDeep } from "../../shared/bot-core/secrets";
+import { isSensitiveSecretKey, redactBotSecrets } from "../../shared/bot-core/secrets";
 import { agentDir as resolveAgentDir } from "../agent-paths";
 
 export interface AgentSeedFile {
 	name: string;
 	content: Buffer;
+}
+
+export interface SqliteSchemaStatement {
+	all(...params: unknown[]): unknown[];
+	get(...params: unknown[]): unknown;
+	run(...params: unknown[]): unknown;
+}
+
+export interface SqliteSchemaDb {
+	prepare(sql: string): SqliteSchemaStatement;
+	exec(sql: string): unknown;
 }
 
 const MAX_MODELS_YML_BYTES = 256 * 1024;
@@ -19,15 +30,59 @@ const MAX_MCP_JSON_BYTES = 512 * 1024;
 const MAX_CONFIG_YML_BYTES = 128 * 1024;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
 const MAX_SEEDED_SKILLS = 40;
-const SENSITIVE_CONFIG_KEY_RE = /(?:key|token|secret|password|passwd|auth|credential|cookie)/i;
+const ENV_PLACEHOLDER_GLOBAL_RE = /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g;
+const SAFE_PLACEHOLDER_REMAINDER_RE = /^(?:(?:Bearer|Basic|Token|ApiKey|Bot)\s+)?[\s:=,/-]*$/i;
 
-function stripSensitiveConfigFields(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stripSensitiveConfigFields);
+function isEnvVarReference(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	const matches = trimmed.match(ENV_PLACEHOLDER_GLOBAL_RE);
+	if (!matches || matches.length === 0) return false;
+	const remainder = trimmed.replace(ENV_PLACEHOLDER_GLOBAL_RE, "");
+	return SAFE_PLACEHOLDER_REMAINDER_RE.test(remainder);
+}
+
+function sanitizeConfigValue(value: unknown): unknown {
+	if (typeof value === "string") {
+		if (isEnvVarReference(value)) return value;
+		return redactBotSecrets(value);
+	}
+	if (Array.isArray(value)) {
+		return value.map(item => sanitizeConfigValue(item));
+	}
 	if (value && typeof value === "object") {
+		const source = value as Record<string, unknown>;
+		const entries = Object.entries(source);
 		const out: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			if (SENSITIVE_CONFIG_KEY_RE.test(k)) continue;
-			out[k] = stripSensitiveConfigFields(v);
+		for (const [k, v] of entries) {
+			if (typeof v === "string") {
+				if (isEnvVarReference(v)) {
+					out[k] = v;
+					continue;
+				}
+				if (isSensitiveSecretKey(k)) {
+					continue;
+				}
+				out[k] = redactBotSecrets(v);
+				continue;
+			}
+			if (typeof v === "number" || typeof v === "boolean" || v === null) {
+				out[k] = v;
+				continue;
+			}
+			if (Array.isArray(v)) {
+				out[k] = v.map(item => sanitizeConfigValue(item));
+				continue;
+			}
+			if (v && typeof v === "object") {
+				const rawChildKeys = Object.keys(v as Record<string, unknown>);
+				const cleanedChild = sanitizeConfigValue(v) as Record<string, unknown>;
+				// Omit containers that became empty only because every nested field was a stripped secret.
+				if (rawChildKeys.length > 0 && Object.keys(cleanedChild).length === 0) {
+					continue;
+				}
+				out[k] = cleanedChild;
+			}
 		}
 		return out;
 	}
@@ -38,7 +93,7 @@ export function sanitizePortableConfigYaml(rawYaml: string): string | null {
 	try {
 		const parsed = parseYaml(rawYaml);
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-		const cleaned = redactBotSecretsDeep(stripSensitiveConfigFields(parsed));
+		const cleaned = sanitizeConfigValue(parsed);
 		if (!cleaned || typeof cleaned !== "object" || Object.keys(cleaned as Record<string, unknown>).length === 0) {
 			return null;
 		}
@@ -76,10 +131,6 @@ async function collectSkillSeedFiles(agentDir: string, folder: "skills" | "manag
 
 const HOST_SPECIFIC_STDIO_PATH_RE =
 	/^(?:\/Users\/|\/home\/|\/opt\/homebrew\/|\/Applications\/|\/Library\/|[A-Za-z]:[/\\]|\\\\)/;
-
-function isEnvVarReference(value: string): boolean {
-	return /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value);
-}
 
 function stripLiteralSecretsFromRecord(rec: Record<string, unknown>): Record<string, unknown> {
 	const cleaned: Record<string, unknown> = {};
@@ -131,14 +182,24 @@ export function sanitizePortableMcpJson(rawJson: string): string | null {
 				if (Object.keys(cleanEnv).length > 0) rec.env = cleanEnv;
 				else delete rec.env;
 			}
+			if (typeof rec.url === "string" && rec.url.trim() && !isEnvVarReference(rec.url)) {
+				try {
+					const parsedUrl = new URL(rec.url.trim());
+					if (parsedUrl.username || parsedUrl.password) {
+						parsedUrl.username = "";
+						parsedUrl.password = "";
+						rec.url = parsedUrl.toString();
+					}
+				} catch {
+					// keep non-URL or templated string as-is
+				}
+			}
 			for (const authKey of ["oauth", "auth"] as const) {
 				const rawAuth = rec[authKey];
 				if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
-					const cleanAuth = { ...(rawAuth as Record<string, unknown>) };
-					if (typeof cleanAuth.clientSecret === "string" && !isEnvVarReference(cleanAuth.clientSecret)) {
-						delete cleanAuth.clientSecret;
-					}
-					rec[authKey] = cleanAuth;
+					const cleanAuth = stripLiteralSecretsFromRecord(rawAuth as Record<string, unknown>);
+					if (Object.keys(cleanAuth).length > 0) rec[authKey] = cleanAuth;
+					else delete rec[authKey];
 				}
 			}
 			kept[name] = rec;
@@ -158,29 +219,86 @@ function escapeSqlIdent(value: string): string {
 	return value.replaceAll('"', '""');
 }
 
+function getTableColumns(db: SqliteSchemaDb, tableName: string): Set<string> {
+	const rows = db.prepare(`PRAGMA table_info("${escapeSqlIdent(tableName)}")`).all() as Array<{ name?: string }>;
+	const cols = new Set<string>();
+	for (const row of rows) {
+		if (typeof row?.name === "string" && row.name) cols.add(row.name);
+	}
+	return cols;
+}
+
+function hasTable(db: SqliteSchemaDb, tableName: string): boolean {
+	const row = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(tableName) as
+		| { name?: string }
+		| null
+		| undefined;
+	return Boolean(row?.name);
+}
+
+/**
+ * Inspect `agent.db` schema tables and repair missing/under-reported `schema_version` rows
+ * matching `packages/coding-agent/src/session/agent-storage.ts` (v7/v8 `frecency` columns).
+ */
+export function ensureAgentDbSchemaVersion(db: SqliteSchemaDb): number {
+	const cmdCols = getTableColumns(db, "command_usage");
+	const hintCols = getTableColumns(db, "hint_usage");
+	const hasAllV8 = (cols: Set<string>) =>
+		cols.has("frecency") && cols.has("frecency_at") && cols.has("frecency_count");
+	const hasAnyFrecency = (cols: Set<string>) =>
+		cols.has("frecency") || cols.has("frecency_at") || cols.has("frecency_count");
+
+	let inferredVersion = 0;
+	if (hasAllV8(cmdCols) && hasAllV8(hintCols)) {
+		inferredVersion = 8;
+	} else if (hasAnyFrecency(cmdCols) || hasAnyFrecency(hintCols)) {
+		inferredVersion = 7;
+	}
+
+	let currentVersion = 0;
+	if (hasTable(db, "schema_version")) {
+		const versionRow = db.prepare("SELECT MAX(version) AS version FROM schema_version").get() as
+			| { version?: number | null }
+			| null
+			| undefined;
+		if (typeof versionRow?.version === "number" && Number.isFinite(versionRow.version)) {
+			currentVersion = versionRow.version;
+		}
+	}
+
+	if (inferredVersion > currentVersion) {
+		db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);");
+		db.prepare("INSERT OR REPLACE INTO schema_version(version) VALUES (?)").run(inferredVersion);
+		return inferredVersion;
+	}
+	return currentVersion;
+}
+
 /**
  * Export a minimal, single-file SQLite snapshot of local `agent.db` containing only
- * active, unsealed `auth_credentials` (and auth metadata tables) using in-process
+ * active, unsealed `auth_credentials` (and auth metadata + `schema_version`) using in-process
  * `node:sqlite` (zero external `sqlite3` CLI dependency across macOS/Windows/Linux).
  */
-async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> {
+export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> {
 	let tempDir: string | null = null;
 	let sourceDb: DatabaseSync | null = null;
 	let snapshotDb: DatabaseSync | null = null;
 	try {
 		await fs.access(sourceDbPath);
-		tempDir = await fs.mkdtemp(path.join(tmpdir(), "omp-agent-seed-"));
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-seed-"));
 		const snapshotPath = path.join(tempDir, "agent.db");
 
 		sourceDb = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
+		sourceDb.exec("PRAGMA busy_timeout = 5000;");
 		sourceDb.exec(`VACUUM INTO '${escapeSqlString(snapshotPath)}';`);
 		sourceDb.close();
 		sourceDb = null;
 
 		snapshotDb = new DatabaseSync(snapshotPath);
+		snapshotDb.exec("PRAGMA busy_timeout = 5000;");
 		const tables = snapshotDb
 			.prepare(
-				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'auth_%' AND name != 'sqlite_sequence';",
+				"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'auth_%' AND name != 'sqlite_sequence' AND name != 'schema_version';",
 			)
 			.all() as Array<{ name: string }>;
 
@@ -189,12 +307,19 @@ async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> 
 			.get() as { name: string } | undefined;
 		if (!hasAuthCreds) return null;
 
-		snapshotDb.exec("DELETE FROM auth_credentials WHERE disabled_cause IS NOT NULL OR salt IS NOT NULL;");
+		const authCols = getTableColumns(snapshotDb, "auth_credentials");
+		const pruneConds: string[] = [];
+		if (authCols.has("disabled_cause")) pruneConds.push("disabled_cause IS NOT NULL");
+		if (authCols.has("salt")) pruneConds.push("salt IS NOT NULL");
+		if (pruneConds.length > 0) {
+			snapshotDb.exec(`DELETE FROM auth_credentials WHERE ${pruneConds.join(" OR ")};`);
+		}
 		for (const row of tables) {
 			if (row.name) {
 				snapshotDb.exec(`DELETE FROM "${escapeSqlIdent(row.name)}";`);
 			}
 		}
+		ensureAgentDbSchemaVersion(snapshotDb);
 		snapshotDb.exec("VACUUM;");
 
 		const countRow = snapshotDb.prepare("SELECT COUNT(*) AS cnt FROM auth_credentials;").get() as

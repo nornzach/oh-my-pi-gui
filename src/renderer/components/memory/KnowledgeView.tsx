@@ -4,7 +4,7 @@
  * lessons it captured — with the token budget they share.
  */
 import { BookOpen, ChevronRight, Lightbulb, Pin, RefreshCw, Sparkles } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import type { RpcMemoryListEntry, RpcMemoryOverview } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -18,20 +18,28 @@ import type { MemoryProject } from "./use-memory-project";
 /** Notes the agent accepts per project (MAX_MEMORY_NOTES). */
 const MAX_NOTES = 50;
 
+function nonNegativeFinite(value: number): number {
+	return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 function BudgetMeter({ overview }: { overview: RpcMemoryOverview }) {
 	const t = useT();
 	const { tokens } = overview.injection;
-	const used = tokens.notes + tokens.summary + tokens.learned;
-	const budget = Math.max(tokens.budget, 1);
+	const notes = nonNegativeFinite(tokens.notes);
+	const summary = nonNegativeFinite(tokens.summary);
+	const learned = nonNegativeFinite(tokens.learned);
+	const used = notes + summary + learned;
+	const budget = Math.max(nonNegativeFinite(tokens.budget), 1);
+	const scale = Math.max(budget, used, 1);
 	const segments = [
-		{ id: "notes", tokens: tokens.notes, className: "bg-(--omp-accent)", label: t("memory.meter.notes") },
+		{ id: "notes", tokens: notes, className: "bg-(--omp-accent)", label: t("memory.meter.notes") },
 		{
 			id: "summary",
-			tokens: tokens.summary,
+			tokens: summary,
 			className: "bg-(--omp-text-secondary)",
 			label: t("memory.meter.summary"),
 		},
-		{ id: "lessons", tokens: tokens.learned, className: "bg-(--omp-warning)", label: t("memory.meter.lessons") },
+		{ id: "lessons", tokens: learned, className: "bg-(--omp-warning)", label: t("memory.meter.lessons") },
 	];
 	return (
 		<div className="flex min-w-44 flex-col items-end gap-1.5">
@@ -48,7 +56,7 @@ function BudgetMeter({ overview }: { overview: RpcMemoryOverview }) {
 						<span
 							className={cx("h-full first:rounded-l-full", segment.className)}
 							key={segment.id}
-							style={{ width: `${Math.min(100, (segment.tokens / budget) * 100)}%` }}
+							style={{ width: `${Math.min(100, (segment.tokens / scale) * 100)}%` }}
 							title={`${segment.label} · ${compactTokens(segment.tokens)}`}
 						/>
 					) : null,
@@ -179,17 +187,28 @@ export function KnowledgeView({
 }) {
 	const t = useT();
 	const { armed, arm } = useArmed();
+	const keepingRef = useRef(new Set<string>());
 	const { injection } = overview;
 	const notesFull = overview.notes.length >= MAX_NOTES;
 
 	const keepAsNote = async (lesson: RpcMemoryListEntry) => {
-		const added = await project.edit({ kind: "note", action: "add", text: lesson.text });
-		if (!added?.ok) {
-			if (added) toast({ variant: "warning", message: t(`memory.edit.${added.reason}`) });
-			return;
+		if (keepingRef.current.has(lesson.line)) return;
+		keepingRef.current.add(lesson.line);
+		try {
+			const added = await project.edit({ kind: "note", action: "add", text: lesson.text });
+			if (!added?.ok) {
+				if (added) toast({ variant: "warning", message: t(`memory.edit.${added.reason}`) });
+				return;
+			}
+			const deleted = await project.edit({ kind: "lesson", action: "delete", line: lesson.line });
+			if (deleted?.ok) {
+				toast({ variant: "success", message: t("memory.lessons.kept") });
+			} else if (deleted) {
+				toast({ variant: "warning", message: t(`memory.edit.${deleted.reason}`) });
+			}
+		} finally {
+			keepingRef.current.delete(lesson.line);
 		}
-		await project.edit({ kind: "lesson", action: "delete", line: lesson.line });
-		toast({ variant: "success", message: t("memory.lessons.kept") });
 	};
 
 	return (

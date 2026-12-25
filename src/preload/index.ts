@@ -114,6 +114,16 @@ function rpcCommand(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
 	});
 }
 
+function reportPreloadError(channel: string, error: unknown): void {
+	const failure = error instanceof Error ? error : new Error(String(error));
+	ipcRenderer.send(IPC_COMMANDS.RUNTIME_ERROR_REPORT, {
+		source: "preload",
+		message: `IPC handler for "${channel}" failed: ${failure.message}`,
+		stack: failure.stack,
+		details: { channel },
+	} satisfies RuntimeErrorReport);
+}
+
 function subscribe<T>(channel: string, callback: (data: T) => void): () => void {
 	const listener = (_event: Electron.IpcRendererEvent, data: T) => {
 		// Node aborts the remaining listeners of an emit once one throws, so a
@@ -122,13 +132,7 @@ function subscribe<T>(channel: string, callback: (data: T) => void): () => void 
 		try {
 			callback(data);
 		} catch (error) {
-			const failure = error instanceof Error ? error : new Error(String(error));
-			ipcRenderer.send(IPC_COMMANDS.RUNTIME_ERROR_REPORT, {
-				source: "preload",
-				message: `IPC handler for "${channel}" failed: ${failure.message}`,
-				stack: failure.stack,
-				details: { channel },
-			} satisfies RuntimeErrorReport);
+			reportPreloadError(channel, error);
 		}
 	};
 	ipcRenderer.on(channel, listener);
@@ -138,6 +142,7 @@ function subscribe<T>(channel: string, callback: (data: T) => void): () => void 
 }
 
 let activeTabId: string | null = null;
+let activeTabSeq = 0;
 
 function subscribeActiveTab<T>(channel: string, callback: (data: T) => void): () => void {
 	return subscribe<IpcActiveTabEnvelope<T>>(channel, envelope => {
@@ -246,13 +251,31 @@ const api: OmpApi = {
 				callback(data.action, data),
 			),
 		onDeepLink: (callback: (link: DeepLinkPayload) => void) => {
+			let disposed = false;
 			const pull = async () => {
-				const links: DeepLinkPayload[] = await ipcRenderer.invoke(IPC_COMMANDS.DEEP_LINK_CONSUME);
-				for (const link of links) callback(link);
+				try {
+					const links: DeepLinkPayload[] = await ipcRenderer.invoke(IPC_COMMANDS.DEEP_LINK_CONSUME);
+					if (disposed || !Array.isArray(links)) return;
+					for (const link of links) {
+						if (disposed) return;
+						try {
+							callback(link);
+						} catch (error) {
+							reportPreloadError(IPC_EVENTS.DEEP_LINK, error);
+						}
+					}
+				} catch (error) {
+					if (!disposed) reportPreloadError(IPC_COMMANDS.DEEP_LINK_CONSUME, error);
+				}
 			};
-			const unsubscribe = subscribe<undefined>(IPC_EVENTS.DEEP_LINK, () => void pull());
+			const unsubscribe = subscribe<undefined>(IPC_EVENTS.DEEP_LINK, () => {
+				void pull();
+			});
 			void pull();
-			return unsubscribe;
+			return () => {
+				disposed = true;
+				unsubscribe();
+			};
 		},
 		onUpdaterStatus: (callback: (status: UpdateStatus) => void) =>
 			subscribe<UpdateStatus>(IPC_EVENTS.UPDATER_STATUS, callback),
@@ -288,16 +311,24 @@ const api: OmpApi = {
 
 	ui: {
 		respondExtensionUi: (response: ExtensionUIResponse) => {
-			ipcRenderer.invoke(IPC_COMMANDS.EXTENSION_UI_RESPOND, { response });
+			void ipcRenderer
+				.invoke(IPC_COMMANDS.EXTENSION_UI_RESPOND, { response })
+				.catch(error => reportPreloadError(IPC_COMMANDS.EXTENSION_UI_RESPOND, error));
 		},
 		sendHostToolResult: (result: HostToolResult) => {
-			ipcRenderer.invoke(IPC_COMMANDS.HOST_TOOL_RESULT, { result });
+			void ipcRenderer
+				.invoke(IPC_COMMANDS.HOST_TOOL_RESULT, { result })
+				.catch(error => reportPreloadError(IPC_COMMANDS.HOST_TOOL_RESULT, error));
 		},
 		sendHostToolUpdate: (update: HostToolUpdate) => {
-			ipcRenderer.invoke(IPC_COMMANDS.HOST_TOOL_UPDATE, { update });
+			void ipcRenderer
+				.invoke(IPC_COMMANDS.HOST_TOOL_UPDATE, { update })
+				.catch(error => reportPreloadError(IPC_COMMANDS.HOST_TOOL_UPDATE, error));
 		},
 		sendHostUriResult: (result: HostUriResult) => {
-			ipcRenderer.invoke(IPC_COMMANDS.HOST_URI_RESULT, { result });
+			void ipcRenderer
+				.invoke(IPC_COMMANDS.HOST_URI_RESULT, { result })
+				.catch(error => reportPreloadError(IPC_COMMANDS.HOST_URI_RESULT, error));
 		},
 	},
 
@@ -372,16 +403,22 @@ const api: OmpApi = {
 		list: () => ipcRenderer.invoke(IPC_COMMANDS.GET_TABS) as Promise<IpcTabInfo[]>,
 		spawn: (payload: IpcSpawnTabPayload) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SPAWN_TAB, payload) as Promise<IpcSpawnTabResult | null>,
-		close: (tabId: string) => ipcRenderer.invoke(IPC_COMMANDS.CLOSE_TAB, { tabId }) as Promise<boolean>,
+		close: async (tabId: string) => {
+			const closed = (await ipcRenderer.invoke(IPC_COMMANDS.CLOSE_TAB, { tabId })) as boolean;
+			if (closed && activeTabId === tabId) activeTabId = null;
+			return closed;
+		},
 		setActive: async (tabId: string) => {
+			const seq = ++activeTabSeq;
 			const switched = (await ipcRenderer.invoke(IPC_COMMANDS.SET_ACTIVE_TAB, { tabId })) as boolean;
-			if (switched) activeTabId = tabId;
+			if (switched && seq === activeTabSeq) activeTabId = tabId;
 			return switched;
 		},
 		setView: async (focusedTabId: string, visibleTabIds: string[], groups?: IpcTabGroup[], folderId?: string) => {
+			const seq = ++activeTabSeq;
 			const payload: IpcSetTabViewPayload = { focusedTabId, visibleTabIds, groups, folderId };
 			const switched = (await ipcRenderer.invoke(IPC_COMMANDS.SET_TAB_VIEW, payload)) as boolean;
-			if (switched) activeTabId = focusedTabId;
+			if (switched && seq === activeTabSeq) activeTabId = focusedTabId;
 			return switched;
 		},
 		setOrder: (tabIds: string[]) => {
@@ -437,12 +474,14 @@ const api: OmpApi = {
 			body?: string,
 			options?: { dedupeKey?: string; route?: { kind: "bot" | "group"; id: string } },
 		) => {
-			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_NOTIFY, {
-				title,
-				body,
-				...(options?.dedupeKey ? { dedupeKey: options.dedupeKey } : {}),
-				...(options?.route ? { route: options.route } : {}),
-			});
+			void ipcRenderer
+				.invoke(IPC_COMMANDS.SYSTEM_NOTIFY, {
+					title,
+					body,
+					...(options?.dedupeKey ? { dedupeKey: options.dedupeKey } : {}),
+					...(options?.route ? { route: options.route } : {}),
+				})
+				.catch(error => reportPreloadError(IPC_COMMANDS.SYSTEM_NOTIFY, error));
 		},
 	},
 

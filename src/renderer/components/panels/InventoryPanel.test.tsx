@@ -6,7 +6,7 @@
  */
 
 import { parseHTML } from "linkedom";
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -186,5 +186,93 @@ describe("InventoryPanel", () => {
 		expect(getPlugins).toHaveBeenCalledTimes(1);
 		expect(document.body.textContent).toContain("No plugins installed.");
 		expect(document.body.textContent).toContain("Browse marketplaces");
+	});
+
+	it("still auto-loads under React StrictMode when cleanup cancels the first microtask", async () => {
+		const getPlugins = vi.fn(async () => ({ success: true as const, data: { plugins: [] } }));
+		const ompWindow = window as unknown as {
+			omp: { rpc: { getPlugins: typeof getPlugins } };
+		};
+		ompWindow.omp = { rpc: { getPlugins } };
+		useSessionStore.setState({ status: "ready", cwd: "/repo" });
+		useTabsStore.setState({
+			activeTabId: "tab-1",
+			tabs: [{ id: "tab-1", cwd: "/repo", status: "ready", kind: "agent", unreadDone: false }],
+			bundles: new Map(),
+		});
+		resetTabRoute();
+
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<StrictMode>
+					<I18nProvider>
+						<InventorySettingsPage query="" />
+					</I18nProvider>
+				</StrictMode>,
+			);
+		});
+		await flush();
+
+		expect(getPlugins).toHaveBeenCalledTimes(1);
+		expect(document.body.textContent).toContain("No plugins installed.");
+	});
+
+	it("guards double plugin toggles and keeps distinct scope keys when the same plugin id appears in user and project scope", async () => {
+		const toggleGate = Promise.withResolvers<{ success: true; data: Record<string, unknown> }>();
+		const setPluginEnabled = vi.fn(() => toggleGate.promise);
+		const getPlugins = vi.fn(async () => ({
+			success: true as const,
+			data: {
+				plugins: [
+					plugin({ name: "dup", id: "dup@mkt", marketplace: "mkt", scope: "user", enabled: true }),
+					plugin({ name: "dup", id: "dup@mkt", marketplace: "mkt", scope: "project", enabled: false }),
+				],
+			},
+		}));
+		const ompWindow = window as unknown as {
+			omp: { rpc: { getPlugins: typeof getPlugins; setPluginEnabled: typeof setPluginEnabled } };
+		};
+		ompWindow.omp = { rpc: { getPlugins, setPluginEnabled } };
+		useSessionStore.setState({ status: "ready", sessionId: "s1", cwd: "/repo" });
+		useTabsStore.setState({
+			activeTabId: "tab-1",
+			tabs: [{ id: "tab-1", cwd: "/repo", status: "ready", kind: "agent", unreadDone: false }],
+			bundles: new Map(),
+		});
+		resetTabRoute();
+
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InventorySettingsPage query="" />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+
+		const switches = [...document.body.querySelectorAll('button[role="switch"]')];
+		expect(switches).toHaveLength(2);
+		expect(switches[0].getAttribute("aria-checked")).toBe("true");
+		expect(switches[1].getAttribute("aria-checked")).toBe("false");
+
+		// Rapid double-click on the first switch only fires one setPluginEnabled RPC.
+		const propsKey = Object.getOwnPropertyNames(switches[0]).find(k => k.startsWith("__reactProps$"));
+		const onClick = propsKey
+			? ((switches[0] as unknown as Record<string, { onClick?: () => void }>)[propsKey]?.onClick ?? (() => {}))
+			: () => {};
+		await act(async () => {
+			onClick();
+			onClick();
+		});
+		toggleGate.resolve({ success: true, data: {} });
+		await flush();
+		expect(setPluginEnabled).toHaveBeenCalledTimes(1);
+		expect(setPluginEnabled).toHaveBeenCalledWith("dup@mkt", false, "user");
 	});
 });

@@ -25,6 +25,13 @@ describe("ringPixels", () => {
 		expect(pixel(half, 16, 16)[3]).toBe(0); // the middle stays clear
 		expect(pixel(ringPixels(SIZE, 0.2, RED, TRACK), 27, 16)).toEqual(track);
 	});
+
+	it("handles NaN fraction and non-positive size without crashing", () => {
+		const nanRing = ringPixels(SIZE, Number.NaN, RED, TRACK);
+		expect(nanRing.length).toBe(SIZE * SIZE * 4);
+		expect(pixel(nanRing, 27, 16)).toEqual([0, 0, 0, Math.round(0.16 * 255)]);
+		expect(ringPixels(0, 0.5, RED, TRACK).length).toBe(0);
+	});
 });
 
 describe("encodePng", () => {

@@ -140,6 +140,45 @@ describe("QueuePanel editing", () => {
 		await mount([queued("s1", "/skill run", false)]);
 		expect(buttonsByLabel("Edit")).toHaveLength(0);
 	});
+
+	it("keeps the editor open on Cmd/Ctrl+Enter when disconnected or draft is empty", async () => {
+		await mount([queued("s1", "before")]);
+		await click(buttonsByLabel("Edit")[0]!);
+		const editor = document.querySelector('textarea[aria-label="Queued message text"]') as unknown as TestElement;
+		editor.value = "edited while offline";
+		await act(async () => {
+			editor.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+		});
+		await act(async () => {
+			useSessionStore.setState({ status: "starting" });
+		});
+
+		const keyProp = Object.keys(editor).find(k => k.startsWith("__reactProps$"));
+		const onKeyDown = keyProp
+			? (editor as unknown as Record<string, { onKeyDown?: (e: object) => void }>)[keyProp]?.onKeyDown
+			: undefined;
+		await act(async () => {
+			onKeyDown?.({ key: "Enter", metaKey: true, isComposing: false, preventDefault: vi.fn() });
+		});
+
+		expect(queueEdit).not.toHaveBeenCalled();
+		expect(document.querySelector('textarea[aria-label="Queued message text"]')).not.toBeNull();
+	});
+
+	it("ignores same-tick duplicate Remove and Clear lane clicks", async () => {
+		await mount([queued("s1", "one"), queued("s2", "two")]);
+		const removeBtn = buttonsByLabel("Remove")[0]!;
+		const propKey = Object.keys(removeBtn).find(k => k.startsWith("__reactProps$"));
+		const onClick = propKey
+			? (removeBtn as unknown as Record<string, { onClick?: () => void }>)[propKey]?.onClick
+			: undefined;
+		await act(async () => {
+			onClick?.();
+			onClick?.();
+		});
+		await flush();
+		expect(queueRemove).toHaveBeenCalledTimes(1);
+	});
 });
 describe("QueuePanel move buttons", () => {
 	it("▼ on a middle row calls queue_move with the next index and reorders optimistically", async () => {

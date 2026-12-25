@@ -71,7 +71,14 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const fieldId = useId();
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
+	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
 	const dailyCostByBot = useBotHostStore(s => s.dailyCostByBot);
 	const bots = useBotHostStore(s => s.bots);
 	const workspaceSettings = useBotHostStore(s => s.workspaceSettings);
@@ -84,6 +91,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const deleteGroup = useBotHostStore(s => s.deleteGroup);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
+	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const availableModels = useModelStore(s => s.availableModels);
 
@@ -106,7 +114,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [botInstructions, setBotInstructions] = useState("");
 	const [promptEditorOpen, setPromptEditorOpen] = useState(false);
 	const [promptEditorTab, setPromptEditorTab] = useState<"edit" | "preview">("edit");
-	const [botSaving, setBotSaving] = useState(false);
+	const [savingBotId, setSavingBotId] = useState<string | null>(null);
 	const [botSaved, setBotSaved] = useState(false);
 	const [deleteBotOpen, setDeleteBotOpen] = useState(false);
 	const [deletingBot, setDeletingBot] = useState(false);
@@ -115,16 +123,26 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [groupName, setGroupName] = useState("");
 	const [groupNotice, setGroupNotice] = useState("");
 	const [groupMode, setGroupMode] = useState<"admin" | "everyone">("admin");
-	const [groupMembers, setGroupMembers] = useState<string[]>([]);
-	const [groupAdminBotId, setGroupAdminBotId] = useState<string>("");
-	const [groupSaving, setGroupSaving] = useState(false);
+	const [groupMembership, setGroupMembership] = useState<{ memberIds: string[]; adminBotId: string }>({
+		memberIds: [],
+		adminBotId: "",
+	});
+	const groupMembers = groupMembership.memberIds;
+	const groupAdminBotId = groupMembership.adminBotId;
+	const [savingGroupId, setSavingGroupId] = useState<string | null>(null);
 	const [groupSaved, setGroupSaved] = useState(false);
 	const [deleteGroupOpen, setDeleteGroupOpen] = useState(false);
 	const [deletingGroup, setDeletingGroup] = useState(false);
+	const [workspacePolicySaving, setWorkspacePolicySaving] = useState(false);
 	const [pendingPreset, setPendingPreset] = useState<BotRolePreset | null>(null);
 	const [settingsError, setSettingsError] = useState<string | null>(null);
 	const onDirtyChangeRef = useRef(onDirtyChange);
 	onDirtyChangeRef.current = onDirtyChange;
+	const mountedRef = useRef(true);
+	const botSavingRef = useRef(false);
+	const groupSavingRef = useRef(false);
+	const deletingBotRef = useRef(false);
+	const deletingGroupRef = useRef(false);
 
 	useEffect(() => {
 		if (hostMode !== "local" && connectionState === "connected") {
@@ -134,7 +152,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 	const modelsLoading = hostMode !== "local" && connectionState === "connected" && !remoteModelsLoaded;
 	const modelOptions = useMemo(() => {
-		const source = hostMode !== "local" && remoteModels.length > 0 ? remoteModels : availableModels;
+		const source = hostMode !== "local" ? remoteModels : availableModels;
 		const seen = new Set<string>();
 		const list: Array<{ id: string; label: string }> = [];
 		for (const item of source) {
@@ -149,13 +167,22 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 	const activeBotId = activeBot?.id;
 	const activeGroupId = activeGroup?.id;
+	const activeBotIdRef = useRef<string | undefined>(activeBotId);
+	activeBotIdRef.current = activeBotId;
+	const activeGroupIdRef = useRef<string | undefined>(activeGroupId);
+	activeGroupIdRef.current = activeGroupId;
 	const syncedBotRef = useRef<BotProfile | null>(null);
 	const syncedGroupRef = useRef<BotGroup | null>(null);
 	const botSavedTimerRef = useRef<number | null>(null);
 	const groupSavedTimerRef = useRef<number | null>(null);
 
+	const botSaving = savingBotId !== null && savingBotId === activeBotId;
+	const groupSaving = savingGroupId !== null && savingGroupId === activeGroupId;
+
 	useEffect(() => {
+		mountedRef.current = true;
 		return () => {
+			mountedRef.current = false;
 			if (botSavedTimerRef.current !== null) window.clearTimeout(botSavedTimerRef.current);
 			if (groupSavedTimerRef.current !== null) window.clearTimeout(groupSavedTimerRef.current);
 		};
@@ -179,8 +206,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			botComputerEnabled !== Boolean(synced.computerEnabled) ||
 			botComputerTakeover !== (synced.computerTakeover ?? "fallback") ||
 			botCrossInstance !== Boolean(synced.crossInstance) ||
-			botContainerProfile !== syncedProfile ||
-			botContainerQuota !== syncedQuota ||
+			(isDockerHost && (botContainerProfile !== syncedProfile || botContainerQuota !== syncedQuota)) ||
 			botDailyBudgetUsd.trim() !== syncedDaily ||
 			botMaxRunCostUsd.trim() !== syncedMaxRun ||
 			botInstructions !== (synced.instructions ?? "")
@@ -197,6 +223,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botComputerEnabled,
 		botComputerTakeover,
 		botCrossInstance,
+		isDockerHost,
 		botContainerProfile,
 		botContainerQuota,
 		botDailyBudgetUsd,
@@ -208,6 +235,11 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	useEffect(() => {
 		if (!activeBot) {
 			syncedBotRef.current = null;
+			setBotSaved(false);
+			setDeleteBotOpen(false);
+			setPromptEditorOpen(false);
+			setPendingPreset(null);
+			setAvatarPickerOpen(false);
 			return;
 		}
 		const prevSynced = syncedBotRef.current;
@@ -388,13 +420,25 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setBotMaxRunCostUsd(activeBot.maxRunCostUsd != null ? String(activeBot.maxRunCostUsd) : "");
 		setBotInstructions(activeBot.instructions ?? "");
 		if (switchedBot) {
+			if (botSavedTimerRef.current !== null) {
+				window.clearTimeout(botSavedTimerRef.current);
+				botSavedTimerRef.current = null;
+			}
 			setBotSaved(false);
 			setDeleteBotOpen(false);
+			setPromptEditorOpen(false);
 			setPendingPreset(null);
 			setAvatarPickerOpen(false);
 			setSettingsError(null);
 		}
 	}, [activeBot, activeBotId, modelOptions, modelsLoading]);
+
+	const resolvePreferredGroupAdmin = (memberIds: string[], preferredAdminId: string | null | undefined): string => {
+		if (memberIds.length === 0) return "";
+		if (preferredAdminId && memberIds.includes(preferredAdminId)) return preferredAdminId;
+		const chiefMember = bots.find(b => b.isMain && memberIds.includes(b.id))?.id;
+		return chiefMember ?? memberIds[0] ?? "";
+	};
 
 	const groupIsDirty = useMemo(() => {
 		const synced = syncedGroupRef.current;
@@ -417,6 +461,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	useEffect(() => {
 		if (!activeGroup) {
 			syncedGroupRef.current = null;
+			setGroupSaved(false);
+			setDeleteGroupOpen(false);
 			return;
 		}
 		const switchedGroup = syncedGroupRef.current?.id !== activeGroup.id;
@@ -425,9 +471,15 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setGroupName(activeGroup.name);
 		setGroupNotice(activeGroup.notice);
 		setGroupMode(activeGroup.mode);
-		setGroupMembers(activeGroup.memberIds);
-		setGroupAdminBotId(activeGroup.adminBotId ?? activeGroup.memberIds[0] ?? "");
+		setGroupMembership({
+			memberIds: activeGroup.memberIds,
+			adminBotId: resolvePreferredGroupAdmin(activeGroup.memberIds, activeGroup.adminBotId),
+		});
 		if (switchedGroup) {
+			if (groupSavedTimerRef.current !== null) {
+				window.clearTimeout(groupSavedTimerRef.current);
+				groupSavedTimerRef.current = null;
+			}
 			setGroupSaved(false);
 			setDeleteGroupOpen(false);
 			setSettingsError(null);
@@ -442,22 +494,20 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				syncedGroupRef.current = { ...syncedGroupRef.current, memberIds: prunedSynced };
 			}
 		}
-		setGroupMembers(prev => {
-			const next = prev.filter(id => validIds.has(id));
-			return next.length === prev.length ? prev : next;
+		setGroupMembership(prev => {
+			const nextMembers = prev.memberIds.filter(id => validIds.has(id));
+			const nextAdmin =
+				nextMembers.length === 0
+					? ""
+					: nextMembers.includes(prev.adminBotId)
+						? prev.adminBotId
+						: (bots.find(b => b.isMain && nextMembers.includes(b.id))?.id ?? nextMembers[0] ?? "");
+			if (nextMembers.length === prev.memberIds.length && nextAdmin === prev.adminBotId) {
+				return prev;
+			}
+			return { memberIds: nextMembers, adminBotId: nextAdmin };
 		});
 	}, [bots]);
-
-	useEffect(() => {
-		if (groupMembers.length === 0) {
-			setGroupAdminBotId("");
-			return;
-		}
-		if (!groupMembers.includes(groupAdminBotId)) {
-			const chiefMember = bots.find(b => b.isMain && groupMembers.includes(b.id))?.id;
-			setGroupAdminBotId(chiefMember ?? groupMembers[0] ?? "");
-		}
-	}, [groupMembers, groupAdminBotId, bots]);
 
 	useEffect(() => {
 		onDirtyChangeRef.current?.(isDirty || groupIsDirty);
@@ -490,7 +540,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	};
 
 	const handleSaveBot = async (): Promise<boolean> => {
-		if (!activeBot || !botName.trim() || botSaving) return false;
+		if (!activeBot || !botName.trim() || isRemoteDisconnected || botSavingRef.current) return false;
 		const parseBudgetInput = (
 			raw: string,
 			label: string,
@@ -517,23 +567,25 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			setSettingsError(maxRunCheck.error);
 			return false;
 		}
-		setBotSaving(true);
+		const targetBotId = activeBot.id;
+		botSavingRef.current = true;
+		setSavingBotId(targetBotId);
 		setSettingsError(null);
 		try {
 			const resolvedModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
-			const updated = await updateBot(activeBot.id, {
+			const updated = await updateBot(targetBotId, {
 				name: botName.trim(),
 				role: botRole.trim().slice(0, 48),
 				avatarShape: botShape,
 				avatarColor: botColor,
 				model: resolvedModel,
 				approvalMode: botApprovalMode,
-				computerEnabled: hostMode !== "local" && botContainerProfile === "headless" ? false : botComputerEnabled,
+				computerEnabled: isDockerHost && botContainerProfile === "headless" ? false : botComputerEnabled,
 				computerTakeover: botComputerTakeover,
 				...(hostMode === "local" ? { crossInstance: botCrossInstance } : {}),
 				dailyBudgetUsd: dailyCheck.value,
 				maxRunCostUsd: maxRunCheck.value,
-				...(hostMode !== "local"
+				...(isDockerHost
 					? {
 							containerProfile: botContainerProfile,
 							containerCpus: Number(botContainerQuota.split("-")[0]) || undefined,
@@ -542,6 +594,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 					: {}),
 				instructions: botInstructions,
 			});
+			if (!mountedRef.current || activeBotIdRef.current !== targetBotId) return false;
 			if (updated) {
 				syncedBotRef.current = updated;
 				setBotName(updated.name);
@@ -572,49 +625,75 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			}
 			setBotSaved(true);
 			if (botSavedTimerRef.current !== null) window.clearTimeout(botSavedTimerRef.current);
-			botSavedTimerRef.current = window.setTimeout(() => setBotSaved(false), 1500);
+			botSavedTimerRef.current = window.setTimeout(() => {
+				if (mountedRef.current) setBotSaved(false);
+			}, 1500);
 			return true;
 		} catch (err) {
-			setSettingsError(botErrorMessage(err));
+			if (mountedRef.current && activeBotIdRef.current === targetBotId) {
+				setSettingsError(botErrorMessage(err));
+			}
 			return false;
 		} finally {
-			setBotSaving(false);
+			botSavingRef.current = false;
+			if (mountedRef.current) {
+				setSavingBotId(prev => (prev === targetBotId ? null : prev));
+			}
 		}
 	};
 
 	const handleSaveGroup = async () => {
-		if (!activeGroup || !groupName.trim() || groupMembers.length === 0 || groupSaving) return;
-		setGroupSaving(true);
+		if (
+			!activeGroup ||
+			!groupName.trim() ||
+			groupMembers.length === 0 ||
+			isRemoteDisconnected ||
+			groupSavingRef.current
+		)
+			return;
+		const targetGroupId = activeGroup.id;
+		groupSavingRef.current = true;
+		setSavingGroupId(targetGroupId);
 		setSettingsError(null);
 		try {
-			const updated = await updateGroup(activeGroup.id, {
+			const updated = await updateGroup(targetGroupId, {
 				name: groupName.trim(),
 				notice: groupNotice.trim(),
 				mode: groupMode,
 				memberIds: groupMembers,
 				adminBotId: groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null,
 			});
+			if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
 			if (updated) {
 				syncedGroupRef.current = updated;
 				setGroupName(updated.name);
 				setGroupNotice(updated.notice);
 				setGroupMode(updated.mode);
-				setGroupMembers(updated.memberIds);
-				setGroupAdminBotId(updated.adminBotId ?? updated.memberIds[0] ?? "");
+				setGroupMembership({
+					memberIds: updated.memberIds,
+					adminBotId: resolvePreferredGroupAdmin(updated.memberIds, updated.adminBotId),
+				});
 			}
 			setGroupSaved(true);
 			if (groupSavedTimerRef.current !== null) window.clearTimeout(groupSavedTimerRef.current);
-			groupSavedTimerRef.current = window.setTimeout(() => setGroupSaved(false), 1500);
+			groupSavedTimerRef.current = window.setTimeout(() => {
+				if (mountedRef.current) setGroupSaved(false);
+			}, 1500);
 		} catch (err) {
-			setSettingsError(botErrorMessage(err));
+			if (mountedRef.current && activeGroupIdRef.current === targetGroupId) {
+				setSettingsError(botErrorMessage(err));
+			}
 		} finally {
-			setGroupSaving(false);
+			groupSavingRef.current = false;
+			if (mountedRef.current) {
+				setSavingGroupId(prev => (prev === targetGroupId ? null : prev));
+			}
 		}
 	};
 
-	const computerUnavailable = hostMode !== "local" && botContainerProfile === "headless";
+	const computerUnavailable = isDockerHost && botContainerProfile === "headless";
 	const todaySpend = activeBot ? (dailyCostByBot[activeBot.id] ?? 0) : 0;
-	const parsedDailyBudget = Number.parseFloat(botDailyBudgetUsd.trim());
+	const parsedDailyBudget = botDailyBudgetUsd.trim() ? Number(botDailyBudgetUsd.trim()) : Number.NaN;
 	const isOverDailyBudget =
 		Number.isFinite(parsedDailyBudget) && parsedDailyBudget > 0 && todaySpend >= parsedDailyBudget;
 
@@ -748,9 +827,12 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 						{/* Model & Approval */}
 						<div className="grid grid-cols-1 gap-2 @[420px]:grid-cols-2">
-							<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
-								<span className="text-(--omp-muted)">{t("bots.model")}</span>
+							<div className="flex min-w-0 flex-col gap-1 text-omp-xxs">
+								<label htmlFor={`${fieldId}-bot-model`} className="text-(--omp-muted)">
+									{t("bots.model")}
+								</label>
 								<select
+									id={`${fieldId}-bot-model`}
 									value={botModel}
 									onChange={event => setBotModel(event.target.value)}
 									className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
@@ -759,6 +841,15 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									{botModel && botModel !== "__custom__" && !modelOptions.some(opt => opt.id === botModel) && (
 										<option value={botModel}>{botModel}</option>
 									)}
+									{hostMode !== "local" && modelOptions.length === 0 && (
+										<option value="__models_status__" disabled>
+											{modelsLoading
+												? t("bots.modelsLoading")
+												: remoteModelsError
+													? remoteModelsError
+													: t("bots.modelsEmpty")}
+										</option>
+									)}
 									{modelOptions.map(opt => (
 										<option key={opt.id} value={opt.id}>
 											{opt.label}
@@ -766,7 +857,25 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									))}
 									<option value="__custom__">{t("bots.modelCustom")}</option>
 								</select>
-							</label>
+								{hostMode !== "local" && remoteModelsError && !modelsLoading && (
+									<div
+										role="alert"
+										className="flex items-center justify-between gap-2 text-omp-xxs text-(--omp-error)"
+									>
+										<span className="min-w-0 truncate" title={remoteModelsError}>
+											{remoteModelsError}
+										</span>
+										<button
+											type="button"
+											disabled={isRemoteDisconnected}
+											onClick={() => void loadRemoteModels(activeBot?.id)}
+											className="shrink-0 font-medium text-(--omp-accent) hover:underline disabled:opacity-50"
+										>
+											{t("bots.retry")}
+										</button>
+									</div>
+								)}
+							</div>
 
 							<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
 								<span className="text-(--omp-muted)">{t("bots.approvalMode")}</span>
@@ -846,7 +955,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									type="button"
 									size="sm"
 									variant="ghost"
-									disabled={Boolean(activeBot.isMain)}
+									disabled={Boolean(activeBot.isMain) || deletingBot || botSaving || isRemoteDisconnected}
 									onClick={() => setDeleteBotOpen(true)}
 									className="text-(--omp-error)"
 								>
@@ -858,7 +967,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								type="button"
 								size="sm"
 								variant="primary"
-								disabled={botSaving || !botName.trim()}
+								disabled={botSaving || !botName.trim() || isRemoteDisconnected}
 								onClick={() => void handleSaveBot()}
 							>
 								{botSaved && <Check size={12} className="mr-1" />}
@@ -919,7 +1028,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								<span className="text-(--omp-muted)">{t("bots.groupCoordinator")}</span>
 								<select
 									value={groupAdminBotId}
-									onChange={event => setGroupAdminBotId(event.target.value)}
+									onChange={event => setGroupMembership(prev => ({ ...prev, adminBotId: event.target.value }))}
 									className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
 								>
 									{bots
@@ -943,9 +1052,15 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 											type="button"
 											aria-pressed={included}
 											onClick={() =>
-												setGroupMembers(prev =>
-													prev.includes(bot.id) ? prev.filter(id => id !== bot.id) : [...prev, bot.id],
-												)
+												setGroupMembership(prev => {
+													const nextMembers = prev.memberIds.includes(bot.id)
+														? prev.memberIds.filter(id => id !== bot.id)
+														: [...prev.memberIds, bot.id];
+													return {
+														memberIds: nextMembers,
+														adminBotId: resolvePreferredGroupAdmin(nextMembers, prev.adminBotId),
+													};
+												})
 											}
 											className={cx(
 												"rounded-full border px-2 py-0.5 text-omp-xxs",
@@ -968,6 +1083,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								type="button"
 								size="sm"
 								variant="ghost"
+								disabled={deletingGroup || groupSaving || isRemoteDisconnected}
 								onClick={() => setDeleteGroupOpen(true)}
 								className="text-(--omp-error)"
 							>
@@ -978,7 +1094,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								type="button"
 								size="sm"
 								variant="primary"
-								disabled={groupSaving || !groupName.trim() || groupMembers.length === 0}
+								disabled={groupSaving || !groupName.trim() || groupMembers.length === 0 || isRemoteDisconnected}
 								onClick={() => void handleSaveGroup()}
 							>
 								{groupSaved && <Check size={12} className="mr-1" />}
@@ -1118,7 +1234,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								</div>
 							)}
 
-							{hostMode !== "local" && (
+							{isDockerHost && (
 								<div className="grid grid-cols-1 gap-2 @[420px]:grid-cols-2">
 									<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
 										<span className="text-(--omp-muted)">{t("bots.container.profile")}</span>
@@ -1163,14 +1279,20 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						<span className="font-medium text-(--omp-text)">{t("bots.settings.globalApprovalPolicy")}</span>
 						<select
 							data-bot-global-approval=""
-							disabled={hostMode !== "local" && connectionState !== "connected"}
+							disabled={isRemoteDisconnected || workspacePolicySaving}
 							value={workspaceSettings.defaultApprovalMode}
 							onChange={event => {
+								if (workspacePolicySaving || isRemoteDisconnected) return;
 								const next = event.target.value as BotGlobalApprovalPolicy;
+								setWorkspacePolicySaving(true);
 								setSettingsError(null);
-								void updateWorkspaceSettings({ defaultApprovalMode: next }).catch(err =>
-									setSettingsError(botErrorMessage(err)),
-								);
+								void updateWorkspaceSettings({ defaultApprovalMode: next })
+									.catch(err => {
+										if (mountedRef.current) setSettingsError(botErrorMessage(err));
+									})
+									.finally(() => {
+										if (mountedRef.current) setWorkspacePolicySaving(false);
+									});
 							}}
 							className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 						>
@@ -1254,22 +1376,41 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				<ConfirmDialog
 					open={deleteBotOpen}
 					busy={deletingBot}
+					confirmDisabled={isRemoteDisconnected}
+					warning={isRemoteDisconnected ? t("bots.error.notConnected") : undefined}
 					onCancel={() => {
 						if (!deletingBot) setDeleteBotOpen(false);
 					}}
 					onConfirm={() => {
+						if (deletingBotRef.current) return;
+						if (isRemoteDisconnected) {
+							setSettingsError(t("bots.error.notConnected"));
+							return;
+						}
+						const targetId = activeBot.id;
+						deletingBotRef.current = true;
 						setDeletingBot(true);
 						setSettingsError(null);
-						void deleteBot(activeBot.id)
-							.then(() => setDeleteBotOpen(false))
-							.catch(err => {
-								setDeleteBotOpen(false);
-								setSettingsError(botErrorMessage(err));
+						void deleteBot(targetId)
+							.then(() => {
+								if (mountedRef.current) setDeleteBotOpen(false);
 							})
-							.finally(() => setDeletingBot(false));
+							.catch(err => {
+								if (!mountedRef.current) return;
+								setDeleteBotOpen(false);
+								if (activeBotIdRef.current === targetId) {
+									setSettingsError(botErrorMessage(err));
+								}
+							})
+							.finally(() => {
+								deletingBotRef.current = false;
+								if (mountedRef.current) setDeletingBot(false);
+							});
 					}}
 					title={t("bots.deleteNamed", { name: activeBot.name })}
-					message={t("bots.deleteConfirm", { name: activeBot.name })}
+					message={t(hostMode === "remote" && !isNativeRemote ? "bots.deleteConfirm" : "bots.deleteConfirmLocal", {
+						name: activeBot.name,
+					})}
 					confirmLabel={t("bots.delete")}
 					cancelLabel={t("common.cancel")}
 				/>
@@ -1279,19 +1420,36 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				<ConfirmDialog
 					open={deleteGroupOpen}
 					busy={deletingGroup}
+					confirmDisabled={isRemoteDisconnected}
+					warning={isRemoteDisconnected ? t("bots.error.notConnected") : undefined}
 					onCancel={() => {
 						if (!deletingGroup) setDeleteGroupOpen(false);
 					}}
 					onConfirm={() => {
+						if (deletingGroupRef.current) return;
+						if (isRemoteDisconnected) {
+							setSettingsError(t("bots.error.notConnected"));
+							return;
+						}
+						const targetId = activeGroup.id;
+						deletingGroupRef.current = true;
 						setDeletingGroup(true);
 						setSettingsError(null);
-						void deleteGroup(activeGroup.id)
-							.then(() => setDeleteGroupOpen(false))
-							.catch(err => {
-								setDeleteGroupOpen(false);
-								setSettingsError(botErrorMessage(err));
+						void deleteGroup(targetId)
+							.then(() => {
+								if (mountedRef.current) setDeleteGroupOpen(false);
 							})
-							.finally(() => setDeletingGroup(false));
+							.catch(err => {
+								if (!mountedRef.current) return;
+								setDeleteGroupOpen(false);
+								if (activeGroupIdRef.current === targetId) {
+									setSettingsError(botErrorMessage(err));
+								}
+							})
+							.finally(() => {
+								deletingGroupRef.current = false;
+								if (mountedRef.current) setDeletingGroup(false);
+							});
 					}}
 					title={t("bots.deleteGroup")}
 					message={t("bots.deleteGroupConfirm", { name: activeGroup.name })}
@@ -1389,10 +1547,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								type="button"
 								size="sm"
 								variant="primary"
-								disabled={botSaving || !botName.trim()}
+								disabled={botSaving || !botName.trim() || isRemoteDisconnected}
 								onClick={() => {
 									void handleSaveBot().then(ok => {
-										if (ok) setPromptEditorOpen(false);
+										if (ok && mountedRef.current) setPromptEditorOpen(false);
 									});
 								}}
 							>

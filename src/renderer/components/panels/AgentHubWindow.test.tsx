@@ -44,6 +44,9 @@ interface OmpMock {
 	setAgentsPaused: Mock;
 	reviveSubagent: Mock;
 	abort: Mock;
+	getSettings: Mock;
+	getAgentDefinitions: Mock;
+	setSetting: Mock;
 }
 
 function installOmpMock(overrides: Partial<OmpMock> = {}): OmpMock {
@@ -54,6 +57,9 @@ function installOmpMock(overrides: Partial<OmpMock> = {}): OmpMock {
 		reviveSubagent: vi.fn(async () => ok({ ok: true })),
 		setAgentsPaused: vi.fn(async (enabled: boolean) => ok({ paused: enabled, pausedAt: enabled ? 123 : undefined })),
 		abort: vi.fn(async () => ok({})),
+		getSettings: vi.fn(async () => ok({ values: {} })),
+		getAgentDefinitions: vi.fn(async () => ok({ agents: [] })),
+		setSetting: vi.fn(async () => ok({})),
 		...overrides,
 	};
 	(window as unknown as { omp: { rpc: OmpMock } }).omp = { rpc: mock };
@@ -278,5 +284,121 @@ describe("AgentHubWindow hub tab", () => {
 		expect(reviveButtons.length).toBe(1);
 		await click(reviveButtons[0]!);
 		expect(omp.reviveSubagent).toHaveBeenCalledWith("a2");
+	});
+
+	it("guards against duplicate in-flight abort_subagent RPCs on rapid double-click", async () => {
+		const deferred = Promise.withResolvers<RpcResult>();
+		const omp = installOmpMock({
+			abortSubagent: vi.fn(() => deferred.promise),
+		});
+		seedHub();
+		useSessionStore.getState().setStatus("ready", "/repo");
+		await mount(<AgentHubWindow initialTab="hub" onClose={() => {}} open />);
+
+		const abortButtons = queryAll('button[title="Abort this agent"]');
+		await click(abortButtons[1]!);
+		const confirmBtn = queryAll('button[title="Confirm abort"]')[0]!;
+		await act(async () => {
+			const e1 = new Event("click", { bubbles: true, cancelable: true });
+			const e2 = new Event("click", { bubbles: true, cancelable: true });
+			Object.defineProperty(e1, "eventPhase", { value: 0, writable: true, configurable: true });
+			Object.defineProperty(e2, "eventPhase", { value: 0, writable: true, configurable: true });
+			confirmBtn.dispatchEvent(e1);
+			confirmBtn.dispatchEvent(e2);
+		});
+		expect(omp.abortSubagent).toHaveBeenCalledTimes(1);
+		deferred.resolve(ok({ ok: true }));
+		await flush();
+	});
+
+	it("loads definitions cleanly after reconnecting from an offline open", async () => {
+		const omp = installOmpMock({
+			getSettings: vi.fn(async () => ok({ values: { "task.disabledAgents": [] } })),
+			getAgentDefinitions: vi.fn(async () =>
+				ok({
+					agents: [{ name: "scout", description: "Fast explorer", source: "bundled" }],
+				}),
+			),
+		});
+		useSessionStore.getState().setStatus("starting", "/repo");
+		await mount(<AgentHubWindow initialTab="definitions" onClose={() => {}} open />);
+		expect(omp.getAgentDefinitions).not.toHaveBeenCalled();
+
+		await act(async () => {
+			useSessionStore.getState().setStatus("ready", "/repo");
+		});
+		await flush();
+		expect(omp.getAgentDefinitions).toHaveBeenCalledTimes(1);
+		expect(bodyText()).toContain("scout");
+	});
+
+	it("guards AgentTranscriptDrawer Escape against IME, menus, listboxes, data-owns-escape, and covering dialogs", async () => {
+		installOmpMock();
+		seedHub();
+		const onClose = vi.fn();
+		await mount(<AgentHubWindow initialTab="hub" onClose={onClose} open />);
+
+		const viewButtons = queryAll('button[title="View messages"]');
+		await click(viewButtons[2]!);
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+
+		const sendWindowEscape = async (
+			options: { isComposing?: boolean; defaultPrevented?: boolean; target?: HTMLElement } = {},
+		) => {
+			const event = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(event, "key", { value: "Escape" });
+			Object.defineProperty(event, "isComposing", { value: options.isComposing ?? false });
+			if (options.defaultPrevented) event.preventDefault();
+			await act(async () => {
+				(options.target ?? window).dispatchEvent(event);
+			});
+			await flush();
+			return event;
+		};
+
+		// 1. IME composition Escape does not close the drawer.
+		await sendWindowEscape({ isComposing: true });
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+
+		// 2. Already-defaultPrevented Escape does not close the drawer.
+		await sendWindowEscape({ defaultPrevented: true });
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+
+		// 3. Escape from inside [data-owns-escape] does not close the drawer.
+		const owned = document.createElement("input");
+		owned.setAttribute("data-owns-escape", "");
+		document.body.appendChild(owned);
+		await sendWindowEscape({ target: owned as unknown as HTMLElement });
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+		owned.remove();
+
+		// 4. Open [role="menu"] or [role="listbox"] blocks drawer Escape.
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		document.body.appendChild(menu);
+		await sendWindowEscape();
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+		menu.remove();
+
+		const listbox = document.createElement("div");
+		listbox.setAttribute("role", "listbox");
+		document.body.appendChild(listbox);
+		await sendWindowEscape();
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+		listbox.remove();
+
+		// 5. Covering [role="dialog"] blocks drawer Escape.
+		const covering = document.createElement("div");
+		covering.setAttribute("role", "dialog");
+		document.body.appendChild(covering);
+		await sendWindowEscape();
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
+		covering.remove();
+
+		// 6. Plain Escape when topmost closes ONLY the drawer, calls preventDefault, and keeps the modal open.
+		const plain = await sendWindowEscape();
+		expect(plain.defaultPrevented).toBe(true);
+		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(0);
+		expect(onClose).not.toHaveBeenCalled();
 	});
 });

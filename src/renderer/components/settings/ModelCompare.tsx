@@ -21,7 +21,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  */
 
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, ScatterChart, Search, Table2, Volume2 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
 	ModelInfo,
@@ -285,8 +285,10 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	const [viewMode, setViewMode] = useState<"table" | "frontier">("table");
 	const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "provider", dir: 1 });
 	const [busyKey, setBusyKey] = useState<string | null>(null);
+	const loadSeqRef = useRef(0);
 
 	const load = useCallback(async () => {
+		const seq = ++loadSeqRef.current;
 		setLoading(true);
 		setFatalError(null);
 		setFailedSections([]);
@@ -304,6 +306,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 			tabRpc.getModelRoleMetadata(),
 			tabRpc.getUsage(),
 		]);
+		if (loadSeqRef.current !== seq) return;
 		const failed: string[] = [];
 
 		if (catalogR.status === "rejected") {

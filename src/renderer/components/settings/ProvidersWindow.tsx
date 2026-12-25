@@ -473,6 +473,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	}, [open, refreshPending, load, pollMs]);
 
 	const handleLogin = async (providerId: string) => {
+		if (busyProvider !== null) return;
 		const name = providers.find(p => p.id === providerId)?.name ?? providerId;
 		setBusyProvider(providerId);
 		setSignIn({ providerId, startedAt: Date.now() });
@@ -517,6 +518,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	};
 
 	const handleLogout = async (providerId: string) => {
+		if (busyProvider !== null) return;
 		setPendingLogout(null);
 		const target = providers.find(p => p.id === providerId);
 		const name = target?.name ?? providerId;
@@ -570,22 +572,16 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	};
 
 	const handleEdit = async (providerId: string) => {
-		setBusyProvider(providerId);
-		try {
-			const provider = providers.find(p => p.id === providerId);
-			if (!provider) return;
-			const action = resolveProviderEditAction(provider, customConfigs);
-			if (!action) return;
-			if (action.kind === "config") {
-				openProviderConfig(action.provider);
-				return;
-			}
-			await handleLogin(providerId);
-		} catch (cause) {
-			toast({ variant: "error", title: t("providers.editFailed"), message: String(cause) });
-		} finally {
-			setBusyProvider(null);
+		if (busyProvider !== null) return;
+		const provider = providers.find(p => p.id === providerId);
+		if (!provider) return;
+		const action = resolveProviderEditAction(provider, customConfigs);
+		if (!action) return;
+		if (action.kind === "config") {
+			openProviderConfig(action.provider);
+			return;
 		}
+		await handleLogin(providerId);
 	};
 
 	// "Ready" is what the model picker can use now: a stored credential, or a

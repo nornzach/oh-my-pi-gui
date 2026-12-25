@@ -50,15 +50,15 @@ export function ToastStack() {
 	const dismiss = useToastStore(state => state.dismiss);
 	const pruneExpired = useToastStore(state => state.pruneExpired);
 
-	useEffect(() => {
-		if (toasts.length === 0) return;
-		const timer = setInterval(pruneExpired, 500);
-		return () => clearInterval(timer);
-	}, [toasts.length, pruneExpired]);
-
 	const [right, setRight] = useState<number | null>(null);
 	const [top, setTop] = useState(STACK_TOP);
 	const visible = toasts.length > 0;
+
+	useEffect(() => {
+		if (!visible) return;
+		const timer = setInterval(pruneExpired, 500);
+		return () => clearInterval(timer);
+	}, [visible, pruneExpired]);
 	useLayoutEffect(() => {
 		if (!visible) return;
 		const place = (): void => {
@@ -100,6 +100,7 @@ export function ToastStack() {
 								type="button"
 								className="min-w-0 flex-1 cursor-pointer text-left transition-opacity hover:opacity-85"
 								onClick={() => {
+									if (entry.exitingAt != null) return;
 									entry.onClick?.();
 									dismiss(entry.id);
 								}}

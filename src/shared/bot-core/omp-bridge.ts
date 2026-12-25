@@ -141,8 +141,9 @@ function stringMap(value: unknown): Record<string, string> | undefined {
 	const rec = asRecord(value);
 	if (!rec) return undefined;
 	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(rec)) {
-		if (typeof v === "string") out[k] = v;
+	for (const [rawKey, v] of Object.entries(rec)) {
+		const key = rawKey.trim();
+		if (key && typeof v === "string") out[key] = v;
 	}
 	return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -379,15 +380,10 @@ export function buildProposedMcpItem(
 		throw new Error("id (MCP server name) is required for propose_mcp.");
 	}
 
-	const { config } = extractMcpConfigFromArgs(args);
+	const { config, hasExplicitFields } = extractMcpConfigFromArgs(args);
 	if (hasCustomOAuthConfig(config.oauth)) {
 		throw new Error(UNSUPPORTED_OAUTH_CONFIG_ERROR);
 	}
-	const transport = config.type ?? "stdio";
-	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
-	const target = config.url || config.command;
-	const explicitDesc = typeof args.description === "string" && args.description.trim() ? args.description.trim() : "";
-
 	const lowerName = name.toLowerCase();
 	const existing = existingServers?.find(
 		server =>
@@ -395,6 +391,26 @@ export function buildProposedMcpItem(
 			(server.id.toLowerCase() === lowerName || server.name.toLowerCase() === lowerName),
 	);
 	const duplicate = Boolean(existing);
+
+	if (!duplicate) {
+		const nameError = validateMcpServerName(name);
+		if (nameError) {
+			throw new Error(MCP_NAME_ERROR_MESSAGES[nameError]);
+		}
+		const validated = toRpcMcpServerInput(config);
+		if (!validated.ok) {
+			throw new Error(validated.error);
+		}
+	} else if (hasExplicitFields || config.timeout !== undefined) {
+		const validated = toRpcMcpServerInput(config);
+		if (!validated.ok) {
+			throw new Error(validated.error);
+		}
+	}
+	const transport = config.type ?? existing?.transport ?? "stdio";
+	const scope = args.scope === "project" || args.scope === "user" ? args.scope : undefined;
+	const target = config.url || config.command;
+	const explicitDesc = typeof args.description === "string" && args.description.trim() ? args.description.trim() : "";
 
 	const proposedMcp: NonNullable<BotConnectorItem["proposedMcp"]> = {
 		name,
@@ -439,20 +455,25 @@ export function buildProposedMcpItem(
 	return { item, duplicate, ...(existing ? { existing } : {}), cardTitle };
 }
 
+export function isMutatingConnectorAction(action: string): action is BotConnectorActionKind {
+	return MUTATING_CONNECTOR_ACTIONS.has(action as BotConnectorActionKind);
+}
+
 /**
  * Normalize raw `omp_plugins` host-tool arguments into a typed `BotConnectorActionInput`.
  * Shared by both `local-bot` and `bot-host` so remote `add_mcp`, `update_mcp`, and inferred MCP actions behave identically.
  */
 export function normalizePluginToolActionInput(args: Record<string, unknown>): BotConnectorActionInput | null {
 	const rawAction = typeof args.action === "string" ? args.action.trim() : "";
-	if (!MUTATING_CONNECTOR_ACTIONS.has(rawAction as BotConnectorActionKind)) return null;
-	const action = rawAction as BotConnectorActionKind;
+	if (!isMutatingConnectorAction(rawAction)) return null;
+	const action = rawAction;
 	const id = typeof args.id === "string" ? args.id.trim() : "";
 
 	const { config: extractedMcp, hasExplicitFields: hasMcpFields } = extractMcpConfigFromArgs(args);
 	if (!id && !(action === "test" && hasMcpFields)) return null;
 
-	const explicitType = args.item_type === "plugin" || args.item_type === "mcp" ? args.item_type : undefined;
+	const rawItemType = args.item_type ?? args.itemType;
+	const explicitType = rawItemType === "plugin" || rawItemType === "mcp" ? rawItemType : undefined;
 	const inferredType: "plugin" | "mcp" =
 		explicitType ?? (MCP_ONLY_ACTIONS.has(action) || hasMcpFields ? "mcp" : "plugin");
 
@@ -504,20 +525,25 @@ function pluginToConnectorItem(
 	const logoOwner = catalogEntry
 		? (pluginLogoOwner(catalogEntry.info, catalogEntry.marketplace.source) ?? undefined)
 		: undefined;
+	const marketplace = sourceType === "npm" ? "npm" : plugin.marketplace || catalogEntry?.marketplace.name;
+	const description = catalogEntry?.info.description;
+	const source = catalogEntry?.marketplace.source;
+	const category = catalogEntry?.info.category;
+	const version = plugin.version || catalogEntry?.info.version;
 	return {
 		itemType: "plugin",
 		id,
 		name: catalogEntry?.info.displayName || plugin.name,
-		description: catalogEntry?.info.description,
-		marketplace: sourceType === "npm" ? "npm" : plugin.marketplace || catalogEntry?.marketplace.name,
+		...(description ? { description } : {}),
+		...(marketplace ? { marketplace } : {}),
 		sourceType,
-		source: catalogEntry?.marketplace.source,
-		logoOwner,
-		category: catalogEntry?.info.category,
-		version: plugin.version || catalogEntry?.info.version,
+		...(source ? { source } : {}),
+		...(logoOwner ? { logoOwner } : {}),
+		...(category ? { category } : {}),
+		...(version ? { version } : {}),
 		installed: true,
 		enabled: plugin.enabled,
-		scope: plugin.scope,
+		...(plugin.scope ? { scope: plugin.scope } : {}),
 	};
 }
 
@@ -774,7 +800,7 @@ export class OmpEcosystemBridge {
 		const coreErrors = [mcpCall.error, pluginsCall.error, marketsCall.error].filter((err): err is string =>
 			Boolean(err),
 		);
-		const unavailableReason = coreErrors.length > 0 ? Array.from(new Set(coreErrors)).join("; ") : undefined;
+		let unavailableReason = coreErrors.length > 0 ? Array.from(new Set(coreErrors)).join("; ") : undefined;
 
 		const mcpServers = ((mcpCall.res?.success
 			? (mcpCall.res.data as RpcMcpServersResult | undefined)?.servers
@@ -807,6 +833,22 @@ export class OmpEcosystemBridge {
 			if (anySucceeded || marketplaces.length > 0) {
 				this.#seededCatalogs = true;
 				if (this.#deps.seededCatalogsState) this.#deps.seededCatalogsState.done = true;
+			} else {
+				const seedErrors = seedResults
+					.map(result => {
+						if (result.status === "rejected") {
+							return result.reason instanceof Error ? result.reason.message : String(result.reason);
+						}
+						const data = asRecord(result.value.data);
+						if (!result.value.success) return result.value.error;
+						if (data?.ok === false && typeof data.error === "string") return data.error;
+						return undefined;
+					})
+					.filter((err): err is string => Boolean(err));
+				const seedSummary = Array.from(new Set([reloaded.error, ...seedErrors].filter(Boolean))).join("; ");
+				if (seedSummary) {
+					unavailableReason = unavailableReason ? `${unavailableReason}; ${seedSummary}` : seedSummary;
+				}
 			}
 		}
 
@@ -845,11 +887,9 @@ export class OmpEcosystemBridge {
 		}
 
 		const installedById = new Map<string, RpcPluginInfo>();
-		const installedByName = new Map<string, RpcPluginInfo>();
 		for (const plugin of installedPlugins) {
 			const id = canonicalPluginId(plugin);
 			installedById.set(id.toLowerCase(), plugin);
-			installedByName.set(plugin.name.toLowerCase(), plugin);
 		}
 
 		const items: BotConnectorItem[] = [];
@@ -861,14 +901,20 @@ export class OmpEcosystemBridge {
 		for (const plugin of installedPlugins) {
 			const id = canonicalPluginId(plugin);
 			const lowerId = id.toLowerCase();
+			const sourceType = inferPluginSourceType(plugin);
 			seenPluginKeys.add(lowerId);
+			if (sourceType === "marketplace" && plugin.marketplace?.trim()) {
+				seenPluginKeys.add(`${plugin.name.toLowerCase()}@${plugin.marketplace.trim().toLowerCase()}`);
+			}
 			const qualifiedLookup =
-				plugin.marketplace && inferPluginSourceType(plugin) !== "npm"
-					? availableByKey.get(`${plugin.name.toLowerCase()}@${plugin.marketplace.toLowerCase()}`)
+				sourceType === "marketplace" && plugin.marketplace?.trim()
+					? availableByKey.get(`${plugin.name.toLowerCase()}@${plugin.marketplace.trim().toLowerCase()}`)
 					: undefined;
 			const catalogEntry =
 				qualifiedLookup ??
-				(inferPluginSourceType(plugin) !== "npm" ? availableByName.get(plugin.name.toLowerCase()) : undefined);
+				(sourceType === "marketplace" && !plugin.marketplace?.trim()
+					? availableByName.get(plugin.name.toLowerCase())
+					: undefined);
 			items.push(pluginToConnectorItem(plugin, catalogEntry));
 		}
 
@@ -938,11 +984,13 @@ export class OmpEcosystemBridge {
 				const atIdx = id.lastIndexOf("@");
 				let pluginName = atIdx > 0 ? id.slice(0, atIdx) : id;
 				let marketplace = input.marketplace?.trim() || (atIdx > 0 ? id.slice(atIdx + 1) : undefined);
-				let resolvedId = marketplace && marketplace.toLowerCase() !== "npm" ? `${pluginName}@${marketplace}` : id;
 				let isNpmPlugin = marketplace?.toLowerCase() === "npm";
+				let isBuiltinPlugin = marketplace?.toLowerCase() === "builtin";
+				let resolvedId = marketplace && !isNpmPlugin && !isBuiltinPlugin ? `${pluginName}@${marketplace}` : id;
+				let resolvedScope = input.scope;
 
 				// For bare plugin ids (no `@` and no explicit marketplace), disambiguate live MCP servers
-				// vs installed marketplace/npm plugins before calling Core RPCs.
+				// vs installed marketplace/npm/builtin plugins before calling Core RPCs.
 				if (
 					atIdx <= 0 &&
 					!marketplace &&
@@ -975,14 +1023,21 @@ export class OmpEcosystemBridge {
 					} else if (matches.length > 1) {
 						const choices = matches.map(canonicalPluginId).join(", ");
 						const msg = `Multiple installed plugins match "${id}": ${choices}. Specify the full "name@marketplace" id.`;
-						return { ok: false, code: "ambiguous_plugin", message: msg, error: msg };
+						return { ok: false, itemType: "plugin", code: "ambiguous_plugin", message: msg, error: msg };
 					} else if (matches.length === 1) {
 						const matched = matches[0]!;
-						if (inferPluginSourceType(matched) === "npm") {
+						const matchedSource = inferPluginSourceType(matched);
+						resolvedScope ??= matched.scope;
+						if (matchedSource === "npm") {
 							isNpmPlugin = true;
 							pluginName = matched.name;
 							marketplace = "npm";
 							resolvedId = matched.name;
+						} else if (matchedSource === "builtin") {
+							isBuiltinPlugin = true;
+							pluginName = matched.name;
+							marketplace = "builtin";
+							resolvedId = canonicalPluginId(matched);
 						} else {
 							pluginName = matched.name;
 							marketplace = matched.marketplace || undefined;
@@ -994,7 +1049,17 @@ export class OmpEcosystemBridge {
 				if (input.action === "install" || input.action === "uninstall" || input.action === "upgrade") {
 					if (isNpmPlugin && (input.action === "uninstall" || input.action === "upgrade")) {
 						const msg = `Plugin "${pluginName}" is installed via npm and cannot be ${input.action}ed via marketplace actions.`;
-						return { ok: false, code: "npm_plugin_unsupported", message: msg, error: msg };
+						return { ok: false, itemType: "plugin", code: "npm_plugin_unsupported", message: msg, error: msg };
+					}
+					if (isBuiltinPlugin && (input.action === "uninstall" || input.action === "upgrade")) {
+						const msg = `Plugin "${pluginName}" is built-in and cannot be ${input.action}ed via marketplace actions.`;
+						return {
+							ok: false,
+							itemType: "plugin",
+							code: "builtin_plugin_unsupported",
+							message: msg,
+							error: msg,
+						};
 					}
 					const res = await this.#deps.runRpc(
 						{
@@ -1002,13 +1067,13 @@ export class OmpEcosystemBridge {
 							action: input.action,
 							plugin: pluginName,
 							...(marketplace ? { marketplace } : {}),
-							...(input.scope ? { scope: input.scope } : {}),
+							...(resolvedScope ? { scope: resolvedScope } : {}),
 						},
 						120_000,
 					);
 					const data = asRecord(res.data);
 					if (!res.success || data?.ok === false) {
-						return this.#rpcFailure(res, data, "Action failed.");
+						return this.#rpcFailure(res, data, "Action failed.", "plugin");
 					}
 					const activation = parseActivation(data?.activation);
 					const restartRequired = activation === "restart-required";
@@ -1035,7 +1100,7 @@ export class OmpEcosystemBridge {
 							type: "set_plugin_enabled",
 							pluginId: pluginIdForRpc,
 							enabled,
-							scope: input.scope ?? "user",
+							scope: resolvedScope ?? "user",
 						},
 						30_000,
 					);
@@ -1284,10 +1349,13 @@ export class OmpEcosystemBridge {
 				const item = await this.refreshMcpItem(id);
 				const status = item?.status;
 				const authRequired = isMcpAuthRequired(item);
+				const message = authRequired
+					? `MCP connector "${id}" still requires authorization.`
+					: `MCP connector "${id}" authorized.`;
 				return {
 					ok: true,
 					itemType: "mcp",
-					message: `MCP connector "${id}" authorized.`,
+					message,
 					...(item ? { item } : {}),
 					...(status ? { status } : {}),
 					...(authRequired ? { authRequired: true } : {}),
@@ -1297,6 +1365,7 @@ export class OmpEcosystemBridge {
 			if (input.action === "test") {
 				const startedAt = Date.now();
 				let testCommand: RpcCommand;
+				let inlineTransport: "stdio" | "http" | "sse" | undefined;
 				if (input.mcpConfig) {
 					const built = toRpcMcpServerInput(input.mcpConfig);
 					if (!built.ok) {
@@ -1309,6 +1378,7 @@ export class OmpEcosystemBridge {
 							...(built.code ? { code: built.code } : {}),
 						};
 					}
+					inlineTransport = built.config.transport;
 					testCommand = { type: "mcp_test", config: built.config };
 				} else {
 					testCommand = { type: "mcp_test", name: id };
@@ -1318,7 +1388,10 @@ export class OmpEcosystemBridge {
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
 					const failure = this.#rpcFailure(res, data, "Connection test failed.", "mcp");
-					const authRequired = isMcpAuthRequired(undefined, failure.error);
+					const authRequired = isMcpAuthRequired(
+						inlineTransport ? { transport: inlineTransport } : undefined,
+						failure.error,
+					);
 					return {
 						...failure,
 						durationMs,
@@ -1380,7 +1453,7 @@ export class OmpEcosystemBridge {
 			);
 			const data = asRecord(res.data);
 			if (!res.success || data?.ok === false) {
-				if (mapped === "reconnect") {
+				if (mapped === "reconnect" || mapped === "enable") {
 					const current = await this.refreshMcpItem(id);
 					const isBuiltin = current?.builtinSkipped === true;
 					const legacyShadowedExa =
@@ -1524,8 +1597,12 @@ export class OmpEcosystemBridge {
 		if (action === "list") {
 			if (!this.#deps.listSessions) throw new Error("Session index is unavailable.");
 			const all = await this.#deps.listSessions("global");
-			const cwdFilter = params?.cwd?.trim();
-			const filtered = cwdFilter ? all.filter(s => s.cwd === cwdFilter || s.cwd.startsWith(cwdFilter)) : all;
+			const cwdFilter = params?.cwd?.trim().replace(/[\\/]+$/, "");
+			const filtered = cwdFilter
+				? all.filter(
+						s => s.cwd === cwdFilter || s.cwd.startsWith(`${cwdFilter}/`) || s.cwd.startsWith(`${cwdFilter}\\`),
+					)
+				: all;
 			return {
 				total: filtered.length,
 				sessions: filtered.slice(0, limit).map(s => ({
@@ -1588,6 +1665,9 @@ export class OmpEcosystemBridge {
 				throw new Error("Session path must be inside the OMP sessions directory.");
 			}
 			const stat = await fs.stat(resolved);
+			if (!stat.isFile()) {
+				throw new Error("Session path must point to a file.");
+			}
 			const fh = await fs.open(resolved, "r");
 			let text = "";
 			try {

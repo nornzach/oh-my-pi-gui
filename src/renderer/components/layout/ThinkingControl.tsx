@@ -69,7 +69,14 @@ export function ThinkingControl() {
 	useLayoutEffect(() => {
 		if (!open || !triggerRef.current) return;
 		const rect = triggerRef.current.getBoundingClientRect();
-		setPos({ left: rect.left, bottom: window.innerHeight - rect.top + 6 });
+		const viewportWidth =
+			Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : rect.left + 264;
+		const viewportHeight =
+			Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : rect.top;
+		setPos({
+			left: Math.max(8, Math.min(rect.left, viewportWidth - 264)),
+			bottom: viewportHeight - rect.top + 6,
+		});
 	}, [open]);
 
 	// Close on outside pointer press, and consume Escape: an open dropdown must
@@ -83,8 +90,9 @@ export function ThinkingControl() {
 			setOpen(false);
 		};
 		const onKey = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
 			if (event.key !== "Escape") return;
+			if (document.querySelector('[role="dialog"]')) return;
 			event.preventDefault();
 			event.stopImmediatePropagation();
 			setOpen(false);
@@ -100,9 +108,15 @@ export function ThinkingControl() {
 
 	useEffect(() => {
 		if (!open) return;
-		requestAnimationFrame(() => {
+		let cancelled = false;
+		const frame = requestAnimationFrame(() => {
+			if (cancelled) return;
 			menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')?.focus();
 		});
+		return () => {
+			cancelled = true;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+		};
 	}, [open]);
 
 	const moveMenuFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -175,7 +189,8 @@ export function ThinkingControl() {
 							ref={menuRef}
 							style={{ left: pos.left, bottom: pos.bottom }}
 							aria-hidden={closing || undefined}
-							role="menu"
+							data-yields-to-dialog=""
+							role={closing ? "presentation" : "menu"}
 							onKeyDown={moveMenuFocus}
 							inert={closing}
 							className={cx(

@@ -24,7 +24,7 @@ export interface CronSpec {
 	days: Set<number>;
 	months: Set<number>;
 	weekdays: Set<number>;
-	/** Hour field was `*` (wildcard hourly/sub-hourly schedules also run across repeated DST fall-back hours). */
+	/** Every hour 0–23 is included (e.g. `*`, `*\/1`, `0-23`); hourly/sub-hourly schedules also run across repeated DST fall-back hours. */
 	anyHour: boolean;
 	/** Day-of-month field was `*` (vixie: then only the weekday restricts). */
 	anyDay: boolean;
@@ -107,10 +107,29 @@ export function parseCron(expr: string): CronSpec | null {
 		months: new Set(months),
 		// 7 is Sunday too.
 		weekdays: new Set(weekdays.map(day => (day === 7 ? 0 : day))),
-		anyHour: hourField === "*",
+		anyHour: hours.length === 24,
 		anyDay: dayField === "*",
 		anyWeekday: weekdayField === "*",
 	};
+}
+
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
+
+/**
+ * True when an ISO-like date string's `YYYY-MM-DD` prefix is a real calendar
+ * date (rejecting values like `2026-02-31` that V8 `Date.parse` silently rolls
+ * forward to March 3). Non-ISO strings return true so callers fall back to
+ * their format validation.
+ */
+export function isValidCalendarDatePrefix(raw: string): boolean {
+	const match = ISO_DATE_PREFIX_RE.exec(raw);
+	if (!match) return true;
+	const year = Number(match[1]);
+	const month = Number(match[2]);
+	const day = Number(match[3]);
+	if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return date.getUTCFullYear() === year && date.getUTCMonth() + 1 === month && date.getUTCDate() === day;
 }
 
 /** True for a zone `Intl` can resolve. */
@@ -370,8 +389,8 @@ export function describeSchedule(schedule: TaskSchedule): ScheduleDescription {
 	if (schedule.kind === "once") return { key: "once", params: { at: schedule.at } };
 	if (schedule.kind === "interval") {
 		const minutes = Math.round(schedule.everyMs / MINUTE_MS);
-		if (minutes % 1440 === 0) return { key: "everyDays", params: { count: minutes / 1440 } };
-		if (minutes % 60 === 0) return { key: "everyHours", params: { count: minutes / 60 } };
+		if (minutes > 0 && minutes % 1440 === 0) return { key: "everyDays", params: { count: minutes / 1440 } };
+		if (minutes > 0 && minutes % 60 === 0) return { key: "everyHours", params: { count: minutes / 60 } };
 		return { key: "everyMinutes", params: { count: minutes } };
 	}
 	const spec = parseCron(schedule.expr);

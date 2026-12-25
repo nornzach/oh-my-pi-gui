@@ -137,6 +137,8 @@ export function askFormSummary(html: unknown): string {
 
 /** Whether a field's submitted answer text names this option; a multi-choice answer joins labels with ", ". */
 export function answerNamesOption(field: AskFormField, label: string, answer: string): boolean {
-	if (!field.multi) return label === answer;
-	return `, ${answer}, `.includes(`, ${label}, `);
+	const normalizedLabel = oneLine(label);
+	const normalizedAnswer = oneLine(answer);
+	if (!field.multi) return normalizedLabel === normalizedAnswer;
+	return `, ${normalizedAnswer}, `.includes(`, ${normalizedLabel}, `);
 }

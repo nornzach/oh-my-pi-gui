@@ -1,10 +1,12 @@
 import { LoaderCircle, Pause, Pencil, Play, Target, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { isTerminalGoalStatus } from "../../../hooks/session-hydration";
 import { useTabGuard } from "../../../hooks/use-tab-guard";
+import { describeError } from "../../../lib/errors";
 import { useT } from "../../../lib/i18n";
 import { useTabRpc } from "../../../lib/tab-rpc";
-import { useSessionStore } from "../../../stores/session";
+import { type SessionStore, useSessionStore } from "../../../stores/session";
+import { sessionRuntimeStore } from "../../../stores/session-runtime-context";
 import { toast } from "../../../stores/toast";
 import { useUiStore } from "../../../stores/ui";
 
@@ -18,6 +20,7 @@ export function GoalDockBar() {
 	const goalState = useSessionStore(state => state.goalState);
 	const openModes = useUiStore(state => state.openModes);
 	const [busy, setBusy] = useState<GoalAction | null>(null);
+	const busyRef = useRef(false);
 	const { capture, isActive } = useTabGuard();
 
 	if (!goal || isTerminalGoalStatus(goalState?.status)) return null;
@@ -32,9 +35,10 @@ export function GoalDockBar() {
 			: t("dock.goal.active");
 
 	const runAction = async (action: GoalAction) => {
-		if (busy) return;
+		if (busyRef.current) return;
 		const origin = capture();
 		if (!origin) return;
+		busyRef.current = true;
 		setBusy(action);
 
 		try {
@@ -44,12 +48,14 @@ export function GoalDockBar() {
 				toast({ variant: "error", title: t("dock.goal.actionFailed"), message: response.error });
 				return;
 			}
-			if (action === "drop") useSessionStore.setState({ goal: null, goalState: null });
-			else useSessionStore.setState({ goalState: { status: action === "pause" ? "paused" : "active" } });
+			const targetStore = sessionRuntimeStore<SessionStore>(origin.tabId, "session") ?? useSessionStore;
+			if (action === "drop") targetStore.setState({ goal: null, goalState: null });
+			else targetStore.setState({ goalState: { status: action === "pause" ? "paused" : "active" } });
 		} catch (cause) {
 			if (!isActive(origin)) return;
-			toast({ variant: "error", title: t("dock.goal.actionFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("dock.goal.actionFailed"), message: describeError(cause) });
 		} finally {
+			busyRef.current = false;
 			setBusy(null);
 		}
 	};

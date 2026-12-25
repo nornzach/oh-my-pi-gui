@@ -100,6 +100,7 @@ describe("resolveProxyForSpawn: inherited environment", () => {
 describe("resolveProxyForSpawn: system proxy", () => {
 	it.each([
 		["PROXY 127.0.0.1:7890", "http://127.0.0.1:7890", []],
+		["proxy 127.0.0.1:7890", "http://127.0.0.1:7890", []],
 		["HTTPS 127.0.0.1:7890", "https://127.0.0.1:7890", []],
 		["SOCKS5 127.0.0.1:1085; PROXY 127.0.0.1:7890; DIRECT", "http://127.0.0.1:7890", []],
 		["SOCKS5 127.0.0.1:1085", undefined, [{ source: "system" }]],
@@ -110,6 +111,12 @@ describe("resolveProxyForSpawn: system proxy", () => {
 		const { env, dropped } = await resolve({ systemPac: async () => pac });
 		expect(env.HTTPS_PROXY).toBe(proxy);
 		expect(dropped).toEqual(warnings);
+	});
+
+	it("drops saved proxy preferences containing newlines or spaces", async () => {
+		const { env, dropped } = await resolve({ pref: "http://127.0.0.1:7890\nINJECT=1" });
+		expect(env.HTTPS_PROXY).toBeUndefined();
+		expect(dropped).toEqual([{ source: "setting" }]);
 	});
 
 	it("treats a failed system lookup as having no proxy", async () => {

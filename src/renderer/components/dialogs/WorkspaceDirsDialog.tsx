@@ -7,7 +7,7 @@
  * streaming — the server also refuses with the "busy" code.
  */
 import { FolderGit2, FolderPlus, PackageOpen, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { RpcWorkspaceDirectoriesResult } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -21,6 +21,7 @@ import {
 } from "../../lib/workspace-dirs";
 import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AsyncSection, Badge, Button, Modal } from "../common";
 
@@ -31,80 +32,135 @@ export function WorkspaceDirsDialog() {
 	const open = useUiStore(state => state.workspaceDirsOpen);
 	const close = useUiStore(state => state.closeWorkspaceDirs);
 	const busy = useSessionStore(state => state.isStreaming || state.isCompacting || state.isBackgroundCompacting);
+	const sessionId = useSessionStore(state => state.sessionId);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 	const [directories, setDirectories] = useState<RpcWorkspaceDirectory[]>([]);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [mutating, setMutating] = useState(false);
 	const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+	const openGenRef = useRef(0);
+	const loadGenRef = useRef(0);
+	const mutatingRef = useRef(false);
 
 	const reload = useCallback(async () => {
-		setLoading(true);
+		const gen = ++loadGenRef.current;
 		setError(null);
 		if (!sidecarReady) {
+			setDirectories([]);
 			setError(t("sidecar.notResponding"));
 			setLoading(false);
 			return;
 		}
+		setLoading(true);
 		try {
 			const response = await tabRpc.getDirectories();
+			if (loadGenRef.current !== gen) return;
 			if (response.success) {
 				setDirectories((response.data as RpcWorkspaceDirectoriesResult | undefined)?.directories ?? []);
 			} else {
 				setError(describeError(response.error));
 			}
 		} catch (cause) {
-			setError(describeError(cause));
+			if (loadGenRef.current === gen) setError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (loadGenRef.current === gen) setLoading(false);
 		}
 	}, [sidecarReady, t, tabRpc.getDirectories]);
 
 	useEffect(() => {
 		if (!open) return;
+		mutatingRef.current = false;
+		setDirectories([]);
+		setError(null);
+		setMutating(false);
 		setConfirmRemove(null);
+		void sessionId;
 		void reload();
-	}, [open, reload]);
+		return () => {
+			openGenRef.current += 1;
+			loadGenRef.current += 1;
+		};
+	}, [open, reload, sessionId]);
 
 	const onAdd = async (): Promise<void> => {
-		if (!sidecarReady) return;
-		const path = await pickWorkspaceDirectory();
-		if (!path) return;
+		if (!sidecarReady || busy || mutatingRef.current || mutating) return;
+		const gen = openGenRef.current;
+		mutatingRef.current = true;
 		setMutating(true);
 		try {
+			const path = await pickWorkspaceDirectory();
+			if (!path || openGenRef.current !== gen) return;
 			const result = await addWorkspaceDirectory(path);
-			if (result) setDirectories(result);
+			if (result && openGenRef.current === gen) {
+				loadGenRef.current += 1;
+				setLoading(false);
+				setError(null);
+				setDirectories(result);
+			}
+		} catch (cause) {
+			toast({ variant: "error", title: t("workspaceDirs.add"), message: describeError(cause) });
 		} finally {
-			setMutating(false);
+			if (openGenRef.current === gen) {
+				mutatingRef.current = false;
+				setMutating(false);
+			}
 		}
 	};
 
 	const onRemove = async (path: string): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || busy || mutatingRef.current || mutating) return;
+		const gen = openGenRef.current;
+		mutatingRef.current = true;
 		setMutating(true);
 		setConfirmRemove(null);
 		try {
 			const result = await removeWorkspaceDirectory(path);
-			if (result) setDirectories(result);
+			if (result && openGenRef.current === gen) {
+				loadGenRef.current += 1;
+				setLoading(false);
+				setError(null);
+				setDirectories(result);
+			}
+		} catch (cause) {
+			toast({ variant: "error", title: t("workspaceDirs.remove"), message: describeError(cause) });
 		} finally {
-			setMutating(false);
+			if (openGenRef.current === gen) {
+				mutatingRef.current = false;
+				setMutating(false);
+			}
 		}
 	};
 
 	const onMove = async (): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || busy || mutatingRef.current || mutating) return;
+		const gen = openGenRef.current;
+		mutatingRef.current = true;
 		setMutating(true);
 		try {
 			const moved = await pickAndMoveSession(tabId);
 			// move_session returns only the new cwd — refetch for the post-move list.
-			if (moved) await reload();
+			if (moved && openGenRef.current === gen) await reload();
+		} catch (cause) {
+			toast({ variant: "error", title: t("workspaceDirs.move"), message: describeError(cause) });
 		} finally {
-			setMutating(false);
+			if (openGenRef.current === gen) {
+				mutatingRef.current = false;
+				setMutating(false);
+			}
 		}
 	};
 
 	return (
-		<Modal dockable onClose={close} open={open} size="md" title={t("workspaceDirs.title")}>
+		<Modal
+			dockable
+			onClose={() => {
+				if (!mutating) close();
+			}}
+			open={open}
+			size="md"
+			title={t("workspaceDirs.title")}
+		>
 			<div className="flex flex-col gap-3">
 				<div className="text-omp-xs text-(--omp-dim)">{t("workspaceDirs.subtitle")}</div>
 				<div className="max-h-[38vh] min-h-16 overflow-y-auto rounded-md border border-(--omp-border-muted)">
@@ -135,7 +191,7 @@ export function WorkspaceDirsDialog() {
 								) : confirmRemove === directory.path ? (
 									<span className="flex shrink-0 items-center gap-1">
 										<Button
-											disabled={mutating || !sidecarReady}
+											disabled={mutating || busy || !sidecarReady}
 											onClick={() => void onRemove(directory.path)}
 											size="sm"
 											variant="danger"

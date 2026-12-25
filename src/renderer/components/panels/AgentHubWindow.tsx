@@ -29,18 +29,20 @@ import {
 	Square,
 	X,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcAgentDefinitionInfo, SubagentSnapshot } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { abortActiveTurn } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
-import { useSessionStore } from "../../stores/session";
+import { type SessionStore, useSessionStore } from "../../stores/session";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useSubagentsStore } from "../../stores/subagents";
 import { toast } from "../../stores/toast";
 import { subagentActivity } from "../agents/agent-activity";
 import { Badge, Button, Input, Modal, Spinner, type TabItem, Tabs } from "../common";
+import { hasBlockingPopup, isTopmostDialog } from "../common/dialog-layer";
 import { SwitchTrack } from "../common/SwitchTrack";
 import { type AgentSettingsRpc, type AgentSettingsState, useAgentSettings } from "./agent-hub-settings";
 import { SubagentTranscript } from "./SubagentTranscript";
@@ -673,10 +675,20 @@ const HubRow = memo(function HubRow({
 function AgentTranscriptDrawer({ agent, onClose }: { agent: SubagentSnapshot; onClose: () => void }) {
 	const t = useT();
 	const meta = statusMeta(agent.status);
+	const containerRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key !== "Escape") return;
+			if (event.key !== "Escape" || isImeKeyEvent(event) || event.defaultPrevented) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			const ownDialog = containerRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+			if (ownDialog) {
+				if (!isTopmostDialog(ownDialog)) return;
+			} else if (document.querySelector('[role="dialog"]')) {
+				return;
+			}
+			if (hasBlockingPopup(ownDialog, { includeListbox: true })) return;
+			event.preventDefault();
 			event.stopPropagation();
 			onClose();
 		};
@@ -685,7 +697,7 @@ function AgentTranscriptDrawer({ agent, onClose }: { agent: SubagentSnapshot; on
 	}, [onClose]);
 
 	return (
-		<div className="omp-slide-in-right absolute inset-0 z-10 flex flex-col bg-(--omp-modal-bg)">
+		<div ref={containerRef} className="omp-slide-in-right absolute inset-0 z-10 flex flex-col bg-(--omp-modal-bg)">
 			<div className="flex shrink-0 items-center gap-2 border-b border-(--omp-border-muted) px-3 py-2">
 				<button
 					aria-label={t("agentHub.hub.backToHub")}
@@ -712,14 +724,19 @@ function AgentTranscriptDrawer({ agent, onClose }: { agent: SubagentSnapshot; on
 
 function HubTab() {
 	const tabRpc = useTabRpc();
+	const tabId = useRuntimeTabId();
 	const t = useT();
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 	const agentsPaused = useSessionStore(s => s.agentsPaused);
 	const [pausePending, setPausePending] = useState(false);
+	const pausePendingRef = useRef(false);
 	const subagents = useSubagentsStore(s => s.subagents);
 	const loadError = useSubagentsStore(s => s.error);
+	const refreshStoreSubagents = useSubagentsStore(s => s.refresh);
 	const [viewingId, setViewingId] = useState<string | null>(null);
 	const [aborting, setAborting] = useState(false);
+	const abortingRef = useRef(false);
+	const rowWorkingRef = useRef(false);
 
 	// Close the slide-over if its agent leaves the roster (released mid-view).
 	useEffect(() => {
@@ -760,37 +777,41 @@ function HubTab() {
 
 	// Session-scoped abort: stops the active turn (subagents included).
 	const abortTurn = useCallback(async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || abortingRef.current) return;
+		abortingRef.current = true;
 		setAborting(true);
 		try {
-			const res = await abortActiveTurn();
+			const res = await abortActiveTurn(tabRpc, tabId);
 			if (!res.success) {
 				toast({ variant: "error", title: t("agentHub.hub.abortFailed"), message: res.error });
 			}
 		} catch (cause) {
 			toast({ variant: "error", title: t("agentHub.hub.abortFailed"), message: String(cause) });
 		} finally {
+			abortingRef.current = false;
 			setAborting(false);
 		}
-	}, [sidecarReady, t]);
+	}, [sidecarReady, t, tabRpc, tabId]);
 	const toggleAgentsPaused = useCallback(async () => {
-		if (!sidecarReady || pausePending) return;
+		if (!sidecarReady || pausePendingRef.current) return;
+		pausePendingRef.current = true;
 		setPausePending(true);
 		try {
 			const response = await tabRpc.setAgentsPaused(!agentsPaused);
 			if (!response.success) throw new Error(response.error);
 			const data = response.data as { paused?: boolean; pausedAt?: number } | undefined;
 			const paused = data?.paused ?? !agentsPaused;
-			useSessionStore.setState({
+			(sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore).setState({
 				agentsPaused: paused,
 				agentsPausedAt: paused ? (data?.pausedAt ?? Date.now()) : null,
 			});
 		} catch (cause) {
 			toast({ variant: "error", title: t("agentHub.hub.pauseFailed"), message: String(cause) });
 		} finally {
+			pausePendingRef.current = false;
 			setPausePending(false);
 		}
-	}, [agentsPaused, pausePending, sidecarReady, t, tabRpc.setAgentsPaused]);
+	}, [agentsPaused, sidecarReady, t, tabId, tabRpc.setAgentsPaused]);
 
 	// Per-agent lifecycle actions (TUI hub `x`/`r` parity). Refetch the list
 	// after each mutation — the release/revival may not emit a lifecycle frame.
@@ -799,8 +820,8 @@ function HubTab() {
 
 	const refreshSubagents = useCallback(() => {
 		if (!sidecarReady) return;
-		return useSubagentsStore.getState().refresh();
-	}, [sidecarReady]);
+		return refreshStoreSubagents();
+	}, [sidecarReady, refreshStoreSubagents]);
 
 	const subagentReason = useCallback(
 		(reason: string | undefined): string => {
@@ -822,7 +843,8 @@ function HubTab() {
 
 	const abortAgent = useCallback(
 		async (id: string) => {
-			if (!sidecarReady) return;
+			if (!sidecarReady || rowWorkingRef.current) return;
+			rowWorkingRef.current = true;
 			setRowAction({ id, state: "working" });
 			try {
 				const res = await tabRpc.abortSubagent(id);
@@ -843,6 +865,7 @@ function HubTab() {
 			} catch (cause) {
 				toast({ variant: "error", title: t("agentHub.hub.abortAgentFailed"), message: String(cause) });
 			} finally {
+				rowWorkingRef.current = false;
 				setRowAction(null);
 			}
 		},
@@ -851,7 +874,8 @@ function HubTab() {
 
 	const reviveAgent = useCallback(
 		async (id: string) => {
-			if (!sidecarReady) return;
+			if (!sidecarReady || rowWorkingRef.current) return;
+			rowWorkingRef.current = true;
 			setRowAction({ id, state: "working" });
 			try {
 				const res = await tabRpc.reviveSubagent(id);
@@ -872,6 +896,7 @@ function HubTab() {
 			} catch (cause) {
 				toast({ variant: "error", title: t("agentHub.hub.reviveFailed"), message: String(cause) });
 			} finally {
+				rowWorkingRef.current = false;
 				setRowAction(null);
 			}
 		},

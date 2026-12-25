@@ -891,4 +891,36 @@ describe("ChatStream mount pinned tail restoration (#137)", () => {
 		// Even with rAF still queued and un-flushed, useLayoutEffect aligns scrollTop to scrollHeight.
 		expect(scroller.scrollTop).toBe(2800);
 	});
+
+	it("re-pins when the reader scrolls back to the tail after unpinning via navigator jump", async () => {
+		domFixture.configure(3200, 500);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		useSessionStore.setState({ sessionId: "sess-repin", status: "ready", transcriptView: null });
+		useMessagesStore.setState({ messages: seedHistory(20) });
+
+		const scroller = await mountStream();
+		const jumpLatestBtn = container?.querySelector('button[aria-label="Jump to latest"]');
+		expect(jumpLatestBtn?.getAttribute("class")).toContain("opacity-0");
+
+		// Jump to an earlier conversation turn via the navigator (calls revealRow, unpinning with userScrollIntentRef=false).
+		const firstNavMarker = container?.querySelector(".omp-conversation-nav-marker") as HTMLButtonElement | null;
+		expect(firstNavMarker).not.toBeNull();
+		await act(async () => {
+			firstNavMarker?.click();
+		});
+		expect(jumpLatestBtn?.getAttribute("class")).toContain("opacity-100");
+
+		// Now wheel downward back to the live edge: must re-pin and hide "Jump to latest".
+		const wheelKey = Object.keys(scroller).find(k => k.startsWith("__reactProps$"));
+		const scrollerProps = wheelKey
+			? (scroller as unknown as Record<string, Record<string, (e: unknown) => void>>)[wheelKey]
+			: {};
+		await act(async () => {
+			scroller.scrollTop = 2690;
+			scrollerProps.onWheel?.({ deltaY: 120 });
+			scroller.scrollTop = 2700;
+			scrollerProps.onScroll?.({});
+		});
+		expect(jumpLatestBtn?.getAttribute("class")).toContain("opacity-0");
+	});
 });

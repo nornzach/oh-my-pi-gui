@@ -16,6 +16,7 @@ let stream: MediaStream | null = null;
 let recorder: MediaRecorder | null = null;
 let chunks: Blob[] = [];
 let recording = false;
+let starting = false;
 const listeners = new Set<RecordingListener>();
 
 export function isRecording(): boolean {
@@ -45,9 +46,8 @@ async function finish(save: boolean): Promise<void> {
 	setRecording(false);
 	if (!rec) return;
 	if (rec.state !== "inactive") {
-		const stopped = new Promise<void>(resolve => {
-			rec.addEventListener("stop", () => resolve(), { once: true });
-		});
+		const { promise: stopped, resolve } = Promise.withResolvers<void>();
+		rec.addEventListener("stop", () => resolve(), { once: true });
 		try {
 			rec.stop();
 		} catch {
@@ -56,7 +56,10 @@ async function finish(save: boolean): Promise<void> {
 		await stopped;
 	}
 	for (const track of media?.getTracks() ?? []) track.stop();
-	if (!save) return;
+	if (!save) {
+		chunks = [];
+		return;
+	}
 	const blob = new Blob(chunks, { type: "video/webm" });
 	chunks = [];
 	if (blob.size === 0) {
@@ -79,31 +82,40 @@ async function finish(save: boolean): Promise<void> {
 
 /** Start capturing this window. Throws when the platform capture is denied. */
 export async function startRecording(): Promise<void> {
-	if (recorder) return;
-	let media: MediaStream;
+	if (recorder || starting) return;
+	starting = true;
+	let media: MediaStream | null = null;
 	try {
-		media = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15 } }, audio: false });
+		try {
+			media = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15 } }, audio: false });
+		} catch (cause) {
+			// macOS screen-recording denials surface as AbortError/NotAllowedError —
+			// the fix lives in System Settings, not in the app. Normalize here so
+			// every caller (palette toggle, REC chip, /record) gets the hint.
+			const name = cause instanceof Error ? cause.name : "";
+			if (/NotAllowed|AbortError|denied|permission/i.test(name)) throw new Error(translate("record.denied"));
+			throw cause;
+		}
+		const rec = new MediaRecorder(media, { mimeType: "video/webm" });
+		chunks = [];
+		rec.addEventListener("dataavailable", event => {
+			if (event.data.size > 0) chunks.push(event.data);
+		});
+		// The OS-level "stop sharing" affordance ends the track without our stop —
+		// treat it as stop-and-save so the take is never lost silently.
+		media.getVideoTracks()[0]?.addEventListener("ended", () => void finish(true));
+		rec.start(1000);
+		recorder = rec;
+		stream = media;
+		setRecording(true);
+		toast({ variant: "info", title: translate("record.title"), message: translate("record.started") });
 	} catch (cause) {
-		// macOS screen-recording denials surface as AbortError/NotAllowedError —
-		// the fix lives in System Settings, not in the app. Normalize here so
-		// every caller (palette toggle, REC chip, /record) gets the hint.
-		const name = cause instanceof Error ? cause.name : "";
-		if (/NotAllowed|AbortError|denied|permission/i.test(name)) throw new Error(translate("record.denied"));
+		for (const track of media?.getTracks() ?? []) track.stop();
+		chunks = [];
 		throw cause;
+	} finally {
+		starting = false;
 	}
-	const rec = new MediaRecorder(media, { mimeType: "video/webm" });
-	chunks = [];
-	rec.addEventListener("dataavailable", event => {
-		if (event.data.size > 0) chunks.push(event.data);
-	});
-	// The OS-level "stop sharing" affordance ends the track without our stop —
-	// treat it as stop-and-save so the take is never lost silently.
-	media.getVideoTracks()[0]?.addEventListener("ended", () => void finish(true));
-	rec.start(1000);
-	recorder = rec;
-	stream = media;
-	setRecording(true);
-	toast({ variant: "info", title: translate("record.title"), message: translate("record.started") });
 }
 
 /** Stop and offer the save dialog; `discard` drops the take. */

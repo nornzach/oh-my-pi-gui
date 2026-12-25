@@ -404,4 +404,30 @@ describe("ModelPicker", () => {
 		expect(preventDefault).toHaveBeenCalled();
 		expect(setModelRoleMock).toHaveBeenCalledWith("default", "openai/gpt-5.4", "high");
 	});
+
+	it("does not dismiss a reopened picker when a previous setModel resolves late", async () => {
+		const deferred = Promise.withResolvers<{ success: true; command: string; data: ModelInfo }>();
+		setModelMock.mockReturnValueOnce(deferred.promise);
+		await mountPicker();
+
+		const input = document.body.querySelector('input[role="combobox"]');
+		await act(async () => {
+			reactProps(input).onKeyDown?.({ key: "Enter", preventDefault: () => {} });
+			reactProps(input).onKeyDown?.({ key: "Enter", preventDefault: () => {} });
+		});
+		expect(setModelMock).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			useUiStore.setState({ modelPickerOpen: false });
+		});
+		await act(async () => {
+			useUiStore.setState({ modelPickerOpen: true });
+			await vi.advanceTimersByTimeAsync(20);
+		});
+		await act(async () => {
+			deferred.resolve({ success: true, command: "set_model", data: MODELS[0]! });
+			await Promise.resolve();
+		});
+		expect(useUiStore.getState().modelPickerOpen).toBe(true);
+	});
 });

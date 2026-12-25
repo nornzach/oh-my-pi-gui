@@ -362,4 +362,105 @@ describe("SshBotDeployer", () => {
 		expect(result.backend).toBe("native");
 		expect(result.pairingCode).toBe("ZX98CV");
 	});
+
+	it("blocks concurrent deploy calls during async setup and isolates late close of a cancelled deploy from a newer deploy", async () => {
+		const scriptPath = await makeInstallerScript();
+		const progress: RemoteDeployProgress[] = [];
+		const children: FakeChildProcess[] = [];
+
+		class DelayedCloseChild extends FakeChildProcess {
+			override kill(): boolean {
+				this.killed = true;
+				return true;
+			}
+		}
+
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			onProgress: p => progress.push(p),
+			spawnProcess: () => {
+				const child = new DelayedCloseChild();
+				children.push(child);
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		const firstDeploy = deployer.deploy({
+			host: "198.51.100.20",
+			username: "root",
+			syncAuth: false,
+		});
+		// Second deploy immediately before first finishes async fs.readFile MUST be rejected without spawning a 2nd child.
+		await expect(
+			deployer.deploy({
+				host: "198.51.100.21",
+				username: "root",
+				syncAuth: false,
+			}),
+		).rejects.toThrow(/already in progress/i);
+
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(children).toHaveLength(1);
+		const child1 = children[0]!;
+
+		// Cancel deploy #1 (DelayedCloseChild does not emit close immediately).
+		deployer.cancel();
+		expect(child1.killed).toBe(true);
+
+		// Start deploy #2 while child1 has not closed yet.
+		const secondDeploy = deployer.deploy({
+			host: "198.51.100.22",
+			username: "root",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(children).toHaveLength(2);
+		const child2 = children[1]!;
+
+		// Late close of child1 must settle firstDeploy as cancelled WITHOUT breaking child2 or emitting error progress into deploy #2.
+		const progressCountBeforeLateClose = progress.length;
+		child1.emit("close", null, "SIGTERM");
+		await expect(firstDeploy).rejects.toThrow(/cancelled/i);
+		expect(progress.slice(progressCountBeforeLateClose)).toEqual([]);
+
+		// Deploy #2 succeeds cleanly (and rewrites emitted [::1] loopback to SSH host).
+		child2.stdout.write("OMP_BOT_HOST_URL=http://[::1]:8080\n");
+		child2.stdout.write("OMP_BOT_PAIRING_CODE=AA22BB\n");
+		child2.stdout.end();
+		child2.emit("close", 0, null);
+		const secondResult = await secondDeploy;
+		expect(secondResult.hostUrl).toBe("http://198.51.100.22:8080");
+		expect(secondResult.pairingCode).toBe("AA22BB");
+	});
+
+	it("terminates a prior in-flight preflight child when a newer preflight starts", async () => {
+		const scriptPath = await makeInstallerScript();
+		const spawned: FakeChildProcess[] = [];
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				spawned.push(child);
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		const first = deployer.preflight({ host: "198.51.100.30", username: "root" });
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(spawned).toHaveLength(1);
+
+		const second = deployer.preflight({ host: "198.51.100.31", username: "root" });
+		await new Promise(resolve => setTimeout(resolve, 10));
+		expect(spawned).toHaveLength(2);
+		expect(spawned[0]!.killed).toBe(true);
+
+		spawned[1]!.stdout.write('OMP_BOT_PREFLIGHT_JSON={"ok":true,"summary":{},"checks":[]}\n');
+		spawned[1]!.stdout.end();
+		spawned[1]!.emit("close", 0, null);
+
+		const [res1, res2] = await Promise.all([first, second]);
+		expect(res1.ok).toBe(false);
+		expect(res2.ok).toBe(true);
+	});
 });

@@ -39,11 +39,11 @@ export function ImageRenderer({ args, result, isError, isPartial, partialResult 
 			</div>
 			{images.length > 0 ? (
 				<div className="flex flex-wrap gap-1.5">
-					{images.map(src => (
+					{images.map((src, index) => (
 						<ZoomableImage
 							alt={path || prompt || t("tools.image.alt")}
 							className="max-h-72 rounded-md border border-[var(--omp-border-muted)] object-contain"
-							key={src}
+							key={`${index}-${src.slice(-24)}`}
 							src={src}
 						/>
 					))}

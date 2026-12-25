@@ -97,6 +97,8 @@ const initialState = {
 export const createModelStore = (command: TabCommand = activeTabCommand) =>
 	createStore<ModelStore>()((set, get) => {
 		let catalogPushSeq = 0;
+		let resetEpoch = 0;
+		let speedSeq = 0;
 		/** Commit one catalog read or push, dropping stale generations and stale in-flight reads. */
 		const applyCatalog = (
 			snapshot: CatalogSnapshot,
@@ -146,7 +148,8 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 		};
 		return {
 			...initialState,
-			setFromState: state =>
+			setFromState: state => {
+				speedSeq += 1;
 				set({
 					model: state.model ?? null,
 					thinkingLevel: state.thinkingLevel,
@@ -162,14 +165,16 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					slowModeEnabled: state.slowModeEnabled ?? false,
 					slowModeScope: state.slowModeScope ?? null,
 					tokensPerSecond: state.tokensPerSecond,
-				}),
+				});
+			},
 			/** Both catalog reads describe the same generation axis, so they commit
 			 * through one path: whatever a response actually carried is applied, and
 			 * anything older than the applied generation is dropped. */
 			refreshAvailableModels: async (forceRefresh = false) => {
+				const epoch = resetEpoch;
 				const readAtPushSeq = catalogPushSeq;
 				const snapshot = await readCatalog("get_available_models", forceRefresh);
-				applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
+				if (epoch === resetEpoch) applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
 				const current = get();
 				return {
 					models: current.availableModels,
@@ -179,9 +184,10 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 				} satisfies AvailableModelsResult;
 			},
 			refreshProviders: async (forceRefresh = false) => {
+				const epoch = resetEpoch;
 				const readAtPushSeq = catalogPushSeq;
 				const snapshot = await readCatalog("get_providers", forceRefresh);
-				applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
+				if (epoch === resetEpoch) applyCatalog(snapshot, { readAtPushSeq, forceRefresh });
 				const current = get();
 				return {
 					providers: current.providers,
@@ -205,12 +211,15 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 			toggleFastMode: async () => get().setModelSpeed(get().fastModeEnabled ? "standard" : "fast"),
 			setModelSpeed: async speed => {
 				if (speed === "ultrafast" && !get().fastModeUltrafastSupported) return;
+				const seq = ++speedSeq;
+				const epoch = resetEpoch;
 				const model = get().model;
 				const res = await command({
 					type: "set_fast_mode",
 					enabled: speed !== "standard",
 					...(speed === "ultrafast" ? { ultrafast: true } : {}),
 				});
+				if (epoch !== resetEpoch || seq !== speedSeq) return;
 				if (res.success) {
 					if (get().model?.id !== model?.id || get().model?.provider !== model?.provider) return;
 					const data = res.data as { enabled?: boolean; active?: boolean; ultrafast?: boolean } | undefined;
@@ -225,6 +234,8 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 			},
 			reset: () => {
 				catalogPushSeq = 0;
+				resetEpoch += 1;
+				speedSeq += 1;
 				set(initialState);
 			},
 		};

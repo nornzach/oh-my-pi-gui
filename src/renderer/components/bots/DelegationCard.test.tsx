@@ -2,12 +2,13 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotDelegation, BotProfile, BotViewCard } from "../../../shared/bot-protocol";
+import type { BotApproval, BotDelegation, BotProfile, BotViewCard } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { inferBotAvatarState } from "./avatar/BotAvatar";
 import { BotTeamTopologyGraph, DelegationChainCard } from "./BotDelegationTopology";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
 import { DelegationCard } from "./DelegationCard";
+import { formatDelegationSummary, friendlyToolProgressLabel } from "./delegation-format";
 import { ToolRunGroup } from "./ToolRunGroup";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -453,5 +454,435 @@ describe("DelegationCard & BotViewCardRenderer", () => {
 		const halo = chainEl.querySelector(".omp-bot-node-live");
 		expect(halo?.getAttribute("class")).toContain("inline-flex");
 		expect(halo?.getAttribute("class")).not.toContain(" block");
+	});
+
+	it("guards DelegationCard ask_back & inline approval against synchronous double-submit, IME Enter, rejection leaks, and delegation switches", async () => {
+		const deferredAnswer = Promise.withResolvers<{ ok: boolean; error?: string }>();
+		const onAnswer = vi.fn(() => deferredAnswer.promise);
+		const onResolve = vi
+			.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(new Error("Host offline"))
+			.mockResolvedValueOnce(undefined);
+
+		const waiting1: BotDelegation = {
+			id: "del-w1",
+			workRef: "W31",
+			fromBotId: chief.id,
+			toBotId: reviewer.id,
+			goal: "Need approval",
+			state: "waiting",
+			result: "Continue?",
+			createdAt: 100,
+			updatedAt: 101,
+		};
+		const waiting2: BotDelegation = {
+			...waiting1,
+			id: "del-w2",
+			workRef: "W32",
+			result: "Second question?",
+		};
+		const approval: BotApproval = {
+			id: "app-1",
+			botId: reviewer.id,
+			runId: "run-1",
+			title: "Run migration",
+			body: "prisma migrate",
+			options: [],
+			state: "pending",
+			createdAt: 100,
+			resolvedAt: null,
+		};
+
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		roots.push(root);
+		containers.push(container);
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<DelegationCard
+						delegation={waiting1}
+						fromBot={chief}
+						toBot={reviewer}
+						pendingApproval={approval}
+						onAnswerDelegation={onAnswer}
+						onResolveApproval={onResolve}
+					/>
+				</I18nProvider>,
+			);
+		});
+
+		const askForm = container.querySelector('[data-bot-ask-back="W31"]') as HTMLFormElement;
+		const input = askForm.querySelector("input") as HTMLInputElement;
+		const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
+		setter?.call(input, "Yes");
+		const inputRec = input as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(inputRec).find(k => k.startsWith("__reactProps$"));
+		const inputProps = propsKey
+			? (inputRec[propsKey] as {
+					onChange?: (e: object) => void;
+					onKeyDown?: (e: object) => void;
+				})
+			: undefined;
+		act(() => {
+			inputProps?.onChange?.({ target: input, currentTarget: input });
+		});
+
+		// IME Enter must preventDefault so composition commit doesn't submit form prematurely
+		const imePrevent = vi.fn();
+		act(() => {
+			inputProps?.onKeyDown?.({
+				key: "Enter",
+				preventDefault: imePrevent,
+				nativeEvent: { key: "Enter", isComposing: true },
+			});
+		});
+		expect(imePrevent).toHaveBeenCalledTimes(1);
+
+		// Synchronous double submit fires onAnswerDelegation only once
+		await act(async () => {
+			askForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+			askForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+			await Promise.resolve();
+		});
+		expect(onAnswer).toHaveBeenCalledTimes(1);
+
+		// Switching delegation while waiting resets draft/error & ignores stale resolution
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<DelegationCard
+						delegation={waiting2}
+						fromBot={chief}
+						toBot={reviewer}
+						pendingApproval={approval}
+						onAnswerDelegation={onAnswer}
+						onResolveApproval={onResolve}
+					/>
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			deferredAnswer.resolve({ ok: false, error: "Stale error" });
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(container.querySelector("[data-bot-ask-error]")).toBeNull();
+		expect((container.querySelector('[data-bot-ask-back="W32"] input') as HTMLInputElement).value).toBe("");
+
+		// Rejected approval does not leave buttons permanently disabled and does not leak unhandled rejection
+		const allowBtn = Array.from(container.querySelectorAll("button")).find(b => b.textContent?.includes("Allow")) as
+			| HTMLButtonElement
+			| undefined;
+		expect(allowBtn).toBeTruthy();
+		await act(async () => {
+			allowBtn?.click();
+			allowBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(onResolve).toHaveBeenCalledTimes(1);
+		expect(allowBtn?.disabled).toBe(false);
+		await act(async () => {
+			allowBtn?.click();
+			await Promise.resolve();
+		});
+		expect(onResolve).toHaveBeenCalledTimes(2);
+	});
+
+	it("guards BotTeamTopologyGraph against deleted-bot double-click, stale selection dimming, and Escape clear; guards InlineApprovalStrip double-click/rejection", async () => {
+		const onSelectBot = vi.fn();
+		const onResolve = vi.fn().mockRejectedValueOnce(new Error("Network error"));
+		const deletedDel: BotDelegation = {
+			id: "d-orphan",
+			workRef: "W40",
+			fromBotId: chief.id,
+			toBotId: "bot-deleted",
+			goal: "Old task",
+			state: "running",
+			result: null,
+			createdAt: 100,
+			updatedAt: 101,
+		};
+		const approval: BotApproval = {
+			id: "app-chain",
+			botId: "bot-deleted",
+			runId: "r-1",
+			title: "Approve step",
+			body: "",
+			options: [],
+			state: "pending",
+			createdAt: 100,
+			resolvedAt: null,
+		};
+
+		// InlineApprovalStrip in DelegationChainCard handles double-click + rejection safely
+		const chainEl = mount(
+			<DelegationChainCard
+				delegations={[deletedDel]}
+				botsById={new Map([[chief.id, chief]])}
+				mode="detailed"
+				approvals={[approval]}
+				onResolveApproval={onResolve}
+			/>,
+		);
+		const allowBtn = Array.from(chainEl.querySelectorAll("button")).find(b =>
+			b.textContent?.includes("Allow"),
+		) as HTMLButtonElement;
+		await act(async () => {
+			allowBtn.click();
+			allowBtn.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(onResolve).toHaveBeenCalledTimes(1);
+		expect(allowBtn.disabled).toBe(false);
+
+		// Topology graph: double-click on orphaned bot does NOT call onSelectBot; existing bot DOES
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		roots.push(root);
+		containers.push(container);
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotTeamTopologyGraph delegations={[deletedDel]} bots={[chief]} onSelectBot={onSelectBot} />
+				</I18nProvider>,
+			);
+		});
+		const orphanNode = container.querySelector('g[aria-label="bot-deleted"]') as SVGGElement;
+		const chiefNode = container.querySelector('g[aria-label="Chief"]') as SVGGElement;
+		expect(orphanNode).toBeTruthy();
+		expect(chiefNode).toBeTruthy();
+
+		const orphanRec = orphanNode as unknown as Record<string, unknown>;
+		const orphanKey = Object.getOwnPropertyNames(orphanRec).find(k => k.startsWith("__reactProps$"));
+		const orphanProps = orphanKey
+			? (orphanRec[orphanKey] as { onDoubleClick?: () => void; onClick?: () => void })
+			: undefined;
+		act(() => {
+			orphanProps?.onDoubleClick?.();
+		});
+		expect(onSelectBot).not.toHaveBeenCalled();
+
+		const chiefRec = chiefNode as unknown as Record<string, unknown>;
+		const chiefKey = Object.getOwnPropertyNames(chiefRec).find(k => k.startsWith("__reactProps$"));
+		const chiefProps = chiefKey
+			? (chiefRec[chiefKey] as { onDoubleClick?: () => void; onKeyDown?: (e: object) => void })
+			: undefined;
+		act(() => {
+			chiefProps?.onDoubleClick?.();
+		});
+		expect(onSelectBot).toHaveBeenCalledWith(chief.id);
+
+		// Select bot-deleted, then age it out of delegations — remaining edges must NOT stay dimmed (opacity=0.22)
+		act(() => {
+			orphanProps?.onClick?.();
+		});
+		expect(orphanNode.getAttribute("aria-pressed")).toBe("true");
+		const freshDel: BotDelegation = {
+			id: "d-fresh",
+			workRef: "W41",
+			fromBotId: chief.id,
+			toBotId: reviewer.id,
+			goal: "Fresh task",
+			state: "done",
+			result: "ok",
+			createdAt: 200,
+			updatedAt: 201,
+		};
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotTeamTopologyGraph delegations={[freshDel]} bots={[chief, reviewer]} onSelectBot={onSelectBot} />
+				</I18nProvider>,
+			);
+		});
+		const edgeGroups = Array.from(container.querySelectorAll("svg > g:not([role='button'])"));
+		expect(edgeGroups.length).toBeGreaterThan(0);
+		expect(edgeGroups.every(g => g.getAttribute("opacity") === "1")).toBe(true);
+	});
+
+	it("renders ToolRunGroup ANSI output cleanly, provides CopyButton + bottom CollapseButton, and survives nullish args", async () => {
+		const writeText = vi.fn(async () => {});
+		Object.defineProperty(globalThis, "navigator", {
+			configurable: true,
+			value: { clipboard: { writeText } },
+		});
+		const el = mount(
+			<ToolRunGroup
+				defaultExpanded
+				steps={[
+					{
+						id: "step-ansi",
+						botId: chief.id,
+						runId: "run-ansi",
+						toolName: "bash",
+						args: null as unknown as Record<string, unknown>,
+						state: "succeeded",
+						outputPreview: "\x1b[32mPASS\x1b[0m all tests",
+						startedAt: 1000,
+						endedAt: 1200,
+					},
+				]}
+			/>,
+		);
+		// ANSI escapes must not appear literally in output
+		expect(el.textContent).toContain("PASS all tests");
+		expect(el.textContent).not.toContain("\x1b[32m");
+		expect(el.textContent).not.toContain("[32m");
+
+		// Copy button copies ANSI-stripped text
+		const copyBtn = Array.from(el.querySelectorAll("button")).find(b => b.textContent?.includes("Copy"));
+		expect(copyBtn).toBeTruthy();
+		await act(async () => {
+			copyBtn?.click();
+			await Promise.resolve();
+		});
+		expect(writeText).toHaveBeenCalledWith("PASS all tests");
+
+		// Bottom CollapseButton collapses the expanded ToolRunGroup
+		const collapseBtn = el.querySelector(".omp-collapse-button") as HTMLButtonElement | null;
+		expect(collapseBtn).toBeTruthy();
+		act(() => {
+			collapseBtn?.click();
+		});
+		const headerBtn = el.querySelector("button[aria-expanded]") as HTMLButtonElement | null;
+		expect(headerBtn?.getAttribute("aria-expanded")).toBe("false");
+	});
+
+	it("preserves confirm ViewCard friendly label/checkmark on store value echo, prevents synchronous double-click, handles string percent & stale rollback, and hardens delegation-format", async () => {
+		const deferred = Promise.withResolvers<boolean>();
+		const onAction = vi.fn(() => deferred.promise);
+		const confirmCard: BotViewCard = {
+			id: "vc-1",
+			title: "Deploy release",
+			kind: "confirm",
+			data: {
+				confirmLabel: "Deploy now",
+				confirmValue: "deploy_prod",
+				cancelLabel: "Abort",
+				cancelValue: "abort_prod",
+			},
+			state: "pending",
+		};
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		roots.push(root);
+		containers.push(container);
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotViewCardRenderer card={confirmCard} onAction={onAction} />
+				</I18nProvider>,
+			);
+		});
+		const deployBtn = Array.from(container.querySelectorAll("button")).find(b =>
+			b.textContent?.includes("Deploy now"),
+		) as HTMLButtonElement;
+		// Synchronous double click must call onAction only once
+		act(() => {
+			deployBtn.click();
+			deployBtn.click();
+		});
+		expect(onAction).toHaveBeenCalledTimes(1);
+		expect(onAction).toHaveBeenCalledWith("deploy_prod");
+
+		// Store echoes back machine value; UI must still display friendly label "Deploy now"
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotViewCardRenderer
+						card={{ ...confirmCard, state: "answered", answer: "deploy_prod" }}
+						onAction={onAction}
+					/>
+				</I18nProvider>,
+			);
+		});
+		expect(container.textContent).toContain("Selected: Deploy now");
+		expect(container.textContent).not.toContain("deploy_prod");
+
+		// Switching card while previous promise rejects must NOT clobber new card state
+		const nextCard: BotViewCard = {
+			id: "vc-2",
+			title: "Next choice",
+			kind: "options",
+			data: { options: [{ label: "Alpha", value: "alpha" }] },
+			state: "answered",
+			answer: "alpha",
+		};
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotViewCardRenderer card={nextCard} onAction={onAction} />
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			deferred.resolve(false);
+			await Promise.resolve();
+		});
+		expect(container.textContent).toContain("Selected: Alpha");
+
+		// Progress card parses numeric string percent
+		const progressEl = mount(
+			<BotViewCardRenderer card={{ id: "vc-prog", title: "Syncing", kind: "progress", data: { percent: "75" } }} />,
+		);
+		expect(progressEl.textContent).toContain("75%");
+
+		// delegation-format nullish safety + namespaced delegate_work
+		const t = (key: string, params?: Record<string, string | number>) =>
+			params ? `${key}:${JSON.stringify(params)}` : key;
+		expect(
+			formatDelegationSummary(
+				{
+					id: "d-null",
+					workRef: "W99",
+					fromBotId: chief.id,
+					toBotId: reviewer.id,
+					goal: undefined as unknown as string,
+					state: "running",
+					result: null,
+					createdAt: 1,
+					updatedAt: 1,
+				},
+				t,
+			),
+		).toBe("bots.delegation.summaryFallback");
+		expect(
+			friendlyToolProgressLabel(
+				{
+					id: "s-ns",
+					botId: chief.id,
+					runId: "r-1",
+					toolName: "bot__delegate_work",
+					args: { to: reviewer.id },
+					state: "running",
+					startedAt: 1,
+					endedAt: null,
+				},
+				new Map([[reviewer.id, reviewer]]),
+				t,
+			),
+		).toContain("Reviewer");
+		expect(
+			friendlyToolProgressLabel(
+				{
+					id: "s-null",
+					botId: chief.id,
+					runId: "r-1",
+					toolName: "delegate_work",
+					args: null as unknown as Record<string, unknown>,
+					state: "running",
+					startedAt: 1,
+					endedAt: null,
+				},
+				new Map(),
+				t,
+			),
+		).toBe("bots.progress.coordinating");
 	});
 });

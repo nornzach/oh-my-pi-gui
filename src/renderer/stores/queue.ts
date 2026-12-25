@@ -35,7 +35,8 @@ export const createQueueStore = (command: TabCommand = activeTabCommand) => {
 			try {
 				const response = await command({ type: "get_queue" });
 				if (version !== refreshVersion || !response.success) return;
-				const data = response.data as RpcGetQueueResult;
+				const data = response.data as Partial<RpcGetQueueResult> | null | undefined;
+				if (!data || !Array.isArray(data.steering) || !Array.isArray(data.followUp)) return;
 				set({ steering: data.steering, followUp: data.followUp });
 			} catch {
 				// Sidecar mid-restart or a stale session: keep the last snapshot;
@@ -44,7 +45,9 @@ export const createQueueStore = (command: TabCommand = activeTabCommand) => {
 		},
 		setFromFrame: snapshot => {
 			refreshVersion += 1;
-			set({ steering: snapshot.steering, followUp: snapshot.followUp });
+			const steering = Array.isArray(snapshot?.steering) ? snapshot.steering : [];
+			const followUp = Array.isArray(snapshot?.followUp) ? snapshot.followUp : [];
+			set({ steering, followUp });
 		},
 	}));
 };

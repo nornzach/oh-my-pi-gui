@@ -5,7 +5,7 @@
  */
 
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { runStatsSync } from "../../lib/stats-sync";
 import { toast } from "../../stores/toast";
@@ -45,12 +45,51 @@ export function StatsDashboard({ open, onClose }: { open: boolean; onClose: () =
 	const [range, setRange] = useState<StatsRange>("24h");
 	const [refreshKey, setRefreshKey] = useState(0);
 	const [syncing, setSyncing] = useState(false);
+	const syncingRef = useRef(false);
+	const activeRef = useRef(open);
+	const cancelSleepRef = useRef<(() => void) | null>(null);
+
+	activeRef.current = open;
+
+	useEffect(() => {
+		if (!open) {
+			cancelSleepRef.current?.();
+			cancelSleepRef.current = null;
+		}
+		return () => {
+			activeRef.current = false;
+			cancelSleepRef.current?.();
+			cancelSleepRef.current = null;
+		};
+	}, [open]);
 
 	const sync = useCallback(
 		async (opts?: { quiet?: boolean }) => {
+			if (syncingRef.current || !activeRef.current) return;
+			syncingRef.current = true;
 			setSyncing(true);
+			const sleep = (ms: number): Promise<void> => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				const timer = window.setTimeout(() => {
+					cancelSleepRef.current = null;
+					resolve();
+				}, ms);
+				cancelSleepRef.current = () => {
+					window.clearTimeout(timer);
+					cancelSleepRef.current = null;
+					resolve();
+				};
+				return promise;
+			};
 			try {
-				const outcome = await runStatsSync(path => window.omp.stats.fetch(path));
+				const outcome = await runStatsSync(
+					path => {
+						if (!activeRef.current) return Promise.resolve({ error: "cancelled", unavailable: true });
+						return window.omp.stats.fetch(path);
+					},
+					{ sleep },
+				);
+				if (!activeRef.current) return;
 				if (outcome.kind === "unavailable") {
 					// Server still booting: the routes show a loading state and recover on
 					// their own, so the quiet auto-sync on open must not alarm the user.
@@ -80,13 +119,16 @@ export function StatsDashboard({ open, onClose }: { open: boolean; onClose: () =
 				}
 				setRefreshKey(key => key + 1);
 			} catch (error) {
+				if (!activeRef.current) return;
 				toast({
 					variant: "error",
 					title: t("stats.syncFailed"),
 					message: error instanceof Error ? error.message : String(error),
 				});
 			} finally {
-				setSyncing(false);
+				cancelSleepRef.current = null;
+				syncingRef.current = false;
+				if (activeRef.current) setSyncing(false);
 			}
 		},
 		[t],
@@ -154,6 +196,7 @@ export function StatsDashboard({ open, onClose }: { open: boolean; onClose: () =
 							))}
 						</div>
 						<Button
+							disabled={syncing}
 							icon={<RefreshCw className={syncing ? "animate-spin" : undefined} size={11} />}
 							onClick={() => void sync()}
 							size="sm"
@@ -163,7 +206,7 @@ export function StatsDashboard({ open, onClose }: { open: boolean; onClose: () =
 						</Button>
 					</div>
 				</div>
-				<div key={`${route}:${refreshKey}`} className="min-h-0 flex-1 overflow-y-auto p-4">
+				<div key={route} className="min-h-0 flex-1 overflow-y-auto p-4">
 					<p className="mb-3 text-omp-xs text-(--omp-dim)">{t("stats.scope", { range })}</p>
 					{route === "overview" && <OverviewRoute range={range} refreshKey={refreshKey} />}
 					{route === "models" && <ModelsRoute range={range} refreshKey={refreshKey} />}

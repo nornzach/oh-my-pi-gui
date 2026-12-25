@@ -94,3 +94,29 @@ export function isTopmostDialog(dialog: HTMLElement | null): boolean {
 	if (registeredTop) return registeredTop === dialog;
 	return domTop === dialog;
 }
+
+/**
+ * Whether an open menu, escape-owning popup (`data-escape-popup`), or (when
+ * `includeListbox` is true) an open listbox should consume Escape ahead of
+ * `ownDialog`.
+ *
+ * Skips popups marked `data-yields-to-dialog` (background controls that yield
+ * to any open dialog), popups contained by `options.ignore` (so a popup can
+ * check for *other* popups without blocking itself), and popups owned by a
+ * *different* `[role="dialog"]` (e.g. a lower dialog's listbox sitting beneath
+ * the topmost modal).
+ */
+export function hasBlockingPopup(
+	ownDialog: HTMLElement | null,
+	options?: { includeListbox?: boolean; ignore?: HTMLElement | null },
+): boolean {
+	const selector = options?.includeListbox
+		? '[role="menu"]:not([data-yields-to-dialog]), [data-escape-popup]:not([data-yields-to-dialog]), [role="listbox"]:not([data-yields-to-dialog])'
+		: '[role="menu"]:not([data-yields-to-dialog]), [data-escape-popup]:not([data-yields-to-dialog])';
+	for (const popup of document.querySelectorAll<HTMLElement>(selector)) {
+		if (options?.ignore?.contains(popup)) continue;
+		const owner = popup.closest<HTMLElement>('[role="dialog"]');
+		if (!owner || owner === ownDialog) return true;
+	}
+	return false;
+}

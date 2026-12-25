@@ -202,9 +202,10 @@ export function WorkspaceFileEditor({
 
 	const reloadFromDisk = async () => {
 		const currentDraft = useFileDrafts.getState().drafts.get(draftId);
-		if (resolvingConflict || currentDraft?.saving) return;
+		if (resolvingRef.current || currentDraft?.saving) return;
 		const targetDraftId = draftId;
 		const targetView = currentView.current;
+		resolvingRef.current = true;
 		setResolvingConflict(true);
 		try {
 			const response = await window.omp.fs.openEdit({ path, tabId: tabId ?? undefined });
@@ -237,14 +238,16 @@ export function WorkspaceFileEditor({
 				});
 			}
 		} finally {
+			resolvingRef.current = false;
 			setResolvingConflict(false);
 		}
 	};
 
 	const forceOverwrite = async () => {
 		const currentDraft = useFileDrafts.getState().drafts.get(draftId);
-		if (resolvingConflict || currentDraft?.saving) return;
+		if (resolvingRef.current || currentDraft?.saving) return;
 		const targetDraftId = draftId;
+		resolvingRef.current = true;
 		setResolvingConflict(true);
 		try {
 			const fresh = await window.omp.fs.openEdit({ path, tabId: tabId ?? undefined });
@@ -266,6 +269,7 @@ export function WorkspaceFileEditor({
 				});
 			}
 		} finally {
+			resolvingRef.current = false;
 			setResolvingConflict(false);
 		}
 	};
@@ -450,7 +454,13 @@ export function WorkspaceFileEditor({
 			<div className="min-h-0 flex-1 overflow-hidden" ref={host} />
 			{(dirty || draft.saving) && (
 				<div className="flex shrink-0 justify-end border-t border-(--omp-border-muted) px-3 py-1.5">
-					<Button variant="primary" size="sm" loading={draft.saving} onClick={() => void save()}>
+					<Button
+						variant="primary"
+						size="sm"
+						disabled={resolvingConflict}
+						loading={draft.saving}
+						onClick={() => void save()}
+					>
 						{t("common.save")}
 					</Button>
 				</div>

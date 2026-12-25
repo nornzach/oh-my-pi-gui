@@ -17,7 +17,7 @@ function videoMime(header: Buffer): string | null {
 
 /** Opaque, owner-scoped capabilities: never expose arbitrary file URLs to markdown. */
 export class VideoFiles {
-	private files = new Map<string, { path: string; owner: number }>();
+	#files = new Map<string, { path: string; owner: number }>();
 
 	async open(path: string, owner: number): Promise<string> {
 		const file = await fsp.open(path, "r");
@@ -30,20 +30,20 @@ export class VideoFiles {
 			await file.close();
 		}
 		const url = `${VIDEO_SCHEME}://media/${randomUUID()}`;
-		this.files.set(url, { path, owner });
+		this.#files.set(url, { path, owner });
 		return url;
 	}
 
 	release(url: string, owner: number): void {
-		if (this.files.get(url)?.owner === owner) this.files.delete(url);
+		if (this.#files.get(url)?.owner === owner) this.#files.delete(url);
 	}
 
 	releaseOwner(owner: number): void {
-		for (const [url, file] of this.files) if (file.owner === owner) this.files.delete(url);
+		for (const [url, file] of this.#files) if (file.owner === owner) this.#files.delete(url);
 	}
 
 	async respond(request: Request): Promise<Response> {
-		const entry = this.files.get(request.url);
+		const entry = this.#files.get(request.url);
 		if (!entry) return new Response(null, { status: 404 });
 		if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
 		const file = await fsp.open(entry.path, "r").catch(() => null);

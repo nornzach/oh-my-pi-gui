@@ -298,6 +298,7 @@ async function adoptTerminal(tabId: string, info: RpcTerminalInfo): Promise<void
 	}
 	const pending = view.pending ?? [];
 	view.pending = null;
+	if (views.get(viewKey(tabId, info.terminalId)) !== view) return;
 	for (const frame of pending) writeOutput(view, frame);
 }
 
@@ -356,11 +357,16 @@ export async function closeTerminal(tabId: string, terminalId: string): Promise<
 
 /** The tab closed: its sidecar and terminals are gone. */
 export function forgetTabTerminals(tabId: string): void {
-	for (const terminal of useTerminalsStore.getState().byTab[tabId]?.terminals ?? []) {
-		disposeView(tabId, terminal.terminalId);
+	const prefix = `${tabId}\u0000`;
+	for (const key of [...views.keys()]) {
+		if (!key.startsWith(prefix)) continue;
+		disposeView(tabId, key.slice(prefix.length));
 	}
 	useTerminalsStore.setState(state => {
 		const { [tabId]: _removed, ...byTab } = state.byTab;
-		return { byTab };
+		return {
+			byTab,
+			...(state.reveal?.tabId === tabId ? { reveal: null } : {}),
+		};
 	});
 }

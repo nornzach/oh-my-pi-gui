@@ -14,11 +14,13 @@ const SAMPLES = 4;
 
 /** Straight RGBA pixels of a ring `size` pixels across. */
 export function ringPixels(size: number, fraction: number, arc: Rgba, track: Rgba): Uint8Array {
+	if (!Number.isSafeInteger(size) || size <= 0) return new Uint8Array(0);
 	const pixels = new Uint8Array(size * size * 4);
 	const center = size / 2;
 	const outer = size / 2 - size / 16;
 	const inner = outer - size * 0.17;
-	const sweep = Math.min(1, Math.max(0, fraction)) * Math.PI * 2;
+	const clamped = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+	const sweep = clamped * Math.PI * 2;
 	const total = SAMPLES * SAMPLES;
 	for (let y = 0; y < size; y++) {
 		for (let x = 0; x < size; x++) {

@@ -126,9 +126,11 @@ const SortableQueuedRow = memo(function SortableQueuedRow({
 		if (!editing) setDraft(item.text);
 	}, [editing, item.text]);
 	const saveEdit = () => {
+		if (!ready) return;
 		const text = draft.trim();
-		if (text.length > 0 && text !== item.text) onEdit(lane, item.id, text);
-		setDraft(text.length > 0 ? text : item.text);
+		if (text.length === 0) return;
+		if (text !== item.text) onEdit(lane, item.id, text);
+		setDraft(text);
 		setEditing(false);
 	};
 	return (
@@ -367,7 +369,7 @@ export function QueuePanel() {
 			void applyLaneMutation(
 				queueStore,
 				lane,
-				items => items.filter(item => item.id !== id),
+				items => (items.some(item => item.id === id) ? items.filter(item => item.id !== id) : items),
 				() => tabRpc.queueRemove(id),
 				"queuePanel.removeFailed",
 				t,
@@ -382,7 +384,10 @@ export function QueuePanel() {
 			void applyLaneMutation(
 				queueStore,
 				lane,
-				items => items.map(item => (item.id === id ? { ...item, text } : item)),
+				items =>
+					items.some(item => item.id === id && item.text !== text)
+						? items.map(item => (item.id === id ? { ...item, text } : item))
+						: items,
 				async () => {
 					const response = await tabRpc.queueEdit(id, text);
 					return response.success
@@ -404,7 +409,8 @@ export function QueuePanel() {
 				lane,
 				items => {
 					const from = items.findIndex(item => item.id === id);
-					return from < 0 ? items : arrayMove(items, from, toIndex);
+					if (from < 0 || from === toIndex || toIndex < 0 || toIndex >= items.length) return items;
+					return arrayMove(items, from, toIndex);
 				},
 				async () => {
 					const response = await tabRpc.queueMove(id, toIndex);
@@ -433,7 +439,7 @@ export function QueuePanel() {
 			void applyLaneMutation(
 				queueStore,
 				lane,
-				() => [],
+				items => (items.length === 0 ? items : []),
 				async () => {
 					const response = await tabRpc.queueClear(lane);
 					return response.success

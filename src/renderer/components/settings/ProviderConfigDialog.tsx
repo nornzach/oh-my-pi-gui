@@ -30,6 +30,7 @@ import { CUSTOM_MODEL_APIS, PROVIDER_ENDPOINT_TYPES } from "../../../shared/prov
 import type { DiscoveredModel } from "../../../shared/rpc-types";
 import { describeError, describeProviderError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
@@ -150,10 +151,22 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	);
 	const [keepUnknownDiscovery, setKeepUnknownDiscovery] = useState(editing?.hasUnrecognizedDiscovery === true);
 	const [discoveryTimeout, setDiscoveryTimeout] = useState<number | undefined>(editing?.discovery?.timeoutMs);
+	const [discoveryTimeoutDraft, setDiscoveryTimeoutDraft] = useState(
+		() => editing?.discovery?.timeoutMs?.toString() ?? "",
+	);
 	const [fetchType, setFetchType] = useState<CustomProviderDiscoveryType>(
 		editing?.discovery?.type ?? "openai-models-list",
 	);
 	const [fetching, setFetching] = useState(false);
+	const fetchSeqRef = useRef(0);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			fetchSeqRef.current += 1;
+		};
+	}, []);
 	const [fetched, setFetched] = useState<DiscoveredModel[] | null>(null);
 	const [fetchError, setFetchError] = useState<string | null>(null);
 	const [disableStrictTools, setDisableStrictTools] = useState(editing?.disableStrictTools ?? false);
@@ -202,6 +215,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		setModels(prev => (prev.length > 1 ? prev.filter(row => row.key !== key) : prev));
 
 	const fetchModels = async () => {
+		if (fetching) return;
 		const url = baseUrl.trim();
 		if (!isValidHttpUrl(url)) {
 			setErrors(prev => ({
@@ -210,6 +224,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 			}));
 			return;
 		}
+		const seq = ++fetchSeqRef.current;
 		const headerEntries = headers.filter(row => row.name.trim().length > 0);
 		setFetching(true);
 		setFetchError(null);
@@ -220,7 +235,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 				...(editing && !clearKey ? { provider: editing.id } : {}),
 				api,
 				baseUrl: url,
-				...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+				...(apiKey.trim() && !clearKey ? { apiKey: apiKey.trim() } : {}),
 				...(authHeader ? { authHeader: true } : {}),
 				...(headerEntries.length > 0
 					? { headers: Object.fromEntries(headerEntries.map(row => [row.name.trim(), row.value])) }
@@ -228,14 +243,17 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 				discoveryType: fetchType,
 				...(discoveryTimeout ? { timeoutMs: discoveryTimeout } : {}),
 			});
+			if (!mountedRef.current || fetchSeqRef.current !== seq) return;
 			if (!response.success) throw new Error(response.error);
 			const found = (response.data as { models: DiscoveredModel[] }).models;
 			if (found.length === 0) setFetchError(t("providerCfg.fetch.empty"));
 			else setFetched(found.toSorted((a, b) => a.id.localeCompare(b.id)));
 		} catch (cause) {
-			setFetchError(t("providerCfg.fetch.failed", { error: describeProviderError(cause) }));
+			if (mountedRef.current && fetchSeqRef.current === seq) {
+				setFetchError(t("providerCfg.fetch.failed", { error: describeProviderError(cause) }));
+			}
 		} finally {
-			setFetching(false);
+			if (mountedRef.current && fetchSeqRef.current === seq) setFetching(false);
 		}
 	};
 	const addFetchedModels = (picked: DiscoveredModel[]) => {
@@ -322,6 +340,17 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 			}
 		}
 
+		if (extraBody.trim().length > 0) {
+			try {
+				const parsed: unknown = JSON.parse(extraBody);
+				if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+					errs.extraBody = t("providerCfg.form.extraBodyInvalid");
+				}
+			} catch {
+				errs.extraBody = t("providerCfg.form.extraBodyInvalid");
+			}
+		}
+
 		const headerSeen = new Set<string>();
 		for (const row of headers) {
 			const name = row.name.trim();
@@ -336,6 +365,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	};
 
 	const handleSubmit = async () => {
+		if (submitting) return;
 		const errs = validate();
 		setErrors(errs);
 		if (Object.keys(errs).length > 0) {
@@ -351,12 +381,8 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 		const headerEntries = headers.filter(row => row.name.trim().length > 0);
 		let parsedExtraBody: Record<string, unknown> | undefined;
 		if (extraBody.trim().length > 0) {
-			try {
-				parsedExtraBody = JSON.parse(extraBody);
-			} catch {
-				setErrors({ extraBody: t("providerCfg.form.extraBodyInvalid") });
-				return;
-			}
+			const parsed: unknown = JSON.parse(extraBody);
+			parsedExtraBody = parsed as Record<string, unknown>;
 		}
 
 		const input: CustomProviderInput = {
@@ -364,7 +390,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 			api,
 			...(endpointType ? { type: endpointType } : {}),
 			baseUrl: baseUrl.trim(),
-			...(apiKey.trim().length > 0 ? { apiKey: apiKey.trim() } : {}),
+			...(!clearKey && apiKey.trim().length > 0 ? { apiKey: apiKey.trim() } : {}),
 			...(clearKey ? { clearApiKey: true } : {}),
 			...((editing?.discovery || editing?.hasUnrecognizedDiscovery) && !discoveryType && !keepUnknownDiscovery
 				? { clearDiscovery: true }
@@ -733,13 +759,21 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 							{discoveryType && (
 								<Input
 									type="number"
+									min={1}
+									step={1}
 									label={t("providerCfg.form.discoveryTimeout")}
-									value={discoveryTimeout ?? ""}
-									onChange={event =>
-										setDiscoveryTimeout(
-											event.target.value ? Number.parseInt(event.target.value, 10) : undefined,
-										)
-									}
+									value={discoveryTimeoutDraft}
+									onChange={event => {
+										const raw = event.target.value;
+										setDiscoveryTimeoutDraft(raw);
+										const trimmed = raw.trim();
+										if (/^[1-9]\d*$/.test(trimmed)) {
+											const parsed = Number(trimmed);
+											setDiscoveryTimeout(Number.isSafeInteger(parsed) ? parsed : undefined);
+										} else {
+											setDiscoveryTimeout(undefined);
+										}
+									}}
 									disabled={readonly || submitting}
 								/>
 							)}
@@ -952,8 +986,10 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	const [loading, setLoading] = useState(false);
 	const [pendingDelete, setPendingDelete] = useState<CustomProviderView | null>(null);
 	const [deleting, setDeleting] = useState(false);
+	const loadSeqRef = useRef(0);
 
 	const load = useCallback(async () => {
+		const seq = ++loadSeqRef.current;
 		setLoading(true);
 		setListError(null);
 		try {
@@ -961,15 +997,16 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 				window.omp.models.listProviders(),
 				window.omp.models.getFallbackImageCountBudget?.().catch(() => null) ?? Promise.resolve(null),
 			]);
+			if (loadSeqRef.current !== seq) return;
 			useCustomProvidersStore.getState().setConfigs(list);
 			setProviders(list);
 			setImageBudget(budget);
 			setBudgetMode(budget === null ? "default" : budget === "off" ? "off" : "custom");
 			setImageBudgetDraft(typeof budget === "number" ? String(budget) : "");
 		} catch (cause) {
-			setListError(describeError(cause));
+			if (loadSeqRef.current === seq) setListError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (loadSeqRef.current === seq) setLoading(false);
 		}
 	}, []);
 
@@ -1010,7 +1047,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	};
 
 	const confirmDelete = async () => {
-		if (!pendingDelete) return;
+		if (!pendingDelete || deleting) return;
 		setDeleting(true);
 		try {
 			await window.omp.models.deleteProvider(pendingDelete.id);
@@ -1139,6 +1176,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 												disabled={savingBudget}
 												onChange={e => setImageBudgetDraft(e.target.value)}
 												onKeyDown={e => {
+													if (isImeKeyEvent(e)) return;
 													if (e.key === "Enter") {
 														const parsed = parseStrictPositiveInt(imageBudgetDraft);
 														if (parsed !== null) void commitImageBudget(parsed);
@@ -1228,7 +1266,9 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 
 			<Modal
 				open={pendingDelete !== null}
-				onClose={() => setPendingDelete(null)}
+				onClose={() => {
+					if (!deleting) setPendingDelete(null);
+				}}
 				size="sm"
 				title={t("providerCfg.delete.title")}
 			>

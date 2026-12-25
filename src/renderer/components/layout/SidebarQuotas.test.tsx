@@ -137,4 +137,18 @@ describe("SidebarQuotas", () => {
 		expect(useUiStore.getState().sidebarQuotas).toBe(false);
 		expect(container.querySelector("[data-sidebar-quotas]")).toBeNull();
 	});
+
+	it("closes the context menu after selecting Usage & quotas", async () => {
+		await mount([report("anthropic", [limit("Claude 5 Hour", "5 Hour", { usedFraction: 0.4 })])]);
+		const section = container.querySelector("[data-sidebar-quotas]") as HTMLElement;
+		const event = Object.assign(new Event("contextmenu", { bubbles: true, cancelable: true }), {
+			clientX: 24,
+			clientY: 600,
+		});
+		await act(async () => section.dispatchEvent(event));
+		expect(document.querySelector('[role="menu"]')).not.toBeNull();
+		await act(async () => button("Open Usage & quotas").click());
+		expect(useUiStore.getState().usageOpen).toBe(true);
+		expect(document.querySelector('[role="menu"]')).toBeNull();
+	});
 });

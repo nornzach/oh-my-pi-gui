@@ -12,11 +12,12 @@ import {
 	X,
 	XCircle,
 } from "lucide-react";
-import { type FormEvent, memo, useEffect, useState } from "react";
+import { type FormEvent, memo, useEffect, useRef, useState } from "react";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
 import { formatDelegationSummary } from "./delegation-format";
@@ -47,15 +48,41 @@ export const DelegationCard = memo(function DelegationCard({
 	const t = useT();
 	const now = useMinuteTick(mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
+	const resolvingIdRef = useRef<string | null>(null);
 	const [askReply, setAskReply] = useState("");
 	const [askBusy, setAskBusy] = useState(false);
+	const askBusyRef = useRef(false);
 	const [askError, setAskError] = useState<string | null>(null);
+	const activeWorkRef = useRef(delegation.workRef);
+	const mountedRef = useRef(true);
+	activeWorkRef.current = delegation.workRef;
 	const pendingApprovalId = pendingApproval?.id ?? null;
+
 	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	useEffect(() => {
+		if (resolvingIdRef.current && resolvingIdRef.current !== pendingApprovalId) {
+			resolvingIdRef.current = null;
+		}
 		setResolvingId(prev => (prev && prev !== pendingApprovalId ? null : prev));
 	}, [pendingApprovalId]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back draft/error when switching delegations
+	useEffect(() => {
+		askBusyRef.current = false;
+		setAskReply("");
+		setAskBusy(false);
+		setAskError(null);
+	}, [delegation.id, delegation.workRef]);
+
 	useEffect(() => {
 		if (delegation.state !== "waiting") {
+			askBusyRef.current = false;
 			setAskReply("");
 			setAskBusy(false);
 			setAskError(null);
@@ -66,12 +93,15 @@ export const DelegationCard = memo(function DelegationCard({
 	const handleSubmitAskReply = (event: FormEvent) => {
 		event.preventDefault();
 		const text = askReply.trim();
-		if (!text || askBusy || !onAnswerDelegation) return;
+		if (!text || askBusy || askBusyRef.current || !onAnswerDelegation) return;
+		const targetWorkRef = delegation.workRef;
+		askBusyRef.current = true;
 		setAskBusy(true);
 		setAskError(null);
 		void Promise.resolve()
-			.then(() => onAnswerDelegation(delegation.workRef, text))
+			.then(() => onAnswerDelegation(targetWorkRef, text))
 			.then(res => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
 				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
 					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
 					setAskError(typeof rawErr === "string" && rawErr ? rawErr : t("bots.error.generic"));
@@ -80,9 +110,15 @@ export const DelegationCard = memo(function DelegationCard({
 				setAskReply("");
 			})
 			.catch(err => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
 				setAskError(err instanceof Error ? err.message : String(err));
 			})
-			.finally(() => setAskBusy(false));
+			.finally(() => {
+				if (activeWorkRef.current === targetWorkRef) {
+					askBusyRef.current = false;
+					if (mountedRef.current) setAskBusy(false);
+				}
+			});
 	};
 
 	const inlineAskBackBar =
@@ -107,6 +143,11 @@ export const DelegationCard = memo(function DelegationCard({
 						onChange={e => {
 							setAskReply(e.target.value);
 							if (askError) setAskError(null);
+						}}
+						onKeyDown={e => {
+							if (e.key === "Enter" && isImeKeyEvent(e.nativeEvent)) {
+								e.preventDefault();
+							}
 						}}
 						placeholder={t("bots.delegation.answerPlaceholder", { name: toBot?.name ?? delegation.toBotId })}
 						className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-accent) focus:outline-none focus:ring-2 focus:ring-(--omp-accent)/25"
@@ -159,12 +200,17 @@ export const DelegationCard = memo(function DelegationCard({
 		);
 		const isResolving = resolvingId === pendingApproval.id;
 		const triggerResolve = (approved: boolean, choice?: string) => {
-			if (isResolving) return;
 			const targetId = pendingApproval.id;
+			if (isResolving || resolvingIdRef.current === targetId) return;
+			resolvingIdRef.current = targetId;
 			setResolvingId(targetId);
-			void Promise.resolve(onResolveApproval(targetId, approved, choice)).finally(() => {
-				setResolvingId(cur => (cur === targetId ? null : cur));
-			});
+			void Promise.resolve()
+				.then(() => onResolveApproval(targetId, approved, choice))
+				.catch(() => undefined)
+				.finally(() => {
+					if (resolvingIdRef.current === targetId) resolvingIdRef.current = null;
+					if (mountedRef.current) setResolvingId(cur => (cur === targetId ? null : cur));
+				});
 		};
 		return (
 			<div className="mt-1.5 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs">

@@ -46,8 +46,10 @@ export function LogPanel() {
 	const scrollRef = useRef<HTMLDivElement>(null);
 
 	const [error, setError] = useState<string | null>(null);
+	const reloadSeqRef = useRef(0);
 
 	const applyBatch = useCallback((batch: LogBatch): void => {
+		if (batch.lines.length > 0) setError(null);
 		setLines(previous => {
 			const all = new Map(previous.map(line => [line.seq, line]));
 			batch.lines.forEach((text, index) => {
@@ -59,12 +61,26 @@ export function LogPanel() {
 	}, []);
 
 	const reload = useCallback((): void => {
+		const seq = ++reloadSeqRef.current;
 		setError(null);
 		void window.omp.runtime
 			.logSnapshot()
-			.then(applyBatch)
-			.catch(cause => setError(describeError(cause)));
+			.then(batch => {
+				if (seq !== reloadSeqRef.current) return;
+				applyBatch(batch);
+			})
+			.catch(cause => {
+				if (seq !== reloadSeqRef.current) return;
+				setError(describeError(cause));
+			});
 	}, [applyBatch]);
+
+	useEffect(
+		() => () => {
+			reloadSeqRef.current++;
+		},
+		[],
+	);
 
 	useEffect(() => {
 		const unsubscribe = window.omp.events.onLogBatch(applyBatch);
@@ -94,11 +110,17 @@ export function LogPanel() {
 		});
 	}, [lines, query, levelFilter]);
 
-	// Follow the tail whenever pinned and new (filtered) lines render.
+	// Follow the tail whenever pinned and new (filtered) lines render; if filtering
+	// shrinks the list so everything fits without overflow, re-pin so the floating
+	// "Latest" pill does not stay stranded.
 	useEffect(() => {
-		if (!pinned) return;
 		const el = scrollRef.current;
-		if (el) el.scrollTop = filtered.length === 0 ? 0 : el.scrollHeight;
+		if (!el) return;
+		if (pinned) {
+			el.scrollTop = filtered.length === 0 ? 0 : el.scrollHeight;
+		} else if (el.scrollHeight - el.scrollTop - el.clientHeight < 24) {
+			setPinned(true);
+		}
 	}, [pinned, filtered]);
 
 	const exportLogs = () => {

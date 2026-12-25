@@ -11,7 +11,7 @@
 
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ReactNode } from "react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
 	APPROVAL_APPROVE,
 	APPROVAL_APPROVE_ONCE,
@@ -123,10 +123,26 @@ export function ApprovalBody({
 		return ownerCommand ? createTabRpc(ownerCommand) : fallbackRpc;
 	}, [fallbackRpc, request.id]);
 	const [savingRule, setSavingRule] = useState(false);
+	const respondedIdRef = useRef<string | null>(null);
+	const onSavingChangeRef = useRef(onSavingChange);
+	onSavingChangeRef.current = onSavingChange;
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset per-request guards when request changes
+	useEffect(() => {
+		respondedIdRef.current = null;
+		setSavingRule(false);
+		onSavingChangeRef.current?.(false);
+	}, [request.id]);
 
 	const updateSaving = (next: boolean) => {
 		setSavingRule(next);
 		onSavingChange?.(next);
+	};
+
+	const respondOnce = (response: ApprovalResponse) => {
+		if (respondedIdRef.current === request.id) return;
+		respondedIdRef.current = request.id;
+		onRespond(response);
 	};
 
 	const { toolName, body, tier } = useMemo(() => approvalToolMeta(request, t("approval.unknownTool")), [request, t]);
@@ -145,15 +161,15 @@ export function ApprovalBody({
 	const hasApproveOption = request.options.some(option => option !== APPROVAL_DENY);
 	const deny = () => {
 		if (savingRule) return;
-		onRespond({ value: resolveApprovalChoice(request.options, false) });
+		respondOnce({ value: resolveApprovalChoice(request.options, false) });
 	};
 	const approve = () => {
 		if (savingRule || !hasApproveOption) return;
-		onRespond({ value: resolveApprovalChoice(request.options, true) });
+		respondOnce({ value: resolveApprovalChoice(request.options, true) });
 	};
 	const decide = (approved: boolean) => {
 		if (approved && !hasApproveOption) return;
-		onRespond({ value: resolveApprovalChoice(request.options, approved) });
+		respondOnce({ value: resolveApprovalChoice(request.options, approved) });
 	};
 
 	return (
@@ -200,7 +216,9 @@ export function ApprovalBody({
 							className="rounded-md border border-(--omp-border-muted) px-3 py-1.5 text-left text-omp-xs text-(--omp-text-secondary) transition-colors hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg) disabled:opacity-50"
 							disabled={savingRule}
 							key={option}
-							onClick={() => onRespond({ value: option })}
+							onClick={() => {
+								if (!savingRule) respondOnce({ value: option });
+							}}
 							type="button"
 						>
 							{option}
@@ -221,7 +239,9 @@ export function ApprovalBody({
 						<Button
 							className="max-w-64"
 							disabled={savingRule}
-							onClick={() => onRespond({ value: session.value })}
+							onClick={() => {
+								if (!savingRule) respondOnce({ value: session.value });
+							}}
 							size="md"
 							title={session.value}
 							variant="secondary"
@@ -257,6 +277,18 @@ export function ApprovalDialog({
 }) {
 	const t = useT();
 	const [savingRule, setSavingRule] = useState(false);
+	const respondedIdRef = useRef<string | null>(null);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset per-request guard when request changes
+	useEffect(() => {
+		respondedIdRef.current = null;
+	}, [request.id]);
+
+	const respondOnce = (response: ApprovalResponse) => {
+		if (respondedIdRef.current === request.id) return;
+		respondedIdRef.current = request.id;
+		onRespond(response);
+	};
 
 	const { toolName, body } = useMemo(() => {
 		const { toolName: name, body: rest } = parseApprovalTitle(request.title);
@@ -274,12 +306,12 @@ export function ApprovalDialog({
 
 	const deny = () => {
 		if (savingRule) return;
-		onRespond({ value: resolveApprovalChoice(request.options, false) });
+		respondOnce({ value: resolveApprovalChoice(request.options, false) });
 	};
 
 	return (
 		<Modal initialFocus="panel" onClose={deny} open size={isCompound ? "lg" : "md"} title={t("approval.title")}>
-			<ApprovalBody footer={footer} onRespond={onRespond} onSavingChange={setSavingRule} request={request} />
+			<ApprovalBody footer={footer} onRespond={respondOnce} onSavingChange={setSavingRule} request={request} />
 		</Modal>
 	);
 }

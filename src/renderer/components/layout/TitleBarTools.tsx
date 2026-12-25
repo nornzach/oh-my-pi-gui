@@ -1,5 +1,5 @@
 import { BarChart3, Mic, Radio, Share2, Users, Wrench } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuItem } from "../common/ContextMenu";
@@ -7,6 +7,7 @@ import { ContextMenu, type ContextMenuAnchor, type ContextMenuItem } from "../co
 export function TitleBarTools({ iconButton, sidebarVisible }: { iconButton: string; sidebarVisible: boolean }) {
 	const t = useT();
 	const [connectMenu, setConnectMenu] = useState<ContextMenuAnchor | null>(null);
+	const connectButtonRef = useRef<HTMLButtonElement>(null);
 	const openCollab = useUiStore(state => state.openCollab);
 	const openLive = useUiStore(state => state.openLive);
 	const openShareSession = useUiStore(state => state.openShareSession);
@@ -59,12 +60,17 @@ export function TitleBarTools({ iconButton, sidebarVisible }: { iconButton: stri
 	return (
 		<>
 			<button
+				ref={connectButtonRef}
 				type="button"
 				aria-label={t("toolsHub.connect")}
 				aria-expanded={connectMenu !== null}
 				aria-haspopup="menu"
 				title={t("toolsHub.connect")}
 				onClick={event => {
+					if (connectMenu) {
+						setConnectMenu(null);
+						return;
+					}
 					const rect = event.currentTarget.getBoundingClientRect();
 					setConnectMenu({
 						x: Number.isFinite(rect.left) ? rect.left : 8,
@@ -96,7 +102,13 @@ export function TitleBarTools({ iconButton, sidebarVisible }: { iconButton: stri
 				</button>
 			)}
 			{connectMenu && (
-				<ContextMenu x={connectMenu.x} y={connectMenu.y} onClose={() => setConnectMenu(null)} items={items} />
+				<ContextMenu
+					x={connectMenu.x}
+					y={connectMenu.y}
+					trigger={connectButtonRef.current}
+					onClose={() => setConnectMenu(null)}
+					items={items}
+				/>
 			)}
 		</>
 	);

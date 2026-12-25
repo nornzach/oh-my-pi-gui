@@ -192,4 +192,29 @@ describe("UpdateBanner", () => {
 
 		expect(container.textContent).toBe("");
 	});
+
+	it("ignores duplicate clicks while an updater action is in flight", async () => {
+		const deferred = Promise.withResolvers<{ state: "idle" }>();
+		download.mockImplementationOnce(() => deferred.promise);
+		useUpdaterStore.setState({
+			status: { state: "available", version: "0.9.0", mode: "automatic" },
+			dismissed: {},
+		});
+		await mount(<UpdateBanner />);
+
+		const downloadButton = container
+			.querySelectorAll("button")
+			.find(button => button.textContent?.includes("Download"));
+		expect(downloadButton).toBeDefined();
+		await act(async () => {
+			downloadButton?.click();
+			downloadButton?.click();
+		});
+		expect(download).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			deferred.resolve({ state: "idle" });
+			await deferred.promise;
+		});
+	});
 });

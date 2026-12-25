@@ -6,6 +6,7 @@ import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { type AppNotification, type AppNotificationTone, useNotificationsStore } from "../../stores/notifications";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useUiStore } from "../../stores/ui";
@@ -123,7 +124,7 @@ export function NotificationBell({ className }: { className: string }) {
 			setOpen(false);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key !== "Escape") return;
+			if (isImeKeyEvent(event) || event.key !== "Escape") return;
 			// Claim it: the app-wide Escape handler would otherwise abort the running turn.
 			event.preventDefault();
 			setOpen(false);

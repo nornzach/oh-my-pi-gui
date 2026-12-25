@@ -57,9 +57,9 @@ function resolvePlanFsPath(planFilePath: string, sessionFile: string | null, cwd
 		const localRoot = `${sessionFile.slice(0, -".jsonl".length)}/local`;
 		return { fsPath: `${localRoot}/${name}`, localRoot };
 	}
-	if (planFilePath.startsWith("/")) return { fsPath: planFilePath, localRoot: null };
+	if (/^(?:\/|[A-Za-z]:[\\/])/.test(planFilePath)) return { fsPath: planFilePath, localRoot: null };
 	if (!cwd) return null;
-	return { fsPath: `${cwd.replace(/\/+$/, "")}/${planFilePath}`, localRoot: null };
+	return { fsPath: `${cwd.replace(/[\\/]+$/, "")}/${planFilePath}`, localRoot: null };
 }
 
 interface PlanStep {
@@ -119,12 +119,17 @@ async function sendPlanMessage(
 	rpc: TabRpc,
 	streaming: boolean,
 ): Promise<boolean> {
-	const response = streaming ? await rpc.steer(message) : await rpc.prompt(message);
-	if (!response.success) {
-		toast({ variant: "error", title: t("planPanel.feedbackFailed"), message: response.error });
+	try {
+		const response = streaming ? await rpc.steer(message) : await rpc.prompt(message);
+		if (!response.success) {
+			toast({ variant: "error", title: t("planPanel.feedbackFailed"), message: response.error });
+			return false;
+		}
+		return true;
+	} catch (cause) {
+		toast({ variant: "error", title: t("planPanel.feedbackFailed"), message: describeError(cause) });
 		return false;
 	}
-	return true;
 }
 
 interface StepFeedbackState {
@@ -137,9 +142,10 @@ export function PlanDockCard() {
 	const t = useT();
 	const rpc = useTabRpc();
 	const tabId = useRuntimeTabId();
-	const sessionStore = sessionRuntimeStore<SessionStore>(tabId, "session");
+	const sessionStore = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
 	const { capture, isActive } = useTabGuard();
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
+	const sessionId = useSessionStore(s => s.sessionId);
 	const isStreaming = useSessionStore(s => s.isStreaming);
 	const { managed, focusedCard, clearFocus } = useWorkspaceDockFocus();
 	const full = !managed || focusedCard === "plan";
@@ -156,17 +162,23 @@ export function PlanDockCard() {
 	const [planFeedback, setPlanFeedback] = useState("");
 	const [sendingPlan, setSendingPlan] = useState(false);
 	const [stepFeedback, setStepFeedback] = useState<StepFeedbackState | null>(null);
+	const loadSeqRef = useRef(0);
+	const togglingRef = useRef(false);
+	const approvingRef = useRef(false);
+	const sendingPlanRef = useRef(false);
+	const sendingStepRef = useRef(false);
 
 	const load = useCallback(
 		async (options?: { quiet?: boolean }) => {
 			const origin = capture();
 			if (!origin) return;
+			const seq = ++loadSeqRef.current;
 			const quiet = options?.quiet === true;
 			if (!quiet) setLoading(true);
 			if (!quiet) setError(null);
 			try {
 				const modeResponse = await rpc.getPlanMode();
-				if (!isActive(origin)) return;
+				if (!isActive(origin) || seq !== loadSeqRef.current) return;
 				if (!modeResponse.success) {
 					if (!quiet) setError(modeResponse.error);
 					return;
@@ -194,7 +206,7 @@ export function PlanDockCard() {
 					localRoot: resolved.localRoot,
 					tabId: tabId ?? undefined,
 				});
-				if (!isActive(origin)) return;
+				if (!isActive(origin) || seq !== loadSeqRef.current) return;
 				setLocalRoot(resolved.localRoot);
 				if (!response.ok) {
 					if (!quiet) setError(describeError(response.error));
@@ -208,9 +220,9 @@ export function PlanDockCard() {
 				setPlanFile(response.path);
 				setContent(response.content);
 			} catch (cause) {
-				if (isActive(origin) && !quiet) setError(describeError(cause));
+				if (isActive(origin) && seq === loadSeqRef.current && !quiet) setError(describeError(cause));
 			} finally {
-				if (isActive(origin)) {
+				if (isActive(origin) && seq === loadSeqRef.current) {
 					setLoading(false);
 					setLoaded(true);
 				}
@@ -219,20 +231,30 @@ export function PlanDockCard() {
 		[capture, isActive, rpc, t, sessionStore, tabId],
 	);
 
-	// Initial load + reset when plan mode flips.
+	// Initial load + reset when plan mode flips or the owning tab/session changes.
 	useEffect(() => {
+		void sessionId;
+		void tabId;
+		setPlanFeedback("");
+		setStepFeedback(null);
 		if (planModeEnabled) {
-			void load();
-		} else {
 			setPlanFilePath(null);
 			setPlanFile(null);
 			setLocalRoot(null);
 			setContent(null);
 			setError(null);
 			setLoaded(false);
-			setStepFeedback(null);
+			void load();
+		} else {
+			loadSeqRef.current += 1;
+			setPlanFilePath(null);
+			setPlanFile(null);
+			setLocalRoot(null);
+			setContent(null);
+			setError(null);
+			setLoaded(false);
 		}
-	}, [planModeEnabled, load]);
+	}, [planModeEnabled, sessionId, tabId, load]);
 
 	// The agent writes the plan during its turn — refresh when a turn ends…
 	const wasStreaming = useRef(isStreaming);
@@ -253,9 +275,11 @@ export function PlanDockCard() {
 	}, [isStreaming, planModeEnabled, load]);
 
 	const togglePlanMode = useCallback(async () => {
+		if (togglingRef.current) return;
 		const next = !(sessionStore?.getState().planModeEnabled ?? false);
 		const origin = capture();
 		if (!origin) return;
+		togglingRef.current = true;
 		setToggling(true);
 		try {
 			const response = await rpc.setPlanMode(next);
@@ -268,7 +292,12 @@ export function PlanDockCard() {
 			const enabled = mode?.enabled ?? next;
 			sessionStore?.setState({ planModeEnabled: enabled });
 			if (enabled) void load();
+		} catch (cause) {
+			if (isActive(origin)) {
+				toast({ variant: "error", title: t("planPanel.toggleFailed"), message: describeError(cause) });
+			}
 		} finally {
+			togglingRef.current = false;
 			setToggling(false);
 		}
 	}, [isActive, capture, load, rpc, t, sessionStore]);
@@ -282,49 +311,72 @@ export function PlanDockCard() {
 	}, [planFile, localRoot, planFilePath]);
 
 	const approve = useCallback(async () => {
+		if (approvingRef.current) return;
+		const origin = capture();
+		if (!origin) return;
+		approvingRef.current = true;
 		setApproving(true);
 		try {
 			const target = displayPath ?? t("planPanel.fallbackTarget");
-			const ok = await sendPlanMessage(t("planPanel.approveMessage", { target }), t, rpc, isStreaming);
-			if (ok) toast({ variant: "success", message: t("planPanel.approvalSent") });
+			const streaming = sessionStore?.getState().isStreaming ?? isStreaming;
+			const ok = await sendPlanMessage(t("planPanel.approveMessage", { target }), t, rpc, streaming);
+			if (ok && isActive(origin)) toast({ variant: "success", message: t("planPanel.approvalSent") });
 		} finally {
+			approvingRef.current = false;
 			setApproving(false);
 		}
-	}, [displayPath, rpc, t, isStreaming]);
+	}, [capture, displayPath, isActive, isStreaming, rpc, sessionStore, t]);
 
 	const requestChanges = useCallback(async () => {
+		if (sendingPlanRef.current) return;
 		const text = planFeedback.trim();
 		if (!text) return;
+		const origin = capture();
+		if (!origin) return;
+		sendingPlanRef.current = true;
 		setSendingPlan(true);
 		try {
 			const target = displayPath ?? t("planPanel.fallbackTarget");
-			const ok = await sendPlanMessage(
-				t("planPanel.reviseMessage", { target, feedback: text }),
-				t,
-				rpc,
-				isStreaming,
-			);
-			if (ok) setPlanFeedback("");
+			const streaming = sessionStore?.getState().isStreaming ?? isStreaming;
+			const ok = await sendPlanMessage(t("planPanel.reviseMessage", { target, feedback: text }), t, rpc, streaming);
+			if (ok && isActive(origin)) setPlanFeedback("");
 		} finally {
+			sendingPlanRef.current = false;
 			setSendingPlan(false);
 		}
-	}, [planFeedback, displayPath, rpc, t, isStreaming]);
+	}, [capture, displayPath, isActive, isStreaming, planFeedback, rpc, sessionStore, t]);
 
 	const submitStepFeedback = useCallback(async () => {
-		if (!stepFeedback) return;
+		if (!stepFeedback || sendingStepRef.current || stepFeedback.sending) return;
 		const text = stepFeedback.draft.trim();
 		if (!text) return;
-		setStepFeedback({ ...stepFeedback, sending: true });
-		const target = displayPath ?? "the plan";
-		const ok = await sendPlanMessage(
-			`Feedback on plan step ${stepFeedback.step.index} — “${truncate(stepFeedback.step.text, 80)}” (${target}):\n${text}`,
-			t,
-			rpc,
-			isStreaming,
+		const origin = capture();
+		if (!origin) return;
+		const stepIndex = stepFeedback.step.index;
+		const stepText = stepFeedback.step.text;
+		sendingStepRef.current = true;
+		setStepFeedback(current =>
+			current && current.step.index === stepIndex ? { ...current, sending: true } : current,
 		);
-		if (ok) setStepFeedback(null);
-		else setStepFeedback({ ...stepFeedback, sending: false });
-	}, [stepFeedback, displayPath, rpc, t, isStreaming]);
+		try {
+			const target = displayPath ?? "the plan";
+			const streaming = sessionStore?.getState().isStreaming ?? isStreaming;
+			const ok = await sendPlanMessage(
+				`Feedback on plan step ${stepIndex} — “${truncate(stepText, 80)}” (${target}):\n${text}`,
+				t,
+				rpc,
+				streaming,
+			);
+			if (!isActive(origin)) return;
+			if (ok) setStepFeedback(current => (current?.step.index === stepIndex ? null : current));
+			else
+				setStepFeedback(current =>
+					current && current.step.index === stepIndex ? { ...current, sending: false } : current,
+				);
+		} finally {
+			sendingStepRef.current = false;
+		}
+	}, [capture, displayPath, isActive, isStreaming, rpc, sessionStore, stepFeedback, t]);
 
 	const sections = useMemo(() => parsePlanSections(content ?? ""), [content]);
 	const stepCount = useMemo(() => sections.reduce((n, section) => n + section.steps.length, 0), [sections]);

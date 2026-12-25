@@ -31,14 +31,24 @@ const ALLOWED_SECURITY_TYPES = new Set([1, 2]); // 1 = None, 2 = VNC Authenticat
 export class RfbReadOnlyFilter {
 	#phase: RfbPhase = "version";
 	#rfbMinor = 8;
+	#negotiatedMinor: number | null = null;
 	#serverVersionSeen = false;
 	#serverSecType33: number | null = null;
 	#serverBuf: Uint8Array = new Uint8Array(0);
 	#clientBuf: Uint8Array = new Uint8Array(0);
 	#closed = false;
+	#closeReason: string | null = null;
 
 	get phase(): RfbPhase {
 		return this.#phase;
+	}
+
+	#close(reason: string): RfbFilterDecision {
+		this.#closed = true;
+		this.#closeReason = reason;
+		this.#clientBuf = new Uint8Array(0);
+		this.#serverBuf = new Uint8Array(0);
+		return { action: "close", reason };
 	}
 
 	/**
@@ -46,32 +56,59 @@ export class RfbReadOnlyFilter {
 	 * security-type message instead of letting the client select) is tracked accurately.
 	 */
 	onServerBytes(chunk: Uint8Array): void {
-		if (chunk.byteLength === 0) return;
-		if (this.#serverVersionSeen && (this.#rfbMinor > 3 || this.#serverSecType33 !== null)) return;
-		const combined = concatBytes(this.#serverBuf, chunk);
+		if (this.#closed || chunk.byteLength === 0) return;
+		if (this.#serverVersionSeen && (this.#rfbMinor >= 7 || this.#serverSecType33 !== null)) return;
+		// Only inspect the at-most 16 handshake bytes needed (12-byte version + 4-byte RFB 3.3 secType)
+		// so a large initial server burst never allocates megabytes.
+		const maxNeeded = (this.#serverVersionSeen ? 4 : RFB_VERSION_LEN + 4) - this.#serverBuf.byteLength;
+		const slice = chunk.byteLength > maxNeeded ? chunk.subarray(0, Math.max(0, maxNeeded)) : chunk;
+		const combined = concatBytes(this.#serverBuf, slice);
 		let offset = 0;
 		if (!this.#serverVersionSeen) {
 			if (combined.byteLength < RFB_VERSION_LEN) {
-				this.#serverBuf = combined;
+				this.#serverBuf = combined.slice();
 				return;
 			}
 			this.#serverVersionSeen = true;
 			const header = new TextDecoder().decode(combined.subarray(0, RFB_VERSION_LEN));
-			const match = /^RFB 003\.00(\d)\n$/.exec(header);
+			const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(header);
 			if (match) {
-				this.#rfbMinor = Number(match[1]);
+				const major = Number(match[1]);
+				const minor = Number(match[2]);
+				this.#rfbMinor = major === 3 ? minor : 8;
 			}
 			offset = RFB_VERSION_LEN;
+			if (this.#rfbMinor < 7) {
+				if (this.#phase === "security_type") {
+					// Client pipelined 3.7/3.8 version before seeing server's 3.3 banner; reconcile before any secType byte.
+					this.#negotiatedMinor = this.#rfbMinor;
+					this.#phase = "client_init";
+				} else if (
+					this.#phase !== "version" &&
+					!(this.#phase === "client_init" && this.#negotiatedMinor !== null && this.#negotiatedMinor < 7)
+				) {
+					// Client already sent post-version bytes under 3.7/3.8 framing — stream is irrecoverably desynced.
+					this.#close("RFB 3.3 server downgrade after client advanced handshake.");
+					return;
+				}
+			}
 		}
-		if (this.#rfbMinor <= 3 && this.#serverSecType33 === null) {
+		if (this.#rfbMinor < 7 && this.#serverSecType33 === null) {
 			if (combined.byteLength - offset < 4) {
-				this.#serverBuf = combined.subarray(offset);
+				this.#serverBuf = combined.slice(offset);
 				return;
 			}
 			const view = new DataView(combined.buffer, combined.byteOffset + offset, 4);
 			this.#serverSecType33 = view.getUint32(0, false);
+			if (!ALLOWED_SECURITY_TYPES.has(this.#serverSecType33)) {
+				this.#close(`Unsupported RFB 3.3 security type (${this.#serverSecType33}).`);
+				return;
+			}
 			if (this.#phase === "client_init" && this.#serverSecType33 === 2) {
 				this.#phase = "vnc_auth";
+			} else if (this.#phase === "messages" && this.#serverSecType33 === 2) {
+				this.#close("RFB 3.3 security type arrived after client already advanced to messages.");
+				return;
 			}
 		}
 		this.#serverBuf = new Uint8Array(0);
@@ -84,13 +121,12 @@ export class RfbReadOnlyFilter {
 	 * immediately on any disallowed opcode or protocol violation without forwarding.
 	 */
 	filterClientFrame(chunk: Uint8Array): RfbFilterDecision {
-		if (this.#closed) return { action: "close", reason: "Filter already closed." };
+		if (this.#closed) return { action: "close", reason: this.#closeReason ?? "Filter already closed." };
 		if (chunk.byteLength === 0) return { action: "forward", payload: chunk };
 
 		const pending = concatBytes(this.#clientBuf, chunk);
 		if (pending.byteLength > MAX_PENDING_BYTES) {
-			this.#closed = true;
-			return { action: "close", reason: "RFB client buffer limit exceeded." };
+			return this.#close("RFB client buffer limit exceeded.");
 		}
 
 		let offset = 0;
@@ -101,21 +137,26 @@ export class RfbReadOnlyFilter {
 				const version = new TextDecoder().decode(pending.subarray(offset, offset + RFB_VERSION_LEN));
 				const match = /^RFB 003\.00([378])\n$/.exec(version);
 				if (!match) {
-					this.#closed = true;
-					return { action: "close", reason: "Invalid RFB protocol version." };
+					return this.#close("Invalid RFB protocol version.");
 				}
 				const clientMinor = Number(match[1]);
 				const negotiatedMinor = Math.min(this.#rfbMinor, clientMinor);
+				this.#negotiatedMinor = negotiatedMinor;
 				offset += RFB_VERSION_LEN;
-				this.#phase =
-					negotiatedMinor <= 3 ? (this.#serverSecType33 === 2 ? "vnc_auth" : "client_init") : "security_type";
+				if (negotiatedMinor < 7) {
+					if (this.#serverSecType33 !== null && !ALLOWED_SECURITY_TYPES.has(this.#serverSecType33)) {
+						return this.#close(`Unsupported RFB 3.3 security type (${this.#serverSecType33}).`);
+					}
+					this.#phase = this.#serverSecType33 === 2 ? "vnc_auth" : "client_init";
+				} else {
+					this.#phase = "security_type";
+				}
 				continue;
 			}
 			if (this.#phase === "security_type") {
 				const secType = pending[offset]!;
 				if (!ALLOWED_SECURITY_TYPES.has(secType)) {
-					this.#closed = true;
-					return { action: "close", reason: `Unsupported RFB security type (${secType}).` };
+					return this.#close(`Unsupported RFB security type (${secType}).`);
 				}
 				offset += 1;
 				this.#phase = secType === 2 ? "vnc_auth" : "client_init";
@@ -128,10 +169,17 @@ export class RfbReadOnlyFilter {
 				continue;
 			}
 			if (this.#phase === "client_init") {
+				if (this.#negotiatedMinor !== null && this.#negotiatedMinor < 7) {
+					if (this.#serverSecType33 === null) {
+						return this.#close("RFB 3.3 client sent ClientInit before server security type.");
+					}
+					if (!ALLOWED_SECURITY_TYPES.has(this.#serverSecType33)) {
+						return this.#close(`Unsupported RFB 3.3 security type (${this.#serverSecType33}).`);
+					}
+				}
 				const sharedFlag = pending[offset]!;
 				if (sharedFlag !== 1) {
-					this.#closed = true;
-					return { action: "close", reason: "Read-only watch sessions must set RFB ClientInit sharedFlag=1." };
+					return this.#close("Read-only watch sessions must set RFB ClientInit sharedFlag=1.");
 				}
 				offset += 1;
 				this.#phase = "messages";
@@ -151,8 +199,7 @@ export class RfbReadOnlyFilter {
 				if (remaining < 4) break;
 				const count = (pending[offset + 2]! << 8) | pending[offset + 3]!;
 				if (count > MAX_ENCODINGS_COUNT) {
-					this.#closed = true;
-					return { action: "close", reason: "RFB SetEncodings count out of bounds." };
+					return this.#close("RFB SetEncodings count out of bounds.");
 				}
 				const msgLen = 4 + count * 4;
 				if (remaining < msgLen) break;
@@ -167,8 +214,7 @@ export class RfbReadOnlyFilter {
 			}
 
 			// Reject 4 (KeyEvent), 5 (PointerEvent), 6 (ClientCutText), and any extension opcodes.
-			this.#closed = true;
-			return { action: "close", reason: `Disallowed RFB client opcode (${opcode}) in read-only watch mode.` };
+			return this.#close(`Disallowed RFB client opcode (${opcode}) in read-only watch mode.`);
 		}
 
 		// Retain only incomplete trailing message bytes for parsing across the next WS frame,

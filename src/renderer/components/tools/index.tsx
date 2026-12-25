@@ -69,10 +69,15 @@ function clipCardText(text: string): string {
  * scan or an MCP call shows up as a file write with a line count and the
  * outcome disappears entirely.
  */
+function safeArgsRecord(value: unknown): Record<string, unknown> {
+	return value != null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
 function WriteRendererOrDevice(props: ToolRendererProps) {
-	const { args, result, isError, isPartial, partialResult, interrupted } = props;
+	const args = safeArgsRecord(props.args);
+	const { result, isError, isPartial, partialResult, interrupted } = props;
 	const device = xdevWriteTarget(args);
-	if (!device) return <WriteRenderer {...props} />;
+	if (!device) return <WriteRenderer {...props} args={args} />;
 
 	const envelope = isPartial ? partialResult : result;
 	const dispatch = xdevDispatch(envelope);
@@ -110,9 +115,10 @@ function WriteRendererOrDevice(props: ToolRendererProps) {
 
 /** Mask password and secret send text in `terminal` tool arguments for all display surfaces. */
 export function maskTerminalArgs(
-	args: Record<string, unknown>,
+	rawArgs: Record<string, unknown>,
 	details?: Record<string, unknown>,
 ): Record<string, unknown> {
+	const args = safeArgsRecord(rawArgs);
 	const maskText =
 		args.action === "send" &&
 		typeof args.text === "string" &&
@@ -344,9 +350,10 @@ const FALLBACK_ARG_KEYS = [
 
 /** Header text for any tool call; unknown tools fall back to their first scalar argument. */
 export function getToolSummary(name: string, args: Record<string, unknown>, result?: unknown, intent?: string): string {
+	const safeArgs = safeArgsRecord(args);
 	const summary = SUMMARIES[name];
 	// Known tools own their header (e.g., `terminal` must never fall back to `FALLBACK_ARG_KEYS.text`).
-	const target = summary ? summary(args, result) : argLine(args, FALLBACK_ARG_KEYS);
+	const target = summary ? summary(safeArgs, result) : argLine(safeArgs, FALLBACK_ARG_KEYS);
 	const purpose = intent ? sanitizeToolText(intent).trim().split("\n", 1)[0] : undefined;
 	return clipCardText(purpose && target && !purpose.includes(target) ? `${purpose} · ${target}` : purpose || target);
 }

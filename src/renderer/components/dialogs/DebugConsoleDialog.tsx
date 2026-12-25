@@ -32,8 +32,9 @@ import {
 	Square,
 	Terminal,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { RpcDebugAction, RpcDebugParams } from "../../../shared/rpc-types";
+import { describeError } from "../../lib/errors";
 import { cx, resultDetails, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
@@ -518,46 +519,75 @@ export function DebugConsoleDialog() {
 	const [pending, setPending] = useState(0);
 	const [request, setRequest] = useState('{\n  "action": "sessions"\n}');
 	const [advancedOpen, setAdvancedOpen] = useState(false);
+	const generationRef = useRef(0);
+	const pendingRef = useRef(0);
 
 	const execDebug = useCallback(
-		async (params: RpcDebugParams): Promise<unknown> => {
+		async (params: RpcDebugParams, generation: number): Promise<unknown> => {
 			if (!sidecarReady) throw new Error(t("common.notConnected"));
+			pendingRef.current += 1;
 			setPending(value => value + 1);
 			try {
 				const response = await tabRpc.debug(params);
 				if (!response.success) throw new Error(response.error);
 				return response.data;
 			} finally {
-				setPending(value => Math.max(0, value - 1));
+				pendingRef.current = Math.max(0, pendingRef.current - 1);
+				if (generation === generationRef.current) setPending(value => Math.max(0, value - 1));
 			}
 		},
 		[sidecarReady, t, tabRpc.debug],
 	);
 
-	const refreshSessions = useCallback(async () => {
-		setSessionsError(null);
-		try {
-			const data = await execDebug({ action: "sessions" });
-			const list = asSessions(resultDetails(data)?.sessions);
-			setSessions(list);
-			setActiveSessionId(previous => pickActiveSession(list, previous));
-			setSelectedSessionId(previous =>
-				previous && list.some(session => session.id === previous) ? previous : pickActiveSession(list, null),
-			);
-		} catch (cause) {
-			setSessionsError(cause instanceof Error ? cause.message : String(cause));
-		}
-	}, [execDebug]);
+	const refreshSessions = useCallback(
+		async (generation = generationRef.current) => {
+			setSessionsError(null);
+			try {
+				const data = await execDebug({ action: "sessions" }, generation);
+				if (generation !== generationRef.current) return;
+				const list = asSessions(resultDetails(data)?.sessions);
+				setSessions(list);
+				setActiveSessionId(previous => pickActiveSession(list, previous));
+				setSelectedSessionId(previous =>
+					previous && list.some(session => session.id === previous) ? previous : pickActiveSession(list, null),
+				);
+			} catch (cause) {
+				if (generation === generationRef.current) setSessionsError(describeError(cause));
+			}
+		},
+		[execDebug],
+	);
 
 	useEffect(() => {
-		if (open) void refreshSessions();
+		const generation = ++generationRef.current;
+		pendingRef.current = 0;
+		setPending(0);
+		if (!open)
+			return () => {
+				generationRef.current++;
+			};
+		setSessions(null);
+		setSessionsError(null);
+		setActiveSessionId(null);
+		setSelectedSessionId(null);
+		setResult(null);
+		setError(null);
+		void refreshSessions(generation);
+		return () => {
+			generationRef.current++;
+		};
 	}, [open, refreshSessions]);
 
 	const runAction = async (params: RpcDebugParams) => {
+		if (!sidecarReady || pendingRef.current > 0) return;
+		const generation = generationRef.current;
 		setError(null);
 		setRequest(JSON.stringify(params, null, 2));
+		let succeeded = false;
 		try {
-			const data = await execDebug(params);
+			const data = await execDebug(params, generation);
+			if (generation !== generationRef.current) return;
+			succeeded = true;
 			setResult({ action: params.action, data });
 			const snapshot = asSummary(resultDetails(data)?.snapshot);
 			if (snapshot) {
@@ -565,12 +595,16 @@ export function DebugConsoleDialog() {
 				setSelectedSessionId(snapshot.id);
 			}
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
+			if (generation !== generationRef.current) return;
+			setError(describeError(cause));
 		}
-		if (!READONLY_ACTIONS[params.action]) await refreshSessions();
+		if (succeeded && !READONLY_ACTIONS[params.action] && generation === generationRef.current) {
+			await refreshSessions(generation);
+		}
 	};
 
 	const runRaw = async () => {
+		if (!sidecarReady || pendingRef.current > 0) return;
 		setError(null);
 		let parsed: RpcDebugParams;
 		try {
@@ -579,7 +613,7 @@ export function DebugConsoleDialog() {
 			if (typeof action !== "string") throw new Error(t("debug.actionRequired"));
 			parsed = value as RpcDebugParams;
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
+			setError(describeError(cause));
 			return;
 		}
 		await runAction(parsed);
@@ -614,7 +648,7 @@ export function DebugConsoleDialog() {
 							<div className="flex flex-col items-center gap-2 rounded-lg border border-(--omp-border-muted) px-4 py-6 text-center">
 								<span className="text-omp-sm break-all text-(--omp-error)">{sessionsError}</span>
 								<Button
-									disabled={!sidecarReady}
+									disabled={!sidecarReady || pending > 0}
 									icon={<RefreshCw size={12} />}
 									onClick={() => void refreshSessions()}
 									size="sm"
@@ -726,7 +760,7 @@ export function DebugConsoleDialog() {
 							<div className="flex flex-wrap gap-2">
 								{PRESETS.map(preset => (
 									<Button
-										disabled={!sidecarReady}
+										disabled={!sidecarReady || pending > 0}
 										key={preset.labelKey}
 										onClick={() => void runAction(preset.params)}
 										size="sm"

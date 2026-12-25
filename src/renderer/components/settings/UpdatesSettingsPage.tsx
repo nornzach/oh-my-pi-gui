@@ -1,11 +1,12 @@
 import { CheckCircle2, Download, FolderOpen, RefreshCw, RotateCcw, ServerCog } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { UpdateStatus } from "../../../shared/ipc-types";
 import type { RpcOmpUpdateResult } from "../../../shared/rpc-types";
 import { describeError, describeUpdateError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
+import { toast } from "../../stores/toast";
 import { useUpdaterStore } from "../../stores/updater";
 import { Button, Spinner } from "../common";
 import { SettingsPageIntro } from "./SettingsPageIntro";
@@ -45,14 +46,26 @@ export function UpdatesSettingsPage() {
 	const [core, setCore] = useState<RpcOmpUpdateResult>();
 	const [checking, setChecking] = useState(false);
 	const [coreError, setCoreError] = useState<string>();
+	const checkSeqRef = useRef(0);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			checkSeqRef.current += 1;
+		};
+	}, []);
 
 	const check = useCallback(async () => {
+		const seq = ++checkSeqRef.current;
 		setChecking(true);
 		setCoreError(undefined);
 		const [appResult, coreResult] = await Promise.allSettled([
 			window.omp.updater.check(),
 			sidecarReady ? tabRpc.getOmpUpdate() : Promise.resolve(null),
 		]);
+		if (!mountedRef.current || checkSeqRef.current !== seq) return;
 		setStatus(
 			appResult.status === "fulfilled"
 				? appResult.value
@@ -78,8 +91,17 @@ export function UpdatesSettingsPage() {
 	}, [setStatus, sidecarReady, t, tabRpc.getOmpUpdate]);
 
 	useEffect(() => {
-		void window.omp.updater.version().then(setGuiVersion);
+		let active = true;
+		void window.omp.updater
+			.version()
+			.then(v => {
+				if (active) setGuiVersion(v);
+			})
+			.catch(() => {});
 		void check();
+		return () => {
+			active = false;
+		};
 	}, [check]);
 
 	const coreUpdateAvailable = core?.updateAvailable === true;
@@ -151,7 +173,11 @@ export function UpdatesSettingsPage() {
 						{status.state === "available" && (
 							<Button
 								icon={<Download size={13} />}
-								onClick={() => void window.omp.updater.download()}
+								onClick={() => {
+									void window.omp.updater.download().catch(cause => {
+										toast({ variant: "error", message: describeError(cause) });
+									});
+								}}
 								size="sm"
 								variant="primary"
 							>
@@ -164,7 +190,11 @@ export function UpdatesSettingsPage() {
 						{status.state === "downloaded" && (
 							<Button
 								icon={status.mode === "manual" ? <FolderOpen size={13} /> : <RotateCcw size={13} />}
-								onClick={() => void window.omp.updater.apply()}
+								onClick={() => {
+									void window.omp.updater.apply().catch(cause => {
+										toast({ variant: "error", message: describeError(cause) });
+									});
+								}}
 								size="sm"
 								variant="primary"
 							>

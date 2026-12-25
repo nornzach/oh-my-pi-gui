@@ -896,4 +896,119 @@ describe("MessageBubble ended replies", () => {
 			useToastStore.setState({ toasts: [] });
 		}
 	});
+
+	it("re-enables ExecutionBubble Cancel on RPC rejection and blocks same-tick double-cancel", async () => {
+		const deferred = Promise.withResolvers<{ type: "response"; command: string; success: boolean; error?: string }>();
+		const abortEval = vi.fn().mockReturnValueOnce(deferred.promise);
+		(window as unknown as { omp?: unknown }).omp = { rpc: { abortEval } };
+
+		const runningMsg: AgentMessage = {
+			role: "bashExecution",
+			command: "sleep 10",
+			running: true,
+			timestamp: "2026-08-06T00:00:00.000Z",
+		};
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as never);
+
+		const reactProps = (element: Element): Record<string, (...args: unknown[]) => void> => {
+			const key = Object.keys(element).find(name => name.startsWith("__reactProps$"));
+			return key
+				? ((element as unknown as Record<string, unknown>)[key] as Record<string, (...args: unknown[]) => void>)
+				: {};
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={runningMsg} />
+					</I18nProvider>,
+				);
+			});
+
+			const cancelBtn = host.querySelector('button[title="Cancel"]') as HTMLButtonElement | null;
+			expect(cancelBtn).not.toBeNull();
+			await act(async () => {
+				reactProps(cancelBtn!).onClick?.();
+				reactProps(cancelBtn!).onClick?.();
+			});
+			expect(abortEval).toHaveBeenCalledTimes(1);
+			expect(cancelBtn?.disabled).toBe(true);
+
+			await act(async () => {
+				deferred.reject(new Error("eval abort failed"));
+				await Promise.resolve();
+			});
+			expect(cancelBtn?.disabled).toBe(false);
+			expect(useToastStore.getState().toasts.some(item => item.message?.includes("eval abort failed"))).toBe(true);
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			delete (window as unknown as { omp?: unknown }).omp;
+			useToastStore.setState({ toasts: [] });
+		}
+	});
+
+	it("prevents same-tick double-click on MessageError Retry", async () => {
+		const deferred = Promise.withResolvers<{
+			type: "response";
+			command: string;
+			success: boolean;
+			data?: { retried?: boolean };
+		}>();
+		const retry = vi.fn().mockReturnValueOnce(deferred.promise);
+		(window as unknown as { omp?: unknown }).omp = { rpc: { retry } };
+
+		const failedMsg: AgentMessage = {
+			role: "assistant",
+			content: [],
+			stopReason: "error",
+			errorMessage: "503 Service Unavailable",
+			timestamp: "2026-08-06T00:00:00.000Z",
+		};
+		useMessagesStore.setState({ messages: [failedMsg], liveMessages: [] });
+		useSessionStore.setState({ isStreaming: false, retryInfo: null, status: "ready" });
+
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as never);
+
+		const reactProps = (element: Element): Record<string, (...args: unknown[]) => void> => {
+			const key = Object.keys(element).find(name => name.startsWith("__reactProps$"));
+			return key
+				? ((element as unknown as Record<string, unknown>)[key] as Record<string, (...args: unknown[]) => void>)
+				: {};
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={failedMsg} />
+					</I18nProvider>,
+				);
+			});
+
+			const retryBtn = [...host.querySelectorAll("button")].find(btn => btn.textContent?.includes("Retry"));
+			expect(retryBtn).toBeDefined();
+			await act(async () => {
+				reactProps(retryBtn!).onClick?.();
+				reactProps(retryBtn!).onClick?.();
+			});
+			expect(retry).toHaveBeenCalledTimes(1);
+
+			await act(async () => {
+				deferred.resolve({ type: "response", command: "retry", success: true, data: { retried: true } });
+				await Promise.resolve();
+			});
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			delete (window as unknown as { omp?: unknown }).omp;
+			useMessagesStore.setState({ messages: [], liveMessages: [] });
+			useToastStore.setState({ toasts: [] });
+		}
+	});
 });

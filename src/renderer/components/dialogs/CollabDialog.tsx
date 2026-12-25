@@ -43,7 +43,7 @@ export function CollabDialog() {
 	const join = useCallback(
 		async (link: string) => {
 			const trimmed = link.trim();
-			if (!sidecarReady || !trimmed) return;
+			if (!sidecarReady || !trimmed || busyRef.current) return;
 			const version = generation.current;
 			mutation.current++;
 			busyRef.current = true;
@@ -76,6 +76,11 @@ export function CollabDialog() {
 		setBusy(false);
 		setError(null);
 		const version = ++generation.current;
+		if (!sidecarReady) {
+			return () => {
+				generation.current++;
+			};
+		}
 		let pending = false;
 		const refresh = async () => {
 			if (pending || busyRef.current || document.visibilityState === "hidden") return;
@@ -99,10 +104,10 @@ export function CollabDialog() {
 			generation.current++;
 			window.clearInterval(timer);
 		};
-	}, [open, initialJoinLink, tabRpc, confirm]);
+	}, [open, initialJoinLink, sidecarReady, tabRpc, confirm]);
 
 	const host = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || busyRef.current) return;
 		const version = generation.current;
 		mutation.current++;
 		busyRef.current = true;
@@ -124,11 +129,12 @@ export function CollabDialog() {
 	};
 
 	const leave = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || busyRef.current) return;
 		const version = generation.current;
 		mutation.current++;
 		busyRef.current = true;
 		setBusy(true);
+		setError(null);
 		try {
 			const response = await tabRpc.collabLeave();
 			if (generation.current !== version) return;
@@ -154,7 +160,7 @@ export function CollabDialog() {
 	return (
 		<Modal
 			onClose={() => {
-				if (!busy) close();
+				if (!busyRef.current && !busy) close();
 			}}
 			open={open}
 			size="lg"
@@ -277,14 +283,22 @@ function LinkRow({ label, value, onCopy }: { label: string; value: string; onCop
 }
 
 function WebLinkRow(props: { label: string; value: string; onCopy(value: string): Promise<void> }) {
+	const t = useT();
+	const safeExternal = /^https?:\/\//i.test(props.value);
 	return (
 		<div className="flex items-end gap-2">
 			<div className="min-w-0 flex-1">
 				<LinkRow {...props} />
 			</div>
 			<Button
-				aria-label={props.label}
-				onClick={() => void window.omp.system.openExternal(props.value)}
+				aria-label={t("collab.openWebLink", { label: props.label })}
+				disabled={!safeExternal}
+				onClick={() => {
+					if (!safeExternal) return;
+					void window.omp.system.openExternal(props.value).catch(cause => {
+						toast({ variant: "error", message: describeError(cause) });
+					});
+				}}
 				size="sm"
 				variant="secondary"
 			>

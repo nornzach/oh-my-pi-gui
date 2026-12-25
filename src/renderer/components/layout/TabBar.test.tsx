@@ -749,6 +749,36 @@ describe("TabBar close confirm", () => {
 		expect(omp.tabs.close).not.toHaveBeenCalled();
 	});
 
+	it("armed close Escape yields while a dialog, menu, listbox, or [data-owns-escape] target is active", async () => {
+		seedRunning();
+		await mount(<TabBar />);
+		await click(chips()[1]!.querySelector('[aria-label="Close tab"]')!);
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t1" });
+
+		for (const role of ["dialog", "menu", "listbox"]) {
+			const el = document.createElement("div");
+			el.setAttribute("role", role);
+			document.body.appendChild(el);
+			const keydown = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+			await act(async () => {
+				window.dispatchEvent(keydown);
+			});
+			expect(keydown.defaultPrevented).toBe(false);
+			expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t1" });
+			el.remove();
+		}
+
+		const owned = document.createElement("input");
+		owned.setAttribute("data-owns-escape", "");
+		document.body.appendChild(owned);
+		const ownedEsc = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+		await act(async () => {
+			owned.dispatchEvent(ownedEsc);
+		});
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t1" });
+		owned.remove();
+	});
+
 	it("the armed close auto-cancels after the timeout", async () => {
 		// Real timers + a short injected window (bun-test compatible).
 		seedRunning();

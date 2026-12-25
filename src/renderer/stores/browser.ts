@@ -40,6 +40,9 @@ export function useTabBrowser(tabId: string | null): IpcBrowserState | null {
 export function forgetTabBrowser(tabId: string): void {
 	useBrowserStore.setState(store => {
 		const { [tabId]: _removed, ...byTab } = store.byTab;
-		return { byTab };
+		return {
+			byTab,
+			...(store.reveal?.tabId === tabId ? { reveal: null } : {}),
+		};
 	});
 }

@@ -105,6 +105,7 @@ export function McpTestResultView({
 							{view.error || t("mcp.test.unknownError")}
 						</span>
 					</div>
+					{view.error && <CopyButton text={view.error} />}
 					{onDismiss && (
 						<button
 							aria-label={t("mcp.test.dismiss")}

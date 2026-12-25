@@ -6,7 +6,8 @@
  */
 
 import { Eye, EyeOff } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useState } from "react";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { Button, Input, Modal } from "../common";
 
@@ -27,20 +28,42 @@ export function ApiKeyDialog({ providerName, open, onClose, onSave }: ApiKeyDial
 	const fieldId = useId();
 	const errorId = useId();
 
+	const [lastProvider, setLastProvider] = useState(providerName);
+	if (providerName !== lastProvider) {
+		setLastProvider(providerName);
+		setApiKey("");
+		setRevealed(false);
+		setError(null);
+	}
+
+	// Clear any typed secret whenever the dialog closes externally.
+	useEffect(() => {
+		if (!open) {
+			setApiKey("");
+			setRevealed(false);
+			setError(null);
+		}
+	}, [open]);
+
 	const submit = async (event: FormEvent) => {
 		event.preventDefault();
 		if (!apiKey.trim() || saving) return;
 		setSaving(true);
 		setError(null);
-		const failure = await onSave(apiKey);
-		setSaving(false);
-		if (failure !== null) {
-			setError(failure);
-			return;
+		try {
+			const failure = await onSave(apiKey);
+			if (failure !== null) {
+				setError(failure);
+				return;
+			}
+			setApiKey("");
+			setRevealed(false);
+			onClose();
+		} catch (cause) {
+			setError(describeError(cause));
+		} finally {
+			setSaving(false);
 		}
-		setApiKey("");
-		setRevealed(false);
-		onClose();
 	};
 
 	const close = () => {

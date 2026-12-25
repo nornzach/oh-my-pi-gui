@@ -66,12 +66,17 @@ export function LiveVoiceDialog() {
 	const tabId = useRuntimeTabId();
 	const generation = useRef(0);
 	const audioGenRef = useRef(0);
+	const savedVoiceRef = useRef("");
+	const activeRef = useRef(false);
+	const stoppingRef = useRef(false);
 	const transcriptEnd = useRef<HTMLDivElement>(null);
 	const open = useUiStore(state => state.liveOpen);
 	const closeStore = useUiStore(state => state.closeLive);
 	const [state, dispatch] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 	const [busy, setBusy] = useState(false);
+	const [stopping, setStopping] = useState(false);
 	const [loadingAudio, setLoadingAudio] = useState(false);
+	activeRef.current = state.active;
 	const [liveModel, setLiveModel] = useState("");
 	const [liveModels, setLiveModels] = useState<Array<{ value: string; label: string; description?: string }>>([]);
 	const [customEndpoint, setCustomEndpoint] = useState(false);
@@ -95,6 +100,7 @@ export function LiveVoiceDialog() {
 		setCustomEndpoint(false);
 		setCodexOnly(false);
 		setVoice("");
+		savedVoiceRef.current = "";
 		setVoices([]);
 		setInputDevice("");
 		setInputDevices([]);
@@ -118,7 +124,9 @@ export function LiveVoiceDialog() {
 				setLiveModels(custom || isCodexOnly ? [] : (modelSetting?.options ?? []));
 				setLiveModel(typeof modelSetting?.value === "string" ? modelSetting.value : "");
 				setVoices(custom ? [] : (setting?.options ?? []));
-				setVoice(typeof setting?.value === "string" ? setting.value : "");
+				const loadedVoice = typeof setting?.value === "string" ? setting.value : "";
+				savedVoiceRef.current = loadedVoice;
+				setVoice(loadedVoice);
 				const inputEntry = byPath.get("live.inputDevice");
 				setInputDevices(inputEntry?.options ?? []);
 				setInputDevice(typeof inputEntry?.value === "string" ? inputEntry.value : "");
@@ -152,6 +160,8 @@ export function LiveVoiceDialog() {
 				if (!res.success) {
 					revert();
 					toast({ variant: "error", message: res.error });
+				} else if (path === "live.voice") {
+					savedVoiceRef.current = typeof value === "string" ? value : "";
 				}
 			} catch (cause) {
 				if (audioGen !== audioGenRef.current) return;
@@ -195,6 +205,8 @@ export function LiveVoiceDialog() {
 					if (!voiceRes.success) {
 						setVoice(prevVoice);
 						toast({ variant: "error", message: voiceRes.error });
+					} else {
+						savedVoiceRef.current = "";
 					}
 				}
 			} catch (cause) {
@@ -213,11 +225,15 @@ export function LiveVoiceDialog() {
 		if (!open) return;
 		let cancelled = false;
 		generation.current++;
+		stoppingRef.current = false;
+		setBusy(false);
+		setStopping(false);
 		dispatch({ kind: "reset" });
 		const unsubscribe = window.omp.events.onLiveFrame(frame => {
 			if (!cancelled && acceptsActiveTabEvents()) {
 				dispatch({ kind: "frame", frame });
 				if (frame.type === "live_end") {
+					activeRef.current = false;
 					void (tabId ? hydrateTabSession(tabId) : hydrateSession()).catch(() => {});
 				}
 			}
@@ -226,8 +242,14 @@ export function LiveVoiceDialog() {
 			cancelled = true;
 			generation.current++;
 			unsubscribe();
+			// If the dialog closes externally or unmounts while a call is still active,
+			// stop the live session so audio capture does not leak open.
+			if (activeRef.current && !stoppingRef.current) {
+				activeRef.current = false;
+				void command({ type: "live_stop" }).catch(() => {});
+			}
 		};
-	}, [open, tabId]);
+	}, [open, tabId, command]);
 
 	const lastEntry = state.transcript.at(-1);
 	useEffect(() => {
@@ -267,11 +289,22 @@ export function LiveVoiceDialog() {
 	);
 
 	const close = useCallback(async () => {
-		if (busy && !state.active) return;
+		if (stoppingRef.current || (busy && !state.active)) return;
 		if (state.active) {
 			// Supersede an in-flight live_start: live_stop cancels the connect.
-			generation.current++;
-			if (!(await run("live_stop"))) return;
+			stoppingRef.current = true;
+			setStopping(true);
+			const nextVersion = ++generation.current;
+			try {
+				if (!(await run("live_stop"))) return;
+				if (nextVersion !== generation.current) return;
+				activeRef.current = false;
+			} finally {
+				if (nextVersion === generation.current) {
+					stoppingRef.current = false;
+					setStopping(false);
+				}
+			}
 		}
 		closeStore();
 	}, [busy, closeStore, run, state.active]);
@@ -383,7 +416,13 @@ export function LiveVoiceDialog() {
 										disabled={audioDisabled}
 										value={voice}
 										onChange={event => setVoice(event.target.value)}
-										onBlur={() => void updateAudioSetting("live.voice", voice.trim(), () => {})}
+										onBlur={() => {
+											const trimmed = voice.trim();
+											if (trimmed === savedVoiceRef.current) return;
+											const prev = savedVoiceRef.current;
+											setVoice(trimmed);
+											void updateAudioSetting("live.voice", trimmed, () => setVoice(prev));
+										}}
 										placeholder={t("live.accountVoice")}
 									/>
 								)}
@@ -498,9 +537,12 @@ export function LiveVoiceDialog() {
 				<div className="flex flex-wrap items-center justify-end gap-2">
 					{!state.active && (
 						<Button
-							disabled={busy || savingAudio}
+							disabled={busy || savingAudio || loadingAudio}
 							loading={busy}
-							onClick={() => void run("live_start", voice ? { voice } : {})}
+							onClick={() => {
+								const trimmedVoice = voice.trim();
+								void run("live_start", trimmedVoice ? { voice: trimmedVoice } : {});
+							}}
 							variant="primary"
 						>
 							{t("live.start")}
@@ -508,7 +550,7 @@ export function LiveVoiceDialog() {
 					)}
 					{state.active && (
 						<Button
-							disabled={busy}
+							disabled={busy || stopping}
 							onClick={() => void run("live_mute", { muted: !state.muted })}
 							variant="secondary"
 						>
@@ -516,7 +558,12 @@ export function LiveVoiceDialog() {
 							{state.muted ? t("live.unmute") : t("live.mute")}
 						</Button>
 					)}
-					<Button disabled={busy && !state.active} onClick={() => void close()} variant="danger">
+					<Button
+						disabled={stopping || (busy && !state.active)}
+						loading={stopping}
+						onClick={() => void close()}
+						variant="danger"
+					>
 						<PhoneOff size={14} /> {state.active ? t("live.end") : t("common.close")}
 					</Button>
 				</div>
@@ -526,7 +573,7 @@ export function LiveVoiceDialog() {
 }
 
 function Level({ label, value }: { label: string; value: number }) {
-	const percent = Math.max(0, Math.min(100, Math.round(value * 100)));
+	const percent = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value * 100))) : 0;
 	return (
 		<div className="grid grid-cols-[5rem_1fr_2.5rem] items-center gap-2 text-omp-xs">
 			<span className="text-(--omp-dim)">{label}</span>

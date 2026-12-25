@@ -12,6 +12,7 @@ import {
 	buildCandidateHostUrls,
 	connectorItemKey,
 	deriveConnectorItemAfterAction,
+	getHostSwitchGeneration,
 	mergeGroupMessages,
 	mergeMessages,
 	useBotHostStore,
@@ -1457,6 +1458,1208 @@ describe("Bot Host store", () => {
 			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.90.162.47:8080");
 			// Reuses the pre-fetched ticket — only 1 /api/events call!
 			expect(eventsCalls).toHaveLength(1);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("surfaces post-commit failures in connect() and connectSavedRemoteHost() instead of swallowing them (F-P0-1)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const setCredential = vi.fn<() => Promise<void>>(async () => {
+			throw new Error("Keychain locked");
+		});
+		const selectSavedHost = vi.fn(async (_id: string, opts?: { commit?: boolean }) => {
+			if (opts?.commit === false) {
+				return {
+					baseUrl: "https://remote.example.com",
+					token: "tok-saved",
+					host: {
+						id: "h1",
+						name: "Remote 1",
+						baseUrl: "https://remote.example.com",
+						lastConnectedAt: 1,
+					},
+				};
+			}
+			throw new Error("Failed to commit saved host");
+		});
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					setCredential,
+					selectSavedHost,
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		try {
+			// Case 1: connect() fails in writeSecureConnection after /api/pair commits.
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).endsWith("/api/pair")) return jsonResponse({ token: "paired-tok" });
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			await expect(useBotHostStore.getState().connect("https://remote.example.com", "123456")).rejects.toThrow(
+				"Keychain locked",
+			);
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().error).toBe("Keychain locked");
+
+			// Case 2: connect() commits and writes credential, then connectSocket() returns false (event ticket fails).
+			setCredential.mockImplementationOnce(async () => {});
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.endsWith("/api/pair")) return jsonResponse({ token: "paired-tok-2" });
+				if (url.endsWith("/api/events")) return new Response("Unauthorized", { status: 401 });
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			await expect(useBotHostStore.getState().connect("https://remote.example.com", "123456")).rejects.toThrow(
+				/401/,
+			);
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().error).toMatch(/401/);
+
+			// Case 3: connectSavedRemoteHost() fails on selectSavedHost(id, { commit: true }) post-commit.
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).endsWith("/api/events")) return jsonResponse({ ticket: "ws-ticket" });
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			await expect(useBotHostStore.getState().connectSavedRemoteHost("h1")).rejects.toThrow(
+				"Failed to commit saved host",
+			);
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().error).toBe("Failed to commit saved host");
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("matches saved hosts across failover URLs in removeSavedRemoteHost, sync backfill, and upgradeRemoteHost (F-P0-2)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const updateSavedHost = vi.fn(async (_id: string, patch: Record<string, unknown>) => [
+			{
+				id: "h-failover",
+				name: "Mac Mini",
+				baseUrl: "https://dead.trycloudflare.com",
+				sshHost: "100.64.0.10",
+				hostPort: 8080,
+				backend: (patch.backend as "native" | "docker" | undefined) ?? null,
+				hostVersion: (patch.hostVersion as string | undefined) ?? null,
+				lastConnectedAt: 1,
+			},
+		]);
+		const removeSavedHost = vi.fn(async () => []);
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					updateSavedHost,
+					removeSavedHost,
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		try {
+			const chief = bot("chief");
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.64.0.10:8080", token: "tok" },
+				hostCapabilities: ["host-upgrade"],
+				savedRemoteHosts: [
+					{
+						id: "h-failover",
+						name: "Mac Mini",
+						baseUrl: "https://dead.trycloudflare.com",
+						sshHost: "100.64.0.10",
+						hostPort: 8080,
+						lastConnectedAt: 1,
+					},
+				],
+			});
+
+			// 1. sync() backfills backend & hostVersion onto the matched saved host via sshHost:hostPort.
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.endsWith("/api/bootstrap")) {
+					return jsonResponse({
+						...bootstrap([chief]),
+						capabilities: ["host-upgrade"],
+						hostBackend: "native",
+						hostVersion: "3",
+					});
+				}
+				if (url.endsWith("/messages")) return jsonResponse({ messages: [] });
+				if (url.endsWith("/computer")) {
+					return jsonResponse({ computer: { botId: chief.id, state: "running", takeover: false } });
+				}
+				if (url.endsWith("/health")) return jsonResponse({ ok: true, bootId: "b1" });
+				if (url.endsWith("/api/host/upgrade")) {
+					return jsonResponse({ ok: true, status: "up-to-date", message: "Up to date" });
+				}
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			await useBotHostStore.getState().sync();
+			expect(updateSavedHost).toHaveBeenCalledWith("h-failover", { backend: "native", hostVersion: "3" });
+
+			// 2. upgradeRemoteHost("h-failover") recognizes active failover connection as isConnectedTarget.
+			const upgradeRes = await useBotHostStore.getState().upgradeRemoteHost("h-failover");
+			expect(upgradeRes).toEqual({ ok: true, status: "upgraded", message: "Up to date" });
+
+			// 3. removeSavedRemoteHost("h-failover") disconnects active failover connection.
+			await useBotHostStore.getState().removeSavedRemoteHost("h-failover");
+			expect(useBotHostStore.getState().connection).toBeNull();
+			expect(useBotHostStore.getState().connected).toBe(false);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("keeps remoteDeploying true until connect() finishes and forwards cleared optional fields (F-P0-4, F-P2-1)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const connectGate = Promise.withResolvers<void>();
+		let deployingDuringConnect = false;
+		const capturedDeployReqs: Array<Record<string, unknown>> = [];
+		const capturedConnectMetas: Array<Record<string, unknown> | null> = [];
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					deployRemote: vi.fn(async (req: Record<string, unknown>) => {
+						capturedDeployReqs.push(req);
+						return {
+							hostUrl: "https://fresh.trycloudflare.com",
+							pairingCode: "AA11BB",
+							exposureMode: "cloudflare-tunnel" as const,
+							backend: "native" as const,
+						};
+					}),
+				},
+			},
+		};
+		const origConnect = useBotHostStore.getState().connect;
+		useBotHostStore.setState({
+			connect: vi.fn(async (_url, _code, _mode, meta) => {
+				deployingDuringConnect = useBotHostStore.getState().remoteDeploying;
+				capturedConnectMetas.push((meta ?? null) as Record<string, unknown> | null);
+				await connectGate.promise;
+			}),
+		});
+
+		try {
+			const promise = useBotHostStore.getState().deployRemoteHost(
+				{
+					host: "100.64.0.10",
+					port: 22,
+					username: "zach",
+					identityFile: "",
+					publicUrl: "",
+					remoteDir: "",
+					hostPort: undefined,
+					exposureMode: "cloudflare-tunnel",
+				},
+				{ name: "Mac Studio", replaceSavedHostId: "h-1", clearFields: ["hostPort"] },
+			);
+
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(deployingDuringConnect).toBe(true);
+			expect(useBotHostStore.getState().remoteDeploying).toBe(true);
+
+			connectGate.resolve();
+			await promise;
+
+			expect(useBotHostStore.getState().remoteDeploying).toBe(false);
+			// Empty strings were stripped before calling SSH deployer.
+			const capturedDeployReq = capturedDeployReqs[0];
+			expect(capturedDeployReq?.publicUrl).toBeUndefined();
+			expect(capturedDeployReq?.remoteDir).toBeUndefined();
+			expect(capturedDeployReq?.identityFile).toBeUndefined();
+			expect(capturedDeployReq?.hostPort).toBeUndefined();
+			// Explicit nulls were forwarded to connect() metadata to clear persisted optional fields.
+			expect(capturedConnectMetas[0]).toMatchObject({
+				replaceSavedHostId: "h-1",
+				publicUrl: null,
+				remoteDir: null,
+				sshIdentityFile: null,
+				hostPort: null,
+			});
+		} finally {
+			useBotHostStore.setState({ connect: origConnect });
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("loads savedRemoteHosts before connecting and sets connecting: true in restoreConnection & switchHostMode('remote') (F-P1-1, F-P1-2)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const callOrder: string[] = [];
+		const savedHost = {
+			id: "h-startup",
+			name: "Office Mac",
+			baseUrl: "https://dead-startup.trycloudflare.com",
+			sshHost: "100.64.0.12",
+			hostPort: 8080,
+			lastConnectedAt: 10,
+		};
+		const getCredGate = Promise.withResolvers<{ baseUrl: string; token: string } | null>();
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					getCredential: vi.fn(async () => {
+						callOrder.push("getCredential");
+						return await getCredGate.promise;
+					}),
+					listSavedHosts: vi.fn(async () => {
+						callOrder.push("listSavedHosts");
+						return [savedHost];
+					}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			callOrder.push(`fetch:${url}`);
+			if (url.startsWith("https://dead-startup.trycloudflare.com/")) {
+				throw new Error("tunnel dead");
+			}
+			if (url === "http://100.64.0.12:8080/api/events") {
+				return jsonResponse({ ticket: "startup-ticket" });
+			}
+			return jsonResponse(bootstrap([]));
+		}) as unknown as typeof fetch;
+
+		try {
+			const restorePromise = useBotHostStore.getState().restoreConnection();
+			// Immediately sets connecting: true while awaiting credentials/hosts.
+			expect(useBotHostStore.getState().connecting).toBe(true);
+			expect(useBotHostStore.getState().connectionState).toBe("connecting");
+
+			getCredGate.resolve({ baseUrl: "https://dead-startup.trycloudflare.com", token: "tok-startup" });
+			await restorePromise;
+
+			// savedRemoteHosts loaded before ticket probe -> startup failover succeeded to sshHost:hostPort!
+			expect(callOrder.indexOf("listSavedHosts")).toBeLessThan(callOrder.findIndex(c => c.startsWith("fetch:")));
+			expect(useBotHostStore.getState().savedRemoteHosts).toEqual([savedHost]);
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.64.0.12:8080");
+
+			// switchHostMode("remote") also sets connecting: true immediately and loads savedRemoteHosts first.
+			callOrder.length = 0;
+			const switchCredGate = Promise.withResolvers<{ baseUrl: string; token: string } | null>();
+			(
+				(globalThis as Record<string, unknown>).window as {
+					omp: { botHost: { getCredential: () => Promise<{ baseUrl: string; token: string } | null> } };
+				}
+			).omp.botHost.getCredential = vi.fn(async () => {
+				callOrder.push("getCredential");
+				return await switchCredGate.promise;
+			});
+			const switchPromise = useBotHostStore.getState().switchHostMode("remote");
+			expect(useBotHostStore.getState().connecting).toBe(true);
+			expect(useBotHostStore.getState().connectionState).toBe("connecting");
+			switchCredGate.resolve(null);
+			await switchPromise;
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+
+			// reconnectNow() when connection === null and restoreAttempted === true forces restoreConnection({ force: true }).
+			useBotHostStore.setState({ hostMode: "remote", connection: null, restoreAttempted: true });
+			(
+				(globalThis as Record<string, unknown>).window as {
+					omp: { botHost: { getCredential: () => Promise<{ baseUrl: string; token: string } | null> } };
+				}
+			).omp.botHost.getCredential = vi.fn(async () => ({
+				baseUrl: "http://100.64.0.12:8080",
+				token: "tok-retry",
+			}));
+			await useBotHostStore.getState().reconnectNow();
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.64.0.12:8080");
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("times out a hung pre-open WebSocket handshake after 15s and schedules reconnect (F-P1-2)", async () => {
+		vi.useFakeTimers();
+		try {
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).endsWith("/api/events")) return jsonResponse({ ticket: "hung-ticket" });
+				return jsonResponse(bootstrap([]));
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "https://hung.example.com", token: "tok" },
+				connected: false,
+				connecting: true,
+				connectionState: "connecting",
+			});
+
+			const reconnectPromise = useBotHostStore.getState().reconnectNow();
+			await vi.advanceTimersByTimeAsync(0);
+			await reconnectPromise;
+
+			// Socket created but never emitted "open".
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			const hungSocket = FakeWebSocket.instances[0]!;
+			expect(hungSocket.readyState).toBe(0);
+			expect(useBotHostStore.getState().connectionState).toBe("connecting");
+
+			// After 15s pre-open handshake timeout, socket is closed and store transitions to reconnecting.
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect(hungSocket.readyState).toBe(3);
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("reconnecting");
+
+			// Backoff reconnect fires after 1s and creates a fresh socket.
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses extended timeouts for recreateComputer(pull: true) and runTerminal, and AbortSignals on file ops (F-P1-3, F-P1-6)", async () => {
+		const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+		const capturedSignals: Array<{ url: string; signal?: AbortSignal }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			capturedSignals.push({ url, signal: init?.signal ?? undefined });
+			if (url.endsWith("/computer/recreate")) {
+				return jsonResponse({ computer: { botId: "b1", state: "running", takeover: false } });
+			}
+			if (url.endsWith("/terminal")) {
+				return jsonResponse({ exitCode: 0, stdout: "ok", stderr: "" });
+			}
+			if (url.includes("/files?path=")) {
+				return new Response("hello file", { status: 200 });
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "https://remote.example.com", token: "tok" },
+		});
+
+		await useBotHostStore.getState().recreateComputer("b1", { pull: true });
+		expect(timeoutSpy).toHaveBeenCalledWith(300_000);
+
+		timeoutSpy.mockClear();
+		await useBotHostStore.getState().runTerminal("b1", "sleep 5 && echo ok");
+		expect(timeoutSpy).toHaveBeenCalledWith(135_000);
+
+		timeoutSpy.mockClear();
+		expect(await useBotHostStore.getState().readFile("b1", "notes.txt")).toBe("hello file");
+		expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+
+		timeoutSpy.mockClear();
+		await useBotHostStore.getState().writeFile("b1", "notes.txt", "updated");
+		expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+
+		timeoutSpy.mockClear();
+		await useBotHostStore.getState().downloadFile("b1", "notes.txt");
+		expect(timeoutSpy).toHaveBeenCalledWith(60_000);
+
+		// All file requests received an AbortSignal, and host disconnect aborts an in-flight readFile.
+		expect(capturedSignals.every(entry => entry.signal instanceof AbortSignal)).toBe(true);
+
+		const readStarted = Promise.withResolvers<void>();
+		let inflightSignal: AbortSignal | undefined;
+		globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+			inflightSignal = init?.signal ?? undefined;
+			readStarted.resolve();
+			const deferred = Promise.withResolvers<Response>();
+			inflightSignal?.addEventListener("abort", () => deferred.reject(new Error("aborted")), { once: true });
+			return deferred.promise;
+		}) as unknown as typeof fetch;
+
+		const readPromise = useBotHostStore.getState().readFile("b1", "slow.bin");
+		await readStarted.promise;
+		useBotHostStore.getState().disconnect();
+		expect(inflightSignal?.aborted).toBe(true);
+		await expect(readPromise).rejects.toThrow("aborted");
+	});
+
+	it("handles cancelRemoteUpgrade without polluting store.error and preserves real connect errors during SSH fallback (F-P1-5)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const upgradeGate = Promise.withResolvers<Response>();
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "https://mac.example.com", token: "tok" },
+			hostCapabilities: ["host-upgrade"],
+			savedRemoteHosts: [
+				{
+					id: "h-up",
+					name: "Mac Host",
+					baseUrl: "https://mac.example.com",
+					sshHost: "100.64.0.5",
+					sshUser: "zach",
+					sshPort: 22,
+					lastConnectedAt: 1,
+				},
+			],
+		});
+
+		// Case 1: cancelling an in-flight upgrade returns status: "cancelled" and does NOT set store.error.
+		globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/health")) return Promise.resolve(jsonResponse({ ok: true, bootId: "b1" }));
+			init?.signal?.addEventListener("abort", () => upgradeGate.reject(new Error("aborted")), { once: true });
+			return upgradeGate.promise;
+		}) as unknown as typeof fetch;
+
+		const upgradePromise = useBotHostStore.getState().upgradeRemoteHost("h-up");
+		await Promise.resolve();
+		await Promise.resolve();
+		useBotHostStore.getState().cancelRemoteUpgrade();
+		const cancelRes = await upgradePromise;
+		expect(cancelRes.ok).toBe(false);
+		expect(cancelRes.status).toBe("cancelled");
+		expect(useBotHostStore.getState().error).toBeNull();
+
+		// Case 2: SSH fallback -> deployRemoteHost -> connect() fails post-commit -> real error surfaced (NOT "Cancel").
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					deployRemote: vi.fn(async () => ({
+						hostUrl: "https://new-mac.trycloudflare.com",
+						pairingCode: "998877",
+						exposureMode: "cloudflare-tunnel" as const,
+						backend: "native" as const,
+					})),
+				},
+				botHost: {
+					setCredential: vi.fn(async () => {
+						throw new Error("Disk quota exceeded while saving token");
+					}),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/health")) return jsonResponse({ ok: true, bootId: "b1" });
+			if (url.endsWith("/api/host/upgrade")) {
+				return new Response(JSON.stringify({ ok: false, status: "unsupported", message: "use ssh" }), {
+					status: 501,
+				});
+			}
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "tok-new" });
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		try {
+			const failRes = await useBotHostStore.getState().upgradeRemoteHost("h-up");
+			expect(failRes.ok).toBe(false);
+			expect(failRes.status).toBe("failed");
+			expect(failRes.message).toBe("Disk quota exceeded while saving token");
+			expect(useBotHostStore.getState().error).toBe("Disk quota exceeded while saving token");
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("drops stale connector search & action responses after host switch (F-P1-8)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const searchGate = Promise.withResolvers<{
+			query: string;
+			items: Array<{ itemType: "mcp"; id: string; name: string; status: "connected" }>;
+			connectedCount: number;
+			installedPluginCount: number;
+			marketplaceCount: number;
+		}>();
+		const actionGate = Promise.withResolvers<{
+			ok: boolean;
+			message: string;
+			item: { itemType: "mcp"; id: string; name: string; status: "connected" };
+		}>();
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					searchConnectors: vi.fn(() => searchGate.promise),
+					runConnectorAction: vi.fn(() => actionGate.promise),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					getCredential: vi.fn(async () => null),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				bots: [bot("local-bot")],
+				activeBotId: "local-bot",
+			});
+
+			const staleSearch = useBotHostStore.getState().searchConnectors("", { bootIfNeeded: true });
+			const staleAction = useBotHostStore
+				.getState()
+				.runConnectorAction({ itemType: "mcp", action: "connect", id: "local-mcp" }, "local-bot");
+
+			// Switch host mode while both local connector requests are in flight.
+			await useBotHostStore.getState().switchHostMode("remote");
+			expect(useBotHostStore.getState().hostMode).toBe("remote");
+			expect(useBotHostStore.getState().connectorSnapshot).toBeNull();
+			expect(useBotHostStore.getState().busyConnectorKey).toBeNull();
+
+			// Late local responses settle — must NOT pollute remote host state.
+			searchGate.resolve({
+				query: "",
+				items: [{ itemType: "mcp", id: "local-mcp", name: "Local MCP", status: "connected" }],
+				connectedCount: 1,
+				installedPluginCount: 0,
+				marketplaceCount: 0,
+			});
+			actionGate.resolve({
+				ok: true,
+				message: "connected",
+				item: { itemType: "mcp", id: "local-mcp", name: "Local MCP", status: "connected" },
+			});
+			await Promise.all([staleSearch, staleAction]);
+
+			expect(useBotHostStore.getState().connectorSnapshot).toBeNull();
+			expect(useBotHostStore.getState().connectorItemsByKey).toEqual({});
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("rolls back answerViewCard to pending on failure and cleans up superseded optimistic blob URLs & optimisticQueuedIds (F-P2-4)", async () => {
+		const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+		try {
+			// 1. answerViewCard rollback on remote 500 error (bot target) and ok: false (group target).
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://remote.example.com", token: "tok" },
+				bots: [bot("b1")],
+				activeBotId: "b1",
+				activeTarget: { kind: "bot", id: "b1" },
+				messages: {
+					b1: [
+						{
+							id: "m-card",
+							botId: "b1",
+							runId: null,
+							role: "assistant",
+							content: "Choose one",
+							viewCard: { id: "vc-1", kind: "confirm", data: {}, state: "pending" },
+							createdAt: 100,
+						},
+					],
+				},
+				groupMessages: {
+					g1: [
+						{
+							id: "gm-card",
+							groupId: "g1",
+							senderKind: "bot",
+							senderBotId: "b1",
+							runId: null,
+							content: "Confirm?",
+							mentions: [],
+							intent: "visible",
+							viewCard: { id: "vc-2", kind: "confirm", data: {}, state: "pending" },
+							createdAt: 100,
+						},
+					],
+				},
+			});
+
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				if (String(input).includes("/bots/b1/")) return new Response("Server Error", { status: 500 });
+				return jsonResponse({ ok: false });
+			}) as unknown as typeof fetch;
+
+			const botOk = await useBotHostStore.getState().answerViewCard("bot", "b1", "m-card", "yes");
+			expect(botOk).toBe(false);
+			expect(useBotHostStore.getState().messages.b1?.[0]?.viewCard?.state).toBe("pending");
+			expect(useBotHostStore.getState().messages.b1?.[0]?.viewCard?.answer).toBeUndefined();
+
+			const groupOk = await useBotHostStore.getState().answerViewCard("group", "g1", "gm-card", "no");
+			expect(groupOk).toBe(false);
+			expect(useBotHostStore.getState().groupMessages.g1?.[0]?.viewCard?.state).toBe("pending");
+
+			// 2. mergeMessages revokes superseded optimistic blob URLs and loadMessages cleans optimisticQueuedIds.
+			const optimisticId = "optimistic:cm-1";
+			const optimisticMsg = {
+				id: optimisticId,
+				botId: "b1",
+				runId: null,
+				role: "user" as const,
+				content: "with image",
+				clientMessageId: "cm-1",
+				attachments: [
+					{
+						id: "att-1",
+						kind: "image" as const,
+						name: "pic.png",
+						mimeType: "image/png",
+						size: 12,
+						previewUrl: "blob:http://localhost/opt-img-1",
+					},
+				],
+				createdAt: 200,
+			};
+			const persistedMsg = {
+				id: "msg-persisted-1",
+				botId: "b1",
+				runId: null,
+				role: "user" as const,
+				content: "with image",
+				clientMessageId: "cm-1",
+				attachments: [
+					{
+						id: "att-1",
+						kind: "image" as const,
+						name: "pic.png",
+						mimeType: "image/png",
+						size: 12,
+					},
+				],
+				createdAt: 201,
+			};
+
+			const merged = mergeMessages([optimisticMsg], [persistedMsg]);
+			expect(merged.map(m => m.id)).toEqual(["msg-persisted-1"]);
+			expect(revokeSpy).toHaveBeenCalledWith("blob:http://localhost/opt-img-1");
+
+			// Verify loadMessages removes superseded optimistic ID from optimisticQueuedIds.
+			revokeSpy.mockClear();
+			useBotHostStore.setState({
+				messages: { b1: [optimisticMsg] },
+				optimisticQueuedIds: { [optimisticId]: true },
+			});
+			globalThis.fetch = vi.fn(async () => jsonResponse({ messages: [persistedMsg] })) as unknown as typeof fetch;
+
+			await useBotHostStore.getState().loadMessages("b1");
+			expect(useBotHostStore.getState().optimisticQueuedIds).toEqual({});
+			expect(revokeSpy).toHaveBeenCalledWith("blob:http://localhost/opt-img-1");
+		} finally {
+			revokeSpy.mockRestore();
+			useBotHostStore.getState().disconnect();
+		}
+	});
+
+	it("cancelRemoteDeploy aborts post-SSH connect() and prevents committing or resolving as deployed (SF-P1-1)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const pairStarted = Promise.withResolvers<void>();
+		let pairSignal: AbortSignal | undefined;
+		const setCredential = vi.fn(async () => {});
+		const cancelRemoteDeploy = vi.fn(async () => {});
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					deployRemote: vi.fn(async () => ({
+						hostUrl: "https://fresh-deploy.trycloudflare.com",
+						pairingCode: "PAIR99",
+						exposureMode: "cloudflare-tunnel" as const,
+						backend: "native" as const,
+					})),
+					cancelRemoteDeploy,
+				},
+				botHost: {
+					setCredential,
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		const chief = bot("chief");
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief],
+			activeBotId: chief.id,
+		});
+
+		globalThis.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+			pairSignal = init?.signal ?? undefined;
+			pairStarted.resolve();
+			const deferred = Promise.withResolvers<Response>();
+			pairSignal?.addEventListener("abort", () => deferred.reject(new Error("aborted")), { once: true });
+			return deferred.promise;
+		}) as unknown as typeof fetch;
+
+		try {
+			const deployPromise = useBotHostStore.getState().deployRemoteHost({
+				host: "100.64.0.20",
+				port: 22,
+				username: "zach",
+				exposureMode: "cloudflare-tunnel",
+			});
+
+			await pairStarted.promise;
+			expect(useBotHostStore.getState().remoteDeploying).toBe(true);
+
+			await useBotHostStore.getState().cancelRemoteDeploy();
+			expect(pairSignal?.aborted).toBe(true);
+			await expect(deployPromise).rejects.toThrow("Remote deployment cancelled.");
+			// Must NOT commit credentials or clobber existing local session or pollute store.error.
+			expect(setCredential).not.toHaveBeenCalled();
+			expect(useBotHostStore.getState().hostMode).toBe("local");
+			expect(useBotHostStore.getState().connected).toBe(true);
+			expect(useBotHostStore.getState().remoteDeploying).toBe(false);
+			expect(useBotHostStore.getState().error).toBeNull();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("isolates local-docker and remote credentials across switchHostMode and restoreConnection (SF-P1-2)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const storageMap = new Map<string, string>();
+		const mockStorage = {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => storageMap.set(k, v),
+			removeItem: (k: string) => storageMap.delete(k),
+		};
+		Object.defineProperty(globalThis, "localStorage", { value: mockStorage, configurable: true });
+
+		const fetchSpy = vi.fn(async () => jsonResponse({ ticket: "should-not-happen" }));
+		globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+		const dockerStatusSpy = vi.fn(async () => ({
+			installed: true,
+			running: false,
+			hostUrl: null,
+			pairingCode: null,
+		}));
+		const getCred = vi.fn(
+			async (): Promise<{ baseUrl: string; token: string; saveToSavedHosts?: boolean } | null> => ({
+				baseUrl: "http://127.0.0.1:8080",
+				token: "tok-docker",
+			}),
+		);
+		const savedHost = {
+			id: "vps-1",
+			name: "VPS 1",
+			baseUrl: "https://vps.example.com",
+			lastConnectedAt: 1,
+		};
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([])),
+					dockerStatus: dockerStatusSpy,
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					getCredential: getCred,
+					listSavedHosts: vi.fn(async () => [savedHost]),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		try {
+			// Path A: switchHostMode("remote") must ignore a local-docker credential instead of connecting to 127.0.0.1:4195.
+			await useBotHostStore.getState().switchHostMode("remote");
+			expect(useBotHostStore.getState().hostMode).toBe("remote");
+			expect(useBotHostStore.getState().connection).toBeNull();
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().savedRemoteHosts).toEqual([savedHost]);
+			expect(fetchSpy).not.toHaveBeenCalled();
+
+			// Path B: restoreConnection() in local-docker mode must ignore a remote VPS credential.
+			storageMap.set("omp.bots.preferredMode", "local-docker");
+			getCred.mockResolvedValue({
+				baseUrl: "https://vps.example.com",
+				token: "tok-vps",
+			});
+			useBotHostStore.setState({ restoreAttempted: false, connection: null });
+			await useBotHostStore.getState().restoreConnection();
+			expect(useBotHostStore.getState().hostMode).toBe("local-docker");
+			expect(useBotHostStore.getState().connection).toBeNull();
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("rejects connect() and connectSavedRemoteHost() when initial bootstrap fails instead of resolving empty (SF-P1-6)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					setCredential: vi.fn(async () => {}),
+					selectSavedHost: vi.fn(async () => ({
+						baseUrl: "https://remote.example.com",
+						token: "tok-saved",
+						host: { id: "h1", name: "Remote", baseUrl: "https://remote.example.com", lastConnectedAt: 1 },
+					})),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "paired-tok" });
+			if (url.endsWith("/api/events")) return jsonResponse({ ticket: "ws-ticket" });
+			if (url.endsWith("/api/bootstrap")) return new Response("Service Unavailable", { status: 503 });
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		try {
+			await expect(useBotHostStore.getState().connect("https://remote.example.com", "123456")).rejects.toThrow(
+				/503/,
+			);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connecting).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().hostBootstrapLoaded).toBe(false);
+			expect(useBotHostStore.getState().error).toMatch(/503/);
+
+			await expect(useBotHostStore.getState().connectSavedRemoteHost("h1")).rejects.toThrow(/503/);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connectionState).toBe("disconnected");
+			expect(useBotHostStore.getState().error).toMatch(/503/);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("keeps dockerStarting true through connect() and guards startLocalDocker() against mid-start host switch (SF-P2-2)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const dockerStartGate = Promise.withResolvers<{
+			installed: boolean;
+			running: boolean;
+			hostUrl: string;
+			pairingCode: string;
+		}>();
+		const connectGate = Promise.withResolvers<void>();
+		let startingDuringConnect = false;
+		const connectSpy = vi.fn(async () => {
+			startingDuringConnect = useBotHostStore.getState().dockerStarting;
+			await connectGate.promise;
+		});
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					dockerStart: vi.fn(() => dockerStartGate.promise),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					getCredential: vi.fn(async () => null),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		const origConnect = useBotHostStore.getState().connect;
+		useBotHostStore.setState({ connect: connectSpy });
+
+		try {
+			// Case 1: dockerStarting remains true while connect() is awaiting, cleared in finally.
+			const startPromise = useBotHostStore.getState().startLocalDocker();
+			dockerStartGate.resolve({
+				installed: true,
+				running: true,
+				hostUrl: "http://127.0.0.1:4195",
+				pairingCode: "DOC123",
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(startingDuringConnect).toBe(true);
+			expect(useBotHostStore.getState().dockerStarting).toBe(true);
+			connectGate.resolve();
+			await startPromise;
+			expect(useBotHostStore.getState().dockerStarting).toBe(false);
+
+			// Case 2: switching hosts while dockerStart() is pending prevents hijacking back to local-docker.
+			connectSpy.mockClear();
+			const secondGate = Promise.withResolvers<{
+				installed: boolean;
+				running: boolean;
+				hostUrl: string;
+				pairingCode: string;
+			}>();
+			(
+				(globalThis as Record<string, unknown>).window as {
+					omp: { bots: { dockerStart: () => Promise<unknown> } };
+				}
+			).omp.bots.dockerStart = vi.fn(() => secondGate.promise);
+
+			const hijackedAttempt = useBotHostStore.getState().startLocalDocker();
+			await useBotHostStore.getState().switchHostMode("remote");
+			secondGate.resolve({
+				installed: true,
+				running: true,
+				hostUrl: "http://127.0.0.1:4195",
+				pairingCode: "DOC456",
+			});
+			await hijackedAttempt;
+			expect(connectSpy).not.toHaveBeenCalled();
+			expect(useBotHostStore.getState().hostMode).toBe("remote");
+			expect(useBotHostStore.getState().dockerStarting).toBe(false);
+		} finally {
+			useBotHostStore.setState({ connect: origConnect });
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("clears migratingToRemote on host switch and ignores stale export completion (SF-P2-4)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const exportGate = Promise.withResolvers<{
+			version: 1;
+			exportedAt: number;
+			bots: [];
+			groups: [];
+			routines: [];
+			memories: [];
+		}>();
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					exportMigrationBundle: vi.fn(() => exportGate.promise),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					getCredential: vi.fn(async () => null),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://host-a.example.com", token: "tok-a" },
+				hostCapabilities: ["migration-import"],
+			});
+
+			const migrationPromise = useBotHostStore.getState().syncLocalBotsToRemote();
+			expect(useBotHostStore.getState().migratingToRemote).toBe(true);
+
+			// Switching hosts immediately clears migratingToRemote so the new host is never blocked.
+			await useBotHostStore.getState().switchHostMode("remote");
+			expect(useBotHostStore.getState().migratingToRemote).toBe(false);
+
+			// Simulate a new migration starting on Host B; old export settling must NOT clear Host B's flag.
+			useBotHostStore.setState({ migratingToRemote: true });
+			exportGate.resolve({ version: 1, exportedAt: 1, bots: [], groups: [], routines: [], memories: [] });
+			await expect(migrationPromise).rejects.toThrow(/Host switched/);
+			expect(useBotHostStore.getState().migratingToRemote).toBe(true);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("revokes optimistic message blob URLs on host switch and bumps getHostSwitchGeneration (SF-P2-6)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				botHost: {
+					getCredential: vi.fn(async () => null),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		try {
+			const genBefore = getHostSwitchGeneration();
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://host-a.example.com", token: "tok-a" },
+				messages: {
+					b1: [
+						{
+							id: "optimistic:m1",
+							botId: "b1",
+							runId: null,
+							role: "user",
+							content: "photo",
+							attachments: [
+								{
+									id: "a1",
+									kind: "image",
+									name: "a.png",
+									mimeType: "image/png",
+									size: 10,
+									previewUrl: "blob:http://localhost/dm-opt-1",
+								},
+							],
+							createdAt: 1,
+						},
+					],
+				},
+				groupMessages: {
+					g1: [
+						{
+							id: "optimistic:gm1",
+							groupId: "g1",
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "group photo",
+							mentions: [],
+							intent: "visible",
+							attachments: [
+								{
+									id: "a2",
+									kind: "image",
+									name: "b.png",
+									mimeType: "image/png",
+									size: 10,
+									previewUrl: "blob:http://localhost/group-opt-1",
+								},
+							],
+							createdAt: 2,
+						},
+					],
+				},
+			});
+
+			await useBotHostStore.getState().switchHostMode("remote");
+			expect(getHostSwitchGeneration()).toBeGreaterThan(genBefore);
+			expect(revokeSpy).toHaveBeenCalledWith("blob:http://localhost/dm-opt-1");
+			expect(revokeSpy).toHaveBeenCalledWith("blob:http://localhost/group-opt-1");
+		} finally {
+			revokeSpy.mockRestore();
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = previousWindow;
+		}
+	});
+
+	it("preserves pendingOAuth when cancelConnectorOAuth fails, matches connectorId case-insensitively, guards with modeSwitchGeneration, and clears connectorsLoadingBotId on error (R18)", async () => {
+		const previousWindow = (globalThis as Record<string, unknown>).window;
+		const cancelGate = Promise.withResolvers<{ ok: boolean; error?: string }>();
+		const submitGate = Promise.withResolvers<{ ok: boolean; error?: string }>();
+		const cancelConnectorOAuth = vi
+			.fn()
+			.mockResolvedValueOnce({ ok: false, error: "busy" })
+			.mockResolvedValueOnce({ ok: true })
+			.mockImplementationOnce(() => cancelGate.promise);
+		const submitConnectorOAuth = vi.fn(() => submitGate.promise);
+		const searchConnectors = vi.fn(async () => {
+			throw new Error("boom");
+		});
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof previousWindow === "object" && previousWindow ? previousWindow : {}),
+			omp: {
+				bots: {
+					searchConnectors,
+					cancelConnectorOAuth,
+					submitConnectorOAuth,
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					getCredential: vi.fn(async () => null),
+					listSavedHosts: vi.fn(async () => []),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				bots: [bot("b1")],
+				activeBotId: "b1",
+				pendingOAuth: {
+					requestId: "req-1",
+					botId: "b1",
+					connectorId: "GitHub-MCP",
+					title: "Auth",
+				},
+			});
+
+			// 1. Failed cancelConnectorOAuth (ok: false) MUST NOT clear pendingOAuth.
+			const failedCancel = await useBotHostStore.getState().cancelConnectorOAuth("b1", "github-mcp");
+			expect(failedCancel.ok).toBe(false);
+			expect(useBotHostStore.getState().pendingOAuth?.requestId).toBe("req-1");
+
+			// 2. Successful cancelConnectorOAuth matches connectorId case-insensitively.
+			const okCancel = await useBotHostStore.getState().cancelConnectorOAuth("b1", "github-mcp");
+			expect(okCancel.ok).toBe(true);
+			expect(useBotHostStore.getState().pendingOAuth).toBeNull();
+
+			// 3. searchConnectors catch clears connectorsLoadingBotId back to null.
+			await expect(useBotHostStore.getState().searchConnectors("", { botId: "b1" })).rejects.toThrow("boom");
+			expect(useBotHostStore.getState().connectorsLoading).toBe(false);
+			expect(useBotHostStore.getState().connectorsLoadingBotId).toBeNull();
+
+			// 4. Stale submitConnectorOAuthCode / cancelConnectorOAuth across host switch does not clear new host's pendingOAuth.
+			useBotHostStore.setState({
+				pendingOAuth: { requestId: "req-old", botId: "b1", connectorId: "slack", title: "Old" },
+			});
+			const staleCancel = useBotHostStore.getState().cancelConnectorOAuth("b1", "slack", "req-old");
+			const staleSubmit = useBotHostStore.getState().submitConnectorOAuthCode("req-old", "code-1", "b1");
+
+			await useBotHostStore.getState().switchHostMode("remote");
+			useBotHostStore.setState({
+				pendingOAuth: { requestId: "req-old", botId: "b1", connectorId: "slack", title: "New" },
+			});
+			cancelGate.resolve({ ok: true });
+			submitGate.resolve({ ok: true });
+			await Promise.all([staleCancel, staleSubmit]);
+			expect(useBotHostStore.getState().pendingOAuth?.title).toBe("New");
 		} finally {
 			useBotHostStore.getState().disconnect();
 			(globalThis as Record<string, unknown>).window = previousWindow;

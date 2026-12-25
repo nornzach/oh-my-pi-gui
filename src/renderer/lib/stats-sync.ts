@@ -14,18 +14,29 @@ export type StatsSyncOutcome =
 	| { kind: "done"; processed: number; files: number }
 	| { kind: "error"; message: string }
 	| { kind: "unavailable"; message: string }
-	| { kind: "timeout" };
+	| { kind: "timeout" }
+	| { kind: "aborted" };
 
 export interface StatsSyncOptions {
 	pollMs?: number;
 	timeoutMs?: number;
+	signal?: AbortSignal;
 	sleep?: (ms: number) => Promise<void>;
 	now?: () => number;
 }
 
-function defaultSleep(ms: number): Promise<void> {
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.resolve();
 	const { promise, resolve } = Promise.withResolvers<void>();
-	setTimeout(resolve, ms);
+	const onAbort = () => {
+		clearTimeout(timer);
+		resolve();
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
 }
 
@@ -47,11 +58,14 @@ export async function runStatsSync(
 	fetchStats: (path: string) => Promise<unknown>,
 	options: StatsSyncOptions = {},
 ): Promise<StatsSyncOutcome> {
-	const sleep = options.sleep ?? defaultSleep;
+	const signal = options.signal;
+	if (signal?.aborted) return { kind: "aborted" };
+	const sleep = options.sleep ?? (ms => defaultSleep(ms, signal));
 	const now = options.now ?? Date.now;
 	const deadline = now() + (options.timeoutMs ?? SYNC_TIMEOUT_MS);
 
 	const queued = await fetchStats("/api/sync");
+	if (signal?.aborted) return { kind: "aborted" };
 	const queueFailure = bridgeFailure(queued);
 	if (queueFailure) return queueFailure;
 	let status = liveSync(queued);
@@ -61,13 +75,16 @@ export async function runStatsSync(
 	const baseline = status.lastSyncedAt;
 
 	for (;;) {
+		if (signal?.aborted) return { kind: "aborted" };
 		if (status.phase === "error") return { kind: "error", message: status.error ?? "" };
 		if (status.phase === "idle" && status.lastSyncedAt !== baseline) {
 			return { kind: "done", processed: status.processed, files: status.total };
 		}
 		if (now() >= deadline) return { kind: "timeout" };
 		await sleep(options.pollMs ?? SYNC_POLL_MS);
+		if (signal?.aborted) return { kind: "aborted" };
 		const reply = await fetchStats("/api/status");
+		if (signal?.aborted) return { kind: "aborted" };
 		const pollFailure = bridgeFailure(reply);
 		if (pollFailure) return pollFailure;
 		const next = liveSync(reply);

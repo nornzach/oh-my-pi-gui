@@ -1,4 +1,5 @@
 import { Ban, Check, X } from "lucide-react";
+import { OutputText } from "../../lib/ansi";
 import { useT } from "../../lib/i18n";
 import { resultBodyText, resultDetails } from "./result";
 import type { ToolRendererProps } from "./ToolCard";
@@ -135,7 +136,7 @@ export function ResolveRenderer({
 			)}
 			{!reason && fallback && (
 				<pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-[var(--omp-code-bg)] px-2 py-1.5 font-mono text-omp-sm leading-[1.45] text-[var(--omp-tool-output)]">
-					{fallback}
+					<OutputText text={fallback} />
 				</pre>
 			)}
 		</div>

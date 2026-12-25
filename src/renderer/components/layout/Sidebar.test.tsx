@@ -1924,4 +1924,36 @@ describe("Sidebar navigation drag-and-drop sorting (#135)", () => {
 		});
 		expect(primaryNavOrder()).toEqual(["commands", "search", "agents"]);
 	});
+
+	it("moreMenu yields Escape and Tab while a covering dialog is open, then closes on Escape once the dialog closes", async () => {
+		installMockOmp(LIST);
+		seedStores();
+		await mount(<Sidebar />);
+
+		const moreButton = container.querySelector('[aria-label="Show more navigation"]');
+		await fire(moreButton, "onClick");
+		expect(document.body.querySelector("[data-sidebar-more-menu]")).not.toBeNull();
+
+		const covering = document.createElement("div");
+		covering.setAttribute("role", "dialog");
+		document.body.appendChild(covering);
+
+		const escOverDialog = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+		const tabOverDialog = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Tab" });
+		await act(async () => {
+			document.dispatchEvent(escOverDialog);
+			document.dispatchEvent(tabOverDialog);
+		});
+		expect(escOverDialog.defaultPrevented).toBe(false);
+		expect(tabOverDialog.defaultPrevented).toBe(false);
+		expect(document.body.querySelector("[data-sidebar-more-menu]")).not.toBeNull();
+
+		covering.remove();
+		const plainEsc = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(plainEsc);
+		});
+		expect(plainEsc.defaultPrevented).toBe(true);
+		expect(document.body.querySelector("[data-sidebar-more-menu]")).toBeNull();
+	});
 });

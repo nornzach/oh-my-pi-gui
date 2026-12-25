@@ -110,8 +110,8 @@ const USER_CANCEL_PATTERNS: RegExp[] = [
 
 const NON_RETRYABLE_PATTERNS: RegExp[] = [
 	...USER_CANCEL_PATTERNS,
-	/\b(?:http|status|code|error)\s*[:=]?\s*(400|401|402|403|404)\b/i,
-	/^\s*(400|401|402|403|404)\s+[a-z]/i,
+	/\b(?:http|status|code|error)\s*[:=]?\s*(400|401|402|403|404|422)\b/i,
+	/^\s*(400|401|402|403|404|422)\s+[a-z]/i,
 	/\bunauthorized\b/i,
 	/\bforbidden\b/i,
 	/\binvalid[ _-]?api[ _-]?key\b/i,
@@ -247,7 +247,7 @@ export function botRetryDelayMs(
 	baseMs: number = BOT_RUN_RETRY_BASE_MS,
 	maxMs: number = BOT_RUN_RETRY_MAX_MS,
 ): number {
-	const safeAttempt = Math.max(1, Math.floor(attempt));
+	const safeAttempt = Number.isFinite(attempt) ? Math.max(1, Math.floor(attempt)) : 1;
 	return Math.min(maxMs, baseMs * 2 ** (safeAttempt - 1));
 }
 
@@ -260,12 +260,16 @@ export function summarizeBotRetryReason(error: unknown, maxLength = 120): string
 
 export async function cancellableSleep(ms: number, isCancelled: () => boolean, stepMs = 100): Promise<boolean> {
 	if (isCancelled()) return false;
-	const deadline = Date.now() + Math.max(0, ms);
+	const safeStep = Number.isFinite(stepMs) && stepMs > 0 ? stepMs : 100;
+	const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+	const deadline = Date.now() + safeMs;
 	while (Date.now() < deadline) {
 		if (isCancelled()) return false;
 		const remaining = deadline - Date.now();
-		const chunk = Math.min(stepMs, Math.max(1, remaining));
-		await new Promise<void>(resolve => setTimeout(resolve, chunk));
+		const chunk = Math.min(safeStep, Math.max(1, remaining));
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, chunk);
+		await promise;
 	}
 	return !isCancelled();
 }

@@ -49,7 +49,9 @@ export const useToastStore = create<ToastStore>()(set => ({
 	push: toast => {
 		const now = Date.now();
 		const variant = toast.variant ?? "info";
-		const expiresAt = now + (toast.durationMs ?? 5000);
+		const durationMs =
+			toast.durationMs !== undefined && Number.isFinite(toast.durationMs) ? Math.max(0, toast.durationMs) : 5000;
+		const expiresAt = now + durationMs;
 		// Most failure toasts pass on whatever the call returned, so this is the one place they all cross.
 		const message = variant === "error" || variant === "warning" ? describeError(toast.message) : toast.message;
 		let resultId = 0;

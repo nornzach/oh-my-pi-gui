@@ -18,6 +18,7 @@ import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText, cx, formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useBtwStore } from "../../stores/btw";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -65,17 +66,26 @@ export function BtwPanel() {
 	const [askError, setAskError] = useState<string | null>(null);
 	const [branching, setBranching] = useState(false);
 	const [steering, setSteering] = useState(false);
+	const [cancellingId, setCancellingId] = useState<string | null>(null);
+	const steeringRef = useRef(false);
+	const branchingRef = useRef(false);
+	const cancellingRef = useRef<string | null>(null);
 	const generationRef = useRef(0);
 	const threadRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	/** Follow a streaming answer until the reader scrolls away. */
 	const followRef = useRef(true);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: tab switches invalidate in-flight panel steer updates.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: tab switches invalidate in-flight panel mutations.
 	useEffect(() => {
 		generationRef.current++;
+		steeringRef.current = false;
+		branchingRef.current = false;
+		cancellingRef.current = null;
 		setSteering(false);
 		setBranching(false);
+		setCancellingId(null);
+		setAskError(null);
 	}, [tabId]);
 
 	useEffect(() => {
@@ -113,19 +123,40 @@ export function BtwPanel() {
 	const submit = async (): Promise<void> => {
 		const question = draft.trim();
 		if (!question || busy) return;
+		const version = generationRef.current;
 		setAskError(null);
 		try {
 			await ask(question, selectedId ?? undefined);
+			if (version !== generationRef.current) return;
 			setDraft("");
 			followRef.current = true;
 		} catch (cause) {
-			setAskError(describeError(cause));
+			if (version === generationRef.current) setAskError(describeError(cause));
+		}
+	};
+
+	const cancelTopic = async (recordId: string): Promise<void> => {
+		if (cancellingRef.current === recordId) return;
+		const version = generationRef.current;
+		cancellingRef.current = recordId;
+		setCancellingId(recordId);
+		try {
+			await cancel(recordId);
+		} catch (cause) {
+			if (version === generationRef.current) {
+				toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) });
+			}
+		} finally {
+			if (version === generationRef.current) {
+				cancellingRef.current = null;
+				setCancellingId(null);
+			}
 		}
 	};
 
 	const stop = (): void => {
 		if (!record) return;
-		void cancel(record.id).catch(() => {});
+		void cancelTopic(record.id);
 	};
 
 	const copy = async (): Promise<void> => {
@@ -147,8 +178,9 @@ export function BtwPanel() {
 	};
 
 	const steerIntoChat = async (): Promise<void> => {
-		if (!record || !steerKey || !canSteer || steering) return;
+		if (!record || !steerKey || !canSteer || steeringRef.current) return;
 		const version = generationRef.current;
+		steeringRef.current = true;
 		setSteering(true);
 		try {
 			const res = await steer(record.id);
@@ -163,26 +195,37 @@ export function BtwPanel() {
 				toast({ variant: "error", title: t("btw.steerFailed"), message: describeError(cause) });
 			}
 		} finally {
-			if (version === generationRef.current) setSteering(false);
+			if (version === generationRef.current) {
+				steeringRef.current = false;
+				setSteering(false);
+			}
 		}
 	};
 
 	const branchIntoChat = async (): Promise<void> => {
-		if (!branchable || branching) return;
+		if (!branchable || branchingRef.current) return;
+		const version = generationRef.current;
+		const originTabId = tabId;
+		branchingRef.current = true;
 		setBranching(true);
 		try {
 			const data = await branch();
 			if (data.cancelled) {
-				toast({ variant: "info", message: t("btw.branchCancelled") });
+				if (version === generationRef.current) toast({ variant: "info", message: t("btw.branchCancelled") });
 				return;
 			}
-			if (tabId) await hydrateTabSession(tabId);
+			if (originTabId) await hydrateTabSession(originTabId);
 			else await hydrateSession();
-			toast({ variant: "success", message: t("btw.branched") });
+			if (version === generationRef.current) toast({ variant: "success", message: t("btw.branched") });
 		} catch (cause) {
-			toast({ variant: "error", title: t("btw.branchFailed"), message: String(cause) });
+			if (version === generationRef.current) {
+				toast({ variant: "error", title: t("btw.branchFailed"), message: describeError(cause) });
+			}
 		} finally {
-			setBranching(false);
+			if (version === generationRef.current) {
+				branchingRef.current = false;
+				setBranching(false);
+			}
 		}
 	};
 
@@ -315,7 +358,7 @@ export function BtwPanel() {
 			{record ? (
 				<div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-(--omp-border-muted) px-3 py-2">
 					{running ? (
-						<Button onClick={stop} size="sm" variant="secondary">
+						<Button disabled={cancellingId === record.id} onClick={stop} size="sm" variant="secondary">
 							{t("btw.cancel")}
 						</Button>
 					) : null}
@@ -360,8 +403,9 @@ export function BtwPanel() {
 					<div className="mb-1.5 flex items-center gap-2 text-omp-xs text-(--omp-dim)">
 						<span className="min-w-0 flex-1">{t("btw.busyHint")}</span>
 						<Button
+							disabled={!runningRecord || cancellingId === runningRecord.id}
 							onClick={() => {
-								if (runningRecord) void cancel(runningRecord.id).catch(() => {});
+								if (runningRecord) void cancelTopic(runningRecord.id);
 							}}
 							size="sm"
 							variant="secondary"
@@ -377,6 +421,7 @@ export function BtwPanel() {
 					className="max-h-40 w-full"
 					onChange={event => setDraft(event.target.value)}
 					onKeyDown={event => {
+						if (isImeKeyEvent(event)) return;
 						if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
 							event.preventDefault();
 							void submit();

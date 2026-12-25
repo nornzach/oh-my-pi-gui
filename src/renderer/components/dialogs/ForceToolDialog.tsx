@@ -8,7 +8,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  */
 
 import { Wrench, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcActiveTool, RpcActiveToolsResult, RpcForceToolState } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -31,33 +31,50 @@ export function ForceToolDialog() {
 	const [promptText, setPromptText] = useState("");
 	const [filter, setFilter] = useState("");
 	const [busy, setBusy] = useState(false);
+	const requestSeq = useRef(0);
+	const busyRef = useRef(false);
 
 	const refresh = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		if (!sidecarReady) {
+			setTools([]);
+			setCurrent(null);
 			setLoadError(t("modelPicker.notConnected"));
+			setLoading(false);
 			return;
 		}
 		setLoading(true);
 		setLoadError(null);
 		try {
 			const [forceResponse, toolsResponse] = await Promise.all([tabRpc.getForceTool(), tabRpc.getActiveTools()]);
+			if (seq !== requestSeq.current) return;
 			if (!forceResponse.success) throw new Error(forceResponse.error);
 			if (!toolsResponse.success) throw new Error(toolsResponse.error);
 			setCurrent((forceResponse.data as RpcForceToolState | undefined)?.tool ?? null);
 			setTools((toolsResponse.data as RpcActiveToolsResult | undefined)?.tools ?? []);
 		} catch (cause) {
-			setLoadError(describeError(cause));
+			if (seq === requestSeq.current) setLoadError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (seq === requestSeq.current) setLoading(false);
 		}
 	}, [sidecarReady, t, tabRpc.getForceTool, tabRpc.getActiveTools]);
 
 	useEffect(() => {
-		if (!open) return;
+		busyRef.current = false;
+		setBusy(false);
+		if (!open) {
+			requestSeq.current++;
+			return;
+		}
+		setTools([]);
+		setCurrent(null);
 		setSelected(null);
 		setPromptText("");
 		setFilter("");
 		void refresh();
+		return () => {
+			requestSeq.current++;
+		};
 	}, [open, refresh]);
 
 	const filtered = useMemo(() => {
@@ -69,10 +86,13 @@ export function ForceToolDialog() {
 	}, [tools, filter]);
 
 	const apply = async () => {
-		if (!sidecarReady || !selected || busy) return;
+		if (!sidecarReady || !selected || busyRef.current || busy) return;
+		const seq = requestSeq.current;
+		busyRef.current = true;
 		setBusy(true);
 		try {
 			const response = await tabRpc.setForceTool({ tool: selected });
+			if (seq !== requestSeq.current) return;
 			if (!response.success) throw new Error(response.error);
 			const tool = (response.data as RpcForceToolState | undefined)?.tool ?? selected;
 			setCurrent(tool);
@@ -94,15 +114,21 @@ export function ForceToolDialog() {
 				message: describeError(cause),
 			});
 		} finally {
-			setBusy(false);
+			if (seq === requestSeq.current) {
+				busyRef.current = false;
+				setBusy(false);
+			}
 		}
 	};
 
 	const clear = async () => {
-		if (!sidecarReady || busy) return;
+		if (!sidecarReady || busyRef.current || busy) return;
+		const seq = requestSeq.current;
+		busyRef.current = true;
 		setBusy(true);
 		try {
 			const response = await tabRpc.setForceTool({ clear: true });
+			if (seq !== requestSeq.current) return;
 			if (!response.success) throw new Error(response.error);
 			setCurrent(null);
 			toast({ variant: "success", message: t("forceTool.cleared") });
@@ -113,12 +139,20 @@ export function ForceToolDialog() {
 				message: describeError(cause),
 			});
 		} finally {
-			setBusy(false);
+			if (seq === requestSeq.current) {
+				busyRef.current = false;
+				setBusy(false);
+			}
 		}
 	};
 
+	const requestClose = () => {
+		if (busyRef.current || busy) return;
+		close();
+	};
+
 	return (
-		<Modal onClose={close} open={open} size="picker" title={t("forceTool.title")}>
+		<Modal onClose={requestClose} open={open} size="picker" title={t("forceTool.title")}>
 			<div className="flex min-h-0 flex-1 flex-col gap-3">
 				{/* Current forced tool + clear */}
 				<div className="flex items-center justify-between rounded-lg border border-(--omp-border-muted) bg-transparent px-3 py-2">
@@ -190,7 +224,9 @@ export function ForceToolDialog() {
 				/>
 
 				<div className="flex justify-end gap-2">
-					<Button onClick={close}>{t("common.cancel")}</Button>
+					<Button disabled={busy} onClick={requestClose}>
+						{t("common.cancel")}
+					</Button>
 					<Button
 						disabled={!selected || busy || !sidecarReady}
 						loading={busy}

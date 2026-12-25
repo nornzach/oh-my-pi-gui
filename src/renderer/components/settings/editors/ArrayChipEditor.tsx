@@ -32,10 +32,14 @@ export function ArrayChipEditor({ values, onCommit, disabled, placeholder, order
 	const availableOptions = options?.filter(option => !values.includes(option.value));
 
 	const add = (raw: string) => {
-		const items = raw
-			.split(",")
-			.map(s => s.trim())
-			.filter(s => s.length > 0 && !values.includes(s));
+		const items = [
+			...new Set(
+				raw
+					.split(",")
+					.map(s => s.trim())
+					.filter(s => s.length > 0 && !values.includes(s)),
+			),
+		];
 		if (items.length === 0) return;
 		onCommit([...values, ...items]);
 		setDraft("");

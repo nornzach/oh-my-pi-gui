@@ -6,7 +6,14 @@
 import { describe, expect, it } from "vitest";
 import type { InsightsDay, RunReport, TaskRun } from "../../../shared/scheduler-types";
 import { zh } from "../../locales/zh";
-import { groupHistory, runErrorText, summaryLine, trimLeadingEmptyDays } from "./task-format";
+import {
+	groupHistory,
+	runDuration,
+	runErrorText,
+	summaryLine,
+	timeLimitLabel,
+	trimLeadingEmptyDays,
+} from "./task-format";
 
 it("localizes stored scheduler failures while preserving external diagnostics", () => {
 	const translate = (key: string) => zh[key];
@@ -88,5 +95,14 @@ describe("trimLeadingEmptyDays", () => {
 		const days = month.map((entry, index) => (index >= 28 ? { ...entry, succeeded: 1 } : entry));
 		expect(trimLeadingEmptyDays(days)).toHaveLength(7);
 		expect(trimLeadingEmptyDays(days).at(-1)?.day).toBe(month[29].day);
+	});
+});
+
+describe("runDuration and timeLimitLabel", () => {
+	it("clamps negative clock-skew durations to 0 and formats 0ms time limit in minutes", () => {
+		expect(runDuration(run("skew", { startedAt: 10_000, endedAt: 5_000 }))).toBe(0);
+		const t = (key: string, params?: Record<string, string | number>) => `${key}:${params?.count}`;
+		expect(timeLimitLabel(t, 0)).toBe("time.minutesShort:0");
+		expect(timeLimitLabel(t, 60 * 60_000)).toBe("time.hoursShort:1");
 	});
 });

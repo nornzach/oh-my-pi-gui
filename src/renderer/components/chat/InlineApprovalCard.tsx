@@ -21,7 +21,8 @@ import { useReadOnlyTranscript } from "./transcript-mode";
 export function InlineApprovalCard() {
 	const t = useT();
 	const readOnly = useReadOnlyTranscript();
-	const request = useInlineApprovalRequest();
+	const rawRequest = useInlineApprovalRequest();
+	const request = readOnly === null ? rawRequest : undefined;
 	const remaining = useCountdown(request ?? null);
 	const cardRef = useRef<HTMLElement | null>(null);
 	const [savingRequestId, setSavingRequestId] = useState<string | null>(null);

@@ -27,6 +27,9 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	const panelRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const userPickedTabRef = useRef(false);
+	const prevBotIdRef = useRef(botId);
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
 
 	const snapshot = useBotHostStore(s => s.connectorSnapshot);
 	const snapshotBotId = useBotHostStore(s => s.connectorSnapshotBotId);
@@ -55,6 +58,15 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		[botId],
 	);
 
+	const handleExplicitReload = useCallback(
+		(allowSeed = false) => {
+			const st = useBotHostStore.getState();
+			if (st.connectorsLoading && st.connectorsLoadingBotId === botId) return;
+			void loadConnectors(true, allowSeed);
+		},
+		[botId, loadConnectors],
+	);
+
 	// Propagate live active count to any optional caller callback when cached snapshot updates for this bot.
 	useEffect(() => {
 		if (!snapshot) return;
@@ -62,10 +74,10 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		onSummaryChange?.(snapshot.connectedCount + snapshot.installedPluginCount);
 	}, [snapshot, snapshotBotId, botId, onSummaryChange]);
 
-	// Stale-while-revalidate: cached rows render immediately, but every open refetches so
-	// Settings-side MCP changes show up — unless a load for this same bot is already in flight.
+	// Reset transient UI state when closing or switching bots so stale wizards/filters never leak.
 	useEffect(() => {
 		if (!open) {
+			setWizardOpen(false);
 			useBotHostStore.getState().clearConnectorsError();
 			return;
 		}
@@ -73,18 +85,34 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		if (!(st.connectorsLoading && st.connectorsLoadingBotId === botId)) void loadConnectors(false);
 	}, [open, botId, loadConnectors]);
 
+	useEffect(() => {
+		if (prevBotIdRef.current === botId) return;
+		prevBotIdRef.current = botId;
+		userPickedTabRef.current = false;
+		setActiveTab("active");
+		setQuery("");
+		setWizardOpen(false);
+	}, [botId]);
+
+	const switchingBot = Boolean(botId) && snapshotBotId !== null && snapshotBotId !== botId;
+
 	// Auto-select a non-empty tab on initial load if Active is empty and the user hasn't picked a tab yet.
 	useEffect(() => {
-		if (!open || !snapshot || userPickedTabRef.current) return;
+		if (!open || !snapshot || switchingBot || userPickedTabRef.current) return;
 		const hasActive = snapshot.items.some(isConnectorActive);
 		if (hasActive) return;
 		const hasMcp = snapshot.items.some(item => item.itemType === "mcp");
 		setActiveTab(hasMcp ? "mcp" : "plugins");
-	}, [open, snapshot]);
+	}, [open, snapshot, switchingBot]);
 
+	// Focus search input only when opening (not on parent re-renders or while wizard is open).
 	useEffect(() => {
 		if (!open) return;
 		searchInputRef.current?.focus();
+	}, [open]);
+
+	useEffect(() => {
+		if (!open) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
@@ -92,7 +120,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 				if (wizardOpen || document.querySelector('[role="dialog"]')) return;
 				event.preventDefault();
 				event.stopPropagation();
-				onClose();
+				onCloseRef.current();
 			}
 		};
 		const onPointerDown = (event: PointerEvent) => {
@@ -101,7 +129,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 			// Clicks inside portaled modals (ConfirmDialog, McpServerWizard) must NOT unmount the popover.
 			if (target?.closest('[role="dialog"], .omp-dialog-overlay')) return;
 			if (panelRef.current && !panelRef.current.contains(event.target as Node)) {
-				onClose();
+				onCloseRef.current();
 			}
 		};
 		document.addEventListener("keydown", onKeyDown);
@@ -110,9 +138,8 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 			document.removeEventListener("keydown", onKeyDown);
 			document.removeEventListener("pointerdown", onPointerDown);
 		};
-	}, [open, onClose, wizardOpen]);
+	}, [open, wizardOpen]);
 
-	const switchingBot = Boolean(botId) && snapshotBotId !== null && snapshotBotId !== botId;
 	const allItems = switchingBot ? [] : (snapshot?.items ?? []);
 
 	const activeItems = useMemo(() => allItems.filter(isConnectorActive), [allItems]);
@@ -225,7 +252,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 						aria-label={t("bots.connectors.refresh")}
 						title={t("bots.connectors.refresh")}
 						disabled={loading}
-						onClick={() => void loadConnectors(true)}
+						onClick={() => handleExplicitReload(false)}
 						className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
 					>
 						<RefreshCw size={12} className={cx(loading && "animate-spin")} />
@@ -338,7 +365,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 					<div className="flex flex-col gap-1.5">
 						{visibleItems.map(item => (
 							<BotConnectorRow
-								key={`${item.itemType}:${item.id}`}
+								key={`${botId}:${item.itemType}:${item.id}`}
 								item={item}
 								botId={botId}
 								compact
@@ -353,7 +380,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 									variant="secondary"
 									disabled={loading}
 									data-bot-connector-seed=""
-									onClick={() => void loadConnectors(true, true)}
+									onClick={() => handleExplicitReload(true)}
 								>
 									{loading ? <Spinner size="sm" /> : <Download size={12} className="mr-1" />}
 									{t("bots.connectors.loadCatalogs")}
@@ -371,7 +398,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 								variant="secondary"
 								disabled={loading}
 								data-bot-connector-seed=""
-								onClick={() => void loadConnectors(true, true)}
+								onClick={() => handleExplicitReload(true)}
 							>
 								{loading ? <Spinner size="sm" /> : <Download size={12} className="mr-1" />}
 								{t("bots.connectors.loadCatalogs")}
@@ -389,6 +416,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 					setWizardOpen(false);
 					userPickedTabRef.current = true;
 					setActiveTab("mcp");
+					setQuery("");
 				}}
 				initialValues={{ transport: "http", scope: "user" }}
 				onTestServer={async (name, config, scope) => {

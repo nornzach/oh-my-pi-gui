@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { normalizeRepoPath, parseGithubRepo, pluginLogoOwner, resolvePluginLocation } from "./plugin-source";
+import {
+	normalizeRepoPath,
+	parseGithubRepo,
+	pluginLogoOwner,
+	resolvePluginLocation,
+	safeExternalUrl,
+} from "./plugin-source";
 
 const MARKETPLACE = "anthropics/claude-plugins-official";
 
@@ -51,6 +57,8 @@ describe("parseGithubRepo", () => {
 	it.each([
 		["acme/plug", "acme", "plug"],
 		["https://github.com/acme/plug/tree/main/sub", "acme", "plug"],
+		["https://github.com/acme/plug?tab=readme-ov-file", "acme", "plug"],
+		["https://github.com/acme/plug#readme", "acme", "plug"],
 		["ssh://git@github.com/acme/plug.git", "acme", "plug"],
 		["git@github.com:acme/plug.git", "acme", "plug"],
 	])("reads %s", (input, owner, repo) => {
@@ -80,5 +88,20 @@ describe("pluginLogoOwner", () => {
 
 	it("has no logo for a plugin with no GitHub link at all", () => {
 		expect(pluginLogoOwner({ homepage: "https://example.com" }, "https://gitlab.com/a/b.git")).toBeNull();
+	});
+});
+
+describe("safeExternalUrl", () => {
+	it("accepts trimmed http and https URLs", () => {
+		expect(safeExternalUrl("  https://github.com/acme/plug  ")).toBe("https://github.com/acme/plug");
+		expect(safeExternalUrl("http://example.com/docs")).toBe("http://example.com/docs");
+	});
+
+	it("rejects non-http protocols and malformed strings", () => {
+		expect(safeExternalUrl("javascript:alert(1)")).toBeUndefined();
+		expect(safeExternalUrl("file:///etc/passwd")).toBeUndefined();
+		expect(safeExternalUrl("git@github.com:acme/plug.git")).toBeUndefined();
+		expect(safeExternalUrl("not a url")).toBeUndefined();
+		expect(safeExternalUrl(undefined)).toBeUndefined();
 	});
 });

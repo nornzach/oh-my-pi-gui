@@ -1,0 +1,200 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { type DockerExecCommand, LocalDockerManager } from "./docker-manager";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		await cleanups.pop()?.();
+	}
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+describe("LocalDockerManager (SB-P2-5)", () => {
+	it("mints a fresh pairing code via BotStore.createPairingCode when host stays running unchanged", async () => {
+		const userDataDir = await makeTempDir("omp-ldm-data-");
+		const composeDir = await makeTempDir("omp-ldm-compose-");
+		const composePath = path.join(composeDir, "compose.yml");
+		await fs.writeFile(composePath, "services:\n  host: {}\n", "utf8");
+
+		const calls: Array<{ file: string; args: readonly string[] }> = [];
+		let running = true;
+
+		const execCommand: DockerExecCommand = async (file, args) => {
+			calls.push({ file, args });
+			if (args[0] === "info") return { stdout: "ok\n", stderr: "" };
+			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
+			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "ps") {
+				const fmt = args[args.length - 1] ?? "";
+				if (!running) return { stdout: "", stderr: "" };
+				if (fmt.includes("{{.ID}}")) return { stdout: "cid-host-1\trunning\n", stderr: "" };
+				return { stdout: "running\n", stderr: "" };
+			}
+			if (args[0] === "inspect") {
+				return { stdout: "cid-host-1|2026-01-01T00:00:00Z\n", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("up")) {
+				running = true;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("down")) {
+				running = false;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("exec")) {
+				return { stdout: "FRESH9999\n", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("logs")) {
+				return { stdout: "[bot-host] ready; pairing code EXPIRED1\n", stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+
+		const manager = new LocalDockerManager(userDataDir, composePath, { execCommand });
+		const started = await manager.start();
+		expect(started.running).toBe(true);
+		expect(started.pairingCode).toBe("FRESH9999");
+
+		const execMintCall = calls.find(c => c.args[0] === "compose" && c.args.includes("exec"));
+		expect(execMintCall).toBeDefined();
+		expect(execMintCall?.args.join(" ")).toContain("createPairingCode");
+
+		// Immediate getStatus() keeps returning the freshly minted code instead of the expired log code.
+		const statusWhileRunning = await manager.getStatus();
+		expect(statusWhileRunning.pairingCode).toBe("FRESH9999");
+
+		// Stopping clears the cached minted code.
+		const stopped = await manager.stop();
+		expect(stopped.running).toBe(false);
+	});
+
+	it("reads startup pairing code from logs when host container starts fresh, and falls back to minting if logs lack it", async () => {
+		const userDataDir = await makeTempDir("omp-ldm-fresh-");
+		const composeDir = await makeTempDir("omp-ldm-fresh-compose-");
+		const composePath = path.join(composeDir, "compose.yml");
+		await fs.writeFile(composePath, "services:\n  host: {}\n", "utf8");
+
+		let running = false;
+		let logOutput = "[bot-host] ready; pairing code NEWSTART1\n";
+		const calls: Array<readonly string[]> = [];
+
+		const execCommand: DockerExecCommand = async (_file, args) => {
+			calls.push(args);
+			if (args[0] === "info") return { stdout: "ok\n", stderr: "" };
+			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
+			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "ps") {
+				const fmt = args[args.length - 1] ?? "";
+				if (!running) return { stdout: "", stderr: "" };
+				if (fmt.includes("{{.ID}}")) return { stdout: "cid-new-2\trunning\n", stderr: "" };
+				return { stdout: "running\n", stderr: "" };
+			}
+			if (args[0] === "inspect") {
+				return { stdout: "cid-new-2|2026-01-02T00:00:00Z\n", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("up")) {
+				running = true;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("exec")) {
+				return { stdout: "FALLBACK77\n", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("logs")) {
+				return { stdout: logOutput, stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+
+		const manager = new LocalDockerManager(userDataDir, composePath, { execCommand });
+		const started = await manager.start();
+		expect(started.pairingCode).toBe("NEWSTART1");
+		expect(calls.some(a => a[0] === "compose" && a.includes("exec"))).toBe(false);
+
+		// When a freshly started container has rotated/missing startup logs, start() falls back to minting.
+		running = false;
+		logOutput = "[bot-host] ready without code line\n";
+		const manager2 = new LocalDockerManager(userDataDir, composePath, { execCommand, pollDelayMs: 5 });
+		const startedFallback = await manager2.start();
+		expect(startedFallback.pairingCode).toBe("FALLBACK77");
+	});
+
+	it("returns null pairingCode when stopped, rewrites [::1] proxy, coalesces concurrent starts, and throws if stop fails while still running", async () => {
+		const userDataDir = await makeTempDir("omp-ldm-edge-");
+		const composeDir = await makeTempDir("omp-ldm-edge-compose-");
+		const composePath = path.join(composeDir, "compose.yml");
+		await fs.writeFile(composePath, "services:\n  host: {}\n", "utf8");
+
+		let running = false;
+		let upCount = 0;
+		let failDown = false;
+		const upGate = Promise.withResolvers<void>();
+
+		const execCommand: DockerExecCommand = async (_file, args) => {
+			if (args[0] === "info") return { stdout: "ok\n", stderr: "" };
+			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
+			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "ps") {
+				const fmt = args[args.length - 1] ?? "";
+				if (!running) return { stdout: "", stderr: "" };
+				if (fmt.includes("{{.ID}}")) return { stdout: "cid-3\trunning\n", stderr: "" };
+				return { stdout: "running\n", stderr: "" };
+			}
+			if (args[0] === "inspect") return { stdout: "cid-3|2026-01-03T00:00:00Z\n", stderr: "" };
+			if (args[0] === "compose" && args.includes("up")) {
+				upCount += 1;
+				await upGate.promise;
+				running = true;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("down")) {
+				if (failDown) throw new Error("docker daemon busy");
+				running = false;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("logs")) {
+				return { stdout: "[bot-host] ready; pairing code STALE123\n", stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+
+		const manager = new LocalDockerManager(userDataDir, composePath, {
+			execCommand,
+			getProxyEnv: async () => ({ HTTP_PROXY: "http://[::1]:7890" }),
+		});
+
+		// Stopped container must NOT leak stale log pairing code.
+		const stoppedStatus = await manager.getStatus();
+		expect(stoppedStatus.running).toBe(false);
+		expect(stoppedStatus.pairingCode).toBeNull();
+
+		// Concurrent start() calls coalesce into a single compose up.
+		const p1 = manager.start();
+		const p2 = manager.start();
+		upGate.resolve();
+		const [r1, r2] = await Promise.all([p1, p2]);
+		expect(upCount).toBe(1);
+		expect(r1.running).toBe(true);
+		expect(r2.running).toBe(true);
+
+		// IPv6 loopback proxy [::1] was rewritten to host.docker.internal in override YAML.
+		const overrideYaml = await fs.readFile(path.join(userDataDir, "local-bot-docker-override.yml"), "utf8");
+		expect(overrideYaml).toContain("http://host.docker.internal:7890");
+		expect(overrideYaml).not.toContain("[::1]");
+
+		// stop() surfaces failure when container stays running.
+		failDown = true;
+		await expect(manager.stop()).rejects.toThrow(/docker daemon busy/);
+	});
+});

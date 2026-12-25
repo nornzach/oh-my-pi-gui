@@ -44,7 +44,7 @@ function JobOutput({ job }: { job: RpcAsyncJobItem }) {
 				if (!response.success) throw new Error(response.error);
 				if (!disposed) {
 					const data = response.data as RpcJobOutput;
-					if (streamId && !data.streams.some(stream => stream.id === streamId)) setStreamId("");
+					if (streamId && !data.streams?.some(stream => stream.id === streamId)) setStreamId("");
 					setOutput(data);
 					setError(undefined);
 				}
@@ -129,22 +129,29 @@ export function JobsDialog() {
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
+	const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
+	const cancellingRef = useRef<Set<string>>(new Set());
+	const openGenRef = useRef(0);
+
 	useEffect(() => {
+		const gen = ++openGenRef.current;
+		cancellingRef.current = new Set();
+		setCancellingIds(new Set());
 		if (!open) return;
 		let cancelled = false;
 		let pending = false;
+		setNow(Date.now());
 		setJobs([]);
 		setTree(null);
 		setUpdatedAt(null);
 		setError(null);
-		setCancellingIds(new Set());
 		setLoading(true);
 		const refresh = async () => {
 			if (pending || document.visibilityState === "hidden") return;
 			pending = true;
 			try {
 				const response = await rpc.getJobs();
-				if (cancelled) return;
+				if (cancelled || openGenRef.current !== gen) return;
 				if (!response.success) throw new Error(response.error);
 				const result = response.data as RpcJobsResult;
 				setJobs(result.jobs);
@@ -152,10 +159,10 @@ export function JobsDialog() {
 				setUpdatedAt(Date.now());
 				setError(null);
 			} catch (cause) {
-				if (!cancelled) setError(describeError(cause));
+				if (!cancelled && openGenRef.current === gen) setError(describeError(cause));
 			} finally {
 				pending = false;
-				if (!cancelled) setLoading(false);
+				if (!cancelled && openGenRef.current === gen) setLoading(false);
 			}
 		};
 		void refresh();
@@ -164,19 +171,18 @@ export function JobsDialog() {
 		document.addEventListener("visibilitychange", refresh);
 		return () => {
 			cancelled = true;
+			openGenRef.current += 1;
 			window.clearInterval(poll);
 			window.clearInterval(clock);
 			document.removeEventListener("visibilitychange", refresh);
 		};
 	}, [open, rpc]);
 
-	const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
-	const dialogSessionRef = useRef({ open, rpc });
-	dialogSessionRef.current = { open, rpc };
-
 	const handleCancelJob = async (jobId: string) => {
-		if (cancellingIds.has(jobId)) return;
+		if (cancellingRef.current.has(jobId)) return;
+		const gen = openGenRef.current;
 		const originRpc = rpc;
+		cancellingRef.current.add(jobId);
 		setCancellingIds(prev => {
 			const next = new Set(prev);
 			next.add(jobId);
@@ -184,14 +190,14 @@ export function JobsDialog() {
 		});
 		try {
 			const response = await originRpc.cancelJob(jobId);
-			if (!dialogSessionRef.current.open || dialogSessionRef.current.rpc !== originRpc) return;
+			if (openGenRef.current !== gen) return;
 			if (!response.success) throw new Error(response.error);
 			const cancelled = (response.data as { cancelled?: boolean } | undefined)?.cancelled;
 			if (cancelled === false) {
 				toast({ variant: "info", message: t("jobs.stopSkipped") });
 			}
 			const refreshed = await originRpc.getJobs();
-			if (!dialogSessionRef.current.open || dialogSessionRef.current.rpc !== originRpc) return;
+			if (openGenRef.current !== gen) return;
 			if (refreshed.success) {
 				const result = refreshed.data as RpcJobsResult;
 				setJobs(result.jobs);
@@ -199,11 +205,12 @@ export function JobsDialog() {
 				setUpdatedAt(Date.now());
 			}
 		} catch (cause) {
-			if (dialogSessionRef.current.open && dialogSessionRef.current.rpc === originRpc) {
+			if (openGenRef.current === gen) {
 				setError(describeError(cause));
 			}
 		} finally {
-			if (dialogSessionRef.current.rpc === originRpc) {
+			if (openGenRef.current === gen) {
+				cancellingRef.current.delete(jobId);
 				setCancellingIds(prev => {
 					if (!prev.has(jobId)) return prev;
 					const next = new Set(prev);
@@ -264,7 +271,7 @@ export function JobsDialog() {
 					typeof job.completionPercent === "number" &&
 					Number.isFinite(job.completionPercent) ? (
 						<span className="shrink-0 font-mono text-omp-xs tabular-nums text-(--omp-dim)">
-							{Math.round(job.completionPercent)}%
+							{Math.max(0, Math.min(100, Math.round(job.completionPercent)))}%
 						</span>
 					) : null}
 					{agentId && agentId !== job.id ? (
@@ -325,7 +332,7 @@ export function JobsDialog() {
 									isFailed && "text-[var(--omp-error)]",
 								)}
 							>
-								<AnsiText text={job.errorPreview ?? job.resultPreview ?? ""} />
+								<AnsiText text={(job.errorPreview ?? job.resultPreview ?? "").replace(/\t/g, "    ")} />
 							</pre>
 							{job.previewTruncated && <p>{t("diffPanel.previewLimited")}</p>}
 						</details>

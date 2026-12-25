@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isLocalDockerHostUrl, matchesSavedRemoteHost } from "../shared/bot-host-url";
 import type {
 	RemoteExposureMode,
 	RemoteHostBackend,
@@ -41,8 +42,9 @@ function canonicalizeHostUrl(raw: string): string {
 	}
 }
 
-function sanitizeOptionalPort(value: number | null | undefined): number | null | undefined {
+function sanitizeOptionalPort(value: number | "" | null | undefined): number | null | undefined {
 	if (value === undefined || value === null) return value;
+	if (value === "") return null;
 	if (!Number.isInteger(value) || value < 1 || value > 65535) return undefined;
 	return value;
 }
@@ -69,6 +71,8 @@ function sanitizeOptionalHttpUrl(value: string | null | undefined): string | nul
 export interface StoredBotHostCredential {
 	baseUrl: string;
 	encryptedToken: string;
+	isLocalDocker?: boolean;
+	saveToSavedHosts?: boolean;
 }
 
 export interface StoredSavedRemoteHost {
@@ -193,7 +197,14 @@ export class BotHostCredentialStore {
 		try {
 			const token = this.#encryption.decryptString(Buffer.from(stored.encryptedToken, "base64"));
 			if (!token) return null;
-			return { baseUrl: stored.baseUrl.replace(/\/+$/, ""), token };
+			const baseUrl = canonicalizeHostUrl(stored.baseUrl);
+			const isLocalDocker =
+				stored.isLocalDocker === true || stored.saveToSavedHosts === false || isLocalDockerHostUrl(baseUrl);
+			return {
+				baseUrl,
+				token,
+				...(isLocalDocker ? { saveToSavedHosts: false } : {}),
+			};
 		} catch {
 			return null;
 		}
@@ -203,7 +214,11 @@ export class BotHostCredentialStore {
 		if (!this.#canEncrypt()) throw new Error("Secure credential storage is unavailable.");
 		const normalizedUrl = canonicalizeHostUrl(credential.baseUrl);
 		const encryptedToken = this.#encryption.encryptString(credential.token).toString("base64");
-		this.#store.set("botHost", { baseUrl: normalizedUrl, encryptedToken });
+		const storedCredential: StoredBotHostCredential =
+			credential.saveToSavedHosts === false
+				? { baseUrl: normalizedUrl, encryptedToken, isLocalDocker: true, saveToSavedHosts: false }
+				: { baseUrl: normalizedUrl, encryptedToken };
+		this.#store.set("botHost", storedCredential);
 
 		if (credential.saveToSavedHosts === false) return;
 
@@ -253,11 +268,19 @@ export class BotHostCredentialStore {
 	}
 
 	listSavedHosts(): SavedRemoteHost[] {
+		const rawSaved = this.#store.get("savedHosts");
 		const saved = this.#readSavedRaw();
-		if (saved.length === 0) {
+		if (rawSaved === undefined && saved.length === 0) {
 			const legacy = this.#store.get("botHost");
-			if (legacy && typeof legacy.baseUrl === "string" && typeof legacy.encryptedToken === "string") {
-				const normalizedUrl = legacy.baseUrl.replace(/\/+$/, "");
+			if (
+				legacy &&
+				typeof legacy.baseUrl === "string" &&
+				typeof legacy.encryptedToken === "string" &&
+				legacy.saveToSavedHosts !== false &&
+				legacy.isLocalDocker !== true &&
+				!isLocalDockerHostUrl(legacy.baseUrl)
+			) {
+				const normalizedUrl = canonicalizeHostUrl(legacy.baseUrl);
 				const migrated: StoredSavedRemoteHost = {
 					id: randomUUID(),
 					name: defaultHostName(normalizedUrl),
@@ -348,7 +371,7 @@ export class BotHostCredentialStore {
 		const next = saved.filter(item => item.id !== id);
 		this.#store.set("savedHosts", next);
 		const active = this.#store.get("botHost");
-		if (target && active && canonicalizeHostUrl(active.baseUrl) === canonicalizeHostUrl(target.baseUrl)) {
+		if (target && active && matchesSavedRemoteHost(target, active.baseUrl)) {
 			this.#store.delete("botHost");
 		}
 		return [...next]
@@ -390,7 +413,19 @@ export function createFileBackedEncryption(keyFilePath: string): BotHostEncrypti
 		const dir = path.dirname(keyFilePath);
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const fresh = randomBytes(FILE_ENC_KEY_BYTES);
-		fs.writeFileSync(keyFilePath, fresh, { mode: 0o600 });
+		try {
+			fs.writeFileSync(keyFilePath, fresh, { mode: 0o600, flag: "wx" });
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+				const existing = fs.readFileSync(keyFilePath);
+				if (existing.length === FILE_ENC_KEY_BYTES) {
+					cachedKey = existing;
+					return existing;
+				}
+				throw new Error(`Corrupt bot host encryption key file (${existing.length} bytes).`);
+			}
+			throw err;
+		}
 		try {
 			fs.chmodSync(keyFilePath, 0o600);
 		} catch {

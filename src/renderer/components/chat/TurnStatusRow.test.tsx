@@ -1,9 +1,10 @@
 import { parseHTML } from "linkedom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { useToastStore } from "../../stores/toast";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 Object.assign(globalThis as Record<string, unknown>, {
@@ -39,6 +40,8 @@ afterEach(async () => {
 	await act(async () => root?.unmount());
 	container?.remove();
 	useSessionStore.getState().reset();
+	useToastStore.setState({ toasts: [] });
+	delete (window as unknown as { omp?: unknown }).omp;
 });
 
 describe("TurnStatusRow", () => {
@@ -82,5 +85,25 @@ describe("TurnStatusRow", () => {
 
 		await act(async () => useSessionStore.setState({ compactionInfo: { reason: "threshold", action: "telepathy" } }));
 		expect(container.textContent).toContain("Auto context-full maintenance…");
+	});
+
+	it("surfaces an error toast instead of leaking unhandled rejection when Stop fails on retry/compaction", async () => {
+		const abortCompaction = vi.fn(async () => {
+			throw new Error("compaction abort failed");
+		});
+		(window as unknown as { omp?: unknown }).omp = { rpc: { abortCompaction } };
+		useSessionStore.setState({ manualMaintenance: { kind: "compact", startedAt: Date.now() - 1000 } });
+		await mount();
+
+		const stopBtn = container.querySelector("button") as HTMLButtonElement | null;
+		expect(stopBtn).not.toBeNull();
+		await act(async () => {
+			stopBtn?.click();
+			await Promise.resolve();
+		});
+		expect(abortCompaction).toHaveBeenCalledTimes(1);
+		expect(useToastStore.getState().toasts.some(item => item.message?.includes("compaction abort failed"))).toBe(
+			true,
+		);
 	});
 });

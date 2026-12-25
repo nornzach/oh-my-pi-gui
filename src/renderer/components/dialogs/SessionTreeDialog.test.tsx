@@ -10,9 +10,10 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
-import type { RpcResponse } from "../../../shared/rpc-types";
+import type { RpcCommand, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { type SessionRuntime, SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useTabsStore } from "../../stores/tabs";
 import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -212,6 +213,21 @@ afterEach(async () => {
 	useTabsStore.getState().reset();
 	useToastStore.setState({ toasts: [] });
 });
+
+function ReactiveSessionTreeHost({
+	runtimeMe,
+	runtimeOwner,
+}: {
+	runtimeMe: SessionRuntime;
+	runtimeOwner: SessionRuntime;
+}) {
+	const activeTabId = useTabsStore(state => state.activeTabId);
+	return (
+		<SessionRuntimeProvider runtime={activeTabId === "t-owner" ? runtimeOwner : runtimeMe}>
+			<SessionTreeDialog />
+		</SessionRuntimeProvider>
+	);
+}
 
 describe("SessionTreeDialog", () => {
 	it("preserves the empty state", async () => {
@@ -566,5 +582,126 @@ describe("SessionTreeDialog", () => {
 
 		expect(rpc.switchLeaf).toHaveBeenCalledWith("m1", undefined);
 		expect(useUiStore.getState().sessionTreeOpen).toBe(false);
+	});
+
+	it("keeps node selection when clicking zoom toolbar buttons and closes node menu on Escape before closing dialog", async () => {
+		installMockOmp({
+			getBranchMessages: vi.fn(async () =>
+				success({
+					messages: [
+						{ entryId: "m1", text: "alpha prompt" },
+						{ entryId: "m2", text: "beta prompt" },
+					],
+				}),
+			),
+		});
+		seedSession("tree-toolbar-esc");
+		await mount(<SessionTreeDialog />);
+
+		const card = nodeCards().find(el => el.getAttribute("data-tree-node") === "m1")!;
+		await pointer(card, "pointerdown", 100, 100);
+		await pointer(canvas(), "pointerup", 100, 100);
+		await flush();
+		expect(document.body.textContent).toContain("alpha prompt");
+
+		const zoomIn = queryAll('button[aria-label="Zoom in"]')[0]!;
+		await pointer(zoomIn, "pointerdown", 10, 10);
+		await pointer(zoomIn, "pointerup", 10, 10);
+		await click(zoomIn);
+		await flush();
+		// Selection detail footer must still be visible (not cleared by canvas pan click).
+		expect(document.body.textContent).toContain("alpha prompt");
+		expect(document.body.textContent).toContain("125%");
+
+		// Open node corner menu, then press Escape: menu closes while dialog stays open.
+		const menuBtn = card.querySelector("button")!;
+		await click(menuBtn);
+		await flush();
+		expect(document.body.textContent).toContain("Switch to this point");
+
+		const esc = new Event("keydown", { bubbles: true, cancelable: true });
+		(esc as unknown as { key: string }).key = "Escape";
+		await dispatch(document as unknown as TestElement, esc);
+		await flush();
+		expect(useUiStore.getState().sessionTreeOpen).toBe(true);
+		expect(document.body.textContent).not.toContain("Switch to this point");
+	});
+
+	it("ignores IME-composing keyboard navigation on the tree canvas", async () => {
+		const rpc = installMockOmp({
+			getBranchMessages: vi.fn(async () => success({ messages: [{ entryId: "m1", text: "alpha" }] })),
+		});
+		seedSession("tree-ime");
+		await mount(<SessionTreeDialog />);
+
+		const imeDown = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.assign(imeDown, { key: "ArrowDown", isComposing: true });
+		await dispatch(document as unknown as TestElement, imeDown);
+		await flush();
+		// Node was not selected while composing, so Enter cannot trigger switchLeaf.
+		const imeEnter = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.assign(imeEnter, { key: "Enter", isComposing: true });
+		await dispatch(document as unknown as TestElement, imeEnter);
+		await flush();
+		expect(rpc.switchLeaf).not.toHaveBeenCalled();
+	});
+
+	it("closes after cross-tab F-OWN routeToSessionOwner even when tabId changes inside SessionRuntimeProvider", async () => {
+		const command = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			if (cmd.type === "get_branch_messages") return success({ messages: [{ entryId: "m1", text: "alpha" }] });
+			return success({});
+		});
+		const runtimeMe: SessionRuntime = { tabId: "t-me", command, stores: new Map() };
+		const runtimeOwner: SessionRuntime = { tabId: "t-owner", command, stores: new Map() };
+		installMockOmp();
+		installOwnerMocks({ tabId: "t-owner", winId: 1 });
+		useSessionStore.setState({ sessionFile: "/sessions/x.jsonl", sessionId: "tree-owned-ctx" });
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t-me", cwd: "/a", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t-owner", cwd: "/a", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t-me",
+			bundles: new Map(),
+		});
+		useUiStore.getState().openSessionTree();
+
+		await mount(<ReactiveSessionTreeHost runtimeMe={runtimeMe} runtimeOwner={runtimeOwner} />);
+		await triggerSwitchToThisPoint("m1");
+
+		expect(useTabsStore.getState().activeTabId).toBe("t-owner");
+		expect(useUiStore.getState().sessionTreeOpen).toBe(false);
+	});
+
+	it("clears branching state when reloading onto a tab whose sidecar is not ready", async () => {
+		const pendingSwitch = Promise.withResolvers<RpcResponse>();
+		const rpc = installMockOmp({
+			getBranchMessages: vi.fn(async () => success({ messages: [{ entryId: "m1", text: "alpha" }] })),
+			switchLeaf: vi.fn(() => pendingSwitch.promise),
+		});
+		seedSession("tree-disconnected-target");
+		await mount(<SessionTreeDialog />);
+
+		// Start switchLeaf so branching is non-null.
+		const card = nodeCards().find(el => el.getAttribute("data-tree-node") === "m1")!;
+		await click(card.querySelector("button")!);
+		const switchItem = queryAll("button").find(button => button.textContent?.includes("Switch to this point"))!;
+		await click(switchItem);
+		expect(rpc.switchLeaf).toHaveBeenCalledTimes(1);
+
+		// Sidecar drops (!sidecarReady), then recovers: branching must have been cleared
+		// rather than left stuck, allowing another switchLeaf attempt.
+		await act(async () => useSessionStore.setState({ status: "exited" }));
+		await flush();
+		await act(async () => useSessionStore.setState({ status: "ready" }));
+		await flush();
+
+		const cardAfter = nodeCards().find(el => el.getAttribute("data-tree-node") === "m1")!;
+		await click(cardAfter.querySelector("button")!);
+		const switchItemAfter = queryAll("button").find(button => button.textContent?.includes("Switch to this point"))!;
+		expect(switchItemAfter.disabled).toBe(false);
+
+		pendingSwitch.resolve(success({ cancelled: true }));
+		await flush();
 	});
 });

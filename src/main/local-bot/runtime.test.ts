@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isReadOnlyPluginsApproval, parseBotConfigToolArgs } from "../../shared/bot-core/team-tools";
 import type { BotEvent } from "../../shared/bot-protocol";
 import type { HostToolCallRequest, RpcCommand, RpcResponse, SidecarStatus } from "../../shared/rpc-types";
-import { LocalBotRuntime, type LocalBotSidecar, type LocalBotSidecarSpec } from "./runtime";
+import { buildLocalShellSpawnSpec, LocalBotRuntime, type LocalBotSidecar, type LocalBotSidecarSpec } from "./runtime";
 import { LocalBotStore } from "./store";
 
 type SidecarHandler = (sidecar: FakeSidecar, cmd: RpcCommand, spec: LocalBotSidecarSpec) => Promise<void> | void;
@@ -2923,6 +2923,47 @@ describe("LocalBotRuntime", () => {
 				timeoutMs: 45_000,
 				platforms: ["darwin", "linux"],
 			},
+		});
+	});
+
+	it("buildLocalShellSpawnSpec uses ComSpec with /d /s /c and windowsVerbatimArguments on win32 so quoted commands survive", () => {
+		const quotedCmd = 'echo "hello world" && "C:\\Program Files\\tool.exe" --flag';
+		const winCustom = buildLocalShellSpawnSpec(quotedCmd, {
+			platform: "win32",
+			comSpec: "C:\\Windows\\System32\\cmd.exe",
+			loginShell: true,
+		});
+		expect(winCustom).toEqual({
+			command: "C:\\Windows\\System32\\cmd.exe",
+			args: ["/d", "/s", "/c", `"${quotedCmd}"`],
+			detached: false,
+			windowsVerbatimArguments: true,
+		});
+
+		const winFallback = buildLocalShellSpawnSpec('echo "ok"', {
+			platform: "win32",
+			comSpec: "",
+		});
+		expect(winFallback).toEqual({
+			command: "cmd.exe",
+			args: ["/d", "/s", "/c", '"echo "ok""'],
+			detached: false,
+			windowsVerbatimArguments: true,
+		});
+
+		const posixPrecheck = buildLocalShellSpawnSpec("echo hi", { platform: "linux", loginShell: false });
+		expect(posixPrecheck).toEqual({
+			command: "/bin/sh",
+			args: ["-c", "echo hi"],
+			detached: true,
+		});
+		expect(posixPrecheck.windowsVerbatimArguments).toBeUndefined();
+
+		const posixTerminal = buildLocalShellSpawnSpec("echo hi", { platform: "darwin", loginShell: true });
+		expect(posixTerminal).toEqual({
+			command: "/bin/sh",
+			args: ["-lc", "echo hi"],
+			detached: true,
 		});
 	});
 });

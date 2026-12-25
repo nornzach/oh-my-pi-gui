@@ -45,7 +45,7 @@ import type {
 } from "../../../shared/rpc-types";
 import { applyModelInfo, hydrateTabSession, refreshModelState } from "../../hooks/use-rpc-events";
 import { prefillComposer } from "../../lib/command-registry";
-import { describeProviderError } from "../../lib/errors";
+import { describeError, describeProviderError } from "../../lib/errors";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -174,6 +174,8 @@ export function ModelPicker() {
 
 	const requestVersion = useRef(0);
 	const roleSearchVersion = useRef(0);
+	const switchingRef = useRef(false);
+	const settingDefaultRef = useRef(false);
 
 	const dismiss = useCallback(() => {
 		if (!useUiStore.getState().modelPickerOpen) return;
@@ -190,15 +192,17 @@ export function ModelPicker() {
 		const place = () => {
 			const rect = anchor?.getBoundingClientRect();
 			const workspace = fallback?.getBoundingClientRect();
-			const width = Math.min(480, Math.max(0, window.innerWidth - 24));
-			const left = Math.max(12, Math.min(rect?.left ?? (workspace?.left ?? 0) + 16, window.innerWidth - width - 12));
-			const above = (composer?.getBoundingClientRect().top ?? rect?.top ?? window.innerHeight - 60) - 8;
+			const viewportW = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1024;
+			const viewportH = Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 768;
+			const width = Math.min(480, Math.max(0, viewportW - 24));
+			const left = Math.max(12, Math.min(rect?.left ?? (workspace?.left ?? 0) + 16, viewportW - width - 12));
+			const above = (composer?.getBoundingClientRect().top ?? rect?.top ?? viewportH - 60) - 8;
 			const below = (rect?.bottom ?? 0) + 8;
 			const spaceAbove = above - 12;
-			const spaceBelow = window.innerHeight - below - 12;
+			const spaceBelow = viewportH - below - 12;
 			setPosition(
 				spaceAbove >= 200 || spaceAbove >= spaceBelow
-					? { left, width, bottom: window.innerHeight - above, maxHeight: Math.min(400, spaceAbove) }
+					? { left, width, bottom: viewportH - above, maxHeight: Math.min(400, spaceAbove) }
 					: { left, width, top: below, maxHeight: Math.min(400, spaceBelow) },
 			);
 		};
@@ -556,9 +560,11 @@ export function ModelPicker() {
 		roleOptions?: { role?: string; thinkingLevel?: ThinkingLevel | "auto" },
 		optionKeyOverride?: string,
 	) => {
-		if (!sidecarReady || switching !== null) return;
+		if (!sidecarReady || switchingRef.current || switching !== null) return;
+		const version = requestVersion.current;
 		const key = optionKeyOverride ?? `${provider}/${modelId}`;
 		const desiredSpeed = speedOverride ?? (roleQuery === null ? parsedQuery.speed : null);
+		switchingRef.current = true;
 		setSwitching(key);
 		try {
 			// TUI parity: picking a model whose context window is smaller than the
@@ -616,18 +622,20 @@ export function ModelPicker() {
 				if (overContext) await hydrateTabSession(tabId);
 				else void refreshModelState(tabId);
 			}
-			dismiss();
+			if (version === requestVersion.current) dismiss();
 		} catch (cause) {
-			toast({ variant: "error", title: t("modelPicker.failed"), message: String(cause) });
+			toast({ variant: "error", title: t("modelPicker.failed"), message: describeError(cause) });
 		} finally {
+			switchingRef.current = false;
 			setSwitching(null);
 		}
 	};
 
 	const setAsDefault = async (model: ModelInfo) => {
-		if (!sidecarReady || collabGuest || settingDefault !== null) return;
+		if (!sidecarReady || collabGuest || settingDefaultRef.current || settingDefault !== null) return;
 		const version = requestVersion.current;
 		const key = `${model.provider}/${model.id}`;
+		settingDefaultRef.current = true;
 		setSettingDefault(key);
 		try {
 			// Preserve any compatible saved thinking level on `default` (matching DefaultModelSetting),
@@ -688,9 +696,10 @@ export function ModelPicker() {
 				await refreshPickerMetadata(version);
 			}
 		} catch (cause) {
-			toast({ variant: "error", title: t("modelRoles.failed"), message: String(cause) });
+			toast({ variant: "error", title: t("modelRoles.failed"), message: describeError(cause) });
 		} finally {
-			setSettingDefault(null);
+			settingDefaultRef.current = false;
+			if (version === requestVersion.current) setSettingDefault(null);
 		}
 	};
 

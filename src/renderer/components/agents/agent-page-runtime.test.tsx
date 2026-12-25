@@ -144,4 +144,51 @@ describe("agent page runtime", () => {
 		// The conversation's own tool cards are untouched.
 		expect(stateOf<ToolsStore>(parent, "tools").activeTools.size).toBe(0);
 	});
+
+	it("reads once (not twice) when mounting a page for an already-completed agent", async () => {
+		const page = createAgentPageRuntime(parent, "a1");
+		await act(async () => root.render(<Reader agent={snapshot("completed")} runtime={page} />));
+		await tick(POLL_MS * 3);
+
+		expect(fromBytes()).toEqual([0]);
+	});
+
+	it("settles previously running tools to aborted when reopening an ended page with no new bytes", async () => {
+		// Override byte 100 to return no new messages (simulating a subagent aborted before writing toolResult).
+		parentCommand.mockImplementation(async (command: RpcCommand): Promise<RpcResponse> => {
+			if (command.type !== "get_subagent_messages") {
+				return { type: "response", command: command.type, success: true, data: {} };
+			}
+			const fromByte = command.fromByte ?? 0;
+			if (fromByte === 0) {
+				return {
+					type: "response",
+					command: command.type,
+					success: true,
+					data: { messages: [readCall("t1", "src/a.ts")], nextByte: 100 },
+				};
+			}
+			return {
+				type: "response",
+				command: command.type,
+				success: true,
+				data: { messages: [], nextByte: 100 },
+			};
+		});
+
+		const page = createAgentPageRuntime(parent, "a1");
+		await act(async () => root.render(<Reader agent={snapshot("running")} runtime={page} />));
+		await tick(0);
+		expect(stateOf<ToolsStore>(page, "tools").activeTools.get("t1")?.status).toBe("running");
+
+		// User switches away (unmounts page) while subagent aborts with no new JSONL bytes.
+		await act(async () => root.unmount());
+		root = createRoot(container);
+
+		// User reopens the cached page runtime now that the subagent is no longer working.
+		await act(async () => root.render(<Reader agent={snapshot("error")} runtime={page} />));
+		await tick(0);
+
+		expect(stateOf<ToolsStore>(page, "tools").activeTools.get("t1")?.status).toBe("aborted");
+	});
 });

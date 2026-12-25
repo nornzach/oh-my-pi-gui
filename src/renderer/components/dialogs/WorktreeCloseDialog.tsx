@@ -8,8 +8,9 @@
  * so the sidecar's cwd-inside-removed-dir never matters.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RpcGitStatus } from "../../../shared/rpc-types";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { replaceWithBlankTab } from "../../lib/tab-close";
 import { useSessionFolders } from "../../stores/session-folders";
@@ -29,12 +30,21 @@ export function WorktreeCloseDialog() {
 
 	const [query, setQuery] = useState<QueryState>({ phase: "loading" });
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
 	const promptTabId = prompt?.tabId ?? null;
 	const tabReady = tab?.status === "ready";
+	const hasWorktree = Boolean(tab?.worktree);
+
+	useEffect(() => {
+		if (promptTabId && !hasWorktree && !busyRef.current) {
+			closePrompt();
+		}
+	}, [closePrompt, hasWorktree, promptTabId]);
 
 	useEffect(() => {
 		if (!promptTabId) return;
 		setQuery({ phase: "loading" });
+		busyRef.current = false;
 		setBusy(false);
 		if (!tabReady) {
 			setQuery({ phase: "error" });
@@ -61,33 +71,43 @@ export function WorktreeCloseDialog() {
 	const status = query.phase === "ready" ? query.status : null;
 	const dirty = status !== null && (status.staged > 0 || status.unstaged > 0 || status.untracked > 0);
 
-	const finish = () => {
-		closePrompt();
+	const finish = (targetTabId = prompt.tabId) => {
+		if (useUiStore.getState().worktreeClosePrompt?.tabId === targetTabId) closePrompt();
 		const tabsState = useTabsStore.getState();
+		const liveTab = tabsState.tabs.find(entry => entry.id === targetTabId);
+		if (!liveTab) return;
 		if (tabsState.tabs.length <= 1 && useSessionFolders.getState().folders.length === 0) {
-			void replaceWithBlankTab(tab);
+			void replaceWithBlankTab(liveTab).catch(cause => {
+				toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: describeError(cause) });
+			});
 			return;
 		}
-		void closeTab(prompt.tabId);
+		void closeTab(targetTabId).catch(cause => {
+			toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: describeError(cause) });
+		});
 	};
 
 	const removeAndClose = async (force: boolean) => {
-		if (!sidecarReady || busy) return;
+		if (!sidecarReady || busyRef.current || busy) return;
+		const targetTabId = prompt.tabId;
+		const targetCwd = tab.cwd;
+		busyRef.current = true;
 		setBusy(true);
 		try {
 			const response = await window.omp.rpc.commandForTab(
-				prompt.tabId,
-				{ type: "worktree_remove", path: tab.cwd, force },
+				targetTabId,
+				{ type: "worktree_remove", path: targetCwd, force },
 				60_000,
 			);
 			if (!response.success) {
 				toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: response.error });
 				return;
 			}
-			finish();
+			finish(targetTabId);
 		} catch (error) {
-			toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: String(error) });
+			toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: describeError(error) });
 		} finally {
+			busyRef.current = false;
 			setBusy(false);
 		}
 	};
@@ -130,13 +150,14 @@ export function WorktreeCloseDialog() {
 						{query.phase === "ready" && (
 							<Button
 								variant={dirty ? "danger" : "primary"}
+								disabled={!sidecarReady || busy}
 								loading={busy}
 								onClick={() => void removeAndClose(dirty)}
 							>
 								{dirty ? t("worktreeClose.forceDelete") : t("worktreeClose.delete")}
 							</Button>
 						)}
-						<Button variant="ghost" onClick={finish} disabled={busy}>
+						<Button variant="ghost" onClick={() => finish()} disabled={busy}>
 							{t("worktreeClose.keep")}
 						</Button>
 						<Button variant="ghost" onClick={closePrompt} disabled={busy}>

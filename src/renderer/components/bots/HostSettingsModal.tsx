@@ -18,10 +18,15 @@ import {
 	Trash2,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+	findMatchingSavedRemoteHost,
+	getSavedHostCandidateUrls,
+	matchesSavedRemoteHost,
+} from "../../../shared/bot-host-url";
 import type { BotMigrationResult, RemoteHostBackend, SavedRemoteHost } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { buildCandidateHostUrls, useBotHostStore } from "../../stores/bot-host";
+import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, Spinner } from "../common";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { RemoteDeployModal } from "./RemoteDeployModal";
@@ -32,24 +37,11 @@ export interface HostSettingsModalProps {
 }
 
 function extractPort(hostUrl: string | null): string {
-	if (!hostUrl) return "4195";
+	if (!hostUrl) return "8080";
 	try {
-		return new URL(hostUrl).port || "4195";
+		return new URL(hostUrl).port || "8080";
 	} catch {
-		return "4195";
-	}
-}
-
-function normalizeUrlKey(raw: string | null | undefined): string {
-	if (!raw) return "";
-	const trimmed = raw.trim().replace(/\/+$/, "");
-	try {
-		const parsed = new URL(trimmed);
-		const defaultPort = parsed.protocol === "https:" ? "443" : "80";
-		const port = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : "";
-		return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${parsed.pathname.replace(/\/+$/, "")}`;
-	} catch {
-		return trimmed;
+		return "8080";
 	}
 }
 
@@ -74,7 +66,7 @@ function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: 
 }
 
 async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Promise<SavedHostHealthProbe> {
-	const urls = buildCandidateHostUrls(item);
+	const urls = getSavedHostCandidateUrls(item);
 	for (let i = 0; i < urls.length; i += 1) {
 		if (signal.aborted) return { state: "offline" };
 		const startedAt = Date.now();
@@ -89,10 +81,12 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 			if (res.ok) {
 				const latencyMs = Math.max(1, Date.now() - startedAt);
 				const data = (await res.json().catch(() => ({}))) as {
+					ok?: unknown;
 					hostBackend?: unknown;
 					hostVersion?: unknown;
 					capabilities?: unknown;
 				};
+				if (data.ok === false) continue;
 				const backend =
 					data.hostBackend === "native" || data.hostBackend === "docker" ? data.hostBackend : undefined;
 				const hostVersion = typeof data.hostVersion === "string" ? data.hostVersion : undefined;
@@ -140,7 +134,6 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const upgradeRemoteHost = useBotHostStore(s => s.upgradeRemoteHost);
 	const cancelRemoteUpgrade = useBotHostStore(s => s.cancelRemoteUpgrade);
 	const syncLocalBotsToRemote = useBotHostStore(s => s.syncLocalBotsToRemote);
-	const cancelRemoteDeploy = useBotHostStore(s => s.cancelRemoteDeploy);
 	const disconnect = useBotHostStore(s => s.disconnect);
 	const reconnectNow = useBotHostStore(s => s.reconnectNow);
 	const refreshDockerStatus = useBotHostStore(s => s.refreshDockerStatus);
@@ -178,6 +171,8 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const copiedTimerRef = useRef<number | null>(null);
 	const dockerCheckGenRef = useRef(0);
 	const connectAttemptGenRef = useRef(0);
+	const modalSessionRef = useRef(0);
+	const upgradeCancelledRef = useRef(false);
 	const healthProbeAbortRef = useRef<AbortController | null>(null);
 	const prevConnUrlRef = useRef<string | null>(connection?.baseUrl ?? null);
 
@@ -245,14 +240,17 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	}, [refreshDockerStatus]);
 
 	useEffect(() => {
+		const sessionId = ++modalSessionRef.current;
 		if (!open) {
 			dockerCheckGenRef.current += 1;
 			connectAttemptGenRef.current += 1;
+			upgradeCancelledRef.current = false;
 			healthProbeAbortRef.current?.abort();
 			healthProbeAbortRef.current = null;
 			setProbingHosts(false);
 			setPairingBusy(false);
 			setConnectingHostId(null);
+			setCopiedPairingCode(false);
 			setDockerChecking(false);
 			setDockerCheckFailed(false);
 			setError(null);
@@ -268,18 +266,20 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 			return;
 		}
 		void loadSavedRemoteHosts().then(hosts => {
+			if (sessionId !== modalSessionRef.current) return;
 			runHostHealthProbes(hosts);
 		});
-		if (hostMode === "local-docker") {
-			setDockerPanelOpen(true);
-			void runDockerCheck();
-		}
-	}, [open, hostMode, loadSavedRemoteHosts, runDockerCheck, runHostHealthProbes]);
+	}, [open, loadSavedRemoteHosts, runHostHealthProbes]);
 
-	const activeRemoteNormalized = normalizeUrlKey(connection?.baseUrl);
+	useEffect(() => {
+		if (!open || hostMode !== "local-docker") return;
+		setDockerPanelOpen(true);
+		void runDockerCheck();
+	}, [open, hostMode, runDockerCheck]);
+
 	const matchedSavedRemote =
-		hostMode === "remote" && activeRemoteNormalized
-			? (savedRemoteHosts.find(h => normalizeUrlKey(h.baseUrl) === activeRemoteNormalized) ?? null)
+		hostMode === "remote" && connection?.baseUrl
+			? (findMatchingSavedRemoteHost(savedRemoteHosts, connection.baseUrl) ?? null)
 			: null;
 	const orphanedActiveConnection =
 		hostMode === "remote" && connection !== null && matchedSavedRemote === null ? connection : null;
@@ -316,12 +316,18 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	};
 
 	const handleUpgradeHost = async (item?: SavedRemoteHost) => {
+		const sessionId = modalSessionRef.current;
+		upgradeCancelledRef.current = false;
 		setError(null);
 		setNotice(null);
 		const resolved = item ?? matchedSavedRemote ?? undefined;
 		const res = await upgradeRemoteHost(resolved?.id);
+		if (sessionId !== modalSessionRef.current) return;
 		if (res.ok) {
 			setNotice(res.message);
+			return;
+		}
+		if (res.status === "cancelled" || upgradeCancelledRef.current) {
 			return;
 		}
 		if (res.status === "needs_ssh") {
@@ -333,12 +339,15 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	};
 
 	const handleSwitchToLocal = () => {
+		const sessionId = modalSessionRef.current;
 		resetLocalConnectState();
 		setError(null);
 		setNotice(null);
 		setSyncOpen(false);
 		setSyncResult(null);
-		void switchHostMode("local").catch(err => setError(botErrorMessage(err)));
+		void switchHostMode("local").catch(err => {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		});
 	};
 
 	const handleDisconnect = () => {
@@ -351,6 +360,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	};
 
 	const handleRunSync = async () => {
+		const sessionId = modalSessionRef.current;
 		setError(null);
 		setNotice(null);
 		setSyncResult(null);
@@ -361,8 +371,10 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 				includeMessages,
 				conflictStrategy: "merge",
 			});
+			if (sessionId !== modalSessionRef.current) return;
 			setSyncResult(res);
 		} catch (err) {
+			if (sessionId !== modalSessionRef.current) return;
 			setError(botErrorMessage(err));
 		}
 	};
@@ -370,11 +382,14 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const handleCopyPairing = () => {
 		if (!activePairingCode) return;
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(activePairingCode).then(() => {
-				setCopiedPairingCode(true);
-				if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-				copiedTimerRef.current = window.setTimeout(() => setCopiedPairingCode(false), 1800);
-			});
+			void navigator.clipboard
+				.writeText(activePairingCode)
+				.then(() => {
+					setCopiedPairingCode(true);
+					if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+					copiedTimerRef.current = window.setTimeout(() => setCopiedPairingCode(false), 1800);
+				})
+				.catch(() => undefined);
 		}
 	};
 
@@ -514,7 +529,15 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 								</span>
 								<div className="flex items-center gap-2">
 									<span className="font-mono text-(--omp-muted)">{remoteDeployProgress?.percent ?? 5}%</span>
-									<Button type="button" size="sm" variant="ghost" onClick={() => void cancelRemoteDeploy()}>
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											upgradeCancelledRef.current = true;
+											cancelRemoteUpgrade();
+										}}
+									>
 										{t("common.cancel")}
 									</Button>
 								</div>
@@ -558,7 +581,15 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 								<Spinner size="sm" />
 								{t("bots.hostUpgrade.upgrading")}
 							</span>
-							<Button type="button" size="sm" variant="ghost" onClick={() => cancelRemoteUpgrade()}>
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								onClick={() => {
+									upgradeCancelledRef.current = true;
+									cancelRemoteUpgrade();
+								}}
+							>
 								{t("common.cancel")}
 							</Button>
 						</div>
@@ -733,7 +764,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 									</div>
 								</div>
 								<div className="flex flex-wrap items-center justify-between gap-2 border-t border-(--omp-border-muted)/60 pt-2 text-omp-xxs">
-									{activePairingCode ? (
+									{isRemoteConnected && activePairingCode ? (
 										<div className="flex items-center gap-1.5 text-(--omp-muted)">
 											<span>{t("bots.currentPairingCode")}:</span>
 											<code className="font-mono font-semibold tracking-wider text-(--omp-text)">
@@ -753,13 +784,24 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 											</button>
 										</div>
 									) : (
-										<span className="text-(--omp-muted)">{t("bots.remotePaired")}</span>
+										<span className="text-(--omp-muted)">
+											{isRemoteConnected
+												? t("bots.remotePaired")
+												: connectionState === "connecting"
+													? t("bots.connection.connecting")
+													: t("bots.hostSwitcher.reconnecting")}
+										</span>
 									)}
 									<div className="flex items-center gap-2.5">
 										{!isRemoteConnected && connectionState !== "connecting" && (
 											<button
 												type="button"
-												onClick={() => void reconnectNow().catch(err => setError(botErrorMessage(err)))}
+												onClick={() => {
+													const sessionId = modalSessionRef.current;
+													void reconnectNow().catch(err => {
+														if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+													});
+												}}
 												className="text-(--omp-accent) hover:underline"
 											>
 												{t("bots.reconnect")}
@@ -770,7 +812,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 											onClick={handleDisconnect}
 											className="text-(--omp-muted) hover:text-(--omp-error)"
 										>
-											{t("bots.disconnect")}
+											{connectionState === "connecting" ? t("common.cancel") : t("bots.disconnect")}
 										</button>
 									</div>
 								</div>
@@ -787,8 +829,9 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 								{savedRemoteHosts.map(item => {
 									const isSelected =
 										isRemoteSelected &&
-										(activeRemoteNormalized === normalizeUrlKey(item.baseUrl) ||
-											(item.publicUrl ? activeRemoteNormalized === normalizeUrlKey(item.publicUrl) : false));
+										(matchedSavedRemote
+											? matchedSavedRemote.id === item.id
+											: matchesSavedRemoteHost(item, connection?.baseUrl));
 									const isActive = isSelected && connectionState === "connected";
 									const probe = hostHealthById[item.id];
 									const itemBackend =
@@ -916,7 +959,16 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 																		type="button"
 																		size="sm"
 																		variant="primary"
+																		disabled={
+																			remoteActionBusy || pairingBusy || switchingHostId !== null
+																		}
 																		onClick={() => {
+																			if (
+																				remoteActionBusy ||
+																				pairingBusy ||
+																				switchingHostId !== null
+																			)
+																				return;
 																			setError(null);
 																			setNotice(null);
 																			setSyncOpen(false);
@@ -969,12 +1021,12 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 														type="button"
 														aria-label={t("bots.hostSwitcher.editSsh")}
 														title={t("bots.hostSwitcher.editSsh")}
-														disabled={removingHost}
+														disabled={removingHost || remoteActionBusy}
 														onClick={() => {
 															setDeployInitialHost(item);
 															setDeployModalOpen(true);
 														}}
-														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text)"
+														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
 													>
 														<Settings2 size={12} />
 													</button>
@@ -982,9 +1034,9 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 														type="button"
 														aria-label={t("common.delete")}
 														title={t("common.delete")}
-														disabled={removingHost}
+														disabled={removingHost || isUpgradingThis}
 														onClick={() => setRemoveHostTarget({ id: item.id, name: item.name })}
-														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error)"
+														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-50"
 													>
 														<Trash2 size={12} />
 													</button>
@@ -1026,9 +1078,13 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 														{!isActive && connectionState !== "connecting" && (
 															<button
 																type="button"
-																onClick={() =>
-																	void reconnectNow().catch(err => setError(botErrorMessage(err)))
-																}
+																onClick={() => {
+																	const sessionId = modalSessionRef.current;
+																	void reconnectNow().catch(err => {
+																		if (sessionId === modalSessionRef.current)
+																			setError(botErrorMessage(err));
+																	});
+																}}
 																className="text-(--omp-accent) hover:underline"
 															>
 																{t("bots.reconnect")}
@@ -1109,6 +1165,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 										<Input
 											compact
 											label={t("bots.hostUrl")}
+											disabled={pairingBusy || remoteActionBusy || switchingHostId !== null}
 											value={remoteUrl}
 											onChange={event => setRemoteUrl(event.target.value)}
 											placeholder="https://bots.example.com"
@@ -1116,6 +1173,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 										<Input
 											compact
 											label={t("bots.pairingCode")}
+											disabled={pairingBusy || remoteActionBusy || switchingHostId !== null}
 											value={pairingCode}
 											onChange={event => setPairingCode(event.target.value)}
 											placeholder="ABCD-1234"
@@ -1125,7 +1183,13 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 												type="submit"
 												size="sm"
 												variant="primary"
-												disabled={!remoteUrl.trim() || !pairingCode.trim() || pairingBusy}
+												disabled={
+													!remoteUrl.trim() ||
+													!pairingCode.trim() ||
+													pairingBusy ||
+													remoteActionBusy ||
+													switchingHostId !== null
+												}
 											>
 												{pairingBusy ? (
 													<Spinner size="sm" className="mr-1.5" />
@@ -1167,11 +1231,18 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 									type="button"
 									size="sm"
 									variant="ghost"
-									disabled={dockerBusy}
+									disabled={dockerBusy || remoteActionBusy || pairingBusy || switchingHostId !== null}
 									onClick={() => {
+										const sessionId = modalSessionRef.current;
 										resetLocalConnectState();
+										setError(null);
+										setNotice(null);
+										setSyncOpen(false);
+										setSyncResult(null);
 										setDockerPanelOpen(true);
-										void switchHostMode("local-docker").catch(err => setError(botErrorMessage(err)));
+										void switchHostMode("local-docker").catch(err => {
+											if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+										});
 									}}
 								>
 									{t("bots.connect")}
@@ -1210,12 +1281,15 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 										<Button
 											size="sm"
 											variant="secondary"
-											disabled={dockerBusy}
+											disabled={dockerBusy || remoteActionBusy || pairingBusy || switchingHostId !== null}
 											onClick={() => {
+												const sessionId = modalSessionRef.current;
 												setError(null);
 												setDockerStopping(true);
 												void stopLocalDocker()
-													.catch(err => setError(botErrorMessage(err)))
+													.catch(err => {
+														if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+													})
 													.finally(() => setDockerStopping(false));
 											}}
 										>
@@ -1227,11 +1301,20 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 											size="sm"
 											variant="primary"
 											disabled={
-												dockerBusy || dockerChecking || dockerCheckFailed || !dockerStatus?.available
+												dockerBusy ||
+												dockerChecking ||
+												dockerCheckFailed ||
+												!dockerStatus?.available ||
+												remoteActionBusy ||
+												pairingBusy ||
+												switchingHostId !== null
 											}
 											onClick={() => {
+												const sessionId = modalSessionRef.current;
 												setError(null);
-												void startLocalDocker().catch(err => setError(botErrorMessage(err)));
+												void startLocalDocker().catch(err => {
+													if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+												});
 											}}
 										>
 											{dockerStarting && <Spinner size="sm" className="mr-1.5" />}
@@ -1269,8 +1352,12 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 					setDeployInitialHost(null);
 				}}
 				onDeployed={() => {
+					const sessionId = modalSessionRef.current;
 					setAddOpen(false);
-					void loadSavedRemoteHosts();
+					void loadSavedRemoteHosts().then(hosts => {
+						if (sessionId !== modalSessionRef.current) return;
+						runHostHealthProbes(hosts);
+					});
 				}}
 			/>
 
@@ -1285,12 +1372,13 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 				}}
 				onConfirm={() => {
 					if (!removeHostTarget || removingHost) return;
+					const sessionId = modalSessionRef.current;
 					setRemovingHost(true);
 					void removeSavedRemoteHost(removeHostTarget.id)
 						.then(() => setRemoveHostTarget(null))
 						.catch(err => {
 							setRemoveHostTarget(null);
-							setError(botErrorMessage(err));
+							if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
 						})
 						.finally(() => setRemovingHost(false));
 				}}

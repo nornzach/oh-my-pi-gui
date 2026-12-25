@@ -135,4 +135,37 @@ describe("AgentRoster rows", () => {
 		expect(spawned).toContain("explore #2");
 		expect(spawned).not.toContain("tokens");
 	});
+
+	it("toggles the More menu closed on repeat trigger click and closes after selecting a menu item", async () => {
+		await mount();
+
+		const moreBtn = document.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement | null;
+		expect(moreBtn).not.toBeNull();
+
+		await act(async () => {
+			moreBtn?.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
+			moreBtn?.click();
+		});
+		expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
+
+		// pointerdown + click on trigger toggles closed instead of pointerdown-close + click-reopen.
+		await act(async () => {
+			moreBtn?.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
+			moreBtn?.click();
+		});
+		expect(document.body.querySelector('[role="menu"]')).toBeNull();
+
+		// Selecting an item closes the menu.
+		await act(async () => {
+			moreBtn?.click();
+		});
+		const expandItem = [...document.body.querySelectorAll("[data-menu-item]")].find(item =>
+			item.textContent?.includes("Expand all"),
+		) as HTMLButtonElement | undefined;
+		expect(expandItem).toBeDefined();
+		await act(async () => {
+			expandItem?.click();
+		});
+		expect(document.body.querySelector('[role="menu"]')).toBeNull();
+	});
 });

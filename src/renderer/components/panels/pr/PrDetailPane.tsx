@@ -14,6 +14,7 @@ import {
 	ExternalLink,
 	GitBranch,
 	GitMerge,
+	GitPullRequest,
 	GitPullRequestClosed,
 	GitPullRequestDraft,
 	MessageSquare,
@@ -88,6 +89,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 	const t = useT();
 	const detail = usePrCenterStore(state => state.detail);
 	const detailLoading = usePrCenterStore(state => state.detailLoading);
+	const checkingOut = usePrCenterStore(state => state.checkingOut);
 	const listState = usePrCenterStore(state => state.listState);
 	const selected = usePrCenterStore(state => state.selected);
 	const error = usePrCenterStore(state => state.error);
@@ -270,8 +272,12 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 				<div className="flex items-start gap-2">
 					{detail.isDraft ? (
 						<GitPullRequestDraft size={14} className="mt-0.5 shrink-0 text-(--omp-muted)" />
+					) : prState === "MERGED" ? (
+						<GitMerge size={14} className="mt-0.5 shrink-0 text-(--omp-accent)" />
+					) : prState === "CLOSED" ? (
+						<GitPullRequestClosed size={14} className="mt-0.5 shrink-0 text-(--omp-error)" />
 					) : (
-						<GitPullRequestClosed size={14} className="mt-0.5 shrink-0 text-(--omp-success)" />
+						<GitPullRequest size={14} className="mt-0.5 shrink-0 text-(--omp-success)" />
 					)}
 					<h2 className="min-w-0 flex-1 text-omp-lg font-medium leading-snug text-(--omp-text)">
 						<span className="text-(--omp-dim)">#{detail.number}</span> {detail.title}
@@ -300,12 +306,21 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 					)}
 				</div>
 				<div className="mt-1 flex flex-wrap items-center gap-2">
-					<Button variant="secondary" size="sm" onClick={() => void window.omp.system.openExternal(detail.url)}>
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={!/^https?:\/\//i.test(detail.url)}
+						onClick={() => {
+							if (/^https?:\/\//i.test(detail.url)) void window.omp.system.openExternal(detail.url);
+						}}
+					>
 						<ExternalLink size={11} /> {t("prCenter.openInBrowser")}
 					</Button>
 					<Button
 						variant="primary"
 						size="sm"
+						disabled={checkingOut !== null}
+						loading={checkingOut === detail.number}
 						onClick={() => void usePrCenterStore.getState().checkout(detail.number)}
 					>
 						<GitBranch size={11} /> {t("prCenter.checkout")}
@@ -369,8 +384,8 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 						{t("prCenter.section.checks", { count: String(detail.checks.length) })}
 					</h3>
 					<div className="flex flex-col gap-0.5 rounded-lg border border-(--omp-border-muted) p-2">
-						{detail.checks.map(check => (
-							<div key={check.name} className="flex items-center gap-2 px-1 py-0.5 text-omp-sm">
+						{detail.checks.map((check, index) => (
+							<div key={`${check.name}-${index}`} className="flex items-center gap-2 px-1 py-0.5 text-omp-sm">
 								{checkIcon(check.conclusion, check.status)}
 								<span className="min-w-0 truncate text-(--omp-text)">{check.name}</span>
 								<span className="ml-auto shrink-0 text-omp-xs text-(--omp-dim)">

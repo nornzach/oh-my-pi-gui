@@ -140,6 +140,24 @@ describe("LangSwitcher", () => {
 		expect(button.getAttribute("title")).toContain("中文");
 	});
 
+	it("toggles closed when the trigger button is clicked while open", async () => {
+		await mountSwitcher();
+		const button = document.querySelector("button") as unknown as TestElement;
+		await act(async () => {
+			button.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		await flush();
+		expect(document.querySelector('[role="menu"]')).not.toBeNull();
+
+		// Real browser order: pointerdown on trigger followed by click on trigger.
+		await act(async () => {
+			button.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
+			button.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		await flush();
+		expect(document.querySelector('[role="menu"]')).toBeNull();
+	});
+
 	it.each([
 		["zh", "中文"],
 		["ru", "Русский"],

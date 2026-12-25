@@ -39,11 +39,21 @@ export function Toggle({
 	const t = useT();
 	const [confirmed, setConfirmed] = useState(false);
 	const timer = useRef<number | undefined>(undefined);
-	useEffect(() => () => window.clearTimeout(timer.current), []);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			window.clearTimeout(timer.current);
+		};
+	}, []);
 	const confirm = () => {
+		if (!mountedRef.current) return;
 		setConfirmed(true);
 		window.clearTimeout(timer.current);
-		timer.current = window.setTimeout(() => setConfirmed(false), CONFIRM_MS);
+		timer.current = window.setTimeout(() => {
+			if (mountedRef.current) setConfirmed(false);
+		}, CONFIRM_MS);
 	};
 	const toggle = () => {
 		const result = onChange(!checked);

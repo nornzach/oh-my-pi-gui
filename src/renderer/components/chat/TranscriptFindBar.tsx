@@ -8,6 +8,7 @@ import type { RefObject } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { onEscape } from "../../lib/keymap";
 
 export interface TranscriptFindBarProps {
 	query: string;
@@ -39,6 +40,9 @@ export function TranscriptFindBar({
 			role="search"
 			data-transcript-find
 			aria-label={t("chat.find.label")}
+			onKeyDown={event => {
+				if (onEscape(event, onClose)) event.stopPropagation();
+			}}
 			className="omp-find-bar absolute top-3 z-30 flex h-10 w-[min(380px,calc(100%-2rem))] items-center gap-1 rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] ps-3 pe-1.5 shadow-[var(--omp-shadow-md)]"
 		>
 			<Search aria-hidden size={14} className="shrink-0 text-[var(--omp-dim)]" />
@@ -52,10 +56,6 @@ export function TranscriptFindBar({
 					if (event.key === "Enter") {
 						event.preventDefault();
 						onStep(event.shiftKey ? -1 : 1);
-					} else if (event.key === "Escape") {
-						event.preventDefault();
-						event.stopPropagation();
-						onClose();
 					}
 				}}
 				aria-label={t("chat.find.label")}

@@ -101,4 +101,302 @@ describe("ComputerToolExecutor", () => {
 		const syntaxCheck = Bun.spawnSync(["sh", "-n", "-c", script]);
 		expect(syntaxCheck.exitCode).toBe(0);
 	});
+
+	it("uses suffix-free mktemp -d + UUID filename (never broken BSD mktemp XXXXXX.png) across all host modes", async () => {
+		for (const hostMode of ["native-darwin", "native-linux", "container-linux"] as const) {
+			const calls: string[][] = [];
+			const runner: ComputerCommandRunner = {
+				command: async (_botId, args) => {
+					calls.push(args);
+					return { stdout: makeValidPngBase64(), stderr: "", exitCode: 0 };
+				},
+			};
+			const executor = new ComputerToolExecutor(runner, () => false, { hostMode });
+			const res = await executor.execute("bot-1", "computer_screenshot", {});
+			expect(res.isError).toBeUndefined();
+			const script = calls[0]?.[2] ?? "";
+			expect(script).not.toContain("XXXXXX.png");
+			expect(script).toContain("mktemp -d");
+			expect(script).toMatch(/omp-screen-[0-9a-f-]{36}\.png/);
+			const syntaxCheck = Bun.spawnSync(["sh", "-n", "-c", script]);
+			expect(syntaxCheck.exitCode).toBe(0);
+		}
+	});
+
+	it("accepts '+' and punctuation shortcuts while rejecting shell injection in computer_key", async () => {
+		const punctuationShortcuts = [
+			"+",
+			"cmd++",
+			"cmd+,",
+			"cmd+.",
+			"cmd+/",
+			"cmd+[",
+			"cmd+]",
+			"cmd+=",
+			"cmd+-",
+			"cmd+;",
+			"cmd+'",
+			"cmd+`",
+			"cmd+\\",
+		];
+
+		// macOS native mode
+		const macCalls: string[][] = [];
+		const macExec = new ComputerToolExecutor(
+			{
+				command: async (_botId, args) => {
+					macCalls.push(args);
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+			() => false,
+			{ hostMode: "native-darwin" },
+		);
+		for (const key of punctuationShortcuts) {
+			const res = await macExec.execute("bot-1", "computer_key", { key });
+			expect(res.isError).toBeUndefined();
+		}
+		expect(macCalls).toHaveLength(punctuationShortcuts.length);
+
+		// Linux container mode maps punctuation to X11 keysyms
+		const linuxCalls: string[][] = [];
+		const linuxExec = new ComputerToolExecutor(
+			{
+				command: async (_botId, args) => {
+					linuxCalls.push(args);
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+			() => false,
+			{ hostMode: "container-linux" },
+		);
+		for (const key of ["+", "ctrl++", "ctrl+,", "ctrl+/", "ctrl+[", "ctrl+;", "ctrl+\\"]) {
+			const res = await linuxExec.execute("bot-1", "computer_key", { key });
+			expect(res.isError).toBeUndefined();
+		}
+		expect(linuxCalls.map(c => c.at(-1))).toEqual([
+			"plus",
+			"ctrl+plus",
+			"ctrl+comma",
+			"ctrl+slash",
+			"ctrl+bracketleft",
+			"ctrl+semicolon",
+			"ctrl+backslash",
+		]);
+
+		// Injection strings must remain rejected.
+		for (const bad of ["Return; rm -rf /", "cmd+$(whoami)", "a;b", "cmd+", 'cmd+"']) {
+			const macBad = await macExec.execute("bot-1", "computer_key", { key: bad });
+			expect(macBad.isError).toBe(true);
+			const linuxBad = await linuxExec.execute("bot-1", "computer_key", { key: bad });
+			expect(linuxBad.isError).toBe(true);
+		}
+	});
+
+	it("starts background commands in a dedicated process group and kills process groups on cleanupBot", async () => {
+		const calls: Array<{ args: string[]; options?: { timeoutMs?: number } }> = [];
+		const runner: ComputerCommandRunner = {
+			command: async (_botId, args, _stdin, options) => {
+				calls.push({ args, options });
+				const joined = args.join(" ");
+				if (joined.includes("start_new_session") || joined.includes("nohup sh -lc")) {
+					return { stdout: "9876\n", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "ok\n", stderr: "", exitCode: 0 };
+			},
+		};
+		const executor = new ComputerToolExecutor(runner, () => false, { hostMode: "native-darwin" });
+
+		// Foreground exec passes timeoutMs and uses timeout -k 5 when available.
+		const fgRes = await executor.execute("bot-1", "computer_exec", { command: "echo hi" });
+		expect(fgRes.isError).toBe(false);
+		expect(calls[0]?.options?.timeoutMs).toBe(120_000);
+		expect(calls[0]?.args[2]).toContain("timeout -k 5 120");
+		expect(Bun.spawnSync(["sh", "-n", "-c", calls[0]?.args[2] ?? ""]).exitCode).toBe(0);
+
+		// Background launch script uses setsid / python3 start_new_session and passes sh -n.
+		const bgRes = await executor.execute("bot-1", "computer_exec", { command: "sleep 30", background: true });
+		expect(bgRes.isError).toBeUndefined();
+		const bgScript = calls[1]?.args[2] ?? "";
+		expect(bgScript).toContain("setsid");
+		expect(bgScript).toContain("start_new_session=True");
+		expect(Bun.spawnSync(["sh", "-n", "-c", bgScript]).exitCode).toBe(0);
+
+		// cleanupBot sends TERM and KILL to process group (-$1) and removes the background log file.
+		executor.cleanupBot("bot-1");
+		const cleanupCall = calls.at(-1);
+		expect(cleanupCall?.args[2]).toContain('kill -TERM -- "-$1"');
+		expect(cleanupCall?.args[2]).toContain('kill -KILL -- "-$1"');
+		expect(cleanupCall?.args[2]).toContain("rm -f '/tmp/omp-bg-");
+		expect(cleanupCall?.args.at(-1)).toBe("9876");
+		expect(Bun.spawnSync(["sh", "-n", "-c", cleanupCall?.args[2] ?? ""]).exitCode).toBe(0);
+	});
+
+	it("validates click button values, strips wrapped screenshot base64, and rejects PNG truncated before IEND CRC", async () => {
+		const wrappedPng = `${makeValidPngBase64().slice(0, 12)}\n${makeValidPngBase64().slice(12)}\r\n`;
+		const truncatedIendBytes = new Uint8Array([
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+			0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+		]);
+		let screenshotStdout = wrappedPng;
+		const runner: ComputerCommandRunner = {
+			command: async (_botId, args) => {
+				if (args.join(" ").includes("scrot")) {
+					return { stdout: screenshotStdout, stderr: "", exitCode: 0 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const executor = new ComputerToolExecutor(runner, () => false, { hostMode: "container-linux" });
+
+		const invalidBtn = await executor.execute("bot-1", "computer_click", { x: 10, y: 20, button: "bogus" });
+		expect(invalidBtn.isError).toBe(true);
+		expect(invalidBtn.content[0]?.text).toContain("left, middle, right");
+
+		const rightClick = await executor.execute("bot-1", "computer_click", { x: 10, y: 20, button: "right" });
+		expect(rightClick.isError).toBeUndefined();
+		expect(rightClick.content[0]?.text).toContain("button=right");
+
+		const okShot = await executor.execute("bot-1", "computer_screenshot", {});
+		expect(okShot.isError).toBeUndefined();
+		expect(okShot.content[0]?.data).not.toMatch(/\s/);
+
+		screenshotStdout = Buffer.from(truncatedIendBytes).toString("base64");
+		const badShot = await executor.execute("bot-1", "computer_screenshot", {});
+		expect(badShot.isError).toBe(true);
+	});
+
+	it("pipes computer_type text via stdin with umask 077 and clipboard verification across Linux modes, and checks browser binaries in open_url", async () => {
+		for (const hostMode of ["native-linux", "container-linux"] as const) {
+			const calls: Array<{ args: string[]; stdin?: string }> = [];
+			const executor = new ComputerToolExecutor(
+				{
+					command: async (_botId, args, stdin) => {
+						calls.push({ args, stdin });
+						return { stdout: "", stderr: "", exitCode: 0 };
+					},
+				},
+				() => false,
+				{ hostMode },
+			);
+
+			const typeRes = await executor.execute("bot-1", "computer_type", { text: "s3cr3t-pass", pressEnter: true });
+			expect(typeRes.isError).toBeUndefined();
+			const typeCall = calls[0]!;
+			expect(typeCall.stdin).toBe("s3cr3t-pass");
+			expect(typeCall.args.join(" ")).not.toContain("s3cr3t-pass");
+			expect(typeCall.args[2]).toContain("umask 077");
+			expect(typeCall.args[2]).toContain('[ "$ok" -eq 1 ]');
+			if (hostMode === "native-linux") {
+				expect(typeCall.args[2]).toContain("wl-copy &&");
+			}
+			expect(Bun.spawnSync(["sh", "-n", "-c", typeCall.args[2] ?? ""]).exitCode).toBe(0);
+
+			const urlRes = await executor.execute("bot-1", "computer_open_url", { url: "https://example.com" });
+			expect(urlRes.isError).toBeUndefined();
+			const urlScript = calls[1]?.args[2] ?? "";
+			expect(urlScript).toContain("command -v");
+			expect(Bun.spawnSync(["sh", "-n", "-c", urlScript]).exitCode).toBe(0);
+		}
+	});
+
+	it("normalizes X11 modifier/keysym aliases and macOS arrow/del aliases in computer_key", async () => {
+		const linuxKeys: string[] = [];
+		const linuxExec = new ComputerToolExecutor(
+			{
+				command: async (_botId, args) => {
+					linuxKeys.push(args.at(-1) ?? "");
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+			() => false,
+			{ hostMode: "container-linux" },
+		);
+		for (const key of ["Enter", "Esc", "Backspace", "PageUp", "ArrowUp", "cmd+c", "control+opt+f5", "ctrl+Space"]) {
+			const res = await linuxExec.execute("bot-1", "computer_key", { key });
+			expect(res.isError).toBeUndefined();
+		}
+		expect(linuxKeys).toEqual([
+			"Return",
+			"Escape",
+			"BackSpace",
+			"Page_Up",
+			"Up",
+			"super+c",
+			"ctrl+alt+F5",
+			"ctrl+space",
+		]);
+
+		const macScripts: string[] = [];
+		const macExec = new ComputerToolExecutor(
+			{
+				command: async (_botId, args) => {
+					macScripts.push(args.at(-1) ?? "");
+					return { stdout: "", stderr: "", exitCode: 0 };
+				},
+			},
+			() => false,
+			{ hostMode: "native-darwin" },
+		);
+		for (const key of ["ArrowUp", "del"]) {
+			const res = await macExec.execute("bot-1", "computer_key", { key });
+			expect(res.isError).toBeUndefined();
+		}
+		expect(macScripts).toEqual([
+			'tell application "System Events" to key code 126',
+			'tell application "System Events" to key code 117',
+		]);
+	});
+
+	it("preserves bg process record on status probe failure, cleans up log on exit, and kills bg processes spawned concurrently with cleanupBot", async () => {
+		let failStatusProbe = true;
+		const bgDeferred = Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>();
+		let launchCount = 0;
+		const calls: string[][] = [];
+		const runner: ComputerCommandRunner = {
+			command: async (_botId, args) => {
+				calls.push(args);
+				const joined = args.join(" ");
+				if (joined.includes("start_new_session")) {
+					launchCount += 1;
+					if (launchCount === 1) return { stdout: "5001\n", stderr: "", exitCode: 0 };
+					return bgDeferred.promise;
+				}
+				if (joined.includes("kill -0")) {
+					if (failStatusProbe) {
+						return { stdout: "", stderr: "ssh connection lost", exitCode: 255 };
+					}
+					return { stdout: "EXITED\ndone\n", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const executor = new ComputerToolExecutor(runner, () => false, { hostMode: "container-linux" });
+
+		const started = await executor.execute("bot-1", "computer_exec", { command: "sleep 10", background: true });
+		const { processId } = JSON.parse(started.content[0]?.text ?? "{}") as { processId: string };
+
+		// Transient status probe failure must return error AND keep the background process tracked.
+		const failedPoll = await executor.execute("bot-1", "computer_exec_status", { processId });
+		expect(failedPoll.isError).toBe(true);
+		expect(failedPoll.content[0]?.text).toContain("ssh connection lost");
+
+		// Subsequent probe succeeds, reports EXITED, and removes the log file in the shell command.
+		failStatusProbe = false;
+		const okPoll = await executor.execute("bot-1", "computer_exec_status", { processId });
+		expect(okPoll.isError).toBeUndefined();
+		expect(JSON.parse(okPoll.content[0]?.text ?? "{}")).toMatchObject({ running: false, output: "done\n" });
+		expect(calls.at(-1)?.[2]).toContain('rm -f "$2"');
+
+		// Launch a second bg command and invoke cleanupBot while launch is still in flight -> must kill orphan PID!
+		const racingLaunch = executor.execute("bot-1", "computer_exec", { command: "sleep 60", background: true });
+		await Promise.resolve();
+		executor.cleanupBot("bot-1");
+		bgDeferred.resolve({ stdout: "5002\n", stderr: "", exitCode: 0 });
+		const raceRes = await racingLaunch;
+		expect(raceRes.isError).toBe(true);
+		expect(raceRes.content[0]?.text).toContain("stopped");
+		const killOrphan = calls.find(c => c[2]?.includes('kill -TERM -- "-$1"') && c.at(-1) === "5002");
+		expect(killOrphan).toBeDefined();
+	});
 });

@@ -42,12 +42,16 @@ export function FileAttachmentCard({
 				className="omp-pressable block w-full overflow-hidden rounded-lg border border-(--omp-border-muted) text-left hover:border-(--omp-border-accent)"
 				onClick={event => {
 					if (event.metaKey || event.ctrlKey) {
-						void resolvePath(path, tabId).then(resolved => {
-							if (resolved) activateFileLink({ path }, resolved, true);
-						});
+						void resolvePath(path, tabId)
+							.then(resolved => {
+								if (resolved) activateFileLink({ path }, resolved, true);
+							})
+							.catch(() => {});
 					} else if (popup.open) void popup.open();
 					else if (prefersExternalTextFile(path, useUiStore.getState().externalTextFiles)) {
-						void resolvePath(path, tabId).then(resolved => activateFileLink({ path }, resolved, false));
+						void resolvePath(path, tabId)
+							.then(resolved => activateFileLink({ path }, resolved, false))
+							.catch(() => {});
 					} else previewFile(path);
 				}}
 				onContextMenu={event => showPathMenu(event, path, tabId)}

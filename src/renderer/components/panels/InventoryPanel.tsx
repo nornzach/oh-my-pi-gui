@@ -158,11 +158,15 @@ function useAutoLoad(
 		// leave the page blank until Refresh is clicked. Start after the current
 		// effect flush so route refs are authoritative before the request begins.
 		let cancelled = false;
+		let started = false;
 		queueMicrotask(() => {
-			if (!cancelled) void reload();
+			if (cancelled) return;
+			started = true;
+			void reload();
 		});
 		return () => {
 			cancelled = true;
+			if (!started) attemptedRef.current = false;
 		};
 	}, [visible, loaded, loading, ready, reload, routeKey]);
 }
@@ -467,21 +471,30 @@ function PluginsTab({
 	const [localQuery, setLocalQuery] = useState("");
 	const query = externalQuery ?? localQuery;
 	const [busyKey, setBusyKey] = useState<string | null>(null);
+	const busyKeyRef = useRef<string | null>(null);
 	const [overrides, setOverrides] = useState<Readonly<Record<string, boolean>>>({});
+	const [prevRouteKey, setPrevRouteKey] = useState(resource.routeKey);
+	if (prevRouteKey !== resource.routeKey) {
+		setPrevRouteKey(resource.routeKey);
+		setOverrides({});
+	}
 	useAutoLoad(resource, visible);
 	const plugins = useMemo(() => filterPlugins(resource.data?.plugins ?? [], query), [resource.data, query]);
 	const total = resource.data?.plugins.length ?? 0;
 
+	const pluginRowKey = (plugin: RpcPluginInfo): string => `${plugin.id ?? `npm:${plugin.name}`}:${plugin.scope ?? ""}`;
+
 	/** Optimistic toggle: overlay → set_plugin_enabled → re-fetch on success, revert + toast on error. */
 	const handleToggle = async (plugin: RpcPluginInfo): Promise<void> => {
-		if (!resource.ready) return;
+		if (!resource.ready || busyKeyRef.current !== null) return;
 		const origin = capturePluginActivationOrigin();
 		if (!origin) {
 			toast({ variant: "warning", message: t("pluginActivation.routePending") });
 			return;
 		}
-		const key = plugin.id ?? `npm:${plugin.name}`;
+		const key = pluginRowKey(plugin);
 		const next = !(overrides[key] ?? plugin.enabled);
+		busyKeyRef.current = key;
 		setBusyKey(key);
 		setOverrides(prev => ({ ...prev, [key]: next }));
 		const clearOverride = (): void =>
@@ -514,6 +527,7 @@ function PluginsTab({
 				toast({ variant: "error", title: t("invPanel.pluginToggleFailed"), message: String(cause) });
 			}
 		} finally {
+			busyKeyRef.current = null;
 			setBusyKey(null);
 		}
 	};
@@ -553,7 +567,7 @@ function PluginsTab({
 					) : (
 						<div className="flex flex-col gap-2">
 							{plugins.map(p => {
-								const key = p.id ?? `npm:${p.name}`;
+								const key = pluginRowKey(p);
 								return (
 									<PluginRow
 										busy={busyKey === key}
@@ -583,10 +597,12 @@ function MarketplacesTab({
 	resource,
 	visible,
 	externalQuery,
+	onPluginChanged,
 }: {
 	resource: RpcResource<RpcMarketplacesResult>;
 	visible: boolean;
 	externalQuery?: string;
+	onPluginChanged?: () => Promise<void>;
 }) {
 	const t = useT();
 	const [localQuery, setLocalQuery] = useState("");
@@ -630,6 +646,7 @@ function MarketplacesTab({
 									<MarketplaceCard
 										key={m.name}
 										marketplace={m}
+										onPluginChanged={onPluginChanged}
 										ready={resource.ready}
 										reload={resource.reload}
 									/>
@@ -779,7 +796,17 @@ function TemplateRow({
 				</div>
 			</div>
 			{filling && variables.length > 0 && (
-				<div className="mt-2.5 flex flex-col gap-2 border-t border-[var(--omp-border-muted)] pt-2.5">
+				<div
+					className="mt-2.5 flex flex-col gap-2 border-t border-[var(--omp-border-muted)] pt-2.5"
+					data-owns-escape=""
+					onKeyDown={e => {
+						if (!isImeKeyEvent(e) && e.key === "Escape") {
+							e.preventDefault();
+							e.stopPropagation();
+							closeFilling();
+						}
+					}}
+				>
 					<div className="text-omp-xs font-medium text-[var(--omp-muted)]">{t("invPanel.templates.fillArgs")}</div>
 					<div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
 						{variables.map(variable => (
@@ -865,12 +892,15 @@ function TemplatesTab({
 	const [diskTemplates, setDiskTemplates] = useState<IpcPromptTemplate[]>([]);
 	const [editor, setEditor] = useState<TemplateEditorDraft | null>(null);
 	const [saving, setSaving] = useState(false);
+	const savingRef = useRef(false);
 	const [deleting, setDeleting] = useState<{ template: IpcPromptTemplate; tabId: string | null } | null>(null);
+	const [deletingBusy, setDeletingBusy] = useState(false);
 	const deletingBusyRef = useRef(false);
 
 	useAutoLoad(resource, visible);
 
 	const diskReqRef = useRef(0);
+	const diskRouteRef = useRef(resource.routeKey);
 
 	const loadDiskTemplates = useCallback(async () => {
 		if (!hasCrud) return;
@@ -885,11 +915,16 @@ function TemplatesTab({
 	}, [hasCrud, activeTabId]);
 
 	useEffect(() => {
+		if (diskRouteRef.current !== resource.routeKey) {
+			diskRouteRef.current = resource.routeKey;
+			diskReqRef.current += 1;
+			setDiskTemplates([]);
+		}
 		if (visible && hasCrud) void loadDiskTemplates();
 		return () => {
 			diskReqRef.current += 1;
 		};
-	}, [visible, hasCrud, loadDiskTemplates]);
+	}, [visible, hasCrud, loadDiskTemplates, resource.routeKey]);
 
 	const allTemplates = useMemo<MergedTemplate[]>(() => {
 		const byKey = new Map<string, MergedTemplate>();
@@ -959,8 +994,9 @@ function TemplatesTab({
 	};
 
 	const saveEditor = async () => {
-		if (!editor || !hasCrud || saving) return;
+		if (!editor || !hasCrud || savingRef.current) return;
 		const targetTabId = editor.tabId ?? activeTabId ?? undefined;
+		savingRef.current = true;
 		setSaving(true);
 		try {
 			const res = await window.omp.templates.save(
@@ -989,6 +1025,7 @@ function TemplatesTab({
 		} catch (cause) {
 			toast({ variant: "error", title: t("invPanel.templates.saveFailed"), message: describeError(cause) });
 		} finally {
+			savingRef.current = false;
 			setSaving(false);
 		}
 	};
@@ -997,6 +1034,7 @@ function TemplatesTab({
 		const target = deleting;
 		if (!target || !hasCrud || deletingBusyRef.current) return;
 		deletingBusyRef.current = true;
+		setDeletingBusy(true);
 		setDeleting(null);
 		try {
 			const res = await window.omp.templates.remove(
@@ -1019,6 +1057,7 @@ function TemplatesTab({
 			toast({ variant: "error", title: t("invPanel.templates.deleteFailed"), message: describeError(cause) });
 		} finally {
 			deletingBusyRef.current = false;
+			setDeletingBusy(false);
 		}
 	};
 
@@ -1100,7 +1139,17 @@ function TemplatesTab({
 				)}
 			</div>
 			{editor && (
-				<div className="flex flex-col gap-2 rounded-lg border border-[var(--omp-border)] p-3">
+				<div
+					className="flex flex-col gap-2 rounded-lg border border-[var(--omp-border)] p-3"
+					data-owns-escape=""
+					onKeyDown={e => {
+						if (!isImeKeyEvent(e) && e.key === "Escape") {
+							e.preventDefault();
+							e.stopPropagation();
+							setEditor(null);
+						}
+					}}
+				>
 					<div className="text-omp-sm font-semibold text-[var(--omp-text)]">
 						{t(editor.previousName ? "invPanel.templates.editTitle" : "invPanel.templates.newTitle")}
 					</div>
@@ -1178,6 +1227,7 @@ function TemplatesTab({
 			)}
 			{diskTemplates.length > 0 ? listContent : <ResourceGate resource={resource}>{() => listContent}</ResourceGate>}
 			<ConfirmDialog
+				busy={deletingBusy}
 				confirmLabel={t("invPanel.templates.delete")}
 				message={t("invPanel.templates.deleteConfirm", { name: deleting?.template.name ?? "" })}
 				onCancel={() => setDeleting(null)}
@@ -1358,6 +1408,11 @@ function InventoryContent({
 	const marketplaces = useRpcResource<RpcMarketplacesResult>(() => tabRpc.getMarketplaces());
 	const templates = useRpcResource<RpcPromptTemplatesResult>(() => tabRpc.getPromptTemplates());
 	const memory = useRpcResource<RpcMemoryReport>(() => tabRpc.getMemoryReport());
+	const [prevRouteKey, setPrevRouteKey] = useState(plugins.routeKey);
+	if (prevRouteKey !== plugins.routeKey) {
+		setPrevRouteKey(plugins.routeKey);
+		setDetailPlugin(null);
+	}
 
 	const tabs = useMemo<TabItem[]>(
 		() => [
@@ -1399,7 +1454,12 @@ function InventoryContent({
 					resource={plugins}
 					visible={active && tab === "plugins"}
 				/>
-				<MarketplacesTab externalQuery={query} resource={marketplaces} visible={active && tab === "marketplaces"} />
+				<MarketplacesTab
+					externalQuery={query}
+					onPluginChanged={plugins.loaded ? plugins.reload : undefined}
+					resource={marketplaces}
+					visible={active && tab === "marketplaces"}
+				/>
 				<TemplatesTab
 					externalQuery={query}
 					onInserted={() => {

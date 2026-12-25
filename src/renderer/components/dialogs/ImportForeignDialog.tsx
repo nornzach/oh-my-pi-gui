@@ -42,11 +42,23 @@ export function ImportForeignDialog() {
 	const [importError, setImportError] = useState<string | null>(null);
 	const [completed, setCompleted] = useState<Set<string>>(new Set());
 	const generation = useRef(0);
+	const loadSeqRef = useRef<Record<Source, number>>({ claude: 0, codex: 0 });
+	const importingRef = useRef(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a different session client invalidates pending imports.
 	useEffect(() => {
 		generation.current++;
+		importingRef.current = false;
+		setImporting(false);
 		return () => {
 			generation.current++;
+			importingRef.current = false;
 		};
 	}, [tabRpc]);
 
@@ -57,11 +69,12 @@ export function ImportForeignDialog() {
 			if (!force && existing && (existing.sessions.length > 0 || existing.error !== null || existing.loading)) {
 				return;
 			}
-			setStates(current => ({ ...current, [target]: { loading: true, error: null, sessions: [] } }));
 			const version = generation.current;
+			const seq = ++loadSeqRef.current[target];
+			setStates(current => ({ ...current, [target]: { loading: true, error: null, sessions: [] } }));
 			try {
 				const response = await tabRpc.listForeignSessions(target);
-				if (version !== generation.current) return;
+				if (version !== generation.current || seq !== loadSeqRef.current[target]) return;
 				if (!response.success) {
 					setStates(current => ({
 						...current,
@@ -75,7 +88,7 @@ export function ImportForeignDialog() {
 					[target]: { loading: false, error: null, sessions: data?.sessions ?? [] },
 				}));
 			} catch (cause) {
-				if (generation.current === version)
+				if (generation.current === version && seq === loadSeqRef.current[target])
 					setStates(current => ({
 						...current,
 						[target]: { loading: false, error: describeError(cause), sessions: [] },
@@ -122,9 +135,10 @@ export function ImportForeignDialog() {
 	};
 
 	const doImport = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || importingRef.current || importing) return;
 		const sessions = (state?.sessions ?? []).filter(session => selected.has(`${source}:${session.id}`));
-		if (sessions.length === 0 || importing) return;
+		if (sessions.length === 0) return;
+		importingRef.current = true;
 		setImporting(true);
 		setImportError(null);
 		const failed = new Set<string>();
@@ -137,6 +151,7 @@ export function ImportForeignDialog() {
 				try {
 					response = await tabRpc.importForeignSession(source, session.id);
 				} catch (cause) {
+					if (generation.current !== version) return;
 					failed.add(`${source}:${session.id}`);
 					setImportError(describeError(cause));
 					continue;
@@ -158,22 +173,31 @@ export function ImportForeignDialog() {
 					};
 				}
 			}
+			setSelected(failed);
 			if (importedCount === 0) return;
 			if (sessions.length === 1 && firstImported) {
 				const tabId = await useTabsStore.getState().openTab({ sessionPath: firstImported.sessionPath });
-				if (tabId) close();
-				else setImportError(t("import.openFailed", { path: firstImported.sessionPath }));
+				if (!mountedRef.current) return;
+				if (tabId) {
+					importingRef.current = false;
+					setImporting(false);
+					close();
+				} else if (generation.current === version) {
+					setImportError(t("import.openFailed", { path: firstImported.sessionPath }));
+				}
 				return;
 			}
 			toast({ variant: "success", message: t("import.imported", { count: importedCount }) });
-			setSelected(failed);
 			// Refresh the list after a batch so newly available source sessions and
 			// completion markers are reconciled instead of leaving a stale snapshot.
 			await load(source, true);
 		} catch (cause) {
-			setImportError(describeError(cause));
+			if (generation.current === version) setImportError(describeError(cause));
 		} finally {
-			if (generation.current === version) setImporting(false);
+			if (generation.current === version) {
+				importingRef.current = false;
+				setImporting(false);
+			}
 		}
 	};
 
@@ -181,7 +205,7 @@ export function ImportForeignDialog() {
 		<Modal
 			open
 			onClose={() => {
-				if (!importing) close();
+				if (!importingRef.current && !importing) close();
 			}}
 			title={t("import.title")}
 			size="lg"
@@ -196,6 +220,7 @@ export function ImportForeignDialog() {
 						onClick={() => {
 							setSource(candidate);
 							setSelected(new Set());
+							setImportError(null);
 						}}
 						className={cx(
 							"rounded-lg px-3 py-1.5 text-omp-md font-medium capitalize",

@@ -222,10 +222,14 @@ export function AgentsDockCard() {
 
 	const openAgent = useCallback(
 		(id: string) => {
-			if (managed && !focused) focusCard("agents");
+			if (!showFull) {
+				focusCard("agents");
+				setExpanded(prev => (prev.has(id) ? prev : new Set(prev).add(id)));
+				return;
+			}
 			toggle(id);
 		},
-		[focusCard, focused, managed, toggle],
+		[focusCard, showFull, toggle],
 	);
 	const tabId = useRuntimeTabId();
 	const openPage = useCallback(

@@ -49,6 +49,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type ApprovalSelect, isApprovalRequest } from "../../../shared/approval-prompt";
 import type { ExtensionAskDialogResult, ExtensionUIRequest, SearchSelectItem } from "../../../shared/rpc-types";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
@@ -215,7 +216,7 @@ function SelectDialog({
 				{request.options.map((option, index) => (
 					<button
 						className="flex w-full items-center gap-2 rounded-md border border-(--omp-border-muted) px-3 py-2 text-left text-omp-xs text-(--omp-text) transition-colors hover:border-(--omp-border-accent) hover:bg-(--omp-selected-bg) focus-visible:outline-2 focus-visible:outline-(--omp-border-accent)"
-						key={option}
+						key={`${index}:${option}`}
 						onClick={() => onValue(option)}
 						type="button"
 					>
@@ -296,6 +297,7 @@ function SearchSelectDialog({
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const seqRef = useRef(0);
 	const firstQueryRef = useRef(true);
+	const listRef = useRef<HTMLDivElement>(null);
 
 	const rpc = useMemo(() => {
 		const ownerCommand = commandForExtensionRequest(request.id);
@@ -350,6 +352,13 @@ function SearchSelectDialog({
 	const allChoices = useMemo(() => [...direct, ...items], [direct, items]);
 	const safeSelectedIndex = allChoices.length > 0 ? Math.min(selectedIndex, allChoices.length - 1) : -1;
 
+	useEffect(() => {
+		if (safeSelectedIndex < 0) return;
+		listRef.current
+			?.querySelector(`[data-search-select-index="${safeSelectedIndex}"]`)
+			?.scrollIntoView?.({ block: "nearest" });
+	}, [safeSelectedIndex]);
+
 	const handleLoadMore = async () => {
 		if (!nextCursor || loading || loadingMore) return;
 		const seq = seqRef.current;
@@ -362,9 +371,11 @@ function SearchSelectDialog({
 				setError((!res.success ? res.error : undefined) ?? t("extDialog.searchSelect.failed"));
 				return;
 			}
-			const existingIds = new Set(items.map(item => item.id));
-			const appended = (data.items ?? []).filter(item => !existingIds.has(item.id));
-			setItems(prev => [...prev, ...appended]);
+			const incoming = data.items ?? [];
+			setItems(prev => {
+				const existingIds = new Set(prev.map(item => item.id));
+				return [...prev, ...incoming.filter(item => !existingIds.has(item.id))];
+			});
 			setNextCursor(data.next);
 		} catch (err: unknown) {
 			if (seqRef.current === seq) {
@@ -379,6 +390,7 @@ function SearchSelectDialog({
 		const active = flatIndex === safeSelectedIndex;
 		return (
 			<button
+				data-search-select-index={flatIndex}
 				key={item.id}
 				type="button"
 				onMouseEnter={() => setSelectedIndex(flatIndex)}
@@ -434,7 +446,7 @@ function SearchSelectDialog({
 					{loading && <Spinner className="absolute right-2.5" size="sm" />}
 				</div>
 				{error && <div className="text-omp-xs text-(--omp-error)">{error}</div>}
-				<div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+				<div className="max-h-72 space-y-1.5 overflow-y-auto pr-0.5" ref={listRef}>
 					{direct.length > 0 && (
 						<div className="space-y-1">
 							<div className="px-1 text-omp-2xs font-semibold uppercase tracking-wide text-(--omp-dim)">
@@ -834,9 +846,17 @@ function OpenUrlDialog({
 	const [pasting, setPasting] = useState(false);
 	const [code, setCode] = useState("");
 	const [revealed, setRevealed] = useState(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 	// The prompt last answered; a new paste prompt after it means the agent could not use that value.
 	const [answered, setAnswered] = useState<CodePrompt | null>(null);
 	const target = request.launchUrl ?? request.url;
+	const safeExternal = /^https?:\/\//i.test(target);
 	const checking = answered !== null && (!codePrompt || codePrompt.id === answered.id);
 	// Falls back to the answered prompt so the dialog keeps its shape while that answer is checked.
 	const prompt = codePrompt ?? answered;
@@ -937,10 +957,18 @@ function OpenUrlDialog({
 					</Button>
 					<Button
 						autoFocus={!loginPrompt}
+						disabled={!safeExternal}
 						icon={<ExternalLink size={12} />}
 						onClick={() => {
-							void window.omp.system.openExternal(target);
-							setOpened(true);
+							if (!safeExternal) return;
+							void window.omp.system
+								.openExternal(target)
+								.then(() => {
+									if (mountedRef.current) setOpened(true);
+								})
+								.catch(cause => {
+									toast({ variant: "error", message: describeError(cause) });
+								});
 						}}
 						size="sm"
 						variant={opened || loginPrompt ? "secondary" : "primary"}
@@ -967,7 +995,12 @@ function ActiveDialog({
 	codePrompt?: CodePrompt;
 }) {
 	const t = useT();
-	const respond = (response: ExtensionResponse) => answerExtensionRequest(request.id, response);
+	const answeredIdRef = useRef<string | null>(null);
+	const respond = (response: ExtensionResponse) => {
+		if (answeredIdRef.current === request.id) return;
+		answeredIdRef.current = request.id;
+		answerExtensionRequest(request.id, response);
+	};
 	const cancel = () => respond({ cancelled: true });
 
 	switch (request.method) {

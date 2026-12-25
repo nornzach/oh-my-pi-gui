@@ -71,22 +71,39 @@ export function AddNote({
 	// Remount after a save so the auto-grown field shrinks back to one line.
 	const [generation, setGeneration] = useState(0);
 	const ref = useRef<HTMLTextAreaElement | null>(null);
+	const savingRef = useRef(false);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const commit = async () => {
-		if (!text.trim() || saving) return;
+		if (!text.trim() || full || savingRef.current) return;
+		savingRef.current = true;
 		setSaving(true);
-		const outcome = await onAdd(text.trim());
-		setSaving(false);
-		const message = outcomeMessage(t, outcome);
-		if (message) {
-			setProblem(message);
-			return;
-		}
-		if (outcome?.ok) {
-			setText("");
-			setProblem(null);
-			setGeneration(value => value + 1);
-			requestAnimationFrame(() => ref.current?.focus());
+		try {
+			const outcome = await onAdd(text.trim());
+			if (!mountedRef.current) return;
+			const message = outcomeMessage(t, outcome);
+			if (message) {
+				setProblem(message);
+				return;
+			}
+			if (outcome?.ok) {
+				setText("");
+				setProblem(null);
+				setGeneration(value => value + 1);
+				requestAnimationFrame(() => ref.current?.focus());
+			}
+		} catch {
+			// Caller reports transport failures; avoid unhandled rejections and reset saving state.
+		} finally {
+			savingRef.current = false;
+			if (mountedRef.current) setSaving(false);
 		}
 	};
 
@@ -172,38 +189,65 @@ export function MemoryEntryRow({
 	const [busy, setBusy] = useState(false);
 	const [problem, setProblem] = useState<string | null>(null);
 	const rowRef = useRef<HTMLLIElement | null>(null);
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const startEdit = () => {
+		if (busyRef.current) return;
 		setDraft(entry.text);
 		setProblem(null);
 		setEditing(true);
 	};
 	const cancel = () => {
+		if (busyRef.current) return;
 		setEditing(false);
 		setProblem(null);
 		requestAnimationFrame(() => rowRef.current?.querySelector<HTMLElement>("[data-edit]")?.focus());
 	};
 	const save = async () => {
 		const text = draft.trim();
-		if (!text || busy) return;
+		if (!text || busyRef.current) return;
 		if (text === entry.text) {
 			setEditing(false);
 			return;
 		}
+		busyRef.current = true;
 		setBusy(true);
-		const outcome = await onSave(text);
-		setBusy(false);
-		const message = outcomeMessage(t, outcome);
-		if (message) setProblem(message);
-		else if (outcome?.ok) setEditing(false);
+		try {
+			const outcome = await onSave(text);
+			if (!mountedRef.current) return;
+			const message = outcomeMessage(t, outcome);
+			if (message) setProblem(message);
+			else if (outcome?.ok) setEditing(false);
+		} catch {
+			// Caller reports transport failures; keep editor open and reset busy state.
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(false);
+		}
 	};
 	const remove = async () => {
-		if (!onArm()) return;
+		if (busyRef.current || !onArm()) return;
+		busyRef.current = true;
 		setBusy(true);
-		const outcome = await onDelete();
-		setBusy(false);
-		const message = outcomeMessage(t, outcome);
-		if (message) setProblem(message);
+		try {
+			const outcome = await onDelete();
+			if (!mountedRef.current) return;
+			const message = outcomeMessage(t, outcome);
+			if (message) setProblem(message);
+		} catch {
+			// Caller reports transport failures; reset busy state cleanly.
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(false);
+		}
 	};
 
 	const Icon = kind === "note" ? Pin : Lightbulb;
@@ -220,7 +264,10 @@ export function MemoryEntryRow({
 						data-owns-escape=""
 						disabled={busy}
 						maxLength={1000}
-						onChange={event => setDraft(event.target.value)}
+						onChange={event => {
+							setDraft(event.target.value);
+							if (problem) setProblem(null);
+						}}
 						onFocus={event => event.currentTarget.setSelectionRange(draft.length, draft.length)}
 						onKeyDown={editorKeys(() => void save(), cancel)}
 						rows={1}
@@ -228,7 +275,7 @@ export function MemoryEntryRow({
 					/>
 					<div className="flex items-center gap-2">
 						<Button
-							disabled={!draft.trim()}
+							disabled={!draft.trim() || busy}
 							icon={<Check size={12} />}
 							loading={busy}
 							onClick={() => void save()}
@@ -237,7 +284,7 @@ export function MemoryEntryRow({
 						>
 							{t("common.save")}
 						</Button>
-						<Button icon={<X size={12} />} onClick={cancel} size="sm" variant="ghost">
+						<Button disabled={busy} icon={<X size={12} />} onClick={cancel} size="sm" variant="ghost">
 							{t("common.cancel")}
 						</Button>
 						<span className="ml-auto text-omp-xs text-(--omp-dim)">{problem ?? t("memory.notes.editHint")}</span>
@@ -275,19 +322,37 @@ export function MemoryEntryRow({
 				)}
 			>
 				{extraActions.map(action => (
-					<IconAction icon={action.icon} key={action.id} label={action.label} onClick={action.onClick} />
+					<IconAction
+						disabled={busy}
+						icon={action.icon}
+						key={action.id}
+						label={action.label}
+						onClick={action.onClick}
+					/>
 				))}
-				<IconAction data-edit icon={<Pencil size={13} />} label={t("common.edit")} onClick={startEdit} />
+				<IconAction
+					data-edit
+					disabled={busy}
+					icon={<Pencil size={13} />}
+					label={t("common.edit")}
+					onClick={startEdit}
+				/>
 				{armed ? (
 					<button
-						className="h-6 rounded-md px-2 text-omp-xs font-medium text-(--omp-error) transition-colors hover:bg-(--omp-error-dim)"
+						className="h-6 rounded-md px-2 text-omp-xs font-medium text-(--omp-error) transition-colors hover:bg-(--omp-error-dim) disabled:opacity-40"
+						disabled={busy}
 						onClick={() => void remove()}
 						type="button"
 					>
 						{t("memory.entry.confirmDelete")}
 					</button>
 				) : (
-					<IconAction icon={<Trash2 size={13} />} label={t("common.delete")} onClick={() => void remove()} />
+					<IconAction
+						disabled={busy}
+						icon={<Trash2 size={13} />}
+						label={t("common.delete")}
+						onClick={() => void remove()}
+					/>
 				)}
 			</div>
 		</li>
@@ -298,18 +363,21 @@ function IconAction({
 	icon,
 	label,
 	onClick,
+	disabled = false,
 	...rest
 }: {
 	icon: ReactNode;
 	label: string;
 	onClick: () => void;
+	disabled?: boolean;
 	"data-edit"?: boolean;
 }) {
 	return (
 		<button
 			aria-label={label}
-			className="grid size-6 place-items-center rounded-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
+			className="grid size-6 place-items-center rounded-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
 			data-edit={rest["data-edit"] ? "" : undefined}
+			disabled={disabled}
 			onClick={onClick}
 			title={label}
 			type="button"

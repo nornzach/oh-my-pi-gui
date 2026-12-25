@@ -49,33 +49,52 @@ export function BranchPickerDialog() {
 	const [activeIndex, setActiveIndex] = useState(0);
 	const inputRef = useRef<HTMLInputElement>(null);
 	const listRef = useRef<HTMLDivElement>(null);
+	const openGenRef = useRef(0);
+	const loadSeqRef = useRef(0);
+	const busyRef = useRef(false);
 	const listboxId = useId();
 
 	const [attempt, setAttempt] = useState(0);
+
+	useEffect(() => {
+		void open;
+		void tabId;
+		openGenRef.current += 1;
+		busyRef.current = false;
+		setBranching(null);
+		setRestoringId(null);
+		setQuery("");
+		setRestoreWithBranch(false);
+		setPendingRestore(null);
+		return () => {
+			openGenRef.current += 1;
+		};
+	}, [open, tabId]);
 
 	/* The retry button's bump is the only reason this effect re-runs; nothing inside
 	   reads it. */
 	// biome-ignore lint/correctness/useExhaustiveDependencies: retry re-reads by bump
 	useEffect(() => {
+		const seq = ++loadSeqRef.current;
 		if (!open) return;
-		setQuery("");
-		setRestoreWithBranch(false);
-		setPendingRestore(null);
+		setEntries([]);
+		setCheckpoints([]);
 		setLoading(true);
 		setError(null);
-		setBranching(null);
 		if (!sidecarReady) {
 			setError(t("modelPicker.notConnected"));
 			setLoading(false);
 			return;
 		}
 		setActiveIndex(0);
-		requestAnimationFrame(() => inputRef.current?.focus());
 		let cancelled = false;
+		const rafId = requestAnimationFrame(() => {
+			if (!cancelled) inputRef.current?.focus();
+		});
 		void tabRpc
 			.getBranchMessages()
 			.then(response => {
-				if (cancelled) return;
+				if (cancelled || loadSeqRef.current !== seq) return;
 				if (response.success) {
 					const data = response.data as { messages?: BranchEntry[] } | undefined;
 					setEntries(data?.messages ?? []);
@@ -84,10 +103,10 @@ export function BranchPickerDialog() {
 				}
 			})
 			.catch(cause => {
-				if (!cancelled) setError(describeError(cause));
+				if (!cancelled && loadSeqRef.current === seq) setError(describeError(cause));
 			})
 			.finally(() => {
-				if (!cancelled) setLoading(false);
+				if (!cancelled && loadSeqRef.current === seq) setLoading(false);
 			});
 		const keys = Array.from(new Set([sessionId, tabId].filter((k): k is string => Boolean(k))));
 		if (keys.length > 0 && typeof window.omp?.checkpoints?.list === "function") {
@@ -98,7 +117,7 @@ export function BranchPickerDialog() {
 				}),
 			)
 				.then(groups => {
-					if (cancelled) return;
+					if (cancelled || loadSeqRef.current !== seq) return;
 					const seen = new Set<string>();
 					const merged: ScopedCheckpoint[] = [];
 					for (const group of groups) {
@@ -117,6 +136,8 @@ export function BranchPickerDialog() {
 		}
 		return () => {
 			cancelled = true;
+			loadSeqRef.current += 1;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
 		};
 	}, [attempt, open, sessionId, sidecarReady, t, tabId, tabRpc.getBranchMessages]);
 
@@ -129,7 +150,7 @@ export function BranchPickerDialog() {
 
 	// Clamp the highlight when the visible list shrinks (search, reload).
 	useEffect(() => {
-		setActiveIndex(index => Math.min(index, Math.max(0, filtered.length - 1)));
+		setActiveIndex(index => Math.max(0, Math.min(index, Math.max(0, filtered.length - 1))));
 	}, [filtered.length]);
 
 	useEffect(() => {
@@ -144,7 +165,7 @@ export function BranchPickerDialog() {
 		return map;
 	}, [checkpoints]);
 
-	const restoreCheckpoint = async (cp: ScopedCheckpoint) => {
+	const runRestoreCheckpoint = async (cp: ScopedCheckpoint, gen: number) => {
 		if (!cp.sessionKey || !window.omp?.checkpoints?.restore) return;
 		setRestoringId(cp.id);
 		try {
@@ -161,12 +182,26 @@ export function BranchPickerDialog() {
 		} catch (cause) {
 			toast({ variant: "error", title: t("branchPicker.restoreFailed"), message: describeError(cause) });
 		} finally {
-			setRestoringId(null);
+			if (openGenRef.current === gen) setRestoringId(null);
+		}
+	};
+
+	const restoreCheckpoint = async (cp: ScopedCheckpoint) => {
+		if (busyRef.current || branching !== null || restoringId !== null) return;
+		const gen = openGenRef.current;
+		busyRef.current = true;
+		try {
+			await runRestoreCheckpoint(cp, gen);
+		} finally {
+			if (openGenRef.current === gen) busyRef.current = false;
 		}
 	};
 
 	const select = async (entry: BranchEntry) => {
-		if (!sidecarReady || branching !== null) return;
+		if (!sidecarReady || busyRef.current || branching !== null || restoringId !== null) return;
+		const gen = openGenRef.current;
+		const matchingCp = restoreWithBranch ? checkpointByEntry.get(entry.entryId) : undefined;
+		busyRef.current = true;
 		setBranching(entry.entryId);
 		try {
 			const result = await branchSessionFromEntry(entry.entryId);
@@ -174,16 +209,24 @@ export function BranchPickerDialog() {
 				toast({ variant: "info", message: t("branchPicker.cancelled") });
 				return;
 			}
-			const matchingCp = restoreWithBranch ? checkpointByEntry.get(entry.entryId) : undefined;
+			if (openGenRef.current !== gen) return;
 			if (matchingCp) {
-				await restoreCheckpoint(matchingCp);
+				await runRestoreCheckpoint(matchingCp, gen);
 			}
-			close();
+			if (openGenRef.current === gen) close();
 		} catch (cause) {
-			toast({ variant: "error", title: t("branchPicker.failed"), message: String(cause) });
+			toast({ variant: "error", title: t("branchPicker.failed"), message: describeError(cause) });
 		} finally {
-			setBranching(null);
+			if (openGenRef.current === gen) {
+				busyRef.current = false;
+				setBranching(null);
+			}
 		}
+	};
+
+	const requestClose = () => {
+		if (busyRef.current || branching !== null || restoringId !== null) return;
+		close();
 	};
 
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -191,7 +234,7 @@ export function BranchPickerDialog() {
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
-				setActiveIndex(index => Math.min(index + 1, filtered.length - 1));
+				setActiveIndex(index => Math.min(index + 1, Math.max(0, filtered.length - 1)));
 				break;
 			case "ArrowUp":
 				event.preventDefault();
@@ -223,7 +266,7 @@ export function BranchPickerDialog() {
 			ariaLabel={t("branchPicker.searchLabel")}
 			bodyClassName="p-0"
 			chromeless
-			onClose={close}
+			onClose={requestClose}
 			open={open}
 			placement="top"
 			size="picker"
@@ -248,7 +291,8 @@ export function BranchPickerDialog() {
 							kbdClass("hint"),
 							"cursor-pointer transition-colors hover:border-(--omp-border-accent) hover:text-(--omp-text)",
 						)}
-						onClick={close}
+						disabled={branching !== null || restoringId !== null}
+						onClick={requestClose}
 						title={t("common.close")}
 						type="button"
 					>
@@ -291,12 +335,12 @@ export function BranchPickerDialog() {
 							const isActive = index === activeIndex;
 							return (
 								<button
-									aria-selected={false}
+									aria-selected={isActive}
 									className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
 										isActive ? "bg-(--omp-selected-bg)" : "hover:bg-(--omp-bg-tertiary)"
 									}`}
 									data-option-index={index}
-									disabled={branching !== null || !sidecarReady}
+									disabled={branching !== null || restoringId !== null || !sidecarReady}
 									title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
 									id={`${listboxId}-option-${index}`}
 									key={entry.entryId}
@@ -354,7 +398,7 @@ export function BranchPickerDialog() {
 									</span>
 									<button
 										className="inline-flex shrink-0 items-center gap-1 rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs text-(--omp-link) hover:bg-(--omp-selected-bg) disabled:opacity-50"
-										disabled={restoringId !== null}
+										disabled={restoringId !== null || branching !== null}
 										onClick={() => setPendingRestore(cp)}
 										type="button"
 									>

@@ -208,6 +208,7 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 				<button
 					type="button"
 					onClick={togglePanel}
+					aria-label={t("panel.close")}
 					title={t("panel.close")}
 					className="omp-pressable no-drag ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 				>
@@ -237,6 +238,7 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 				onPointerDown={startDrag}
 				onPointerMove={onDrag}
 				onPointerUp={endDrag}
+				onPointerCancel={endDrag}
 				onLostPointerCapture={endDrag}
 				onKeyDown={event => {
 					if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;

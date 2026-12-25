@@ -19,6 +19,7 @@ import {
 } from "../../../shared/rpc-types";
 import { copyText, cx, formatCost, formatTokens, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { isNarrationThinkingBlock } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import { useTabRpc } from "../../lib/tab-rpc";
@@ -126,10 +127,13 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 	const parent = ensureTabRuntime(tabId);
 	const runtime = agentPageRuntime(parent, agentId);
 	const live = useSubagentsStore(state => state.subagents.get(agentId));
-	// An agent that leaves the roster keeps its page as it was (plan/24 §5.6).
-	const lastSeen = useRef(live);
-	if (live) lastSeen.current = live;
-	const agent = live ?? lastSeen.current;
+	// An agent that leaves the roster keeps its page as it was (plan/24 §5.6),
+	// scoped to this (tabId, agentId) so switching to another gone agent never shows stale data.
+	const pageKey = `${tabId}\u0000${agentId}`;
+	const lastSeen = useRef<{ key: string; snapshot: SubagentSnapshot | undefined }>({ key: pageKey, snapshot: live });
+	if (lastSeen.current.key !== pageKey) lastSeen.current = { key: pageKey, snapshot: live };
+	else if (live) lastSeen.current.snapshot = live;
+	const agent = live ?? lastSeen.current.snapshot;
 	const gone = live === undefined;
 	const parentAgent = useParentAgent(agent);
 	const parentLabel = parentAgent ? subagentPrimaryLabel(parentAgent) : null;
@@ -323,11 +327,14 @@ function AgentBar({
 	const [confirming, setConfirming] = useState(false);
 	const [message, setMessage] = useState("");
 	const [working, setWorking] = useState(false);
+	const workingRef = useRef(false);
+	const modelLoadSeq = useRef(0);
 	const [selection, setSelection] = useState<{ model: string; effort?: string }>();
 	const [selectedKind, setSelectedKind] = useState<string>("");
 	const [modelKinds, setModelKinds] = useState<RpcAgentDefinitionsResult["agents"]>([]);
 	const availableModels = useModelStore(state => state.availableModels);
 	const [changingModel, setChangingModel] = useState(false);
+	const moreButtonRef = useRef<HTMLButtonElement>(null);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const activity = subagentActivity(agent);
 	const ended = activity === "done" || activity === "failed" || activity === "stopped";
@@ -344,7 +351,8 @@ function AgentBar({
 	const canChangeSelection = live && ready && !advisor && !disabled && !readOnly && !guest && !agent.parentSubagentId;
 
 	const sendQuickCommand = async (cmd: string) => {
-		if (!showQuickCommands || working || !ready) return;
+		if (!showQuickCommands || workingRef.current || !ready) return;
+		workingRef.current = true;
 		setWorking(true);
 		try {
 			const response = await rpc.command({
@@ -358,12 +366,14 @@ function AgentBar({
 		} catch (cause) {
 			toast({ variant: "error", message: String(cause) });
 		} finally {
+			workingRef.current = false;
 			setWorking(false);
 		}
 	};
 
 	const changeSelection = async (field: "model" | "effort", value: string) => {
-		if (!canChangeSelection || !value || working) return;
+		if (!canChangeSelection || !value || workingRef.current) return;
+		workingRef.current = true;
 		setWorking(true);
 		try {
 			const response = await rpc.command({ type: "set_subagent_selection", subagentId: agent.id, field, value });
@@ -374,6 +384,7 @@ function AgentBar({
 		} catch (cause) {
 			toast({ variant: "error", message: String(cause) });
 		} finally {
+			workingRef.current = false;
 			setWorking(false);
 		}
 	};
@@ -383,6 +394,8 @@ function AgentBar({
 	}, [abortable]);
 
 	const run = async (action: "abort" | "revive") => {
+		if (workingRef.current || !ready) return;
+		workingRef.current = true;
 		setWorking(true);
 		const failedKey = action === "abort" ? "agentHub.hub.abortAgentFailed" : "agentHub.hub.reviveFailed";
 		try {
@@ -400,6 +413,7 @@ function AgentBar({
 		} catch (cause) {
 			toast({ variant: "error", title: t(failedKey), message: String(cause) });
 		} finally {
+			workingRef.current = false;
 			setWorking(false);
 			setConfirming(false);
 		}
@@ -410,33 +424,52 @@ function AgentBar({
 			? {
 					id: "tab",
 					label: t("agents.page.openInTab"),
-					onSelect: () => useAgentPagesStore.getState().open(tabId, agent.id),
+					onSelect: () => {
+						setMenu(null);
+						useAgentPagesStore.getState().open(tabId, agent.id);
+					},
 				}
 			: {
 					id: "beside",
 					label: t("agents.page.openBeside"),
 					disabled: splitWindow,
 					disabledReason: t("agents.page.besideSplit"),
-					onSelect: () => useAgentPagesStore.getState().open(tabId, agent.id, { beside: true }),
+					onSelect: () => {
+						setMenu(null);
+						useAgentPagesStore.getState().open(tabId, agent.id, { beside: true });
+					},
 				},
 		{
 			id: "keep",
 			label: t("agents.page.keepOpen"),
 			disabled: pinned,
-			onSelect: () => useAgentPagesStore.getState().pin(tabId, agent.id),
+			onSelect: () => {
+				setMenu(null);
+				useAgentPagesStore.getState().pin(tabId, agent.id);
+			},
 		},
 		{
 			id: "copy",
 			label: t("agents.page.copyTranscript"),
-			onSelect: () => void copyText(transcriptText(messages())),
+			onSelect: () => {
+				setMenu(null);
+				void copyText(transcriptText(messages()));
+			},
 		},
 		{
 			id: "roster",
 			label: t("agents.page.showInAgents"),
-			onSelect: () => useUiStore.getState().setPanelTab("agents"),
+			onSelect: () => {
+				setMenu(null);
+				useUiStore.getState().setPanelTab("agents");
+			},
 		},
 	];
 	const openMenu = (event: MouseEvent<HTMLButtonElement>) => {
+		if (menu) {
+			setMenu(null);
+			return;
+		}
 		const bounds = event.currentTarget.getBoundingClientRect();
 		setMenu({ x: bounds.left, y: bounds.top - 4 });
 	};
@@ -458,7 +491,8 @@ function AgentBar({
 						className="flex min-w-0 flex-1 gap-2"
 						onSubmit={async event => {
 							event.preventDefault();
-							if (!message.trim() || working || !ready) return;
+							if (!message.trim() || workingRef.current || !ready) return;
+							workingRef.current = true;
 							setWorking(true);
 							try {
 								const response = await rpc.command({
@@ -468,9 +502,11 @@ function AgentBar({
 								});
 								if (!response.success) throw new Error(response.error);
 								setMessage("");
+								onRefreshTranscript();
 							} catch (cause) {
 								toast({ variant: "error", message: String(cause) });
 							} finally {
+								workingRef.current = false;
 								setWorking(false);
 							}
 						}}
@@ -480,6 +516,9 @@ function AgentBar({
 							disabled={working || !ready}
 							value={message}
 							onChange={event => setMessage(event.target.value)}
+							onKeyDown={event => {
+								if (isImeKeyEvent(event) && event.key === "Enter") event.preventDefault();
+							}}
 							aria-label={t("parity.steer", { agent: agent.agent })}
 							placeholder={t("parity.steer", { agent: agent.agent })}
 						/>
@@ -534,18 +573,18 @@ function AgentBar({
 							className="omp-pressable rounded-full border border-(--omp-border) px-2 py-1 text-omp-xs"
 							aria-expanded={changingModel}
 							onClick={async () => {
-								setChangingModel(!changingModel);
-								if (changingModel) return;
+								const opening = !changingModel;
+								const seq = ++modelLoadSeq.current;
+								setChangingModel(opening);
+								if (!opening) return;
 								try {
 									const response = await rpc.getAgentDefinitions();
+									if (seq !== modelLoadSeq.current) return;
 									if (!response.success) throw new Error(response.error);
-									setModelKinds(
-										(response.data as RpcAgentDefinitionsResult).agents.filter(
-											kind => kind.effectiveResolved,
-										),
-									);
+									const agents = (response.data as Partial<RpcAgentDefinitionsResult> | undefined)?.agents;
+									setModelKinds(Array.isArray(agents) ? agents.filter(kind => kind.effectiveResolved) : []);
 								} catch (cause) {
-									toast({ variant: "error", message: String(cause) });
+									if (seq === modelLoadSeq.current) toast({ variant: "error", message: String(cause) });
 								}
 							}}
 						>
@@ -598,6 +637,8 @@ function AgentBar({
 						</button>
 					)}
 					<button
+						ref={moreButtonRef}
+						aria-expanded={menu !== null}
 						aria-haspopup="menu"
 						aria-label={t("agents.page.more")}
 						className="omp-pressable flex h-8 w-8 items-center justify-center rounded-full text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
@@ -675,7 +716,14 @@ function AgentBar({
 					);
 				})()}
 			{menu && (
-				<ContextMenu items={menuItems} onClose={() => setMenu(null)} placement="above" x={menu.x} y={menu.y} />
+				<ContextMenu
+					items={menuItems}
+					onClose={() => setMenu(null)}
+					placement="above"
+					trigger={moreButtonRef.current}
+					x={menu.x}
+					y={menu.y}
+				/>
 			)}
 		</div>
 	);

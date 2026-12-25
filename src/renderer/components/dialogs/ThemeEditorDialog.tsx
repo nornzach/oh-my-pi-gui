@@ -11,6 +11,7 @@ import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react"
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { resolveTheme } from "../../lib/theme";
 import {
 	componentColor,
@@ -145,6 +146,7 @@ function ColorRow({
 				onChange={e => setDraft(e.target.value)}
 				onBlur={commit}
 				onKeyDown={e => {
+					if (isImeKeyEvent(e)) return;
 					if (e.key === "Enter") {
 						e.preventDefault();
 						commit();
@@ -283,10 +285,16 @@ export function ThemeEditorDialog() {
 	const [discardArmed, setDiscardArmed] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [confirmDelete, setConfirmDelete] = useState(false);
+	const savingRef = useRef(false);
+	const openGenRef = useRef(0);
+	const userPickedBaseRef = useRef(false);
 
 	// Fresh state each time it opens: on the saved theme, or on the theme on screen for a new one.
 	useEffect(() => {
+		const gen = ++openGenRef.current;
 		if (!editor) return;
+		savingRef.current = false;
+		userPickedBaseRef.current = false;
 		setPicks({});
 		setChanged(false);
 		setDiscardArmed(false);
@@ -316,15 +324,18 @@ export function ThemeEditorDialog() {
 		setName(tRef.current("themeEditor.defaultName"));
 		setDescription("");
 		let cancelled = false;
-		void getPersistedThemeSelection().then(selection => {
-			if (cancelled) return;
-			if (selection === "system") setBaseChoice(resolveTheme("system"));
-			else if (isCustomThemeSelection(selection))
-				setBaseChoice(bases.some(b => b.selection === selection) ? selection : "dark");
-			else setBaseChoice(selection);
-		});
+		void getPersistedThemeSelection()
+			.then(selection => {
+				if (cancelled || openGenRef.current !== gen || userPickedBaseRef.current) return;
+				if (selection === "system") setBaseChoice(resolveTheme("system"));
+				else if (isCustomThemeSelection(selection))
+					setBaseChoice(bases.some(b => b.selection === selection) ? selection : "dark");
+				else setBaseChoice(selection);
+			})
+			.catch(() => {});
 		return () => {
 			cancelled = true;
+			openGenRef.current += 1;
 		};
 	}, [editor]);
 
@@ -356,6 +367,7 @@ export function ThemeEditorDialog() {
 		});
 	};
 	const startFrom = (choice: BaseChoice) => {
+		userPickedBaseRef.current = true;
 		edited();
 		setBaseChoice(choice);
 		// A background from the other side of light and dark would keep the theme there and the new start would not show.
@@ -374,6 +386,11 @@ export function ThemeEditorDialog() {
 	};
 	// Same guard as the composer editor: the first close of unsaved changes asks, the second discards them.
 	const requestClose = () => {
+		if (savingRef.current || saving) return;
+		if (confirmDelete) {
+			setConfirmDelete(false);
+			return;
+		}
 		if (changed && !discardArmed) {
 			setDiscardArmed(true);
 			return;
@@ -383,7 +400,9 @@ export function ThemeEditorDialog() {
 
 	const trimmedName = name.trim();
 	const save = async () => {
-		if (!trimmedName || saving) return;
+		if (!trimmedName || savingRef.current || saving) return;
+		const gen = openGenRef.current;
+		savingRef.current = true;
 		setSaving(true);
 		try {
 			const file = customThemeFileFor(generated, trimmedName, description);
@@ -402,16 +421,19 @@ export function ThemeEditorDialog() {
 				// Past the first 100 files the folder read leaves it out, so there is nothing to apply.
 				toast({ variant: "warning", message: t("themeEditor.savedNotListed", { file: result.fileName }) });
 			}
-			close();
+			if (openGenRef.current === gen) close();
 		} catch (cause) {
 			toast({ variant: "error", message: t("themeEditor.saveFailed", { error: describeError(cause) }) });
 		} finally {
-			setSaving(false);
+			savingRef.current = false;
+			if (openGenRef.current === gen) setSaving(false);
 		}
 	};
 
 	const remove = async () => {
-		if (!editing?.theme) return;
+		if (!editing?.theme || savingRef.current || saving) return;
+		const gen = openGenRef.current;
+		savingRef.current = true;
 		setSaving(true);
 		try {
 			const onScreen = await getPersistedThemeSelection();
@@ -427,12 +449,15 @@ export function ThemeEditorDialog() {
 				setTheme(THEMES[editing.extends].scheme);
 			}
 			toast({ variant: "success", message: t("themeEditor.deleted", { name: editing.theme.label }) });
-			setConfirmDelete(false);
-			close(true);
+			if (openGenRef.current === gen) {
+				setConfirmDelete(false);
+				close(true);
+			}
 		} catch (cause) {
 			toast({ variant: "error", message: t("themeEditor.deleteFailed", { error: describeError(cause) }) });
 		} finally {
-			setSaving(false);
+			savingRef.current = false;
+			if (openGenRef.current === gen) setSaving(false);
 		}
 	};
 
@@ -561,7 +586,7 @@ export function ThemeEditorDialog() {
 				<span role="status" className="min-w-0 flex-1 text-omp-sm text-(--omp-warning)">
 					{discardArmed && t("themeEditor.discardArmed")}
 				</span>
-				<Button size="sm" variant="ghost" onClick={requestClose}>
+				<Button size="sm" variant="ghost" disabled={saving} onClick={requestClose}>
 					{t("common.cancel")}
 				</Button>
 				<Button size="sm" variant="primary" onClick={() => void save()} disabled={!trimmedName} loading={saving}>

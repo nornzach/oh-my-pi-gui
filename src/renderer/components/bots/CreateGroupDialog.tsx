@@ -13,8 +13,13 @@ export interface CreateGroupDialogProps {
 export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 	const t = useT();
 	const fieldId = useId();
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const connected = useBotHostStore(s => s.connected);
+	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const bots = useBotHostStore(s => s.bots);
 	const createGroup = useBotHostStore(s => s.createGroup);
+	const hostDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
 
 	const [name, setName] = useState("");
 	const [notice, setNotice] = useState("");
@@ -24,11 +29,22 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const wasOpenRef = useRef(false);
+	const submittingRef = useRef(false);
+	const sessionSeqRef = useRef(0);
+	const hostKey = `${hostMode}:${connectionBaseUrl}`;
+	const prevHostKeyRef = useRef(hostKey);
 
 	useEffect(() => {
-		if (open && !wasOpenRef.current) {
-			const defaults = bots.slice(0, 3).map(b => b.id);
-			const defaultAdmin = bots.find(b => b.isMain && defaults.includes(b.id))?.id ?? defaults[0] ?? "";
+		if (open === wasOpenRef.current) return;
+		wasOpenRef.current = open;
+		sessionSeqRef.current += 1;
+		submittingRef.current = false;
+		setSubmitting(false);
+		if (open) {
+			const currentBots = useBotHostStore.getState().bots;
+			const ordered = [...currentBots].sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+			const defaults = ordered.slice(0, 3).map(b => b.id);
+			const defaultAdmin = ordered.find(b => b.isMain && defaults.includes(b.id))?.id ?? defaults[0] ?? "";
 			setName("");
 			setNotice("");
 			setMode("admin");
@@ -36,46 +52,80 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 			setAdminBotId(defaultAdmin);
 			setError(null);
 		}
-		wasOpenRef.current = open;
-	}, [open, bots]);
+	}, [open]);
 
 	useEffect(() => {
-		if (memberIds.length === 0) {
-			setAdminBotId("");
+		if (prevHostKeyRef.current === hostKey) return;
+		prevHostKeyRef.current = hostKey;
+		sessionSeqRef.current += 1;
+		submittingRef.current = false;
+		setSubmitting(false);
+		if (open) {
+			const currentBots = useBotHostStore.getState().bots;
+			const ordered = [...currentBots].sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+			const defaults = ordered.slice(0, 3).map(b => b.id);
+			const defaultAdmin = ordered.find(b => b.isMain && defaults.includes(b.id))?.id ?? defaults[0] ?? "";
+			setMemberIds(defaults);
+			setAdminBotId(defaultAdmin);
+			setError(null);
+		}
+	}, [hostKey, open]);
+
+	const validBotIds = useMemo(() => new Set(bots.map(b => b.id)), [bots]);
+	const validMemberIds = useMemo(() => memberIds.filter(id => validBotIds.has(id)), [memberIds, validBotIds]);
+
+	useEffect(() => {
+		if (validMemberIds.length !== memberIds.length) {
+			setMemberIds(validMemberIds);
+		}
+		if (validMemberIds.length === 0) {
+			if (adminBotId !== "") setAdminBotId("");
 			return;
 		}
-		if (!memberIds.includes(adminBotId)) {
-			const chiefMember = bots.find(b => b.isMain && memberIds.includes(b.id))?.id;
-			setAdminBotId(chiefMember ?? memberIds[0] ?? "");
+		if (!validMemberIds.includes(adminBotId)) {
+			const chiefMember = bots.find(b => b.isMain && validMemberIds.includes(b.id))?.id;
+			setAdminBotId(chiefMember ?? validMemberIds[0] ?? "");
 		}
-	}, [memberIds, adminBotId, bots]);
+	}, [memberIds.length, validMemberIds, adminBotId, bots]);
 
-	const memberBots = useMemo(() => bots.filter(b => memberIds.includes(b.id)), [bots, memberIds]);
+	const memberBots = useMemo(() => bots.filter(b => validMemberIds.includes(b.id)), [bots, validMemberIds]);
 
 	const toggleMember = (id: string) => {
 		setMemberIds(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
 	};
 
+	const canSubmit = Boolean(name.trim()) && validMemberIds.length > 0 && !hostDisconnected && !submitting;
+
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
-		if (!name.trim() || memberIds.length === 0 || submitting) return;
+		const trimmedName = name.trim();
+		if (!trimmedName || validMemberIds.length === 0 || hostDisconnected || submittingRef.current) return;
+		const session = sessionSeqRef.current;
+		submittingRef.current = true;
 		setSubmitting(true);
 		setError(null);
 		try {
+			const resolvedAdmin =
+				mode === "admin" ? (validMemberIds.includes(adminBotId) ? adminBotId : (validMemberIds[0] ?? null)) : null;
 			await createGroup({
-				name: name.trim(),
+				name: trimmedName,
 				notice: notice.trim() || undefined,
-				memberIds,
+				memberIds: validMemberIds,
 				mode,
-				adminBotId: mode === "admin" ? adminBotId || memberIds[0] || null : null,
+				adminBotId: resolvedAdmin,
 			});
+			if (session !== sessionSeqRef.current) return;
 			setName("");
 			setNotice("");
 			onClose();
 		} catch (err) {
+			if (session !== sessionSeqRef.current) return;
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {
-			setSubmitting(false);
+			if (session === sessionSeqRef.current) {
+				submittingRef.current = false;
+				setSubmitting(false);
+			}
 		}
 	};
 
@@ -89,7 +139,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 							{name.trim() || t("bots.groupNamePlaceholder")}
 						</div>
 						<div className="text-omp-xs text-[var(--omp-muted)]">
-							{t("bots.groupMemberCount", { count: memberIds.length })}
+							{t("bots.groupMemberCount", { count: validMemberIds.length })}
 						</div>
 					</div>
 				</div>
@@ -154,47 +204,65 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 						{t("bots.groupMembers")}
 					</div>
 					<div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto rounded-xl border border-[var(--omp-border)] p-2">
-						{bots.map(bot => {
-							const checked = memberIds.includes(bot.id);
-							return (
-								<button
-									key={bot.id}
-									type="button"
-									aria-pressed={checked}
-									onClick={() => toggleMember(bot.id)}
-									className={cx(
-										"flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-omp-xs transition-colors",
-										checked
-											? "bg-(--omp-accent-dim) text-[var(--omp-text)]"
-											: "text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
-									)}
-								>
-									<BotAvatar
-										botId={bot.id}
-										color={bot.avatarColor}
-										followPointer={false}
-										interactive={false}
-										shape={bot.avatarShape}
-										size={24}
-									/>
-									<span className="min-w-0 flex-1 truncate font-medium">{bot.name}</span>
-									{bot.isMain && (
-										<span className="rounded-full bg-(--omp-accent-dim) px-1.5 py-0.5 text-omp-xxs text-(--omp-accent)">
-											{t("bots.chiefBadge")}
-										</span>
-									)}
-								</button>
-							);
-						})}
+						{bots.length === 0 ? (
+							<div className="px-2 py-3 text-center text-omp-xxs text-(--omp-muted)">
+								{t("bots.emptyGroupMembers")}
+							</div>
+						) : (
+							bots.map(bot => {
+								const checked = validMemberIds.includes(bot.id);
+								return (
+									<button
+										key={bot.id}
+										type="button"
+										aria-pressed={checked}
+										onClick={() => toggleMember(bot.id)}
+										className={cx(
+											"flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-omp-xs transition-colors",
+											checked
+												? "bg-(--omp-accent-dim) text-[var(--omp-text)]"
+												: "text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
+										)}
+									>
+										<BotAvatar
+											botId={bot.id}
+											color={bot.avatarColor}
+											followPointer={false}
+											interactive={false}
+											shape={bot.avatarShape}
+											size={24}
+										/>
+										<span className="min-w-0 flex-1 truncate font-medium">{bot.name}</span>
+										{bot.isMain && (
+											<span className="rounded-full bg-(--omp-accent-dim) px-1.5 py-0.5 text-omp-xxs text-(--omp-accent)">
+												{t("bots.chiefBadge")}
+											</span>
+										)}
+									</button>
+								);
+							})
+						)}
 					</div>
 				</div>
 
-				{memberIds.length === 0 && (
+				{bots.length > 0 && validMemberIds.length === 0 && (
 					<div className="text-omp-xxs text-(--omp-warning)">{t("bots.groupMinMembers")}</div>
 				)}
 
+				{hostDisconnected && (
+					<div
+						role="alert"
+						className="rounded-lg border border-(--omp-warning)/40 bg-(--omp-warning-dim) px-3 py-2 text-omp-xs text-(--omp-warning)"
+					>
+						{t("bots.error.notConnected")}
+					</div>
+				)}
+
 				{error && (
-					<div className="rounded-lg border border-(--omp-error)/40 bg-(--omp-error-dim) px-3 py-2 text-omp-xs text-(--omp-error)">
+					<div
+						role="alert"
+						className="rounded-lg border border-(--omp-error)/40 bg-(--omp-error-dim) px-3 py-2 text-omp-xs text-(--omp-error)"
+					>
 						{error}
 					</div>
 				)}
@@ -203,7 +271,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 					<Button type="button" variant="secondary" onClick={onClose}>
 						{t("common.cancel")}
 					</Button>
-					<Button type="submit" variant="primary" disabled={!name.trim() || memberIds.length === 0 || submitting}>
+					<Button type="submit" variant="primary" disabled={!canSubmit}>
 						{t("bots.createGroup")}
 					</Button>
 				</div>

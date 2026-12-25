@@ -76,4 +76,10 @@ describe("agent pages", () => {
 		expect(useAgentPagesStore.getState().pages.t2).toBeUndefined();
 		expect(pagesOf("t1")).toEqual(["a2"]);
 	});
+
+	it("does not switch to a non-existent tab when show is called with a stale tabId", () => {
+		useAgentPagesStore.getState().show("missing-tab", null);
+
+		expect(useTabsStore.getState().switchTab).not.toHaveBeenCalled();
+	});
 });

@@ -91,4 +91,15 @@ describe("FrustrationRoute", () => {
 		const text = await mount();
 		expect(text).not.toContain("By model version");
 	});
+
+	it("renders em-dash instead of NaN% or 0.0% for non-finite counts", async () => {
+		serve({
+			overall: { messages: Number.POSITIVE_INFINITY, judged: 1, annoyed: Number.NaN, atAssistant: 0, angry: 0 },
+			byModel: [],
+		});
+		const text = await mount();
+		expect(text).not.toContain("NaN");
+		expect(text).not.toContain("Infinity");
+		expect(text).toContain("—");
+	});
 });

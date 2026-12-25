@@ -314,12 +314,35 @@ function summarizePreflightPayload(payload: RawRemotePreflightPayload): string {
 	return parts.length > 0 ? `${prefix}: ${parts.join(" · ")}` : `${prefix}.`;
 }
 
+const BASE64_PATTERN = /^[A-Za-z0-9+/=]+$/;
+const KILL_ESCALATION_MS = 2_000;
+
+function terminateChildWithEscalation(child: ChildProcess): NodeJS.Timeout {
+	try {
+		child.kill("SIGTERM");
+	} catch {
+		// ignore already exited child
+	}
+	const killTimer = setTimeout(() => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// ignore already exited child
+		}
+	}, KILL_ESCALATION_MS);
+	killTimer.unref?.();
+	return killTimer;
+}
+
 export class SshBotDeployer {
 	readonly #installerScriptPath: string;
 	readonly #spawnProcess: SshSpawnFn;
 	readonly #onProgress: ((progress: RemoteDeployProgress) => void) | undefined;
 	#activeChild: ChildProcess | null = null;
-	#cancelled = false;
+	#activePreflightChild: ChildProcess | null = null;
+	#deploying = false;
+	#deploySeq = 0;
+	#activeCancelRun: (() => void) | null = null;
 
 	constructor(options: SshBotDeployerOptions) {
 		this.#installerScriptPath = options.installerScriptPath;
@@ -334,15 +357,7 @@ export class SshBotDeployer {
 	}
 
 	cancel(): void {
-		this.#cancelled = true;
-		if (this.#activeChild) {
-			try {
-				this.#activeChild.kill("SIGTERM");
-			} catch {
-				// ignore already exited child
-			}
-			this.#activeChild = null;
-		}
+		this.#activeCancelRun?.();
 	}
 
 	async preflight(request: RemoteDeployRequest): Promise<RemotePreflightReport> {
@@ -352,21 +367,35 @@ export class SshBotDeployer {
 		}
 		const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
 		const sshArgs = buildSshDeployArgs(validated, { preflightOnly: true });
+		if (this.#activePreflightChild) {
+			terminateChildWithEscalation(this.#activePreflightChild);
+			this.#activePreflightChild = null;
+		}
 		const child = this.#spawnProcess("ssh", sshArgs);
+		this.#activePreflightChild = child;
 
 		const deferred = Promise.withResolvers<RemotePreflightReport>();
 		let stdoutBuf = "";
 		let stderrText = "";
 		let parsedPayload: RawRemotePreflightPayload | null = null;
 		let timedOut = false;
+		let settled = false;
+		let killTimer: NodeJS.Timeout | null = null;
+
+		const cleanup = () => {
+			clearTimeout(timer);
+			if (killTimer) {
+				clearTimeout(killTimer);
+				killTimer = null;
+			}
+			if (this.#activePreflightChild === child) {
+				this.#activePreflightChild = null;
+			}
+		};
 
 		const timer = setTimeout(() => {
 			timedOut = true;
-			try {
-				child.kill("SIGTERM");
-			} catch {
-				// ignore
-			}
+			killTimer = terminateChildWithEscalation(child);
 		}, PREFLIGHT_TIMEOUT_MS);
 
 		const handleStdoutLine = (rawLine: string) => {
@@ -394,7 +423,9 @@ export class SshBotDeployer {
 		});
 
 		child.on("error", err => {
-			clearTimeout(timer);
+			cleanup();
+			if (settled) return;
+			settled = true;
 			const isNoSsh = (err as NodeJS.ErrnoException).code === "ENOENT";
 			const check: RemotePreflightCheck = {
 				id: "ssh",
@@ -418,7 +449,9 @@ export class SshBotDeployer {
 		});
 
 		child.on("close", code => {
-			clearTimeout(timer);
+			cleanup();
+			if (settled) return;
+			settled = true;
 			if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
 
 			if (timedOut) {
@@ -495,179 +528,239 @@ export class SshBotDeployer {
 	}
 
 	async deploy(request: RemoteDeployRequest): Promise<RemoteDeployResult> {
-		if (this.#activeChild) {
+		if (this.#deploying || this.#activeChild) {
 			throw new Error("A remote deployment is already in progress.");
 		}
-		this.#cancelled = false;
 		const validated = validateRemoteDeployRequest(request);
 		if (!existsSync(this.#installerScriptPath)) {
 			throw new Error(`Remote installer script not found at ${this.#installerScriptPath}.`);
 		}
-		const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
-		const preambleLines: string[] = [];
-		if (validated.tunnelToken) {
-			preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
-		}
-		if (validated.syncAuth) {
-			const seedTarGzB64 = await buildLocalAgentSeedTarGzBase64();
-			if (seedTarGzB64) {
-				// Non-exported shell variable avoids Linux MAX_ARG_STRLEN limits and keeps credentials out of child env.
-				preambleLines.push(`OMP_BOT_AGENT_SEED_TGZ_B64='${seedTarGzB64}'`);
+
+		this.#deploying = true;
+		const runId = ++this.#deploySeq;
+		let runCancelled = false;
+		let killTimer: NodeJS.Timeout | null = null;
+		let spawnedChild: ChildProcess | null = null;
+
+		const clearKillTimer = () => {
+			if (killTimer) {
+				clearTimeout(killTimer);
+				killTimer = null;
 			}
-		}
-		const stdinPayload = preambleLines.length > 0 ? `${preambleLines.join("\n")}\n${scriptBody}` : scriptBody;
+		};
 
-		if (this.#cancelled) {
-			this.#emitProgress("error", "Remote deployment cancelled.");
-			throw new Error("Remote deployment cancelled.");
-		}
-		const sshArgs = buildSshDeployArgs(validated);
+		const emitIfActive = (phase: RemoteDeployPhase, message: string) => {
+			if (runId === this.#deploySeq) {
+				this.#emitProgress(phase, message);
+			}
+		};
 
-		let currentPhase: RemoteDeployPhase = "connecting";
-		this.#emitProgress(currentPhase, `Connecting to ${validated.username}@${validated.host}:${validated.port}…`);
-
-		const child = this.#spawnProcess("ssh", sshArgs);
-		this.#activeChild = child;
-
-		const deferred = Promise.withResolvers<RemoteDeployResult>();
-		let hostUrl = validated.publicUrl ?? "";
-		let pairingCode = "";
-		let detectedBackend: RemoteHostBackend | undefined;
-		let stdoutBuf = "";
-		let stderrBuf = "";
-		const errorLines: string[] = [];
-
-		const handleLine = (rawLine: string, isErr: boolean) => {
-			const line = rawLine.trim();
-			if (!line) return;
-
-			const preflightMatch = PREFLIGHT_JSON_PATTERN.exec(line);
-			if (preflightMatch?.[1]) {
-				try {
-					const parsed = JSON.parse(preflightMatch[1]) as RawRemotePreflightPayload;
-					this.#emitProgress(currentPhase, summarizePreflightPayload(parsed));
-				} catch {
-					// ignore malformed preflight line during deploy
+		const cancelRun = () => {
+			runCancelled = true;
+			if (spawnedChild) {
+				clearKillTimer();
+				killTimer = terminateChildWithEscalation(spawnedChild);
+				if (this.#activeChild === spawnedChild) {
+					this.#activeChild = null;
 				}
-				return;
 			}
+			if (this.#deploySeq === runId) {
+				this.#deploying = false;
+			}
+		};
+		this.#activeCancelRun = cancelRun;
 
-			const urlMatch = HOST_URL_PATTERN.exec(line);
-			if (urlMatch?.[1]) {
-				const emitted = urlMatch[1];
-				if (validated.exposureMode === "direct" && !validated.publicUrl) {
-					let emittedHost = "";
-					let port = String(validated.hostPort ?? 8080);
-					try {
-						const parsed = new URL(emitted);
-						emittedHost = parsed.hostname;
-						port = parsed.port || port;
-					} catch {
-						// fall back to configured or default host port
+		try {
+			const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
+			const preambleLines: string[] = [];
+			if (validated.tunnelToken) {
+				preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
+			}
+			if (validated.syncAuth) {
+				const seedTarGzB64 = await buildLocalAgentSeedTarGzBase64();
+				if (seedTarGzB64) {
+					const cleanSeed = seedTarGzB64.replace(/\s+/g, "");
+					if (cleanSeed && BASE64_PATTERN.test(cleanSeed)) {
+						// Non-exported shell variable avoids Linux MAX_ARG_STRLEN limits and keeps credentials out of child env.
+						preambleLines.push(`OMP_BOT_AGENT_SEED_TGZ_B64='${cleanSeed}'`);
 					}
-					// Keep emitted LAN/Tailscale IP when SSH host is an alias from ~/.ssh/config (no dots/colons).
-					const isIpOrFqdn = validated.host.includes(".") || validated.host.includes(":");
-					const emittedIsLoopback = !emittedHost || emittedHost === "127.0.0.1" || emittedHost === "::1";
-					if (isIpOrFqdn || emittedIsLoopback) {
-						const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
-						hostUrl = `http://${formattedHost}:${port}`;
+				}
+			}
+			const stdinPayload = preambleLines.length > 0 ? `${preambleLines.join("\n")}\n${scriptBody}` : scriptBody;
+
+			if (runCancelled) {
+				emitIfActive("error", "Remote deployment cancelled.");
+				throw new Error("Remote deployment cancelled.");
+			}
+			const sshArgs = buildSshDeployArgs(validated);
+
+			let currentPhase: RemoteDeployPhase = "connecting";
+			emitIfActive(currentPhase, `Connecting to ${validated.username}@${validated.host}:${validated.port}…`);
+
+			const child = this.#spawnProcess("ssh", sshArgs);
+			spawnedChild = child;
+			this.#activeChild = child;
+
+			const deferred = Promise.withResolvers<RemoteDeployResult>();
+			let settled = false;
+			let hostUrl = validated.publicUrl ?? "";
+			let pairingCode = "";
+			let detectedBackend: RemoteHostBackend | undefined;
+			let stdoutBuf = "";
+			let stderrBuf = "";
+			const errorLines: string[] = [];
+
+			const handleLine = (rawLine: string, isErr: boolean) => {
+				const line = rawLine.trim();
+				if (!line) return;
+
+				const preflightMatch = PREFLIGHT_JSON_PATTERN.exec(line);
+				if (preflightMatch?.[1]) {
+					try {
+						const parsed = JSON.parse(preflightMatch[1]) as RawRemotePreflightPayload;
+						emitIfActive(currentPhase, summarizePreflightPayload(parsed));
+					} catch {
+						// ignore malformed preflight line during deploy
+					}
+					return;
+				}
+
+				const urlMatch = HOST_URL_PATTERN.exec(line);
+				if (urlMatch?.[1]) {
+					const emitted = urlMatch[1];
+					if (validated.exposureMode === "direct" && !validated.publicUrl) {
+						let emittedHost = "";
+						let port = String(validated.hostPort ?? 8080);
+						try {
+							const parsed = new URL(emitted);
+							emittedHost = parsed.hostname.toLowerCase();
+							port = parsed.port || port;
+						} catch {
+							// fall back to configured or default host port
+						}
+						// Keep emitted LAN/Tailscale IP when SSH host is an alias from ~/.ssh/config (no dots/colons).
+						const isIpOrFqdn = validated.host.includes(".") || validated.host.includes(":");
+						const emittedIsLoopback =
+							!emittedHost ||
+							emittedHost === "127.0.0.1" ||
+							emittedHost === "localhost" ||
+							emittedHost === "::1" ||
+							emittedHost === "[::1]";
+						if (isIpOrFqdn || emittedIsLoopback) {
+							const formattedHost = validated.host.includes(":") ? `[${validated.host}]` : validated.host;
+							hostUrl = `http://${formattedHost}:${port}`;
+						} else {
+							hostUrl = emitted;
+						}
 					} else {
 						hostUrl = emitted;
 					}
-				} else {
-					hostUrl = emitted;
+					return;
 				}
-				return;
-			}
-			const codeMatch = PAIRING_CODE_PATTERN.exec(line);
-			if (codeMatch?.[1]) {
-				pairingCode = codeMatch[1];
-				return;
-			}
-			const backendMatch = BACKEND_PATTERN.exec(line);
-			if (backendMatch?.[1] === "native" || backendMatch?.[1] === "docker") {
-				detectedBackend = backendMatch[1];
-				return;
-			}
+				const codeMatch = PAIRING_CODE_PATTERN.exec(line);
+				if (codeMatch?.[1]) {
+					pairingCode = codeMatch[1];
+					return;
+				}
+				const backendMatch = BACKEND_PATTERN.exec(line);
+				if (backendMatch?.[1] === "native" || backendMatch?.[1] === "docker") {
+					detectedBackend = backendMatch[1];
+					return;
+				}
 
-			const phaseMatch = PHASE_MARKER_PATTERN.exec(line);
-			if (phaseMatch?.[1] && phaseMatch[1] in PHASE_PERCENT) {
-				currentPhase = phaseMatch[1] as RemoteDeployPhase;
-				this.#emitProgress(currentPhase, phaseMatch[2] || line);
-				return;
-			}
+				const phaseMatch = PHASE_MARKER_PATTERN.exec(line);
+				if (phaseMatch?.[1] && phaseMatch[1] in PHASE_PERCENT) {
+					currentPhase = phaseMatch[1] as RemoteDeployPhase;
+					emitIfActive(currentPhase, phaseMatch[2] || line);
+					return;
+				}
 
-			if (isErr) errorLines.push(line);
-			this.#emitProgress(currentPhase, line);
-		};
+				if (isErr) errorLines.push(line);
+				emitIfActive(currentPhase, line);
+			};
 
-		child.stdout?.on("data", (chunk: Buffer) => {
-			stdoutBuf += chunk.toString("utf8");
-			const parts = stdoutBuf.split(/\r?\n/);
-			stdoutBuf = parts.pop() ?? "";
-			for (const part of parts) handleLine(part, false);
-		});
-
-		child.stderr?.on("data", (chunk: Buffer) => {
-			stderrBuf += chunk.toString("utf8");
-			const parts = stderrBuf.split(/\r?\n/);
-			stderrBuf = parts.pop() ?? "";
-			for (const part of parts) handleLine(part, true);
-		});
-
-		child.on("error", err => {
-			this.#activeChild = null;
-			const msg =
-				(err as NodeJS.ErrnoException).code === "ENOENT"
-					? "OpenSSH client ('ssh') was not found on PATH."
-					: err.message;
-			this.#emitProgress("error", msg);
-			deferred.reject(new Error(msg));
-		});
-
-		child.on("close", (code, signal) => {
-			if (stdoutBuf.trim()) handleLine(stdoutBuf, false);
-			if (stderrBuf.trim()) handleLine(stderrBuf, true);
-			this.#activeChild = null;
-
-			if (this.#cancelled) {
-				this.#emitProgress("error", "Remote deployment cancelled.");
-				deferred.reject(new Error("Remote deployment cancelled."));
-				return;
-			}
-			if (code !== 0) {
-				const detail =
-					errorLines.slice(-4).join(" ").trim() ||
-					`SSH deployment failed (exit ${code ?? "null"}${signal ? `, ${signal}` : ""}).`;
-				this.#emitProgress("error", detail);
-				deferred.reject(new Error(detail));
-				return;
-			}
-			if (!hostUrl || !pairingCode) {
-				const msg = "Deployment finished but did not return both Host URL and pairing code.";
-				this.#emitProgress("error", msg);
-				deferred.reject(new Error(msg));
-				return;
-			}
-			this.#emitProgress("done", `Ready at ${hostUrl}`);
-			deferred.resolve({
-				hostUrl,
-				pairingCode,
-				exposureMode: validated.exposureMode,
-				...(detectedBackend ? { backend: detectedBackend } : {}),
+			child.stdout?.on("data", (chunk: Buffer) => {
+				stdoutBuf += chunk.toString("utf8");
+				const parts = stdoutBuf.split(/\r?\n/);
+				stdoutBuf = parts.pop() ?? "";
+				for (const part of parts) handleLine(part, false);
 			});
-		});
 
-		// Prevent uncaught EPIPE if ssh closes stdin early (e.g. auth failure or host refused).
-		child.stdin?.on("error", () => {});
-		try {
-			child.stdin?.write(stdinPayload);
-			child.stdin?.end();
-		} catch {
-			// close/error handler will settle the promise
+			child.stderr?.on("data", (chunk: Buffer) => {
+				stderrBuf += chunk.toString("utf8");
+				const parts = stderrBuf.split(/\r?\n/);
+				stderrBuf = parts.pop() ?? "";
+				for (const part of parts) handleLine(part, true);
+			});
+
+			child.on("error", err => {
+				clearKillTimer();
+				if (this.#activeChild === child) this.#activeChild = null;
+				if (settled) return;
+				settled = true;
+				const msg =
+					(err as NodeJS.ErrnoException).code === "ENOENT"
+						? "OpenSSH client ('ssh') was not found on PATH."
+						: err.message;
+				emitIfActive("error", msg);
+				deferred.reject(new Error(msg));
+			});
+
+			child.on("close", (code, signal) => {
+				clearKillTimer();
+				if (stdoutBuf.trim()) handleLine(stdoutBuf, false);
+				if (stderrBuf.trim()) handleLine(stderrBuf, true);
+				if (this.#activeChild === child) this.#activeChild = null;
+				if (settled) return;
+				settled = true;
+
+				if (runCancelled) {
+					emitIfActive("error", "Remote deployment cancelled.");
+					deferred.reject(new Error("Remote deployment cancelled."));
+					return;
+				}
+				if (code !== 0) {
+					const detail =
+						errorLines.slice(-4).join(" ").trim() ||
+						`SSH deployment failed (exit ${code ?? "null"}${signal ? `, ${signal}` : ""}).`;
+					emitIfActive("error", detail);
+					deferred.reject(new Error(detail));
+					return;
+				}
+				if (!hostUrl || !pairingCode) {
+					const msg = "Deployment finished but did not return both Host URL and pairing code.";
+					emitIfActive("error", msg);
+					deferred.reject(new Error(msg));
+					return;
+				}
+				emitIfActive("done", `Ready at ${hostUrl}`);
+				deferred.resolve({
+					hostUrl,
+					pairingCode,
+					exposureMode: validated.exposureMode,
+					...(detectedBackend ? { backend: detectedBackend } : {}),
+				});
+			});
+
+			// Prevent uncaught EPIPE if ssh closes stdin early (e.g. auth failure or host refused).
+			child.stdin?.on("error", () => {});
+			try {
+				child.stdin?.write(stdinPayload);
+				child.stdin?.end();
+			} catch {
+				// close/error handler will settle the promise
+			}
+
+			return await deferred.promise;
+		} finally {
+			clearKillTimer();
+			if (this.#activeCancelRun === cancelRun) {
+				this.#activeCancelRun = null;
+			}
+			if (this.#deploySeq === runId) {
+				this.#deploying = false;
+			}
 		}
-
-		return await deferred.promise;
 	}
 
 	#emitProgress(phase: RemoteDeployPhase, message: string): void {

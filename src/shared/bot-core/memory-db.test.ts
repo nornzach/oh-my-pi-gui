@@ -6,6 +6,8 @@ import {
 	extractComplexRunTakeaway,
 	formatLiveMemoryContext,
 } from "./memory-db";
+import { formatToolPreview, runWithConcurrency, safeSlice } from "./message-utils";
+import { parseBotConfigToolArgs } from "./team-tools";
 
 function createEngine(softCapPerScope = 200) {
 	const db = new DatabaseSync(":memory:");
@@ -154,6 +156,60 @@ describe("BotMemoryEngine (FTS5 + 4-tier memory)", () => {
 
 			// Deleting after VACUUM must succeed without SQLITE_CORRUPT_VTAB.
 			expect(engine.remove(second.id)).toBe(true);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("redacts secrets before takeaway slicing, lists bot scope without scopeId, guards NaN limits, and blocks inherit->full-auto pinning (R8)", async () => {
+		const { db, engine } = createEngine();
+		try {
+			// Secret straddling char 220 must be redacted BEFORE slicing.
+			const padding = "x".repeat(208);
+			const secret = "sk-proj-1234567890abcdef1234567890";
+			const takeaway = extractComplexRunTakeaway("Deploy service", `${padding}${secret}`, ["read", "edit", "bash"]);
+			expect(takeaway).not.toBeNull();
+			expect(takeaway).not.toContain("sk-proj-1234");
+			expect(takeaway).toContain("[REDACTED]");
+
+			// list({ scope: "bot" }) without scopeId lists bot-scoped entries across bots, and NaN limit falls back safely.
+			engine.add({ scope: "bot", scopeId: "bot-a", content: "Bot A rule", author: "user" });
+			engine.add({ scope: "bot", scopeId: "bot-b", content: "Bot B rule", author: "user" });
+			const allBotMems = engine.list({ scope: "bot", limit: Number.NaN });
+			expect(allBotMems.map(m => m.scopeId).sort()).toEqual(["bot-a", "bot-b"]);
+
+			// safeSlice never splits surrogate pairs; runWithConcurrency(NaN) still executes all items; >4KB PEM preview is redacted.
+			const emoji = "a😀b";
+			expect(safeSlice(emoji, 2)).toBe("a");
+			expect(safeSlice(emoji, 3)).toBe("a😀");
+			const seen: number[] = [];
+			await runWithConcurrency([1, 2, 3], Number.NaN, async n => {
+				seen.push(n);
+			});
+			expect(seen).toEqual([1, 2, 3]);
+			const hugePem = `-----BEGIN RSA PRIVATE KEY-----\n${"A".repeat(5000)}\n-----END RSA PRIVATE KEY-----`;
+			const preview = formatToolPreview(hugePem);
+			expect(preview).toBe("[REDACTED_PRIVATE_KEY]");
+
+			// parseBotConfigToolArgs requires approval when pinning inherit -> explicit full-auto even if workspace default is full-auto.
+			const parsed = parseBotConfigToolArgs(
+				{
+					id: "b1",
+					name: "Ops",
+					avatar: "OP",
+					instructions: "",
+					model: "",
+					engine: "omp",
+					status: "ready",
+					approvalMode: "inherit",
+					createdAt: 1,
+					updatedAt: 1,
+				},
+				{ approvalMode: "full-auto" },
+				{ hostMode: "remote", hostBackend: "native", workspaceDefaultApprovalMode: "full-auto" },
+			);
+			expect(parsed.requiresApproval).toBe(true);
+			expect(parsed.escalationReasons.some(r => /full-auto/i.test(r))).toBe(true);
 		} finally {
 			db.close();
 		}

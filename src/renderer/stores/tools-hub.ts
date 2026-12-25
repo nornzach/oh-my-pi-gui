@@ -43,25 +43,48 @@ async function writePrefs(get: () => ToolsHubStore): Promise<{ success: boolean;
 	}
 }
 
+let hydratingPromise: Promise<void> | null = null;
+let hydrateEpoch = 0;
+let userMutatedVersion = 0;
+
 export const useToolsHubStore = create<ToolsHubStore>()((set, get) => ({
 	pinnedIds: [],
 	recentIds: [],
 	hydrated: false,
 	hydrate: async () => {
 		if (get().hydrated) return;
-		try {
-			const blob = (await window.omp.prefs.get(PREFS_KEY)) as ToolsHubPrefsBlob | null | undefined;
-			set({
-				pinnedIds: sanitizeIds(blob?.pinnedIds),
-				recentIds: sanitizeIds(blob?.recentIds).slice(0, MAX_RECENT),
-				hydrated: true,
-			});
-		} catch {
-			set({ hydrated: true });
-		}
+		if (hydratingPromise) return hydratingPromise;
+		const epoch = hydrateEpoch;
+		const versionBefore = userMutatedVersion;
+		const task = (async () => {
+			try {
+				const blob = (await window.omp.prefs.get(PREFS_KEY)) as ToolsHubPrefsBlob | null | undefined;
+				if (epoch !== hydrateEpoch) return;
+				const diskPinned = sanitizeIds(blob?.pinnedIds);
+				const diskRecent = sanitizeIds(blob?.recentIds).slice(0, MAX_RECENT);
+				if (versionBefore === userMutatedVersion) {
+					set({ pinnedIds: diskPinned, recentIds: diskRecent, hydrated: true });
+				} else {
+					// Keep user mutations made while prefs were still loading, filling in disk items behind them.
+					const current = get();
+					set({
+						pinnedIds: sanitizeIds([...current.pinnedIds, ...diskPinned]),
+						recentIds: sanitizeIds([...current.recentIds, ...diskRecent]).slice(0, MAX_RECENT),
+						hydrated: true,
+					});
+				}
+			} catch {
+				if (epoch === hydrateEpoch) set({ hydrated: true });
+			} finally {
+				if (epoch === hydrateEpoch) hydratingPromise = null;
+			}
+		})();
+		hydratingPromise = task;
+		return task;
 	},
-	togglePin: id =>
-		optimisticWrite({
+	togglePin: id => {
+		userMutatedVersion++;
+		return optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: state => ({
 				pinnedIds: state.pinnedIds.includes(id)
@@ -70,11 +93,18 @@ export const useToolsHubStore = create<ToolsHubStore>()((set, get) => ({
 			}),
 			persist: () => writePrefs(get),
 			onFailure: message => toast({ variant: "error", title: translate("toolsHub.pinFailed"), message }),
-		}),
+		});
+	},
 	recordOpen: id => {
+		userMutatedVersion++;
 		const recentIds = [id, ...get().recentIds.filter(item => item !== id)].slice(0, MAX_RECENT);
 		set({ recentIds });
 		void writePrefs(get);
 	},
-	reset: () => set({ pinnedIds: [], recentIds: [], hydrated: false }),
+	reset: () => {
+		hydrateEpoch++;
+		hydratingPromise = null;
+		userMutatedVersion = 0;
+		set({ pinnedIds: [], recentIds: [], hydrated: false });
+	},
 }));

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { toast } from "../../stores/toast";
@@ -18,16 +18,18 @@ export function ForeignConfigReview({ onReview }: { onReview?: () => void }) {
 	const [choices, setChoices] = useState<Record<string, Choice>>({});
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
+	const generationRef = useRef(0);
 	useEffect(() => {
-		let active = true;
+		const gen = ++generationRef.current;
 		setSources([]);
 		setChoices({});
+		setBusy(false);
 		setError("");
 		if (!rpc.reviewForeignConfig) return;
 		void rpc
 			.reviewForeignConfig()
 			.then(result => {
-				if (!active) return;
+				if (generationRef.current !== gen) return;
 				if (!result.success) {
 					setError(result.error);
 					return;
@@ -35,10 +37,10 @@ export function ForeignConfigReview({ onReview }: { onReview?: () => void }) {
 				setSources((result.data as MigrationResult).sources);
 			})
 			.catch(reason => {
-				if (active) setError(String(reason));
+				if (generationRef.current === gen) setError(String(reason));
 			});
 		return () => {
-			active = false;
+			generationRef.current += 1;
 		};
 	}, [rpc]);
 	if (error && !onReview) return <p role="alert">{error}</p>;
@@ -50,20 +52,24 @@ export function ForeignConfigReview({ onReview }: { onReview?: () => void }) {
 			</Button>
 		);
 	async function apply() {
+		if (busy) return;
+		const gen = generationRef.current;
 		setBusy(true);
 		try {
 			const response = await rpc.reviewForeignConfig(choices);
+			if (generationRef.current !== gen) return;
 			if (!response.success) throw new Error(response.error);
 			const result = response.data as MigrationResult;
 			setSources(result.sources);
+			setChoices({});
 			toast({
 				variant: result.skipped.length ? "warning" : "success",
 				message: [t("migration.done", { count: result.kept }), ...result.skipped].join("\n"),
 			});
 		} catch (reason) {
-			toast({ variant: "error", message: String(reason) });
+			if (generationRef.current === gen) toast({ variant: "error", message: String(reason) });
 		} finally {
-			setBusy(false);
+			if (generationRef.current === gen) setBusy(false);
 		}
 	}
 	return (

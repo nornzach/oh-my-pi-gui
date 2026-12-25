@@ -81,6 +81,7 @@ export function ShortcutsSettingsPage() {
 	const [query, setQuery] = useState("");
 	const [recording, setRecording] = useState<Recording | null>(null);
 	const [confirmingReset, setConfirmingReset] = useState(false);
+	const [resettingAll, setResettingAll] = useState(false);
 	const [toggleStatus, setToggleStatus] = useState<IpcWindowToggleStatus | null>(null);
 
 	const label = (id: string) => {
@@ -315,13 +316,20 @@ export function ShortcutsSettingsPage() {
 						<span className="text-omp-sm text-(--omp-muted)">{t("shortcuts.resetAllConfirm")}</span>
 						<button
 							aria-label={t("common.confirm")}
-							className="flex size-6 items-center justify-center rounded bg-(--omp-tool-error-bg) text-(--omp-error) hover:brightness-110"
+							className="flex size-6 items-center justify-center rounded bg-(--omp-tool-error-bg) text-(--omp-error) hover:brightness-110 disabled:opacity-50"
+							disabled={resettingAll}
 							onClick={async () => {
-								if (shiftEnterToSend && !(await saveSendKey(false))) return;
-								resetKeymapOverrides();
-								setConfirmingReset(false);
-								setRecording(null);
-								toast({ variant: "success", message: t("hotkeys.remap.resetAllDone") });
+								if (resettingAll) return;
+								setResettingAll(true);
+								try {
+									if (shiftEnterToSend && !(await saveSendKey(false))) return;
+									resetKeymapOverrides();
+									setConfirmingReset(false);
+									setRecording(null);
+									toast({ variant: "success", message: t("hotkeys.remap.resetAllDone") });
+								} finally {
+									setResettingAll(false);
+								}
 							}}
 							title={t("common.confirm")}
 							type="button"
@@ -330,7 +338,8 @@ export function ShortcutsSettingsPage() {
 						</button>
 						<button
 							aria-label={t("common.cancel")}
-							className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
+							className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:opacity-50"
+							disabled={resettingAll}
 							onClick={() => setConfirmingReset(false)}
 							title={t("common.cancel")}
 							type="button"

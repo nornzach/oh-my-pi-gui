@@ -15,7 +15,7 @@ import {
 	Square,
 	XCircle,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import type { RunReport, TaskRun } from "../../../shared/scheduler-types";
 import { basename, cx, formatClock, formatCost, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -191,9 +191,24 @@ export function RunDetail({ run, taskTitle, actions }: { run: TaskRun; taskTitle
 	const t = useT();
 	const progress = useSchedulerStore(state => state.progress[run.id]);
 	const cancelRun = useSchedulerStore(state => state.cancelRun);
+	const [cancelling, setCancelling] = useState(false);
 	const duration = runDuration(run);
 	const when = run.startedAt ?? run.scheduledFor ?? run.createdAt;
 	const live = run.state === "running" || run.state === "queued";
+
+	useEffect(() => {
+		if (!live) setCancelling(false);
+	}, [live]);
+
+	const handleCancel = async () => {
+		if (cancelling) return;
+		setCancelling(true);
+		try {
+			await cancelRun(run.id);
+		} finally {
+			setCancelling(false);
+		}
+	};
 	const changes = run.report?.changes ?? [];
 	const changedPaths = [...new Set([...run.changedFiles, ...changes.map(change => change.path)])];
 	const noteFor = (path: string) => changes.find(change => change.path === path)?.note;
@@ -250,8 +265,10 @@ export function RunDetail({ run, taskTitle, actions }: { run: TaskRun; taskTitle
 					{actions}
 					{live && (
 						<Button
+							disabled={cancelling}
 							icon={<Square size={11} />}
-							onClick={() => void cancelRun(run.id)}
+							loading={cancelling}
+							onClick={() => void handleCancel()}
 							size="sm"
 							variant="secondary"
 						>

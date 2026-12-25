@@ -10,6 +10,7 @@ import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RpcContextReportResult, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
+import { SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -96,5 +97,53 @@ describe("ContextReportDialog", () => {
 		const text = document.body.textContent ?? "";
 		expect(text).toContain("16.0k / 32.0k tokens (50% used)");
 		expect(text).toContain("Free");
+	});
+
+	it("clears a prior tab error when switching to a tab whose report succeeds", async () => {
+		const failingCmd = vi.fn(async () => ({
+			command: "get_context_report",
+			error: "tab A offline",
+			success: false as const,
+			type: "response" as const,
+		}));
+		const okCmd = vi.fn(async () => ({
+			command: "get_context_report",
+			data: { breakdown: { ...breakdown, contextWindow: 32_000 }, contextWindow: 32_000, model: "tab-b-model" },
+			success: true as const,
+			type: "response" as const,
+		}));
+		useUiStore.getState().openContextReport();
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={{ tabId: "ctx-tab-a", command: failingCmd, stores: new Map() }}>
+						<ContextReportDialog />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(document.body.textContent ?? "").toContain("tab A offline");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={{ tabId: "ctx-tab-b", command: okCmd, stores: new Map() }}>
+						<ContextReportDialog />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(document.body.textContent ?? "").not.toContain("tab A offline");
+		expect(document.body.textContent ?? "").toContain("tab-b-model");
 	});
 });

@@ -1,0 +1,388 @@
+import { EventEmitter } from "node:events";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { IPC_COMMANDS, IPC_EVENTS } from "../shared/ipc-types";
+
+const {
+	handleMap,
+	onMap,
+	appQuitMock,
+	openExternalMock,
+	showSaveDialogMock,
+	menuPopupMock,
+	fromWebContentsMock,
+	getAllWindowsMock,
+	runtimeLogPathMock,
+} = vi.hoisted(() => ({
+	handleMap: new Map<string, (...args: unknown[]) => unknown>(),
+	onMap: new Map<string, (...args: unknown[]) => unknown>(),
+	appQuitMock: vi.fn(),
+	openExternalMock: vi.fn(async () => {}),
+	showSaveDialogMock: vi.fn(),
+	menuPopupMock: vi.fn(),
+	fromWebContentsMock: vi.fn(),
+	getAllWindowsMock: vi.fn(() => []),
+	runtimeLogPathMock: vi.fn(() => ""),
+}));
+
+vi.mock("electron", () => {
+	class MockNotification {
+		static isSupported = () => true;
+		on = vi.fn();
+		show = vi.fn();
+	}
+	return {
+		app: {
+			on: vi.fn(),
+			quit: appQuitMock,
+			getPath: () => "/tmp",
+			getVersion: () => "0.0.0-test",
+			getLocale: () => "en-US",
+			relaunch: vi.fn(),
+		},
+		BrowserWindow: {
+			fromWebContents: fromWebContentsMock,
+			getAllWindows: getAllWindowsMock,
+		},
+		clipboard: { readText: () => "" },
+		dialog: { showSaveDialog: showSaveDialogMock, showOpenDialog: vi.fn() },
+		session: { fromPartition: vi.fn() },
+		ipcMain: {
+			handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
+				handleMap.set(channel, handler);
+			},
+			on: (channel: string, handler: (...args: unknown[]) => unknown) => {
+				onMap.set(channel, handler);
+			},
+		},
+		Menu: { getApplicationMenu: () => ({ popup: menuPopupMock }) },
+		Notification: MockNotification,
+		net: { fetch: vi.fn() },
+		protocol: { handle: vi.fn() },
+		safeStorage: { isEncryptionAvailable: () => false },
+		shell: { openExternal: openExternalMock, openPath: vi.fn(), showItemInFolder: vi.fn(), trashItem: vi.fn() },
+	};
+});
+
+vi.mock("electron-store", () => ({
+	default: class MockStore {
+		store: Record<string, unknown> = {};
+		get(key: string) {
+			return this.store[key];
+		}
+		set(key: string, value: unknown) {
+			this.store[key] = value;
+		}
+	},
+}));
+
+vi.mock("./runtime-log", () => ({
+	runtimeLogPath: runtimeLogPathMock,
+	writeRuntimeLog: vi.fn(),
+}));
+
+vi.mock("./updater", () => ({
+	appVersion: () => "0.0.0-test",
+}));
+
+import { parseSafeExternalHttpUrl, registerIpcHandlers } from "./ipc";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+	const dir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+interface MockSender extends EventEmitter {
+	id: number;
+	mainFrame: Record<string, never>;
+	isDestroyed: () => boolean;
+	send: Mock;
+	destroyNow: () => void;
+}
+
+interface MockWindow {
+	webContents: MockSender;
+	isDestroyed: () => boolean;
+	isFullScreen: () => boolean;
+	destroyNow: () => void;
+}
+
+function makeSender(id = 1): MockSender {
+	const emitter = new EventEmitter();
+	let destroyed = false;
+	return Object.assign(emitter, {
+		id,
+		mainFrame: {},
+		isDestroyed: () => destroyed,
+		send: vi.fn(),
+		destroyNow: () => {
+			destroyed = true;
+			emitter.emit("destroyed");
+		},
+	});
+}
+
+function makeWindow(sender: MockSender): MockWindow {
+	let destroyed = false;
+	return {
+		webContents: sender,
+		isDestroyed: () => destroyed,
+		isFullScreen: () => false,
+		destroyNow: () => {
+			destroyed = true;
+			sender.destroyNow();
+		},
+	};
+}
+
+let workspaceDir: string;
+let sessionsDir: string;
+let runtimeLogFile: string;
+let sender: MockSender;
+let win: MockWindow;
+
+beforeEach(async () => {
+	handleMap.clear();
+	onMap.clear();
+	appQuitMock.mockClear();
+	openExternalMock.mockClear();
+	showSaveDialogMock.mockReset();
+	menuPopupMock.mockClear();
+	fromWebContentsMock.mockReset();
+	getAllWindowsMock.mockReturnValue([]);
+
+	workspaceDir = await makeTempDir("omp-ipc-ws-");
+	sessionsDir = await makeTempDir("omp-ipc-sessions-");
+	runtimeLogFile = path.join(workspaceDir, "runtime.jsonl");
+	runtimeLogPathMock.mockReturnValue(runtimeLogFile);
+
+	sender = makeSender(7);
+	win = makeWindow(sender);
+	fromWebContentsMock.mockImplementation((wc: unknown) => (wc === sender ? win : null));
+
+	const deps = {
+		sidecarPool: {
+			sidecarForWindow: () => null,
+			sidecarForTab: () => null,
+			tabForSidecar: () => null,
+			activeTabForWindow: () => null,
+			refreshSpare: vi.fn(),
+			hostToolExecutor: null,
+		},
+		browserHost: {
+			state: vi.fn(),
+			open: vi.fn(),
+			action: vi.fn(),
+			setViewport: vi.fn(),
+			capture: vi.fn(),
+			setAppShortcuts: vi.fn(),
+		},
+		sessionIndex: {
+			sessionsDir,
+			onChange: null,
+			list: vi.fn(async () => []),
+		},
+		statsClient: { port: 0, fetch: vi.fn() },
+		statsRestart: () => "exhausted" as const,
+		logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+		memoryWatcher: { onChange: null, onError: null },
+		customThemesWatcher: { onChange: null, dir: path.join(workspaceDir, "themes") },
+		conversationIndex: null,
+		windowManager: {
+			recordFor: () => ({ cwd: workspaceDir }),
+			subscribeWindowClosed: vi.fn(),
+			getAllWindows: () => [win],
+			getTargetWindow: () => win,
+			setRunProgress: vi.fn(),
+			setCaptionColors: vi.fn(),
+			setRecordCwd: vi.fn(),
+		},
+		benchmarkBinaryPath: process.execPath,
+		benchmarkEnv: async () => process.env,
+		proxyWarnings: async () => [],
+		spawnWindow: vi.fn(() => null),
+		initialCwd: () => workspaceDir,
+		schedulerHost: null,
+	};
+
+	registerIpcHandlers(deps as never);
+});
+
+afterEach(async () => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) await fsp.rm(dir, { recursive: true, force: true });
+	}
+});
+
+describe("parseSafeExternalHttpUrl", () => {
+	it("accepts valid http/https URLs and rejects unsafe schemes or control characters", () => {
+		expect(parseSafeExternalHttpUrl("https://example.com/a?b=1")).toBe("https://example.com/a?b=1");
+		expect(parseSafeExternalHttpUrl("HTTP://example.com/path")).toBe("http://example.com/path");
+		expect(parseSafeExternalHttpUrl("file:///etc/passwd")).toBeNull();
+		expect(parseSafeExternalHttpUrl("javascript:alert(1)")).toBeNull();
+		expect(parseSafeExternalHttpUrl("https://example.com/\nfoo")).toBeNull();
+		expect(parseSafeExternalHttpUrl("not a url")).toBeNull();
+		expect(parseSafeExternalHttpUrl(null)).toBeNull();
+	});
+});
+
+describe("registerIpcHandlers security & lifecycle fixes", () => {
+	it("routes APP_QUIT through app.quit() instead of bypassing the quit guard", () => {
+		const handler = onMap.get(IPC_COMMANDS.APP_QUIT);
+		expect(handler).toBeDefined();
+		handler?.({ sender });
+		expect(appQuitMock).toHaveBeenCalledOnce();
+	});
+
+	it("aborts an active benchmark and rejects cleanly when event.sender is destroyed mid-run", async () => {
+		// Create a fake binary script that sleeps until SIGTERM.
+		const benchScript = path.join(workspaceDir, "fake-bench.mjs");
+		await fsp.writeFile(benchScript, "setInterval(() => {}, 1000);\n", "utf8");
+
+		// Re-register with the fake script invoked via a tiny shell wrapper.
+		const wrapper = path.join(workspaceDir, "fake-bench.sh");
+		await fsp.writeFile(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${benchScript}"\n`, "utf8");
+		await fsp.chmod(wrapper, 0o755);
+
+		handleMap.clear();
+		onMap.clear();
+		const envDeferred = Promise.withResolvers<NodeJS.ProcessEnv>();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: wrapper,
+			benchmarkEnv: () => envDeferred.promise,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const benchRun = handleMap.get(IPC_COMMANDS.BENCH_RUN)!;
+		const options = { models: ["openai/gpt-4o"], profile: "mix", runs: 1, parallel: 1 };
+
+		// Start first run; concurrent second run must be refused immediately even while benchmarkEnv is pending.
+		const runPromise = benchRun({ sender }, options) as Promise<{ success: boolean; error?: string }>;
+		const concurrent = (await benchRun({ sender }, options)) as { success: boolean; error?: string };
+		expect(concurrent).toEqual({ success: false, error: "A benchmark is already running" });
+
+		// Resolve env so child spawns, then destroy sender -> child must be aborted promptly.
+		envDeferred.resolve(process.env);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		sender.destroyNow();
+
+		const outcome = await runPromise;
+		expect(outcome.success).toBe(false);
+		expect(outcome.error).toMatch(/cancelled|closed/i);
+	});
+
+	it("validates URLs in SYSTEM_OPEN_EXTERNAL before calling shell.openExternal", async () => {
+		const handler = handleMap.get(IPC_COMMANDS.SYSTEM_OPEN_EXTERNAL)!;
+		await handler({ sender }, "file:///etc/passwd");
+		await handler({ sender }, "https://example.com/\r\nbar");
+		expect(openExternalMock).not.toHaveBeenCalled();
+
+		await handler({ sender }, "HTTPS://Example.com/docs");
+		expect(openExternalMock).toHaveBeenCalledWith("https://example.com/docs");
+	});
+
+	it("blocks RECORDER_SAVE to arbitrary paths and allows only save-dialog-approved paths once", async () => {
+		const saveDialog = handleMap.get(IPC_COMMANDS.SYSTEM_SAVE_DIALOG)!;
+		const recorderSave = handleMap.get(IPC_COMMANDS.RECORDER_SAVE)!;
+		const target = path.join(workspaceDir, "clip.webm");
+
+		// Unapproved path is refused.
+		const denied = (await recorderSave({ sender }, { path: target, data: new ArrayBuffer(4) })) as {
+			ok: boolean;
+			error?: string;
+		};
+		expect(denied.ok).toBe(false);
+		await expect(fsp.stat(target)).rejects.toThrow();
+
+		// Approve via save dialog, then save succeeds once (supports Uint8Array too).
+		showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: target });
+		expect(await saveDialog({ sender }, "clip.webm")).toBe(target);
+		const saved = (await recorderSave({ sender }, { path: target, data: new Uint8Array([1, 2, 3, 4]) })) as {
+			ok: boolean;
+		};
+		expect(saved.ok).toBe(true);
+		expect(Buffer.from(await fsp.readFile(target))).toEqual(Buffer.from([1, 2, 3, 4]));
+
+		// Second write to the consumed path is refused.
+		const replay = (await recorderSave({ sender }, { path: target, data: new ArrayBuffer(2) })) as {
+			ok: boolean;
+		};
+		expect(replay.ok).toBe(false);
+	});
+
+	it("blocks symlink escapes in FS_LIST and FS_READ_PLAN", async () => {
+		const outside = await makeTempDir("omp-ipc-outside-");
+		await fsp.writeFile(path.join(outside, "secret.txt"), "top-secret", "utf8");
+		await fsp.symlink(outside, path.join(workspaceDir, "escape-dir"));
+		await fsp.symlink(path.join(outside, "secret.txt"), path.join(workspaceDir, "escape-plan.md"));
+
+		const fsList = handleMap.get(IPC_COMMANDS.FS_LIST)!;
+		const listRes = (await fsList({ sender }, { path: "escape-dir" })) as { ok: boolean; error?: string };
+		expect(listRes.ok).toBe(false);
+		expect(listRes.error).toContain("escapes");
+
+		const fsReadPlan = handleMap.get(IPC_COMMANDS.FS_READ_PLAN)!;
+		const planRes = (await fsReadPlan(
+			{ sender },
+			{ fsPath: path.join(workspaceDir, "escape-plan.md"), localRoot: null },
+		)) as { ok: boolean; error?: string };
+		expect(planRes.ok).toBe(false);
+		expect(planRes.error).toContain("escapes");
+	});
+
+	it("prevents fractional maxLines in RUNTIME_LOG_TAIL from returning all log lines", async () => {
+		const lines = Array.from({ length: 30 }, (_, i) => `{"message":"line-${i}"}`).join("\n");
+		await fsp.writeFile(runtimeLogFile, `${lines}\n`, "utf8");
+
+		const tail = handleMap.get(IPC_COMMANDS.RUNTIME_LOG_TAIL)!;
+		const fractional = (await tail({ sender }, 0.5)) as string[];
+		expect(fractional).toHaveLength(20);
+		const capped = (await tail({ sender }, 5)) as string[];
+		expect(capped).toHaveLength(5);
+	});
+
+	it("guards malformed payloads in WINDOW_APP_MENU, RPC_COMMAND, and PREFS_SET without throwing", async () => {
+		const appMenu = onMap.get(IPC_EVENTS.WINDOW_APP_MENU)!;
+		expect(() => appMenu({ sender }, null)).not.toThrow();
+		expect(() => appMenu({ sender }, { x: Number.NaN, y: 10 })).not.toThrow();
+		expect(menuPopupMock).not.toHaveBeenCalled();
+
+		const rpcCmd = handleMap.get(IPC_COMMANDS.RPC_COMMAND)!;
+		expect(await rpcCmd({ sender }, null)).toMatchObject({ success: false, error: "Invalid RPC payload" });
+
+		const prefsSet = handleMap.get(IPC_COMMANDS.PREFS_SET)!;
+		expect(() => prefsSet({ sender }, { key: "", value: 1 })).toThrow("Invalid preference key");
+	});
+});

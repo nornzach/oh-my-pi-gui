@@ -48,11 +48,20 @@ const getSessionStats = vi.fn(async () => ({
 		cost: 0.1234,
 	},
 }));
+const setSessionName = vi.fn(async (_name: string) => ({
+	type: "response" as const,
+	command: "set_session_name",
+	success: true as const,
+}));
 (
 	window as unknown as {
-		omp: { sessions: typeof sessions; events: typeof events; rpc: { getSessionStats: typeof getSessionStats } };
+		omp: {
+			sessions: typeof sessions;
+			events: typeof events;
+			rpc: { getSessionStats: typeof getSessionStats; setSessionName: typeof setSessionName };
+		};
 	}
-).omp = { sessions, events, rpc: { getSessionStats } };
+).omp = { sessions, events, rpc: { getSessionStats, setSessionName } };
 
 let container: TestElement;
 let root: Root;
@@ -252,5 +261,62 @@ describe("TitleBar", () => {
 		await act(async () => importItem?.click());
 		expect(useUiStore.getState().importDialogOpen).toBe(true);
 		useUiStore.setState({ sidebarVisible: true });
+	});
+
+	it("toggles the session actions menu closed when clicking its trigger again", async () => {
+		useSessionStore.setState({ status: "ready", sessionId: "session-1", cwd: "/tmp/project" });
+		await mount();
+
+		const actions = container.querySelectorAll("button").find(button => button.title === "Session actions");
+		expect(actions).toBeDefined();
+		await act(async () => actions?.click());
+		expect(document.querySelector('[role="menu"]')).not.toBeNull();
+
+		// Simulate real browser sequence: pointerdown on trigger followed by click on trigger.
+		await act(async () => {
+			(actions as unknown as HTMLElement).dispatchEvent(new Event("pointerdown", { bubbles: true }));
+			actions?.click();
+		});
+		expect(document.querySelector('[role="menu"]')).toBeNull();
+	});
+
+	it("submits session rename only once when Enter is followed by blur", async () => {
+		useSessionStore.setState({
+			status: "ready",
+			sessionId: "session-1",
+			cwd: "/tmp/project",
+			sessionName: "old-name",
+		});
+		await mount();
+
+		const rename = container.querySelectorAll("button").find(button => button.title === "Rename session");
+		const proto = HTMLElement.prototype as unknown as { select: () => void };
+		proto.select = () => {};
+		try {
+			await act(async () => rename?.click());
+			const input = document.querySelector("input") as unknown as HTMLInputElement;
+			expect(input).toBeTruthy();
+			await act(async () => {
+				input.value = "new-name";
+				const propsKey = Object.getOwnPropertyNames(input).find(key => key.startsWith("__reactProps$"));
+				const props = propsKey
+					? (input as unknown as Record<string, Record<string, unknown>>)[propsKey]
+					: undefined;
+				(props?.onChange as ((event: { target: HTMLInputElement }) => void) | undefined)?.({ target: input });
+			});
+			await act(async () => {
+				const enterKey = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Enter" });
+				input.dispatchEvent(enterKey);
+				const propsKey = Object.getOwnPropertyNames(input).find(key => key.startsWith("__reactProps$"));
+				const props = propsKey
+					? (input as unknown as Record<string, Record<string, unknown>>)[propsKey]
+					: undefined;
+				(props?.onBlur as (() => void) | undefined)?.();
+			});
+			expect(setSessionName).toHaveBeenCalledTimes(1);
+			expect(setSessionName).toHaveBeenCalledWith("new-name");
+		} finally {
+			delete (HTMLElement.prototype as unknown as { select?: () => void }).select;
+		}
 	});
 });

@@ -209,8 +209,8 @@ export function DebugRenderer({ args, result, isError, isPartial, partialResult 
 					</button>
 					{varsOpen && (
 						<div className="mt-0.5 max-h-40 overflow-auto rounded bg-[var(--omp-code-bg)] px-2 py-1 font-mono text-omp-sm leading-[1.6]">
-							{variables.map(row => (
-								<div key={row.name} className="flex gap-2">
+							{variables.map((row, i) => (
+								<div key={`${row.name}-${i}`} className="flex gap-2">
 									<span className="shrink-0 text-[var(--omp-syntax-variable)]">{row.name}</span>
 									<span className="min-w-0 flex-1 truncate text-[var(--omp-muted)]" title={row.value}>
 										{row.value}
@@ -260,7 +260,7 @@ export function DebugRenderer({ args, result, isError, isPartial, partialResult 
 							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
 					)}
 				>
-					{text}
+					<OutputText text={text} />
 				</pre>
 			)}
 		</div>

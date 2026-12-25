@@ -264,6 +264,166 @@ describe("task state", () => {
 		expect(pending).toHaveLength(0);
 	});
 
+	it("refuses to resume a paused one-shot task whose scheduled time has passed", () => {
+		const scheduler = makeScheduler();
+		scheduler.start();
+		const task = created(scheduler, {
+			schedule: { kind: "once", at: T0 + 10 * MINUTE },
+			startPaused: true,
+		});
+		vi.setSystemTime(T0 + 20 * MINUTE);
+		expect(scheduler.setTaskEnabled(task.id, true)).toEqual({ ok: false, problems: ["schedule_in_past"] });
+		expect(scheduler.getTask(task.id)?.state).toBe("paused");
+	});
+
+	it("includes pending-review runs older than the 200-run snapshot cap so reviewCount stays actionable", () => {
+		const scheduler = makeScheduler();
+		scheduler.start();
+		const task = created(scheduler);
+		const base = {
+			taskId: task.id,
+			taskRevision: 1,
+			trigger: "schedule" as const,
+			scheduledFor: null,
+			blocked: [],
+			changedFiles: ["src/old.ts"],
+			verification: { state: "none" as const },
+		};
+		store.saveRun({
+			...base,
+			id: "old-pending-review",
+			createdAt: T0 - 1_000_000,
+			state: "succeeded",
+			review: { state: "pending" },
+		});
+		for (let i = 0; i < 205; i++) {
+			store.saveRun({
+				...base,
+				id: `recent-${String(i).padStart(3, "0")}`,
+				createdAt: T0 + i,
+				state: "succeeded",
+				changedFiles: [],
+				review: { state: "none" },
+			});
+		}
+		const snap = scheduler.snapshot();
+		expect(snap.reviewCount).toBe(1);
+		expect(snap.runs.some(run => run.id === "old-pending-review")).toBe(true);
+	});
+
+	it("guards deleteTask against concurrent double-delete and mid-deletion restore, and tolerates corrupt limits meta", async () => {
+		store.setMeta("limits", "{not-json");
+		const gate = Promise.withResolvers<boolean>();
+		const scheduler = new Scheduler({
+			store,
+			now: () => Date.now(),
+			nextId: () => `id-${String(++ids).padStart(4, "0")}`,
+			runner: () => Promise.reject(new Error("unused")),
+			cleanup: {
+				removeWorktree: () => gate.promise,
+				deleteSession: async () => {},
+			},
+			notify: () => {},
+			onChange: () => {},
+			onProgress: () => {},
+		});
+		scheduler.start();
+		const task = created(scheduler, { tools: "workspace" });
+		store.saveRun({
+			id: "wt-run",
+			taskId: task.id,
+			taskRevision: 1,
+			trigger: "manual",
+			scheduledFor: null,
+			createdAt: T0,
+			state: "succeeded",
+			blocked: [],
+			changedFiles: ["a.ts"],
+			verification: { state: "none" },
+			review: { state: "pending" },
+			worktree: { path: "/wt/del", branch: "omp/del", baseCwd: "/work", removed: false, committed: true },
+		});
+		scheduler.archiveTask(task.id, false);
+		const firstDelete = scheduler.deleteTask(task.id);
+		expect(await scheduler.deleteTask(task.id)).toBe(false);
+		expect(scheduler.setTaskEnabled(task.id, false)).toEqual({ ok: false, problems: ["schedule_invalid"] });
+		gate.resolve(true);
+		expect(await firstDelete).toBe(true);
+		expect(scheduler.getTask(task.id)).toBeNull();
+	});
+
+	it("cleans up a committed branch on reject even after sweep removed the worktree dir, and does not clobber concurrent reviews", async () => {
+		const gate = Promise.withResolvers<boolean>();
+		const cleanupCalls: { worktree: RunWorktree; deleteBranch: boolean }[] = [];
+		const scheduler = new Scheduler({
+			store,
+			now: () => Date.now(),
+			nextId: () => `id-${String(++ids).padStart(4, "0")}`,
+			runner: () => Promise.reject(new Error("unused")),
+			cleanup: {
+				removeWorktree: async (worktree, options) => {
+					cleanupCalls.push({ worktree, deleteBranch: options.deleteBranch });
+					if (!options.deleteBranch) return gate.promise;
+					return true;
+				},
+				deleteSession: async () => {},
+			},
+			notify: () => {},
+			onChange: () => {},
+			onProgress: () => {},
+		});
+		scheduler.start();
+		const task = created(scheduler, { tools: "workspace" });
+		const worktree: RunWorktree = {
+			path: "/wt/stale",
+			branch: "omp/stale",
+			baseCwd: "/work",
+			removed: false,
+			committed: true,
+		};
+		store.saveRun({
+			id: "stale-review",
+			taskId: task.id,
+			taskRevision: 1,
+			trigger: "schedule",
+			scheduledFor: null,
+			createdAt: T0 - 15 * 86_400_000,
+			endedAt: T0 - 15 * 86_400_000,
+			state: "succeeded",
+			blocked: [],
+			changedFiles: ["a.ts"],
+			verification: { state: "none" },
+			review: { state: "pending" },
+			worktree,
+		});
+		const sweeping = scheduler.sweep();
+		// Accept the run while sweep is still awaiting worktree removal.
+		await scheduler.review("stale-review", "accepted");
+		gate.resolve(true);
+		await sweeping;
+		// Sweep must preserve the accepted review decision while marking the worktree removed.
+		expect(store.getRun("stale-review")?.review.state).toBe("accepted");
+		expect(store.getRun("stale-review")?.worktree?.removed).toBe(true);
+
+		// A run whose worktree dir was already swept still deletes its committed branch when rejected.
+		store.saveRun({
+			id: "swept-then-rejected",
+			taskId: task.id,
+			taskRevision: 1,
+			trigger: "schedule",
+			scheduledFor: null,
+			createdAt: T0 - 15 * 86_400_000,
+			state: "succeeded",
+			blocked: [],
+			changedFiles: ["b.ts"],
+			verification: { state: "none" },
+			review: { state: "pending" },
+			worktree: { ...worktree, removed: true, committed: true },
+		});
+		await scheduler.review("swept-then-rejected", "rejected", "drop");
+		expect(cleanupCalls.some(call => call.deleteBranch === true)).toBe(true);
+	});
+
 	it("runs a task saved before runs had a depth as a goal", async () => {
 		const scheduler = makeScheduler();
 		scheduler.start();
@@ -646,6 +806,31 @@ describe("insights", () => {
 		]);
 		expect(insights.perDay.at(-1)).toMatchObject({ succeeded: 2, quiet: 1, failed: 1, skipped: 2 });
 		expect(insights.recentFailures.map(entry => entry.id)).toEqual(["3"]);
+	});
+
+	it("clamps negative durations, ignores non-finite costs, and builds exact distinct calendar days", () => {
+		const day = Date.parse("2026-03-09T05:30:00Z");
+		const run: TaskRun = {
+			id: "skew",
+			taskId: "a",
+			taskRevision: 1,
+			trigger: "manual",
+			scheduledFor: null,
+			createdAt: day,
+			startedAt: day + 5_000,
+			endedAt: day,
+			state: "succeeded",
+			blocked: [],
+			changedFiles: [],
+			verification: { state: "none" },
+			review: { state: "none" },
+			usage: { inputTokens: 1, outputTokens: 1, costUsd: Number.NaN, turns: 1 },
+		};
+		const insights = computeInsights([run], new Map([["a", "Alpha"]]), 7, day);
+		expect(insights.medianDurationMs).toBe(0);
+		expect(insights.costUsd).toBe(0);
+		expect(insights.perDay).toHaveLength(7);
+		expect(new Set(insights.perDay.map(entry => entry.day)).size).toBe(7);
 	});
 });
 

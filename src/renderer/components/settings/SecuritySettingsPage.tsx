@@ -48,7 +48,9 @@ function findingPath(finding: RpcSecurityFindingInfo): string {
 
 function severityCounts(findings: RpcSecurityFindingInfo[]): Record<(typeof SEVERITIES)[number], number> {
 	const counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
-	for (const finding of findings) counts[finding.severity]++;
+	for (const finding of findings) {
+		if (Object.hasOwn(counts, finding.severity)) counts[finding.severity]++;
+	}
 	return counts;
 }
 
@@ -69,8 +71,10 @@ export function SecuritySettingsPage() {
 	const [rationale, setRationale] = useState("");
 	const [savingDisposition, setSavingDisposition] = useState(false);
 	const [validating, setValidating] = useState(false);
+	const [cancelling, setCancelling] = useState(false);
 	const [pendingScan, setPendingScan] = useState(false);
 	const generation = useRef(0);
+	const pickScanSeqRef = useRef(0);
 	const loadInFlightRef = useRef<Promise<void> | undefined>(undefined);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: Changing the task client invalidates the previous task's responses.
 	useEffect(() => {
@@ -183,7 +187,7 @@ export function SecuritySettingsPage() {
 	}, [selectedFinding]);
 
 	const runScan = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || running) return;
 		setPendingScan(false);
 		setRunning(true);
 		setError(undefined);
@@ -213,7 +217,7 @@ export function SecuritySettingsPage() {
 	 * and execution beyond this one run — so it is confirmed first.
 	 */
 	const requestScan = () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || running) return;
 		if (dashboard?.enabled) {
 			void runScan();
 			return;
@@ -223,17 +227,26 @@ export function SecuritySettingsPage() {
 
 	const pickScan = async (scanId: string) => {
 		if (!sidecarReady) return;
-		const response = await tabRpc.getSecurityScan(scanId);
-		if (!response.success) {
-			setError(describeError(response.error));
-			return;
+		const version = generation.current;
+		const seq = ++pickScanSeqRef.current;
+		try {
+			const response = await tabRpc.getSecurityScan(scanId);
+			if (version !== generation.current || seq !== pickScanSeqRef.current) return;
+			if (!response.success) {
+				setError(describeError(response.error));
+				return;
+			}
+			setSelectedScan(response.data as RpcSecurityScanResult);
+			setSelectedFindingId(undefined);
+		} catch (cause) {
+			if (version === generation.current && seq === pickScanSeqRef.current) {
+				setError(describeError(cause));
+			}
 		}
-		setSelectedScan(response.data as RpcSecurityScanResult);
-		setSelectedFindingId(undefined);
 	};
 
 	const saveDisposition = async () => {
-		if (!sidecarReady || !selectedFinding) return;
+		if (!sidecarReady || !selectedFinding || savingDisposition) return;
 		setSavingDisposition(true);
 		try {
 			const response = await tabRpc.securitySetDisposition(
@@ -259,7 +272,7 @@ export function SecuritySettingsPage() {
 	};
 
 	const validateFinding = async () => {
-		if (!sidecarReady || !selectedFinding) return;
+		if (!sidecarReady || !selectedFinding || validating) return;
 		setValidating(true);
 		setError(undefined);
 		try {
@@ -279,13 +292,16 @@ export function SecuritySettingsPage() {
 	};
 
 	const cancelOperation = async () => {
-		if (!sidecarReady || !activeOperationId) return;
+		if (!sidecarReady || !activeOperationId || cancelling) return;
+		setCancelling(true);
 		try {
 			const response = await tabRpc.securityCancel(activeOperationId);
 			if (!response.success) setError(describeError(response.error));
 			await refresh();
 		} catch (cause) {
 			setError(describeError(cause));
+		} finally {
+			setCancelling(false);
 		}
 	};
 
@@ -566,7 +582,8 @@ export function SecuritySettingsPage() {
 							</div>
 							<Button
 								className="mt-2"
-								disabled={!sidecarReady}
+								disabled={!sidecarReady || cancelling}
+								loading={cancelling}
 								onClick={() => void cancelOperation()}
 								size="sm"
 								title={!sidecarReady ? t("common.notConnected") : undefined}

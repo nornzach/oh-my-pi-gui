@@ -268,4 +268,160 @@ describe("BotHostCredentialStore", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("never auto-migrates local Docker loopback credentials into savedHosts (F-P0-3)", () => {
+		// Case 1: written with saveToSavedHosts: false when savedHosts is empty.
+		const withFlag = fixture();
+		withFlag.store.write({
+			baseUrl: "http://127.0.0.1:4195",
+			token: "tok-local-docker",
+			saveToSavedHosts: false,
+		});
+		expect(withFlag.store.listSavedHosts()).toEqual([]);
+		expect(withFlag.store.read()).toEqual({
+			baseUrl: "http://127.0.0.1:4195",
+			token: "tok-local-docker",
+			saveToSavedHosts: false,
+		});
+
+		// Case 2: custom port written with saveToSavedHosts: false also stays out of savedHosts and preserves flag on read().
+		const customLocal = fixture();
+		customLocal.store.write({
+			baseUrl: "http://127.0.0.1:5195",
+			token: "tok-local-custom",
+			saveToSavedHosts: false,
+		});
+		expect(customLocal.store.listSavedHosts()).toEqual([]);
+		expect(customLocal.store.read()).toEqual({
+			baseUrl: "http://127.0.0.1:5195",
+			token: "tok-local-custom",
+			saveToSavedHosts: false,
+		});
+
+		// Case 3: legacy stored botHost (without flag) on loopback port 8080 (default) or legacy 4195 never migrates and tags saveToSavedHosts: false on read().
+		for (const loopbackUrl of [
+			"http://127.0.0.1:8080",
+			"http://localhost:8080",
+			"http://[::1]:8080",
+			"http://127.0.0.1:4195",
+			"http://localhost:4195",
+			"http://[::1]:4195",
+		]) {
+			const legacy = fixture();
+			legacy.storage.set("botHost", {
+				baseUrl: loopbackUrl,
+				encryptedToken: Buffer.from("encrypted:tok-legacy-docker").toString("base64"),
+			});
+			expect(legacy.store.listSavedHosts()).toEqual([]);
+			expect(legacy.store.read()?.saveToSavedHosts).toBe(false);
+		}
+
+		// Case 4: genuine legacy remote host still auto-migrates cleanly.
+		const legacyRemote = fixture();
+		legacyRemote.storage.set("botHost", {
+			baseUrl: "http://100.90.162.47:8080/",
+			encryptedToken: Buffer.from("encrypted:tok-legacy-remote").toString("base64"),
+		});
+		const migrated = legacyRemote.store.listSavedHosts();
+		expect(migrated).toHaveLength(1);
+		expect(migrated[0]?.baseUrl).toBe("http://100.90.162.47:8080");
+	});
+
+	it("allows explicitly clearing optional saved-host fields with empty string or null while undefined preserves them (F-P2-1)", () => {
+		const current = fixture();
+		current.store.write({
+			baseUrl: "https://mac.example.com",
+			token: "tok-1",
+			name: "Mac Studio",
+			sshHost: "100.64.0.10",
+			sshPort: 2222,
+			sshUser: "zach",
+			sshIdentityFile: "~/.ssh/id_ed25519",
+			hostPort: 8080,
+			remoteDir: "~/.omp-bot-host",
+			publicUrl: "https://mac.example.com",
+			backend: "native",
+			exposureMode: "cloudflare-tunnel",
+		});
+		const hostId = current.store.listSavedHosts()[0]!.id;
+
+		// Passing undefined preserves existing optional fields.
+		current.store.write({
+			baseUrl: "https://rotated.trycloudflare.com",
+			token: "tok-2",
+			replaceSavedHostId: hostId,
+		});
+		const preserved = current.store.listSavedHosts()[0]!;
+		expect(preserved.publicUrl).toBe("https://mac.example.com");
+		expect(preserved.remoteDir).toBe("~/.omp-bot-host");
+		expect(preserved.sshIdentityFile).toBe("~/.ssh/id_ed25519");
+		expect(preserved.hostPort).toBe(8080);
+
+		// Passing "" or null explicitly clears optional fields on redeploy.
+		current.store.write({
+			baseUrl: "https://rotated-2.trycloudflare.com",
+			token: "tok-3",
+			replaceSavedHostId: hostId,
+			publicUrl: "",
+			remoteDir: "",
+			sshIdentityFile: null,
+			hostPort: null,
+		});
+		const cleared = current.store.listSavedHosts()[0]!;
+		expect(cleared.publicUrl).toBeNull();
+		expect(cleared.remoteDir).toBeNull();
+		expect(cleared.sshIdentityFile).toBeNull();
+		expect(cleared.hostPort).toBeNull();
+		// Non-cleared fields stay intact.
+		expect(cleared.sshHost).toBe("100.64.0.10");
+		expect(cleared.sshUser).toBe("zach");
+
+		// Re-populate and verify updateSavedHost also clears with "" and null.
+		current.store.updateSavedHost(hostId, {
+			publicUrl: "https://new.example.com",
+			remoteDir: "/opt/omp",
+			sshIdentityFile: "~/.ssh/id_rsa",
+			hostPort: 9090,
+		});
+		const afterClearPatch = current.store.updateSavedHost(hostId, {
+			publicUrl: "",
+			remoteDir: null,
+			sshIdentityFile: "",
+			hostPort: null,
+		});
+		expect(afterClearPatch[0]?.publicUrl).toBeNull();
+		expect(afterClearPatch[0]?.remoteDir).toBeNull();
+		expect(afterClearPatch[0]?.sshIdentityFile).toBeNull();
+		expect(afterClearPatch[0]?.hostPort).toBeNull();
+	});
+
+	it("removeSavedHost clears active botHost credential even when active connected via failover URL (F-P0-2)", () => {
+		const current = fixture();
+		current.store.write({
+			baseUrl: "https://expired.trycloudflare.com",
+			token: "tok-1",
+			name: "Mac Mini",
+			sshHost: "100.64.0.10",
+			hostPort: 8080,
+		});
+		const hostId = current.store.listSavedHosts()[0]!.id;
+		// Simulate active botHost pointing to the direct failover URL.
+		current.storage.set("botHost", {
+			baseUrl: "http://100.64.0.10:8080",
+			encryptedToken: Buffer.from("encrypted:tok-1").toString("base64"),
+		});
+		current.store.removeSavedHost(hostId);
+		expect(current.store.listSavedHosts()).toEqual([]);
+		expect(current.store.read()).toBeNull();
+	});
+
+	it("does not resurrect an orphaned botHost when savedHosts was already explicitly emptied to []", () => {
+		const current = fixture();
+		current.storage.set("savedHosts", []);
+		current.storage.set("botHost", {
+			baseUrl: "https://orphan.example.com",
+			encryptedToken: Buffer.from("encrypted:tok-orphan").toString("base64"),
+		});
+		expect(current.store.listSavedHosts()).toEqual([]);
+	});
 });

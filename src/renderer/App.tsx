@@ -571,7 +571,9 @@ export function App() {
 	// Boot hydration of the saved shortcuts (prefs keys "keymapOverrides" / "keymapDisabled").
 	useEffect(() => {
 		void useUiStore.getState().hydrateKeymap();
+	}, []);
 
+	useEffect(() => {
 		// One dispatch switch keyed by actionId: the compiled-map lookup below and
 		// the default chords share these handlers (they were the hardcoded chains).
 		const dispatchKeymapAction = (actionId: KeymapActionId, chord: string) => {
@@ -735,6 +737,7 @@ export function App() {
 			const ui = useUiStore.getState();
 			const overlayOpen =
 				ui.botsOpen ||
+				activeWorkspacePage(ui) !== null ||
 				ui.commandPaletteOpen ||
 				ui.modelPickerOpen ||
 				ui.settingsOpen ||
@@ -767,7 +770,8 @@ export function App() {
 					!overlayOpen &&
 					!event.defaultPrevented &&
 					!document.querySelector('[role="dialog"]') &&
-					document.activeElement instanceof HTMLTextAreaElement
+					document.activeElement instanceof HTMLTextAreaElement &&
+					document.activeElement.closest(".omp-composer-box") !== null
 				) {
 					event.preventDefault();
 					void runSessionCommand(focusedTabRpc().cycleThinkingLevel(), t("palette.failed"));
@@ -851,14 +855,15 @@ export function App() {
 				return;
 			}
 			if (action === "toggle-sidebar") {
-				ui.toggleSidebar();
+				if (!ui.botsOpen) ui.toggleSidebar();
 				return;
 			}
 			if (action === "toggle-panel") {
-				ui.togglePanel();
+				if (!ui.botsOpen) ui.togglePanel();
 				return;
 			}
 			if (action === "cycle-chat-width") {
+				if (ui.botsOpen) return;
 				const next = cycleChatWidthPreference();
 				toast({
 					variant: "info",

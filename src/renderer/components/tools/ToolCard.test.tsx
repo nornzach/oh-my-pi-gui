@@ -114,4 +114,25 @@ describe("ToolCard terminal states", () => {
 		await act(async () => relive.root.unmount());
 		ticker.mockRestore();
 	});
+
+	it("renders safely when tool args are null or malformed", async () => {
+		useUiStore.getState().toggleToolsExpandAll();
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ToolCard
+						toolCallId="malformed"
+						toolName="generic_custom"
+						args={null as unknown as Record<string, unknown>}
+					/>
+				</I18nProvider>,
+			);
+		});
+		expect(container.textContent).toContain("generic_custom");
+		await act(async () => root.unmount());
+		container.remove();
+	});
 });

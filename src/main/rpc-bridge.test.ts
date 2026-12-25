@@ -1,6 +1,7 @@
+import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import type { RpcChunkFrame } from "../shared/rpc-types";
-import { ChunkReassembler, supportsRpcProtocolV2 } from "./rpc-bridge";
+import { attachNdjsonParser, ChunkReassembler, supportsRpcProtocolV2 } from "./rpc-bridge";
 
 const FRAME_BYTES = 1_048_576;
 const CHUNK_BYTES = 262_144;
@@ -61,5 +62,22 @@ describe("ChunkReassembler", () => {
 
 		expect(() => decoder.feed({ ...frames[0], count: 257 })).toThrow("Invalid RPC chunk metadata");
 		expect(decoder.pending).toBe(false);
+	});
+});
+
+describe("attachNdjsonParser", () => {
+	it("stops delivering frames after detach and ignores malformed JSON lines", async () => {
+		const stream = new PassThrough();
+		const received: unknown[] = [];
+		const detach = attachNdjsonParser(stream, frame => received.push(frame));
+
+		stream.write('not-json\n{"type":"first"}\n');
+		await new Promise(resolve => setImmediate(resolve));
+		expect(received).toEqual([{ type: "first" }]);
+
+		detach();
+		stream.write('{"type":"after-detach"}\n');
+		await new Promise(resolve => setImmediate(resolve));
+		expect(received).toEqual([{ type: "first" }]);
 	});
 });

@@ -9,7 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RpcMemoryEditOutcome, RpcMemoryListEntry } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
-import { MemoryEntryRow, useArmed } from "./MemoryEntries";
+import { AddNote, MemoryEntryRow, useArmed } from "./MemoryEntries";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
 const globals = globalThis as Record<string, unknown>;
@@ -126,13 +126,52 @@ describe("MemoryEntryRow", () => {
 		expect(container.querySelector("textarea")).toBeNull();
 	});
 
-	it("deletes only on the second click", async () => {
-		const onDelete = vi.fn(async (): Promise<RpcMemoryEditOutcome> => ({ ok: true }));
+	it("deletes only on the second click and ignores extra clicks while delete is in flight", async () => {
+		const gate = Promise.withResolvers<RpcMemoryEditOutcome>();
+		const onDelete = vi.fn(() => gate.promise);
 		await mount({ onSave: vi.fn(async () => null), onDelete });
 
 		await call(button("Delete"), "onClick");
 		expect(onDelete).not.toHaveBeenCalled();
-		await call(button("Delete?"), "onClick");
+		await act(async () => {
+			void handlers(button("Delete?")).onClick?.({});
+			void handlers(button("Delete?")).onClick?.({});
+		});
 		expect(onDelete).toHaveBeenCalledTimes(1);
+		gate.resolve({ ok: true });
+		await flush();
+	});
+
+	it("resets busy/saving state when onSave or AddNote onAdd rejects", async () => {
+		const onSave = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce({ ok: true });
+		await mount({ onSave, onDelete: vi.fn(async () => null) });
+
+		await call(button("Edit"), "onClick");
+		const editor = container.querySelector("textarea");
+		await call(editor, "onChange", { target: { value: "Updated text" } });
+		// Swallow the expected rejection from the handler while verifying busy resets cleanly.
+		await act(async () => {
+			await Promise.resolve(handlers(editor).onKeyDown?.({ preventDefault() {}, ...enter() })).catch(() => {});
+		});
+		await flush();
+		expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.disabled).toBe(false);
+
+		// AddNote recovers cleanly after a rejection.
+		const onAdd = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce({ ok: true });
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<AddNote full={false} onAdd={onAdd} />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+		const addArea = container.querySelector("textarea");
+		await call(addArea, "onChange", { target: { value: "New note" } });
+		await act(async () => {
+			await Promise.resolve(handlers(addArea).onKeyDown?.({ preventDefault() {}, ...enter() })).catch(() => {});
+		});
+		await flush();
+		expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.disabled).toBe(false);
 	});
 });

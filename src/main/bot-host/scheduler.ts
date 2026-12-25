@@ -12,6 +12,7 @@ export class RoutineScheduler {
 	readonly #events?: BotEventBus;
 	readonly #onCheckBackDue?: (checkBack: BotCheckBack) => void;
 	readonly #auditedCappedCheckBacks = new Set<string>();
+	readonly #auditedCappedOnceRoutines = new Set<string>();
 	#timer: NodeJS.Timeout | null = null;
 	#lastPruneAt = 0;
 
@@ -49,61 +50,92 @@ export class RoutineScheduler {
 			}
 		}
 		for (const routine of this.#store.dueRoutines(now)) {
-			// Defer due routines (especially one-shots) while bot is stopped or under human takeover (#10).
-			const bot = this.#store.getBot(routine.botId);
-			if (!bot || bot.status === "stopped") continue;
-			if (this.#store.getComputer(routine.botId).takeover) continue;
-
-			const claim = this.#store.claimDueRoutine(routine, now);
-			this.#events?.emit({ type: "routine.updated", routine: claim.routine });
-			if (claim.action === "duplicate") continue;
-			if (claim.action === "missed") {
-				const entry = this.#store.addAudit(
-					routine.botId,
-					"routine.missed",
-					"info",
-					`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
-				);
-				this.#events?.emit({ type: "audit.created", entry });
-				continue;
-			}
-			const scheduledFor = claim.scheduledFor;
-			if (this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) > MAX_DAILY_ROUTINE_RUNS) {
-				this.#store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "capped");
-				const entry = this.#store.addAudit(
-					routine.botId,
-					"routine.guardrail_cap",
-					"deny",
-					`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached for ${routine.name}`,
-				);
-				this.#events?.emit({ type: "audit.created", entry });
-				continue;
-			}
-			this.#onDue(routine, scheduledFor);
-		}
-		if (this.#onCheckBackDue) {
-			for (const cb of this.#store.dueCheckBacks(now)) {
-				// Defer check-backs while bot is stopped, under human takeover, or temporarily at daily cap (#10).
-				const bot = this.#store.getBot(cb.botId);
+			try {
+				// Defer due routines (especially one-shots) while bot is stopped or under human takeover (#10).
+				const bot = this.#store.getBot(routine.botId);
 				if (!bot || bot.status === "stopped") continue;
-				if (this.#store.getComputer(cb.botId).takeover) continue;
-				if (this.#store.countBotRoutineRunsSince(cb.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS) {
-					if (!this.#auditedCappedCheckBacks.has(cb.id)) {
-						this.#auditedCappedCheckBacks.add(cb.id);
+				if (this.#store.getComputer(routine.botId).takeover) continue;
+
+				// Defer one-shot routines BEFORE claiming if daily cap is reached so they are not permanently disabled.
+				if (
+					routine.schedule.kind === "once" &&
+					this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS
+				) {
+					if (!this.#auditedCappedOnceRoutines.has(routine.id)) {
+						this.#auditedCappedOnceRoutines.add(routine.id);
 						const entry = this.#store.addAudit(
-							cb.botId,
-							"bot.check_back.capped",
+							routine.botId,
+							"routine.guardrail_cap",
 							"deny",
-							`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached; check-back deferred`,
+							`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached; one-shot "${routine.name}" deferred`,
 						);
 						this.#events?.emit({ type: "audit.created", entry });
 					}
 					continue;
 				}
-				this.#auditedCappedCheckBacks.delete(cb.id);
-				this.#store.markCheckBackFired(cb.id, now);
-				this.#store.recordUnattendedExecution(`checkback:${cb.id}`, "check_back", cb.botId, null, now);
-				this.#onCheckBackDue(cb);
+				this.#auditedCappedOnceRoutines.delete(routine.id);
+
+				const claim = this.#store.claimDueRoutine(routine, now);
+				this.#events?.emit({ type: "routine.updated", routine: claim.routine });
+				if (claim.action === "duplicate") continue;
+				if (claim.action === "missed") {
+					const entry = this.#store.addAudit(
+						routine.botId,
+						"routine.missed",
+						"info",
+						`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
+					);
+					this.#events?.emit({ type: "audit.created", entry });
+					continue;
+				}
+				const scheduledFor = claim.scheduledFor;
+				if (this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) > MAX_DAILY_ROUTINE_RUNS) {
+					this.#store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "capped");
+					const entry = this.#store.addAudit(
+						routine.botId,
+						"routine.guardrail_cap",
+						"deny",
+						`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached for ${routine.name}`,
+					);
+					this.#events?.emit({ type: "audit.created", entry });
+					continue;
+				}
+				this.#onDue(claim.routine, scheduledFor);
+			} catch {
+				// isolate failing routine iteration so remaining due routines still fire
+			}
+		}
+		if (this.#onCheckBackDue) {
+			for (const cb of this.#store.dueCheckBacks(now)) {
+				try {
+					const bot = this.#store.getBot(cb.botId);
+					if (!bot) {
+						this.#store.markCheckBackFired(cb.id, now);
+						continue;
+					}
+					// Defer check-backs while bot is stopped, under human takeover, or temporarily at daily cap (#10).
+					if (bot.status === "stopped") continue;
+					if (this.#store.getComputer(cb.botId).takeover) continue;
+					if (this.#store.countBotRoutineRunsSince(cb.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS) {
+						if (!this.#auditedCappedCheckBacks.has(cb.id)) {
+							this.#auditedCappedCheckBacks.add(cb.id);
+							const entry = this.#store.addAudit(
+								cb.botId,
+								"bot.check_back.capped",
+								"deny",
+								`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached; check-back deferred`,
+							);
+							this.#events?.emit({ type: "audit.created", entry });
+						}
+						continue;
+					}
+					this.#auditedCappedCheckBacks.delete(cb.id);
+					if (!this.#store.markCheckBackFired(cb.id, now)) continue;
+					this.#store.recordUnattendedExecution(`checkback:${cb.id}`, "check_back", cb.botId, null, now);
+					this.#onCheckBackDue(cb);
+				} catch {
+					// isolate failing check-back iteration so remaining check-backs still fire
+				}
 			}
 		}
 	}

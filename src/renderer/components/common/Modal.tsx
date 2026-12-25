@@ -13,6 +13,7 @@ import {
 	DIALOG_FOCUSABLE,
 	DIALOG_OVERLAY_Z,
 	handOffRestoreTarget,
+	hasBlockingPopup,
 	isTopmostDialog,
 	registerDialogLayer,
 	trapDialogTab,
@@ -93,7 +94,13 @@ function WorkspacePage({ open, onClose, title, ariaLabel, bodyClassName = "px-4 
 			ref={sectionRef}
 			tabIndex={-1}
 			onKeyDown={event => {
-				if (event.key === "Escape" && !event.defaultPrevented && !isImeKeyEvent(event)) {
+				if (
+					event.key === "Escape" &&
+					!event.defaultPrevented &&
+					!isImeKeyEvent(event) &&
+					!(event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]") &&
+					!hasBlockingPopup(null)
+				) {
 					event.preventDefault();
 					event.stopPropagation();
 					onClose();
@@ -178,15 +185,15 @@ function OverlayModal({
 			// A live IME composition owns Escape (candidate dismissal). Chromium can
 			// retain the legacy 229 code after composition ends; an explicitly resolved
 			// Escape with isComposing=false must still close the dialog.
-			if (isImeKeyEvent(event)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
 			// Include fullscreen/custom dialogs that do not use Modal in the layer
 			// decision; a modal hidden beneath Settings must remain untouched.
 			if (!isTopmostDialog(panel)) return;
-			// An inline editor inside the dialog uses Escape to cancel its edit; the
-			// next Escape, with focus back on the dialog, closes it.
-			if (event.key === "Escape" && (event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]"))
-				return;
 			if (event.key === "Escape") {
+				// An inline editor, enum dropdown, or context menu owns Escape; the
+				// next Escape, with focus back on the dialog, closes it.
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(panel)) return;
 				event.preventDefault();
 				event.stopImmediatePropagation();
 				event.stopPropagation();
@@ -201,7 +208,7 @@ function OverlayModal({
 			document.removeEventListener("keydown", onKeyDown, true);
 			const wasTopmost = isTopmostDialog(panel);
 			unregisterLayer();
-			if (wasTopmost) restoreRef.current?.focus();
+			if (wasTopmost && restoreRef.current?.isConnected) restoreRef.current.focus();
 		};
 	}, [open, initialFocus]);
 
@@ -214,7 +221,7 @@ function OverlayModal({
 			className={`omp-dialog-overlay ${closing ? "omp-fade-out" : "omp-fade-in"} fixed inset-0 ${DIALOG_OVERLAY_Z} flex justify-center bg-(--omp-overlay-bg) p-4 ${placement === "top" ? "items-start pt-[12dvh]" : "items-center"}`}
 			inert={closing}
 			onMouseDown={event => {
-				if (closing) return;
+				if (closing || event.button !== 0) return;
 				if (event.target === event.currentTarget) onClose();
 			}}
 			role="presentation"

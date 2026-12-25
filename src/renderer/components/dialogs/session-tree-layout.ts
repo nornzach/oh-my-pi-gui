@@ -76,10 +76,14 @@ export interface SessionTreeLayout {
  */
 export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTreeLayout {
 	const byId = new Map<string, SessionTreeEntry>();
-	for (const entry of entries) byId.set(entry.entryId, entry);
+	for (const entry of entries) {
+		if (entry.entryId === SESSION_ROOT_ID) continue;
+		byId.set(entry.entryId, entry);
+	}
+	const uniqueEntries = [...byId.values()];
 
 	const parentOf = new Map<string, string>();
-	for (const entry of entries) {
+	for (const entry of uniqueEntries) {
 		const parent = entry.parentId;
 		parentOf.set(
 			entry.entryId,
@@ -91,7 +95,7 @@ export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTree
 	// entry to the root. Depths are memoized and backfilled along each walk, so
 	// a long chain resolves in one pass instead of an O(n²) walk-per-entry.
 	const depthOf = new Map<string, number>([[SESSION_ROOT_ID, 0]]);
-	for (const entry of entries) {
+	for (const entry of uniqueEntries) {
 		if (depthOf.has(entry.entryId)) continue;
 		const path: string[] = [];
 		const onPath = new Set<string>();
@@ -123,7 +127,7 @@ export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTree
 	}
 
 	const childrenOf = new Map<string, string[]>();
-	for (const entry of entries) {
+	for (const entry of uniqueEntries) {
 		const parent = parentOf.get(entry.entryId) ?? SESSION_ROOT_ID;
 		const siblings = childrenOf.get(parent);
 		if (siblings) siblings.push(entry.entryId);
@@ -180,7 +184,7 @@ export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTree
 	];
 	let maxDepth = 0;
 	let forkCount = 0;
-	for (const entry of entries) {
+	for (const entry of uniqueEntries) {
 		const depth = depthOf.get(entry.entryId) ?? 1;
 		maxDepth = Math.max(maxDepth, depth);
 		if ((childrenOf.get(entry.entryId)?.length ?? 0) > 1) forkCount++;
@@ -194,7 +198,7 @@ export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTree
 	}
 
 	const edges: SessionTreeLayoutEdge[] = [];
-	for (const entry of entries) {
+	for (const entry of uniqueEntries) {
 		const parentId = parentOf.get(entry.entryId) ?? SESSION_ROOT_ID;
 		edges.push({ id: `${parentId}->${entry.entryId}`, parentId, childId: entry.entryId });
 	}
@@ -205,7 +209,7 @@ export function buildSessionTreeLayout(entries: SessionTreeEntry[]): SessionTree
 		width: TREE_PAD * 2 + Math.max(1, leafCount) * colPitch - TREE_GAP_X,
 		height: TREE_PAD * 2 + maxDepth * rowPitch + TREE_NODE_HEIGHT,
 		forkCount,
-		nodeCount: entries.length,
+		nodeCount: uniqueEntries.length,
 	};
 }
 

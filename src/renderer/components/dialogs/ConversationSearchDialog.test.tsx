@@ -293,4 +293,68 @@ describe("ConversationSearchDialog", () => {
 		await act(async () => reactProps(escBtn).onClick?.({}));
 		expect(useUiStore.getState().conversationSearchOpen).toBe(false);
 	});
+
+	it("does not leak an indexing poll loop when unmounted mid-flight", async () => {
+		const deferred = Promise.withResolvers<ConversationSearchResponse>();
+		search.mockReturnValueOnce(deferred.promise);
+		await act(async () => reactProps(input()).onChange?.({ target: { value: "inflight" } }));
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(200);
+		});
+		const callsBeforeClose = search.mock.calls.length;
+
+		await act(async () => {
+			useUiStore.getState().closeConversationSearch();
+		});
+		await act(async () => {
+			deferred.resolve(response({ indexing: { done: 1, total: 5 } }));
+			await Promise.resolve();
+		});
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(2000);
+		});
+		expect(search.mock.calls.length).toBe(callsBeforeClose);
+	});
+
+	it("renders safely when result.modified is non-finite", async () => {
+		search.mockResolvedValueOnce(
+			response({
+				results: [
+					{
+						path: "/s/app/nan.jsonl",
+						sessionId: "nan",
+						cwd: HERE,
+						title: "Corrupt timestamp",
+						modified: Number.NaN,
+						hits: [{ entryId: "u1", role: "user", snippet: "\u0001safe\u0002", timestamp: 0 }],
+						more: 0,
+					},
+				],
+			}),
+		);
+		await type("safe");
+		expect(container.textContent).toContain("Corrupt timestamp");
+	});
+
+	it("yields Escape to an open menu or [data-owns-escape] target before closing on the next Escape", async () => {
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		menu.setAttribute("data-owns-escape", "");
+		document.body.appendChild(menu);
+
+		const dispatchEsc = async (target: EventTarget = document) => {
+			const esc = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(esc, "key", { value: "Escape" });
+			await act(async () => {
+				target.dispatchEvent(esc);
+			});
+		};
+
+		await dispatchEsc(menu);
+		expect(useUiStore.getState().conversationSearchOpen).toBe(true);
+
+		menu.remove();
+		await dispatchEsc(document);
+		expect(useUiStore.getState().conversationSearchOpen).toBe(false);
+	});
 });

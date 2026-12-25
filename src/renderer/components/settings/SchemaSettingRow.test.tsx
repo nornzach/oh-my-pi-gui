@@ -182,4 +182,48 @@ describe("SchemaSettingRow save outcome", () => {
 		expect(isSettingVisibleInGui(projectEntry, {}, "global")).toBe(false);
 		expect(isSettingVisibleInGui(globalEntry, {}, "project")).toBe(false);
 	});
+
+	it("cancels an edited text/number draft on Escape instead of committing it on blur", async () => {
+		setSetting.mockResolvedValue({ success: true, data: { value: 42, provenance: { layers: ["global"] } } });
+		await mount(entry({ path: "retry.maxRetries", label: "Max Retries", type: "number", value: 3, default: 3 }), 3);
+
+		const input = (container as unknown as Element).querySelector("input") as unknown as HTMLInputElement & {
+			blur: () => void;
+		};
+		const record = input as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(name => name.startsWith("__reactProps$"));
+		const getProps = () =>
+			(propsKey ? record[propsKey] : {}) as {
+				onChange?: (event: object) => void;
+				onKeyDown?: (event: object) => void;
+				onBlur?: (event: object) => void;
+			};
+
+		// Simulate typing a new draft "42"
+		input.value = "42";
+		await act(async () => getProps().onChange?.({ target: input, currentTarget: input }));
+		expect(input.hasAttribute("data-owns-escape")).toBe(true);
+
+		// Simulate real browser Escape -> synchronous blur() firing onBlur immediately
+		const stopped = vi.fn();
+		const prevented = vi.fn();
+		const currentTarget = {
+			blur: () => {
+				getProps().onBlur?.({ target: input, currentTarget: input });
+			},
+		};
+		await act(async () => {
+			getProps().onKeyDown?.({
+				key: "Escape",
+				isComposing: false,
+				keyCode: 27,
+				preventDefault: prevented,
+				stopPropagation: stopped,
+				currentTarget,
+			});
+		});
+
+		expect(stopped).toHaveBeenCalledOnce();
+		expect(setSetting).not.toHaveBeenCalled();
+	});
 });

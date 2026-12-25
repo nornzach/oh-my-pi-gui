@@ -103,4 +103,32 @@ describe("ApiKeyDialog", () => {
 
 		expect(onSave).not.toHaveBeenCalled();
 	});
+
+	it("recovers from a rejected onSave promise and clears typed secret when provider changes", async () => {
+		const onSave = vi.fn(async () => {
+			throw new Error("IPC disconnected");
+		});
+		const onClose = vi.fn();
+		await mount(onSave, onClose);
+
+		await typeKey("sk-secret-value");
+		await submit();
+
+		const alert = document.querySelector('[role="alert"]');
+		expect(alert?.textContent?.trim().length).toBeGreaterThan(0);
+		expect(onClose).not.toHaveBeenCalled();
+		const cancelButton = [...document.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "Cancel");
+		expect(cancelButton?.hasAttribute("disabled")).toBe(false);
+
+		// Switching provider clears the previous provider's typed secret.
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ApiKeyDialog onClose={onClose} onSave={onSave} open providerName="OpenAI" />
+				</I18nProvider>,
+			);
+		});
+		const input = document.querySelector("input") as unknown as { value: string };
+		expect(input.value).toBe("");
+	});
 });

@@ -11,7 +11,7 @@ import { act, type ReactElement } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { AgentProgress, SubagentSnapshot } from "../../../../shared/rpc-types";
-import { I18nProvider } from "../../../lib/i18n";
+import { I18nProvider, translate } from "../../../lib/i18n";
 import { resetTabRoute } from "../../../lib/tab-routing";
 import { useSessionStore } from "../../../stores/session";
 import { useSettingsStore } from "../../../stores/settings";
@@ -336,5 +336,32 @@ describe("AgentsDockCard", () => {
 			await sleep(60);
 		});
 		expect(getSubagents.mock.calls.length).toBe(callsAtStop);
+	});
+
+	it("re-expands an agent transcript when its chevron is clicked again after returning to summary", async () => {
+		useSubagentsStore.getState().setSnapshots([snap({ id: "a1", status: "completed" })]);
+		await mount(
+			<WorkspaceDockFocusProvider>
+				<AgentsDockCard />
+			</WorkspaceDockFocusProvider>,
+		);
+
+		const chevron = () =>
+			container.querySelector(`button[aria-label="${translate("agents.dock.toggleTranscript")}"]`) as unknown as {
+				click(): void;
+				getAttribute(name: string): string | null;
+			};
+
+		// First click from summary focuses the card and expands the transcript.
+		await act(async () => chevron().click());
+		expect(chevron().getAttribute("aria-expanded")).toBe("true");
+
+		// Return to summary (focused=false, so row renders collapsed).
+		await act(async () => button("Back to summary")?.click());
+		expect(chevron().getAttribute("aria-expanded")).toBe("false");
+
+		// Clicking the chevron again from summary must expand (not toggle off into collapsed!).
+		await act(async () => chevron().click());
+		expect(chevron().getAttribute("aria-expanded")).toBe("true");
 	});
 });

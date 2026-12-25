@@ -74,13 +74,14 @@ describe("todo snapshot archive", () => {
 		expect(history[0]?.phases).toEqual([]);
 	});
 
-	it("caps the archive at the newest entries", () => {
+	it("caps the archive at the newest entries with unique snapshot IDs even in the same millisecond", () => {
 		for (let i = 0; i < 35; i++) {
 			useTodoStore.getState().setPhases([phase("Build", [`task-${i}`, "pending"])]);
 		}
 		const history = useTodoStore.getState().history;
 		expect(history).toHaveLength(30);
 		expect(history.at(-1)?.phases[0]?.tasks[0]?.content).toBe("task-34");
+		expect(new Set(history.map(item => item.id)).size).toBe(history.length);
 	});
 
 	it("resets the archive with the session", () => {

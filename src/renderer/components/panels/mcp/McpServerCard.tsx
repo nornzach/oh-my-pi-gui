@@ -17,7 +17,9 @@ import { useEffect, useRef } from "react";
 import type { RpcMcpServerInfo } from "../../../../shared/rpc-types";
 import { cx } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
+import { isImeKeyEvent } from "../../../lib/ime";
 import { Badge, type BadgeVariant, Button, Spinner } from "../../common";
+import { isTopmostDialog } from "../../common/dialog-layer";
 import { McpTestResultView, type McpTestView } from "./McpFeedback";
 
 export type McpCardAction = "enable" | "disable" | "reconnect" | "remove" | "test" | "reauth";
@@ -134,20 +136,29 @@ export function McpServerCard({
 	const t = useT();
 	const menuRef = useRef<HTMLDivElement>(null);
 
-	// Close the action menu on outside pointer-down or Escape.
+	// Close the action menu on outside pointer-down or Escape (capture so Escape doesn't abort turns).
 	useEffect(() => {
 		if (!menuOpen) return;
 		const onPointerDown = (event: PointerEvent): void => {
 			if (menuRef.current && !menuRef.current.contains(event.target as Node)) onMenuClose();
 		};
 		const onKeyDown = (event: KeyboardEvent): void => {
-			if (event.key === "Escape") onMenuClose();
+			if (event.key !== "Escape" || isImeKeyEvent(event) || event.defaultPrevented) return;
+			const ownDialog = menuRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+			if (ownDialog) {
+				if (!isTopmostDialog(ownDialog)) return;
+			} else if (document.querySelector('[role="dialog"]')) {
+				return;
+			}
+			event.preventDefault();
+			event.stopPropagation();
+			onMenuClose();
 		};
 		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
 			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [menuOpen, onMenuClose]);
 

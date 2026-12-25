@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { createGunzip } from "node:zlib";
+import { createGunzip, gzipSync } from "node:zlib";
 
 export const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
@@ -59,15 +59,26 @@ function readTarOctal(buf: Uint8Array, offset: number, length: number): number {
 }
 
 function parsePaxRecords(data: Uint8Array): Record<string, string> {
-	const text = new TextDecoder().decode(data);
+	const decoder = new TextDecoder("utf-8", { fatal: false });
 	const records: Record<string, string> = {};
 	let pos = 0;
-	while (pos < text.length) {
-		const spaceIdx = text.indexOf(" ", pos);
-		if (spaceIdx === -1) break;
-		const len = Number.parseInt(text.slice(pos, spaceIdx), 10);
-		if (!Number.isInteger(len) || len <= 0 || pos + len > text.length) break;
-		const line = text.slice(spaceIdx + 1, pos + len).replace(/\n$/, "");
+	while (pos < data.byteLength) {
+		let spaceIdx = pos;
+		while (spaceIdx < data.byteLength && data[spaceIdx] !== 0x20) spaceIdx += 1;
+		if (spaceIdx >= data.byteLength) {
+			throw new Error("Malformed PAX extended header record.");
+		}
+		const lenStr = decoder.decode(data.subarray(pos, spaceIdx));
+		if (!/^\d+$/.test(lenStr)) {
+			throw new Error("Invalid PAX record length.");
+		}
+		const len = Number.parseInt(lenStr, 10);
+		if (!Number.isInteger(len) || len <= spaceIdx - pos + 1 || pos + len > data.byteLength) {
+			throw new Error("Out-of-bounds PAX record length.");
+		}
+		let recordEnd = pos + len;
+		if (data[recordEnd - 1] === 0x0a) recordEnd -= 1;
+		const line = decoder.decode(data.subarray(spaceIdx + 1, recordEnd));
 		const eqIdx = line.indexOf("=");
 		if (eqIdx > 0) {
 			records[line.slice(0, eqIdx)] = line.slice(eqIdx + 1);
@@ -152,6 +163,7 @@ export async function parseSafeTarGz(compressed: Uint8Array, limits?: SafeTarLim
 	const entries: SafeTarEntry[] = [];
 	let offset = 0;
 	let pendingPaxPath: string | null = null;
+	let pendingPaxSize: number | null = null;
 	let pendingGnuLongName: string | null = null;
 
 	while (offset + 512 <= tarBytes.byteLength) {
@@ -162,9 +174,14 @@ export async function parseSafeTarGz(compressed: Uint8Array, limits?: SafeTarLim
 		const header = tarBytes.subarray(offset, offset + 512);
 		const nameField = readTarString(header, 0, 100);
 		const mode = readTarOctal(header, 100, 8);
-		const size = readTarOctal(header, 124, 12);
+		const headerSize = readTarOctal(header, 124, 12);
 		const typeFlag = String.fromCharCode(header[156] ?? 0);
 		const prefix = readTarString(header, 345, 155);
+
+		if (pendingPaxSize !== null && typeFlag !== "x" && typeFlag !== "L" && pendingPaxSize !== headerSize) {
+			throw new Error("Refusing tar archive with mismatched PAX size override.");
+		}
+		const size = pendingPaxSize !== null && typeFlag !== "x" && typeFlag !== "L" ? pendingPaxSize : headerSize;
 
 		offset += 512;
 		const paddedSize = Math.ceil(size / 512) * 512;
@@ -176,13 +193,26 @@ export async function parseSafeTarGz(compressed: Uint8Array, limits?: SafeTarLim
 
 		if (typeFlag === "x") {
 			const pax = parsePaxRecords(content);
+			if (pax.linkpath !== undefined) {
+				throw new Error("Refusing to extract archive containing PAX linkpath headers.");
+			}
+			if (pax.size !== undefined) {
+				if (!/^\d+$/.test(pax.size)) {
+					throw new Error("Invalid PAX size header.");
+				}
+				const parsedPaxSize = Number.parseInt(pax.size, 10);
+				if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
+					throw new Error("Invalid PAX size header.");
+				}
+				pendingPaxSize = parsedPaxSize;
+			}
 			if (typeof pax.path === "string" && pax.path.length > 0) {
 				pendingPaxPath = pax.path;
 			}
 			continue;
 		}
 		if (typeFlag === "g") {
-			continue;
+			throw new Error("Refusing tar archive containing PAX global extended headers.");
 		}
 		if (typeFlag === "L") {
 			pendingGnuLongName = new TextDecoder().decode(content).replace(/\0+$/, "");
@@ -191,6 +221,7 @@ export async function parseSafeTarGz(compressed: Uint8Array, limits?: SafeTarLim
 
 		const rawPath = pendingPaxPath ?? pendingGnuLongName ?? (prefix ? `${prefix}/${nameField}` : nameField);
 		pendingPaxPath = null;
+		pendingPaxSize = null;
 		pendingGnuLongName = null;
 
 		if (typeFlag === "1" || typeFlag === "2" || typeFlag === "3" || typeFlag === "4" || typeFlag === "6") {
@@ -211,8 +242,10 @@ export async function parseSafeTarGz(compressed: Uint8Array, limits?: SafeTarLim
 			throw new Error(`Unsafe archive path rejected: ${rawPath}`);
 		}
 
-		if (limits?.allowPath && typeFlag !== "5" && !limits.allowPath(safePath)) {
-			continue;
+		if (limits?.allowPath) {
+			if (typeFlag === "5" || !limits.allowPath(safePath)) {
+				continue;
+			}
 		}
 
 		entries.push({
@@ -313,6 +346,113 @@ export async function extractSafeTarEntries(
 		written += 1;
 	}
 	return written;
+}
+
+function writeTarHeaderBlock(
+	nameBytes: Uint8Array,
+	prefixBytes: Uint8Array,
+	mode: number,
+	size: number,
+	typeFlag: string,
+): Uint8Array {
+	const header = new Uint8Array(512);
+	const encoder = new TextEncoder();
+	const writeAscii = (offset: number, length: number, value: string) => {
+		const encoded = encoder.encode(value);
+		header.set(encoded.subarray(0, length), offset);
+	};
+	const writeOctal = (offset: number, length: number, value: number) => {
+		const octal = Math.max(0, Math.floor(value))
+			.toString(8)
+			.padStart(length - 1, "0");
+		writeAscii(offset, length - 1, octal.slice(-(length - 1)));
+		header[offset + length - 1] = 0;
+	};
+	header.set(nameBytes.subarray(0, 100), 0);
+	writeOctal(100, 8, mode & 0o777);
+	writeOctal(108, 8, 0);
+	writeOctal(116, 8, 0);
+	writeOctal(124, 12, size);
+	writeOctal(136, 12, Math.floor(Date.now() / 1000));
+	// Checksum field filled with spaces during computation.
+	header.fill(0x20, 148, 156);
+	header[156] = typeFlag.charCodeAt(0);
+	writeAscii(257, 6, "ustar\0");
+	writeAscii(263, 2, "00");
+	if (prefixBytes.byteLength > 0) {
+		header.set(prefixBytes.subarray(0, 155), 345);
+	}
+	let checksum = 0;
+	for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+	const chk = checksum.toString(8).padStart(6, "0");
+	writeAscii(148, 6, chk);
+	header[154] = 0;
+	header[155] = 0x20;
+	return header;
+}
+
+function buildPaxPathRecord(entryPath: string): Uint8Array {
+	const encoder = new TextEncoder();
+	const tail = encoder.encode(` path=${entryPath}\n`);
+	let totalLen = tail.byteLength + 1;
+	for (;;) {
+		const lenPrefix = encoder.encode(String(totalLen));
+		const nextTotal = lenPrefix.byteLength + tail.byteLength;
+		if (nextTotal === totalLen) {
+			const out = new Uint8Array(totalLen);
+			out.set(lenPrefix, 0);
+			out.set(tail, lenPrefix.byteLength);
+			return out;
+		}
+		totalLen = nextTotal;
+	}
+}
+
+/**
+ * Repack validated `SafeTarEntry` items into a clean POSIX ustar/PAX `.tar.gz` archive
+ * containing only regular files and directories (never forwarding untrusted raw tar headers).
+ */
+export function buildSafeTarGz(entries: readonly SafeTarEntry[]): Uint8Array {
+	const encoder = new TextEncoder();
+	const chunks: Uint8Array[] = [];
+	const padTo512 = (bytes: Uint8Array) => {
+		chunks.push(bytes);
+		const rem = bytes.byteLength % 512;
+		if (rem !== 0) chunks.push(new Uint8Array(512 - rem));
+	};
+
+	for (const entry of entries) {
+		const safePath = normalizeSafeTarPath(entry.path);
+		if (!safePath) throw new Error(`Unsafe archive path rejected: ${entry.path}`);
+		const isDir = entry.kind === "dir";
+		const tarPath = isDir ? `${safePath}/` : safePath;
+		const pathBytes = encoder.encode(tarPath);
+		const safeMode = isDir ? 0o755 : (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
+
+		if (pathBytes.byteLength > 100) {
+			const paxBody = buildPaxPathRecord(tarPath);
+			const paxName = encoder.encode("PaxHeaders/entry");
+			chunks.push(writeTarHeaderBlock(paxName, new Uint8Array(0), 0o644, paxBody.byteLength, "x"));
+			padTo512(paxBody);
+		}
+
+		const fallbackName = pathBytes.byteLength <= 100 ? pathBytes : pathBytes.subarray(0, 100);
+		const body = isDir ? new Uint8Array(0) : entry.content;
+		chunks.push(writeTarHeaderBlock(fallbackName, new Uint8Array(0), safeMode, body.byteLength, isDir ? "5" : "0"));
+		if (body.byteLength > 0) padTo512(body);
+	}
+
+	// End-of-archive marker (two 512-byte zero blocks).
+	chunks.push(new Uint8Array(1024));
+	const totalBytes = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+	const tar = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		tar.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	const gz = gzipSync(tar);
+	return new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength);
 }
 
 export async function extractSafeTarGzBase64(

@@ -2,7 +2,7 @@
  * Learned-skill review: a skill is new until reviewed, reads "updated" only when
  * omp rewrote it after the review, and the review diff shows the change itself.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RpcSkillDetail, RpcSkillInfo } from "../../shared/rpc-types";
 import {
 	learnedSkillsOf,
@@ -10,6 +10,7 @@ import {
 	type ReviewedSkill,
 	skillReviewDiff,
 	skillReviewState,
+	useSkillReviewStore,
 } from "./skill-review";
 
 function skill(name: string, modifiedAt: number, managed = true): RpcSkillInfo {
@@ -61,5 +62,60 @@ describe("skill review", () => {
 
 		const touched: RpcSkillDetail = { ...skill("deploy", 300), body: "1. build\n2. push" };
 		expect(skillReviewDiff(reviewedAt100, touched)).toBeNull();
+	});
+});
+
+describe("useSkillReviewStore", () => {
+	afterEach(() => {
+		useSkillReviewStore.setState({ hydrated: false, reviewed: {}, learned: null });
+		delete (globalThis as Record<string, unknown>).window;
+		vi.restoreAllMocks();
+	});
+
+	it("deduplicates concurrent hydrate calls and preserves markReviewed/forget made during hydration", async () => {
+		const gate = Promise.withResolvers<unknown>();
+		const getPref = vi.fn(() => gate.promise);
+		const setPref = vi.fn(async () => {});
+		(globalThis as Record<string, unknown>).window = { omp: { prefs: { get: getPref, set: setPref } } };
+
+		const h1 = useSkillReviewStore.getState().hydrate();
+		const h2 = useSkillReviewStore.getState().hydrate();
+		expect(getPref).toHaveBeenCalledTimes(1);
+
+		const freshDetail: RpcSkillDetail = { ...skill("fresh", 500), body: "do work" };
+		await useSkillReviewStore.getState().markReviewed(freshDetail);
+		await useSkillReviewStore.getState().forget("removed");
+
+		gate.resolve({
+			existing: reviewedAt100,
+			removed: reviewedAt100,
+			corrupt: { modifiedAt: Number.NaN, body: "bad" },
+		});
+		await Promise.all([h1, h2]);
+
+		const state = useSkillReviewStore.getState();
+		expect(state.hydrated).toBe(true);
+		expect(state.reviewed.existing).toEqual(reviewedAt100);
+		expect(state.reviewed.fresh?.body).toBe("do work");
+		expect(state.reviewed.removed).toBeUndefined();
+		expect(state.reviewed.corrupt).toBeUndefined();
+	});
+
+	it("updates the snapshot when only the description changed", async () => {
+		const setPref = vi.fn(async () => {});
+		(globalThis as Record<string, unknown>).window = {
+			omp: { prefs: { get: vi.fn(async () => ({})), set: setPref } },
+		};
+		useSkillReviewStore.setState({ hydrated: true, reviewed: { deploy: reviewedAt100 } });
+
+		const updated: RpcSkillDetail = {
+			...skill("deploy", 100),
+			description: "Deploy the app safely",
+			body: reviewedAt100.body,
+		};
+		await useSkillReviewStore.getState().markReviewed(updated);
+
+		expect(useSkillReviewStore.getState().reviewed.deploy?.description).toBe("Deploy the app safely");
+		expect(setPref).toHaveBeenCalledTimes(1);
 	});
 });

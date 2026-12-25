@@ -122,8 +122,10 @@ export type FrameHandler = (frame: unknown) => void;
 export function attachNdjsonParser(stream: Readable, onFrame: FrameHandler): () => void {
 	const reassembler = new ChunkReassembler();
 	const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+	let detached = false;
 
 	const handleLine = (line: string) => {
+		if (detached) return;
 		const trimmed = line.trim();
 		if (!trimmed) return;
 
@@ -163,9 +165,14 @@ export function attachNdjsonParser(stream: Readable, onFrame: FrameHandler): () 
 		onFrame(parsed);
 	};
 
+	const ignoreError = () => {};
 	rl.on("line", handleLine);
+	rl.on("error", ignoreError);
 
 	return () => {
+		detached = true;
+		rl.off("line", handleLine);
+		rl.off("error", ignoreError);
 		rl.close();
 		reassembler.clear();
 	};

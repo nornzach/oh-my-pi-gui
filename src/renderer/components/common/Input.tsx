@@ -122,7 +122,11 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(function 
 		el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
 	}, [autoGrow]);
 
-	useLayoutEffect(resize, [resize]);
+	const value = rest.value;
+	useLayoutEffect(() => {
+		void value;
+		resize();
+	}, [resize, value]);
 
 	return (
 		<FieldShell label={label} error={error} hint={hint}>

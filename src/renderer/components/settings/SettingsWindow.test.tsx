@@ -586,6 +586,65 @@ describe("SettingsWindow", () => {
 			// must already have General active and keep the cached schema intact.
 			expect(committedActiveTabs[0]).toEqual({ label: "General", hasShellNav: true });
 			expect(committedActiveTabs.every(entry => entry.label === "General")).toBe(true);
+
+			// 5. Escape during IME composition or inside [data-owns-escape] must NOT close Settings.
+			const owned = dom.document.createElement("input");
+			owned.setAttribute("data-owns-escape", "");
+			dom.document.body.appendChild(owned);
+			await act(async () => {
+				const imeEsc = new dom.Event("keydown", { bubbles: true, cancelable: true });
+				Object.defineProperty(imeEsc, "key", { value: "Escape" });
+				Object.defineProperty(imeEsc, "isComposing", { value: true });
+				dom.document.dispatchEvent(imeEsc);
+			});
+			expect(useUiStore.getState().settingsOpen).toBe(true);
+
+			await act(async () => {
+				const ownedEsc = new dom.Event("keydown", { bubbles: true, cancelable: true });
+				Object.defineProperty(ownedEsc, "key", { value: "Escape" });
+				Object.defineProperty(ownedEsc, "isComposing", { value: false });
+				owned.dispatchEvent(ownedEsc);
+			});
+			expect(useUiStore.getState().settingsOpen).toBe(true);
+			owned.remove();
+
+			// 6. Open [role="menu"] (ContextMenu) blocks Settings Escape.
+			const openMenu = dom.document.createElement("div");
+			openMenu.setAttribute("role", "menu");
+			dom.document.body.appendChild(openMenu);
+			await act(async () => {
+				const menuEsc = new dom.Event("keydown", { bubbles: true, cancelable: true });
+				Object.defineProperty(menuEsc, "key", { value: "Escape" });
+				dom.document.dispatchEvent(menuEsc);
+			});
+			expect(useUiStore.getState().settingsOpen).toBe(true);
+			openMenu.remove();
+
+			// 7. Cmd/Ctrl+K while a sub-modal covers Settings must NOT steal focus into Settings' search input.
+			const subModal = dom.document.createElement("div");
+			subModal.setAttribute("role", "dialog");
+			dom.document.body.appendChild(subModal);
+			const searchInput = dom.document.querySelector('input[aria-label^="Search"]') as HTMLElement | null;
+			expect(searchInput).not.toBeNull();
+			const focusSpy = vi.spyOn(searchInput!, "focus");
+			await act(async () => {
+				const cmdK = new dom.Event("keydown", { bubbles: true, cancelable: true });
+				Object.defineProperty(cmdK, "key", { value: "k" });
+				Object.defineProperty(cmdK, "metaKey", { value: true });
+				dom.document.dispatchEvent(cmdK);
+			});
+			expect(focusSpy).not.toHaveBeenCalled();
+			focusSpy.mockRestore();
+			subModal.remove();
+
+			// Plain Escape outside [data-owns-escape] still closes Settings.
+			await act(async () => {
+				const plainEsc = new dom.Event("keydown", { bubbles: true, cancelable: true });
+				Object.defineProperty(plainEsc, "key", { value: "Escape" });
+				Object.defineProperty(plainEsc, "isComposing", { value: false });
+				dom.document.dispatchEvent(plainEsc);
+			});
+			expect(useUiStore.getState().settingsOpen).toBe(false);
 		} finally {
 			if (root) {
 				await act(async () => {

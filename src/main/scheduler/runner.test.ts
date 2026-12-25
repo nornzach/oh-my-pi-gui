@@ -312,6 +312,29 @@ describe("run outcomes", () => {
 		expect(noModel.result).toMatchObject({ state: "blocked_config", error: { kind: "config" } });
 		expect(noModel.sidecar.fired.some(cmd => cmd.type === "prompt")).toBe(false);
 	});
+
+	it("returns cancelled immediately when the abort signal is already aborted before start or prompt", async () => {
+		const alreadyAborted = new AbortController();
+		alreadyAborted.abort();
+		const beforeStart = await run(config(), () => {}, {}, alreadyAborted.signal);
+		expect(beforeStart.result.state).toBe("cancelled");
+		expect(beforeStart.sidecar).toBeNull();
+
+		const abortDuringState = new AbortController();
+		const beforePrompt = await run(
+			config(),
+			() => {},
+			{
+				get_state: () => {
+					abortDuringState.abort();
+					return { sessionFile: "/sessions/run.jsonl", model: { provider: "mock", id: "m1" } };
+				},
+			},
+			abortDuringState.signal,
+		);
+		expect(beforePrompt.result.state).toBe("cancelled");
+		expect(beforePrompt.sidecar.fired.some(cmd => cmd.type === "prompt")).toBe(false);
+	});
 });
 
 /** One round of agent work: a tool it ran, then the report it filed for the round (if any). */

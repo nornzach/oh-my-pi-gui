@@ -95,4 +95,86 @@ describe("RfbReadOnlyFilter", () => {
 		expect(rfb33.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
 		expect(rfb33.phase).toBe("messages");
 	});
+
+	it("blocks RFB 3.3 pipelined ClientInit before server security type and rejects unsupported RFB 3.3 security types", () => {
+		// Pipelined ClientInit before server announces 4-byte RFB 3.3 security type must close (prevents parser desync).
+		const pipelined = new RfbReadOnlyFilter();
+		pipelined.onServerBytes(enc("RFB 003.003\n"));
+		const combined = new Uint8Array([...enc("RFB 003.003\n"), 1]);
+		const decision = pipelined.filterClientFrame(combined);
+		expect(decision.action).toBe("close");
+		if (decision.action === "close") {
+			expect(decision.reason).toContain("before server security type");
+		}
+
+		// Unsupported RFB 3.3 server security type (e.g. 18 = TLS / VeNCrypt) closes filter and preserves reason.
+		const unsupportedSec = new RfbReadOnlyFilter();
+		unsupportedSec.onServerBytes(enc("RFB 003.003\n"));
+		unsupportedSec.onServerBytes(new Uint8Array([0, 0, 0, 18]));
+		const next = unsupportedSec.filterClientFrame(enc("RFB 003.003\n"));
+		expect(next.action).toBe("close");
+		if (next.action === "close") {
+			expect(next.reason).toContain("18");
+		}
+	});
+
+	it("reconciles out-of-order RFB 3.3 server downgrade before secType, and closes if client already advanced", () => {
+		// Client sends RFB 003.008 before server banner; server replies RFB 003.003 + VNC Auth (2).
+		const early = new RfbReadOnlyFilter();
+		expect(early.filterClientFrame(enc("RFB 003.008\n")).action).toBe("forward");
+		expect(early.phase).toBe("security_type");
+		early.onServerBytes(new Uint8Array([...enc("RFB 003.003\n"), 0, 0, 0, 2]));
+		expect(early.phase).toBe("vnc_auth");
+		expect(early.filterClientFrame(new Uint8Array(16)).action).toBe("forward");
+		expect(early.phase).toBe("client_init");
+		expect(early.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+		expect(early.phase).toBe("messages");
+
+		// Client already sent security_type byte under 3.8 before server's 3.3 banner arrives -> must close.
+		const desynced = new RfbReadOnlyFilter();
+		expect(desynced.filterClientFrame(enc("RFB 003.008\n")).action).toBe("forward");
+		expect(desynced.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+		desynced.onServerBytes(new Uint8Array([...enc("RFB 003.003\n"), 0, 0, 0, 2]));
+		expect(desynced.filterClientFrame(new Uint8Array([1])).action).toBe("close");
+	});
+
+	it("enforces SetEncodings count bounds, pending buffer cap, split frames, and drops coalesced valid+malicious frames", () => {
+		const setupMessages = (): RfbReadOnlyFilter => {
+			const f = new RfbReadOnlyFilter();
+			f.onServerBytes(enc("RFB 003.889\n")); // Apple Screen Sharing (>= 3.7)
+			expect(f.filterClientFrame(enc("RFB 003.008\n")).action).toBe("forward");
+			expect(f.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+			expect(f.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+			return f;
+		};
+
+		// Split SetEncodings across 2-byte chunks
+		const split = setupMessages();
+		const se = new Uint8Array(12);
+		se[0] = 2;
+		se[3] = 2;
+		for (let i = 0; i < 10; i += 2) {
+			const res = split.filterClientFrame(se.subarray(i, i + 2));
+			expect(res.action).toBe("forward");
+			if (res.action === "forward") expect(res.payload.byteLength).toBe(0);
+		}
+		const fin = split.filterClientFrame(se.subarray(10, 12));
+		expect(fin.action).toBe("forward");
+		if (fin.action === "forward") expect(fin.payload.byteLength).toBe(12);
+
+		// Coalesced valid FramebufferUpdateRequest + malicious KeyEvent must close without forwarding
+		const coalesced = setupMessages();
+		const fburPlusKey = new Uint8Array([3, 1, 0, 0, 0, 0, 5, 0, 3, 32, 4, 1, 0, 0, 0, 0, 0, 65]);
+		expect(coalesced.filterClientFrame(fburPlusKey).action).toBe("close");
+		// Stays closed even on empty frame
+		expect(coalesced.filterClientFrame(new Uint8Array(0)).action).toBe("close");
+
+		// SetEncodings count > 512 closes immediately after 4-byte header
+		const hugeCount = setupMessages();
+		expect(hugeCount.filterClientFrame(new Uint8Array([2, 0, 0x02, 0x01])).action).toBe("close");
+
+		// Pending buffer overflow (> 16,384 bytes) closes
+		const overflow = setupMessages();
+		expect(overflow.filterClientFrame(new Uint8Array(20_000)).action).toBe("close");
+	});
 });

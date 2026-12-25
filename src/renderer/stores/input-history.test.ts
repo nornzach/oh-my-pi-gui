@@ -111,10 +111,11 @@ describe("input-history secret scrubbing", () => {
 });
 
 describe("shouldSkipHistory", () => {
-	it("matches the TUI secret patterns, including colon-separated /login", () => {
+	it("matches the TUI secret patterns, including colon-separated /login and --token=value", () => {
 		expect(shouldSkipHistory("/login:?code=abc&state=xyz")).toBe(true);
 		expect(shouldSkipHistory("/join omp:abc123def456")).toBe(true);
 		expect(shouldSkipHistory("/mcp add myserver --token tok123")).toBe(true);
+		expect(shouldSkipHistory("/mcp add myserver --token=tok123")).toBe(true);
 	});
 
 	it("ignores ordinary prompts and benign slash commands", () => {

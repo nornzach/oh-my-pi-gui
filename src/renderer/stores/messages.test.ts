@@ -721,4 +721,19 @@ describe("skill:// optimistic reconciliation (#131)", () => {
 		store.reconcileFetched([prior, maskedSkill, steeringSkill]);
 		expect(useMessagesStore.getState().liveMessages).toHaveLength(1);
 	});
+
+	it("preserves and resets needsTranscriptSync across snapshot and restoreSnapshot", () => {
+		const cleanSnap = useMessagesStore.getState().snapshot();
+		expect(cleanSnap.needsTranscriptSync).toBe(false);
+
+		useMessagesStore.setState({ needsTranscriptSync: true });
+		const dirtySnap = useMessagesStore.getState().snapshot();
+		expect(dirtySnap.needsTranscriptSync).toBe(true);
+
+		useMessagesStore.getState().restoreSnapshot(cleanSnap);
+		expect(useMessagesStore.getState().needsTranscriptSync).toBe(false);
+
+		useMessagesStore.getState().restoreSnapshot(dirtySnap);
+		expect(useMessagesStore.getState().needsTranscriptSync).toBe(true);
+	});
 });

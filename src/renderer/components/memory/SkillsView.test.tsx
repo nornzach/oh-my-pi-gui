@@ -24,7 +24,14 @@ globals.Node = Node;
 globals.IS_REACT_ACT_ENVIRONMENT = true;
 globals.requestAnimationFrame = (callback: () => void) => setTimeout(callback, 0);
 
-const ok = (data?: unknown) => ({ type: "response" as const, command: "x", success: true as const, data });
+interface OkResponse {
+	type: "response";
+	command: string;
+	success: true;
+	data: unknown;
+}
+
+const ok = (data?: unknown): OkResponse => ({ type: "response", command: "x", success: true, data });
 
 function info(modifiedAt: number): RpcSkillInfo {
 	return {
@@ -137,5 +144,61 @@ describe("SkillsView review of a rewritten skill", () => {
 		expect(useSkillReviewStore.getState().reviewed["release-build"]?.modifiedAt).toBe(300);
 		expect(container.textContent).not.toContain("Updated");
 		expect(prefsSet).toHaveBeenCalledTimes(1);
+	});
+
+	it("blocks Cmd+Enter submit with blank description/body and guards reviewAll double clicks", async () => {
+		const manageSkill = vi.fn(async () => ok({}));
+		const detailGate = Promise.withResolvers<OkResponse>();
+		let detailCalls = 0;
+		const rpc = (window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc;
+		rpc.manageSkill = manageSkill;
+		rpc.getSkillDetail = vi.fn(async (name: string) => {
+			detailCalls += 1;
+			if (name === "second-skill") return detailGate.promise;
+			return ok({ ...info(100), name, body: V1 } satisfies RpcSkillDetail);
+		});
+
+		// Expand first skill and enter edit mode.
+		const card = container.querySelector("button[aria-expanded]");
+		await act(async () => reactProps(card).onClick?.({}));
+		await flush();
+		const editBtn = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Edit"));
+		await act(async () => reactProps(editBtn ?? null).onClick?.({}));
+		await flush();
+
+		// Clear body and hit Cmd+Enter -> must not call manageSkill.
+		const bodyArea = container.querySelector("textarea");
+		await act(async () => reactProps(bodyArea).onChange?.({ target: { value: "   " } }));
+		await act(async () =>
+			reactProps(bodyArea).onKeyDown?.({
+				key: "Enter",
+				metaKey: true,
+				nativeEvent: { isComposing: false },
+			}),
+		);
+		await flush();
+		expect(manageSkill).not.toHaveBeenCalled();
+
+		// Add two unreviewed skills and click Review all twice while in-flight.
+		detailCalls = 0;
+		await act(async () => {
+			useSkillReviewStore.setState({
+				learned: [
+					{ ...info(200), name: "first-skill" },
+					{ ...info(201), name: "second-skill" },
+				],
+				reviewed: {},
+			});
+		});
+		await flush();
+		const reviewAllBtn = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("Mark all"));
+		expect(reviewAllBtn).not.toBeUndefined();
+		await act(async () => {
+			reactProps(reviewAllBtn ?? null).onClick?.({});
+			reactProps(reviewAllBtn ?? null).onClick?.({});
+		});
+		detailGate.resolve(ok({ ...info(201), name: "second-skill", body: V1 } satisfies RpcSkillDetail));
+		await flush();
+		expect(detailCalls).toBe(2);
 	});
 });

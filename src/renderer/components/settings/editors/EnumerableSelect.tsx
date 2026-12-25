@@ -11,6 +11,7 @@ import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useMemo, us
 import { cx } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
 import { isImeKeyEvent } from "../../../lib/ime";
+import { hasBlockingPopup, isTopmostDialog } from "../../common/dialog-layer";
 
 export interface EnumerableOption {
 	value: string;
@@ -92,28 +93,30 @@ export function EnumerableSelect({
 	// parent render; the ref keeps that to one request per open and a fresh read
 	// on the next one.
 	const requestedForOpen = useRef(false);
+	const requestSeqRef = useRef(0);
 
 	useEffect(() => {
 		if (!open) {
 			requestedForOpen.current = false;
+			requestSeqRef.current += 1;
 			return;
 		}
-		let cancelled = false;
 		setError(false);
 		setActiveIndex(0);
 		if (!requestedForOpen.current) {
 			requestedForOpen.current = true;
+			const seq = ++requestSeqRef.current;
 			fetchOnce(fetchOptions)
 				.then(result => {
-					if (!cancelled) setOptions(result);
+					if (requestSeqRef.current === seq) setOptions(result);
 				})
 				.catch(() => {
-					if (!cancelled) setError(true);
+					if (requestSeqRef.current === seq) setError(true);
 				});
 		}
 		requestAnimationFrame(() => searchRef.current?.focus());
 		return () => {
-			cancelled = true;
+			requestSeqRef.current += 1;
 		};
 	}, [open, fetchOptions]);
 
@@ -123,12 +126,19 @@ export function EnumerableSelect({
 			if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
 		};
 		const onKey = (e: KeyboardEvent) => {
-			if (isImeKeyEvent(e)) return;
+			if (e.defaultPrevented || isImeKeyEvent(e)) return;
 			if (e.key !== "Escape") return;
-			// Only a keypress made inside this popup dismisses it, and capture +
-			// stopPropagation runs the claim before the dialog behind it (registered
-			// earlier on the same node) can take the same Escape.
-			if (!rootRef.current?.contains(e.target as Node)) return;
+			const ownDialog = rootRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+			if (ownDialog) {
+				if (!isTopmostDialog(ownDialog)) return;
+			} else if (document.querySelector('[role="dialog"]')) {
+				return;
+			}
+			if (hasBlockingPopup(ownDialog, { ignore: rootRef.current })) return;
+			// Parent dialogs registered earlier on window/document yield to our
+			// `data-escape-popup` marker via `hasBlockingPopup`; consume Escape
+			// here so remaining listeners do not also react.
+			e.preventDefault();
 			e.stopPropagation();
 			setOpen(false);
 		};
@@ -203,6 +213,7 @@ export function EnumerableSelect({
 	};
 
 	const onSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+		if (event.defaultPrevented || isImeKeyEvent(event)) return;
 		switch (event.key) {
 			case "ArrowDown":
 				event.preventDefault();
@@ -287,7 +298,7 @@ export function EnumerableSelect({
 	};
 
 	return (
-		<div className="relative" ref={rootRef}>
+		<div className="relative" data-owns-escape={open ? "" : undefined} ref={rootRef}>
 			<button
 				aria-controls={listboxId}
 				aria-expanded={open}
@@ -303,7 +314,11 @@ export function EnumerableSelect({
 				<ChevronDown size={13} className="shrink-0 text-(--omp-dim)" />
 			</button>
 			{open && (
-				<div className="absolute right-0 z-40 mt-1 w-72 overflow-hidden rounded-lg border border-(--omp-modal-border) bg-(--omp-modal-bg) shadow-(--omp-shadow-lg)">
+				<div
+					data-escape-popup=""
+					data-owns-escape=""
+					className="absolute right-0 z-40 mt-1 w-72 overflow-hidden rounded-lg border border-(--omp-modal-border) bg-(--omp-modal-bg) shadow-(--omp-shadow-lg)"
+				>
 					<div className="border-b border-(--omp-border-muted) px-2 py-1.5">
 						<input
 							aria-activedescendant={items.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
@@ -327,11 +342,16 @@ export function EnumerableSelect({
 						<button
 							className="w-full rounded px-2 py-1.5 text-left text-omp-xs text-(--omp-error) hover:bg-(--omp-bg-tertiary)"
 							onClick={() => {
+								const seq = ++requestSeqRef.current;
 								setOptions(null);
 								setError(false);
 								void fetchOnce(fetchOptions)
-									.then(setOptions)
-									.catch(() => setError(true));
+									.then(result => {
+										if (requestSeqRef.current === seq) setOptions(result);
+									})
+									.catch(() => {
+										if (requestSeqRef.current === seq) setError(true);
+									});
 							}}
 							type="button"
 						>

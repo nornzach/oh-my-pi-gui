@@ -310,4 +310,74 @@ describe("TodoDockCard", () => {
 			{ name: "Live", tasks: [{ content: "Dropped work", status: "abandoned" }] },
 		]);
 	});
+
+	it("does not add a cancelled task when Escape is followed by blur on the Add task input", async () => {
+		useTodoStore.getState().setPhases([{ name: "Live", tasks: [{ content: "Existing", status: "pending" }] }]);
+		await mount(<TodoDockCard />);
+
+		const addBtn = [...container.querySelectorAll("button")].find(btn => btn.textContent?.includes("Add task"));
+		expect(addBtn).toBeDefined();
+		await act(async () => {
+			(addBtn as unknown as { click(): void }).click();
+		});
+
+		const input = container.querySelector('input[type="text"]');
+		expect(input).not.toBeNull();
+		const propKey = Object.keys(input!).find(k => k.startsWith("__reactProps$"));
+		const props = propKey ? (input as unknown as Record<string, Record<string, (e: unknown) => void>>)[propKey] : {};
+
+		await act(async () => {
+			props.onChange?.({ target: { value: "Cancelled draft" } });
+		});
+		// Re-read React props after state update so onKeyDown/onBlur hold the updated draft.
+		const updatedProps = propKey
+			? (input as unknown as Record<string, Record<string, (e: unknown) => void>>)[propKey]
+			: {};
+		await act(async () => {
+			updatedProps.onKeyDown?.({
+				key: "Escape",
+				isComposing: false,
+				preventDefault: vi.fn(),
+				stopPropagation: vi.fn(),
+			});
+			updatedProps.onBlur?.({});
+		});
+
+		expect(setTodos).not.toHaveBeenCalled();
+		expect(useTodoStore.getState().phases[0]?.tasks.map(t => t.content)).toEqual(["Existing"]);
+	});
+
+	it("composes same-tick task delete and status toggle without resurrecting the deleted task", async () => {
+		useTodoStore.getState().setPhases([
+			{
+				name: "Live",
+				tasks: [
+					{ content: "Task A", status: "pending" },
+					{ content: "Task B", status: "pending" },
+				],
+			},
+		]);
+		await mount(<TodoDockCard />);
+
+		const deleteButtons = [...container.querySelectorAll('button[aria-label="Delete task"]')];
+		const statusButtons = [...container.querySelectorAll("button")].filter(button =>
+			button.getAttribute("aria-label")?.startsWith("Status:"),
+		);
+		expect(deleteButtons).toHaveLength(2);
+		expect(statusButtons).toHaveLength(2);
+
+		const getOnClick = (el: Element) => {
+			const k = Object.keys(el).find(name => name.startsWith("__reactProps$"));
+			return k ? (el as unknown as Record<string, { onClick?: () => void }>)[k]?.onClick : undefined;
+		};
+
+		await act(async () => {
+			getOnClick(deleteButtons[0]!)?.();
+			getOnClick(statusButtons[1]!)?.();
+		});
+
+		expect(useTodoStore.getState().phases[0]?.tasks.map(t => [t.content, t.status])).toEqual([
+			["Task B", "in_progress"],
+		]);
+	});
 });

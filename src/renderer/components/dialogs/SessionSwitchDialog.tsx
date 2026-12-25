@@ -6,8 +6,9 @@
  * and the destructive abort-and-switch one click away.
  */
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { switchSessionNow } from "../../hooks/use-session-switch";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
@@ -19,48 +20,75 @@ export function SessionSwitchDialog() {
 	const session = useUiStore(s => s.sessionSwitchPrompt);
 	const close = useUiStore(s => s.closeSessionSwitch);
 	const [busy, setBusy] = useState<"new-tab" | "new-window" | "switch" | null>(null);
+	const busyRef = useRef<"new-tab" | "new-window" | "switch" | null>(null);
 
 	const dismiss = () => {
+		busyRef.current = null;
 		setBusy(null);
 		close();
 	};
 
+	const requestClose = () => {
+		if (busyRef.current !== null || busy !== null) return;
+		dismiss();
+	};
+
 	const openInNewTab = async () => {
-		if (!session) return;
+		if (!session || busyRef.current !== null) return;
+		const target = session;
+		busyRef.current = "new-tab";
 		setBusy("new-tab");
 		try {
 			// New tab owns a pooled sidecar bound to THIS window; the pending
 			// session path is applied once that sidecar first reports ready.
 			const tabId = await useTabsStore
 				.getState()
-				.openTab({ cwd: session.cwd, sessionPath: session.path, kind: session.kind ?? "agent" });
-			if (tabId) dismiss();
+				.openTab({ cwd: target.cwd, sessionPath: target.path, kind: target.kind ?? "agent" });
+			if (tabId && useUiStore.getState().sessionSwitchPrompt === target) dismiss();
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
 		} finally {
+			busyRef.current = null;
 			setBusy(null);
 		}
 	};
 
 	const openInNewWindow = async () => {
-		if (!session) return;
+		if (!session || busyRef.current !== null) return;
+		const target = session;
+		busyRef.current = "new-window";
 		setBusy("new-window");
 		try {
-			const ok = await window.omp.sessions.openInNewWindow({ sessionPath: session.path, cwd: session.cwd });
+			const ok = await window.omp.sessions.openInNewWindow({ sessionPath: target.path, cwd: target.cwd });
 			if (!ok) {
 				toast({ variant: "error", message: t("sidebar.newWindowFailed") });
 				return;
 			}
-			dismiss();
+			if (useUiStore.getState().sessionSwitchPrompt === target) dismiss();
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
 		} finally {
+			busyRef.current = null;
 			setBusy(null);
 		}
 	};
 
 	const switchAnyway = async () => {
-		if (!session) return;
+		if (!session || busyRef.current !== null) return;
+		const target = session;
+		busyRef.current = "switch";
 		setBusy("switch");
 		try {
-			if (await switchSessionNow(session, undefined, { force: true })) dismiss();
+			if (
+				(await switchSessionNow(target, undefined, { force: true })) &&
+				useUiStore.getState().sessionSwitchPrompt === target
+			) {
+				dismiss();
+			}
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
 		} finally {
+			busyRef.current = null;
 			setBusy(null);
 		}
 	};
@@ -68,7 +96,7 @@ export function SessionSwitchDialog() {
 	const name = session?.title || session?.firstMessage || session?.id || "";
 
 	return (
-		<Modal open={session !== null} onClose={dismiss} title={t("sessionSwitch.title")} size="sm">
+		<Modal open={session !== null} onClose={requestClose} title={t("sessionSwitch.title")} size="sm">
 			<p className="text-omp-lg leading-relaxed text-(--omp-muted)">{t("sessionSwitch.body", { name })}</p>
 			<div className="mt-5 flex flex-col gap-2">
 				<Button
@@ -95,7 +123,7 @@ export function SessionSwitchDialog() {
 				>
 					{t("sessionSwitch.switchAnyway")}
 				</Button>
-				<Button variant="ghost" disabled={busy !== null} onClick={dismiss}>
+				<Button variant="ghost" disabled={busy !== null} onClick={requestClose}>
 					{t("common.cancel")}
 				</Button>
 			</div>

@@ -125,6 +125,19 @@ function removeFromView(view: FolderView, key: string): FolderView {
 	return { order: view.order.filter(item => item !== key), focused: view.focused === key ? null : view.focused };
 }
 
+export function mergePersistedFolderData<T extends FolderData>(persisted: unknown, current: T): T {
+	if (!persisted || typeof persisted !== "object") return current;
+	const data = persisted as Partial<FolderData>;
+	const folders = Array.isArray(data.folders) ? data.folders : current.folders;
+	const views =
+		data.views && typeof data.views === "object" && !Array.isArray(data.views) ? data.views : current.views;
+	const hidden = Array.isArray(data.hidden) ? data.hidden : current.hidden;
+	const preferred = windowFolder() ?? data.active;
+	const active =
+		typeof preferred === "string" && folders.some(folder => folder.id === preferred) ? preferred : DEFAULT_FOLDER;
+	return { ...current, folders, views, hidden, active };
+}
+
 export const useSessionFolders = create<FolderStore>()(
 	persist(
 		(set, get) => ({
@@ -234,13 +247,7 @@ export const useSessionFolders = create<FolderStore>()(
 		{
 			name: storageKey,
 			partialize: ({ active, folders, views, hidden }) => ({ active, folders, views, hidden }),
-			merge: (persisted, current) => {
-				if (!persisted) return current;
-				const data = persisted as FolderData;
-				const preferred = windowFolder() ?? data.active;
-				const active = data.folders.some(folder => folder.id === preferred) ? preferred : DEFAULT_FOLDER;
-				return { ...current, ...data, active };
-			},
+			merge: mergePersistedFolderData,
 		},
 	),
 );

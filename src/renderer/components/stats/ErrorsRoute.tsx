@@ -1,4 +1,3 @@
-import { getFormattingLocale } from "../../lib/i18n";
 /**
  * Errors: failed requests with messages, newest first.
  */
@@ -6,11 +5,10 @@ import { getFormattingLocale } from "../../lib/i18n";
 import { useEffect, useMemo } from "react";
 import type { ErrorRow } from "../../../shared/stats-types";
 import { useStatsList } from "../../hooks/use-stats";
-import { compact } from "../../lib/chart";
-import { useT } from "../../lib/i18n";
+import { getFormattingLocale, useT } from "../../lib/i18n";
 import { Badge } from "../common";
 import type { StatsRange } from "./StatsDashboard";
-import { RouteFrame, SectionTitle, type StatColumn, StatTable } from "./shared";
+import { RouteFrame, SectionTitle, type StatColumn, StatTable, safeCompact, safeFinite } from "./shared";
 
 export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
 	const t = useT();
@@ -23,7 +21,7 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 
 	const rows = useMemo(() => {
 		const list = data ?? [];
-		return [...list].sort((a, b) => b.timestamp - a.timestamp);
+		return [...list].sort((a, b) => safeFinite(b.timestamp) - safeFinite(a.timestamp));
 	}, [data]);
 
 	const columns: StatColumn<ErrorRow>[] = useMemo(
@@ -33,12 +31,14 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 				label: t("stats.col.when"),
 				render: row => (
 					<span className="whitespace-nowrap text-(--omp-muted)">
-						{new Date(row.timestamp).toLocaleString(getFormattingLocale(), {
-							month: "short",
-							day: "numeric",
-							hour: "2-digit",
-							minute: "2-digit",
-						})}
+						{Number.isFinite(row.timestamp)
+							? new Date(row.timestamp).toLocaleString(getFormattingLocale(), {
+									month: "short",
+									day: "numeric",
+									hour: "2-digit",
+									minute: "2-digit",
+								})
+							: "—"}
 					</span>
 				),
 			},
@@ -70,7 +70,7 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 				key: "tokens",
 				label: t("stats.col.tokens"),
 				align: "right",
-				render: row => compact(row.usage?.totalTokens ?? 0),
+				render: row => safeCompact(row.usage?.totalTokens ?? 0),
 			},
 		],
 		[t],
@@ -79,7 +79,15 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 	return (
 		<RouteFrame hasData={data !== null} empty={rows.length === 0} error={error} loading={isLoading} onRetry={refetch}>
 			<SectionTitle>{t("stats.errors.sectionTitle", { count: rows.length })}</SectionTitle>
-			<StatTable columns={columns} keyFor={row => `${row.id ?? row.entryId ?? row.timestamp}`} rows={rows} />
+			<StatTable
+				columns={columns}
+				keyFor={row =>
+					row.id !== undefined
+						? String(row.id)
+						: `${row.entryId ?? ""}-${row.timestamp}-${row.sessionFile}-${row.model}`
+				}
+				rows={rows}
+			/>
 		</RouteFrame>
 	);
 }

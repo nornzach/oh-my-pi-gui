@@ -258,3 +258,78 @@ describe("clickable esc chip", () => {
 		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
 	});
 });
+
+describe("keyboard navigation edge cases", () => {
+	it("skips unavailable rows across repeated ArrowDown steps in a chat tab", async () => {
+		seedTab("chat");
+		await mount();
+		const allRows = rows();
+		const hasUnavailable = allRows.some(row => row.getAttribute("data-command-kind") === "unavailable");
+		expect(hasUnavailable).toBe(true);
+		const input = container.querySelector("input")!;
+		for (let i = 0; i < allRows.length; i++) {
+			const idx = selectedIndex();
+			expect(idx).toBeGreaterThan(-1);
+			expect(allRows[idx].getAttribute("disabled")).toBeNull();
+			await keyDown(input, "ArrowDown");
+		}
+	});
+
+	it("keeps submenu open on ArrowLeft when cursor is inside a non-empty search query", async () => {
+		seedTab("agent");
+		await mount();
+		await click(rowByLabel(translate("cmd.security")));
+		const input = container.querySelector("input") as unknown as HTMLInputElement & TestElement;
+		const record = input as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
+		await act(async () => {
+			input.value = "abc";
+			Object.defineProperty(input, "selectionStart", { configurable: true, value: 3 });
+			Object.defineProperty(input, "selectionEnd", { configurable: true, value: 3 });
+			props?.onChange?.({ target: input });
+		});
+		await keyDown(input, "ArrowLeft");
+		// Still in submenu: top-level `plan` row is still absent.
+		expect(rows().some(row => row.textContent?.includes(translate("cmd.plan")))).toBe(false);
+
+		// Clearing the query lets ArrowLeft exit back to root.
+		await act(async () => {
+			input.value = "";
+			Object.defineProperty(input, "selectionStart", { configurable: true, value: 0 });
+			Object.defineProperty(input, "selectionEnd", { configurable: true, value: 0 });
+			props?.onChange?.({ target: input });
+		});
+		await keyDown(input, "ArrowLeft");
+		expect(rows().some(row => row.textContent?.includes(translate("cmd.plan")))).toBe(true);
+	});
+
+	it("closes on Escape dispatched at document level even when focus leaves the dialog panel", async () => {
+		seedTab("agent");
+		await mount();
+		const esc = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc, "key", { value: "Escape", configurable: true });
+		await dispatch(document.body as unknown as TestElement, esc);
+		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+	});
+
+	it("yields Escape to an open [role='menu'] or [data-owns-escape] target, then closes on the next Escape", async () => {
+		seedTab("agent");
+		await mount();
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		menu.setAttribute("data-owns-escape", "");
+		document.body.appendChild(menu);
+
+		const esc1 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc1, "key", { value: "Escape", configurable: true });
+		await dispatch(menu as unknown as TestElement, esc1);
+		expect(useUiStore.getState().commandPaletteOpen).toBe(true);
+
+		menu.remove();
+		const esc2 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc2, "key", { value: "Escape", configurable: true });
+		await dispatch(document.body as unknown as TestElement, esc2);
+		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+	});
+});

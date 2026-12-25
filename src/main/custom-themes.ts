@@ -69,10 +69,43 @@ async function readThemeFile(dir: string, fileName: string, id: string): Promise
 
 /** A file the GUI may write or remove: a plain `.json` name inside the folder, never a path. */
 function themeFilePath(dir: string, fileName: string): string {
-	if (path.basename(fileName) !== fileName || fileName.includes("\0") || !/^[^.].*\.json$/i.test(fileName)) {
+	if (
+		path.basename(fileName) !== fileName ||
+		/[\\/]/.test(fileName) ||
+		fileName.includes("\0") ||
+		!/^[^.].*\.json$/i.test(fileName)
+	) {
+		throw new Error(`Not a theme file name: ${fileName}`);
+	}
+	const resolvedDir = path.resolve(dir);
+	const resolvedFile = path.resolve(resolvedDir, fileName);
+	if (path.dirname(resolvedFile) !== resolvedDir) {
 		throw new Error(`Not a theme file name: ${fileName}`);
 	}
 	return path.join(dir, fileName);
+}
+
+let themeTmpCounter = 0;
+
+/** Atomically replace a theme file so watchers never observe a half-written JSON document. */
+async function writeThemeFileAtomic(targetPath: string, text: string): Promise<void> {
+	// Refuse overwriting through a symlink pointing outside the themes directory.
+	try {
+		const stats = await fs.lstat(targetPath);
+		if (stats.isSymbolicLink()) {
+			throw new Error(`Refusing to overwrite symlinked theme file: ${path.basename(targetPath)}`);
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	const tmp = `${targetPath}.tmp-${process.pid}-${themeTmpCounter++}`;
+	try {
+		await fs.writeFile(tmp, text, "utf8");
+		await fs.rename(tmp, targetPath);
+	} catch (err) {
+		await fs.rm(tmp, { force: true }).catch(() => {});
+		throw err;
+	}
 }
 
 /** A file name from a theme's name: lowercase ASCII words joined by dashes, or "theme". */
@@ -99,7 +132,7 @@ export async function saveCustomTheme(dir: string, request: IpcSaveCustomThemeRe
 	if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Theme is larger than 256 KB");
 	await fs.mkdir(dir, { recursive: true });
 	if (request.fileName !== undefined) {
-		await fs.writeFile(themeFilePath(dir, request.fileName), text, "utf8");
+		await writeThemeFileAtomic(themeFilePath(dir, request.fileName), text);
 		return request.fileName;
 	}
 	const stem = themeFileStem(typeof theme.name === "string" ? theme.name : "");
@@ -130,6 +163,8 @@ export class CustomThemesWatcher {
 	#watcher: FSWatcher | null = null;
 	#timer: NodeJS.Timeout | null = null;
 	#stopped = false;
+	#readSeq = 0;
+	#readyResolver: (() => void) | null = null;
 
 	onChange: ((themes: IpcCustomThemes) => void) | null = null;
 
@@ -152,19 +187,32 @@ export class CustomThemesWatcher {
 		// A folder that turns unreadable must not take main down; the next change re-reads it.
 		watcher.on("error", () => {});
 		watcher.on("all", () => {
+			if (this.#stopped) return;
 			if (this.#timer) clearTimeout(this.#timer);
 			this.#timer = setTimeout(() => {
 				this.#timer = null;
-				void readCustomThemes(this.#dir).then(themes => this.onChange?.(themes));
+				if (this.#stopped) return;
+				const seq = ++this.#readSeq;
+				void readCustomThemes(this.#dir).then(themes => {
+					if (this.#stopped || seq !== this.#readSeq) return;
+					this.onChange?.(themes);
+				});
 			}, SETTLE_MS);
 		});
 		const ready = Promise.withResolvers<void>();
-		watcher.once("ready", () => ready.resolve());
+		this.#readyResolver = ready.resolve;
+		watcher.once("ready", () => {
+			this.#readyResolver = null;
+			ready.resolve();
+		});
 		await ready.promise;
 	}
 
 	stop(): void {
 		this.#stopped = true;
+		this.#readSeq++;
+		this.#readyResolver?.();
+		this.#readyResolver = null;
 		void this.#watcher?.close();
 		this.#watcher = null;
 		if (this.#timer) clearTimeout(this.#timer);

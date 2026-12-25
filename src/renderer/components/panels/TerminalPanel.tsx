@@ -150,16 +150,28 @@ export function TerminalPanel() {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [opening, setOpening] = useState(false);
+	const openingRef = useRef(false);
+	const activeTabIdRef = useRef(tabId);
+	activeTabIdRef.current = tabId;
+
+	// Clear stale errors when switching tabs.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: error belongs to the tab that failed to open a shell.
+	useEffect(() => {
+		setError(null);
+	}, [tabId]);
 
 	const startShell = useCallback(async (): Promise<void> => {
-		if (!tabId) return;
+		if (!tabId || openingRef.current) return;
+		const originTabId = tabId;
+		openingRef.current = true;
 		setOpening(true);
 		setError(null);
 		try {
-			await openTerminal(tabId);
+			await openTerminal(originTabId);
 		} catch (err) {
-			setError(describeError(err));
+			if (activeTabIdRef.current === originTabId) setError(describeError(err));
 		} finally {
+			openingRef.current = false;
 			setOpening(false);
 		}
 	}, [tabId]);
@@ -387,8 +399,9 @@ export function TerminalPanel() {
 								type="button"
 								aria-label={t("terminal.fontSmaller")}
 								title={`${t("terminal.fontSmaller")} (${fontSize}px)`}
+								disabled={fontSize <= 9}
 								onClick={() => changeFontSize(-1)}
-								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
 							>
 								<Minus size={11} />
 							</button>
@@ -396,8 +409,9 @@ export function TerminalPanel() {
 								type="button"
 								aria-label={t("terminal.fontLarger")}
 								title={`${t("terminal.fontLarger")} (${fontSize}px)`}
+								disabled={fontSize >= 24}
 								onClick={() => changeFontSize(1)}
-								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+								className="omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
 							>
 								<Plus size={11} />
 							</button>
@@ -435,6 +449,7 @@ export function TerminalPanel() {
 							if (isImeKeyEvent(event)) return;
 							if (event.key === "Escape") {
 								event.preventDefault();
+								event.stopPropagation();
 								closeSearch();
 							} else if (event.key === "Enter") {
 								event.preventDefault();

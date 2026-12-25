@@ -915,6 +915,8 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Windows Projected File System": "ระบบไฟล์ Windows Projected",
 	"Block clone": "Block clone",
 	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)": "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
+	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)":
+		"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)",
 	"Recursive copy": "การคัดลอกแบบเรียกซ้ำ",
 	"git worktree if available, otherwise recursive copy": "git worktree หากมี ก็ทำงานได้ ไม่มีก็ทำการคัดลอกแบบเรียกคืน",
 	"Start in the current checkout": "เริ่มต้นจากขั้นตอนชำระเงินปัจจุบัน",

@@ -176,4 +176,254 @@ describe("RemoteDeployModal", () => {
 			expect.objectContaining({ sshHost: "100.90.162.47", sshUser: "root", sshPort: 22 }),
 		);
 	});
+
+	it("keeps inputs disabled while deploying, ignores stale close after reopen, and passes clearFields when optional fields are cleared", async () => {
+		const deferred = Promise.withResolvers<{
+			hostUrl: string;
+			pairingCode: string;
+			exposureMode: "cloudflare-tunnel";
+			backend: "native";
+		}>();
+		const deployRemoteHost = vi.fn(() => {
+			useBotHostStore.setState({ remoteDeploying: true });
+			return deferred.promise;
+		});
+		const onClose = vi.fn();
+		const onDeployed = vi.fn();
+
+		useBotHostStore.setState({
+			deployRemoteHost,
+			remoteDeploying: false,
+			remoteDeployProgress: null,
+			remoteDeployLogs: [],
+		});
+
+		const initialHost = {
+			id: "host-clear",
+			name: "Clearable Host",
+			baseUrl: "https://old.example.com",
+			sshHost: "100.90.162.47",
+			sshUser: "root",
+			sshPort: 22,
+			sshIdentityFile: "~/.ssh/custom_key",
+			publicUrl: "https://old.example.com",
+			remoteDir: "/opt/omp-bots",
+			hostPort: 8080,
+			backend: "native" as const,
+			lastConnectedAt: Date.now(),
+		};
+
+		await mount(<RemoteDeployModal open initialHost={initialHost} onClose={onClose} onDeployed={onDeployed} />);
+
+		// Expand Advanced options and clear all 4 optional fields.
+		const advBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+			btn.textContent?.includes("Advanced options"),
+		);
+		await act(async () => {
+			advBtn?.click();
+		});
+
+		const identityInput = document.querySelector('input[placeholder*="ssh-agent"]') as HTMLInputElement | null;
+		const remoteDirInput = document.querySelector('input[placeholder="~/.omp-bot-host"]') as HTMLInputElement | null;
+		const publicUrlInput = document.querySelector(
+			'input[placeholder="https://bots.example.com"]',
+		) as HTMLInputElement | null;
+		const hostPortInput = document.querySelector('input[placeholder="8080"]') as HTMLInputElement | null;
+		expect(identityInput?.value).toBe("~/.ssh/custom_key");
+		expect(remoteDirInput?.value).toBe("/opt/omp-bots");
+		expect(publicUrlInput?.value).toBe("https://old.example.com");
+		expect(hostPortInput?.value).toBe("8080");
+
+		await act(async () => {
+			setReactInputValue(identityInput, "");
+			setReactInputValue(remoteDirInput, "");
+			setReactInputValue(publicUrlInput, "");
+			setReactInputValue(hostPortInput, "");
+		});
+
+		const form = document.querySelector("form");
+		await act(async () => {
+			form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+
+		expect(deployRemoteHost).toHaveBeenCalledWith(
+			expect.objectContaining({
+				host: "100.90.162.47",
+				identityFile: undefined,
+				publicUrl: undefined,
+				remoteDir: undefined,
+				hostPort: undefined,
+			}),
+			expect.objectContaining({
+				name: "Clearable Host",
+				replaceSavedHostId: "host-clear",
+				clearFields: expect.arrayContaining(["publicUrl", "remoteDir", "sshIdentityFile", "hostPort"]),
+			}),
+		);
+
+		// Inputs and Submit button MUST remain disabled while deploying.
+		const targetInput = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
+		const submitBtn = document.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+		expect(targetInput?.disabled).toBe(true);
+		expect(submitBtn?.disabled).toBe(true);
+
+		// Close and reopen modal while first deploy is still in flight.
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<RemoteDeployModal open={false} initialHost={initialHost} onClose={onClose} onDeployed={onDeployed} />
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<RemoteDeployModal open initialHost={null} onClose={onClose} onDeployed={onDeployed} />
+				</I18nProvider>,
+			);
+		});
+
+		// Reopened modal still sees remoteDeploying === true -> inputs & submit remain disabled.
+		const reopenedTarget = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
+		expect(reopenedTarget?.disabled).toBe(true);
+
+		// Resolve the earlier deploy: onDeployed fires, but stale completion MUST NOT call onClose() on the reopened modal!
+		await act(async () => {
+			useBotHostStore.setState({ remoteDeploying: false });
+			deferred.resolve({
+				hostUrl: "https://new.trycloudflare.com",
+				pairingCode: "XY99ZZ",
+				exposureMode: "cloudflare-tunnel",
+				backend: "native",
+			});
+			await deferred.promise;
+		});
+
+		expect(onDeployed).toHaveBeenCalledWith("https://new.trycloudflare.com");
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it("validates strict numeric hostPort & http(s) publicUrl, safely quotes manual copy command, and suppresses red error on user cancel", async () => {
+		const updateSavedRemoteHost = vi.fn(async () => []);
+		const deferredDeploy = Promise.withResolvers<{
+			hostUrl: string;
+			pairingCode: string;
+			exposureMode: "cloudflare-tunnel";
+		}>();
+		const deployRemoteHost = vi.fn(() => {
+			useBotHostStore.setState({ remoteDeploying: true });
+			return deferredDeploy.promise;
+		});
+		const cancelRemoteDeploy = vi.fn(async () => {
+			useBotHostStore.setState({ remoteDeploying: false });
+			deferredDeploy.reject(new Error("Remote deployment cancelled."));
+		});
+		let copiedText = "";
+		const origNavigator = globalThis.navigator;
+		Object.defineProperty(globalThis, "navigator", {
+			configurable: true,
+			value: {
+				clipboard: {
+					writeText: vi.fn(async (text: string) => {
+						copiedText = text;
+					}),
+				},
+			},
+		});
+
+		try {
+			useBotHostStore.setState({
+				updateSavedRemoteHost,
+				deployRemoteHost,
+				cancelRemoteDeploy,
+				remoteDeploying: false,
+				remoteDeployProgress: null,
+				remoteDeployLogs: [],
+			});
+
+			const host = {
+				id: "host-val",
+				name: "Validation Host",
+				baseUrl: "https://val.example.com",
+				sshHost: "100.64.0.12",
+				sshUser: "root",
+				sshPort: 22,
+				lastConnectedAt: Date.now(),
+			};
+
+			await mount(<RemoteDeployModal open initialHost={host} onClose={vi.fn()} />);
+
+			const advBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+				btn.textContent?.includes("Advanced options"),
+			);
+			await act(async () => {
+				advBtn?.click();
+			});
+
+			const hostPortInput = document.querySelector('input[placeholder="8080"]') as HTMLInputElement | null;
+			const publicUrlInput = document.querySelector(
+				'input[placeholder="https://bots.example.com"]',
+			) as HTMLInputElement | null;
+
+			// Trailing garbage in hostPort ("8080;id") must be rejected instead of accepted via parseInt, and omitted from manual copy command.
+			await act(async () => {
+				setReactInputValue(hostPortInput, "8080;id");
+			});
+			const copyCmdBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+				btn.textContent?.includes("Copy command"),
+			);
+			await act(async () => {
+				copyCmdBtn?.click();
+			});
+			expect(copiedText).not.toContain("8080;id");
+			expect(copiedText).not.toContain("--bind");
+
+			const saveOnlyBtn = Array.from(document.querySelectorAll("button")).find(btn =>
+				btn.textContent?.includes("Save SSH Info"),
+			);
+			await act(async () => {
+				saveOnlyBtn?.click();
+			});
+			expect(updateSavedRemoteHost).not.toHaveBeenCalled();
+			expect(document.querySelector("[data-bot-action-error]")).not.toBeNull();
+
+			// Valid numeric port + invalid non-http(s) publicUrl must also be rejected before saving.
+			await act(async () => {
+				setReactInputValue(hostPortInput, "8088");
+				setReactInputValue(publicUrlInput, "ftp://bad.example.com");
+			});
+			await act(async () => {
+				copyCmdBtn?.click();
+			});
+			expect(copiedText).toContain("--bind '127.0.0.1:8088'");
+
+			await act(async () => {
+				saveOnlyBtn?.click();
+			});
+			expect(updateSavedRemoteHost).not.toHaveBeenCalled();
+			expect(document.querySelector("[data-bot-action-error]")?.textContent).toContain(
+				"Public host URL must be a valid http:// or https:// URL without spaces.",
+			);
+
+			// Clear invalid publicUrl, start deploy, then click Cancel -> must NOT show red error banner.
+			await act(async () => {
+				setReactInputValue(publicUrlInput, "");
+			});
+			const form = document.querySelector("form");
+			await act(async () => {
+				form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+			});
+			const cancelBtn = Array.from(document.querySelectorAll("button")).find(
+				btn => btn.textContent?.trim() === "Cancel",
+			);
+			await act(async () => {
+				cancelBtn?.click();
+				await deferredDeploy.promise.catch(() => undefined);
+			});
+			expect(cancelRemoteDeploy).toHaveBeenCalledTimes(1);
+			expect(document.querySelector("[data-bot-action-error]")).toBeNull();
+		} finally {
+			Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+		}
+	});
 });

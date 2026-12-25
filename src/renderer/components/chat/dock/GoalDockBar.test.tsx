@@ -5,7 +5,13 @@ import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { RpcResponse } from "../../../../shared/rpc-types";
 import { I18nProvider } from "../../../lib/i18n";
 import { resetTabRoute } from "../../../lib/tab-routing";
-import { useSessionStore } from "../../../stores/session";
+import { createSessionStore, useSessionStore } from "../../../stores/session";
+import {
+	deleteSessionRuntime,
+	registerSessionRuntime,
+	SessionRuntimeProvider,
+	setFocusedSessionRuntime,
+} from "../../../stores/session-runtime-context";
 import { useTabsStore } from "../../../stores/tabs";
 import { useUiStore } from "../../../stores/ui";
 
@@ -116,5 +122,71 @@ describe("GoalDockBar", () => {
 		expect(setGoal).toHaveBeenCalledWith({ action: "drop" });
 		expect(useSessionStore.getState().goal).toBeNull();
 		expect(useSessionStore.getState().goalState).toBeNull();
+	});
+
+	it("writes goal state back to the owning tab runtime even if another tab becomes focused mid-request", async () => {
+		const deferred = Promise.withResolvers<RpcResponse>();
+		const storeA = createSessionStore();
+		storeA.setState({
+			sessionId: "sess-a",
+			goal: { objective: "Goal A" },
+			goalState: { status: "active" },
+		});
+		const storeB = createSessionStore();
+		storeB.setState({
+			sessionId: "sess-b",
+			goal: { objective: "Goal B" },
+			goalState: { status: "active" },
+		});
+		const cmdA = vi.fn(() => deferred.promise);
+		const runtimeA = registerSessionRuntime({
+			tabId: "tab-a",
+			command: cmdA,
+			stores: new Map([["session", storeA as never]]),
+		});
+		registerSessionRuntime({
+			tabId: "tab-b",
+			command: vi.fn(async () => ({ type: "response" as const, command: "set_goal", success: true as const })),
+			stores: new Map([["session", storeB as never]]),
+		});
+		setFocusedSessionRuntime("tab-a");
+
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<SessionRuntimeProvider runtime={runtimeA}>
+							<GoalDockBar />
+						</SessionRuntimeProvider>
+					</I18nProvider>,
+				);
+			});
+
+			// Click Drop on Tab A (rapid double-click must only dispatch once), then switch focus to Tab B before RPC settles.
+			const dropBtn = button("Drop goal");
+			await act(async () => {
+				dropBtn.click();
+				dropBtn.click();
+			});
+			expect(cmdA).toHaveBeenCalledTimes(1);
+
+			setFocusedSessionRuntime("tab-b");
+			await act(async () => {
+				deferred.resolve({ type: "response", command: "set_goal", success: true, data: {} });
+				await Promise.resolve();
+			});
+
+			// Tab A's goal was dropped; Tab B's goal must remain completely untouched.
+			expect(storeA.getState().goal).toBeNull();
+			expect(storeB.getState().goal).toEqual({ objective: "Goal B" });
+			expect(storeB.getState().goalState).toEqual({ status: "active" });
+		} finally {
+			deleteSessionRuntime("tab-a");
+			deleteSessionRuntime("tab-b");
+			setFocusedSessionRuntime(null);
+		}
 	});
 });

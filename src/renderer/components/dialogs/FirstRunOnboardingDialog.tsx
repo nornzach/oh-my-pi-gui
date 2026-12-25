@@ -128,14 +128,26 @@ export function FirstRunOnboardingDialog() {
 	);
 
 	useEffect(() => {
+		return () => {
+			requestVersion.current++;
+		};
+	}, []);
+
+	useEffect(() => {
 		if (sidecarStatus !== "ready" || checkedThisLaunch.current) return;
 		void checkReadiness(false);
 	}, [sidecarStatus, checkReadiness]);
 
+	const dismiss = () => {
+		requestVersion.current++;
+		setChecking(false);
+		setOpen(false);
+	};
+
 	return (
 		<Modal
 			bodyClassName="p-0"
-			onClose={() => setOpen(false)}
+			onClose={dismiss}
 			open={open}
 			panelClassName="max-h-[86vh]"
 			size="lg"
@@ -250,7 +262,7 @@ export function FirstRunOnboardingDialog() {
 						{t("onboarding.checkHint")}
 					</p>
 					<div className="flex shrink-0 gap-2">
-						<Button disabled={checking} onClick={() => setOpen(false)} variant="ghost">
+						<Button disabled={checking} onClick={dismiss} variant="ghost">
 							{t("onboarding.later")}
 						</Button>
 						<Button

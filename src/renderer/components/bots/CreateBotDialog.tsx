@@ -27,12 +27,24 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const fieldId = useId();
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const connectionState = useBotHostStore(s => s.connectionState);
+	const connected = useBotHostStore(s => s.connected);
+	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const remoteModels = useBotHostStore(s => s.remoteModels);
+	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
+	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const createBot = useBotHostStore(s => s.createBot);
 	const availableModels = useModelStore(s => s.availableModels);
-	const isDockerHost = hostMode !== "local";
+	const isRemoteHost = hostMode !== "local";
+	const isHostConnected = connectionState === "connected" || connected;
+	const hostDisconnected = isRemoteHost && !isHostConnected;
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
+	const modelsLoading = isRemoteHost && isHostConnected && !remoteModelsLoaded;
 
 	const [name, setName] = useState("");
 	const [role, setRole] = useState("");
@@ -43,6 +55,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLORS[0] ?? "#4F7DF3");
 	const [previewHovered, setPreviewHovered] = useState(false);
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
+	const [advancedOpen, setAdvancedOpen] = useState(false);
 	const [approvalMode, setApprovalMode] = useState<BotApprovalMode>("inherit");
 	const [computerEnabled, setComputerEnabled] = useState(false);
 	const [crossInstance, setCrossInstance] = useState(false);
@@ -52,8 +65,15 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [submitting, setSubmitting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const wasOpenRef = useRef(false);
+	const submittingRef = useRef(false);
+	const sessionSeqRef = useRef(0);
+	const hostKey = `${hostMode}:${connectionBaseUrl}`;
+	const prevHostKeyRef = useRef(hostKey);
 
 	useEffect(() => {
+		sessionSeqRef.current += 1;
+		submittingRef.current = false;
+		setSubmitting(false);
 		if (open && !wasOpenRef.current) {
 			setName("");
 			setRole("");
@@ -64,6 +84,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setAvatarColor(AVATAR_COLORS[0] ?? "#4F7DF3");
 			setPreviewHovered(false);
 			setAvatarPickerOpen(false);
+			setAdvancedOpen(false);
 			setApprovalMode("inherit");
 			setComputerEnabled(false);
 			setCrossInstance(false);
@@ -75,13 +96,27 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	}, [open]);
 
 	useEffect(() => {
-		if (open && isDockerHost && connectionState === "connected") {
+		if (prevHostKeyRef.current === hostKey) return;
+		prevHostKeyRef.current = hostKey;
+		sessionSeqRef.current += 1;
+		submittingRef.current = false;
+		setSubmitting(false);
+		if (open) {
+			setModel("");
+			setCustomModel("");
+			setError(null);
+		}
+	}, [hostKey, open]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reload remote models when switching remote host
+	useEffect(() => {
+		if (open && isRemoteHost && isHostConnected) {
 			void loadRemoteModels();
 		}
-	}, [open, isDockerHost, connectionState, loadRemoteModels]);
+	}, [open, isRemoteHost, isHostConnected, connectionBaseUrl, loadRemoteModels]);
 
 	const modelOptions = useMemo(() => {
-		const source = isDockerHost && remoteModels.length > 0 ? remoteModels : availableModels;
+		const source = isRemoteHost ? remoteModels : availableModels;
 		const seen = new Set<string>();
 		const list: Array<{ id: string; label: string }> = [];
 		for (const item of source) {
@@ -92,12 +127,17 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			}
 		}
 		return list;
-	}, [availableModels, isDockerHost, remoteModels]);
+	}, [availableModels, isRemoteHost, remoteModels]);
+
+	const customModelInvalid = model === "__custom__" && !customModel.trim();
+	const canSubmit = Boolean(name.trim()) && !customModelInvalid && !hostDisconnected && !submitting;
 
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
 		const trimmedName = name.trim();
-		if (!trimmedName || submitting) return;
+		if (!trimmedName || customModelInvalid || hostDisconnected || submittingRef.current) return;
+		const session = sessionSeqRef.current;
+		submittingRef.current = true;
 		setSubmitting(true);
 		setError(null);
 		try {
@@ -115,7 +155,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				actMode: "auto",
 				computerEnabled: computerUnavailable ? false : computerEnabled,
 				computerTakeover: "fallback",
-				...(isDockerHost ? {} : { crossInstance }),
+				...(isRemoteHost ? {} : { crossInstance }),
 				approvalTimeoutSec: 600,
 				...(isDockerHost
 					? {
@@ -125,11 +165,16 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 						}
 					: {}),
 			});
+			if (session !== sessionSeqRef.current) return;
 			onClose();
 		} catch (err) {
+			if (session !== sessionSeqRef.current) return;
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {
-			setSubmitting(false);
+			if (session === sessionSeqRef.current) {
+				submittingRef.current = false;
+				setSubmitting(false);
+			}
 		}
 	};
 
@@ -233,7 +278,15 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 								type="button"
 								title={t(`bots.preset.${preset.id}.tagline` as Parameters<typeof t>[0])}
 								onClick={() => {
-									if (!name.trim()) setName(preset.defaultName.en);
+									const trimmed = name.trim();
+									const isDefaultPresetName =
+										!trimmed ||
+										BOT_ROLE_PRESETS.some(
+											item => item.defaultName.en === trimmed || item.defaultName.zh === trimmed,
+										);
+									if (isDefaultPresetName) {
+										setName(isZh ? preset.defaultName.zh : preset.defaultName.en);
+									}
 									setRole(t(`bots.preset.${preset.id}.defaultRole` as Parameters<typeof t>[0]));
 									setInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
 									setAvatarShape(preset.avatarShape);
@@ -277,14 +330,26 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					</div>
 				</div>
 
-				<label className="flex flex-col gap-1 text-omp-xs">
-					<span className="font-medium text-(--omp-text-secondary)">{t("bots.model")}</span>
+				<div className="flex flex-col gap-1 text-omp-xs">
+					<label htmlFor={`${fieldId}-model`} className="font-medium text-(--omp-text-secondary)">
+						{t("bots.model")}
+					</label>
 					<select
+						id={`${fieldId}-model`}
 						value={model}
 						onChange={event => setModel(event.target.value)}
 						className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2.5 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
 					>
 						<option value="">{t("bots.modelDefault")}</option>
+						{isRemoteHost && modelOptions.length === 0 && (
+							<option value="__models_status__" disabled>
+								{modelsLoading
+									? t("bots.modelsLoading")
+									: remoteModelsError
+										? remoteModelsError
+										: t("bots.modelsEmpty")}
+							</option>
+						)}
 						{modelOptions.map(opt => (
 							<option key={opt.id} value={opt.id}>
 								{opt.label}
@@ -292,7 +357,22 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 						))}
 						<option value="__custom__">{t("bots.modelCustom")}</option>
 					</select>
-				</label>
+					{isRemoteHost && remoteModelsError && !modelsLoading && (
+						<div role="alert" className="flex items-center justify-between gap-2 text-omp-xxs text-(--omp-error)">
+							<span className="min-w-0 truncate" title={remoteModelsError}>
+								{remoteModelsError}
+							</span>
+							<button
+								type="button"
+								disabled={hostDisconnected}
+								onClick={() => void loadRemoteModels()}
+								className="shrink-0 font-medium text-(--omp-accent) hover:underline disabled:opacity-50"
+							>
+								{t("bots.retry")}
+							</button>
+						</div>
+					)}
+				</div>
 
 				{model === "__custom__" && (
 					<div className="flex flex-col gap-1 text-omp-xs">
@@ -323,7 +403,11 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				</div>
 
 				{/* Collapsed Advanced Options */}
-				<details className="omp-bot-surface-subtle omp-bot-details group overflow-hidden rounded-xl p-0">
+				<details
+					open={advancedOpen}
+					onToggle={event => setAdvancedOpen(event.currentTarget.open)}
+					className="omp-bot-surface-subtle omp-bot-details group overflow-hidden rounded-xl p-0"
+				>
 					<summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-omp-xs font-medium text-(--omp-text-secondary) select-none transition-colors hover:bg-(--omp-sidebar-item-hover) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-(--omp-accent) group-open:border-b group-open:border-(--omp-border-muted)/70">
 						<span className="inline-flex items-center gap-1.5">
 							<SlidersHorizontal size={12} className="text-(--omp-muted)" />
@@ -433,7 +517,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							</button>
 						</div>
 
-						{!isDockerHost && (
+						{!isRemoteHost && (
 							<div className="flex items-start justify-between gap-2">
 								<div className="min-w-0">
 									<div className="text-omp-xxs font-medium text-(--omp-text)">
@@ -458,8 +542,20 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					</div>
 				</details>
 
+				{hostDisconnected && (
+					<div
+						role="alert"
+						className="rounded-lg border border-(--omp-warning)/40 bg-(--omp-warning-dim) px-3 py-2 text-omp-xs text-(--omp-warning)"
+					>
+						{t("bots.error.notConnected")}
+					</div>
+				)}
+
 				{error && (
-					<div className="rounded-lg border border-(--omp-error)/40 bg-(--omp-error-dim) px-3 py-2 text-omp-xs text-(--omp-error)">
+					<div
+						role="alert"
+						className="rounded-lg border border-(--omp-error)/40 bg-(--omp-error-dim) px-3 py-2 text-omp-xs text-(--omp-error)"
+					>
 						{error}
 					</div>
 				)}
@@ -468,7 +564,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					<Button type="button" variant="secondary" onClick={onClose}>
 						{t("common.cancel")}
 					</Button>
-					<Button type="submit" variant="primary" disabled={!name.trim() || submitting}>
+					<Button type="submit" variant="primary" disabled={!canSubmit}>
 						{t("bots.create")}
 					</Button>
 				</div>

@@ -48,9 +48,10 @@ export function PluginsWindow() {
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [pendingInstall, setPendingInstall] = useState<CatalogPlugin | null>(null);
 
-	// Opening the page starts at the list. Search and filters stay, as they're easy to clear and slow to redo.
+	// Opening the page starts at the list. Closing drops any open trust dialog so it cannot float over the workspace.
 	useLayoutEffect(() => {
 		if (open) setSelectedId(null);
+		else setPendingInstall(null);
 	}, [open]);
 
 	const { plugins, marketplaces, busy, canAct, actionErrors, runAction, isCatalogTrusted, trustCatalog } = catalog;
@@ -64,10 +65,11 @@ export function PluginsWindow() {
 		[activeCatalog, plugins],
 	);
 	const categories = useMemo(() => catalogCategories(inCatalog), [inCatalog]);
+	const activeCategory = category !== null && categories.some(entry => entry.id === category) ? category : null;
 	const shownCategories = allCategories ? categories : categories.slice(0, TOP_CATEGORIES);
 	const visible = useMemo(
-		() => filterCatalog(plugins, { query, view, category, catalog: activeCatalog }),
-		[activeCatalog, plugins, query, view, category],
+		() => filterCatalog(plugins, { query, view, category: activeCategory, catalog: activeCatalog }),
+		[activeCatalog, activeCategory, plugins, query, view],
 	);
 	const installedCount = useMemo(() => inCatalog.filter(plugin => plugin.info.installed).length, [inCatalog]);
 	const catalogCounts = useMemo(() => {
@@ -77,20 +79,33 @@ export function PluginsWindow() {
 	}, [plugins]);
 	const selected = selectedId ? plugins.find(plugin => plugin.id === selectedId) : undefined;
 
+	const seeding = catalog.seeding;
+	const seedingLabel = seeding ? t("plugins.seeding", { done: seeding.done, total: seeding.total }) : "";
+	// Installing can restart the agent, which would interrupt the catalog being added.
+	const actionDisabled = busy !== null || !canAct || seeding !== null;
+	const disabledReason = !canAct
+		? t("invPanel.notConnected")
+		: busy
+			? t("plugins.oneAtATime")
+			: seeding
+				? t("plugins.seedingWait")
+				: undefined;
+
 	const requestAction = useCallback(
 		(plugin: CatalogPlugin, action: PluginAction): void => {
+			if (actionDisabled) return;
 			if (action === "install" && !isCatalogTrusted(plugin.marketplaceSource)) {
 				setPendingInstall(plugin);
 				return;
 			}
 			void runAction(plugin, action);
 		},
-		[isCatalogTrusted, runAction],
+		[actionDisabled, isCatalogTrusted, runAction],
 	);
 
 	const confirmInstall = (): void => {
 		const plugin = pendingInstall;
-		if (!plugin) return;
+		if (!plugin || actionDisabled) return;
 		setPendingInstall(null);
 		void trustCatalog(plugin.marketplaceSource);
 		void runAction(plugin, "install");
@@ -106,18 +121,6 @@ export function PluginsWindow() {
 		setCatalogFilter(null);
 		setView("all");
 	};
-
-	const seeding = catalog.seeding;
-	const seedingLabel = seeding ? t("plugins.seeding", { done: seeding.done, total: seeding.total }) : "";
-	// Installing can restart the agent, which would interrupt the catalog being added.
-	const actionDisabled = busy !== null || !canAct || seeding !== null;
-	const disabledReason = !canAct
-		? t("invPanel.notConnected")
-		: busy
-			? t("plugins.oneAtATime")
-			: seeding
-				? t("plugins.seedingWait")
-				: undefined;
 
 	const body = (() => {
 		if (catalog.status === "connecting") {
@@ -146,7 +149,14 @@ export function PluginsWindow() {
 			return (
 				<div className="flex flex-1 flex-col items-center justify-center gap-3 px-6">
 					<div className="w-full max-w-lg">{catalog.error && <PluginErrorNote error={catalog.error} />}</div>
-					<Button icon={<RefreshCw size={12} />} onClick={() => void catalog.reload()} size="sm" variant="ghost">
+					<Button
+						disabled={!canAct || seeding !== null}
+						icon={<RefreshCw size={12} />}
+						onClick={() => void catalog.reload()}
+						size="sm"
+						title={!canAct ? t("invPanel.notConnected") : undefined}
+						variant="ghost"
+					>
 						{t("invPanel.retry")}
 					</Button>
 				</div>
@@ -158,7 +168,12 @@ export function PluginsWindow() {
 					<PanelEmpty
 						action={
 							<div className="flex flex-wrap justify-center gap-2">
-								<Button onClick={() => void catalog.addDefaultCatalogs()} size="sm">
+								<Button
+									disabled={!canAct || seeding !== null}
+									onClick={() => void catalog.addDefaultCatalogs()}
+									size="sm"
+									title={!canAct ? t("invPanel.notConnected") : undefined}
+								>
 									{t("plugins.addDefaults")}
 								</Button>
 								<Button onClick={() => openInSettings("marketplaces")} size="sm" variant="ghost">
@@ -192,7 +207,7 @@ export function PluginsWindow() {
 					</div>
 				))}
 				{visible.length === 0 ? (
-					inCatalog.length > 0 && view === "installed" && !query && category === null ? (
+					inCatalog.length > 0 && view === "installed" && !query && activeCategory === null ? (
 						<PanelEmpty hint={t("plugins.noneInstalledHint")} icon={Puzzle} title={t("plugins.noneInstalled")} />
 					) : (
 						<PanelEmpty
@@ -229,158 +244,166 @@ export function PluginsWindow() {
 	const showFilters = plugins.length > 0;
 
 	return (
-		<Modal dockable bodyClassName="p-0" onClose={close} open={open} size="full" title={t("plugins.title")}>
-			<div className="flex h-full min-h-0 flex-col">
-				{/* The list stays mounted behind a plugin's page, so Back returns to the same scroll and filters. */}
-				<div className={cx("flex min-h-0 flex-1 flex-col", selected && "hidden")}>
-					<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-(--omp-border-muted) px-4 py-2.5">
-						<div className="relative min-w-[12rem] flex-1">
-							<Search
-								className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-(--omp-dim)"
-								size={13}
-							/>
-							<input
-								aria-label={t("plugins.search")}
-								className="w-full rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) py-1.5 pr-7 pl-8 text-omp-sm text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) focus:outline-none"
-								onChange={event => setQuery(event.target.value)}
-								placeholder={t("plugins.search")}
-								spellCheck={false}
-								type="text"
-								value={query}
-							/>
-							{query && (
-								<button
-									aria-label={t("plugins.clearSearch")}
-									className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
-									onClick={() => setQuery("")}
-									type="button"
+		<>
+			<Modal dockable bodyClassName="p-0" onClose={close} open={open} size="full" title={t("plugins.title")}>
+				<div className="flex h-full min-h-0 flex-col">
+					{/* The list stays mounted behind a plugin's page, so Back returns to the same scroll and filters. */}
+					<div className={cx("flex min-h-0 flex-1 flex-col", selected && "hidden")}>
+						<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-(--omp-border-muted) px-4 py-2.5">
+							<div className="relative min-w-[12rem] flex-1">
+								<Search
+									className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-(--omp-dim)"
+									size={13}
+								/>
+								<input
+									aria-label={t("plugins.search")}
+									className="w-full rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) py-1.5 pr-7 pl-8 text-omp-sm text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) focus:outline-none"
+									onChange={event => setQuery(event.target.value)}
+									placeholder={t("plugins.search")}
+									spellCheck={false}
+									type="text"
+									value={query}
+								/>
+								{query && (
+									<button
+										aria-label={t("plugins.clearSearch")}
+										className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
+										onClick={() => setQuery("")}
+										type="button"
+									>
+										<X size={12} />
+									</button>
+								)}
+							</div>
+							{marketplaces.length > 0 && (
+								<select
+									aria-label={t("plugins.catalogFilter")}
+									className="max-w-[16rem] truncate rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 py-1.5 text-omp-sm text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+									onChange={event => {
+										setCatalogFilter(event.target.value || null);
+										setCategory(null);
+									}}
+									value={activeCatalog ?? ""}
 								>
-									<X size={12} />
-								</button>
+									<option value="">{t("plugins.catalogFilter.all")}</option>
+									{marketplaces.map(entry => (
+										<option key={entry.name} value={entry.name}>
+											{entry.name === OPENAI_MARKETPLACE ? t("plugins.openAiMarketplace") : entry.name} (
+											{catalogCounts.get(entry.name) ?? 0})
+										</option>
+									))}
+								</select>
 							)}
-						</div>
-						{marketplaces.length > 0 && (
-							<select
-								aria-label={t("plugins.catalogFilter")}
-								className="max-w-[16rem] truncate rounded-md border border-(--omp-input-border) bg-(--omp-input-bg) px-2 py-1.5 text-omp-sm text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
-								onChange={event => {
-									setCatalogFilter(event.target.value || null);
-									setCategory(null);
-								}}
-								value={activeCatalog ?? ""}
+							<Tabs
+								activeId={view}
+								ariaLabel={t("plugins.title")}
+								compact
+								onChange={id => setView(id as CatalogFilter["view"])}
+								tabs={[
+									{ id: "all", label: t("plugins.view.all"), badge: inCatalog.length },
+									{ id: "installed", label: t("plugins.view.installed"), badge: installedCount },
+								]}
+							/>
+							<Button
+								icon={<Settings2 size={12} />}
+								onClick={() => openInSettings("marketplaces")}
+								size="sm"
+								variant="ghost"
 							>
-								<option value="">{t("plugins.catalogFilter.all")}</option>
-								{marketplaces.map(entry => (
-									<option key={entry.name} value={entry.name}>
-										{entry.name === OPENAI_MARKETPLACE ? t("plugins.openAiMarketplace") : entry.name} (
-										{catalogCounts.get(entry.name) ?? 0})
-									</option>
+								{t("plugins.manageCatalogs")}
+							</Button>
+							<Button
+								aria-label={t("plugins.refresh")}
+								disabled={
+									!canAct ||
+									catalog.refreshing ||
+									busy !== null ||
+									seeding !== null ||
+									marketplaces.length === 0
+								}
+								onClick={() => void catalog.refresh()}
+								size="sm"
+								title={t("plugins.refresh")}
+								variant="ghost"
+							>
+								<RefreshCw className={catalog.refreshing ? "animate-spin" : undefined} size={12} />
+							</Button>
+						</div>
+						{showFilters && categories.length > 1 && (
+							<div className="flex shrink-0 flex-wrap gap-1 border-b border-(--omp-border-muted) px-4 py-2">
+								{[{ id: null, count: inCatalog.length }, ...shownCategories].map(entry => (
+									<button
+										aria-pressed={activeCategory === entry.id}
+										className={cx(
+											"omp-pressable rounded-full px-2.5 py-0.5 text-omp-xs transition-colors",
+											activeCategory === entry.id
+												? "bg-(--omp-selected-bg) text-(--omp-text)"
+												: "text-(--omp-muted) hover:bg-(--omp-selected-bg)",
+										)}
+										key={entry.id ?? "all"}
+										onClick={() => setCategory(entry.id)}
+										type="button"
+									>
+										{entry.id === null ? t("plugins.category.all") : categoryLabel(entry.id)}
+										<span className="ml-1 tabular-nums text-(--omp-dim)">{entry.count}</span>
+									</button>
 								))}
-							</select>
+								{categories.length > TOP_CATEGORIES && (
+									<button
+										aria-expanded={allCategories}
+										className="omp-pressable rounded-full px-2.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+										onClick={() => setAllCategories(value => !value)}
+										type="button"
+									>
+										{allCategories
+											? t("plugins.categories.fewer")
+											: t("plugins.categories.more", { count: categories.length - TOP_CATEGORIES })}
+									</button>
+								)}
+							</div>
 						)}
-						<Tabs
-							activeId={view}
-							ariaLabel={t("plugins.title")}
-							compact
-							onChange={id => setView(id as CatalogFilter["view"])}
-							tabs={[
-								{ id: "all", label: t("plugins.view.all"), badge: inCatalog.length },
-								{ id: "installed", label: t("plugins.view.installed"), badge: installedCount },
-							]}
+						{seeding && marketplaces.length > 0 && (
+							<div className="shrink-0 border-b border-(--omp-border-muted) px-4 py-1.5 text-omp-xs text-(--omp-muted)">
+								<Spinner label={seedingLabel} size="sm" />
+							</div>
+						)}
+						{catalog.refreshError && (
+							<div className="shrink-0 px-4 pt-2">
+								<CopyableError copyLabel={t("marketplace.copyError")} message={catalog.refreshError} />
+							</div>
+						)}
+						{body}
+						<div className="flex shrink-0 items-center gap-1.5 border-t border-(--omp-border-muted) px-4 py-1.5 text-omp-xs text-(--omp-dim)">
+							<ShieldAlert className="shrink-0" size={12} />
+							<span>{t("plugins.trustNote")}</span>
+						</div>
+					</div>
+					{selected && (
+						<PluginDetail
+							busyAction={busy?.id === selected.id ? busy.action : null}
+							disabled={actionDisabled}
+							disabledReason={disabledReason}
+							error={actionErrors[selected.id]}
+							key={selected.id}
+							onAction={action => requestAction(selected, action)}
+							onBack={() => setSelectedId(null)}
+							onOpenSettings={() => openInSettings("plugins")}
+							plugin={selected}
 						/>
-						<Button
-							icon={<Settings2 size={12} />}
-							onClick={() => openInSettings("marketplaces")}
-							size="sm"
-							variant="ghost"
-						>
-							{t("plugins.manageCatalogs")}
-						</Button>
-						<Button
-							aria-label={t("plugins.refresh")}
-							disabled={
-								!canAct || catalog.refreshing || busy !== null || seeding !== null || marketplaces.length === 0
-							}
-							onClick={() => void catalog.refresh()}
-							size="sm"
-							title={t("plugins.refresh")}
-							variant="ghost"
-						>
-							<RefreshCw className={catalog.refreshing ? "animate-spin" : undefined} size={12} />
-						</Button>
-					</div>
-					{showFilters && categories.length > 1 && (
-						<div className="flex shrink-0 flex-wrap gap-1 border-b border-(--omp-border-muted) px-4 py-2">
-							{[{ id: null, count: inCatalog.length }, ...shownCategories].map(entry => (
-								<button
-									aria-pressed={category === entry.id}
-									className={cx(
-										"omp-pressable rounded-full px-2.5 py-0.5 text-omp-xs transition-colors",
-										category === entry.id
-											? "bg-(--omp-selected-bg) text-(--omp-text)"
-											: "text-(--omp-muted) hover:bg-(--omp-selected-bg)",
-									)}
-									key={entry.id ?? "all"}
-									onClick={() => setCategory(entry.id)}
-									type="button"
-								>
-									{entry.id === null ? t("plugins.category.all") : categoryLabel(entry.id)}
-									<span className="ml-1 tabular-nums text-(--omp-dim)">{entry.count}</span>
-								</button>
-							))}
-							{categories.length > TOP_CATEGORIES && (
-								<button
-									aria-expanded={allCategories}
-									className="omp-pressable rounded-full px-2.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-									onClick={() => setAllCategories(value => !value)}
-									type="button"
-								>
-									{allCategories
-										? t("plugins.categories.fewer")
-										: t("plugins.categories.more", { count: categories.length - TOP_CATEGORIES })}
-								</button>
-							)}
-						</div>
 					)}
-					{seeding && marketplaces.length > 0 && (
-						<div className="shrink-0 border-b border-(--omp-border-muted) px-4 py-1.5 text-omp-xs text-(--omp-muted)">
-							<Spinner label={seedingLabel} size="sm" />
-						</div>
-					)}
-					{catalog.refreshError && (
-						<div className="shrink-0 px-4 pt-2">
-							<CopyableError copyLabel={t("marketplace.copyError")} message={catalog.refreshError} />
-						</div>
-					)}
-					{body}
-					<div className="flex shrink-0 items-center gap-1.5 border-t border-(--omp-border-muted) px-4 py-1.5 text-omp-xs text-(--omp-dim)">
-						<ShieldAlert className="shrink-0" size={12} />
-						<span>{t("plugins.trustNote")}</span>
-					</div>
 				</div>
-				{selected && (
-					<PluginDetail
-						busyAction={busy?.id === selected.id ? busy.action : null}
-						disabled={actionDisabled}
-						disabledReason={disabledReason}
-						error={actionErrors[selected.id]}
-						key={selected.id}
-						onAction={action => requestAction(selected, action)}
-						onBack={() => setSelectedId(null)}
-						onOpenSettings={() => openInSettings("plugins")}
-						plugin={selected}
-					/>
-				)}
-			</div>
+			</Modal>
 			<ConfirmDialog
+				busy={false}
+				confirmDisabled={actionDisabled}
 				confirmLabel={t("plugins.trust.confirm")}
 				message={t("plugins.trust.message", { catalog: pendingInstall?.marketplace ?? "" })}
 				onCancel={() => setPendingInstall(null)}
 				onConfirm={confirmInstall}
-				open={pendingInstall !== null}
+				open={open && pendingInstall !== null}
 				title={t("plugins.trust.title", { name: pendingInstall?.title ?? "" })}
 				warning={t("plugins.trust.warning")}
 			/>
-		</Modal>
+		</>
 	);
 }

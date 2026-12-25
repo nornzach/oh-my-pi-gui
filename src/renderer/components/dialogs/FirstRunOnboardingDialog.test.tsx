@@ -178,4 +178,27 @@ describe("FirstRunOnboardingDialog", () => {
 		await mount(<FirstRunOnboardingDialog />);
 		expect(document.body.textContent ?? "").not.toContain("Connect a model before your first session");
 	});
+
+	it("does not reopen after the user dismisses while a recheck is still in flight", async () => {
+		const omp = installMockOmp();
+		useSessionStore.getState().setStatus("ready", "/tmp/project");
+		await mount(<FirstRunOnboardingDialog />);
+		expect(document.body.textContent ?? "").toContain("Connect a model before your first session");
+
+		const deferred = Promise.withResolvers<RpcResponse>();
+		omp.rpc.getProviders.mockReturnValueOnce(deferred.promise);
+		await act(async () => buttonNamed("I've configured it").click());
+		const closeBtn = document.querySelector('button[aria-label="Close"]') as HTMLElement | null;
+		expect(closeBtn).not.toBeNull();
+		await act(async () => closeBtn?.click());
+		await act(async () => {
+			deferred.resolve(success([]));
+		});
+		await act(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 300);
+			await promise;
+		});
+		expect(document.body.textContent ?? "").not.toContain("Connect a model before your first session");
+	});
 });

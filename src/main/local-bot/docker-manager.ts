@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { type ExecFileOptions, execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -9,6 +9,25 @@ import type { LocalDockerStatus } from "../../shared/bot-protocol";
 import { materializeLocalAgentSeedDir } from "./agent-seed";
 
 const execFileAsync = promisify(execFile);
+
+export type DockerExecCommand = (
+	file: string,
+	args: readonly string[],
+	options: ExecFileOptions,
+) => Promise<{ stdout: string; stderr: string }>;
+
+const MINT_PAIRING_CODE_SCRIPT = [
+	'import { BotStore } from "./src/main/bot-host/store";',
+	'const store = new BotStore(process.env.OMP_BOT_DB || "/data/bot-host.db");',
+	"try {",
+	"  const created = store.createPairingCode(10 * 60_000);",
+	"  process.stdout.write(created.code);",
+	"} finally {",
+	"  store.close();",
+	"}",
+].join(" ");
+const PAIRING_CODE_RE = /^[A-Z0-9]{6,16}$/;
+const MINTED_PAIRING_CODE_TTL_MS = 9 * 60_000;
 
 const LOCAL_HOST_URL = "http://127.0.0.1:8080";
 const DEFAULT_CONTROL_IMAGE = process.env.OMP_BOT_CONTROL_IMAGE || "ghcr.io/nornzach/omp-bot-control:latest";
@@ -36,7 +55,12 @@ function rewriteLoopbackProxyForContainer(rawUrl: string): string {
 	if (!trimmed) return "";
 	try {
 		const parsed = new URL(trimmed);
-		if (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1") {
+		if (
+			parsed.hostname === "127.0.0.1" ||
+			parsed.hostname === "localhost" ||
+			parsed.hostname === "::1" ||
+			parsed.hostname === "[::1]"
+		) {
 			parsed.hostname = "host.docker.internal";
 			return parsed.toString().replace(/\/$/, "");
 		}
@@ -50,15 +74,30 @@ export class LocalDockerManager {
 	readonly #userDataDir: string;
 	readonly #composePath: string;
 	readonly #getProxyEnv: (() => Promise<Record<string, string>>) | undefined;
+	readonly #execCommand: DockerExecCommand;
+	readonly #pollDelayMs: number;
+	#mintedPairingCode: { code: string; expiresAt: number } | null = null;
+	#startPromise: Promise<LocalDockerStatus> | null = null;
 
 	constructor(
 		userDataDir: string,
 		composePath: string,
-		options?: { getProxyEnv?: () => Promise<Record<string, string>> },
+		options?: {
+			getProxyEnv?: () => Promise<Record<string, string>>;
+			execCommand?: DockerExecCommand;
+			pollDelayMs?: number;
+		},
 	) {
 		this.#userDataDir = userDataDir;
 		this.#composePath = composePath;
 		this.#getProxyEnv = options?.getProxyEnv;
+		this.#pollDelayMs = options?.pollDelayMs ?? 400;
+		this.#execCommand =
+			options?.execCommand ??
+			(async (file, args, opts) => {
+				const res = await execFileAsync(file, [...args], { ...opts, encoding: "utf8" });
+				return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
+			});
 	}
 
 	async getStatus(): Promise<LocalDockerStatus> {
@@ -74,37 +113,56 @@ export class LocalDockerManager {
 				error: "Docker or Podman is not running or not installed.",
 			};
 		}
-		const [desktopOk, controlOk, localDesktopOk, localControlOk, running, pairingCode] = await Promise.all([
+		const [desktopOk, controlOk, localDesktopOk, localControlOk, running] = await Promise.all([
 			this.#hasImage(runtime, DEFAULT_DESKTOP_IMAGE),
 			this.#hasImage(runtime, DEFAULT_CONTROL_IMAGE),
 			this.#hasImage(runtime, LOCAL_DESKTOP_IMAGE),
 			this.#hasImage(runtime, LOCAL_CONTROL_IMAGE),
 			this.#isHostRunning(runtime),
-			this.#readPairingCode(runtime),
 		]);
+		const activeMinted =
+			running && this.#mintedPairingCode && Date.now() < this.#mintedPairingCode.expiresAt
+				? this.#mintedPairingCode.code
+				: null;
+		if (!running) {
+			this.#mintedPairingCode = null;
+		}
+		const logPairingCode = running && !activeMinted ? await this.#readPairingCode(runtime) : null;
 		return {
 			available: true,
 			running,
 			runtime,
 			hostUrl: running ? LOCAL_HOST_URL : null,
-			pairingCode,
+			pairingCode: running ? (activeMinted ?? logPairingCode) : null,
 			imageReady: (desktopOk || localDesktopOk) && (controlOk || localControlOk),
 			error: null,
 		};
 	}
 
 	async start(): Promise<LocalDockerStatus> {
+		if (this.#startPromise) return await this.#startPromise;
+		const run = this.#startInternal();
+		this.#startPromise = run;
+		try {
+			return await run;
+		} finally {
+			if (this.#startPromise === run) this.#startPromise = null;
+		}
+	}
+
+	async #startInternal(): Promise<LocalDockerStatus> {
 		const runtime = await this.#detectRuntime();
 		if (!runtime) throw new Error("Docker is not available. Start Docker Desktop or OrbStack first.");
 		if (!existsSync(this.#composePath)) {
 			throw new Error(`Bot Host compose file not found at ${this.#composePath}.`);
 		}
 		const token = await this.#ensureToken();
-		const [hasLocalControl, hasLocalDesktop, dockerSock, proxyEnv] = await Promise.all([
+		const [hasLocalControl, hasLocalDesktop, dockerSock, proxyEnv, hostBefore] = await Promise.all([
 			this.#hasImage(runtime, LOCAL_CONTROL_IMAGE),
 			this.#hasImage(runtime, LOCAL_DESKTOP_IMAGE),
 			this.#resolveDockerSocket(runtime),
 			this.#resolveContainerProxyEnv(),
+			this.#getHostContainerInstance(runtime),
 		]);
 		// Ensure isolated `omp-bot` bridge exists even when compose skips unused networks (#17).
 		await this.#ensureBotNetwork(runtime);
@@ -119,7 +177,7 @@ export class LocalDockerManager {
 			OMP_BOT_DESKTOP_IMAGE: desktopImage,
 			...(dockerSock ? { OMP_BOT_DOCKER_SOCK: dockerSock } : {}),
 		};
-		await execFileAsync(
+		await this.#execCommand(
 			runtime,
 			["compose", "-f", this.#composePath, "-f", overridePath, "up", "-d", "supervisor", "host"],
 			{
@@ -129,35 +187,62 @@ export class LocalDockerManager {
 				windowsHide: true,
 			},
 		);
-		// Wait briefly for host log to print its pairing code.
-		for (let attempt = 0; attempt < 15; attempt++) {
-			const code = await this.#readPairingCode(runtime);
-			if (code) break;
-			await delay(400);
+		const hostAfter = await this.#getHostContainerInstance(runtime);
+		const hostUnchanged = Boolean(hostBefore && hostAfter && hostBefore === hostAfter);
+		let pairingCode: string | null = null;
+		if (hostUnchanged) {
+			// Host container stayed running unchanged — log pairing code may be expired (>10m); mint a fresh code.
+			pairingCode = await this.#mintFreshPairingCode(runtime, overridePath, env);
 		}
-		return await this.getStatus();
+		if (!pairingCode) {
+			// Wait briefly for a freshly started host container to print its startup pairing code.
+			for (let attempt = 0; attempt < 15; attempt++) {
+				const code = await this.#readPairingCode(runtime);
+				if (code) {
+					pairingCode = code;
+					break;
+				}
+				await delay(this.#pollDelayMs);
+			}
+		}
+		if (!pairingCode) {
+			// Fallback when logs rotated or omitted the startup line.
+			pairingCode = await this.#mintFreshPairingCode(runtime, overridePath, env);
+		}
+		const status = await this.getStatus();
+		return pairingCode ? { ...status, pairingCode } : status;
 	}
 
 	async stop(): Promise<LocalDockerStatus> {
+		this.#mintedPairingCode = null;
 		const runtime = await this.#detectRuntime();
-		if (!runtime) return await this.getStatus();
+		if (!runtime || !existsSync(this.#composePath)) return await this.getStatus();
 		const overridePath = path.join(this.#userDataDir, "local-bot-docker-override.yml");
 		const args = existsSync(overridePath)
 			? ["compose", "-f", this.#composePath, "-f", overridePath, "down"]
 			: ["compose", "-f", this.#composePath, "down"];
-		await execFileAsync(runtime, args, {
-			cwd: path.dirname(this.#composePath),
-			env: { ...process.env, SUPERVISOR_TOKEN: await this.#ensureToken() },
-			timeout: 60_000,
-			windowsHide: true,
-		}).catch(() => undefined);
-		return await this.getStatus();
+		let stopErr: unknown = null;
+		try {
+			await this.#execCommand(runtime, args, {
+				cwd: path.dirname(this.#composePath),
+				env: { ...process.env, SUPERVISOR_TOKEN: await this.#ensureToken() },
+				timeout: 60_000,
+				windowsHide: true,
+			});
+		} catch (err) {
+			stopErr = err;
+		}
+		const status = await this.getStatus();
+		if (stopErr && status.running) {
+			throw stopErr instanceof Error ? stopErr : new Error(String(stopErr));
+		}
+		return status;
 	}
 
 	async #detectRuntime(): Promise<"docker" | "podman" | null> {
 		for (const cmd of ["docker", "podman"] as const) {
 			try {
-				await execFileAsync(cmd, ["info"], { timeout: 5_000, windowsHide: true });
+				await this.#execCommand(cmd, ["info"], { timeout: 5_000, windowsHide: true });
 				return cmd;
 			} catch {
 				// Try next runtime.
@@ -168,14 +253,14 @@ export class LocalDockerManager {
 
 	async #ensureBotNetwork(runtime: "docker" | "podman"): Promise<void> {
 		try {
-			await execFileAsync(runtime, ["network", "inspect", "omp-bot"], { timeout: 10_000, windowsHide: true });
+			await this.#execCommand(runtime, ["network", "inspect", "omp-bot"], { timeout: 10_000, windowsHide: true });
 			return;
 		} catch {
 			// Network missing; create below.
 		}
 		if (runtime === "docker") {
 			try {
-				await execFileAsync(
+				await this.#execCommand(
 					runtime,
 					[
 						"network",
@@ -193,7 +278,7 @@ export class LocalDockerManager {
 				// Fall back to plain bridge (rootless / custom drivers / Colima / Podman shim).
 			}
 		}
-		await execFileAsync(runtime, ["network", "create", "omp-bot"], {
+		await this.#execCommand(runtime, ["network", "create", "omp-bot"], {
 			timeout: 15_000,
 			windowsHide: true,
 		}).catch(() => undefined);
@@ -209,7 +294,7 @@ export class LocalDockerManager {
 		}
 		try {
 			if (runtime === "docker") {
-				const { stdout } = await execFileAsync(
+				const { stdout } = await this.#execCommand(
 					"docker",
 					["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
 					{ timeout: 5_000, windowsHide: true },
@@ -220,7 +305,7 @@ export class LocalDockerManager {
 					if (sock && existsSync(sock)) return sock;
 				}
 			} else {
-				const { stdout } = await execFileAsync("podman", ["info", "--format", "{{.Host.RemoteSocket.Path}}"], {
+				const { stdout } = await this.#execCommand("podman", ["info", "--format", "{{.Host.RemoteSocket.Path}}"], {
 					timeout: 5_000,
 					windowsHide: true,
 				});
@@ -249,7 +334,7 @@ export class LocalDockerManager {
 
 	async #hasImage(runtime: "docker" | "podman", image: string): Promise<boolean> {
 		try {
-			await execFileAsync(runtime, ["image", "inspect", image], { timeout: 5_000, windowsHide: true });
+			await this.#execCommand(runtime, ["image", "inspect", image], { timeout: 5_000, windowsHide: true });
 			return true;
 		} catch {
 			return false;
@@ -258,7 +343,7 @@ export class LocalDockerManager {
 
 	async #isHostRunning(runtime: "docker" | "podman"): Promise<boolean> {
 		try {
-			const { stdout } = await execFileAsync(
+			const { stdout } = await this.#execCommand(
 				runtime,
 				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.State}}"],
 				{ timeout: 5_000, windowsHide: true },
@@ -269,18 +354,82 @@ export class LocalDockerManager {
 		}
 	}
 
+	async #getHostContainerInstance(runtime: "docker" | "podman"): Promise<string | null> {
+		try {
+			const { stdout } = await this.#execCommand(
+				runtime,
+				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.ID}}\t{{.State}}"],
+				{ timeout: 5_000, windowsHide: true },
+			);
+			const line = stdout
+				.split("\n")
+				.map(item => item.trim())
+				.find(Boolean);
+			if (!line) return null;
+			const [id, state] = line.split("\t");
+			if (!id || !state?.toLowerCase().includes("running")) return null;
+			const inspected = await this.#execCommand(runtime, ["inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", id], {
+				timeout: 5_000,
+				windowsHide: true,
+			});
+			const stamp = inspected.stdout.trim();
+			return stamp || id;
+		} catch {
+			return null;
+		}
+	}
+
+	async #mintFreshPairingCode(
+		runtime: "docker" | "podman",
+		overridePath: string | null,
+		env: NodeJS.ProcessEnv,
+	): Promise<string | null> {
+		try {
+			const args = [
+				"compose",
+				"-f",
+				this.#composePath,
+				...(overridePath && existsSync(overridePath) ? ["-f", overridePath] : []),
+				"exec",
+				"-T",
+				"host",
+				"bun",
+				"-e",
+				MINT_PAIRING_CODE_SCRIPT,
+			];
+			const { stdout } = await this.#execCommand(runtime, args, {
+				cwd: path.dirname(this.#composePath),
+				env,
+				timeout: 10_000,
+				windowsHide: true,
+			});
+			const code = stdout.trim();
+			if (!PAIRING_CODE_RE.test(code)) return null;
+			this.#mintedPairingCode = { code, expiresAt: Date.now() + MINTED_PAIRING_CODE_TTL_MS };
+			return code;
+		} catch {
+			return null;
+		}
+	}
+
 	async #readPairingCode(runtime: "docker" | "podman"): Promise<string | null> {
 		try {
-			const { stdout } = await execFileAsync(
-				runtime,
-				["compose", "-f", this.#composePath, "logs", "--tail=80", "host"],
-				{
-					cwd: path.dirname(this.#composePath),
-					env: { ...process.env, SUPERVISOR_TOKEN: "read" },
-					timeout: 5_000,
-					windowsHide: true,
-				},
-			);
+			const overridePath = path.join(this.#userDataDir, "local-bot-docker-override.yml");
+			const args = [
+				"compose",
+				"-f",
+				this.#composePath,
+				...(existsSync(overridePath) ? ["-f", overridePath] : []),
+				"logs",
+				"--tail=80",
+				"host",
+			];
+			const { stdout } = await this.#execCommand(runtime, args, {
+				cwd: path.dirname(this.#composePath),
+				env: { ...process.env, SUPERVISOR_TOKEN: "read" },
+				timeout: 5_000,
+				windowsHide: true,
+			});
 			let latest: string | null = null;
 			for (const match of stdout.matchAll(/pairing code ([A-Z0-9]{6,16})/g)) {
 				if (match[1]) latest = match[1];
@@ -304,6 +453,7 @@ export class LocalDockerManager {
 		const token = randomBytes(24).toString("hex");
 		await fs.mkdir(this.#userDataDir, { recursive: true });
 		await fs.writeFile(file, JSON.stringify({ token }), { encoding: "utf8", mode: 0o600 });
+		await fs.chmod(file, 0o600).catch(() => undefined);
 		return token;
 	}
 
@@ -348,6 +498,7 @@ export class LocalDockerManager {
 		const target = path.join(this.#userDataDir, "local-bot-docker-override.yml");
 		await fs.mkdir(this.#userDataDir, { recursive: true });
 		await fs.writeFile(target, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+		await fs.chmod(target, 0o600).catch(() => undefined);
 		return target;
 	}
 }

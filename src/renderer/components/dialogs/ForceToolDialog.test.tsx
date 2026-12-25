@@ -9,6 +9,7 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import type { RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useToastStore } from "../../stores/toast";
@@ -167,5 +168,91 @@ describe("ForceToolDialog", () => {
 		await click(buttonWithText("Force")!);
 		expect(rpc.setForceTool).toHaveBeenCalledWith({ tool: "read" });
 		expect(rpc.prompt).not.toHaveBeenCalled();
+	});
+
+	it("ignores stale tool list responses from an earlier open and blocks double-submit", async () => {
+		const staleTools = Promise.withResolvers<RpcResponse>();
+		rpc.getActiveTools
+			.mockReturnValueOnce(staleTools.promise)
+			.mockResolvedValueOnce(ok({ tools: [{ name: "fresh_tool", description: "Fresh", source: "builtin" }] }));
+
+		await mount();
+		await act(async () => useUiStore.setState({ forceToolOpen: false }));
+		await act(async () => useUiStore.setState({ forceToolOpen: true }));
+		await flush();
+		expect(document.body.textContent).toContain("fresh_tool");
+
+		await act(async () => {
+			staleTools.resolve(ok({ tools: [{ name: "stale_tool", description: "Stale", source: "builtin" }] }));
+		});
+		await flush();
+		expect(document.body.textContent).toContain("fresh_tool");
+		expect(document.body.textContent).not.toContain("stale_tool");
+
+		const pendingForce = Promise.withResolvers<RpcResponse>();
+		rpc.setForceTool.mockReturnValueOnce(pendingForce.promise);
+		await click(buttonWithText("fresh_tool")!);
+		const forceBtn = buttonWithText("Force")!;
+		await act(async () => {
+			forceBtn.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+			forceBtn.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		expect(rpc.setForceTool).toHaveBeenCalledTimes(1);
+		// Cancel button is disabled while busy
+		const cancelBtn = buttonWithText("Cancel") as unknown as HTMLButtonElement | undefined;
+		expect(cancelBtn?.disabled).toBe(true);
+		await act(async () => {
+			pendingForce.resolve(ok({ tool: "fresh_tool" }));
+		});
+		await flush();
+	});
+
+	it("resets busy when sidecar disconnects and reconnects mid-apply so the modal never deadlocks", async () => {
+		const pendingForce = Promise.withResolvers<RpcResponse>();
+		rpc.setForceTool.mockReturnValueOnce(pendingForce.promise);
+		await mount();
+		await click(buttonWithText("write")!);
+		await act(async () => {
+			buttonWithText("Force")?.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		const cancelBefore = buttonWithText("Cancel") as unknown as HTMLButtonElement | undefined;
+		expect(cancelBefore?.disabled).toBe(true);
+
+		// Sidecar drops and reconnects while setForceTool is still in flight.
+		await act(async () => useSessionStore.setState({ status: "exited" }));
+		await act(async () => useSessionStore.setState({ status: "ready" }));
+		await flush();
+
+		const cancelAfter = buttonWithText("Cancel") as unknown as HTMLButtonElement | undefined;
+		expect(cancelAfter?.disabled).toBe(false);
+		await click(buttonWithText("Cancel")!);
+		expect(useUiStore.getState().forceToolOpen).toBe(false);
+
+		await act(async () => {
+			pendingForce.resolve(ok({ tool: "write" }));
+		});
+		await flush();
+	});
+
+	it("resets busy when sidecar reconnects mid-clear so the modal stays closable", async () => {
+		rpc.getForceTool.mockResolvedValueOnce(ok({ tool: "write" }));
+		const pendingClear = Promise.withResolvers<RpcResponse>();
+		rpc.setForceTool.mockReturnValueOnce(pendingClear.promise);
+		await mount();
+		await act(async () => {
+			buttonWithText("Clear")?.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		expect((buttonWithText("Cancel") as unknown as HTMLButtonElement | undefined)?.disabled).toBe(true);
+
+		await act(async () => useSessionStore.setState({ status: "exited" }));
+		await flush();
+		expect((buttonWithText("Cancel") as unknown as HTMLButtonElement | undefined)?.disabled).toBe(false);
+		await click(buttonWithText("Cancel")!);
+		expect(useUiStore.getState().forceToolOpen).toBe(false);
+
+		await act(async () => {
+			pendingClear.resolve(ok({ tool: null }));
+		});
+		await flush();
 	});
 });

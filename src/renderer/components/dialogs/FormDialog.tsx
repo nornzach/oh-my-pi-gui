@@ -21,6 +21,7 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { forgetFormDraft, readFormDraft, writeFormDraft } from "../../stores/extension-ui";
 import { Button, Input, Modal, TextArea } from "../common";
 import { CopyButton } from "../common/CopyButton";
+import { isTopmostDialog } from "../common/dialog-layer";
 
 /** One selectable row; `multi` draws a checkbox, otherwise a radio. */
 export function ChoiceRow({
@@ -481,7 +482,10 @@ function SwipeDeck({
 			const target = event.target instanceof HTMLElement ? event.target : null;
 			if (target?.closest(EDITABLE_SELECTOR)) return;
 
-			if (!isModal) {
+			if (isModal) {
+				const dialog = containerRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+				if (dialog && !isTopmostDialog(dialog)) return;
+			} else {
 				if (document.querySelector('[role="dialog"][aria-modal="true"], .omp-dialog-overlay')) return;
 				const container = containerRef.current;
 				const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -696,6 +700,12 @@ export function AskFormBody({
 		if (typeof saved !== "number" || !safeCards) return 0;
 		return Math.max(0, Math.min(saved, safeCards.length));
 	});
+	const settledRef = useRef(false);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset once-guard when draftKey switches
+	useEffect(() => {
+		settledRef.current = false;
+	}, [draftKey]);
 
 	const update = (index: number, draft: FormFieldDraft) => {
 		const next = drafts.map((item, position) => (position === index ? draft : item));
@@ -704,17 +714,22 @@ export function AskFormBody({
 	};
 
 	const cancel = () => {
+		if (settledRef.current) return;
+		settledRef.current = true;
 		if (draftKey) forgetFormDraft(draftKey);
 		onCancel();
 	};
 
 	const decline = () => {
+		if (settledRef.current) return;
+		settledRef.current = true;
 		if (draftKey) forgetFormDraft(draftKey);
 		onDecline?.();
 	};
 
 	const submit = useCallback(() => {
-		if (!safeSections || !safeCards) return;
+		if (!safeSections || !safeCards || settledRef.current) return;
+		settledRef.current = true;
 		if (draftKey) forgetFormDraft(draftKey);
 		const data: Record<string, string | string[] | boolean> = { ...formDataOf(fields, drafts) };
 		for (const card of safeCards) {
@@ -876,8 +891,12 @@ export function FormDialog({
 	draftKey,
 }: FormDialogProps) {
 	const t = useT();
+	const handleClose = () => {
+		if (draftKey) forgetFormDraft(draftKey);
+		onCancel();
+	};
 	return (
-		<Modal onClose={onCancel} open size="lg" title={t("extDialog.ask.title")}>
+		<Modal onClose={handleClose} open size="lg" title={t("extDialog.ask.title")}>
 			<AskFormBody
 				cards={cards}
 				declinable={declinable}

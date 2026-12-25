@@ -82,11 +82,20 @@ export const useUpdaterStore = create<UpdaterStore>()((set, get) => ({
 
 /** Wire the main-process push + boot replay once (App mount). Returns unsubscribe. */
 export function subscribeUpdaterStatus(): () => void {
+	let active = true;
+	let receivedPush = false;
 	const unsubscribe = window.omp.events.onUpdaterStatus(status => {
+		receivedPush = true;
 		useUpdaterStore.getState().setStatus(status);
 	});
-	void window.omp.updater.getStatus().then(status => {
-		useUpdaterStore.getState().setStatus(status);
-	});
-	return unsubscribe;
+	void window.omp.updater
+		.getStatus()
+		.then(status => {
+			if (active && !receivedPush) useUpdaterStore.getState().setStatus(status);
+		})
+		.catch(() => {});
+	return () => {
+		active = false;
+		unsubscribe();
+	};
 }

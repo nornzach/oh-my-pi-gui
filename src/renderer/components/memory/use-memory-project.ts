@@ -57,11 +57,19 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	const [error, setError] = useState<string | null>(null);
 	const request = useRef(0);
 	const cwdRef = useRef(cwd);
+	const mountedRef = useRef(true);
 	cwdRef.current = cwd;
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	/** Accept an overview only for the project still on screen. */
 	const accept = useCallback((next: RpcMemoryOverview | undefined, forCwd: string) => {
-		if (!next || cwdRef.current !== forCwd) return;
+		if (!mountedRef.current || !next || cwdRef.current !== forCwd) return;
 		setOverview(next);
 		setError(null);
 	}, []);
@@ -71,14 +79,14 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 		const id = ++request.current;
 		try {
 			const response = await rpc.getMemoryOverview(cwd);
-			if (id !== request.current) return;
+			if (!mountedRef.current || id !== request.current) return;
 			const problem = failure(response);
 			if (problem) setError(problem);
 			else accept(response.data as RpcMemoryOverview, cwd);
 		} catch (cause) {
-			if (id === request.current) setError(describeError(cause));
+			if (mountedRef.current && id === request.current) setError(describeError(cause));
 		} finally {
-			if (id === request.current) setLoading(false);
+			if (mountedRef.current && id === request.current) setLoading(false);
 		}
 	}, [accept, connected, cwd, rpc]);
 
@@ -87,9 +95,15 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 		request.current += 1;
 		setOverview(null);
 		setError(null);
-		if (!open || !cwd) return;
+		if (!open || !cwd) {
+			setLoading(false);
+			return;
+		}
 		setLoading(true);
 		void reload();
+		return () => {
+			request.current += 1;
+		};
 	}, [open, cwd, reload]);
 
 	// While an update runs, follow its progress; when it ends, show what it learned.
@@ -97,15 +111,25 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	useEffect(() => {
 		if (!open || !cwd || !connected || !running) return;
 		let stopped = false;
+		let inFlight = false;
 		const timer = window.setInterval(async () => {
+			if (stopped || inFlight) return;
+			inFlight = true;
 			try {
 				const response = await rpc.getMemoryActivity(cwd);
-				if (stopped || !response.success || cwdRef.current !== cwd) return;
+				if (stopped || !mountedRef.current || !response.success || cwdRef.current !== cwd) return;
 				const activity = (response.data as { activity?: RpcMemoryActivity } | undefined)?.activity;
-				if (activity) setOverview(current => (current ? { ...current, activity } : current));
-				else void reload();
+				if (activity) {
+					setOverview(current => (current ? { ...current, activity } : current));
+				} else {
+					stopped = true;
+					window.clearInterval(timer);
+					await reload();
+				}
 			} catch {
 				// A missed tick is retried on the next one.
+			} finally {
+				inFlight = false;
 			}
 		}, ACTIVITY_POLL_MS);
 		return () => {
@@ -116,7 +140,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 
 	// Another session or process may consolidate this project while the window is open.
 	useEffect(() => {
-		if (!open || !connected) return;
+		if (!open || !cwd || !connected) return;
 		let timer: number | undefined;
 		const unsubscribe = window.omp.events.onMemoryChanged(change => {
 			if (change.memoryRoots.length === 0) return;
@@ -127,7 +151,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 			window.clearTimeout(timer);
 			unsubscribe();
 		};
-	}, [connected, open, reload]);
+	}, [connected, cwd, open, reload]);
 
 	const reportFailure = useCallback(
 		(message: string) => toast({ variant: "error", title: t("memory.error.title"), message }),
@@ -145,7 +169,11 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 					return null;
 				}
 				const data = response.data as RpcMemoryEditResult;
-				accept(data.overview, cwd);
+				if (cwdRef.current === cwd) {
+					// Supersede any older in-flight reload so it cannot overwrite the fresh edit overview.
+					request.current += 1;
+					accept(data.overview, cwd);
+				}
 				return data.result;
 			} catch (cause) {
 				reportFailure(describeError(cause));
@@ -164,7 +192,10 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 				reportFailure(problem);
 				return false;
 			}
-			accept((response.data as RpcMemoryUpdateResult).overview, cwd);
+			if (cwdRef.current === cwd) {
+				request.current += 1;
+				accept((response.data as RpcMemoryUpdateResult).overview, cwd);
+			}
 			return true;
 		} catch (cause) {
 			reportFailure(describeError(cause));
@@ -174,6 +205,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 
 	const setEnabled = useCallback(
 		async (enabled: boolean): Promise<boolean> => {
+			const activeCwd = cwd;
 			try {
 				const response = await rpc.setSetting("memory.backend", enabled ? "local" : "off");
 				const problem = failure(response);
@@ -185,9 +217,10 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 				if (enabled && effective !== "local") {
 					// A project or `--config` layer pins memory off; the global switch cannot win.
 					toast({ variant: "warning", title: t("memory.error.title"), message: t("memory.error.pinnedOff") });
-					await reload();
+					if (mountedRef.current && cwdRef.current === activeCwd) await reload();
 					return false;
 				}
+				if (!mountedRef.current || cwdRef.current !== activeCwd) return true;
 				if (enabled) return update();
 				await reload();
 				return true;
@@ -196,7 +229,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 				return false;
 			}
 		},
-		[reload, reportFailure, rpc, t, update],
+		[cwd, reload, reportFailure, rpc, t, update],
 	);
 
 	return { overview, loading, error, connected, reload, edit, update, setEnabled };

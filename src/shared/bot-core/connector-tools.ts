@@ -9,6 +9,7 @@ import type { BotConnectorActionInput, BotConnectorActionResult, BotConnectorIte
 import {
 	buildConnectorSearchCardData,
 	buildProposedMcpItem,
+	isMutatingConnectorAction,
 	normalizePluginToolActionInput,
 	type OmpEcosystemBridge,
 } from "./omp-bridge";
@@ -84,6 +85,9 @@ export async function runOmpPluginsToolAction(
 		});
 	}
 
+	if (!isMutatingConnectorAction(action)) {
+		throw new Error(`Unsupported omp_plugins action "${action}".`);
+	}
 	const actionInput = normalizePluginToolActionInput(args);
 	if (!actionInput) {
 		throw new Error(`id is required for omp_plugins action="${action}".`);

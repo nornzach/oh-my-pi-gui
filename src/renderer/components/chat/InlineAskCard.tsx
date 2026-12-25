@@ -2,6 +2,7 @@ import { MessageCircleQuestion } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useT } from "../../lib/i18n";
 import { onEscape } from "../../lib/keymap";
+import { forgetFormDraft } from "../../stores/extension-ui";
 import {
 	AskQuestionsBody,
 	answerAskQuestionsRequest,
@@ -16,7 +17,8 @@ import { useReadOnlyTranscript } from "./transcript-mode";
 export function InlineAskCard() {
 	const t = useT();
 	const readOnly = useReadOnlyTranscript();
-	const request = useInlineAskRequest();
+	const rawRequest = useInlineAskRequest();
+	const request = readOnly === null ? rawRequest : undefined;
 	const remaining = useCountdown(request ?? null);
 	const cardRef = useRef<HTMLElement | null>(null);
 	const requestId = request?.id;
@@ -26,7 +28,10 @@ export function InlineAskCard() {
 			// Only while the user is inside the form: Escape then cancels it, as in
 			// the modal. Elsewhere it keeps its app-wide meaning (abort the turn).
 			if (!cardRef.current?.contains(document.activeElement)) return;
-			onEscape(event, () => answerExtensionRequest(requestId, { cancelled: true }));
+			onEscape(event, () => {
+				forgetFormDraft(requestId);
+				answerExtensionRequest(requestId, { cancelled: true });
+			});
 		};
 		document.addEventListener("keydown", onKeyDown);
 		return () => document.removeEventListener("keydown", onKeyDown);
@@ -39,6 +44,7 @@ export function InlineAskCard() {
 	// enforced here too.
 	useEffect(() => {
 		if (!requestId || remaining === null || remaining > 0) return;
+		forgetFormDraft(requestId);
 		answerExtensionRequest(requestId, { cancelled: true, timedOut: true });
 	}, [requestId, remaining]);
 	if (readOnly !== null || !request) return null;

@@ -26,6 +26,7 @@ const RUNTIME_ERROR_SOURCES = new Set<RuntimeErrorSource>([
 	"sidecar-restart",
 	"scheduler",
 	"conversation-index",
+	"memory-watcher",
 	"local-bots",
 	"main-process",
 	"main-uncaught",
@@ -65,7 +66,7 @@ function details(value: unknown): Record<string, string | number | boolean | nul
 	if (!input) return undefined;
 	const output: Record<string, string | number | boolean | null> = {};
 	for (const [key, detail] of Object.entries(input).slice(0, MAX_DETAIL_KEYS)) {
-		if (detail === null || typeof detail === "number" || typeof detail === "boolean") {
+		if (detail === null || typeof detail === "boolean" || (typeof detail === "number" && Number.isFinite(detail))) {
 			output[key] = detail;
 		} else {
 			const text = boundedString(detail, MAX_DETAIL_VALUE_LENGTH);

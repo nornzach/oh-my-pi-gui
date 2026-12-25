@@ -623,6 +623,7 @@ export function DiffPanel() {
 	const mode = useUiStore(state => state.diffScope);
 	const setMode = useUiStore(state => state.setDiffScope);
 	const activeTools = useToolsStore(state => (mode === "repository" ? EMPTY_TOOLS : state.activeTools));
+	const scopeButtonRef = useRef<HTMLButtonElement>(null);
 	const [scopeMenu, setScopeMenu] = useState<ContextMenuAnchor | null>(null);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const cwd = useSessionStore(state => state.cwd);
@@ -640,11 +641,16 @@ export function DiffPanel() {
 			<span className="sr-only">{t("diffPanel.title")}</span>
 			<PanelToolbar className="border-b border-(--omp-border-muted)">
 				<button
+					ref={scopeButtonRef}
 					type="button"
 					aria-label={t("diffPanel.scope.aria")}
 					aria-haspopup="menu"
 					aria-expanded={scopeMenu !== null}
 					onClick={event => {
+						if (scopeMenu) {
+							setScopeMenu(null);
+							return;
+						}
 						const rect = event.currentTarget.getBoundingClientRect();
 						setScopeMenu({
 							x: Number.isFinite(rect.left) ? rect.left : 8,
@@ -721,6 +727,7 @@ export function DiffPanel() {
 				<ContextMenu
 					x={scopeMenu.x}
 					y={scopeMenu.y}
+					trigger={scopeButtonRef.current}
 					onClose={() => setScopeMenu(null)}
 					items={MODES.map(entry => ({
 						id: `diff-mode-${entry.id}`,

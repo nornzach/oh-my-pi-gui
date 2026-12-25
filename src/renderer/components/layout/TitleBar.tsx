@@ -112,8 +112,10 @@ export function TitleBar() {
 	const editingName = nameTarget !== null && nameTarget.tabId === tabId && nameTarget.sessionId === sessionId;
 	const [workspaceIntent, setWorkspaceIntent] = useState<"switch" | "new-session" | null>(null);
 	const [actionsMenu, setActionsMenu] = useState<ContextMenuAnchor | null>(null);
+	const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
 	const [meterAnchor, setMeterAnchor] = useState<{ x: number; y: number } | null>(null);
 	const meterButtonRef = useRef<HTMLButtonElement | null>(null);
+	const nameSettledRef = useRef(false);
 	const [draft, setDraft] = useState("");
 	const [stats, setStats] = useState<SessionStats | null>(null);
 	const now = useNowTick(isStreaming || hasRunningTool);
@@ -141,10 +143,15 @@ export function TitleBar() {
 	}, [editingName, nameTarget]);
 	useEffect(() => {
 		if (editingName) {
+			nameSettledRef.current = false;
 			nameInputRef.current?.focus();
 			nameInputRef.current?.select();
 		}
 	}, [editingName]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: close the meter popover when switching tabs or entering an agent page.
+	useEffect(() => {
+		setMeterAnchor(null);
+	}, [pageAgentId, tabId]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the settled transcript and the snapshot pulse both refresh the cost figures even when the session ID is stable.
 	useEffect(() => {
@@ -229,6 +236,8 @@ export function TitleBar() {
 			: t("titlebar.togglePanel");
 
 	const commitName = () => {
+		if (nameSettledRef.current) return;
+		nameSettledRef.current = true;
 		const name = draft.trim();
 		setNameTarget(null);
 		if (!editingName || !name || name === displayName || status !== "ready") return;
@@ -463,7 +472,10 @@ export function TitleBar() {
 						onKeyDown={event => {
 							if (isImeKeyEvent(event)) return;
 							if (event.key === "Enter") commitName();
-							onEscape(event, () => setNameTarget(null));
+							onEscape(event, () => {
+								nameSettledRef.current = true;
+								setNameTarget(null);
+							});
 						}}
 						className="min-w-0 max-w-56 rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-1.5 text-omp-lg font-medium text-[var(--omp-text)] outline-none"
 					/>
@@ -577,12 +589,17 @@ export function TitleBar() {
 			<ViewControlsPopover className={iconButton} />
 			<NotificationBell className={iconButton} />
 			<button
+				ref={actionsButtonRef}
 				type="button"
 				aria-label={t("titlebar.actions")}
 				aria-expanded={actionsMenu !== null}
 				aria-haspopup="menu"
 				title={t("titlebar.actions")}
 				onClick={event => {
+					if (actionsMenu) {
+						setActionsMenu(null);
+						return;
+					}
 					const rect = event.currentTarget.getBoundingClientRect();
 					setActionsMenu({
 						x: Number.isFinite(rect.left) ? rect.left : 8,
@@ -597,6 +614,7 @@ export function TitleBar() {
 				<ContextMenu
 					x={actionsMenu.x}
 					y={actionsMenu.y}
+					trigger={actionsButtonRef.current}
 					onClose={() => setActionsMenu(null)}
 					items={actionMenuItems}
 				/>

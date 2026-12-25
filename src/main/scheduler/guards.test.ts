@@ -22,13 +22,14 @@ const valid = {
 };
 
 describe("asTaskDraft", () => {
-	it("accepts a well-formed draft and reads an empty model as the workspace default", () => {
+	it("accepts a well-formed draft and reads an empty or whitespace model as the workspace default", () => {
 		expect(asTaskDraft(valid)).toMatchObject({
 			model: null,
 			tools: "workspace",
 			depth: { kind: "research", rounds: 4 },
 			startPaused: true,
 		});
+		expect(asTaskDraft({ ...valid, model: "   " })).toMatchObject({ model: null });
 	});
 
 	it("refuses a draft with an unknown policy or depth, a malformed schedule or an incomplete check", () => {

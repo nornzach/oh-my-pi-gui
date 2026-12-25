@@ -9,6 +9,7 @@ import { Check, Folder, FolderPlus } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSessionList } from "../../hooks/use-session-list";
 import { openNewSessionFromSidebar } from "../../hooks/use-session-switch";
+import { describeError } from "../../lib/errors";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { browsableSessions } from "../../lib/session-tree";
@@ -50,8 +51,28 @@ export function WorkspaceDialog({
 	const [preset, setPreset] = useState("");
 	const [loading, setLoading] = useState(false);
 	const [opening, setOpening] = useState(false);
+	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
+	const openGenRef = useRef(0);
+
 	useEffect(() => {
+		openGenRef.current += 1;
 		if (!open) {
+			busyRef.current = false;
+			setTarget("");
+			setNames([]);
+			setPreset("");
+			setLoading(false);
+			setOpening(false);
+			setBusy(false);
+		}
+		return () => {
+			openGenRef.current += 1;
+		};
+	}, [open]);
+
+	useEffect(() => {
+		if (!open || intent !== "new-session") {
 			setTarget("");
 			return;
 		}
@@ -69,7 +90,7 @@ export function WorkspaceDialog({
 				setNames((result.data as { names: string[] }).names);
 			})
 			.catch(error => {
-				if (active) toast({ variant: "error", message: String(error) });
+				if (active) toast({ variant: "error", message: describeError(error) });
 			})
 			.finally(() => {
 				if (active) setLoading(false);
@@ -77,7 +98,7 @@ export function WorkspaceDialog({
 		return () => {
 			active = false;
 		};
-	}, [open, target, rpc]);
+	}, [open, intent, target, rpc]);
 
 	const workspaces = useMemo<WorkspaceRow[]>(() => {
 		const byCwd = new Map<string, WorkspaceRow>();
@@ -118,67 +139,95 @@ export function WorkspaceDialog({
 		return true;
 	};
 
-	const newSessionHere = async (target: string) => {
-		if (opening) return;
+	const newSessionHere = async (nextTarget: string) => {
+		if (busyRef.current || opening) return;
+		const gen = openGenRef.current;
+		busyRef.current = true;
 		setOpening(true);
 		try {
-			const ok = await openNewSessionFromSidebar({ cwd: target, kind: "agent", ...(preset ? { preset } : {}) });
-			if (ok) onClose();
+			const ok = await openNewSessionFromSidebar({
+				cwd: nextTarget,
+				kind: "agent",
+				...(preset ? { preset } : {}),
+			});
+			if (ok && openGenRef.current === gen) onClose();
+		} catch (error) {
+			toast({ variant: "error", title: t("titlebar.openProjectFailed"), message: describeError(error) });
 		} finally {
-			setOpening(false);
+			busyRef.current = false;
+			if (openGenRef.current === gen) setOpening(false);
 		}
 	};
 
-	const pick = async (target: string) => {
+	const pick = async (nextTarget: string) => {
+		if (busyRef.current || busy || opening) return;
 		if (intent === "new-session") {
-			setTarget(target);
+			setTarget(nextTarget);
 			return;
 		}
 		// The breadcrumb already points at this workspace.
-		if (target === cwd) {
+		if (nextTarget === cwd) {
 			onClose();
 			return;
 		}
 		if (guardBusy()) return;
+		const gen = openGenRef.current;
+		busyRef.current = true;
+		setBusy(true);
 		// Breadcrumb switching deliberately re-roots the current tab.
 		try {
-			const ok = await window.omp.sidecar.setProject(target);
+			const ok = await window.omp.sidecar.setProject(nextTarget);
 			if (!ok) {
-				toast({ variant: "error", title: t("workspaces.switchFailed"), message: target });
+				toast({ variant: "error", title: t("workspaces.switchFailed"), message: nextTarget });
 				return;
 			}
-			onClose();
+			if (openGenRef.current === gen) onClose();
 		} catch (error) {
-			toast({ variant: "error", title: t("workspaces.switchFailed"), message: String(error) });
+			toast({ variant: "error", title: t("workspaces.switchFailed"), message: describeError(error) });
+		} finally {
+			busyRef.current = false;
+			if (openGenRef.current === gen) setBusy(false);
 		}
 	};
 
 	const addWorkspace = async () => {
+		if (busyRef.current || busy || opening) return;
 		if (intent === "switch" && guardBusy()) return;
+		const gen = openGenRef.current;
+		busyRef.current = true;
+		setBusy(true);
 		try {
 			if (intent === "new-session") {
 				const picked = await pickWorkspaceDirectory();
-				if (picked) setTarget(picked);
+				if (picked && openGenRef.current === gen) setTarget(picked);
 				return;
 			}
-			if (await window.omp.sidecar.selectProject()) onClose();
+			if ((await window.omp.sidecar.selectProject()) && openGenRef.current === gen) onClose();
 		} catch (error) {
-			toast({ variant: "error", title: t("titlebar.openProjectFailed"), message: String(error) });
+			toast({ variant: "error", title: t("titlebar.openProjectFailed"), message: describeError(error) });
+		} finally {
+			busyRef.current = false;
+			if (openGenRef.current === gen) setBusy(false);
 		}
 	};
+
+	const actionBusy = busy || opening;
 
 	return (
 		<Modal
 			open={open}
 			title={intent === "new-session" ? t("workspaces.newSessionTitle") : t("workspaces.title")}
-			onClose={onClose}
+			onClose={() => {
+				if (!actionBusy) onClose();
+			}}
 			size="md"
 		>
 			<div className="flex flex-col gap-2">
 				<button
 					type="button"
+					disabled={actionBusy}
 					onClick={() => void addWorkspace()}
-					className="omp-pressable flex items-center gap-2.5 rounded-xl border border-dashed border-[var(--omp-border)] px-3 py-2.5 text-omp-lg font-medium text-[var(--omp-accent)] transition-colors hover:border-[var(--omp-accent)] hover:bg-[var(--omp-selected-bg)]"
+					className="omp-pressable flex items-center gap-2.5 rounded-xl border border-dashed border-[var(--omp-border)] px-3 py-2.5 text-omp-lg font-medium text-[var(--omp-accent)] transition-colors hover:border-[var(--omp-accent)] hover:bg-[var(--omp-selected-bg)] disabled:opacity-50"
 				>
 					<FolderPlus size={16} />
 					{t("workspaces.add")}
@@ -196,11 +245,12 @@ export function WorkspaceDialog({
 								<button
 									key={ws.cwd}
 									aria-pressed={isCurrent}
+									disabled={actionBusy}
 									ref={ws.cwd === target ? selectedRow : undefined}
 									type="button"
 									onClick={() => void pick(ws.cwd)}
 									className={cx(
-										"omp-pressable group flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors",
+										"omp-pressable group flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors disabled:opacity-50",
 										isCurrent ? "bg-[var(--omp-selected-bg)]" : "hover:bg-[var(--omp-selected-bg)]",
 									)}
 								>

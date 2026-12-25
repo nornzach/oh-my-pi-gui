@@ -7,6 +7,7 @@ import {
 	ChevronRight,
 	Clipboard,
 	Container,
+	Copy,
 	Download,
 	Eye,
 	FileText,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotFileEntry, BotProfile } from "../../../shared/bot-protocol";
+import { hasAnsi, OutputText, parseAnsi } from "../../lib/ansi";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -38,6 +40,7 @@ import { BotActionError, botErrorMessage } from "./BotFeedback";
 export interface BotComputerPanelProps {
 	bot: BotProfile;
 	onOpenSettings: () => void;
+	onDirtyChange?: (dirty: boolean) => void;
 }
 
 const MAX_EDITABLE_FILE_BYTES = 512 * 1024;
@@ -78,10 +81,14 @@ const TakeoverElapsedBadge = memo(function TakeoverElapsedBadge({
 	);
 });
 
-export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps) {
+export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComputerPanelProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const connected = useBotHostStore(s => s.connected);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const computer = useBotHostStore(s => s.computers[bot.id]);
 	const containerStats = useBotHostStore(s => s.containerStats[bot.id]);
 	const filesByDir = useBotHostStore(s => s.filesCache[bot.id]);
@@ -105,7 +112,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [vncTicket, setVncTicket] = useState<{ url: string; expanded: boolean; takeover: boolean } | null>(null);
 	const [vncLoading, setVncLoading] = useState(false);
 	const [vncExpanded, setVncExpanded] = useState(false);
+	const [vncRetrySeq, setVncRetrySeq] = useState(0);
 	const [takeoverConfirmOpen, setTakeoverConfirmOpen] = useState(false);
+	const [takeoverBusy, setTakeoverBusy] = useState(false);
 	const [vncError, setVncError] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [containerBusy, setContainerBusy] = useState(false);
@@ -123,24 +132,61 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
 	const imagePreviewUrlRef = useRef<string | null>(null);
 	const [fileDirty, setFileDirty] = useState(false);
-	const [fileLoading, setFileLoading] = useState(false);
+	const [fileReading, setFileReading] = useState(false);
+	const [fileSaving, setFileSaving] = useState(false);
+	const [uploadingFile, setUploadingFile] = useState(false);
 	const [fileError, setFileError] = useState<string | null>(null);
 	const [imagePreviewStatus, setImagePreviewStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
 	const [pendingSwitchAction, setPendingSwitchAction] = useState<(() => void) | null>(null);
+	const onDirtyChangeRef = useRef(onDirtyChange);
+	onDirtyChangeRef.current = onDirtyChange;
+	const mountedRef = useRef(true);
+	const activeScope = `${bot.id}:${hostMode}:${connectionBaseUrl}`;
+	const scopeSeqRef = useRef(0);
+	const prevScopeRef = useRef(activeScope);
+	const fileDirtyRef = useRef(fileDirty);
+	fileDirtyRef.current = fileDirty;
+	const selectedFileRef = useRef(selectedFile);
+	selectedFileRef.current = selectedFile;
 	const openFileSeqRef = useRef(0);
+	const refreshDirSeqRef = useRef(0);
+	const fileEditVersionRef = useRef(0);
+	const containerBusyRef = useRef(false);
+	const statsLoadingRef = useRef(false);
+	const takeoverBusyRef = useRef(false);
+	const savingFileRef = useRef(false);
+	const uploadingFileRef = useRef(false);
+	const downloadingFileRef = useRef(false);
+	const clipboardBusyRef = useRef(false);
+	const clipboardSeqRef = useRef(0);
+	const runningCmdRef = useRef(false);
+	const terminalDraftRef = useRef("");
 	const uploadInputRef = useRef<HTMLInputElement>(null);
 
 	const [clipboardOpen, setClipboardOpen] = useState(false);
 	const [clipboardText, setClipboardText] = useState("");
+	const [clipboardBusy, setClipboardBusy] = useState(false);
 	const [clipboardSaved, setClipboardSaved] = useState(false);
 	const clipboardSavedTimerRef = useRef<number | null>(null);
+	const [terminalCopied, setTerminalCopied] = useState(false);
+	const terminalCopiedTimerRef = useRef<number | null>(null);
 	const [remoteAdvancedOpen, setRemoteAdvancedOpen] = useState(false);
 	const [containerDetailsOpen, setContainerDetailsOpen] = useState(false);
 
 	useEffect(() => {
+		onDirtyChangeRef.current?.(fileDirty);
+	}, [fileDirty]);
+
+	useEffect(() => {
+		mountedRef.current = true;
 		return () => {
+			mountedRef.current = false;
+			onDirtyChangeRef.current?.(false);
 			openFileSeqRef.current += 1;
+			refreshDirSeqRef.current += 1;
+			clipboardSeqRef.current += 1;
 			if (clipboardSavedTimerRef.current !== null) window.clearTimeout(clipboardSavedTimerRef.current);
+			if (terminalCopiedTimerRef.current !== null) window.clearTimeout(terminalCopiedTimerRef.current);
 			if (imagePreviewUrlRef.current) {
 				URL.revokeObjectURL(imagePreviewUrlRef.current);
 				imagePreviewUrlRef.current = null;
@@ -162,10 +208,65 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const [terminalOutput, setTerminalOutput] = useState("");
 	const [runningCmd, setRunningCmd] = useState(false);
 
+	// Reset bot-scoped local state if the component is reused across bot/host switches without remounting.
+	useEffect(() => {
+		if (prevScopeRef.current === activeScope) return;
+		prevScopeRef.current = activeScope;
+		scopeSeqRef.current += 1;
+		openFileSeqRef.current += 1;
+		refreshDirSeqRef.current += 1;
+		clipboardSeqRef.current += 1;
+		fileEditVersionRef.current += 1;
+		containerBusyRef.current = false;
+		statsLoadingRef.current = false;
+		takeoverBusyRef.current = false;
+		savingFileRef.current = false;
+		uploadingFileRef.current = false;
+		downloadingFileRef.current = false;
+		clipboardBusyRef.current = false;
+		runningCmdRef.current = false;
+		terminalDraftRef.current = "";
+		replaceImagePreviewUrl(null);
+		setVncTicket(null);
+		setVncLoading(false);
+		setVncExpanded(false);
+		setVncError(null);
+		setTakeoverConfirmOpen(false);
+		setTakeoverBusy(false);
+		setActionError(null);
+		setContainerBusy(false);
+		setStatsLoading(false);
+		setRecreateConfirm({ open: false, pull: false });
+		setCurrentDir(".");
+		setSelectedFile("");
+		setSelectedFileSize(null);
+		setFileContent("");
+		setFileUneditableReason(null);
+		setFileDirty(false);
+		setFileReading(false);
+		setFileSaving(false);
+		setUploadingFile(false);
+		setFileError(null);
+		setImagePreviewStatus("idle");
+		setPendingSwitchAction(null);
+		setClipboardText("");
+		setClipboardBusy(false);
+		setClipboardSaved(false);
+		setTerminalCopied(false);
+		setCommand("");
+		setHistory([]);
+		setHistoryIndex(-1);
+		setTerminalOutput("");
+		setRunningCmd(false);
+	}, [activeScope, replaceImagePreviewUrl]);
+
 	const isLocalMode = hostMode === "local";
-	const isNativeRemote = hostMode !== "local" && hostBackend === "native";
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isRemoteDisconnected = !isLocalMode && !connected && connectionState !== "connected";
 	const effectiveProfile = computer?.profile ?? bot.containerProfile ?? "desktop";
 	const isHeadless = !isLocalMode && !isNativeRemote && effectiveProfile === "headless";
+	const showClipboard = !isLocalMode && !isHeadless;
 	const rawEntries: BotFileEntry[] = useMemo(() => filesByDir?.[currentDir] ?? [], [filesByDir, currentDir]);
 	// Hide dotfiles/internal config files (e.g. .feishu_token.json, .DS_Store, .omp) from the everyday workspace view.
 	const entries: BotFileEntry[] = useMemo(() => rawEntries.filter(entry => !entry.name.startsWith(".")), [rawEntries]);
@@ -173,10 +274,15 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 
 	const refreshDir = useCallback(
 		async (dir: string) => {
+			const reqSeq = ++refreshDirSeqRef.current;
+			const reqScopeSeq = scopeSeqRef.current;
 			setFileError(null);
 			try {
 				await listFiles(bot.id, dir);
 			} catch (err) {
+				if (!mountedRef.current || reqSeq !== refreshDirSeqRef.current || scopeSeqRef.current !== reqScopeSeq) {
+					return;
+				}
 				setFileError(err instanceof Error ? err.message : String(err));
 			}
 		},
@@ -184,8 +290,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	);
 
 	useEffect(() => {
+		if (isRemoteDisconnected) return;
 		void refreshDir(currentDir);
-	}, [currentDir, refreshDir]);
+	}, [currentDir, isRemoteDisconnected, refreshDir]);
 
 	const computerState = computer?.state;
 	const computerTakeover = Boolean(computer?.takeover);
@@ -203,25 +310,56 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const effectiveTakeoverStart = computerTakeover ? (takeoverStartedAt ?? localTakeoverStart) : null;
 
 	const loadStats = useCallback(async () => {
-		if (isLocalMode || isNativeRemote) return;
+		if (isLocalMode || isNativeRemote || isRemoteDisconnected || statsLoadingRef.current) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		statsLoadingRef.current = true;
 		setStatsLoading(true);
 		try {
 			await refreshContainerStats(bot.id);
 		} catch {
 			// non-fatal telemetry refresh failure
 		} finally {
-			setStatsLoading(false);
+			if (scopeSeqRef.current === reqScopeSeq) {
+				statsLoadingRef.current = false;
+				if (mountedRef.current) setStatsLoading(false);
+			}
 		}
-	}, [bot.id, isLocalMode, isNativeRemote, refreshContainerStats]);
+	}, [bot.id, isLocalMode, isNativeRemote, isRemoteDisconnected, refreshContainerStats]);
 
 	useEffect(() => {
-		if (isLocalMode || isNativeRemote || computerState !== "running") return;
+		if (isLocalMode || isNativeRemote || isRemoteDisconnected || computerState !== "running") return;
 		void loadStats();
-	}, [isLocalMode, isNativeRemote, computerState, loadStats]);
+	}, [isLocalMode, isNativeRemote, isRemoteDisconnected, computerState, loadStats]);
 
 	useEffect(() => {
+		if (vncExpanded && (isLocalMode || isNativeRemote || isHeadless)) {
+			setVncExpanded(false);
+		}
+	}, [vncExpanded, isLocalMode, isNativeRemote, isHeadless]);
+
+	useEffect(() => {
+		if (takeoverConfirmOpen && (isLocalMode || isNativeRemote || isHeadless || computerState !== "running")) {
+			setTakeoverConfirmOpen(false);
+		}
+	}, [takeoverConfirmOpen, isLocalMode, isNativeRemote, isHeadless, computerState]);
+
+	useEffect(() => {
+		if (recreateConfirm.open && (isLocalMode || isNativeRemote)) {
+			setRecreateConfirm({ open: false, pull: false });
+		}
+	}, [recreateConfirm.open, isLocalMode, isNativeRemote]);
+
+	useEffect(() => {
+		const retryToken = vncRetrySeq;
 		setVncTicket(null);
-		if (isLocalMode || isNativeRemote || isHeadless || computerState !== "running") {
+		if (
+			retryToken < 0 ||
+			isLocalMode ||
+			isNativeRemote ||
+			isHeadless ||
+			isRemoteDisconnected ||
+			computerState !== "running"
+		) {
 			setVncLoading(false);
 			setVncError(null);
 			return;
@@ -252,9 +390,11 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		isLocalMode,
 		isNativeRemote,
 		isHeadless,
+		isRemoteDisconnected,
 		computerState,
 		computerTakeover,
 		vncExpanded,
+		vncRetrySeq,
 		createVncUrl,
 		createWatchVncUrl,
 	]);
@@ -269,7 +409,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			: null;
 
 	const handleContainerAction = async (action: "start" | "stop" | "restart" | "recreate", pull = false) => {
-		if (containerBusy) return;
+		if (containerBusyRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		containerBusyRef.current = true;
 		setContainerBusy(true);
 		setActionError(null);
 		try {
@@ -277,30 +419,63 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			else if (action === "stop") await stopComputer(bot.id);
 			else if (action === "restart") await restartComputer(bot.id);
 			else await recreateComputer(bot.id, { pull });
-			await loadStats();
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
+			if (action === "restart" || action === "recreate") {
+				setVncRetrySeq(seq => seq + 1);
+			}
+			if (action !== "stop") {
+				await loadStats();
+			}
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setActionError(botErrorMessage(err));
+			}
 		} finally {
-			setContainerBusy(false);
+			if (scopeSeqRef.current === reqScopeSeq) {
+				containerBusyRef.current = false;
+				if (mountedRef.current) setContainerBusy(false);
+			}
 		}
 	};
 
 	const handleConfirmTakeover = async () => {
+		if (takeoverBusyRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		takeoverBusyRef.current = true;
+		setTakeoverBusy(true);
 		setTakeoverConfirmOpen(false);
 		setActionError(null);
 		try {
 			await takeover(bot.id, { preserveActiveRun: !isLocalMode });
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setActionError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				takeoverBusyRef.current = false;
+				if (mountedRef.current) setTakeoverBusy(false);
+			}
 		}
 	};
 
 	const handleRelease = async () => {
+		if (takeoverBusyRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		takeoverBusyRef.current = true;
+		setTakeoverBusy(true);
 		setActionError(null);
 		try {
 			await release(bot.id);
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setActionError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				takeoverBusyRef.current = false;
+				if (mountedRef.current) setTakeoverBusy(false);
+			}
 		}
 	};
 
@@ -310,6 +485,8 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			return;
 		}
 		const reqSeq = ++openFileSeqRef.current;
+		const reqScopeSeq = scopeSeqRef.current;
+		fileEditVersionRef.current += 1;
 		setSelectedFile(entry.path);
 		setSelectedFileSize(typeof entry.size === "number" ? entry.size : null);
 		setFileDirty(false);
@@ -319,13 +496,15 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		if (BINARY_FILE_EXT_RE.test(entry.name)) {
 			setFileContent("");
 			setFileUneditableReason("binary");
-			setFileLoading(false);
+			setFileReading(false);
 			const withinCap = typeof entry.size !== "number" || entry.size <= MAX_IMAGE_PREVIEW_BYTES;
 			if (IMAGE_FILE_EXT_RE.test(entry.name) && withinCap && typeof downloadFile === "function") {
 				setImagePreviewStatus("loading");
 				void downloadFile(bot.id, entry.path)
 					.then(blob => {
-						if (reqSeq !== openFileSeqRef.current) return;
+						if (!mountedRef.current || reqSeq !== openFileSeqRef.current || scopeSeqRef.current !== reqScopeSeq) {
+							return;
+						}
 						if (blob && blob.size > 0 && typeof URL.createObjectURL === "function") {
 							replaceImagePreviewUrl(URL.createObjectURL(blob));
 							setImagePreviewStatus("ready");
@@ -334,7 +513,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						}
 					})
 					.catch(() => {
-						if (reqSeq === openFileSeqRef.current) setImagePreviewStatus("error");
+						if (mountedRef.current && reqSeq === openFileSeqRef.current && scopeSeqRef.current === reqScopeSeq) {
+							setImagePreviewStatus("error");
+						}
 					});
 			}
 			return;
@@ -342,15 +523,15 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 		if (typeof entry.size === "number" && entry.size > MAX_EDITABLE_FILE_BYTES) {
 			setFileContent("");
 			setFileUneditableReason("large");
-			setFileLoading(false);
+			setFileReading(false);
 			return;
 		}
 		setFileUneditableReason(null);
 		setFileContent("");
-		setFileLoading(true);
+		setFileReading(true);
 		try {
 			const content = await readFile(bot.id, entry.path);
-			if (reqSeq !== openFileSeqRef.current) return;
+			if (!mountedRef.current || reqSeq !== openFileSeqRef.current || scopeSeqRef.current !== reqScopeSeq) return;
 			if (content.includes("\0")) {
 				setFileContent("");
 				setFileUneditableReason("binary");
@@ -367,20 +548,24 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			setFileUneditableReason(null);
 			setFileDirty(false);
 		} catch (err) {
-			if (reqSeq !== openFileSeqRef.current) return;
+			if (!mountedRef.current || reqSeq !== openFileSeqRef.current || scopeSeqRef.current !== reqScopeSeq) return;
 			setFileError(err instanceof Error ? err.message : String(err));
 		} finally {
-			if (reqSeq === openFileSeqRef.current) setFileLoading(false);
+			if (mountedRef.current && reqSeq === openFileSeqRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setFileReading(false);
+			}
 		}
 	};
 
 	const clearSelectedFile = () => {
 		openFileSeqRef.current += 1;
+		fileEditVersionRef.current += 1;
 		setSelectedFile("");
 		setSelectedFileSize(null);
 		setFileContent("");
 		setFileUneditableReason(null);
 		setFileDirty(false);
+		setFileReading(false);
 		replaceImagePreviewUrl(null);
 		setImagePreviewStatus("idle");
 	};
@@ -388,7 +573,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	const handleOpenEntry = (entry: BotFileEntry) => {
 		if (entry.kind !== "dir" && entry.path === selectedFile) return;
 		if (entry.kind === "dir") {
-			void openEntryNow(entry);
+			handleNavigateDir(entry.path);
 			return;
 		}
 		if (fileDirty) {
@@ -401,6 +586,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	};
 
 	const handleNavigateDir = (dir: string) => {
+		if (dir === currentDir) return;
 		if (fileDirty) {
 			setPendingSwitchAction(() => () => {
 				clearSelectedFile();
@@ -412,61 +598,94 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 	};
 
 	const handleSaveFile = async () => {
-		if (!selectedFile || fileUneditableReason) return;
-		setFileLoading(true);
+		if (!selectedFile || fileUneditableReason || fileReading || savingFileRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		const targetFile = selectedFile;
+		const targetContent = fileContent;
+		const saveEditVersion = fileEditVersionRef.current;
+		savingFileRef.current = true;
+		setFileSaving(true);
 		setFileError(null);
 		try {
-			await writeFile(bot.id, selectedFile, fileContent);
-			setFileDirty(false);
+			await writeFile(bot.id, targetFile, targetContent);
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
+			// Only clear dirty state if no new edits were typed into this file while the save was in flight.
+			if (selectedFileRef.current === targetFile && fileEditVersionRef.current === saveEditVersion) {
+				setFileDirty(false);
+			}
 			await refreshDir(currentDir);
 		} catch (err) {
-			setFileError(err instanceof Error ? err.message : String(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setFileError(err instanceof Error ? err.message : String(err));
+			}
 		} finally {
-			setFileLoading(false);
+			if (scopeSeqRef.current === reqScopeSeq) {
+				savingFileRef.current = false;
+				if (mountedRef.current) setFileSaving(false);
+			}
 		}
 	};
 
 	const handleDownload = async () => {
-		if (!selectedFile) return;
+		if (!selectedFile || downloadingFileRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		const targetFile = selectedFile;
+		downloadingFileRef.current = true;
 		setFileError(null);
 		try {
-			const blob = await downloadFile(bot.id, selectedFile);
+			const blob = await downloadFile(bot.id, targetFile);
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
+			if (typeof URL.createObjectURL !== "function") {
+				throw new Error("File download is unavailable in this environment.");
+			}
 			const url = URL.createObjectURL(blob);
 			const a = document.createElement("a");
 			a.href = url;
-			a.download = selectedFile.split("/").pop() || "file.txt";
+			a.download = targetFile.split("/").pop() || "file.txt";
 			a.click();
 			window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 		} catch (err) {
-			setFileError(botErrorMessage(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setFileError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				downloadingFileRef.current = false;
+			}
 		}
 	};
 
-	const handleUploadFile = async (file: File) => {
-		const targetPath = currentDir === "." ? file.name : `${currentDir}/${file.name}`;
+	const uploadFileNow = async (file: File, targetPath: string) => {
+		if (uploadingFileRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		uploadingFileRef.current = true;
+		setUploadingFile(true);
 		setFileError(null);
 		try {
 			const buf = await file.arrayBuffer();
 			const bytes = new Uint8Array(buf);
 			await writeFile(bot.id, targetPath, bytes);
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
 			const isTextLike =
 				(file.type.startsWith("text/") ||
 					file.type === "application/json" ||
 					/\.(?:txt|md|json|ya?ml|toml|jsx?|tsx?|mjs|cjs|py|rb|go|rs|sh|zsh|bash|css|html|xml|svg|csv|log|ini|conf|env)$/i.test(
 						file.name,
 					)) &&
-				file.size <= 512 * 1024 &&
+				file.size <= MAX_EDITABLE_FILE_BYTES &&
 				!bytes.includes(0);
-			if (isTextLike && (!fileDirty || targetPath === selectedFile)) {
+			if (isTextLike && (!fileDirtyRef.current || targetPath === selectedFileRef.current)) {
 				openFileSeqRef.current += 1;
+				fileEditVersionRef.current += 1;
 				replaceImagePreviewUrl(null);
 				setImagePreviewStatus("idle");
+				setFileReading(false);
 				setSelectedFile(targetPath);
 				setSelectedFileSize(file.size);
 				setFileUneditableReason(null);
 				setFileContent(new TextDecoder("utf-8").decode(bytes));
 				setFileDirty(false);
-			} else if (targetPath === selectedFile) {
+			} else if (targetPath === selectedFileRef.current) {
 				await openEntryNow({
 					name: file.name,
 					path: targetPath,
@@ -477,19 +696,42 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 			}
 			await refreshDir(currentDir);
 		} catch (err) {
-			setFileError(botErrorMessage(err));
+			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setFileError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				uploadingFileRef.current = false;
+				if (mountedRef.current) setUploadingFile(false);
+			}
 		}
+	};
+
+	const handleUploadFile = (file: File) => {
+		const baseDir = currentDir.replace(/\/+$/, "") || ".";
+		const targetPath = baseDir === "." ? file.name : `${baseDir}/${file.name}`;
+		if (fileDirty && targetPath === selectedFile) {
+			setPendingSwitchAction(() => () => {
+				void uploadFileNow(file, targetPath);
+			});
+			return;
+		}
+		void uploadFileNow(file, targetPath);
 	};
 
 	const handleRunCommand = async () => {
 		const trimmed = command.trim();
-		if (!trimmed || runningCmd) return;
+		if (!trimmed || runningCmdRef.current || isRemoteDisconnected) return;
+		const reqScopeSeq = scopeSeqRef.current;
+		runningCmdRef.current = true;
+		terminalDraftRef.current = "";
 		setCommand("");
-		setHistory(prev => [trimmed, ...prev.slice(0, 29)]);
+		setHistory(prev => (prev[0] === trimmed ? prev : [trimmed, ...prev.slice(0, 29)]));
 		setHistoryIndex(-1);
 		setRunningCmd(true);
 		try {
 			const res = await runTerminal(bot.id, trimmed);
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
 			const nextChunk = [
 				`$ ${trimmed}`,
 				res.stdout.trimEnd(),
@@ -503,35 +745,128 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 				return combined.length > MAX_TERMINAL_OUTPUT_CHARS ? combined.slice(-MAX_TERMINAL_OUTPUT_CHARS) : combined;
 			});
 		} catch (err) {
+			if (!mountedRef.current || scopeSeqRef.current !== reqScopeSeq) return;
 			setTerminalOutput(prev => {
 				const combined = `${prev ? `${prev}\n\n` : ""}$ ${trimmed}\n[error] ${err instanceof Error ? err.message : String(err)}`;
 				return combined.length > MAX_TERMINAL_OUTPUT_CHARS ? combined.slice(-MAX_TERMINAL_OUTPUT_CHARS) : combined;
 			});
 		} finally {
-			setRunningCmd(false);
+			if (scopeSeqRef.current === reqScopeSeq) {
+				runningCmdRef.current = false;
+				if (mountedRef.current) setRunningCmd(false);
+			}
 		}
 	};
 
+	const handleReadClipboard = async () => {
+		if (clipboardBusyRef.current || isRemoteDisconnected) return;
+		const reqSeq = ++clipboardSeqRef.current;
+		const reqScopeSeq = scopeSeqRef.current;
+		clipboardBusyRef.current = true;
+		setClipboardBusy(true);
+		setActionError(null);
+		try {
+			const text = await readClipboard(bot.id);
+			if (!mountedRef.current || reqSeq !== clipboardSeqRef.current || scopeSeqRef.current !== reqScopeSeq) return;
+			setClipboardText(text);
+			setClipboardSaved(false);
+		} catch (err) {
+			if (mountedRef.current && reqSeq === clipboardSeqRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setActionError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				clipboardBusyRef.current = false;
+				if (mountedRef.current) setClipboardBusy(false);
+			}
+		}
+	};
+
+	const handleWriteClipboard = async () => {
+		if (clipboardBusyRef.current || isRemoteDisconnected) return;
+		const reqSeq = ++clipboardSeqRef.current;
+		const reqScopeSeq = scopeSeqRef.current;
+		const textToWrite = clipboardText;
+		clipboardBusyRef.current = true;
+		setClipboardBusy(true);
+		setActionError(null);
+		try {
+			await writeClipboard(bot.id, textToWrite);
+			if (!mountedRef.current || reqSeq !== clipboardSeqRef.current || scopeSeqRef.current !== reqScopeSeq) return;
+			setClipboardSaved(true);
+			if (clipboardSavedTimerRef.current !== null) {
+				window.clearTimeout(clipboardSavedTimerRef.current);
+			}
+			clipboardSavedTimerRef.current = window.setTimeout(() => {
+				if (mountedRef.current) setClipboardSaved(false);
+			}, 1500);
+		} catch (err) {
+			if (mountedRef.current && reqSeq === clipboardSeqRef.current && scopeSeqRef.current === reqScopeSeq) {
+				setActionError(botErrorMessage(err));
+			}
+		} finally {
+			if (scopeSeqRef.current === reqScopeSeq) {
+				clipboardBusyRef.current = false;
+				if (mountedRef.current) setClipboardBusy(false);
+			}
+		}
+	};
+
+	const handleCopyTerminalOutput = async () => {
+		if (!terminalOutput) return;
+		if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") return;
+		const plainOutput = hasAnsi(terminalOutput)
+			? parseAnsi(terminalOutput)
+					.map(seg => seg.text)
+					.join("")
+			: terminalOutput;
+		try {
+			await navigator.clipboard.writeText(plainOutput);
+			if (!mountedRef.current) return;
+			setTerminalCopied(true);
+			if (terminalCopiedTimerRef.current !== null) {
+				window.clearTimeout(terminalCopiedTimerRef.current);
+			}
+			terminalCopiedTimerRef.current = window.setTimeout(() => {
+				if (mountedRef.current) setTerminalCopied(false);
+			}, 1500);
+		} catch (err) {
+			if (mountedRef.current) setActionError(botErrorMessage(err));
+		}
+	};
+
+	const normalizedCurrentDir = currentDir.replace(/\/+$/, "") || ".";
 	const parentDir =
-		currentDir === "."
+		normalizedCurrentDir === "."
 			? null
-			: currentDir.includes("/")
-				? currentDir.slice(0, currentDir.lastIndexOf("/")) || "."
+			: normalizedCurrentDir.includes("/")
+				? normalizedCurrentDir.slice(0, normalizedCurrentDir.lastIndexOf("/")) || "."
 				: ".";
+	const dirBreadcrumbs = useMemo(() => {
+		if (normalizedCurrentDir === ".") return [];
+		const hasLeadingSlash = normalizedCurrentDir.startsWith("/");
+		const parts = normalizedCurrentDir.split("/").filter(Boolean);
+		return parts.map((name, idx) => ({
+			name,
+			path: `${hasLeadingSlash ? "/" : ""}${parts.slice(0, idx + 1).join("/")}`,
+		}));
+	}, [normalizedCurrentDir]);
 
 	const handleOpenLocalFolder = () => {
 		const openPath = typeof window !== "undefined" ? window.omp?.system?.openPath : undefined;
 		if (!effectiveWorkDir || typeof openPath !== "function") return;
 		setActionError(null);
-		void openPath(effectiveWorkDir).then(res => {
-			if (!res.ok && res.error) setActionError(res.error);
-		});
+		void openPath(effectiveWorkDir)
+			.then(res => {
+				if (mountedRef.current && !res.ok && res.error) setActionError(res.error);
+			})
+			.catch(err => {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+			});
 	};
 
-	const showContainerControls =
-		!isLocalMode &&
-		!isNativeRemote &&
-		(containerDetailsOpen || computer?.state !== "running" || Boolean(computer?.restartRequired));
+	const forcedContainerDetails = computer?.state !== "running" || Boolean(computer?.restartRequired);
+	const showContainerControls = !isLocalMode && !isNativeRemote && (containerDetailsOpen || forcedContainerDetails);
 
 	return (
 		<div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
@@ -576,7 +911,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							title={effectiveWorkDir || undefined}
 							className="mt-0.5 truncate text-omp-xxs text-(--omp-muted)"
 						>
-							{effectiveWorkDir ? displayWorkspacePath(effectiveWorkDir) : t("bots.remoteOnly")}
+							{effectiveWorkDir ? displayWorkspacePath(effectiveWorkDir) : t("bots.remoteNativeReady")}
 						</div>
 					</div>
 					<Button size="sm" variant="ghost" onClick={onOpenSettings}>
@@ -608,12 +943,22 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							)}
 							{!isHeadless &&
 								(computer?.takeover ? (
-									<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={takeoverBusy || isRemoteDisconnected}
+										onClick={() => void handleRelease()}
+									>
 										<Play size={12} className="mr-1" />
 										{t("bots.release")}
 									</Button>
 								) : (
-									<Button size="sm" variant="secondary" onClick={() => setTakeoverConfirmOpen(true)}>
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={computerState !== "running" || takeoverBusy || isRemoteDisconnected}
+										onClick={() => setTakeoverConfirmOpen(true)}
+									>
 										<Hand size={12} className="mr-1" />
 										{t("bots.takeover")}
 									</Button>
@@ -654,8 +999,16 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								<Spinner size="sm" />
 							</div>
 						) : vncError ? (
-							<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
-								{vncError}
+							<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
+								<span className="min-w-0 flex-1 break-words">{vncError}</span>
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={isRemoteDisconnected}
+									onClick={() => setVncRetrySeq(seq => seq + 1)}
+								>
+									{t("common.retry")}
+								</Button>
 							</div>
 						) : inlineVncUrl ? (
 							<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
@@ -678,7 +1031,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							<button
 								type="button"
 								aria-expanded={showContainerControls}
-								onClick={() => setContainerDetailsOpen(prev => !prev)}
+								onClick={() => {
+									if (!forcedContainerDetails) setContainerDetailsOpen(prev => !prev);
+								}}
 								className="flex w-full items-center justify-between gap-2 text-omp-xxs text-(--omp-text-secondary) hover:text-(--omp-text)"
 							>
 								<span className="inline-flex items-center gap-1.5 font-medium">
@@ -752,7 +1107,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 											<Button
 												size="sm"
 												variant="secondary"
-												disabled={containerBusy}
+												disabled={containerBusy || isRemoteDisconnected}
 												onClick={() => setRecreateConfirm({ open: true, pull: false })}
 											>
 												{t("bots.container.recreate")}
@@ -765,7 +1120,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 											<Button
 												size="sm"
 												variant="secondary"
-												disabled={containerBusy}
+												disabled={containerBusy || isRemoteDisconnected}
 												onClick={() => void handleContainerAction("start")}
 											>
 												<Play size={11} className="mr-1" />
@@ -776,7 +1131,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 												<Button
 													size="sm"
 													variant="ghost"
-													disabled={containerBusy}
+													disabled={containerBusy || isRemoteDisconnected}
 													onClick={() => void handleContainerAction("restart")}
 												>
 													<RotateCw size={11} className="mr-1" />
@@ -785,7 +1140,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 												<Button
 													size="sm"
 													variant="ghost"
-													disabled={containerBusy}
+													disabled={containerBusy || isRemoteDisconnected}
 													onClick={() => void handleContainerAction("stop")}
 												>
 													<Square size={11} className="mr-1" />
@@ -796,7 +1151,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 										<Button
 											size="sm"
 											variant="ghost"
-											disabled={containerBusy}
+											disabled={containerBusy || isRemoteDisconnected}
 											onClick={() => setRecreateConfirm({ open: true, pull: true })}
 										>
 											<ArrowUpCircle size={11} className="mr-1" />
@@ -804,10 +1159,12 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 										</Button>
 										<button
 											type="button"
-											disabled={statsLoading}
+											disabled={
+												statsLoading || containerBusy || isRemoteDisconnected || computerState !== "running"
+											}
 											onClick={() => void loadStats()}
 											aria-label={t("common.refresh")}
-											className="ml-auto inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text)"
+											className="ml-auto inline-flex items-center gap-1 text-omp-xxs text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
 										>
 											<RefreshCw size={11} className={cx(statsLoading && "animate-spin")} />
 										</button>
@@ -838,6 +1195,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						<Button
 							size="sm"
 							variant="ghost"
+							disabled={isRemoteDisconnected}
 							aria-label={t("bots.refreshFiles")}
 							onClick={() => void refreshDir(currentDir)}
 						>
@@ -849,21 +1207,57 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							className="hidden"
 							onChange={event => {
 								const file = event.target.files?.[0];
-								if (file) void handleUploadFile(file);
+								if (file) handleUploadFile(file);
 								event.currentTarget.value = "";
 							}}
 						/>
-						<Button size="sm" variant="secondary" onClick={() => uploadInputRef.current?.click()}>
+						<Button
+							size="sm"
+							variant="secondary"
+							disabled={uploadingFile || isRemoteDisconnected}
+							onClick={() => uploadInputRef.current?.click()}
+						>
 							<Upload size={12} className="mr-1" />
 							{t("bots.upload")}
 						</Button>
 					</div>
 				</div>
 
-				{currentDir !== "." && (
-					<div title={currentDir} className="mt-1.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
-						{currentDir}
-					</div>
+				{dirBreadcrumbs.length > 0 && (
+					<nav
+						aria-label={t("bots.filesTitle")}
+						title={currentDir}
+						className="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-omp-xxs text-(--omp-muted)"
+					>
+						<button
+							type="button"
+							onClick={() => handleNavigateDir(".")}
+							className="rounded px-1 hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						>
+							.
+						</button>
+						{dirBreadcrumbs.map((crumb, idx) => {
+							const isLeaf = idx === dirBreadcrumbs.length - 1;
+							return (
+								<span key={crumb.path} className="inline-flex min-w-0 items-center gap-1">
+									<span aria-hidden="true" className="opacity-50">
+										/
+									</span>
+									{isLeaf ? (
+										<span className="truncate text-(--omp-text-secondary)">{crumb.name}</span>
+									) : (
+										<button
+											type="button"
+											onClick={() => handleNavigateDir(crumb.path)}
+											className="truncate rounded px-1 hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+										>
+											{crumb.name}
+										</button>
+									)}
+								</span>
+							);
+						})}
+					</nav>
 				)}
 
 				<div
@@ -923,6 +1317,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								<Button
 									size="sm"
 									variant="ghost"
+									disabled={isRemoteDisconnected}
 									aria-label={t("bots.download")}
 									onClick={() => void handleDownload()}
 								>
@@ -932,7 +1327,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 									<Button
 										size="sm"
 										variant="primary"
-										disabled={!fileDirty || fileLoading}
+										disabled={!fileDirty || fileReading || fileSaving || isRemoteDisconnected}
 										onClick={() => void handleSaveFile()}
 									>
 										{t("bots.write")}
@@ -967,18 +1362,28 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 											})}
 								</div>
 								<div>
-									<Button size="sm" variant="secondary" onClick={() => void handleDownload()}>
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={isRemoteDisconnected}
+										onClick={() => void handleDownload()}
+									>
 										<Download size={12} className="mr-1" />
 										{t("bots.download")}
 									</Button>
 								</div>
 							</div>
+						) : fileReading ? (
+							<div className="omp-bot-surface-subtle flex h-28 items-center justify-center rounded-lg border border-(--omp-border)">
+								<Spinner size="sm" />
+							</div>
 						) : (
 							<TextArea
-								aria-label={selectedFile || t("bots.files")}
+								aria-label={selectedFile || t("bots.filesTitle")}
 								rows={5}
 								value={fileContent}
 								onChange={event => {
+									fileEditVersionRef.current += 1;
 									setFileContent(event.target.value);
 									setFileDirty(true);
 								}}
@@ -1003,90 +1408,93 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 							<span>{t("settings.tabs.advanced")}</span>
 						</span>
 						<span className="text-omp-xxs">
-							{t("bots.clipboard")} · {t("bots.terminal")}
+							{showClipboard ? `${t("bots.clipboard")} · ${t("bots.terminal")}` : t("bots.terminal")}
 						</span>
 					</button>
 
 					{remoteAdvancedOpen && (
 						<div className="mt-3 flex flex-col gap-3 border-t border-(--omp-border-muted)/60 pt-3">
 							{/* Remote Clipboard */}
-							<div className="flex flex-col gap-2">
-								<button
-									type="button"
-									aria-expanded={clipboardOpen}
-									onClick={() => setClipboardOpen(prev => !prev)}
-									className="flex w-full items-center justify-between text-omp-xs font-medium text-(--omp-text)"
-								>
-									<span className="inline-flex items-center gap-1.5">
-										<Clipboard size={12} />
-										{t("bots.clipboard")}
-									</span>
-									<span className="text-omp-xxs text-(--omp-muted)">{clipboardOpen ? "−" : "+"}</span>
-								</button>
-								{clipboardOpen && (
-									<div className="flex flex-col gap-2">
-										<TextArea
-											aria-label={t("bots.clipboard")}
-											rows={2}
-											value={clipboardText}
-											onChange={event => setClipboardText(event.target.value)}
-										/>
-										<div className="flex justify-end gap-1.5">
-											<Button
-												size="sm"
-												variant="secondary"
-												onClick={() => {
-													setActionError(null);
-													void readClipboard(bot.id)
-														.then(setClipboardText)
-														.catch(err => setActionError(botErrorMessage(err)));
+							{showClipboard && (
+								<div className="flex flex-col gap-2">
+									<button
+										type="button"
+										aria-expanded={clipboardOpen}
+										onClick={() => setClipboardOpen(prev => !prev)}
+										className="flex w-full items-center justify-between text-omp-xs font-medium text-(--omp-text)"
+									>
+										<span className="inline-flex items-center gap-1.5">
+											<Clipboard size={12} />
+											{t("bots.clipboard")}
+										</span>
+										<span className="text-omp-xxs text-(--omp-muted)">{clipboardOpen ? "−" : "+"}</span>
+									</button>
+									{clipboardOpen && (
+										<div className="flex flex-col gap-2">
+											<TextArea
+												aria-label={t("bots.clipboard")}
+												rows={2}
+												value={clipboardText}
+												onChange={event => {
+													setClipboardText(event.target.value);
+													setClipboardSaved(false);
 												}}
-											>
-												{t("bots.read")}
-											</Button>
-											<Button
-												size="sm"
-												variant="primary"
-												onClick={() => {
-													setActionError(null);
-													void writeClipboard(bot.id, clipboardText)
-														.then(() => {
-															setClipboardSaved(true);
-															if (clipboardSavedTimerRef.current !== null) {
-																window.clearTimeout(clipboardSavedTimerRef.current);
-															}
-															clipboardSavedTimerRef.current = window.setTimeout(
-																() => setClipboardSaved(false),
-																1500,
-															);
-														})
-														.catch(err => setActionError(botErrorMessage(err)));
-												}}
-											>
-												{clipboardSaved && <Check size={12} className="mr-1" />}
-												{t("bots.write")}
-											</Button>
+											/>
+											<div className="flex justify-end gap-1.5">
+												<Button
+													size="sm"
+													variant="secondary"
+													disabled={clipboardBusy || isRemoteDisconnected}
+													onClick={() => void handleReadClipboard()}
+												>
+													{t("bots.read")}
+												</Button>
+												<Button
+													size="sm"
+													variant="primary"
+													disabled={clipboardBusy || isRemoteDisconnected}
+													onClick={() => void handleWriteClipboard()}
+												>
+													{clipboardSaved && <Check size={12} className="mr-1" />}
+													{t("bots.write")}
+												</Button>
+											</div>
 										</div>
-									</div>
-								)}
-							</div>
+									)}
+								</div>
+							)}
 
 							{/* Remote Shell */}
-							<div className="flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2.5">
+							<div
+								className={cx(
+									"flex flex-col gap-2",
+									showClipboard && "border-t border-(--omp-border-muted)/60 pt-2.5",
+								)}
+							>
 								<div className="flex items-center justify-between gap-2">
 									<span className="inline-flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
 										<Terminal size={12} />
 										{t("bots.terminal")}
 									</span>
 									{terminalOutput && (
-										<button
-											type="button"
-											aria-label={t("bots.clearOutput")}
-											onClick={() => setTerminalOutput("")}
-											className="text-(--omp-muted) hover:text-(--omp-text)"
-										>
-											<Trash2 size={12} />
-										</button>
+										<div className="flex items-center gap-2">
+											<button
+												type="button"
+												aria-label={terminalCopied ? t("bots.remoteDeploy.copied") : t("links.copy")}
+												onClick={() => void handleCopyTerminalOutput()}
+												className="text-(--omp-muted) hover:text-(--omp-text)"
+											>
+												{terminalCopied ? <Check size={12} /> : <Copy size={12} />}
+											</button>
+											<button
+												type="button"
+												aria-label={t("bots.clearOutput")}
+												onClick={() => setTerminalOutput("")}
+												className="text-(--omp-muted) hover:text-(--omp-text)"
+											>
+												<Trash2 size={12} />
+											</button>
+										</div>
 									)}
 								</div>
 								<div className="flex items-center gap-1.5">
@@ -1095,9 +1503,12 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 										aria-label={t("bots.terminal")}
 										wrapperClassName="min-w-0 flex-1"
 										value={command}
-										placeholder={t("bots.commandPlaceholder")}
+										placeholder={
+											isNativeRemote ? t("bots.commandPlaceholderLocal") : t("bots.commandPlaceholder")
+										}
 										onChange={event => {
 											setCommand(event.target.value);
+											if (historyIndex === -1) terminalDraftRef.current = event.target.value;
 											setHistoryIndex(-1);
 										}}
 										onKeyDown={event => {
@@ -1107,6 +1518,9 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 												void handleRunCommand();
 											} else if (event.key === "ArrowUp" && history.length > 0) {
 												event.preventDefault();
+												if (historyIndex === -1) {
+													terminalDraftRef.current = command;
+												}
 												const nextIdx = Math.min(history.length - 1, historyIndex + 1);
 												setHistoryIndex(nextIdx);
 												setCommand(history[nextIdx] ?? "");
@@ -1114,7 +1528,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 												event.preventDefault();
 												if (historyIndex === 0) {
 													setHistoryIndex(-1);
-													setCommand("");
+													setCommand(terminalDraftRef.current);
 												} else {
 													const nextIdx = historyIndex - 1;
 													setHistoryIndex(nextIdx);
@@ -1128,7 +1542,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 										size="sm"
 										variant="primary"
 										className="shrink-0"
-										disabled={!command.trim() || runningCmd}
+										disabled={!command.trim() || runningCmd || isRemoteDisconnected}
 										onClick={() => void handleRunCommand()}
 									>
 										{t("bots.run")}
@@ -1136,7 +1550,7 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 								</div>
 								{terminalOutput && (
 									<pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border) bg-(--omp-input-bg) p-2 font-mono text-omp-xxs text-(--omp-text)">
-										{terminalOutput}
+										<OutputText text={terminalOutput} />
 									</pre>
 								)}
 							</div>
@@ -1201,21 +1615,57 @@ export function BotComputerPanel({ bot, onOpenSettings }: BotComputerPanelProps)
 						</div>
 						<div className="flex items-center gap-1.5">
 							{computer?.takeover ? (
-								<Button size="sm" variant="secondary" onClick={() => void handleRelease()}>
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={takeoverBusy || isRemoteDisconnected}
+									onClick={() => void handleRelease()}
+								>
 									<Play size={12} className="mr-1" />
 									{t("bots.release")}
 								</Button>
 							) : (
-								<Button size="sm" variant="primary" onClick={() => setTakeoverConfirmOpen(true)}>
+								<Button
+									size="sm"
+									variant="primary"
+									disabled={computerState !== "running" || takeoverBusy || isRemoteDisconnected}
+									onClick={() => setTakeoverConfirmOpen(true)}
+								>
 									<Hand size={12} className="mr-1" />
 									{t("bots.takeover")}
 								</Button>
 							)}
 						</div>
 					</div>
-					{vncError ? (
-						<div className="rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
-							{vncError}
+					{computerState !== "running" ? (
+						<div className="omp-bot-surface-subtle flex h-[70vh] flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-(--omp-border-muted) p-6 text-center text-omp-xs text-(--omp-muted)">
+							<span>{t("bots.computerOffline")}</span>
+							<div className="flex items-center gap-2">
+								<Button
+									size="sm"
+									variant="primary"
+									disabled={containerBusy || isRemoteDisconnected}
+									onClick={() => void handleContainerAction("start")}
+								>
+									<Play size={12} className="mr-1" />
+									{t("bots.container.start")}
+								</Button>
+								<Button size="sm" variant="secondary" onClick={() => setVncExpanded(false)}>
+									{t("common.close")}
+								</Button>
+							</div>
+						</div>
+					) : vncError ? (
+						<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/35 bg-(--omp-error-dim) p-3 text-omp-xs text-(--omp-error)">
+							<span className="min-w-0 flex-1 break-words">{vncError}</span>
+							<Button
+								size="sm"
+								variant="secondary"
+								disabled={isRemoteDisconnected}
+								onClick={() => setVncRetrySeq(seq => seq + 1)}
+							>
+								{t("common.retry")}
+							</Button>
 						</div>
 					) : modalVncUrl ? (
 						<iframe

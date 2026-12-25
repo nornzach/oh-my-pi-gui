@@ -311,4 +311,17 @@ describe("ConversationIndex", () => {
 		// Overlapping terms advance by +1 instead of skipping adjacent non-overlapping matches.
 		expect(buildSnippet("aaaaa", ["aaa", "aa"])).toBe(`${MARK_OPEN}aaa${MARK_CLOSE}${MARK_OPEN}aa${MARK_CLOSE}`);
 	});
+
+	it("returns unavailable cleanly after close() and allows idempotent close()", async () => {
+		index.close();
+		expect(() => index.close()).not.toThrow();
+		expect(index.search("anything")).toEqual({ results: [], indexed: 0, indexing: null, unavailable: true });
+		expect(await index.searchFresh("anything")).toEqual({
+			results: [],
+			indexed: 0,
+			indexing: null,
+			unavailable: true,
+		});
+		expect(index.snippetsForPaths("anything", ["/proj/a/x.jsonl"]).size).toBe(0);
+	});
 });

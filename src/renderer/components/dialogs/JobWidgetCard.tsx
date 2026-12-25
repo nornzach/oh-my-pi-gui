@@ -34,9 +34,11 @@ function TrendTag({ trend }: { trend: RpcJobWidgetTrend }) {
 function SparkBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "spark" }> }) {
 	// Columns, newest right — mirroring the TUI sparkline.
 	const { values, min, max, marks } = block;
+	const safeMin = Number.isFinite(min) ? min : 0;
+	const safeMax = Number.isFinite(max) ? max : safeMin;
 	const W = Math.max(values.length, 1);
-	const range = Math.max(max - min, Number.EPSILON);
-	const barH = (v: number) => Math.max(0.05, (v - min) / range);
+	const range = Math.max(safeMax - safeMin, Number.EPSILON);
+	const barH = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0.05, (v - safeMin) / range)) : 0.05);
 	const color = toneColor(block.tone) ?? "var(--omp-accent)";
 	return (
 		<div>
@@ -47,12 +49,12 @@ function SparkBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "spar
 				</span>
 			</div>
 			<svg aria-hidden className="mt-0.5 h-7 w-full" preserveAspectRatio="none" viewBox={`0 0 ${W} 100`}>
-				{marks?.map(mark => {
-					const y = 100 - ((mark.value - min) / range) * 100;
-					if (y < 0 || y > 100) return null;
+				{marks?.map((mark, index) => {
+					const y = Number.isFinite(mark.value) ? 100 - ((mark.value - safeMin) / range) * 100 : Number.NaN;
+					if (!Number.isFinite(y) || y < 0 || y > 100) return null;
 					return (
 						<line
-							key={`${mark.value}:${mark.label}`}
+							key={`${mark.value}:${mark.label}:${index}`}
 							stroke={toneColor(mark.tone) ?? "var(--omp-dim)"}
 							strokeDasharray="2 2"
 							strokeWidth="0.5"
@@ -79,8 +81,8 @@ function SparkBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "spar
 			</svg>
 			{marks?.length ? (
 				<div className="mt-0.5 flex flex-wrap gap-x-2 text-(--omp-dim)">
-					{marks.map(mark => (
-						<span key={`${mark.value}:${mark.label}`} style={{ color: toneColor(mark.tone) }}>
+					{marks.map((mark, index) => (
+						<span key={`${mark.value}:${mark.label}:${index}`} style={{ color: toneColor(mark.tone) }}>
 							{mark.label}
 						</span>
 					))}
@@ -91,33 +93,39 @@ function SparkBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "spar
 }
 
 function BarsBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "bars" }> }) {
+	const safeMax = Number.isFinite(block.max) && block.max > 0 ? block.max : 0;
 	return (
 		<div>
 			<div className="text-(--omp-dim)">{block.label}</div>
-			{block.items.map(item => (
-				<div className="mt-0.5 flex items-center gap-1.5" key={item.label}>
-					<span className="w-16 shrink-0 truncate text-(--omp-dim)" title={item.label}>
-						{item.label}
-					</span>
-					<div className="h-1.5 min-w-0 flex-1 rounded-sm bg-(--omp-border-muted)">
-						<div
-							className="h-full rounded-sm"
-							style={{
-								width: `${Math.max(0, Math.min(1, block.max > 0 ? item.value / block.max : 0)) * 100}%`,
-								background: toneColor(item.tone) ?? "var(--omp-accent)",
-							}}
-						/>
+			{block.items.map((item, index) => {
+				const ratio =
+					safeMax > 0 && Number.isFinite(item.value) ? Math.max(0, Math.min(1, item.value / safeMax)) : 0;
+				return (
+					<div className="mt-0.5 flex items-center gap-1.5" key={`${item.label}:${index}`}>
+						<span className="w-16 shrink-0 truncate text-(--omp-dim)" title={item.label}>
+							{item.label}
+						</span>
+						<div className="h-1.5 min-w-0 flex-1 rounded-sm bg-(--omp-border-muted)">
+							<div
+								className="h-full rounded-sm"
+								style={{
+									width: `${ratio * 100}%`,
+									background: toneColor(item.tone) ?? "var(--omp-accent)",
+								}}
+							/>
+						</div>
+						<span className="shrink-0 tabular-nums" style={{ color: toneColor(item.tone) }}>
+							{item.text}
+						</span>
 					</div>
-					<span className="shrink-0 tabular-nums" style={{ color: toneColor(item.tone) }}>
-						{item.text}
-					</span>
-				</div>
-			))}
+				);
+			})}
 		</div>
 	);
 }
 
 function MeterBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "meter" }> }) {
+	const ratio = Number.isFinite(block.value) ? Math.max(0, Math.min(1, block.value)) : 0;
 	return (
 		<div>
 			<div className="flex items-baseline justify-between gap-2">
@@ -130,7 +138,7 @@ function MeterBlock({ block }: { block: Extract<RpcJobWidgetBlock, { kind: "mete
 				<div
 					className="h-full rounded-sm"
 					style={{
-						width: `${Math.max(0, Math.min(1, block.value)) * 100}%`,
+						width: `${ratio * 100}%`,
 						background: toneColor(block.tone) ?? "var(--omp-accent)",
 					}}
 				/>

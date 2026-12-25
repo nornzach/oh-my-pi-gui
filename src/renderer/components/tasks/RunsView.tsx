@@ -5,7 +5,7 @@
  */
 
 import { CheckCircle2, History, Inbox, XCircle } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { TaskRun } from "../../../shared/scheduler-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -81,6 +81,7 @@ export function RunsView() {
 	const selectRun = useSchedulerStore(state => state.selectRun);
 	const titles = useTitles();
 	const [filter, setFilter] = useState<RunFilter>("all");
+	const [fetchedRun, setFetchedRun] = useState<TaskRun | null>(null);
 	const matches = (run: TaskRun, id: RunFilter) =>
 		id === "all" ? true : id === "running" ? run.state === "running" || run.state === "queued" : attention(run);
 	const shown = runs.filter(run => matches(run, filter));
@@ -88,7 +89,36 @@ export function RunsView() {
 		attention: runs.filter(run => matches(run, "attention")).length,
 		running: runs.filter(run => matches(run, "running")).length,
 	};
-	const selected = shown.find(run => run.id === selectedRunId) ?? shown[0] ?? null;
+
+	// When navigated directly to a run (e.g. from a notice or Insights), ensure the active filter does not hide it.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: only adjust filter when the target run selection changes.
+	useEffect(() => {
+		if (!selectedRunId) return;
+		const target = runs.find(run => run.id === selectedRunId);
+		if (target && !matches(target, filter)) setFilter("all");
+	}, [selectedRunId]);
+
+	// Fetch a run that aged past the snapshot window (e.g. clicked from 90-day Insights).
+	useEffect(() => {
+		if (!selectedRunId || runs.some(run => run.id === selectedRunId)) {
+			setFetchedRun(null);
+			return;
+		}
+		let current = true;
+		window.omp.scheduler.getRun(selectedRunId).then(
+			run => current && setFetchedRun(run),
+			() => current && setFetchedRun(null),
+		);
+		return () => {
+			current = false;
+		};
+	}, [selectedRunId, runs]);
+
+	const selected =
+		shown.find(run => run.id === selectedRunId) ??
+		(fetchedRun && fetchedRun.id === selectedRunId ? fetchedRun : null) ??
+		shown[0] ??
+		null;
 
 	if (runs.length === 0) {
 		return (
@@ -148,6 +178,7 @@ function ReviewActions({ run }: { run: TaskRun }) {
 	const [note, setNote] = useState("");
 	const [busy, setBusy] = useState<"accepted" | "rejected" | null>(null);
 	const decide = async (decision: "accepted" | "rejected") => {
+		if (busy !== null) return;
 		setBusy(decision);
 		try {
 			await review(run.id, decision, decision === "rejected" ? note.trim() || undefined : undefined);
@@ -155,7 +186,7 @@ function ReviewActions({ run }: { run: TaskRun }) {
 			setBusy(null);
 		}
 	};
-	const editsFiles = run.worktree !== undefined;
+	const editsFiles = run.worktree !== undefined && (!run.worktree.removed || run.worktree.committed);
 
 	return (
 		<div className="omp-fade-in shrink-0 border-t border-(--omp-border-muted) px-6 py-3">
@@ -163,6 +194,7 @@ function ReviewActions({ run }: { run: TaskRun }) {
 				<div className="flex flex-col gap-2">
 					<TextArea
 						autoFocus
+						disabled={busy !== null}
 						hint={t("tasks.review.rejectHint")}
 						label={t("tasks.review.rejectLabel")}
 						onChange={event => setNote(event.target.value)}
@@ -170,10 +202,11 @@ function ReviewActions({ run }: { run: TaskRun }) {
 						value={note}
 					/>
 					<div className="flex justify-end gap-2">
-						<Button onClick={() => setRejecting(false)} size="sm" variant="ghost">
+						<Button disabled={busy !== null} onClick={() => setRejecting(false)} size="sm" variant="ghost">
 							{t("common.cancel")}
 						</Button>
 						<Button
+							disabled={busy !== null}
 							icon={<XCircle size={12} />}
 							loading={busy === "rejected"}
 							onClick={() => void decide("rejected")}
@@ -190,10 +223,11 @@ function ReviewActions({ run }: { run: TaskRun }) {
 						{t(editsFiles ? "tasks.review.hintWorktree" : "tasks.review.hint")}
 					</p>
 					<div className="flex gap-2">
-						<Button onClick={() => setRejecting(true)} size="sm" variant="ghost">
+						<Button disabled={busy !== null} onClick={() => setRejecting(true)} size="sm" variant="ghost">
 							{t("tasks.review.reject")}
 						</Button>
 						<Button
+							disabled={busy !== null}
 							icon={<CheckCircle2 size={12} />}
 							loading={busy === "accepted"}
 							onClick={() => void decide("accepted")}

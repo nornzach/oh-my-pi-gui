@@ -524,6 +524,7 @@ export type RuntimeErrorSource =
 	| "sidecar-restart"
 	| "scheduler"
 	| "conversation-index"
+	| "memory-watcher"
 	| "local-bots"
 	| "main-process"
 	| "main-uncaught"

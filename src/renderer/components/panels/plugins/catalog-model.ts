@@ -1,6 +1,6 @@
 /** Pure helpers behind the Plugins page: display names, search and filtering. */
 
-import { pluginLogoOwner } from "../../../../shared/plugin-source";
+import { parseGithubRepo, pluginLogoOwner } from "../../../../shared/plugin-source";
 import type { RpcMarketplaceInfo, RpcMarketplacePluginInfo } from "../../../../shared/rpc-types";
 
 export const OPENAI_MARKETPLACE = "openai-curated";
@@ -117,12 +117,30 @@ function matchesQuery(plugin: CatalogPlugin, terms: string[]): boolean {
 function remoteOrigin({ source }: RpcMarketplacePluginInfo): string | null {
 	if (source === undefined || typeof source === "string") return null;
 	switch (source.source) {
-		case "github":
-			return `github:${source.repo.toLowerCase()}`;
-		case "url":
-			return `git:${source.url.toLowerCase().replace(/\.git$/, "")}`;
-		case "git-subdir":
-			return `git:${source.url.toLowerCase().replace(/\.git$/, "")}#${source.path}`;
+		case "github": {
+			const gh = parseGithubRepo(source.repo);
+			return gh
+				? `github:${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`
+				: `github:${source.repo.toLowerCase()}`;
+		}
+		case "url": {
+			const gh = parseGithubRepo(source.url);
+			if (gh) return `github:${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`;
+			return `git:${source.url
+				.toLowerCase()
+				.replace(/\/+$/, "")
+				.replace(/\.git$/, "")}`;
+		}
+		case "git-subdir": {
+			const gh = parseGithubRepo(source.url);
+			const base = gh
+				? `github:${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`
+				: `git:${source.url
+						.toLowerCase()
+						.replace(/\/+$/, "")
+						.replace(/\.git$/, "")}`;
+			return `${base}#${source.path}`;
+		}
 		case "npm":
 			return `npm:${source.package}`;
 	}

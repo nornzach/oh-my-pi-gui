@@ -1,6 +1,6 @@
 import { parseHTML } from "linkedom";
 import { afterEach, describe, expect, it } from "vitest";
-import { isTopmostDialog, registerDialogLayer } from "./dialog-layer";
+import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "./dialog-layer";
 
 const parsed = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {
@@ -34,5 +34,84 @@ describe("dialog interaction layers", () => {
 
 		closePalette();
 		expect(isTopmostDialog(settings)).toBe(true);
+	});
+
+	it("hasBlockingPopup ignores data-yields-to-dialog popups and popups inside lower dialogs", () => {
+		const lowerDialog = parsed.document.createElement("div");
+		lowerDialog.setAttribute("role", "dialog");
+		const lowerListbox = parsed.document.createElement("div");
+		lowerListbox.setAttribute("role", "listbox");
+		lowerDialog.appendChild(lowerListbox);
+
+		const topDialog = parsed.document.createElement("div");
+		topDialog.setAttribute("role", "dialog");
+
+		const yieldingMenu = parsed.document.createElement("div");
+		yieldingMenu.setAttribute("role", "menu");
+		yieldingMenu.setAttribute("data-yields-to-dialog", "");
+
+		const yieldingListbox = parsed.document.createElement("div");
+		yieldingListbox.setAttribute("role", "listbox");
+		yieldingListbox.setAttribute("data-yields-to-dialog", "");
+
+		parsed.document.body.append(lowerDialog, topDialog, yieldingMenu, yieldingListbox);
+
+		// Neither lowerDialog's listbox nor yielding background popups block topDialog.
+		expect(hasBlockingPopup(topDialog)).toBe(false);
+		expect(hasBlockingPopup(topDialog, { includeListbox: true })).toBe(false);
+
+		// A listbox opened inside topDialog itself blocks topDialog when includeListbox is true.
+		const ownListbox = parsed.document.createElement("div");
+		ownListbox.setAttribute("role", "listbox");
+		topDialog.appendChild(ownListbox);
+		expect(hasBlockingPopup(topDialog)).toBe(false);
+		expect(hasBlockingPopup(topDialog, { includeListbox: true })).toBe(true);
+		ownListbox.remove();
+
+		// A portaled ContextMenu on document.body (outside any dialog, without data-yields-to-dialog) blocks topDialog.
+		const contextMenu = parsed.document.createElement("div");
+		contextMenu.setAttribute("role", "menu");
+		parsed.document.body.appendChild(contextMenu);
+		expect(hasBlockingPopup(topDialog)).toBe(true);
+	});
+
+	it("hasBlockingPopup recognizes data-escape-popup in both modes and honors options.ignore", () => {
+		const lowerDialog = parsed.document.createElement("div");
+		lowerDialog.setAttribute("role", "dialog");
+		const lowerPopup = parsed.document.createElement("div");
+		lowerPopup.setAttribute("data-escape-popup", "");
+		lowerDialog.appendChild(lowerPopup);
+
+		const topDialog = parsed.document.createElement("div");
+		topDialog.setAttribute("role", "dialog");
+
+		const yieldingPopup = parsed.document.createElement("div");
+		yieldingPopup.setAttribute("data-escape-popup", "");
+		yieldingPopup.setAttribute("data-yields-to-dialog", "");
+
+		parsed.document.body.append(lowerDialog, topDialog, yieldingPopup);
+
+		// Neither lowerDialog's popup nor a yielding popup blocks topDialog.
+		expect(hasBlockingPopup(topDialog)).toBe(false);
+		expect(hasBlockingPopup(topDialog, { includeListbox: true })).toBe(false);
+
+		// A data-escape-popup inside topDialog blocks in both default and includeListbox modes
+		// (even with no role="listbox" child), while options.ignore skips popups inside itself.
+		const selectWrapper = parsed.document.createElement("div");
+		const dropdown = parsed.document.createElement("div");
+		dropdown.setAttribute("data-escape-popup", "");
+		selectWrapper.appendChild(dropdown);
+		topDialog.appendChild(selectWrapper);
+
+		expect(hasBlockingPopup(topDialog)).toBe(true);
+		expect(hasBlockingPopup(topDialog, { includeListbox: true })).toBe(true);
+		expect(hasBlockingPopup(topDialog, { ignore: selectWrapper })).toBe(false);
+		expect(hasBlockingPopup(topDialog, { includeListbox: true, ignore: selectWrapper })).toBe(false);
+
+		// Another blocking popup (e.g. a portaled ContextMenu) outside `ignore` still blocks.
+		const contextMenu = parsed.document.createElement("div");
+		contextMenu.setAttribute("role", "menu");
+		parsed.document.body.appendChild(contextMenu);
+		expect(hasBlockingPopup(topDialog, { ignore: selectWrapper })).toBe(true);
 	});
 });

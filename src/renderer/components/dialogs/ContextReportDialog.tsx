@@ -40,12 +40,19 @@ function ContextReportBody() {
 
 	useEffect(() => {
 		let cancelled = false;
+		setLoading(true);
+		setError(null);
+		setReport(null);
 		void tabRpc
 			.getContextReport()
 			.then(response => {
 				if (cancelled) return;
-				if (response.success) setReport(response.data as RpcContextReportResult);
-				else setError(describeError(response.error));
+				if (response.success) {
+					setError(null);
+					setReport(response.data as RpcContextReportResult);
+				} else {
+					setError(describeError(response.error));
+				}
 			})
 			.catch(cause => {
 				if (!cancelled) setError(describeError(cause));
@@ -90,7 +97,10 @@ function ContextReportBody() {
 							? t("contextReport.usedOf", {
 									used: formatTokens(usedTokens),
 									window: formatTokens(contextWindow),
-									percent: Math.round((usedTokens / contextWindow) * 100),
+									percent:
+										Number.isFinite(usedTokens) && contextWindow > 0
+											? Math.round((usedTokens / contextWindow) * 100)
+											: 0,
 								})
 							: t("contextReport.usedWithoutWindow", { used: formatTokens(usedTokens) })
 						: capacityKnown

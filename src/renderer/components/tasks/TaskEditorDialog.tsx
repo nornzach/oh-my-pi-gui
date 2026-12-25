@@ -4,7 +4,7 @@
  */
 
 import { useState } from "react";
-import type { TaskDraft } from "../../../shared/scheduler-types";
+import type { DraftProblem, TaskDraft } from "../../../shared/scheduler-types";
 import { useT } from "../../lib/i18n";
 import { type TaskEditorState, useSchedulerStore } from "../../stores/scheduler";
 import { Button, Modal } from "../common";
@@ -25,10 +25,12 @@ function TaskEditor({ draftKey, editor }: { draftKey: string; editor: TaskEditor
 	const t = useT();
 	const closeEditor = useSchedulerStore(state => state.closeEditor);
 	const [draft, setDraft] = useState(() => drafts.get(draftKey) ?? editor.initial);
+	const [saveProblems, setSaveProblems] = useState<DraftProblem[]>([]);
 	const [saving, setSaving] = useState(false);
 	const editingId = editor.mode === "edit" ? editor.taskId : undefined;
 
-	const problems = useDraftProblems(draft, editingId);
+	const liveProblems = useDraftProblems(draft, editingId);
+	const problems = saveProblems.length > 0 ? saveProblems : liveProblems;
 
 	const save = async () => {
 		if (saving || problems.length) return;
@@ -38,6 +40,8 @@ function TaskEditor({ draftKey, editor }: { draftKey: string; editor: TaskEditor
 			if (result.ok) {
 				drafts.delete(draftKey);
 				if (useSchedulerStore.getState().editor === editor) closeEditor();
+			} else if (result.problems.length > 0) {
+				setSaveProblems(result.problems);
 			}
 		} finally {
 			setSaving(false);
@@ -58,8 +62,10 @@ function TaskEditor({ draftKey, editor }: { draftKey: string; editor: TaskEditor
 				<fieldset disabled={saving}>
 					<TaskForm
 						draft={draft}
+						mode={editor.mode}
 						onChange={value => {
 							drafts.set(draftKey, value);
+							setSaveProblems([]);
 							setDraft(value);
 						}}
 						problems={problems}

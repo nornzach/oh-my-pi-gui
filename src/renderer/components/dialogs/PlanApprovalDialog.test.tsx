@@ -404,4 +404,29 @@ describe("PlanApprovalDialog", () => {
 		expect(usePlanApprovalStore.getState().pending).not.toBeNull();
 		expect(document.body.textContent).toContain("compaction failed: model offline");
 	});
+
+	it("blocks duplicate save dialogs and dismiss while showSaveDialog is open, and ignores late save if proposal changes", async () => {
+		const saveDialogDeferred = Promise.withResolvers<string | null>();
+		const showSaveDialog = vi.fn<SaveDialogFn>(() => saveDialogDeferred.promise);
+		const planApproval = vi.fn<PlanApprovalFn>(async () => success({ approved: true, dispatched: true }));
+		installMockOmp(planApproval, showSaveDialog);
+		await mount(<PlanApprovalDialog />);
+		await emit([proposal("# Plan 1", { title: "Plan 1" })]);
+
+		const saveBtn = buttonWithText("Save plan")!;
+		const dismissBtn = buttonWithText("Dismiss")!;
+		await act(async () => click(saveBtn));
+		await act(async () => click(saveBtn));
+		expect(showSaveDialog).toHaveBeenCalledTimes(1);
+		expect(dismissBtn.disabled).toBe(true);
+
+		// A new proposal replaces the old one before the save dialog returns.
+		await emit([proposal("# Plan 2", { title: "Plan 2" })]);
+		await act(async () => {
+			saveDialogDeferred.resolve("/work/stale.md");
+			await Promise.resolve();
+		});
+		await flush();
+		expect(planApproval).not.toHaveBeenCalled();
+	});
 });

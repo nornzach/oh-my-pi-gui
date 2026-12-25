@@ -13,7 +13,8 @@ import { I18nProvider } from "../../lib/i18n";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import type { ContextMenuItem } from "./ContextMenu";
-import { LinkMenuHost, linkMenuItems } from "./LinkMenu";
+import { LinkMenuHost, linkMenuItems, showLinkMenu, showPathMenu } from "./LinkMenu";
+import { WebLink } from "./Links";
 
 const { document, window, Event, HTMLElement, Node, Element } = parseHTML("<html><body></body></html>");
 
@@ -99,6 +100,66 @@ describe("linkMenuItems for web links", () => {
 
 		const mail = { target: { kind: "url" as const, url: "mailto:team@example.com" }, selection: "" };
 		expect(linkMenuItems(mail, t).map(item => item.id)).toEqual(["copy-link"]);
+
+		for (const unsafe of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,<h1>x</h1>", "http://[::1"]) {
+			const items = linkMenuItems({ target: { kind: "url", url: unsafe }, selection: "" }, t);
+			expect(items.map(item => item.id)).toEqual(["copy-link"]);
+		}
+	});
+
+	it("WebLink renders unsafe URL schemes as plain text without href or openExternal", async () => {
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<WebLink url="javascript:alert(1)">bad</WebLink>
+					<WebLink url="file:///etc/passwd">file</WebLink>
+					<WebLink url="https://example.com/ok">good</WebLink>
+				</I18nProvider>,
+			);
+		});
+		const anchors = [...host.querySelectorAll("a")];
+		expect(anchors.map(a => a.getAttribute("href"))).toEqual(["https://example.com/ok"]);
+		expect(host.textContent).toContain("bad");
+		expect(host.textContent).toContain("file");
+	});
+
+	it("ignores stale showPathMenu resolutions after a newer menu opens", async () => {
+		const first = Promise.withResolvers<Array<IpcResolvedPath | null>>();
+		const resolvePaths = vi.fn(() => first.promise);
+		ompWindow.omp = {
+			...(ompWindow.omp as Record<string, unknown>),
+			system: {
+				openExternal,
+				openPath,
+				revealPath: vi.fn(async () => ({ ok: true })),
+				resolvePaths,
+			},
+		};
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<LinkMenuHost />
+				</I18nProvider>,
+			);
+		});
+		showPathMenu({ clientX: 10, clientY: 10, preventDefault() {}, stopPropagation() {} }, "slow-stale-path.ts", "t0");
+		showLinkMenu(
+			{ clientX: 20, clientY: 20, preventDefault() {}, stopPropagation() {} },
+			{ kind: "url", url: "https://fresh.example.com" },
+		);
+		await settle();
+		first.resolve([{ absolutePath: "/work/slow-stale-path.ts", kind: "file", relativePath: "slow-stale-path.ts" }]);
+		await settle();
+
+		const labels = [...document.querySelectorAll('[role="menuitem"]')].map(item => (item.textContent ?? "").trim());
+		expect(labels).toContain("Copy link");
+		expect(labels).not.toContain("Copy path");
 	});
 
 	it("sends the link to the system browser even from an agent tab, and copies it", async () => {

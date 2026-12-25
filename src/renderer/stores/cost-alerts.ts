@@ -55,6 +55,11 @@ function sanitizePositive(value: unknown): number | null {
 	return value;
 }
 
+function sanitizeLowQuotaPercent(value: unknown): number | null {
+	const positive = sanitizePositive(value);
+	return positive === null ? null : Math.min(100, Math.max(1, positive));
+}
+
 function loadConfig(): CostAlertsConfig {
 	const storage = safeStorage();
 	if (!storage) return { ...DEFAULT_CONFIG };
@@ -69,7 +74,7 @@ function loadConfig(): CostAlertsConfig {
 			lowQuotaPercent:
 				parsed.lowQuotaPercent === null
 					? null
-					: (sanitizePositive(parsed.lowQuotaPercent) ?? DEFAULT_CONFIG.lowQuotaPercent),
+					: (sanitizeLowQuotaPercent(parsed.lowQuotaPercent) ?? DEFAULT_CONFIG.lowQuotaPercent),
 		};
 	} catch {
 		return { ...DEFAULT_CONFIG };
@@ -108,7 +113,10 @@ function loadDailySpend(now = Date.now()): DailySpendRecord {
 		}
 		const record = {
 			day,
-			totalUsd: typeof parsed.totalUsd === "number" && Number.isFinite(parsed.totalUsd) ? parsed.totalUsd : 0,
+			totalUsd:
+				typeof parsed.totalUsd === "number" && Number.isFinite(parsed.totalUsd) && parsed.totalUsd > 0
+					? parsed.totalUsd
+					: 0,
 		};
 		memoryDailySpend = record;
 		return { ...record };
@@ -275,10 +283,16 @@ export function evaluateQuotaAlerts(reports: UsageReport[]): void {
 	const threshold = state.lowQuotaPercent / 100;
 	for (const report of reports) {
 		const accountScope = report.account ?? "";
+		const orgScope =
+			typeof report.metadata?.organization === "string"
+				? report.metadata.organization
+				: typeof report.metadata?.org === "string"
+					? report.metadata.org
+					: "";
 		for (const limit of report.limits ?? []) {
 			const remaining = limitRemainingFraction(limit);
 			if (remaining === undefined || remaining > threshold) continue;
-			const key = `quota:${report.provider}:${accountScope}:${limit.id}:${state.lowQuotaPercent}:${limit.resetsAt ?? 0}`;
+			const key = `quota:${report.provider}:${accountScope}:${orgScope}:${limit.id}:${state.lowQuotaPercent}:${limit.resetsAt ?? 0}`;
 			if (firedAlertKeys.has(key)) continue;
 			firedAlertKeys.add(key);
 			const percent = Math.max(0, Math.round(remaining * 100));

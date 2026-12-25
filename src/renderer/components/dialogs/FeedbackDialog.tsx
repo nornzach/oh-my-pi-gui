@@ -9,7 +9,9 @@ import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { buildIssueUrl, FEEDBACK_KINDS, type FeedbackKind, formatErrorTail } from "../../../shared/feedback";
 import type { SystemInfo } from "../../../shared/ipc-types";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Input, Modal, TextArea } from "../common";
 
@@ -32,6 +34,7 @@ export function FeedbackDialog() {
 	// Reload diagnostics and reset the draft every time the dialog opens.
 	useEffect(() => {
 		if (!open) return;
+		let cancelled = false;
 		setTitle(prefill?.title ?? "");
 		setDescription(prefill?.description ?? "");
 		setKind("bug");
@@ -41,12 +44,21 @@ export function FeedbackDialog() {
 		setErrorTail([]);
 		window.omp.system
 			.info()
-			.then(setInfo)
+			.then(next => {
+				if (!cancelled) setInfo(next);
+			})
 			.catch(() => {});
 		window.omp.runtime
 			.logTail(LOG_TAIL_LINES)
-			.then(setErrorTail)
-			.catch(() => setErrorTail([]));
+			.then(lines => {
+				if (!cancelled) setErrorTail(lines);
+			})
+			.catch(() => {
+				if (!cancelled) setErrorTail([]);
+			});
+		return () => {
+			cancelled = true;
+		};
 	}, [open, prefill]);
 
 	const errorPreview = useMemo(() => formatErrorTail(errorTail), [errorTail]);
@@ -74,7 +86,9 @@ export function FeedbackDialog() {
 			errors: includeErrors ? errorTail : [],
 			prefillError: prefill?.error ?? null,
 		});
-		void window.omp.system.openExternal(url);
+		void window.omp.system.openExternal(url).catch(cause => {
+			toast({ variant: "error", message: describeError(cause) });
+		});
 		close();
 	}, [canSubmit, kind, title, description, includeEnv, includeErrors, info, errorTail, prefill, close]);
 

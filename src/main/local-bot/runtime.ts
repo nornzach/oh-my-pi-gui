@@ -310,18 +310,57 @@ function killBgProcess(child: ChildProcess): void {
 	}
 }
 
+export interface LocalShellSpawnSpec {
+	command: string;
+	args: string[];
+	detached: boolean;
+	windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Build shell spawn arguments consistently across `runShellPrecheck`, `runTerminal`,
+ * and `workspace_exec_bg`. On Windows, passing `["/d", "/s", "/c", \`"${command}"\`]`
+ * with `windowsVerbatimArguments: true` prevents Node/libuv from MSVCRT-escaping
+ * embedded quotes (which `cmd.exe` does not unescape) and skips AutoRun scripts.
+ */
+export function buildLocalShellSpawnSpec(
+	command: string,
+	options?: {
+		loginShell?: boolean;
+		platform?: NodeJS.Platform;
+		comSpec?: string;
+	},
+): LocalShellSpawnSpec {
+	const platform = options?.platform ?? process.platform;
+	if (platform === "win32") {
+		const rawComSpec = options?.comSpec !== undefined ? options.comSpec : process.env.ComSpec;
+		const comSpec = rawComSpec?.trim() || "cmd.exe";
+		return {
+			command: comSpec,
+			args: ["/d", "/s", "/c", `"${command}"`],
+			detached: false,
+			windowsVerbatimArguments: true,
+		};
+	}
+	return {
+		command: "/bin/sh",
+		args: [options?.loginShell ? "-lc" : "-c", command],
+		detached: true,
+	};
+}
+
 async function runShellPrecheck(
 	command: string,
 	cwd: string,
 	timeoutMs = 15_000,
 ): Promise<{ ok: boolean; stdout: string }> {
-	const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
-	const shellArgs = process.platform === "win32" ? ["/c", command] : ["-c", command];
-	const child = spawn(shellBin, shellArgs, {
+	const spec = buildLocalShellSpawnSpec(command);
+	const child = spawn(spec.command, spec.args, {
 		cwd,
-		detached: process.platform !== "win32",
+		detached: spec.detached,
 		stdio: ["ignore", "pipe", "ignore"],
 		windowsHide: true,
+		...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 	});
 	const deferred = Promise.withResolvers<{ ok: boolean; stdout: string }>();
 	let stdout = "";
@@ -506,6 +545,9 @@ function isTerminalRunState(state: BotRun["state"]): boolean {
 }
 
 function resolveConfinedPath(root: string, relPath: string): string {
+	if (/[\0\r\n]/.test(relPath)) {
+		throw new Error("Path must remain inside the bot workspace.");
+	}
 	const cleaned = relPath.trim() === "" || relPath.trim() === "." ? "" : relPath.trim().replace(/^\/+/, "");
 	const resolved = path.resolve(root, cleaned);
 	const normalizedRoot = path.resolve(root);
@@ -606,6 +648,7 @@ export class LocalBotRuntime {
 	readonly #bootingSidecars = new Set<LocalBotSidecar>();
 	readonly #seededCatalogsState = { done: false };
 	readonly #auditedCappedCheckBacks = new Set<string>();
+	readonly #auditedCappedOnceRoutines = new Set<string>();
 	readonly #activeGroupTurnsByGroup = new Map<string, Set<string>>();
 	readonly #cancelledGroupTurns = new Set<string>();
 	readonly #activeDelegations = new Map<string, ActiveDelegationEntry>();
@@ -1064,78 +1107,104 @@ export class LocalBotRuntime {
 		}
 
 		for (const checkBack of this.#store.dueCheckBacks(now)) {
-			const bot = this.#store.getBot(checkBack.botId);
-			if (!bot) {
-				this.#store.markCheckBackFired(checkBack.id, now);
-				continue;
-			}
-			// Defer firing while user holds takeover control rather than losing the reminder.
-			if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
-			const dailyRuns = this.#store.countBotRoutineRunsSince(bot.id, now - 24 * 60 * 60_000);
-			if (dailyRuns >= this.#maxDailyRoutineRuns) {
-				// Defer instead of dropping the one-shot check-back reminder (#10).
-				if (!this.#auditedCappedCheckBacks.has(checkBack.id)) {
-					this.#auditedCappedCheckBacks.add(checkBack.id);
-					this.#recordAudit(
-						bot.id,
-						"routine.guardrail_cap",
-						"deny",
-						`Daily unattended cap (${this.#maxDailyRoutineRuns}) reached; check-back deferred`,
-					);
+			try {
+				const bot = this.#store.getBot(checkBack.botId);
+				if (!bot) {
+					this.#store.markCheckBackFired(checkBack.id, now);
+					continue;
 				}
-				continue;
+				// Defer firing while user holds takeover control rather than losing the reminder.
+				if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
+				const dailyRuns = this.#store.countBotRoutineRunsSince(bot.id, now - 24 * 60 * 60_000);
+				if (dailyRuns >= this.#maxDailyRoutineRuns) {
+					// Defer instead of dropping the one-shot check-back reminder (#10).
+					if (!this.#auditedCappedCheckBacks.has(checkBack.id)) {
+						this.#auditedCappedCheckBacks.add(checkBack.id);
+						this.#recordAudit(
+							bot.id,
+							"routine.guardrail_cap",
+							"deny",
+							`Daily unattended cap (${this.#maxDailyRoutineRuns}) reached; check-back deferred`,
+						);
+					}
+					continue;
+				}
+				this.#auditedCappedCheckBacks.delete(checkBack.id);
+				if (!this.#store.markCheckBackFired(checkBack.id, now)) continue;
+				const prompt = `[Check-back Reminder]\n${checkBack.note}`;
+				this.#store.recordUnattendedExecution(`checkback:${checkBack.id}`, "check_back", bot.id, null, now);
+				void this.#enqueue(checkBack.botId, prompt, "routine", null, "queue", {
+					source: "routine",
+					routineName: "Check-back",
+					groupId: null,
+					depth: 0,
+					rootKey: randomUUID(),
+				}).catch(error => {
+					this.#emit({ type: "log", botId: checkBack.botId, level: "error", message: String(error) });
+				});
+			} catch (error) {
+				this.#recordLog(checkBack.botId, "error", `Check-back tick failed: ${String(error)}`);
 			}
-			this.#auditedCappedCheckBacks.delete(checkBack.id);
-			const prompt = `[Check-back Reminder]\n${checkBack.note}`;
-			this.#store.markCheckBackFired(checkBack.id, now);
-			this.#store.recordRoutineOutcome(`checkback:${checkBack.id}`, bot.id, now, "succeeded", null);
-			void this.#enqueue(checkBack.botId, prompt, "routine", null, "queue", {
-				source: "routine",
-				routineName: "Check-back",
-				groupId: null,
-				depth: 0,
-				rootKey: randomUUID(),
-			}).catch(error => {
-				this.#emit({ type: "log", botId: checkBack.botId, level: "error", message: String(error) });
-			});
 		}
 
 		for (const routine of this.#store.dueRoutines(now)) {
-			// Defer due routines (especially one-shots) while takeover is active (#10).
-			const bot = this.#store.getBot(routine.botId);
-			if (!bot) continue;
-			if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
+			try {
+				// Defer due routines (especially one-shots) while takeover is active (#10).
+				const bot = this.#store.getBot(routine.botId);
+				if (!bot) continue;
+				if (this.#store.getComputer(bot.id, this.#botWorkDir(bot)).takeover) continue;
 
-			const claim = this.#store.claimDueRoutine(routine, now);
-			this.#emit({ type: "routine.updated", routine: claim.routine });
-			if (claim.action === "duplicate") continue;
-			if (claim.action === "missed") {
-				this.#recordAudit(
-					routine.botId,
-					"routine.missed",
-					"info",
-					`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
-				);
-				continue;
+				// Defer one-shot routines BEFORE claiming if daily cap is reached so they are not permanently disabled.
+				if (
+					routine.schedule.kind === "once" &&
+					this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) >= this.#maxDailyRoutineRuns
+				) {
+					if (!this.#auditedCappedOnceRoutines.has(routine.id)) {
+						this.#auditedCappedOnceRoutines.add(routine.id);
+						this.#recordAudit(
+							routine.botId,
+							"routine.guardrail_cap",
+							"deny",
+							`Daily unattended routine cap (${this.#maxDailyRoutineRuns}) reached; one-shot "${routine.name}" deferred`,
+						);
+					}
+					continue;
+				}
+				this.#auditedCappedOnceRoutines.delete(routine.id);
+
+				const claim = this.#store.claimDueRoutine(routine, now);
+				this.#emit({ type: "routine.updated", routine: claim.routine });
+				if (claim.action === "duplicate") continue;
+				if (claim.action === "missed") {
+					this.#recordAudit(
+						routine.botId,
+						"routine.missed",
+						"info",
+						`Skipped overdue routine "${routine.name}" (scheduled for ${new Date(claim.scheduledFor).toISOString()})`,
+					);
+					continue;
+				}
+				const scheduledFor = claim.scheduledFor;
+
+				const dailyRuns = this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000);
+				if (dailyRuns > this.#maxDailyRoutineRuns) {
+					this.#store.recordRoutineOutcome(routine.id, routine.botId, scheduledFor, "capped", null, now);
+					this.#recordAudit(
+						routine.botId,
+						"routine.guardrail_cap",
+						"deny",
+						`Daily unattended routine cap (${this.#maxDailyRoutineRuns}) reached for ${routine.name}`,
+					);
+					continue;
+				}
+
+				void this.runRoutine(claim.routine, scheduledFor).catch(error => {
+					this.#store.recordRoutineOutcome(routine.id, routine.botId, scheduledFor, "skipped", null, now);
+					this.#recordLog(routine.botId, "error", String(error));
+				});
+			} catch (error) {
+				this.#recordLog(routine.botId, "error", `Routine tick failed: ${String(error)}`);
 			}
-			const scheduledFor = claim.scheduledFor;
-
-			const dailyRuns = this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000);
-			if (dailyRuns > this.#maxDailyRoutineRuns) {
-				this.#store.recordRoutineOutcome(routine.id, routine.botId, scheduledFor, "capped", null, now);
-				this.#recordAudit(
-					routine.botId,
-					"routine.guardrail_cap",
-					"deny",
-					`Daily unattended routine cap (${this.#maxDailyRoutineRuns}) reached for ${routine.name}`,
-				);
-				continue;
-			}
-
-			void this.runRoutine(routine, scheduledFor).catch(error => {
-				this.#store.recordRoutineOutcome(routine.id, routine.botId, scheduledFor, "skipped", null, now);
-				this.#recordLog(routine.botId, "error", String(error));
-			});
 		}
 	}
 
@@ -1225,15 +1294,21 @@ export class LocalBotRuntime {
 		return await this.#runOmpRpc(command, timeoutMs, undefined, botId);
 	}
 
-	answerViewCard(targetKind: "bot" | "group", messageId: string, answer: string, dismissed = false): { ok: boolean } {
+	answerViewCard(
+		targetKind: "bot" | "group",
+		messageId: string,
+		answer: string,
+		dismissed = false,
+		expectedTargetId?: string,
+	): { ok: boolean } {
 		const state = dismissed ? ("dismissed" as const) : ("answered" as const);
 		if (targetKind === "group") {
-			const updated = this.#store.updateGroupMessageViewCard(messageId, { state, answer });
+			const updated = this.#store.updateGroupMessageViewCard(messageId, { state, answer }, expectedTargetId);
 			if (!updated) return { ok: false };
 			this.#emit({ type: "group.message.updated", message: updated });
 			return { ok: true };
 		}
-		const updated = this.#store.updateMessageViewCard(messageId, { state, answer });
+		const updated = this.#store.updateMessageViewCard(messageId, { state, answer }, expectedTargetId);
 		if (!updated) return { ok: false };
 		this.#emit({ type: "message.updated", message: updated });
 		return { ok: true };
@@ -1994,7 +2069,7 @@ export class LocalBotRuntime {
 			nextSchedule = check.schedule;
 			nextRunAt = check.nextRunAt;
 		}
-		const updated = this.#store.updateRoutine(routineId, {
+		let updated = this.#store.updateRoutine(routineId, {
 			...(typeof patch.name === "string" && patch.name.trim() ? { name: patch.name.trim() } : {}),
 			...(typeof patch.prompt === "string" && patch.prompt.trim() ? { prompt: patch.prompt.trim() } : {}),
 			...(scheduleChanged ? { schedule: nextSchedule } : {}),
@@ -2012,6 +2087,7 @@ export class LocalBotRuntime {
 		if (!updated) throw new Error("Routine not found.");
 		if (!current.enabled && updated.enabled) {
 			this.#store.resetRoutineFailures(updated.id);
+			updated = this.#store.getRoutine(updated.id) ?? updated;
 		}
 		this.#emit({ type: "routine.updated", routine: updated });
 		this.#recordAudit(updated.botId, "routine.update", "info", updated.name);
@@ -2035,13 +2111,14 @@ export class LocalBotRuntime {
 			nextRunAt = nextFireAfter(routine.schedule, Date.now());
 			if (nextRunAt === null) throw new Error("Invalid or expired schedule.");
 		}
-		const updated = this.#store.updateRoutine(routineId, {
+		let updated = this.#store.updateRoutine(routineId, {
 			enabled: nextEnabled,
 			nextRunAt,
 		});
 		if (!updated) throw new Error("Routine not found.");
 		if (updated.enabled) {
 			this.#store.resetRoutineFailures(updated.id);
+			updated = this.#store.getRoutine(updated.id) ?? updated;
 		}
 		this.#emit({ type: "routine.updated", routine: updated });
 		this.#recordAudit(updated.botId, updated.enabled ? "routine.resume" : "routine.pause", "info", updated.name);
@@ -2120,6 +2197,7 @@ export class LocalBotRuntime {
 						});
 						if (!existing.enabled && routine?.enabled) {
 							this.#store.resetRoutineFailures(existing.id);
+							routine = this.#store.getRoutine(existing.id) ?? routine;
 						}
 						break;
 					}
@@ -2127,10 +2205,17 @@ export class LocalBotRuntime {
 						routine = this.#store.updateRoutine(existing.id, { enabled: false, nextRunAt: null });
 						break;
 					case "resume": {
+						if (!existing.enabled) {
+							const enabledCount = this.#store.listRoutines(existing.botId).filter(r => r.enabled).length;
+							if (enabledCount >= 50) {
+								throw new Error("This bot already has 50 enabled routines.");
+							}
+						}
 						const nextRunAt = nextFireAfter(existing.schedule, now);
 						if (nextRunAt === null) throw new Error("The routine has no future run.");
 						routine = this.#store.updateRoutine(existing.id, { enabled: true, nextRunAt });
 						this.#store.resetRoutineFailures(existing.id);
+						routine = this.#store.getRoutine(existing.id) ?? routine;
 						break;
 					}
 					case "delete":
@@ -2266,6 +2351,7 @@ export class LocalBotRuntime {
 		await this.#cancelChildDelegations(runId);
 		const cancelled = this.#store.updateRun(runId, { state: "cancelled", endedAt: Date.now() });
 		if (cancelled) {
+			this.#failRunningToolSteps(cancelled.id);
 			this.#denyPendingApprovals(cancelled.id);
 			this.#emit({ type: "run.updated", run: cancelled });
 		}
@@ -2295,6 +2381,7 @@ export class LocalBotRuntime {
 				void this.#cancelChildDelegations(activeRunId);
 				const cancelled = this.#store.updateRun(activeRunId, { state: "cancelled", endedAt: Date.now() });
 				if (cancelled) {
+					this.#failRunningToolSteps(cancelled.id);
 					this.#denyPendingApprovals(cancelled.id);
 					this.#emit({ type: "run.updated", run: cancelled });
 				}
@@ -2398,24 +2485,49 @@ export class LocalBotRuntime {
 		const root = this.#botWorkDirById(botId);
 		mkdirSync(root, { recursive: true });
 		this.#recordAudit(botId, "terminal.command", "info", command);
-		const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
-		const args = process.platform === "win32" ? ["/c", command] : ["-lc", command];
-		try {
-			const { stdout, stderr } = await execFileAsync(shell, args, {
-				cwd: root,
-				timeout: 30_000,
-				maxBuffer: 1024 * 1024,
-				windowsHide: true,
-			});
-			return { stdout, stderr, exitCode: 0 };
-		} catch (error) {
-			const err = error as { stdout?: string; stderr?: string; code?: number; message?: string };
-			return {
-				stdout: err.stdout ?? "",
-				stderr: err.stderr || err.message || "Command failed",
-				exitCode: typeof err.code === "number" ? err.code : 1,
-			};
-		}
+		const spec = buildLocalShellSpawnSpec(command, { loginShell: true });
+		const timeoutMs = 30_000;
+		const maxOutputBytes = 1024 * 1024;
+		const child = spawn(spec.command, spec.args, {
+			cwd: root,
+			detached: spec.detached,
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+			...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+		});
+		const deferred = Promise.withResolvers<{ stdout: string; stderr: string; exitCode: number }>();
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			killBgProcess(child);
+		}, timeoutMs);
+		timer.unref?.();
+		child.stdout?.on("data", (chunk: Buffer | string) => {
+			if (stdout.length < maxOutputBytes) stdout += chunk.toString();
+		});
+		child.stderr?.on("data", (chunk: Buffer | string) => {
+			if (stderr.length < maxOutputBytes) stderr += chunk.toString();
+		});
+		child.on("error", err => {
+			clearTimeout(timer);
+			deferred.resolve({ stdout, stderr: stderr || err.message || "Command failed", exitCode: 1 });
+		});
+		child.on("close", code => {
+			clearTimeout(timer);
+			if (timedOut) {
+				const note = `[timed out after ${Math.round(timeoutMs / 1000)}s]`;
+				deferred.resolve({
+					stdout,
+					stderr: stderr ? `${stderr.trimEnd()}\n${note}` : note,
+					exitCode: 124,
+				});
+				return;
+			}
+			deferred.resolve({ stdout, stderr, exitCode: typeof code === "number" ? code : 1 });
+		});
+		return await deferred.promise;
 	}
 
 	createGroup(input: CreateGroupInput): BotGroup {
@@ -2808,14 +2920,23 @@ export class LocalBotRuntime {
 				}
 				if (!precheck.ok) {
 					current = this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now() });
-					if (next.run.routineId && next.scheduledFor != null) {
-						this.#store.recordRoutineOutcome(
-							next.run.routineId,
-							botId,
-							next.scheduledFor,
-							"succeeded",
-							next.run.id,
-						);
+					if (next.run.routineId) {
+						const prevFailures = this.#store.getRoutineConsecutiveFailures(next.run.routineId);
+						if (next.scheduledFor != null) {
+							this.#store.recordRoutineOutcome(
+								next.run.routineId,
+								botId,
+								next.scheduledFor,
+								"succeeded",
+								next.run.id,
+							);
+						} else if (prevFailures > 0) {
+							this.#store.resetRoutineFailures(next.run.routineId);
+						}
+						if (prevFailures > 0) {
+							const updatedRoutine = this.#store.getRoutine(next.run.routineId);
+							if (updatedRoutine) this.#emit({ type: "routine.updated", routine: updatedRoutine });
+						}
 					}
 					next.resolve?.("");
 					return;
@@ -2936,7 +3057,8 @@ export class LocalBotRuntime {
 				}
 			}
 			// MEM-4: Lightweight post-run takeaway extraction for complex multi-step runs (>=3 tools).
-			if (current?.state === "succeeded" && replyText) {
+			const suppressedNoop = next.suppressNoop === true && isHeartbeatNoopReply(replyText);
+			if (current?.state === "succeeded" && replyText && !suppressedNoop) {
 				const steps = this.#store.listToolStepsForRun(next.run.id);
 				if (steps.length >= 3 && !steps.some(s => s.toolName === "bot_remember")) {
 					const takeaway = extractComplexRunTakeaway(
@@ -4332,13 +4454,13 @@ export class LocalBotRuntime {
 				}
 				const cwd = this.#botWorkDir(bot);
 				mkdirSync(cwd, { recursive: true });
-				const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
-				const shellArgs = process.platform === "win32" ? ["/c", command] : ["-lc", command];
-				const child = spawn(shell, shellArgs, {
+				const spec = buildLocalShellSpawnSpec(command, { loginShell: true });
+				const child = spawn(spec.command, spec.args, {
 					cwd,
-					detached: process.platform !== "win32",
+					detached: spec.detached,
 					stdio: ["ignore", "pipe", "pipe"],
 					windowsHide: true,
+					...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 				});
 				const processId = `bg-${randomUUID().slice(0, 8)}`;
 				const record: LocalBgProcess = {
@@ -4943,24 +5065,34 @@ export class LocalBotRuntime {
 				});
 			}
 			case "create_group": {
-				if (!bot.isMain) throw new Error("Only Chief can create groups.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can create groups.");
 				const name = typeof args.name === "string" ? args.name.trim() : "";
 				const rawMembers = Array.isArray(args.members) ? args.members : [];
-				const memberIds = rawMembers
-					.filter((item): item is string => typeof item === "string")
-					.map(item => this.#resolveBot(item).id);
-				if (!memberIds.includes(bot.id)) memberIds.unshift(bot.id);
+				const memberIdSet = new Set<string>([liveActor.id]);
+				for (const item of rawMembers) {
+					if (typeof item !== "string") continue;
+					memberIdSet.add(this.#resolveBot(item).id);
+				}
+				const mode: BotGroup["mode"] = args.mode === "everyone" ? "everyone" : "admin";
+				let adminBotId: string | null = liveActor.id;
+				if (typeof args.adminBotId === "string" && args.adminBotId.trim()) {
+					const resolvedAdmin = this.#resolveBot(args.adminBotId);
+					memberIdSet.add(resolvedAdmin.id);
+					adminBotId = resolvedAdmin.id;
+				}
 				const group = this.createGroup({
 					name: name || "Team Chat",
-					memberIds,
-					adminBotId: bot.id,
+					memberIds: [...memberIdSet],
+					adminBotId: mode === "admin" ? adminBotId : null,
 					notice: typeof args.notice === "string" ? args.notice : "",
-					mode: args.mode === "everyone" ? "everyone" : "admin",
+					mode,
 				});
 				return JSON.stringify({ group });
 			}
 			case "post_to_group": {
-				if (!bot.isMain) throw new Error("Only Chief can post to groups externally.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can post to groups externally.");
 				const groupName = typeof args.group === "string" ? args.group.trim() : "";
 				const group = this.#store
 					.listGroups()
@@ -4971,7 +5103,7 @@ export class LocalBotRuntime {
 				const msg = this.#store.addGroupMessage(
 					group.id,
 					"bot",
-					bot.id,
+					liveActor.id,
 					content,
 					[],
 					args.intent === "request" ? "call" : "visible",
@@ -4981,7 +5113,8 @@ export class LocalBotRuntime {
 				return `Posted to group ${group.name}.`;
 			}
 			case "stop_bot": {
-				if (!bot.isMain) throw new Error("Only Chief can stop other bots.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can stop other bots.");
 				const target = this.#resolveBot(typeof args.bot === "string" ? args.bot : "");
 				await this.#cancelActiveRunForBot(target.id);
 				this.#cancelQueued(target.id);

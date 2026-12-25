@@ -1,22 +1,17 @@
-import { getFormattingLocale } from "../../lib/i18n";
-/**
- * Tools: ranked usage table with error rate and attributed cost, plus a
- * top-tools call-volume bar chart.
- */
-
 import { useEffect, useMemo } from "react";
 import { Bar } from "react-chartjs-2";
-import { baseChartOptions, CHART_COLORS, compact, formatUsd } from "../../lib/chart";
+import { baseChartOptions, formatUsd, getChartColors, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
 import type { ToolRow, ToolsData } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
-import { useT } from "../../lib/i18n";
+import { getFormattingLocale, useT } from "../../lib/i18n";
 import { Badge } from "../common";
 import type { StatsRange } from "./StatsDashboard";
-import { ChartBox, RouteFrame, SectionTitle, type StatColumn, StatTable } from "./shared";
+import { ChartBox, RouteFrame, SectionTitle, type StatColumn, StatTable, safeCompact, safeFinite } from "./shared";
 
 export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
 	const t = useT();
+	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
 	const { data, isLoading, error, refetch } = useStats<ToolsData>("/api/stats/tools", params);
 
@@ -25,6 +20,8 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 	}, [refreshKey, refetch]);
 
 	const stats = data;
+	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
+	const colors = useMemo(() => getChartColors(), [themeRevision]);
 
 	const columns: StatColumn<ToolRow>[] = useMemo(
 		() => [
@@ -33,25 +30,30 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 				label: t("stats.tools.col.tool"),
 				render: row => <span className="font-mono font-medium text-(--omp-text)">{row.tool}</span>,
 			},
-			{ key: "calls", label: t("stats.tools.col.calls"), align: "right", render: row => compact(row.calls) },
+			{ key: "calls", label: t("stats.tools.col.calls"), align: "right", render: row => safeCompact(row.calls) },
 			{
 				key: "errors",
 				label: t("stats.col.errors"),
 				align: "right",
 				render: row =>
-					row.errors > 0 ? (
-						<Badge variant="error">{compact(row.errors)}</Badge>
+					Number.isFinite(row.errors) && row.errors > 0 ? (
+						<Badge variant="error">{safeCompact(row.errors)}</Badge>
 					) : (
 						<span className="text-(--omp-dim)">0</span>
 					),
 			},
-			{ key: "args", label: t("stats.tools.col.args"), align: "right", render: row => compact(row.argsChars) },
-			{ key: "result", label: t("stats.tools.col.result"), align: "right", render: row => compact(row.resultChars) },
+			{ key: "args", label: t("stats.tools.col.args"), align: "right", render: row => safeCompact(row.argsChars) },
+			{
+				key: "result",
+				label: t("stats.tools.col.result"),
+				align: "right",
+				render: row => safeCompact(row.resultChars),
+			},
 			{
 				key: "tokens",
 				label: t("stats.tools.col.tokensShare"),
 				align: "right",
-				render: row => compact(row.totalTokensShare),
+				render: row => safeCompact(row.totalTokensShare),
 			},
 			{
 				key: "cost",
@@ -64,7 +66,7 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 				label: t("stats.tools.col.last"),
 				align: "right",
 				render: row =>
-					row.lastUsed > 0
+					Number.isFinite(row.lastUsed) && row.lastUsed > 0
 						? new Date(row.lastUsed).toLocaleString(getFormattingLocale(), {
 								month: "short",
 								day: "numeric",
@@ -77,7 +79,10 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 		[t],
 	);
 
-	const byTool = useMemo(() => [...(stats?.byTool ?? [])].sort((a, b) => b.calls - a.calls), [stats]);
+	const byTool = useMemo(
+		() => [...(stats?.byTool ?? [])].sort((a, b) => safeFinite(b.calls) - safeFinite(a.calls)),
+		[stats],
+	);
 	const barChart = useMemo(() => {
 		const top = byTool.slice(0, 12);
 		return {
@@ -85,15 +90,16 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 			datasets: [
 				{
 					label: t("stats.tools.col.calls"),
-					data: top.map(row => row.calls),
-					backgroundColor: top.map((_, index) => `${CHART_COLORS[index % CHART_COLORS.length]}99`),
-					borderColor: top.map((_, index) => CHART_COLORS[index % CHART_COLORS.length]),
+					data: top.map(row => safeFinite(row.calls)),
+					backgroundColor: top.map((_, index) => `${colors[index % colors.length]}99`),
+					borderColor: top.map((_, index) => colors[index % colors.length]),
 					borderWidth: 1,
 				},
 			],
 		};
-	}, [byTool, t]);
+	}, [byTool, colors, t]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const barOptions = useMemo(() => {
 		const base = baseChartOptions();
 		return {
@@ -105,7 +111,7 @@ export function ToolsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 				y: { ...base.scales.y, ticks: { ...base.scales.y.ticks, font: { size: 9, family: "monospace" } } },
 			},
 		};
-	}, []);
+	}, [themeRevision]);
 
 	return (
 		<RouteFrame

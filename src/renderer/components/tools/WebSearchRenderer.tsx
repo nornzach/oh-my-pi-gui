@@ -93,11 +93,13 @@ function parseSearch(result: unknown): SearchParsed {
 }
 
 /** Web search: query header, markdown answer, sources with domain/age, provider metadata. */
-export function WebSearchRenderer({ args, result, isPartial }: ToolRendererProps) {
+export function WebSearchRenderer({ args, result, isError, isPartial }: ToolRendererProps) {
 	const t = useT();
 	const parsed = parseSearch(isPartial ? undefined : result);
 	const query = typeof args.query === "string" && args.query.trim() ? args.query : parsed.query;
-	const answer = parsed.answer || resultText(isPartial ? undefined : result).trim();
+	const rawResultText = resultText(isPartial ? undefined : result).trim();
+	const errorMessage = parsed.error ?? (isError ? rawResultText || t("common.unknownError") : undefined);
+	const answer = parsed.answer || (isError ? "" : rawResultText);
 	const authShort = parsed.authMode === "oauth" ? "OAuth" : parsed.authMode === "api_key" ? "API" : parsed.authMode;
 	const providerInfo = parsed.model ? `${parsed.model} @ ${parsed.provider ?? "?"}` : parsed.provider;
 	const usageParts: string[] = [];
@@ -127,13 +129,13 @@ export function WebSearchRenderer({ args, result, isPartial }: ToolRendererProps
 				)}
 			</div>
 
-			{parsed.error && (
+			{errorMessage && (
 				<div className="rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 text-omp-sm text-[var(--omp-error)]">
-					{t("tools.websearch.error", { error: describeError(parsed.error) })}
+					{t("tools.websearch.error", { error: describeError(errorMessage) })}
 				</div>
 			)}
 
-			{!parsed.error && answer && (
+			{!errorMessage && answer && (
 				<div className="rounded bg-[var(--omp-code-bg)] px-2 py-1.5 text-omp-sm [&_.markdown-body]:text-omp-sm">
 					<MarkdownRenderer content={answer} />
 				</div>
@@ -145,7 +147,7 @@ export function WebSearchRenderer({ args, result, isPartial }: ToolRendererProps
 						const age = formatAge(item.ageSeconds) || item.publishedDate || "";
 						const domain = domainOf(item.url);
 						return (
-							<div key={item.url ?? i} className="rounded bg-[var(--omp-code-bg)] px-2 py-1.5">
+							<div key={`${item.url ?? ""}-${i}`} className="rounded bg-[var(--omp-code-bg)] px-2 py-1.5">
 								<div className="flex items-baseline gap-1.5">
 									{(() => {
 										const label = item.title ?? item.url ?? t("tools.websearch.resultN", { index: i + 1 });
@@ -203,7 +205,7 @@ export function WebSearchRenderer({ args, result, isPartial }: ToolRendererProps
 				</div>
 			)}
 
-			{!parsed.error && !answer && parsed.sources.length === 0 && (
+			{!errorMessage && !answer && parsed.sources.length === 0 && (
 				<div className="text-omp-sm italic text-[var(--omp-dim)]">
 					{isPartial ? t("tools.websearch.searching") : t("tools.websearch.noResults")}
 				</div>

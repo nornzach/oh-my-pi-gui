@@ -1,8 +1,8 @@
 import { ArrowRightLeft, Circle, FilePlus2, Pencil, Trash2, Undo2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { DiffView } from "../../lib/diff";
 import { describeError } from "../../lib/errors";
-import { basename, cx, dirname, headLines } from "../../lib/format";
+import { basename, cx, dirname, headLines, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_LG } from "../../lib/preview";
 import { useSessionStore } from "../../stores/session";
@@ -285,6 +285,10 @@ function EditHeader({
 	const [reverting, setReverting] = useState(false);
 	const [reverted, setReverted] = useState(() => revertedEdits.has(editKey));
 	const [confirmOpen, setConfirmOpen] = useState(false);
+
+	useEffect(() => {
+		setReverted(revertedEdits.has(editKey));
+	}, [editKey]);
 	const revertPatch = useMemo(
 		() =>
 			canRevert && !readOnly && !isError && !moveTo && diff && path
@@ -406,7 +410,7 @@ function PerFileEditBlock({
 			<div className="flex flex-col gap-1.5">
 				<EditHeader op={file.op} path={displayPath} moveTo={file.move} isError />
 				<div className="whitespace-pre-wrap rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 text-omp-sm text-[var(--omp-error)]">
-					{file.displayErrorText ?? file.errorText ?? t("tools.edit.failed")}
+					{sanitizeToolText(file.displayErrorText ?? file.errorText ?? t("tools.edit.failed"))}
 				</div>
 			</div>
 		);
@@ -511,7 +515,7 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 			<div className="flex flex-col gap-1.5">
 				<EditHeader op={op} path={rawPath} moveTo={rename} isError />
 				<div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 text-omp-sm text-[var(--omp-error)]">
-					{cappedError}
+					{sanitizeToolText(cappedError)}
 					{omitted > 0 && (
 						<div className="mt-1 text-omp-xs opacity-70">
 							{t("tools.read.more", { count: omitted, plural: omitted === 1 ? "" : "s" })}

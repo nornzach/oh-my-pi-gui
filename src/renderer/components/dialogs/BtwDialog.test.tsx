@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BtwHistoryRecord, RpcBtwFrame, RpcCommand, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
+import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { BtwDialog } from "./BtwDialog";
 
@@ -93,6 +94,8 @@ afterEach(async () => {
 	useUiStore.getState().closeBtw();
 	useUiStore.setState({ panelTab: "diff", panelVisible: false });
 	useBtwStore.getState().reset();
+	useToastStore.setState({ toasts: [] });
+	vi.unstubAllGlobals();
 });
 
 describe("BtwDialog", () => {
@@ -186,5 +189,83 @@ describe("BtwDialog", () => {
 		await frame({ type: "btw_record", record: record({ status: "error", error: "provider down" }) });
 		expect(document.body.textContent).toContain("provider down");
 		expect(document.body.textContent).not.toContain(translate("btw.thinking"));
+	});
+
+	it("ignores Cmd/Ctrl+Enter while IME composition is active", async () => {
+		useUiStore.getState().openBtw("why?");
+		await mount();
+		const textarea = document.querySelector("textarea") as unknown as Record<string, unknown> | null;
+		expect(textarea).not.toBeNull();
+		const propsKey = Object.getOwnPropertyNames(textarea!).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (textarea![propsKey] as { onKeyDown?: (event: object) => void }) : undefined;
+		await act(async () => {
+			props?.onKeyDown?.({
+				key: "Enter",
+				metaKey: true,
+				nativeEvent: { isComposing: true },
+				preventDefault: () => {},
+			});
+		});
+		expect(command.mock.calls.map(([cmd]) => cmd.type)).not.toContain("btw");
+	});
+
+	it("fires the overflow warning toast when concurrent image pastes exceed the 8-image limit", async () => {
+		const pendingReaders: Array<{ finish: () => void }> = [];
+		class DeferredFileReader {
+			result: string | null = null;
+			onload: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			readAsDataURL(file: { name?: string }) {
+				pendingReaders.push({
+					finish: () => {
+						this.result = `data:image/png;base64,${btoa(file.name ?? "img")}`;
+						this.onload?.();
+					},
+				});
+			}
+		}
+		vi.stubGlobal("FileReader", DeferredFileReader);
+		useUiStore.getState().openBtw("why?");
+		await mount();
+
+		const textarea = document.querySelector("textarea") as unknown as Record<string, unknown> | null;
+		expect(textarea).not.toBeNull();
+		const propsKey = Object.getOwnPropertyNames(textarea!).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (textarea![propsKey] as { onPaste?: (event: object) => void }) : undefined;
+
+		const makeFiles = (prefix: string, count: number) =>
+			Array.from({ length: count }, (_, idx) => ({
+				name: `${prefix}-${idx}.png`,
+				type: "image/png",
+				size: 128,
+			}));
+
+		// Kick off two concurrent pastes (6 + 5 = 11 > 8) before FileReaders resolve.
+		await act(async () => {
+			props?.onPaste?.({
+				clipboardData: { files: makeFiles("a", 6) },
+				preventDefault: () => {},
+			});
+			props?.onPaste?.({
+				clipboardData: { files: makeFiles("b", 5) },
+				preventDefault: () => {},
+			});
+		});
+
+		// Complete all reads in sequence (batch A starts, then batch B overlaps).
+		await act(async () => {
+			while (pendingReaders.length > 0) {
+				const batch = pendingReaders.splice(0, pendingReaders.length);
+				for (const reader of batch) reader.finish();
+				await Promise.resolve();
+			}
+		});
+
+		expect(document.querySelectorAll("img")).toHaveLength(8);
+		expect(
+			useToastStore
+				.getState()
+				.toasts.some(item => item.variant === "warning" && item.message === translate("btw.imageRejected")),
+		).toBe(true);
 	});
 });

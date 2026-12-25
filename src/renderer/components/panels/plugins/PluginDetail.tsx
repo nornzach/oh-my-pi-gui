@@ -5,7 +5,7 @@
  */
 
 import { ArrowLeft, ExternalLink, Info, Settings, ShieldAlert } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { IpcPluginInspection } from "../../../../shared/ipc-types";
 import {
 	isEmptyEffects,
@@ -13,10 +13,12 @@ import {
 	runsLocalCode,
 	summarizePluginEffects,
 } from "../../../../shared/plugin-effects";
-import { type PluginRepoLocation, resolvePluginLocation } from "../../../../shared/plugin-source";
+import { type PluginRepoLocation, resolvePluginLocation, safeExternalUrl } from "../../../../shared/plugin-source";
 import { useT } from "../../../lib/i18n";
+import { isImeKeyEvent } from "../../../lib/ime";
 import { MarkdownRenderer } from "../../../lib/markdown";
 import { Button, Spinner } from "../../common";
+import { hasBlockingPopup, isTopmostDialog } from "../../common/dialog-layer";
 import { type CatalogPlugin, type PluginAction, stripReadmeImages } from "./catalog-model";
 import { PluginCategoryLabel } from "./PluginCategoryLabel";
 import { PluginErrorNote } from "./PluginErrorNote";
@@ -210,6 +212,7 @@ export function PluginDetail({
 	onOpenSettings: () => void;
 }) {
 	const t = useT();
+	const containerRef = useRef<HTMLDivElement>(null);
 	const { info } = plugin;
 	const location = useMemo(
 		() => resolvePluginLocation(info.source, plugin.marketplaceSource),
@@ -222,13 +225,36 @@ export function PluginDetail({
 		// Most catalogs don't name a repository, but the source says where the plugin comes from.
 		{
 			label: t("marketplace.repository"),
-			url: info.repository ?? (location ? `https://github.com/${location.owner}/${location.repo}` : undefined),
+			url:
+				safeExternalUrl(info.repository) ??
+				(location ? `https://github.com/${location.owner}/${location.repo}` : undefined),
 		},
-		{ label: t("marketplace.homepage"), url: info.homepage },
+		{ label: t("marketplace.homepage"), url: safeExternalUrl(info.homepage) },
 	].filter((link): link is { label: string; url: string } => Boolean(link.url));
 
+	// Escape returns to the plugin list rather than closing the whole Plugins window,
+	// unless an overlying dialog, menu, listbox, or Escape-owning control is active.
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape" || isImeKeyEvent(event) || event.defaultPrevented) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			const ownDialog = containerRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+			if (ownDialog) {
+				if (!isTopmostDialog(ownDialog)) return;
+			} else if (document.querySelector('[role="dialog"]')) {
+				return;
+			}
+			if (hasBlockingPopup(ownDialog, { includeListbox: true })) return;
+			event.preventDefault();
+			event.stopPropagation();
+			onBack();
+		};
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => window.removeEventListener("keydown", onKeyDown, true);
+	}, [onBack]);
+
 	return (
-		<div className="flex min-h-0 flex-1 flex-col">
+		<div className="flex min-h-0 flex-1 flex-col" ref={containerRef}>
 			<div className="flex shrink-0 items-center border-b border-(--omp-border-muted) px-4 py-2">
 				<Button icon={<ArrowLeft size={12} />} onClick={onBack} size="sm" variant="ghost">
 					{t("plugins.back")}

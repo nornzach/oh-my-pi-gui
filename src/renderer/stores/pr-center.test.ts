@@ -37,8 +37,8 @@ function installMockOmp() {
 	const omp = {
 		rpc: {
 			prRepo: vi.fn(async () => ok(REPO)),
-			prList: vi.fn(async () => ok([LIST_ITEM])),
-			prGet: vi.fn(async () =>
+			prList: vi.fn(async (_state?: string, _limit?: number) => ok([LIST_ITEM])),
+			prGet: vi.fn(async (_number?: number) =>
 				ok({
 					number: 42,
 					title: "Add widget",
@@ -136,5 +136,101 @@ describe("pr-center store", () => {
 		await usePrCenterStore.getState().probe();
 		await usePrCenterStore.getState().checkout(42);
 		expect(omp.tabs.spawn).not.toHaveBeenCalled();
+	});
+
+	it("setListState while loading issues a fresh list request and ignores the stale response", async () => {
+		const omp = installMockOmp();
+		const openReq = Promise.withResolvers<RpcResponse>();
+		const mergedItem = { ...LIST_ITEM, number: 99, title: "Merged PR" };
+		omp.rpc.prList.mockImplementation(async (state?: string) => {
+			if (state === "open") return openReq.promise;
+			return ok([mergedItem]);
+		});
+
+		const firstRefresh = usePrCenterStore.getState().refresh();
+		expect(usePrCenterStore.getState().listLoading).toBe(true);
+
+		// Switch to "merged" while "open" is still in flight.
+		usePrCenterStore.getState().setListState("merged");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(usePrCenterStore.getState().list.map(i => i.number)).toEqual([99]);
+
+		// Stale "open" response resolves afterwards and must NOT overwrite the merged list.
+		openReq.resolve(ok([LIST_ITEM]));
+		await firstRefresh;
+		expect(usePrCenterStore.getState().list.map(i => i.number)).toEqual([99]);
+		expect(usePrCenterStore.getState().listState).toBe("merged");
+	});
+
+	it("select and toggleFile drop stale responses after switching PRs or collapsing", async () => {
+		const omp = installMockOmp();
+		const slowDetail = Promise.withResolvers<RpcResponse>();
+		const slowDiff = Promise.withResolvers<RpcResponse>();
+		omp.rpc.prGet.mockImplementation(async (num?: number) => {
+			if (num === 10) return slowDetail.promise;
+			return ok({
+				number: 20,
+				title: "PR 20",
+				url: "https://github.com/acme/widgets/pull/20",
+				isDraft: false,
+				authorLogin: "zach",
+				body: "",
+				baseRefName: "main",
+				headRefName: "feat/20",
+				mergeStateStatus: "CLEAN",
+				additions: 1,
+				deletions: 0,
+				reviewDecision: null,
+				files: [{ path: "src/a.ts", changeType: "modified", additions: 1, deletions: 0 }],
+				checks: [],
+			});
+		});
+		omp.rpc.prDiff.mockImplementation(async () => slowDiff.promise);
+
+		const select10 = usePrCenterStore.getState().select(10);
+		await usePrCenterStore.getState().select(20);
+		slowDetail.resolve(ok({ number: 10, title: "PR 10", files: [], checks: [] }));
+		await select10;
+		expect(usePrCenterStore.getState().selected).toBe(20);
+		expect(usePrCenterStore.getState().detail?.number).toBe(20);
+
+		// Expand then collapse while prDiff is still pending; stale diff must not re-expand.
+		const expandPromise = usePrCenterStore.getState().toggleFile("src/a.ts");
+		expect(usePrCenterStore.getState().expandedFiles["src/a.ts"]?.phase).toBe("loading");
+		await usePrCenterStore.getState().toggleFile("src/a.ts");
+		expect(usePrCenterStore.getState().expandedFiles["src/a.ts"]).toBeUndefined();
+		slowDiff.resolve(ok({ diff: "stale diff" }));
+		await expandPromise;
+		expect(usePrCenterStore.getState().expandedFiles["src/a.ts"]).toBeUndefined();
+	});
+
+	it("checkout guards against concurrent double-clicks", async () => {
+		const omp = installMockOmp();
+		const pendingCheckout = Promise.withResolvers<RpcResponse>();
+		omp.rpc.prCheckout.mockImplementation(() => pendingCheckout.promise);
+
+		const first = usePrCenterStore.getState().checkout(42);
+		expect(usePrCenterStore.getState().checkingOut).toBe(42);
+		const second = usePrCenterStore.getState().checkout(42);
+		expect(omp.rpc.prCheckout).toHaveBeenCalledTimes(1);
+
+		pendingCheckout.resolve(ok({ path: "/wt/42", branch: "pr-42" }));
+		await Promise.all([first, second]);
+		expect(usePrCenterStore.getState().checkingOut).toBeNull();
+	});
+
+	it("probe clears stale list and detail when repo becomes unavailable", async () => {
+		const omp = installMockOmp();
+		await usePrCenterStore.getState().probe();
+		await usePrCenterStore.getState().select(42);
+		expect(usePrCenterStore.getState().list).toHaveLength(1);
+		expect(usePrCenterStore.getState().detail?.number).toBe(42);
+
+		omp.rpc.prRepo.mockResolvedValue(ok({ available: false, reason: "no_github_remote" }));
+		await usePrCenterStore.getState().probe();
+		expect(usePrCenterStore.getState().list).toEqual([]);
+		expect(usePrCenterStore.getState().selected).toBeNull();
+		expect(usePrCenterStore.getState().detail).toBeNull();
 	});
 });

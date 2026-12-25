@@ -245,3 +245,35 @@ it("starts over from a theme on the other side of light and dark, keeping the ac
 	expect(document.querySelector('[data-theme-component="background"]')?.getAttribute("data-picked")).toBeNull();
 	expect(field("Accent").value).toBe("#e06c75");
 });
+
+it("blocks Cancel while save is in flight and ignores Enter during IME composition in color fields", async () => {
+	const deferredSave = Promise.withResolvers<IpcSaveCustomThemeResult>();
+	save.mockReturnValueOnce(deferredSave.promise);
+	useUiStore.setState({ themeEditor: { selection: null } });
+	await mount();
+
+	// IME Enter in hex input must not commit.
+	const accentInput = field("Accent");
+	const originalAccent = accentInput.value;
+	await act(async () => reactProps(accentInput).onChange?.({ target: { value: "#112233" } }));
+	await act(async () =>
+		reactProps(accentInput).onKeyDown?.({ key: "Enter", isComposing: true, preventDefault: () => {} }),
+	);
+	expect(document.querySelector('[data-theme-component="accent"]')?.getAttribute("data-picked")).toBeNull();
+	expect(originalAccent).toBeTruthy();
+
+	await click(buttons("Save theme")[0]);
+	await click(buttons("Cancel")[0]);
+	expect(useUiStore.getState().themeEditor).not.toBeNull();
+
+	await act(async () => {
+		deferredSave.resolve({
+			ok: true,
+			fileName: "my-theme.json",
+			themes: { dir: "/themes", files: [{ id: "my-theme", fileName: "my-theme.json", data: { name: "My theme" } }] },
+		});
+		await Promise.resolve();
+	});
+	await flush();
+	expect(useUiStore.getState().themeEditor).toBeNull();
+});

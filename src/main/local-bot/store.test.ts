@@ -89,4 +89,37 @@ describe("LocalBotStore", () => {
 		expect(done?.state).toBe("done");
 		expect(done?.result).toBe("Logs clean");
 	});
+
+	it("cleans session_file settings on bot/group delete, reconciles adminBotId, and enforces bounded listGroupMessages (R8)", () => {
+		const store = createMemoryStore();
+		const chief = store.createBot({ name: "Chief", isMain: true });
+		const ops = store.createBot({ name: "Ops" });
+		const group = store.createGroup({
+			name: "Squad",
+			memberIds: [chief.id, ops.id],
+			adminBotId: ops.id,
+			mode: "admin",
+		});
+
+		store.setSetting(`session_file:${ops.id}:chat`, "/tmp/ops-chat.jsonl");
+		store.setSetting(`session_file:${chief.id}:group:${group.id}`, "/tmp/chief-group.jsonl");
+
+		// Removing adminBotId from memberIds via updateGroup reconciles adminBotId to remaining member.
+		const updatedGroup = store.updateGroup(group.id, { memberIds: [chief.id] });
+		expect(updatedGroup?.adminBotId).toBe(chief.id);
+
+		// Deleting a bot cleans its session_file:* keys.
+		store.deleteBot(ops.id);
+		expect(store.getSetting(`session_file:${ops.id}:chat`)).toBeNull();
+
+		// listGroupMessages without groupId respects small limit instead of returning 30.
+		for (let i = 0; i < 6; i += 1) {
+			store.addGroupMessage(group.id, "user", null, `msg-${i}`);
+		}
+		expect(store.listGroupMessages(undefined, 3)).toHaveLength(3);
+
+		// Deleting a group cleans session_file:*:group:<id>.
+		store.deleteGroup(group.id);
+		expect(store.getSetting(`session_file:${chief.id}:group:${group.id}`)).toBeNull();
+	});
 });

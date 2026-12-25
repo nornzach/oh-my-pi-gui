@@ -10,10 +10,20 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner } from "../common";
 
+function isHttpUrl(value: string): boolean {
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === "https:" || parsed.protocol === "http:";
+	} catch {
+		return false;
+	}
+}
+
 export function ShareSessionDialog() {
 	const t = useT();
 	const rpc = useTabRpc();
 	const generation = useRef(0);
+	const uploadingRef = useRef(false);
 	const [preview, setPreview] = useState<RpcShareSessionPreview | null>(null);
 	const [uploading, setUploading] = useState(false);
 	const open = useUiStore(state => state.shareSessionOpen);
@@ -24,15 +34,17 @@ export function ShareSessionDialog() {
 	const [error, setError] = useState<string | null>(null);
 
 	const prepare = useCallback(async () => {
-		if (!sidecarReady) {
-			setError(t("sidecar.notResponding"));
-			return;
-		}
 		const version = ++generation.current;
+		uploadingRef.current = false;
 		setPreview(null);
 		setUploading(false);
 		setResult(null);
 		setError(null);
+		if (!sidecarReady) {
+			setLoading(false);
+			setError(t("sidecar.notResponding"));
+			return;
+		}
 		setLoading(true);
 		try {
 			const response = await rpc.previewShareSession();
@@ -54,8 +66,9 @@ export function ShareSessionDialog() {
 	}, [open, prepare]);
 
 	const upload = async () => {
-		if (!sidecarReady || !preview || uploading) return;
+		if (!sidecarReady || !preview || uploadingRef.current || uploading) return;
 		const version = generation.current;
+		uploadingRef.current = true;
 		setUploading(true);
 		setError(null);
 		try {
@@ -67,13 +80,26 @@ export function ShareSessionDialog() {
 		} catch (cause) {
 			if (version === generation.current) setError(describeError(cause));
 		} finally {
-			if (version === generation.current) setUploading(false);
+			if (version === generation.current) {
+				uploadingRef.current = false;
+				setUploading(false);
+			}
 		}
 	};
 
 	const copy = async (value: string) => {
 		if (await copyText(value)) toast({ variant: "success", message: t("shareDialog.copied") });
 		else toast({ variant: "error", message: t("shareDialog.copyFailed") });
+	};
+
+	const openSharedUrl = (url: string) => {
+		if (!isHttpUrl(url)) {
+			toast({ variant: "error", title: t("shareDialog.error"), message: url });
+			return;
+		}
+		void window.omp.system.openExternal(url).catch(cause => {
+			toast({ variant: "error", title: t("shareDialog.error"), message: describeError(cause) });
+		});
 	};
 
 	return (
@@ -101,7 +127,8 @@ export function ShareSessionDialog() {
 							</Button>
 							<Button
 								aria-label={t("shareDialog.open")}
-								onClick={() => void window.omp.system.openExternal(result.url)}
+								disabled={!isHttpUrl(result.url)}
+								onClick={() => openSharedUrl(result.url)}
 								size="sm"
 								title={t("shareDialog.open")}
 								variant="secondary"

@@ -44,7 +44,14 @@ import { folderMembership, orderedFolders, useSessionFolders } from "../../store
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { useUiStore } from "../../stores/ui";
 import { Kbd, kbdClass, Spinner } from "../common";
-import { DIALOG_OVERLAY_Z, isTopmostDialog, registerDialogLayer, trapDialogTab } from "../common/dialog-layer";
+import {
+	DIALOG_OVERLAY_Z,
+	handOffRestoreTarget,
+	hasBlockingPopup,
+	isTopmostDialog,
+	registerDialogLayer,
+	trapDialogTab,
+} from "../common/dialog-layer";
 
 type Scope = "project" | "all";
 
@@ -166,18 +173,38 @@ function SearchPanel() {
 			answered.regex !== regex ||
 			answered.sort !== sort);
 
+	const closeRef = useRef(close);
+	closeRef.current = close;
+
 	// Dialog layer, focus in on open and back out on close, Tab kept inside.
 	useEffect(() => {
 		const panel = dialogRef.current;
 		const unregister = registerDialogLayer(panel);
-		const restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		requestAnimationFrame(() => inputRef.current?.focus());
+		const restoreFocus = handOffRestoreTarget(
+			panel,
+			document.activeElement instanceof HTMLElement ? document.activeElement : null,
+		);
+		let cancelled = false;
+		const rafId = requestAnimationFrame(() => {
+			if (!cancelled) inputRef.current?.focus();
+		});
 		const onKey = (event: KeyboardEvent) => {
-			if (!isTopmostDialog(panel)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event) || !isTopmostDialog(panel)) return;
+			if (event.key === "Escape") {
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(panel)) return;
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				event.stopPropagation();
+				closeRef.current();
+				return;
+			}
 			trapDialogTab(event, panel);
 		};
 		document.addEventListener("keydown", onKey, true);
 		return () => {
+			cancelled = true;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
 			document.removeEventListener("keydown", onKey, true);
 			const wasTop = isTopmostDialog(panel);
 			unregister();
@@ -236,6 +263,7 @@ function SearchPanel() {
 		};
 		const debounce = window.setTimeout(run, hasQuery ? DEBOUNCE_MS : 0);
 		return () => {
+			seq.current++;
 			clearTimeout(debounce);
 			clearTimeout(spinner);
 			clearTimeout(poll);
@@ -309,7 +337,7 @@ function SearchPanel() {
 	);
 
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-		if (isImeKeyEvent(event)) return;
+		if (event.defaultPrevented || isImeKeyEvent(event)) return;
 		if ((event.target as HTMLElement | null)?.tagName === "SELECT" && event.key !== "Escape") return;
 		switch (event.key) {
 			case "ArrowDown":
@@ -334,7 +362,10 @@ function SearchPanel() {
 				return;
 			}
 			case "Escape":
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(dialogRef.current)) return;
 				event.preventDefault();
+				event.stopPropagation?.();
 				close();
 				return;
 		}
@@ -434,7 +465,7 @@ function SearchPanel() {
 						)
 					)}
 					<span className="ml-auto shrink-0 text-omp-xxs text-(--omp-dim)">
-						{formatTimeAgo(new Date(result.modified).toISOString())}
+						{Number.isFinite(result.modified) ? formatTimeAgo(new Date(result.modified).toISOString()) : ""}
 					</span>
 				</div>
 				{result.hits.map(hit => renderHit({ result, hit }))}

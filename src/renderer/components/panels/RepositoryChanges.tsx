@@ -22,6 +22,7 @@ import type { RpcGitChanges, RpcGitDiff } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import type { TabRpc } from "../../lib/tab-rpc";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
@@ -70,6 +71,7 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 	const [commitMessage, setCommitMessage] = useState("");
 	const [amend, setAmend] = useState(false);
 	const [gitBusy, setGitBusy] = useState<string | null>(null);
+	const gitBusyRef = useRef<string | null>(null);
 	const [creatingBranch, setCreatingBranch] = useState(false);
 	const [newBranchName, setNewBranchName] = useState("");
 	const [pendingDiscard, setPendingDiscard] = useState<{ path: string; untracked: boolean } | null>(null);
@@ -99,6 +101,7 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 		const switched = loadedFor.current !== rpc;
 		if (switched) {
 			gitActionSeq.current += 1;
+			gitBusyRef.current = null;
 			setGitBusy(null);
 			setChanges(null);
 			setGitStatus(null);
@@ -149,9 +152,10 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 			action: () => Promise<{ ok: boolean; output?: string; error?: string }>,
 			successMsg?: string,
 		) => {
-			if (gitBusy) return;
+			if (gitBusyRef.current) return;
 			const originRpc = rpc;
 			const seq = ++gitActionSeq.current;
+			gitBusyRef.current = key;
 			setGitBusy(key);
 			try {
 				const res = await action();
@@ -164,10 +168,13 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 			} catch (cause) {
 				toast({ variant: "error", message: describeError(cause) });
 			} finally {
-				if (gitActionSeq.current === seq) setGitBusy(null);
+				if (gitActionSeq.current === seq) {
+					gitBusyRef.current = null;
+					setGitBusy(null);
+				}
 			}
 		},
-		[gitBusy, rpc, t],
+		[rpc, t],
 	);
 
 	const loadDiff = useCallback(
@@ -337,7 +344,10 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 						>
 							{!gitStatus.branches.filter(b => !b.startsWith("(")).includes(gitStatus.branch) &&
 								gitStatus.branch && (
-									<option disabled={gitStatus.branch.startsWith("(")} value={gitStatus.branch}>
+									<option
+										disabled={gitStatus.branch.startsWith("(") || gitStatus.branch.includes(" (no branch)")}
+										value={gitStatus.branch}
+									>
 										{gitStatus.branch}
 									</option>
 								)}
@@ -430,12 +440,27 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 							<input
 								type="text"
 								autoFocus
+								disabled={gitBusy !== null}
 								value={newBranchName}
 								onChange={event => setNewBranchName(event.target.value)}
+								onKeyDown={event => {
+									if (isImeKeyEvent(event)) return;
+									if (event.key === "Escape") {
+										event.preventDefault();
+										event.stopPropagation();
+										setCreatingBranch(false);
+									}
+								}}
 								placeholder={t("gitOps.newBranchPlaceholder")}
 								className="h-6 min-w-0 flex-1 rounded border border-(--omp-input-border) bg-(--omp-input-bg) px-2 font-mono text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-input-focus-border)"
 							/>
-							<Button size="sm" variant="primary" loading={gitBusy === "create-branch"} type="submit">
+							<Button
+								size="sm"
+								variant="primary"
+								disabled={gitBusy !== null || !newBranchName.trim()}
+								loading={gitBusy === "create-branch"}
+								type="submit"
+							>
 								{t("gitOps.create")}
 							</Button>
 						</form>
@@ -449,6 +474,7 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 									disabled={gitBusy !== null}
 									onChange={event => setCommitMessage(event.target.value)}
 									onKeyDown={event => {
+										if (isImeKeyEvent(event)) return;
 										if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
 											event.preventDefault();
 											void handleCommit();

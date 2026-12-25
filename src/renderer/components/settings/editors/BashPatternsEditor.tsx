@@ -10,7 +10,7 @@
  */
 
 import { ChevronDown, ChevronUp, Code2, List, Plus, X } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import type { SettingProvenance } from "../../../../shared/rpc-types";
 import {
 	type BashPatternApproval,
@@ -65,6 +65,7 @@ export function BashPatternsEditor({ value, provenance, onCommit, disabled }: Ba
 	const [rawMode, setRawMode] = useState(false);
 	const [rawDraft, setRawDraft] = useState<string | null>(null);
 	const [rawError, setRawError] = useState<string | null>(null);
+	const skipNextMatchBlurRef = useRef(false);
 
 	const approvalLabel = (approval: BashPatternApproval): string => t(`settings.editors.approval.${approval}`);
 
@@ -88,8 +89,8 @@ export function BashPatternsEditor({ value, provenance, onCommit, disabled }: Ba
 
 	const removeRule = (index: number) => {
 		setCollision(null);
-		if (editingRow?.index === index) setEditingRow(null);
-		if (editingEnvRow?.index === index) setEditingEnvRow(null);
+		setEditingRow(null);
+		setEditingEnvRow(null);
 		void runCommit(rules.filter((_, i) => i !== index));
 	};
 
@@ -292,6 +293,10 @@ export function BashPatternsEditor({ value, provenance, onCommit, disabled }: Ba
 									data-owns-escape
 									disabled={disabled}
 									onBlur={() => {
+										if (skipNextMatchBlurRef.current) {
+											skipNextMatchBlurRef.current = false;
+											return;
+										}
 										if (isEditing) void commitRowMatch(index, editingRow.value);
 									}}
 									onChange={event => {
@@ -305,11 +310,13 @@ export function BashPatternsEditor({ value, provenance, onCommit, disabled }: Ba
 										if (isImeKeyEvent(event)) return;
 										if (event.key === "Enter") {
 											event.preventDefault();
+											skipNextMatchBlurRef.current = true;
 											void commitRowMatch(index, rowValue);
 											event.currentTarget.blur();
 										} else if (event.key === "Escape") {
 											event.preventDefault();
 											event.stopPropagation();
+											skipNextMatchBlurRef.current = true;
 											setCollision(prev => (prev?.row === index ? null : prev));
 											setEditingRow(null);
 											event.currentTarget.blur();

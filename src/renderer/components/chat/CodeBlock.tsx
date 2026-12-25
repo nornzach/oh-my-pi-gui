@@ -1,5 +1,5 @@
 import { Check, Copy, Hash } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { copyText, cx, escapeHtml, escapeRegExp } from "../../lib/format";
 import { getLoadedHljs, HIGHLIGHT_CHAR_CAP, loadHljs } from "../../lib/highlight";
 import { useT } from "../../lib/i18n";
@@ -55,6 +55,65 @@ function normalizeLanguage(lang: string | undefined): string {
 	return LANGUAGE_ALIASES[lower] ?? lower;
 }
 
+function unescapeHtmlEntities(text: string): string {
+	return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos|#x27));/g, (entity, hex, dec, named) => {
+		if (hex) {
+			const cp = Number.parseInt(hex, 16);
+			return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+		}
+		if (dec) {
+			const cp = Number.parseInt(dec, 10);
+			return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+		}
+		switch (named) {
+			case "amp":
+				return "&";
+			case "lt":
+				return "<";
+			case "gt":
+				return ">";
+			case "quot":
+				return '"';
+			case "apos":
+			case "#x27":
+				return "'";
+			default:
+				return entity;
+		}
+	});
+}
+
+/**
+ * Wrap literal pattern matches inside text nodes of pre-rendered HTML without
+ * ever mutating `<tag ...>` markup or splitting HTML entities (`&lt;`, `&amp;`).
+ */
+export function highlightPatternInHtml(html: string, pattern: string): string {
+	if (!pattern) return html;
+	const re = new RegExp(escapeRegExp(pattern), "gi");
+	const parts = html.split(/(<[^>]+>)/g);
+	for (let i = 0; i < parts.length; i += 2) {
+		const segment = parts[i];
+		if (!segment) continue;
+		const decoded = unescapeHtmlEntities(segment);
+		re.lastIndex = 0;
+		if (!re.test(decoded)) continue;
+		re.lastIndex = 0;
+		let out = "";
+		let cursor = 0;
+		for (const match of decoded.matchAll(re)) {
+			const start = match.index ?? 0;
+			const value = match[0];
+			if (value.length === 0) break;
+			if (start > cursor) out += escapeHtml(decoded.slice(cursor, start));
+			out += `<mark class="omp-hl">${escapeHtml(value)}</mark>`;
+			cursor = start + value.length;
+		}
+		if (cursor < decoded.length) out += escapeHtml(decoded.slice(cursor));
+		parts[i] = out;
+	}
+	return parts.join("");
+}
+
 export function CodeBlock({
 	code,
 	language,
@@ -76,8 +135,15 @@ export function CodeBlock({
 	// auto-highlighted, but "plaintext" over highlighted code would be wrong.
 	const label = showLanguage && language ? lang : null;
 	const [copied, setCopied] = useState(false);
+	const copyTimerRef = useRef<number | null>(null);
 	const tokenize = highlight && !highlightedHtml && Boolean(code) && (code?.length ?? 0) <= HIGHLIGHT_CHAR_CAP;
 	const [hljsReady, setHljsReady] = useState(() => getLoadedHljs() !== null);
+
+	useEffect(() => {
+		return () => {
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+		};
+	}, []);
 
 	useEffect(() => {
 		if (!tokenize || hljsReady) return;
@@ -117,8 +183,7 @@ export function CodeBlock({
 			: (highlightedHtml ?? hlHtml ?? (code != null ? escapeHtml(code) : null));
 		if (base == null) return null;
 		if (!highlightPattern) return base;
-		const re = new RegExp(escapeRegExp(highlightPattern), "gi");
-		return base.replace(re, m => `<mark class="omp-hl">${escapeHtml(m)}</mark>`);
+		return highlightPatternInHtml(base, highlightPattern);
 	}, [highlightedHtml, hlHtml, code, highlightPattern, highlight]);
 
 	const codeElement =
@@ -140,7 +205,11 @@ export function CodeBlock({
 		void copyText(code ?? "").then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1400);
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+			copyTimerRef.current = window.setTimeout(() => {
+				copyTimerRef.current = null;
+				setCopied(false);
+			}, 1400);
 		});
 	};
 

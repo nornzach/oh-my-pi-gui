@@ -169,8 +169,10 @@ let pendingCache: ExtensionUIRequest[] = [];
 let pendingBlockingTabsCache: ReadonlySet<string> = new Set();
 const aggregateListeners = new Set<() => void>();
 const perStoreUnsubs = new Map<StoreApi<ExtensionUiStore>, () => void>();
+let globalFocusUnsub: (() => void) | null = null;
+let globalRuntimeListUnsub: (() => void) | null = null;
 
-function recomputePendingCache(): void {
+function recomputePendingCache(): boolean {
 	const focusedTab = focusedRuntimeTabId();
 	const stores = runtimeExtensionStores();
 	stores.sort((a, b) => (a.tabId === focusedTab ? -1 : b.tabId === focusedTab ? 1 : 0));
@@ -184,15 +186,18 @@ function recomputePendingCache(): void {
 		}
 	}
 	next.push(...defaultExtensionUiStore.getState().pendingRequests);
-	pendingCache = next;
+	const samePending =
+		next.length === pendingCache.length && next.every((request, index) => request === pendingCache[index]);
+	if (!samePending) pendingCache = next;
 	const sameBlockingTabs =
 		nextBlockingTabs.size === pendingBlockingTabsCache.size &&
 		Array.from(nextBlockingTabs).every(id => pendingBlockingTabsCache.has(id));
 	if (!sameBlockingTabs) pendingBlockingTabsCache = nextBlockingTabs;
+	return !samePending || !sameBlockingTabs;
 }
 
 function notifyAggregate(): void {
-	recomputePendingCache();
+	if (!recomputePendingCache()) return;
 	for (const listener of aggregateListeners) listener();
 }
 
@@ -211,19 +216,24 @@ function attachStoreSubscriptions(): void {
 }
 
 function subscribeAggregate(onChange: () => void): () => void {
+	const first = aggregateListeners.size === 0;
 	aggregateListeners.add(onChange);
 	attachStoreSubscriptions();
 	recomputePendingCache();
-	const unFocus = onFocusedSessionRuntimeChange(notifyAggregate);
-	const unRuntimeList = onSessionRuntimeListChange(() => {
-		attachStoreSubscriptions();
-		notifyAggregate();
-	});
+	if (first) {
+		globalFocusUnsub = onFocusedSessionRuntimeChange(notifyAggregate);
+		globalRuntimeListUnsub = onSessionRuntimeListChange(() => {
+			attachStoreSubscriptions();
+			notifyAggregate();
+		});
+	}
 	return () => {
 		aggregateListeners.delete(onChange);
-		unFocus();
-		unRuntimeList();
 		if (aggregateListeners.size === 0) {
+			globalFocusUnsub?.();
+			globalFocusUnsub = null;
+			globalRuntimeListUnsub?.();
+			globalRuntimeListUnsub = null;
 			for (const unsubscribe of perStoreUnsubs.values()) unsubscribe();
 			perStoreUnsubs.clear();
 		}

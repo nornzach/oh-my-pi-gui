@@ -10,7 +10,7 @@ import type {
 } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { applyConnectorMutationToState, connectorItemKey, useBotHostStore } from "../../stores/bot-host";
-import { BotConnectorCard, resetTrustedCatalogCacheForTests } from "./BotConnectorCard";
+import { BotConnectorCard, BotConnectorOAuthBar, resetTrustedCatalogCacheForTests } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
 
@@ -56,13 +56,22 @@ async function setInputValue(input: HTMLInputElement, value: string): Promise<vo
 	});
 }
 
+const initialConnectorStoreActions = {
+	searchConnectors: useBotHostStore.getState().searchConnectors,
+	runConnectorAction: useBotHostStore.getState().runConnectorAction,
+	submitConnectorOAuthCode: useBotHostStore.getState().submitConnectorOAuthCode,
+	cancelConnectorOAuth: useBotHostStore.getState().cancelConnectorOAuth,
+};
+
 function resetConnectorStoreState(): void {
 	useBotHostStore.setState({
+		...initialConnectorStoreActions,
 		connectorSnapshot: null,
 		connectorSnapshotBotId: null,
 		connectorItemsByKey: {},
 		removedConnectorKeys: {},
 		connectorsLoading: false,
+		connectorsLoadingBotId: null,
 		connectorsError: null,
 		busyConnectorKey: null,
 		pendingOAuth: null,
@@ -1255,5 +1264,477 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 		});
 		expect(exaRow.querySelector("[data-bot-connector-last-error]")).toBeNull();
 		expect(exaRow.textContent).toContain("Connected · 2 tools");
+	});
+
+	it("keeps OAuth input focus across parent re-renders, closes wizard on dismiss, clears search on wizard add, and guards auto-tab on bot switch", async () => {
+		const botBDeferred = Promise.withResolvers<{
+			query: string;
+			items: BotConnectorItem[];
+			connectedCount: number;
+			installedPluginCount: number;
+			marketplaceCount: number;
+		}>();
+		const searchConnectors = vi.fn(async (_query?: string, opts?: { botId?: string }) => {
+			if (opts?.botId === "bot-b") return await botBDeferred.promise;
+			return {
+				query: "",
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 1,
+			};
+		});
+		const runConnectorAction = vi.fn(async () => ({
+			ok: true,
+			message: "Added",
+			item: {
+				itemType: "mcp" as const,
+				id: "notion",
+				name: "notion",
+				transport: "http" as const,
+				target: "https://mcp.notion.com/mcp",
+				status: "connected" as const,
+				installed: true,
+				enabled: true,
+			},
+		}));
+		(window as unknown as { omp: unknown }).omp = {
+			bots: { searchConnectors, runConnectorAction },
+			pluginCatalog: { logo: vi.fn(async () => null) },
+		};
+
+		useBotHostStore.setState({
+			pendingOAuth: {
+				requestId: "req-focus",
+				botId: "bot-a",
+				connectorId: "slack",
+				title: "Authorize Slack",
+			},
+		});
+
+		const { container, root } = mount(<BotConnectorPopover open botId="bot-a" onClose={() => {}} />);
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		// Re-rendering with a fresh inline onClose prop must NOT steal focus back to search input!
+		const searchInput = container.querySelector('input[type="search"]') as HTMLInputElement;
+		const focusSpy = vi.spyOn(searchInput, "focus");
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotConnectorPopover open botId="bot-a" onClose={() => {}} />
+				</I18nProvider>,
+			);
+		});
+		expect(focusSpy).not.toHaveBeenCalled();
+
+		// Opening wizard then closing popover resets wizardOpen so re-opening doesn't pop wizard back up.
+		const addBtn = findButton(container, /Bind MCP/i);
+		act(() => {
+			addBtn?.click();
+		});
+		expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotConnectorPopover open={false} botId="bot-a" onClose={() => {}} />
+				</I18nProvider>,
+			);
+		});
+		expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<BotConnectorPopover open botId="bot-a" onClose={() => {}} />
+				</I18nProvider>,
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+		// Adding a server via wizard while a search query is active clears the query so the new server is visible.
+		const reopenedSearch = container.querySelector('input[type="search"]') as HTMLInputElement;
+		await setInputValue(reopenedSearch, "nomatch-filter");
+		const addBtn2 = findButton(container, /Bind MCP/i);
+		act(() => {
+			addBtn2?.click();
+		});
+		const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+		const nameInput = dialog.querySelector('input[placeholder*="cloudflare"]') as HTMLInputElement;
+		const urlInput = dialog.querySelector('input[placeholder*="https://example.com"]') as HTMLInputElement;
+		await setInputValue(nameInput, "notion");
+		await setInputValue(urlInput, "https://mcp.notion.com/mcp");
+		const submitBtn = findButton(dialog, /^Add server$/i);
+		await act(async () => {
+			submitBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect((container.querySelector('input[type="search"]') as HTMLInputElement).value).toBe("");
+		expect(container.textContent).toContain("notion");
+
+		// Switching from bot-a (stale empty snapshot) to bot-b (which has active MCP) must land on Active tab.
+		useBotHostStore.setState({
+			connectorSnapshotBotId: "bot-a",
+			connectorSnapshot: {
+				query: "",
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 1,
+			},
+			connectorItemsByKey: {},
+		});
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<BotConnectorPopover open botId="bot-b" onClose={() => {}} />
+				</I18nProvider>,
+			);
+			await Promise.resolve();
+		});
+		await act(async () => {
+			botBDeferred.resolve({
+				query: "",
+				connectedCount: 1,
+				installedPluginCount: 0,
+				marketplaceCount: 1,
+				items: [
+					{
+						itemType: "mcp",
+						id: "bot-b-mcp",
+						name: "bot-b-mcp",
+						transport: "http",
+						status: "connected",
+						installed: true,
+						enabled: true,
+					},
+				],
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		const activeTabBtn = container.querySelector('[data-bot-connector-tab="active"]');
+		expect(activeTabBtn?.getAttribute("aria-selected")).toBe("true");
+		expect(container.textContent).toContain("bot-b-mcp");
+	});
+
+	it("hardens BotConnectorOAuthBar against IME Enter, double-submit, cancel-during-submit race, prompt switch, and unsafe URLs", async () => {
+		const submitDeferred = Promise.withResolvers<{ ok: boolean; error?: string }>();
+		const submitConnectorOAuthCode = vi.fn(() => submitDeferred.promise);
+		const cancelConnectorOAuth = vi.fn(async () => ({ ok: true }));
+		useBotHostStore.setState({
+			submitConnectorOAuthCode: submitConnectorOAuthCode as never,
+			cancelConnectorOAuth: cancelConnectorOAuth as never,
+		});
+
+		const { container, root } = mount(
+			<BotConnectorOAuthBar
+				prompt={{
+					requestId: "req-1",
+					botId: "chief",
+					connectorId: "slack",
+					url: "javascript:alert(1)",
+					title: "Authorize Slack",
+				}}
+			/>,
+		);
+
+		// Unsafe URL scheme must NOT render Open login page button.
+		expect(findButton(container, /Open login page/i)).toBeNull();
+
+		const input = container.querySelector('input[type="text"]') as HTMLInputElement;
+		await setInputValue(input, "my-code");
+
+		// IME composing Enter must NOT submit.
+		const record = input as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(k => k.startsWith("__reactProps$"));
+		const props = propsKey ? (record[propsKey] as { onKeyDown?: (e: object) => void }) : undefined;
+		await act(async () => {
+			props?.onKeyDown?.({ key: "Enter", nativeEvent: { isComposing: true }, preventDefault: vi.fn() });
+		});
+		expect(submitConnectorOAuthCode).not.toHaveBeenCalled();
+
+		// Rapid double-submit in same tick only fires once.
+		const submitBtn = findButton(container, /^Submit$/i)!;
+		await act(async () => {
+			submitBtn.click();
+			submitBtn.click();
+		});
+		expect(submitConnectorOAuthCode).toHaveBeenCalledTimes(1);
+
+		// Cancel while submit is in flight; stale submit failure afterwards must NOT show an error!
+		const cancelBtn = findButton(container, /Cancel auth/i)!;
+		await act(async () => {
+			cancelBtn.click();
+			await Promise.resolve();
+		});
+		expect(cancelConnectorOAuth).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			submitDeferred.resolve({ ok: false, error: "No pending OAuth request found." });
+			await Promise.resolve();
+		});
+		expect(container.textContent).not.toContain("No pending OAuth request found.");
+
+		// Switching prompt.requestId resets input value cleanly.
+		act(() => {
+			root.render(
+				<I18nProvider>
+					<BotConnectorOAuthBar
+						prompt={{
+							requestId: "req-2",
+							botId: "chief",
+							connectorId: "notion",
+							url: "https://auth.notion.com/oauth",
+							title: "Authorize Notion",
+						}}
+					/>
+				</I18nProvider>,
+			);
+		});
+		expect((container.querySelector('input[type="text"]') as HTMLInputElement).value).toBe("");
+		expect(findButton(container, /Open login page/i)).not.toBeNull();
+	});
+
+	it("renders platformSkipped reason, gates disabled MCP auth/reconnect, hides lastError on removed rows, shows refresh errors, and blocks confirm while busy", async () => {
+		const searchConnectors = vi.fn(async () => {
+			throw new Error("Remote host disconnected");
+		});
+		useBotHostStore.setState({
+			searchConnectors: searchConnectors as never,
+			connectorSnapshotBotId: "chief",
+			removedConnectorKeys: {
+				[connectorItemKey("mcp", "removed-err")]: true,
+			},
+		});
+
+		const platformItem: BotConnectorItem = {
+			itemType: "mcp",
+			id: "win-only",
+			name: "win-only",
+			transport: "stdio",
+			status: "disconnected",
+			platformSkipped: true,
+			platformReason: "configured for win32, not darwin",
+			installed: true,
+			enabled: true,
+		};
+		const disabledAuthItem: BotConnectorItem = {
+			itemType: "mcp",
+			id: "disabled-slack",
+			name: "disabled-slack",
+			transport: "http",
+			status: "disconnected",
+			authState: "required",
+			installed: true,
+			enabled: false,
+		};
+		const removedErrItem: BotConnectorItem = {
+			itemType: "mcp",
+			id: "removed-err",
+			name: "removed-err",
+			transport: "http",
+			status: "disconnected",
+			lastError: "Old connection failure",
+			installed: true,
+			enabled: true,
+		};
+		const proposedWithTimeout: BotConnectorItem = {
+			itemType: "mcp",
+			id: "timed-mcp",
+			name: "timed-mcp",
+			transport: "http",
+			installed: false,
+			enabled: false,
+			proposedMcp: {
+				name: "timed-mcp",
+				transport: "http",
+				url: "https://timed.example.com/mcp",
+				timeout: 25_000,
+			},
+		};
+
+		const { container } = mount(
+			<BotConnectorCard
+				botId="chief"
+				items={[platformItem, disabledAuthItem, removedErrItem, proposedWithTimeout]}
+			/>,
+		);
+
+		// platformSkipped renders reason and hides Reconnect.
+		const winRow = container.querySelector('[data-bot-connector-id="win-only"]') as HTMLElement;
+		expect(winRow.querySelector("[data-bot-connector-platform-reason]")?.textContent).toContain("win32");
+		expect(winRow.querySelector('button[aria-label="Reconnect"]')).toBeNull();
+
+		// Disabled MCP with authState="required" shows Connect, not Authorize, and hides Reconnect.
+		const disabledRow = container.querySelector('[data-bot-connector-id="disabled-slack"]') as HTMLElement;
+		expect(findButton(disabledRow, /^Connect$/i)).not.toBeNull();
+		expect(findButton(disabledRow, /^Authorize$/i)).toBeNull();
+		expect(disabledRow.querySelector('button[aria-label="Reconnect"]')).toBeNull();
+
+		// Removed MCP hides stale lastError.
+		const removedRow = container.querySelector('[data-bot-connector-id="removed-err"]') as HTMLElement;
+		expect(removedRow.querySelector("[data-bot-connector-last-error]")).toBeNull();
+
+		// Proposed MCP preview shows timeout.
+		const timedRow = container.querySelector('[data-bot-connector-id="timed-mcp"]') as HTMLElement;
+		act(() => {
+			findButton(timedRow, /Inspect config/i)?.click();
+		});
+		expect(timedRow.querySelector("[data-bot-proposed-mcp-preview]")?.textContent).toContain("25000ms");
+
+		// Confirm dialog disables confirm button while another connector is busy.
+		act(() => {
+			(winRow.querySelector('button[aria-label="Remove MCP"]') as HTMLButtonElement | null)?.click();
+		});
+		act(() => {
+			useBotHostStore.setState({ busyConnectorKey: "mcp:other" });
+		});
+		const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+		const confirmBtn = findButton(dialog, /^Remove MCP$/i) as HTMLButtonElement;
+		expect(confirmBtn.disabled).toBe(true);
+
+		// Card refresh surfaces errors instead of silently swallowing them.
+		const refreshBtn = container.querySelector('button[aria-label="Refresh status"]') as HTMLButtonElement;
+		await act(async () => {
+			refreshBtn.click();
+			await Promise.resolve();
+		});
+		expect(container.querySelector("[data-bot-connector-refresh-error]")?.textContent).toContain(
+			"Remote host disconnected",
+		);
+	});
+
+	it("keeps Cancel and Escape unlocked on all 3 BotConnectorCard ConfirmDialogs while another connector is busy", async () => {
+		resetTrustedCatalogCacheForTests();
+		const runConnectorAction = vi.fn(async () => ({ ok: true }));
+		useBotHostStore.setState({
+			runConnectorAction: runConnectorAction as never,
+			busyConnectorKey: null,
+		});
+
+		const installedMcp: BotConnectorItem = {
+			itemType: "mcp",
+			id: "mcp-one",
+			name: "mcp-one",
+			transport: "http",
+			status: "connected",
+			installed: true,
+			enabled: true,
+		};
+		const installedPlugin: BotConnectorItem = {
+			itemType: "plugin",
+			id: "plug-installed@market-a",
+			name: "plug-installed",
+			marketplace: "market-a",
+			installed: true,
+			enabled: true,
+		};
+		const untrustedPlugin: BotConnectorItem = {
+			itemType: "plugin",
+			id: "plug-new@untrusted-market",
+			name: "plug-new",
+			marketplace: "untrusted-market",
+			installed: false,
+			enabled: false,
+		};
+
+		const { container } = mount(
+			<BotConnectorCard botId="chief" items={[installedMcp, installedPlugin, untrustedPlugin]} />,
+		);
+
+		const dispatchEscape = () => {
+			const ev = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), {
+				key: "Escape",
+				isComposing: false,
+			});
+			document.dispatchEvent(ev);
+		};
+
+		const assertDialogClosableWhileExternalBusy = async (
+			openTrigger: () => void,
+			confirmLabelRe: RegExp,
+			closeVia: "cancel" | "escape",
+		) => {
+			act(() => {
+				useBotHostStore.setState({ busyConnectorKey: null });
+			});
+			await act(async () => {
+				openTrigger();
+				await Promise.resolve();
+				await Promise.resolve();
+			});
+			// External connector starts an async action (e.g. OAuth reauth) while dialog is open.
+			act(() => {
+				useBotHostStore.setState({ busyConnectorKey: "mcp:external-reauth" });
+			});
+			const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement | null;
+			expect(dialog).not.toBeNull();
+			const confirmBtn = findButton(dialog!, confirmLabelRe) as HTMLButtonElement;
+			const cancelBtn = findButton(dialog!, /^Cancel$/i) as HTMLButtonElement;
+			expect(confirmBtn.disabled).toBe(true);
+			expect(cancelBtn.disabled).toBe(false);
+
+			act(() => {
+				if (closeVia === "cancel") {
+					cancelBtn.click();
+				} else {
+					dispatchEscape();
+				}
+			});
+			expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+		};
+
+		const mcpRow = container.querySelector('[data-bot-connector-id="mcp-one"]') as HTMLElement;
+		const installedPluginRow = container.querySelector(
+			'[data-bot-connector-id="plug-installed@market-a"]',
+		) as HTMLElement;
+		const untrustedPluginRow = container.querySelector(
+			'[data-bot-connector-id="plug-new@untrusted-market"]',
+		) as HTMLElement;
+
+		// 1. confirmRemoveMcpOpen — Cancel button & Escape both work while external connector is busy.
+		await assertDialogClosableWhileExternalBusy(
+			() => (mcpRow.querySelector('button[aria-label="Remove MCP"]') as HTMLButtonElement).click(),
+			/^Remove MCP$/i,
+			"cancel",
+		);
+		await assertDialogClosableWhileExternalBusy(
+			() => (mcpRow.querySelector('button[aria-label="Remove MCP"]') as HTMLButtonElement).click(),
+			/^Remove MCP$/i,
+			"escape",
+		);
+
+		// 2. confirmUninstallOpen — Cancel button & Escape both work while external connector is busy.
+		await assertDialogClosableWhileExternalBusy(
+			() => (installedPluginRow.querySelector('button[aria-label="Uninstall"]') as HTMLButtonElement).click(),
+			/^Uninstall$/i,
+			"cancel",
+		);
+		await assertDialogClosableWhileExternalBusy(
+			() => (installedPluginRow.querySelector('button[aria-label="Uninstall"]') as HTMLButtonElement).click(),
+			/^Uninstall$/i,
+			"escape",
+		);
+
+		// 3. confirmTrustOpen — Cancel button & Escape both work while external connector is busy.
+		await assertDialogClosableWhileExternalBusy(
+			() => findButton(untrustedPluginRow, /^Install$/i)!.click(),
+			/Trust/i,
+			"cancel",
+		);
+		await assertDialogClosableWhileExternalBusy(
+			() => findButton(untrustedPluginRow, /^Install$/i)!.click(),
+			/Trust/i,
+			"escape",
+		);
+
+		expect(runConnectorAction).not.toHaveBeenCalled();
 	});
 });

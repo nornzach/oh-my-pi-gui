@@ -1,7 +1,7 @@
 import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
 import { useUiStore } from "../../stores/ui";
@@ -273,5 +273,52 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 		expect(empty?.querySelector("button[aria-expanded]")).toBeNull();
 		expect(errored?.getAttribute("data-aside-folded")).toBe("true");
 		expect(errored?.textContent).toContain("Side question failed.");
+	});
+
+	it("prevents duplicate btw_cancel RPCs on rapid double-click of Stop answer", async () => {
+		const cancelDeferred = Promise.withResolvers<{
+			type: "response";
+			command: string;
+			success: boolean;
+			data: { cancelled: boolean };
+		}>();
+		const command = vi.fn().mockReturnValueOnce(cancelDeferred.promise);
+		(window as unknown as { omp?: unknown }).omp = { rpc: { command } };
+
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: {
+				id: "aside-stop",
+				recordId: "rec-stop",
+				question: "Long check",
+				answer: "working",
+				status: "running",
+			},
+		});
+
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InlineAsideDock />
+				</I18nProvider>,
+			);
+		});
+
+		const stopBtn = document.body.querySelector('button[aria-label="Stop answer"]') as HTMLButtonElement | null;
+		expect(stopBtn).not.toBeNull();
+		await act(async () => {
+			reactProps(stopBtn).onClick?.();
+			reactProps(stopBtn).onClick?.();
+		});
+		expect(command).toHaveBeenCalledTimes(1);
+		expect(command).toHaveBeenCalledWith({ type: "btw_cancel", recordId: "rec-stop" }, undefined);
+		expect(stopBtn?.disabled).toBe(true);
+
+		await act(async () => {
+			cancelDeferred.resolve({ type: "response", command: "btw_cancel", success: true, data: { cancelled: true } });
+			await Promise.resolve();
+		});
+		delete (window as unknown as { omp?: unknown }).omp;
 	});
 });

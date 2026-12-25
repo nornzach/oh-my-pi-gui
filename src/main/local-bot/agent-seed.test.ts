@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	collectLocalAgentSeedFiles,
+	ensureAgentDbSchemaVersion,
+	exportPrunedAuthDb,
 	packSeedTarGz,
 	sanitizePortableConfigYaml,
 	sanitizePortableMcpJson,
@@ -98,6 +100,102 @@ describe("agent-seed", () => {
 		const cfgFile = files.find(f => f.name === "config.yml");
 		expect(cfgFile?.content.toString("utf8")).not.toContain("apiKey");
 		expect(cfgFile?.content.toString("utf8")).not.toContain("authToken");
+	});
+
+	it("preserves schema_version=8 and self-heals empty schema_version on v8 agent.db export", async () => {
+		const dir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-v8-"));
+		tempDirs.push(dir);
+		const dbPath = path.join(dir, "agent.db");
+
+		await execFileAsync("sqlite3", [
+			dbPath,
+			[
+				"CREATE TABLE schema_version (version INTEGER PRIMARY KEY);",
+				"INSERT INTO schema_version VALUES (8);",
+				"CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INTEGER DEFAULT 0, last_used_at INTEGER DEFAULT 0, frecency REAL NOT NULL DEFAULT 0, frecency_at INTEGER NOT NULL DEFAULT 0, frecency_count INTEGER NOT NULL DEFAULT 0);",
+				"CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INTEGER DEFAULT 0, last_used_at INTEGER DEFAULT 0, frecency REAL NOT NULL DEFAULT 0, frecency_at INTEGER NOT NULL DEFAULT 0, frecency_count INTEGER NOT NULL DEFAULT 0);",
+				"INSERT INTO command_usage VALUES ('/help', 5, 100, 5.0, 100, 5);",
+				"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT DEFAULT NULL, salt TEXT DEFAULT NULL);",
+				`INSERT INTO auth_credentials (provider, credential_type, data) VALUES ('deepseek', 'api_key', '{"key":"active"}');`,
+			].join("\n"),
+		]);
+
+		const pruned = await exportPrunedAuthDb(dbPath);
+		expect(pruned).not.toBeNull();
+		const outDb = path.join(dir, "out.db");
+		await fs.writeFile(outDb, pruned!);
+		const { stdout: ver } = await execFileAsync("sqlite3", [outDb, "SELECT MAX(version) FROM schema_version;"]);
+		expect(ver.trim()).toBe("8");
+		const { stdout: usageCount } = await execFileAsync("sqlite3", [outDb, "SELECT COUNT(*) FROM command_usage;"]);
+		expect(usageCount.trim()).toBe("0");
+
+		// Also self-heals a previously corrupted source DB with empty schema_version.
+		await execFileAsync("sqlite3", [dbPath, "DELETE FROM schema_version;"]);
+		const healed = await exportPrunedAuthDb(dbPath);
+		expect(healed).not.toBeNull();
+		const healedPath = path.join(dir, "healed.db");
+		await fs.writeFile(healedPath, healed!);
+		const { stdout: healedVer } = await execFileAsync("sqlite3", [
+			healedPath,
+			"SELECT MAX(version) FROM schema_version;",
+		]);
+		expect(healedVer.trim()).toBe("8");
+		expect(typeof ensureAgentDbSchemaVersion).toBe("function");
+	});
+
+	it("preserves non-secret config.yml settings, auth policies, and env placeholders while stripping literal secrets", () => {
+		const rawYaml = [
+			"compaction:",
+			"  keepRecentTokens: 20000",
+			"  thresholdTokens: 120000",
+			"  reserveTokens: 16384",
+			"composer:",
+			"  tokenRate: true",
+			"providers:",
+			"  webKeyless: true",
+			"  openai:",
+			`    apiKey: "\${OPENAI_API_KEY}"`,
+			'    secretKey: "sk-live-secret-12345678901234567890"',
+			"tools:",
+			"  approvalKeys:",
+			"    - y",
+			"    - n",
+			"secrets:",
+			"  enabled: true",
+			"auth:",
+			"  unpausedProviders:",
+			"    - anthropic",
+			"  accountPolicies:",
+			"    anthropic:",
+			"      priority: 10",
+			'  authToken: "literal-token-strip-me"',
+			'  cookie: "session=raw-cookie"',
+			'  password: "raw-password"',
+			`  bearerHeader: "Bearer \${MY_GATEWAY_TOKEN}"`,
+			'proxyUrl: "http://alice:hunter2@proxy.internal:8080"',
+			"",
+		].join("\n");
+
+		const sanitized = sanitizePortableConfigYaml(rawYaml);
+		expect(sanitized).not.toBeNull();
+		expect(sanitized).toContain("keepRecentTokens: 20000");
+		expect(sanitized).toContain("thresholdTokens: 120000");
+		expect(sanitized).toContain("reserveTokens: 16384");
+		expect(sanitized).toContain("tokenRate: true");
+		expect(sanitized).toContain("webKeyless: true");
+		expect(sanitized).toContain("approvalKeys:");
+		expect(sanitized).toContain("secrets:");
+		expect(sanitized).toContain("enabled: true");
+		expect(sanitized).toContain("unpausedProviders:");
+		expect(sanitized).toContain("accountPolicies:");
+		expect(sanitized).toContain(`\${OPENAI_API_KEY}`);
+		expect(sanitized).toContain(`Bearer \${MY_GATEWAY_TOKEN}`);
+
+		expect(sanitized).not.toContain("sk-live-secret");
+		expect(sanitized).not.toContain("literal-token-strip-me");
+		expect(sanitized).not.toContain("raw-cookie");
+		expect(sanitized).not.toContain("raw-password");
+		expect(sanitized).not.toContain("hunter2");
 	});
 
 	it("filters non-portable host-local paths from mcp.json while retaining portable remote/npx servers", () => {

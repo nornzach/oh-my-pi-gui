@@ -28,6 +28,7 @@ import type {
 import { isMcpAuthRequired, isMcpNoOAuthError, mergeAuthoritativeConnectorItem } from "../../../shared/connector-utils";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { connectorItemKey, deriveConnectorItemAfterAction, useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Spinner } from "../common";
 import { CopyButton } from "../common/CopyButton";
@@ -128,49 +129,92 @@ export function BotConnectorOAuthBar({ prompt, compact = false }: BotConnectorOA
 	const [cancelling, setCancelling] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
+	const mountedRef = useRef(true);
+	const submittingRef = useRef(false);
+	const cancellingRef = useRef(false);
+	const activeRequestIdRef = useRef(prompt.requestId);
+	const cancelledRequestIdRef = useRef<string | null>(null);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	useEffect(() => {
+		activeRequestIdRef.current = prompt.requestId;
+		cancelledRequestIdRef.current = null;
+		submittingRef.current = false;
+		cancellingRef.current = false;
+		setCode("");
+		setError(null);
+		setSubmitting(false);
+		setCancelling(false);
+	}, [prompt.requestId]);
+
+	const safeUrl = prompt.url && /^https?:\/\//i.test(prompt.url.trim()) ? prompt.url.trim() : null;
+
 	const handleOpenUrl = () => {
-		if (!prompt.url) return;
+		if (!safeUrl) return;
 		if (window.omp?.system?.openExternal) {
-			void window.omp.system.openExternal(prompt.url);
+			void window.omp.system.openExternal(safeUrl);
 		} else {
-			window.open(prompt.url, "_blank", "noopener,noreferrer");
+			window.open(safeUrl, "_blank", "noopener,noreferrer");
 		}
 	};
 
 	const handleSubmit = async () => {
 		const trimmed = code.trim();
-		if (!trimmed || submitting || cancelling) return;
+		const reqId = prompt.requestId;
+		if (!trimmed || submittingRef.current || cancellingRef.current) return;
+		submittingRef.current = true;
 		setSubmitting(true);
 		setError(null);
 		try {
-			const res = await useBotHostStore.getState().submitConnectorOAuthCode(prompt.requestId, trimmed, prompt.botId);
+			const res = await useBotHostStore.getState().submitConnectorOAuthCode(reqId, trimmed, prompt.botId);
+			if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
+			if (cancelledRequestIdRef.current === reqId) return;
 			if (!res.ok) {
 				setError(res.error || t("bots.connectors.oauthError"));
 			} else {
 				setCode("");
 			}
 		} catch (err) {
+			if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
+			if (cancelledRequestIdRef.current === reqId) return;
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {
-			setSubmitting(false);
+			if (activeRequestIdRef.current === reqId) {
+				submittingRef.current = false;
+				if (mountedRef.current) setSubmitting(false);
+			}
 		}
 	};
 
 	const handleCancel = async () => {
-		if (cancelling) return;
+		const reqId = prompt.requestId;
+		if (cancellingRef.current) return;
+		cancellingRef.current = true;
+		cancelledRequestIdRef.current = reqId;
 		setCancelling(true);
 		setError(null);
 		try {
-			const res = await useBotHostStore
-				.getState()
-				.cancelConnectorOAuth(prompt.botId, prompt.connectorId, prompt.requestId);
+			const res = await useBotHostStore.getState().cancelConnectorOAuth(prompt.botId, prompt.connectorId, reqId);
+			if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
 			if (!res.ok) {
+				cancelledRequestIdRef.current = null;
 				setError(res.error || t("bots.connectors.oauthError"));
 			}
 		} catch (err) {
+			if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
+			cancelledRequestIdRef.current = null;
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {
-			setCancelling(false);
+			if (activeRequestIdRef.current === reqId) {
+				cancellingRef.current = false;
+				if (mountedRef.current) setCancelling(false);
+			}
 		}
 	};
 
@@ -195,7 +239,7 @@ export function BotConnectorOAuthBar({ prompt, compact = false }: BotConnectorOA
 					)}
 				</div>
 				<div className="flex shrink-0 items-center gap-1.5">
-					{prompt.url && (
+					{safeUrl && (
 						<Button type="button" size="sm" variant="secondary" onClick={handleOpenUrl}>
 							<ExternalLink size={11} className="mr-1" />
 							{t("bots.connectors.oauthOpenBrowser")}
@@ -220,6 +264,7 @@ export function BotConnectorOAuthBar({ prompt, compact = false }: BotConnectorOA
 					disabled={submitting || cancelling}
 					onChange={event => setCode(event.target.value)}
 					onKeyDown={event => {
+						if (isImeKeyEvent(event)) return;
 						if (event.key === "Enter") {
 							event.preventDefault();
 							void handleSubmit();
@@ -267,12 +312,16 @@ function ConnectorAvatar({ item, compact }: { item: BotConnectorItem; compact?: 
 
 	useEffect(() => {
 		const owner = item.logoOwner?.trim();
-		if (!owner) return;
+		if (!owner) {
+			setLogoUrl(null);
+			return;
+		}
 		const key = owner.toLowerCase();
 		if (logoCache.has(key)) {
 			setLogoUrl(logoCache.get(key) ?? null);
 			return;
 		}
+		setLogoUrl(null);
 		let cancelled = false;
 		void window.omp?.pluginCatalog
 			?.logo(owner)
@@ -281,7 +330,7 @@ function ConnectorAvatar({ item, compact }: { item: BotConnectorItem; compact?: 
 				if (!cancelled) setLogoUrl(url ?? null);
 			})
 			.catch(() => {
-				logoCache.set(key, null);
+				if (!cancelled) setLogoUrl(null);
 			});
 		return () => {
 			cancelled = true;
@@ -294,6 +343,7 @@ function ConnectorAvatar({ item, compact }: { item: BotConnectorItem; compact?: 
 			<img
 				src={logoUrl}
 				alt=""
+				onError={() => setLogoUrl(null)}
 				className={cx(sizeClass, "shrink-0 border border-(--omp-border-muted) object-cover")}
 			/>
 		);
@@ -370,7 +420,7 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 			toolCount: typeof rec.toolCount === "number" ? rec.toolCount : undefined,
 			scope: rec.scope === "user" || rec.scope === "project" ? rec.scope : undefined,
 			proposedMcp:
-				rec.proposedMcp && typeof rec.proposedMcp === "object"
+				rec.proposedMcp && typeof rec.proposedMcp === "object" && !Array.isArray(rec.proposedMcp)
 					? (rec.proposedMcp as BotConnectorItem["proposedMcp"])
 					: undefined,
 		});
@@ -406,7 +456,9 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	const incomingKey = useMemo(() => connectorSyncKey(initialItem), [initialItem]);
 	const lastSyncedKeyRef = useRef<string>(incomingKey);
 	const busyRef = useRef(false);
+	const checkingTrustRef = useRef(false);
 	const mountedRef = useRef(true);
+	const botIdRef = useRef(botId);
 
 	useEffect(() => {
 		mountedRef.current = true;
@@ -414,6 +466,20 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			mountedRef.current = false;
 		};
 	}, []);
+
+	useEffect(() => {
+		if (botIdRef.current === botId) return;
+		botIdRef.current = botId;
+		setFeedback(null);
+		setRemoved(false);
+		setConfirmUninstallOpen(false);
+		setConfirmRemoveMcpOpen(false);
+		setConfirmTrustOpen(false);
+		setShowProposedConfig(false);
+		setBusyAction(null);
+		busyRef.current = false;
+		checkingTrustRef.current = false;
+	}, [botId]);
 
 	useEffect(() => {
 		if (incomingKey === lastSyncedKeyRef.current) return;
@@ -433,6 +499,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 		extra?: Partial<BotConnectorActionInput>,
 	): Promise<void> => {
 		if (busyRef.current || useBotHostStore.getState().busyConnectorKey !== null) return;
+		const actionBotId = botId;
 		busyRef.current = true;
 		const startedAt = Date.now();
 		setBusyAction(action);
@@ -449,13 +516,16 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				...extra,
 			};
 			const runActionStore = useBotHostStore.getState().runConnectorAction;
-			const res: BotConnectorActionResult = botId
-				? await runActionStore(actionPayload, botId)
+			const res: BotConnectorActionResult = actionBotId
+				? await runActionStore(actionPayload, actionBotId)
 				: await runActionStore(actionPayload);
-			if (!mountedRef.current) return;
+			if (!mountedRef.current || botIdRef.current !== actionBotId) return;
 			const elapsedMs = res.durationMs ?? Math.max(0, Date.now() - startedAt);
 			const checkedAt = action === "test" || action === "reauth" ? formatCheckTime(Date.now()) : undefined;
 			if (!res.ok) {
+				if (res.item) {
+					setLocalItem(mergeAuthoritativeConnectorItem(item, res.item));
+				}
 				const rawError = res.error || res.message;
 				const noOAuth = res.code === "oauth_not_required" || (action === "reauth" && isMcpNoOAuthError(rawError));
 				const shadowedExa = res.code === "native_exa_shadowed";
@@ -498,7 +568,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			}
 			onMutated?.(nextItem, action);
 		} catch (error) {
-			if (!mountedRef.current) return;
+			if (!mountedRef.current || botIdRef.current !== actionBotId) return;
 			const elapsedMs = Math.max(0, Date.now() - startedAt);
 			setFeedback({
 				ok: false,
@@ -506,8 +576,10 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				...(action === "test" ? { durationMs: elapsedMs, checkedAt: formatCheckTime(Date.now()) } : {}),
 			});
 		} finally {
-			busyRef.current = false;
-			if (mountedRef.current) setBusyAction(null);
+			if (botIdRef.current === actionBotId) {
+				busyRef.current = false;
+				if (mountedRef.current) setBusyAction(null);
+			}
 		}
 	};
 
@@ -517,25 +589,34 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	const trustKey = trustSource || item.id.trim();
 
 	const handleRequestInstall = async (): Promise<void> => {
-		if (isAnyBusy) return;
+		if (isAnyBusy || busyRef.current || checkingTrustRef.current) return;
+		const requestBotId = botId;
 		if (item.sourceType !== "builtin") {
-			const trusted = await readTrustedCatalogs();
-			const alreadyTrusted =
-				trusted.has(trustKey) || (item.marketplace ? trusted.has(item.marketplace.trim()) : false);
+			checkingTrustRef.current = true;
+			let alreadyTrusted = false;
+			try {
+				const trusted = await readTrustedCatalogs();
+				alreadyTrusted = trusted.has(trustKey) || (item.marketplace ? trusted.has(item.marketplace.trim()) : false);
+			} finally {
+				checkingTrustRef.current = false;
+			}
+			if (!mountedRef.current || botIdRef.current !== requestBotId) return;
 			if (!alreadyTrusted) {
-				if (mountedRef.current) setConfirmTrustOpen(true);
+				setConfirmTrustOpen(true);
 				return;
 			}
 		}
 		await runAction("install");
 	};
 
-	if (removed) return null;
+	if (removed && !liveStoreItem) return null;
 
 	const isRemovedInStore = removedInStore && !liveStoreItem;
-	const isConnecting = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connecting";
-	const isConnected = !isRemovedInStore && isMcp && item.enabled !== false && item.status === "connected";
+	const isMcpEnabled = item.enabled !== false;
+	const isConnecting = !isRemovedInStore && isMcp && isMcpEnabled && item.status === "connecting";
+	const isConnected = !isRemovedInStore && isMcp && isMcpEnabled && item.status === "connected";
 	const isBuiltinSkipped = !isRemovedInStore && isMcp && Boolean(item.builtinSkipped) && !isConnected;
+	const isPlatformSkipped = !isRemovedInStore && isMcp && Boolean(item.platformSkipped) && !isConnected;
 	const missingEnvVars =
 		!isRemovedInStore && isMcp && !isConnected && item.missingEnvVars && item.missingEnvVars.length > 0
 			? item.missingEnvVars
@@ -543,11 +624,13 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	const isHttpOrSse = isMcp && (item.transport === "http" || item.transport === "sse");
 	const needsAuth =
 		!isRemovedInStore &&
+		isMcpEnabled &&
 		isHttpOrSse &&
 		!isBuiltinSkipped &&
+		!isPlatformSkipped &&
 		!missingEnvVars &&
 		(item.authState === "required" || item.authState === "expired" || (!isConnected && isMcpAuthRequired(item)));
-	const canReauthorize = isHttpOrSse && item.authState === "authorized";
+	const canReauthorize = isMcpEnabled && isHttpOrSse && item.authState === "authorized";
 	const isProposedMcp = !isRemovedInStore && isMcp && Boolean(item.proposedMcp) && !item.installed;
 	const isPluginEnabled = !isRemovedInStore && !isMcp && Boolean(item.installed) && item.enabled !== false;
 	const isNpmPlugin = !isMcp && item.sourceType === "npm";
@@ -737,7 +820,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 								</>
 							) : (
 								<>
-									{!isBuiltinSkipped && (
+									{isMcpEnabled && !isBuiltinSkipped && !isPlatformSkipped && (
 										<button
 											type="button"
 											disabled={isAnyBusy}
@@ -896,6 +979,12 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 									{item.proposedMcp.platforms.join(", ")}
 								</div>
 							)}
+							{item.proposedMcp.timeout !== undefined && (
+								<div>
+									<span className="text-(--omp-dim)">timeout: </span>
+									{item.proposedMcp.timeout}ms
+								</div>
+							)}
 						</div>
 					)}
 				</div>
@@ -908,6 +997,16 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 					className="flex items-start gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)"
 				>
 					<span className="min-w-0 flex-1 break-words">{item.builtinReason}</span>
+				</div>
+			)}
+
+			{/* Platform mismatch notice (e.g. win32-only server on darwin) */}
+			{isPlatformSkipped && item.platformReason && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
+				<div
+					data-bot-connector-platform-reason=""
+					className="flex items-start gap-1.5 rounded-lg bg-(--omp-badge-bg) px-2 py-1 text-omp-xxs text-(--omp-muted)"
+				>
+					<span className="min-w-0 flex-1 break-words">{item.platformReason}</span>
 				</div>
 			)}
 
@@ -925,16 +1024,22 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			)}
 
 			{/* Server-reported persistent lastError (shown alongside missingEnvVars when disconnected) */}
-			{isMcp && !isConnected && item.lastError && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
-				<div
-					data-bot-connector-last-error=""
-					className="flex items-start gap-1.5 rounded-lg bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
-				>
-					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
-					<span className="min-w-0 flex-1 break-words">{item.lastError}</span>
-					<CopyButton text={item.lastError} />
-				</div>
-			)}
+			{!isRemovedInStore &&
+				isMcp &&
+				!isConnected &&
+				item.lastError &&
+				!feedback &&
+				busyAction !== "test" &&
+				busyAction !== "reauth" && (
+					<div
+						data-bot-connector-last-error=""
+						className="flex items-start gap-1.5 rounded-lg bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
+					>
+						<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+						<span className="min-w-0 flex-1 break-words">{item.lastError}</span>
+						<CopyButton text={item.lastError} />
+					</div>
+				)}
 
 			{busyAction === "test" || busyAction === "reauth" ? (
 				<div
@@ -1020,8 +1125,10 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 
 			<ConfirmDialog
 				open={confirmUninstallOpen}
+				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmUninstallOpen(false)}
 				onConfirm={() => {
+					if (busyRef.current || useBotHostStore.getState().busyConnectorKey !== null) return;
 					setConfirmUninstallOpen(false);
 					void runAction("uninstall");
 				}}
@@ -1032,8 +1139,10 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			/>
 			<ConfirmDialog
 				open={confirmRemoveMcpOpen}
+				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmRemoveMcpOpen(false)}
 				onConfirm={() => {
+					if (busyRef.current || useBotHostStore.getState().busyConnectorKey !== null) return;
 					setConfirmRemoveMcpOpen(false);
 					void runAction("remove_mcp");
 				}}
@@ -1044,8 +1153,10 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			/>
 			<ConfirmDialog
 				open={confirmTrustOpen}
+				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmTrustOpen(false)}
 				onConfirm={() => {
+					if (busyRef.current || useBotHostStore.getState().busyConnectorKey !== null) return;
 					setConfirmTrustOpen(false);
 					void rememberTrustedCatalogs([trustKey, item.marketplace ?? ""]).then(() => runAction("install"));
 				}}
@@ -1077,7 +1188,24 @@ export function BotConnectorCard({
 }: BotConnectorCardProps) {
 	const t = useT();
 	const [refreshing, setRefreshing] = useState(false);
+	const [refreshError, setRefreshError] = useState<string | null>(null);
+	const refreshingRef = useRef(false);
+	const mountedRef = useRef(true);
+	const prevBotIdRef = useRef(botId);
 	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	useEffect(() => {
+		if (prevBotIdRef.current === botId) return;
+		prevBotIdRef.current = botId;
+		setRefreshError(null);
+	}, [botId]);
 
 	if (items.length === 0 && !unavailableReason) return null;
 
@@ -1088,17 +1216,22 @@ export function BotConnectorCard({
 			: null;
 
 	const handleRefresh = async () => {
-		if (refreshing) return;
+		if (refreshingRef.current) return;
+		refreshingRef.current = true;
 		setRefreshing(true);
+		setRefreshError(null);
 		try {
 			// State re-read only — a chat-card refresh must not force a full catalog reseed.
 			await useBotHostStore
 				.getState()
 				.searchConnectors("", { refresh: false, botId, bootIfNeeded: true, limit: 500 });
-		} catch {
-			// store captures connectorsError
+		} catch (error) {
+			if (mountedRef.current) {
+				setRefreshError(error instanceof Error ? error.message : String(error));
+			}
 		} finally {
-			setRefreshing(false);
+			refreshingRef.current = false;
+			if (mountedRef.current) setRefreshing(false);
 		}
 	};
 
@@ -1125,6 +1258,24 @@ export function BotConnectorCard({
 					</button>
 				</div>
 			</div>
+			{refreshError && (
+				<div
+					data-bot-connector-refresh-error=""
+					className="mb-2 flex items-start gap-1.5 rounded-lg bg-(--omp-error-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-error)"
+				>
+					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+					<span className="min-w-0 flex-1 break-words">{refreshError}</span>
+					<CopyButton text={refreshError} />
+					<button
+						type="button"
+						aria-label={t("common.close")}
+						onClick={() => setRefreshError(null)}
+						className="shrink-0 opacity-75 hover:opacity-100"
+					>
+						<X size={11} />
+					</button>
+				</div>
+			)}
 			{unavailableReason && (
 				<div className="mb-2 flex items-start gap-1.5 rounded-lg bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)">
 					<AlertTriangle size={12} className="mt-0.5 shrink-0" />
@@ -1139,7 +1290,12 @@ export function BotConnectorCard({
 			{items.length > 0 && (
 				<div className="flex flex-col gap-2">
 					{items.map(item => (
-						<BotConnectorRow key={`${item.itemType}:${item.id}`} item={item} botId={botId} hideInlineOAuth />
+						<BotConnectorRow
+							key={`${botId ?? ""}:${item.itemType}:${item.id}`}
+							item={item}
+							botId={botId}
+							hideInlineOAuth
+						/>
 					))}
 				</div>
 			)}

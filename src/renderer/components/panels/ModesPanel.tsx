@@ -105,11 +105,13 @@ function useModeRpc<T>(
 	const client = useTabRpc();
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 	const generation = useRef(0);
+	const mutateGenRef = useRef(0);
 	const sessionId = useSessionStore(s => s.sessionId);
 	const [state, setState] = useState<T | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
 	const attemptedRef = useRef(false);
 
 	/** One confirmed state value for loading, events and mutations. */
@@ -138,7 +140,7 @@ function useModeRpc<T>(
 				if (version !== generation.current) return;
 				if (res.success) {
 					setBoth(pick(res.data));
-					if (!silent) setError(null);
+					setError(null);
 				} else {
 					setError(describeError(res.error));
 				}
@@ -154,12 +156,15 @@ function useModeRpc<T>(
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset on runtime or session replacement even before a request starts.
 	useEffect(() => {
 		generation.current++;
+		mutateGenRef.current++;
 		attemptedRef.current = false;
+		busyRef.current = false;
 		setState(null);
 		setError(null);
 		setBusy(false);
 		return () => {
 			generation.current++;
+			mutateGenRef.current++;
 		};
 	}, [client, sessionId]);
 
@@ -180,6 +185,8 @@ function useModeRpc<T>(
 	const apply = useCallback(
 		(next: T) => {
 			generation.current++;
+			mutateGenRef.current++;
+			busyRef.current = false;
 			setBusy(false);
 			setLoading(false);
 			setBoth(next);
@@ -189,26 +196,33 @@ function useModeRpc<T>(
 
 	const mutate = useCallback(
 		async (action: (client: TabRpc) => Promise<RpcResponse>) => {
+			if (busyRef.current) return;
 			if (!sidecarReady) {
 				setError(t("modesPanel.notConnected"));
 				return;
 			}
-			const version = ++generation.current;
+			const mutateVersion = ++mutateGenRef.current;
+			generation.current++;
+			busyRef.current = true;
 			setBusy(true);
 			setError(null);
 			try {
 				const res = await action(client);
+				if (mutateVersion !== mutateGenRef.current) return;
 				if (!res.success) throw new Error(res.error);
 				const settled = res.data == null ? await fetcher(client) : res;
-				if (version !== generation.current) return;
+				if (mutateVersion !== mutateGenRef.current) return;
 				if (!settled.success) throw new Error(settled.error);
 				setBoth(pick(settled.data));
 			} catch (cause) {
-				if (version !== generation.current) return;
+				if (mutateVersion !== mutateGenRef.current) return;
 				setError(describeError(cause));
 				toast({ variant: "error", title: t("modesPanel.actionFailed"), message: describeError(cause) });
 			} finally {
-				if (version === generation.current) setBusy(false);
+				if (mutateVersion === mutateGenRef.current) {
+					busyRef.current = false;
+					setBusy(false);
+				}
 			}
 		},
 		[client, fetcher, pick, sidecarReady, t, setBoth],
@@ -217,6 +231,7 @@ function useModeRpc<T>(
 	useEffect(
 		() => () => {
 			generation.current++;
+			mutateGenRef.current++;
 		},
 		[],
 	);
@@ -406,6 +421,11 @@ function VibeTab({ rpc }: { rpc: ModeRpc<RpcVibeModeState> }) {
 					{!state.enabled && typeof state.killedWorkers === "number" && state.killedWorkers > 0 && (
 						<div className="rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_35%,transparent)] bg-transparent px-3 py-2 text-omp-sm text-(--omp-warning)">
 							{t("modesPanel.vibe.killedWorkers", { count: state.killedWorkers })}
+						</div>
+					)}
+					{rpc.error && (
+						<div className="rounded-lg border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] px-3 py-2 text-omp-sm text-(--omp-error)">
+							{rpc.error}
 						</div>
 					)}
 				</div>
@@ -603,6 +623,11 @@ function GoalTab({ rpc }: { rpc: ModeRpc<RpcGoalState> }) {
 				<div className="flex flex-col gap-4">
 					<p className="text-omp-sm leading-relaxed text-(--omp-muted)">{t("modesPanel.goal.desc")}</p>
 					{isLiveGoal(state) ? <GoalEnabledView rpc={rpc} state={state} /> : <GoalStartForm rpc={rpc} />}
+					{rpc.error && (
+						<div className="rounded-lg border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] px-3 py-2 text-omp-sm text-(--omp-error)">
+							{rpc.error}
+						</div>
+					)}
 				</div>
 			)}
 		</ModeFrame>

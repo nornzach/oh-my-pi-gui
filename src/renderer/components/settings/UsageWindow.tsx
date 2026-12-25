@@ -36,6 +36,7 @@ import type {
 import { describeError } from "../../lib/errors";
 import { cx, formatClock, formatCost, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useNowTick } from "../../lib/now-tick";
 import {
 	limitRemainingFraction,
@@ -91,7 +92,7 @@ function resetCountdown(
 	t: (k: string, p?: Record<string, string | number>) => string,
 	now: number,
 ): string | null {
-	if (!resetsAt) return null;
+	if (!resetsAt || !Number.isFinite(resetsAt)) return null;
 	const ms = resetsAt - now;
 	if (ms <= 0) return t("usage.resetting");
 	return t("usage.resetsIn", { time: formatDuration(ms) });
@@ -409,12 +410,15 @@ export function UsageWindow() {
 	// Reports name providers by id ("openai-codex"); the rest of the app shows names.
 	const providerName = (id: string) => catalogProviders.find(provider => provider.id === id)?.name ?? id;
 
-	/** The tab/session a quota read was issued for. A late response from a tab
-	 * that is no longer frontmost must not overwrite the new tab's numbers. */
+	/** The tab/session and sequence number a quota read was issued for. A late
+	 * response from a superseded request or a tab that is no longer frontmost
+	 * must not overwrite the newer numbers. */
 	const quotaOwnerRef = useRef<string | null>(null);
+	const quotaSeqRef = useRef(0);
 
 	const loadQuotas = useCallback(
 		async (force = false) => {
+			const seq = ++quotaSeqRef.current;
 			setLoading(true);
 			setError(null);
 			if (!sidecarReady) {
@@ -427,16 +431,21 @@ export function UsageWindow() {
 			const originSession = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
 			try {
 				const res = await tabRpc.getUsage(force ? true : undefined);
-				if (quotaOwnerRef.current !== owner || originSession.getState().sessionId !== sessionId) return;
+				if (
+					quotaSeqRef.current !== seq ||
+					quotaOwnerRef.current !== owner ||
+					originSession.getState().sessionId !== sessionId
+				)
+					return;
 				if (res.success) {
 					const next = (res.data as { reports?: UsageReport[] })?.reports ?? [];
 					setReports(next);
 					publishQuotaReports(next);
 				} else setError(describeError(res.error));
 			} catch (cause) {
-				if (quotaOwnerRef.current === owner) setError(describeError(cause));
+				if (quotaSeqRef.current === seq && quotaOwnerRef.current === owner) setError(describeError(cause));
 			} finally {
-				if (quotaOwnerRef.current === owner) setLoading(false);
+				if (quotaSeqRef.current === seq && quotaOwnerRef.current === owner) setLoading(false);
 			}
 		},
 		[sidecarReady, t, tabId, sessionId, tabRpc.getUsage],
@@ -467,6 +476,7 @@ export function UsageWindow() {
 	/** Spend one banked reset on an account, then re-read quotas and credits. */
 	const redeemReset = useCallback(
 		async (account: RpcResetCreditAccount, rowKey: string) => {
+			if (redeemingKey !== null) return;
 			setPendingRedeem(null);
 			setRedeemingKey(rowKey);
 			try {
@@ -493,7 +503,7 @@ export function UsageWindow() {
 				setRedeemingKey(null);
 			}
 		},
-		[tabRpc, t, loadQuotas, loadResets],
+		[tabRpc, t, loadQuotas, loadResets, redeemingKey],
 	);
 
 	// Quota reports carry resetCreditsAvailable; the picker opens only when some
@@ -685,9 +695,9 @@ export function UsageWindow() {
 
 					{reports && reports.length > 0 && (
 						<div className="flex flex-col gap-3">
-							{reports.map(report => (
+							{reports.map((report, index) => (
 								<ProviderReportCard
-									key={`${report.provider}-${report.account ?? ""}`}
+									key={`${report.provider}-${report.account ?? ""}-${typeof report.metadata?.organization === "string" ? report.metadata.organization : index}`}
 									report={report}
 									providerName={providerName(report.provider)}
 									t={t}
@@ -882,6 +892,7 @@ function CostAlertsSection() {
 							setSessionDraft(e.target.value);
 						}}
 						onKeyDown={e => {
+							if (isImeKeyEvent(e)) return;
 							if (e.key === "Enter") {
 								e.preventDefault();
 								commitSession();
@@ -905,6 +916,7 @@ function CostAlertsSection() {
 							setDailyDraft(e.target.value);
 						}}
 						onKeyDown={e => {
+							if (isImeKeyEvent(e)) return;
 							if (e.key === "Enter") {
 								e.preventDefault();
 								commitDaily();
@@ -929,6 +941,7 @@ function CostAlertsSection() {
 							setQuotaDraft(e.target.value);
 						}}
 						onKeyDown={e => {
+							if (isImeKeyEvent(e)) return;
 							if (e.key === "Enter") {
 								e.preventDefault();
 								commitQuota();

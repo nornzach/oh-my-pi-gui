@@ -16,7 +16,15 @@ import { useResolvedPath } from "../../lib/path-resolver";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
 import { useFileImagePopup } from "./ImageViewer";
-import { LINK_MODIFIER, showLinkMenu } from "./LinkMenu";
+import { LINK_MODIFIER, safeHttpUrl, showLinkMenu } from "./LinkMenu";
+
+function safeLinkHref(raw: string): { href: string; web: boolean } | null {
+	const webUrl = safeHttpUrl(raw);
+	if (webUrl) return { href: webUrl, web: true };
+	const trimmed = raw.trim();
+	if (/^mailto:/i.test(trimmed)) return { href: trimmed, web: false };
+	return null;
+}
 
 function selectingText(): boolean {
 	const selection = typeof window.getSelection === "function" ? window.getSelection() : null;
@@ -35,23 +43,30 @@ export function WebLink({
 	style?: CSSProperties;
 }) {
 	const t = useT();
-	const web = /^https?:\/\//i.test(url);
-	const hint = web
+	const safe = safeLinkHref(url);
+	if (!safe) {
+		return (
+			<span className={className} style={style}>
+				{children}
+			</span>
+		);
+	}
+	const hint = safe.web
 		? browserPanelAvailable()
 			? t("links.webHint", { mod: LINK_MODIFIER })
 			: t("links.webHintExternal")
 		: null;
 	return (
 		<a
-			href={url}
-			title={hint ? `${url}\n${hint}` : url}
+			href={safe.href}
+			title={hint ? `${safe.href}\n${hint}` : safe.href}
 			onClick={event => {
 				event.preventDefault();
 				event.stopPropagation();
 				if (selectingText()) return;
-				openLink(url, event);
+				openLink(safe.href, event);
 			}}
-			onContextMenu={event => showLinkMenu(event, { kind: "url", url })}
+			onContextMenu={event => showLinkMenu(event, { kind: "url", url: safe.href })}
 			className={className}
 			style={style}
 		>

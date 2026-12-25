@@ -53,12 +53,14 @@ const useHoverCardStore = create<{ target: HoverTarget | null }>()(() => ({ targ
 
 let openTimer: number | null = null;
 let hideTimer: number | null = null;
+let pendingTarget: HoverTarget | null = null;
 
 function clearTimers(): void {
 	if (openTimer !== null) window.clearTimeout(openTimer);
 	if (hideTimer !== null) window.clearTimeout(hideTimer);
 	openTimer = null;
 	hideTimer = null;
+	pendingTarget = null;
 }
 
 function targetFor(element: Element, tabId: string, agentId: string, side: "right" | "left"): HoverTarget {
@@ -73,8 +75,11 @@ function enter(element: Element, tabId: string, agentId: string, side: "right" |
 		useHoverCardStore.setState({ target: next });
 		return;
 	}
+	pendingTarget = next;
 	openTimer = window.setTimeout(() => {
 		openTimer = null;
+		pendingTarget = null;
+		if (!next.anchor.isConnected) return;
 		useHoverCardStore.setState({ target: next });
 	}, OPEN_DELAY_MS);
 }
@@ -82,6 +87,7 @@ function enter(element: Element, tabId: string, agentId: string, side: "right" |
 function leave(): void {
 	if (openTimer !== null) window.clearTimeout(openTimer);
 	openTimer = null;
+	pendingTarget = null;
 	if (hideTimer !== null) window.clearTimeout(hideTimer);
 	hideTimer = window.setTimeout(() => {
 		hideTimer = null;
@@ -99,6 +105,9 @@ export function useAgentHoverCard(tabId: string, agentId: string, side: "right" 
 	const shown = useHoverCardStore(state => state.target?.tabId === tabId && state.target.agentId === agentId);
 	useEffect(
 		() => () => {
+			if (pendingTarget?.tabId === tabId && pendingTarget.agentId === agentId) {
+				clearTimers();
+			}
 			const target = useHoverCardStore.getState().target;
 			if (target?.tabId === tabId && target.agentId === agentId && !target.anchor.isConnected) {
 				hideAgentHoverCard();
@@ -168,7 +177,7 @@ function AgentHoverCard({ target }: { target: HoverTarget }) {
 
 	const left =
 		target.side === "right"
-			? Math.min(target.right + GAP, window.innerWidth - CARD_WIDTH - GAP)
+			? Math.max(GAP, Math.min(target.right + GAP, window.innerWidth - CARD_WIDTH - GAP))
 			: Math.max(GAP, target.left - CARD_WIDTH - GAP);
 	const elapsed = subagentElapsedMs(agent, now);
 	const line = agentNowLine(agent);

@@ -1,20 +1,18 @@
-import { getFormattingLocale } from "../../lib/i18n";
-/**
- * Requests: paginated table of recent requests with a detail drawer that
- * fetches /api/request/:id on row click.
- */
-
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { RequestDetail, RequestPage, RequestRow } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
-import { compact, formatMs, formatUsd } from "../../lib/chart";
-import { useT } from "../../lib/i18n";
+import { formatMs, formatUsd } from "../../lib/chart";
+import { getFormattingLocale, useT } from "../../lib/i18n";
 import { Badge, Button, Modal, Spinner } from "../common";
 import type { StatsRange } from "./StatsDashboard";
-import { RouteFrame, SectionTitle, type StatColumn, StatTable } from "./shared";
+import { RouteFrame, SectionTitle, type StatColumn, StatTable, safeCompact, safeFinite } from "./shared";
 
 const PAGE_SIZE = 25;
+
+function formatRequestTime(timestamp: number, options?: Intl.DateTimeFormatOptions): string {
+	return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleString(getFormattingLocale(), options) : "—";
+}
 
 function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }) {
 	const t = useT();
@@ -25,16 +23,20 @@ function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }
 	useEffect(() => {
 		if (row.id === undefined) {
 			setDetail(null);
+			setError(null);
 			setLoading(false);
 			return;
 		}
 		let cancelled = false;
+		setDetail(null);
 		setLoading(true);
 		setError(null);
 		window.omp.stats
-			.fetch(`/api/request/${row.id}`)
+			.fetch(`/api/request/${encodeURIComponent(String(row.id))}`)
 			.then(result => {
-				if (result && typeof result === "object" && "error" in result) throw new Error(String(result.error));
+				if (result && typeof result === "object" && "error" in result && result.error) {
+					throw new Error(String(result.error));
+				}
 				if (!cancelled) setDetail(result as RequestDetail);
 			})
 			.catch((err: unknown) => {
@@ -48,12 +50,17 @@ function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }
 		};
 	}, [row.id]);
 
+	const hasPayload = detail !== null && (detail.messages !== undefined || detail.output !== undefined);
+	const payloadText = hasPayload
+		? JSON.stringify({ messages: detail.messages, output: detail.output }, null, 2).slice(0, 40_000)
+		: t("stats.requests.emptyPayload");
+
 	return (
 		<Modal
 			open
 			onClose={onClose}
 			size="lg"
-			title={`${row.model} · ${new Date(row.timestamp).toLocaleString(getFormattingLocale())}`}
+			title={`${row.model} · ${formatRequestTime(row.timestamp)}`}
 			bodyClassName="p-0"
 			panelClassName="ml-auto mr-0"
 		>
@@ -66,10 +73,10 @@ function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }
 						[t("stats.col.duration"), formatMs(row.duration)],
 						[t("stats.col.ttft"), formatMs(row.ttft)],
 						[t("stats.col.cost"), formatUsd(row.usage?.cost?.total ?? 0)],
-						[t("stats.requests.detail.input"), compact(row.usage?.input ?? 0)],
-						[t("stats.requests.detail.output"), compact(row.usage?.output ?? 0)],
-						[t("stats.requests.detail.cacheRead"), compact(row.usage?.cacheRead ?? 0)],
-						[t("stats.requests.detail.cacheWrite"), compact(row.usage?.cacheWrite ?? 0)],
+						[t("stats.requests.detail.input"), safeCompact(row.usage?.input ?? 0)],
+						[t("stats.requests.detail.output"), safeCompact(row.usage?.output ?? 0)],
+						[t("stats.requests.detail.cacheRead"), safeCompact(row.usage?.cacheRead ?? 0)],
+						[t("stats.requests.detail.cacheWrite"), safeCompact(row.usage?.cacheWrite ?? 0)],
 					].map(([label, value]) => (
 						<div className="rounded-md border border-(--omp-border-muted) px-2.5 py-1.5" key={label}>
 							<div className="text-omp-xxs font-semibold text-(--omp-dim)">{label}</div>
@@ -92,8 +99,7 @@ function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }
 					<div className="text-omp-sm text-(--omp-error)">{error}</div>
 				) : (
 					<pre className="max-h-[45vh] overflow-auto rounded-md border border-(--omp-border-muted) bg-(--omp-code-bg) p-3 font-mono text-omp-xs leading-[1.5] break-words whitespace-pre-wrap text-(--omp-muted)">
-						{JSON.stringify({ messages: detail?.messages, output: detail?.output }, null, 2)?.slice(0, 40_000) ??
-							t("stats.requests.emptyPayload")}
+						{payloadText}
 					</pre>
 				)}
 			</div>
@@ -104,16 +110,23 @@ function DetailDrawer({ row, onClose }: { row: RequestRow; onClose: () => void }
 export function RequestsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
 	const t = useT();
 	const [cursors, setCursors] = useState<(string | null)[]>([null]);
+	const [selected, setSelected] = useState<RequestRow | null>(null);
+	// Reset cursor pagination and open drawer whenever the time range changes.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: intentionally reset pagination when range changes
+	useEffect(() => {
+		setCursors([null]);
+		setSelected(null);
+	}, [range]);
 	const page = cursors.length - 1;
 	const cursor = cursors[page];
 	const params = useMemo(() => ({ range, limit: String(PAGE_SIZE), ...(cursor ? { cursor } : {}) }), [range, cursor]);
 	const { data, isLoading, error, refetch } = useStats<RequestPage>("/api/stats/requests", params);
-	const [selected, setSelected] = useState<RequestRow | null>(null);
 	useEffect(() => {
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 	const rows = data?.rows ?? [];
-	const pages = Math.max(1, Math.ceil((data?.total ?? 0) / PAGE_SIZE));
+	const total = safeFinite(data?.total);
+	const pages = Math.max(page + 1, Math.ceil(total / PAGE_SIZE));
 
 	const columns: StatColumn<RequestRow>[] = useMemo(
 		() => [
@@ -122,7 +135,7 @@ export function RequestsRoute({ range, refreshKey }: { range: StatsRange; refres
 				label: t("stats.col.when"),
 				render: row => (
 					<span className="whitespace-nowrap text-(--omp-muted)">
-						{new Date(row.timestamp).toLocaleString(getFormattingLocale(), {
+						{formatRequestTime(row.timestamp, {
 							month: "short",
 							day: "numeric",
 							hour: "2-digit",
@@ -158,7 +171,7 @@ export function RequestsRoute({ range, refreshKey }: { range: StatsRange; refres
 				key: "tokens",
 				label: t("stats.col.tokens"),
 				align: "right",
-				render: row => compact(row.usage?.totalTokens ?? 0),
+				render: row => safeCompact(row.usage?.totalTokens ?? 0),
 			},
 			{
 				key: "cost",
@@ -176,8 +189,14 @@ export function RequestsRoute({ range, refreshKey }: { range: StatsRange; refres
 	);
 
 	return (
-		<RouteFrame hasData={data !== null} empty={rows.length === 0} error={error} loading={isLoading} onRetry={refetch}>
-			<SectionTitle>{t("stats.requests.sectionTitle", { count: data?.total ?? 0 })}</SectionTitle>
+		<RouteFrame
+			hasData={data !== null}
+			empty={page === 0 && rows.length === 0}
+			error={error}
+			loading={isLoading}
+			onRetry={refetch}
+		>
+			<SectionTitle>{t("stats.requests.sectionTitle", { count: total })}</SectionTitle>
 			<StatTable
 				columns={columns}
 				keyFor={row => `${row.id ?? row.entryId}-${row.timestamp}`}
@@ -192,7 +211,7 @@ export function RequestsRoute({ range, refreshKey }: { range: StatsRange; refres
 						icon={<ChevronLeft size={11} />}
 						onClick={() => {
 							setSelected(null);
-							setCursors(previous => previous.slice(0, -1));
+							setCursors(previous => (previous.length > 1 ? previous.slice(0, -1) : previous));
 						}}
 						size="sm"
 						variant="ghost"

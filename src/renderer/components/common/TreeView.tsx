@@ -7,6 +7,7 @@
 import { ChevronRight } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 
 export interface TreeNode {
 	id: string;
@@ -104,11 +105,19 @@ export function TreeView({
 
 	const focusRow = (id: string) => {
 		requestAnimationFrame(() => {
-			listRef.current?.querySelector<HTMLElement>(`[data-tree-id="${CSS.escape(id)}"]`)?.focus();
+			const items = listRef.current?.querySelectorAll<HTMLElement>("[data-tree-id]");
+			if (!items) return;
+			for (const item of items) {
+				if (item.getAttribute("data-tree-id") === id) {
+					item.focus();
+					break;
+				}
+			}
 		});
 	};
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>, row: FlatRow, index: number) => {
+		if (isImeKeyEvent(event)) return;
 		switch (event.key) {
 			case "ArrowDown": {
 				event.preventDefault();
@@ -139,6 +148,7 @@ export function TreeView({
 			}
 			case "Enter":
 			case " ": {
+				if (event.target !== event.currentTarget) return;
 				event.preventDefault();
 				row.node.onClick?.();
 				break;

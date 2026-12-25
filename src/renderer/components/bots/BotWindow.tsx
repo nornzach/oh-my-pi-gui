@@ -18,6 +18,7 @@ import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, ConfirmDialog, Spinner } from "../common";
 import { DIALOG_FOCUSABLE, isTopmostDialog, registerDialogLayer, trapDialogTab } from "../common/dialog-layer";
@@ -27,7 +28,7 @@ import { BotBrandLogo } from "./avatar/BotBrandLogo";
 import { BotActivityPanel } from "./BotActivityPanel";
 import { BotChatPanel, type BotDrawerTab } from "./BotChatPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
-import { BotConnectionBadge, BotConnectionBanner } from "./BotFeedback";
+import { BotConnectionBadge, BotConnectionBanner, botErrorMessage } from "./BotFeedback";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotRosterSidebar } from "./BotRosterSidebar";
 import { BotSettingsPanel } from "./BotSettingsPanel";
@@ -44,6 +45,7 @@ export function BotWindow() {
 
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connectionState = useBotHostStore(s => s.connectionState);
+	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const bots = useBotHostStore(s => s.bots);
@@ -59,14 +61,21 @@ export function BotWindow() {
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
+	const [activityInitialTab, setActivityInitialTab] = useState<"logs" | undefined>(undefined);
 	const [activityLogsNonce, setActivityLogsNonce] = useState(0);
 	const [hostSettingsOpen, setHostSettingsOpen] = useState(false);
 	const [createBotOpen, setCreateBotOpen] = useState(false);
 	const [createGroupOpen, setCreateGroupOpen] = useState(false);
 	const [confirmReset, setConfirmReset] = useState(false);
 	const [resetting, setResetting] = useState(false);
+	const [resetError, setResetError] = useState<string | null>(null);
+	const resettingRef = useRef(false);
+	const resetSeqRef = useRef(0);
 	const [pendingSettingsAction, setPendingSettingsAction] = useState<(() => void) | null>(null);
+	const [pendingUnsavedSource, setPendingUnsavedSource] = useState<"settings" | "file">("settings");
+	const [discardNonce, setDiscardNonce] = useState(0);
 	const settingsDirtyRef = useRef(false);
+	const computerDirtyRef = useRef(false);
 	const [isNarrowOverlay, setIsNarrowOverlay] = useState(() =>
 		typeof window !== "undefined" ? window.innerWidth <= 1080 : false,
 	);
@@ -75,7 +84,8 @@ export function BotWindow() {
 	const wasDrawerOpenRef = useRef(false);
 
 	const runWithUnsavedGuard = useCallback((action: () => void) => {
-		if (settingsDirtyRef.current) {
+		if (settingsDirtyRef.current || computerDirtyRef.current) {
+			setPendingUnsavedSource(computerDirtyRef.current && !settingsDirtyRef.current ? "file" : "settings");
 			setPendingSettingsAction(() => action);
 			return;
 		}
@@ -87,11 +97,19 @@ export function BotWindow() {
 			const resolvedTab: BotDrawerTab | null = focus === "memory" ? "memory" : tab;
 			const apply = () => {
 				setDrawerTab(resolvedTab);
-				if (resolvedTab === "activity" && focus === "logs") {
-					setActivityLogsNonce(n => n + 1);
+				if (resolvedTab === "activity") {
+					if (focus === "logs") {
+						setActivityInitialTab("logs");
+						setActivityLogsNonce(n => n + 1);
+					} else {
+						setActivityInitialTab(undefined);
+					}
 				}
 			};
-			if (resolvedTab !== "settings" && settingsDirtyRef.current) {
+			if (
+				(resolvedTab !== "settings" && settingsDirtyRef.current) ||
+				(resolvedTab !== "computer" && computerDirtyRef.current)
+			) {
 				runWithUnsavedGuard(apply);
 				return;
 			}
@@ -108,7 +126,7 @@ export function BotWindow() {
 	}, []);
 
 	useEffect(() => {
-		void restoreConnection();
+		void restoreConnection().catch(() => undefined);
 	}, [restoreConnection]);
 
 	const activeTargetKey = activeTarget ? `${activeTarget.kind}:${activeTarget.id}` : "";
@@ -190,16 +208,28 @@ export function BotWindow() {
 	}, [activeBot, activeBotRuns, activeBotMessages, dismissedFailedRunIds]);
 
 	const currentBotId = activeBot?.id;
+	const prevBotIdRef = useRef<string | undefined>(currentBotId);
 	useEffect(() => {
-		if (currentBotId === undefined) return;
+		if (prevBotIdRef.current === currentBotId) return;
+		prevBotIdRef.current = currentBotId;
+		resetSeqRef.current += 1;
+		resettingRef.current = false;
+		setResetting(false);
+		setResetError(null);
 		setConfirmReset(false);
 	}, [currentBotId]);
 
 	useEffect(() => {
-		if (hostMode !== "local" && bots.length === 0 && connectionState === "disconnected") {
+		if (
+			hostMode !== "local" &&
+			bots.length === 0 &&
+			connectionState === "disconnected" &&
+			!connecting &&
+			!connected
+		) {
 			setHostSettingsOpen(true);
 		}
-	}, [hostMode, bots.length, connectionState]);
+	}, [hostMode, bots.length, connectionState, connecting, connected]);
 
 	const drawerTabs: Array<{
 		id: BotDrawerTab;
@@ -254,15 +284,23 @@ export function BotWindow() {
 	const renderedDrawerTab = effectiveDrawerTab ?? lastDrawerTabRef.current;
 
 	const handleConfirmResetSession = async () => {
-		if (!activeBot) return;
+		if (!activeBot || resettingRef.current) return;
+		const seq = ++resetSeqRef.current;
+		resettingRef.current = true;
 		setResetting(true);
+		setResetError(null);
 		try {
 			await resetBotSession(activeBot.id);
+			if (seq !== resetSeqRef.current) return;
 			setConfirmReset(false);
-		} catch {
-			setConfirmReset(false);
+		} catch (err) {
+			if (seq !== resetSeqRef.current) return;
+			setResetError(botErrorMessage(err));
 		} finally {
-			setResetting(false);
+			if (seq === resetSeqRef.current) {
+				resettingRef.current = false;
+				setResetting(false);
+			}
 		}
 	};
 
@@ -272,6 +310,7 @@ export function BotWindow() {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.repeat || isImeKeyEvent(event)) return;
 			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !event.shiftKey && !event.altKey) {
+				if (document.querySelector('[role="dialog"]')) return;
 				event.preventDefault();
 				window.dispatchEvent(new CustomEvent("omp:bots-focus-search"));
 				return;
@@ -287,18 +326,26 @@ export function BotWindow() {
 			const runningForTarget = activeGroup
 				? latestRuns.filter(r => r.groupId === activeGroup.id && (r.state === "running" || r.state === "queued"))
 				: activeBot
-					? latestRuns.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "running")
+					? (() => {
+							const botRunning = latestRuns.filter(
+								r => r.botId === activeBot.id && !r.groupId && r.state === "running",
+							);
+							if (botRunning.length > 0) return botRunning;
+							return latestRuns.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "queued");
+						})()
 					: [];
 			if (runningForTarget.length > 0) {
 				event.preventDefault();
 				for (const run of runningForTarget) {
-					void cancelRun(run.id).catch(() => undefined);
+					void cancelRun(run.id).catch(err => {
+						toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+					});
 				}
 			}
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [effectiveDrawerTab, activeGroup, activeBot, cancelRun, openDrawer]);
+	}, [effectiveDrawerTab, activeGroup, activeBot, cancelRun, openDrawer, t]);
 
 	const overlayActive = drawerOpen && isNarrowOverlay;
 	useEffect(() => {
@@ -364,7 +411,7 @@ export function BotWindow() {
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeGroup.name}</span>
 							<button
 								type="button"
-								onClick={() => setDrawerTab("settings")}
+								onClick={() => openDrawer("settings")}
 								title={t("bots.settings")}
 								className="hidden items-center gap-1 rounded-full bg-(--omp-selected-bg) px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:text-(--omp-text) sm:inline-flex"
 							>
@@ -386,7 +433,7 @@ export function BotWindow() {
 							<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{activeBot.name}</span>
 							<button
 								type="button"
-								onClick={() => setDrawerTab("settings")}
+								onClick={() => openDrawer("settings")}
 								className="hidden truncate rounded-md px-1.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text) md:inline"
 								title={activeBot.model || t("bots.modelDefault")}
 							>
@@ -421,7 +468,10 @@ export function BotWindow() {
 						<button
 							type="button"
 							disabled={resetting}
-							onClick={() => setConfirmReset(true)}
+							onClick={() => {
+								setResetError(null);
+								setConfirmReset(true);
+							}}
 							aria-label={t("bots.resetConversation")}
 							title={t("bots.resetConversation")}
 							className="omp-bot-row omp-pressable flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
@@ -481,33 +531,54 @@ export function BotWindow() {
 					onOpenCreateGroup={() => setCreateGroupOpen(true)}
 					onOpenSettings={() => setHostSettingsOpen(true)}
 					onSelectTarget={target => {
-						const sameTarget = activeTarget?.kind === target.kind && activeTarget.id === target.id;
+						const resolvedActiveTarget = activeGroup
+							? ({ kind: "group", id: activeGroup.id } as const)
+							: activeBot
+								? ({ kind: "bot", id: activeBot.id } as const)
+								: null;
+						const sameTarget =
+							resolvedActiveTarget?.kind === target.kind && resolvedActiveTarget.id === target.id;
 						if (sameTarget) {
 							setActiveTarget(target);
 							return;
 						}
-						if (settingsDirtyRef.current) {
+						if (settingsDirtyRef.current || computerDirtyRef.current) {
 							runWithUnsavedGuard(() => setActiveTarget(target));
 							return;
 						}
 						setActiveTarget(target);
 					}}
 					onJumpToMessage={(target, runId, messageId) => {
-						const sameTarget = activeTarget?.kind === target.kind && activeTarget.id === target.id;
+						const resolvedActiveTarget = activeGroup
+							? ({ kind: "group", id: activeGroup.id } as const)
+							: activeBot
+								? ({ kind: "bot", id: activeBot.id } as const)
+								: null;
+						const sameTarget =
+							resolvedActiveTarget?.kind === target.kind && resolvedActiveTarget.id === target.id;
 						const apply = () => useBotHostStore.getState().requestJumpToRun(target, runId, messageId);
-						if (!sameTarget && settingsDirtyRef.current) {
+						if (!sameTarget && (settingsDirtyRef.current || computerDirtyRef.current)) {
 							runWithUnsavedGuard(apply);
 							return;
 						}
 						apply();
 					}}
 					onEditTarget={target => {
-						const sameTarget = activeTarget?.kind === target.kind && activeTarget.id === target.id;
+						const resolvedActiveTarget = activeGroup
+							? ({ kind: "group", id: activeGroup.id } as const)
+							: activeBot
+								? ({ kind: "bot", id: activeBot.id } as const)
+								: null;
+						const sameTarget =
+							resolvedActiveTarget?.kind === target.kind && resolvedActiveTarget.id === target.id;
 						const apply = () => {
 							setActiveTarget(target);
 							setDrawerTab("settings");
 						};
-						if (!sameTarget && settingsDirtyRef.current) {
+						if (
+							(!sameTarget && (settingsDirtyRef.current || computerDirtyRef.current)) ||
+							(sameTarget && computerDirtyRef.current)
+						) {
 							runWithUnsavedGuard(apply);
 							return;
 						}
@@ -527,7 +598,19 @@ export function BotWindow() {
 										<Settings size={12} className="mr-1.5" />
 										{t("bots.hostSettings")}
 									</Button>
-									<Button size="sm" variant="ghost" onClick={() => void switchHostMode("local")}>
+									<Button
+										size="sm"
+										variant="ghost"
+										onClick={() =>
+											void switchHostMode("local").catch(err => {
+												toast({
+													variant: "error",
+													title: t("bots.actionFailed"),
+													message: botErrorMessage(err),
+												});
+											})
+										}
+									>
 										{t("bots.mode.local")}
 									</Button>
 								</div>
@@ -545,7 +628,13 @@ export function BotWindow() {
 							key={activeBot.id}
 							bot={activeBot}
 							onOpenDrawer={openDrawer}
-							onSelectBot={id => runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }))}
+							onSelectBot={id => {
+								if (activeBot.id === id) {
+									setActiveTarget({ kind: "bot", id });
+									return;
+								}
+								runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }));
+							}}
 						/>
 					) : (
 						<div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -555,13 +644,24 @@ export function BotWindow() {
 								{hostMode === "local" ? t("bots.empty") : t("bots.connectBody")}
 							</p>
 							<div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-								{hostMode === "local" || connectionState === "connected" ? (
+								{hostMode === "local" || connectionState === "connected" || connected ? (
 									<Button variant="primary" onClick={() => setCreateBotOpen(true)}>
 										<Plus size={14} className="mr-1.5" />
 										{t("bots.create")}
 									</Button>
 								) : (
-									<Button variant="primary" onClick={() => void switchHostMode("local")}>
+									<Button
+										variant="primary"
+										onClick={() =>
+											void switchHostMode("local").catch(err => {
+												toast({
+													variant: "error",
+													title: t("bots.actionFailed"),
+													message: botErrorMessage(err),
+												});
+											})
+										}
+									>
 										{t("bots.mode.local")}
 									</Button>
 								)}
@@ -588,6 +688,7 @@ export function BotWindow() {
 					ref={drawerAsideRef}
 					role={overlayActive ? "dialog" : undefined}
 					aria-modal={overlayActive ? true : undefined}
+					tabIndex={overlayActive ? -1 : undefined}
 					data-bot-inspector-drawer=""
 					aria-label={t("bots.inspectorLabel")}
 					aria-hidden={!drawerOpen}
@@ -627,9 +728,12 @@ export function BotWindow() {
 							>
 								{renderedDrawerTab === "computer" && activeBot ? (
 									<BotComputerPanel
-										key={activeBot.id}
+										key={`${activeBot.id}:${discardNonce}`}
 										bot={activeBot}
 										onOpenSettings={() => setHostSettingsOpen(true)}
+										onDirtyChange={dirty => {
+											computerDirtyRef.current = dirty;
+										}}
 									/>
 								) : renderedDrawerTab === "routines" && activeBot ? (
 									<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => openDrawer(null)} />
@@ -647,13 +751,13 @@ export function BotWindow() {
 										botId={activeBot?.id}
 										groupId={activeGroup?.id}
 										groupMemberIds={activeGroup?.memberIds}
-										initialTab={activityLogsNonce > 0 ? "logs" : undefined}
+										initialTab={activityInitialTab}
 										initialTabNonce={activityLogsNonce}
 										onClose={() => openDrawer(null)}
 									/>
 								) : (
 									<BotSettingsPanel
-										key={activeGroup?.id ?? activeBot?.id ?? "settings"}
+										key={`${activeGroup?.id ?? activeBot?.id ?? "settings"}:${discardNonce}`}
 										activeBot={activeBot}
 										activeGroup={activeGroup}
 										onOpenHostSettings={() => setHostSettingsOpen(true)}
@@ -674,7 +778,9 @@ export function BotWindow() {
 			<ConfirmDialog
 				open={pendingSettingsAction !== null}
 				title={t("bots.unsavedChangesTitle")}
-				message={t("bots.unsavedSettingsMessage")}
+				message={t(
+					pendingUnsavedSource === "file" ? "bots.unsavedFileChangesMessage" : "bots.unsavedSettingsMessage",
+				)}
 				confirmLabel={t("bots.discardChanges")}
 				cancelLabel={t("common.cancel")}
 				onCancel={() => setPendingSettingsAction(null)}
@@ -682,6 +788,8 @@ export function BotWindow() {
 					const action = pendingSettingsAction;
 					setPendingSettingsAction(null);
 					settingsDirtyRef.current = false;
+					computerDirtyRef.current = false;
+					setDiscardNonce(n => n + 1);
 					action?.();
 				}}
 			/>
@@ -689,9 +797,23 @@ export function BotWindow() {
 				open={confirmReset && Boolean(activeBot)}
 				title={t("bots.resetConversation")}
 				message={t("bots.resetConversationHint")}
+				warning={
+					resetError ? (
+						<span role="alert" data-bot-action-error="" className="text-(--omp-error)">
+							{resetError}
+						</span>
+					) : undefined
+				}
 				confirmLabel={t("bots.resetConfirm")}
 				busy={resetting}
-				onCancel={() => setConfirmReset(false)}
+				allowCancelWhileBusy
+				onCancel={() => {
+					resetSeqRef.current += 1;
+					resettingRef.current = false;
+					setResetting(false);
+					setResetError(null);
+					setConfirmReset(false);
+				}}
 				onConfirm={() => void handleConfirmResetSession()}
 			/>
 		</div>

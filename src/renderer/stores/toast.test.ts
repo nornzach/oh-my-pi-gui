@@ -54,4 +54,12 @@ describe("toast dedupe", () => {
 
 		expect(useToastStore.getState().toasts).toHaveLength(2);
 	});
+
+	it("sanitizes non-finite durationMs to the default expiry window", () => {
+		const before = Date.now();
+		useToastStore.getState().push({ message: "Finite test", durationMs: Number.NaN });
+		const entry = useToastStore.getState().toasts[0];
+		expect(Number.isFinite(entry.expiresAt)).toBe(true);
+		expect(entry.expiresAt).toBeGreaterThanOrEqual(before + 4900);
+	});
 });

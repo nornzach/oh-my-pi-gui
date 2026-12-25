@@ -8,6 +8,7 @@ import {
 	languageFromPath,
 	resultDetails,
 	resultText,
+	sanitizeToolText,
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_HEIGHT_LG, PREVIEW_SCROLL_LG, READ_PREVIEW_LINES } from "../../lib/preview";
@@ -158,7 +159,7 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 				<div
 					className={`${PREVIEW_SCROLL_LG} whitespace-pre-wrap break-words rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 font-mono text-omp-sm text-[var(--omp-error)]`}
 				>
-					{head || t("tools.read.empty")}
+					{head ? sanitizeToolText(head) : t("tools.read.empty")}
 				</div>
 			) : head ? (
 				<>

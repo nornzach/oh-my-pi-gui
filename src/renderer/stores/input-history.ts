@@ -81,9 +81,9 @@ export function shouldSkipHistory(text: string): boolean {
 		if (name === "join" && hasArgs) return true;
 		// /secrets <args> — may include secret names/values typed by mistake.
 		if (name === "secrets" && hasArgs) return true;
-		if (name === "mcp") {
+		if (name === "mcp" && hasArgs) {
 			const args = body.slice(sep + 1).trim();
-			if (args.startsWith("add") && /--token\s/.test(args)) return true;
+			if (args.startsWith("add") && /--token(?:=|\s)/.test(args)) return true;
 		}
 	}
 	return detectPastedSecretCandidates(text).length > 0;

@@ -1281,6 +1281,8 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 		"Whisper small, 다국어 지원. 빠름 옵션보다 정확하면서도 CPU/RAM 부담이 적습니다.",
 	"Window less its reserve, at most 690K tokens": "컨텍스트 윈도우에서 예약분을 제외한 크기(최대 690K 토큰)",
 	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)": "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
+	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)":
+		"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)",
 	"Windows Projected File System": "Windows Projected File System",
 	Write: "쓰기",
 	"Write to a project-local bank but merge project + shared recall results":

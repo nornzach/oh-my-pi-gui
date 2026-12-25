@@ -246,7 +246,12 @@ export function draftProblems(draft: TaskDraft, context: DraftContext): DraftPro
 	}
 	if (!(draft.timeoutMs >= 60_000 && draft.timeoutMs <= MAX_TIMEOUT_MS)) problems.push("timeout_invalid");
 	if (!depthIsValid(draft.depth)) problems.push("depth_invalid");
-	if (draft.verify && (draft.verify.command.trim() === "" || !(draft.verify.timeoutMs >= 1_000))) {
+	if (
+		draft.verify &&
+		(draft.verify.command.trim() === "" ||
+			!Number.isFinite(draft.verify.timeoutMs) ||
+			!(draft.verify.timeoutMs >= 1_000))
+	) {
 		problems.push("verify_invalid");
 	}
 	return problems;

@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, CheckCircle2, Info } from "lucide-react";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { BotViewCard } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -10,7 +10,7 @@ export interface BotViewCardRendererProps {
 	card: BotViewCard;
 	botId?: string;
 	hideConnectorOAuthBar?: boolean;
-	onAction?: (value: string, options?: { dismissed?: boolean }) => void | Promise<void>;
+	onAction?: (value: string, options?: { dismissed?: boolean }) => void | boolean | Promise<void | boolean>;
 }
 
 interface MetricEntry {
@@ -31,7 +31,12 @@ function asString(value: unknown, fallback = ""): string {
 }
 
 function asNumber(value: unknown, fallback = 0): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim() !== "") {
+		const parsed = Number(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return fallback;
 }
 
 function parseMetrics(data: Record<string, unknown>): MetricEntry[] {
@@ -61,20 +66,22 @@ function parseTable(data: Record<string, unknown>): { columns: string[]; rows: s
 
 function parseOptions(data: Record<string, unknown>): OptionEntry[] {
 	if (!Array.isArray(data.options)) return [];
-	return data.options.map(opt => {
-		if (typeof opt === "string") return { label: opt, value: opt };
-		if (opt && typeof opt === "object") {
-			const record = opt as Record<string, unknown>;
-			const label = asString(record.label, asString(record.value));
-			const value = asString(record.value, label);
-			return {
-				label,
-				value,
-				description: typeof record.description === "string" ? record.description : undefined,
-			};
-		}
-		return { label: String(opt), value: String(opt) };
-	});
+	return data.options
+		.map(opt => {
+			if (typeof opt === "string") return { label: opt, value: opt };
+			if (opt && typeof opt === "object") {
+				const record = opt as Record<string, unknown>;
+				const label = asString(record.label, asString(record.value));
+				const value = asString(record.value, label);
+				return {
+					label,
+					value,
+					description: typeof record.description === "string" ? record.description : undefined,
+				};
+			}
+			return { label: String(opt), value: String(opt) };
+		})
+		.filter(opt => opt.label.trim().length > 0 || opt.value.trim().length > 0);
 }
 
 const EMPTY_RECORD: Record<string, unknown> = {};
@@ -87,26 +94,64 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 }: BotViewCardRendererProps) {
 	const t = useT();
 	const [chosenAnswer, setChosenAnswer] = useState<string | null>(card.answer ?? null);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when switching card instances
+	const [chosenDismissed, setChosenDismissed] = useState(card.state === "dismissed");
+	const inFlightCardIdRef = useRef<string | null>(null);
+	const activeCardIdRef = useRef(card.id);
+	const mountedRef = useRef(true);
+	activeCardIdRef.current = card.id;
+
 	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	useEffect(() => {
+		if (inFlightCardIdRef.current && inFlightCardIdRef.current !== card.id) {
+			inFlightCardIdRef.current = null;
+		}
 		setChosenAnswer(card.answer ?? null);
-	}, [card.id, card.answer]);
+		setChosenDismissed(card.state === "dismissed");
+	}, [card.id, card.state, card.answer]);
 	const settledAnswer = chosenAnswer ?? (card.state === "answered" ? (card.answer ?? "") : null);
-	const isSettled = settledAnswer !== null || card.state === "dismissed";
+	const isDismissed = card.state === "dismissed" || chosenDismissed;
+	const isSettled = settledAnswer !== null || isDismissed;
 	const data = card.data ?? EMPTY_RECORD;
 
 	const handleChoice = (value: string, label: string, dismissed = false) => {
-		if (isSettled) return;
+		const cardId = card.id;
+		if (isSettled || inFlightCardIdRef.current === cardId) return;
+		inFlightCardIdRef.current = cardId;
 		setChosenAnswer(label);
+		setChosenDismissed(dismissed);
+		const resetIfCurrent = () => {
+			if (inFlightCardIdRef.current === cardId) inFlightCardIdRef.current = null;
+			if (!mountedRef.current || activeCardIdRef.current !== cardId) return;
+			setChosenAnswer(null);
+			setChosenDismissed(false);
+		};
 		try {
-			const maybePromise = dismissed ? onAction?.(value, { dismissed: true }) : onAction?.(value);
-			if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
-				void (maybePromise as Promise<void>).catch(() => {
-					setChosenAnswer(null);
-				});
+			const result = dismissed ? onAction?.(value, { dismissed: true }) : onAction?.(value);
+			if (result === false) {
+				resetIfCurrent();
+				return;
+			}
+			if (result && typeof (result as Promise<void | boolean>).then === "function") {
+				void (result as Promise<void | boolean>).then(
+					resolved => {
+						if (inFlightCardIdRef.current === cardId) inFlightCardIdRef.current = null;
+						if (resolved === false) resetIfCurrent();
+					},
+					() => {
+						resetIfCurrent();
+					},
+				);
+			} else if (inFlightCardIdRef.current === cardId) {
+				inFlightCardIdRef.current = null;
 			}
 		} catch {
-			setChosenAnswer(null);
+			resetIfCurrent();
 		}
 	};
 
@@ -134,8 +179,8 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 			<div className="omp-bot-card @container mt-2 p-3">
 				{card.title && <div className="mb-2 text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
 				<div className="grid grid-cols-2 gap-2 @[440px]:grid-cols-3">
-					{items.map(item => (
-						<div key={item.label} className="omp-bot-surface-subtle min-w-0 px-2.5 py-2">
+					{items.map((item, idx) => (
+						<div key={`${item.label}-${idx}`} className="omp-bot-surface-subtle min-w-0 px-2.5 py-2">
 							<div className="break-words text-omp-xxs text-(--omp-muted)">{item.label}</div>
 							<div
 								className={cx(
@@ -169,8 +214,8 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 					<table className="w-full border-collapse text-left text-omp-xs tabular-nums">
 						<thead>
 							<tr className="border-b border-(--omp-border-muted) bg-(--omp-selected-bg)/50 text-(--omp-muted)">
-								{columns.map(column => (
-									<th key={column} className="px-3 py-1.5 font-medium">
+								{columns.map((column, colIndex) => (
+									<th key={`${column}-${colIndex}`} className="px-3 py-1.5 font-medium">
 										{column}
 									</th>
 								))}
@@ -250,16 +295,21 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	if (card.kind === "options") {
 		const description = asString(data.description);
 		const options = parseOptions(data);
+		const matchedOption =
+			settledAnswer !== null
+				? options.find(opt => settledAnswer === opt.label || settledAnswer === opt.value)
+				: undefined;
+		const displayAnswer = matchedOption?.label ?? settledAnswer;
 		return (
 			<div className="omp-bot-card mt-2 p-3">
 				{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
 				{description && <div className="mt-0.5 text-omp-xxs text-(--omp-muted)">{description}</div>}
 				<div className="mt-2.5 flex flex-wrap gap-1.5">
-					{options.map(opt => {
+					{options.map((opt, optIndex) => {
 						const isSelected = settledAnswer === opt.label || settledAnswer === opt.value;
 						return (
 							<Button
-								key={opt.value}
+								key={`${opt.value}-${optIndex}`}
 								type="button"
 								variant={isSelected ? "primary" : "secondary"}
 								size="sm"
@@ -273,10 +323,10 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 						);
 					})}
 				</div>
-				{settledAnswer && (
+				{displayAnswer && (
 					<div className="mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-success)">
 						<CheckCircle2 size={12} />
-						{t("bots.viewCard.answered", { value: settledAnswer })}
+						{t("bots.viewCard.answered", { value: displayAnswer })}
 					</div>
 				)}
 			</div>
@@ -284,10 +334,16 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 	}
 
 	const description = asString(data.description);
-	const confirmLabel = asString(data.confirmLabel, t("bots.viewCard.confirm"));
-	const confirmValue = asString(data.confirmValue, confirmLabel);
-	const cancelLabel = asString(data.cancelLabel, t("common.cancel"));
-	const cancelValue = asString(data.cancelValue, cancelLabel);
+	const confirmLabel = asString(data.confirmLabel).trim() || t("bots.viewCard.confirm");
+	const confirmValue = asString(data.confirmValue).trim() || confirmLabel;
+	const cancelLabel = asString(data.cancelLabel).trim() || t("common.cancel");
+	const cancelValue = asString(data.cancelValue).trim() || cancelLabel;
+	const confirmSelected =
+		!isDismissed && settledAnswer !== null && (settledAnswer === confirmLabel || settledAnswer === confirmValue);
+	const cancelSelected =
+		settledAnswer !== null &&
+		(settledAnswer === cancelLabel || settledAnswer === cancelValue || (isDismissed && !confirmSelected));
+	const displayConfirmAnswer = confirmSelected ? confirmLabel : cancelSelected ? cancelLabel : settledAnswer;
 
 	return (
 		<div className="omp-bot-card mt-2 p-3">
@@ -301,7 +357,7 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 					disabled={isSettled}
 					onClick={() => handleChoice(confirmValue, confirmLabel)}
 				>
-					{settledAnswer === confirmLabel && <Check size={12} className="mr-1" />}
+					{confirmSelected && <Check size={12} className="mr-1" />}
 					{confirmLabel}
 				</Button>
 				<Button
@@ -311,14 +367,19 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 					disabled={isSettled}
 					onClick={() => handleChoice(cancelValue, cancelLabel, true)}
 				>
-					{settledAnswer === cancelLabel && <Check size={12} className="mr-1" />}
+					{cancelSelected && <Check size={12} className="mr-1" />}
 					{cancelLabel}
 				</Button>
 			</div>
-			{settledAnswer && (
-				<div className="mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium text-(--omp-success)">
+			{displayConfirmAnswer && (
+				<div
+					className={cx(
+						"mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium",
+						isDismissed ? "text-(--omp-muted)" : "text-(--omp-success)",
+					)}
+				>
 					<CheckCircle2 size={12} />
-					{t("bots.viewCard.answered", { value: settledAnswer })}
+					{t("bots.viewCard.answered", { value: displayConfirmAnswer })}
 				</div>
 			)}
 		</div>

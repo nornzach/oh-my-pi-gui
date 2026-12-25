@@ -7,9 +7,11 @@
 import { BarChart3 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { InsightsDay, SchedulerInsights } from "../../../shared/scheduler-types";
+import { describeError } from "../../lib/errors";
 import { cx, formatClock, formatCost, formatDuration, formatPercent } from "../../lib/format";
 import { getFormattingLocale, useT } from "../../lib/i18n";
 import { useSchedulerStore } from "../../stores/scheduler";
+import { toast } from "../../stores/toast";
 import { Spinner } from "../common";
 import { EmptyState } from "./TasksView";
 import { runErrorText, trimLeadingEmptyDays } from "./task-format";
@@ -132,14 +134,22 @@ export function InsightsView() {
 	const openTasks = useSchedulerStore(state => state.openTasks);
 	const [period, setPeriod] = useState<(typeof PERIODS)[number]>(30);
 	const [insights, setInsights] = useState<SchedulerInsights | null>(null);
+	const [loadFailed, setLoadFailed] = useState(false);
 	const runCount = snapshot?.runs.length ?? 0;
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the newest run's id and state pace the refetch, so a landing run updates the figures.
 	useEffect(() => {
 		let live = true;
+		setLoadFailed(false);
 		window.omp.scheduler.insights(period).then(
-			result => live && setInsights(result),
-			() => {},
+			result => {
+				if (live) setInsights(result);
+			},
+			error => {
+				if (!live) return;
+				setLoadFailed(true);
+				toast({ variant: "error", title: t("tasks.error.title"), message: describeError(error) });
+			},
 		);
 		return () => {
 			live = false;
@@ -147,6 +157,15 @@ export function InsightsView() {
 	}, [period, runCount, snapshot?.runs[0]?.id, snapshot?.runs[0]?.state]);
 
 	if (!insights) {
+		if (loadFailed) {
+			return (
+				<EmptyState
+					body={t("tasks.insights.emptyBody")}
+					icon={<BarChart3 size={20} />}
+					title={t("tasks.insights.emptyTitle")}
+				/>
+			);
+		}
 		return (
 			<div className="flex h-full items-center justify-center">
 				<Spinner />
@@ -163,7 +182,10 @@ export function InsightsView() {
 		);
 	}
 	const rate = (value: number | null) => (value === null ? "—" : formatPercent(value * 100, 0));
-	const maxCost = Math.max(0.0001, ...insights.costByTask.map(entry => entry.costUsd));
+	const maxCost = Math.max(
+		0.0001,
+		...insights.costByTask.map(entry => (Number.isFinite(entry.costUsd) ? entry.costUsd : 0)),
+	);
 	const charted = trimLeadingEmptyDays(insights.perDay);
 
 	return (
@@ -209,7 +231,7 @@ export function InsightsView() {
 				<section className="rounded-xl border border-(--omp-border-muted) px-4 py-4">
 					<h3 className="mb-3 flex items-baseline gap-2 text-omp-sm font-semibold tracking-wide text-(--omp-muted) uppercase">
 						{t("tasks.insights.perDay")}
-						{charted.length < insights.perDay.length && (
+						{charted.length > 0 && charted.length < insights.perDay.length && (
 							<span className="font-normal tracking-normal text-(--omp-dim) normal-case">
 								{t("tasks.insights.since", { day: dayLabel(charted[0].day) })}
 							</span>

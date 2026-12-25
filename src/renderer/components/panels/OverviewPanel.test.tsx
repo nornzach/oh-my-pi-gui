@@ -136,8 +136,34 @@ describe("OverviewPanel", () => {
 		expect(rows("MCP servers")).toEqual(["github12 toolsConnected", "slackError", "localOff"]);
 
 		const review = [...(card("Changes")?.querySelectorAll("button") ?? [])].find(b => b.textContent === "Review");
+		useUiStore.setState({ diffScope: "artifacts" });
 		await act(async () => review?.click());
-		expect(useUiStore.getState()).toMatchObject({ panelTab: "diff", panelVisible: true });
+		expect(useUiStore.getState()).toMatchObject({
+			panelTab: "diff",
+			panelVisible: true,
+			diffScope: "repository",
+		});
+	});
+
+	it("resets stale MCP servers across session switches and surfaces Retry when the new session fails", async () => {
+		await mount("agent");
+		expect(rows("MCP servers")).toEqual(["github12 toolsConnected", "slackError", "localOff"]);
+
+		rpc.getMcpServers.mockResolvedValueOnce({
+			type: "response",
+			command: "get_mcp_servers",
+			success: false,
+			error: "rpc unavailable",
+		});
+		await act(async () => {
+			useSessionStore.setState({ sessionId: "s2" });
+		});
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(card("MCP servers")?.textContent).not.toContain("github");
+		expect(card("MCP servers")?.textContent).toContain("Retry");
 	});
 
 	it("leaves the git and MCP cards out of a tool-free chat tab without reading them", async () => {

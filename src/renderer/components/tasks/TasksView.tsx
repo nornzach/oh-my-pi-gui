@@ -222,13 +222,20 @@ function QuietStreak({ runs, onSelect }: { runs: TaskRun[]; onSelect: (id: strin
 	);
 }
 
-function TaskDetail({ task, runs }: { task: ScheduledTask; runs: TaskRun[] }) {
+function TaskDetail({ task, runs: snapshotRuns }: { task: ScheduledTask; runs: TaskRun[] }) {
 	const t = useT();
 	const store = useSchedulerStore.getState();
 	const [confirmDelete, setConfirmDelete] = useState(false);
 	const [revisions, setRevisions] = useState<TaskRevision[]>([]);
+	const [taskRuns, setTaskRuns] = useState<TaskRun[] | null>(null);
 	const [openRun, setOpenRun] = useState<string | null>(null);
 	const [promptOpen, setPromptOpen] = useState(false);
+	const runs = useMemo(() => {
+		if (!taskRuns) return snapshotRuns;
+		const byId = new Map(taskRuns.map(run => [run.id, run]));
+		for (const run of snapshotRuns) byId.set(run.id, run);
+		return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+	}, [snapshotRuns, taskRuns]);
 	const live = runs.some(run => run.state === "running" || run.state === "queued");
 	const shownRun = runs.find(run => run.id === openRun) ?? null;
 	// Past three lines the instructions clamp, with a toggle for the rest.
@@ -246,11 +253,28 @@ function TaskDetail({ task, runs }: { task: ScheduledTask; runs: TaskRun[] }) {
 		};
 	}, [task.id, task.revision]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the newest snapshot run paces the refetch so full task history stays current beyond the global snapshot window.
+	useEffect(() => {
+		let current = true;
+		window.omp.scheduler.taskRuns(task.id).then(
+			list => current && setTaskRuns(list),
+			() => {},
+		);
+		return () => {
+			current = false;
+		};
+	}, [task.id, snapshotRuns[0]?.id, snapshotRuns[0]?.state, snapshotRuns.length]);
+
 	// biome-ignore lint/correctness/useExhaustiveDependencies: selecting another task closes the open run and the instructions.
 	useEffect(() => {
 		setOpenRun(null);
 		setPromptOpen(false);
+		setConfirmDelete(false);
 	}, [task.id]);
+
+	useEffect(() => {
+		if (task.state !== "archived") setConfirmDelete(false);
+	}, [task.state]);
 
 	const edit = () =>
 		store.openEditor({
@@ -353,6 +377,7 @@ function TaskDetail({ task, runs }: { task: ScheduledTask; runs: TaskRun[] }) {
 								{t("tasks.detail.restore")}
 							</Button>
 							<Button
+								disabled={live}
 								icon={<Trash2 size={12} />}
 								onClick={() => setConfirmDelete(true)}
 								size="sm"
@@ -464,7 +489,7 @@ function TaskDetail({ task, runs }: { task: ScheduledTask; runs: TaskRun[] }) {
 						{t("tasks.detail.revisions")}
 					</h3>
 					<ul className="flex flex-col gap-1">
-						{[...revisions].reverse().map(revision => (
+						{revisions.map(revision => (
 							<li className="flex items-center gap-2 text-omp-md text-(--omp-muted)" key={revision.revision}>
 								<span className="w-8 shrink-0 tabular-nums text-(--omp-dim)">r{revision.revision}</span>
 								<span className="tabular-nums">{formatClock(revision.createdAt)}</span>
@@ -523,6 +548,14 @@ export function TasksView({ onNew }: { onNew: () => void }) {
 	const archivedCount = tasks.length - tasks.filter(task => task.state !== "archived").length;
 	const selected = visible.find(task => task.id === selectedTaskId) ?? visible[0] ?? null;
 
+	// Deep-linking to an archived task (e.g. from Insights) reveals it in the list.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: only react when the requested task id changes, not when the user archives a task or toggles the checkbox.
+	useEffect(() => {
+		if (selectedTaskId && tasks.some(task => task.id === selectedTaskId && task.state === "archived")) {
+			setShowArchived(true);
+		}
+	}, [selectedTaskId]);
+
 	if (tasks.length === 0) {
 		return (
 			<EmptyState
@@ -567,7 +600,18 @@ export function TasksView({ onNew }: { onNew: () => void }) {
 			<div className="min-w-0 flex-1 overflow-y-auto px-6 py-5">
 				{selected ? (
 					<TaskDetail key={selected.id} runs={runsByTask.get(selected.id) ?? []} task={selected} />
-				) : null}
+				) : (
+					<EmptyState
+						action={
+							<Button icon={<CalendarClock size={13} />} onClick={onNew} variant="primary">
+								{t("tasks.new")}
+							</Button>
+						}
+						body={t("tasks.empty.body")}
+						icon={<CalendarClock size={20} />}
+						title={t("tasks.empty.title")}
+					/>
+				)}
 			</div>
 		</div>
 	);

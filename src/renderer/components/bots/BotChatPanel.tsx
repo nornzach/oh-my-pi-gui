@@ -62,7 +62,14 @@ import { Collapse } from "../common/Collapse";
 import { Glide } from "../common/Glide";
 import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, inferBotAvatarState } from "./avatar/BotAvatar";
-import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
+import {
+	BotAttachmentTray,
+	BotMessageAttachments,
+	formatAttachmentSize,
+	MAX_REMOTE_ATTACHMENT_BYTES,
+	readBotAttachmentsFromFiles,
+	revokeAttachmentBlobUrls,
+} from "./BotAttachments";
 import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
@@ -107,6 +114,36 @@ const EMPTY_MESSAGES: BotMessage[] = [];
 const EMPTY_ATTACHMENTS: BotAttachment[] = [];
 const EMPTY_STEPS: BotToolStep[] = [];
 const FILTER_KEYS = ["all", "chat", "routines"] as const;
+
+function findElementByDataAttr(root: HTMLElement | null, attr: string, value: string): HTMLElement | null {
+	if (!root) return null;
+	for (const el of root.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+		if (el.getAttribute(attr) === value) return el;
+	}
+	return null;
+}
+
+function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
+	if (!dt?.types) return false;
+	return Array.from(dt.types).includes("Files");
+}
+
+function extractClipboardFiles(clipboardData: DataTransfer | null | undefined): File[] {
+	if (!clipboardData) return [];
+	if (clipboardData.files && clipboardData.files.length > 0) {
+		return Array.from(clipboardData.files);
+	}
+	const files: File[] = [];
+	if (clipboardData.items) {
+		for (const item of Array.from(clipboardData.items)) {
+			if (item.kind === "file") {
+				const file = item.getAsFile();
+				if (file) files.push(file);
+			}
+		}
+	}
+	return files;
+}
 
 /**
  * Isolated live streaming turn — sole subscriber to `streaming[bot.id]`, `workingPhrases[bot.id]`,
@@ -608,6 +645,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 
 	const [dragActive, setDragActive] = useState(false);
 	const [sending, setSending] = useState(false);
+	const sendingRef = useRef(false);
+	const mountedRef = useRef(true);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
@@ -616,6 +655,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const timeNow = useMinuteTick(true);
 	const [transcriptFilter, setTranscriptFilter] = useState<"all" | "chat" | "routines">("all");
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
+	const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, boolean>>({});
+	const resolvingApprovalsRef = useRef<Set<string>>(new Set());
+	const [cancellingRunIds, setCancellingRunIds] = useState<Record<string, boolean>>({});
+	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
 	const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
 	const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, boolean>>({});
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
@@ -632,7 +675,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const [slashDismissed, setSlashDismissed] = useState(false);
 	const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 	const [resettingSession, setResettingSession] = useState(false);
+	const resettingSessionRef = useRef(false);
 	const [controlBusy, setControlBusy] = useState(false);
+	const controlBusyRef = useRef(false);
 	const [findOpen, setFindOpen] = useState(false);
 	const [findFocusNonce, setFindFocusNonce] = useState(0);
 	const [findScrollNonce, setFindScrollNonce] = useState(0);
@@ -977,8 +1022,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	useEffect(() => {
 		if (!activeFindMsgId) return;
 		void findScrollNonce;
-		const node = scrollContainerRef.current?.querySelector<HTMLElement>(`[data-bot-message-id="${activeFindMsgId}"]`);
-		node?.scrollIntoView({ block: "center", behavior: "smooth" });
+		const node = findElementByDataAttr(scrollContainerRef.current, "data-bot-message-id", activeFindMsgId);
+		if (!node) return;
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+		if (scrollRafRef.current) {
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
+		node.scrollIntoView?.({ block: "center", behavior: "smooth" });
 	}, [activeFindMsgId, findScrollNonce]);
 
 	const stepFind = useCallback(
@@ -1035,11 +1087,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			const root = scrollContainerRef.current;
 			if (!root || visibleMessages.length === 0) return null;
 			if (pendingJumpTarget.messageId) {
-				const byMsg = root.querySelector<HTMLElement>(`[data-bot-message-id="${pendingJumpTarget.messageId}"]`);
+				const byMsg = findElementByDataAttr(root, "data-bot-message-id", pendingJumpTarget.messageId);
 				if (byMsg) return byMsg;
 			}
 			if (pendingJumpTarget.runId) {
-				return root.querySelector<HTMLElement>(`[data-run-id="${pendingJumpTarget.runId}"]`);
+				return findElementByDataAttr(root, "data-run-id", pendingJumpTarget.runId);
 			}
 			return null;
 		};
@@ -1095,6 +1147,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const scrolledUnreadIdRef = useRef<string | null>(null);
 	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const scrollToBottom = useCallback(() => {
+		jumpSuppressAutoPinUntilRef.current = 0;
 		const run = () => {
 			scrollRafRef.current = 0;
 			const el = scrollContainerRef.current;
@@ -1112,13 +1165,60 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		scrollRafRef.current = requestAnimationFrame(run);
 	}, []);
 	useEffect(() => {
+		mountedRef.current = true;
 		return () => {
+			mountedRef.current = false;
 			if (scrollRafRef.current) {
 				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
 				scrollRafRef.current = 0;
 			}
 		};
 	}, []);
+
+	const prevBotIdRef = useRef(bot.id);
+	useEffect(() => {
+		if (prevBotIdRef.current === bot.id) return;
+		prevBotIdRef.current = bot.id;
+		dragDepthRef.current = 0;
+		setDragActive(false);
+		setActionError(null);
+		setShowJumpToLatest(false);
+		setUnseenBelowCount(0);
+		setTranscriptFilter("all");
+		setConnectorsOpen(false);
+		setSlashDismissed(false);
+		setConfirmResetOpen(false);
+		setFindOpen(false);
+		setFindQuery("");
+		setActiveFindIdx(0);
+		setPendingJumpTarget(null);
+		setHighlightedRunId(null);
+		setHighlightedMessageId(null);
+		pinnedToBottomRef.current = true;
+		jumpSuppressAutoPinUntilRef.current = 0;
+		scrolledUnreadIdRef.current = null;
+		seenTimelineIdsRef.current.clear();
+		hydratedRef.current = false;
+		recentLiveRunIdsRef.current.clear();
+		lastTailVisibleIdRef.current = null;
+		lastTailVisibleAtRef.current = 0;
+	}, [bot.id]);
+
+	useEffect(() => {
+		if (!dragActive) return;
+		const resetDrag = () => {
+			dragDepthRef.current = 0;
+			setDragActive(false);
+		};
+		window.addEventListener("dragend", resetDrag);
+		window.addEventListener("drop", resetDrag);
+		window.addEventListener("blur", resetDrag);
+		return () => {
+			window.removeEventListener("dragend", resetDrag);
+			window.removeEventListener("drop", resetDrag);
+			window.removeEventListener("blur", resetDrag);
+		};
+	}, [dragActive]);
 
 	const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
 		// Immediately unlock auto-scroll on upward wheel intent so ResizeObserver never fights the user (#30).
@@ -1194,7 +1294,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
 					scrollRafRef.current = 0;
 				}
-				dividerEl.scrollIntoView({ block: "start" });
+				dividerEl.scrollIntoView?.({ block: "start" });
 				const el = scrollContainerRef.current;
 				if (el) {
 					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -1257,50 +1357,71 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		async (fileList: FileList | File[]) => {
 			const files = Array.from(fileList);
 			if (files.length === 0) return;
+			const startHostMode = hostMode;
 			try {
-				const parsed = await readBotAttachmentsFromFiles(files, hostMode !== "local");
+				const parsed = await readBotAttachmentsFromFiles(files, startHostMode !== "local", {
+					onOversized: skipped => {
+						if (!mountedRef.current || useBotHostStore.getState().hostMode !== startHostMode) return;
+						setActionError(
+							t("bots.attachmentTooLarge", {
+								names: skipped.map(item => item.name).join(", "),
+								max: formatAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES),
+							}),
+						);
+					},
+				});
+				if (!mountedRef.current || useBotHostStore.getState().hostMode !== startHostMode) {
+					revokeAttachmentBlobUrls(parsed);
+					return;
+				}
 				if (parsed.length > 0) {
 					setPendingAttachments(prev => [...prev, ...parsed]);
 				}
 			} catch (err) {
-				setActionError(botErrorMessage(err));
+				if (mountedRef.current && useBotHostStore.getState().hostMode === startHostMode) {
+					setActionError(botErrorMessage(err));
+				}
 			}
 		},
-		[hostMode, setPendingAttachments],
+		[hostMode, setPendingAttachments, t],
 	);
 
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-		const files = event.clipboardData?.files;
-		if (!files || files.length === 0) return;
+		const files = extractClipboardFiles(event.clipboardData);
+		if (files.length === 0) return;
 		event.preventDefault();
 		void attachFiles(files);
 	};
 
 	const handleDragEnter = (event: DragEvent<HTMLElement>) => {
-		if (!event.dataTransfer?.types?.includes("Files")) return;
+		if (!hasDraggedFiles(event.dataTransfer)) return;
 		event.preventDefault();
 		dragDepthRef.current += 1;
 		setDragActive(true);
 	};
 
 	const handleDragOver = (event: DragEvent<HTMLElement>) => {
-		if (!event.dataTransfer?.types?.includes("Files")) return;
+		if (!hasDraggedFiles(event.dataTransfer)) return;
 		event.preventDefault();
 		event.dataTransfer.dropEffect = "copy";
 	};
 
 	const handleDragLeave = (event: DragEvent<HTMLElement>) => {
-		if (!event.dataTransfer?.types?.includes("Files")) return;
+		if (!hasDraggedFiles(event.dataTransfer)) return;
 		event.preventDefault();
 		dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
 		if (dragDepthRef.current === 0) setDragActive(false);
 	};
 
 	const handleDrop = (event: DragEvent<HTMLElement>) => {
-		if (!event.dataTransfer?.files || event.dataTransfer.files.length === 0) return;
-		event.preventDefault();
+		const hadDrag = dragDepthRef.current > 0 || dragActive;
 		dragDepthRef.current = 0;
-		setDragActive(false);
+		if (dragActive) setDragActive(false);
+		if (!event.dataTransfer?.files || event.dataTransfer.files.length === 0) {
+			if (hadDrag) event.preventDefault();
+			return;
+		}
+		event.preventDefault();
 		void attachFiles(event.dataTransfer.files);
 	};
 
@@ -1308,7 +1429,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		(quoteMarkdown: string) => {
 			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
 			const el = textareaRef.current;
-			const caret = el ? (el.selectionStart ?? current.length) : current.length;
+			const caret = el && el.value === current ? (el.selectionStart ?? current.length) : current.length;
 			const next = insertQuote(current, caret, quoteMarkdown);
 			setDraft(next.text);
 			requestAnimationFrame(() => {
@@ -1351,12 +1472,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 
 	const handleSendText = useCallback(
 		async (text: string, attachmentsToSend?: BotAttachment[], options?: { fromComposer?: boolean }) => {
+			if (sendingRef.current) return;
 			const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
-			const trimmed = text.trim();
+			const startState = useBotHostStore.getState();
+			const startHostMode = startState.hostMode;
+			const startHostUrl = startState.connection?.baseUrl ?? null;
+			const rawText = fromComposer ? (startState.draftsByTarget[targetKey]?.text ?? text) : text;
+			const trimmed = rawText.trim();
 			const list = fromComposer
-				? (useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
+				? (startState.draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
 				: (attachmentsToSend ?? []);
 			if (!trimmed && list.length === 0) return;
+			sendingRef.current = true;
 			setSending(true);
 			setActionError(null);
 			clearUnreadDivider(targetKey);
@@ -1366,22 +1493,83 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				clearTargetDraft(targetKey, { preserveBlobUrls: true });
 			}
 			setTranscriptFilter(prev => (prev === "routines" ? "all" : prev));
+			jumpSuppressAutoPinUntilRef.current = 0;
 			pinnedToBottomRef.current = true;
 			try {
 				if (list.length > 0) await sendMessage(bot.id, trimmed, list);
 				else await sendMessage(bot.id, trimmed);
-				scrollToBottom();
+				if (mountedRef.current) scrollToBottom();
 			} catch (err) {
-				if (fromComposer) {
-					setTargetDraft(targetKey, { text: trimmed, attachments: list });
+				const currentState = useBotHostStore.getState();
+				const hostChanged =
+					currentState.hostMode !== startHostMode || (currentState.connection?.baseUrl ?? null) !== startHostUrl;
+				if (hostChanged) {
+					if (fromComposer) revokeAttachmentBlobUrls(list);
+				} else {
+					if (fromComposer) {
+						const existing = currentState.draftsByTarget[targetKey];
+						const mergedText = existing?.text?.trim() ? existing.text : trimmed;
+						const mergedAttachments =
+							existing?.attachments && existing.attachments.length > 0
+								? [...list, ...existing.attachments]
+								: list;
+						setTargetDraft(targetKey, { text: mergedText, attachments: mergedAttachments });
+					}
+					if (mountedRef.current) setActionError(botErrorMessage(err));
 				}
-				setActionError(botErrorMessage(err));
 				throw err;
 			} finally {
-				setSending(false);
+				sendingRef.current = false;
+				if (mountedRef.current) setSending(false);
 			}
 		},
 		[bot.id, clearTargetDraft, clearUnreadDivider, scrollToBottom, sendMessage, setTargetDraft, targetKey],
+	);
+
+	const handleCancelRun = useCallback(
+		async (runId: string) => {
+			if (cancellingRunIdsRef.current.has(runId)) return;
+			cancellingRunIdsRef.current.add(runId);
+			setCancellingRunIds(prev => ({ ...prev, [runId]: true }));
+			try {
+				await cancelRun(runId);
+			} catch (err) {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+			} finally {
+				cancellingRunIdsRef.current.delete(runId);
+				if (mountedRef.current) {
+					setCancellingRunIds(prev => {
+						if (!prev[runId]) return prev;
+						const next = { ...prev };
+						delete next[runId];
+						return next;
+					});
+				}
+			}
+		},
+		[cancelRun],
+	);
+
+	const handleResolveApproval = useCallback(
+		async (approvalId: string, approved: boolean, choice?: string) => {
+			if (resolvingApprovalsRef.current.has(approvalId)) return;
+			resolvingApprovalsRef.current.add(approvalId);
+			setResolvingApprovals(prev => ({ ...prev, [approvalId]: true }));
+			try {
+				await resolveApproval(approvalId, approved, choice);
+			} catch (err) {
+				setActionError(botErrorMessage(err));
+			} finally {
+				resolvingApprovalsRef.current.delete(approvalId);
+				setResolvingApprovals(prev => {
+					if (!prev[approvalId]) return prev;
+					const next = { ...prev };
+					delete next[approvalId];
+					return next;
+				});
+			}
+		},
+		[resolveApproval],
 	);
 
 	const handleRetryPromptMessage = useCallback(
@@ -1393,12 +1581,24 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 
 	const handleViewCardAction = useCallback(
 		async (messageId: string, value: string, options?: { dismissed?: boolean }) => {
-			await answerViewCard("bot", bot.id, messageId, value, options?.dismissed);
+			if (!options?.dismissed && sendingRef.current) {
+				throw new Error(t("bots.error.generic"));
+			}
+			const ok = await answerViewCard("bot", bot.id, messageId, value, options?.dismissed);
+			if (!ok) {
+				const st = useBotHostStore.getState();
+				const msg =
+					st.hostMode !== "local" && (!st.connection || st.connectionState !== "connected")
+						? t("bots.error.notConnected")
+						: t("bots.error.generic");
+				if (mountedRef.current) setActionError(msg);
+				throw new Error(msg);
+			}
 			if (!options?.dismissed) {
 				await handleSendText(value, [], { fromComposer: false });
 			}
 		},
-		[answerViewCard, bot.id, handleSendText],
+		[answerViewCard, bot.id, handleSendText, t],
 	);
 
 	const handleOpenRoutines = useCallback(() => onOpenDrawer?.("routines"), [onOpenDrawer]);
@@ -1409,10 +1609,16 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		const el = scrollContainerRef.current;
 		const prevHeight = el?.scrollHeight ?? 0;
 		const prevTop = el?.scrollTop ?? 0;
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 500;
+		if (scrollRafRef.current) {
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
 		try {
 			await loadOlderMessages(bot.id);
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current) setActionError(botErrorMessage(err));
 			return;
 		}
 		requestAnimationFrame(() => {
@@ -1424,16 +1630,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	}, [bot.id, loadOlderMessages]);
 
 	const handleRetryRun = async (runToRetry: BotRun | null) => {
-		if (!runToRetry || sending) return;
+		if (!runToRetry || sendingRef.current) return;
 		if (runToRetry.routineId) {
+			sendingRef.current = true;
 			setSending(true);
 			setActionError(null);
 			try {
 				await runRoutine(runToRetry.routineId);
 			} catch (err) {
-				setActionError(botErrorMessage(err));
+				if (mountedRef.current) setActionError(botErrorMessage(err));
 			} finally {
-				setSending(false);
+				sendingRef.current = false;
+				if (mountedRef.current) setSending(false);
 			}
 			return;
 		}
@@ -1445,15 +1653,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	};
 
 	const handleControlAction = async (action: "takeover" | "release") => {
+		if (controlBusyRef.current) return;
+		controlBusyRef.current = true;
 		setControlBusy(true);
 		setActionError(null);
 		try {
 			if (action === "takeover") await takeover(bot.id, { preserveActiveRun: hostMode !== "local" });
 			else await release(bot.id);
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current) setActionError(botErrorMessage(err));
 		} finally {
-			setControlBusy(false);
+			controlBusyRef.current = false;
+			if (mountedRef.current) setControlBusy(false);
 		}
 	};
 
@@ -1519,8 +1730,13 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const handleSelectSlash = (item: BotSlashItem) => {
 		setSlashDismissed(false);
 		if (item.kind === "skill" && item.insertText) {
-			setDraft(item.insertText);
-			textareaRef.current?.focus();
+			const inserted = item.insertText;
+			setDraft(inserted);
+			requestAnimationFrame(() => {
+				if (!textareaRef.current) return;
+				textareaRef.current.focus();
+				textareaRef.current.setSelectionRange?.(inserted.length, inserted.length);
+			});
 			return;
 		}
 		setDraft("");
@@ -1538,15 +1754,20 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	};
 
 	const handleConfirmReset = async () => {
+		if (resettingSessionRef.current) return;
+		resettingSessionRef.current = true;
 		setResettingSession(true);
 		try {
 			await resetBotSession(bot.id);
-			setConfirmResetOpen(false);
+			if (mountedRef.current) setConfirmResetOpen(false);
 		} catch (err) {
-			setConfirmResetOpen(false);
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current) {
+				setConfirmResetOpen(false);
+				setActionError(botErrorMessage(err));
+			}
 		} finally {
-			setResettingSession(false);
+			resettingSessionRef.current = false;
+			if (mountedRef.current) setResettingSession(false);
 		}
 	};
 
@@ -1780,11 +2001,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 													botsById={botsById}
 													mode={displayPrefs.delegationDisplay}
 													approvals={approvals}
-													onResolveApproval={(id, approved, choice) =>
-														resolveApproval(id, approved, choice).catch(err =>
-															setActionError(botErrorMessage(err)),
-														)
-													}
+													onResolveApproval={handleResolveApproval}
 													onAnswerDelegation={async (workRef, answer) => {
 														const res = await answerDelegation(workRef, answer);
 														if (!res.ok && res.error) setActionError(res.error);
@@ -1819,11 +2036,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 													mode={displayPrefs.delegationDisplay}
 													livePhrase={workingPhrases[delegation.toBotId]}
 													pendingApproval={pendingSubApproval}
-													onResolveApproval={(id, approved, choice) =>
-														resolveApproval(id, approved, choice).catch(err =>
-															setActionError(botErrorMessage(err)),
-														)
-													}
+													onResolveApproval={handleResolveApproval}
 													onAnswerDelegation={async (workRef, answer) => {
 														const res = await answerDelegation(workRef, answer);
 														if (!res.ok && res.error) setActionError(res.error);
@@ -1970,12 +2183,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 										{run && (
 											<button
 												type="button"
-												onClick={() =>
-													void cancelRun(run.id).catch(err => setActionError(botErrorMessage(err)))
-												}
+												disabled={Boolean(cancellingRunIds[run.id])}
+												onClick={() => void handleCancelRun(run.id)}
 												aria-label={t("bots.cancelQueued")}
 												title={t("bots.cancelQueued")}
-												className="mt-0.5 shrink-0 rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+												className="mt-0.5 shrink-0 rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
 											>
 												<X size={13} />
 											</button>
@@ -2162,9 +2374,12 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 										<Button
 											size="sm"
 											variant="secondary"
+											disabled={Boolean(resolvingApprovals[approval.id])}
 											onClick={() =>
-												void resolveApproval(approval.id, false).catch(err =>
-													setActionError(botErrorMessage(err)),
+												void handleResolveApproval(
+													approval.id,
+													false,
+													hasExplicitOptions ? denyLabel : undefined,
 												)
 											}
 										>
@@ -2176,12 +2391,13 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 												key={option}
 												size="sm"
 												variant={index === 0 ? "primary" : "secondary"}
+												disabled={Boolean(resolvingApprovals[approval.id])}
 												onClick={() =>
-													void resolveApproval(
+													void handleResolveApproval(
 														approval.id,
 														true,
 														hasExplicitOptions ? option : undefined,
-													).catch(err => setActionError(botErrorMessage(err)))
+													)
 												}
 											>
 												{index === 0 && <Check size={12} className="mr-1" />}
@@ -2286,9 +2502,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 									aria-label={t("bots.messagePlaceholder", { name: bot.name })}
 									aria-expanded={slashOpen && slashItems.length > 0 ? true : undefined}
 									aria-controls={slashOpen && slashItems.length > 0 ? "bot-slash-listbox" : undefined}
+									aria-activedescendant={
+										slashOpen && slashItems.length > 0
+											? `bot-slash-listbox-option-${slashSelectedIdx}`
+											: undefined
+									}
 									onPaste={handlePaste}
 									onChange={event => {
 										useInputHistoryStore.getState().resetNav();
+										if (slashDismissed) setSlashDismissed(false);
 										setDraft(event.target.value);
 									}}
 									onKeyDown={event => {
@@ -2362,12 +2584,17 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 												return;
 											}
 										}
-										const sendPressed = shiftEnterToSend
-											? event.key === "Enter" && event.shiftKey
-											: event.key === "Enter" && !event.shiftKey;
+										const hasModifier = event.metaKey || event.ctrlKey || event.altKey;
+										const sendPressed =
+											!hasModifier &&
+											(shiftEnterToSend
+												? event.key === "Enter" && event.shiftKey
+												: event.key === "Enter" && !event.shiftKey);
 										if (sendPressed) {
 											event.preventDefault();
-											void handleSendText(draft).catch(() => undefined);
+											if (!event.repeat && !sendingRef.current) {
+												void handleSendText(draft).catch(() => undefined);
+											}
 										}
 									}}
 									className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
@@ -2391,12 +2618,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 								{activeRun && !hasDraftOrFiles ? (
 									<button
 										type="button"
+										disabled={Boolean(cancellingRunIds[activeRun.id])}
 										aria-label={t("bots.stopRun")}
 										title={t("bots.stopRun")}
-										onClick={() =>
-											void cancelRun(activeRun.id).catch(err => setActionError(botErrorMessage(err)))
-										}
-										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110"
+										onClick={() => void handleCancelRun(activeRun.id)}
+										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
 									>
 										<Square size={12} className="fill-current" />
 									</button>
@@ -2405,12 +2631,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 										{activeRun && (
 											<button
 												type="button"
+												disabled={Boolean(cancellingRunIds[activeRun.id])}
 												aria-label={t("bots.stopRun")}
 												title={t("bots.stopRun")}
-												onClick={() =>
-													void cancelRun(activeRun.id).catch(err => setActionError(botErrorMessage(err)))
-												}
-												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110"
+												onClick={() => void handleCancelRun(activeRun.id)}
+												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
 											>
 												<Square size={11} className="fill-current" />
 											</button>
@@ -2442,7 +2667,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				message={t("bots.resetConversationHint")}
 				confirmLabel={t("bots.resetConfirm")}
 				busy={resettingSession}
-				onCancel={() => setConfirmResetOpen(false)}
+				onCancel={() => {
+					if (!resettingSession) setConfirmResetOpen(false);
+				}}
 				onConfirm={() => void handleConfirmReset()}
 			/>
 		</section>

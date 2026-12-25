@@ -42,13 +42,18 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 		cacheRead: model.cost?.cacheRead?.toString() ?? "",
 		cacheWrite: model.cost?.cacheWrite?.toString() ?? "",
 	}));
+	const [contextWindowDraft, setContextWindowDraft] = useState(() => model.contextWindow?.toString() ?? "");
+	const [maxTokensDraft, setMaxTokensDraft] = useState(() => model.maxTokens?.toString() ?? "");
+	const [premiumDraft, setPremiumDraft] = useState(() => model.premiumMultiplier?.toString() ?? "");
 	// Local record-rows for the per-model headers editor (avoids empty-key
 	// collisions in the Record form while editing).
 	const [headerRows, setHeaderRows] = useState<Array<[string, string]>>(() => Object.entries(model.headers ?? {}));
 
 	const commitHeaders = (rows: Array<[string, string]>) => {
 		setHeaderRows(rows);
-		const cleaned = rows.filter(([name]) => name.trim().length > 0);
+		const cleaned = rows
+			.map(([name, val]) => [name.trim(), val] as [string, string])
+			.filter(([name]) => name.length > 0 && name !== "__proto__" && name !== "constructor" && name !== "prototype");
 		onUpdate(model.key, {
 			headers: cleaned.length > 0 ? Object.fromEntries(cleaned) : undefined,
 		});
@@ -70,15 +75,36 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 		}
 	};
 
+	const parsePositiveInt = (raw: string): number | undefined => {
+		const trimmed = raw.trim();
+		if (!/^[1-9]\d*$/.test(trimmed)) return undefined;
+		const parsed = Number(trimmed);
+		return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+	};
+
+	const parseNonNegativeFloat = (raw: string): number | undefined => {
+		const trimmed = raw.trim();
+		if (trimmed === "") return undefined;
+		const num = Number(trimmed);
+		return Number.isFinite(num) && num >= 0 ? num : undefined;
+	};
+
 	const updateThinkingEfforts = (effort: string, checked: boolean) => {
 		if (!model.thinking) return;
+		const typedEffort = effort as NonNullable<ModelRow["thinking"]>["efforts"][number];
 		const efforts = checked
-			? [...model.thinking.efforts, effort as NonNullable<ModelRow["thinking"]>["efforts"][number]]
+			? model.thinking.efforts.includes(typedEffort)
+				? model.thinking.efforts
+				: [...model.thinking.efforts, typedEffort]
 			: model.thinking.efforts.filter(e => e !== effort);
 		if (efforts.length === 0) {
 			onUpdate(model.key, { thinking: undefined });
 		} else {
-			onUpdate(model.key, { thinking: { ...model.thinking, efforts } });
+			const nextThinking = { ...model.thinking, efforts };
+			if (nextThinking.defaultLevel && !efforts.includes(nextThinking.defaultLevel)) {
+				delete nextThinking.defaultLevel;
+			}
+			onUpdate(model.key, { thinking: nextThinking });
 		}
 	};
 
@@ -198,14 +224,14 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 							</span>
 							<input
 								type="number"
-								value={model.contextWindow ?? ""}
-								onChange={e =>
-									onUpdate(model.key, {
-										contextWindow: e.target.value ? Number.parseInt(e.target.value, 10) : undefined,
-									})
-								}
+								value={contextWindowDraft}
+								onChange={e => {
+									setContextWindowDraft(e.target.value);
+									onUpdate(model.key, { contextWindow: parsePositiveInt(e.target.value) });
+								}}
 								placeholder="128000"
-								min="0"
+								min="1"
+								step="1"
 								className={INPUT_CLASS}
 								disabled={readonly || disabled}
 							/>
@@ -217,14 +243,14 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 							</span>
 							<input
 								type="number"
-								value={model.maxTokens ?? ""}
-								onChange={e =>
-									onUpdate(model.key, {
-										maxTokens: e.target.value ? Number.parseInt(e.target.value, 10) : undefined,
-									})
-								}
+								value={maxTokensDraft}
+								onChange={e => {
+									setMaxTokensDraft(e.target.value);
+									onUpdate(model.key, { maxTokens: parsePositiveInt(e.target.value) });
+								}}
 								placeholder="8192"
-								min="0"
+								min="1"
+								step="1"
 								className={INPUT_CLASS}
 								disabled={readonly || disabled}
 							/>
@@ -472,12 +498,11 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 						</span>
 						<input
 							type="number"
-							value={model.premiumMultiplier ?? ""}
-							onChange={e =>
-								onUpdate(model.key, {
-									premiumMultiplier: e.target.value ? Number.parseFloat(e.target.value) : undefined,
-								})
-							}
+							value={premiumDraft}
+							onChange={e => {
+								setPremiumDraft(e.target.value);
+								onUpdate(model.key, { premiumMultiplier: parseNonNegativeFloat(e.target.value) });
+							}}
 							placeholder="1.0"
 							step="0.1"
 							min="0"

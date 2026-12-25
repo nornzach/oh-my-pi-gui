@@ -11,7 +11,7 @@ import { useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { translate } from "./i18n";
 import { isReasoningThinkingBlock } from "./messages";
-import { focusedTabRpc } from "./tab-rpc";
+import { focusedTabRpc, type TabRpc } from "./tab-rpc";
 import { formatMessageMarkdown, formatTranscriptMarkdown } from "./transcript-copy";
 
 export type SessionExportFormat = "html" | "markdown" | "json" | "pdf";
@@ -28,9 +28,8 @@ function focusedSessionState(): SessionStore {
 	);
 }
 
-function defaultStem(): string {
-	const name = focusedSessionState().sessionName;
-	const slug = (name ?? "session")
+function stemFor(sessionName: string | null | undefined): string {
+	const slug = (sessionName ?? "session")
 		.trim()
 		.toLowerCase()
 		.replace(/[^a-z0-9\u4e00-\u9fff_-]+/gi, "-")
@@ -67,8 +66,8 @@ function filterMessageBlocks(messages: AgentMessage[], options: SessionExportOpt
 	return out;
 }
 
-async function fetchTranscriptMessages(options: SessionExportOptions): Promise<AgentMessage[]> {
-	const response = await focusedTabRpc().getTranscript();
+async function fetchTranscriptMessages(rpc: TabRpc, options: SessionExportOptions): Promise<AgentMessage[]> {
+	const response = await rpc.getTranscript();
 	if (!response.success) throw new Error(response.error);
 	const raw = (response.data as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
 	return filterMessageBlocks(raw, options);
@@ -107,25 +106,27 @@ ${sections.join("\n")}
 }
 
 export async function exportSessionHtml(): Promise<boolean> {
-	const outputPath = await window.omp.system.showSaveDialog(`${defaultStem()}.html`, [
-		{ name: "HTML", extensions: ["html"] },
-	]);
+	const rpc = focusedTabRpc();
+	const stem = stemFor(focusedSessionState().sessionName);
+	const outputPath = await window.omp.system.showSaveDialog(`${stem}.html`, [{ name: "HTML", extensions: ["html"] }]);
 	if (!outputPath) return false;
-	const response = await focusedTabRpc().exportHtml(outputPath);
+	const response = await rpc.exportHtml(outputPath);
 	if (!response.success) throw new Error(response.error);
 	toast({ variant: "success", title: translate("export.sessionExported"), message: outputPath });
 	return true;
 }
 
 export async function exportSessionMarkdown(options: SessionExportOptions = {}): Promise<boolean> {
-	const messages = await fetchTranscriptMessages(options);
+	const rpc = focusedTabRpc();
+	const stem = stemFor(focusedSessionState().sessionName);
+	const messages = await fetchTranscriptMessages(rpc, options);
 	if (messages.length === 0) {
 		toast({ variant: "info", message: translate("dump.empty") });
 		return false;
 	}
 	const markdown = formatTranscriptMarkdown(messages);
 	const saved = await window.omp.system.saveTextFile({
-		defaultPath: `${defaultStem()}.md`,
+		defaultPath: `${stem}.md`,
 		filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
 		content: markdown,
 	});
@@ -136,12 +137,14 @@ export async function exportSessionMarkdown(options: SessionExportOptions = {}):
 }
 
 export async function exportSessionJson(options: SessionExportOptions = {}): Promise<boolean> {
-	const messages = await fetchTranscriptMessages(options);
+	const rpc = focusedTabRpc();
+	const session = focusedSessionState();
+	const stem = stemFor(session.sessionName);
+	const messages = await fetchTranscriptMessages(rpc, options);
 	if (messages.length === 0) {
 		toast({ variant: "info", message: translate("dump.empty") });
 		return false;
 	}
-	const session = focusedSessionState();
 	const payload = {
 		version: 1,
 		exportedAt: new Date().toISOString(),
@@ -151,7 +154,7 @@ export async function exportSessionJson(options: SessionExportOptions = {}): Pro
 		messages,
 	};
 	const saved = await window.omp.system.saveTextFile({
-		defaultPath: `${defaultStem()}.json`,
+		defaultPath: `${stem}.json`,
 		filters: [{ name: "JSON", extensions: ["json"] }],
 		content: `${JSON.stringify(payload, null, 2)}\n`,
 	});
@@ -162,15 +165,18 @@ export async function exportSessionJson(options: SessionExportOptions = {}): Pro
 }
 
 export async function exportSessionPdf(options: SessionExportOptions = {}): Promise<boolean> {
-	const messages = await fetchTranscriptMessages(options);
+	const rpc = focusedTabRpc();
+	const session = focusedSessionState();
+	const stem = stemFor(session.sessionName);
+	const messages = await fetchTranscriptMessages(rpc, options);
 	if (messages.length === 0) {
 		toast({ variant: "info", message: translate("dump.empty") });
 		return false;
 	}
-	const title = focusedSessionState().sessionName || "omp Session";
+	const title = session.sessionName || "omp Session";
 	const html = buildPrintableHtml(title, messages);
 	const saved = await window.omp.system.exportPdf({
-		defaultPath: `${defaultStem()}.pdf`,
+		defaultPath: `${stem}.pdf`,
 		html,
 	});
 	if (saved.error) throw new Error(saved.error);

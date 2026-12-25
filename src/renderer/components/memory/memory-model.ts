@@ -124,7 +124,8 @@ export function memoryProjects(
 
 /** "1.2k" style token count. */
 export function compactTokens(tokens: number): string {
-	if (tokens < 1000) return String(tokens);
+	if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+	if (tokens < 1000) return String(Math.round(tokens));
 	const thousands = tokens / 1000;
 	return `${thousands >= 10 ? Math.round(thousands) : Math.round(thousands * 10) / 10}k`;
 }

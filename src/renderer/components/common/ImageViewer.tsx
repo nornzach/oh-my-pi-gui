@@ -27,7 +27,13 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { DIALOG_OVERLAY_Z, isTopmostDialog, registerDialogLayer, trapDialogTab } from "./dialog-layer";
+import {
+	DIALOG_OVERLAY_Z,
+	hasBlockingPopup,
+	isTopmostDialog,
+	registerDialogLayer,
+	trapDialogTab,
+} from "./dialog-layer";
 
 const MAX_SCALE = 8;
 /** Room the fitted image leaves around itself, in CSS pixels. */
@@ -43,9 +49,25 @@ export function useFileImagePopup(path: string) {
 	const inFilePreview = useContext(FilePreviewImageContext);
 	const enabled = useUiStore(state => state.chatImagePopup) && !inFilePreview;
 	const [image, setImage] = useState<{ path: string; tabId: string | null; src: string } | null>(null);
+	const mountedRef = useRef(true);
+	const requestSeqRef = useRef(0);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			requestSeqRef.current += 1;
+		};
+	}, []);
+	useEffect(() => {
+		void path;
+		void tabId;
+		requestSeqRef.current += 1;
+	}, [path, tabId]);
 	const open = async () => {
+		const seq = ++requestSeqRef.current;
 		try {
 			const result = await window.omp.fs.readImage(path, tabId ?? undefined);
+			if (!mountedRef.current || requestSeqRef.current !== seq) return;
 			if (result.ok && result.dataUrl) setImage({ path, tabId, src: result.dataUrl });
 			else
 				toast({
@@ -54,6 +76,7 @@ export function useFileImagePopup(path: string) {
 					message: path,
 				});
 		} catch (error) {
+			if (!mountedRef.current || requestSeqRef.current !== seq) return;
 			toast({ variant: "error", title: t("markdown.imageFailed"), message: describeError(error) });
 		}
 	};
@@ -149,15 +172,28 @@ export function ImageViewer({
 	const [view, setView] = useState<Size>(() => ({ width: window.innerWidth, height: window.innerHeight }));
 	/** Null while the image is fitted to the window; zooming never goes below the fit. */
 	const [zoom, setZoom] = useState<number | null>(null);
-	const drag = useRef<{ x: number; y: number; left: number; top: number; moved: boolean } | null>(null);
+	const drag = useRef<{ pointerId: number; x: number; y: number; left: number; top: number; moved: boolean } | null>(
+		null,
+	);
+	const suppressClickRef = useRef(false);
 	/** Where to keep under the pointer after a zoom: image fractions and viewport offsets. */
 	const anchor = useRef<{ fx: number; fy: number; vx: number; vy: number } | null>(null);
+
+	useEffect(() => {
+		void src;
+		setNatural(null);
+		setZoom(null);
+		drag.current = null;
+		suppressClickRef.current = false;
+		anchor.current = null;
+	}, [src]);
 
 	const fit = fitScale(natural, view);
 	const scale = zoom ?? fit;
 	const zoomed = zoom !== null;
 
 	const zoomTo = (next: number | null, at?: { clientX: number; clientY: number }) => {
+		if (next !== null && !Number.isFinite(next)) return;
 		const scroller = scrollRef.current;
 		const image = scroller?.querySelector("img");
 		if (scroller && image && at) {
@@ -196,8 +232,10 @@ export function ImageViewer({
 		closeRef.current?.focus();
 		const onResize = () => setView({ width: window.innerWidth, height: window.innerHeight });
 		const onKey = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || !isTopmostDialog(overlay)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event) || !isTopmostDialog(overlay)) return;
 			if (event.key === "Escape") {
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(overlay)) return;
 				event.preventDefault();
 				event.stopImmediatePropagation();
 				onCloseRef.current();
@@ -240,20 +278,26 @@ export function ImageViewer({
 	const onPointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
 		const scroller = scrollRef.current;
 		if (event.button !== 0 || !scroller) return;
+		suppressClickRef.current = false;
 		drag.current = {
+			pointerId: event.pointerId,
 			x: event.clientX,
 			y: event.clientY,
 			left: scroller.scrollLeft,
 			top: scroller.scrollTop,
 			moved: false,
 		};
-		event.currentTarget.setPointerCapture?.(event.pointerId);
+		try {
+			event.currentTarget.setPointerCapture?.(event.pointerId);
+		} catch {
+			/* pointer capture unsupported or inactive pointer */
+		}
 	};
 
 	const onPointerMove = (event: ReactPointerEvent<HTMLImageElement>) => {
 		const state = drag.current;
 		const scroller = scrollRef.current;
-		if (!state || !scroller) return;
+		if (!state || state.pointerId !== event.pointerId || !scroller) return;
 		const dx = event.clientX - state.x;
 		const dy = event.clientY - state.y;
 		if (!state.moved && Math.hypot(dx, dy) < DRAG_SLOP) return;
@@ -262,8 +306,23 @@ export function ImageViewer({
 		scroller.scrollTop = state.top - dy;
 	};
 
+	const endDrag = (event: ReactPointerEvent<HTMLImageElement>) => {
+		const state = drag.current;
+		if (!state || state.pointerId !== event.pointerId) return;
+		if (state.moved) suppressClickRef.current = true;
+		drag.current = null;
+		try {
+			if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+				event.currentTarget.releasePointerCapture(event.pointerId);
+			}
+		} catch {
+			/* already released */
+		}
+	};
+
 	const onImageClick = (event: ReactMouseEvent<HTMLImageElement>) => {
-		const dragged = drag.current?.moved === true;
+		const dragged = suppressClickRef.current || drag.current?.moved === true;
+		suppressClickRef.current = false;
 		drag.current = null;
 		if (dragged) return;
 		zoomTo(zoomed ? null : Math.max(1, fit * 2), event);
@@ -307,6 +366,9 @@ export function ImageViewer({
 					}
 					onPointerDown={onPointerDown}
 					onPointerMove={onPointerMove}
+					onPointerUp={endDrag}
+					onPointerCancel={endDrag}
+					onLostPointerCapture={endDrag}
 					src={src}
 					style={{
 						backgroundColor: background,

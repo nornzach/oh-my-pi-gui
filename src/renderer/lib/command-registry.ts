@@ -513,7 +513,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 			toast({ variant: "warning", message: t("sessionSwitch.busyBlocked") });
 			return undefined;
 		}
-		return clearSessionContext();
+		return clearSessionContext(boundRpc, ctx.hydrateSession);
 	};
 	// /fresh rotates provider stream state (fresh RPC) — same busy boundary as
 	// /clear, so it gets the same client-side guard.
@@ -1523,8 +1523,9 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 	};
 	const pickAndAdd = async (): Promise<void> => {
 		if (workspaceMutationBusy()) return;
+		const originTabId = runtime?.tabId;
 		const path = await pickWorkspaceDirectory();
-		if (path) await addWorkspaceDirectory(path);
+		if (path) await addWorkspaceDirectory(path, originTabId);
 	};
 	const pickAndMove = async (): Promise<void> => {
 		if (workspaceMutationBusy()) return;

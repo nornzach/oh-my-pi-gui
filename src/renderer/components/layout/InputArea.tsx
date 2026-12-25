@@ -30,6 +30,7 @@ import type {
 	AudioContent,
 	AvailableCommand,
 	ImageContent,
+	RpcResponse,
 	RpcSaveSecretResult,
 	ScheduledPrompt,
 } from "../../../shared/rpc-types";
@@ -87,7 +88,7 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AttachmentAnnotator } from "../common/AttachmentAnnotator";
 import { ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
-import { COLUMN_SLIDEUP_Z } from "../common/dialog-layer";
+import { COLUMN_SLIDEUP_Z, hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
 import { Kbd } from "../common/Kbd";
@@ -317,7 +318,9 @@ export function InputArea() {
 	const [filePaths, setFilePaths] = useState<string[]>([]);
 	const [historySearchOpen, setHistorySearchOpen] = useState(false);
 	const [addMenu, setAddMenu] = useState<ContextMenuAnchor | null>(null);
+	const addMenuTriggerRef = useRef<HTMLButtonElement>(null);
 	const [stopMenu, setStopMenu] = useState<ContextMenuAnchor | null>(null);
+	const stopMenuTriggerRef = useRef<HTMLButtonElement>(null);
 	const queueActionPending = useRef(false);
 	const steeringTargetSeqRef = useRef(0);
 	const steeringTargetBaselineRef = useRef<"steer" | "aside" | null>(null);
@@ -422,7 +425,7 @@ export function InputArea() {
 		const originSessionId = sessionId;
 		setHidingSecret(true);
 		try {
-			let res: Awaited<ReturnType<typeof rpc.saveSecret>> | null = null;
+			let res: RpcResponse | null = null;
 			if (ephemeral) {
 				res = await rpc.saveSecret({ value: candidate.value, ephemeral: true, overwrite: false });
 			} else {
@@ -446,7 +449,8 @@ export function InputArea() {
 			const saved = res.data as RpcSaveSecretResult | undefined;
 			if (!saved?.ref) return;
 			// Replace inside BOTH collapsed paste blobs and plain draft text via functional updater.
-			if (sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId === originSessionId) {
+			const originSession = sessionRuntimeStore<SessionStore>(runtimeTabId, "session") ?? useSessionStore;
+			if (originSession.getState().sessionId === originSessionId) {
 				setText(current =>
 					replaceInPasteBlobs(current, candidate.value, saved.ref).replaceAll(candidate.value, saved.ref),
 				);
@@ -557,6 +561,7 @@ export function InputArea() {
 			setRunSettingsOpen(false);
 		};
 		const onKey = (event: globalThis.KeyboardEvent) => {
+			if (document.querySelector('[role="dialog"]')) return;
 			onEscape(event, () => setRunSettingsOpen(false));
 		};
 		// Close on click rather than pointerdown. The controls inside this menu
@@ -632,16 +637,21 @@ export function InputArea() {
 			return;
 		}
 		const hasAttachments = images.length > 0 || audios.length > 0 || attachedFiles.length > 0;
+		const originTabId = runtimeTabId;
+		const originSessionId = sessionId;
+		const submittedDraft = text;
 		setScheduleSubmitting(true);
 		try {
 			const response = await rpc.schedulePrompt({ text: promptText, when: trimmedWhen });
 			if (!response.success) throw new Error(response.error);
 			const scheduled = (response.data as { prompt?: ScheduledPrompt } | undefined)?.prompt;
 			const time = scheduled ? formatClock(scheduled.dueAt) : trimmedWhen;
-			dropReferencedPastes(text);
-			setText("");
-			setScheduleWhen("");
-			setScheduleOpen(false);
+			dropReferencedPastes(submittedDraft);
+			if (runtimeTabIdRef.current === originTabId && sessionIdRef.current === originSessionId) {
+				setText("");
+				setScheduleWhen("");
+				setScheduleOpen(false);
+			}
 			toast({ variant: "success", message: t("schedule.scheduled", { time }) });
 			if (hasAttachments) {
 				toast({ variant: "warning", message: t("schedule.attachmentsIgnored") });
@@ -681,17 +691,32 @@ export function InputArea() {
 	const fileInputRef = useRef<HTMLInputElement>(null);
 
 	// A large-paste choice stays reversible until the user explicitly chooses a
-	// representation. Outside click cancels it instead of silently inserting
-	// the default form.
+	// representation. Outside click or Escape cancels it instead of silently
+	// inserting the default form (or letting Escape abort an active turn).
 	useEffect(() => {
 		if (!pasteMenu) return;
+		const panel = pasteMenuRef.current;
+		const unregister = registerDialogLayer(panel);
 		const onPointerDown = (event: PointerEvent) => {
 			const target = event.target;
 			if (target instanceof Node && pasteMenuRef.current?.contains(target)) return;
 			setPasteMenu(null);
 		};
+		const onKeyDown = (event: globalThis.KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			const ownPanel = pasteMenuRef.current;
+			if (ownPanel && !isTopmostDialog(ownPanel)) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			if (hasBlockingPopup(ownPanel)) return;
+			if (onEscape(event, () => setPasteMenu(null))) event.stopPropagation();
+		};
 		document.addEventListener("pointerdown", onPointerDown);
-		return () => document.removeEventListener("pointerdown", onPointerDown);
+		document.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			unregister();
+			document.removeEventListener("pointerdown", onPointerDown);
+			document.removeEventListener("keydown", onKeyDown, true);
+		};
 	}, [pasteMenu]);
 
 	// Load persisted prompt history once (prefs IPC).
@@ -708,6 +733,7 @@ export function InputArea() {
 	const predictionShown = useComposerStore(s => s.predictionShown);
 	const markPredictionShown = useComposerStore(s => s.markPredictionShown);
 	const acceptedPrediction = useRef<{ choices: string[]; rank: number } | null>(null);
+	const suggestionButtonRef = useRef<HTMLButtonElement>(null);
 	const [suggestionPopup, setSuggestionPopup] = useState<{
 		anchor: ContextMenuAnchor;
 		choices: string[];
@@ -907,16 +933,19 @@ export function InputArea() {
 				: window.omp.events.onCommandsUpdate(next => applyCommands(next, runtimeTabId));
 		const load = () => {
 			if (status !== "ready" || !runtimeTabId) return;
-			void rpc.getAvailableCommands().then(res => {
-				if (
-					cancelled ||
-					sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId !== sessionId ||
-					!res.success
-				)
-					return;
-				const data = res.data as { commands?: AvailableCommand[] } | undefined;
-				setCommands(data?.commands ?? []);
-			});
+			void rpc
+				.getAvailableCommands()
+				.then(res => {
+					if (
+						cancelled ||
+						sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId !== sessionId ||
+						!res.success
+					)
+						return;
+					const data = res.data as { commands?: AvailableCommand[] } | undefined;
+					setCommands(data?.commands ?? []);
+				})
+				.catch(() => {});
 		};
 		load();
 		return () => {
@@ -1071,12 +1100,14 @@ export function InputArea() {
 			const quote = detail?.quote;
 			if (!quote) return;
 			const el = textareaRef.current;
-			const draft = useComposerStore.getState().draft;
+			const liveComposer =
+				(runtimeTabId ? sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer") : null) ?? useComposerStore;
+			const draft = liveComposer.getState().draft;
 			// Selecting the excerpt moved focus to the transcript, but a blurred
 			// textarea still holds its caret: that is where the reply was going.
 			const caret = el ? el.selectionStart : draft.length;
 			const next = insertQuote(draft, caret, quote);
-			setText(next.text);
+			liveComposer.getState().setDraft(next.text);
 			requestAnimationFrame(() => {
 				const target = textareaRef.current;
 				if (!target) return;
@@ -1086,7 +1117,7 @@ export function InputArea() {
 		};
 		window.addEventListener("omp:quote-composer", onQuote);
 		return () => window.removeEventListener("omp:quote-composer", onQuote);
-	}, [setText, runtimeTabId]);
+	}, [runtimeTabId]);
 
 	const insertCompletion = useCallback(
 		(item: CompletionItem) => {
@@ -1466,13 +1497,20 @@ export function InputArea() {
 	};
 
 	const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+		if (collabReadOnly) return;
 		const incomingFiles = Array.from(e.clipboardData.files);
 		const pastedImages = incomingFiles.filter(f => f.type.startsWith("image/"));
 		const pastedAudios = incomingFiles.filter(f => isInlineAudio(f));
 		if (pastedImages.length > 0 || pastedAudios.length > 0) {
 			e.preventDefault();
 			if (pastedImages.length > 0) {
-				void Promise.all(pastedImages.map(fileToImage)).then(pasted => setImages(prev => [...prev, ...pasted]));
+				void Promise.allSettled(pastedImages.map(fileToImage)).then(results => {
+					const pasted = results.flatMap(result => (result.status === "fulfilled" ? [result.value] : []));
+					if (pasted.length > 0) setImages(prev => [...prev, ...pasted]);
+					if (pasted.length < results.length) {
+						toast({ variant: "warning", message: t("input.attachmentFailed") });
+					}
+				});
 			}
 			if (pastedAudios.length > 0) {
 				void Promise.allSettled(pastedAudios.map(fileToAudio)).then(results => {
@@ -2009,25 +2047,34 @@ export function InputArea() {
 										if (emojiAutocomplete) {
 											const caret = event.target.selectionStart ?? value.length;
 											const before = value.slice(0, caret);
-											void tryEmojiInlineReplace(before).then(hit => {
-												if (!hit) return;
-												const el = textareaRef.current;
-												if (!el) return;
-												// Stale-check: the user typed on meanwhile.
-												const currentBefore = el.value.slice(0, el.selectionStart ?? el.value.length);
-												if (currentBefore !== before) return;
-												const nextText =
-													before.slice(0, before.length - hit.replaceLen) +
-													hit.insert +
-													el.value.slice(before.length);
-												setText(nextText);
-												requestAnimationFrame(() => {
-													const target = textareaRef.current;
-													if (!target) return;
-													const nextCaret = before.length - hit.replaceLen + hit.insert.length;
-													target.setSelectionRange(nextCaret, nextCaret);
-												});
-											});
+											const originTabId = runtimeTabId;
+											const originSessionId = sessionId;
+											void tryEmojiInlineReplace(before)
+												.then(hit => {
+													if (!hit) return;
+													if (
+														runtimeTabIdRef.current !== originTabId ||
+														sessionIdRef.current !== originSessionId
+													)
+														return;
+													const el = textareaRef.current;
+													if (!el) return;
+													// Stale-check: the user typed on meanwhile.
+													const currentBefore = el.value.slice(0, el.selectionStart ?? el.value.length);
+													if (currentBefore !== before) return;
+													const nextText =
+														before.slice(0, before.length - hit.replaceLen) +
+														hit.insert +
+														el.value.slice(before.length);
+													setText(nextText);
+													requestAnimationFrame(() => {
+														const target = textareaRef.current;
+														if (!target) return;
+														const nextCaret = before.length - hit.replaceLen + hit.insert.length;
+														target.setSelectionRange(nextCaret, nextCaret);
+													});
+												})
+												.catch(() => {});
 										}
 									}}
 									onCompositionStart={() => setIsComposing(true)}
@@ -2080,6 +2127,7 @@ export function InputArea() {
 											{prediction.slice(text.length)}
 										</span>
 										<button
+											ref={suggestionButtonRef}
 											aria-label={
 												matchingPredictions.length > 1
 													? t("parity.suggestions")
@@ -2092,6 +2140,10 @@ export function InputArea() {
 											onClick={event => {
 												if (matchingPredictions.length === 1 && predictionRank !== undefined) {
 													acceptPrediction(predictionRank);
+													return;
+												}
+												if (predictionMenu) {
+													setSuggestionPopup(null);
 													return;
 												}
 												const rect = event.currentTarget.getBoundingClientRect();
@@ -2123,6 +2175,7 @@ export function InputArea() {
 									<ContextMenu
 										{...predictionMenu}
 										placement="above"
+										trigger={suggestionButtonRef.current}
 										onClose={() => setSuggestionPopup(null)}
 										items={matchingPredictions.map(rank => ({
 											id: String(rank),
@@ -2163,6 +2216,7 @@ export function InputArea() {
 							    It is the only side that ever gives up room. */}
 							<div className="omp-composer-controls flex min-w-0 flex-1 items-center gap-0.5">
 								<button
+									ref={addMenuTriggerRef}
 									type="button"
 									disabled={collabReadOnly}
 									aria-label={t("input.add")}
@@ -2170,6 +2224,10 @@ export function InputArea() {
 									aria-expanded={addMenu !== null}
 									title={t("input.add")}
 									onClick={event => {
+										if (addMenu) {
+											setAddMenu(null);
+											return;
+										}
 										const rect = event.currentTarget.getBoundingClientRect();
 										setAddMenu({
 											x: Number.isFinite(rect.left) ? rect.left : 8,
@@ -2198,6 +2256,7 @@ export function InputArea() {
 										x={addMenu.x}
 										y={addMenu.y}
 										placement="above"
+										trigger={addMenuTriggerRef.current}
 										onClose={() => setAddMenu(null)}
 										items={[
 											{
@@ -2343,7 +2402,8 @@ export function InputArea() {
 											createPortal(
 												<div
 													ref={runSettingsMenuRef}
-													role="menu"
+													data-yields-to-dialog=""
+													role={runSettingsClosing ? "presentation" : "menu"}
 													data-run-settings-menu
 													aria-hidden={runSettingsClosing || undefined}
 													inert={collabReadOnly || runSettingsClosing}
@@ -2545,6 +2605,10 @@ export function InputArea() {
 															value={scheduleWhen}
 															disabled={scheduleSubmitting}
 															onChange={event => setScheduleWhen(event.target.value)}
+															onKeyDown={event => {
+																if (event.key === "Enter" && isImeKeyEvent(event))
+																	event.preventDefault();
+															}}
 															placeholder={t("schedule.whenPlaceholder")}
 															aria-label={t("schedule.whenPlaceholder")}
 															className="min-w-0 flex-1 rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2.5 py-1.5 text-omp-xs text-[var(--omp-text)] placeholder:text-[var(--omp-dim)] focus:border-[var(--omp-accent)] focus:outline-none"
@@ -2603,12 +2667,18 @@ export function InputArea() {
 								)}
 								{isStreaming && (
 									<button
+										ref={stopMenuTriggerRef}
 										type="button"
 										disabled={!routeReady || collabReadOnly}
 										aria-haspopup={hasQueuedInput ? "menu" : undefined}
+										aria-expanded={hasQueuedInput ? stopMenu !== null : undefined}
 										onClick={event => {
 											if (!hasQueuedInput) {
 												void abortActiveTurn(rpc, runtimeTabId);
+												return;
+											}
+											if (stopMenu) {
+												setStopMenu(null);
 												return;
 											}
 											const rect = event.currentTarget.getBoundingClientRect();
@@ -2625,6 +2695,7 @@ export function InputArea() {
 									<ContextMenu
 										{...stopMenu}
 										placement="above"
+										trigger={stopMenuTriggerRef.current}
 										onClose={() => setStopMenu(null)}
 										items={[
 											{
@@ -2668,6 +2739,7 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 	const toggleFastMode = useModelStore(s => s.toggleFastMode);
 	const setModelSpeed = useModelStore(s => s.setModelSpeed);
 	const [menu, setMenu] = useState<ContextMenuAnchor | null>(null);
+	const triggerRef = useRef<HTMLButtonElement>(null);
 	const tiers = model?.serviceTiers;
 	const multiSpeed =
 		model?.api === "openai-codex-responses" ||
@@ -2685,7 +2757,10 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 			disabled,
 			disabledReason: disabled ? t("input.speed.unavailable") : undefined,
 			icon: id === selected ? Check : undefined,
-			onSelect: () => void setModelSpeed(id),
+			onSelect: () => {
+				setMenu(null);
+				void setModelSpeed(id);
+			},
 		};
 	});
 	if (multiSpeed && menuItem) {
@@ -2715,6 +2790,7 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 	return (
 		<>
 			<button
+				ref={triggerRef}
 				type="button"
 				role={menuItem ? "menuitem" : undefined}
 				disabled={toggleDisabled}
@@ -2749,7 +2825,14 @@ function FastModeControl({ menuItem = false }: { menuItem?: boolean }) {
 				{multiSpeed && <ChevronDown aria-hidden size={11} />}
 			</button>
 			{multiSpeed && menu && (
-				<ContextMenu x={menu.x} y={menu.y} placement="above" items={options} onClose={() => setMenu(null)} />
+				<ContextMenu
+					x={menu.x}
+					y={menu.y}
+					placement="above"
+					trigger={triggerRef.current}
+					items={options}
+					onClose={() => setMenu(null)}
+				/>
 			)}
 		</>
 	);

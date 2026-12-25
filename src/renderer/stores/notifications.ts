@@ -68,7 +68,7 @@ export const useNotificationsStore = create<NotificationsState>()((set, get) => 
 		if (item.tabId) {
 			const tabs = useTabsStore.getState();
 			if (tabs.tabs.some(tab => tab.id === item.tabId)) {
-				void tabs.switchTab(item.tabId);
+				void tabs.switchTab(item.tabId).catch(() => {});
 				useUiStore.getState().returnToConversation();
 			}
 		}

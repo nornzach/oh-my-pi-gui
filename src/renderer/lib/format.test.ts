@@ -10,8 +10,11 @@ import { describe, expect, it } from "vitest";
 import {
 	extractImageDataUrl,
 	extractImageDataUrls,
+	formatBytes,
+	formatClock,
 	formatDuration,
 	formatShortClock,
+	formatTokens,
 	resultDetails,
 	resultText,
 	sanitizeToolText,
@@ -159,5 +162,20 @@ describe("sanitizeToolText", () => {
 
 	it("handles color and tabs together", () => {
 		expect(sanitizeToolText("\x1b[1m\x1b[32mgreen\ttab\x1b[0m")).toBe("green    tab");
+	});
+});
+
+describe("non-finite number guards", () => {
+	it("guards formatTokens, formatBytes, and formatClock against NaN and Infinity", () => {
+		expect(formatTokens(Number.NaN)).toBe("–");
+		expect(formatTokens(Number.POSITIVE_INFINITY)).toBe("–");
+		expect(formatTokens(Number.NEGATIVE_INFINITY)).toBe("–");
+		expect(formatTokens(12_300)).toBe("12.3k");
+		expect(formatTokens(1_500_000)).toBe("1.5M");
+		expect(formatBytes(Number.NaN)).toBe("0 B");
+		expect(formatBytes(Number.POSITIVE_INFINITY)).toBe("0 B");
+		expect(formatBytes(-5)).toBe("0 B");
+		expect(formatClock(Number.NaN)).toBe("");
+		expect(formatClock(Number.POSITIVE_INFINITY)).toBe("");
 	});
 });

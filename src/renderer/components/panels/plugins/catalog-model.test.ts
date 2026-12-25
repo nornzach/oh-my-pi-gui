@@ -73,6 +73,12 @@ describe("dedupeCatalog", () => {
 				from(SECOND, { source: { source: "url", url, sha: "bbb" } }),
 			),
 		).toEqual(["apollo@first"]);
+		expect(
+			ids(
+				from(FIRST, { source: { source: "github", repo: "apolloio/plugin" } }),
+				from(SECOND, { source: { source: "url", url: `${url}/` } }),
+			),
+		).toEqual(["apollo@first"]);
 	});
 
 	it("treats a matching description as the same plugin when one catalog carries its own copy", () => {

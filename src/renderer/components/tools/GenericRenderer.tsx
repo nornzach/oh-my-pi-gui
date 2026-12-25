@@ -63,7 +63,7 @@ function ValueView({ value }: { value: unknown }) {
 
 /** Object payload as key/value rows — replaces the raw JSON dump. */
 function KeyValueView({ value }: { value: Record<string, unknown> }) {
-	const entries = Object.entries(value);
+	const entries = value != null && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
 	if (entries.length === 0) return <span className="text-[var(--omp-dim)]">—</span>;
 	return (
 		<div className="flex flex-col gap-0.5 font-mono text-omp-sm leading-[1.45]">

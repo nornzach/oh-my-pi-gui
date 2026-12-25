@@ -95,7 +95,7 @@ export const useAgentPagesStore = create<AgentPagesStore>()((set, get) => ({
 			set({ shown: { ...state.shown, [tabId]: agentId } });
 		}
 		const tabs = useTabsStore.getState();
-		if (tabs.activeTabId !== tabId) void tabs.switchTab(tabId);
+		if (tabs.activeTabId !== tabId && tabs.tabs.some(tab => tab.id === tabId)) void tabs.switchTab(tabId);
 	},
 	pin: (tabId, agentId) => {
 		const pages = get().pages[tabId];

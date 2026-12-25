@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SystemInfo } from "../../../shared/ipc-types";
 import { I18nProvider } from "../../lib/i18n";
+import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { FeedbackDialog } from "./FeedbackDialog";
 
@@ -70,6 +71,7 @@ afterEach(async () => {
 	openExternal.mockClear();
 	sysInfo.mockClear();
 	logTail.mockClear();
+	useToastStore.setState({ toasts: [] });
 });
 
 describe("FeedbackDialog", () => {
@@ -102,5 +104,22 @@ describe("FeedbackDialog", () => {
 		expect(body).toContain("界面崩了");
 		expect(body).toContain("TypeError: boundary crashed");
 		expect(body).toContain("Error details");
+	});
+
+	it("surfaces openExternal rejection via toast and ignores stale info after close", async () => {
+		const deferredInfo = Promise.withResolvers<SystemInfo>();
+		sysInfo.mockReturnValueOnce(deferredInfo.promise);
+		openExternal.mockRejectedValueOnce(new Error("no browser"));
+		useUiStore.setState({
+			feedbackOpen: true,
+			feedbackPrefill: { description: "Broken button" },
+		});
+		await mount();
+		await submit();
+		await act(async () => {
+			deferredInfo.resolve(info);
+			await Promise.resolve();
+		});
+		expect(useToastStore.getState().toasts.some(item => item.message?.includes("no browser"))).toBe(true);
 	});
 });

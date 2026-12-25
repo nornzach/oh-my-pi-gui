@@ -5,6 +5,7 @@ import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText, formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useBtwStore } from "../../stores/btw";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
@@ -23,6 +24,7 @@ export function BtwDialog() {
 	const generation = useRef(0);
 	const [draft, setDraft] = useState("");
 	const [images, setImages] = useState<ImageContent[]>([]);
+	const imagesRef = useRef<ImageContent[]>([]);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const question = useUiStore(state => state.btwRequest);
 	const close = useUiStore(state => state.closeBtw);
@@ -53,6 +55,7 @@ export function BtwDialog() {
 		setBranching(false);
 		setSteering(false);
 		setDraft(question ?? "");
+		imagesRef.current = [];
 		setImages([]);
 	}, [question, tabId]);
 
@@ -93,7 +96,7 @@ export function BtwDialog() {
 	const appendImageFiles = async (files: Iterable<File>): Promise<void> => {
 		const version = generation.current;
 		const loaded: ImageContent[] = [];
-		let remaining = Math.max(0, MAX_BTW_IMAGES - images.length);
+		let remaining = Math.max(0, MAX_BTW_IMAGES - imagesRef.current.length);
 		let rejected = false;
 		for (const file of files) {
 			if (remaining <= 0) {
@@ -114,7 +117,16 @@ export function BtwDialog() {
 			}
 		}
 		if (generation.current !== version) return;
-		if (loaded.length > 0) setImages(prev => [...prev, ...loaded]);
+		if (loaded.length > 0) {
+			const space = Math.max(0, MAX_BTW_IMAGES - imagesRef.current.length);
+			const accepted = loaded.slice(0, space);
+			if (loaded.length > space) rejected = true;
+			if (accepted.length > 0) {
+				const next = [...imagesRef.current, ...accepted];
+				imagesRef.current = next;
+				setImages(next);
+			}
+		}
 		if (rejected) {
 			toast({ variant: "warning", message: t("btw.imageRejected") });
 		}
@@ -128,7 +140,7 @@ export function BtwDialog() {
 	};
 
 	const askNow = async (): Promise<void> => {
-		if (!draft.trim() || busy) return;
+		if (!draft.trim() || busy || branching) return;
 		const version = generation.current;
 		setError(null);
 		try {
@@ -136,6 +148,7 @@ export function BtwDialog() {
 			if (generation.current !== version) return;
 			setRecordId(started.id);
 			setDraft("");
+			imagesRef.current = [];
 			setImages([]);
 		} catch (cause) {
 			if (generation.current === version) setError(describeError(cause));
@@ -214,9 +227,11 @@ export function BtwDialog() {
 			close();
 			toast({ variant: "success", message: t("btw.branched") });
 		} catch (cause) {
-			toast({ variant: "error", title: t("btw.branchFailed"), message: String(cause) });
+			if (version === generation.current) {
+				toast({ variant: "error", title: t("btw.branchFailed"), message: describeError(cause) });
+			}
 		} finally {
-			setBranching(false);
+			if (version === generation.current) setBranching(false);
 		}
 	};
 
@@ -291,7 +306,11 @@ export function BtwDialog() {
 									<button
 										aria-label={t("common.remove")}
 										className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white"
-										onClick={() => setImages(prev => prev.filter((_, i) => i !== idx))}
+										onClick={() => {
+											const next = imagesRef.current.filter(item => item !== img);
+											imagesRef.current = next;
+											setImages(next);
+										}}
 										type="button"
 									>
 										<X size={10} />
@@ -322,6 +341,7 @@ export function BtwDialog() {
 						}}
 						onPaste={handlePaste}
 						onKeyDown={event => {
+							if (isImeKeyEvent(event)) return;
 							if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
 								event.preventDefault();
 								void askNow();

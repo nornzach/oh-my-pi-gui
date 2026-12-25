@@ -6,14 +6,21 @@
 
 import type { TrayQuota, TrayQuotaWindow } from "./ipc-types";
 
+/** Finite fraction normalized to [0, 1], treating non-finite readings as 0. */
+function finiteFraction(value: number): number {
+	return Number.isFinite(value) ? value : 0;
+}
+
 /** The window a row's ring shows: a used-up one first, else the fullest. */
 export function fullestWindow(quota: TrayQuota): TrayQuotaWindow | undefined {
 	let fullest: TrayQuotaWindow | undefined;
 	for (const window of quota.windows) {
+		const windowFraction = Number.isFinite(window.fraction) ? window.fraction : -1;
+		const fullestFraction = fullest ? (Number.isFinite(fullest.fraction) ? fullest.fraction : -1) : -1;
 		if (
 			!fullest ||
 			Number(window.exhausted) > Number(fullest.exhausted) ||
-			(window.exhausted === fullest.exhausted && window.fraction > fullest.fraction)
+			(window.exhausted === fullest.exhausted && windowFraction > fullestFraction)
 		)
 			fullest = window;
 	}
@@ -22,19 +29,21 @@ export function fullestWindow(quota: TrayQuota): TrayQuotaWindow | undefined {
 
 /** A quota share as a percent: whole, except near full or empty. */
 export function quotaPercentText(fraction: number): string {
-	const pct = fraction * 100;
+	const pct = Math.max(0, finiteFraction(fraction)) * 100;
 	return (pct > 99 && pct < 100) || (pct > 0 && pct < 1) ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
 }
 
 /** Reports and ranking use consumed share; quota displays use the available share. */
 export function remainingQuotaFraction(used: number, exhausted = false): number {
-	return exhausted ? 0 : Math.min(1, Math.max(0, 1 - used));
+	if (exhausted || !Number.isFinite(used)) return 0;
+	return Math.min(1, Math.max(0, 1 - used));
 }
 
 /** A ring's color band, on the Usage window's bar thresholds. */
 export function quotaLevel(window: Pick<TrayQuotaWindow, "fraction" | "exhausted">): "ok" | "warning" | "critical" {
-	if (window.exhausted || window.fraction >= 0.9) return "critical";
-	if (window.fraction >= 0.75) return "warning";
+	const fraction = finiteFraction(window.fraction);
+	if (window.exhausted || fraction >= 0.9) return "critical";
+	if (fraction >= 0.75) return "warning";
 	return "ok";
 }
 
@@ -42,7 +51,7 @@ export function quotaLevel(window: Pick<TrayQuotaWindow, "fraction" | "exhausted
 function quotaUrgency(quota: TrayQuota): number {
 	const window = fullestWindow(quota);
 	if (!window) return -1;
-	return window.exhausted ? 2 : window.fraction;
+	return window.exhausted ? 2 : Number.isFinite(window.fraction) ? window.fraction : -1;
 }
 
 /**
@@ -51,6 +60,7 @@ function quotaUrgency(quota: TrayQuota): number {
  * around between readings.
  */
 export function splitQuotaRows(quotas: readonly TrayQuota[], shown: number): { top: TrayQuota[]; more: TrayQuota[] } {
+	if (shown <= 0) return { top: [], more: [...quotas] };
 	if (quotas.length <= shown) return { top: [...quotas], more: [] };
 	const nearest = new Set(
 		quotas

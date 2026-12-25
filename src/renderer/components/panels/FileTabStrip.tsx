@@ -102,7 +102,8 @@ export function FileTabStrip({
 			className="flex shrink-0 overflow-x-auto border-b border-(--omp-border-muted) [scrollbar-width:thin]"
 			onKeyDown={event => {
 				if (!(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "tab") return;
-				const index = tabs.findIndex(tab => tab.id === activeId);
+				const rawIndex = tabs.findIndex(tab => tab.id === activeId);
+				const index = rawIndex === -1 ? 0 : rawIndex;
 				const next =
 					event.key === "Home"
 						? 0

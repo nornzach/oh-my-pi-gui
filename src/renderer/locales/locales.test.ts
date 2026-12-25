@@ -126,6 +126,9 @@ describe("locale parity", () => {
 			const zhParams = placeholdersOf(zh[key] ?? "");
 			const invented = [...zhParams].filter(param => !enParams.has(param));
 			expect(invented, `zh["${key}"] invents placeholders`).toEqual([]);
+			expect(zh[key], `zh["${key}"] should not interpolate English plural suffix`).not.toMatch(
+				/\{(?:plural|\w+Plural)\}/,
+			);
 		}
 	});
 

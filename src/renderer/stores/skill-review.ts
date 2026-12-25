@@ -56,21 +56,23 @@ export function skillReviewDiff(reviewed: ReviewedSkill, detail: RpcSkillDetail)
 	if (before === after) return null;
 	const patch = createTwoFilesPatch("SKILL.md", "SKILL.md", before, after, undefined, undefined, { context: 3 });
 	// Hunks only: the file header lines would render as content.
-	return patch.slice(patch.indexOf("@@"));
+	const hunkStart = patch.indexOf("@@");
+	return hunkStart === -1 ? null : patch.slice(hunkStart);
 }
 
 function validReviewed(value: unknown): Record<string, ReviewedSkill> {
-	if (!value || typeof value !== "object") return {};
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
 	const result: Record<string, ReviewedSkill> = {};
 	for (const [name, entry] of Object.entries(value as Record<string, unknown>)) {
-		if (!entry || typeof entry !== "object") continue;
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
 		const item = entry as Partial<ReviewedSkill>;
-		if (typeof item.modifiedAt !== "number" || typeof item.body !== "string") continue;
+		if (typeof item.modifiedAt !== "number" || !Number.isFinite(item.modifiedAt) || typeof item.body !== "string")
+			continue;
 		result[name] = {
 			modifiedAt: item.modifiedAt,
 			description: typeof item.description === "string" ? item.description : "",
 			body: item.body,
-			reviewedAt: typeof item.reviewedAt === "number" ? item.reviewedAt : 0,
+			reviewedAt: typeof item.reviewedAt === "number" && Number.isFinite(item.reviewedAt) ? item.reviewedAt : 0,
 		};
 	}
 	return result;
@@ -97,6 +99,9 @@ async function persist(reviewed: Record<string, ReviewedSkill>): Promise<void> {
 	}
 }
 
+let hydrateInFlight: Promise<void> | null = null;
+const pendingLocalMutations = new Map<string, ReviewedSkill | null>();
+
 export const useSkillReviewStore = create<SkillReviewStore>()((set, get) => ({
 	hydrated: false,
 	reviewed: {},
@@ -104,32 +109,54 @@ export const useSkillReviewStore = create<SkillReviewStore>()((set, get) => ({
 
 	hydrate: async () => {
 		if (get().hydrated) return;
-		try {
-			set({ reviewed: validReviewed(await window.omp.prefs.get(PREFS_KEY)), hydrated: true });
-		} catch {
-			set({ hydrated: true });
-		}
+		if (hydrateInFlight) return hydrateInFlight;
+		hydrateInFlight = (async () => {
+			try {
+				const loaded = validReviewed(await window.omp.prefs.get(PREFS_KEY));
+				const hadMutations = pendingLocalMutations.size > 0;
+				const merged = { ...loaded };
+				for (const [name, entry] of pendingLocalMutations) {
+					if (entry === null) delete merged[name];
+					else merged[name] = entry;
+				}
+				pendingLocalMutations.clear();
+				set({ reviewed: merged, hydrated: true });
+				if (hadMutations) await persist(merged);
+			} catch {
+				pendingLocalMutations.clear();
+				set({ hydrated: true });
+			} finally {
+				hydrateInFlight = null;
+			}
+		})();
+		return hydrateInFlight;
 	},
 
 	setLearned: skills => set({ learned: learnedSkillsOf(skills) }),
 
 	markReviewed: async detail => {
 		const current = get().reviewed[detail.name];
-		if (current && current.modifiedAt === detail.modifiedAt && current.body === detail.body) return;
-		const reviewed = {
-			...get().reviewed,
-			[detail.name]: {
-				modifiedAt: detail.modifiedAt ?? Date.now(),
-				description: detail.description,
-				body: detail.body,
-				reviewedAt: Date.now(),
-			},
+		if (
+			current &&
+			current.modifiedAt === detail.modifiedAt &&
+			current.description === detail.description &&
+			current.body === detail.body
+		)
+			return;
+		const entry: ReviewedSkill = {
+			modifiedAt: detail.modifiedAt ?? Date.now(),
+			description: detail.description,
+			body: detail.body,
+			reviewedAt: Date.now(),
 		};
+		if (!get().hydrated) pendingLocalMutations.set(detail.name, entry);
+		const reviewed = { ...get().reviewed, [detail.name]: entry };
 		set({ reviewed });
 		await persist(reviewed);
 	},
 
 	forget: async name => {
+		if (!get().hydrated) pendingLocalMutations.set(name, null);
 		if (!(name in get().reviewed)) return;
 		const { [name]: _removed, ...reviewed } = get().reviewed;
 		set({ reviewed });

@@ -19,13 +19,19 @@ interface QuotaStore {
 
 export const useQuotaStore = create<QuotaStore>()(() => ({ reports: null, fetchedAt: 0 }));
 
-export function publishQuotaReports(reports: UsageReport[]): void {
+let inFlight: Promise<void> | null = null;
+let latestRequestSeq = 0;
+
+function commitQuotaReports(reports: UsageReport[]): void {
 	useQuotaStore.setState({ reports, fetchedAt: Date.now() });
 	evaluateQuotaAlerts(reports);
 }
 
-let inFlight: Promise<void> | null = null;
-let latestRequestSeq = 0;
+/** Publish a fresh quota reading and supersede any older in-flight poll so it cannot overwrite this one. */
+export function publishQuotaReports(reports: UsageReport[]): void {
+	latestRequestSeq += 1;
+	commitQuotaReports(reports);
+}
 
 /** Read quotas once; concurrent non-forced callers share the read, and a failure keeps the last reading. */
 export function refreshQuotas(rpc: TabRpc = focusedTabRpc(), options?: { force?: boolean }): Promise<void> {
@@ -37,7 +43,7 @@ export function refreshQuotas(rpc: TabRpc = focusedTabRpc(), options?: { force?:
 		try {
 			const res = await rpc.getUsage(force ? true : undefined);
 			if (res.success && seq === latestRequestSeq) {
-				publishQuotaReports((res.data as { reports?: UsageReport[] } | undefined)?.reports ?? []);
+				commitQuotaReports((res.data as { reports?: UsageReport[] } | undefined)?.reports ?? []);
 			}
 		} catch {
 			// Sidecar busy or gone: the next poll retries.

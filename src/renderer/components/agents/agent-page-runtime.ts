@@ -65,7 +65,17 @@ export function createAgentPageRuntime(parent: SessionRuntime, agentId: string):
 	addRuntimeStore(runtime, "session", session);
 	addRuntimeStore(runtime, "messages", createMessagesStore());
 	addRuntimeStore(runtime, "tools", createToolsStore());
-	addRuntimeStore(runtime, "queue", createQueueStore(command));
+	// A subagent page never owns the parent session's pending steering/follow-up queue.
+	addRuntimeStore(
+		runtime,
+		"queue",
+		createQueueStore(async () => ({
+			type: "response",
+			command: "get_queue",
+			success: true,
+			data: { steering: [], followUp: [] },
+		})),
+	);
 	addRuntimeStore(runtime, "todo", createTodoStore());
 	addRuntimeStore(runtime, "composer", createComposerStore());
 	addRuntimeStore(runtime, "btw", createBtwStore(command));
@@ -142,6 +152,7 @@ export function useAgentTranscript(
 	const sessionFile = agent?.sessionFile;
 	const working = agent ? subagentActivity(agent) === "working" : false;
 	const workingRef = useRef(working);
+	const wasWorkingRef = useRef(working);
 	workingRef.current = working;
 	const inFlight = useRef(false);
 	const pendingRefresh = useRef(false);
@@ -182,6 +193,14 @@ export function useAgentTranscript(
 						.getState()
 						.hydrateMessages(messages, { turnIsLive: workingRef.current });
 					withSessionRuntime(runtime.tabId, () => registerTranscriptToolCalls(agentId, incoming));
+				} else if (!workingRef.current) {
+					const toolsStore = storeOf<ToolsStore>(runtime, "tools").getState();
+					for (const entry of toolsStore.activeTools.values()) {
+						if (entry.status === "pending" || entry.status === "running") {
+							toolsStore.hydrateMessages(messagesStore.getState().messages, { turnIsLive: false });
+							break;
+						}
+					}
 				}
 				storeOf<SessionStore>(runtime, "session").setState({ status: "ready" });
 				setError(null);
@@ -216,8 +235,12 @@ export function useAgentTranscript(
 	}, [read, runtime]);
 
 	useEffect(() => {
+		const transitionedFromWorking = wasWorkingRef.current && !working;
+		wasWorkingRef.current = working;
 		if (!working) {
-			// The terminal frame: one last read, then settle any running cards.
+			// Only do the terminal final read + settle when transitioning out of working;
+			// opening an already-finished page is already covered by the initial read effect above.
+			if (!transitionedFromWorking) return;
 			const version = generation.current;
 			void read(readCursors.get(runtime) ?? 0).then(() => {
 				if (version !== generation.current) return;

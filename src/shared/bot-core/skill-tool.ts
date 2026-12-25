@@ -1,4 +1,5 @@
 import type { HostToolDefinition } from "../rpc-types";
+import { safeSlice } from "./message-utils";
 import { redactBotSecrets } from "./secrets";
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
@@ -50,7 +51,7 @@ export function validateAndFormatBotSkill(args: Record<string, unknown>): Valida
 		throw new Error("Skill content is required.");
 	}
 	const cleanDescription = redactBotSecrets(rawDescription);
-	const cleanBody = redactBotSecrets(rawContent).slice(0, MAX_SKILL_CONTENT_CHARS);
+	const cleanBody = safeSlice(redactBotSecrets(rawContent), MAX_SKILL_CONTENT_CHARS);
 	const yamlDesc = JSON.stringify(cleanDescription);
 	const markdown = `---\nname: ${rawName}\ndescription: ${yamlDesc}\n---\n\n${cleanBody}\n`;
 	return { name: rawName, description: cleanDescription, markdown };

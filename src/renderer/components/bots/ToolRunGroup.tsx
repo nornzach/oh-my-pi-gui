@@ -17,10 +17,13 @@ import {
 } from "lucide-react";
 import { memo, useState } from "react";
 import type { BotToolStep } from "../../../shared/bot-protocol";
-import { cx } from "../../lib/format";
+import { OutputText } from "../../lib/ansi";
+import { cx, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
-import { Collapse } from "../common/Collapse";
+import { PREVIEW_SCROLL_SM } from "../../lib/preview";
+import { Collapse, CollapseButton } from "../common/Collapse";
+import { CopyButton } from "../common/CopyButton";
 
 export function WorkingDots({ className }: { className?: string }) {
 	return (
@@ -40,14 +43,23 @@ export interface ToolRunGroupProps {
 
 function formatDurationMs(startedAt: number, endedAt: number | null, now?: number): string | null {
 	const end = endedAt ?? now;
+	if (
+		typeof startedAt !== "number" ||
+		!Number.isFinite(startedAt) ||
+		typeof end !== "number" ||
+		!Number.isFinite(end)
+	) {
+		return null;
+	}
 	if (!end || end < startedAt) return null;
 	const ms = end - startedAt;
-	if (ms < 1000) return `${ms}ms`;
+	if (ms < 1000) return `${Math.round(ms)}ms`;
 	return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string, unknown> }) {
-	const name = toolName.toLowerCase();
+	const name = (toolName ?? "").toLowerCase();
+	const safeArgs = args && typeof args === "object" ? args : undefined;
 	if (name.includes("agent://") || name.includes("peer") || name.includes("mesh")) {
 		return <Network size={12} className="shrink-0 text-(--omp-accent)" />;
 	}
@@ -55,7 +67,12 @@ function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string,
 		return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
 	}
 	if (name === "eval" || name.includes("eval")) {
-		const code = typeof args?.code === "string" ? args.code : typeof args?.script === "string" ? args.script : "";
+		const code =
+			typeof safeArgs?.code === "string"
+				? safeArgs.code
+				: typeof safeArgs?.script === "string"
+					? safeArgs.script
+					: "";
 		if (/\.(?:act|expect)\s*\(/.test(code)) {
 			return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
 		}
@@ -84,7 +101,8 @@ function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string,
 	return <Wrench size={12} className="shrink-0 text-(--omp-muted)" />;
 }
 
-function summarizeArgs(args: Record<string, unknown>): string {
+function summarizeArgs(args: Record<string, unknown> | null | undefined): string {
+	if (!args || typeof args !== "object") return "";
 	for (const key of [
 		"intent",
 		"condition",
@@ -102,7 +120,7 @@ function summarizeArgs(args: Record<string, unknown>): string {
 	]) {
 		const val = args[key];
 		if (typeof val === "string" && val.trim()) {
-			const clean = val.trim().replace(/\s+/g, " ");
+			const clean = sanitizeToolText(val).trim().replace(/\s+/g, " ");
 			return clean.length > 52 ? `${clean.slice(0, 49)}…` : clean;
 		}
 	}
@@ -164,20 +182,33 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 										<span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>
 									)}
 								</div>
-								{duration && (
-									<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
-										{duration}
-									</span>
-								)}
+								<div className="flex shrink-0 items-center gap-1.5">
+									{step.outputPreview && <CopyButton text={sanitizeToolText(step.outputPreview)} />}
+									{duration && (
+										<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
+											{duration}
+										</span>
+									)}
+								</div>
 							</div>
 							{step.outputPreview && (
-								<pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)">
-									{step.outputPreview}
+								<pre
+									className={cx(
+										"mt-1 whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)",
+										PREVIEW_SCROLL_SM,
+									)}
+								>
+									<OutputText text={step.outputPreview} />
 								</pre>
 							)}
 						</div>
 					);
 				})}
+				{!embedded && (
+					<div className="pt-1">
+						<CollapseButton label={t("tools.collapseOutput")} onClick={() => setExpanded(false)} />
+					</div>
+				)}
 			</div>
 		) : null;
 

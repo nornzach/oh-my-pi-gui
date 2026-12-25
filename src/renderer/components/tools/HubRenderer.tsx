@@ -180,8 +180,8 @@ function isLaunchDetails(details: Record<string, unknown>): boolean {
 
 function messageAge(ts: number | undefined): string {
 	if (!ts) return "";
-	const seconds = Math.max(0, (Date.now() - ts) / 1000);
-	return seconds < 45 ? translate("time.justNow") : formatDuration(Date.now() - ts);
+	const elapsed = Math.max(0, Date.now() - ts);
+	return elapsed < 45_000 ? translate("time.justNow") : formatDuration(elapsed);
 }
 
 const STATE_COLOR: Record<string, string> = {
@@ -308,8 +308,8 @@ export function HubRenderer({ args, result, isError, isPartial, partialResult }:
 
 			{receipts.length > 0 && (
 				<div className="rounded bg-[var(--omp-code-bg)] px-2 py-1 font-mono text-omp-sm leading-[1.7]">
-					{receipts.map(r => (
-						<div key={r.to} className="flex items-center gap-2">
+					{receipts.map((r, i) => (
+						<div key={`${r.to}-${i}`} className="flex items-center gap-2">
 							<span
 								className="h-1.5 w-1.5 shrink-0 rounded-full"
 								style={{ background: r.outcome === "failed" ? "var(--omp-error)" : "var(--omp-success)" }}
@@ -462,7 +462,7 @@ export function HubRenderer({ args, result, isError, isPartial, partialResult }:
 							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
 					)}
 				>
-					{text}
+					<OutputText text={text} />
 				</pre>
 			)}
 		</div>

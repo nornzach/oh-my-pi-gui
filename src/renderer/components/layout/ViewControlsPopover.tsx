@@ -41,6 +41,7 @@ import {
 	resolveProcessPreset,
 } from "../../lib/view-preferences";
 import { type ChatWidth, type ThemeMode, useEffectiveKeymapOverrides, useUiStore } from "../../stores/ui";
+import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { Glide } from "../common/Glide";
 import { SwitchTrack } from "../common/SwitchTrack";
 
@@ -107,13 +108,19 @@ export function ViewControlsPopover({ className }: { className: string }) {
 
 	useEffect(() => {
 		if (!open) return;
+		const panel = panelRef.current;
+		const unregister = registerDialogLayer(panel);
 		const onPointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
 			if (buttonRef.current?.contains(target) || panelRef.current?.contains(target)) return;
 			setOpen(false);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			const ownPanel = panelRef.current;
+			if (ownPanel && !isTopmostDialog(ownPanel)) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			if (hasBlockingPopup(ownPanel)) return;
 			// Claim Escape so the app-wide handler does not abort an active turn.
 			event.preventDefault();
 			event.stopPropagation();
@@ -123,6 +130,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 		document.addEventListener("pointerdown", onPointerDown);
 		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
+			unregister();
 			window.removeEventListener("resize", place);
 			document.removeEventListener("pointerdown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown, true);
@@ -178,7 +186,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 				createPortal(
 					<div
 						ref={panelRef}
-						role="dialog"
+						role={closing ? "presentation" : "dialog"}
 						aria-label={t("chat.quickView.title")}
 						aria-hidden={closing || undefined}
 						inert={closing}

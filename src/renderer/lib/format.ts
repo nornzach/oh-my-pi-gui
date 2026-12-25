@@ -61,7 +61,7 @@ export function formatShortClock(value: number | string | undefined | null): str
 /** Accepts epoch ms (number) or ISO strings. */
 function toMs(value: number | string | undefined | null): number | null {
 	if (value == null) return null;
-	if (typeof value === "number") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : null;
 	const t = Date.parse(value);
 	return Number.isNaN(t) ? null : t;
 }
@@ -169,13 +169,15 @@ export function languageFromPath(path: string | null | undefined): string {
 
 /** 950 → "950", 12_300 → "12.3k", 1_500_000 → "1.5M" */
 export function formatTokens(n: number | null | undefined): string {
-	if (n == null) return "–";
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+	if (n == null || !Number.isFinite(n)) return "–";
+	const abs = Math.abs(n);
+	if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+	if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
 	return String(Math.round(n));
 }
 
 export function formatBytes(n: number): string {
+	if (!Number.isFinite(n) || n < 0) return "0 B";
 	if (n >= 1_048_576) return `${(n / 1_048_576).toFixed(1)} MB`;
 	if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
 	return `${n} B`;

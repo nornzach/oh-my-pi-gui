@@ -13,6 +13,16 @@ import type { ExtensionUIRequest } from "../rpc-types";
 
 const MAX_RECENT_OPEN_URLS = 64;
 const OAUTH_ENTRY_TTL_MS = 15 * 60_000;
+const HTTP_URL_RE = /^https?:\/\//i;
+
+function oauthEntryKey(botId: string, requestId: string): string {
+	return `${botId}\0${requestId}`;
+}
+
+function sameConnectorId(a: string | undefined, b: string | undefined): boolean {
+	if (!a || !b) return false;
+	return a.toLowerCase() === b.toLowerCase();
+}
 
 export function isOAuthInputRequest(
 	request: ExtensionUIRequest,
@@ -78,31 +88,37 @@ export class ConnectorOAuthTracker<TTransport> {
 		this.#sweepExpired();
 		if (request.method === "open_url") {
 			const targetUrl = String(request.launchUrl || request.url || "").trim();
+			const isHttpUrl = HTTP_URL_RE.test(targetUrl);
 			const connectorId = this.#activeReauth.get(botId);
-			if (this.#recentOpenUrls.size > MAX_RECENT_OPEN_URLS) {
-				const cutoff = Date.now() - OAUTH_ENTRY_TTL_MS;
-				for (const [id, entry] of this.#recentOpenUrls) {
-					if (entry.at < cutoff) this.#recentOpenUrls.delete(id);
+			const entryKey = oauthEntryKey(botId, request.id);
+			if (!this.#recentOpenUrls.has(entryKey)) {
+				while (this.#recentOpenUrls.size >= MAX_RECENT_OPEN_URLS) {
+					const oldestKey = this.#recentOpenUrls.keys().next().value;
+					if (oldestKey === undefined) break;
+					this.#recentOpenUrls.delete(oldestKey);
 				}
 			}
-			this.#recentOpenUrls.set(request.id, {
+			this.#recentOpenUrls.set(entryKey, {
 				requestId: request.id,
 				botId,
 				transport,
-				url: targetUrl,
+				url: isHttpUrl ? targetUrl : "",
 				...(connectorId ? { connectorId } : {}),
 				at: Date.now(),
 			});
 			// If an OAuth input referencing this open_url arrived out of order, backfill its URL cleanly.
-			if (targetUrl) {
+			if (isHttpUrl) {
 				for (const pending of this.#pending.values()) {
-					if (pending.openUrlRequestId === request.id && !pending.url) {
+					if (
+						pending.botId === botId &&
+						pending.transport === transport &&
+						pending.openUrlRequestId === request.id &&
+						!pending.url
+					) {
 						pending.url = targetUrl;
 						if (connectorId && !pending.connectorId) pending.connectorId = connectorId;
 					}
 				}
-			}
-			if (/^https?:\/\//i.test(targetUrl)) {
 				this.#adapters.emit({
 					type: "oauth.url",
 					botId,
@@ -115,28 +131,32 @@ export class ConnectorOAuthTracker<TTransport> {
 		}
 		if (isOAuthInputRequest(request)) {
 			const linkedId = request.authCodeFor ?? request.loginPromptFor;
-			let linked = linkedId ? this.#recentOpenUrls.get(linkedId) : undefined;
+			let linked = linkedId ? this.#recentOpenUrls.get(oauthEntryKey(botId, linkedId)) : undefined;
+			if (linked && linked.transport !== transport) {
+				linked = undefined;
+			}
 			// Only fall back to the newest recent open_url when no explicit authCodeFor/loginPromptFor was provided.
 			if (!linked && !linkedId) {
 				for (const entry of this.#recentOpenUrls.values()) {
-					if (entry.transport === transport && (!linked || entry.at >= linked.at)) {
+					if (entry.botId === botId && entry.transport === transport && (!linked || entry.at >= linked.at)) {
 						linked = entry;
 					}
 				}
 			}
 			const connectorId = linked?.connectorId ?? this.#activeReauth.get(botId);
+			const linkedUrl = linked?.url && HTTP_URL_RE.test(linked.url) ? linked.url : undefined;
 			const pending: PendingOAuthInput<TTransport> = {
 				requestId: request.id,
 				botId,
 				transport,
 				...(connectorId ? { connectorId } : {}),
-				...(linked?.url ? { url: linked.url } : {}),
+				...(linkedUrl ? { url: linkedUrl } : {}),
 				...(linkedId || linked?.requestId ? { openUrlRequestId: linkedId ?? linked?.requestId } : {}),
 				title: request.title,
 				...(request.placeholder ? { placeholder: request.placeholder } : {}),
 				at: Date.now(),
 			};
-			this.#pending.set(request.id, pending);
+			this.#pending.set(oauthEntryKey(botId, request.id), pending);
 			this.#adapters.emit({
 				type: "oauth.pending",
 				requestId: pending.requestId,
@@ -150,10 +170,15 @@ export class ConnectorOAuthTracker<TTransport> {
 		}
 		if (request.method === "cancel") {
 			const targetId = request.targetId;
-			this.#recentOpenUrls.delete(targetId);
-			for (const [id, entry] of [...this.#pending.entries()]) {
+			const openKey = oauthEntryKey(botId, targetId);
+			const openEntry = this.#recentOpenUrls.get(openKey);
+			if (openEntry && openEntry.transport === transport) {
+				this.#recentOpenUrls.delete(openKey);
+			}
+			for (const [key, entry] of [...this.#pending.entries()]) {
+				if (entry.botId !== botId || entry.transport !== transport) continue;
 				if (entry.requestId !== targetId && entry.openUrlRequestId !== targetId) continue;
-				this.#pending.delete(id);
+				this.#pending.delete(key);
 				this.#emitResolved(entry, false);
 			}
 			return true;
@@ -165,13 +190,33 @@ export class ConnectorOAuthTracker<TTransport> {
 		this.#sweepExpired();
 		const cleanId = requestId.trim();
 		if (!cleanId) return { ok: false, error: "requestId is required." };
-		const entry = this.#pending.get(cleanId);
-		if (!entry || (botId !== undefined && entry.botId !== botId)) {
+		const cleanCode = code.trim();
+		if (!cleanCode) return { ok: false, error: "Authorization code is required." };
+		const cleanBotId = botId?.trim() || undefined;
+		let matchedKey: string | undefined;
+		let entry: PendingOAuthInput<TTransport> | undefined;
+		if (cleanBotId) {
+			const key = oauthEntryKey(cleanBotId, cleanId);
+			const found = this.#pending.get(key);
+			if (found) {
+				matchedKey = key;
+				entry = found;
+			}
+		} else {
+			for (const [key, candidate] of this.#pending.entries()) {
+				if (candidate.requestId !== cleanId) continue;
+				if (!entry || candidate.at >= entry.at) {
+					matchedKey = key;
+					entry = candidate;
+				}
+			}
+		}
+		if (!entry || !matchedKey) {
 			return { ok: false, error: "No pending OAuth request found." };
 		}
-		this.#pending.delete(cleanId);
-		if (entry.openUrlRequestId) this.#recentOpenUrls.delete(entry.openUrlRequestId);
-		this.#adapters.sendUiResponse(entry.transport, { id: entry.requestId, value: code });
+		this.#pending.delete(matchedKey);
+		if (entry.openUrlRequestId) this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+		this.#adapters.sendUiResponse(entry.transport, { id: entry.requestId, value: cleanCode });
 		this.#emitResolved(entry, false);
 		return { ok: true };
 	}
@@ -182,91 +227,112 @@ export class ConnectorOAuthTracker<TTransport> {
 		const cleanConnectorId = connectorId?.trim() || undefined;
 		const cleanRequestId = requestId?.trim() || undefined;
 		const matched: Array<PendingOAuthInput<TTransport>> = [];
-		for (const entry of [...this.#pending.values()]) {
+		for (const [key, entry] of [...this.#pending.entries()]) {
 			const matches = cleanRequestId
-				? entry.requestId === cleanRequestId && entry.botId === cleanBotId
+				? entry.requestId === cleanRequestId && (!cleanBotId || entry.botId === cleanBotId)
 				: entry.botId === cleanBotId &&
-					(!cleanConnectorId || !entry.connectorId || entry.connectorId === cleanConnectorId);
+					(!cleanConnectorId || !entry.connectorId || sameConnectorId(entry.connectorId, cleanConnectorId));
 			if (!matches) continue;
-			this.#pending.delete(entry.requestId);
+			this.#pending.delete(key);
 			matched.push(entry);
 		}
 
 		const transportsToCancel = new Set<TTransport>();
+		let resolvedBotId = cleanBotId;
 		let resolvedConnectorId = cleanConnectorId;
 		for (const entry of matched) {
 			transportsToCancel.add(entry.transport);
+			if (!resolvedBotId && entry.botId) resolvedBotId = entry.botId;
 			if (!resolvedConnectorId && entry.connectorId) resolvedConnectorId = entry.connectorId;
-			this.#adapters.sendUiResponse(entry.transport, { id: entry.requestId, cancelled: true });
+			this.#sendCancelUi(entry.transport, entry.requestId);
 			if (entry.openUrlRequestId) {
-				this.#recentOpenUrls.delete(entry.openUrlRequestId);
-				this.#adapters.sendUiResponse(entry.transport, { id: entry.openUrlRequestId, cancelled: true });
+				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+				this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
 			}
 			this.#emitResolved(entry, true);
 		}
 
-		for (const [id, openEntry] of [...this.#recentOpenUrls.entries()]) {
-			if (openEntry.botId !== cleanBotId) continue;
-			if (cleanConnectorId && openEntry.connectorId && openEntry.connectorId !== cleanConnectorId) continue;
-			this.#recentOpenUrls.delete(id);
-			transportsToCancel.add(openEntry.transport);
-			if (!resolvedConnectorId && openEntry.connectorId) resolvedConnectorId = openEntry.connectorId;
-			this.#adapters.sendUiResponse(openEntry.transport, { id: openEntry.requestId, cancelled: true });
+		if (!cleanRequestId || matched.length === 0) {
+			for (const [key, openEntry] of [...this.#recentOpenUrls.entries()]) {
+				if (resolvedBotId && openEntry.botId !== resolvedBotId) continue;
+				if (cleanRequestId && openEntry.requestId !== cleanRequestId) continue;
+				if (
+					cleanConnectorId &&
+					openEntry.connectorId &&
+					!sameConnectorId(openEntry.connectorId, cleanConnectorId)
+				) {
+					continue;
+				}
+				this.#recentOpenUrls.delete(key);
+				transportsToCancel.add(openEntry.transport);
+				if (!resolvedBotId && openEntry.botId) resolvedBotId = openEntry.botId;
+				if (!resolvedConnectorId && openEntry.connectorId) resolvedConnectorId = openEntry.connectorId;
+				this.#sendCancelUi(openEntry.transport, openEntry.requestId);
+			}
 		}
 
-		if (!resolvedConnectorId) {
-			resolvedConnectorId = this.#activeReauth.get(cleanBotId);
+		if (!resolvedConnectorId && resolvedBotId) {
+			resolvedConnectorId = this.#activeReauth.get(resolvedBotId);
 		}
-		if (resolvedConnectorId) {
-			await this.#adapters.cancelReauth(cleanBotId, resolvedConnectorId, transportsToCancel);
+
+		let cancelReauthError: string | undefined;
+		if (resolvedConnectorId && resolvedBotId) {
+			try {
+				await this.#adapters.cancelReauth(resolvedBotId, resolvedConnectorId, transportsToCancel);
+			} catch (err) {
+				cancelReauthError = err instanceof Error ? err.message : String(err);
+			}
 		}
 
 		if (matched.length === 0) {
 			this.#adapters.emit({
 				type: "oauth.resolved",
 				...(cleanRequestId ? { requestId: cleanRequestId } : {}),
-				botId: cleanBotId,
+				botId: resolvedBotId,
 				...(resolvedConnectorId ? { connectorId: resolvedConnectorId } : {}),
 				cancelled: true,
 			});
 		}
-		return { ok: true };
+		return cancelReauthError ? { ok: false, error: cancelReauthError } : { ok: true };
 	}
 
 	/** Cancel pending inputs bound to a connector after a `cancel_reauth` mutation. */
 	cancelForConnector(botId: string | undefined, connectorId: string): void {
-		for (const [reqId, entry] of [...this.#pending.entries()]) {
-			if (botId && entry.botId !== botId) continue;
-			if (entry.connectorId && entry.connectorId !== connectorId) continue;
-			this.#pending.delete(reqId);
-			this.#adapters.sendUiResponse(entry.transport, { id: entry.requestId, cancelled: true });
+		const cleanBotId = botId?.trim() || undefined;
+		const cleanConnectorId = connectorId.trim();
+		for (const [key, entry] of [...this.#pending.entries()]) {
+			if (cleanBotId && entry.botId !== cleanBotId) continue;
+			if (entry.connectorId && !sameConnectorId(entry.connectorId, cleanConnectorId)) continue;
+			this.#pending.delete(key);
+			this.#sendCancelUi(entry.transport, entry.requestId);
 			if (entry.openUrlRequestId) {
-				this.#recentOpenUrls.delete(entry.openUrlRequestId);
-				this.#adapters.sendUiResponse(entry.transport, { id: entry.openUrlRequestId, cancelled: true });
+				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+				this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
 			}
 			this.#emitResolved(entry, true);
 		}
 	}
 
 	clearForTransport(transport: TTransport, cancelled = true): void {
-		for (const [id, entry] of [...this.#pending.entries()]) {
+		for (const [key, entry] of [...this.#pending.entries()]) {
 			if (entry.transport !== transport) continue;
-			this.#pending.delete(id);
+			this.#pending.delete(key);
 			this.#emitResolved(entry, cancelled);
 		}
-		for (const [id, entry] of [...this.#recentOpenUrls.entries()]) {
-			if (entry.transport === transport) this.#recentOpenUrls.delete(id);
+		for (const [key, entry] of [...this.#recentOpenUrls.entries()]) {
+			if (entry.transport === transport) this.#recentOpenUrls.delete(key);
 		}
 	}
 
 	clearForBot(botId: string, cancelled = true): void {
-		for (const [id, entry] of [...this.#pending.entries()]) {
+		this.#activeReauth.delete(botId);
+		for (const [key, entry] of [...this.#pending.entries()]) {
 			if (entry.botId !== botId) continue;
-			this.#pending.delete(id);
+			this.#pending.delete(key);
 			this.#emitResolved(entry, cancelled);
 		}
-		for (const [id, entry] of [...this.#recentOpenUrls.entries()]) {
-			if (entry.botId === botId) this.#recentOpenUrls.delete(id);
+		for (const [key, entry] of [...this.#recentOpenUrls.entries()]) {
+			if (entry.botId === botId) this.#recentOpenUrls.delete(key);
 		}
 	}
 
@@ -281,6 +347,7 @@ export class ConnectorOAuthTracker<TTransport> {
 		fn: () => Promise<TResult>,
 	): Promise<TResult> {
 		if (!connectorId || !botId) return await fn();
+		const prev = this.#activeReauth.get(botId);
 		this.#activeReauth.set(botId, connectorId);
 		let succeeded = false;
 		try {
@@ -289,7 +356,8 @@ export class ConnectorOAuthTracker<TTransport> {
 			return result;
 		} finally {
 			if (this.#activeReauth.get(botId) === connectorId) {
-				this.#activeReauth.delete(botId);
+				if (prev !== undefined) this.#activeReauth.set(botId, prev);
+				else this.#activeReauth.delete(botId);
 			}
 			this.#clearForReauth(botId, connectorId, !succeeded);
 		}
@@ -301,32 +369,48 @@ export class ConnectorOAuthTracker<TTransport> {
 		this.#activeReauth.clear();
 	}
 
+	#sendCancelUi(transport: TTransport, requestId: string): void {
+		try {
+			this.#adapters.sendUiResponse(transport, { id: requestId, cancelled: true });
+		} catch {
+			// Transport may already be closed during cleanup.
+		}
+	}
+
 	#clearForReauth(botId: string, connectorId: string, cancelled: boolean): void {
-		for (const [id, entry] of [...this.#pending.entries()]) {
+		for (const [key, entry] of [...this.#pending.entries()]) {
 			if (entry.botId !== botId) continue;
-			if (entry.connectorId && entry.connectorId !== connectorId) continue;
-			this.#pending.delete(id);
-			if (entry.openUrlRequestId) this.#recentOpenUrls.delete(entry.openUrlRequestId);
+			if (entry.connectorId && !sameConnectorId(entry.connectorId, connectorId)) continue;
+			this.#pending.delete(key);
+			if (cancelled) this.#sendCancelUi(entry.transport, entry.requestId);
+			if (entry.openUrlRequestId) {
+				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+				if (cancelled) this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
+			}
 			this.#emitResolved(entry, cancelled);
 		}
-		for (const [id, entry] of [...this.#recentOpenUrls.entries()]) {
+		for (const [key, entry] of [...this.#recentOpenUrls.entries()]) {
 			if (entry.botId !== botId) continue;
-			if (entry.connectorId && entry.connectorId !== connectorId) continue;
-			this.#recentOpenUrls.delete(id);
+			if (entry.connectorId && !sameConnectorId(entry.connectorId, connectorId)) continue;
+			this.#recentOpenUrls.delete(key);
 		}
 	}
 
 	// Activity-driven sweep so abandoned pending inputs cannot linger forever.
 	#sweepExpired(): void {
 		const cutoff = Date.now() - OAUTH_ENTRY_TTL_MS;
-		for (const [id, entry] of [...this.#pending.entries()]) {
+		for (const [key, entry] of [...this.#pending.entries()]) {
 			if (entry.at >= cutoff) continue;
-			this.#pending.delete(id);
-			if (entry.openUrlRequestId) this.#recentOpenUrls.delete(entry.openUrlRequestId);
+			this.#pending.delete(key);
+			this.#sendCancelUi(entry.transport, entry.requestId);
+			if (entry.openUrlRequestId) {
+				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+				this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
+			}
 			this.#emitResolved(entry, true);
 		}
-		for (const [id, entry] of [...this.#recentOpenUrls.entries()]) {
-			if (entry.at < cutoff) this.#recentOpenUrls.delete(id);
+		for (const [key, entry] of [...this.#recentOpenUrls.entries()]) {
+			if (entry.at < cutoff) this.#recentOpenUrls.delete(key);
 		}
 	}
 

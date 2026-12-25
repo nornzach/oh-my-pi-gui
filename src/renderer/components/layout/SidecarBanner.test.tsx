@@ -129,4 +129,19 @@ describe("SidecarBanner", () => {
 		await mount(<SidecarBanner />);
 		expect(container.textContent).toBe("");
 	});
+
+	it("surfaces an error instead of failing silently when restart rejects", async () => {
+		restart.mockRejectedValueOnce(new Error("spawn ENOENT"));
+		useSessionStore.getState().setStatus("error", "/tmp/project");
+		useUiStore.getState().setSidecarError("Exit code 1", null);
+		await mount(<SidecarBanner />);
+
+		await click(0);
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(restart).toHaveBeenCalledOnce();
+		expect(useUiStore.getState().sidecarError).toBeTruthy();
+		expect(container.textContent).toContain("Agent unavailable");
+	});
 });

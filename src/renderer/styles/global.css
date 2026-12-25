@@ -58,6 +58,7 @@
 	--omp-transcript-user-bg: var(--omp-user-msg-bg);
 	--omp-transcript-user-border: var(--omp-user-msg-border);
 	--omp-transcript-code-bg: var(--omp-code-bg);
+	--omp-surface-subtle: var(--omp-bg-secondary);
 	--omp-ansi-black: var(--omp-dim);
 	--omp-ansi-red: var(--omp-error);
 	--omp-ansi-green: var(--omp-success);
@@ -823,7 +824,8 @@ kbd,
 .omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-sidebar-time,
 .omp-sidebar-session-row[data-actions-open="true"] .omp-sidebar-time,
 .omp-sidebar-session-row[data-has-actions="true"]:hover .omp-sidebar-agent-pill,
-.omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-sidebar-agent-pill {
+.omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-sidebar-agent-pill,
+.omp-sidebar-session-row[data-actions-open="true"] .omp-sidebar-agent-pill {
 	opacity: 0;
 }
 
@@ -837,7 +839,8 @@ kbd,
 	pointer-events: none;
 }
 
-.omp-sidebar-session-row[data-has-actions="true"]:hover .omp-sidebar-agent-pill {
+.omp-sidebar-session-row[data-has-actions="true"]:hover .omp-sidebar-agent-pill,
+.omp-sidebar-session-row[data-actions-open="true"] .omp-sidebar-agent-pill {
 	pointer-events: none;
 }
 
@@ -1356,17 +1359,30 @@ kbd,
 	gap: 0.625rem;
 }
 
-/* GUI color-blind mode — Okabe-Ito color-blind-safe palette for the
-   semantic tokens. !important is required: named themes also set these vars
-   inline on <html>, and a stylesheet rule only wins with !important. */
+/* GUI color-blind mode — Okabe-Ito color-blind-safe palette tuned for WCAG AA
+   contrast (>= 4.5:1) on both dark and light surfaces. !important is required:
+   named themes also set these vars inline on <html>, and a stylesheet rule only
+   wins with !important. */
 :root[data-colorblind="true"] {
-	--omp-accent: #0072b2 !important;
-	--omp-success: #009e73 !important;
+	--omp-accent: #56b4e9 !important;
+	--omp-success: #2cc49b !important;
 	--omp-warning: #e69f00 !important;
-	--omp-error: #d55e00 !important;
-	--omp-accent-dim: color-mix(in srgb, #0072b2 12%, transparent) !important;
-	--omp-success-dim: color-mix(in srgb, #009e73 12%, transparent) !important;
-	--omp-error-dim: color-mix(in srgb, #d55e00 10%, transparent) !important;
+	--omp-error: #f28538 !important;
+	--omp-accent-dim: color-mix(in srgb, #56b4e9 14%, transparent) !important;
+	--omp-success-dim: color-mix(in srgb, #2cc49b 14%, transparent) !important;
+	--omp-warning-dim: color-mix(in srgb, #e69f00 14%, transparent) !important;
+	--omp-error-dim: color-mix(in srgb, #f28538 14%, transparent) !important;
+}
+
+:root[data-theme="light"][data-colorblind="true"] {
+	--omp-accent: #0067a3 !important;
+	--omp-success: #007352 !important;
+	--omp-warning: #8f5f00 !important;
+	--omp-error: #b34b00 !important;
+	--omp-accent-dim: color-mix(in srgb, #0067a3 10%, transparent) !important;
+	--omp-success-dim: color-mix(in srgb, #007352 10%, transparent) !important;
+	--omp-warning-dim: color-mix(in srgb, #8f5f00 10%, transparent) !important;
+	--omp-error-dim: color-mix(in srgb, #b34b00 10%, transparent) !important;
 }
 
 .settings-embedded-panel.settings-plugin-detail-open {

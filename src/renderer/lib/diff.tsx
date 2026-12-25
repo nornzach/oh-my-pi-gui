@@ -1,7 +1,7 @@
 import { diffWords } from "diff";
 import type { HLJSApi } from "highlight.js";
 import { Check, Copy } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { copyText, cx, languageFromPath } from "./format";
 import { getLoadedHljs, loadHljs } from "./highlight";
 import { useT } from "./i18n";
@@ -406,11 +406,22 @@ export function DiffView({ diff, filePath, className }: DiffViewProps) {
 	const lang = languageFromPath(filePath);
 
 	const [copied, setCopied] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
+	useEffect(
+		() => () => {
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+		},
+		[],
+	);
 	const handleCopy = () => {
 		void copyText(diff).then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1400);
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = window.setTimeout(() => {
+				copiedTimerRef.current = null;
+				setCopied(false);
+			}, 1400);
 		});
 	};
 

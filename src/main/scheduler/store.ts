@@ -82,17 +82,14 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 
 	/** Insert or replace; a new revision number also freezes that revision's config. */
 	saveTask(task: StoredTask): void {
-		const exists = this.#db
-			.prepare("SELECT 1 AS present FROM task_revisions WHERE task_id = ? AND revision = ?")
-			.get(task.id, task.revision);
-		this.#db
-			.prepare("INSERT OR REPLACE INTO tasks (id, state, created_at, data) VALUES (?, ?, ?, ?)")
-			.run(task.id, task.state, task.createdAt, JSON.stringify(task));
-		if (!exists) {
+		this.#transaction(() => {
 			this.#db
-				.prepare("INSERT INTO task_revisions (task_id, revision, created_at, data) VALUES (?, ?, ?, ?)")
+				.prepare("INSERT OR REPLACE INTO tasks (id, state, created_at, data) VALUES (?, ?, ?, ?)")
+				.run(task.id, task.state, task.createdAt, JSON.stringify(task));
+			this.#db
+				.prepare("INSERT OR IGNORE INTO task_revisions (task_id, revision, created_at, data) VALUES (?, ?, ?, ?)")
 				.run(task.id, task.revision, task.updatedAt, JSON.stringify(configOf(task)));
-		}
+		});
 	}
 
 	getRevision(taskId: string, revision: number): TaskConfig | null {
@@ -115,9 +112,26 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 
 	/** Remove a task with its revisions and runs. */
 	deleteTask(id: string): void {
-		this.#db.prepare("DELETE FROM runs WHERE task_id = ?").run(id);
-		this.#db.prepare("DELETE FROM task_revisions WHERE task_id = ?").run(id);
-		this.#db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
+		this.#transaction(() => {
+			this.#db.prepare("DELETE FROM runs WHERE task_id = ?").run(id);
+			this.#db.prepare("DELETE FROM task_revisions WHERE task_id = ?").run(id);
+			this.#db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
+		});
+	}
+
+	#transaction(fn: () => void): void {
+		this.#db.exec("BEGIN IMMEDIATE");
+		try {
+			fn();
+			this.#db.exec("COMMIT");
+		} catch (error) {
+			try {
+				this.#db.exec("ROLLBACK");
+			} catch {
+				// Transaction already rolled back.
+			}
+			throw error;
+		}
 	}
 
 	// ----------------------------------------------------------------- runs

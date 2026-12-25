@@ -12,6 +12,7 @@ import type { RpcCommand, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
 import { useSettingsStore } from "../../stores/settings";
 import { useToastStore } from "../../stores/toast";
+import { Modal } from "../common/Modal";
 import { ApprovalControl } from "./ApprovalControl";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -162,5 +163,49 @@ describe("ApprovalControl", () => {
 		]);
 		expect(useSettingsStore.getState().approvalMode).toBe("write");
 		expect(useSettingsStore.getState().approvalModeOverridden).toBe(false);
+	});
+
+	it("yields Escape to an overlying Modal without closing the menu or deadlocking", async () => {
+		const closeModal = vi.fn();
+		useSettingsStore.setState({ approvalMode: "write", approvalModeOverridden: false });
+		const root = createRoot(document.body as unknown as Element);
+		roots.push(root);
+		const renderWithModal = async (modalOpen: boolean) => {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<ApprovalControl />
+						<Modal open={modalOpen} onClose={closeModal} title="Overlay">
+							<button type="button">Inside</button>
+						</Modal>
+					</I18nProvider>,
+				);
+			});
+		};
+		await renderWithModal(false);
+		await act(async () => {
+			trigger()?.click();
+		});
+		expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
+
+		// Open a Modal above ApprovalControl.
+		await renderWithModal(true);
+		const esc1 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc1, "key", { value: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc1);
+		});
+		// Modal closed, ApprovalControl stayed open.
+		expect(closeModal).toHaveBeenCalledTimes(1);
+		expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
+
+		// Once the Modal closes, the next Escape closes ApprovalControl.
+		await renderWithModal(false);
+		const esc2 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc2, "key", { value: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc2);
+		});
+		expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
 	});
 });

@@ -1,5 +1,5 @@
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { copyText, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { toast } from "../../stores/toast";
@@ -7,6 +7,20 @@ import { toast } from "../../stores/toast";
 export function CopyButton({ text, className }: { text: string; className?: string }) {
 	const t = useT();
 	const [copied, setCopied] = useState(false);
+	const timerRef = useRef<number | null>(null);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			if (timerRef.current !== null) {
+				window.clearTimeout(timerRef.current);
+				timerRef.current = null;
+			}
+		};
+	}, []);
+
 	const label = t(copied ? "mcp.card.copied" : "mcp.card.copy");
 	return (
 		<button
@@ -16,12 +30,18 @@ export function CopyButton({ text, className }: { text: string; className?: stri
 				className,
 			)}
 			onClick={async () => {
-				if (!(await copyText(text))) {
+				const ok = await copyText(text).catch(() => false);
+				if (!mountedRef.current) return;
+				if (!ok) {
 					toast({ variant: "error", message: t("copySelector.failed") });
 					return;
 				}
 				setCopied(true);
-				window.setTimeout(() => setCopied(false), 1400);
+				if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+				timerRef.current = window.setTimeout(() => {
+					timerRef.current = null;
+					if (mountedRef.current) setCopied(false);
+				}, 1400);
 			}}
 			title={label}
 			type="button"

@@ -1,4 +1,5 @@
 import { AlertTriangle, LoaderCircle, Wifi, WifiOff, X } from "lucide-react";
+import { findMatchingSavedRemoteHost } from "../../../shared/bot-host-url";
 import type { BotComputer, BotProfile } from "../../../shared/bot-protocol";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -15,7 +16,8 @@ const BOT_STATE_KEYS = {
 
 export function BotStateLabel({ state }: { state: BotProfile["status"] | BotComputer["state"] }) {
 	const t = useT();
-	return <>{t(BOT_STATE_KEYS[state])}</>;
+	const key = BOT_STATE_KEYS[state];
+	return <>{key ? t(key) : state}</>;
 }
 
 export function botErrorMessage(cause: unknown): string {
@@ -73,11 +75,9 @@ export function BotConnectionBadge() {
 	const reconnecting = connectionState === "reconnecting";
 	const activeRemoteLabel = (() => {
 		if (hostMode !== "remote" || !connection?.baseUrl) return null;
-		const clean = connection.baseUrl.replace(/\/+$/, "");
-		const matched = savedRemoteHosts.find(
-			h => h.baseUrl.replace(/\/+$/, "") === clean || h.publicUrl?.replace(/\/+$/, "") === clean,
-		);
+		const matched = findMatchingSavedRemoteHost(savedRemoteHosts, connection.baseUrl);
 		if (matched?.name) return matched.name;
+		const clean = connection.baseUrl.replace(/\/+$/, "");
 		try {
 			return new URL(clean).hostname;
 		} catch {
@@ -132,6 +132,7 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const error = useBotHostStore(state => state.error);
 	const reconnectNow = useBotHostStore(state => state.reconnectNow);
 	const switchHostMode = useBotHostStore(state => state.switchHostMode);
+	const clearError = useBotHostStore(state => state.clearError);
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
 	if (connected && !isConnecting && !reconnecting && !error) return null;
@@ -186,6 +187,16 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 					className="shrink-0 rounded-md px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
 				>
 					{t("bots.settings")}
+				</button>
+			)}
+			{failed && connected && (
+				<button
+					type="button"
+					aria-label={t("common.close")}
+					onClick={clearError}
+					className="shrink-0 rounded p-0.5 text-(--omp-muted) hover:bg-(--omp-error-dim) hover:text-(--omp-text)"
+				>
+					<X size={13} />
 				</button>
 			)}
 			{!failed && !isConnecting && !reconnecting && <Wifi className="shrink-0 opacity-60" size={13} />}

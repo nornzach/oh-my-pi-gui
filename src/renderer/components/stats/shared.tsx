@@ -4,8 +4,24 @@
  */
 
 import type { ReactNode } from "react";
+import { compact } from "../../lib/chart";
 import { useT } from "../../lib/i18n";
 import { AsyncSection } from "../common";
+
+/** Treat null, undefined, NaN, and Infinity as 0 when summing stats series. */
+export function safeFinite(value: number | null | undefined): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Compact count formatter that never emits "NaN" or "InfinityB". */
+export function safeCompact(value: number | null | undefined): string {
+	return typeof value === "number" && Number.isFinite(value) ? compact(value) : "—";
+}
+
+/** Rounded tokens/sec formatter that guards null, NaN, and Infinity. */
+export function safeTps(value: number | null | undefined, suffix = ""): string {
+	return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value)}${suffix}` : "—";
+}
 
 export function RouteFrame({
 	loading,

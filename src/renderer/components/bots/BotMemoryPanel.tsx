@@ -3,6 +3,7 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import type { BotMemoryItem, BotMemoryKind, BotMemoryScope } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input } from "../common";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
@@ -17,6 +18,7 @@ const KINDS: readonly BotMemoryKind[] = ["fact", "preference", "procedure", "dec
 export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const listMemories = useBotHostStore(s => s.listMemories);
 	const addMemory = useBotHostStore(s => s.addMemory);
@@ -30,6 +32,10 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const requestIdRef = useRef(0);
+	const mountedRef = useRef(true);
+	const savingRef = useRef(false);
+	const deletingRef = useRef(false);
+	const busyItemIdsRef = useRef<Set<string>>(new Set());
 
 	// New memory composer
 	const [draftContent, setDraftContent] = useState("");
@@ -41,8 +47,18 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const [editingId, setEditingId] = useState<string | null>(null);
 	const [editContent, setEditContent] = useState("");
 	const [editKind, setEditKind] = useState<BotMemoryKind>("fact");
+	const [busyItemIds, setBusyItemIds] = useState<Record<string, boolean>>({});
 	const [deleteTarget, setDeleteTarget] = useState<BotMemoryItem | null>(null);
 	const [deleting, setDeleting] = useState(false);
+	const [deleteError, setDeleteError] = useState<string | null>(null);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			requestIdRef.current += 1;
+		};
+	}, []);
 
 	useEffect(() => {
 		if (scope === "bot" && !botId) setScope(groupId ? "group" : "team");
@@ -51,10 +67,22 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 
 	const scopeId =
 		scope === "user" || scope === "team" ? "global" : scope === "group" ? (groupId ?? "") : (botId ?? "");
+	const scopeKey = `${scope}:${scopeId}`;
+	const scopeKeyRef = useRef(scopeKey);
+	scopeKeyRef.current = scopeKey;
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear transient edit/delete/error states when changing scope or target
+	useEffect(() => {
+		setEditingId(null);
+		setDeleteTarget(null);
+		setDeleteError(null);
+		setError(null);
+	}, [scopeKey]);
+
 	const memoryRev = useBotHostStore(
 		s => (scopeId ? s.memoryRevByScope[`${scope}:${scopeId}`] : undefined) ?? s.memoryRevByScope["*"] ?? 0,
 	);
-	const canQuery = hostMode === "local" || connectionState === "connected";
+	const canQuery = hostMode === "local" || connected || connectionState === "connected";
 
 	const refresh = useCallback(async () => {
 		const reqId = ++requestIdRef.current;
@@ -72,13 +100,13 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 				...(query.trim() ? { query: query.trim() } : {}),
 				limit: 100,
 			});
-			if (reqId !== requestIdRef.current) return;
+			if (!mountedRef.current || reqId !== requestIdRef.current) return;
 			setItems(next);
 		} catch (err) {
-			if (reqId !== requestIdRef.current) return;
+			if (!mountedRef.current || reqId !== requestIdRef.current) return;
 			setError(botErrorMessage(err));
 		} finally {
-			if (reqId === requestIdRef.current) setLoading(false);
+			if (mountedRef.current && reqId === requestIdRef.current) setLoading(false);
 		}
 	}, [canQuery, listMemories, query, scope, scopeId]);
 
@@ -93,7 +121,9 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const handleAdd = async (event: FormEvent) => {
 		event.preventDefault();
 		const text = draftContent.trim();
-		if (!text || !scopeId || saving) return;
+		if (!text || !scopeId || !canQuery || savingRef.current) return;
+		const capturedScopeKey = scopeKey;
+		savingRef.current = true;
 		setSaving(true);
 		setError(null);
 		try {
@@ -105,51 +135,97 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 				pinned: draftPinned,
 				author: "user",
 			});
+			if (!mountedRef.current || scopeKeyRef.current !== capturedScopeKey) return;
 			setDraftContent("");
 			setDraftPinned(false);
 			await refresh();
 		} catch (err) {
-			setError(botErrorMessage(err));
+			if (mountedRef.current && scopeKeyRef.current === capturedScopeKey) {
+				setError(botErrorMessage(err));
+			}
 		} finally {
-			setSaving(false);
+			savingRef.current = false;
+			if (mountedRef.current) setSaving(false);
 		}
 	};
 
+	const setItemBusy = (id: string, busy: boolean) => {
+		if (!mountedRef.current) return;
+		setBusyItemIds(prev => {
+			if (busy) return { ...prev, [id]: true };
+			const next = { ...prev };
+			delete next[id];
+			return next;
+		});
+	};
+
 	const handleTogglePin = async (item: BotMemoryItem) => {
+		if (!canQuery || busyItemIdsRef.current.has(item.id)) return;
+		const capturedScopeKey = scopeKey;
+		busyItemIdsRef.current.add(item.id);
+		setItemBusy(item.id, true);
 		setError(null);
 		try {
 			await updateMemory(item.id, { pinned: !item.pinned });
-			await refresh();
+			if (mountedRef.current && scopeKeyRef.current === capturedScopeKey) {
+				await refresh();
+			}
 		} catch (err) {
-			setError(botErrorMessage(err));
+			if (mountedRef.current && scopeKeyRef.current === capturedScopeKey) {
+				setError(botErrorMessage(err));
+			}
+		} finally {
+			busyItemIdsRef.current.delete(item.id);
+			setItemBusy(item.id, false);
 		}
 	};
 
 	const handleSaveEdit = async (id: string) => {
 		const text = editContent.trim();
-		if (!text) return;
+		if (!text || !canQuery || busyItemIdsRef.current.has(id)) return;
+		const capturedScopeKey = scopeKey;
+		busyItemIdsRef.current.add(id);
+		setItemBusy(id, true);
 		setError(null);
 		try {
 			await updateMemory(id, { content: text, kind: editKind });
+			if (!mountedRef.current || scopeKeyRef.current !== capturedScopeKey) return;
 			setEditingId(null);
 			await refresh();
 		} catch (err) {
-			setError(botErrorMessage(err));
+			if (mountedRef.current && scopeKeyRef.current === capturedScopeKey) {
+				setError(botErrorMessage(err));
+			}
+		} finally {
+			busyItemIdsRef.current.delete(id);
+			setItemBusy(id, false);
 		}
 	};
 
 	const handleConfirmDelete = async () => {
-		if (!deleteTarget || deleting) return;
+		if (!deleteTarget || deletingRef.current) return;
+		if (!canQuery) {
+			setDeleteError(t("bots.error.notConnected"));
+			return;
+		}
+		const target = deleteTarget;
+		const capturedScopeKey = scopeKey;
+		deletingRef.current = true;
 		setDeleting(true);
-		setError(null);
+		setDeleteError(null);
 		try {
-			await deleteMemory(deleteTarget.id);
-			setItems(prev => prev.filter(item => item.id !== deleteTarget.id));
+			await deleteMemory(target.id);
+			if (!mountedRef.current || scopeKeyRef.current !== capturedScopeKey) return;
+			setItems(prev => prev.filter(item => item.id !== target.id));
+			setEditingId(prev => (prev === target.id ? null : prev));
 			setDeleteTarget(null);
 		} catch (err) {
-			setError(botErrorMessage(err));
+			if (mountedRef.current && scopeKeyRef.current === capturedScopeKey) {
+				setDeleteError(botErrorMessage(err));
+			}
 		} finally {
-			setDeleting(false);
+			deletingRef.current = false;
+			if (mountedRef.current) setDeleting(false);
 		}
 	};
 
@@ -268,6 +344,7 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 				) : (
 					items.map(item => {
 						const isEditing = editingId === item.id;
+						const isItemBusy = Boolean(busyItemIds[item.id]);
 						return (
 							<div
 								key={item.id}
@@ -280,6 +357,16 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 											aria-label={t("bots.memory.tabLabel")}
 											value={editContent}
 											onChange={event => setEditContent(event.target.value)}
+											onKeyDown={event => {
+												if (isImeKeyEvent(event)) return;
+												if (event.key === "Escape") {
+													event.preventDefault();
+													if (!isItemBusy) setEditingId(null);
+												} else if (event.key === "Enter") {
+													event.preventDefault();
+													void handleSaveEdit(item.id);
+												}
+											}}
 											className="min-h-7"
 										/>
 										<div className="flex items-center justify-between gap-1">
@@ -298,17 +385,19 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 											<div className="flex items-center gap-1">
 												<button
 													type="button"
+													disabled={isItemBusy}
 													aria-label={t("common.cancel")}
 													onClick={() => setEditingId(null)}
-													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-text)"
+													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 												>
 													<X size={12} />
 												</button>
 												<button
 													type="button"
+													disabled={isItemBusy || !editContent.trim() || !canQuery}
 													aria-label={t("common.save")}
 													onClick={() => void handleSaveEdit(item.id)}
-													className="rounded p-1 text-(--omp-accent) hover:opacity-80"
+													className="rounded p-1 text-(--omp-accent) hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
 												>
 													<Check size={12} />
 												</button>
@@ -324,12 +413,13 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 											<div className="flex shrink-0 items-center gap-0.5">
 												<button
 													type="button"
+													disabled={!canQuery || isItemBusy || deleting}
 													aria-label={t("bots.memory.pin")}
 													aria-pressed={item.pinned}
 													title={t("bots.memory.pin")}
 													onClick={() => void handleTogglePin(item)}
 													className={cx(
-														"rounded p-1 transition-colors",
+														"rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-50",
 														item.pinned
 															? "text-(--omp-accent)"
 															: "text-(--omp-muted) hover:text-(--omp-text)",
@@ -339,6 +429,7 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 												</button>
 												<button
 													type="button"
+													disabled={!canQuery || isItemBusy || deleting}
 													aria-label={t("common.edit")}
 													title={t("common.edit")}
 													onClick={() => {
@@ -346,16 +437,20 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 														setEditContent(item.content);
 														setEditKind(item.kind);
 													}}
-													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-text)"
+													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 												>
 													<Pencil size={11} />
 												</button>
 												<button
 													type="button"
+													disabled={!canQuery || isItemBusy || deleting}
 													aria-label={t("common.delete")}
 													title={t("common.delete")}
-													onClick={() => setDeleteTarget(item)}
-													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-error)"
+													onClick={() => {
+														setDeleteError(null);
+														setDeleteTarget(item);
+													}}
+													className="rounded p-1 text-(--omp-muted) hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-50"
 												>
 													<Trash2 size={11} />
 												</button>
@@ -380,12 +475,17 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 			<ConfirmDialog
 				open={deleteTarget !== null}
 				busy={deleting}
+				confirmDisabled={!canQuery}
 				title={t("bots.memory.deleteTitle")}
 				message={t("bots.memory.deleteConfirm")}
+				warning={!canQuery ? t("bots.error.notConnected") : deleteError}
 				confirmLabel={t("common.delete")}
 				cancelLabel={t("common.cancel")}
 				onCancel={() => {
-					if (!deleting) setDeleteTarget(null);
+					if (!deleting) {
+						setDeleteError(null);
+						setDeleteTarget(null);
+					}
 				}}
 				onConfirm={() => void handleConfirmDelete()}
 			/>

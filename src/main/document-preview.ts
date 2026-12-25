@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstat, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
 	type DocumentPage,
@@ -68,7 +68,8 @@ async function readQuickLookDocument(directory: string): Promise<DocumentPreview
 				continue;
 			}
 			remaining -= bytes.byteLength;
-			const type = extname(image) === ".jpg" ? "jpeg" : extname(image).slice(1);
+			const ext = extname(image).toLowerCase();
+			const type = ext === ".jpg" ? "jpeg" : ext.slice(1);
 			html = html.replace(attribute, () => `src="data:image/${type};base64,${bytes.toString("base64")}"`);
 		}
 		pages.push({ label: sheets.get(file), html });
@@ -95,7 +96,8 @@ async function quickLook(path: string, thumbnail: boolean): Promise<DocumentPrev
 
 /** Local read-only preview via macOS Quick Look. Other hosts keep the
  * regular file viewer. Preview output lives in a private temporary directory. */
-export async function readDocumentPreview(path: string, thumbnail: boolean): Promise<DocumentPreviewResult> {
+export async function readDocumentPreview(inputPath: string, thumbnail: boolean): Promise<DocumentPreviewResult> {
+	const path = resolve(inputPath);
 	const office = OFFICE_DOCUMENT.test(path);
 	if (
 		process.platform !== "darwin" ||

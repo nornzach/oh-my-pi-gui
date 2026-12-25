@@ -92,18 +92,19 @@ export function AgentRoster() {
 	useEffect(() => markFailuresSeen(failedIds), [failedIds]);
 
 	// One polite announcement per new failure; progress is never announced.
+	// Reset baseline on tab switch so pre-existing failures in another tab aren't re-announced.
 	const [announcement, setAnnouncement] = useState("");
-	const announced = useRef<Set<string> | null>(null);
+	const announced = useRef<{ tabKey: string; ids: Set<string> } | null>(null);
 	useEffect(() => {
-		if (announced.current === null) {
-			announced.current = new Set(failedIds);
+		if (announced.current === null || announced.current.tabKey !== key) {
+			announced.current = { tabKey: key, ids: new Set(failedIds) };
 			return;
 		}
-		const fresh = failedIds.filter(id => !announced.current?.has(id));
-		for (const id of fresh) announced.current.add(id);
+		const fresh = failedIds.filter(id => !announced.current?.ids.has(id));
+		for (const id of fresh) announced.current.ids.add(id);
 		const agent = fresh.length > 0 ? projection.byId.get(fresh[0]!) : undefined;
 		if (agent) setAnnouncement(t("agents.roster.failedAnnounce", { title: subagentPrimaryLabel(agent) }));
-	}, [failedIds, projection.byId, t]);
+	}, [failedIds, key, projection.byId, t]);
 
 	const rows = scope === "turn" ? projection.turn : projection.all;
 	const turnIds = useMemo(() => new Set(projection.turn.map(row => row.agent.id)), [projection.turn]);
@@ -167,7 +168,9 @@ export function AgentRoster() {
 				<div className="min-h-0 flex-1">
 					<SubagentDag
 						include={scope === "turn" ? turnIds : undefined}
-						onOpen={(agentId, beside) => useAgentPagesStore.getState().open(key, agentId, { beside })}
+						onOpen={(agentId, beside) => {
+							if (tabId) useAgentPagesStore.getState().open(tabId, agentId, { beside });
+						}}
 					/>
 				</div>
 			) : rows.length === 0 ? (
@@ -244,30 +247,54 @@ function RosterToolbar({
 	const paused = useSessionStore(state => state.agentsPaused);
 	const ready = useSessionStore(state => state.status === "ready");
 	const isStreaming = useSessionStore(state => state.isStreaming);
+	const moreButtonRef = useRef<HTMLButtonElement>(null);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
-	const togglePaused = useTogglePaused();
+	const { toggle: togglePaused, pending: pausePending } = useTogglePaused();
 	const items: ContextMenuItem[] = [
 		{
 			id: "pause",
 			label: paused ? t("agents.roster.resumeAgents") : t("agents.roster.pause"),
-			disabled: !ready,
-			onSelect: () => void togglePaused(),
+			disabled: !ready || pausePending,
+			onSelect: () => {
+				setMenu(null);
+				void togglePaused();
+			},
 		},
 		{
 			id: "stop",
 			label: t("agents.roster.stopTurn"),
 			danger: true,
 			disabled: !ready || !isStreaming,
-			onSelect: () =>
+			onSelect: () => {
+				setMenu(null);
 				void abortActiveTurn(rpc, tabId).then(response => {
 					if (!response.success)
 						toast({ variant: "error", title: t("agentHub.hub.abortFailed"), message: response.error });
-				}),
+				});
+			},
 		},
-		{ id: "expand", label: t("agents.roster.expandAll"), onSelect: onExpandAll },
-		{ id: "collapse", label: t("agents.roster.collapseAll"), onSelect: onCollapseAll },
+		{
+			id: "expand",
+			label: t("agents.roster.expandAll"),
+			onSelect: () => {
+				setMenu(null);
+				onExpandAll();
+			},
+		},
+		{
+			id: "collapse",
+			label: t("agents.roster.collapseAll"),
+			onSelect: () => {
+				setMenu(null);
+				onCollapseAll();
+			},
+		},
 	];
 	const openMenu = (event: MouseEvent<HTMLButtonElement>) => {
+		if (menu) {
+			setMenu(null);
+			return;
+		}
 		const box = event.currentTarget.getBoundingClientRect();
 		setMenu({ x: box.right - 200, y: box.bottom + 4 });
 	};
@@ -337,6 +364,8 @@ function RosterToolbar({
 					</button>
 				</div>
 				<button
+					ref={moreButtonRef}
+					aria-expanded={menu !== null}
 					aria-haspopup="menu"
 					aria-label={t("agents.page.more")}
 					className="omp-pressable flex h-7 w-7 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
@@ -347,17 +376,31 @@ function RosterToolbar({
 					<MoreHorizontal size={14} />
 				</button>
 			</div>
-			{menu && <ContextMenu items={items} onClose={() => setMenu(null)} x={menu.x} y={menu.y} />}
+			{menu && (
+				<ContextMenu
+					items={items}
+					onClose={() => setMenu(null)}
+					trigger={moreButtonRef.current}
+					x={menu.x}
+					y={menu.y}
+				/>
+			)}
 		</div>
 	);
 }
 
-function useTogglePaused(): () => Promise<void> {
+function useTogglePaused(): { toggle: () => Promise<void>; pending: boolean; ready: boolean } {
 	const t = useT();
 	const rpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const paused = useSessionStore(state => state.agentsPaused);
-	return useCallback(async () => {
+	const ready = useSessionStore(state => state.status === "ready");
+	const [pending, setPending] = useState(false);
+	const pendingRef = useRef(false);
+	const toggle = useCallback(async () => {
+		if (!ready || pendingRef.current) return;
+		pendingRef.current = true;
+		setPending(true);
 		try {
 			const response = await rpc.setAgentsPaused(!paused);
 			if (!response.success) throw new Error(response.error);
@@ -369,15 +412,19 @@ function useTogglePaused(): () => Promise<void> {
 			});
 		} catch (cause) {
 			toast({ variant: "error", title: t("agentHub.hub.pauseFailed"), message: String(cause) });
+		} finally {
+			pendingRef.current = false;
+			setPending(false);
 		}
-	}, [paused, rpc, t, tabId]);
+	}, [paused, ready, rpc, t, tabId]);
+	return { toggle, pending, ready };
 }
 
 /** The way out of a state the user may have forgotten entering. */
 function PausedBanner() {
 	const t = useT();
 	const paused = useSessionStore(state => state.agentsPaused);
-	const togglePaused = useTogglePaused();
+	const { toggle: togglePaused, pending, ready } = useTogglePaused();
 	if (!paused) return null;
 	return (
 		<div
@@ -386,7 +433,8 @@ function PausedBanner() {
 		>
 			<span className="min-w-0 flex-1">{t("agents.roster.paused")}</span>
 			<button
-				className="omp-pressable shrink-0 font-medium hover:underline"
+				className="omp-pressable shrink-0 font-medium hover:underline disabled:opacity-50"
+				disabled={!ready || pending}
 				onClick={() => void togglePaused()}
 				type="button"
 			>
@@ -417,8 +465,9 @@ function RosterTree({
 		setFocus(next);
 		refs.current[next]?.focus();
 	};
-	const open = (row: AgentTreeRow, beside: boolean) =>
-		useAgentPagesStore.getState().open(tabId, row.agent.id, { beside });
+	const open = (row: AgentTreeRow, beside: boolean) => {
+		if (tabId) useAgentPagesStore.getState().open(tabId, row.agent.id, { beside });
+	};
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>, index: number) => {
 		const row = rows[index];
 		if (!row) return;

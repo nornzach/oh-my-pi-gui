@@ -185,10 +185,22 @@ export function SessionTreeDialog() {
 
 	const containerRef = useRef<HTMLDivElement>(null);
 	const dragRef = useRef<DragState | null>(null);
+	const mountedRef = useRef(true);
+	const openGenRef = useRef(0);
+	const loadGenRef = useRef(0);
+	const branchingRef = useRef<string | null>(null);
+	const savingLabelRef = useRef(false);
 	const transformRef = useRef(transform);
 	const sizeRef = useRef(size);
 	const offsetsRef = useRef(offsets);
 	const needsInitialViewRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	useEffect(() => {
 		transformRef.current = transform;
@@ -198,11 +210,30 @@ export function SessionTreeDialog() {
 
 	const [attempt, setAttempt] = useState(0);
 
+	useEffect(() => {
+		void open;
+		void tabId;
+		openGenRef.current += 1;
+		branchingRef.current = null;
+		setBranching(null);
+		setSummarizingSince(null);
+		return () => {
+			openGenRef.current += 1;
+		};
+	}, [open, tabId]);
+
 	/* The retry button's bump is the only reason this effect re-runs; nothing inside
 	   reads it. */
 	// biome-ignore lint/correctness/useExhaustiveDependencies: retry re-reads by bump
 	useEffect(() => {
+		const gen = ++loadGenRef.current;
 		if (!open) return;
+		branchingRef.current = null;
+		savingLabelRef.current = false;
+		setBranching(null);
+		setMenuEntryId(null);
+		setSummarizingSince(null);
+		setSavingLabel(false);
 		if (!sidecarReady) {
 			setModel(null);
 			setError(t("sessionTree.notConnected"));
@@ -212,7 +243,6 @@ export function SessionTreeDialog() {
 		setLoading(true);
 		setSummaryInstructions("");
 		setError(null);
-		setBranching(null);
 		setSelectedId(null);
 		setFilterMode("all");
 		setLabelEditId(null);
@@ -222,19 +252,20 @@ export function SessionTreeDialog() {
 		let cancelled = false;
 		loadSessionTreeModel(tabRpc)
 			.then(result => {
-				if (!cancelled) setModel(result);
+				if (!cancelled && loadGenRef.current === gen) setModel(result);
 			})
 			.catch(cause => {
-				if (!cancelled) {
+				if (!cancelled && loadGenRef.current === gen) {
 					setModel(null);
 					setError(describeError(cause));
 				}
 			})
 			.finally(() => {
-				if (!cancelled) setLoading(false);
+				if (!cancelled && loadGenRef.current === gen) setLoading(false);
 			});
 		return () => {
 			cancelled = true;
+			loadGenRef.current += 1;
 		};
 	}, [attempt, open, sessionKey, sidecarReady, t, tabRpc]);
 
@@ -331,6 +362,7 @@ export function SessionTreeDialog() {
 	useEffect(() => {
 		if (prevFilterRef.current === filterMode) return;
 		prevFilterRef.current = filterMode;
+		setMenuEntryId(null);
 		if (canvasReady) fitToView();
 	}, [filterMode, canvasReady, fitToView]);
 
@@ -360,6 +392,7 @@ export function SessionTreeDialog() {
 
 	const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
 		if (event.button !== 0 || !layout) return;
+		setMenuEntryId(null);
 		const nodeEl = event.target instanceof Element ? event.target.closest("[data-tree-node]") : null;
 		const entryId = nodeEl?.getAttribute("data-tree-node") ?? null;
 		const container = containerRef.current;
@@ -442,11 +475,13 @@ export function SessionTreeDialog() {
 	};
 
 	const branchFrom = async (entryId: string) => {
-		if (!sidecarReady || branching !== null) return;
+		if (!sidecarReady || branchingRef.current !== null || branching !== null) return;
 		// The sidecar only branches from USER entries — refuse anything else
 		// (Enter key / stale affordances), matching the hidden branch buttons.
 		const entry = model?.entries.find(candidate => candidate.entryId === entryId);
 		if (entry?.role !== "user") return;
+		const gen = openGenRef.current;
+		branchingRef.current = entryId;
 		setBranching(entryId);
 		try {
 			const result = await branchSessionFromEntry(entryId);
@@ -454,11 +489,12 @@ export function SessionTreeDialog() {
 				toast({ variant: "info", message: t("sessionTree.branchCancelled") });
 				return;
 			}
-			close();
+			if (openGenRef.current === gen) close();
 		} catch (cause) {
-			toast({ variant: "error", title: t("sessionTree.branchFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("sessionTree.branchFailed"), message: describeError(cause) });
 		} finally {
-			setBranching(null);
+			branchingRef.current = null;
+			if (openGenRef.current === gen) setBranching(null);
 		}
 	};
 
@@ -466,26 +502,29 @@ export function SessionTreeDialog() {
 	// TUI tree-selector Enter parity). Works on ANY node; the target's draft
 	// text restores into the composer, and a hook veto is not a failure.
 	const switchToLeaf = async (entryId: string, summarize = false) => {
-		if (!sidecarReady || branching !== null) return;
-		// F-OWN belt guard: switch_leaf mutates the attached session file. When
-		// a DIFFERENT tab owns that file (diverged state), defer to the owner
-		// instead of navigating a session this tab no longer owns.
-		const sessionFile = useSessionStore.getState().sessionFile;
-		if (sessionFile) {
-			try {
-				const owner = await window.omp.tabs.getSessionOwner(sessionFile);
-				if (owner && owner.tabId !== useTabsStore.getState().activeTabId) {
-					await routeToSessionOwner(owner, sessionFile);
-					close();
-					return;
-				}
-			} catch {
-				// Best-effort pre-check; same-owner navigation is the common case.
-			}
-		}
+		if (!sidecarReady || branchingRef.current !== null || branching !== null) return;
+		const gen = openGenRef.current;
+		branchingRef.current = entryId;
 		setBranching(entryId);
-		if (summarize) setSummarizingSince(Date.now());
 		try {
+			// F-OWN belt guard: switch_leaf mutates the attached session file. When
+			// a DIFFERENT tab owns that file (diverged state), defer to the owner
+			// instead of navigating a session this tab no longer owns.
+			const sessionFile = useSessionStore.getState().sessionFile;
+			if (sessionFile) {
+				try {
+					const owner = await window.omp.tabs.getSessionOwner(sessionFile);
+					if (openGenRef.current !== gen) return;
+					if (owner && owner.tabId !== useTabsStore.getState().activeTabId) {
+						const routed = await routeToSessionOwner(owner, sessionFile);
+						if (routed && mountedRef.current) close();
+						return;
+					}
+				} catch {
+					// Best-effort pre-check; same-owner navigation is the common case.
+				}
+			}
+			if (summarize) setSummarizingSince(Date.now());
 			const response = await tabRpc.switchLeaf(
 				entryId,
 				summarize ? { summarize: true, customInstructions: summaryInstructions.trim() || undefined } : undefined,
@@ -519,12 +558,15 @@ export function SessionTreeDialog() {
 					toast({ variant: "error", title: t("sessionTree.reanswerResumeFailed"), message: resume.error });
 				}
 			}
-			close();
+			if (openGenRef.current === gen) close();
 		} catch (cause) {
-			toast({ variant: "error", title: t("sessionTree.switchFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("sessionTree.switchFailed"), message: describeError(cause) });
 		} finally {
-			setBranching(null);
-			setSummarizingSince(null);
+			branchingRef.current = null;
+			if (openGenRef.current === gen) {
+				setBranching(null);
+				setSummarizingSince(null);
+			}
 		}
 	};
 
@@ -532,7 +574,9 @@ export function SessionTreeDialog() {
 	// file containing only the path to this node and opens it in a NEW WINDOW —
 	// the attached session stays untouched, so the dialog stays open.
 	const forkFromNode = async (entryId: string) => {
-		if (!sidecarReady || branching !== null) return;
+		if (!sidecarReady || branchingRef.current !== null || branching !== null) return;
+		const gen = openGenRef.current;
+		branchingRef.current = entryId;
 		setBranching(entryId);
 		try {
 			const response = await tabRpc.forkFrom(entryId);
@@ -549,9 +593,10 @@ export function SessionTreeDialog() {
 			}
 			toast({ variant: "success", message: t("sessionTree.forkedOpened") });
 		} catch (cause) {
-			toast({ variant: "error", title: t("sessionTree.forkFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("sessionTree.forkFailed"), message: describeError(cause) });
 		} finally {
-			setBranching(null);
+			branchingRef.current = null;
+			if (openGenRef.current === gen) setBranching(null);
 		}
 	};
 
@@ -571,7 +616,8 @@ export function SessionTreeDialog() {
 	// reverts on failure. TUI tree-selector Shift+L parity.
 	const commitLabelEdit = async () => {
 		const entryId = labelEditId;
-		if (!sidecarReady || !entryId || savingLabel) return;
+		if (!sidecarReady || !entryId || savingLabelRef.current || savingLabel) return;
+		const gen = loadGenRef.current;
 		const label = labelDraft.trim() || undefined;
 		setLabelEditId(null);
 		setLabelDraft("");
@@ -579,18 +625,21 @@ export function SessionTreeDialog() {
 		if (label === previous) return;
 		const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
 		const applyLabel = (value: string | undefined) => {
-			setModel(
-				current =>
-					current && {
-						...current,
-						entries: current.entries.map(entry =>
-							entry.entryId === entryId ? { ...entry, label: value } : entry,
-						),
-					},
-			);
+			if (loadGenRef.current === gen) {
+				setModel(
+					current =>
+						current && {
+							...current,
+							entries: current.entries.map(entry =>
+								entry.entryId === entryId ? { ...entry, label: value } : entry,
+							),
+						},
+				);
+			}
 			useEntryLabelsStore.getState().setOne(labelSessionKey, entryId, value);
 		};
 		applyLabel(label);
+		savingLabelRef.current = true;
 		setSavingLabel(true);
 		try {
 			const response = await tabRpc.setEntryLabel(entryId, label);
@@ -603,7 +652,8 @@ export function SessionTreeDialog() {
 				message: describeError(cause),
 			});
 		} finally {
-			setSavingLabel(false);
+			savingLabelRef.current = false;
+			if (loadGenRef.current === gen) setSavingLabel(false);
 		}
 	};
 
@@ -646,7 +696,7 @@ export function SessionTreeDialog() {
 	useEffect(() => {
 		if (!open || !canvasReady) return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+			if (isImeKeyEvent(event) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
 			const target = event.target as HTMLElement | null;
 			const tag = target?.tagName;
 			if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) return;
@@ -676,11 +726,15 @@ export function SessionTreeDialog() {
 		return () => document.removeEventListener("keydown", onKeyDown);
 	}, [open, canvasReady, ensureNodeVisible]);
 
-	// Escape / backdrop during label editing cancels the edit instead of
-	// closing the dialog (Modal routes both through onClose).
+	// Escape / backdrop during label editing or an open node menu cancels that
+	// first instead of closing the dialog (Modal routes both through onClose).
 	const handleClose = () => {
 		if (labelEditId) {
 			cancelLabelEdit();
+			return;
+		}
+		if (menuEntryId) {
+			setMenuEntryId(null);
 			return;
 		}
 		close();
@@ -897,7 +951,11 @@ export function SessionTreeDialog() {
 								})}
 							</div>
 						)}
-						<div className="absolute right-3 bottom-3 flex items-center gap-0.5 rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) p-0.5 shadow-sm">
+						<div
+							className="absolute right-3 bottom-3 flex items-center gap-0.5 rounded-md border border-(--omp-border-muted) bg-(--omp-bg-elevated) p-0.5 shadow-sm"
+							onDoubleClick={event => event.stopPropagation()}
+							onPointerDown={event => event.stopPropagation()}
+						>
 							<ToolbarButton onClick={() => zoomBy(1 / 1.25)} title={t("sessionTree.zoomOut")}>
 								<ZoomOut size={13} />
 							</ToolbarButton>
@@ -927,14 +985,17 @@ export function SessionTreeDialog() {
 						label={t("sessionTree.summarizing")}
 						slowHint={t("chat.maintenance.slow")}
 						startedAt={summarizingSince}
-						onStop={() =>
+						onStop={() => {
+							const gen = openGenRef.current;
 							void tabRpc
 								.command({ type: "abort_branch_summary" })
 								.then(response => {
-									if (!response.success) setError(response.error);
+									if (openGenRef.current === gen && !response.success) setError(describeError(response.error));
 								})
-								.catch(cause => setError(String(cause)))
-						}
+								.catch(cause => {
+									if (openGenRef.current === gen) setError(describeError(cause));
+								});
+						}}
 					/>
 				)}
 				{!error && !loading && layout && layout.nodeCount > 0 ? (
@@ -957,7 +1018,7 @@ export function SessionTreeDialog() {
 								value={labelDraft}
 							/>
 							<Button
-								disabled={!sidecarReady}
+								disabled={!sidecarReady || savingLabel}
 								loading={savingLabel}
 								onClick={() => void commitLabelEdit()}
 								size="sm"
@@ -1006,6 +1067,7 @@ export function SessionTreeDialog() {
 										<input
 											className="min-w-0 flex-1 bg-transparent text-omp-sm"
 											aria-label={t("parity.summaryFocus")}
+											disabled={!sidecarReady || branching !== null}
 											placeholder={t("parity.summaryFocus")}
 											value={summaryInstructions}
 											onChange={event => setSummaryInstructions(event.target.value)}

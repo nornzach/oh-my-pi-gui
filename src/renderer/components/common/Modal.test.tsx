@@ -6,6 +6,7 @@ import { isApprovalRequest } from "../../../shared/approval-prompt";
 import { OVERLAY_EXIT_MS } from "../../hooks/use-overlay-presence";
 import { I18nProvider } from "../../lib/i18n";
 import { ApprovalDialog } from "../dialogs/ApprovalDialog";
+import { ContextMenu } from "./ContextMenu";
 import { DIALOG_OVERLAY_Z } from "./dialog-layer";
 import { Modal } from "./Modal";
 
@@ -89,6 +90,34 @@ function StackedDialogs({ closeBottom, closeTop }: { closeBottom: () => void; cl
 				<button type="button">Top action</button>
 			</Modal>
 		</>
+	);
+}
+
+function ModalWithContextMenu({ closeModal, closeMenu }: { closeModal: () => void; closeMenu: () => void }) {
+	const [modalOpen, setModalOpen] = useState(true);
+	const [menuOpen, setMenuOpen] = useState(true);
+	return (
+		<Modal
+			open={modalOpen}
+			onClose={() => {
+				closeModal();
+				setModalOpen(false);
+			}}
+			title="Modal with menu"
+		>
+			<button type="button">Inside</button>
+			{menuOpen && (
+				<ContextMenu
+					items={[{ id: "a", label: "Item A", onSelect: () => {} }]}
+					x={10}
+					y={10}
+					onClose={() => {
+						closeMenu();
+						setMenuOpen(false);
+					}}
+				/>
+			)}
+		</Modal>
 	);
 }
 
@@ -422,5 +451,24 @@ describe("Modal", () => {
 			await new Promise(resolve => setTimeout(resolve, OVERLAY_EXIT_MS + 20));
 		});
 		expect(document.querySelector(".omp-dialog-panel")).toBeNull();
+	});
+
+	it("closes only an open ContextMenu on first Escape and closes the Modal on second Escape", async () => {
+		const closeModal = vi.fn();
+		const closeMenu = vi.fn();
+
+		await mount(<ModalWithContextMenu closeMenu={closeMenu} closeModal={closeModal} />);
+		expect(document.querySelector('[role="menu"]')).not.toBeNull();
+		expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+		// First Escape closes ONLY the ContextMenu.
+		await pressEscape();
+		expect(closeMenu).toHaveBeenCalledTimes(1);
+		expect(closeModal).not.toHaveBeenCalled();
+		expect(document.querySelector('[role="menu"]')).toBeNull();
+
+		// Second Escape closes the Modal.
+		await pressEscape();
+		expect(closeModal).toHaveBeenCalledTimes(1);
 	});
 });

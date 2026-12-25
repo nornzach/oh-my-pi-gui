@@ -22,7 +22,7 @@ import {
 import Store from "electron-store";
 import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
-import { approveSystemShutdown, installQuitGuard, isQuitting, requestQuit } from "./app-quit";
+import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
 import { isWindowShown, shouldQuitWhenAllWindowsClosed } from "./close-to-tray";
@@ -471,9 +471,11 @@ if (gotLock) {
 				client
 					.command({ type: "get_state" })
 					.then(res => {
+						if (sc.rpcClient !== client || sc.status !== "ready") return;
 						if (!res.success) sc.markUnhealthy(`Health check failed: ${res.error ?? "unknown"}`);
 					})
 					.catch(err => {
+						if (sc.rpcClient !== client || sc.status !== "ready") return;
 						sc.markUnhealthy(`Health check timed out: ${err instanceof Error ? err.message : String(err)}`);
 					});
 			});
@@ -545,6 +547,7 @@ if (gotLock) {
 		}
 		logWatcher = new LogWatcher();
 		memoryWatcher = new MemoryWatcher();
+		memoryWatcher.onError = error => writeRuntimeLog({ source: "memory-watcher", ...errorMessage(error) });
 		customThemesWatcher = new CustomThemesWatcher();
 		conversationIndex = openConversationIndex(
 			join(app.getPath("userData"), "conversation-index.db"),
@@ -599,7 +602,9 @@ if (gotLock) {
 						reportFailure: reportSidecarFailure,
 					}),
 				emit: event => {
-					const windows = windowManager.getAllWindows().filter(win => !win.isDestroyed());
+					const windows = windowManager
+						.getAllWindows()
+						.filter(win => !win.isDestroyed() && !win.webContents.isDestroyed());
 					for (const win of windows) {
 						win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
 					}
@@ -656,11 +661,13 @@ if (gotLock) {
 								if (win.isMinimized()) win.restore();
 								win.show();
 								win.focus();
-								if (route) {
+								if (route && !win.webContents.isDestroyed()) {
 									const targetRoute = route;
 									if (freshlySpawned && win.webContents.isLoading()) {
 										win.webContents.once("did-finish-load", () => {
-											if (!win.isDestroyed()) win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
+											if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+												win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
+											}
 										});
 									} else {
 										win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
@@ -728,7 +735,15 @@ if (gotLock) {
 					searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
 					sessionsDir: sessionIndex.sessionsDir,
 					openExternalUrl: url => {
-						void shell.openExternal(url).catch(() => {});
+						if (typeof url !== "string" || /[\x00-\x1f\x7f]/.test(url)) return;
+						try {
+							const parsed = new URL(url);
+							if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+								void shell.openExternal(parsed.href).catch(() => {});
+							}
+						} catch {
+							// Ignore invalid external URLs from ecosystem tools.
+						}
 					},
 				},
 			});
@@ -754,7 +769,7 @@ if (gotLock) {
 				installerScriptPath: installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
 				onProgress: progress => {
 					for (const win of windowManager.getAllWindows()) {
-						if (!win.isDestroyed()) {
+						if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
 							win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
 						}
 					}
@@ -819,9 +834,11 @@ if (gotLock) {
 			}
 		});
 		sessionIndex.start();
-		logWatcher.start();
+		void logWatcher.start().catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
 		memoryWatcher.start();
-		void customThemesWatcher.start();
+		void customThemesWatcher
+			.start()
+			.catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
 		// /record: renderer getDisplayMedia resolves to the window that asked, so a
 		// recording always captures the window the user is looking at (no picker).
 		void ensureSessionBypassesPrivateNetworks();
@@ -830,7 +847,8 @@ if (gotLock) {
 				sources => {
 					const contents = request.frame ? webContents.fromFrame(request.frame) : null;
 					const owner = contents ? BrowserWindow.fromWebContents(contents) : null;
-					const source = sources.find(entry => entry.name === owner?.getTitle()) ?? sources[0];
+					const ownerTitle = owner && !owner.isDestroyed() ? owner.getTitle() : null;
+					const source = (ownerTitle ? sources.find(entry => entry.name === ownerTitle) : undefined) ?? sources[0];
 					callback(source ? { video: source } : {});
 				},
 				() => callback({}),
@@ -868,7 +886,8 @@ if (gotLock) {
 		}
 	});
 
-	// Quit on all windows closed (except macOS, or non-macOS with close-to-tray enabled)
+	// Quit on all windows closed (except macOS, or non-macOS with close-to-tray enabled).
+	// Route through app.quit() so the quit guard still protects active scheduled tasks / local bots.
 	app.on("window-all-closed", () => {
 		if (
 			shouldQuitWhenAllWindowsClosed({
@@ -877,7 +896,7 @@ if (gotLock) {
 				quitting: isQuitting(),
 			})
 		) {
-			requestQuit();
+			app.quit();
 		}
 	});
 

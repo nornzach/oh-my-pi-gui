@@ -102,6 +102,26 @@ describe("cost-alerts & notifications stores", () => {
 		expect(useCostAlertsStore.getState().lowQuotaPercent).toBeNull();
 	});
 
+	it("alerts independently for distinct organizations sharing a provider and account", () => {
+		const orgA: UsageReport = {
+			provider: "anthropic",
+			account: "user@example.com",
+			fetchedAt: Date.now(),
+			metadata: { organization: "org-alpha" },
+			limits: [{ id: "5h", label: "5-hour window", remainingFraction: 0.1, resetsAt: 999_000 }],
+		};
+		const orgB: UsageReport = {
+			provider: "anthropic",
+			account: "user@example.com",
+			fetchedAt: Date.now(),
+			metadata: { organization: "org-beta" },
+			limits: [{ id: "5h", label: "5-hour window", remainingFraction: 0.05, resetsAt: 999_000 }],
+		};
+
+		evaluateQuotaAlerts([orgA, orgB]);
+		expect(useNotificationsStore.getState().items).toHaveLength(2);
+	});
+
 	it("marks notifications read and clears all", () => {
 		const id = useNotificationsStore.getState().push({
 			kind: "turn",

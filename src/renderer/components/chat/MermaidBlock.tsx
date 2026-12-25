@@ -17,26 +17,27 @@ import { CodeBlock } from "./CodeBlock";
 let mermaidPromise: Promise<Mermaid> | null = null;
 /** Palette the shared mermaid singleton was last initialized with. */
 let initializedPalette: string | null = null;
-/** Rendered SVG cache, keyed by `${palette.signature}:${fnv(source)}`. */
+/** Rendered SVG cache, keyed by `${palette.signature}\0${source}`. */
 const svgCache = new Map<string, string>();
 const CACHE_LIMIT = 50;
 let renderSeq = 0;
+/** Serializes `mermaid.initialize` + `mermaid.render` calls on the shared singleton. */
+let renderQueue: Promise<void> = Promise.resolve();
 
 function loadMermaid(): Promise<Mermaid> {
 	if (!mermaidPromise) {
-		mermaidPromise = import("mermaid").then(mod => mod.default);
+		mermaidPromise = import("mermaid")
+			.then(mod => mod.default)
+			.catch(err => {
+				mermaidPromise = null;
+				throw err;
+			});
 	}
 	return mermaidPromise;
 }
 
-/** FNV-1a 32-bit — cheap stable cache key (not cryptographic). */
-function hashSource(source: string): string {
-	let h = 0x811c9dc5;
-	for (let i = 0; i < source.length; i++) {
-		h ^= source.charCodeAt(i);
-		h = Math.imul(h, 0x01000193);
-	}
-	return (h >>> 0).toString(36);
+function cacheKeyFor(paletteSignature: string, source: string): string {
+	return `${paletteSignature}\0${source}`;
 }
 
 /**
@@ -45,7 +46,7 @@ function hashSource(source: string): string {
  * javascript: links from the rendered SVG before injecting it as HTML.
  * <style> and <foreignObject> (mermaid's label layout) are kept.
  */
-function sanitizeSvg(svg: string): string {
+export function sanitizeSvg(svg: string): string {
 	// Parse as HTML, not image/svg+xml: label HTML inside <foreignObject> is
 	// not guaranteed XML-wellformed (e.g. an unclosed <img> surviving strict
 	// sanitization), and strict XML parsing would reject valid diagrams.
@@ -61,8 +62,14 @@ function sanitizeSvg(svg: string): string {
 	const scrub = (el: Element) => {
 		for (const attr of Array.from(el.attributes)) {
 			const name = attr.name.toLowerCase();
-			const value = attr.value.trim().toLowerCase();
-			if (name.startsWith("on") || ((name === "href" || name === "xlink:href") && value.startsWith("javascript:"))) {
+			const normalizedValue = attr.value.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+			if (
+				name.startsWith("on") ||
+				((name === "href" || name === "xlink:href") &&
+					(normalizedValue.startsWith("javascript:") ||
+						normalizedValue.startsWith("vbscript:") ||
+						normalizedValue.startsWith("data:")))
+			) {
 				el.removeAttribute(attr.name);
 			}
 		}
@@ -154,31 +161,34 @@ function readDiagramPalette(): DiagramPalette {
 	const probe = document.createElement("span");
 	probe.style.display = "none";
 	document.body.appendChild(probe);
-	const read = (token: string, behind: Rgb, fallback: Rgb): Rgb => {
-		probe.style.color = `var(${token})`;
-		return parseColor(getComputedStyle(probe).color, behind) ?? fallback;
-	};
-	const dark = readResolvedTheme() === "dark";
-	const canvas = read(
-		"--omp-bg-primary",
-		dark ? [24, 24, 24] : [255, 255, 255],
-		dark ? [24, 24, 24] : [255, 255, 255],
-	);
-	const text = read("--omp-text", canvas, dark ? [235, 235, 235] : [20, 20, 20]);
-	const line = read("--omp-muted", canvas, mix(canvas, text, 0.55));
-	const accent = read("--omp-accent", canvas, text);
-	const fontFamily = getComputedStyle(document.body).fontFamily;
-	probe.remove();
-	const colors = [canvas, text, line, accent].map(toHex);
-	return {
-		dark,
-		canvas: colors[0],
-		text: colors[1],
-		line: colors[2],
-		accent: colors[3],
-		fontFamily,
-		signature: `${dark ? "d" : "l"}${colors.join("")}`,
-	};
+	try {
+		const read = (token: string, behind: Rgb, fallback: Rgb): Rgb => {
+			probe.style.color = `var(${token})`;
+			return parseColor(getComputedStyle(probe).color, behind) ?? fallback;
+		};
+		const dark = readResolvedTheme() === "dark";
+		const canvas = read(
+			"--omp-bg-primary",
+			dark ? [24, 24, 24] : [255, 255, 255],
+			dark ? [24, 24, 24] : [255, 255, 255],
+		);
+		const text = read("--omp-text", canvas, dark ? [235, 235, 235] : [20, 20, 20]);
+		const line = read("--omp-muted", canvas, mix(canvas, text, 0.55));
+		const accent = read("--omp-accent", canvas, text);
+		const fontFamily = getComputedStyle(document.body).fontFamily;
+		const colors = [canvas, text, line, accent].map(toHex);
+		return {
+			dark,
+			canvas: colors[0],
+			text: colors[1],
+			line: colors[2],
+			accent: colors[3],
+			fontFamily,
+			signature: `${dark ? "d" : "l"}${colors.join("")}`,
+		};
+	} finally {
+		probe.remove();
+	}
 }
 
 function hexToRgb(hex: string): Rgb {
@@ -225,30 +235,39 @@ function diagramConfig(palette: DiagramPalette): MermaidConfig {
 }
 
 async function renderDiagram(source: string, palette: DiagramPalette): Promise<string> {
-	const key = `${palette.signature}:${hashSource(source)}`;
+	const key = cacheKeyFor(palette.signature, source);
 	const cached = svgCache.get(key);
 	if (cached !== undefined) return cached;
-	const mermaid = await loadMermaid();
-	if (initializedPalette !== palette.signature) {
-		mermaid.initialize(diagramConfig(palette));
-		initializedPalette = palette.signature;
-	}
-	const id = `omp-mermaid-${renderSeq++}`;
-	let svg: string;
-	try {
-		svg = (await mermaid.render(id, source)).svg;
-	} catch (err) {
-		// Mermaid leaves its failed-render scratch element in the DOM.
-		document.getElementById(id)?.remove();
-		throw err;
-	}
-	const clean = sanitizeSvg(svg);
-	if (svgCache.size >= CACHE_LIMIT) {
-		const oldest = svgCache.keys().next().value;
-		if (oldest !== undefined) svgCache.delete(oldest);
-	}
-	svgCache.set(key, clean);
-	return clean;
+	const task = renderQueue.then(async () => {
+		const already = svgCache.get(key);
+		if (already !== undefined) return already;
+		const mermaid = await loadMermaid();
+		if (initializedPalette !== palette.signature) {
+			mermaid.initialize(diagramConfig(palette));
+			initializedPalette = palette.signature;
+		}
+		const id = `omp-mermaid-${renderSeq++}`;
+		let svg: string;
+		try {
+			svg = (await mermaid.render(id, source)).svg;
+		} catch (err) {
+			// Mermaid leaves its failed-render scratch element in the DOM.
+			document.getElementById(id)?.remove();
+			throw err;
+		}
+		const clean = sanitizeSvg(svg);
+		if (svgCache.size >= CACHE_LIMIT) {
+			const oldest = svgCache.keys().next().value;
+			if (oldest !== undefined) svgCache.delete(oldest);
+		}
+		svgCache.set(key, clean);
+		return clean;
+	});
+	renderQueue = task.then(
+		() => undefined,
+		() => undefined,
+	);
+	return task;
 }
 
 function readResolvedTheme(): ResolvedTheme {
@@ -285,8 +304,16 @@ interface MermaidImageProps {
 }
 
 function MermaidImage({ svg, alt }: MermaidImageProps) {
-	const [url] = useState(() => URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" })));
-	useEffect(() => () => URL.revokeObjectURL(url), [url]);
+	const [url, setUrl] = useState<string | null>(null);
+	useEffect(() => {
+		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+		const objectUrl = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+		setUrl(objectUrl);
+		return () => {
+			URL.revokeObjectURL(objectUrl);
+		};
+	}, [svg]);
+	if (!url) return null;
 	return (
 		<ZoomableImage
 			src={url}
@@ -313,7 +340,7 @@ interface RenderState {
 export const MermaidBlock = memo(function MermaidBlock({ code, className }: MermaidBlockProps) {
 	const t = useT();
 	const palette = useDiagramPalette();
-	const cacheKey = `${palette.signature}:${hashSource(code)}`;
+	const cacheKey = cacheKeyFor(palette.signature, code);
 	const [state, setState] = useState<RenderState>(() => ({
 		key: cacheKey,
 		source: code,

@@ -6,7 +6,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import type { InputHistoryEntry } from "../../stores/input-history";
 import { filterHistory, useInputHistoryStore, workspaceHistory } from "../../stores/input-history";
-import { COLUMN_SLIDEUP_Z } from "../common/dialog-layer";
+import { COLUMN_SLIDEUP_Z, hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 
 /**
  * Ctrl+R history search overlay (GUI counterpart of the TUI
@@ -61,19 +61,24 @@ export function HistorySearchOverlay({ cwd, onSelect, onClose }: HistorySearchOv
 	const selected = Math.min(index, Math.max(0, results.length - 1));
 
 	useEffect(() => {
-		listRef.current?.querySelector(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
+		listRef.current?.querySelector(`[data-index="${selected}"]`)?.scrollIntoView?.({ block: "nearest" });
 	}, [selected]);
 
 	// This surface lives above the composer rather than inside Modal. Give it the
 	// same dismissal guarantees: outside click closes it, and Escape is consumed
 	// during capture so the app-level Escape handler cannot abort a running turn.
 	useEffect(() => {
+		const overlay = overlayRef.current;
+		const unregister = registerDialogLayer(overlay);
 		const onPointerDown = (event: PointerEvent) => {
 			if (overlayRef.current?.contains(event.target as Node)) return;
 			onClose();
 		};
 		const onKeyDown = (event: globalThis.KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (!isTopmostDialog(overlay)) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			if (hasBlockingPopup(overlay)) return;
 			event.preventDefault();
 			event.stopImmediatePropagation();
 			onClose();
@@ -81,6 +86,7 @@ export function HistorySearchOverlay({ cwd, onSelect, onClose }: HistorySearchOv
 		document.addEventListener("pointerdown", onPointerDown);
 		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
+			unregister();
 			document.removeEventListener("pointerdown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown, true);
 		};
@@ -91,15 +97,17 @@ export function HistorySearchOverlay({ cwd, onSelect, onClose }: HistorySearchOv
 	};
 
 	const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-		if (isImeKeyEvent(event)) return;
+		if (event.defaultPrevented || isImeKeyEvent(event)) return;
 		if (event.key === "ArrowDown") {
 			event.preventDefault();
-			setIndex(current => Math.min(current + 1, Math.max(0, results.length - 1)));
+			setIndex(current =>
+				Math.min(Math.min(current, Math.max(0, results.length - 1)) + 1, Math.max(0, results.length - 1)),
+			);
 			return;
 		}
 		if (event.key === "ArrowUp") {
 			event.preventDefault();
-			setIndex(current => Math.max(0, current - 1));
+			setIndex(current => Math.max(0, Math.min(current, Math.max(0, results.length - 1)) - 1));
 			return;
 		}
 		if (event.key === "Enter") {

@@ -37,6 +37,7 @@ const MIN_COLUMN_SPLIT_WIDTH = 680;
 
 function placementFromPointer(event: DragEvent<HTMLDivElement>): SplitPlacement {
 	const bounds = event.currentTarget.getBoundingClientRect();
+	if (bounds.width <= 0 || bounds.height <= 0) return "right";
 	const x = (event.clientX - bounds.left) / bounds.width;
 	const y = (event.clientY - bounds.top) / bounds.height;
 	return Math.min(x, 1 - x) < Math.min(y, 1 - y) ? (x < 0.5 ? "left" : "right") : y < 0.5 ? "top" : "bottom";
@@ -322,10 +323,9 @@ export function SplitWorkspace() {
 	const paneFromPointer = (event: DragEvent<HTMLDivElement>): string | null => {
 		if (!split) return null;
 		const bounds = event.currentTarget.getBoundingClientRect();
-		const along =
-			axis === "columns"
-				? (event.clientX - bounds.left) / bounds.width
-				: (event.clientY - bounds.top) / bounds.height;
+		const size = axis === "columns" ? bounds.width : bounds.height;
+		if (size <= 0) return split.secondTabId;
+		const along = axis === "columns" ? (event.clientX - bounds.left) / size : (event.clientY - bounds.top) / size;
 		return along < split.ratio ? split.firstTabId : split.secondTabId;
 	};
 	const dropProps = {
@@ -372,16 +372,18 @@ export function SplitWorkspace() {
 	const ratioFromPointer = (event: PointerEvent<HTMLDivElement>) => {
 		const bounds = rootRef.current?.getBoundingClientRect();
 		if (!bounds) return split.ratio;
-		const raw =
-			axis === "columns"
-				? (event.clientX - bounds.left) / bounds.width
-				: (event.clientY - bounds.top) / bounds.height;
+		const size = axis === "columns" ? bounds.width : bounds.height;
+		if (size <= 0) return split.ratio;
+		const raw = axis === "columns" ? (event.clientX - bounds.left) / size : (event.clientY - bounds.top) / size;
+		if (!Number.isFinite(raw)) return split.ratio;
 		return Math.min(0.8, Math.max(0.2, raw));
 	};
 	const finishDrag = (event: PointerEvent<HTMLDivElement>) => {
 		if (!draggingRef.current) return;
 		draggingRef.current = false;
-		event.currentTarget.releasePointerCapture(event.pointerId);
+		if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+			event.currentTarget.releasePointerCapture(event.pointerId);
+		}
 		const ratio = pendingRatioRef.current ?? split.ratio;
 		pendingRatioRef.current = null;
 		setSplitRatio(ratio);
@@ -421,6 +423,7 @@ export function SplitWorkspace() {
 				}}
 				onPointerUp={finishDrag}
 				onPointerCancel={finishDrag}
+				onLostPointerCapture={finishDrag}
 				className={cx(
 					"omp-split-divider group relative z-20 touch-none bg-[var(--omp-border-muted)] focus-visible:bg-[var(--omp-accent)]",
 					axis === "columns" ? "cursor-col-resize" : "cursor-row-resize",

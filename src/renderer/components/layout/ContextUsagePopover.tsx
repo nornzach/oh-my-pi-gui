@@ -139,7 +139,11 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 						? "text-[var(--omp-link)] ring-1 ring-[var(--omp-link)]"
 						: "text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-muted)]"
 				}`}
-				onBlur={scheduleClose}
+				onBlur={event => {
+					const next = event.relatedTarget as Node | null;
+					if (next && popoverRef.current?.contains(next)) return;
+					scheduleClose();
+				}}
 				onClick={() => {
 					if (open && pinned) {
 						dismiss();

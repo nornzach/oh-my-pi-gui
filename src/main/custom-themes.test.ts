@@ -92,10 +92,21 @@ test("an edited theme replaces its own file, and only a file in the folder is wr
 		expect(await saveCustomTheme(dir, { fileName: "mine.json", theme: { name: "New" } })).toBe("mine.json");
 		expect(JSON.parse(await fs.readFile(path.join(dir, "mine.json"), "utf8"))).toEqual({ name: "New" });
 
-		for (const fileName of ["../escape.json", "sub/mine.json", ".json", "mine.txt"]) {
+		for (const fileName of ["../escape.json", "sub/mine.json", "sub\\mine.json", ".json", "mine.txt"]) {
 			await expect(saveCustomTheme(dir, { fileName, theme: {} })).rejects.toThrow("Not a theme file name");
 		}
 		await expect(fs.stat(path.join(path.dirname(dir), "escape.json"))).rejects.toThrow();
+
+		// Overwriting through a symlink pointing outside the themes directory must be refused.
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-themes-outside-"));
+		const target = path.join(outside, "target.json");
+		await fs.writeFile(target, '{"secret":true}');
+		await fs.symlink(target, path.join(dir, "linked-out.json"));
+		await expect(saveCustomTheme(dir, { fileName: "linked-out.json", theme: { name: "Evil" } })).rejects.toThrow(
+			"symlinked theme file",
+		);
+		expect(await fs.readFile(target, "utf8")).toBe('{"secret":true}');
+		await fs.rm(outside, { recursive: true, force: true });
 
 		const trashed: string[] = [];
 		const trash = async (filePath: string) => {
@@ -104,6 +115,25 @@ test("an edited theme replaces its own file, and only a file in the folder is wr
 		await deleteCustomTheme(dir, "mine.json", trash);
 		await expect(deleteCustomTheme(dir, "../mine.json", trash)).rejects.toThrow("Not a theme file name");
 		expect(trashed).toEqual([path.join(dir, "mine.json")]);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("stopping the watcher before ready resolves cleanly without firing callbacks after stop", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-themes-stop-"));
+	const watcher = new CustomThemesWatcher(dir);
+	let calls = 0;
+	watcher.onChange = () => {
+		calls += 1;
+	};
+	try {
+		const starting = watcher.start();
+		watcher.stop();
+		await starting;
+		await fs.writeFile(path.join(dir, "late.json"), '{"extends":"dark"}');
+		await new Promise(resolve => setTimeout(resolve, 350));
+		expect(calls).toBe(0);
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}

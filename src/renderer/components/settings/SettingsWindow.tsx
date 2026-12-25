@@ -89,7 +89,7 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
 import { Button, Input, Spinner, type TabItem, TextArea } from "../common";
-import { isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
+import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
 import { ExtensionSettingsPage } from "../panels/ExtensionsPanel";
 import { InventorySettingsPage, type TabId as InventoryTabId } from "../panels/InventoryPanel";
 import { ConfigEditorSetting } from "./ConfigEditorSetting";
@@ -264,6 +264,7 @@ function PendingRestartBanner({
 	const [restarting, setRestarting] = useState(false);
 	if (pending.length === 0) return null;
 	const restart = () => {
+		if (busy || restarting) return;
 		setRestarting(true);
 		void onRestart().finally(() => setRestarting(false));
 	};
@@ -362,6 +363,10 @@ export function SettingsWindow() {
 	const theme = useUiStore(state => state.theme);
 	const pasteMenuThreshold = useDisplayPreference("pasteMenuThreshold");
 	const [pasteThresholdDraft, setPasteThresholdDraft] = useState<string | null>(null);
+	const cancelledPasteThresholdRef = useRef(false);
+	const cancelledInterfaceFontRef = useRef(false);
+	const cancelledCodeFontRef = useRef(false);
+	const cancelledProxyRef = useRef(false);
 	const setPanelTab = useUiStore(state => state.setPanelTab);
 	const setNotifications = useUiStore(state => state.setNotifications);
 	const setNotificationsWhenFocused = useUiStore(state => state.setNotificationsWhenFocused);
@@ -415,6 +420,7 @@ export function SettingsWindow() {
 			setTab(target.tab);
 			setQuery("");
 			setFocusedSetting(null);
+			setPasteThresholdDraft(null);
 		}
 	}
 	const [loadState, setLoadState] = useState<LoadState>("loading");
@@ -709,13 +715,17 @@ export function SettingsWindow() {
 	};
 	// Proxy prefs are spawn-time env: save, then restart the focused agent when it
 	// is idle so the change is visible without a manual relaunch.
-	const saveProxyPref = async (key: "proxyUrl" | "proxyDirect", value: unknown, apply: () => void) => {
+	const saveProxyPref = async (
+		key: "proxyUrl" | "proxyDirect",
+		value: unknown,
+		apply: () => void,
+	): Promise<boolean> => {
 		const origin = focusedSessionRuntime();
 		proxyPending.current = true;
 		setProxySaving(true);
 		try {
 			const saved = await saveGuiPreference(key, value, apply);
-			if (!saved) return;
+			if (!saved) return false;
 			const restart = () => {
 				const state = useSessionStore.getState();
 				const executing = useMessagesStore
@@ -738,14 +748,21 @@ export function SettingsWindow() {
 				variant: "info",
 				message: t(restarted ? "settings.gui.proxyApplied" : "settings.gui.proxySavedPending"),
 			});
+			return true;
 		} catch (error) {
 			toast({ variant: "error", message: t("pluginActivation.restartFailed", { message: describeError(error) }) });
+			return false;
 		} finally {
 			proxyPending.current = false;
 			setProxySaving(false);
 		}
 	};
 	const commitProxy = async () => {
+		if (cancelledProxyRef.current) {
+			cancelledProxyRef.current = false;
+			setProxyDraft(null);
+			return;
+		}
 		if (proxyDraft === null || proxyPending.current) return;
 		const next = proxyDraft.trim();
 		if (next === savedProxy) {
@@ -759,9 +776,9 @@ export function SettingsWindow() {
 			setProxyDraft(draft => (draft === proxyDraft ? null : draft));
 		});
 	};
-	const applyProxyDirect = async (next: boolean) => {
-		if (proxyPending.current) return;
-		await saveProxyPref("proxyDirect", next, () => setProxyDirect(next));
+	const applyProxyDirect = async (next: boolean): Promise<boolean> => {
+		if (proxyPending.current) return false;
+		return saveProxyPref("proxyDirect", next, () => setProxyDirect(next));
 	};
 
 	// ── Launch profile (per-workspace, prefs `launchProfiles.<cwd>`) ──
@@ -864,12 +881,16 @@ export function SettingsWindow() {
 	const wideTab = managementTab || tab === CAPABILITIES_TAB_ID;
 	const showGlobalSearch = true;
 
+	const dialogRef = useRef<HTMLDivElement>(null);
+
 	// The search field advertises Cmd/Ctrl+K. Capture it while Settings is open
 	// so the application's global command palette does not steal the shortcut.
 	useEffect(() => {
 		if (!open || !showGlobalSearch) return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.key.toLowerCase() !== "k" || (!event.metaKey && !event.ctrlKey)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key.toLowerCase() !== "k" || (!event.metaKey && !event.ctrlKey)) return;
+			if (!isTopmostDialog(dialogRef.current)) return;
 			event.preventDefault();
 			event.stopImmediatePropagation();
 			searchInputRef.current?.focus();
@@ -938,7 +959,6 @@ export function SettingsWindow() {
 	}, [tab, query, open, focusedSetting, gpuStatus]);
 
 	// Focus management for the fullscreen dialog: initial focus, Tab trap, restore.
-	const dialogRef = useRef<HTMLDivElement>(null);
 	const restoreFocusRef = useRef<HTMLElement | null>(null);
 	useEffect(() => {
 		if (!open) return;
@@ -982,10 +1002,12 @@ export function SettingsWindow() {
 	useEffect(() => {
 		if (!open) return;
 		const onKey = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
 			if (event.key === "Escape") {
 				if (!isTopmostDialog(dialogRef.current)) return;
-				// An open dropdown (listbox) handles its own Escape; don't close the page.
-				if (document.querySelector('[role="listbox"]')) return;
+				// Inline editors, context menus, and open listboxes handle their own Escape; don't close the page.
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+				if (hasBlockingPopup(dialogRef.current, { includeListbox: true })) return;
 				event.preventDefault();
 				close();
 			}
@@ -1505,14 +1527,34 @@ export function SettingsWindow() {
 																<Input
 																	aria-label={t("settings.gui.interfaceFont")}
 																	compact
+																	data-owns-escape={interfaceFontDraft !== interfaceFont || undefined}
 																	maxLength={120}
-																	onBlur={event =>
-																		saveFontFamilyPreference(
+																	onBlur={event => {
+																		if (cancelledInterfaceFontRef.current) {
+																			cancelledInterfaceFontRef.current = false;
+																			setInterfaceFontDraft(interfaceFont);
+																			return;
+																		}
+																		void saveFontFamilyPreference(
 																			"interfaceFont",
 																			event.currentTarget.value,
-																		)
-																	}
+																		);
+																	}}
 																	onChange={event => setInterfaceFontDraft(event.target.value)}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																		else if (
+																			event.key === "Escape" &&
+																			interfaceFontDraft !== interfaceFont
+																		) {
+																			event.preventDefault();
+																			event.stopPropagation();
+																			cancelledInterfaceFontRef.current = true;
+																			setInterfaceFontDraft(interfaceFont);
+																			event.currentTarget.blur();
+																		}
+																	}}
 																	placeholder={t("settings.gui.fontFamilyDefault")}
 																	spellCheck={false}
 																	value={interfaceFontDraft}
@@ -1533,11 +1575,31 @@ export function SettingsWindow() {
 																<Input
 																	aria-label={t("settings.gui.codeFont")}
 																	compact
+																	data-owns-escape={codeFontDraft !== codeFont || undefined}
 																	maxLength={120}
-																	onBlur={event =>
-																		saveFontFamilyPreference("codeFont", event.currentTarget.value)
-																	}
+																	onBlur={event => {
+																		if (cancelledCodeFontRef.current) {
+																			cancelledCodeFontRef.current = false;
+																			setCodeFontDraft(codeFont);
+																			return;
+																		}
+																		void saveFontFamilyPreference(
+																			"codeFont",
+																			event.currentTarget.value,
+																		);
+																	}}
 																	onChange={event => setCodeFontDraft(event.target.value)}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																		else if (event.key === "Escape" && codeFontDraft !== codeFont) {
+																			event.preventDefault();
+																			event.stopPropagation();
+																			cancelledCodeFontRef.current = true;
+																			setCodeFontDraft(codeFont);
+																			event.currentTarget.blur();
+																		}
+																	}}
 																	placeholder={t("settings.gui.fontFamilyDefault")}
 																	spellCheck={false}
 																	value={codeFontDraft}
@@ -1774,12 +1836,32 @@ export function SettingsWindow() {
 																	<Input
 																		compact
 																		aria-label={t("settings.display.pasteMenuThreshold")}
+																		data-owns-escape={pasteThresholdDraft !== null || undefined}
 																		type="number"
 																		min={0}
 																		step={1}
 																		value={pasteThresholdDraft ?? String(pasteMenuThreshold)}
 																		onChange={event => setPasteThresholdDraft(event.target.value)}
+																		onKeyDown={event => {
+																			if (isImeKeyEvent(event)) return;
+																			if (event.key === "Enter") event.currentTarget.blur();
+																			else if (
+																				event.key === "Escape" &&
+																				pasteThresholdDraft !== null
+																			) {
+																				event.preventDefault();
+																				event.stopPropagation();
+																				cancelledPasteThresholdRef.current = true;
+																				setPasteThresholdDraft(null);
+																				event.currentTarget.blur();
+																			}
+																		}}
 																		onBlur={() => {
+																			if (cancelledPasteThresholdRef.current) {
+																				cancelledPasteThresholdRef.current = false;
+																				setPasteThresholdDraft(null);
+																				return;
+																			}
 																			if (pasteThresholdDraft === null) return;
 																			const value = Number(pasteThresholdDraft);
 																			if (
@@ -1869,7 +1951,7 @@ export function SettingsWindow() {
 																description={t("settings.gui.confirmSessionDeleteDesc")}
 																label={t("settings.gui.confirmSessionDelete")}
 																onChange={value =>
-																	void saveGuiPreference("confirmSessionDelete", value, () =>
+																	saveGuiPreference("confirmSessionDelete", value, () =>
 																		useUiStore.setState({ confirmSessionDelete: value }),
 																	)
 																}
@@ -1886,7 +1968,7 @@ export function SettingsWindow() {
 																	description={t("settings.gui.closeToTrayDesc")}
 																	label={t("settings.gui.closeToTray")}
 																	onChange={value =>
-																		void saveGuiPreference("closeToTray", value, () =>
+																		saveGuiPreference("closeToTray", value, () =>
 																			useUiStore.setState({ closeToTray: value }),
 																		)
 																	}
@@ -1935,10 +2017,17 @@ export function SettingsWindow() {
 																				className="shrink-0"
 																				disabled={gpuReenabling}
 																				onClick={() => {
+																					if (gpuReenabling) return;
 																					setGpuReenabling(true);
 																					void window.omp.system
 																						.reenableGpu()
-																						.catch(() => {})
+																						.catch(cause => {
+																							toast({
+																								variant: "error",
+																								title: t("settings.saveFailed"),
+																								message: describeError(cause),
+																							});
+																						})
 																						.finally(() => setGpuReenabling(false));
 																				}}
 																				size="sm"
@@ -2009,12 +2098,20 @@ export function SettingsWindow() {
 													/>
 													<Input
 														compact
+														data-owns-escape={proxyDraft !== null || undefined}
 														disabled={proxySaving || proxyDirect}
-														onBlur={commitProxy}
+														onBlur={() => void commitProxy()}
 														onChange={event => setProxyDraft(event.target.value)}
 														onKeyDown={event => {
 															if (isImeKeyEvent(event)) return;
 															if (event.key === "Enter") event.currentTarget.blur();
+															else if (event.key === "Escape" && proxyDraft !== null) {
+																event.preventDefault();
+																event.stopPropagation();
+																cancelledProxyRef.current = true;
+																setProxyDraft(null);
+																event.currentTarget.blur();
+															}
 														}}
 														placeholder="http://127.0.0.1:7890"
 														spellCheck={false}

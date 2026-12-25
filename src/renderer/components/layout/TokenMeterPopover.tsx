@@ -101,7 +101,9 @@ export function TokenMeterPopover({
 			setNow(timestamp);
 			const next = nextPricingUpdate(cost, timestamp);
 			timer =
-				next === undefined ? undefined : window.setTimeout(refresh, Math.min(MAX_TIMEOUT_MS, next - timestamp));
+				next === undefined
+					? undefined
+					: window.setTimeout(refresh, Math.max(50, Math.min(MAX_TIMEOUT_MS, next - timestamp)));
 		};
 		refresh();
 		window.addEventListener("focus", refresh);

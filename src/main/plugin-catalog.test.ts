@@ -288,6 +288,25 @@ describe("PluginCatalog", () => {
 				expect(now - started).toBeLessThan(MINUTE_MS);
 			});
 		});
+		it("recovers account lookups if sleep rejects instead of deadlocking future logos", async () => {
+			let shouldFail = true;
+			const flaky = new PluginCatalog({
+				fetch: fetchMock,
+				logoCacheDir: dir,
+				now: () => now,
+				sleep: async ms => {
+					now += ms;
+					if (shouldFail) {
+						shouldFail = false;
+						throw new Error("timer interrupted");
+					}
+				},
+			});
+			serve(ACME);
+			expect(await flaky.logo("acme")).toBeNull();
+			now += 11 * MINUTE_MS;
+			expect(await flaky.logo("acme")).toBe(PNG_URL);
+		});
 	});
 
 	describe("inspect", () => {
@@ -377,6 +396,27 @@ describe("PluginCatalog", () => {
 			fetchMock.mockRejectedValueOnce(new Error("offline"));
 			await catalog.inspect({ owner: "acme", repo: "other" });
 			expect(fetchMock).toHaveBeenCalledTimes(2);
+		});
+
+		it("deduplicates concurrent inspections for the same plugin without caching failures", async () => {
+			const gate = Promise.withResolvers<Response>();
+			fetchMock.mockImplementationOnce(() => gate.promise);
+			const first = catalog.inspect({ owner: "acme", repo: "plug" });
+			const second = catalog.inspect({ owner: "acme", repo: "plug" });
+			gate.resolve(treeResponse(["skills/a/SKILL.md"]));
+			const [a, b] = await Promise.all([first, second]);
+			expect(a).toEqual(b);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		it("treats malformed tree JSON and non-string path payloads as unavailable", async () => {
+			serve({ [TREE]: () => responseFrom("null") });
+			expect(await catalog.inspect({ owner: "acme", repo: "plug" })).toEqual({ status: "unavailable" });
+			serve({ [TREE]: () => responseFrom(JSON.stringify({ tree: "not-an-array" })) });
+			expect(await catalog.inspect({ owner: "acme", repo: "plug" })).toEqual({ status: "unavailable" });
+			expect(await catalog.inspect({ owner: "acme", repo: "plug", path: null as unknown as string })).toEqual({
+				status: "unavailable",
+			});
 		});
 
 		it.each([

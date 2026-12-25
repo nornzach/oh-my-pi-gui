@@ -1,9 +1,11 @@
 import { Copy, FolderOpen } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { parseLaunchProfile } from "../../../shared/launch-profile";
+import { describeError } from "../../lib/errors";
 import { openPathExternally } from "../../lib/file-actions";
 import { basename, copyText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { toast } from "../../stores/toast";
 import { Button, Input, Modal, TextArea } from "../common";
@@ -16,46 +18,65 @@ export function ProjectSettingsDialog({ cwd, name, onClose }: { cwd: string; nam
 	const [savedInstructions, setSavedInstructions] = useState<string | null>(null);
 	const [loadFailed, setLoadFailed] = useState(false);
 	const [saving, setSaving] = useState(false);
+	const savingRef = useRef(false);
+	const genRef = useRef(0);
 
 	useEffect(() => {
+		const gen = ++genRef.current;
 		let active = true;
+		savingRef.current = false;
+		setSaving(false);
+		setDisplayName(name);
+		setInstructions("");
+		setSavedInstructions(null);
+		setLoadFailed(false);
 		void window.omp.prefs
 			.get("launchProfiles")
 			.then(raw => {
-				if (!active) return;
+				if (!active || genRef.current !== gen) return;
 				const profile = parseLaunchProfile(raw && typeof raw === "object" ? Reflect.get(raw, cwd) : undefined);
 				const value = profile.appendSystemPrompt ?? "";
 				setInstructions(value);
 				setSavedInstructions(value);
 			})
 			.catch(() => {
-				if (active) setLoadFailed(true);
+				if (active && genRef.current === gen) setLoadFailed(true);
 			});
 		return () => {
 			active = false;
+			genRef.current += 1;
 		};
-	}, [cwd]);
+	}, [cwd, name]);
 
 	const save = async () => {
-		if (saving) return;
+		if (savingRef.current || saving) return;
+		const gen = genRef.current;
+		savingRef.current = true;
 		setSaving(true);
 		try {
 			if (savedInstructions !== null && instructions !== savedInstructions) {
 				const profile = await window.omp.prefs.updateLaunchProfile(cwd, {
 					appendSystemPrompt: instructions || undefined,
 				});
+				if (genRef.current !== gen) return;
 				setSavedInstructions(profile.appendSystemPrompt ?? "");
 			}
 			if (displayName.trim() !== name) {
 				const alias = displayName.trim() || undefined;
 				await useSidebarPrefs.getState().setGroupAlias(cwd, alias ?? null);
+				if (genRef.current !== gen) return;
 				if (useSidebarPrefs.getState().groupAliases[cwd] !== alias) return;
 			}
-			onClose();
+			if (genRef.current === gen) onClose();
 		} catch (error) {
-			toast({ variant: "error", title: t("settings.saveFailed"), message: String(error) });
+			if (genRef.current === gen) {
+				toast({ variant: "error", title: t("settings.saveFailed"), message: describeError(error) });
+			}
 		} finally {
-			setSaving(false);
+			if (genRef.current === gen) {
+				savingRef.current = false;
+				setSaving(false);
+			}
 		}
 	};
 
@@ -83,6 +104,7 @@ export function ProjectSettingsDialog({ cwd, name, onClose }: { cwd: string; nam
 							onClick={() => {
 								void copyText(cwd).then(copied => {
 									if (copied) toast({ variant: "success", message: t("links.copiedPath") });
+									else toast({ variant: "error", message: t("copySelector.failed") });
 								});
 							}}
 						>
@@ -105,6 +127,9 @@ export function ProjectSettingsDialog({ cwd, name, onClose }: { cwd: string; nam
 					value={displayName}
 					placeholder={folderName}
 					onChange={event => setDisplayName(event.target.value)}
+					onKeyDown={event => {
+						if (event.key === "Enter" && isImeKeyEvent(event)) event.preventDefault();
+					}}
 					disabled={saving}
 					autoFocus
 				/>

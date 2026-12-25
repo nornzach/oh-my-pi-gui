@@ -90,7 +90,8 @@ function listMarkdown(files: ReadonlySet<string>, dirs: readonly string[]): stri
 	const names = new Set<string>();
 	for (const file of files) {
 		if (!/\.md$/i.test(file) || /(^|\/)README\.md$/i.test(file)) continue;
-		if (dirs.some(dir => file === dir || file.startsWith(`${dir}/`))) names.add(basenameWithoutExtension(file));
+		if (dirs.some(dir => dir === "" || file === dir || file.startsWith(`${dir}/`)))
+			names.add(basenameWithoutExtension(file));
 	}
 	return [...names].sort();
 }

@@ -179,8 +179,12 @@ export function FilesPanel() {
 	const [renamePath, setRenamePath] = useState("");
 	const [deletingPath, setDeletingPath] = useState<string | null>(null);
 	const [fsBusy, setFsBusy] = useState(false);
+	const fsBusyRef = useRef(false);
 	const activeTabIdRef = useRef(tabId);
 	activeTabIdRef.current = tabId;
+	const activeCwdRef = useRef(cwd);
+	activeCwdRef.current = cwd;
+	const copiedTimerRef = useRef<number | null>(null);
 	const hasFsCrud = typeof window.omp?.fs?.createEntry === "function";
 	const panelRef = useRef<HTMLDivElement>(null);
 	const resizing = useRef(false);
@@ -218,7 +222,7 @@ export function FilesPanel() {
 		else removeTab(tab);
 	}
 
-	// Reset inline CRUD bars and pending delete dialog whenever workspace or tab switches.
+	// Reset inline CRUD bars and pending delete/discard dialogs whenever workspace or tab switches.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: reset local form state on navigation.
 	useEffect(() => {
 		setRenaming(false);
@@ -228,7 +232,14 @@ export function FilesPanel() {
 	useEffect(() => {
 		setCreating(null);
 		setDeletingPath(null);
+		setClosingTab(null);
 	}, [cwd, tabId]);
+	useEffect(
+		() => () => {
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+		},
+		[],
+	);
 
 	const startCreate = (kind: "file" | "directory") => {
 		const normalized = treePath?.replace(/\\/g, "/");
@@ -238,20 +249,24 @@ export function FilesPanel() {
 	};
 
 	const submitCreate = async () => {
+		if (fsBusyRef.current) return;
 		const trimmed = createPath.trim();
 		if (!creating || !trimmed || !window.omp?.fs?.createEntry) {
 			setCreating(null);
 			return;
 		}
 		const originTabId = tabId;
+		const originCwd = cwd;
+		const kind = creating;
+		fsBusyRef.current = true;
 		setFsBusy(true);
 		try {
 			const result = await window.omp.fs.createEntry({
 				path: trimmed,
-				kind: creating,
+				kind,
 				tabId: originTabId ?? undefined,
 			});
-			if (activeTabIdRef.current !== originTabId) return;
+			if (activeTabIdRef.current !== originTabId || activeCwdRef.current !== originCwd) return;
 			if (!result.ok) {
 				toast({
 					variant: "error",
@@ -260,7 +275,6 @@ export function FilesPanel() {
 				});
 				return;
 			}
-			const kind = creating;
 			setCreating(null);
 			setCreatePath("");
 			refresh();
@@ -272,11 +286,13 @@ export function FilesPanel() {
 		} catch (error) {
 			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
 		} finally {
+			fsBusyRef.current = false;
 			setFsBusy(false);
 		}
 	};
 
 	const submitRename = async () => {
+		if (fsBusyRef.current) return;
 		const target = renamePath.trim();
 		const source = renameSource;
 		if (!source || !target || target === source || !window.omp?.fs?.renameEntry) {
@@ -284,14 +300,16 @@ export function FilesPanel() {
 			setRenameSource(null);
 			return;
 		}
-		// Never silently discard unsaved edits when renaming an open dirty file.
+		// Never silently discard unsaved or in-flight edits when renaming an open file.
 		const currentDraft = activeTab ? useFileDrafts.getState().drafts.get(activeTab.id) : undefined;
-		if (currentDraft && currentDraft.content !== currentDraft.initial) {
+		if (currentDraft && (currentDraft.saving || currentDraft.content !== currentDraft.initial)) {
 			toast({ variant: "warning", message: t("filesPanel.unsaved") });
 			return;
 		}
 		const originTabId = tabId;
+		const originCwd = cwd;
 		const originTab = activeTab;
+		fsBusyRef.current = true;
 		setFsBusy(true);
 		try {
 			const result = await window.omp.fs.renameEntry({
@@ -299,7 +317,7 @@ export function FilesPanel() {
 				toPath: target,
 				tabId: originTabId ?? undefined,
 			});
-			if (activeTabIdRef.current !== originTabId) return;
+			if (activeTabIdRef.current !== originTabId || activeCwdRef.current !== originCwd) return;
 			if (!result.ok) {
 				toast({
 					variant: "error",
@@ -317,11 +335,13 @@ export function FilesPanel() {
 		} catch (error) {
 			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
 		} finally {
+			fsBusyRef.current = false;
 			setFsBusy(false);
 		}
 	};
 
 	const confirmDelete = async () => {
+		if (fsBusyRef.current) return;
 		const target = deletingPath;
 		setDeletingPath(null);
 		if (!target || !window.omp?.fs?.deleteEntry) return;
@@ -348,20 +368,23 @@ export function FilesPanel() {
 		if (
 			affectedTabs.some(tab => {
 				const draft = drafts.get(tab.id);
-				return Boolean(draft && draft.content !== draft.initial);
+				return Boolean(draft && (draft.saving || draft.content !== draft.initial));
 			})
 		) {
 			toast({ variant: "warning", message: t("filesPanel.unsaved") });
 			return;
 		}
 		const originTabId = tabId;
+		const originCwd = cwd;
+		const originActiveId = activeTab?.id ?? null;
+		fsBusyRef.current = true;
 		setFsBusy(true);
 		try {
 			const result = await window.omp.fs.deleteEntry({
 				path: target,
 				tabId: originTabId ?? undefined,
 			});
-			if (activeTabIdRef.current !== originTabId) return;
+			if (activeTabIdRef.current !== originTabId || activeCwdRef.current !== originCwd) return;
 			if (!result.ok) {
 				toast({
 					variant: "error",
@@ -370,12 +393,26 @@ export function FilesPanel() {
 				});
 				return;
 			}
-			for (const tab of affectedTabs) removeTab(tab);
+			// Remove all affected tabs before selecting the next active tab so we never
+			// switch preview focus onto another tab that is also being removed.
+			let removedActive = false;
+			for (const tab of affectedTabs) {
+				useFileTabs.getState().remove(originCwd, tab.id);
+				setFileDraft(tab.id, null);
+				if (tab.id === originActiveId) removedActive = true;
+			}
+			if (removedActive) {
+				const remaining = useFileTabs.getState().workspaces.get(originCwd);
+				const next = remaining?.tabs.find(item => item.id === remaining.activeId);
+				if (next) openFilePreview(next.path);
+				else closeFilePreview();
+			}
 			refresh();
 			toast({ variant: "success", message: t("filesPanel.deleted") });
 		} catch (error) {
 			toast({ variant: "error", title: t("filesPanel.crudFailed"), message: describeError(error) });
 		} finally {
+			fsBusyRef.current = false;
 			setFsBusy(false);
 		}
 	};
@@ -625,7 +662,11 @@ export function FilesPanel() {
 							void copyText(filePreviewPath).then(ok => {
 								if (!ok) return;
 								setCopied(true);
-								window.setTimeout(() => setCopied(false), 1400);
+								if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+								copiedTimerRef.current = window.setTimeout(() => {
+									copiedTimerRef.current = null;
+									setCopied(false);
+								}, 1400);
 							})
 						}
 					>
@@ -642,6 +683,7 @@ export function FilesPanel() {
 					{hasFsCrud && !isSessionOutputPath(filePreviewPath) && (
 						<>
 							<ToolbarIconButton
+								disabled={fsBusy}
 								label={t("filesPanel.rename")}
 								onClick={() => {
 									const source = treePath ?? filePreviewPath;
@@ -653,6 +695,7 @@ export function FilesPanel() {
 								<Pencil size={13} />
 							</ToolbarIconButton>
 							<ToolbarIconButton
+								disabled={fsBusy}
 								label={t("filesPanel.moveToTrash")}
 								onClick={() => setDeletingPath(treePath ?? filePreviewPath)}
 							>
@@ -684,6 +727,7 @@ export function FilesPanel() {
 									void submitRename();
 								} else if (e.key === "Escape") {
 									e.preventDefault();
+									e.stopPropagation();
 									setRenaming(false);
 									setRenameSource(null);
 								}
@@ -695,7 +739,15 @@ export function FilesPanel() {
 						<Button disabled={fsBusy} onClick={() => void submitRename()} size="sm">
 							{t("common.save")}
 						</Button>
-						<Button onClick={() => setRenaming(false)} size="sm" variant="ghost">
+						<Button
+							disabled={fsBusy}
+							onClick={() => {
+								setRenaming(false);
+								setRenameSource(null);
+							}}
+							size="sm"
+							variant="ghost"
+						>
 							{t("common.cancel")}
 						</Button>
 					</div>
@@ -849,14 +901,6 @@ export function FilesPanel() {
 						onClose={requestTabClose}
 					/>
 					{previewBody}
-					<ConfirmDialog
-						open={closingTab !== null}
-						title={t("filesPanel.discard")}
-						message={t("filesPanel.discardHint")}
-						confirmLabel={t("filesPanel.discard")}
-						onConfirm={() => closingTab && removeTab(closingTab)}
-						onCancel={() => setClosingTab(null)}
-					/>
 				</section>
 			)}
 			{hasPreview && (
@@ -893,10 +937,18 @@ export function FilesPanel() {
 					<span className="min-w-0 flex-1 truncate text-omp-sm font-medium">{t("filesPanel.title")}</span>
 					{hasFsCrud && (
 						<>
-							<ToolbarIconButton label={t("filesPanel.newFile")} onClick={() => startCreate("file")}>
+							<ToolbarIconButton
+								disabled={fsBusy}
+								label={t("filesPanel.newFile")}
+								onClick={() => startCreate("file")}
+							>
 								<FilePlus2 size={14} />
 							</ToolbarIconButton>
-							<ToolbarIconButton label={t("filesPanel.newFolder")} onClick={() => startCreate("directory")}>
+							<ToolbarIconButton
+								disabled={fsBusy}
+								label={t("filesPanel.newFolder")}
+								onClick={() => startCreate("directory")}
+							>
 								<FolderPlus size={14} />
 							</ToolbarIconButton>
 						</>
@@ -932,6 +984,7 @@ export function FilesPanel() {
 									void submitCreate();
 								} else if (e.key === "Escape") {
 									e.preventDefault();
+									e.stopPropagation();
 									setCreating(null);
 								}
 							}}
@@ -985,6 +1038,14 @@ export function FilesPanel() {
 					)}
 				</div>
 			</section>
+			<ConfirmDialog
+				open={closingTab !== null}
+				title={t("filesPanel.discard")}
+				message={t("filesPanel.discardHint")}
+				confirmLabel={t("filesPanel.discard")}
+				onConfirm={() => closingTab && removeTab(closingTab)}
+				onCancel={() => setClosingTab(null)}
+			/>
 			<ConfirmDialog
 				confirmLabel={t("filesPanel.moveToTrash")}
 				message={t("filesPanel.moveToTrashHint", { path: deletingPath ?? "" })}

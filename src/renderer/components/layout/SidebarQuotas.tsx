@@ -165,15 +165,29 @@ export function SidebarQuotas() {
 							id: "quotas-refresh",
 							label: t("sidebar.quotas.refresh"),
 							icon: RefreshCw,
-							onSelect: () => void refreshQuotas(undefined, { force: true }),
+							onSelect: () => {
+								setMenu(null);
+								void refreshQuotas(undefined, { force: true }).catch(() => {});
+							},
 						},
 						{
 							id: "quotas-open",
 							label: t("sidebar.quotas.open"),
 							icon: Gauge,
-							onSelect: () => useUiStore.getState().openUsage(),
+							onSelect: () => {
+								setMenu(null);
+								useUiStore.getState().openUsage();
+							},
 						},
-						{ id: "quotas-hide", label: t("sidebar.quotas.hide"), icon: EyeOff, onSelect: hide },
+						{
+							id: "quotas-hide",
+							label: t("sidebar.quotas.hide"),
+							icon: EyeOff,
+							onSelect: () => {
+								setMenu(null);
+								hide();
+							},
+						},
 					]}
 				/>
 			)}

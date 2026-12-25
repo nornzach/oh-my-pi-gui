@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { RpcSaveSecretResult, RpcSecretsResult } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { normalizeSecretName } from "../../lib/secret-detect";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useAtomRefsStore } from "../../stores/atom-refs";
@@ -33,6 +34,17 @@ export function SecretsDialog() {
 	const [pendingOverwrite, setPendingOverwrite] = useState<{ name: string; value: string } | null>(null);
 	const [deleting, setDeleting] = useState(false);
 	const requestGenRef = useRef(0);
+	const dialogGenRef = useRef(0);
+	const mountedRef = useRef(true);
+	const savingRef = useRef(false);
+	const deletingRef = useRef(false);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	const normalizedDraftName = name.trim() ? normalizeSecretName(name) : "";
 	const collidesWithSaved =
@@ -43,6 +55,8 @@ export function SecretsDialog() {
 	const refresh = useCallback(async () => {
 		const gen = ++requestGenRef.current;
 		if (!sidecarReady) {
+			setData(null);
+			setLoading(false);
 			setError(t("modelPicker.notConnected"));
 			return;
 		}
@@ -61,14 +75,33 @@ export function SecretsDialog() {
 	}, [sidecarReady, t, tabRpc]);
 
 	useEffect(() => {
-		if (!open) return;
+		dialogGenRef.current += 1;
+		savingRef.current = false;
+		deletingRef.current = false;
+		setSaving(false);
+		setDeleting(false);
+		if (!open) {
+			requestGenRef.current += 1;
+			setPendingDelete(null);
+			setPendingOverwrite(null);
+			return;
+		}
+		setData(null);
+		setError(null);
+		setLoading(false);
 		setName("");
 		setValue("");
 		setEphemeral(false);
 		setPendingDelete(null);
 		setPendingOverwrite(null);
+		void sessionId;
+		void tabId;
 		void refresh();
-	}, [open, refresh]);
+		return () => {
+			dialogGenRef.current += 1;
+			requestGenRef.current += 1;
+		};
+	}, [open, refresh, sessionId, tabId]);
 
 	const insertRefIntoComposer = (secretId: string) => {
 		const ref = `@s:${secretId} `;
@@ -90,10 +123,11 @@ export function SecretsDialog() {
 	};
 
 	const commitSave = async (secretName: string, secretValue: string, isEphemeral: boolean, overwrite: boolean) => {
-		if (!sidecarReady || saving) return;
+		if (!sidecarReady || savingRef.current || saving) return;
 		const originTabId = tabId;
 		const originSessionId = sessionId;
-		const gen = requestGenRef.current;
+		const dialogGen = dialogGenRef.current;
+		savingRef.current = true;
 		setSaving(true);
 		try {
 			const res = await tabRpc.saveSecret({
@@ -107,11 +141,6 @@ export function SecretsDialog() {
 				return;
 			}
 			const saved = res.data as RpcSaveSecretResult | undefined;
-			setPendingOverwrite(null);
-			if (requestGenRef.current === gen) {
-				setName("");
-				setValue("");
-			}
 			useAtomRefsStore.getState().invalidate(`${originTabId ?? "default"}:${originSessionId}`);
 			toast({
 				variant: "success",
@@ -119,16 +148,23 @@ export function SecretsDialog() {
 					? t("secrets.savedEphemeral", { ref: saved.ref })
 					: t("secrets.saved", { ref: saved?.ref ?? "" }),
 			});
+			if (dialogGenRef.current !== dialogGen) return;
+			setPendingOverwrite(null);
+			setName("");
+			setValue("");
 			await refresh();
 		} catch (cause) {
 			toast({ variant: "error", title: t("secrets.title"), message: describeError(cause) });
 		} finally {
-			setSaving(false);
+			if (dialogGenRef.current === dialogGen) {
+				savingRef.current = false;
+				if (mountedRef.current) setSaving(false);
+			}
 		}
 	};
 
 	const handleAdd = async () => {
-		if (!sidecarReady || saving) return;
+		if (!sidecarReady || savingRef.current || saving) return;
 		if (!value.trim()) return;
 		if (!ephemeral && !name.trim()) return;
 		if (collidesWithSaved) {
@@ -139,9 +175,11 @@ export function SecretsDialog() {
 	};
 
 	const handleDelete = async (secretId: string) => {
-		if (!sidecarReady || deleting) return;
+		if (!sidecarReady || deletingRef.current || deleting) return;
 		const originTabId = tabId;
 		const originSessionId = sessionId;
+		const dialogGen = dialogGenRef.current;
+		deletingRef.current = true;
 		setDeleting(true);
 		try {
 			const res = await tabRpc.deleteSecret(secretId);
@@ -151,18 +189,29 @@ export function SecretsDialog() {
 			}
 			useAtomRefsStore.getState().invalidate(`${originTabId ?? "default"}:${originSessionId}`);
 			toast({ variant: "info", message: t("secrets.deleted", { ref: `@s:${secretId}` }) });
+			if (dialogGenRef.current !== dialogGen) return;
 			setPendingDelete(null);
 			await refresh();
 		} catch (cause) {
 			toast({ variant: "error", title: t("secrets.title"), message: describeError(cause) });
 		} finally {
-			setDeleting(false);
+			if (dialogGenRef.current === dialogGen) {
+				deletingRef.current = false;
+				if (mountedRef.current) setDeleting(false);
+			}
 		}
 	};
 
 	return (
 		<>
-			<Modal open={open} onClose={close} title={t("secrets.title")} size="md">
+			<Modal
+				open={open}
+				onClose={() => {
+					if (!saving && !deleting) close();
+				}}
+				title={t("secrets.title")}
+				size="md"
+			>
 				<div className="flex flex-col gap-4">
 					<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-code-bg) px-3 py-2 text-omp-sm">
 						<div className="flex items-center gap-2 text-(--omp-text-secondary)">
@@ -198,8 +247,9 @@ export function SecretsDialog() {
 									<button
 										type="button"
 										aria-pressed={!ephemeral}
+										disabled={saving}
 										onClick={() => setEphemeral(false)}
-										className={`rounded px-2 py-0.5 transition-colors ${
+										className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${
 											!ephemeral
 												? "bg-(--omp-selected-bg) font-medium text-(--omp-text)"
 												: "text-(--omp-muted) hover:text-(--omp-text)"
@@ -210,8 +260,9 @@ export function SecretsDialog() {
 									<button
 										type="button"
 										aria-pressed={ephemeral}
+										disabled={saving}
 										onClick={() => setEphemeral(true)}
-										className={`rounded px-2 py-0.5 transition-colors ${
+										className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${
 											ephemeral
 												? "bg-(--omp-selected-bg) font-medium text-(--omp-text)"
 												: "text-(--omp-muted) hover:text-(--omp-text)"
@@ -225,6 +276,7 @@ export function SecretsDialog() {
 								<Input
 									compact
 									autoComplete="off"
+									disabled={saving}
 									value={name}
 									onChange={e => setName(e.target.value)}
 									placeholder={ephemeral ? t("secrets.nameOptionalPlaceholder") : t("secrets.namePlaceholder")}
@@ -234,11 +286,13 @@ export function SecretsDialog() {
 									compact
 									type="password"
 									autoComplete="new-password"
+									disabled={saving}
 									value={value}
 									onChange={e => setValue(e.target.value)}
 									placeholder={t("secrets.valuePlaceholder")}
 									aria-label={t("secrets.valueLabel")}
 									onKeyDown={e => {
+										if (isImeKeyEvent(e)) return;
 										if (e.key === "Enter") {
 											e.preventDefault();
 											void handleAdd();
@@ -273,7 +327,14 @@ export function SecretsDialog() {
 							<Spinner size="sm" />
 						</div>
 					) : error ? (
-						<p className="text-omp-sm text-(--omp-error)">{error}</p>
+						<div className="flex items-center justify-between gap-2">
+							<p role="alert" className="text-omp-sm text-(--omp-error)">
+								{error}
+							</p>
+							<Button size="sm" variant="secondary" disabled={!sidecarReady} onClick={() => void refresh()}>
+								{t("common.retry")}
+							</Button>
+						</div>
 					) : (
 						<div className="flex flex-col gap-3">
 							<div className="flex flex-col gap-1.5">
@@ -309,7 +370,7 @@ export function SecretsDialog() {
 														size="sm"
 														variant="ghost"
 														icon={<Trash2 size={12} />}
-														disabled={deleting}
+														disabled={deleting || !sidecarReady}
 														aria-label={t("common.delete")}
 														onClick={() => setPendingDelete(item.id)}
 													/>
@@ -349,7 +410,7 @@ export function SecretsDialog() {
 														size="sm"
 														variant="ghost"
 														icon={<Trash2 size={12} />}
-														disabled={deleting}
+														disabled={deleting || !sidecarReady}
 														aria-label={t("common.delete")}
 														onClick={() => void handleDelete(item.id)}
 													/>
@@ -369,7 +430,9 @@ export function SecretsDialog() {
 				message={pendingDelete ? t("secrets.deleteConfirm", { ref: `@s:${pendingDelete}` }) : ""}
 				confirmLabel={t("common.delete")}
 				busy={deleting}
-				onCancel={() => setPendingDelete(null)}
+				onCancel={() => {
+					if (!deleting) setPendingDelete(null);
+				}}
 				onConfirm={() => {
 					if (pendingDelete) void handleDelete(pendingDelete);
 				}}
@@ -380,7 +443,9 @@ export function SecretsDialog() {
 				message={pendingOverwrite ? t("secrets.overwriteConfirm", { ref: `@s:${pendingOverwrite.name}` }) : ""}
 				confirmLabel={t("secrets.overwrite")}
 				busy={saving}
-				onCancel={() => setPendingOverwrite(null)}
+				onCancel={() => {
+					if (!saving) setPendingOverwrite(null);
+				}}
 				onConfirm={() => {
 					if (pendingOverwrite) void commitSave(pendingOverwrite.name, pendingOverwrite.value, false, true);
 				}}

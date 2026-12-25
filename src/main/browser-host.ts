@@ -158,6 +158,20 @@ function isHostInfo(value: unknown): value is RpcBrowserHostInfo {
 	);
 }
 
+export function isAllowedNavigationFrom(currentUrl: string, targetUrl: string): boolean {
+	if (!isPageUrl(targetUrl)) return false;
+	try {
+		const targetProtocol = new URL(targetUrl).protocol;
+		if (targetProtocol === "file:") {
+			const currentProtocol = currentUrl ? new URL(currentUrl).protocol : "";
+			if (currentProtocol === "http:" || currentProtocol === "https:") return false;
+		}
+	} catch {
+		return false;
+	}
+	return true;
+}
+
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -230,7 +244,12 @@ class TabBrowser {
 	action(pageId: number, action: IpcBrowserAction): void {
 		const page = this.#pages.get(pageId);
 		if (!page) return;
+		if (action.action === "close") {
+			this.#closePage(pageId);
+			return;
+		}
 		const contents = page.view.webContents;
+		if (contents.isDestroyed()) return;
 		switch (action.action) {
 			case "navigate":
 				this.#load(page, normalizeAddress(action.url));
@@ -249,9 +268,6 @@ class TabBrowser {
 				return;
 			case "select":
 				this.#select(pageId);
-				return;
-			case "close":
-				this.#closePage(pageId);
 				return;
 			case "devtools":
 				// Chromium hands the page's debugger to DevTools: the agent loses this page.
@@ -344,13 +360,15 @@ class TabBrowser {
 	}
 
 	dispose(): void {
-		this.unlink();
 		this.#disposed = true;
+		this.unlink();
 		for (const page of [...this.#pages.values()]) this.#closePage(page.id);
-		if (this.win.isDestroyed()) return;
-		this.win.off("resize", this.#onWindowResize);
-		this.win.off("restore", this.#onWindowShown);
-		this.win.off("show", this.#onWindowShown);
+		if (!this.win.isDestroyed()) {
+			this.#placeCover(null);
+			this.win.off("resize", this.#onWindowResize);
+			this.win.off("restore", this.#onWindowShown);
+			this.win.off("show", this.#onWindowShown);
+		}
 	}
 
 	#connect(): void {
@@ -416,8 +434,10 @@ class TabBrowser {
 			page.focusEmulation.clear();
 			if (!page.attached) continue;
 			page.attached = false;
-			const debuggerHandle = page.view.webContents.debugger;
-			if (debuggerHandle.isAttached()) debuggerHandle.detach();
+			if (!page.view.webContents.isDestroyed()) {
+				const debuggerHandle = page.view.webContents.debugger;
+				if (debuggerHandle.isAttached()) debuggerHandle.detach();
+			}
 		}
 		// Pages the agent was working in go back to sleep.
 		this.#layout();
@@ -657,10 +677,13 @@ class TabBrowser {
 			this.#changed();
 		});
 		contents.on("will-navigate", event => {
-			if (!isPageUrl(event.url)) event.preventDefault();
+			if (!isAllowedNavigationFrom(contents.getURL(), event.url)) event.preventDefault();
+		});
+		contents.on("will-redirect", event => {
+			if (!isAllowedNavigationFrom(contents.getURL(), event.url)) event.preventDefault();
 		});
 		contents.setWindowOpenHandler(details => {
-			if (!isPageUrl(details.url)) return { action: "deny" };
+			if (!isAllowedNavigationFrom(contents.getURL(), details.url)) return { action: "deny" };
 			return {
 				action: "allow",
 				// Popups become pages of this panel. Electron supplies the
@@ -953,11 +976,12 @@ class TabBrowser {
 
 	/** Push the state to the window once per turn, however many page events fired. */
 	#changed(): void {
-		if (this.#statePending) return;
+		if (this.#disposed || this.#statePending) return;
 		this.#statePending = true;
 		setImmediate(() => {
 			this.#statePending = false;
-			if (!this.win.isDestroyed()) this.win.webContents.send(IPC_EVENTS.BROWSER_STATE, this.state);
+			if (!this.#disposed && !this.win.isDestroyed())
+				this.win.webContents.send(IPC_EVENTS.BROWSER_STATE, this.state);
 		});
 	}
 }

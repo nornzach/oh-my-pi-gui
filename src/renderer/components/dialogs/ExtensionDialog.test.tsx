@@ -6,7 +6,7 @@ import type { ExtensionUIRequest, ExtensionUIResponse, RpcCommand, RpcResponse }
 import * as format from "../../lib/format";
 import { I18nProvider } from "../../lib/i18n";
 import { useAgentPagesStore } from "../../stores/agent-pages";
-import { type ExtensionUiStore, useExtensionUiStore } from "../../stores/extension-ui";
+import { type ExtensionUiStore, readFormDraft, useExtensionUiStore } from "../../stores/extension-ui";
 import {
 	deleteSessionRuntime,
 	sessionRuntimeStore,
@@ -14,6 +14,7 @@ import {
 } from "../../stores/session-runtime-context";
 import { createTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
+import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { ExtensionActivity } from "../chat/dock/ExtensionActivity";
 import { InlineApprovalCard } from "../chat/InlineApprovalCard";
@@ -197,6 +198,7 @@ afterEach(async () => {
 	deleteSessionRuntime("tab-fg");
 	setFocusedSessionRuntime(null);
 	useUiStore.setState({ askInline: false, approvalInline: false });
+	useToastStore.setState({ toasts: [] });
 	vi.restoreAllMocks();
 	document.title = "";
 });
@@ -1082,5 +1084,95 @@ describe("InlineApprovalCard (#125)", () => {
 			id: "appr-rule-2",
 			value: "Deny",
 		});
+	});
+});
+
+describe("ExtensionDialog safety & double-submit guards", () => {
+	it("answers a confirm dialog only once when Approve is clicked twice rapidly", async () => {
+		await mount();
+		await push({
+			type: "extension_ui_request",
+			id: "confirm-once",
+			method: "confirm",
+			title: "Confirm?",
+			message: "Run action",
+		});
+		const approve = buttonWithText("Approve")!;
+		await act(async () => {
+			approve.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+			approve.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
+		});
+		await flush();
+		expect(respondExtensionUi).toHaveBeenCalledTimes(1);
+	});
+
+	it("disables Open in Browser for non-http(s) URLs and catches openExternal rejection", async () => {
+		const openExternal = vi.fn(async () => {
+			throw new Error("browser launch failed");
+		});
+		await mount();
+		(window as unknown as { omp: { system?: { openExternal: typeof openExternal } } }).omp.system = {
+			openExternal,
+		};
+
+		await push({
+			type: "extension_ui_request",
+			id: "unsafe-url",
+			method: "open_url",
+			url: "javascript:alert(1)",
+		});
+		const unsafeBtn = buttonWithText("Open in Browser") as unknown as HTMLButtonElement | undefined;
+		expect(unsafeBtn?.disabled).toBe(true);
+		await click(unsafeBtn as unknown as TestElement);
+		expect(openExternal).not.toHaveBeenCalled();
+
+		await push({ type: "extension_ui_request", id: "cancel-unsafe", method: "cancel", targetId: "unsafe-url" });
+		await push({
+			type: "extension_ui_request",
+			id: "safe-url",
+			method: "open_url",
+			url: "https://example.com/auth",
+		});
+		const safeBtn = buttonWithText("Open in Browser")!;
+		await click(safeBtn);
+		expect(openExternal).toHaveBeenCalledWith("https://example.com/auth");
+		expect(useToastStore.getState().toasts.some(item => item.message?.includes("browser launch failed"))).toBe(true);
+	});
+
+	it("forgets saved FormDialog draft when closed via the Modal close button", async () => {
+		await mount();
+		await push({
+			type: "extension_ui_request",
+			id: "form-close-draft",
+			method: "form",
+			sections: [
+				{
+					title: [{ text: "Setup" }],
+					blocks: [
+						{
+							kind: "field",
+							field: {
+								kind: "text",
+								name: "token",
+								type: "text",
+								multiline: false,
+								label: [{ text: "Token" }],
+								value: "",
+								placeholder: "",
+								required: false,
+								rows: 1,
+							},
+						},
+					],
+				},
+			],
+		});
+		const input = document.querySelector("form input") as unknown as TestElement;
+		await typeInto(input, "secret-draft");
+		expect(readFormDraft("form-close-draft")).toBeDefined();
+
+		const closeBtn = document.querySelector('button[aria-label="Close"]') as unknown as TestElement;
+		await click(closeBtn);
+		expect(readFormDraft("form-close-draft")).toBeUndefined();
 	});
 });

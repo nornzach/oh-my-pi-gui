@@ -23,6 +23,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { RpcPluginDetail, RpcPluginInfo } from "../../../../shared/rpc-types";
 import { describeError } from "../../../lib/errors";
 import { useT } from "../../../lib/i18n";
+import { isImeKeyEvent } from "../../../lib/ime";
 import {
 	capturePluginActivationOrigin,
 	handlePluginActivation,
@@ -31,6 +32,7 @@ import {
 import { useSessionStore } from "../../../stores/session";
 import { toast } from "../../../stores/toast";
 import { Badge, Button, Input, Spinner, TextArea } from "../../common";
+import { hasBlockingPopup, isTopmostDialog } from "../../common/dialog-layer";
 import { ArrayChipEditor } from "../../settings/editors/ArrayChipEditor";
 import { EnumerableSelect } from "../../settings/editors/EnumerableSelect";
 import { RecordKvEditor } from "../../settings/editors/RecordKvEditor";
@@ -62,6 +64,7 @@ function SettingFieldRow({
 	hasStoredValue,
 	error,
 	saving,
+	resetDisabled,
 	replacing,
 	resetState,
 	onDraft,
@@ -82,6 +85,8 @@ function SettingFieldRow({
 	/** Server validation or client assembly error, rendered under the field. */
 	error: string | undefined;
 	saving: boolean;
+	/** Another reset or save is already running. */
+	resetDisabled: boolean;
 	/** Masked complex field is in "replace" mode (empty JSON textarea). */
 	replacing: boolean;
 	resetState: ResetState;
@@ -104,7 +109,8 @@ function SettingFieldRow({
 		resetState === "idle" ? (
 			<button
 				aria-label={t("pluginDetail.reset")}
-				className="omp-pressable shrink-0 rounded p-1 text-(--omp-dim) hover:bg-(--omp-tool-error-bg) hover:text-(--omp-error)"
+				className="omp-pressable shrink-0 rounded p-1 text-(--omp-dim) hover:bg-(--omp-tool-error-bg) hover:text-(--omp-error) disabled:opacity-40"
+				disabled={saving || resetDisabled}
 				onClick={onResetAsk}
 				title={t("pluginDetail.reset")}
 				type="button"
@@ -116,7 +122,7 @@ function SettingFieldRow({
 				<button
 					aria-label={t("pluginDetail.resetConfirm")}
 					className="omp-pressable flex h-5 w-5 items-center justify-center rounded border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] bg-transparent text-(--omp-error) disabled:opacity-40"
-					disabled={resetState === "busy"}
+					disabled={resetState === "busy" || saving || resetDisabled}
 					onClick={onResetConfirm}
 					title={t("pluginDetail.resetConfirm")}
 					type="button"
@@ -126,7 +132,7 @@ function SettingFieldRow({
 				<button
 					aria-label={t("common.cancel")}
 					className="omp-pressable flex h-5 w-5 items-center justify-center rounded text-(--omp-dim) hover:bg-(--omp-bg-tertiary) disabled:opacity-40"
-					disabled={resetState === "busy"}
+					disabled={resetState === "busy" || saving}
 					onClick={onResetCancel}
 					title={t("common.cancel")}
 					type="button"
@@ -314,16 +320,26 @@ export function PluginDetailDrawer({
 	const [replacingKey, setReplacingKey] = useState<string | null>(null);
 	const [resetKey, setResetKey] = useState<string | null>(null);
 	const [resetBusy, setResetBusy] = useState(false);
+	const containerRef = useRef<HTMLDivElement>(null);
+	const mountedRef = useRef(true);
+	const loadRequestRef = useRef(0);
+	const enabledBusyRef = useRef(false);
+	const featuresBusyRef = useRef(false);
+	const savingRef = useRef(false);
+	const resetBusyRef = useRef(false);
 	const savedTimer = useRef<number | undefined>(undefined);
 
 	useEffect(
 		() => () => {
+			mountedRef.current = false;
+			loadRequestRef.current += 1;
 			window.clearTimeout(savedTimer.current);
 		},
 		[],
 	);
 
 	const load = useCallback(async (): Promise<void> => {
+		const request = ++loadRequestRef.current;
 		setLoadError(null);
 		if (!sidecarReady) {
 			setDetail(null);
@@ -333,15 +349,16 @@ export function PluginDetailDrawer({
 		}
 		try {
 			const res = await tabRpc.getPluginDetail(pluginId);
-			if (res.success) {
+			if (request !== loadRequestRef.current || !mountedRef.current) return;
+			if (res.success && res.data && typeof res.data === "object") {
 				setDetail(res.data as RpcPluginDetail);
 			} else {
-				setLoadError(describeError(res.error));
+				setLoadError(res.success ? t("pluginDetail.unknownError") : describeError(res.error));
 			}
 		} catch (cause) {
-			setLoadError(describeError(cause));
+			if (request === loadRequestRef.current && mountedRef.current) setLoadError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (request === loadRequestRef.current && mountedRef.current) setLoading(false);
 		}
 	}, [pluginId, sidecarReady, t, tabRpc.getPluginDetail]);
 
@@ -351,14 +368,21 @@ export function PluginDetailDrawer({
 
 	// Escape closes the drawer, not the whole inventory modal: window-capture
 	// runs before the Modal's document-capture handler, so stopping the event
-	// here keeps staged drafts alive. Skip when an enum dropdown is open — its
-	// own document-bubble Escape closes the dropdown first (SettingsWindow
-	// applies the same guard), so staged drafts are never discarded by a
-	// dropdown-closing keystroke.
+	// here keeps staged drafts alive. Skip during IME composition, when a menu,
+	// enum dropdown, or [data-owns-escape] control is active, or when another
+	// overlay dialog sits on top.
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key !== "Escape") return;
-			if (document.querySelector('[role="listbox"]')) return;
+			if (event.key !== "Escape" || isImeKeyEvent(event) || event.defaultPrevented) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			const ownDialog = containerRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null;
+			if (ownDialog) {
+				if (!isTopmostDialog(ownDialog)) return;
+			} else if (document.querySelector('[role="dialog"]')) {
+				return;
+			}
+			if (hasBlockingPopup(ownDialog, { includeListbox: true })) return;
+			event.preventDefault();
 			event.stopPropagation();
 			onClose();
 		};
@@ -373,12 +397,13 @@ export function PluginDetailDrawer({
 
 	// ---- enabled (set_plugin_enabled — same RPC as the list-row toggle) ----
 	const toggleEnabled = async (next: boolean): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || enabledBusyRef.current) return;
 		const origin = capturePluginActivationOrigin();
 		if (!origin) {
 			toast({ variant: "warning", message: t("pluginActivation.routePending") });
 			return;
 		}
+		enabledBusyRef.current = true;
 		setEnabledBusy(true);
 		try {
 			const res = await tabRpc.setPluginEnabled(pluginId, next, plugin.scope);
@@ -398,7 +423,8 @@ export function PluginDetailDrawer({
 				toast({ variant: "error", title: t("invPanel.pluginToggleFailed"), message: String(cause) });
 			}
 		} finally {
-			setEnabledBusy(false);
+			enabledBusyRef.current = false;
+			if (mountedRef.current) setEnabledBusy(false);
 		}
 	};
 
@@ -417,31 +443,32 @@ export function PluginDetailDrawer({
 	};
 
 	const saveFeatures = async (): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || featuresDraft === null || featuresBusyRef.current) return;
 		const origin = capturePluginActivationOrigin();
 		if (!origin) {
 			setFeaturesError(t("pluginActivation.routePending"));
 			return;
 		}
-		if (featuresDraft === null || featuresBusy) return;
+		featuresBusyRef.current = true;
 		setFeaturesBusy(true);
 		setFeaturesError(null);
 		try {
 			const res = await tabRpc.setPluginFeatures(pluginId, featuresDraft);
 			const failure = mutationError(res, t("pluginDetail.unknownError"));
 			if (failure !== null) {
-				if (isPluginActivationOriginActive(origin)) setFeaturesError(failure);
+				if (isPluginActivationOriginActive(origin) && mountedRef.current) setFeaturesError(failure);
 				return;
 			}
 			const data = res.data as { activation?: string } | undefined;
 			await handlePluginActivation(data?.activation, { pluginId, expected: "enabled" }, origin);
 			if (!isPluginActivationOriginActive(origin)) return;
-			setFeaturesDraft(null);
+			if (mountedRef.current) setFeaturesDraft(null);
 			await load();
 		} catch (cause) {
-			if (isPluginActivationOriginActive(origin)) setFeaturesError(describeError(cause));
+			if (isPluginActivationOriginActive(origin) && mountedRef.current) setFeaturesError(describeError(cause));
 		} finally {
-			setFeaturesBusy(false);
+			featuresBusyRef.current = false;
+			if (mountedRef.current) setFeaturesBusy(false);
 		}
 	};
 
@@ -473,6 +500,7 @@ export function PluginDetailDrawer({
 				if (!(field.key in drafts)) return false;
 				const draft = drafts[field.key];
 				if (field.secret) {
+					if (field.kind === "boolean") return typeof draft === "boolean";
 					// Write-only — empty means keep; complex kinds write only from replace mode.
 					if (field.kind === "stringArray" || field.kind === "record" || field.kind === "json") {
 						return replacingKey === field.key && typeof draft === "string" && draft.trim() !== "";
@@ -498,75 +526,93 @@ export function PluginDetailDrawer({
 	};
 
 	const saveSettings = async (): Promise<void> => {
-		if (!sidecarReady || !detail || saving || dirtyKeys.length === 0) return;
+		if (!sidecarReady || !detail || savingRef.current || resetBusyRef.current || dirtyKeys.length === 0) return;
+		savingRef.current = true;
 		setSaving(true);
 		const failures: Record<string, string> = {};
 		const succeeded: string[] = [];
-		for (const field of fields) {
-			if (!dirtyKeys.includes(field.key)) continue;
-			const assembled = assembleFieldValue(field, drafts[field.key]);
-			if (!assembled.ok) {
-				// Client-side assembly failure — keep the draft, flag the field.
-				failures[field.key] = assembleErrorText(assembled.error);
-				continue;
-			}
-			try {
-				const res = await tabRpc.setPluginSetting(pluginId, field.key, assembled.value);
-				const failure = mutationError(res, t("pluginDetail.unknownError"));
-				if (failure !== null) {
-					// Server-side validation — keep the user's input in place.
-					failures[field.key] = failure;
-				} else {
-					succeeded.push(field.key);
+		try {
+			for (const field of fields) {
+				if (!dirtyKeys.includes(field.key)) continue;
+				const assembled = assembleFieldValue(field, drafts[field.key]);
+				if (!assembled.ok) {
+					// Client-side assembly failure — keep the draft, flag the field.
+					failures[field.key] = assembleErrorText(assembled.error);
+					continue;
 				}
-			} catch (cause) {
-				failures[field.key] = describeError(cause);
+				try {
+					const res = await tabRpc.setPluginSetting(pluginId, field.key, assembled.value);
+					const failure = mutationError(res, t("pluginDetail.unknownError"));
+					if (failure !== null) {
+						// Server-side validation — keep the user's input in place.
+						failures[field.key] = failure;
+					} else {
+						succeeded.push(field.key);
+					}
+				} catch (cause) {
+					failures[field.key] = describeError(cause);
+				}
 			}
+			if (!mountedRef.current) return;
+			if (succeeded.length > 0) {
+				setDrafts(prev => {
+					const next = { ...prev };
+					for (const key of succeeded) delete next[key];
+					return next;
+				});
+				if (replacingKey !== null && succeeded.includes(replacingKey)) setReplacingKey(null);
+			}
+			setFieldErrors(failures);
+			if (succeeded.length > 0 && Object.keys(failures).length === 0) {
+				setSavedTick(true);
+				window.clearTimeout(savedTimer.current);
+				savedTimer.current = window.setTimeout(() => setSavedTick(false), 2000);
+			}
+			// Reload may change derived values — refetch whenever at least one key was persisted.
+			if (succeeded.length > 0) await load();
+		} finally {
+			savingRef.current = false;
+			if (mountedRef.current) setSaving(false);
 		}
-		if (succeeded.length > 0) {
-			setDrafts(prev => {
-				const next = { ...prev };
-				for (const key of succeeded) delete next[key];
-				return next;
-			});
-			if (replacingKey !== null && succeeded.includes(replacingKey)) setReplacingKey(null);
-		}
-		setFieldErrors(failures);
-		setSaving(false);
-		if (succeeded.length > 0 && Object.keys(failures).length === 0) {
-			setSavedTick(true);
-			window.clearTimeout(savedTimer.current);
-			savedTimer.current = window.setTimeout(() => setSavedTick(false), 2000);
-		}
-		// Reload may change derived values — the refetch is the source of truth.
-		await load();
 	};
 
 	const resetField = async (field: SettingField): Promise<void> => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || resetBusyRef.current || savingRef.current) return;
+		resetBusyRef.current = true;
 		setResetBusy(true);
 		try {
 			const res = await tabRpc.deletePluginSetting(pluginId, field.key);
 			const failure = mutationError(res, t("pluginDetail.unknownError"));
 			if (failure !== null) {
-				setFieldErrors(prev => ({ ...prev, [field.key]: failure }));
+				if (mountedRef.current) setFieldErrors(prev => ({ ...prev, [field.key]: failure }));
 				return;
 			}
-			clearDraft(field.key);
-			if (replacingKey === field.key) setReplacingKey(null);
+			if (mountedRef.current) {
+				clearDraft(field.key);
+				setFieldErrors(prev => {
+					if (!(field.key in prev)) return prev;
+					const rest = { ...prev };
+					delete rest[field.key];
+					return rest;
+				});
+				if (replacingKey === field.key) setReplacingKey(null);
+			}
 			await load();
 		} catch (cause) {
-			setFieldErrors(prev => ({ ...prev, [field.key]: describeError(cause) }));
+			if (mountedRef.current) setFieldErrors(prev => ({ ...prev, [field.key]: describeError(cause) }));
 		} finally {
-			setResetBusy(false);
-			setResetKey(null);
+			resetBusyRef.current = false;
+			if (mountedRef.current) {
+				setResetBusy(false);
+				setResetKey(null);
+			}
 		}
 	};
 
 	const failedCount = Object.keys(fieldErrors).length;
 
 	return (
-		<div className="omp-slide-in-right absolute inset-0 z-10 flex flex-col bg-(--omp-modal-bg)">
+		<div className="omp-slide-in-right absolute inset-0 z-10 flex flex-col bg-(--omp-modal-bg)" ref={containerRef}>
 			<div className="flex shrink-0 items-center gap-2 border-b border-(--omp-border-muted) px-4 py-2.5">
 				<button
 					aria-label={t("pluginDetail.back")}
@@ -732,6 +778,7 @@ export function PluginDetailDrawer({
 													onResetCancel={() => setResetKey(null)}
 													onResetConfirm={() => void resetField(field)}
 													replacing={replacingKey === field.key}
+													resetDisabled={resetBusy}
 													resetState={
 														resetKey === field.key ? (resetBusy ? "busy" : "confirming") : "idle"
 													}

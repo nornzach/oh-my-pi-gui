@@ -343,4 +343,13 @@ describe("ModelRolesWindow thinking levels", () => {
 
 		expect(setModelRole).toHaveBeenCalledWith("smol", "acme/thinker", "off");
 	});
+
+	it("marks the role dropdown listbox with data-owns-escape so Escape closes only the dropdown", async () => {
+		await mountLevelRoles();
+		await act(async () => byLabel("Model for Fast")?.click());
+		const listbox = document.body.querySelector('[role="listbox"]');
+		expect(listbox).not.toBeNull();
+		expect(listbox?.hasAttribute("data-owns-escape")).toBe(true);
+		expect(useUiStore.getState().modelRolesOpen).toBe(true);
+	});
 });

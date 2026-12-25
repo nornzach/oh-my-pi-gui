@@ -33,7 +33,7 @@ function provider(id: string, disabled: boolean): ProviderInfo {
 }
 
 const command = vi.fn(
-	async (): Promise<RpcResponse> => ({
+	async (_payload?: unknown, _tabId?: unknown): Promise<RpcResponse> => ({
 		type: "response",
 		command: "get_providers",
 		success: true,
@@ -175,5 +175,10 @@ describe("ModelValueSelect", () => {
 
 		await scroll(document.body.firstElementChild as Element);
 		expect(listbox()).toBeNull();
+	});
+
+	it("forces a fresh catalog read on open so newly added providers/models appear immediately", async () => {
+		await openDropdown();
+		expect(command.mock.calls[0]?.[0]).toMatchObject({ type: "get_providers", forceRefresh: true });
 	});
 });

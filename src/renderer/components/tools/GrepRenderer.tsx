@@ -1,5 +1,7 @@
 import { Search } from "lucide-react";
-import { cx, escapeHtml, escapeRegExp, resultDetails, resultText } from "../../lib/format";
+import type { ReactNode } from "react";
+import { OutputText } from "../../lib/ansi";
+import { cx, escapeRegExp, resultDetails, resultText, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { GREP_PREVIEW_MATCHES, PREVIEW_SCROLL_MD, PREVIEW_SCROLL_SM } from "../../lib/preview";
 import { PathLink } from "./PathLink";
@@ -132,22 +134,33 @@ function countMatches(groups: FileGroup[]): number {
 	return n;
 }
 
-/** Content with the search pattern wrapped in highlight marks (HTML-safe). */
+/** Content with the search pattern wrapped in highlight marks (pure React, entity-safe). */
 function HighlightedContent({ content, pattern }: { content: string; pattern: string }) {
-	const html = pattern
-		? escapeHtml(content).replace(
-				new RegExp(escapeRegExp(escapeHtml(pattern)), "gi"),
-				m => `<mark class="omp-hl">${m}</mark>`,
-			)
-		: escapeHtml(content);
-	return (
-		// biome-ignore lint/security/noDangerouslySetInnerHtml: content and pattern are escapeHtml'd first; only <mark> wrappers are added
-		<span dangerouslySetInnerHTML={{ __html: html }} />
-	);
+	const clean = sanitizeToolText(content);
+	if (!pattern) return <span>{clean}</span>;
+	const matcher = new RegExp(escapeRegExp(pattern), "gi");
+	const parts: ReactNode[] = [];
+	let cursor = 0;
+	let matchIndex = 0;
+	for (const match of clean.matchAll(matcher)) {
+		const start = match.index ?? 0;
+		const hit = match[0];
+		if (!hit) break;
+		if (start > cursor) parts.push(clean.slice(cursor, start));
+		parts.push(
+			<mark className="omp-hl" key={matchIndex++}>
+				{hit}
+			</mark>,
+		);
+		cursor = start + hit.length;
+	}
+	if (parts.length === 0) return <span>{clean}</span>;
+	if (cursor < clean.length) parts.push(clean.slice(cursor));
+	return <span>{parts}</span>;
 }
 
 /** Grep: match/file counts + truncation meta, grouped per-file match list. */
-export function GrepRenderer({ args, result, isPartial, partialResult }: ToolRendererProps) {
+export function GrepRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
 	const pattern = typeof args.pattern === "string" ? args.pattern : "";
 	const effective = isPartial ? partialResult : result;
@@ -212,7 +225,16 @@ export function GrepRenderer({ args, result, isPartial, partialResult }: ToolRen
 					)}
 				</span>
 			</div>
-			{renderedGroups.length > 0 && (
+			{isError ? (
+				<pre
+					className={cx(
+						"whitespace-pre-wrap break-words rounded bg-[var(--omp-tool-error-bg)] px-2 py-1.5 font-mono text-omp-sm text-[var(--omp-error)]",
+						PREVIEW_SCROLL_SM,
+					)}
+				>
+					{text ? <OutputText text={text} /> : t("tools.grep.noMatches")}
+				</pre>
+			) : renderedGroups.length > 0 ? (
 				<div
 					className={cx(
 						"rounded bg-[var(--omp-code-bg)] py-1 font-mono text-omp-sm leading-[1.5]",
@@ -259,8 +281,7 @@ export function GrepRenderer({ args, result, isPartial, partialResult }: ToolRen
 						</div>
 					)}
 				</div>
-			)}
-			{renderedGroups.length === 0 &&
+			) : (
 				!isPartial &&
 				(text ? (
 					<pre
@@ -269,11 +290,12 @@ export function GrepRenderer({ args, result, isPartial, partialResult }: ToolRen
 							PREVIEW_SCROLL_SM,
 						)}
 					>
-						{text}
+						<OutputText text={text} />
 					</pre>
 				) : (
 					<div className="text-omp-sm italic text-[var(--omp-dim)]">{t("tools.grep.noMatches")}</div>
-				))}
+				))
+			)}
 		</div>
 	);
 }

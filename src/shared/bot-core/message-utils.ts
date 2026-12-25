@@ -26,17 +26,30 @@ export function parseQualifiedModel(raw: string): { provider: string; modelId: s
 	return { provider: trimmed.slice(0, slash), modelId: trimmed.slice(slash + 1) };
 }
 
+/** Slice up to `maxUnits` UTF-16 code units without splitting a surrogate pair. */
+export function safeSlice(input: string, maxUnits: number): string {
+	if (!Number.isFinite(maxUnits) || maxUnits <= 0) return "";
+	const cap = Math.floor(maxUnits);
+	if (input.length <= cap) return input;
+	const lastCode = input.charCodeAt(cap - 1);
+	if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+		return input.slice(0, cap - 1);
+	}
+	return input.slice(0, cap);
+}
+
 export async function runWithConcurrency<T>(
 	items: readonly T[],
 	limit: number,
 	worker: (item: T) => Promise<void>,
 ): Promise<void> {
-	if (items.length <= 1 || limit <= 1) {
+	const concurrency = Number.isFinite(limit) ? Math.floor(limit) : 1;
+	if (items.length <= 1 || concurrency <= 1) {
 		for (const item of items) await worker(item);
 		return;
 	}
 	let cursor = 0;
-	const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+	const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
 		for (;;) {
 			const idx = cursor++;
 			if (idx >= items.length) break;
@@ -104,7 +117,7 @@ export function formatToolPreview(result: unknown): string | null {
 		}
 	}
 	// Redact over a wider window before slicing so secrets straddling char 600 are never truncated unredacted (#15).
-	return redactBotSecrets(raw.slice(0, TOOL_PREVIEW_REDACT_WINDOW)).slice(0, TOOL_PREVIEW_MAX_CHARS);
+	return safeSlice(redactBotSecrets(safeSlice(raw, TOOL_PREVIEW_REDACT_WINDOW)), TOOL_PREVIEW_MAX_CHARS);
 }
 
 export function extractBriefMission(instructions: string): string {
@@ -123,7 +136,7 @@ export function extractBriefMission(instructions: string): string {
 		);
 	const first = lines[0] ?? "";
 	if (first.length <= 96) return first;
-	return `${first.slice(0, 95)}…`;
+	return `${safeSlice(first, 95)}…`;
 }
 
 export function buildSubBotCheckInMessage(bot: BotProfile, creatorName?: string): string {

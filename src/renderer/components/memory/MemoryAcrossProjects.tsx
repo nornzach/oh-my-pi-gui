@@ -44,6 +44,7 @@ function ProjectPreview({
 	useEffect(() => {
 		if (!seen) return;
 		let cancelled = false;
+		setOverview(null);
 		setError(null);
 		void rpc
 			.getMemoryOverview(project.cwd)
@@ -60,7 +61,7 @@ function ProjectPreview({
 	}, [project.cwd, rpc, seen]);
 
 	const sources = overview?.sources.filter(source => source.state !== "old") ?? [];
-	const summary = overview?.summary.trim() || overview?.notes[0]?.text || overview?.lessons[0]?.text;
+	const summary = overview?.summary?.trim() || overview?.notes[0]?.text || overview?.lessons[0]?.text;
 	return (
 		<article className="omp-card min-w-0 p-3" ref={card}>
 			<h3>

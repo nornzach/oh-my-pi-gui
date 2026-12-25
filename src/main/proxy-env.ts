@@ -72,9 +72,10 @@ function directEnvVars(inherited: NodeJS.ProcessEnv): Record<string, string> {
 	return Object.fromEntries([...names].map(name => [name, ""]));
 }
 
-/** Accept "127.0.0.1:7890" shorthand; keep explicit schemes as-is. */
-function normalizeProxyUrl(raw: string): string {
+/** Accept "127.0.0.1:7890" shorthand; keep explicit schemes as-is. Reject control chars / whitespace. */
+function normalizeProxyUrl(raw: string): string | null {
 	const trimmed = raw.trim();
+	if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return null;
 	if (trimmed.includes("://")) return trimmed;
 	return `http://${trimmed}`;
 }
@@ -87,7 +88,8 @@ function normalizeProxyUrl(raw: string): string {
 function parsePacResult(pac: string): { url?: string; socksOnly: boolean } {
 	let sawSocks = false;
 	for (const entry of pac.split(";")) {
-		const [kind, endpoint] = entry.trim().split(/\s+/, 2);
+		const [rawKind, endpoint] = entry.trim().split(/\s+/, 2);
+		const kind = rawKind?.toUpperCase();
 		if (kind === "DIRECT") break;
 		if (!endpoint) continue;
 		if (kind === "PROXY") return { url: `http://${endpoint}`, socksOnly: false };
@@ -116,7 +118,7 @@ export async function resolveProxyForSpawn({
 
 	if (typeof pref === "string" && pref.trim()) {
 		const url = normalizeProxyUrl(pref);
-		if (!isUnsupportedProxyUrl(url)) {
+		if (url && !isUnsupportedProxyUrl(url)) {
 			// The setting replaces every standard variable, so only a per-provider one can go unnoticed.
 			reportVars(unusableVars.filter(name => PROVIDER_PROXY_VAR.test(name)));
 			return { env: proxyEnvVars(url, noProxy), dropped };

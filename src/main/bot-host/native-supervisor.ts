@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +8,7 @@ import type { Subprocess } from "bun";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
+import { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
 import type {
 	BotActMode,
 	BotComputerTakeover,
@@ -23,8 +24,11 @@ import {
 	type BotHostSupervisor,
 	type ExecSession,
 	MAX_FILE_BODY_BYTES,
+	RequestBodyError,
 	type SupervisorContainer,
 } from "./supervisor-client";
+
+export { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const MAX_COMMAND_OUTPUT_BYTES = 12 * 1024 * 1024;
@@ -38,6 +42,7 @@ const FORBIDDEN_WORKDIR_PREFIXES = [
 	"/System",
 	"/Library",
 	"/private/etc",
+	"/private/var/root",
 	"/var/root",
 	"/proc",
 	"/sys",
@@ -57,6 +62,27 @@ interface NativeBotRecord {
 	startedAt: number | null;
 }
 
+function resolveRealPathOrNearestAncestor(targetPath: string): string {
+	const resolved = path.resolve(targetPath);
+	const missingSegments: string[] = [];
+	let current = resolved;
+	for (;;) {
+		try {
+			const real = realpathSync(current);
+			return missingSegments.length > 0 ? path.join(real, ...missingSegments.reverse()) : real;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") {
+				return resolved;
+			}
+			const parent = path.dirname(current);
+			if (parent === current) return resolved;
+			missingSegments.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
 export function validateNativeWorkDir(raw: string): string | null {
 	let trimmed = raw.trim();
 	if (!trimmed || trimmed.includes("\0")) return null;
@@ -66,16 +92,27 @@ export function validateNativeWorkDir(raw: string): string | null {
 	}
 	if (!path.isAbsolute(trimmed)) return null;
 	const resolved = path.resolve(trimmed);
-	if (resolved === "/" || resolved === path.resolve(os.homedir())) return null;
-	for (const forbidden of FORBIDDEN_WORKDIR_PREFIXES) {
-		if (resolved === forbidden || resolved.startsWith(`${forbidden}/`)) return null;
+	const canonical = resolveRealPathOrNearestAncestor(resolved);
+	const caseInsensitive = process.platform === "darwin" || process.platform === "win32";
+	const norm = (value: string) => (caseInsensitive ? value.toLowerCase() : value);
+	const homeResolved = path.resolve(os.homedir());
+	const homeCanonical = resolveRealPathOrNearestAncestor(homeResolved);
+	const candidates = [resolved, canonical];
+	for (const candidate of candidates) {
+		const c = norm(candidate);
+		if (c === "/" || c === norm(homeResolved) || c === norm(homeCanonical)) return null;
+		for (const forbidden of FORBIDDEN_WORKDIR_PREFIXES) {
+			const f = norm(forbidden);
+			if (c === f || c.startsWith(`${f}/`)) return null;
+		}
+		for (const sensitive of [".ssh", ".gnupg", ".aws", ".kube", ".docker"]) {
+			for (const baseHome of [homeResolved, homeCanonical]) {
+				const sensPath = norm(path.join(baseHome, sensitive));
+				if (c === sensPath || c.startsWith(`${sensPath}${path.sep}`)) return null;
+			}
+		}
 	}
-	const home = path.resolve(os.homedir());
-	for (const sensitive of [".ssh", ".gnupg", ".aws", ".kube", ".docker"]) {
-		const sensPath = path.join(home, sensitive);
-		if (resolved === sensPath || resolved.startsWith(`${sensPath}${path.sep}`)) return null;
-	}
-	return resolved;
+	return canonical;
 }
 
 function resolveDefaultOmpBin(explicit?: string): string {
@@ -192,131 +229,183 @@ async function readLinuxMemAvailableBytes(): Promise<number | null> {
 	return null;
 }
 
+const SHELL_BOUNDARY_BEFORE = new Set([" ", "\t", "\n", "\r", "=", ":", "(", ";", "&", "|", "<", ">", "'", '"', "`"]);
+const SHELL_BOUNDARY_AFTER = new Set(["/", " ", "\t", "\n", "\r", ":", ")", ";", "&", "|", "<", ">", "'", '"', "`"]);
+
+function escapeForShellContext(value: string, quote: "none" | "single" | "double"): string {
+	if (quote === "single") {
+		return value.replaceAll("'", "'\\''");
+	}
+	if (quote === "double") {
+		return value.replace(/(["\\$`])/g, "\\$1");
+	}
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Safely rewrite virtual container paths (`/data/.omp/agent/sessions`, `/data/.omp/agent`,
+ * `/data/workspace`) inside POSIX shell script strings (`sh -c "<script>"`) while honoring
+ * quote context so host paths containing spaces or shell metacharacters cannot inject syntax.
+ */
+export function rewriteVirtualPathsInShellScript(
+	script: string,
+	mappings: { sessionDir: string; agentDir: string; workspaceDir: string },
+): { script: string; rewroteSessions: boolean } {
+	if (!script.includes("/data/.omp/agent") && !script.includes("/data/workspace")) {
+		return { script, rewroteSessions: false };
+	}
+	const rules: Array<{ prefix: string; target: string; isSessions: boolean }> = [
+		{ prefix: "/data/.omp/agent/sessions", target: mappings.sessionDir, isSessions: true },
+		{ prefix: "/data/.omp/agent", target: mappings.agentDir, isSessions: false },
+		{ prefix: "/data/workspace", target: mappings.workspaceDir, isSessions: false },
+	];
+
+	let out = "";
+	type QuoteFrame = { quote: "none" | "single" | "double"; subshell?: "dollar" | "backtick"; parenDepth: number };
+	const stack: QuoteFrame[] = [{ quote: "none", parenDepth: 0 }];
+	const currentFrame = () => stack[stack.length - 1]!;
+	let rewroteSessions = false;
+	let i = 0;
+
+	while (i < script.length) {
+		const frame = currentFrame();
+		const ch = script[i]!;
+		if (frame.quote === "none") {
+			if (ch === "\\" && i + 1 < script.length) {
+				out += script.slice(i, i + 2);
+				i += 2;
+				continue;
+			}
+			if (ch === "'") {
+				frame.quote = "single";
+				out += ch;
+				i += 1;
+				continue;
+			}
+			if (ch === '"') {
+				frame.quote = "double";
+				out += ch;
+				i += 1;
+				continue;
+			}
+			if (ch === "$" && script[i + 1] === "(") {
+				stack.push({ quote: "none", subshell: "dollar", parenDepth: 0 });
+				out += "$(";
+				i += 2;
+				continue;
+			}
+			if (ch === "`") {
+				if (frame.subshell === "backtick" && stack.length > 1) {
+					stack.pop();
+				} else {
+					stack.push({ quote: "none", subshell: "backtick", parenDepth: 0 });
+				}
+				out += ch;
+				i += 1;
+				continue;
+			}
+			if (frame.subshell === "dollar") {
+				if (ch === "(") {
+					frame.parenDepth += 1;
+					out += ch;
+					i += 1;
+					continue;
+				}
+				if (ch === ")") {
+					if (frame.parenDepth > 0) {
+						frame.parenDepth -= 1;
+					} else if (stack.length > 1) {
+						stack.pop();
+					}
+					out += ch;
+					i += 1;
+					continue;
+				}
+			}
+		} else if (frame.quote === "single") {
+			if (ch === "'") {
+				frame.quote = "none";
+				out += ch;
+				i += 1;
+				continue;
+			}
+		} else {
+			if (ch === "\\" && i + 1 < script.length) {
+				out += script.slice(i, i + 2);
+				i += 2;
+				continue;
+			}
+			if (ch === '"') {
+				frame.quote = "none";
+				out += ch;
+				i += 1;
+				continue;
+			}
+			if (ch === "$" && script[i + 1] === "(") {
+				stack.push({ quote: "none", subshell: "dollar", parenDepth: 0 });
+				out += "$(";
+				i += 2;
+				continue;
+			}
+			if (ch === "`") {
+				stack.push({ quote: "none", subshell: "backtick", parenDepth: 0 });
+				out += ch;
+				i += 1;
+				continue;
+			}
+		}
+
+		if (ch === "/") {
+			const prev = i === 0 ? null : script[i - 1]!;
+			const atBoundaryBefore = prev === null || SHELL_BOUNDARY_BEFORE.has(prev);
+			if (atBoundaryBefore) {
+				let matched = false;
+				for (const rule of rules) {
+					if (!script.startsWith(rule.prefix, i)) continue;
+					const nextIdx = i + rule.prefix.length;
+					const nextChar = nextIdx < script.length ? script[nextIdx]! : null;
+					if (nextChar !== null && !SHELL_BOUNDARY_AFTER.has(nextChar)) continue;
+					out += escapeForShellContext(rule.target, currentFrame().quote);
+					if (rule.isSessions) rewroteSessions = true;
+					i = nextIdx;
+					matched = true;
+					break;
+				}
+				if (matched) continue;
+			}
+		}
+
+		out += ch;
+		i += 1;
+	}
+
+	return { script: out, rewroteSessions };
+}
+
+function killProcessGroup(
+	proc: Subprocess<"pipe" | "ignore", "pipe", "pipe">,
+	signal: NodeJS.Signals = "SIGTERM",
+): void {
+	const pid = proc.pid;
+	if (process.platform !== "win32" && Number.isInteger(pid) && pid > 0) {
+		try {
+			process.kill(-pid, signal);
+			return;
+		} catch {
+			// Fall back to direct child kill when group already exited or unsupported.
+		}
+	}
+	try {
+		proc.kill(signal);
+	} catch {
+		// ignore already exited child
+	}
+}
+
 /**
  * Zero-Docker BotHostSupervisor that runs bots directly on the remote host OS
  * (macOS, Linux desktop, or headless Linux) with full native CPU/GPU/app access.
  */
-interface BunYamlApi {
-	parse(input: string): unknown;
-	stringify(value: unknown, replacer?: null, space?: number): string;
-}
-
-function getBunYaml(): BunYamlApi | null {
-	const candidate = (Bun as unknown as { YAML?: Partial<BunYamlApi> }).YAML;
-	if (candidate && typeof candidate.parse === "function" && typeof candidate.stringify === "function") {
-		return candidate as BunYamlApi;
-	}
-	return null;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-/**
- * Merge portable `models.yml` provider definitions without clobbering existing remote providers.
- */
-export function mergeModelsYamlStrings(existingRaw: string | null, seedRaw: string): string {
-	if (!existingRaw?.trim()) return seedRaw;
-	const yamlApi = getBunYaml();
-	if (!yamlApi) return existingRaw;
-	try {
-		const existing = yamlApi.parse(existingRaw);
-		const seed = yamlApi.parse(seedRaw);
-		if (!isPlainRecord(existing) || !isPlainRecord(seed)) return existingRaw;
-		const existingProviders = isPlainRecord(existing.providers) ? existing.providers : {};
-		const seedProviders = isPlainRecord(seed.providers) ? seed.providers : {};
-		const mergedProviders = { ...seedProviders, ...existingProviders };
-		return `${yamlApi.stringify({ ...seed, ...existing, providers: mergedProviders }, null, 2).trimEnd()}\n`;
-	} catch {
-		return existingRaw;
-	}
-}
-
-/**
- * Merge active, unsealed `auth_credentials` rows from an incoming seed `agent.db` into
- * an existing host `agent.db` via SQLite transactions (safe under WAL, never clobbers
- * existing active credentials for a provider, while importing missing ones like `devin`).
- */
-export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes: Uint8Array): Promise<number> {
-	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-merge-"));
-	const seedPath = path.join(tmpDir, "seed.db");
-	let seedDb: Database | null = null;
-	let targetDb: Database | null = null;
-	try {
-		await fs.chmod(tmpDir, 0o700);
-		await fs.writeFile(seedPath, seedDbBytes, { mode: 0o600 });
-		seedDb = new Database(seedPath, { readonly: true });
-		const hasSeedTable = seedDb
-			.query("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials'")
-			.get();
-		if (!hasSeedTable) return 0;
-
-		const incomingRows = seedDb
-			.query(
-				"SELECT provider, credential_type, data, identity_key, created_at, updated_at FROM auth_credentials WHERE disabled_cause IS NULL AND salt IS NULL",
-			)
-			.all() as Array<{
-			provider: string;
-			credential_type: string;
-			data: string;
-			identity_key: string | null;
-			created_at: number;
-			updated_at: number;
-		}>;
-		if (incomingRows.length === 0) return 0;
-
-		targetDb = new Database(targetDbPath);
-		const hasTargetTable = targetDb
-			.query("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials'")
-			.get();
-		if (!hasTargetTable) return 0;
-
-		const existingActiveProviders = new Set(
-			(
-				targetDb
-					.query("SELECT DISTINCT provider FROM auth_credentials WHERE disabled_cause IS NULL")
-					.all() as Array<{ provider: string }>
-			).map(r => r.provider),
-		);
-
-		const insertStmt = targetDb.query(
-			"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at, salt) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)",
-		);
-		let mergedCount = 0;
-		const tx = targetDb.transaction(() => {
-			for (const row of incomingRows) {
-				if (existingActiveProviders.has(row.provider)) continue;
-				insertStmt.run(
-					row.provider,
-					row.credential_type,
-					row.data,
-					row.identity_key ?? null,
-					row.created_at ?? Math.floor(Date.now() / 1000),
-					row.updated_at ?? Math.floor(Date.now() / 1000),
-				);
-				mergedCount += 1;
-			}
-		});
-		tx();
-		return mergedCount;
-	} catch {
-		return 0;
-	} finally {
-		try {
-			seedDb?.close();
-		} catch {
-			// ignore
-		}
-		try {
-			targetDb?.close();
-		} catch {
-			// ignore
-		}
-		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
-	}
-}
-
 async function writePrivateFileNoFollow(filePath: string, content: string | Uint8Array): Promise<void> {
 	const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
 	const handle = await fs.open(filePath, flags, 0o600);
@@ -341,7 +430,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	readonly #platform: NodeJS.Platform;
 	readonly #getBotWorkDir?: (botId: string) => string | null;
 	readonly #botStates = new Map<string, NativeBotRecord>();
-	readonly #activeProcs = new Map<string, Set<Subprocess<"pipe", "pipe", "pipe">>>();
+	readonly #activeProcs = new Map<string, Set<Subprocess<"pipe" | "ignore", "pipe", "pipe">>>();
 
 	constructor(options: NativeHostSupervisorOptions) {
 		this.#dataDir = path.resolve(options.dataDir);
@@ -359,7 +448,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	#sanitizeBotId(botId: string): string {
 		const clean = botId.trim();
 		if (!clean || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(clean) || clean.includes("..")) {
-			throw new Error("Invalid bot id.");
+			throw new RequestBodyError("Invalid bot id.", 400);
 		}
 		return clean;
 	}
@@ -400,6 +489,9 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		botId: string,
 		rawPath: string,
 	): { rootDir: string; fullPath: string; namespace: "workspace" | "sessions" | "agent" } {
+		if (/[\0\r\n]/.test(rawPath)) {
+			throw new RequestBodyError("Invalid file path.", 400);
+		}
 		const normalized = posixPath.normalize(rawPath.trim() || "/data/workspace");
 		let rootDir: string;
 		let relative: string;
@@ -418,12 +510,12 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			relative = normalized === "/data/.omp/agent" ? "" : normalized.slice("/data/.omp/agent/".length);
 			namespace = "agent";
 		} else {
-			throw new Error(`Path must stay under /data/workspace or /data/.omp/agent: ${rawPath}`);
+			throw new RequestBodyError(`Path must stay under /data/workspace or /data/.omp/agent: ${rawPath}`, 400);
 		}
 		const resolvedRoot = path.resolve(rootDir);
 		const fullPath = relative ? path.resolve(resolvedRoot, relative) : resolvedRoot;
 		if (fullPath !== resolvedRoot && !fullPath.startsWith(`${resolvedRoot}${path.sep}`)) {
-			throw new Error("Resolved path escapes allowed root directory.");
+			throw new RequestBodyError("Resolved path escapes allowed root directory.", 400);
 		}
 		return { rootDir: resolvedRoot, fullPath, namespace };
 	}
@@ -432,7 +524,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
 		const realTarget = await fs.realpath(targetPath);
 		if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
-			throw new Error("Path escapes root directory via symlink.");
+			throw new RequestBodyError("Path escapes root directory via symlink.", 400);
 		}
 		return realTarget;
 	}
@@ -441,7 +533,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const realRoot = await fs.realpath(rootDir).catch(() => path.resolve(rootDir));
 		const rel = path.relative(path.resolve(rootDir), path.resolve(targetDir));
 		if (rel.startsWith("..") || path.isAbsolute(rel)) {
-			throw new Error("Target directory escapes root directory.");
+			throw new RequestBodyError("Target directory escapes root directory.", 400);
 		}
 		const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
 		let current = realRoot;
@@ -450,10 +542,10 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			try {
 				const st = await fs.lstat(current);
 				if (st.isSymbolicLink()) {
-					throw new Error("Refusing to traverse symlink directory.");
+					throw new RequestBodyError("Refusing to traverse symlink directory.", 400);
 				}
 				if (!st.isDirectory()) {
-					throw new Error("Path component is not a directory.");
+					throw new RequestBodyError("Path component is not a directory.", 400);
 				}
 			} catch (err) {
 				if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -488,11 +580,11 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const procs = this.#activeProcs.get(botId);
 		if (!procs) return;
 		for (const proc of procs) {
-			try {
-				proc.kill();
-			} catch {
-				// ignore
-			}
+			killProcessGroup(proc, "SIGTERM");
+			const killer = setTimeout(() => {
+				killProcessGroup(proc, "SIGKILL");
+			}, 1_500);
+			killer.unref?.();
 		}
 		procs.clear();
 		this.#activeProcs.delete(botId);
@@ -558,6 +650,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	}
 
 	async getContainerStats(botId: string): Promise<BotContainerStats> {
+		const container = await this.getContainer(botId);
 		const totalMem = os.totalmem();
 		const availMem = this.#platform === "linux" ? await readLinuxMemAvailableBytes() : null;
 		const freeMem = availMem ?? os.freemem();
@@ -566,11 +659,9 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const cpuCount = Math.max(1, os.cpus().length);
 		const cpuPercent = Math.min(100, Math.max(0, Math.round((load1 / cpuCount) * 1000) / 10));
 		const activePids = this.#activeProcs.get(botId)?.size ?? 0;
-		const rec = this.#botStates.get(botId);
-		const state = rec?.state ?? "running";
 		return {
 			botId,
-			state,
+			state: container.state,
 			profile: "desktop",
 			image: `native-host-${this.#platform}`,
 			cpuPercent,
@@ -578,7 +669,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			memoryLimitMb: Math.round((totalMem / (1024 * 1024)) * 10) / 10,
 			memoryPercent: totalMem > 0 ? Math.round((usedMem / totalMem) * 1000) / 10 : 0,
 			pids: activePids,
-			uptimeSec: rec?.startedAt ? Math.max(0, Math.round((Date.now() - rec.startedAt) / 1000)) : null,
+			uptimeSec: container.startedAt ? Math.max(0, Math.round((Date.now() - container.startedAt) / 1000)) : null,
 			collectedAt: Date.now(),
 		};
 	}
@@ -639,8 +730,22 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (agentDbEntry) {
 			const dbPath = path.join(this.#agentDir, "agent.db");
 			const existingStat = await fs.lstat(dbPath).catch(() => null);
-			if (!existingStat) {
+			if (!existingStat || (existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === 0)) {
 				await writePrivateFileNoFollow(dbPath, agentDbEntry.content);
+				let seededDb: Database | null = null;
+				try {
+					seededDb = new Database(dbPath);
+					seededDb.exec("PRAGMA busy_timeout = 5000;");
+					ensureAgentDbSchemaVersion(seededDb);
+				} catch {
+					// ignore if not a standard sqlite schema
+				} finally {
+					try {
+						seededDb?.close();
+					} catch {
+						// ignore
+					}
+				}
 			} else if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
 				await mergeAgentDbCredentials(dbPath, agentDbEntry.content);
 			}
@@ -666,7 +771,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		options?: { timeoutMs?: number },
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 		if (!Array.isArray(args) || args.length === 0) {
-			throw new Error("Command args must be a non-empty array.");
+			throw new RequestBodyError("Command args must be a non-empty array.", 400);
 		}
 		const { workspaceDir, sessionDir } = await this.#ensureDirs(botId);
 		const isShellWrapper =
@@ -674,8 +779,15 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			(args[1] === "-c" || args[1] === "-lc");
 		let rewriteSessions = false;
 		const mappedArgs = args.map((arg, index) => {
-			// Never rewrite inside shell script bodies (`sh -c "<script>"`) to prevent injection & corrupting user commands.
-			if (isShellWrapper && index === 2) return arg;
+			if (isShellWrapper && index === 2) {
+				const rewritten = rewriteVirtualPathsInShellScript(arg, {
+					sessionDir,
+					agentDir: this.#agentDir,
+					workspaceDir,
+				});
+				if (rewritten.rewroteSessions) rewriteSessions = true;
+				return rewritten.script;
+			}
 			if (arg === "/data/.omp/agent/sessions" || arg.startsWith("/data/.omp/agent/sessions/")) {
 				rewriteSessions = true;
 				return sessionDir + arg.slice("/data/.omp/agent/sessions".length);
@@ -694,13 +806,21 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			stdin: stdin !== undefined ? "pipe" : "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
+			detached: process.platform !== "win32",
 			env: {
 				...process.env,
 				LANG: process.env.LANG || "en_US.UTF-8",
 				LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
 				OMP_BOT_ID: botId,
+				...(this.#explicitAgentDir ? { PI_CODING_AGENT_DIR: this.#agentDir } : {}),
 			},
 		});
+		let procSet = this.#activeProcs.get(botId);
+		if (!procSet) {
+			procSet = new Set();
+			this.#activeProcs.set(botId, procSet);
+		}
+		procSet.add(child);
 		if (stdin !== undefined && child.stdin && typeof child.stdin !== "number" && "write" in child.stdin) {
 			child.stdin.write(stdin);
 			child.stdin.end();
@@ -712,11 +832,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const timer = setTimeout(() => {
 			timedOut = true;
 			abort.abort();
-			try {
-				child.kill("SIGKILL");
-			} catch {
-				// ignore
-			}
+			killProcessGroup(child, "SIGKILL");
 		}, timeoutMs);
 		timer.unref?.();
 		try {
@@ -733,6 +849,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			};
 		} finally {
 			clearTimeout(timer);
+			this.#activeProcs.get(botId)?.delete(child);
 		}
 	}
 
@@ -808,20 +925,37 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	async readFile(botId: string, filePath: string): Promise<Uint8Array> {
 		await this.#ensureDirs(botId);
 		const { rootDir, fullPath } = this.#resolveVirtualPath(botId, filePath);
+		const realFile = await this.#assertContainedRealPath(rootDir, fullPath);
 		const lstat = await fs.lstat(fullPath);
 		if (lstat.isSymbolicLink() || !lstat.isFile()) {
-			throw new Error("Not a regular file.");
+			throw new RequestBodyError("Not a regular file.", 400);
 		}
 		if (lstat.size > MAX_FILE_BODY_BYTES) {
-			throw new Error("File too large.");
+			throw new RequestBodyError("File too large.", 413);
 		}
-		const realFile = await this.#assertContainedRealPath(rootDir, fullPath);
-		return new Uint8Array(await fs.readFile(realFile));
+		const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+		const handle = await fs.open(realFile, flags);
+		try {
+			const fstat = await handle.stat();
+			if (!fstat.isFile()) {
+				throw new RequestBodyError("Not a regular file.", 400);
+			}
+			if (fstat.size > MAX_FILE_BODY_BYTES) {
+				throw new RequestBodyError("File too large.", 413);
+			}
+			const data = await handle.readFile();
+			if (data.byteLength > MAX_FILE_BODY_BYTES) {
+				throw new RequestBodyError("File too large.", 413);
+			}
+			return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+		} finally {
+			await handle.close();
+		}
 	}
 
 	async writeFile(botId: string, filePath: string, content: Uint8Array): Promise<void> {
 		if (content.byteLength > MAX_FILE_BODY_BYTES) {
-			throw new Error("File too large.");
+			throw new RequestBodyError("File too large.", 413);
 		}
 		await this.#ensureDirs(botId);
 		const { rootDir, fullPath } = this.#resolveVirtualPath(botId, filePath);
@@ -832,7 +966,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		try {
 			const existing = await fs.lstat(safeTarget);
 			if (existing.isSymbolicLink()) {
-				throw new Error("Refusing to write through symlink.");
+				throw new RequestBodyError("Refusing to write through symlink.", 400);
 			}
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -925,6 +1059,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
+			detached: process.platform !== "win32",
 			env: {
 				...process.env,
 				LANG: process.env.LANG || "en_US.UTF-8",
@@ -957,6 +1092,10 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		let closed = false;
 
 		const dispatchFrame = (frame: unknown) => {
+			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "log") {
+				onMessage(frame);
+				return;
+			}
 			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "ready" && !readySeen) {
 				readySeen = true;
 				writeLine({ type: "negotiate_protocol", id: "bot-negotiate", protocolVersion: 2 });
@@ -985,7 +1124,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			else pending.push(frame);
 		};
 
-		void readLines(child.stdout, line => {
+		const stdoutDone = readLines(child.stdout, line => {
 			if (closed) return;
 			let frame: unknown;
 			try {
@@ -1009,13 +1148,15 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			dispatchFrame(frame);
 		});
 
-		void readLines(child.stderr, line => {
+		const stderrDone = readLines(child.stderr, line => {
 			if (closed) return;
 			onMessage({ type: "log", level: "error", message: line });
 		});
 
-		void child.exited.then(code => {
+		void child.exited.then(async code => {
 			this.#activeProcs.get(bot.id)?.delete(child);
+			// Drain buffered stderr/stdout before closing so immediate startup crash logs are never dropped.
+			await Promise.race([Promise.allSettled([stderrDone, stdoutDone]), Bun.sleep(1_000)]);
 			if (closed) return;
 			closed = true;
 			onMessage({
@@ -1035,11 +1176,11 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				if (closed) return;
 				closed = true;
 				this.#activeProcs.get(bot.id)?.delete(child);
-				try {
-					child.kill();
-				} catch {
-					// ignore
-				}
+				killProcessGroup(child, "SIGTERM");
+				const killer = setTimeout(() => {
+					killProcessGroup(child, "SIGKILL");
+				}, 1_500);
+				killer.unref?.();
 			},
 		};
 	}

@@ -4,12 +4,15 @@
  * installer opens in Finder.
  */
 import { AlertTriangle, Download, FolderOpen, RefreshCw, X } from "lucide-react";
-import { describeUpdateError } from "../../lib/errors";
+import { useRef } from "react";
+import { describeError, describeUpdateError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { toast } from "../../stores/toast";
 import { useUpdaterStore } from "../../stores/updater";
 import { Button } from "../common";
 
 function formatBytes(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
 	if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
 	if (bytes >= 1_000) return `${Math.round(bytes / 1_000)} KB`;
 	return `${bytes} B`;
@@ -21,6 +24,20 @@ export function UpdateBanner() {
 	const dismissed = useUpdaterStore(s => s.dismissed);
 	const dismiss = useUpdaterStore(s => s.dismiss);
 	const dismissError = useUpdaterStore(s => s.dismissError);
+	const pendingRef = useRef(false);
+
+	const runUpdaterAction = (action: () => Promise<unknown>) => {
+		if (pendingRef.current) return;
+		pendingRef.current = true;
+		void Promise.resolve()
+			.then(action)
+			.catch(error => {
+				toast({ variant: "error", message: describeError(error) });
+			})
+			.finally(() => {
+				pendingRef.current = false;
+			});
+	};
 
 	if (status.state === "available") {
 		if (dismissed.version === status.version) return null;
@@ -30,7 +47,7 @@ export function UpdateBanner() {
 				<span className="min-w-0 flex-1 truncate text-(--omp-text)">
 					{t("updater.available", { version: status.version })}
 				</span>
-				<Button size="sm" onClick={() => void window.omp.updater.download()}>
+				<Button size="sm" onClick={() => runUpdaterAction(() => window.omp.updater.download())}>
 					{status.mode === "manual" ? t("updater.downloadInstaller") : t("updater.download")}
 				</Button>
 				<button
@@ -78,7 +95,7 @@ export function UpdateBanner() {
 						<div className="text-(--omp-text)">{t("updater.installerReady", { version: status.version })}</div>
 						<div className="mt-0.5 text-omp-xs text-(--omp-dim)">{t("updater.manualInstructions")}</div>
 					</div>
-					<Button size="sm" onClick={() => void window.omp.updater.apply()}>
+					<Button size="sm" onClick={() => runUpdaterAction(() => window.omp.updater.apply())}>
 						{t("updater.openInstaller")}
 					</Button>
 				</div>
@@ -90,7 +107,7 @@ export function UpdateBanner() {
 				<span className="min-w-0 flex-1 truncate text-(--omp-text)">
 					{t("updater.ready", { version: status.version })}
 				</span>
-				<Button size="sm" onClick={() => void window.omp.updater.apply()}>
+				<Button size="sm" onClick={() => runUpdaterAction(() => window.omp.updater.apply())}>
 					{t("updater.restart")}
 				</Button>
 			</div>
@@ -105,7 +122,7 @@ export function UpdateBanner() {
 			<div className="flex items-center gap-2 border-b border-(--omp-border-muted) bg-transparent px-3 py-1.5 text-omp-md">
 				<AlertTriangle size={13} className="shrink-0 text-(--omp-error)" />
 				<span className="min-w-0 flex-1 text-(--omp-error)">{describeUpdateError(status)}</span>
-				<Button size="sm" onClick={() => void window.omp.updater.check()}>
+				<Button size="sm" onClick={() => runUpdaterAction(() => window.omp.updater.check())}>
 					{t("updater.retry")}
 				</Button>
 				<button

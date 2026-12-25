@@ -66,7 +66,9 @@ export function SessionFolderTree() {
 	}, [tabs, activeTabId, live, folders, hiddenDefaults, ordered]);
 	const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
 	const [dragOver, setDragOver] = useState<string | null>(null);
-	const [menu, setMenu] = useState<{ id: string; anchor: ContextMenuAnchor } | null>(null);
+	const [menu, setMenu] = useState<{ id: string; anchor: ContextMenuAnchor; trigger?: HTMLElement | null } | null>(
+		null,
+	);
 	const [edit, setEdit] = useState<{ kind: "create" | "rename" | "delete"; id: string } | null>(null);
 	const [name, setName] = useState("");
 	const hidden = new Set<string>();
@@ -91,23 +93,20 @@ export function SessionFolderTree() {
 		else {
 			const before = useSessionFolders.getState();
 			state.deleteFolder(edit.id);
-			const tabs = useTabsStore.getState();
-			void tabs.refreshFolderView().then(() => {
+			void (async () => {
+				await useTabsStore.getState().refreshFolderView();
 				const after = useSessionFolders.getState();
-				for (const tab of tabs.tabs) {
+				const membership = folderMembership(before.folders);
+				for (const tab of [...useTabsStore.getState().tabs]) {
 					const key = tabFolderKey(tab);
-					if (
-						folderMembership(before.folders)
-							.get(key)
-							?.some(id => !after.views[id])
-					) {
-						void tabs.releaseUnreferencedTab(tab.id);
+					if (membership.get(key)?.some(id => !after.views[id])) {
+						await useTabsStore.getState().releaseUnreferencedTab(tab.id);
 					}
 				}
-				if (after.folders.length === 0 && useTabsStore.getState().tabs.length === 0) {
-					void useTabsStore.getState().openTab();
+				if (useSessionFolders.getState().folders.length === 0 && useTabsStore.getState().tabs.length === 0) {
+					await useTabsStore.getState().openTab();
 				}
-			});
+			})().catch(() => {});
 		}
 		setEdit(null);
 	};
@@ -192,9 +191,15 @@ export function SessionFolderTree() {
 						type="button"
 						className={cx(iconButton, "opacity-0 group-hover/folder:opacity-100 focus-visible:opacity-100")}
 						aria-label={t("folders.actions", { name: label })}
+						aria-haspopup="menu"
+						aria-expanded={menu?.id === id && menu.trigger != null}
 						onClick={event => {
+							if (menu?.id === id && menu.trigger === event.currentTarget) {
+								setMenu(null);
+								return;
+							}
 							const rect = event.currentTarget.getBoundingClientRect();
-							setMenu({ id, anchor: { x: rect.left, y: rect.bottom + 4 } });
+							setMenu({ id, anchor: { x: rect.left, y: rect.bottom + 4 }, trigger: event.currentTarget });
 						}}
 					>
 						<MoreHorizontal size={13} />
@@ -261,6 +266,7 @@ export function SessionFolderTree() {
 			{menu && (
 				<ContextMenu
 					{...menu.anchor}
+					trigger={menu.trigger}
 					onClose={() => setMenu(null)}
 					items={[
 						{
@@ -539,9 +545,9 @@ export function AddToSessionFolders({ source, anchor, onClose }: FolderPicker & 
 			}
 			items={[
 				...entries.map(({ folder, path }) => {
-					const alreadyAdded = paths.every(
-						key => folder.sessions.includes(key) && (!tab || views[folder.id]?.order.includes(key)),
-					);
+					const alreadyAdded =
+						paths.length > 0 &&
+						paths.every(key => folder.sessions.includes(key) && (!tab || views[folder.id]?.order.includes(key)));
 					const checked = alreadyAdded || selection.has(folder.id);
 					return {
 						id: folder.id,

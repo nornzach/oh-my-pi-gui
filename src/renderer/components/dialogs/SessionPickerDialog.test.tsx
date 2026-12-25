@@ -189,4 +189,30 @@ describe("SessionPickerDialog", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+
+	it("resets activeIndex to 0 when typing a query and ignores stale switchScope results after reopen", async () => {
+		const input = document.body.querySelector('input[role="combobox"]');
+		await act(async () => reactProps(input).onKeyDown?.({ key: "ArrowDown", preventDefault: () => {} }));
+		expect(input?.getAttribute("aria-activedescendant")).toContain("-option-1");
+		await act(async () => reactProps(input).onChange?.({ target: { value: "Release" } }));
+		expect(input?.getAttribute("aria-activedescendant")).toContain("-option-0");
+
+		// Start a slow local-scope load, close & reopen before it resolves.
+		const localDeferred = Promise.withResolvers<SessionInfo[]>();
+		listMock.mockImplementation((scope: string) =>
+			scope === "local" ? localDeferred.promise : Promise.resolve(SESSIONS),
+		);
+		const scopeBtn = document.body.querySelector('button[aria-pressed="true"]');
+		await act(async () => reactProps(scopeBtn).onClick?.({}));
+		await act(async () => useUiStore.setState({ sessionPickerOpen: false }));
+		await act(async () => {
+			useUiStore.setState({ sessionPickerOpen: true });
+			await vi.advanceTimersByTimeAsync(50);
+		});
+		await act(async () => {
+			localDeferred.resolve([]);
+			await Promise.resolve();
+		});
+		expect(document.body.textContent).toContain("Release checklist");
+	});
 });

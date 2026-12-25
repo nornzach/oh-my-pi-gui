@@ -6,7 +6,7 @@
  */
 
 import { ChevronRight, CircleCheck, Eye, FolderOpen, Microscope, Pencil, ShieldAlert, Target } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	DraftProblem,
 	TaskDepth,
@@ -25,17 +25,27 @@ import { scheduleLabel, upcoming, weekdayName } from "./task-format";
 
 const VALIDATE_DEBOUNCE_MS = 200;
 
-/** Ask main what is wrong with a draft, debounced; [] while the first answer is pending. */
+/** Ask main what is wrong with a draft: immediately on mount, then debounced as the user types. */
 export function useDraftProblems(draft: TaskDraft, editingId?: string): DraftProblem[] {
 	const [problems, setProblems] = useState<DraftProblem[]>([]);
+	const initial = useRef(true);
 	useEffect(() => {
 		let live = true;
-		const timer = setTimeout(() => {
+		const delay = initial.current ? 0 : VALIDATE_DEBOUNCE_MS;
+		initial.current = false;
+		const run = () => {
 			window.omp.scheduler.validate(draft, editingId).then(
 				result => live && setProblems(result),
 				() => {},
 			);
-		}, VALIDATE_DEBOUNCE_MS);
+		};
+		if (delay === 0) {
+			run();
+			return () => {
+				live = false;
+			};
+		}
+		const timer = setTimeout(run, delay);
 		return () => {
 			live = false;
 			clearTimeout(timer);
@@ -54,7 +64,7 @@ type CronPreset =
 const pad = (value: number) => String(value).padStart(2, "0");
 const timeOf = (minute: string, hour: string) => `${pad(Number(hour))}:${pad(Number(minute))}`;
 
-function presetFromCron(expr: string): CronPreset {
+export function presetFromCron(expr: string): CronPreset {
 	const fields = expr.trim().split(/\s+/);
 	if (
 		fields.length === 5 &&
@@ -63,12 +73,19 @@ function presetFromCron(expr: string): CronPreset {
 		fields[3] === "*"
 	) {
 		const [minute, hour, , , weekday] = fields;
-		if (weekday === "*") return { kind: "daily", time: timeOf(minute, hour) };
-		if (weekday === "1-5") return { kind: "weekdays", time: timeOf(minute, hour) };
-		if (/^[0-6]$/.test(weekday)) return { kind: "weekly", time: timeOf(minute, hour), weekday: Number(weekday) };
+		const minuteNum = Number(minute);
+		const hourNum = Number(hour);
+		if (minuteNum >= 0 && minuteNum <= 59 && hourNum >= 0 && hourNum <= 23) {
+			if (weekday === "*") return { kind: "daily", time: timeOf(minute, hour) };
+			if (weekday === "1-5") return { kind: "weekdays", time: timeOf(minute, hour) };
+			if (/^[0-7]$/.test(weekday)) {
+				return { kind: "weekly", time: timeOf(minute, hour), weekday: weekday === "7" ? 0 : Number(weekday) };
+			}
+		}
 	}
 	if (fields.length === 5 && /^\d+$/.test(fields[0]) && fields.slice(1).every(field => field === "*")) {
-		return { kind: "hourly", minute: Number(fields[0]) };
+		const minuteNum = Number(fields[0]);
+		if (minuteNum >= 0 && minuteNum <= 59) return { kind: "hourly", minute: minuteNum };
 	}
 	return { kind: "custom", expr };
 }
@@ -92,9 +109,9 @@ function cronFromPreset(preset: CronPreset): string {
 type IntervalUnit = "minutes" | "hours" | "days";
 const UNIT_MS: Record<IntervalUnit, number> = { minutes: 60_000, hours: 3_600_000, days: 86_400_000 };
 
-function intervalParts(everyMs: number): { count: number; unit: IntervalUnit } {
-	if (everyMs % UNIT_MS.days === 0) return { count: everyMs / UNIT_MS.days, unit: "days" };
-	if (everyMs % UNIT_MS.hours === 0) return { count: everyMs / UNIT_MS.hours, unit: "hours" };
+export function intervalParts(everyMs: number): { count: number; unit: IntervalUnit } {
+	if (everyMs > 0 && everyMs % UNIT_MS.days === 0) return { count: everyMs / UNIT_MS.days, unit: "days" };
+	if (everyMs > 0 && everyMs % UNIT_MS.hours === 0) return { count: everyMs / UNIT_MS.hours, unit: "hours" };
 	return { count: Math.max(1, Math.round(everyMs / UNIT_MS.minutes)), unit: "minutes" };
 }
 
@@ -233,11 +250,24 @@ function ScheduleField({
 }) {
 	const t = useT();
 	const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-	const preset = schedule.kind === "cron" ? presetFromCron(schedule.expr) : null;
+	const tz = schedule.kind === "cron" && schedule.tz ? schedule.tz : zone;
+	const [customCron, setCustomCron] = useState(
+		() => schedule.kind === "cron" && presetFromCron(schedule.expr).kind === "custom",
+	);
+	const detectedPreset = schedule.kind === "cron" ? presetFromCron(schedule.expr) : null;
+	const preset: CronPreset | null =
+		schedule.kind !== "cron"
+			? null
+			: customCron || detectedPreset?.kind === "custom"
+				? { kind: "custom", expr: schedule.expr }
+				: detectedPreset;
 	const interval = schedule.kind === "interval" ? intervalParts(schedule.everyMs) : null;
 	const next = useMemo(() => (error ? [] : upcoming(schedule, 3)), [schedule, error]);
-	const setPreset = (value: CronPreset) => onChange({ kind: "cron", expr: cronFromPreset(value), tz: zone });
-	const presetTime = preset && "time" in preset ? preset.time : "09:00";
+	const setPreset = (value: CronPreset) => {
+		setCustomCron(value.kind === "custom");
+		onChange({ kind: "cron", expr: cronFromPreset(value), tz });
+	};
+	const presetTime = detectedPreset && "time" in detectedPreset ? detectedPreset.time : "09:00";
 
 	return (
 		<div>
@@ -246,6 +276,7 @@ function ScheduleField({
 				label={t("tasks.form.schedule")}
 				onChange={kind => {
 					if (kind === schedule.kind) return;
+					setCustomCron(false);
 					if (kind === "cron") setPreset({ kind: "weekdays", time: "09:00" });
 					else if (kind === "interval")
 						onChange({ kind: "interval", everyMs: UNIT_MS.hours, anchor: Date.now() + UNIT_MS.hours });
@@ -424,7 +455,13 @@ function DepthField({
 									: "border-(--omp-border-muted) hover:border-(--omp-border-strong)",
 							)}
 							key={id}
-							onClick={() => onChange(id === "research" ? { kind: id, rounds } : { kind: id })}
+							onClick={() => {
+								const validRounds =
+									rounds >= RESEARCH_ROUNDS.min && rounds <= RESEARCH_ROUNDS.max
+										? rounds
+										: RESEARCH_ROUNDS.default;
+								onChange(id === "research" ? { kind: id, rounds: validRounds } : { kind: id });
+							}}
 							role="radio"
 							type="button"
 						>
@@ -503,10 +540,12 @@ export function TaskForm({
 	draft,
 	onChange,
 	problems,
+	mode = "create",
 }: {
 	draft: TaskDraft;
 	onChange: (draft: TaskDraft) => void;
 	problems: DraftProblem[];
+	mode?: "create" | "edit";
 }) {
 	const t = useT();
 	const useWorktree = taskUsesWorktree(draft);
@@ -555,8 +594,12 @@ export function TaskForm({
 						className="h-auto shrink-0"
 						icon={<FolderOpen size={13} />}
 						onClick={async () => {
-							const picked = await window.omp.system.showOpenDialog(undefined, { directory: true });
-							if (picked?.[0]) patch({ cwd: picked[0] });
+							try {
+								const picked = await window.omp.system.showOpenDialog(undefined, { directory: true });
+								if (picked?.[0]) patch({ cwd: picked[0] });
+							} catch {
+								// Dialog dismissed or unavailable.
+							}
 						}}
 					>
 						{t("tasks.form.browse")}
@@ -666,15 +709,17 @@ export function TaskForm({
 								value={draft.verify?.command ?? ""}
 							/>
 						</div>
-						<label className="flex items-center gap-2 text-omp-md text-(--omp-text) sm:col-span-2">
-							<input
-								checked={draft.startPaused}
-								className="size-4 accent-(--omp-accent)"
-								onChange={event => patch({ startPaused: event.target.checked })}
-								type="checkbox"
-							/>
-							{t("tasks.form.startPaused")}
-						</label>
+						{mode === "create" && (
+							<label className="flex items-center gap-2 text-omp-md text-(--omp-text) sm:col-span-2">
+								<input
+									checked={draft.startPaused}
+									className="size-4 accent-(--omp-accent)"
+									onChange={event => patch({ startPaused: event.target.checked })}
+									type="checkbox"
+								/>
+								{t("tasks.form.startPaused")}
+							</label>
+						)}
 					</div>
 				)}
 			</div>

@@ -11,7 +11,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BtwHistoryRecord, RpcCommand, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
-import { useBtwStore } from "../../stores/btw";
+import { createBtwStore, useBtwStore } from "../../stores/btw";
+import {
+	deleteSessionRuntime,
+	registerSessionRuntime,
+	SessionRuntimeProvider,
+	setFocusedSessionRuntime,
+} from "../../stores/session-runtime-context";
+import { useToastStore } from "../../stores/toast";
+import { BtwAnswer } from "./BtwAnswer";
 import { BtwPanel } from "./BtwPanel";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
@@ -160,6 +168,7 @@ afterEach(async () => {
 	container = null;
 	root = null;
 	useBtwStore.getState().reset();
+	useToastStore.setState({ toasts: [] });
 });
 
 describe("BtwPanel", () => {
@@ -292,5 +301,83 @@ describe("BtwPanel", () => {
 
 		expect(document.body.textContent).toContain(translate("btw.empty"));
 		expect(document.body.textContent).toContain(translate("btw.emptyHint"));
+	});
+
+	it("ignores IME Cmd/Ctrl+Enter in the composer and toasts when cancel fails", async () => {
+		command.mockImplementationOnce(async () => ok("get_btw_history", { records: [record()] }));
+		await mount();
+
+		const area = textarea();
+		await typeInto(area, "composing");
+		const keyProp = Object.keys(area).find(k => k.startsWith("__reactProps$"));
+		const onKeyDown = keyProp
+			? (area as unknown as Record<string, { onKeyDown?: (e: object) => void }>)[keyProp]?.onKeyDown
+			: undefined;
+		await act(async () => {
+			onKeyDown?.({ key: "Enter", metaKey: true, isComposing: true, preventDefault: vi.fn() });
+		});
+		expect(command.mock.calls.some(([cmd]) => cmd.type === "btw")).toBe(false);
+
+		command.mockRejectedValueOnce(new Error("cancel failed"));
+		await click(buttonWithText(translate("btw.cancel")));
+		expect(useToastStore.getState().toasts.some(item => item.message?.includes("cancel failed"))).toBe(true);
+	});
+
+	it("routes BtwAnswer inject through its scoped tab runtime and prevents same-tick double-send", async () => {
+		const deferred = Promise.withResolvers<RpcResponse>();
+		const cmdA = vi.fn(() => deferred.promise);
+		const cmdB = vi.fn(async () => ok("btw_inject", { sent: true }));
+		const storeA = createBtwStore(cmdA);
+		const storeB = createBtwStore(cmdB);
+		const runtimeA = registerSessionRuntime({
+			tabId: "btw-tab-a",
+			command: cmdA,
+			stores: new Map([["btw", storeA as never]]),
+		});
+		registerSessionRuntime({
+			tabId: "btw-tab-b",
+			command: cmdB,
+			stores: new Map([["btw", storeB as never]]),
+		});
+		// Tab B is focused while Tab A's BtwAnswer Send button is clicked!
+		setFocusedSessionRuntime("btw-tab-b");
+
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		try {
+			await act(async () => {
+				root?.render(
+					<I18nProvider>
+						<SessionRuntimeProvider runtime={runtimeA}>
+							<BtwAnswer answer="<inject>Apply fix</inject>" inject="ready" recordId="rec-a" />
+						</SessionRuntimeProvider>
+					</I18nProvider>,
+				);
+			});
+
+			const sendBtn = buttonWithText(translate("btw.injectSend"))!;
+			const propKey = Object.keys(sendBtn).find(k => k.startsWith("__reactProps$"));
+			const onClick = propKey
+				? (sendBtn as unknown as Record<string, { onClick?: () => void }>)[propKey]?.onClick
+				: undefined;
+			await act(async () => {
+				onClick?.();
+				onClick?.();
+			});
+
+			expect(cmdA).toHaveBeenCalledTimes(1);
+			expect(cmdA).toHaveBeenCalledWith({ type: "btw_inject", recordId: "rec-a" });
+			expect(cmdB).not.toHaveBeenCalled();
+
+			await act(async () => {
+				deferred.resolve(ok("btw_inject", { sent: true }));
+				await Promise.resolve();
+			});
+		} finally {
+			deleteSessionRuntime("btw-tab-a");
+			deleteSessionRuntime("btw-tab-b");
+			setFocusedSessionRuntime(null);
+		}
 	});
 });

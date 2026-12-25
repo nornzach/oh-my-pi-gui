@@ -17,7 +17,7 @@ import {
 	Square,
 	X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RpcBtwAsideState } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { copyText, cx } from "../../lib/format";
@@ -91,11 +91,13 @@ function AsideCard({
 	folded: boolean;
 	onToggleFold: (id: string) => void;
 	onDismiss: (id: string) => void;
-	onCancel: (recordId: string) => void;
+	onCancel: (recordId: string) => Promise<void>;
 	onOpenInBtw: (recordId: string) => void;
 }) {
 	const t = useT();
 	const [copied, setCopied] = useState(false);
+	const [cancelling, setCancelling] = useState(false);
+	const cancellingRef = useRef(false);
 	useEffect(() => {
 		if (!copied) return undefined;
 		const timer = setTimeout(() => setCopied(false), 1500);
@@ -103,6 +105,26 @@ function AsideCard({
 	}, [copied]);
 
 	const running = aside.status === "running";
+	const prevRecordIdRef = useRef(aside.recordId);
+	useEffect(() => {
+		if (!running || prevRecordIdRef.current !== aside.recordId) {
+			prevRecordIdRef.current = aside.recordId;
+			cancellingRef.current = false;
+			setCancelling(false);
+		}
+	}, [running, aside.recordId]);
+
+	const handleCancel = async () => {
+		if (!aside.recordId || cancellingRef.current) return;
+		cancellingRef.current = true;
+		setCancelling(true);
+		try {
+			await onCancel(aside.recordId);
+		} finally {
+			cancellingRef.current = false;
+			setCancelling(false);
+		}
+	};
 	const { prose, request } = splitAsideAnswer(aside.answer, running);
 	const effectiveRequest = aside.injectedText?.trim() || request;
 	const copyable = prose || effectiveRequest || "";
@@ -202,10 +224,11 @@ function AsideCard({
 						{aside.recordId && (
 							<button
 								type="button"
+								disabled={cancelling}
 								aria-label={t("btw.cancel")}
 								title={t("btw.cancel")}
-								onClick={() => onCancel(aside.recordId!)}
-								className="omp-pressable rounded p-0.5 text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+								onClick={() => void handleCancel()}
+								className="omp-pressable rounded p-0.5 text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-50"
 							>
 								<Square aria-hidden="true" size={10} fill="currentColor" />
 							</button>
@@ -291,9 +314,9 @@ export function InlineAsideDock() {
 							dismissAside(id);
 						}}
 						onCancel={recordId =>
-							void cancelAside(recordId).catch(cause =>
-								toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) }),
-							)
+							cancelAside(recordId).catch(cause => {
+								toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) });
+							})
 						}
 						onOpenInBtw={recordId => {
 							selectRecord(recordId);

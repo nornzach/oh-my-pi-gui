@@ -11,7 +11,7 @@ export function ResultImages({ images }: { images: readonly string[] }) {
 				<ZoomableImage
 					alt={`${t("tools.image.alt")} ${index + 1}`}
 					className="max-h-72 w-full rounded-md border border-[var(--omp-border-muted)] object-contain"
-					key={src}
+					key={`${index}-${src.slice(-24)}`}
 					src={src}
 				/>
 			))}

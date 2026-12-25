@@ -1,5 +1,5 @@
 import { Check, Clock3, RotateCcw, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BotRoutineProposal } from "../../../shared/bot-protocol";
 import { nextFireAfter } from "../../../shared/schedule";
 import { useT } from "../../lib/i18n";
@@ -19,8 +19,11 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 	const t = useT();
 	const resolveRoutineProposal = useBotHostStore(state => state.resolveRoutineProposal);
 	const undoRoutineProposal = useBotHostStore(state => state.undoRoutineProposal);
-	const [busy, setBusy] = useState(false);
+	const [busyAction, setBusyAction] = useState<"approve" | "deny" | "undo" | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
+	const busy = busyAction !== null;
 	const pending = proposal.state === "pending";
 	const isAutoAppliedReceipt =
 		Boolean(proposal.autoApplied) && (proposal.state === "applied" || proposal.state === "reverted");
@@ -30,9 +33,21 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 		proposal.action !== "run_now" &&
 		(proposal.action === "create" ? Boolean(proposal.resultRoutineId) : Boolean(proposal.previousRoutine));
 
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear stale action error when proposal identity or state transitions
+	useEffect(() => {
+		setError(null);
+	}, [proposal.id, proposal.state]);
+
 	const now = useMinuteTick(true);
 	const nextRunAt =
-		proposal.schedule && proposal.enabled
+		proposal.action !== "delete" && proposal.schedule && proposal.enabled
 			? nextFireAfter(proposal.schedule, pending ? Math.max(proposal.createdAt, now) : proposal.createdAt)
 			: null;
 	const createdLabel = formatBotMessageTimestamp(proposal.createdAt, now, {
@@ -41,26 +56,32 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 	});
 
 	const answer = async (approved: boolean) => {
-		setBusy(true);
+		if (busyRef.current) return;
+		busyRef.current = true;
+		setBusyAction(approved ? "approve" : "deny");
 		setError(null);
 		try {
 			await resolveRoutineProposal(proposal.id, approved);
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current) setError(botErrorMessage(cause));
 		} finally {
-			setBusy(false);
+			busyRef.current = false;
+			if (mountedRef.current) setBusyAction(null);
 		}
 	};
 
 	const handleUndo = async () => {
-		setBusy(true);
+		if (busyRef.current) return;
+		busyRef.current = true;
+		setBusyAction("undo");
 		setError(null);
 		try {
 			await undoRoutineProposal(proposal.id);
 		} catch (cause) {
-			setError(botErrorMessage(cause));
+			if (mountedRef.current) setError(botErrorMessage(cause));
 		} finally {
-			setBusy(false);
+			busyRef.current = false;
+			if (mountedRef.current) setBusyAction(null);
 		}
 	};
 
@@ -98,24 +119,31 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
 						{canUndo && (
-							<Button disabled={busy} loading={busy} onClick={() => void handleUndo()} size="sm" variant="ghost">
-								{!busy && <RotateCcw size={12} />}
+							<Button
+								disabled={busy}
+								loading={busyAction === "undo"}
+								onClick={() => void handleUndo()}
+								size="sm"
+								variant="ghost"
+							>
+								{busyAction !== "undo" && <RotateCcw size={12} />}
 								{t("bots.routineProposal.undo")}
 							</Button>
 						)}
 						{onDismiss && (
 							<button
 								type="button"
+								disabled={busy}
 								aria-label={t("common.close")}
 								onClick={() => onDismiss(proposal.id)}
-								className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text)"
+								className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 							>
 								<X size={13} />
 							</button>
 						)}
 					</div>
 				</div>
-				<BotActionError message={error} />
+				<BotActionError message={error} onDismiss={() => setError(null)} />
 			</div>
 		);
 	}
@@ -173,14 +201,26 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 					{proposal.error ? `: ${proposal.error}` : ""}
 				</p>
 			)}
-			<BotActionError className="mt-3" message={error} />
+			<BotActionError className="mt-3" message={error} onDismiss={() => setError(null)} />
 			{pending && (
 				<div className="mt-3 flex justify-end gap-2">
-					<Button disabled={busy} onClick={() => void answer(false)} size="sm" variant="ghost">
+					<Button
+						disabled={busy}
+						loading={busyAction === "deny"}
+						onClick={() => void answer(false)}
+						size="sm"
+						variant="ghost"
+					>
 						{t("common.cancel")}
 					</Button>
-					<Button disabled={busy} loading={busy} onClick={() => void answer(true)} size="sm" variant="primary">
-						{!busy && <Check size={13} />}
+					<Button
+						disabled={busy}
+						loading={busyAction === "approve"}
+						onClick={() => void answer(true)}
+						size="sm"
+						variant="primary"
+					>
+						{busyAction !== "approve" && <Check size={13} />}
 						{t("common.confirm")}
 					</Button>
 				</div>

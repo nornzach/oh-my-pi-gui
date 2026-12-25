@@ -108,6 +108,7 @@ export function validateMcpWizardForm(values: McpWizardValues): McpWizardErrors 
 function stringifyRecord(record: Record<string, unknown>): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const [rawKey, rawValue] of Object.entries(record)) {
+		if (rawValue == null) continue;
 		const key = rawKey.trim();
 		const value = typeof rawValue === "string" ? rawValue : String(rawValue);
 		if (!key || !value) continue;
@@ -228,6 +229,7 @@ export function McpServerWizardForm({
 	const [submitting, setSubmitting] = useState(false);
 	const [testing, setTesting] = useState(false);
 	const [testView, setTestView] = useState<McpTestView | null>(null);
+	const busyRef = useRef(false);
 	const busy = submitting || testing;
 
 	/** Patch fields; any config edit drops stale field errors, server errors, and test results. */
@@ -257,13 +259,14 @@ export function McpServerWizardForm({
 	}, [testView, submitError]);
 
 	const handleTest = async (): Promise<void> => {
-		if (!canTest) return;
+		if (!canTest || busyRef.current) return;
 		const configErrors = validateMcpWizardConfig(values);
 		setErrors(configErrors);
 		if (Object.keys(configErrors).length > 0) {
 			scrollContainerRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
 			return;
 		}
+		busyRef.current = true;
 		setSubmitError(null);
 		setTesting(true);
 		setTestView(null);
@@ -281,12 +284,13 @@ export function McpServerWizardForm({
 		} catch (cause) {
 			setTestView({ kind: "error", error: describeError(cause) });
 		} finally {
+			busyRef.current = false;
 			setTesting(false);
 		}
 	};
 
 	const handleSubmit = async (): Promise<void> => {
-		if (!canSubmit) return;
+		if (!canSubmit || busyRef.current) return;
 		const formErrors = validateMcpWizardForm(values);
 		setErrors(formErrors);
 		if (Object.keys(formErrors).length > 0) {
@@ -294,6 +298,7 @@ export function McpServerWizardForm({
 			return;
 		}
 		const name = values.name.trim();
+		busyRef.current = true;
 		setTestView(null);
 		setSubmitting(true);
 		setSubmitError(null);
@@ -320,6 +325,7 @@ export function McpServerWizardForm({
 		} catch (cause) {
 			setSubmitError(describeError(cause));
 		} finally {
+			busyRef.current = false;
 			setSubmitting(false);
 		}
 	};

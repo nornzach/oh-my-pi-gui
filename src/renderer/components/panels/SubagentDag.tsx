@@ -10,7 +10,7 @@
  */
 
 import { Bot, RefreshCw, Terminal, X } from "lucide-react";
-import { type MouseEvent, memo, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, memo, useEffect, useId, useMemo, useState } from "react";
 import type { SubagentSnapshot } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -143,6 +143,7 @@ export function SubagentDag({
 	onOpen?: (agentId: string, beside: boolean) => void;
 } = {}) {
 	const t = useT();
+	const arrowMarkerId = `subagent-dag-arrow-${useId()}`;
 	const subagents = useSubagentsStore(state => state.subagents);
 	const loadError = useSubagentsStore(state => state.error);
 	const refresh = useSubagentsStore(state => state.refresh);
@@ -158,8 +159,8 @@ export function SubagentDag({
 	const now = useNowTick(hasRunning);
 
 	useEffect(() => {
-		if (selectedId && !subagents.has(selectedId)) setSelectedId(null);
-	}, [selectedId, subagents]);
+		if (selectedId && !agents.some(agent => agent.id === selectedId)) setSelectedId(null);
+	}, [selectedId, agents]);
 
 	// Top-level spawn edges resolve against the main session's `task` tool calls.
 	const rootToolCallIds = useMemo(() => new Set(extractTaskToolCallIds(messages)), [messages]);
@@ -201,7 +202,7 @@ export function SubagentDag({
 				<div className="relative" style={{ width: layout.width, height: layout.height }}>
 					<svg aria-hidden className="absolute top-0 left-0" height={layout.height} width={layout.width}>
 						<defs>
-							<marker id="subagent-dag-arrow" markerHeight="6" markerWidth="6" orient="auto" refX="5" refY="3">
+							<marker id={arrowMarkerId} markerHeight="6" markerWidth="6" orient="auto" refX="5" refY="3">
 								<path d="M 0 0 L 6 3 L 0 6 z" fill="context-stroke" />
 							</marker>
 						</defs>
@@ -210,7 +211,7 @@ export function SubagentDag({
 								d={edgePath(edge)}
 								fill="none"
 								key={edge.id}
-								markerEnd="url(#subagent-dag-arrow)"
+								markerEnd={`url(#${arrowMarkerId})`}
 								stroke={edge.childId === selectedId ? "var(--omp-link)" : "var(--omp-border-muted)"}
 								strokeWidth={edge.childId === selectedId ? 2 : 1.25}
 							/>

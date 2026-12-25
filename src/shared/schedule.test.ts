@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
 	countFiresBetween,
 	describeSchedule,
+	isValidCalendarDatePrefix,
 	nextFireAfter,
 	nextFires,
 	parseCron,
@@ -126,6 +127,38 @@ describe("cron fire times", () => {
 			"2026-11-01T07:30:00.000Z",
 		]);
 	});
+
+	it("handles stepped and full-range every-hour crons across DST fall-back without jumping 120 minutes", () => {
+		for (const expr of ["0 */1 * * *", "0 0-23 * * *", "0 0-23/1 * * *", "0 0/1 * * *"]) {
+			const fires = nextFires({ kind: "cron", expr, tz: NY }, at("2026-11-01T03:30:00Z"), 4);
+			expect(fires.map(iso), expr).toEqual([
+				"2026-11-01T04:00:00.000Z",
+				"2026-11-01T05:00:00.000Z",
+				"2026-11-01T06:00:00.000Z",
+				"2026-11-01T07:00:00.000Z",
+			]);
+		}
+		// Partial-hour step (every 2 hours) in Europe/Berlin fall-back (2026-10-25 02:00 repeated at 00:00Z & 01:00Z)
+		// fires once at the first 02:00 rather than double-firing 60 minutes apart.
+		const biHourly = nextFires(
+			{ kind: "cron", expr: "0 */2 * * *", tz: "Europe/Berlin" },
+			at("2026-10-24T21:30:00Z"),
+			3,
+		);
+		expect(biHourly.map(iso)).toEqual([
+			"2026-10-24T22:00:00.000Z",
+			"2026-10-25T00:00:00.000Z",
+			"2026-10-25T03:00:00.000Z",
+		]);
+	});
+
+	it("rejects calendar rollover ISO date prefixes", () => {
+		expect(isValidCalendarDatePrefix("2026-02-31T10:00:00Z")).toBe(false);
+		expect(isValidCalendarDatePrefix("2026-02-29T10:00:00Z")).toBe(false);
+		expect(isValidCalendarDatePrefix("2026-04-31T10:00:00+02:00")).toBe(false);
+		expect(isValidCalendarDatePrefix("2024-02-29T10:00:00Z")).toBe(true);
+		expect(isValidCalendarDatePrefix("2026-02-28T10:00:00Z")).toBe(true);
+	});
 });
 
 describe("interval and one-shot fire times", () => {
@@ -181,6 +214,10 @@ describe("schedule descriptions", () => {
 		expect(describeSchedule({ kind: "interval", everyMs: 90 * 60_000, anchor: 0 })).toEqual({
 			key: "everyMinutes",
 			params: { count: 90 },
+		});
+		expect(describeSchedule({ kind: "interval", everyMs: 0, anchor: 0 })).toEqual({
+			key: "everyMinutes",
+			params: { count: 0 },
 		});
 	});
 });

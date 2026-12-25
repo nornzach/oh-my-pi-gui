@@ -43,6 +43,7 @@ export class LogWatcher {
 	#pollTimer: NodeJS.Timeout | null = null;
 	#dirWatcher: FSWatcher | null = null;
 	#running = false;
+	#generation = 0;
 
 	onLines: ((lines: string[]) => void) | null = null;
 
@@ -53,16 +54,18 @@ export class LogWatcher {
 	async start(): Promise<void> {
 		if (this.#running) return;
 		this.#running = true;
-		await this.#discoverFiles();
-		if (!this.#running) return;
-		this.#watchDirectory();
+		const generation = ++this.#generation;
+		await this.#discoverFiles(false, generation);
+		if (!this.#running || this.#generation !== generation) return;
+		this.#watchDirectory(generation);
 		// Safety net only — fs.watch drives the hot path.
-		this.#pollTimer = setInterval(() => this.#poll(), FALLBACK_POLL_MS);
+		this.#pollTimer = setInterval(() => this.#poll(generation), FALLBACK_POLL_MS);
 		this.#pollTimer.unref?.();
 	}
 
 	stop(): void {
 		this.#running = false;
+		this.#generation++;
 		if (this.#pollTimer) {
 			clearInterval(this.#pollTimer);
 			this.#pollTimer = null;
@@ -94,14 +97,15 @@ export class LogWatcher {
 		return { lines: this.getBuffer(), nextSequence: this.#sequence };
 	}
 
-	async #discoverFiles(includeIdle = false): Promise<void> {
+	async #discoverFiles(includeIdle = false, generation = this.#generation): Promise<void> {
 		try {
 			const entries = await readdir(this.#logsDir);
 			for (const entry of entries) {
+				if (!this.#running || this.#generation !== generation) return;
 				if (entry.startsWith("omp.") && entry.endsWith(".log")) {
 					const fullPath = join(this.#logsDir, entry);
 					if (!this.#files.has(fullPath) && (includeIdle || !this.#idle.has(fullPath))) {
-						await this.#watchFile(fullPath);
+						await this.#watchFile(fullPath, generation);
 					}
 				}
 			}
@@ -111,14 +115,15 @@ export class LogWatcher {
 	}
 
 	/** Watch the logs directory itself so new/rotated log files are picked up. */
-	#watchDirectory(): void {
+	#watchDirectory(generation = this.#generation): void {
 		try {
 			const watcher = watch(this.#logsDir, (_eventType, filename) => {
-				if (!filename?.startsWith("omp.") || !filename.endsWith(".log")) return;
+				if (!this.#running || this.#generation !== generation) return;
+				if (typeof filename !== "string" || !filename.startsWith("omp.") || !filename.endsWith(".log")) return;
 				const fullPath = join(this.#logsDir, filename);
 				if (!this.#files.has(fullPath)) {
 					// Something just wrote it, so an idle file is live again from where it stopped.
-					void this.#watchFile(fullPath);
+					void this.#watchFile(fullPath, generation);
 				}
 			});
 			watcher.on("error", () => {
@@ -132,7 +137,7 @@ export class LogWatcher {
 	}
 
 	/** Promote an idle file from its last offset, even if two directory events arrive together. */
-	async #watchFile(filePath: string): Promise<void> {
+	async #watchFile(filePath: string, generation = this.#generation): Promise<void> {
 		let fileStat: Stats;
 		try {
 			fileStat = await stat(filePath);
@@ -140,7 +145,7 @@ export class LogWatcher {
 			return;
 		}
 
-		if (!this.#running || this.#files.has(filePath)) return;
+		if (!this.#running || this.#generation !== generation || this.#files.has(filePath)) return;
 		const resumeAt = this.#idle.get(filePath);
 		if (Date.now() - fileStat.mtimeMs > IDLE_LOG_MS && (resumeAt === undefined || resumeAt === fileStat.size)) {
 			this.#idle.set(filePath, fileStat.size);
@@ -159,7 +164,7 @@ export class LogWatcher {
 		try {
 			const watcher = watch(filePath, eventType => {
 				if (eventType === "change") {
-					this.#readNewContent(watched);
+					void this.#readNewContent(watched, generation);
 				}
 			});
 			watcher.on("error", () => {
@@ -174,7 +179,7 @@ export class LogWatcher {
 
 		this.#files.set(filePath, watched);
 		// A woken file was written before its watcher existed; read that write now.
-		if (watched.offset < fileStat.size) void this.#readNewContent(watched);
+		if (watched.offset < fileStat.size) void this.#readNewContent(watched, generation);
 	}
 
 	/** Stop watching a file nothing has written for a day. */
@@ -184,21 +189,22 @@ export class LogWatcher {
 		this.#idle.set(file.path, file.offset);
 	}
 
-	#poll(): void {
-		if (!this.#running) return;
+	#poll(generation = this.#generation): void {
+		if (!this.#running || this.#generation !== generation) return;
 		const hadDirWatcher = this.#dirWatcher !== null;
-		if (!hadDirWatcher) this.#watchDirectory();
-		void this.#discoverFiles(!hadDirWatcher || !this.#dirWatcher);
+		if (!hadDirWatcher) this.#watchDirectory(generation);
+		void this.#discoverFiles(!hadDirWatcher || !this.#dirWatcher, generation);
 		for (const file of this.#files.values()) {
-			void this.#readNewContent(file);
+			void this.#readNewContent(file, generation);
 		}
 	}
 
-	async #readNewContent(file: WatchedFile): Promise<void> {
-		if (file.reading || !this.#running) return;
+	async #readNewContent(file: WatchedFile, generation = this.#generation): Promise<void> {
+		if (file.reading || !this.#running || this.#generation !== generation) return;
 		file.reading = true;
 		try {
 			const fileStat = await stat(file.path);
+			if (!this.#running || this.#generation !== generation) return;
 			if (fileStat.size < file.offset) {
 				file.offset = 0;
 				file.partial = "";
@@ -209,8 +215,14 @@ export class LogWatcher {
 			}
 			const stream = createReadStream(file.path, { start: file.offset, end: fileStat.size - 1, encoding: "utf-8" });
 			let text = file.partial;
-			for await (const chunk of stream) text += chunk;
-			if (!this.#running) return;
+			for await (const chunk of stream) {
+				if (!this.#running || this.#generation !== generation) {
+					stream.destroy();
+					return;
+				}
+				text += chunk;
+			}
+			if (!this.#running || this.#generation !== generation) return;
 			const lines = text.split("\n");
 			file.partial = lines.pop() ?? "";
 			file.offset = fileStat.size;
@@ -231,6 +243,7 @@ export class LogWatcher {
 		this.#pending.push(line);
 		if (!this.#flushTimer) {
 			this.#flushTimer = setTimeout(() => this.#flush(), FLUSH_INTERVAL_MS);
+			this.#flushTimer.unref?.();
 		}
 	}
 

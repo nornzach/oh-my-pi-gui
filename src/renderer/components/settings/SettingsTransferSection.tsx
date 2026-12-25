@@ -447,7 +447,9 @@ export function SettingsTransferSection({ rpc, schema, onImported, onRestartAgen
 			{/* Import Result Summary Dialog */}
 			<Modal
 				open={summary !== null}
-				onClose={() => setSummary(null)}
+				onClose={() => {
+					if (!restarting) setSummary(null);
+				}}
 				size="lg"
 				title={t("settings.transfer.resultModalTitle")}
 			>
@@ -574,7 +576,7 @@ export function SettingsTransferSection({ rpc, schema, onImported, onRestartAgen
 										{t("settings.transfer.restartNow")}
 									</Button>
 								)}
-								<Button onClick={() => setSummary(null)} size="sm" variant="primary">
+								<Button disabled={restarting} onClick={() => setSummary(null)} size="sm" variant="primary">
 									{t("settings.transfer.done")}
 								</Button>
 							</div>

@@ -72,4 +72,20 @@ describe("runStatsSync", () => {
 		});
 		expect(outcome).toEqual({ kind: "timeout" });
 	});
+
+	it("returns aborted immediately when signal is already aborted or aborts mid-poll", async () => {
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const preServer = server(status("syncing"), []);
+		expect(await runStatsSync(preServer.fetchStats, { signal: preAborted.signal })).toEqual({ kind: "aborted" });
+		expect(preServer.calls).toEqual([]);
+
+		const controller = new AbortController();
+		const midServer = server(status("syncing", { lastSyncedAt: 100 }), [status("syncing", { lastSyncedAt: 100 })]);
+		const pending = runStatsSync(midServer.fetchStats, { pollMs: 60_000, signal: controller.signal });
+		await Promise.resolve();
+		controller.abort();
+		expect(await pending).toEqual({ kind: "aborted" });
+		expect(midServer.calls).toEqual(["/api/sync"]);
+	});
 });

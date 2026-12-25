@@ -1,16 +1,26 @@
+import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
+import { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
-import { extractSafeTarEntries, isAllowedAgentSeedPath, parseSafeTarGz } from "./safe-tar";
+import {
+	buildSafeTarGz,
+	extractSafeTarEntries,
+	isAllowedAgentSeedPath,
+	parseSafeTarGz,
+	type SafeTarEntry,
+} from "./safe-tar";
 import {
 	type ExecInitMessage,
 	isBotContainerName,
 	MAX_FILE_BODY_BYTES,
+	MAX_JSON_BODY_BYTES,
 	RequestBodyError,
 	readLimitedBody,
 	readLimitedJson,
@@ -34,8 +44,13 @@ interface ExecSocket {
 
 const CONTAINER_PREFIX = "omp-bot-";
 const NETWORK = process.env.OMP_BOT_NETWORK?.trim() || "omp-bot";
-const COMMAND_TIMEOUT_SECS = "120";
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const MIN_COMMAND_TIMEOUT_MS = 1_000;
+const MAX_COMMAND_TIMEOUT_MS = 600_000;
+const DOCKER_COMMAND_OVERHEAD_MS = 5_000;
 const DEFAULT_DOCKER_TIMEOUT_MS = 60_000;
+const MAX_DOCKER_OUTPUT_BYTES = 12 * 1024 * 1024;
+const BOT_UUID_RE = /^[0-9a-f-]{36}$/;
 const EXEC_INIT_TIMEOUT_MS = 15_000;
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
@@ -278,7 +293,7 @@ async function withContainerLock<T>(id: string, fn: () => Promise<T>): Promise<T
 }
 
 export function validateContainerFilePath(rawPath: string): string | null {
-	if (!rawPath || rawPath.includes("\0") || rawPath.includes("\\")) return null;
+	if (!rawPath || /[\0\\\r\n]/.test(rawPath)) return null;
 	if (!rawPath.startsWith("/")) return null;
 	const segments = rawPath.split("/");
 	if (segments.includes("..")) return null;
@@ -388,6 +403,38 @@ function containerName(id: string): string {
 	return `${CONTAINER_PREFIX}${id}`;
 }
 
+async function readDockerStreamText(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+	const reader = stream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			const remaining = maxBytes - total;
+			if (remaining <= 0) {
+				await reader.cancel().catch(() => undefined);
+				break;
+			}
+			const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+			chunks.push(slice);
+			total += slice.byteLength;
+		}
+	} catch {
+		// stream closed/cancelled
+	} finally {
+		reader.releaseLock();
+	}
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return new TextDecoder().decode(out);
+}
+
 async function docker(
 	args: string[],
 	stdin?: string,
@@ -416,8 +463,8 @@ async function docker(
 	}
 	try {
 		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
+			readDockerStreamText(child.stdout, MAX_DOCKER_OUTPUT_BYTES),
+			readDockerStreamText(child.stderr, MAX_DOCKER_OUTPUT_BYTES),
 			child.exited,
 		]);
 		if (timedOut) {
@@ -486,12 +533,29 @@ interface DockerInspect {
 export interface SupervisorContainerInspection {
 	exists: boolean;
 	attached: boolean;
+	state?: SupervisorContainer["state"];
 }
+
+export type DockerRunner = (
+	args: string[],
+	stdin?: string,
+	timeoutMs?: number,
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+export type DockerBytesRunner = (
+	args: string[],
+	stdin?: Uint8Array,
+	timeoutMs?: number,
+) => Promise<{ stdout: Uint8Array; stderr: string; exitCode: number }>;
 
 export interface SupervisorDependencies {
 	inspectContainer?: (name: string) => Promise<SupervisorContainerInspection>;
 	token?: string;
 	deleteVolume?: (name: string) => Promise<void>;
+	seedDir?: string;
+	runDocker?: DockerRunner;
+	runDockerBytes?: DockerBytesRunner;
+	spawnExec?: (container: string, args: string[]) => Subprocess<"pipe", "pipe", "pipe">;
 }
 
 async function inspectContainerByName(name: string): Promise<
@@ -501,12 +565,22 @@ async function inspectContainerByName(name: string): Promise<
 > {
 	const result = await docker(["inspect", name], undefined, 15_000);
 	if (result.exitCode !== 0) {
-		return { exists: false, attached: false, container: { id: "", name, state: "missing", ip: null } };
+		return {
+			exists: false,
+			attached: false,
+			state: "missing",
+			container: { id: "", name, state: "missing", ip: null },
+		};
 	}
 	const info = JSON.parse(result.stdout) as DockerInspect[];
 	const container = info[0];
 	if (!container) {
-		return { exists: false, attached: false, container: { id: "", name, state: "missing", ip: null } };
+		return {
+			exists: false,
+			attached: false,
+			state: "missing",
+			container: { id: "", name, state: "missing", ip: null },
+		};
 	}
 	const state =
 		container.State.Status === "running" ? "running" : container.State.Status === "exited" ? "stopped" : "error";
@@ -526,6 +600,7 @@ async function inspectContainerByName(name: string): Promise<
 	return {
 		exists: true,
 		attached,
+		state,
 		container: {
 			id: container.Id,
 			name: container.Name.replace(/^\//, ""),
@@ -556,6 +631,9 @@ async function validateExecContainer(
 	if (!inspection.exists) return Response.json({ error: "Container not found." }, { status: 404 });
 	if (!inspection.attached) {
 		return Response.json({ error: "Container is not attached to the omp-bot network." }, { status: 403 });
+	}
+	if (inspection.state !== undefined && inspection.state !== "running") {
+		return Response.json({ error: `Container is not running (state: ${inspection.state}).` }, { status: 409 });
 	}
 	return null;
 }
@@ -711,28 +789,173 @@ async function createContainer(
 	return await inspectContainer(id);
 }
 
-async function readContainerFileText(containerNameValue: string, containerPath: string): Promise<string | null> {
-	const res = await docker(["exec", containerNameValue, "cat", "--", containerPath], undefined, 10_000);
+async function readContainerFileText(
+	containerNameValue: string,
+	containerPath: string,
+	runDocker: DockerRunner = docker,
+): Promise<string | null> {
+	const res = await runDocker(["exec", containerNameValue, "cat", "--", containerPath], undefined, 10_000);
 	return res.exitCode === 0 ? res.stdout : null;
+}
+
+async function readContainerFileBytes(
+	containerNameValue: string,
+	containerPath: string,
+	runDockerBytes: DockerBytesRunner = dockerBytes,
+): Promise<Uint8Array | null> {
+	const res = await runDockerBytes(["exec", containerNameValue, "cat", "--", containerPath], undefined, 10_000);
+	return res.exitCode === 0 && res.stdout.byteLength > 0 ? res.stdout : null;
 }
 
 async function writeContainerFileBytes(
 	containerNameValue: string,
 	containerPath: string,
 	bytes: Uint8Array,
-	options?: { onlyIfMissing?: boolean; removeSqliteSidecars?: boolean },
+	options?: { onlyIfMissing?: boolean; removeSqliteSidecars?: boolean; runDockerBytes?: DockerBytesRunner },
 ): Promise<void> {
-	const cleanSidecars = options?.removeSqliteSidecars ? 'rm -f -- "$1-wal" "$1-shm" && ' : "";
+	const writeAtomic =
+		'umask 077 && tmp="$1.tmp.$$" && trap \'rm -f -- "$tmp"\' EXIT && cat > "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$1" && trap - EXIT';
+	const cleanSidecars = options?.removeSqliteSidecars ? ' && rm -f -- "$1-wal" "$1-shm"' : "";
 	const script = options?.onlyIfMissing
-		? 'mkdir -p "$(dirname -- "$1")" && if [ ! -s "$1" ]; then umask 077 && cat > "$1" && chmod 600 "$1"; fi'
-		: `mkdir -p "$(dirname -- "$1")" && ${cleanSidecars}umask 077 && cat > "$1" && chmod 600 "$1"`;
-	const res = await dockerBytes(
-		["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath],
-		bytes,
-		15_000,
-	);
+		? `mkdir -p "$(dirname -- "$1")" && if [ ! -s "$1" ]; then ${writeAtomic}; fi`
+		: `mkdir -p "$(dirname -- "$1")" && ${writeAtomic}${cleanSidecars}`;
+	const runner = options?.runDockerBytes ?? dockerBytes;
+	const res = await runner(["exec", "-i", containerNameValue, "sh", "-c", script, "sh", containerPath], bytes, 15_000);
 	if (res.exitCode !== 0) {
 		throw new Error(res.stderr.trim() || `Failed to write ${containerPath} (exit ${res.exitCode}).`);
+	}
+}
+
+function mergeAuthJsonStrings(existingRaw: string | null, seedRaw: string): string {
+	if (!existingRaw?.trim()) return seedRaw;
+	try {
+		const existing = JSON.parse(existingRaw) as unknown;
+		const seed = JSON.parse(seedRaw) as unknown;
+		if (
+			existing &&
+			typeof existing === "object" &&
+			!Array.isArray(existing) &&
+			seed &&
+			typeof seed === "object" &&
+			!Array.isArray(seed)
+		) {
+			return `${JSON.stringify({ ...(existing as Record<string, unknown>), ...(seed as Record<string, unknown>) }, null, 2)}\n`;
+		}
+	} catch {
+		// fall back to incoming seed when existing auth.json is malformed
+	}
+	return seedRaw;
+}
+
+function repairAndCheckpointAgentDb(dbPath: string): void {
+	const db = new Database(dbPath);
+	try {
+		db.exec("PRAGMA busy_timeout = 5000;");
+		ensureAgentDbSchemaVersion(db);
+		db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Smart-merge extracted seed files into the supervisor's host-level seed directory (`/omp-seed`)
+ * so newly created bot containers inherit synced credentials, models, MCP servers, config, and skills
+ * even when 0 bot containers exist at migration time.
+ */
+export async function applySeedToHostDir(targetSeedDir: string, sourceDir: string): Promise<void> {
+	await fs.mkdir(targetSeedDir, { recursive: true, mode: 0o700 });
+
+	const seedAgentDbPath = path.join(sourceDir, "agent.db");
+	try {
+		const seedBytes = new Uint8Array(await fs.readFile(seedAgentDbPath));
+		if (seedBytes.byteLength > 0) {
+			const targetDbPath = path.join(targetSeedDir, "agent.db");
+			const existingStat = await fs.stat(targetDbPath).catch(() => null);
+			if (!existingStat || existingStat.size === 0) {
+				await fs.writeFile(targetDbPath, seedBytes, { mode: 0o600 });
+				repairAndCheckpointAgentDb(targetDbPath);
+			} else {
+				await mergeAgentDbCredentials(targetDbPath, seedBytes);
+				repairAndCheckpointAgentDb(targetDbPath);
+			}
+			await fs.chmod(targetDbPath, 0o600).catch(() => undefined);
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	const seedModelsPath = path.join(sourceDir, "models.yml");
+	try {
+		const seedModels = await fs.readFile(seedModelsPath, "utf8");
+		if (seedModels.trim()) {
+			const targetModelsPath = path.join(targetSeedDir, "models.yml");
+			const existingModels = await fs.readFile(targetModelsPath, "utf8").catch(() => null);
+			const merged = mergeModelsYamlStrings(existingModels, seedModels);
+			await fs.writeFile(targetModelsPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	const seedAuthPath = path.join(sourceDir, "auth.json");
+	try {
+		const seedAuth = await fs.readFile(seedAuthPath, "utf8");
+		if (seedAuth.trim()) {
+			const targetAuthPath = path.join(targetSeedDir, "auth.json");
+			const existingAuth = await fs.readFile(targetAuthPath, "utf8").catch(() => null);
+			const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
+			await fs.writeFile(targetAuthPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	const seedMcpPath = path.join(sourceDir, "mcp.json");
+	try {
+		const seedMcp = await fs.readFile(seedMcpPath, "utf8");
+		if (seedMcp.trim()) {
+			const targetMcpPath = path.join(targetSeedDir, "mcp.json");
+			const existingMcp = await fs.readFile(targetMcpPath, "utf8").catch(() => null);
+			const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+			await fs.writeFile(targetMcpPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	const seedCfgPath = path.join(sourceDir, "config.yml");
+	try {
+		const seedCfg = await fs.readFile(seedCfgPath);
+		if (seedCfg.byteLength > 0) {
+			await fs.writeFile(path.join(targetSeedDir, "config.yml"), seedCfg, { mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	for (const folder of ["skills", "managed-skills"] as const) {
+		const dirPath = path.join(sourceDir, folder);
+		let entries: Array<{ name: string; isDirectory: () => boolean }>;
+		try {
+			entries = await fs.readdir(dirPath, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
+			const skillFile = path.join(dirPath, entry.name, "SKILL.md");
+			try {
+				const bytes = await fs.readFile(skillFile);
+				if (bytes.byteLength > 0) {
+					const destDir = path.join(targetSeedDir, folder, entry.name);
+					await fs.mkdir(destDir, { recursive: true, mode: 0o700 });
+					await fs.writeFile(path.join(destDir, "SKILL.md"), bytes, { mode: 0o600 });
+				}
+			} catch {
+				// optional SKILL.md
+			}
+		}
 	}
 }
 
@@ -792,14 +1015,24 @@ export function sanitizeSeedMcpJson(seedRaw: string, options?: { includeSecrets?
 				if (Object.keys(cleanEnv).length > 0) entry.env = cleanEnv;
 				else delete entry.env;
 			}
+			if (typeof entry.url === "string" && entry.url.trim() && !isEnvReference(entry.url)) {
+				try {
+					const parsedUrl = new URL(entry.url.trim());
+					if (parsedUrl.username || parsedUrl.password) {
+						parsedUrl.username = "";
+						parsedUrl.password = "";
+						entry.url = parsedUrl.toString();
+					}
+				} catch {
+					// keep non-URL or templated string
+				}
+			}
 			for (const authKey of ["oauth", "auth"] as const) {
 				const rawAuth = entry[authKey];
 				if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
-					const cleanAuth = { ...(rawAuth as Record<string, unknown>) };
-					if (typeof cleanAuth.clientSecret === "string" && !isEnvReference(cleanAuth.clientSecret)) {
-						delete cleanAuth.clientSecret;
-					}
-					entry[authKey] = cleanAuth;
+					const cleanAuth = cleanSensitiveStringRecord(rawAuth as Record<string, unknown>);
+					if (Object.keys(cleanAuth).length > 0) entry[authKey] = cleanAuth;
+					else delete entry[authKey];
 				}
 			}
 			sanitizedServers[serverName] = entry;
@@ -838,27 +1071,114 @@ export function mergeMcpJsonStrings(
 async function seedContainerAgentFilesFromSupervisor(
 	containerNameValue: string,
 	seedDir: string,
-	options?: { overwritePortable?: boolean; overwriteAuth?: boolean; skipAuth?: boolean },
+	options?: {
+		overwritePortable?: boolean;
+		overwriteAuth?: boolean;
+		skipAuth?: boolean;
+		runDocker?: DockerRunner;
+		runDockerBytes?: DockerBytesRunner;
+	},
 ): Promise<void> {
 	const overwrite = options?.overwritePortable === true;
 	const overwriteAuth = options?.overwriteAuth === true;
 	const skipAuth = options?.skipAuth === true;
-	await docker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
+	const runDocker = options?.runDocker ?? docker;
+	const runDockerBytes = options?.runDockerBytes ?? dockerBytes;
+	await runDocker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
 
 	if (!skipAuth) {
-		for (const name of ["agent.db", "models.yml", "auth.json"]) {
-			const src = path.join(seedDir, name);
-			try {
-				const bytes = await fs.readFile(src);
-				if (bytes.byteLength > 0) {
-					await writeContainerFileBytes(containerNameValue, `/data/.omp/agent/${name}`, bytes, {
-						onlyIfMissing: !overwriteAuth,
-						removeSqliteSidecars: overwriteAuth && name === "agent.db",
-					});
+		// Smart-merge agent.db using shared helpers (preserves remote-only providers/accounts & repairs schema_version).
+		try {
+			const seedDbBytes = new Uint8Array(await fs.readFile(path.join(seedDir, "agent.db")));
+			if (seedDbBytes.byteLength > 0) {
+				const existingDbBytes = await readContainerFileBytes(
+					containerNameValue,
+					"/data/.omp/agent/agent.db",
+					runDockerBytes,
+				);
+				if (!existingDbBytes || overwriteAuth) {
+					const mergeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-container-db-"));
+					try {
+						await fs.chmod(mergeDir, 0o700);
+						const targetDbPath = path.join(mergeDir, "agent.db");
+						if (existingDbBytes && existingDbBytes.byteLength > 0) {
+							await fs.writeFile(targetDbPath, existingDbBytes, { mode: 0o600 });
+							// Pull SQLite WAL/SHM sidecars if present so uncommitted credentials replay cleanly before merge.
+							for (const suffix of ["-wal", "-shm"] as const) {
+								const sidecar = await readContainerFileBytes(
+									containerNameValue,
+									`/data/.omp/agent/agent.db${suffix}`,
+									runDockerBytes,
+								);
+								if (sidecar && sidecar.byteLength > 0) {
+									await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
+								}
+							}
+							await mergeAgentDbCredentials(targetDbPath, seedDbBytes);
+							repairAndCheckpointAgentDb(targetDbPath);
+						} else {
+							await fs.writeFile(targetDbPath, seedDbBytes, { mode: 0o600 });
+							repairAndCheckpointAgentDb(targetDbPath);
+						}
+						const mergedBytes = new Uint8Array(await fs.readFile(targetDbPath));
+						await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/agent.db", mergedBytes, {
+							onlyIfMissing: !overwriteAuth,
+							removeSqliteSidecars: true,
+							runDockerBytes,
+						});
+					} finally {
+						await fs.rm(mergeDir, { recursive: true, force: true }).catch(() => undefined);
+					}
 				}
-			} catch {
-				// optional seed file
 			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+
+		// Smart-merge models.yml using shared helper (preserves remote-only providers/models while syncing new ones).
+		try {
+			const seedModels = await fs.readFile(path.join(seedDir, "models.yml"), "utf8");
+			if (seedModels.trim()) {
+				const existingModels = await readContainerFileText(
+					containerNameValue,
+					"/data/.omp/agent/models.yml",
+					runDocker,
+				);
+				if (!existingModels?.trim() || overwriteAuth) {
+					const merged = mergeModelsYamlStrings(existingModels, seedModels);
+					await writeContainerFileBytes(
+						containerNameValue,
+						"/data/.omp/agent/models.yml",
+						new TextEncoder().encode(merged),
+						{ onlyIfMissing: !overwriteAuth, runDockerBytes },
+					);
+				}
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+
+		// Smart-merge legacy auth.json so remote-only keys survive.
+		try {
+			const seedAuth = await fs.readFile(path.join(seedDir, "auth.json"), "utf8");
+			if (seedAuth.trim()) {
+				const existingAuth = await readContainerFileText(
+					containerNameValue,
+					"/data/.omp/agent/auth.json",
+					runDocker,
+				);
+				if (!existingAuth?.trim() || overwriteAuth) {
+					const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
+					await writeContainerFileBytes(
+						containerNameValue,
+						"/data/.omp/agent/auth.json",
+						new TextEncoder().encode(merged),
+						{ onlyIfMissing: !overwriteAuth, runDockerBytes },
+					);
+				}
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 	}
 
@@ -866,13 +1186,14 @@ async function seedContainerAgentFilesFromSupervisor(
 	try {
 		const seedMcp = await fs.readFile(path.join(seedDir, "mcp.json"), "utf8");
 		if (seedMcp.trim()) {
-			const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json");
+			const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json", runDocker);
 			if (!existingMcp || overwrite) {
 				const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
 				await writeContainerFileBytes(
 					containerNameValue,
 					"/data/.omp/agent/mcp.json",
 					new TextEncoder().encode(merged),
+					{ runDockerBytes },
 				);
 			}
 		}
@@ -886,6 +1207,7 @@ async function seedContainerAgentFilesFromSupervisor(
 		if (seedCfg.byteLength > 0) {
 			await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/config.yml", seedCfg, {
 				onlyIfMissing: !overwrite,
+				runDockerBytes,
 			});
 		}
 	} catch {
@@ -906,7 +1228,7 @@ async function seedContainerAgentFilesFromSupervisor(
 							containerNameValue,
 							`/data/.omp/agent/${folder}/${entry.name}/SKILL.md`,
 							bytes,
-							{ onlyIfMissing: !overwrite },
+							{ onlyIfMissing: !overwrite, runDockerBytes },
 						);
 					}
 				} catch {
@@ -992,23 +1314,45 @@ async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: stri
 	const reader = stream.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		buffer += decoder.decode(value, { stream: true });
+	try {
 		for (;;) {
-			const index = buffer.indexOf("\n");
-			if (index < 0) break;
-			const line = buffer.slice(0, index).replace(/\r$/, "");
-			buffer = buffer.slice(index + 1);
-			if (line) onLine(line);
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			for (;;) {
+				const index = buffer.indexOf("\n");
+				if (index < 0) break;
+				const line = buffer.slice(0, index).replace(/\r$/, "");
+				buffer = buffer.slice(index + 1);
+				if (line) {
+					try {
+						onLine(line);
+					} catch {
+						// isolate line callback errors
+					}
+				}
+			}
 		}
+		buffer += decoder.decode();
+		const tail = buffer.replace(/\r$/, "");
+		if (tail) {
+			try {
+				onLine(tail);
+			} catch {
+				// isolate line callback errors
+			}
+		}
+	} catch {
+		// stream closed
+	} finally {
+		reader.releaseLock();
 	}
-	if (buffer) onLine(buffer);
 }
 
 export function startSupervisor(port = 7800, dependencies: SupervisorDependencies = {}): Server<ExecSocket> {
 	const token = dependencies.token ?? process.env.SUPERVISOR_TOKEN ?? "";
+	const runDocker = dependencies.runDocker ?? docker;
+	const runDockerBytes = dependencies.runDockerBytes ?? dockerBytes;
 	return Bun.serve<ExecSocket>({
 		port,
 		hostname: "0.0.0.0",
@@ -1021,6 +1365,45 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 				const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
 				if (!timingSafeTokenEqual(bearerToken, token)) {
 					return Response.json({ error: "Unauthorized." }, { status: 401 });
+				}
+				if (url.pathname === "/seed/apply" && request.method === "POST") {
+					const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
+					if (body.byteLength === 0) return Response.json({ ok: true, seedDirUpdated: false });
+					let entries: SafeTarEntry[];
+					try {
+						entries = await parseSafeTarGz(body, {
+							maxCompressedBytes: MAX_FILE_BODY_BYTES,
+							allowPath: isAllowedAgentSeedPath,
+						});
+					} catch (cause) {
+						const msg = cause instanceof Error ? cause.message : String(cause);
+						return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+					}
+					const hostSeedDir =
+						dependencies.seedDir?.trim() || process.env.OMP_BOT_AGENT_SEED_DIR?.trim() || "/omp-seed";
+					return await withContainerLock("__host_seed__", async () => {
+						const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-host-seed-"));
+						try {
+							await fs.chmod(tmpDir, 0o700);
+							await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+							try {
+								await applySeedToHostDir(hostSeedDir, tmpDir);
+								return Response.json({ ok: true, seedDirUpdated: true });
+							} catch (err) {
+								const code = (err as NodeJS.ErrnoException).code;
+								if (code === "EROFS" || code === "EACCES" || code === "EPERM") {
+									return Response.json({
+										ok: true,
+										seedDirUpdated: false,
+										warning: `Host seed directory (${hostSeedDir}) is not writable (${code}).`,
+									});
+								}
+								throw err;
+							}
+						} finally {
+							await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+						}
+					});
 				}
 				if (url.pathname === "/exec") {
 					const container = url.searchParams.get("container");
@@ -1055,10 +1438,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						memoryMb?: unknown;
 						pull?: unknown;
 					}>(request);
-					if (typeof body.id !== "string") return Response.json({ error: "id is required" }, { status: 400 });
+					if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.id !== "string") {
+						return Response.json({ error: "id is required" }, { status: 400 });
+					}
+					if (!BOT_UUID_RE.test(body.id)) {
+						return Response.json({ error: "Invalid bot id." }, { status: 400 });
+					}
+					const botId = body.id;
 					return Response.json(
-						await withContainerLock(body.id, () =>
-							createContainer(body.id as string, {
+						await withContainerLock(botId, () =>
+							createContainer(botId, {
 								profile: body.profile,
 								image: body.image,
 								cpus: body.cpus,
@@ -1156,7 +1545,10 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							await withContainerLock(id, async () => {
 								const current = await inspectContainer(id);
 								if (current.state === "missing") return await createContainer(id);
-								await docker(["start", containerName(id)], undefined, 30_000);
+								const res = await runDocker(["start", containerName(id)], undefined, 30_000);
+								if (res.exitCode !== 0) {
+									throw new Error(res.stderr.trim() || `Failed to start container (exit ${res.exitCode}).`);
+								}
 								return await inspectContainer(id);
 							}),
 						);
@@ -1164,7 +1556,10 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 					if (action === "stop" && request.method === "POST") {
 						return Response.json(
 							await withContainerLock(id, async () => {
-								await docker(["stop", "-t", "10", containerName(id)], undefined, 30_000);
+								const res = await runDocker(["stop", "-t", "10", containerName(id)], undefined, 30_000);
+								if (res.exitCode !== 0 && !/no such container|is not running/i.test(res.stderr)) {
+									throw new Error(res.stderr.trim() || `Failed to stop container (exit ${res.exitCode}).`);
+								}
 								return await inspectContainer(id);
 							}),
 						);
@@ -1174,22 +1569,38 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							await withContainerLock(id, async () => {
 								const current = await inspectContainer(id);
 								if (current.state === "missing") return await createContainer(id);
-								await docker(["restart", "-t", "10", containerName(id)], undefined, 45_000);
+								const res = await runDocker(["restart", "-t", "10", containerName(id)], undefined, 45_000);
+								if (res.exitCode !== 0) {
+									throw new Error(res.stderr.trim() || `Failed to restart container (exit ${res.exitCode}).`);
+								}
 								return await inspectContainer(id);
 							}),
 						);
 					}
 					if (action === "reset" && request.method === "POST") {
-						const body = await readLimitedJson<{
+						const rawReset = await readLimitedBody(request, MAX_JSON_BODY_BYTES);
+						let body: {
 							profile?: unknown;
 							image?: unknown;
 							cpus?: unknown;
 							memoryMb?: unknown;
 							pull?: unknown;
-						}>(request).catch(() => ({}));
+						} = {};
+						if (rawReset.byteLength > 0) {
+							let parsed: unknown;
+							try {
+								parsed = JSON.parse(new TextDecoder().decode(rawReset)) as unknown;
+							} catch {
+								return Response.json({ error: "Invalid JSON request body." }, { status: 400 });
+							}
+							if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+								return Response.json({ error: "Reset payload must be a JSON object." }, { status: 400 });
+							}
+							body = parsed as typeof body;
+						}
 						return Response.json(
 							await withContainerLock(id, async () => {
-								await docker(["rm", "-f", containerName(id)], undefined, 30_000);
+								await runDocker(["rm", "-f", containerName(id)], undefined, 30_000);
 								return await createContainer(id, body);
 							}),
 						);
@@ -1202,15 +1613,21 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
 						const listScript = [
-							'for f in "$1"/* "$1"/.[!.]*; do [ -e "$f" ] || continue;',
+							'root=$(realpath -e -- "$1" 2>/dev/null) || { echo "Directory not found." >&2; exit 2; }',
+							'case "$root" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
+							'[ -d "$root" ] && [ ! -L "$1" ] || { echo "Not a directory." >&2; exit 4; }',
+							'for f in "$root"/* "$root"/.[!.]*; do [ -e "$f" ] || continue;',
+							'[ -L "$f" ] && continue;',
 							'name=$(basename "$f");',
 							'[ "$name" = ".git" ] && continue;',
-							'[ -d "$f" ] && kind=dir || kind=file;',
-							'size=$(stat -c %s "$f" 2>/dev/null || echo 0);',
-							'mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0);',
+							'real_f=$(realpath -e -- "$f" 2>/dev/null) || continue;',
+							'case "$real_f" in /data|/data/*) ;; *) continue ;; esac;',
+							'[ -d "$real_f" ] && kind=dir || kind=file;',
+							'size=$(stat -c %s "$real_f" 2>/dev/null || echo 0);',
+							'mtime=$(stat -c %Y "$real_f" 2>/dev/null || echo 0);',
 							'printf "%s\\t%s\\t%s\\t%s\\n" "$kind" "$name" "$size" "$mtime"; done',
 						].join(" ");
-						const result = await docker(["exec", container, "sh", "-c", listScript, "sh", targetPath]);
+						const result = await runDocker(["exec", container, "sh", "-c", listScript, "sh", targetPath]);
 						if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 						const entries: BotFileEntry[] = result.stdout
 							.split("\n")
@@ -1247,7 +1664,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 								`[ "$size" -le ${MAX_FILE_BODY_BYTES} ] || { echo "File too large." >&2; exit 5; }`,
 								`head -c ${MAX_FILE_BODY_BYTES} -- "$target"`,
 							].join("\n");
-							const result = await dockerBytes(["exec", container, "sh", "-c", readScript, "sh", safePath]);
+							const result = await runDockerBytes(["exec", container, "sh", "-c", readScript, "sh", safePath]);
 							if (result.exitCode !== 0) return Response.json({ error: result.stderr.trim() }, { status: 400 });
 							return new Response(new Blob([Uint8Array.from(result.stdout)]), {
 								headers: { "content-type": "application/octet-stream" },
@@ -1256,14 +1673,27 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (request.method === "POST") {
 							const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
 							const writeScript = [
-								'parent=$(dirname -- "$1")',
-								'mkdir -p -- "$parent"',
+								`parent=\${1%/*}; [ -n "$parent" ] || parent="/"`,
+								'case "$parent" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
+								`rel=\${parent#/data}`,
+								'cur="/data"',
+								"old_ifs=$IFS; set -f; IFS=/",
+								"for seg in $rel; do",
+								'  [ -n "$seg" ] || continue',
+								'  cur="$cur/$seg"',
+								'  if [ -L "$cur" ]; then echo "Refusing to traverse symlink." >&2; exit 4; fi',
+								'  if [ ! -e "$cur" ]; then mkdir -- "$cur" || exit 2; fi',
+								'  if [ ! -d "$cur" ] || [ -L "$cur" ]; then echo "Invalid parent dir." >&2; exit 4; fi',
+								'  real_cur=$(realpath -e -- "$cur" 2>/dev/null) || { echo "Invalid parent dir." >&2; exit 2; }',
+								'  case "$real_cur" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
+								"done",
+								"IFS=$old_ifs; set +f",
 								'real_parent=$(realpath -e -- "$parent" 2>/dev/null) || { echo "Invalid parent dir." >&2; exit 2; }',
 								'case "$real_parent" in /data|/data/*) ;; *) echo "Path escapes /data." >&2; exit 3 ;; esac',
 								'[ ! -L "$1" ] || { echo "Refusing to write through symlink." >&2; exit 4; }',
 								'cat > "$1"',
 							].join("\n");
-							const result = await dockerBytes(
+							const result = await runDockerBytes(
 								["exec", "-i", container, "sh", "-c", writeScript, "sh", safePath],
 								body,
 							);
@@ -1277,11 +1707,17 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (rejection) return rejection;
 						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
 						if (body.byteLength === 0) return Response.json({ ok: true });
-						const entries = await parseSafeTarGz(body, { maxCompressedBytes: MAX_FILE_BODY_BYTES });
+						let entries: SafeTarEntry[];
+						try {
+							entries = await parseSafeTarGz(body, { maxCompressedBytes: MAX_FILE_BODY_BYTES });
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+						}
 						const fileEntries = entries.filter(e => e.kind === "file");
 						return await withContainerLock(id, async () => {
-							// Reject if any pre-existing symlink inside /data/workspace could be traversed.
-							const symlinkProbe = await docker(
+							// Reject if any pre-existing symlink inside /data/workspace could be traversed (fail-closed on probe error).
+							const symlinkProbe = await runDocker(
 								[
 									"exec",
 									container,
@@ -1292,14 +1728,21 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 								undefined,
 								15_000,
 							);
-							if (symlinkProbe.exitCode === 0 && symlinkProbe.stdout.trim()) {
+							if (symlinkProbe.exitCode !== 0 || symlinkProbe.stdout.trim()) {
 								return Response.json(
-									{ error: "Refusing to extract workspace archive while symlinks exist in /data/workspace." },
+									{
+										error:
+											symlinkProbe.exitCode !== 0
+												? "Failed to verify /data/workspace symlink safety."
+												: "Refusing to extract workspace archive while symlinks exist in /data/workspace.",
+									},
 									{ status: 400 },
 								);
 							}
 							if (fileEntries.length > 0) {
-								const extractResult = await dockerBytes(
+								// Repack exclusively from validated SafeTarEntry objects so untrusted raw tar headers never reach tar.
+								const safeArchive = buildSafeTarGz(entries);
+								const extractResult = await runDockerBytes(
 									[
 										"exec",
 										"-i",
@@ -1308,7 +1751,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 										"-c",
 										"mkdir -p /data/workspace && tar -xzf - --no-same-owner --no-same-permissions -C /data/workspace",
 									],
-									body,
+									safeArchive,
 									60_000,
 								);
 								if (extractResult.exitCode !== 0) {
@@ -1327,12 +1770,18 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						if (rejection) return rejection;
 						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
 						if (body.byteLength === 0) return Response.json({ ok: true });
-						const entries = await parseSafeTarGz(body, {
-							maxCompressedBytes: MAX_FILE_BODY_BYTES,
-							allowPath: isAllowedAgentSeedPath,
-						});
+						let entries: SafeTarEntry[];
+						try {
+							entries = await parseSafeTarGz(body, {
+								maxCompressedBytes: MAX_FILE_BODY_BYTES,
+								allowPath: isAllowedAgentSeedPath,
+							});
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+						}
 						return await withContainerLock(id, async () => {
-							const tmpDir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "omp-seed-"));
+							const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seed-"));
 							try {
 								await fs.chmod(tmpDir, 0o700);
 								await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
@@ -1344,6 +1793,8 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 									overwritePortable: true,
 									overwriteAuth: true,
 									skipAuth: useAuthGateway,
+									runDocker,
+									runDockerBytes,
 								});
 							} finally {
 								await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1355,7 +1806,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
-						const body = await readLimitedJson<{ args?: unknown; stdin?: unknown }>(request);
+						const body = await readLimitedJson<{ args?: unknown; stdin?: unknown; timeoutMs?: unknown }>(request);
 						if (
 							!Array.isArray(body.args) ||
 							body.args.length === 0 ||
@@ -1364,12 +1815,37 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							return Response.json({ error: "args must be a non-empty string array." }, { status: 400 });
 						}
 						const stdin = typeof body.stdin === "string" ? body.stdin : undefined;
-						const guardedArgs =
-							body.args[0] === "timeout" ? body.args : ["timeout", COMMAND_TIMEOUT_SECS, ...body.args];
-						const result = await docker(
+						const requestedTimeoutMs =
+							typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
+								? Math.max(MIN_COMMAND_TIMEOUT_MS, Math.min(MAX_COMMAND_TIMEOUT_MS, Math.round(body.timeoutMs)))
+								: null;
+						let effectiveTimeoutMs = requestedTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+						let guardedArgs: string[];
+						if (body.args[0] === "timeout") {
+							guardedArgs = body.args;
+							if (requestedTimeoutMs === null && typeof body.args[1] === "string") {
+								const parsedSecs = Number.parseFloat(body.args[1]);
+								if (Number.isFinite(parsedSecs) && parsedSecs > 0) {
+									effectiveTimeoutMs = Math.max(
+										MIN_COMMAND_TIMEOUT_MS,
+										Math.min(MAX_COMMAND_TIMEOUT_MS, Math.round(parsedSecs * 1000)),
+									);
+								}
+							}
+						} else {
+							const timeoutSecs = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000));
+							guardedArgs = ["timeout", "-k", "5", String(timeoutSecs), ...body.args];
+						}
+						const dockerTimeoutMs = effectiveTimeoutMs + DOCKER_COMMAND_OVERHEAD_MS;
+						const result = await runDocker(
 							["exec", ...(stdin === undefined ? [] : ["-i"]), container, ...guardedArgs],
 							stdin,
+							dockerTimeoutMs,
 						);
+						if (result.exitCode === 124 && !result.stderr.trim()) {
+							const reportedSecs = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000));
+							return Response.json({ ...result, stderr: `[timed out after ${reportedSecs}s]` });
+						}
 						return Response.json(result);
 					}
 					if (action === "exec") {
@@ -1412,7 +1888,15 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 		websocket: {
 			open: socket => {
 				if (socket.data.kind === "vnc") {
-					void startVncBridge(socket, socket.data.container ?? null);
+					void startVncBridge(socket, socket.data.container ?? null).catch(() => {
+						if (!socket.data.closed) {
+							try {
+								socket.close();
+							} catch {
+								// ignore
+							}
+						}
+					});
 					return;
 				}
 				const timer = setTimeout(() => {
@@ -1434,7 +1918,11 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 					const bytes = typeof message === "string" ? new TextEncoder().encode(message) : new Uint8Array(message);
 					const stdin = socket.data.process?.stdin;
 					if (stdin && typeof stdin !== "number" && "write" in stdin) {
-						stdin.write(bytes);
+						try {
+							stdin.write(bytes);
+						} catch {
+							// process closing
+						}
 					} else {
 						socket.data.pendingBinary = socket.data.pendingBinary ?? [];
 						if (socket.data.pendingBinary.length < 256) socket.data.pendingBinary.push(bytes);
@@ -1462,12 +1950,31 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						return;
 					}
 					socket.data.initialized = true;
-					void startExec(socket, socket.data.container ?? null, check.value);
+					void startExec(socket, socket.data.container ?? null, check.value, dependencies).catch(err => {
+						if (socket.data.closed) return;
+						const reason = err instanceof Error ? err.message : String(err);
+						try {
+							socket.send(
+								JSON.stringify({
+									type: "log",
+									level: "error",
+									message: `Failed to start bot exec: ${reason}`,
+								}),
+							);
+							socket.close(1011, reason.slice(0, 120));
+						} catch {
+							// socket already closed
+						}
+					});
 					return;
 				}
 				const stdin = socket.data.process?.stdin;
 				if (stdin && typeof stdin !== "number" && "write" in stdin) {
-					stdin.write(`${text}\n`);
+					try {
+						stdin.write(`${text}\n`);
+					} catch {
+						// process closing
+					}
 				} else {
 					socket.data.pendingStdin = socket.data.pendingStdin ?? [];
 					if (socket.data.pendingStdin.length < 256) socket.data.pendingStdin.push(text);
@@ -1529,12 +2036,14 @@ async function startExec(
 	socket: ServerWebSocket<ExecSocket>,
 	container: string | null,
 	init: ExecInitMessage,
+	dependencies: SupervisorDependencies = {},
 ): Promise<void> {
 	if (!container) {
 		socket.send(JSON.stringify({ type: "log", level: "error", message: "Missing container." }));
 		socket.close();
 		return;
 	}
+	const runDocker = dependencies.runDocker ?? docker;
 	const model = init.model?.trim() || null;
 	const instructions = init.instructions?.trim() ? init.instructions : null;
 	const approvalParam = init.approvalMode;
@@ -1557,7 +2066,7 @@ async function startExec(
 		if (socket.data.closed) return;
 	}
 
-	const inspected = await inspectContainerByName(container).catch(() => null);
+	const inspected = dependencies.spawnExec ? null : await inspectContainerByName(container).catch(() => null);
 	const isDesktop = (inspected?.container.profile ?? "desktop") === "desktop";
 	const overlayPath = "/tmp/omp-bot-overlay.yml";
 	const overlayYaml = [
@@ -1572,27 +2081,29 @@ async function startExec(
 		BOT_SIDECAR_RETRY_YAML,
 		"",
 	].join("\n");
-	const overlayWrite = await docker(
-		["exec", "-i", container, "sh", "-c", 'umask 077 && cat > "$1"', "sh", overlayPath],
-		overlayYaml,
-	);
-	if (socket.data.closed) return;
-	if (overlayWrite.exitCode !== 0) {
-		const reason = overlayWrite.stderr.trim() || `exit code ${overlayWrite.exitCode}`;
-		socket.send(
-			JSON.stringify({
-				type: "log",
-				level: "error",
-				message: `Failed to write bot config overlay (${overlayPath}): ${reason}`,
-			}),
+	if (!dependencies.spawnExec || dependencies.runDocker) {
+		const overlayWrite = await runDocker(
+			["exec", "-i", container, "sh", "-c", 'umask 077 && cat > "$1"', "sh", overlayPath],
+			overlayYaml,
 		);
-		socket.close();
-		return;
+		if (socket.data.closed) return;
+		if (overlayWrite.exitCode !== 0) {
+			const reason = overlayWrite.stderr.trim() || `exit code ${overlayWrite.exitCode}`;
+			socket.send(
+				JSON.stringify({
+					type: "log",
+					level: "error",
+					message: `Failed to write bot config overlay (${overlayPath}): ${reason}`,
+				}),
+			);
+			socket.close();
+			return;
+		}
 	}
 
 	const promptPath = "/tmp/omp-bot-prompt.md";
-	if (instructions) {
-		const promptWrite = await docker(
+	if (instructions && (!dependencies.spawnExec || dependencies.runDocker)) {
+		const promptWrite = await runDocker(
 			["exec", "-i", container, "sh", "-c", 'umask 077 && cat > "$1"', "sh", promptPath],
 			instructions,
 		);
@@ -1637,7 +2148,9 @@ async function startExec(
 	if (model) args.push(`--model=${model}`);
 	if (instructions) args.push("--append-system-prompt", promptPath);
 	if (socket.data.closed) return;
-	const child = Bun.spawn(["docker", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+	const child = dependencies.spawnExec
+		? dependencies.spawnExec(container, args)
+		: Bun.spawn(["docker", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 	if (socket.data.closed) {
 		child.kill();
 		return;
@@ -1649,15 +2162,20 @@ async function startExec(
 			stdin.write(`${queued}\n`);
 		}
 	}
-	void readLines(child.stdout, line => {
+	const stdoutDone = readLines(child.stdout, line => {
+		if (socket.data.closed) return;
 		try {
 			socket.send(JSON.stringify(JSON.parse(line)));
 		} catch {
 			socket.send(JSON.stringify({ type: "log", level: "info", message: line }));
 		}
-	});
-	void readLines(child.stderr, line => socket.send(JSON.stringify({ type: "log", level: "error", message: line })));
-	void child.exited.then(code => {
+	}).catch(() => undefined);
+	const stderrDone = readLines(child.stderr, line => {
+		if (socket.data.closed) return;
+		socket.send(JSON.stringify({ type: "log", level: "error", message: line }));
+	}).catch(() => undefined);
+	void child.exited.then(async code => {
+		await Promise.race([Promise.allSettled([stderrDone, stdoutDone]), Bun.sleep(2_000)]);
 		if (socket.data.closed) return;
 		try {
 			socket.send(

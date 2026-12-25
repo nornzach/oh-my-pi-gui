@@ -1261,6 +1261,12 @@ function CommandOutputCard({ message }: { message: AgentMessage }) {
 	const t = useT();
 	const [copied, setCopied] = useState(false);
 	const [expanded, setExpanded] = useState(false);
+	const copyTimerRef = useRef<number | null>(null);
+	useEffect(() => {
+		return () => {
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+		};
+	}, []);
 
 	const rawText = resultText(message.content);
 	const details = resultDetails(message);
@@ -1304,7 +1310,11 @@ function CommandOutputCard({ message }: { message: AgentMessage }) {
 		void copyText(rawText).then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1400);
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+			copyTimerRef.current = window.setTimeout(() => {
+				copyTimerRef.current = null;
+				setCopied(false);
+			}, 1400);
 		});
 	};
 

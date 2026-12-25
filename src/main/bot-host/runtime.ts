@@ -132,7 +132,12 @@ import type {
 import { prepareRoutineProposal } from "./routine-proposals";
 import { parseSafeTarGzBase64 } from "./safe-tar";
 import type { BotCheckBack, BotStore } from "./store";
-import type { BotHostSupervisor, ExecSession, SupervisorContainer } from "./supervisor-client";
+import {
+	type BotHostSupervisor,
+	type ExecSession,
+	RequestBodyError,
+	type SupervisorContainer,
+} from "./supervisor-client";
 
 type Listener = (event: BotEvent) => void;
 export interface SequencedBotEvent {
@@ -144,6 +149,7 @@ type SequencedListener = (entry: SequencedBotEvent) => void;
 const MAX_EVENT_RING = 2_000;
 const DELTA_COALESCE_MS = 32;
 const DEFAULT_IDLE_SESSION_MS = 10 * 60_000;
+const DEFAULT_SESSION_READY_TIMEOUT_MS = 90_000;
 const CONTAINER_READY_CACHE_TTL_MS = 60_000;
 const MAX_PARALLEL_GROUP_BOTS = 4;
 const ROUTINE_CIRCUIT_BREAKER_THRESHOLD = 5;
@@ -223,9 +229,12 @@ function isTerminalRunState(state: BotRun["state"]): boolean {
 }
 
 function resolveBotPath(input: string): string {
-	const resolved = path.resolve("/data/workspace", input);
+	if (/[\0\\\r\n]/.test(input)) {
+		throw new RequestBodyError("File path must stay under /data/workspace.", 400);
+	}
+	const resolved = path.posix.resolve("/data/workspace", input);
 	if (resolved !== "/data/workspace" && !resolved.startsWith("/data/workspace/")) {
-		throw new Error("File path must stay under /data/workspace.");
+		throw new RequestBodyError("File path must stay under /data/workspace.", 400);
 	}
 	return resolved;
 }
@@ -444,6 +453,7 @@ export class BotRuntime {
 	readonly #upgradeCommand: string | null;
 	readonly #computerTools: ComputerToolExecutor;
 	readonly #running = new Set<string>();
+	readonly #quiescingBots = new Set<string>();
 	readonly #queues = new Map<string, QueuedRun[]>();
 	readonly #sessions = new Map<string, BotSession>();
 	readonly #activeRuns = new Map<string, ActiveRun>();
@@ -518,6 +528,7 @@ export class BotRuntime {
 	readonly #maxRunRetries: number;
 	readonly #retryBaseDelayMs: number;
 	readonly #idleSessionTimeoutMs: number;
+	readonly #sessionReadyTimeoutMs: number;
 	#deltaFlushTimer: NodeJS.Timeout | null = null;
 	#idleSweepTimer: NodeJS.Timeout | null = null;
 	#upgradeInProgress = false;
@@ -533,6 +544,7 @@ export class BotRuntime {
 			maxRunRetries?: number;
 			retryBaseDelayMs?: number;
 			idleSessionTimeoutMs?: number;
+			sessionReadyTimeoutMs?: number;
 			hostBackend?: RemoteHostBackend;
 			hostPlatform?: string;
 			upgradeCommand?: string;
@@ -551,6 +563,7 @@ export class BotRuntime {
 			5_000,
 			options?.idleSessionTimeoutMs ?? (Number.isFinite(envIdle) && envIdle > 0 ? envIdle : DEFAULT_IDLE_SESSION_MS),
 		);
+		this.#sessionReadyTimeoutMs = Math.max(10, options?.sessionReadyTimeoutMs ?? DEFAULT_SESSION_READY_TIMEOUT_MS);
 		const computerHostMode: ComputerHostMode =
 			this.#hostBackend === "native"
 				? this.#hostPlatform === "darwin"
@@ -773,6 +786,17 @@ export class BotRuntime {
 		for (const runId of this.#currentRunIdByBot.values()) {
 			this.#cancelledRuns.add(runId);
 		}
+		const botIdsForCleanup = new Set<string>([...this.#sessions.keys(), ...this.#currentRunIdByBot.keys()]);
+		try {
+			for (const bot of this.#store.listBots()) {
+				botIdsForCleanup.add(bot.id);
+			}
+		} catch {
+			// store may already be closed in tests
+		}
+		for (const botId of botIdsForCleanup) {
+			this.#computerTools.cleanupBot(botId);
+		}
 		for (const botId of [...this.#sessions.keys()]) {
 			this.#closeSession(botId);
 		}
@@ -974,22 +998,40 @@ export class BotRuntime {
 		const images: ImageContent[] = [];
 		const lines: string[] = [];
 		const allTargets = [...new Set([botId, ...(extraTargetBotIds ?? [])])];
+		// Ensure target Docker containers are running before staging files so stopped/uncreated containers never drop attachments (SB-P1-5).
+		if (
+			this.#hostBackend === "docker" &&
+			attachments.some(att => Boolean(att.data) || (att.kind === "image" && Boolean(att.path)))
+		) {
+			await Promise.allSettled(
+				allTargets.map(async id => {
+					const targetBot = this.#store.getBot(id);
+					if (targetBot) await this.#ensureComputer(targetBot);
+				}),
+			);
+		}
 		for (const att of attachments) {
-			const safeName = path
-				.basename(att.name.trim() || "attachment")
-				.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, "_");
+			if (!isRecord(att)) continue;
+			const attName = typeof att.name === "string" ? att.name : "attachment";
+			const attMime = typeof att.mimeType === "string" && att.mimeType ? att.mimeType : "application/octet-stream";
+			const attSize = typeof att.size === "number" && Number.isFinite(att.size) && att.size >= 0 ? att.size : 0;
+			const safeName = path.basename(attName.trim() || "attachment").replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, "_");
 			const relPath = `attachments/${Date.now()}-${randomUUID().slice(0, 6)}-${safeName}`;
-			let stagedPath = `/data/workspace/${relPath}`;
-			if (att.data) {
+			let stagedPath: string | null = null;
+			if (typeof att.data === "string" && att.data) {
 				const bytes = Buffer.from(att.data, "base64");
 				const results = await Promise.allSettled(allTargets.map(id => this.writeFile(id, relPath, bytes)));
-				if (results.every(r => r.status === "rejected")) {
-					stagedPath = att.name;
+				if (results.some(r => r.status === "fulfilled")) {
+					stagedPath = `/data/workspace/${relPath}`;
 				}
 				if (att.kind === "image") {
-					images.push({ type: "image", data: att.data, mimeType: att.mimeType || "image/png" });
+					images.push({
+						type: "image",
+						data: att.data,
+						mimeType: attMime === "application/octet-stream" ? "image/png" : attMime,
+					});
 				}
-			} else if (att.path) {
+			} else if (typeof att.path === "string" && att.path.startsWith("/data/workspace/")) {
 				const resolvedAtt = path.posix.resolve("/data/workspace", att.path);
 				if (resolvedAtt.startsWith("/data/workspace/")) {
 					// Retry of a previously persisted message whose attachment is already staged in the container.
@@ -1001,26 +1043,32 @@ export class BotRuntime {
 							images.push({
 								type: "image",
 								data: Buffer.from(bytes).toString("base64"),
-								mimeType: att.mimeType || "image/png",
+								mimeType: attMime === "application/octet-stream" ? "image/png" : attMime,
 							});
 						}
 					}
 				}
 			}
 			persisted.push({
-				id: att.id || randomUUID(),
+				id: typeof att.id === "string" && att.id ? att.id : randomUUID(),
 				kind: att.kind,
-				name: att.name,
-				mimeType: att.mimeType || "application/octet-stream",
-				size: att.size,
-				path: stagedPath,
-				...(att.previewUrl && !att.previewUrl.startsWith("blob:") && att.previewUrl.length <= 450_000
+				name: attName,
+				mimeType: attMime,
+				size: attSize,
+				...(stagedPath ? { path: stagedPath } : {}),
+				...(typeof att.previewUrl === "string" &&
+				!att.previewUrl.startsWith("blob:") &&
+				att.previewUrl.length <= 450_000
 					? { previewUrl: att.previewUrl }
 					: {}),
 			});
-			lines.push(
-				`- [${att.kind}] ${att.name} (${att.mimeType || "application/octet-stream"}, ${att.size} B) -> ${stagedPath}`,
-			);
+			if (stagedPath) {
+				lines.push(`- [${att.kind}] ${attName} (${attMime}, ${attSize} B) -> ${stagedPath}`);
+			} else {
+				lines.push(
+					`- [${att.kind}] ${attName} (${attMime}, ${attSize} B) [not staged: file data was not uploaded]`,
+				);
+			}
 		}
 		const promptSuffix =
 			lines.length > 0
@@ -1036,6 +1084,9 @@ export class BotRuntime {
 		clientMessageId?: string,
 	): Promise<BotRun> {
 		const trimmed = content.trim();
+		if (!trimmed && (!attachments || attachments.length === 0)) {
+			throw new Error("Message or attachment is required.");
+		}
 		const staged = await this.#stageRemoteAttachments(botId, attachments);
 		const modelPrompt = `${trimmed || "(User sent attachment(s) without text.)"}${staged.promptSuffix}`;
 		return await this.#enqueue(
@@ -1318,6 +1369,7 @@ export class BotRuntime {
 							});
 							if (!existing.enabled && routine?.enabled) {
 								this.#store.resetRoutineFailures(existing.id);
+								routine = this.#store.getRoutine(existing.id) ?? routine;
 							}
 							break;
 						}
@@ -1325,10 +1377,17 @@ export class BotRuntime {
 							routine = this.#store.updateRoutine(existing.id, { enabled: false, nextRunAt: null });
 							break;
 						case "resume": {
+							if (!existing.enabled) {
+								const enabledCount = this.#store.listRoutines(existing.botId).filter(r => r.enabled).length;
+								if (enabledCount >= 50) {
+									throw new Error("This bot already has 50 enabled routines.");
+								}
+							}
 							const nextRunAt = nextFireAfter(existing.schedule, now);
 							if (nextRunAt === null) throw new Error("The routine has no future run.");
 							routine = this.#store.updateRoutine(existing.id, { enabled: true, nextRunAt });
 							this.#store.resetRoutineFailures(existing.id);
+							routine = this.#store.getRoutine(existing.id) ?? routine;
 							break;
 						}
 						case "delete":
@@ -1556,13 +1615,16 @@ export class BotRuntime {
 	async runTerminal(botId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 		if (!command.trim()) throw new Error("Command is required.");
 		this.#recordAudit(botId, "terminal.command", "info", command);
-		const res = await this.#supervisor.command(botId, ["sh", "-lc", command]);
+		const timeoutMs = 120_000;
+		const res = await this.#supervisor.command(botId, ["sh", "-lc", command], undefined, { timeoutMs });
 		if (res.exitCode === 124) {
-			const note = "[timed out after 120s]";
-			return {
-				...res,
-				stderr: res.stderr ? `${res.stderr.trimEnd()}\n${note}` : note,
-			};
+			const note = `[timed out after ${Math.round(timeoutMs / 1000)}s]`;
+			if (!res.stderr.includes("[timed out after")) {
+				return {
+					...res,
+					stderr: res.stderr ? `${res.stderr.trimEnd()}\n${note}` : note,
+				};
+			}
 		}
 		return res;
 	}
@@ -1714,41 +1776,57 @@ export class BotRuntime {
 	async restartComputer(botId: string): Promise<BotComputer> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
-		await this.#quiesceBotForContainerOp(botId);
-		const restarted = await this.#supervisor.restartContainer(botId);
-		await this.#waitForContainerReady(bot, restarted);
-		const updatedBot = this.#store.updateBot(botId, { status: "ready" });
-		if (updatedBot) this.#events.emit({ type: "bot.updated", bot: updatedBot });
-		const computer = this.#syncComputer(updatedBot ?? bot, restarted);
-		this.#events.emit({ type: "computer.updated", computer });
-		this.#recordAudit(botId, "computer.restart", "info", computer.profile ?? "desktop");
-		return computer;
+		this.#quiescingBots.add(botId);
+		try {
+			await this.#quiesceBotForContainerOp(botId);
+			const restarted = await this.#supervisor.restartContainer(botId);
+			await this.#waitForContainerReady(bot, restarted);
+			const updatedBot = this.#store.updateBot(botId, { status: "ready" });
+			if (updatedBot) this.#events.emit({ type: "bot.updated", bot: updatedBot });
+			const computer = this.#syncComputer(updatedBot ?? bot, restarted);
+			this.#events.emit({ type: "computer.updated", computer });
+			this.#recordAudit(botId, "computer.restart", "info", computer.profile ?? "desktop");
+			return computer;
+		} finally {
+			this.#quiescingBots.delete(botId);
+			if (!this.#disposed && !this.#running.has(botId) && (this.#queues.get(botId)?.length ?? 0) > 0) {
+				void this.#drain(botId);
+			}
+		}
 	}
 
 	async recreateComputer(botId: string, options?: { pull?: boolean }): Promise<BotComputer> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
-		await this.#quiesceBotForContainerOp(botId);
-		const provisioning = this.#store.updateBot(botId, { status: "provisioning" });
-		if (provisioning) this.#events.emit({ type: "bot.updated", bot: provisioning });
+		this.#quiescingBots.add(botId);
 		try {
-			const recreated = await this.#supervisor.recreateContainer(bot, { pull: options?.pull === true });
-			await this.#waitForContainerReady(bot, recreated);
-			const readyBot = this.#store.updateBot(botId, { status: "ready" });
-			if (readyBot) this.#events.emit({ type: "bot.updated", bot: readyBot });
-			const computer = this.#syncComputer(readyBot ?? bot, recreated, false);
-			this.#events.emit({ type: "computer.updated", computer });
-			this.#recordAudit(
-				botId,
-				"computer.recreate",
-				"info",
-				`${computer.profile ?? "desktop"}${options?.pull ? " (pulled latest)" : ""}`,
-			);
-			return computer;
-		} catch (error) {
-			const failedBot = this.#store.updateBot(botId, { status: "error" });
-			if (failedBot) this.#events.emit({ type: "bot.updated", bot: failedBot });
-			throw error;
+			await this.#quiesceBotForContainerOp(botId);
+			const provisioning = this.#store.updateBot(botId, { status: "provisioning" });
+			if (provisioning) this.#events.emit({ type: "bot.updated", bot: provisioning });
+			try {
+				const recreated = await this.#supervisor.recreateContainer(bot, { pull: options?.pull === true });
+				await this.#waitForContainerReady(bot, recreated);
+				const readyBot = this.#store.updateBot(botId, { status: "ready" });
+				if (readyBot) this.#events.emit({ type: "bot.updated", bot: readyBot });
+				const computer = this.#syncComputer(readyBot ?? bot, recreated, false);
+				this.#events.emit({ type: "computer.updated", computer });
+				this.#recordAudit(
+					botId,
+					"computer.recreate",
+					"info",
+					`${computer.profile ?? "desktop"}${options?.pull ? " (pulled latest)" : ""}`,
+				);
+				return computer;
+			} catch (error) {
+				const failedBot = this.#store.updateBot(botId, { status: "error" });
+				if (failedBot) this.#events.emit({ type: "bot.updated", bot: failedBot });
+				throw error;
+			}
+		} finally {
+			this.#quiescingBots.delete(botId);
+			if (!this.#disposed && !this.#running.has(botId) && (this.#queues.get(botId)?.length ?? 0) > 0) {
+				void this.#drain(botId);
+			}
 		}
 	}
 
@@ -1937,6 +2015,9 @@ export class BotRuntime {
 			.filter((bot): bot is BotProfile => Boolean(bot));
 		if (members.length === 0) throw new Error("Group has no active members.");
 		const trimmed = content.trim();
+		if (!trimmed && (!attachments || attachments.length === 0)) {
+			throw new Error("Message or attachment is required.");
+		}
 		const parsedMentions = parseGroupMentions(trimmed, members);
 		const uniqueMentions = parsedMentions.memberIds;
 		const targets =
@@ -1977,7 +2058,19 @@ export class BotRuntime {
 					return `[${name}]: ${m.content}${attSummary}`;
 				})
 				.join("\n");
-			return `Group "${group.name}". Recent messages:\n${history}${staged.promptSuffix}\n\nRespond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.`;
+			return [
+				`You are participating in group "${group.name}".`,
+				`Members: ${members.map(m => `${m.name}${m.role ? ` (${m.role})` : ""}`).join(", ")}.`,
+				group.notice ? `Group notice: ${group.notice}` : "",
+				"",
+				"Recent messages:",
+				history,
+				staged.promptSuffix,
+				"",
+				"Respond concisely. If you have nothing substantive to add, reply with exactly [PASS] to stay silent.",
+			]
+				.filter(Boolean)
+				.join("\n");
 		};
 		const turnId = randomUUID();
 		let groupTurns = this.#activeGroupTurnsByGroup.get(groupId);
@@ -2161,7 +2254,7 @@ export class BotRuntime {
 	}
 
 	async #drain(botId: string): Promise<void> {
-		if (this.#disposed || this.#running.has(botId)) return;
+		if (this.#disposed || this.#running.has(botId) || this.#quiescingBots.has(botId)) return;
 		const next = this.#queues.get(botId)?.shift();
 		if (!next) {
 			this.#queues.delete(botId);
@@ -2256,14 +2349,23 @@ export class BotRuntime {
 						if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
 						if (check.exitCode !== 0) {
 							current = this.#store.updateRun(next.run.id, { state: "succeeded", endedAt: Date.now() });
-							if (next.run.routineId && next.scheduledFor != null) {
-								this.#store.recordRoutineOutcome(
-									next.run.routineId,
-									botId,
-									next.scheduledFor,
-									"succeeded",
-									next.run.id,
-								);
+							if (next.run.routineId) {
+								const prevFailures = this.#store.getRoutineConsecutiveFailures(next.run.routineId);
+								if (next.scheduledFor != null) {
+									this.#store.recordRoutineOutcome(
+										next.run.routineId,
+										botId,
+										next.scheduledFor,
+										"succeeded",
+										next.run.id,
+									);
+								} else if (prevFailures > 0) {
+									this.#store.resetRoutineFailures(next.run.routineId);
+								}
+								if (prevFailures > 0) {
+									const updatedRoutine = this.#store.getRoutine(next.run.routineId);
+									if (updatedRoutine) this.#events.emit({ type: "routine.updated", routine: updatedRoutine });
+								}
 							}
 							next.resolve?.("");
 							return;
@@ -2378,7 +2480,8 @@ export class BotRuntime {
 					}
 				}
 				const replyText = this.#lastAssistantTexts.get(next.run.id) ?? "";
-				if (current?.state === "succeeded" && replyText) {
+				const suppressedNoop = next.suppressNoop === true && isHeartbeatNoopReply(replyText);
+				if (current?.state === "succeeded" && replyText && !suppressedNoop) {
 					const steps = this.#store.listToolStepsForRun(next.run.id);
 					if (steps.length >= 3 && !steps.some(s => s.toolName === "bot_remember")) {
 						const takeaway = extractComplexRunTakeaway(
@@ -2842,15 +2945,21 @@ export class BotRuntime {
 		}
 	}
 
-	answerViewCard(targetKind: "bot" | "group", messageId: string, answer: string, dismissed = false): { ok: boolean } {
+	answerViewCard(
+		targetKind: "bot" | "group",
+		messageId: string,
+		answer: string,
+		dismissed = false,
+		expectedTargetId?: string,
+	): { ok: boolean } {
 		const state = dismissed ? ("dismissed" as const) : ("answered" as const);
 		if (targetKind === "group") {
-			const updated = this.#store.updateGroupMessageViewCard(messageId, { state, answer });
+			const updated = this.#store.updateGroupMessageViewCard(messageId, { state, answer }, expectedTargetId);
 			if (!updated) return { ok: false };
 			this.#events.emit({ type: "group.message.updated", message: updated });
 			return { ok: true };
 		}
-		const updated = this.#store.updateMessageViewCard(messageId, { state, answer });
+		const updated = this.#store.updateMessageViewCard(messageId, { state, answer }, expectedTargetId);
 		if (!updated) return { ok: false };
 		this.#events.emit({ type: "message.updated", message: updated });
 		return { ok: true };
@@ -3171,12 +3280,8 @@ export class BotRuntime {
 				if (readyTimer) clearTimeout(readyTimer);
 				readyTimer = null;
 			};
-			let readyTimer: NodeJS.Timeout | null = setTimeout(
-				() => ready.reject(new Error("Bot did not start in time.")),
-				90_000,
-			);
-			readyTimer.unref?.();
 			let opened: ExecSession | null = null;
+			let failedBeforeStore = false;
 			let session: ExecSession;
 			const routineToken = randomBytes(32).toString("base64url");
 			this.#routineTokens.set(routineToken, bot.id);
@@ -3186,6 +3291,28 @@ export class BotRuntime {
 				this.#botRoutineTokens.delete(bot.id);
 				this.#routineTokens.delete(routineToken);
 			};
+			const cleanupFailedSession = (target: ExecSession | null) => {
+				clearReadyTimer();
+				if (target) {
+					if (this.#sessions.get(bot.id)?.session === target) {
+						this.#sessions.delete(bot.id);
+						clearRoutineToken();
+					}
+					try {
+						target.close();
+					} catch {
+						// ignore
+					}
+				} else if (!this.#sessions.has(bot.id)) {
+					clearRoutineToken();
+				}
+			};
+			let readyTimer: NodeJS.Timeout | null = setTimeout(() => {
+				failedBeforeStore = true;
+				ready.reject(new Error("Bot did not start in time."));
+				cleanupFailedSession(opened);
+			}, this.#sessionReadyTimeoutMs);
+			readyTimer.unref?.();
 			const bootStartedAt = Date.now();
 			const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, null), 3_000);
 			const effectivePolicy = resolveEffectiveApprovalMode(
@@ -3208,7 +3335,10 @@ export class BotRuntime {
 						if (frame.type === "log" && frame.level === "error" && typeof frame.message === "string") {
 							const trimmed = frame.message.trim();
 							if (trimmed && !/^Bot process exited \(0\)\.$/.test(trimmed)) {
-								lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+								const isGenericExit = /^Bot process exited \(\d+\)\.$/.test(trimmed);
+								if (!isGenericExit || !lastErrorLog) {
+									lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+								}
 							}
 						}
 						if (frame.type === "ready") {
@@ -3219,6 +3349,7 @@ export class BotRuntime {
 						this.#handleFrame(this.#store.getBot(bot.id) ?? bot, frame);
 					},
 					() => {
+						failedBeforeStore = true;
 						clearReadyTimer();
 						const disconnectMsg = lastErrorLog ? `Bot disconnected: ${lastErrorLog}` : "Bot disconnected.";
 						ready.reject(new Error(disconnectMsg));
@@ -3247,21 +3378,22 @@ export class BotRuntime {
 				throw new Error("Bot session invalidated.");
 			}
 			opened = session;
-			const readyWithTools = ready.promise.then(() => {
-				if (isSessionStale() || this.#sessions.get(bot.id)?.session !== session) {
-					session.close();
-					throw new Error("Bot session invalidated.");
-				}
-				const tools = this.#hostToolDefinitions(bot);
-				if (tools.length > 0) {
-					session.send({ type: "set_host_tools", tools });
-				}
-			});
+			const readyWithTools = ready.promise
+				.then(() => {
+					if (isSessionStale() || this.#sessions.get(bot.id)?.session !== session) {
+						cleanupFailedSession(session);
+						throw new Error("Bot session invalidated.");
+					}
+					const tools = this.#hostToolDefinitions(bot);
+					if (tools.length > 0) {
+						session.send({ type: "set_host_tools", tools });
+					}
+				})
+				.catch(err => {
+					cleanupFailedSession(session);
+					throw err;
+				});
 			readyWithTools.catch(() => {});
-			const displaced = this.#sessions.get(bot.id);
-			if (displaced && displaced.session !== session) {
-				displaced.session.close();
-			}
 			const state: BotSession = {
 				session,
 				ready: readyWithTools,
@@ -3271,6 +3403,14 @@ export class BotRuntime {
 				currentScope: "chat",
 				scopeSessions: new Map(),
 			};
+			if (failedBeforeStore) {
+				cleanupFailedSession(session);
+				return state;
+			}
+			const displaced = this.#sessions.get(bot.id);
+			if (displaced && displaced.session !== session) {
+				displaced.session.close();
+			}
 			this.#sessions.set(bot.id, state);
 			return state;
 		})();
@@ -3305,7 +3445,13 @@ export class BotRuntime {
 			if (settled || pendingApprovalCount > 0) return;
 			clearRunTimer();
 			timerStartedAt = Date.now();
-			timer = setTimeout(() => finish(new Error("Bot run hit its time limit.")), Math.max(1, remainingMs));
+			timer = setTimeout(
+				() => {
+					this.#sessions.get(bot.id)?.session.send({ type: "abort" });
+					finish(new Error("Bot run hit its time limit."));
+				},
+				Math.max(1, remainingMs),
+			);
 			timer.unref?.();
 		};
 
@@ -3356,9 +3502,13 @@ export class BotRuntime {
 			? parseQualifiedModel(bot.model)
 			: null;
 		try {
-			const botSession = await this.#getSession(bot);
-			const { session, ready } = botSession;
-			await ready;
+			const sessionReadyPromise = this.#getSession(bot).then(async s => {
+				await s.ready;
+				return s;
+			});
+			sessionReadyPromise.catch(() => {});
+			const botSession = (await Promise.race([sessionReadyPromise, done.promise])) as BotSession;
+			const { session } = botSession;
 			botSession.lastUsedAt = Date.now();
 			if (settled || this.#disposed || this.#cancelledRuns.has(runId)) {
 				throw new Error("Run cancelled.");
@@ -3755,7 +3905,8 @@ export class BotRuntime {
 			const stepId = this.#toolStepIds.get(callId) ?? callId;
 			if (callId) this.#toolStepIds.delete(callId);
 			const ok = frame.isError !== true;
-			const preview = formatToolPreview(frame.result);
+			const rawPreview = formatToolPreview(frame.result);
+			const preview = rawPreview !== null ? redactBotSecrets(rawPreview) : null;
 			this.#store.finishToolStep(stepId, ok, preview);
 			this.#events.emit({
 				type: "tool.ended",
@@ -4875,6 +5026,7 @@ export class BotRuntime {
 				const workspaceDefault = this.#store.getWorkspaceSettings().defaultApprovalMode;
 				const parsed = parseBotConfigToolArgs(target, args, {
 					hostMode: "remote",
+					hostBackend: this.#hostBackend,
 					workspaceDefaultApprovalMode: workspaceDefault,
 				});
 				if (parsed.changes.length === 0) {
@@ -4904,6 +5056,7 @@ export class BotRuntime {
 					if (!freshAfterApproval) throw new Error("Target bot not found.");
 					const reparsed = parseBotConfigToolArgs(freshAfterApproval, args, {
 						hostMode: "remote",
+						hostBackend: this.#hostBackend,
 						workspaceDefaultApprovalMode: this.#store.getWorkspaceSettings().defaultApprovalMode,
 					});
 					const unapprovedEscalation = reparsed.escalationReasons.find(r => !approvedReasons.has(r));
@@ -4919,7 +5072,11 @@ export class BotRuntime {
 				}
 				const freshTarget = this.#store.getBot(target.id);
 				if (!freshTarget) throw new Error("Target bot not found.");
-				if (freshTarget.containerProfile === "headless" && finalParsed.patch.computerEnabled === true) {
+				if (
+					this.#hostBackend === "docker" &&
+					freshTarget.containerProfile === "headless" &&
+					finalParsed.patch.computerEnabled === true
+				) {
 					throw new Error("Desktop control cannot be enabled on a headless container.");
 				}
 				const updated = await this.updateBot(freshTarget.id, finalParsed.patch);
@@ -4977,11 +5134,12 @@ export class BotRuntime {
 				});
 			}
 			case "create_group": {
-				if (!bot.isMain) throw new Error("Only Chief can create groups.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can create groups.");
 				const name = typeof args.name === "string" ? args.name.trim() : "";
 				if (!name) throw new Error("Group name is required.");
 				const rawMembers = Array.isArray(args.members) ? args.members : [];
-				const memberIds = new Set<string>([bot.id]);
+				const memberIds = new Set<string>([liveActor.id]);
 				for (const item of rawMembers) {
 					if (typeof item !== "string") continue;
 					try {
@@ -4991,7 +5149,7 @@ export class BotRuntime {
 					}
 				}
 				const mode: BotGroup["mode"] = args.mode === "everyone" ? "everyone" : "admin";
-				let adminBotId: string | null = bot.id;
+				let adminBotId: string | null = liveActor.id;
 				if (typeof args.adminBotId === "string" && args.adminBotId.trim()) {
 					try {
 						const resolvedAdmin = this.#resolveBot(args.adminBotId);
@@ -5011,7 +5169,8 @@ export class BotRuntime {
 				return JSON.stringify({ id: group.id, name: group.name, memberIds: group.memberIds, mode: group.mode });
 			}
 			case "post_to_group": {
-				if (!bot.isMain) throw new Error("Only Chief can post to groups externally.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can post to groups externally.");
 				const ref = typeof args.group === "string" ? args.group.trim() : "";
 				const content = typeof args.content === "string" ? args.content.trim() : "";
 				if (!ref || !content) throw new Error("group and content are required.");
@@ -5022,7 +5181,7 @@ export class BotRuntime {
 				const msg = this.#store.addGroupMessage(
 					group.id,
 					"bot",
-					bot.id,
+					liveActor.id,
 					content,
 					[],
 					args.intent === "request" ? "call" : "visible",
@@ -5032,7 +5191,8 @@ export class BotRuntime {
 				return `Posted to group ${group.name}.`;
 			}
 			case "stop_bot": {
-				if (!bot.isMain) throw new Error("Only Chief can stop other bots.");
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can stop other bots.");
 				const ref = typeof args.bot === "string" ? args.bot.trim() : "";
 				const target = this.#resolveBot(ref);
 				await this.#cancelActiveRunForBot(target.id);
@@ -5114,7 +5274,12 @@ export class BotRuntime {
 			}
 			if (this.#computerTools.canHandle(toolName)) {
 				const isWorkspaceBg = WORKSPACE_BG_TOOL_NAMES.has(toolName);
-				if (!isWorkspaceBg && (bot.computerEnabled === false || bot.containerProfile === "headless")) {
+				const liveBot = this.#store.getBot(bot.id) ?? bot;
+				if (
+					!isWorkspaceBg &&
+					(liveBot.computerEnabled === false ||
+						(this.#hostBackend === "docker" && liveBot.containerProfile === "headless"))
+				) {
 					if (!isCurrentRun()) return;
 					session.send({
 						type: "host_tool_result",
@@ -5332,7 +5497,8 @@ export class BotRuntime {
 			try {
 				if (fs.existsSync(scriptPath)) {
 					// Always use bash (never POSIX sh/dash) because upgrade.sh uses set -euo pipefail.
-					return `bash "${scriptPath.replaceAll('"', '\\"')}"`;
+					// Single-quote the path so `$`, backticks, and `\` in install/home dirs are never expanded.
+					return `bash -- '${scriptPath.replaceAll("'", "'\\''")}'`;
 				}
 			} catch {
 				// ignore stat errors
@@ -5763,21 +5929,33 @@ export class BotRuntime {
 			try {
 				await parseSafeTarGzBase64(bundle.agentSeedTarGzBase64);
 				const mappedTargets = [...new Set(Object.values(botIdMap))];
-				// Close idle RPC sessions BEFORE overwriting agent.db/models.yml so omp isn't holding SQLite WAL open.
+				const idleTargets: string[] = [];
+				const busyTargets: string[] = [];
+				// Close idle RPC sessions BEFORE updating agent.db/models.yml; skip live-container replacement on Docker bots mid-run (SB-P2-2).
 				for (const targetBotId of mappedTargets) {
 					if (!this.#running.has(targetBotId) && !this.#activeRuns.has(targetBotId)) {
 						this.#closeSession(targetBotId);
+						idleTargets.push(targetBotId);
+					} else {
+						busyTargets.push(targetBotId);
 					}
 				}
 				if (typeof this.#supervisor.applyAgentSeed === "function") {
+					const seedTargets = this.#hostBackend === "docker" ? idleTargets : mappedTargets;
 					if (this.#hostBackend === "docker") {
-						for (const targetBotId of mappedTargets) {
+						for (const targetBotId of seedTargets) {
 							const targetBot = this.#store.getBot(targetBotId);
 							if (targetBot) await this.#ensureComputer(targetBot);
 						}
 					}
-					await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, mappedTargets);
+					await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, seedTargets);
 					agentSeedApplied = true;
+					this.#modelsCache = null;
+					if (this.#hostBackend === "docker" && busyTargets.length > 0) {
+						warnings.push(
+							`Deferred container seed update for ${busyTargets.length} busy bot(s); host /omp-seed was updated.`,
+						);
+					}
 				}
 			} catch (err) {
 				warnings.push(`Agent seed import failed: ${err instanceof Error ? err.message : String(err)}`);

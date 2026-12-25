@@ -3,32 +3,45 @@
  * aggregate table with usage-window insights.
  */
 
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { Bar, Pie } from "react-chartjs-2";
-import { baseChartOptions, CHART_COLORS, compact, formatUsd } from "../../lib/chart";
+import { baseChartOptions, formatUsd, getChartColors, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
 import type { ProviderRow, ProvidersData, ProviderWindowsData, WindowInsight } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
 import { useT } from "../../lib/i18n";
 import type { StatsRange } from "./StatsDashboard";
-import { ChartBox, RouteFrame, SectionTitle, type StatColumn, StatTable } from "./shared";
+import {
+	ChartBox,
+	RouteFrame,
+	SectionTitle,
+	type StatColumn,
+	StatTable,
+	safeCompact,
+	safeFinite,
+	safeTps,
+} from "./shared";
 
 export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
 	const t = useT();
+	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
 	const { data, isLoading, error, refetch } = useStats<ProvidersData>("/api/stats/providers", params);
 	const windows = useStats<ProviderWindowsData>("/api/stats/provider-windows", params);
 	const refetchWindows = windows.refetch;
+	const refetchAll = useCallback(() => {
+		refetch();
+		refetchWindows();
+	}, [refetch, refetchWindows]);
 
 	useEffect(() => {
-		if (refreshKey > 0) {
-			refetch();
-			refetchWindows();
-		}
-	}, [refreshKey, refetch, refetchWindows]);
+		if (refreshKey > 0) refetchAll();
+	}, [refreshKey, refetchAll]);
 
 	const stats = data;
 	const windowInsights = windows.data?.windowInsights ?? [];
+	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
+	const colors = useMemo(() => getChartColors(), [themeRevision]);
 
 	const columns: StatColumn<ProviderRow>[] = useMemo(
 		() => [
@@ -37,15 +50,20 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 				label: t("stats.col.provider"),
 				render: row => <span className="font-medium text-(--omp-text)">{row.provider}</span>,
 			},
-			{ key: "requests", label: t("stats.col.requests"), align: "right", render: row => compact(row.totalRequests) },
+			{
+				key: "requests",
+				label: t("stats.col.requests"),
+				align: "right",
+				render: row => safeCompact(row.totalRequests),
+			},
 			{ key: "models", label: t("stats.models"), align: "right", render: row => row.models },
-			{ key: "tokens", label: t("stats.col.tokens"), align: "right", render: row => compact(row.totalTokens) },
+			{ key: "tokens", label: t("stats.col.tokens"), align: "right", render: row => safeCompact(row.totalTokens) },
 			{ key: "cost", label: t("stats.col.cost"), align: "right", render: row => formatUsd(row.totalCost) },
 			{
 				key: "speed",
 				label: t("stats.col.tps"),
 				align: "right",
-				render: row => (row.avgTokensPerSecond !== null ? Math.round(row.avgTokensPerSecond) : "—"),
+				render: row => safeTps(row.avgTokensPerSecond),
 			},
 		],
 		[t],
@@ -65,13 +83,13 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 				key: "consumed",
 				label: t("stats.providers.col.consumed"),
 				align: "right",
-				render: row => `${row.fractionConsumed.toFixed(2)}×`,
+				render: row => (Number.isFinite(row.fractionConsumed) ? `${row.fractionConsumed.toFixed(2)}×` : "—"),
 			},
 			{
 				key: "perWindow",
 				label: t("stats.providers.col.perWindow"),
 				align: "right",
-				render: row => (row.estTokensPerWindow !== null ? compact(row.estTokensPerWindow) : "—"),
+				render: row => (row.estTokensPerWindow !== null ? safeCompact(row.estTokensPerWindow) : "—"),
 			},
 			{ key: "ideal", label: t("stats.providers.col.ideal"), align: "right", render: row => row.idealAccounts },
 			{
@@ -86,7 +104,7 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 	);
 
 	const providers = useMemo(
-		() => [...(stats?.providers ?? [])].sort((a, b) => b.totalTokens - a.totalTokens),
+		() => [...(stats?.providers ?? [])].sort((a, b) => safeFinite(b.totalTokens) - safeFinite(a.totalTokens)),
 		[stats],
 	);
 	const pie = useMemo(
@@ -94,16 +112,17 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 			labels: providers.map(row => row.provider),
 			datasets: [
 				{
-					data: providers.map(row => row.totalTokens),
-					backgroundColor: providers.map((_, index) => `${CHART_COLORS[index % CHART_COLORS.length]}cc`),
+					data: providers.map(row => safeFinite(row.totalTokens)),
+					backgroundColor: providers.map((_, index) => `${colors[index % colors.length]}cc`),
 					borderColor: "transparent",
 					hoverOffset: 6,
 				},
 			],
 		}),
-		[providers],
+		[colors, providers],
 	);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const pieOptions = useMemo(() => {
 		const base = baseChartOptions();
 		return {
@@ -114,14 +133,16 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 				tooltip: base.plugins.tooltip,
 			},
 		};
-	}, []);
+	}, [themeRevision]);
 
 	const hourly = useMemo(() => {
 		const hours = Array.from({ length: 24 }, (_, hour) => hour);
 		const byProvider = new Map<string, number[]>();
 		for (const point of stats?.hourly ?? []) {
+			if (!Number.isInteger(point.hour) || point.hour < 0 || point.hour >= 24) continue;
+			const tokens = safeFinite(point.totalTokens);
 			const series = byProvider.get(point.provider) ?? Array.from({ length: 24 }, () => 0);
-			series[point.hour] += point.totalTokens;
+			series[point.hour] += tokens;
 			byProvider.set(point.provider, series);
 		}
 		const top = [...byProvider.entries()]
@@ -132,13 +153,14 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 			datasets: top.map(([provider, series], index) => ({
 				label: provider,
 				data: series,
-				backgroundColor: `${CHART_COLORS[index % CHART_COLORS.length]}88`,
-				borderColor: CHART_COLORS[index % CHART_COLORS.length],
+				backgroundColor: `${colors[index % colors.length]}88`,
+				borderColor: colors[index % colors.length],
 				borderWidth: 1,
 			})),
 		};
-	}, [stats]);
+	}, [colors, stats]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const hourlyOptions = useMemo(() => {
 		const base = baseChartOptions();
 		return {
@@ -149,11 +171,11 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 				y: {
 					...base.scales.y,
 					stacked: true,
-					ticks: { ...base.scales.y.ticks, callback: (value: number | string) => compact(Number(value)) },
+					ticks: { ...base.scales.y.ticks, callback: (value: number | string) => safeCompact(Number(value)) },
 				},
 			},
 		};
-	}, []);
+	}, [themeRevision]);
 
 	return (
 		<RouteFrame
@@ -161,7 +183,7 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 			empty={providers.length === 0}
 			error={error}
 			loading={isLoading}
-			onRetry={refetch}
+			onRetry={refetchAll}
 		>
 			<div className="grid gap-3 xl:grid-cols-2">
 				<div>

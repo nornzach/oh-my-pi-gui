@@ -6,6 +6,7 @@ import type {
 	CreateBotMemoryInput,
 	UpdateBotMemoryInput,
 } from "../bot-protocol";
+import { safeSlice } from "./message-utils";
 import { redactBotSecrets } from "./secrets";
 
 /**
@@ -85,7 +86,12 @@ function normalizeKind(kind?: BotMemoryKind): BotMemoryKind {
 }
 
 function sanitizeMemoryContent(raw: string): string {
-	return redactBotSecrets(raw.replace(/\s+/g, " ").trim()).slice(0, MAX_CONTENT_CHARS);
+	return safeSlice(redactBotSecrets(raw.replace(/\s+/g, " ").trim()), MAX_CONTENT_CHARS);
+}
+
+function clampLimit(value: number | undefined, fallback: number, min: number, max: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
 function normalizedDedupKey(text: string): string {
@@ -167,35 +173,44 @@ export class BotMemoryEngine {
 		const hasLegacyTable = existingCols.length > 0 && !existingCols.some(col => col.name === "rowid_id");
 		if (hasLegacyTable) {
 			// Migrate legacy implicit-rowid schema to an explicit INTEGER PRIMARY KEY so VACUUM never breaks FTS5 content_rowid.
-			this.#sql.exec(`
-				BEGIN IMMEDIATE;
-				DROP TRIGGER IF EXISTS bot_memories_ai;
-				DROP TRIGGER IF EXISTS bot_memories_ad;
-				DROP TRIGGER IF EXISTS bot_memories_au;
-				DROP TABLE IF EXISTS bot_memories_fts;
-				ALTER TABLE bot_memories RENAME TO bot_memories_legacy;
-				CREATE TABLE bot_memories (
-					rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
-					id TEXT NOT NULL UNIQUE,
-					scope TEXT NOT NULL,
-					scope_id TEXT NOT NULL,
-					content TEXT NOT NULL,
-					kind TEXT NOT NULL DEFAULT 'fact',
-					pinned INTEGER NOT NULL DEFAULT 0,
-					author TEXT NOT NULL,
-					source_run_id TEXT,
-					created_at INTEGER NOT NULL,
-					updated_at INTEGER NOT NULL
-				);
-				INSERT INTO bot_memories(id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at)
-				SELECT id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at
-				FROM bot_memories_legacy
-				ORDER BY rowid ASC;
-				DROP TABLE bot_memories_legacy;
-				CREATE INDEX IF NOT EXISTS bot_memories_scope_idx
-					ON bot_memories(scope, scope_id, pinned DESC, updated_at DESC);
-				COMMIT;
-			`);
+			this.#sql.exec("BEGIN IMMEDIATE");
+			try {
+				this.#sql.exec(`
+					DROP TRIGGER IF EXISTS bot_memories_ai;
+					DROP TRIGGER IF EXISTS bot_memories_ad;
+					DROP TRIGGER IF EXISTS bot_memories_au;
+					DROP TABLE IF EXISTS bot_memories_fts;
+					ALTER TABLE bot_memories RENAME TO bot_memories_legacy;
+					CREATE TABLE bot_memories (
+						rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
+						id TEXT NOT NULL UNIQUE,
+						scope TEXT NOT NULL,
+						scope_id TEXT NOT NULL,
+						content TEXT NOT NULL,
+						kind TEXT NOT NULL DEFAULT 'fact',
+						pinned INTEGER NOT NULL DEFAULT 0,
+						author TEXT NOT NULL,
+						source_run_id TEXT,
+						created_at INTEGER NOT NULL,
+						updated_at INTEGER NOT NULL
+					);
+					INSERT INTO bot_memories(id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at)
+					SELECT id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at
+					FROM bot_memories_legacy
+					ORDER BY rowid ASC;
+					DROP TABLE bot_memories_legacy;
+					CREATE INDEX IF NOT EXISTS bot_memories_scope_idx
+						ON bot_memories(scope, scope_id, pinned DESC, updated_at DESC);
+				`);
+				this.#sql.exec("COMMIT");
+			} catch (err) {
+				try {
+					this.#sql.exec("ROLLBACK");
+				} catch {
+					// already rolled back
+				}
+				throw err;
+			}
 		} else {
 			this.#sql.exec(`
 				CREATE TABLE IF NOT EXISTS bot_memories (
@@ -256,89 +271,101 @@ export class BotMemoryEngine {
 		const author = (input.author?.trim() || "bot").slice(0, 80);
 		const sourceRunId = input.sourceRunId ?? null;
 
-		const existingRows = this.#sql.all<MemoryRow>(
-			"SELECT * FROM bot_memories WHERE scope = ? AND scope_id = ? ORDER BY updated_at DESC LIMIT 250",
-			scope,
-			scopeId,
-		);
-		const dedupKey = normalizedDedupKey(content);
-		const duplicate = existingRows.find(row => normalizedDedupKey(row.content) === dedupKey);
-		if (duplicate) {
-			const nextPinned = duplicate.pinned === 1 || pinned ? 1 : 0;
-			const nextKind = input.kind ? kind : duplicate.kind;
-			this.#sql.run(
-				"UPDATE bot_memories SET content = ?, kind = ?, pinned = ?, updated_at = ? WHERE id = ?",
-				content,
-				nextKind,
-				nextPinned,
-				now,
-				duplicate.id,
+		this.#sql.exec("BEGIN IMMEDIATE");
+		try {
+			const existingRows = this.#sql.all<MemoryRow>(
+				"SELECT * FROM bot_memories WHERE scope = ? AND scope_id = ? ORDER BY updated_at DESC",
+				scope,
+				scopeId,
 			);
-			const updated = this.get(duplicate.id)!;
+			const dedupKey = normalizedDedupKey(content);
+			const duplicate = existingRows.find(row => normalizedDedupKey(row.content) === dedupKey);
+			if (duplicate) {
+				const nextPinned = duplicate.pinned === 1 || pinned ? 1 : 0;
+				const nextKind = input.kind ? kind : duplicate.kind;
+				this.#sql.run(
+					"UPDATE bot_memories SET content = ?, kind = ?, pinned = ?, updated_at = ? WHERE id = ?",
+					content,
+					nextKind,
+					nextPinned,
+					now,
+					duplicate.id,
+				);
+				const updated = this.get(duplicate.id)!;
+				const cntRow = this.#sql.get<{ cnt: number }>(
+					"SELECT COUNT(*) AS cnt FROM bot_memories WHERE scope = ? AND scope_id = ?",
+					scope,
+					scopeId,
+				);
+				this.#sql.exec("COMMIT");
+				this.#revision += 1;
+				return {
+					item: updated,
+					count: Number(cntRow?.cnt ?? existingRows.length),
+					revision: this.#revision,
+					deduplicated: true,
+				};
+			}
+
+			const item: BotMemoryItem = {
+				id: randomUUID(),
+				scope,
+				scopeId,
+				content,
+				kind,
+				pinned,
+				author,
+				sourceRunId,
+				createdAt: now,
+				updatedAt: now,
+			};
+			this.#sql.run(
+				`INSERT INTO bot_memories(id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				item.id,
+				item.scope,
+				item.scopeId,
+				item.content,
+				item.kind,
+				item.pinned ? 1 : 0,
+				item.author,
+				item.sourceRunId,
+				item.createdAt,
+				item.updatedAt,
+			);
+
+			// Soft cap: prune only oldest non-pinned entries beyond softCapPerScope. Pinned items are NEVER evicted.
+			this.#sql.run(
+				`DELETE FROM bot_memories
+				WHERE scope = ? AND scope_id = ? AND pinned = 0 AND id NOT IN (
+					SELECT id FROM bot_memories
+					WHERE scope = ? AND scope_id = ? AND pinned = 0
+					ORDER BY updated_at DESC, rowid_id DESC
+					LIMIT ?
+				)`,
+				scope,
+				scopeId,
+				scope,
+				scopeId,
+				this.#softCapPerScope,
+			);
+
 			const cntRow = this.#sql.get<{ cnt: number }>(
 				"SELECT COUNT(*) AS cnt FROM bot_memories WHERE scope = ? AND scope_id = ?",
 				scope,
 				scopeId,
 			);
+			this.#sql.exec("COMMIT");
 			this.#revision += 1;
-			return {
-				item: updated,
-				count: Number(cntRow?.cnt ?? existingRows.length),
-				revision: this.#revision,
-				deduplicated: true,
-			};
+			return { item, count: Number(cntRow?.cnt ?? 1), revision: this.#revision, deduplicated: false };
+		} catch (err) {
+			try {
+				this.#sql.exec("ROLLBACK");
+			} catch {
+				// already rolled back
+			}
+			throw err;
 		}
-
-		const item: BotMemoryItem = {
-			id: randomUUID(),
-			scope,
-			scopeId,
-			content,
-			kind,
-			pinned,
-			author,
-			sourceRunId,
-			createdAt: now,
-			updatedAt: now,
-		};
-		this.#sql.run(
-			`INSERT INTO bot_memories(id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			item.id,
-			item.scope,
-			item.scopeId,
-			item.content,
-			item.kind,
-			item.pinned ? 1 : 0,
-			item.author,
-			item.sourceRunId,
-			item.createdAt,
-			item.updatedAt,
-		);
-
-		// Soft cap: prune only oldest non-pinned entries beyond softCapPerScope. Pinned items are NEVER evicted.
-		this.#sql.run(
-			`DELETE FROM bot_memories
-			WHERE scope = ? AND scope_id = ? AND pinned = 0 AND id NOT IN (
-				SELECT id FROM bot_memories
-				WHERE scope = ? AND scope_id = ? AND pinned = 0
-				ORDER BY updated_at DESC, rowid_id DESC
-				LIMIT ?
-			)`,
-			scope,
-			scopeId,
-			scope,
-			scopeId,
-			this.#softCapPerScope,
-		);
-
-		const cntRow = this.#sql.get<{ cnt: number }>(
-			"SELECT COUNT(*) AS cnt FROM bot_memories WHERE scope = ? AND scope_id = ?",
-			scope,
-			scopeId,
-		);
-		this.#revision += 1;
-		return { item, count: Number(cntRow?.cnt ?? 1), revision: this.#revision, deduplicated: false };
 	}
 
 	get(id: string): BotMemoryItem | null {
@@ -380,20 +407,38 @@ export class BotMemoryEngine {
 	}
 
 	list(filter?: { scope?: BotMemoryScope; scopeId?: string; query?: string; limit?: number }): BotMemoryItem[] {
-		const limit = Math.max(1, Math.min(500, Math.floor(filter?.limit ?? 100)));
+		const limit = clampLimit(filter?.limit, 100, 1, 500);
 		const query = filter?.query?.trim();
-		if (query && filter?.scope) {
-			const normScope = normalizeScope(filter.scope);
-			const normId = normalizeScopeId(normScope, filter.scopeId ?? "global");
-			return this.search([{ scope: normScope, scopeId: normId }], query, limit);
-		}
+		const hasExplicitScopeId = typeof filter?.scopeId === "string" && filter.scopeId.trim().length > 0;
 		if (filter?.scope) {
 			const normScope = normalizeScope(filter.scope);
-			const normId = normalizeScopeId(normScope, filter.scopeId ?? "global");
+			const filterByScopeId = normScope === "user" || normScope === "team" || hasExplicitScopeId;
+			if (filterByScopeId) {
+				const normId = normalizeScopeId(normScope, filter.scopeId ?? "global");
+				if (query) {
+					return this.search([{ scope: normScope, scopeId: normId }], query, limit);
+				}
+				const rows = this.#sql.all<MemoryRow>(
+					"SELECT * FROM bot_memories WHERE scope = ? AND scope_id = ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+					normScope,
+					normId,
+					limit,
+				);
+				return rows.map(rowToItem);
+			}
+			if (query) {
+				const like = `%${escapeLikePattern(query)}%`;
+				const rows = this.#sql.all<MemoryRow>(
+					"SELECT * FROM bot_memories WHERE scope = ? AND content LIKE ? ESCAPE '\\' ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+					normScope,
+					like,
+					limit,
+				);
+				return rows.map(rowToItem);
+			}
 			const rows = this.#sql.all<MemoryRow>(
-				"SELECT * FROM bot_memories WHERE scope = ? AND scope_id = ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+				"SELECT * FROM bot_memories WHERE scope = ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
 				normScope,
-				normId,
 				limit,
 			);
 			return rows.map(rowToItem);
@@ -420,7 +465,7 @@ export class BotMemoryEngine {
 			scopeId: normalizeScopeId(normalizeScope(ref.scope), ref.scopeId),
 		}));
 		if (cleanScopes.length === 0) return [];
-		const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+		const safeLimit = clampLimit(limit, 12, 1, 100);
 		const whereClause = cleanScopes.map(() => "(m.scope = ? AND m.scope_id = ?)").join(" OR ");
 		const scopeParams = cleanScopes.flatMap(ref => [ref.scope, ref.scopeId]);
 
@@ -536,7 +581,7 @@ export class BotMemoryEngine {
 			`SELECT * FROM bot_memories WHERE updated_at > ? AND (${whereClause}) ORDER BY updated_at DESC LIMIT ?`,
 			sinceMs,
 			...scopeParams,
-			Math.max(1, Math.min(50, limit)),
+			Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 15)),
 		);
 		return rows.map(rowToItem);
 	}
@@ -622,11 +667,17 @@ export function extractComplexRunTakeaway(prompt: string, reply: string, toolNam
 	const cleanReply = reply.replace(/\s+/g, " ").trim();
 	if (cleanReply.length < 24 || /^\[(?:pass|heartbeat_ok)\]$/i.test(cleanReply)) return null;
 	const uniqueTools = [...new Set(toolNames)].slice(0, 4).join(", ");
-	const taskHint = prompt
-		.replace(/<memory-context>[\s\S]*?<\/memory-context>/g, "")
-		.replace(/\s+/g, " ")
-		.trim()
-		.slice(0, 90);
-	const outcome = cleanReply.slice(0, 220);
-	return redactBotSecrets(`Task "${taskHint}" (${uniqueTools}): ${outcome}`).slice(0, 360);
+	const cleanedPrompt = redactBotSecrets(
+		safeSlice(
+			prompt
+				.replace(/<memory-context>[\s\S]*?<\/memory-context>/g, "")
+				.replace(/\s+/g, " ")
+				.trim(),
+			4_096,
+		),
+	);
+	const cleanedOutcome = redactBotSecrets(safeSlice(cleanReply, 4_096));
+	const taskHint = safeSlice(cleanedPrompt, 90);
+	const outcome = safeSlice(cleanedOutcome, 220);
+	return safeSlice(redactBotSecrets(`Task "${taskHint}" (${uniqueTools}): ${outcome}`), 360);
 }

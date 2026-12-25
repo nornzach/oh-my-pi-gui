@@ -90,6 +90,9 @@ export class Scheduler {
 	#queue: TaskRun[] = [];
 	#live = new Map<string, LiveRun>();
 	#retryTimers = new Map<string, { taskId: string; timer: NodeJS.Timeout }>();
+	#deleting = new Set<string>();
+	#reviewing = new Set<string>();
+	#sweeping = false;
 	#clockTimer: NodeJS.Timeout | null = null;
 	#heartbeatTimer: NodeJS.Timeout | null = null;
 	#sweepTimer: NodeJS.Timeout | null = null;
@@ -100,7 +103,18 @@ export class Scheduler {
 	constructor(deps: SchedulerDeps) {
 		this.#deps = deps;
 		const stored = deps.store.getMeta("limits");
-		this.#limits = { ...DEFAULT_LIMITS, ...(stored ? (JSON.parse(stored) as Partial<SchedulerLimits>) : {}) };
+		let parsedLimits: Partial<SchedulerLimits> = {};
+		if (stored) {
+			try {
+				const parsed: unknown = JSON.parse(stored);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+					parsedLimits = parsed as Partial<SchedulerLimits>;
+				}
+			} catch {
+				// Fall back to defaults when stored limits are malformed.
+			}
+		}
+		this.#limits = { ...DEFAULT_LIMITS, ...parsedLimits };
 		this.#paused = deps.store.getMeta("paused") === "1";
 	}
 
@@ -144,8 +158,17 @@ export class Scheduler {
 	/** Cancel live runs (app quit) and stop every timer. Resolves when runs have ended. */
 	async stop(): Promise<void> {
 		this.#stopping = true;
-		for (const timer of [this.#clockTimer, this.#heartbeatTimer, this.#sweepTimer]) {
-			if (timer) clearTimeout(timer);
+		if (this.#clockTimer) {
+			clearTimeout(this.#clockTimer);
+			this.#clockTimer = null;
+		}
+		if (this.#heartbeatTimer) {
+			clearInterval(this.#heartbeatTimer);
+			this.#heartbeatTimer = null;
+		}
+		if (this.#sweepTimer) {
+			clearInterval(this.#sweepTimer);
+			this.#sweepTimer = null;
 		}
 		for (const entry of this.#retryTimers.values()) clearTimeout(entry.timer);
 		this.#retryTimers.clear();
@@ -173,7 +196,11 @@ export class Scheduler {
 		const store = this.#deps.store;
 		const now = this.#deps.now();
 		const tasks = store.listTasks().map(task => this.#present(task));
-		const runs = store.listRuns({ limit: SNAPSHOT_RUNS }).map(run => {
+		const recentRuns = store.listRuns({ limit: SNAPSHOT_RUNS });
+		const seenIds = new Set(recentRuns.map(run => run.id));
+		const pendingRuns = store.listPendingReview();
+		const extraPending = pendingRuns.filter(run => !seenIds.has(run.id)).reverse();
+		const runs = [...recentRuns, ...extraPending].map(run => {
 			const live = this.#live.get(run.id);
 			return live ? { ...run, progress: live.run.progress } : run;
 		});
@@ -189,7 +216,7 @@ export class Scheduler {
 				nextFireAt: this.#paused || nextFires.length === 0 ? null : Math.min(...nextFires),
 			},
 			limits: this.#limits,
-			reviewCount: store.countPendingReview(),
+			reviewCount: pendingRuns.length,
 		};
 	}
 
@@ -273,10 +300,14 @@ export class Scheduler {
 	 * pausing an archived task restores it, paused, so it never fires on restore.
 	 */
 	setTaskEnabled(id: string, enabled: boolean): TaskSaveResult {
+		if (this.#deleting.has(id)) return { ok: false, problems: ["schedule_invalid"] };
 		const existing = this.#deps.store.getTask(id);
 		if (!existing || (existing.state === "archived" && enabled)) return { ok: false, problems: ["schedule_invalid"] };
 		if (enabled && existing.state !== "active" && this.#enabledCount(id) >= this.#limits.maxEnabledTasks) {
 			return { ok: false, problems: ["too_many_enabled"] };
+		}
+		if (enabled && existing.schedule.kind === "once" && nextFireAfter(existing.schedule, this.#deps.now()) === null) {
+			return { ok: false, problems: ["schedule_in_past"] };
 		}
 		const state: TaskState = enabled ? "active" : "paused";
 		const task: StoredTask = { ...existing, state, disabledReason: undefined, updatedAt: this.#deps.now() };
@@ -316,15 +347,25 @@ export class Scheduler {
 
 	/** Permanently remove an archived task with its runs, their session files and branches. */
 	async deleteTask(id: string): Promise<boolean> {
+		if (this.#stopping || this.#deleting.has(id)) return false;
 		const task = this.#deps.store.getTask(id);
 		if (task?.state !== "archived") return false;
 		if ([...this.#live.values()].some(entry => entry.run.taskId === id)) return false;
-		for (const run of this.#deps.store.listRuns({ taskId: id, limit: 100_000 })) {
-			await this.#discardRunArtifacts(run, { deleteBranch: run.review.state !== "accepted" });
+		this.#deleting.add(id);
+		try {
+			for (const run of this.#deps.store.listRuns({ taskId: id, limit: 100_000 })) {
+				if (this.#stopping) return false;
+				await this.#discardRunArtifacts(run, { deleteBranch: run.review.state !== "accepted" });
+			}
+			if (this.#stopping) return false;
+			if (this.#deps.store.getTask(id)?.state !== "archived") return false;
+			if ([...this.#live.values()].some(entry => entry.run.taskId === id)) return false;
+			this.#deps.store.deleteTask(id);
+			this.#changed();
+			return true;
+		} finally {
+			this.#deleting.delete(id);
 		}
-		this.#deps.store.deleteTask(id);
-		this.#changed();
-		return true;
 	}
 
 	runNow(id: string): TaskRun | null {
@@ -379,19 +420,37 @@ export class Scheduler {
 	// ---------------------------------------------------------------- review
 
 	async review(runId: string, decision: "accepted" | "rejected", note?: string): Promise<TaskRun | null> {
+		if (this.#stopping || this.#reviewing.has(runId)) return null;
 		const run = this.#deps.store.getRun(runId);
 		if (!run || !isFinalState(run.state)) return null;
-		let updated: TaskRun = {
-			...run,
-			review: { state: decision, note: note?.trim() ? note.trim().slice(0, 2000) : undefined, at: this.#deps.now() },
-		};
-		if (decision === "rejected" && updated.worktree && !updated.worktree.removed) {
-			const removed = await this.#deps.cleanup.removeWorktree(updated.worktree, { deleteBranch: true });
-			if (removed) updated = { ...updated, worktree: { ...updated.worktree, removed: true } };
+		this.#reviewing.add(runId);
+		try {
+			let updated: TaskRun = {
+				...run,
+				review: {
+					state: decision,
+					note: note?.trim() ? note.trim().slice(0, 2000) : undefined,
+					at: this.#deps.now(),
+				},
+			};
+			const needsCleanup =
+				decision === "rejected" &&
+				run.review.state !== "rejected" &&
+				updated.worktree !== undefined &&
+				(!updated.worktree.removed || updated.worktree.committed);
+			if (needsCleanup && updated.worktree) {
+				const removed = await this.#deps.cleanup
+					.removeWorktree(updated.worktree, { deleteBranch: true })
+					.catch(() => false);
+				if (removed) updated = { ...updated, worktree: { ...updated.worktree, removed: true } };
+			}
+			if (this.#stopping) return null;
+			this.#save(updated);
+			this.#changed();
+			return updated;
+		} finally {
+			this.#reviewing.delete(runId);
 		}
-		this.#save(updated);
-		this.#changed();
-		return updated;
 	}
 
 	// ------------------------------------------------------------- insights
@@ -412,28 +471,42 @@ export class Scheduler {
 	 * session files. Pending reviews and each task's latest run are kept.
 	 */
 	async sweep(): Promise<void> {
-		const store = this.#deps.store;
-		const now = this.#deps.now();
-		for (const run of store.listPendingReview()) {
-			const worktree = run.worktree;
-			if (!worktree || worktree.removed || !worktree.committed) continue;
-			if (now - (run.endedAt ?? run.createdAt) < UNREVIEWED_WORKTREE_MAX_AGE_MS) continue;
-			if (await this.#deps.cleanup.removeWorktree(worktree, { deleteBranch: false })) {
-				store.saveRun({ ...run, worktree: { ...worktree, removed: true } });
+		if (this.#stopping || this.#sweeping) return;
+		this.#sweeping = true;
+		try {
+			const store = this.#deps.store;
+			const now = this.#deps.now();
+			for (const run of store.listPendingReview()) {
+				if (this.#stopping) return;
+				const worktree = run.worktree;
+				if (!worktree || worktree.removed || !worktree.committed) continue;
+				if (now - (run.endedAt ?? run.createdAt) < UNREVIEWED_WORKTREE_MAX_AGE_MS) continue;
+				const removed = await this.#deps.cleanup
+					.removeWorktree(worktree, { deleteBranch: false })
+					.catch(() => false);
+				if (this.#stopping) return;
+				if (removed) {
+					const fresh = store.getRun(run.id);
+					if (fresh?.worktree) store.saveRun({ ...fresh, worktree: { ...fresh.worktree, removed: true } });
+				}
 			}
+			const latestByTask = new Map<string, string>();
+			for (const task of store.listTasks()) {
+				const latest = store.listRuns({ taskId: task.id, limit: 1 })[0];
+				if (latest) latestByTask.set(task.id, latest.id);
+			}
+			for (const run of store.listRunsBefore(now - this.#limits.retainDays * 86_400_000)) {
+				if (this.#stopping) return;
+				if (run.review.state === "pending" || latestByTask.get(run.taskId) === run.id || this.#live.has(run.id))
+					continue;
+				await this.#discardRunArtifacts(run, { deleteBranch: run.review.state !== "accepted" });
+				if (this.#stopping) return;
+				store.deleteRun(run.id);
+			}
+			if (!this.#stopping) this.#changed();
+		} finally {
+			this.#sweeping = false;
 		}
-		const latestByTask = new Map<string, string>();
-		for (const task of store.listTasks()) {
-			const latest = store.listRuns({ taskId: task.id, limit: 1 })[0];
-			if (latest) latestByTask.set(task.id, latest.id);
-		}
-		for (const run of store.listRunsBefore(now - this.#limits.retainDays * 86_400_000)) {
-			if (run.review.state === "pending" || latestByTask.get(run.taskId) === run.id || this.#live.has(run.id))
-				continue;
-			await this.#discardRunArtifacts(run, { deleteBranch: run.review.state !== "accepted" });
-			store.deleteRun(run.id);
-		}
-		this.#changed();
 	}
 
 	// ---------------------------------------------------------------- clock
@@ -441,7 +514,7 @@ export class Scheduler {
 	#arm(): void {
 		if (this.#clockTimer) clearTimeout(this.#clockTimer);
 		this.#clockTimer = null;
-		if (this.#stopping) return;
+		if (!this.#started || this.#stopping) return;
 		this.#syncHeartbeatTimer();
 		const now = this.#deps.now();
 		let earliest: number | null = null;
@@ -706,6 +779,7 @@ export class Scheduler {
 				const current = this.#deps.store.getTask(task.id);
 				if (current && current.state === "active" && !this.#paused) this.#fire(current, "retry", null, run.id);
 			}, TRANSIENT_RETRY_DELAY_MS);
+			timer.unref?.();
 			this.#retryTimers.set(run.id, { taskId: task.id, timer });
 		}
 		if (run.error?.kind === "auth") this.#deps.notify({ kind: "auth", task: this.#present(task), run });
@@ -790,7 +864,9 @@ export function computeInsights(
 	const verified = ran.filter(run => run.verification.state !== "none");
 	const reviewed = runs.filter(run => run.review.state === "accepted" || run.review.state === "rejected");
 	const durations = ran
-		.map(run => (run.startedAt !== undefined && run.endedAt !== undefined ? run.endedAt - run.startedAt : null))
+		.map(run =>
+			run.startedAt !== undefined && run.endedAt !== undefined ? Math.max(0, run.endedAt - run.startedAt) : null,
+		)
 		.filter((value): value is number => value !== null)
 		.sort((a, b) => a - b);
 	const median =
@@ -801,8 +877,13 @@ export function computeInsights(
 				: (durations[durations.length / 2 - 1] + durations[durations.length / 2]) / 2;
 
 	const days = new Map<string, InsightsDay>();
+	const today = new Date(now);
+	const baseYear = today.getFullYear();
+	const baseMonth = today.getMonth();
+	const baseDate = today.getDate();
 	for (let offset = periodDays - 1; offset >= 0; offset--) {
-		const key = dayKey(now - offset * 86_400_000);
+		const date = new Date(baseYear, baseMonth, baseDate - offset);
+		const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 		days.set(key, { day: key, succeeded: 0, failed: 0, quiet: 0, skipped: 0 });
 	}
 	for (const run of runs) {
@@ -820,7 +901,8 @@ export function computeInsights(
 	const costs = new Map<string, { costUsd: number; runs: number }>();
 	for (const run of ran) {
 		const entry = costs.get(run.taskId) ?? { costUsd: 0, runs: 0 };
-		entry.costUsd += run.usage?.costUsd ?? 0;
+		const cost = run.usage?.costUsd;
+		if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) entry.costUsd += cost;
 		entry.runs++;
 		costs.set(run.taskId, entry);
 	}

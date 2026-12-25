@@ -95,4 +95,42 @@ describe("ModelEditor pricing", () => {
 		expect(input.value).toBe("0.014");
 		expect(latest?.cost?.input).toBe(0.014);
 	});
+
+	it("rejects negative or zero contextWindow/maxTokens and negative premiumMultiplier", async () => {
+		let latest: ModelRow | undefined;
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<Harness onUpdate={model => (latest = model)} />
+				</I18nProvider>,
+			);
+		});
+
+		const expand = document.querySelector("button") as unknown as TestElement;
+		await dispatch(expand, new Event("click", { bubbles: true, cancelable: true }));
+
+		const ctxInput = document.querySelector('input[placeholder="128000"]') as unknown as TestElement;
+		const maxInput = document.querySelector('input[placeholder="8192"]') as unknown as TestElement;
+		const multInput = document.querySelector('input[placeholder="1.0"]') as unknown as TestElement;
+
+		await typeInto(ctxInput, "-500");
+		expect(latest?.contextWindow).toBeUndefined();
+		await typeInto(ctxInput, "0");
+		expect(latest?.contextWindow).toBeUndefined();
+		await typeInto(ctxInput, "128000");
+		expect(latest?.contextWindow).toBe(128000);
+
+		await typeInto(maxInput, "-1");
+		expect(latest?.maxTokens).toBeUndefined();
+		await typeInto(maxInput, "4096");
+		expect(latest?.maxTokens).toBe(4096);
+
+		await typeInto(multInput, "-0.5");
+		expect(latest?.premiumMultiplier).toBeUndefined();
+		await typeInto(multInput, "1.5");
+		expect(latest?.premiumMultiplier).toBe(1.5);
+	});
 });

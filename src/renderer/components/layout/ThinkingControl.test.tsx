@@ -16,6 +16,7 @@ import { I18nProvider, translate } from "../../lib/i18n";
 import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
+import { Modal } from "../common/Modal";
 import { ThinkingControl } from "./ThinkingControl";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
@@ -323,5 +324,54 @@ describe("ThinkingControl", () => {
 		expect(options.some(text => text.includes(labelFor("medium")))).toBe(true);
 		expect(options.some(text => text.includes(labelFor("high")))).toBe(false);
 		expect(options.some(text => text.includes(labelFor("xhigh")))).toBe(false);
+	});
+
+	it("yields Escape to an overlying Modal without closing or deadlocking", async () => {
+		installMockOmp();
+		const closeModal = vi.fn();
+		useModelStore.setState({
+			thinkingLevel: "medium",
+			thinkingConfigured: "medium",
+			availableThinkingLevels: ["low", "medium", "high"],
+		});
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		const renderState = async (modalOpen: boolean) => {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<ThinkingControl />
+						<Modal open={modalOpen} onClose={closeModal} title="Overlay">
+							<button type="button">Inside</button>
+						</Modal>
+					</I18nProvider>,
+				);
+			});
+			await flush();
+		};
+		await renderState(false);
+
+		const trigger = buttonWithMono(labelFor("medium"));
+		if (!trigger) throw new Error("trigger missing");
+		await act(async () => click(trigger));
+		expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
+
+		await renderState(true);
+		const esc1 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc1, "key", { value: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc1);
+		});
+		expect(closeModal).toHaveBeenCalledTimes(1);
+		expect((trigger as unknown as HTMLButtonElement).getAttribute("aria-expanded")).toBe("true");
+
+		await renderState(false);
+		const esc2 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc2, "key", { value: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc2);
+		});
+		expect((trigger as unknown as HTMLButtonElement).getAttribute("aria-expanded")).toBe("false");
 	});
 });

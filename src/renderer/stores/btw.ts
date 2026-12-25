@@ -106,6 +106,8 @@ const INITIAL = {
 export function createBtwStore(command: TabCommand = activeTabCommand) {
 	/** Invalidates stale `get_btw_history` responses inside this tab runtime. */
 	let refreshVersion = 0;
+	/** Invalidates in-flight mutations (`ask`, `steer`, `branch`, `cancel`) across `reset()`. */
+	let resetVersion = 0;
 	return createStore<BtwStore>()((set, get) => ({
 		...INITIAL,
 		refresh: async () => {
@@ -148,6 +150,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 		select: id => set({ selectedId: id }),
 		ask: async (question, recordId, images) => {
 			if (get().pending) throw new Error("A side question is already starting");
+			const sessionVersion = resetVersion;
 			set({ pending: true });
 			try {
 				const response = await command(
@@ -162,6 +165,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 				if (!response.success) throw new Error(response.error);
 				const record = (response.data as { record?: BtwHistoryRecord } | undefined)?.record;
 				if (!record) throw new Error("Malformed /btw response");
+				if (sessionVersion !== resetVersion) return record;
 				const existing = get().records.find(candidate => candidate.id === record.id);
 				const next = existing ? mergeRecord(existing, record) : record;
 				set(state => ({
@@ -172,23 +176,25 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 				}));
 				return next;
 			} catch (cause) {
-				set({ pending: false });
+				if (sessionVersion === resetVersion) set({ pending: false });
 				throw cause;
 			}
 		},
 		cancel: async recordId => {
+			const sessionVersion = resetVersion;
 			const response = await command({ type: "btw_cancel", recordId });
 			if (!response.success) throw new Error(response.error);
 			const data = (response.data ?? {}) as { cancelled?: boolean };
 			// The sidecar already settled (or the id no longer matches): re-read the
 			// history so a stale local `running` state cannot disable the composers.
-			if (data.cancelled === false) await get().refresh();
+			if (data.cancelled === false && sessionVersion === resetVersion) await get().refresh();
 		},
 		branch: async () => {
+			const sessionVersion = resetVersion;
 			const response = await command({ type: "btw_branch" });
 			if (!response.success) throw new Error(response.error);
 			const data = (response.data ?? {}) as { cancelled?: boolean };
-			if (data.cancelled !== true) set({ branchableId: null });
+			if (data.cancelled !== true && sessionVersion === resetVersion) set({ branchableId: null });
 			return data;
 		},
 		inject: async recordId => {
@@ -197,6 +203,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			return (response.data ?? { sent: false }) as { sent: boolean; reason?: string };
 		},
 		steer: async recordId => {
+			const sessionVersion = resetVersion;
 			const record = get().records.find(candidate => candidate.id === recordId);
 			const latest = record ? getBtwLatestTurn(record) : null;
 			const steerKey = record && latest ? `${record.id}:${latest.createdAt}` : null;
@@ -208,7 +215,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 				throw new Error(response.error);
 			}
 			const data = (response.data ?? { sent: false }) as { sent: boolean; reason?: string };
-			if (data.sent && steerKey) {
+			if (data.sent && steerKey && sessionVersion === resetVersion) {
 				set(state => {
 					const next = new Set(state.steeredKeys);
 					next.add(steerKey);
@@ -298,6 +305,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 		},
 		reset: () => {
 			refreshVersion += 1;
+			resetVersion += 1;
 			set({ ...INITIAL, steeredKeys: new Set(), asides: [], pendingRestores: [] });
 		},
 	}));

@@ -31,7 +31,8 @@ export function assessQuitRisk(facts: readonly WindowTabFact[], runningTasks = 0
 		workingTabs++;
 		workingWindows.add(fact.windowId);
 	}
-	return { workingTabs, totalTabs: facts.length, workingWindows: workingWindows.size, runningTasks };
+	const safeRunningTasks = Number.isFinite(runningTasks) && runningTasks > 0 ? Math.floor(runningTasks) : 0;
+	return { workingTabs, totalTabs: facts.length, workingWindows: workingWindows.size, runningTasks: safeRunningTasks };
 }
 
 /** Idle tabs die quietly; live agent runs and scheduled runs always ask first. */

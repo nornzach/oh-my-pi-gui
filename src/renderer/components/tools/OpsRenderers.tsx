@@ -1,5 +1,6 @@
 import { BookMarked, Bookmark, GraduationCap, Layers, Microchip, NotebookPen, Rewind, ShieldCheck } from "lucide-react";
 import type { ComponentType, ReactNode } from "react";
+import { OutputText } from "../../lib/ansi";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { resultBodyText, resultDetails } from "./result";
@@ -50,7 +51,7 @@ function OpCard({ icon: Icon, title, subtitle, tone = "accent", isError, childre
 							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
 					)}
 				>
-					{body}
+					<OutputText text={body} />
 				</pre>
 			)}
 		</div>

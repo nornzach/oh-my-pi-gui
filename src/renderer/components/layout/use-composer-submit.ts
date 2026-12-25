@@ -234,6 +234,7 @@ export function useComposerSubmit({
 			const parsed = parseComposerMode(expandedMessage);
 			if (parsed?.mode === "bash" && parsed.body) {
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
@@ -254,7 +255,7 @@ export function useComposerSubmit({
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						if (!response.success) {
 							if (response.code === "rpc_delivery_unknown") markUncertain();
-							restoreDraft(message, previousImages);
+							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.bashFailed"), response.error);
 							return;
 						}
@@ -271,7 +272,7 @@ export function useComposerSubmit({
 						}
 						markUncertain();
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
-						restoreDraft(message, previousImages);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.bashFailed"), describeError(error));
 					})
 					.finally(() => {
@@ -286,6 +287,7 @@ export function useComposerSubmit({
 			// today and the GUI tracks no kernel state to source it from.
 			if (parsed?.mode === "python" && parsed.body) {
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
@@ -305,7 +307,7 @@ export function useComposerSubmit({
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						if (!response.success) {
 							if (response.code === "rpc_delivery_unknown") markUncertain();
-							restoreDraft(message, previousImages);
+							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.evalFailed"), response.error);
 							return;
 						}
@@ -322,7 +324,7 @@ export function useComposerSubmit({
 						}
 						markUncertain();
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
-						restoreDraft(message, previousImages);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.evalFailed"), describeError(error));
 					})
 					.finally(() => {
@@ -496,7 +498,7 @@ export function useComposerSubmit({
 							} else {
 								const promptId = /^\d+$/.test(target) ? Number(target) : Number.NaN;
 								if (!Number.isInteger(promptId)) {
-									restoreDraft(message, previousImages, files);
+									restoreDraft(message, [], [], []);
 									toast({ variant: "warning", message: t("schedule.whenPlaceholder") });
 									return;
 								}
@@ -520,7 +522,7 @@ export function useComposerSubmit({
 							return;
 						}
 						if (!parsedSchedule.text) {
-							restoreDraft(message, previousImages, files);
+							restoreDraft(message, [], [], []);
 							toast({ variant: "warning", message: t("schedule.emptyPrompt") });
 							return;
 						}
@@ -535,7 +537,7 @@ export function useComposerSubmit({
 						useInputHistoryStore.getState().record(expandedMessage, originCwd);
 						dropReferencedPastes(message);
 					} catch (error) {
-						restoreDraft(message, previousImages, files);
+						restoreDraft(message, [], [], []);
 						toast({ variant: "error", title: t("schedule.title"), message: describeError(error) });
 					} finally {
 						if (originStillActive()) setSending(false);
@@ -573,6 +575,7 @@ export function useComposerSubmit({
 			if (submit.kind === "btw") {
 				const originBtw = sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore;
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				clearComposerOnSend();
 				setSending(true);
 				useUiStore.getState().setPanelTab("btw");
@@ -584,7 +587,7 @@ export function useComposerSubmit({
 						dropReferencedPastes(message);
 					})
 					.catch(error => {
-						restoreDraft(message, previousImages, files);
+						restoreDraft(message, previousImages, files, previousAudios);
 						toast({ variant: "error", title: t("btw.title"), message: describeError(error) });
 					})
 					.finally(() => {
@@ -594,6 +597,7 @@ export function useComposerSubmit({
 			}
 			if (submit.kind === "aside") {
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				clearComposerOnSend();
 				setSending(true);
 				void submit
@@ -608,13 +612,13 @@ export function useComposerSubmit({
 						// Sidecar declined aside (e.g. another /btw running, main went idle, or pre-19.8 sidecar): fall back to normal steer.
 						if (response.success || /unknown command/i.test(response.error ?? "")) {
 							if (!originStillActive()) {
-								restoreDraft(message, previousImages, files);
+								restoreDraft(message, previousImages, files, previousAudios);
 								return;
 							}
 							const steerRes = await submit.fallbackSteer();
 							if (!steerRes.success) {
 								if (steerRes.code === "rpc_delivery_unknown") markUncertain();
-								restoreDraft(message, previousImages, files);
+								restoreDraft(message, previousImages, files, previousAudios);
 								showSendError(t("input.sendFailed"), steerRes.error);
 								return;
 							}
@@ -623,12 +627,12 @@ export function useComposerSubmit({
 							return;
 						}
 						if (response.code === "rpc_delivery_unknown") markUncertain();
-						restoreDraft(message, previousImages, files);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), response.error);
 					})
 					.catch(error => {
 						markUncertain();
-						restoreDraft(message, previousImages, files);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), describeError(error));
 					})
 					.finally(() => {
@@ -646,22 +650,33 @@ export function useComposerSubmit({
 			// is restored when the server refuses (busy).
 			if (submit.kind === "clear") {
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
 				clearComposerOnSend();
-				void clearSessionContext(rpc, () => hydrateTabSession(originTabId)).then(cleared => {
-					if (cleared) {
-						useInputHistoryStore.getState().record(expandedMessage, originCwd);
-						dropReferencedPastes(message);
-						return;
-					}
-					restoreDraft(message, previousImages);
-				});
+				setSending(true);
+				void clearSessionContext(rpc, () => hydrateTabSession(originTabId))
+					.then(cleared => {
+						if (cleared) {
+							useInputHistoryStore.getState().record(expandedMessage, originCwd);
+							dropReferencedPastes(message);
+							return;
+						}
+						restoreDraft(message, previousImages, files, previousAudios);
+					})
+					.catch(error => {
+						restoreDraft(message, previousImages, files, previousAudios);
+						toast({ variant: "error", title: t("input.sendFailed"), message: describeError(error) });
+					})
+					.finally(() => {
+						if (originStillActive()) setSending(false);
+					});
 				return true;
 			}
 			if (submit.kind === "compact") {
 				const previousImages = activeImages;
+				const previousAudios = audios;
 				if (!isStreaming) {
 					(sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore).getState().clearSettledAsides();
 				}
@@ -679,7 +694,7 @@ export function useComposerSubmit({
 						}
 						if (response.code === "rpc_delivery_unknown") {
 							markUncertain();
-							restoreDraft(message, previousImages);
+							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.compactNotRun"), response.error);
 							return;
 						}
@@ -689,7 +704,7 @@ export function useComposerSubmit({
 					})
 					.catch(error => {
 						markUncertain();
-						restoreDraft(message, previousImages);
+						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.compactNotRun"), describeError(error));
 					})
 					.finally(() => {
@@ -729,6 +744,7 @@ export function useComposerSubmit({
 			// work used to make Enter look ignored for a noticeable beat.
 			setTimeout(() => {
 				if (!originStillActive()) {
+					originComposer.getState().setSending(false);
 					if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
 					restoreDraft(message, previousImages, files, previousAudios);
 					return;

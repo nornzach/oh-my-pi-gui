@@ -44,6 +44,7 @@ export function parseNotices(raw: string | null): TaskNotice[] {
 				typeof notice.title === "string" &&
 				typeof notice.body === "string" &&
 				typeof notice.createdAt === "number" &&
+				Number.isFinite(notice.createdAt) &&
 				typeof notice.read === "boolean" &&
 				TONES.has(notice.tone as TaskNotice["tone"]) &&
 				typeof notice.target === "object" &&

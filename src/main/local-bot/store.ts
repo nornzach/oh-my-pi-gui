@@ -379,6 +379,19 @@ const messageFromRow = (row: MessageRow): BotMessage => {
 	};
 };
 
+function escapeLikePattern(value: string): string {
+	return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+function finiteNonNeg(value: number | undefined, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function clampStoreLimit(limit: number, fallback: number, max: number): number {
+	if (!Number.isFinite(limit)) return fallback;
+	return Math.max(1, Math.min(max, Math.floor(limit)));
+}
+
 const toolStepFromRow = (row: ToolStepRow): BotToolStep => ({
 	id: row.id,
 	botId: row.bot_id,
@@ -1145,10 +1158,11 @@ export class LocalBotStore {
 			this.#stmt("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
 			this.#memory.deleteScope("bot", id);
 			this.#stmt("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
+			this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(`session_file:${escapeLikePattern(id)}:%`);
 			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 			this.#stmt("DELETE FROM bots WHERE id = ?").run(id);
 			for (const group of this.listGroups()) {
-				if (!group.memberIds.includes(id)) continue;
+				if (!group.memberIds.includes(id) && group.adminBotId !== id) continue;
 				const memberIds = group.memberIds.filter(memberId => memberId !== id);
 				const adminBotId = group.adminBotId === id ? (memberIds[0] ?? null) : group.adminBotId;
 				this.updateGroup(group.id, { memberIds, adminBotId });
@@ -1213,8 +1227,11 @@ export class LocalBotStore {
 	updateMessageViewCard(
 		messageId: string,
 		patch: { state: "answered" | "dismissed"; answer?: string },
+		expectedBotId?: string,
 	): BotMessage | null {
-		const row = this.#stmt("SELECT * FROM messages WHERE id = ?").get(messageId) as unknown as MessageRow | undefined;
+		const row = (expectedBotId
+			? this.#stmt("SELECT * FROM messages WHERE id = ? AND bot_id = ?").get(messageId, expectedBotId)
+			: this.#stmt("SELECT * FROM messages WHERE id = ?").get(messageId)) as unknown as MessageRow | undefined;
 		if (!row) return null;
 		const msg = messageFromRow(row);
 		if (!msg.viewCard) return null;
@@ -1235,7 +1252,7 @@ export class LocalBotStore {
 	}
 
 	listMessages(botId: string, limit = 200, beforeCreatedAt?: number): BotMessage[] {
-		const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+		const safeLimit = clampStoreLimit(limit, 200, 2000);
 		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
 		const rows = (hasBefore
 			? this.#stmt(
@@ -1247,7 +1264,7 @@ export class LocalBotStore {
 								m.rowid AS _ord_m
 							FROM messages m
 							LEFT JOIN runs r ON r.id = m.run_id
-							WHERE m.bot_id = ? AND m.created_at < ?
+							WHERE m.bot_id = ? AND COALESCE(r.created_at, m.created_at) < ?
 							ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
 							LIMIT ?
 						)
@@ -1519,19 +1536,12 @@ export class LocalBotStore {
 		const rows = (botId
 			? this.#db.prepare("SELECT * FROM routines WHERE bot_id = ? ORDER BY created_at ASC").all(botId)
 			: this.#db.prepare("SELECT * FROM routines ORDER BY created_at ASC").all()) as unknown as RoutineRow[];
-		return rows.map(row => {
-			const routine = routineFromRow(row);
-			const failures = this.getRoutineConsecutiveFailures(routine.id);
-			return failures > 0 ? { ...routine, consecutiveFailures: failures } : routine;
-		});
+		return rows.map(routineFromRow);
 	}
 
 	getRoutine(id: string): BotRoutine | null {
 		const row = this.#db.prepare("SELECT * FROM routines WHERE id = ?").get(id) as unknown as RoutineRow | undefined;
-		if (!row) return null;
-		const routine = routineFromRow(row);
-		const failures = this.getRoutineConsecutiveFailures(routine.id);
-		return failures > 0 ? { ...routine, consecutiveFailures: failures } : routine;
+		return row ? routineFromRow(row) : null;
 	}
 
 	updateRoutine(
@@ -1777,12 +1787,12 @@ export class LocalBotStore {
 				next.error,
 				next.model ?? null,
 				next.provider ?? null,
-				next.inputTokens ?? 0,
-				next.outputTokens ?? 0,
-				next.cacheReadTokens ?? 0,
-				next.cacheWriteTokens ?? 0,
-				next.costUsd ?? 0,
-				next.turns ?? 0,
+				finiteNonNeg(next.inputTokens, 0),
+				finiteNonNeg(next.outputTokens, 0),
+				finiteNonNeg(next.cacheReadTokens, 0),
+				finiteNonNeg(next.cacheWriteTokens, 0),
+				finiteNonNeg(next.costUsd, 0),
+				finiteNonNeg(next.turns, 0),
 				next.id,
 			);
 		return next;
@@ -1846,7 +1856,7 @@ export class LocalBotStore {
 	}
 
 	listLogs(botId?: string, limit = 200): BotLogEntry[] {
-		const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+		const safeLimit = clampStoreLimit(limit, 200, 500);
 		const rows = (botId
 			? this.#db
 					.prepare("SELECT * FROM bot_logs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
@@ -1939,13 +1949,15 @@ export class LocalBotStore {
 	}
 
 	resolveApproval(id: string, state: Exclude<BotApprovalState, "pending">): BotApproval | null {
-		const current = this.getApproval(id);
-		if (current?.state !== "pending") return current;
-		const next = { ...current, state, resolvedAt: Date.now() };
-		this.#db
-			.prepare("UPDATE approvals SET state = ?, resolved_at = ? WHERE id = ?")
-			.run(next.state, next.resolvedAt, next.id);
-		return next;
+		return this.#tx(() => {
+			const resolvedAt = Date.now();
+			this.#stmt("UPDATE approvals SET state = ?, resolved_at = ? WHERE id = ? AND state = 'pending'").run(
+				state,
+				resolvedAt,
+				id,
+			);
+			return this.getApproval(id);
+		});
 	}
 
 	getApproval(id: string): BotApproval | null {
@@ -2056,6 +2068,11 @@ export class LocalBotStore {
 		const current = this.getGroup(id);
 		if (!current) return null;
 		const memberIds = patch.memberIds ? [...new Set(patch.memberIds)].filter(Boolean) : current.memberIds;
+		const nextMode = patch.mode ?? current.mode;
+		let adminBotId = patch.adminBotId !== undefined ? patch.adminBotId : current.adminBotId;
+		if (adminBotId !== null && !memberIds.includes(adminBotId)) {
+			adminBotId = nextMode === "admin" ? (memberIds[0] ?? null) : null;
+		}
 		const next: BotGroup = {
 			...current,
 			...patch,
@@ -2063,6 +2080,8 @@ export class LocalBotStore {
 			name: typeof patch.name === "string" ? patch.name.trim() || current.name : current.name,
 			notice: typeof patch.notice === "string" ? patch.notice.trim() : current.notice,
 			memberIds,
+			adminBotId,
+			mode: nextMode,
 			updatedAt: Date.now(),
 		};
 		this.#db
@@ -2093,6 +2112,9 @@ export class LocalBotStore {
 			this.#stmt("DELETE FROM queued_runs WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM runs WHERE group_id = ?").run(id);
 			this.#memory.deleteScope("group", id);
+			this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(
+				`session_file:%:group:${escapeLikePattern(id)}`,
+			);
 			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
 			this.#stmt("DELETE FROM groups WHERE id = ?").run(id);
 		});
@@ -2152,8 +2174,11 @@ export class LocalBotStore {
 	updateGroupMessageViewCard(
 		messageId: string,
 		patch: { state: "answered" | "dismissed"; answer?: string },
+		expectedGroupId?: string,
 	): BotGroupMessage | null {
-		const row = this.#stmt("SELECT * FROM group_messages WHERE id = ?").get(messageId) as unknown as
+		const row = (expectedGroupId
+			? this.#stmt("SELECT * FROM group_messages WHERE id = ? AND group_id = ?").get(messageId, expectedGroupId)
+			: this.#stmt("SELECT * FROM group_messages WHERE id = ?").get(messageId)) as unknown as
 			| GroupMessageRow
 			| undefined;
 		if (!row) return null;
@@ -2169,7 +2194,7 @@ export class LocalBotStore {
 	}
 
 	listGroupMessages(groupId?: string, limit = 250, beforeCreatedAt?: number): BotGroupMessage[] {
-		const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+		const safeLimit = clampStoreLimit(limit, 250, 2000);
 		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
 		if (groupId) {
 			const rows = (hasBefore
@@ -2187,19 +2212,23 @@ export class LocalBotStore {
 		}
 		const groups = this.listGroups();
 		if (groups.length === 0) return [];
-		const perGroupLimit = Math.max(30, Math.min(limit, Math.floor(limit / groups.length)));
-		const stmt = this.#stmt(
-			"SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-		);
+		const perGroupLimit = Math.max(1, Math.min(safeLimit, Math.ceil(safeLimit / groups.length)));
+		const stmt = hasBefore
+			? this.#stmt(
+					"SELECT * FROM group_messages WHERE group_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+				)
+			: this.#stmt("SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?");
 		const collected: BotGroupMessage[] = [];
 		for (const group of groups) {
-			const rows = stmt.all(group.id, perGroupLimit) as unknown as GroupMessageRow[];
+			const rows = (hasBefore
+				? stmt.all(group.id, beforeCreatedAt, perGroupLimit)
+				: stmt.all(group.id, perGroupLimit)) as unknown as GroupMessageRow[];
 			for (let i = rows.length - 1; i >= 0; i -= 1) {
 				collected.push(groupMessageFromRow(rows[i]!));
 			}
 		}
 		collected.sort((a, b) => a.createdAt - b.createdAt);
-		return collected;
+		return collected.length > safeLimit ? collected.slice(-safeLimit) : collected;
 	}
 
 	createDelegation(
@@ -2580,27 +2609,26 @@ export class LocalBotStore {
 	}
 
 	createCheckBack(botId: string, note: string, fireAt: number): BotCheckBack {
-		const pendingCount = this.#db
-			.prepare("SELECT COUNT(*) as cnt FROM check_backs WHERE bot_id = ? AND status = 'pending'")
-			.get(botId) as { cnt: number };
-		if (pendingCount.cnt >= MAX_PENDING_CHECK_BACKS_PER_BOT) {
-			throw new Error(`Check-back limit (${MAX_PENDING_CHECK_BACKS_PER_BOT}) reached for this bot.`);
-		}
-		const checkBack: BotCheckBack = {
-			id: randomUUID(),
-			botId,
-			note: note.trim(),
-			fireAt,
-			status: "pending",
-			createdAt: Date.now(),
-			firedAt: null,
-		};
-		this.#db
-			.prepare(
+		return this.#tx(() => {
+			const pendingCount = this.#stmt(
+				"SELECT COUNT(*) as cnt FROM check_backs WHERE bot_id = ? AND status = 'pending'",
+			).get(botId) as { cnt: number };
+			if (pendingCount.cnt >= MAX_PENDING_CHECK_BACKS_PER_BOT) {
+				throw new Error(`Check-back limit (${MAX_PENDING_CHECK_BACKS_PER_BOT}) reached for this bot.`);
+			}
+			const checkBack: BotCheckBack = {
+				id: randomUUID(),
+				botId,
+				note: note.trim(),
+				fireAt,
+				status: "pending",
+				createdAt: Date.now(),
+				firedAt: null,
+			};
+			this.#stmt(
 				`INSERT INTO check_backs(id, bot_id, note, fire_at, status, created_at, fired_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
+			).run(
 				checkBack.id,
 				checkBack.botId,
 				checkBack.note,
@@ -2609,7 +2637,8 @@ export class LocalBotStore {
 				checkBack.createdAt,
 				checkBack.firedAt,
 			);
-		return checkBack;
+			return checkBack;
+		});
 	}
 
 	dueCheckBacks(now: number): BotCheckBack[] {
@@ -2627,8 +2656,11 @@ export class LocalBotStore {
 		}));
 	}
 
-	markCheckBackFired(id: string, firedAt = Date.now()): void {
-		this.#db.prepare("UPDATE check_backs SET status = 'fired', fired_at = ? WHERE id = ?").run(firedAt, id);
+	markCheckBackFired(id: string, firedAt = Date.now()): boolean {
+		const info = this.#stmt(
+			"UPDATE check_backs SET status = 'fired', fired_at = ? WHERE id = ? AND status = 'pending'",
+		).run(firedAt, id);
+		return Number(info.changes) === 1;
 	}
 
 	listCheckBacks(botId?: string): BotCheckBack[] {
@@ -2803,19 +2835,21 @@ export class LocalBotStore {
 		runId: string | null,
 		now = Date.now(),
 	): number {
-		const key = `${routineId}:${scheduledFor}`;
-		const prevFailures = this.getRoutineConsecutiveFailures(routineId);
-		const nextFailures = status === "failed" ? prevFailures + 1 : status === "succeeded" ? 0 : prevFailures;
-		this.#stmt("UPDATE routines SET consecutive_failures = ? WHERE id = ?").run(nextFailures, routineId);
-		this.#stmt(
-			`INSERT INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(occurrence_key) DO UPDATE SET
-				run_id = excluded.run_id,
-				status = excluded.status,
-				consecutive_failures = excluded.consecutive_failures,
-				updated_at = excluded.updated_at`,
-		).run(key, routineId, botId, scheduledFor, runId, status, nextFailures, now, now);
-		return nextFailures;
+		return this.#tx(() => {
+			const key = `${routineId}:${scheduledFor}`;
+			const prevFailures = this.getRoutineConsecutiveFailures(routineId);
+			const nextFailures = status === "failed" ? prevFailures + 1 : status === "succeeded" ? 0 : prevFailures;
+			this.#stmt("UPDATE routines SET consecutive_failures = ? WHERE id = ?").run(nextFailures, routineId);
+			this.#stmt(
+				`INSERT INTO routine_executions(occurrence_key, routine_id, bot_id, scheduled_for, run_id, status, consecutive_failures, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(occurrence_key) DO UPDATE SET
+					run_id = excluded.run_id,
+					status = excluded.status,
+					consecutive_failures = excluded.consecutive_failures,
+					updated_at = excluded.updated_at`,
+			).run(key, routineId, botId, scheduledFor, runId, status, nextFailures, now, now);
+			return nextFailures;
+		});
 	}
 }

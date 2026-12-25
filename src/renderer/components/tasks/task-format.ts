@@ -40,7 +40,7 @@ export function depthLabel(t: Translate, depth: TaskDepth): string {
 /** A time limit in the whole minutes the form takes: "45m", or "2h" on the hour. */
 export function timeLimitLabel(t: Translate, ms: number): string {
 	const minutes = Math.round(ms / 60_000);
-	return minutes % 60 === 0
+	return minutes > 0 && minutes % 60 === 0
 		? t("time.hoursShort", { count: minutes / 60 })
 		: t("time.minutesShort", { count: minutes });
 }
@@ -188,7 +188,7 @@ export const TASK_STATE_VARIANT: Record<TaskState, BadgeVariant> = {
 
 export function runDuration(run: TaskRun): number | null {
 	if (run.startedAt === undefined) return null;
-	return (run.endedAt ?? Date.now()) - run.startedAt;
+	return Math.max(0, (run.endedAt ?? Date.now()) - run.startedAt);
 }
 
 export function blankDraft(cwd: string): TaskDraft {

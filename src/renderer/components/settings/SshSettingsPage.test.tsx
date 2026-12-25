@@ -148,4 +148,31 @@ describe("SshSettingsPage", () => {
 
 		expect(detailHeaderText()).toContain(translate("ssh.health.healthy"));
 	});
+
+	it("rejects out-of-range or negative SSH ports before calling sshManage", async () => {
+		await mount();
+		const portInput = document.body.querySelector('input[type="number"]') as unknown as HTMLInputElement;
+		expect(portInput).toBeTruthy();
+
+		const setPort = async (value: string) => {
+			Object.getOwnPropertyDescriptor(Object.getPrototypeOf(portInput), "value")?.set?.call(portInput, value);
+			const record = portInput as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
+			const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void } | undefined) : undefined;
+			await act(async () => props?.onChange?.({ target: portInput, currentTarget: portInput }));
+		};
+
+		await setPort("70000");
+		await act(async () => {
+			buttonWithLabel(translate("ssh.save"))?.click();
+		});
+		expect(sshManage).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("1–65535");
+
+		await setPort("-22");
+		await act(async () => {
+			buttonWithLabel(translate("ssh.save"))?.click();
+		});
+		expect(sshManage).not.toHaveBeenCalled();
+	});
 });

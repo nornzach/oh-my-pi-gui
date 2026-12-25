@@ -30,8 +30,14 @@ function directoriesOf(response: RpcResponse): RpcWorkspaceDirectory[] {
 }
 
 /** add_directory; returns the post-add list, or null on refusal (error toast shown). */
-export async function addWorkspaceDirectory(path: string): Promise<RpcWorkspaceDirectory[] | null> {
-	const response = await window.omp.rpc.addDirectory(path);
+export async function addWorkspaceDirectory(
+	path: string,
+	tabId = focusedRuntimeTabId(),
+): Promise<RpcWorkspaceDirectory[] | null> {
+	const runtime = sessionRuntime(tabId);
+	if (tabId && !runtime) return null;
+	const rpc = runtime ? createSessionRpcClient(runtime.command) : window.omp.rpc;
+	const response = await rpc.addDirectory(path);
 	if (!response.success) {
 		toast({ variant: "error", title: translate("workspaceDirs.add"), message: response.error });
 		return null;
@@ -41,8 +47,14 @@ export async function addWorkspaceDirectory(path: string): Promise<RpcWorkspaceD
 }
 
 /** remove_directory; returns the post-removal list, or null on refusal (error toast shown). */
-export async function removeWorkspaceDirectory(path: string): Promise<RpcWorkspaceDirectory[] | null> {
-	const response = await window.omp.rpc.removeDirectory(path);
+export async function removeWorkspaceDirectory(
+	path: string,
+	tabId = focusedRuntimeTabId(),
+): Promise<RpcWorkspaceDirectory[] | null> {
+	const runtime = sessionRuntime(tabId);
+	if (tabId && !runtime) return null;
+	const rpc = runtime ? createSessionRpcClient(runtime.command) : window.omp.rpc;
+	const response = await rpc.removeDirectory(path);
 	if (!response.success) {
 		toast({ variant: "error", title: translate("workspaceDirs.remove"), message: response.error });
 		return null;

@@ -13,7 +13,11 @@ import type { StatsRange } from "./StatsDashboard";
 import { MetricCard, RouteFrame, SectionTitle, type StatColumn, StatTable } from "./shared";
 
 function rate(part: number, whole: number): string {
-	return whole > 0 ? formatPercent((part / whole) * 100) : "—";
+	return Number.isFinite(part) && Number.isFinite(whole) && whole > 0 ? formatPercent((part / whole) * 100) : "—";
+}
+
+function safeCount(value: number): string {
+	return Number.isFinite(value) ? formatTokens(value) : "—";
 }
 
 export function FrustrationRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
@@ -42,7 +46,7 @@ export function FrustrationRoute({ range, refreshKey }: { range: StatsRange; ref
 					</span>
 				),
 			},
-			{ key: "messages", label: t("stats.col.messages"), align: "right", render: row => formatTokens(row.messages) },
+			{ key: "messages", label: t("stats.col.messages"), align: "right", render: row => safeCount(row.messages) },
 			{
 				key: "annoyed",
 				label: t("stats.frustration.annoyed"),
@@ -87,28 +91,28 @@ export function FrustrationRoute({ range, refreshKey }: { range: StatsRange; ref
 			{overall && (
 				<>
 					<div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
-						<MetricCard label={t("stats.col.messages")} tone="accent" value={formatTokens(overall.messages)} />
+						<MetricCard label={t("stats.col.messages")} tone="accent" value={safeCount(overall.messages)} />
 						<MetricCard
 							label={t("stats.frustration.annoyed")}
-							sub={formatTokens(overall.annoyed)}
+							sub={safeCount(overall.annoyed)}
 							value={rate(overall.annoyed, overall.messages)}
 						/>
 						<MetricCard
 							label={t("stats.frustration.atAssistant")}
-							sub={formatTokens(overall.atAssistant)}
+							sub={safeCount(overall.atAssistant)}
 							value={rate(overall.atAssistant, overall.messages)}
 						/>
 						<MetricCard
 							label={t("stats.frustration.angry")}
-							sub={formatTokens(overall.angry)}
-							tone={overall.angry > 0 ? "warning" : "default"}
+							sub={safeCount(overall.angry)}
+							tone={Number.isFinite(overall.angry) && overall.angry > 0 ? "warning" : "default"}
 							value={rate(overall.angry, overall.messages)}
 						/>
 					</div>
 					<p className="mt-2 text-omp-xs text-(--omp-dim)">
 						{t("stats.frustration.judgedNote", {
-							judged: formatTokens(overall.judged),
-							messages: formatTokens(overall.messages),
+							judged: safeCount(overall.judged),
+							messages: safeCount(overall.messages),
 						})}
 					</p>
 					<SectionTitle>{t("stats.frustration.byModel")}</SectionTitle>

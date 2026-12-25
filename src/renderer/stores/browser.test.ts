@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { IpcBrowserPage, IpcBrowserState } from "../../shared/ipc-types";
-import { applyBrowserState, useBrowserStore } from "./browser";
+import { applyBrowserState, forgetTabBrowser, useBrowserStore } from "./browser";
 
 function page(pageId: number, openedBy: IpcBrowserPage["openedBy"]): IpcBrowserPage {
 	return {
@@ -45,5 +45,13 @@ describe("applyBrowserState", () => {
 		applyBrowserState(state([page(3, "agent")]), { reveal: false });
 		expect(useBrowserStore.getState().reveal).toBeNull();
 		expect(useBrowserStore.getState().byTab.t1?.pages).toHaveLength(1);
+	});
+
+	it("clears reveal state when the revealed tab is forgotten", () => {
+		applyBrowserState(state([page(1, "agent")]), { reveal: true });
+		expect(useBrowserStore.getState().reveal?.tabId).toBe("t1");
+		forgetTabBrowser("t1");
+		expect(useBrowserStore.getState().byTab.t1).toBeUndefined();
+		expect(useBrowserStore.getState().reveal).toBeNull();
 	});
 });

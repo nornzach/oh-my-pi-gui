@@ -407,4 +407,28 @@ describe("ApprovalDialog bash pattern rules (#125)", () => {
 		expect(findButton(translate("approval.bash.alwaysAllow"))).toBeUndefined();
 		expect(document.body.querySelector("input")).toBeNull();
 	});
+
+	it("fires onRespond only once when Approve is clicked rapidly twice", async () => {
+		setMockRpc(command => ({ type: "response", command: command.type, success: true, data: {} }));
+		const onRespond = vi.fn();
+		await mountDialog(
+			{
+				type: "extension_ui_request",
+				id: "req-double",
+				method: "select",
+				title: "Allow tool: write\nPath: src/index.ts",
+				options: ["Approve", "Deny"],
+			},
+			onRespond,
+		);
+
+		const approve = findButton(translate("approval.approve"));
+		expect(approve).toBeTruthy();
+		await act(async () => {
+			approve?.click();
+			approve?.click();
+		});
+		expect(onRespond).toHaveBeenCalledTimes(1);
+		expect(onRespond).toHaveBeenCalledWith({ value: "Approve" });
+	});
 });

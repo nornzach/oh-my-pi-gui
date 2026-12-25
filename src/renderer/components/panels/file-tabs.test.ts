@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { useFileTabs } from "./file-tabs";
+import { projectRelativeFile, useFileTabs } from "./file-tabs";
 
 afterEach(() => useFileTabs.setState({ workspaces: new Map() }));
 
@@ -48,4 +48,10 @@ it("drops session output tabs on session switches without discarding project fil
 			.workspaces.get("/alpha")
 			?.tabs.map(tab => tab.path),
 	).toEqual(["README.md"]);
+});
+
+it("matches Windows drive roots case-insensitively and blocks traversal outside workspace", () => {
+	expect(projectRelativeFile("C:\\Repo\\App", "c:\\repo\\app\\src\\main.ts")).toBe("src/main.ts");
+	expect(projectRelativeFile("/work/repo", "../../etc/passwd")).toBeNull();
+	expect(projectRelativeFile("/work/repo", "/other/file.ts")).toBeNull();
 });

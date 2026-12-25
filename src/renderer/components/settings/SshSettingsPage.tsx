@@ -73,9 +73,20 @@ export function SshSettingsPage() {
 	// for the first.
 	const [loadError, setLoadError] = useState<string>();
 	const [tests, setTests] = useState<Record<string, RpcSshTestResult>>({});
+	const [portDraft, setPortDraft] = useState("22");
+	const loadSeqRef = useRef(0);
+
+	const parseValidPort = (raw: string): number | undefined | "invalid" => {
+		const trimmed = raw.trim();
+		if (trimmed === "") return undefined;
+		if (!/^\d+$/.test(trimmed)) return "invalid";
+		const num = Number(trimmed);
+		return Number.isSafeInteger(num) && num >= 1 && num <= 65535 ? num : "invalid";
+	};
 
 	const load = useCallback(
 		async (preferred?: { name: string; scope: RpcSshHostInfo["scope"] }) => {
+			const seq = ++loadSeqRef.current;
 			if (!sidecarReady) {
 				setData(undefined);
 				setError(t("common.notConnected"));
@@ -86,6 +97,7 @@ export function SshSettingsPage() {
 			setLoading(true);
 			try {
 				const response = await tabRpc.getSshHosts();
+				if (loadSeqRef.current !== seq) return;
 				if (!response.success) {
 					setError(describeError(response.error));
 					setLoadError(describeError(response.error));
@@ -100,15 +112,20 @@ export function SshSettingsPage() {
 				const fallback = match ?? next.hosts[0];
 				selectionRef.current = fallback ? { name: fallback.name, scope: fallback.scope } : undefined;
 				setSelected(fallback);
-				if (fallback) setDraft(toDraft(fallback));
+				if (fallback) {
+					const nextDraft = toDraft(fallback);
+					setDraft(nextDraft);
+					setPortDraft(nextDraft.port !== undefined ? String(nextDraft.port) : "");
+				}
 				setError(undefined);
 				setLoadError(undefined);
 			} catch (cause) {
+				if (loadSeqRef.current !== seq) return;
 				const message = describeError(cause);
 				setError(message);
 				setLoadError(message);
 			} finally {
-				setLoading(false);
+				if (loadSeqRef.current === seq) setLoading(false);
 			}
 		},
 		[sidecarReady, t, tabRpc.getSshHosts],
@@ -127,7 +144,9 @@ export function SshSettingsPage() {
 		setDeleteTarget(undefined);
 		selectionRef.current = { name: host.name, scope: host.scope };
 		setSelected(host);
-		setDraft(toDraft(host));
+		const nextDraft = toDraft(host);
+		setDraft(nextDraft);
+		setPortDraft(nextDraft.port !== undefined ? String(nextDraft.port) : "");
 		setCreating(false);
 		setError(undefined);
 	};
@@ -138,6 +157,7 @@ export function SshSettingsPage() {
 		setCreating(true);
 		setSelected(undefined);
 		setDraft({ ...EMPTY_DRAFT });
+		setPortDraft("22");
 		setError(undefined);
 	};
 
@@ -147,9 +167,14 @@ export function SshSettingsPage() {
 	};
 
 	const save = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || saving) return;
 		if (!draft.name.trim() || !draft.host.trim()) {
 			setError(t("ssh.validation.required"));
+			return;
+		}
+		const validPort = parseValidPort(portDraft);
+		if (validPort === "invalid") {
+			setError(`${t("ssh.form.port")}: 1–65535`);
 			return;
 		}
 		setSaving(true);
@@ -157,7 +182,7 @@ export function SshSettingsPage() {
 		const host: RpcSshHostInput = {
 			host: draft.host.trim(),
 			...(draft.username?.trim() ? { username: draft.username.trim() } : {}),
-			...(draft.port ? { port: draft.port } : {}),
+			...(validPort !== undefined ? { port: validPort } : {}),
 			...(draft.keyPath?.trim() ? { keyPath: draft.keyPath.trim() } : {}),
 			...(draft.description?.trim() ? { description: draft.description.trim() } : {}),
 			...(draft.compat ? { compat: true } : {}),
@@ -184,9 +209,14 @@ export function SshSettingsPage() {
 	};
 
 	const test = async () => {
-		if (!sidecarReady) return;
+		if (!sidecarReady || testing) return;
 		if (!draft.name.trim() || !draft.host.trim()) {
 			setError(t("ssh.validation.required"));
+			return;
+		}
+		const validPort = parseValidPort(portDraft);
+		if (validPort === "invalid") {
+			setError(`${t("ssh.form.port")}: 1–65535`);
 			return;
 		}
 		setTesting(true);
@@ -196,7 +226,7 @@ export function SshSettingsPage() {
 				name: draft.name.trim(),
 				host: draft.host.trim(),
 				...(draft.username?.trim() ? { username: draft.username.trim() } : {}),
-				...(draft.port ? { port: draft.port } : {}),
+				...(validPort !== undefined ? { port: validPort } : {}),
 				...(draft.keyPath?.trim() ? { keyPath: draft.keyPath.trim() } : {}),
 				...(draft.compat ? { compat: true } : {}),
 			});
@@ -214,6 +244,7 @@ export function SshSettingsPage() {
 	};
 
 	const remove = async () => {
+		if (deleting) return;
 		setDeleteTarget(undefined);
 		if (!sidecarReady || !selected?.editable) return;
 		setDeleting(true);
@@ -229,6 +260,7 @@ export function SshSettingsPage() {
 				setSelected(undefined);
 				setCreating(false);
 				setDraft({ ...EMPTY_DRAFT });
+				setPortDraft("22");
 				await load();
 			}
 		} catch (cause) {
@@ -411,11 +443,15 @@ export function SshSettingsPage() {
 								label={t("ssh.form.port")}
 								min={1}
 								max={65535}
-								onChange={event =>
-									setDraft(current => ({ ...current, port: Number(event.target.value) || undefined }))
-								}
+								step={1}
+								onChange={event => {
+									const raw = event.target.value;
+									setPortDraft(raw);
+									const parsed = parseValidPort(raw);
+									setDraft(current => ({ ...current, port: parsed === "invalid" ? undefined : parsed }));
+								}}
 								type="number"
-								value={draft.port ?? ""}
+								value={portDraft}
 							/>
 						</div>
 						<label className="block">

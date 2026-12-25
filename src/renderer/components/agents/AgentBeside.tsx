@@ -22,7 +22,7 @@ export function AgentBeside({ conversation, page }: { conversation: ReactNode; p
 	const [ratio, setRatio] = useState(0.5);
 	const fromPointer = (event: PointerEvent<HTMLDivElement>) => {
 		const bounds = rootRef.current?.getBoundingClientRect();
-		return bounds ? clampRatio((event.clientX - bounds.left) / bounds.width) : ratio;
+		return bounds && bounds.width > 0 ? clampRatio((event.clientX - bounds.left) / bounds.width) : ratio;
 	};
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
 		if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -32,7 +32,9 @@ export function AgentBeside({ conversation, page }: { conversation: ReactNode; p
 	const finish = (event: PointerEvent<HTMLDivElement>) => {
 		if (!dragging.current) return;
 		dragging.current = false;
-		event.currentTarget.releasePointerCapture(event.pointerId);
+		if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+			event.currentTarget.releasePointerCapture(event.pointerId);
+		}
 	};
 	return (
 		<div

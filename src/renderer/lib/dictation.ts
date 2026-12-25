@@ -291,12 +291,14 @@ export const openBrowserMic: OpenMic = async onChunk => {
 		audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
 	});
 	const context = new AudioContext({ sampleRate: 16_000, latencyHint: "interactive" });
+	let source: MediaStreamAudioSourceNode | null = null;
+	let capture: AudioWorkletNode | null = null;
 	try {
 		// A permission prompt can outlast the click's activation; a suspended context hears nothing.
 		if (context.state === "suspended") await context.resume();
 		await context.audioWorklet.addModule(new URL("./dictation-worklet.js", document.baseURI).href);
-		const source = context.createMediaStreamSource(stream);
-		const capture = new AudioWorkletNode(context, "dictation-capture", {
+		source = context.createMediaStreamSource(stream);
+		capture = new AudioWorkletNode(context, "dictation-capture", {
 			numberOfInputs: 1,
 			numberOfOutputs: 0,
 			channelCount: 1,
@@ -306,12 +308,18 @@ export const openBrowserMic: OpenMic = async onChunk => {
 			onChunk(new Int16Array(event.data.pcm), event.data.level);
 		source.connect(capture);
 	} catch (error) {
+		if (capture) capture.port.onmessage = null;
+		source?.disconnect();
+		capture?.disconnect();
 		for (const track of stream.getTracks()) track.stop();
 		void context.close();
 		throw error;
 	}
 	return {
 		stop: () => {
+			if (capture) capture.port.onmessage = null;
+			source?.disconnect();
+			capture?.disconnect();
 			for (const track of stream.getTracks()) track.stop();
 			void context.close();
 		},

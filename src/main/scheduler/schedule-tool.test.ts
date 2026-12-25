@@ -83,7 +83,9 @@ describe("schedule_task arguments", () => {
 		for (const bad of [
 			args({ cron: "" }),
 			args({ scheduleKind: "interval", everyMinutes: 0 }),
+			args({ scheduleKind: "interval", everyMinutes: 0.1 }),
 			args({ scheduleKind: "once", at: "tomorrow-ish" }),
+			args({ scheduleKind: "once", at: "2026-02-31T10:00:00Z" }),
 			args({ scheduleKind: "weekly" }),
 			args({ prompt: "  " }),
 			args({ depth: "deep" }),

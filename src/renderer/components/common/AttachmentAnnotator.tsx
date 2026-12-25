@@ -20,11 +20,23 @@ export function AttachmentAnnotator({
 	const [failed, setFailed] = useState(false);
 	const [ready, setReady] = useState(false);
 	useEffect(() => {
+		let cancelled = false;
+		pointer.current = null;
+		setDirty(false);
+		setFailed(false);
+		setReady(false);
 		const source = new Image();
 		source.onload = () => {
+			if (cancelled) return;
 			const surface = canvas.current;
 			const context = surface?.getContext("2d");
-			if (!surface || !context || source.naturalWidth * source.naturalHeight > 32_000_000) {
+			if (
+				!surface ||
+				!context ||
+				source.naturalWidth <= 0 ||
+				source.naturalHeight <= 0 ||
+				source.naturalWidth * source.naturalHeight > 32_000_000
+			) {
 				setFailed(true);
 				return;
 			}
@@ -33,9 +45,12 @@ export function AttachmentAnnotator({
 			context.drawImage(source, 0, 0);
 			setReady(true);
 		};
-		source.onerror = () => setFailed(true);
+		source.onerror = () => {
+			if (!cancelled) setFailed(true);
+		};
 		source.src = image.preview;
 		return () => {
+			cancelled = true;
 			source.onload = null;
 			source.onerror = null;
 		};
@@ -47,13 +62,18 @@ export function AttachmentAnnotator({
 		const context = surface.getContext("2d");
 		if (!context) return;
 		const rect = surface.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return;
 		const x = ((event.clientX - rect.left) * surface.width) / rect.width;
 		const y = ((event.clientY - rect.top) * surface.height) / rect.height;
 		context.lineWidth = Math.max(1, (3 * surface.width) / rect.width);
 		context.lineCap = "round";
 		context.strokeStyle = "#ef4444";
 		if (start) {
-			surface.setPointerCapture(event.pointerId);
+			try {
+				surface.setPointerCapture?.(event.pointerId);
+			} catch {
+				/* pointer capture unsupported or inactive pointer */
+			}
 			pointer.current = event.pointerId;
 			context.beginPath();
 			context.moveTo(x, y);
@@ -64,6 +84,17 @@ export function AttachmentAnnotator({
 		context.moveTo(x, y);
 		setDirty(true);
 	};
+	const endStroke = (event: PointerEvent<HTMLCanvasElement>) => {
+		if (pointer.current !== event.pointerId) return;
+		pointer.current = null;
+		try {
+			if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+				event.currentTarget.releasePointerCapture(event.pointerId);
+			}
+		} catch {
+			/* already released */
+		}
+	};
 	return (
 		<Modal open title={t("parity.annotate")} size="lg" onClose={onClose}>
 			<canvas
@@ -71,6 +102,8 @@ export function AttachmentAnnotator({
 				className="mx-auto block max-h-[65vh] max-w-full touch-none cursor-crosshair"
 				onPointerDown={event => draw(event, true)}
 				onPointerMove={event => draw(event, false)}
+				onPointerUp={endStroke}
+				onPointerCancel={endStroke}
 				onLostPointerCapture={() => {
 					pointer.current = null;
 				}}

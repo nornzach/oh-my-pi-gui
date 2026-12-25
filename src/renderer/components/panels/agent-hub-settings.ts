@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { RpcAgentDefinitionInfo, RpcResponse } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
 import { toast } from "../../stores/toast";
 
@@ -24,14 +25,6 @@ interface AgentSettingsLoadResult {
 	settings: RpcResponse;
 	definitions: RpcResponse;
 }
-
-const fetchAgentSettings = async (): Promise<AgentSettingsLoadResult> => {
-	const [settings, definitions] = await Promise.all([
-		window.omp.rpc.getSettings([...SETTINGS_PATHS]),
-		window.omp.rpc.getAgentDefinitions(),
-	]);
-	return { settings, definitions };
-};
 
 function isStringRecord(value: unknown): value is Record<string, string> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -84,6 +77,7 @@ export interface AgentSettingsRpc {
  */
 export function useAgentSettings(open: boolean, active: boolean): AgentSettingsRpc {
 	const t = useT();
+	const tabRpc = useTabRpc();
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
 	const [state, setState] = useState<AgentSettingsState | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -91,6 +85,8 @@ export function useAgentSettings(open: boolean, active: boolean): AgentSettingsR
 	const [busy, setBusy] = useState(false);
 	const attemptedRef = useRef(false);
 	const stateRef = useRef<AgentSettingsState | null>(null);
+	const generationRef = useRef(0);
+	const busyRef = useRef(false);
 
 	const setBoth = useCallback((next: AgentSettingsState | null) => {
 		stateRef.current = next;
@@ -104,38 +100,49 @@ export function useAgentSettings(open: boolean, active: boolean): AgentSettingsR
 				setLoading(false);
 				return;
 			}
+			const generation = ++generationRef.current;
 			if (!silent) {
 				setLoading(true);
 				setError(null);
 			}
 			try {
-				const { settings, definitions } = await fetchAgentSettings();
-				if (!settings.success) {
-					if (!silent) setError(settings.error);
-				} else if (!definitions.success) {
-					if (!silent) setError(definitions.error);
+				const [settings, definitions]: [RpcResponse, RpcResponse] = await Promise.all([
+					tabRpc.getSettings([...SETTINGS_PATHS]),
+					tabRpc.getAgentDefinitions(),
+				]);
+				const result: AgentSettingsLoadResult = { settings, definitions };
+				if (generation !== generationRef.current) return;
+				if (!result.settings.success) {
+					if (!silent) setError(result.settings.error);
+				} else if (!result.definitions.success) {
+					if (!silent) setError(result.definitions.error);
 				} else {
-					setBoth(pickAgentSettings(settings.data, pickAgentDefinitions(definitions.data)));
-					if (!silent) setError(null);
+					setBoth(pickAgentSettings(result.settings.data, pickAgentDefinitions(result.definitions.data)));
+					setError(null);
 				}
 			} catch (cause) {
-				if (!silent) setError(describeError(cause));
+				if (generation === generationRef.current && !silent) setError(describeError(cause));
 			} finally {
-				if (!silent) setLoading(false);
+				if (generation === generationRef.current && !silent) setLoading(false);
 			}
 		},
-		[sidecarReady, t, setBoth],
+		[sidecarReady, t, setBoth, tabRpc.getSettings, tabRpc.getAgentDefinitions],
 	);
 
 	useEffect(() => {
 		if (!open || !active) return;
+		if (!sidecarReady) {
+			setError(t("agentHub.notConnected"));
+			setLoading(false);
+			return;
+		}
 		if (attemptedRef.current) {
 			void load(true);
 		} else {
 			attemptedRef.current = true;
 			void load(false);
 		}
-	}, [open, active, load]);
+	}, [open, active, sidecarReady, load, t]);
 
 	const refresh = useCallback(() => void load(false), [load]);
 
@@ -145,6 +152,10 @@ export function useAgentSettings(open: boolean, active: boolean): AgentSettingsR
 				setError(t("agentHub.notConnected"));
 				return;
 			}
+			if (busyRef.current) return;
+			busyRef.current = true;
+			// Advance generation so any in-flight background load cannot overwrite this mutation.
+			generationRef.current++;
 			const prev = stateRef.current;
 			setBoth(optimistic);
 			setBusy(true);
@@ -160,6 +171,7 @@ export function useAgentSettings(open: boolean, active: boolean): AgentSettingsR
 				toast({ variant: "error", title: t("agentHub.actionFailed"), message: String(cause) });
 				void load(true);
 			} finally {
+				busyRef.current = false;
 				setBusy(false);
 			}
 		},

@@ -12,6 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import type { RpcWorktreeCreateResult } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
@@ -42,24 +43,33 @@ export function WorktreeDialog() {
 	const [created, setCreated] = useState<RpcWorktreeCreateResult | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
+	const creatingRef = useRef(false);
+	const dialogGenRef = useRef(0);
 
 	useEffect(() => {
+		dialogGenRef.current += 1;
 		if (!dialog) return;
+		creatingRef.current = false;
 		setName("");
 		setBaseRef("HEAD");
 		setCreating(false);
 		setCreated(null);
 		setError(null);
 		requestAnimationFrame(() => inputRef.current?.focus());
+		return () => {
+			dialogGenRef.current += 1;
+		};
 	}, [dialog]);
 
 	const slug = slugify(name);
 	const validName = /^[a-z0-9 -]+$/i.test(name) && /^[a-z0-9][a-z0-9-]{0,40}$/.test(slug);
 	const requestClose = () => {
-		if (!creating) close();
+		if (!creatingRef.current && !creating) close();
 	};
 	const submit = async () => {
-		if (!sidecarReady || !validName || creating) return;
+		if ((!created && !sidecarReady) || !validName || creatingRef.current || creating) return;
+		const gen = dialogGenRef.current;
+		creatingRef.current = true;
 		setCreating(true);
 		setError(null);
 		try {
@@ -69,6 +79,7 @@ export function WorktreeDialog() {
 					baseCwd: dialog?.baseCwd ?? sessionCwd,
 					baseRef,
 				});
+				if (dialogGenRef.current !== gen) return;
 				if (!response.success) {
 					const key =
 						response.code === "not_a_repo"
@@ -86,12 +97,14 @@ export function WorktreeDialog() {
 				cwd: result.path,
 				worktree: { name: slug, branch: result.branch, baseCwd: result.baseCwd },
 			});
+			if (dialogGenRef.current !== gen) return;
 			if (tabId) close();
 			else setError(t("worktree.openFailed", { path: result.path }));
-		} catch (error) {
-			setError(describeError(error));
+		} catch (cause) {
+			if (dialogGenRef.current === gen) setError(describeError(cause));
 		} finally {
-			setCreating(false);
+			creatingRef.current = false;
+			if (dialogGenRef.current === gen) setCreating(false);
 		}
 	};
 
@@ -110,6 +123,9 @@ export function WorktreeDialog() {
 					placeholder={t("worktree.namePlaceholder")}
 					value={name}
 					onChange={event => setName(event.target.value)}
+					onKeyDown={event => {
+						if (event.key === "Enter" && isImeKeyEvent(event)) event.preventDefault();
+					}}
 					maxLength={41}
 					disabled={creating || created !== null}
 					autoFocus
@@ -153,8 +169,8 @@ export function WorktreeDialog() {
 						type="submit"
 						variant="primary"
 						loading={creating}
-						disabled={!validName || !sidecarReady}
-						title={!sidecarReady ? t("sidecar.notResponding") : undefined}
+						disabled={!validName || (!created && !sidecarReady)}
+						title={!created && !sidecarReady ? t("sidecar.notResponding") : undefined}
 					>
 						{t(created ? "worktree.retryOpen" : "worktree.submit")}
 					</Button>

@@ -43,3 +43,25 @@ it("keeps a theme's last working version while its file is broken, and drops it 
 	loadCustomThemes({ dir: "/themes", files: [] });
 	expect(customTheme("custom:midnight")).toBeUndefined();
 });
+
+it("ignores a late initial list resolution after teardown", async () => {
+	const read = Promise.withResolvers<IpcCustomThemes>();
+	vi.stubGlobal("window", {
+		omp: {
+			themes: {
+				list: () => read.promise,
+				onChanged: () => () => {},
+			},
+		},
+	});
+	const teardown = initCustomThemes();
+	teardown();
+	read.resolve({
+		dir: "/themes",
+		files: [{ id: "late", fileName: "late.json", data: { extends: "dark" } }],
+	});
+	await read.promise;
+	await Promise.resolve();
+
+	expect(useCustomThemesStore.getState().entries).toEqual([]);
+});

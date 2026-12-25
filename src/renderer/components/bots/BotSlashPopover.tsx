@@ -41,39 +41,25 @@ export function BotSlashPopover({
 }: BotSlashPopoverProps) {
 	const t = useT();
 	const popoverRef = useRef<HTMLDivElement>(null);
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const connectionState = useBotHostStore(s => s.connectionState);
 	const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([]);
-
-	useEffect(() => {
-		if (!open || !onDismiss) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
-				onDismiss();
-			}
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.defaultPrevented) return;
-			if (event.key === "Escape") {
-				event.preventDefault();
-				event.stopPropagation();
-				onDismiss();
-			}
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown, true);
-		return () => {
-			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown, true);
-		};
-	}, [open, onDismiss]);
+	const loadedScopeRef = useRef<string | null>(null);
+	const scopeKey = `${hostMode}:${botId ?? ""}`;
 
 	useEffect(() => {
 		if (!open) return;
 		let cancelled = false;
+		if (loadedScopeRef.current !== null && loadedScopeRef.current !== scopeKey) {
+			setSkills([]);
+		}
+		if (hostMode !== "local" && connectionState === "reconnecting") return;
 		void (async () => {
 			try {
 				const botSkills = await useBotHostStore.getState().listSkills(botId);
 				if (cancelled) return;
 				if (botSkills.length > 0) {
+					loadedScopeRef.current = scopeKey;
 					setSkills(
 						botSkills.map(s => ({
 							name: s.name.trim(),
@@ -83,33 +69,42 @@ export function BotSlashPopover({
 					return;
 				}
 				// Fallback to local coding-tab RPC only in local mode when bot skill listing returned empty.
-				if (useBotHostStore.getState().hostMode === "local") {
+				if (hostMode === "local") {
 					const getSkills = window.omp?.rpc?.getSkills;
 					if (typeof getSkills === "function") {
 						const res = await getSkills();
-						if (cancelled || !res?.success) return;
-						const data = res.data as
-							| { skills?: Array<{ name?: string; description?: string; enabled?: boolean }> }
-							| undefined;
-						const list = Array.isArray(data?.skills)
-							? data.skills
-									.filter(s => typeof s.name === "string" && s.name.trim() && s.enabled !== false)
-									.map(s => ({
-										name: s.name!.trim(),
-										description: typeof s.description === "string" ? s.description.trim() : "",
-									}))
-							: [];
-						setSkills(list);
+						if (cancelled) return;
+						if (res?.success) {
+							const data = res.data as
+								| { skills?: Array<{ name?: string; description?: string; enabled?: boolean }> }
+								| undefined;
+							const list = Array.isArray(data?.skills)
+								? data.skills
+										.filter(s => typeof s.name === "string" && s.name.trim() && s.enabled !== false)
+										.map(s => ({
+											name: s.name!.trim(),
+											description: typeof s.description === "string" ? s.description.trim() : "",
+										}))
+								: [];
+							loadedScopeRef.current = scopeKey;
+							setSkills(list);
+							return;
+						}
 					}
 				}
+				loadedScopeRef.current = scopeKey;
+				setSkills([]);
 			} catch {
-				// ignore skill fetch failure
+				if (!cancelled) {
+					loadedScopeRef.current = scopeKey;
+					setSkills([]);
+				}
 			}
 		})();
 		return () => {
 			cancelled = true;
 		};
-	}, [botId, open]);
+	}, [botId, connectionState, hostMode, open, scopeKey]);
 
 	const items = useMemo<BotSlashItem[]>(() => {
 		const builtins: BotSlashItem[] = [
@@ -173,11 +168,43 @@ export function BotSlashPopover({
 			.slice(0, 14);
 	}, [query, scope, skills, t]);
 
+	const visible = open && items.length > 0;
+
 	useEffect(() => {
 		onItemsChange?.(open ? items : []);
 	}, [items, onItemsChange, open]);
 
-	if (!open || items.length === 0) return null;
+	useEffect(() => {
+		if (!visible || !onDismiss) return;
+		const onPointerDown = (event: PointerEvent) => {
+			if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
+				onDismiss();
+			}
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (isImeKeyEvent(event) || event.defaultPrevented) return;
+			if (event.key === "Escape") {
+				if (document.querySelector('[role="dialog"]')) return;
+				event.preventDefault();
+				event.stopPropagation();
+				onDismiss();
+			}
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		document.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			document.removeEventListener("pointerdown", onPointerDown);
+			document.removeEventListener("keydown", onKeyDown, true);
+		};
+	}, [visible, onDismiss]);
+
+	useEffect(() => {
+		if (!visible) return;
+		const activeEl = popoverRef.current?.querySelector<HTMLElement>(`[data-slash-option-idx="${selectedIndex}"]`);
+		activeEl?.scrollIntoView?.({ block: "nearest" });
+	}, [selectedIndex, visible]);
+
+	if (!visible) return null;
 
 	const renderIcon = (item: BotSlashItem) => {
 		if (item.kind === "skill") return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
@@ -200,6 +227,7 @@ export function BotSlashPopover({
 			id={id}
 			ref={popoverRef}
 			role="listbox"
+			data-yields-to-dialog=""
 			data-bot-slash-popover=""
 			aria-label={t("bots.slash.title")}
 			className="omp-bot-card omp-msg-enter absolute bottom-full left-0 z-30 mb-2 flex max-h-64 w-[min(360px,100%)] flex-col overflow-y-auto bg-(--omp-bg-elevated) p-1 shadow-(--omp-shadow-lg)"
@@ -209,14 +237,16 @@ export function BotSlashPopover({
 				return (
 					<button
 						key={item.id}
+						id={id ? `${id}-option-${idx}` : undefined}
+						data-slash-option-idx={idx}
 						type="button"
 						role="option"
 						aria-selected={active}
 						onMouseEnter={() => onHoverIndex?.(idx)}
 						onMouseDown={event => {
 							event.preventDefault();
-							onSelect(item);
 						}}
+						onClick={() => onSelect(item)}
 						className={cx(
 							"omp-bot-row flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-omp-xs",
 							active ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",

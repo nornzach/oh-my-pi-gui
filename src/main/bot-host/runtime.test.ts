@@ -4,11 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { BotApproval, BotEvent } from "./protocol";
 import { BotEventBus, BotRuntime } from "./runtime";
+import { RoutineScheduler } from "./scheduler";
 import { BotHostServer } from "./server";
 import type { BotStore } from "./store";
 import { BotStore as SqliteBotStore } from "./store";
-import { mergeMcpJsonStrings, sanitizeSeedMcpJson } from "./supervisor";
-import type { ExecSession, SupervisorClient, SupervisorContainer } from "./supervisor-client";
+import { mergeMcpJsonStrings, sanitizeSeedMcpJson, startSupervisor } from "./supervisor";
+import { type ExecSession, SupervisorClient, type SupervisorContainer } from "./supervisor-client";
 
 interface PromptFrame {
 	type?: string;
@@ -2372,5 +2373,499 @@ describe("BotRuntime", () => {
 
 		gate.resolve();
 		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("closes timed-out boot session and evicts it from #sessions so subsequent runs recover cleanly (B-P0-5)", async () => {
+		const store = new SqliteBotStore(":memory:");
+		const events = new BotEventBus();
+		let connectAttempt = 0;
+		const sessions: Array<{ closed: boolean }> = [];
+		const supervisor = {
+			backend: "docker" as const,
+			getContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "running" as const,
+				ip: "127.0.0.1",
+				profile: "desktop" as const,
+			}),
+			createContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "running" as const,
+				ip: "127.0.0.1",
+				profile: "desktop" as const,
+			}),
+			startContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "running" as const,
+				ip: "127.0.0.1",
+				profile: "desktop" as const,
+			}),
+			stopContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "stopped" as const,
+				ip: null,
+			}),
+			restartContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			recreateContainer: async () => ({
+				id: "cid-1",
+				name: "omp-bot-timeout",
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			getContainerStats: async (botId: string) => ({
+				botId,
+				state: "running" as const,
+				profile: "desktop" as const,
+				image: null,
+				cpuPercent: null,
+				memoryUsageMb: null,
+				memoryLimitMb: null,
+				memoryPercent: null,
+				pids: null,
+				uptimeSec: null,
+				collectedAt: Date.now(),
+			}),
+			deleteContainer: async () => {},
+			command: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+			listFiles: async () => [],
+			readFile: async () => new Uint8Array(),
+			writeFile: async () => {},
+			syncSeed: async () => ({ ok: true }),
+			fetchVncAsset: async () => new Response("ok"),
+			openVncSocket: () => ({ close: () => {} }) as unknown as WebSocket,
+			connectExec: async (
+				_bot: unknown,
+				_routineToken: string,
+				onMessage: (frame: unknown) => void,
+				_onClose: () => void,
+			): Promise<ExecSession> => {
+				const attempt = ++connectAttempt;
+				const rec = { closed: false };
+				sessions.push(rec);
+				if (attempt === 2) {
+					queueMicrotask(() => onMessage({ type: "ready" }));
+				}
+				return {
+					send: frame => {
+						const payload = frame as { type?: string; id?: string };
+						if (
+							(payload.type === "get_session_stats" ||
+								payload.type === "get_state" ||
+								payload.type === "switch_session" ||
+								payload.type === "new_session" ||
+								payload.type === "set_model") &&
+							payload.id
+						) {
+							queueMicrotask(() => onMessage({ type: "response", id: payload.id, success: true, data: {} }));
+							return;
+						}
+						if (payload.type === "prompt") {
+							queueMicrotask(() => {
+								onMessage({
+									type: "message_end",
+									message: {
+										id: "m-recovered",
+										role: "assistant",
+										content: [{ type: "text", text: "Recovered after boot timeout!" }],
+									},
+								});
+								onMessage({ type: "prompt_result", id: payload.id, status: "completed" });
+							});
+						}
+					},
+					close: () => {
+						rec.closed = true;
+					},
+				};
+			},
+		};
+		const runtime = new BotRuntime(store, supervisor, events, {
+			maxRunRetries: 0,
+			sessionReadyTimeoutMs: 60,
+		});
+		const bot = store.createBot({ name: "Timeout Recovery Bot" });
+		try {
+			const firstRun = await runtime.sendMessage(bot.id, "First try");
+			await waitFor(() => store.getRun(firstRun.id)?.state === "failed");
+			expect(store.getRun(firstRun.id)?.error).toContain("Bot did not start in time.");
+			expect(sessions[0]?.closed).toBe(true);
+
+			// Second run MUST create a fresh session rather than wedging on the cached rejected ready promise.
+			const secondRun = await runtime.sendMessage(bot.id, "Second try");
+			await waitFor(() => store.getRun(secondRun.id)?.state === "succeeded");
+			expect(connectAttempt).toBe(2);
+			const replies = store.listMessages(bot.id).filter(m => m.role === "assistant");
+			expect(replies.some(m => m.content.includes("Recovered after boot timeout!"))).toBe(true);
+		} finally {
+			runtime.dispose();
+			store.close();
+		}
+	});
+
+	test("surfaces real omp startup crash stderr through startSupervisor <-> SupervisorClient <-> BotRuntime (B-P0-3)", async () => {
+		const token = "c".repeat(43);
+		const supServer = startSupervisor(0, {
+			token,
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnExec: () =>
+				Bun.spawn(
+					[
+						process.execPath,
+						"-e",
+						'console.error("SQLiteError: duplicate column name: frecency"); process.exit(1);',
+					],
+					{ stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+				),
+		});
+		const store = new SqliteBotStore(":memory:");
+		const events = new BotEventBus();
+		const supClient = new SupervisorClient(`http://127.0.0.1:${supServer.port}`, token);
+		// Override getContainer on this test client so #ensureComputer sees the container as running without docker CLI.
+		const origGet = supClient.getContainer.bind(supClient);
+		void origGet;
+		const wrappedSup = Object.assign(Object.create(Object.getPrototypeOf(supClient)) as SupervisorClient, {
+			...supClient,
+			backend: "docker" as const,
+			getContainer: async (botId: string): Promise<SupervisorContainer> => ({
+				id: "cid-crash",
+				name: `omp-bot-${botId}`,
+				state: "running",
+				ip: "127.0.0.1",
+				profile: "desktop",
+			}),
+			command: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+			connectExec: supClient.connectExec.bind(supClient),
+		});
+		const runtime = new BotRuntime(store, wrappedSup, events, { maxRunRetries: 0 });
+		const bot = store.createBot({ name: "Crash Visibility Bot" });
+		try {
+			const run = await runtime.sendMessage(bot.id, "Hello");
+			await waitFor(() => store.getRun(run.id)?.state === "failed");
+			expect(store.getRun(run.id)?.error).toContain("SQLiteError: duplicate column name: frecency");
+		} finally {
+			runtime.dispose();
+			store.close();
+			supServer.stop(true);
+		}
+	});
+
+	test("starts stopped Docker containers before staging attachments and never fabricates paths for missing inline data (SB-P1-5, SF-P1-4)", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Stage Bot" });
+		supervisor.containerState = "stopped";
+
+		// Track ordering: writeFile only succeeds if containerState is already "running" (started by #ensureComputer).
+		const origWrite = supervisor.writeFile.bind(supervisor);
+		supervisor.writeFile = async (botId: string, filePath: string, content: Uint8Array) => {
+			if (supervisor.containerState !== "running") {
+				throw new Error("Container is not running (state: stopped).");
+			}
+			return await origWrite(botId, filePath, content);
+		};
+
+		const run = await runtime.sendMessage(bot.id, "Check these files", [
+			{
+				id: "att-ok",
+				kind: "file",
+				name: "report.txt",
+				mimeType: "text/plain",
+				size: 5,
+				data: Buffer.from("hello").toString("base64"),
+			},
+			{
+				id: "att-oversize",
+				kind: "file",
+				name: "huge.bin",
+				mimeType: "application/octet-stream",
+				size: 20 * 1024 * 1024,
+				path: "/Users/alice/huge.bin",
+			},
+		]);
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+
+		expect(String(supervisor.containerState)).toBe("running");
+		expect(supervisor.fileWrites.some(w => w.path.endsWith("report.txt"))).toBe(true);
+		const userMsg = store.listMessages(bot.id).find(m => m.role === "user");
+		expect(userMsg?.attachments).toHaveLength(2);
+		expect(userMsg?.attachments?.[0]?.path).toMatch(/^\/data\/workspace\/attachments\/.*report\.txt$/);
+		// Missing inline data with non-workspace client path MUST NOT fabricate /data/workspace/attachments/...
+		expect(userMsg?.attachments?.[1]?.path).toBeUndefined();
+		expect(supervisor.prompts[0]).toContain("report.txt");
+		expect(supervisor.prompts[0]).not.toMatch(/\/data\/workspace\/attachments\/[^\n]*huge\.bin/);
+		// Verify prompt mentions huge.bin was not staged rather than pointing to a fake workspace path
+		expect(supervisor.prompts[0]).toContain("not staged");
+	});
+
+	test("importMigrationBundle invalidates #modelsCache, skips busy Docker containers safely, and dispose() cleans up background processes (SB-P2-2, SB-P2-3, SB-P2-4)", async () => {
+		const { store, runtime, supervisor } = await fixture();
+		const idleBot = store.createBot({ name: "Idle Bot" });
+		const busyBot = store.createBot({ name: "Busy Bot", approvalMode: "full-auto" });
+
+		// Intercept connectExec so get_available_models replies immediately (empty before migration, populated after).
+		let modelsQueryCount = 0;
+		let returnPopulatedModels = false;
+		const origConnect = supervisor.connectExec.bind(supervisor);
+		supervisor.connectExec = async (bot, routineToken, onMessage, onClose) => {
+			const sess = await origConnect(bot, routineToken, onMessage, onClose);
+			const baseSend = sess.send;
+			sess.send = (frame: object) => {
+				const rec = frame as { type?: string; id?: string };
+				if (rec.type === "get_available_models" && rec.id) {
+					modelsQueryCount += 1;
+					queueMicrotask(() =>
+						onMessage({
+							type: "response",
+							id: rec.id,
+							success: true,
+							data: {
+								models: returnPopulatedModels ? [{ id: "claude-sonnet-4", provider: "anthropic" }] : [],
+							},
+						}),
+					);
+					return;
+				}
+				baseSend(frame);
+			};
+			return sess;
+		};
+
+		// Populate #modelsCache via listModels (returns empty initially).
+		const initialModels = await runtime.listModels(idleBot.id);
+		expect(initialModels).toEqual([]);
+		expect(modelsQueryCount).toBe(1);
+		// Second call within TTL hits cache without re-querying.
+		expect(await runtime.listModels(idleBot.id)).toEqual([]);
+		expect(modelsQueryCount).toBe(1);
+
+		// Track applyAgentSeed targets + build minimal valid gzip tar archive (2 zero blocks).
+		const appliedTargets: Array<readonly string[] | undefined> = [];
+		(
+			supervisor as unknown as { applyAgentSeed: (b64: string, ids?: readonly string[]) => Promise<void> }
+		).applyAgentSeed = async (_b64: string, ids?: readonly string[]) => {
+			appliedTargets.push(ids);
+		};
+
+		// Hold busyBot in an active run while migration runs.
+		const gate = Promise.withResolvers<void>();
+		supervisor.gates.push(gate.promise);
+		const busyRun = await runtime.sendMessage(busyBot.id, "Stay busy");
+		await waitFor(() => supervisor.prompts.length === 1);
+
+		const emptyTarGz = Buffer.from(Bun.gzipSync(new Uint8Array(1024))).toString("base64");
+		const result = await runtime.importMigrationBundle(
+			{
+				version: 1,
+				exportedAt: Date.now(),
+				bots: [
+					{
+						sourceBotId: "src-idle",
+						name: idleBot.name,
+						role: idleBot.role,
+						avatar: idleBot.avatar,
+						instructions: "",
+						model: "",
+						approvalMode: "smart-auto",
+						isMain: false,
+					},
+					{
+						sourceBotId: "src-busy",
+						name: busyBot.name,
+						role: busyBot.role,
+						avatar: busyBot.avatar,
+						instructions: "",
+						model: "",
+						approvalMode: "smart-auto",
+						isMain: false,
+					},
+				],
+				groups: [],
+				routines: [],
+				memories: [],
+				agentSeedTarGzBase64: emptyTarGz,
+			},
+			{ includeAgentSeed: true },
+		);
+		expect(result.agentSeedApplied).toBe(true);
+		// Busy Docker bot must be deferred while idle bot is updated.
+		expect(appliedTargets).toHaveLength(1);
+		expect(appliedTargets[0]).toEqual([idleBot.id]);
+		expect(result.warnings.some(w => w.includes("Deferred container seed update"))).toBe(true);
+
+		// Spawn a tracked background process via workspace_exec_bg while busyRun is active, then verify runtime.dispose() triggers cleanup kill.
+		const busySession = supervisor.sessions.find(s => s.botId === busyBot.id && !s.closed);
+		expect(busySession).toBeDefined();
+		const origCommand = supervisor.command.bind(supervisor);
+		const killCalls: string[] = [];
+		supervisor.command = async (botId: string, args: string[], stdin?: string) => {
+			const joined = args.join(" ");
+			if (joined.includes("setsid") || joined.includes("nohup")) {
+				return { stdout: "42424\n", stderr: "", exitCode: 0 };
+			}
+			if (joined.includes("kill -TERM") && args.includes("42424")) {
+				killCalls.push(botId);
+				return { stdout: "", stderr: "", exitCode: 0 };
+			}
+			return await origCommand(botId, args, stdin);
+		};
+		busySession!.emit({
+			type: "host_tool_call",
+			id: "bg-call-1",
+			toolName: "workspace_exec_bg",
+			arguments: { command: "sleep 300" },
+		});
+		await waitFor(() =>
+			supervisor.sent.some(
+				s =>
+					s.botId === busyBot.id &&
+					(s.frame as { type?: string; id?: string }).type === "host_tool_result" &&
+					(s.frame as { id?: string }).id === "bg-call-1",
+			),
+		);
+
+		// Calling listModels() right after import MUST bypass the stale cache (re-querying get_available_models).
+		returnPopulatedModels = true;
+		gate.resolve();
+		await waitFor(() => store.getRun(busyRun.id)?.state === "succeeded");
+		const refreshed = await runtime.listModels(busyBot.id);
+		expect(modelsQueryCount).toBe(2);
+		expect(refreshed.some(m => m.id === "claude-sonnet-4")).toBe(true);
+
+		runtime.dispose();
+		await waitFor(() => killCalls.includes(busyBot.id));
+		expect(killCalls).toContain(busyBot.id);
+	});
+
+	test("redacts tool_execution_end outputPreview secrets and defers one-shot routines on daily cap (R8)", async () => {
+		const { store, events, runtime, supervisor } = await fixture();
+		const bot = store.createBot({ name: "Secret Audit Bot" });
+
+		// 1) Verify tool_execution_end redacts secrets before persisting tool_steps and emitting tool.ended.
+		const toolEndEvents: Array<{ outputPreview: string | null }> = [];
+		events.subscribe(evt => {
+			if (evt.type === "tool.ended") toolEndEvents.push({ outputPreview: evt.outputPreview });
+		});
+
+		const origConnect = supervisor.connectExec.bind(supervisor);
+		supervisor.connectExec = async (b, routineToken, onMessage, onClose) => {
+			const sess = await origConnect(b, routineToken, onMessage, onClose);
+			const baseSend = sess.send;
+			sess.send = (frame: object) => {
+				const rec = frame as { type?: string; id?: string };
+				if (rec.type === "prompt" && rec.id) {
+					queueMicrotask(() => {
+						onMessage({
+							type: "tool_execution_start",
+							toolCallId: "tc-1",
+							toolName: "bash",
+							args: { cmd: "env" },
+						});
+						onMessage({
+							type: "tool_execution_end",
+							toolCallId: "tc-1",
+							toolName: "bash",
+							isError: false,
+							result: "OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890",
+						});
+						onMessage({ type: "prompt_result", id: rec.id, status: "completed" });
+					});
+					return;
+				}
+				baseSend(frame);
+			};
+			return sess;
+		};
+
+		const run = await runtime.sendMessage(bot.id, "Check env");
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+		const steps = store.listToolStepsForRun(run.id);
+		expect(steps).toHaveLength(1);
+		expect(steps[0]?.outputPreview).not.toContain("sk-proj-1234567890");
+		expect(steps[0]?.outputPreview).toContain("[REDACTED]");
+		expect(toolEndEvents[0]?.outputPreview).toContain("[REDACTED]");
+
+		// 2) Verify RoutineScheduler defers one-shot routines BEFORE claiming when daily cap (24) is reached.
+		const now = Date.now();
+		for (let i = 0; i < 24; i += 1) {
+			store.recordUnattendedExecution(`cap-fill-${i}`, "fill", bot.id, null, now - 1000);
+		}
+		const onceRoutine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "Important One-Shot",
+				prompt: "Send reminder",
+				schedule: { kind: "once", at: now - 500 },
+				enabled: true,
+			},
+			now - 500,
+		);
+		const fired: string[] = [];
+		const scheduler = new RoutineScheduler(
+			store,
+			r => {
+				fired.push(r.id);
+			},
+			events,
+		);
+		scheduler.tick(now);
+		expect(fired).toEqual([]);
+		const stillPending = store.getRoutine(onceRoutine.id);
+		expect(stillPending?.enabled).toBe(true);
+		expect(stillPending?.nextRunAt).toBe(now - 500);
+	});
+
+	test("triggerHostUpgrade single-quotes upgrade.sh paths so $, backticks, quotes, and backslashes are never expanded", async () => {
+		const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-upgrade-quote-")));
+		const markerFile = path.join(tmpRoot, "upgrade-ran.txt");
+		const pwnFile = path.join(tmpRoot, "pwned.txt");
+		// Embed $, backticks, single quote, and backslash directly in the install directory name.
+		const trickyDir = path.join(tmpRoot, "dir-$UPG_INJECT-`touch pwned.txt`-'q'\\x");
+		const scriptPath = path.join(trickyDir, "upgrade.sh");
+		await fs.mkdir(trickyDir, { recursive: true });
+		await fs.writeFile(scriptPath, `#!/usr/bin/env bash\nprintf 'ok' > ${JSON.stringify(markerFile)}\n`, {
+			mode: 0o755,
+		});
+
+		const origHostDir = process.env.OMP_BOT_HOST_DIR;
+		const origInject = process.env.UPG_INJECT;
+		process.env.OMP_BOT_HOST_DIR = trickyDir;
+		process.env.UPG_INJECT = "EXPANDED";
+
+		const spawnSpy = spyOn(Bun, "spawn");
+		try {
+			const { runtime } = await fixture();
+			expect(runtime.getHostInfo().canSelfUpgrade).toBe(true);
+
+			const res = await runtime.triggerHostUpgrade();
+			expect(res.ok).toBe(true);
+			expect(res.status).toBe("restarting");
+
+			await waitFor(() => spawnSpy.mock.calls.length > 0);
+			const spawnedCmd = spawnSpy.mock.calls[0]?.[0] as string[];
+			expect(spawnedCmd[0]).toBe("bash");
+			expect(spawnedCmd[1]).toBe("-c");
+			expect(spawnedCmd[2]).toBe(`bash -- '${scriptPath.replaceAll("'", "'\\''")}'`);
+
+			const child = spawnSpy.mock.results[0]?.value as { exited: Promise<number> } | undefined;
+			expect(child).toBeDefined();
+			expect(await child?.exited).toBe(0);
+			expect(await fs.readFile(markerFile, "utf8")).toBe("ok");
+			expect(await fs.stat(pwnFile).catch(() => null)).toBeNull();
+		} finally {
+			spawnSpy.mockRestore();
+			if (origHostDir === undefined) delete process.env.OMP_BOT_HOST_DIR;
+			else process.env.OMP_BOT_HOST_DIR = origHostDir;
+			if (origInject === undefined) delete process.env.UPG_INJECT;
+			else process.env.UPG_INJECT = origInject;
+			await fs.rm(tmpRoot, { recursive: true, force: true });
+		}
 	});
 });

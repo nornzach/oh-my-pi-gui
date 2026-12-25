@@ -6,7 +6,7 @@ import identicalKeys from "./ru-identical.json";
 const placeholders = (text: string) =>
 	[...text.matchAll(/\{(\w+)\}/g)]
 		.map(match => match[1])
-		.filter(name => name !== "plural")
+		.filter(name => name !== "plural" && !name.endsWith("Plural"))
 		.sort();
 
 describe("Russian locale completeness", () => {
@@ -14,8 +14,11 @@ describe("Russian locale completeness", () => {
 		expect(Object.keys(ru).sort()).toEqual(Object.keys(en).sort());
 		for (const [key, value] of Object.entries(ru)) expect(value.trim(), key).not.toBe("");
 	});
-	it("preserves every parameter occurrence except the English plural suffix", () => {
-		for (const key of Object.keys(en)) expect(placeholders(ru[key]), key).toEqual(placeholders(en[key]));
+	it("preserves every parameter occurrence except the English plural suffixes", () => {
+		for (const key of Object.keys(en)) {
+			expect(placeholders(ru[key]), key).toEqual(placeholders(en[key]));
+			expect(ru[key], `${key} should not interpolate English plural suffix`).not.toMatch(/\{(?:plural|\w+Plural)\}/);
+		}
 	});
 	it("only leaves reviewed technical names and code in English", () => {
 		for (const [key, value] of Object.entries(en)) {

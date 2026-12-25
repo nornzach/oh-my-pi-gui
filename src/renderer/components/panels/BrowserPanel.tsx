@@ -186,8 +186,8 @@ export function BrowserPanel() {
 	/** The live page is hidden behind a still because an overlay covers it. */
 	const [still, setStill] = useState<{ image: string | null } | null>(null);
 	const findRef = useRef<HTMLInputElement>(null);
-	/** The page the find bar searches; the bar shows while that page does. */
-	const [findFor, setFindFor] = useState<number | null>(null);
+	/** The tab + page the find bar searches; the bar shows while that page does. */
+	const [findOwner, setFindOwner] = useState<{ tabId: string; pageId: number } | null>(null);
 	const [findText, setFindText] = useState("");
 	/** Bumped to focus the find field once it renders. */
 	const [findFocus, setFindFocus] = useState(0);
@@ -313,12 +313,12 @@ export function BrowserPanel() {
 	};
 
 	const activePageId = activePage?.pageId ?? null;
-	const searching = findFor !== null && findFor === activePageId;
+	const searching = findOwner !== null && findOwner.tabId === tabId && findOwner.pageId === activePageId;
 	const search = (text: string): void => act({ action: "find", text });
 	const openFind = (): void => {
-		if (activePageId === null) return;
+		if (!tabId || activePageId === null) return;
 		if (!searching) {
-			setFindFor(activePageId);
+			setFindOwner({ tabId, pageId: activePageId });
 			// Reopened: highlight the last search again.
 			if (findText) search(findText);
 		}
@@ -329,12 +329,12 @@ export function BrowserPanel() {
 			openFind();
 			return;
 		}
-		if (!searching && activePageId !== null) setFindFor(activePageId);
+		if (!searching && tabId && activePageId !== null) setFindOwner({ tabId, pageId: activePageId });
 		// A new document has no search to step through yet: start one.
 		act({ action: "find", text: findText, backward, next: searching && activePage?.find !== undefined });
 	};
 	const closeFind = (): void => {
-		setFindFor(null);
+		setFindOwner(null);
 		act({ action: "stopFind", focusPage: true });
 	};
 	browserKeyRef.current = payload => {
@@ -361,18 +361,22 @@ export function BrowserPanel() {
 		findRef.current?.select();
 	}, [findFocus]);
 
-	// The search belongs to the page it was made in: showing another page ends it there.
+	// The search belongs to the tab + page it was made in: showing another tab or page ends it on the owner.
 	useEffect(() => {
-		if (findFor === null || findFor === activePageId) return;
-		setFindFor(null);
-		if (tabId) void window.omp.browser.action({ tabId, pageId: findFor, action: "stopFind" }).catch(() => {});
-	}, [activePageId, findFor, tabId]);
+		if (findOwner === null || (findOwner.tabId === tabId && findOwner.pageId === activePageId)) return;
+		setFindOwner(null);
+		void window.omp.browser
+			.action({ tabId: findOwner.tabId, pageId: findOwner.pageId, action: "stopFind" })
+			.catch(() => {});
+	}, [activePageId, findOwner, tabId]);
 
 	// Leaving the browser view ends the search too, so no highlights linger in the page.
 	const endFindRef = useRef<() => void>(() => {});
 	endFindRef.current = () => {
-		if (tabId && findFor !== null) {
-			void window.omp.browser.action({ tabId, pageId: findFor, action: "stopFind" }).catch(() => {});
+		if (findOwner !== null) {
+			void window.omp.browser
+				.action({ tabId: findOwner.tabId, pageId: findOwner.pageId, action: "stopFind" })
+				.catch(() => {});
 		}
 	};
 	useEffect(() => () => endFindRef.current(), []);
@@ -499,12 +503,14 @@ export function BrowserPanel() {
 								void window.omp.browser
 									.action({ tabId, pageId: page.pageId, action: "select" })
 									.then(state => state && applyBrowserState(state, { reveal: false }))
+									.catch(() => {})
 							}
 							onClose={() =>
 								tabId &&
 								void window.omp.browser
 									.action({ tabId, pageId: page.pageId, action: "close" })
 									.then(state => state && applyBrowserState(state, { reveal: false }))
+									.catch(() => {})
 							}
 						/>
 					))}

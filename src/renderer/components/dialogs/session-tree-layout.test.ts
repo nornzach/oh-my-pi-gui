@@ -99,4 +99,41 @@ describe("buildSessionTreeLayout", () => {
 		expect(x("p")).toBeCloseTo((x("l") + x("r")) / 2, 6);
 		expect(x(SESSION_ROOT_ID)).toBeCloseTo(x("p"), 6);
 	});
+
+	it("deduplicates repeated entryIds and ignores entries colliding with the synthetic root id", () => {
+		const entries: SessionTreeEntry[] = [
+			{
+				entryId: SESSION_ROOT_ID,
+				parentId: null,
+				role: "system",
+				textPreview: "bogus",
+				timestamp: 0,
+				onActiveBranch: false,
+				isLeaf: false,
+			},
+			{
+				entryId: "a",
+				parentId: null,
+				role: "user",
+				textPreview: "first",
+				timestamp: 1,
+				onActiveBranch: true,
+				isLeaf: false,
+			},
+			{
+				entryId: "a",
+				parentId: null,
+				role: "user",
+				textPreview: "updated",
+				timestamp: 2,
+				onActiveBranch: true,
+				isLeaf: true,
+			},
+		];
+		const layout = buildSessionTreeLayout(entries);
+		expect(layout.nodeCount).toBe(1);
+		expect(layout.edges).toHaveLength(1);
+		expect(layout.nodes.filter(n => n.id === "a")).toHaveLength(1);
+		expect(layout.nodes.find(n => n.id === "a")?.entry?.textPreview).toBe("updated");
+	});
 });

@@ -111,4 +111,22 @@ describe("RecordKvEditor", () => {
 		await type(valueInput(1), "12");
 		expect(committed).toEqual([{ explore: 4, task: 12 }]);
 	});
+
+	it("allows keys matching Object.prototype names without false collisions and rejects __proto__", async () => {
+		await mount({});
+		const addButton = [...document.body.querySelectorAll("button")].find(button =>
+			button.textContent?.includes(translate("settings.editors.kvAdd")),
+		);
+		await act(async () => {
+			addButton?.dispatchEvent(new window.Event("click", { bubbles: true }));
+		});
+
+		await type(keyInput(0), "__proto__");
+		await type(valueInput(0), "polluted");
+		expect(onCommit).not.toHaveBeenCalled();
+
+		// Changing the draft key to "toString" (an Object.prototype property) commits instead of false-colliding.
+		await type(keyInput(0), "toString");
+		expect(committed).toEqual([{ toString: "polluted" }]);
+	});
 });

@@ -11,6 +11,7 @@ import { assessQuitRisk, type QuitRisk, quitNeedsConfirmation, type WindowTabFac
 
 let approved = false;
 let asking = false;
+let pendingIdleQuit = false;
 let cleanedUp = false;
 let inventory: () => WindowTabFact[] = () => [];
 let runningTasks: () => number = () => 0;
@@ -72,7 +73,8 @@ export function confirmDiscardFileDrafts(owner?: BrowserWindow): boolean {
 
 /** Confirm before closing a single window that still owns running agent turns. */
 export function confirmCloseWindowWithRunningWork(owner: BrowserWindow): boolean {
-	if (approved || asking || owner.isDestroyed()) return true;
+	if (approved || owner.isDestroyed()) return true;
+	if (asking) return false;
 	const winTabs = inventory().filter(tab => tab.windowId === owner.webContents.id);
 	const working = winTabs.filter(tab => tab.inFlight).length;
 	if (working === 0) return true;
@@ -201,7 +203,13 @@ export function installQuitGuard(
 		if (asking) return;
 		const risk = quitRisk();
 		if (!quitNeedsConfirmation(risk)) {
-			setImmediate(() => requestQuit());
+			if (!pendingIdleQuit) {
+				pendingIdleQuit = true;
+				setImmediate(() => {
+					pendingIdleQuit = false;
+					requestQuit();
+				});
+			}
 			return;
 		}
 		asking = true;

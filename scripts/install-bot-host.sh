@@ -16,6 +16,17 @@ set -euo pipefail
 # Ensure common Bun / Docker / Homebrew / OrbStack paths exist under non-interactive SSH.
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/sbin:/sbin"
 
+CLEANUP_DIRS=()
+cleanup_temp_dirs() {
+  local dir
+  for dir in "${CLEANUP_DIRS[@]:-}"; do
+    if [ -n "$dir" ] && [ -d "$dir" ]; then
+      rm -rf "$dir" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_temp_dirs EXIT
+
 INSTALL_DIR="${OMP_BOT_HOST_DIR:-$HOME/.omp-bot-host}"
 BACKEND_CHOICE="${OMP_BOT_BACKEND:-auto}"
 EXPOSURE_MODE="cloudflare-tunnel"
@@ -130,7 +141,9 @@ if [ "$RESOLVED_BACKEND" = "auto" ]; then
     RESOLVED_BACKEND="docker"
   elif [ "$OS_KERNEL_INIT" = "Darwin" ]; then
     RESOLVED_BACKEND="native"
-  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d /tmp/.X11-unix ] && [ -n "$(ls -A /tmp/.X11-unix 2>/dev/null || true)" ] || ls "/run/user/$(id -u)"/wayland-* >/dev/null 2>&1; then
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] \
+    || { [ -d /tmp/.X11-unix ] && [ -n "$(ls -A /tmp/.X11-unix 2>/dev/null || true)" ]; } \
+    || ls "/run/user/$(id -u)"/wayland-* >/dev/null 2>&1; then
     RESOLVED_BACKEND="native"
   elif ! command -v docker >/dev/null 2>&1; then
     RESOLVED_BACKEND="native"
@@ -325,6 +338,10 @@ run_preflight() {
       add_check "docker" "fail" "Runtime Backend" \
         "git is required to sync Native Bot Host runtime." \
         "Install git (macOS: xcode-select --install; Linux: sudo apt-get install -y git) and retry."
+    elif ! command -v bun >/dev/null 2>&1 && ! command -v unzip >/dev/null 2>&1; then
+      add_check "docker" "fail" "Runtime Backend" \
+        "unzip is required to install Bun runtime on this host." \
+        "Install unzip (e.g. sudo apt-get install -y unzip) or pre-install Bun, then retry."
     else
       add_check "docker" "pass" "Runtime Backend" \
         "Native Host Mode (${os_pretty}) — zero Docker required, direct host CPU/GPU & apps."
@@ -476,7 +493,7 @@ run_preflight() {
   local existing_omp="0"
   local legacy_conflict=""
   if [ "$RESOLVED_BACKEND" = "native" ]; then
-    if [ -f "$INSTALL_DIR/.env" ] || [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ] || [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ]; then
+    if { [ -f "$INSTALL_DIR/.env" ] && grep -qE '^OMP_BOT_BACKEND=native([[:space:]]|$)' "$INSTALL_DIR/.env" 2>/dev/null; } || [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ] || [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ]; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
     elif command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
@@ -645,6 +662,109 @@ if [ "$PREFLIGHT_FAILED" = "1" ]; then
   exit 1
 fi
 
+has_systemd_user() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local state=""
+  state="$(systemctl --user is-system-running 2>/dev/null || true)"
+  case "$state" in
+    running|degraded|starting|maintenance) return 0 ;;
+  esac
+  systemctl --user show-environment >/dev/null 2>&1
+}
+
+has_macos_gui_session() {
+  [ "$OS_KERNEL_INIT" = "Darwin" ] && launchctl print "gui/$(id -u)" >/dev/null 2>&1
+}
+
+detect_host_ip() {
+  local ip="${SUMMARY_TAILSCALE_IP:-}"
+  if [ -n "$ip" ]; then
+    printf '%s' "$ip"
+    return 0
+  fi
+  if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+    ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+    if [ -z "$ip" ] && command -v route >/dev/null 2>&1; then
+      local default_if=""
+      default_if="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}' || true)"
+      if [ -n "$default_if" ]; then
+        ip="$(ipconfig getifaddr "$default_if" 2>/dev/null || true)"
+      fi
+    fi
+  else
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+      ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+    fi
+  fi
+  printf '%s' "$ip"
+}
+
+is_port_listening() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tlnH "sport = :${port}" 2>/dev/null | grep -q .
+    return $?
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1
+    return $?
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 1 "http://127.0.0.1:${port}/health" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
+stop_pid_and_wait() {
+  local pid_file="$1"
+  local port="${2:-}"
+  local old_pid=""
+  if [ -f "$pid_file" ]; then
+    old_pid="$(cat "$pid_file" 2>/dev/null || true)"
+  fi
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    kill "$old_pid" 2>/dev/null || true
+  fi
+  local i=0
+  while [ "$i" -lt 40 ]; do
+    local pid_alive="0"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      pid_alive="1"
+      if [ "$i" -eq 28 ]; then
+        kill -9 "$old_pid" 2>/dev/null || true
+      fi
+    fi
+    local port_busy="0"
+    if [ -n "$port" ] && is_port_listening "$port"; then
+      port_busy="1"
+    fi
+    if [ "$pid_alive" = "0" ] && [ "$port_busy" = "0" ]; then
+      break
+    fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  rm -f "$pid_file"
+}
+
+stop_native_tunnel() {
+  if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+    local cf_plist="$HOME/Library/LaunchAgents/sh.omp.bot-host-tunnel.plist"
+    launchctl bootout "gui/$(id -u)/sh.omp.bot-host-tunnel" 2>/dev/null || launchctl unload "$cf_plist" 2>/dev/null || true
+    rm -f "$cf_plist"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    local cf_unit="$HOME/.config/systemd/user/omp-bot-host-tunnel.service"
+    if [ -f "$cf_unit" ] || has_systemd_user; then
+      systemctl --user disable --now omp-bot-host-tunnel.service 2>/dev/null || systemctl --user stop omp-bot-host-tunnel.service 2>/dev/null || true
+      rm -f "$cf_unit"
+      systemctl --user daemon-reload 2>/dev/null || true
+    fi
+  fi
+  stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
+  rm -f "$INSTALL_DIR/run-tunnel.sh" "$INSTALL_DIR/.tunnel.env"
+}
+
 install_native_host() {
   echo "[phase:uploading-config] Preparing Native Bot Host in $INSTALL_DIR..."
   mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin"
@@ -669,10 +789,14 @@ install_native_host() {
     echo "[omp-bot-host] Failed to locate executable 'omp' CLI after installation." >&2
     exit 1
   fi
-  "$OMP_BIN" --version >/dev/null 2>&1 || {
+  OMP_CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omp-ver-XXXXXX")"
+  CLEANUP_DIRS+=("$OMP_CHECK_DIR")
+  if ! PI_CODING_AGENT_DIR="$OMP_CHECK_DIR" OMP_CODING_AGENT_DIR="$OMP_CHECK_DIR" "$OMP_BIN" --version >/dev/null 2>&1; then
+    rm -rf "$OMP_CHECK_DIR"
     echo "[omp-bot-host] 'omp' binary at $OMP_BIN failed health check." >&2
     exit 1
-  }
+  fi
+  rm -rf "$OMP_CHECK_DIR"
 
   # 3. Sync ONLY bot-host + shared TypeScript sources via git sparse-checkout (cone mode: directories only, zero Electron / bun install!)
   APP_DIR="$INSTALL_DIR/app"
@@ -686,6 +810,7 @@ install_native_host() {
     if git clone --depth=1 --filter=blob:none --sparse "$GUI_REPO_URL" "$APP_DIR" 2>/dev/null; then
       git -C "$APP_DIR" sparse-checkout set src/main src/shared
     else
+      rm -rf "$APP_DIR"
       git clone --depth=1 "$GUI_REPO_URL" "$APP_DIR"
     fi
   fi
@@ -695,10 +820,61 @@ install_native_host() {
     mkdir -p "$HOME/.omp/agent"
     chmod 700 "$HOME/.omp/agent"
     SEED_TMP="$(mktemp -d "${TMPDIR:-/tmp}/omp-seed-XXXXXX")"
+    CLEANUP_DIRS+=("$SEED_TMP")
     chmod 700 "$SEED_TMP"
     if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - --no-same-owner --no-same-permissions -C "$SEED_TMP" 2>/dev/null; then
-      for f in agent.db models.yml auth.json config.yml mcp.json; do
-        if [ -f "$SEED_TMP/$f" ] && [ ! -e "$HOME/.omp/agent/$f" ]; then
+      # Smart-merge agent.db, models.yml, and mcp.json using bot-host helpers so an empty or existing DB/config still receives seeded credentials.
+      if [ -f "$SEED_TMP/agent.db" ] && [ -s "$SEED_TMP/agent.db" ]; then
+        if [ ! -s "$HOME/.omp/agent/agent.db" ]; then
+          cp "$SEED_TMP/agent.db" "$HOME/.omp/agent/agent.db"
+          chmod 600 "$HOME/.omp/agent/agent.db"
+          (cd "$APP_DIR" && "$BUN_BIN" -e '
+            import { Database } from "bun:sqlite";
+            import { ensureAgentDbSchemaVersion } from "./src/main/bot-host/agent-seed";
+            const db = new Database(process.argv[1]);
+            try { ensureAgentDbSchemaVersion(db); } finally { db.close(); }
+          ' "$HOME/.omp/agent/agent.db") >/dev/null 2>&1 || true
+        else
+          (cd "$APP_DIR" && "$BUN_BIN" -e '
+            import * as fs from "node:fs/promises";
+            import { mergeAgentDbCredentials } from "./src/main/bot-host/agent-seed";
+            const bytes = new Uint8Array(await fs.readFile(process.argv[2]));
+            await mergeAgentDbCredentials(process.argv[1], bytes);
+          ' "$HOME/.omp/agent/agent.db" "$SEED_TMP/agent.db") >/dev/null 2>&1 || true
+        fi
+      fi
+      if [ -f "$SEED_TMP/models.yml" ] && [ -s "$SEED_TMP/models.yml" ]; then
+        if [ ! -s "$HOME/.omp/agent/models.yml" ]; then
+          cp "$SEED_TMP/models.yml" "$HOME/.omp/agent/models.yml"
+          chmod 600 "$HOME/.omp/agent/models.yml"
+        else
+          (cd "$APP_DIR" && "$BUN_BIN" -e '
+            import * as fs from "node:fs/promises";
+            import { mergeModelsYamlStrings } from "./src/main/bot-host/agent-seed";
+            const existing = await fs.readFile(process.argv[1], "utf8");
+            const seed = await fs.readFile(process.argv[2], "utf8");
+            const merged = mergeModelsYamlStrings(existing, seed);
+            await fs.writeFile(process.argv[1], merged, { encoding: "utf8", mode: 0o600 });
+          ' "$HOME/.omp/agent/models.yml" "$SEED_TMP/models.yml") >/dev/null 2>&1 || true
+        fi
+      fi
+      if [ -f "$SEED_TMP/mcp.json" ] && [ -s "$SEED_TMP/mcp.json" ]; then
+        if [ ! -s "$HOME/.omp/agent/mcp.json" ]; then
+          cp "$SEED_TMP/mcp.json" "$HOME/.omp/agent/mcp.json"
+          chmod 600 "$HOME/.omp/agent/mcp.json"
+        else
+          (cd "$APP_DIR" && "$BUN_BIN" -e '
+            import * as fs from "node:fs/promises";
+            import { mergeMcpJsonStrings } from "./src/main/bot-host/supervisor";
+            const existing = await fs.readFile(process.argv[1], "utf8");
+            const seed = await fs.readFile(process.argv[2], "utf8");
+            const merged = mergeMcpJsonStrings(existing, seed);
+            await fs.writeFile(process.argv[1], merged, { encoding: "utf8", mode: 0o600 });
+          ' "$HOME/.omp/agent/mcp.json" "$SEED_TMP/mcp.json") >/dev/null 2>&1 || true
+        fi
+      fi
+      for f in auth.json config.yml; do
+        if [ -f "$SEED_TMP/$f" ] && [ -s "$SEED_TMP/$f" ] && [ ! -s "$HOME/.omp/agent/$f" ]; then
           cp "$SEED_TMP/$f" "$HOME/.omp/agent/$f"
           chmod 600 "$HOME/.omp/agent/$f"
         fi
@@ -765,19 +941,65 @@ set -euo pipefail
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
 git -C "$APP_DIR" fetch --depth=1 origin main && git -C "$APP_DIR" reset --hard origin/main
-if [ "\$(uname -s)" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ]; then
+has_systemd_user_upgrade() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local state=""
+  state="\$(systemctl --user is-system-running 2>/dev/null || true)"
+  case "\$state" in
+    running|degraded|starting|maintenance) return 0 ;;
+  esac
+  systemctl --user show-environment >/dev/null 2>&1
+}
+port_listening_upgrade() {
+  local p="$PORT_NUM"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tlnH "sport = :\${p}" 2>/dev/null | grep -q .
+    return \$?
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"\${p}" -sTCP:LISTEN >/dev/null 2>&1
+    return \$?
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 1 "http://127.0.0.1:\${p}/health" >/dev/null 2>&1
+    return \$?
+  fi
+  return 1
+}
+if [ "\$(uname -s)" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ] && launchctl print "gui/\$(id -u)" >/dev/null 2>&1; then
   launchctl kickstart -k "gui/\$(id -u)/sh.omp.bot-host" 2>/dev/null || {
     launchctl bootout "gui/\$(id -u)/sh.omp.bot-host" 2>/dev/null || launchctl unload "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" 2>/dev/null || true
     sleep 1
     launchctl bootstrap "gui/\$(id -u)" "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" 2>/dev/null || launchctl load -w "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
   }
-elif command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files omp-bot-host.service >/dev/null 2>&1; then
+elif [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ] && has_systemd_user_upgrade; then
   systemctl --user restart omp-bot-host.service
 else
+  OLD_PID=""
   if [ -f "$INSTALL_DIR/bot-host.pid" ]; then
-    kill "\$(cat "$INSTALL_DIR/bot-host.pid")" 2>/dev/null || true
-    sleep 1
+    OLD_PID="\$(cat "$INSTALL_DIR/bot-host.pid" 2>/dev/null || true)"
   fi
+  if [ -n "\$OLD_PID" ] && kill -0 "\$OLD_PID" 2>/dev/null; then
+    kill "\$OLD_PID" 2>/dev/null || true
+  fi
+  i=0
+  while [ "\$i" -lt 40 ]; do
+    pid_alive="0"
+    if [ -n "\$OLD_PID" ] && kill -0 "\$OLD_PID" 2>/dev/null; then
+      pid_alive="1"
+      if [ "\$i" -eq 28 ]; then
+        kill -9 "\$OLD_PID" 2>/dev/null || true
+      fi
+    fi
+    port_busy="0"
+    if port_listening_upgrade; then
+      port_busy="1"
+    fi
+    if [ "\$pid_alive" = "0" ] && [ "\$port_busy" = "0" ]; then
+      break
+    fi
+    sleep 0.25
+    i=\$((i + 1))
+  done
+  rm -f "$INSTALL_DIR/bot-host.pid"
   nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
   echo \$! > "$INSTALL_DIR/bot-host.pid"
 fi
@@ -788,11 +1010,13 @@ EOF
   if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
     PLIST_PATH="$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
     mkdir -p "$HOME/Library/LaunchAgents"
-    # Stop existing service BEFORE truncating log file so stale pairing codes never leak.
+    # Stop existing launchd / nohup instances BEFORE truncating log file so stale pairing codes never leak.
     launchctl bootout "gui/$(id -u)/sh.omp.bot-host" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
-    sleep 1
+    stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$PORT_NUM"
     : > "$LOG_FILE"
-    cat > "$PLIST_PATH" <<EOF
+    LAUNCHD_STARTED="0"
+    if has_macos_gui_session; then
+      cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -812,11 +1036,21 @@ EOF
 </dict>
 </plist>
 EOF
-    launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH"
-  elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+      if launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH" 2>/dev/null; then
+        LAUNCHD_STARTED="1"
+      fi
+    fi
+    if [ "$LAUNCHD_STARTED" != "1" ]; then
+      echo "[omp-bot-host] macOS GUI launchd session unavailable (headless SSH); starting Native Bot Host in background..."
+      rm -f "$PLIST_PATH"
+      nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
+      echo $! > "$INSTALL_DIR/bot-host.pid"
+    fi
+  elif has_systemd_user; then
     UNIT_DIR="$HOME/.config/systemd/user"
     mkdir -p "$UNIT_DIR"
     systemctl --user stop omp-bot-host.service 2>/dev/null || true
+    stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$PORT_NUM"
     : > "$LOG_FILE"
     cat > "$UNIT_DIR/omp-bot-host.service" <<EOF
 [Unit]
@@ -841,10 +1075,7 @@ EOF
       loginctl enable-linger "$(whoami)" 2>/dev/null || true
     fi
   else
-    if [ -f "$INSTALL_DIR/bot-host.pid" ]; then
-      kill "$(cat "$INSTALL_DIR/bot-host.pid")" 2>/dev/null || true
-      sleep 1
-    fi
+    stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$PORT_NUM"
     : > "$LOG_FILE"
     nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
     echo $! > "$INSTALL_DIR/bot-host.pid"
@@ -871,9 +1102,27 @@ EOF
     if [ -z "$CF_BIN" ] && [ -x "$INSTALL_DIR/bin/cloudflared" ]; then
       CF_BIN="$INSTALL_DIR/bin/cloudflared"
     fi
-    if [ -z "$CF_BIN" ] && [ "$OS_KERNEL_INIT" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-      brew install cloudflared >/dev/null 2>&1 || true
-      CF_BIN="$(command -v cloudflared || true)"
+    if [ -z "$CF_BIN" ] && [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+      if command -v brew >/dev/null 2>&1; then
+        brew install cloudflared >/dev/null 2>&1 || true
+        CF_BIN="$(command -v cloudflared || true)"
+      fi
+      if [ -z "$CF_BIN" ]; then
+        CF_ARCH="amd64"
+        case "$(uname -m 2>/dev/null || echo x86_64)" in
+          aarch64|arm64) CF_ARCH="arm64" ;;
+        esac
+        echo "[phase:waiting-tunnel] Downloading cloudflared (darwin-${CF_ARCH})..."
+        CF_TMP="$(mktemp -d "${TMPDIR:-/tmp}/omp-cf-XXXXXX")"
+        if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz" -o "$CF_TMP/cloudflared.tgz" \
+          && tar -xzf "$CF_TMP/cloudflared.tgz" -C "$CF_TMP" \
+          && [ -f "$CF_TMP/cloudflared" ]; then
+          mv "$CF_TMP/cloudflared" "$INSTALL_DIR/bin/cloudflared"
+          chmod +x "$INSTALL_DIR/bin/cloudflared"
+          CF_BIN="$INSTALL_DIR/bin/cloudflared"
+        fi
+        rm -rf "$CF_TMP"
+      fi
     elif [ -z "$CF_BIN" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
       CF_ARCH="amd64"
       case "$(uname -m 2>/dev/null || echo x86_64)" in
@@ -890,6 +1139,10 @@ EOF
       exit 1
     fi
 
+    TUNNEL_ORIGIN_HOST="127.0.0.1"
+    if [ -n "$BIND_HOST" ] && [ "$BIND_HOST" != "0.0.0.0" ] && [ "$BIND_HOST" != "::" ] && [ "$BIND_HOST" != "[::]" ]; then
+      TUNNEL_ORIGIN_HOST="$BIND_HOST"
+    fi
     cat > "$INSTALL_DIR/run-tunnel.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -899,7 +1152,7 @@ if [ -f "$INSTALL_DIR/.tunnel.env" ]; then
   set +a
   exec "$CF_BIN" tunnel --no-autoupdate run
 else
-  exec "$CF_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT_NUM}"
+  exec "$CF_BIN" tunnel --no-autoupdate --url "http://${TUNNEL_ORIGIN_HOST}:${PORT_NUM}"
 fi
 EOF
     chmod +x "$INSTALL_DIR/run-tunnel.sh"
@@ -907,9 +1160,11 @@ EOF
     if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
       CF_PLIST="$HOME/Library/LaunchAgents/sh.omp.bot-host-tunnel.plist"
       launchctl bootout "gui/$(id -u)/sh.omp.bot-host-tunnel" 2>/dev/null || launchctl unload "$CF_PLIST" 2>/dev/null || true
-      sleep 1
+      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
       : > "$TUNNEL_LOG"
-      cat > "$CF_PLIST" <<EOF
+      CF_LAUNCHD_STARTED="0"
+      if has_macos_gui_session; then
+        cat > "$CF_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -924,11 +1179,20 @@ EOF
 </dict>
 </plist>
 EOF
-      launchctl bootstrap "gui/$(id -u)" "$CF_PLIST" 2>/dev/null || launchctl load -w "$CF_PLIST"
-    elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+        if launchctl bootstrap "gui/$(id -u)" "$CF_PLIST" 2>/dev/null || launchctl load -w "$CF_PLIST" 2>/dev/null; then
+          CF_LAUNCHD_STARTED="1"
+        fi
+      fi
+      if [ "$CF_LAUNCHD_STARTED" != "1" ]; then
+        rm -f "$CF_PLIST"
+        nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
+        echo $! > "$INSTALL_DIR/cloudflared.pid"
+      fi
+    elif has_systemd_user; then
       UNIT_DIR="$HOME/.config/systemd/user"
       mkdir -p "$UNIT_DIR"
       systemctl --user stop omp-bot-host-tunnel.service 2>/dev/null || true
+      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
       : > "$TUNNEL_LOG"
       cat > "$UNIT_DIR/omp-bot-host-tunnel.service" <<EOF
 [Unit]
@@ -950,10 +1214,7 @@ EOF
       systemctl --user enable omp-bot-host-tunnel.service
       systemctl --user restart omp-bot-host-tunnel.service
     else
-      if [ -f "$INSTALL_DIR/cloudflared.pid" ]; then
-        kill "$(cat "$INSTALL_DIR/cloudflared.pid")" 2>/dev/null || true
-        sleep 1
-      fi
+      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
       : > "$TUNNEL_LOG"
       nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
       echo $! > "$INSTALL_DIR/cloudflared.pid"
@@ -972,16 +1233,13 @@ EOF
         exit 1
       fi
     fi
-  elif [ -z "$HOST_URL" ]; then
-    HOST_IP="$SUMMARY_TAILSCALE_IP"
-    if [ -z "$HOST_IP" ]; then
-      if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
-        HOST_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
-      else
-        HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-      fi
+  else
+    # Switching to direct mode: ensure any previous cloudflared tunnel service/process is stopped and disabled.
+    stop_native_tunnel
+    if [ -z "$HOST_URL" ]; then
+      HOST_IP="$(detect_host_ip)"
+      HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM}"
     fi
-    HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM}"
   fi
 
   echo "OMP_BOT_BACKEND=native"
@@ -1012,24 +1270,55 @@ if [ -z "$SUPERVISOR_TOKEN" ]; then
   fi
 fi
 
+DOCKER_SEED_MERGE_TGZ=""
 if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
   SEED_DIR="$INSTALL_DIR/agent-seed"
-  chmod -R u+rwx "$SEED_DIR" 2>/dev/null || true
-  rm -rf "$SEED_DIR"
+  # Never rm -rf "$SEED_DIR": preserve the directory inode so an already-running supervisor's /omp-seed bind mount never detaches.
   mkdir -p "$SEED_DIR"
-  if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - -C "$SEED_DIR" 2>/dev/null; then
+  chmod u+rwx "$SEED_DIR" 2>/dev/null || true
+  DOCKER_SEED_TMP="$(mktemp -d "${TMPDIR:-/tmp}/omp-docker-seed-XXXXXX")"
+  CLEANUP_DIRS+=("$DOCKER_SEED_TMP")
+  chmod 700 "$DOCKER_SEED_TMP"
+  DOCKER_SEED_RAW="$DOCKER_SEED_TMP/seed.tar.gz"
+  DOCKER_SEED_EXTRACT="$DOCKER_SEED_TMP/extracted"
+  mkdir -p "$DOCKER_SEED_EXTRACT"
+  if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d > "$DOCKER_SEED_RAW" 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D > "$DOCKER_SEED_RAW" 2>/dev/null) \
+    && tar -xzf "$DOCKER_SEED_RAW" --no-same-owner --no-same-permissions -C "$DOCKER_SEED_EXTRACT" 2>/dev/null; then
+    # Populate missing/empty files in-place without clobbering existing merged credentials; existing files are smart-merged via supervisor /seed/apply.
+    NEEDS_SUPERVISOR_MERGE="0"
+    for f in agent.db models.yml auth.json mcp.json; do
+      if [ -f "$DOCKER_SEED_EXTRACT/$f" ] && [ -s "$DOCKER_SEED_EXTRACT/$f" ]; then
+        if [ ! -s "$SEED_DIR/$f" ]; then
+          cp "$DOCKER_SEED_EXTRACT/$f" "$SEED_DIR/${f}.tmp.$$" && mv -f "$SEED_DIR/${f}.tmp.$$" "$SEED_DIR/$f"
+        else
+          NEEDS_SUPERVISOR_MERGE="1"
+        fi
+      fi
+    done
+    if [ -f "$DOCKER_SEED_EXTRACT/config.yml" ] && [ -s "$DOCKER_SEED_EXTRACT/config.yml" ]; then
+      cp "$DOCKER_SEED_EXTRACT/config.yml" "$SEED_DIR/config.yml.tmp.$$" && mv -f "$SEED_DIR/config.yml.tmp.$$" "$SEED_DIR/config.yml"
+    fi
+    for skill_root in skills managed-skills; do
+      if [ -d "$DOCKER_SEED_EXTRACT/$skill_root" ]; then
+        mkdir -p "$SEED_DIR/$skill_root"
+        cp -R "$DOCKER_SEED_EXTRACT/$skill_root/." "$SEED_DIR/$skill_root/" 2>/dev/null || true
+      fi
+    done
     if [ "$(id -u)" = "1000" ]; then
       find "$SEED_DIR" -type d -exec chmod 700 {} + 2>/dev/null || true
       find "$SEED_DIR" -type f -exec chmod 600 {} + 2>/dev/null || true
     else
-      # Parent INSTALL_DIR is chmod 700; allow uid 1000 inside bot container to read mounted :ro seed files & nested skill dirs.
       find "$SEED_DIR" -type d -exec chmod 755 {} + 2>/dev/null || true
       find "$SEED_DIR" -type f -exec chmod 644 {} + 2>/dev/null || true
     fi
     OMP_BOT_AGENT_SEED_DIR="$SEED_DIR"
+    if [ "$NEEDS_SUPERVISOR_MERGE" = "1" ]; then
+      DOCKER_SEED_MERGE_TGZ="$DOCKER_SEED_RAW"
+    else
+      rm -rf "$DOCKER_SEED_TMP"
+    fi
   else
-    chmod -R u+rwx "$SEED_DIR" 2>/dev/null || true
-    rm -rf "$SEED_DIR"
+    rm -rf "$DOCKER_SEED_TMP"
   fi
   unset OMP_BOT_AGENT_SEED_TGZ_B64
 elif [ -z "${OMP_BOT_AGENT_SEED_DIR:-}" ] && [ -d "$INSTALL_DIR/agent-seed" ]; then
@@ -1066,6 +1355,13 @@ PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
 PERSIST_NO_PROXY="${NO_PROXY:-$(read_prev_env NO_PROXY)}"
 PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
 PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
+PERSIST_OMP_BOT_AUTH_GATEWAY_URL="${OMP_BOT_AUTH_GATEWAY_URL:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_URL)}"
+PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE="${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE)}"
+PERSIST_OMP_BOT_AUTH_GATEWAY_MODELS="${OMP_BOT_AUTH_GATEWAY_MODELS:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_MODELS)}"
+PERSIST_OMP_BOT_CPUS="${OMP_BOT_CPUS:-$(read_prev_env OMP_BOT_CPUS)}"
+PERSIST_OMP_BOT_MEMORY_MB="${OMP_BOT_MEMORY_MB:-$(read_prev_env OMP_BOT_MEMORY_MB)}"
+PERSIST_OMP_BOT_TRUST_PROXY="${OMP_BOT_TRUST_PROXY:-$(read_prev_env OMP_BOT_TRUST_PROXY)}"
+PERSIST_OMP_BOT_DOCKER_SOCK="${OMP_BOT_DOCKER_SOCK:-$(read_prev_env OMP_BOT_DOCKER_SOCK)}"
 
 cat > "$ENV_FILE" <<EOF
 SUPERVISOR_TOKEN=$SUPERVISOR_TOKEN
@@ -1075,6 +1371,13 @@ OMP_BOT_HEADLESS_IMAGE=$HEADLESS_IMAGE
 OMP_BOT_BIND=$BIND_ADDR
 OMP_BOT_AUTH_FILE=${OMP_BOT_AUTH_FILE:-}
 OMP_BOT_AGENT_SEED_DIR=${OMP_BOT_AGENT_SEED_DIR:-}
+OMP_BOT_AUTH_GATEWAY_URL=${PERSIST_OMP_BOT_AUTH_GATEWAY_URL}
+OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE=${PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE}
+OMP_BOT_AUTH_GATEWAY_MODELS=${PERSIST_OMP_BOT_AUTH_GATEWAY_MODELS}
+OMP_BOT_CPUS=${PERSIST_OMP_BOT_CPUS}
+OMP_BOT_MEMORY_MB=${PERSIST_OMP_BOT_MEMORY_MB}
+OMP_BOT_TRUST_PROXY=${PERSIST_OMP_BOT_TRUST_PROXY}
+OMP_BOT_DOCKER_SOCK=${PERSIST_OMP_BOT_DOCKER_SOCK}
 CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
 HTTP_PROXY=${PERSIST_HTTP_PROXY}
 HTTPS_PROXY=${PERSIST_HTTPS_PROXY}
@@ -1113,12 +1416,18 @@ if [ "$VOL_EXTERNAL" = "true" ]; then
 fi
 
 SUPERVISOR_EXTRA_VOLUMES=""
-if [ -n "${OMP_BOT_AGENT_SEED_DIR:-}" ] && [ -d "${OMP_BOT_AGENT_SEED_DIR}" ]; then
-  SUPERVISOR_EXTRA_VOLUMES="${SUPERVISOR_EXTRA_VOLUMES}"$'\n'"      - ${OMP_BOT_AGENT_SEED_DIR}:/omp-seed:ro"
-  OMP_BOT_AGENT_SEED_DIR="/omp-seed"
+# Always mount writable host seed directory into supervisor so POST /seed/apply persists credentials for future bots.
+HOST_SEED_MOUNT_DIR="${OMP_BOT_AGENT_SEED_DIR:-$INSTALL_DIR/agent-seed}"
+mkdir -p "$HOST_SEED_MOUNT_DIR"
+if [ "$(id -u)" = "1000" ]; then
+  chmod 700 "$HOST_SEED_MOUNT_DIR" 2>/dev/null || true
+else
+  chmod 755 "$HOST_SEED_MOUNT_DIR" 2>/dev/null || true
 fi
-if [ -n "${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}" ]; then
-  GW_DIR="$(dirname "${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE}")"
+SUPERVISOR_EXTRA_VOLUMES="${SUPERVISOR_EXTRA_VOLUMES}"$'\n'"      - ${HOST_SEED_MOUNT_DIR}:/omp-seed"
+OMP_BOT_AGENT_SEED_DIR="/omp-seed"
+if [ -n "${PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}" ]; then
+  GW_DIR="$(dirname "${PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE}")"
   mkdir -p "$GW_DIR"
   SUPERVISOR_EXTRA_VOLUMES="${SUPERVISOR_EXTRA_VOLUMES}"$'\n'"      - ${GW_DIR}:${GW_DIR}"
 fi
@@ -1150,6 +1459,12 @@ services:
     volumes:
       - \${OMP_BOT_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock${SUPERVISOR_EXTRA_VOLUMES}
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:7800/health'); if (!r.ok) process.exit(1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
     networks:
       omp-control:
         aliases:
@@ -1174,7 +1489,9 @@ services:
       - "\${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
     volumes:
       - bot-host-data:/data
-    depends_on: [supervisor]
+    depends_on:
+      supervisor:
+        condition: service_healthy
     restart: unless-stopped
     networks: [omp-control, omp-edge]
 
@@ -1236,6 +1553,20 @@ if [ "$SKIP_PULL" != "1" ]; then
   docker pull "$HEADLESS_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $HEADLESS_IMAGE (will retry when creating a headless bot)."
 fi
 
+PREV_HOST_CID="$(docker compose ps -q host 2>/dev/null || true)"
+PREV_HOST_STARTED=""
+if [ -n "$PREV_HOST_CID" ]; then
+  PREV_HOST_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$PREV_HOST_CID" 2>/dev/null || true)"
+fi
+PREV_CF_CID=""
+PREV_CF_STARTED=""
+if [ "$TUNNEL_SERVICE" = "cloudflared" ]; then
+  PREV_CF_CID="$(docker compose --profile tunnel ps -q cloudflared 2>/dev/null || true)"
+  if [ -n "$PREV_CF_CID" ]; then
+    PREV_CF_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$PREV_CF_CID" 2>/dev/null || true)"
+  fi
+fi
+
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "[phase:starting-services] Starting Bot Host stack..."
 # Clean up legacy 'bot-host-*' containers sharing the omp-bot network so DNS aliases never conflict.
@@ -1245,51 +1576,168 @@ if [ -n "$LEGACY_CONTAINERS" ]; then
   # shellcheck disable=SC2086
   docker rm -f $LEGACY_CONTAINERS >/dev/null 2>&1 || true
 fi
-# Ensure the isolated bot network exists before bot containers launch (enable_icc=false).
+# Ensure the isolated bot network exists before bot containers launch (enable_icc=false, with rootless/Podman fallback).
 if ! docker network inspect omp-bot >/dev/null 2>&1; then
-  docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false omp-bot >/dev/null
+  docker network create --driver bridge --opt com.docker.network.bridge.enable_icc=false omp-bot >/dev/null 2>&1 \
+    || docker network create --driver bridge omp-bot >/dev/null
 fi
 if [ -n "$TUNNEL_PROFILE" ]; then
+  if [ "$TUNNEL_SERVICE" = "cloudflared-named" ]; then
+    docker compose --profile tunnel stop cloudflared >/dev/null 2>&1 || true
+    docker compose --profile tunnel rm -f cloudflared >/dev/null 2>&1 || true
+  else
+    docker compose --profile tunnel-named stop cloudflared-named >/dev/null 2>&1 || true
+    docker compose --profile tunnel-named rm -f cloudflared-named >/dev/null 2>&1 || true
+  fi
   docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
 else
+  docker compose --profile tunnel --profile tunnel-named stop cloudflared cloudflared-named >/dev/null 2>&1 || true
+  docker compose --profile tunnel --profile tunnel-named rm -f cloudflared cloudflared-named >/dev/null 2>&1 || true
   docker compose up -d supervisor host
 fi
 
-echo "[phase:waiting-tunnel] Waiting for pairing code and endpoint..."
+if [ -n "${DOCKER_SEED_MERGE_TGZ:-}" ] && [ -f "$DOCKER_SEED_MERGE_TGZ" ]; then
+  # Smart-merge incoming credentials/models/MCP into /omp-seed in-place via supervisor /seed/apply (preserving prior multi-device credentials & directory inode).
+  docker compose exec -T supervisor bun -e '
+    const body = await Bun.stdin.arrayBuffer();
+    if (body.byteLength > 0) {
+      const res = await fetch("http://127.0.0.1:7800/seed/apply", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${process.env.SUPERVISOR_TOKEN ?? ""}`,
+          "content-type": "application/gzip",
+        },
+        body,
+      });
+      if (!res.ok) process.exit(1);
+    }
+  ' < "$DOCKER_SEED_MERGE_TGZ" >/dev/null 2>&1 || true
+  rm -rf "$(dirname "$DOCKER_SEED_MERGE_TGZ")"
+  DOCKER_SEED_MERGE_TGZ=""
+fi
+
+CURR_HOST_CID="$(docker compose ps -q host 2>/dev/null || true)"
+CURR_HOST_STARTED=""
+if [ -n "$CURR_HOST_CID" ]; then
+  CURR_HOST_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$CURR_HOST_CID" 2>/dev/null || true)"
+fi
+HOST_UNCHANGED="0"
+if [ -n "$PREV_HOST_CID" ] && [ "$PREV_HOST_CID" = "$CURR_HOST_CID" ] && [ -n "$PREV_HOST_STARTED" ] && [ "$PREV_HOST_STARTED" = "$CURR_HOST_STARTED" ]; then
+  HOST_UNCHANGED="1"
+fi
+
+CF_UNCHANGED="0"
+if [ "$TUNNEL_SERVICE" = "cloudflared" ]; then
+  CURR_CF_CID="$(docker compose --profile tunnel ps -q cloudflared 2>/dev/null || true)"
+  CURR_CF_STARTED=""
+  if [ -n "$CURR_CF_CID" ]; then
+    CURR_CF_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$CURR_CF_CID" 2>/dev/null || true)"
+  fi
+  if [ -n "$PREV_CF_CID" ] && [ "$PREV_CF_CID" = "$CURR_CF_CID" ] && [ -n "$PREV_CF_STARTED" ] && [ "$PREV_CF_STARTED" = "$CURR_CF_STARTED" ]; then
+    CF_UNCHANGED="1"
+  fi
+fi
+
+echo "[phase:waiting-tunnel] Waiting for host health, pairing code, and endpoint..."
+DOCKER_BIND_HOST="${BIND_ADDR%:*}"
+DOCKER_PORT_NUM="${BIND_ADDR##*:}"
+DOCKER_PORT_NUM="${DOCKER_PORT_NUM:-8080}"
+HEALTH_PROBE_HOST="127.0.0.1"
+if [ -n "$DOCKER_BIND_HOST" ] && [ "$DOCKER_BIND_HOST" != "$BIND_ADDR" ] && [ "$DOCKER_BIND_HOST" != "0.0.0.0" ] && [ "$DOCKER_BIND_HOST" != "::" ] && [ "$DOCKER_BIND_HOST" != "[::]" ]; then
+  HEALTH_PROBE_HOST="$DOCKER_BIND_HOST"
+fi
+
+check_docker_host_health() {
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://${HEALTH_PROBE_HOST}:${DOCKER_PORT_NUM}/health" >/dev/null 2>&1; then
+    return 0
+  fi
+  docker compose exec -T host bun -e "const r = await fetch('http://127.0.0.1:8080/health'); if (!r.ok) process.exit(1)" >/dev/null 2>&1
+}
+
+HOST_HEALTHY="0"
 PAIRING_CODE=""
 for _ in $(seq 1 40); do
-  PAIRING_CODE="$(docker compose logs --since "$START_TS" host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
-  if [ -n "$PAIRING_CODE" ]; then
+  if [ "$HOST_UNCHANGED" = "0" ] && [ -z "$PAIRING_CODE" ]; then
+    PAIRING_CODE="$(docker compose logs --since "$START_TS" host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
+  fi
+  if check_docker_host_health; then
+    HOST_HEALTHY="1"
+    if [ "$HOST_UNCHANGED" = "1" ] || [ -n "$PAIRING_CODE" ]; then
+      break
+    fi
+    # Give stdout a brief moment to flush the startup pairing line if /health answered first.
+    sleep 1
+    PAIRING_CODE="$(docker compose logs --since "$START_TS" host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
     break
   fi
   sleep 1
 done
 
-if [ -z "$PAIRING_CODE" ]; then
-  echo "[omp-bot-host] Timed out waiting for host pairing code. Check 'docker compose logs host'." >&2
+if [ "$HOST_HEALTHY" != "1" ]; then
+  echo "[omp-bot-host] Timed out waiting for host /health to become ready. Check 'docker compose logs host'." >&2
   exit 1
 fi
+
+if [ -z "$PAIRING_CODE" ]; then
+  # Host container stayed running unchanged (or logs rotated): mint a fresh valid pairing code from BotStore.
+  PAIRING_CODE="$(docker compose exec -T host bun -e '
+    import { BotStore } from "./src/main/bot-host/store";
+    const store = new BotStore(process.env.OMP_BOT_DB || "/data/bot-host.db");
+    try {
+      const created = store.createPairingCode(10 * 60_000);
+      process.stdout.write(created.code);
+    } finally {
+      store.close();
+    }
+  ' 2>/dev/null | grep -oE '^[A-Z0-9]{6,16}$' || true)"
+fi
+if [ -z "$PAIRING_CODE" ]; then
+  PAIRING_CODE="$(docker compose logs --tail 200 host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
+fi
+if [ -z "$PAIRING_CODE" ] && [ -f "$INSTALL_DIR/.pairing-code" ]; then
+  PAIRING_CODE="$(cat "$INSTALL_DIR/.pairing-code" 2>/dev/null | grep -oE '^[A-Z0-9]{6,16}$' || true)"
+fi
+
+if [ -z "$PAIRING_CODE" ]; then
+  echo "[omp-bot-host] Could not determine host pairing code. Check 'docker compose logs host'." >&2
+  exit 1
+fi
+printf '%s\n' "$PAIRING_CODE" > "$INSTALL_DIR/.pairing-code"
+chmod 600 "$INSTALL_DIR/.pairing-code"
 
 HOST_URL="$PUBLIC_URL"
 if [ -z "$HOST_URL" ]; then
   if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ]; then
-    for _ in $(seq 1 35); do
-      HOST_URL="$(docker compose --profile tunnel logs --since "$START_TS" cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
-      if [ -n "$HOST_URL" ]; then
-        break
+    if [ "$CF_UNCHANGED" = "1" ]; then
+      HOST_URL="$(docker compose --profile tunnel logs --tail 200 cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
+      if [ -z "$HOST_URL" ] && [ -f "$INSTALL_DIR/.tunnel-url" ]; then
+        HOST_URL="$(cat "$INSTALL_DIR/.tunnel-url" 2>/dev/null | grep -oE '^https://[a-z0-9-]+\.trycloudflare\.com$' || true)"
       fi
-      sleep 1
-    done
+    fi
+    if [ -z "$HOST_URL" ]; then
+      for cf_iter in $(seq 1 35); do
+        HOST_URL="$(docker compose --profile tunnel logs --since "$START_TS" cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
+        if [ -z "$HOST_URL" ] && [ "$cf_iter" -ge 5 ]; then
+          HOST_URL="$(docker compose --profile tunnel logs --tail 200 cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
+        fi
+        if [ -n "$HOST_URL" ]; then
+          break
+        fi
+        sleep 1
+      done
+    fi
+    if [ -z "$HOST_URL" ] && [ -f "$INSTALL_DIR/.tunnel-url" ]; then
+      HOST_URL="$(cat "$INSTALL_DIR/.tunnel-url" 2>/dev/null | grep -oE '^https://[a-z0-9-]+\.trycloudflare\.com$' || true)"
+    fi
     if [ -z "$HOST_URL" ]; then
       echo "[omp-bot-host] Timed out waiting for Cloudflare Quick Tunnel URL. Check 'docker compose --profile tunnel logs cloudflared'." >&2
       exit 1
     fi
+    printf '%s\n' "$HOST_URL" > "$INSTALL_DIR/.tunnel-url"
+    chmod 600 "$INSTALL_DIR/.tunnel-url"
   else
     PORT_NUM="${BIND_ADDR##*:}"
-    HOST_IP="$SUMMARY_TAILSCALE_IP"
-    if [ -z "$HOST_IP" ]; then
-      HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-    fi
+    HOST_IP="$(detect_host_ip)"
     HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM:-8080}"
   fi
 fi
@@ -1302,7 +1750,7 @@ cd "$INSTALL_DIR"
 # Preserve Quick Tunnel (*.trycloudflare.com) URL by upgrading supervisor+host without recreating cloudflared.
 if [ "${TUNNEL_SERVICE:-}" = "cloudflared" ]; then
   docker compose pull supervisor host
-  docker compose up -d --no-deps supervisor host
+  docker compose up -d supervisor host
 elif [ -n "${TUNNEL_PROFILE:-}" ]; then
   docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
   docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"

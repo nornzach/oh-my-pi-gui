@@ -1,5 +1,7 @@
 import { Check, CornerDownLeft } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { type BtwInjectState, splitBtwInject } from "../../../shared/rpc-types";
+import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
@@ -15,16 +17,42 @@ import { Button } from "../common";
  */
 export function BtwAnswer({ answer, recordId, inject }: { answer: string; recordId: string; inject?: BtwInjectState }) {
 	const t = useT();
+	const injectIntoSession = useBtwStore(state => state.inject);
+	const [sending, setSending] = useState(false);
+	const sendingRef = useRef(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+	const prevRecordIdRef = useRef(recordId);
+	useEffect(() => {
+		if (prevRecordIdRef.current !== recordId) {
+			prevRecordIdRef.current = recordId;
+			sendingRef.current = false;
+			setSending(false);
+		}
+	}, [recordId]);
+
 	const parts = inject ? splitBtwInject(answer) : undefined;
 	if (!parts) return <MarkdownRenderer content={answer} />;
 
 	const sent = inject === "sent";
+	const isSending = inject === "sending" || sending;
 	const send = async () => {
+		if (sendingRef.current || inject === "sending" || sent) return;
+		sendingRef.current = true;
+		setSending(true);
 		try {
-			const result = await useBtwStore.getState().inject(recordId);
+			const result = await injectIntoSession(recordId);
 			if (!result.sent) toast({ variant: "error", message: result.reason ?? t("btw.injectNotSent") });
 		} catch (cause) {
-			toast({ variant: "error", title: t("btw.injectNotSent"), message: String(cause) });
+			toast({ variant: "error", title: t("btw.injectNotSent"), message: describeError(cause) });
+		} finally {
+			sendingRef.current = false;
+			if (mountedRef.current) setSending(false);
 		}
 	};
 
@@ -46,9 +74,9 @@ export function BtwAnswer({ answer, recordId, inject }: { answer: string; record
 							<Check aria-hidden size={14} /> {t("btw.injectSent")}
 						</span>
 					) : (
-						<Button disabled={inject === "sending"} onClick={() => void send()} size="sm" variant="secondary">
+						<Button disabled={isSending} onClick={() => void send()} size="sm" variant="secondary">
 							<CornerDownLeft aria-hidden size={14} />
-							{inject === "sending" ? t("btw.injectSending") : t("btw.injectSend")}
+							{isSending ? t("btw.injectSending") : t("btw.injectSend")}
 						</Button>
 					)}
 				</div>

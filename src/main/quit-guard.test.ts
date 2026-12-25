@@ -32,4 +32,10 @@ describe("quit guard risk assessment", () => {
 	it("asks while a scheduled task runs even with every tab idle", () => {
 		expect(quitNeedsConfirmation(assessQuitRisk([fact(1, "a", false)], 1))).toBe(true);
 	});
+
+	it("sanitizes negative or non-finite running task counts to zero", () => {
+		expect(assessQuitRisk([], -2).runningTasks).toBe(0);
+		expect(assessQuitRisk([], Number.NaN).runningTasks).toBe(0);
+		expect(quitNeedsConfirmation(assessQuitRisk([], Number.NaN))).toBe(false);
+	});
 });

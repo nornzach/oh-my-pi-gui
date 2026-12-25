@@ -106,6 +106,10 @@ export function BotActivityPanel({
 	onClose,
 }: BotActivityPanelProps) {
 	const t = useT();
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const connected = useBotHostStore(s => s.connected);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
 	const runs = useBotHostStore(s => s.runs);
 	const delegations = useBotHostStore(s => s.delegations);
 	const audit = useBotHostStore(s => s.audit);
@@ -141,6 +145,22 @@ export function BotActivityPanel({
 	const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
 	const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
 	const [actionError, setActionError] = useState<string | null>(null);
+	const busyIdsRef = useRef<Set<string>>(new Set());
+	const mountedRef = useRef(true);
+	const logsReqIdRef = useRef(0);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			logsReqIdRef.current += 1;
+		};
+	}, []);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear stale action error when target switches
+	useEffect(() => {
+		setActionError(null);
+	}, [botId, groupId]);
 
 	useEffect(() => {
 		if (!initialTab) return;
@@ -178,9 +198,17 @@ export function BotActivityPanel({
 	}, [audit, botId, memberSet]);
 
 	const filteredApprovals = useMemo(() => {
-		if (groupId) return approvals.filter(a => a.groupId === groupId);
-		if (botId) return approvals.filter(a => a.botId === botId);
-		return approvals;
+		const scoped = groupId
+			? approvals.filter(a => a.groupId === groupId)
+			: botId
+				? approvals.filter(a => a.botId === botId)
+				: approvals;
+		return [...scoped].sort((a, b) => {
+			const aPending = a.state === "pending" ? 0 : 1;
+			const bPending = b.state === "pending" ? 0 : 1;
+			if (aPending !== bPending) return aPending - bPending;
+			return b.createdAt - a.createdAt;
+		});
 	}, [approvals, botId, groupId]);
 
 	const filteredLogs = useMemo(() => {
@@ -214,9 +242,14 @@ export function BotActivityPanel({
 	}, [unreadLogErrorsByBot, botId, memberSet]);
 
 	useEffect(() => {
-		if (filter !== "logs") return;
-		void loadLogs(botId, 200).catch(() => undefined);
-	}, [filter, botId, loadLogs]);
+		if (filter !== "logs" || isRemoteDisconnected) return;
+		const reqId = ++logsReqIdRef.current;
+		void loadLogs(botId, 200).catch(err => {
+			if (mountedRef.current && reqId === logsReqIdRef.current) {
+				setActionError(botErrorMessage(err));
+			}
+		});
+	}, [filter, botId, isRemoteDisconnected, loadLogs]);
 
 	useEffect(() => {
 		if (filter !== "logs" || logErrorCount <= 0) return;
@@ -246,18 +279,23 @@ export function BotActivityPanel({
 	];
 
 	const runBusyAction = async (id: string, fn: () => Promise<void>) => {
+		if (busyIdsRef.current.has(id)) return;
+		busyIdsRef.current.add(id);
 		setBusyIds(prev => ({ ...prev, [id]: true }));
 		setActionError(null);
 		try {
 			await fn();
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current) setActionError(botErrorMessage(err));
 		} finally {
-			setBusyIds(prev => {
-				const next = { ...prev };
-				delete next[id];
-				return next;
-			});
+			busyIdsRef.current.delete(id);
+			if (mountedRef.current) {
+				setBusyIds(prev => {
+					const next = { ...prev };
+					delete next[id];
+					return next;
+				});
+			}
 		}
 	};
 
@@ -409,6 +447,9 @@ export function BotActivityPanel({
 											t("bots.allow"),
 											t("bots.deny"),
 										);
+										const explicitDenyChoice = approval.options
+											.map(opt => opt.trim())
+											.find(opt => /^deny$/i.test(opt));
 										return (
 											<div key={approval.id} className="omp-bot-surface-subtle px-2.5 py-2 text-omp-xs">
 												<div className="flex items-center justify-between gap-2">
@@ -448,14 +489,10 @@ export function BotActivityPanel({
 															<Button
 																size="sm"
 																variant="ghost"
-																disabled={isBusy}
+																disabled={isBusy || isRemoteDisconnected}
 																onClick={() =>
 																	void runBusyAction(`approval:${approval.id}`, () =>
-																		resolveApproval(
-																			approval.id,
-																			false,
-																			hasExplicitOptions ? denyLabel : undefined,
-																		),
+																		resolveApproval(approval.id, false, explicitDenyChoice),
 																	)
 																}
 															>
@@ -467,7 +504,7 @@ export function BotActivityPanel({
 																	key={option}
 																	size="sm"
 																	variant={index === 0 ? "primary" : "secondary"}
-																	disabled={isBusy}
+																	disabled={isBusy || isRemoteDisconnected}
 																	onClick={() =>
 																		void runBusyAction(`approval:${approval.id}`, () =>
 																			resolveApproval(
@@ -693,13 +730,13 @@ export function BotActivityPanel({
 															{isActive && (
 																<button
 																	type="button"
-																	disabled={isBusy}
+																	disabled={isBusy || isRemoteDisconnected}
 																	title={t("bots.stopRun")}
 																	aria-label={t("bots.stopRun")}
 																	onClick={() =>
 																		void runBusyAction(`cancel:${run.id}`, () => cancelRun(run.id))
 																	}
-																	className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-error-dim) hover:text-(--omp-error)"
+																	className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-error-dim) hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-50"
 																>
 																	<Square size={10} />
 																</button>
@@ -707,11 +744,11 @@ export function BotActivityPanel({
 															{showRetry && (
 																<button
 																	type="button"
-																	disabled={isBusy}
+																	disabled={isBusy || isRemoteDisconnected}
 																	title={t("common.retry")}
 																	aria-label={t("common.retry")}
 																	onClick={() => handleRetryRun(run)}
-																	className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+																	className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 																>
 																	<RotateCcw size={11} />
 																</button>

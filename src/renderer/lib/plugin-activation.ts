@@ -53,6 +53,8 @@ export async function restartForActivation(
 
 	const attempts = timing?.verifyAttempts ?? 20;
 	const intervalMs = timing?.verifyIntervalMs ?? 400;
+	const isOriginTabOpen = () => useTabsStore.getState().tabs.some(tab => tab.id === origin.tabId);
+	if (!isOriginTabOpen()) return undefined;
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		if (timing?.wait) await timing.wait(intervalMs);
 		else {
@@ -60,8 +62,10 @@ export async function restartForActivation(
 			setTimeout(resolve, intervalMs);
 			await promise;
 		}
+		if (!isOriginTabOpen()) return undefined;
 		try {
 			const res = await window.omp.rpc.commandForTab(origin.tabId, { type: "get_plugins" });
+			if (!isOriginTabOpen()) return undefined;
 			if (!res.success) continue;
 			const data = res.data as { plugins?: Array<{ id?: string; name: string; enabled: boolean }> } | undefined;
 			const plugins = new Map(
@@ -80,9 +84,11 @@ export async function restartForActivation(
 				return "restarted";
 			}
 		} catch {
+			if (!isOriginTabOpen()) return undefined;
 			// Sidecar still restarting — keep polling the origin tab.
 		}
 	}
+	if (!isOriginTabOpen()) return undefined;
 	toast({
 		variant: "error",
 		message: translate("pluginActivation.verifyFailed", {
@@ -115,7 +121,9 @@ export async function handlePluginActivation(
 
 export function watchPluginActivation(): () => void {
 	let activating = false;
+	let unwatched = false;
 	const attempt = (): void => {
+		if (unwatched) return;
 		const tabs = useTabsStore.getState();
 		for (const tabId of Object.keys(usePluginActivationStore.getState().pendingByTab)) {
 			if (!tabs.tabs.some(tab => tab.id === tabId)) usePluginActivationStore.getState().clearActivation(tabId);
@@ -137,7 +145,7 @@ export function watchPluginActivation(): () => void {
 		activating = true;
 		void restartForActivation(taken.targets, { tabId, sessionId: taken.sessionId }).finally(() => {
 			activating = false;
-			attempt();
+			if (!unwatched) attempt();
 		});
 	};
 	const unsubscribeSession = useSessionStore.subscribe(attempt);
@@ -146,6 +154,7 @@ export function watchPluginActivation(): () => void {
 	const unsubscribeRoute = onActiveTabRouteSettled(attempt);
 	attempt();
 	return () => {
+		unwatched = true;
 		unsubscribeSession();
 		unsubscribeTabs();
 		unsubscribeUi();

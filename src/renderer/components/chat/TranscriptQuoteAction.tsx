@@ -8,6 +8,8 @@ import { Quote } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
+import { onEscape } from "../../lib/keymap";
 import { quotableContainer, rangeQuoteText, toBlockquote } from "../../lib/quote-selection";
 
 interface Anchor {
@@ -86,8 +88,16 @@ export function TranscriptQuoteAction({
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key === "Escape") {
-				// Leaving the action hands focus back to the transcript it came from.
-				if (document.activeElement === buttonRef.current) transcriptRef.current?.focus();
+				if (isImeKeyEvent(event)) return;
+				// Leaving the focused action claims Escape (so App does not abort the turn)
+				// and hands focus back to the transcript it came from.
+				if (buttonRef.current !== null && document.activeElement === buttonRef.current) {
+					onEscape(event, () => {
+						transcriptRef.current?.focus();
+						hide();
+					});
+					return;
+				}
 				hide();
 			}
 			// A keyboard selection reaches the action with Tab; focusing a button keeps

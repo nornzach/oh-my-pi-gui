@@ -54,6 +54,11 @@ describe("summarizePluginEffects", () => {
 		expect(effects.commands).toEqual(["go"]);
 	});
 
+	it("finds markdown components when the manifest declares the plugin root", () => {
+		const effects = summarize(["deploy.md", "README.md", "sub/check.md"], {}, { commands: "./" });
+		expect(effects.commands).toEqual(["check", "deploy"]);
+	});
+
 	it("lets what the catalog declares win over the plugin's manifest", () => {
 		const effects = summarizePluginEffects({
 			files: new Set(),

@@ -28,9 +28,98 @@ const MAX_COORD = 4096;
 const MAX_BG_PROCESSES_PER_BOT = 6;
 const MAX_OUTPUT_CHARS = 12_000;
 const FOREGROUND_EXEC_TIMEOUT_SECS = 120;
-const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_+-]{0,47}$/;
+const MAX_KEY_SPEC_LENGTH = 48;
+const KEY_PATTERN = /^(?:[A-Za-z][A-Za-z0-9_-]{0,15}\+){0,4}(?:[A-Za-z0-9][A-Za-z0-9_-]{0,31}|[+,./[\]=\-;`\\'])$/;
+const X11_PUNCTUATION_KEYSYMS: Record<string, string> = {
+	"+": "plus",
+	",": "comma",
+	".": "period",
+	"/": "slash",
+	"[": "bracketleft",
+	"]": "bracketright",
+	"=": "equal",
+	"-": "minus",
+	";": "semicolon",
+	"'": "apostrophe",
+	"`": "grave",
+	"\\": "backslash",
+};
+const X11_MODIFIER_ALIASES: Record<string, string> = {
+	ctrl: "ctrl",
+	control: "ctrl",
+	alt: "alt",
+	opt: "alt",
+	option: "alt",
+	shift: "shift",
+	super: "super",
+	cmd: "super",
+	command: "super",
+	meta: "super",
+};
+const X11_KEY_ALIASES: Record<string, string> = {
+	return: "Return",
+	enter: "Return",
+	kp_enter: "KP_Enter",
+	tab: "Tab",
+	space: "space",
+	backspace: "BackSpace",
+	delete: "Delete",
+	del: "Delete",
+	insert: "Insert",
+	ins: "Insert",
+	escape: "Escape",
+	esc: "Escape",
+	left: "Left",
+	arrowleft: "Left",
+	right: "Right",
+	arrowright: "Right",
+	up: "Up",
+	arrowup: "Up",
+	down: "Down",
+	arrowdown: "Down",
+	home: "Home",
+	end: "End",
+	page_up: "Page_Up",
+	pageup: "Page_Up",
+	prior: "Page_Up",
+	page_down: "Page_Down",
+	pagedown: "Page_Down",
+	next: "Page_Down",
+	f1: "F1",
+	f2: "F2",
+	f3: "F3",
+	f4: "F4",
+	f5: "F5",
+	f6: "F6",
+	f7: "F7",
+	f8: "F8",
+	f9: "F9",
+	f10: "F10",
+	f11: "F11",
+	f12: "F12",
+};
+const SAFE_BG_LOG_RE = /^\/tmp\/omp-bg-[0-9a-f]{8}\.log$/;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const PNG_IEND = [0x49, 0x45, 0x4e, 0x44];
+
+function normalizeX11KeySpec(keySpec: string): string {
+	let mainKey: string;
+	let modParts: string[];
+	if (keySpec === "+") {
+		mainKey = "+";
+		modParts = [];
+	} else if (keySpec.endsWith("++")) {
+		mainKey = "+";
+		modParts = keySpec.slice(0, -2).split("+").filter(Boolean);
+	} else {
+		const parts = keySpec.split("+");
+		mainKey = parts.pop()!;
+		modParts = parts;
+	}
+	const normalizedMods = modParts.map(mod => X11_MODIFIER_ALIASES[mod.toLowerCase()] ?? mod);
+	const normalizedKey = X11_PUNCTUATION_KEYSYMS[mainKey] ?? X11_KEY_ALIASES[mainKey.toLowerCase()] ?? mainKey;
+	return normalizedMods.length > 0 ? `${normalizedMods.join("+")}+${normalizedKey}` : normalizedKey;
+}
 
 interface BackgroundProcessRecord {
 	id: string;
@@ -57,9 +146,9 @@ function isValidPng(bytes: Uint8Array): boolean {
 	for (let i = 0; i < PNG_SIGNATURE.length; i++) {
 		if (bytes[i] !== PNG_SIGNATURE[i]) return false;
 	}
-	// Check IEND chunk marker near the end of the file (last 12 bytes: length=0, 'IEND', crc32)
+	// Check IEND chunk marker near the end of the file (last 12 bytes: length=0, 'IEND', 4-byte crc32).
 	const tailStart = Math.max(8, bytes.byteLength - 16);
-	for (let i = tailStart; i <= bytes.byteLength - 4; i++) {
+	for (let i = tailStart; i <= bytes.byteLength - 8; i++) {
 		if (
 			bytes[i] === PNG_IEND[0] &&
 			bytes[i + 1] === PNG_IEND[1] &&
@@ -263,12 +352,17 @@ const MACOS_KEY_CODES: Record<string, number> = {
 	space: 49,
 	backspace: 51,
 	delete: 117,
+	del: 117,
 	escape: 53,
 	esc: 53,
 	left: 123,
+	arrowleft: 123,
 	right: 124,
+	arrowright: 124,
 	down: 125,
+	arrowdown: 125,
 	up: 126,
+	arrowup: 126,
 	home: 115,
 	end: 119,
 	page_up: 116,
@@ -283,6 +377,12 @@ const MACOS_KEY_CODES: Record<string, number> = {
 	comma: 43,
 	period: 47,
 	slash: 44,
+	bracketleft: 33,
+	bracketright: 30,
+	semicolon: 41,
+	apostrophe: 39,
+	grave: 50,
+	backslash: 42,
 	f1: 122,
 	f2: 120,
 	f3: 99,
@@ -365,6 +465,7 @@ export class ComputerToolExecutor {
 	readonly #isTakeoverHeld: (botId: string) => boolean;
 	readonly #hostMode: ComputerHostMode;
 	readonly #bgProcesses = new Map<string, BackgroundProcessRecord>();
+	readonly #cleanupGeneration = new Map<string, number>();
 
 	constructor(
 		runner: ComputerCommandRunner,
@@ -388,17 +489,31 @@ export class ComputerToolExecutor {
 		return COMPUTER_TOOL_NAMES.has(toolName);
 	}
 
+	#killBgProcess(botId: string, pid: number, logFile: string): void {
+		const rmClause = SAFE_BG_LOG_RE.test(logFile) ? `; rm -f '${logFile}' 2>/dev/null || true` : "";
+		// Terminate the entire background process group (and direct PID fallback) so grandchildren never leak.
+		void this.#runner
+			.command(
+				botId,
+				[
+					"sh",
+					"-c",
+					`kill -TERM -- "-$1" 2>/dev/null || true; kill -TERM "$1" 2>/dev/null || true; sleep 0.2; kill -KILL -- "-$1" 2>/dev/null || true; kill -KILL "$1" 2>/dev/null || true${rmClause}`,
+					"sh",
+					String(pid),
+				],
+				undefined,
+				{ timeoutMs: 5_000 },
+			)
+			.catch(() => undefined);
+	}
+
 	cleanupBot(botId: string): void {
+		this.#cleanupGeneration.set(botId, (this.#cleanupGeneration.get(botId) ?? 0) + 1);
 		for (const [id, rec] of this.#bgProcesses) {
 			if (rec.botId !== botId) continue;
 			this.#bgProcesses.delete(id);
-			if (this.#hostMode !== "container-linux") {
-				void this.#runner
-					.command(botId, ["sh", "-c", 'kill -TERM "$1" 2>/dev/null || true', "sh", String(rec.pid)], undefined, {
-						timeoutMs: 5_000,
-					})
-					.catch(() => undefined);
-			}
+			this.#killBgProcess(botId, rec.pid, rec.logFile);
 		}
 	}
 
@@ -454,11 +569,17 @@ export class ComputerToolExecutor {
 	}
 
 	async #screenshot(botId: string): Promise<HostToolExecutionResult> {
+		// Use suffix-free `mktemp -d` + UUID filename so BSD mktemp on macOS (which ignores non-trailing X's)
+		// and GNU mktemp on Linux both produce a private, collision-free `.png` path.
+		const uniquePngName = `omp-screen-${randomUUID()}.png`;
 		// On macOS Retina displays, rescale the PNG to logical point dimensions so coordinates match CGPointMake(x, y).
 		const macScript = [
 			"umask 077",
-			'tmp="$(mktemp /tmp/omp-screen-XXXXXX.png)"',
-			"trap 'rm -f \"$tmp\"' EXIT",
+			`tmpBase="\${TMPDIR:-/tmp}"`,
+			`tmpBase="\${tmpBase%/}"`,
+			`tmpDir="$(mktemp -d "\${tmpBase:-/tmp}/omp-screen-XXXXXX")"`,
+			"trap 'rm -rf \"$tmpDir\"' EXIT",
+			`tmp="$tmpDir/${uniquePngName}"`,
 			'screencapture -x -t png "$tmp"',
 			'dims="$(osascript -l JavaScript -e \'ObjC.import("CoreGraphics"); const d = $.CGMainDisplayID(); $.CGDisplayPixelsHigh(d) + " " + $.CGDisplayPixelsWide(d);\' 2>/dev/null || true)"',
 			'if [ -n "$dims" ] && command -v sips >/dev/null 2>&1; then sips -z $dims "$tmp" >/dev/null 2>&1 || true; fi',
@@ -468,13 +589,13 @@ export class ComputerToolExecutor {
 			this.#hostMode === "native-darwin"
 				? macScript
 				: this.#hostMode === "native-linux"
-					? `umask 077 && tmp="$(mktemp /tmp/omp-screen-XXXXXX.png)" && trap 'rm -f "$tmp"' EXIT && if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v grim >/dev/null 2>&1; then grim "$tmp"; elif command -v scrot >/dev/null 2>&1; then DISPLAY="\${DISPLAY:-:0}" scrot -z -o "$tmp"; elif command -v grim >/dev/null 2>&1; then grim "$tmp"; elif command -v import >/dev/null 2>&1; then DISPLAY="\${DISPLAY:-:0}" import -window root "$tmp"; else echo "No screenshot tool (scrot/grim/import) found." >&2; exit 1; fi && base64 -w 0 "$tmp"`
-					: 'tmp="$(mktemp /tmp/omp-screen-XXXXXX.png)" && trap \'rm -f "$tmp"\' EXIT && DISPLAY=:99 scrot -z -o "$tmp" && base64 -w 0 "$tmp"';
+					? `umask 077 && tmpBase="\${TMPDIR:-/tmp}" && tmpBase="\${tmpBase%/}" && tmpDir="$(mktemp -d "\${tmpBase:-/tmp}/omp-screen-XXXXXX")" && trap 'rm -rf "$tmpDir"' EXIT && tmp="$tmpDir/${uniquePngName}" && if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v grim >/dev/null 2>&1; then grim "$tmp"; elif command -v scrot >/dev/null 2>&1; then DISPLAY="\${DISPLAY:-:0}" scrot -z -o "$tmp"; elif command -v grim >/dev/null 2>&1; then grim "$tmp"; elif command -v import >/dev/null 2>&1; then DISPLAY="\${DISPLAY:-:0}" import -window root "$tmp"; else echo "No screenshot tool (scrot/grim/import) found." >&2; exit 1; fi && base64 < "$tmp" | tr -d '\\n'`
+					: `umask 077 && tmpDir="$(mktemp -d /tmp/omp-screen-XXXXXX)" && trap 'rm -rf "$tmpDir"' EXIT && tmp="$tmpDir/${uniquePngName}" && DISPLAY=:99 scrot -z -o "$tmp" && base64 < "$tmp" | tr -d '\\n'`;
 		const res = await this.#runner.command(botId, ["sh", "-c", script]);
 		if (res.exitCode !== 0) {
 			throw new Error(res.stderr.trim() || "Failed to capture desktop screenshot.");
 		}
-		const b64 = res.stdout.trim();
+		const b64 = res.stdout.replace(/\s+/g, "");
 		const bytes = Uint8Array.from(Buffer.from(b64, "base64"));
 		if (!isValidPng(bytes)) {
 			throw new Error("Captured screenshot was truncated or not a valid PNG.");
@@ -490,7 +611,10 @@ export class ComputerToolExecutor {
 	async #click(botId: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
 		const x = asCoord(args.x, "x");
 		const y = asCoord(args.y, "y");
-		const rawButton = typeof args.button === "string" ? args.button : "left";
+		const rawButton = args.button === undefined ? "left" : typeof args.button === "string" ? args.button : "";
+		if (rawButton !== "left" && rawButton !== "middle" && rawButton !== "right") {
+			throw new Error("button must be one of left, middle, right.");
+		}
 		const rawCount = typeof args.count === "number" && Number.isFinite(args.count) ? Math.round(args.count) : 1;
 		const count = Math.max(1, Math.min(3, rawCount));
 		if (this.#hostMode === "native-darwin") {
@@ -517,8 +641,8 @@ export class ComputerToolExecutor {
 			if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "macOS desktop click failed.");
 			return { content: [{ type: "text", text: `Clicked (${x}, ${y}) button=${rawButton} count=${count}.` }] };
 		}
-		const btnMap: Record<string, string> = { left: "1", middle: "2", right: "3" };
-		const button = btnMap[rawButton] ?? "1";
+		const btnMap: Record<"left" | "middle" | "right", string> = { left: "1", middle: "2", right: "3" };
+		const button = btnMap[rawButton];
 		const res =
 			this.#hostMode === "native-linux"
 				? await this.#runner.command(botId, [
@@ -547,7 +671,7 @@ export class ComputerToolExecutor {
 						button,
 					]);
 		if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Desktop click failed.");
-		return { content: [{ type: "text", text: `Clicked (${x}, ${y}) button=${button} count=${count}.` }] };
+		return { content: [{ type: "text", text: `Clicked (${x}, ${y}) button=${rawButton} count=${count}.` }] };
 	}
 
 	async #drag(botId: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
@@ -612,7 +736,6 @@ export class ComputerToolExecutor {
 		const text = typeof args.text === "string" ? args.text : "";
 		if (!text) throw new Error("text is required.");
 		const pressEnter = args.pressEnter === true;
-		const b64 = Buffer.from(text, "utf8").toString("base64");
 		if (this.#hostMode === "native-darwin") {
 			// Pipe raw UTF-8 text via stdin directly to pbcopy (avoids base64 -D vs GNU -d drift & ARG_MAX).
 			const script = [
@@ -635,30 +758,27 @@ export class ComputerToolExecutor {
 				content: [{ type: "text", text: `Typed ${text.length} chars${pressEnter ? " + Enter" : ""}.` }],
 			};
 		}
+		const x11PasteBlock = [
+			'tmp="$(mktemp /tmp/omp-type-XXXXXX)"',
+			'chk="$(mktemp /tmp/omp-type-chk-XXXXXX)"',
+			'trap \'rm -f "$tmp" "$chk"\' EXIT',
+			'cat > "$tmp"',
+			'setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 & ok=0; for i in $(seq 1 20); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then ok=1; break; fi; sleep 0.05; done; [ "$ok" -eq 1 ] || { echo "Failed to set X11 clipboard via xclip." >&2; exit 1; }',
+			"xdotool key --clearmodifiers ctrl+v",
+			...(pressEnter ? ["xdotool key --clearmodifiers Return"] : []),
+		].join(" && ");
 		if (this.#hostMode === "native-linux") {
-			const script = [
-				"umask 077",
-				`if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy; if command -v ydotool >/dev/null 2>&1; then ydotool key 29:1 47:1 47:0 29:0${pressEnter ? " && ydotool key 28:1 28:0" : ""}; elif command -v wtype >/dev/null 2>&1; then wtype -M ctrl -k v -m ctrl${pressEnter ? " && wtype -k Return" : ""}; else echo "Wayland typing requires ydotool or wtype." >&2; exit 1; fi; else export DISPLAY="\${DISPLAY:-:0}"; tmp="$(mktemp /tmp/omp-type-XXXXXX)"; chk="$(mktemp /tmp/omp-type-chk-XXXXXX)"; trap 'rm -f "$tmp" "$chk"' EXIT; cat > "$tmp"; setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 & for i in $(seq 1 20); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then break; fi; sleep 0.05; done; xdotool key --clearmodifiers ctrl+v${pressEnter ? " && xdotool key --clearmodifiers Return" : ""}; fi`,
-			].join(" && ");
+			const waylandPaste = `wl-copy && if command -v ydotool >/dev/null 2>&1; then ydotool key 29:1 47:1 47:0 29:0${pressEnter ? " && ydotool key 28:1 28:0" : ""}; elif command -v wtype >/dev/null 2>&1; then wtype -M ctrl -k v -m ctrl${pressEnter ? " && wtype -k Return" : ""}; else echo "Wayland typing requires ydotool or wtype." >&2; exit 1; fi`;
+			const script = `umask 077 && if [ -n "\${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then ${waylandPaste}; else export DISPLAY="\${DISPLAY:-:0}" && ${x11PasteBlock}; fi`;
 			const res = await this.#runner.command(botId, ["sh", "-c", script], text);
 			if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Linux desktop type failed.");
 			return {
 				content: [{ type: "text", text: `Typed ${text.length} chars${pressEnter ? " + Enter" : ""}.` }],
 			};
 		}
-		// Container Linux fallback (native-darwin and native-linux already returned above).
-		const displayExport = "export DISPLAY=:99";
-		const script = [
-			displayExport,
-			'tmp="$(mktemp /tmp/omp-type-XXXXXX)"',
-			'chk="$(mktemp /tmp/omp-type-chk-XXXXXX)"',
-			'trap \'rm -f "$tmp" "$chk"\' EXIT',
-			'printf \'%s\' "$1" | base64 -d > "$tmp"',
-			'setsid xclip -selection clipboard -i < "$tmp" >/dev/null 2>&1 & for i in $(seq 1 20); do xclip -selection clipboard -o > "$chk" 2>/dev/null || true; if cmp -s "$tmp" "$chk"; then break; fi; sleep 0.05; done',
-			"xdotool key --clearmodifiers ctrl+v",
-			...(pressEnter ? ["xdotool key --clearmodifiers Return"] : []),
-		].join(" && ");
-		const res = await this.#runner.command(botId, ["sh", "-c", script, "sh", b64]);
+		// Container Linux fallback: pipe UTF-8 text via stdin so secrets never appear in argv/cmdline.
+		const script = `umask 077 && export DISPLAY=:99 && ${x11PasteBlock}`;
+		const res = await this.#runner.command(botId, ["sh", "-c", script], text);
 		if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Desktop type failed.");
 		return {
 			content: [{ type: "text", text: `Typed ${text.length} chars${pressEnter ? " + Enter" : ""}.` }],
@@ -667,7 +787,7 @@ export class ComputerToolExecutor {
 
 	async #key(botId: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
 		const key = typeof args.key === "string" ? args.key.trim() : "";
-		if (!key || !KEY_PATTERN.test(key)) {
+		if (!key || key.length > MAX_KEY_SPEC_LENGTH || !KEY_PATTERN.test(key)) {
 			throw new Error(
 				this.#hostMode === "native-darwin" ? "Invalid macOS key specification." : "Invalid X11 key specification.",
 			);
@@ -686,6 +806,7 @@ export class ComputerToolExecutor {
 			}
 			return { content: [{ type: "text", text: `Pressed key ${key}.` }] };
 		}
+		const x11Key = normalizeX11KeySpec(key);
 		const res =
 			this.#hostMode === "native-linux"
 				? await this.#runner.command(botId, [
@@ -693,9 +814,9 @@ export class ComputerToolExecutor {
 						"-c",
 						`${this.#linuxDisplayPrefix()} xdotool key --clearmodifiers "$1"`,
 						"sh",
-						key,
+						x11Key,
 					])
-				: await this.#runner.command(botId, ["env", "DISPLAY=:99", "xdotool", "key", "--clearmodifiers", key]);
+				: await this.#runner.command(botId, ["env", "DISPLAY=:99", "xdotool", "key", "--clearmodifiers", x11Key]);
 		if (res.exitCode !== 0) throw new Error(res.stderr.trim() || `Key press '${key}' failed.`);
 		return { content: [{ type: "text", text: `Pressed key ${key}.` }] };
 	}
@@ -775,7 +896,7 @@ export class ComputerToolExecutor {
 			const res = await this.#runner.command(botId, [
 				"sh",
 				"-c",
-				`${this.#linuxDisplayPrefix()} nohup xdg-open "$1" >/dev/null 2>&1 &`,
+				`command -v xdg-open >/dev/null 2>&1 || { echo "xdg-open not found." >&2; exit 1; }; ${this.#linuxDisplayPrefix()} nohup xdg-open "$1" >/dev/null 2>&1 &`,
 				"sh",
 				parsed.toString(),
 			]);
@@ -785,7 +906,7 @@ export class ComputerToolExecutor {
 		const res = await this.#runner.command(botId, [
 			"sh",
 			"-c",
-			'DISPLAY=:99 nohup chromium --no-sandbox --disable-dev-shm-usage --user-data-dir=/data/browser-profile "$1" >/tmp/omp-browser.log 2>&1 &',
+			'browser="$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)"; [ -n "$browser" ] || { echo "Chromium browser not found." >&2; exit 1; }; DISPLAY=:99 nohup "$browser" --no-sandbox --disable-dev-shm-usage --user-data-dir=/data/browser-profile "$1" >/tmp/omp-browser.log 2>&1 &',
 			"sh",
 			parsed.toString(),
 		]);
@@ -798,13 +919,18 @@ export class ComputerToolExecutor {
 		if (!command) throw new Error("command is required.");
 		const background = args.background === true;
 		if (!background) {
-			const res = await this.#runner.command(botId, [
-				"sh",
-				"-c",
-				`if command -v timeout >/dev/null 2>&1; then timeout ${FOREGROUND_EXEC_TIMEOUT_SECS} sh -lc "$1"; else sh -lc "$1"; fi`,
-				"sh",
-				command,
-			]);
+			const res = await this.#runner.command(
+				botId,
+				[
+					"sh",
+					"-c",
+					`if command -v timeout >/dev/null 2>&1; then timeout -k 5 ${FOREGROUND_EXEC_TIMEOUT_SECS} sh -lc "$1"; else sh -lc "$1"; fi`,
+					"sh",
+					command,
+				],
+				undefined,
+				{ timeoutMs: FOREGROUND_EXEC_TIMEOUT_SECS * 1000 },
+			);
 			const output = [res.stdout.trimEnd(), res.stderr ? `[stderr]\n${res.stderr.trimEnd()}` : ""]
 				.filter(Boolean)
 				.join("\n")
@@ -816,11 +942,20 @@ export class ComputerToolExecutor {
 			};
 		}
 
+		const cleanupGen = this.#cleanupGeneration.get(botId) ?? 0;
+
 		// Prune exited background jobs for this bot before enforcing the cap.
 		for (const rec of [...this.#bgProcesses.values()]) {
 			if (rec.botId !== botId) continue;
 			const probe = await this.#runner
-				.command(botId, ["sh", "-c", 'kill -0 "$1" 2>/dev/null', "sh", String(rec.pid)])
+				.command(botId, [
+					"sh",
+					"-c",
+					'if kill -0 "$1" 2>/dev/null; then exit 0; else rm -f "$2" 2>/dev/null || true; exit 1; fi',
+					"sh",
+					String(rec.pid),
+					rec.logFile,
+				])
 				.catch(() => ({ exitCode: 1 }));
 			if (probe.exitCode !== 0) this.#bgProcesses.delete(rec.id);
 		}
@@ -830,17 +965,22 @@ export class ComputerToolExecutor {
 		}
 		const processId = `bg-${randomUUID().slice(0, 8)}`;
 		const logFile = `/tmp/omp-${processId}.log`;
-		const res = await this.#runner.command(botId, [
-			"sh",
-			"-c",
-			'umask 077 && nohup sh -lc "$1" >"$2" 2>&1 </dev/null & echo $!',
-			"sh",
-			command,
-			logFile,
-		]);
+		// Launch in a dedicated process group / session (setsid on Linux, python3 start_new_session on macOS,
+		// nohup fallback) so cleanupBot can kill the full process tree via `-pid`.
+		const bgLaunchScript = [
+			"umask 077 &&",
+			'if command -v setsid >/dev/null 2>&1; then setsid sh -lc "$1" >"$2" 2>&1 </dev/null & echo $!;',
+			'elif command -v python3 >/dev/null 2>&1; then python3 -c \'import subprocess, sys; f=open(sys.argv[2], "wb"); p=subprocess.Popen(["sh", "-lc", sys.argv[1]], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True); print(p.pid)\' "$1" "$2";',
+			'else nohup sh -lc "$1" >"$2" 2>&1 </dev/null & echo $!; fi',
+		].join(" ");
+		const res = await this.#runner.command(botId, ["sh", "-c", bgLaunchScript, "sh", command, logFile]);
 		if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Failed to start background process.");
 		const pid = Number.parseInt(res.stdout.trim(), 10);
 		if (!Number.isInteger(pid) || pid <= 0) throw new Error("Could not read background process PID.");
+		if ((this.#cleanupGeneration.get(botId) ?? 0) !== cleanupGen) {
+			this.#killBgProcess(botId, pid, logFile);
+			throw new Error("Bot was stopped while starting background process.");
+		}
 		this.#bgProcesses.set(processId, { id: processId, botId, pid, logFile, command, startedAt: Date.now() });
 		return {
 			content: [
@@ -854,6 +994,7 @@ export class ComputerToolExecutor {
 
 	async #execStatus(botId: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
 		const processId = typeof args.processId === "string" ? args.processId.trim() : "";
+		if (!processId) throw new Error("processId is required.");
 		const record = this.#bgProcesses.get(processId);
 		if (!record || record.botId !== botId) {
 			throw new Error(`Background process '${processId}' not found.`);
@@ -861,13 +1002,20 @@ export class ComputerToolExecutor {
 		const res = await this.#runner.command(botId, [
 			"sh",
 			"-c",
-			'if kill -0 "$1" 2>/dev/null; then echo RUNNING; else echo EXITED; fi; tail -c 8000 "$2" 2>/dev/null || true',
+			'if kill -0 "$1" 2>/dev/null; then echo RUNNING; tail -c 8000 "$2" 2>/dev/null || true; else echo EXITED; tail -c 8000 "$2" 2>/dev/null || true; rm -f "$2" 2>/dev/null || true; fi',
 			"sh",
 			String(record.pid),
 			record.logFile,
 		]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr.trim() || "Failed to inspect background process status.");
+		}
 		const [statusLine, ...rest] = res.stdout.split("\n");
-		const running = statusLine?.trim() === "RUNNING";
+		const trimmedStatus = statusLine?.trim();
+		if (trimmedStatus !== "RUNNING" && trimmedStatus !== "EXITED") {
+			throw new Error("Unexpected background process status response.");
+		}
+		const running = trimmedStatus === "RUNNING";
 		if (!running) this.#bgProcesses.delete(processId);
 		return {
 			content: [

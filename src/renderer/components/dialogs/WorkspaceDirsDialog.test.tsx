@@ -307,6 +307,67 @@ describe("WorkspaceDirsDialog", () => {
 		expect(toasts.some(toast => toast.variant === "error" && (toast.message ?? "").includes("/move"))).toBe(true);
 		expect(document.body.textContent ?? "").toContain(EXTRA);
 	});
+
+	it("blocks duplicate folder pickers during add and discards the result if the dialog closes mid-pick", async () => {
+		const picked = Promise.withResolvers<string[] | null>();
+		const omp = installMockOmp();
+		omp.system.showOpenDialog.mockReturnValue(picked.promise);
+		useUiStore.getState().openWorkspaceDirs();
+		await mount(<WorkspaceDirsDialog />);
+
+		const addBtn = findButton("Add directory");
+		await click(addBtn);
+		expect(addBtn.disabled).toBe(true);
+		await click(addBtn);
+		expect(omp.system.showOpenDialog).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			useUiStore.getState().closeWorkspaceDirs();
+		});
+		await act(async () => {
+			picked.resolve(["/work/late"]);
+			await Promise.resolve();
+		});
+		await flush();
+		expect(omp.rpc.addDirectory).not.toHaveBeenCalled();
+	});
+
+	it("does not deadlock mutating/close when Retry runs during an in-flight add", async () => {
+		const picked = Promise.withResolvers<string[] | null>();
+		const omp = installMockOmp({
+			rpc: {
+				getDirectories: vi
+					.fn<() => Promise<RpcResponse>>()
+					.mockResolvedValueOnce(failure("initial load failed"))
+					.mockResolvedValue(success(directories(CWD, EXTRA))),
+			},
+		});
+		omp.system.showOpenDialog.mockReturnValueOnce(picked.promise);
+		useUiStore.getState().openWorkspaceDirs();
+		await mount(<WorkspaceDirsDialog />);
+
+		const addBtn = findButton("Add directory");
+		await click(addBtn);
+		expect(addBtn.disabled).toBe(true);
+
+		// Retry bumps loadGenRef only — must not prevent onAdd's finally from clearing mutating.
+		await click(findButton("Retry"));
+		await flush();
+		expect(omp.rpc.getDirectories).toHaveBeenCalledTimes(2);
+
+		await act(async () => {
+			picked.resolve(null);
+			await Promise.resolve();
+		});
+		await flush();
+
+		expect(findButton("Add directory").disabled).toBe(false);
+		const closeBtn = buttons().find(b => b.getAttribute("aria-label") === "Close");
+		if (!closeBtn) throw new Error("close button not found");
+		await click(closeBtn);
+		await flush();
+		expect(useUiStore.getState().workspaceDirsOpen).toBe(false);
+	});
 });
 
 describe("CurrentWorkspaceControl", () => {

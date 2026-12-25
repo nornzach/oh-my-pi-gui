@@ -38,7 +38,7 @@ import type {
 	BotRun,
 	BotToolStep,
 } from "../../../shared/bot-protocol";
-import { cx } from "../../lib/format";
+import { cx, escapeRegExp } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownRenderer } from "../../lib/markdown";
@@ -55,7 +55,14 @@ import { Button } from "../common";
 import { Collapse } from "../common/Collapse";
 import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
-import { BotAttachmentTray, BotMessageAttachments, readBotAttachmentsFromFiles } from "./BotAttachments";
+import {
+	BotAttachmentTray,
+	BotMessageAttachments,
+	formatAttachmentSize,
+	MAX_REMOTE_ATTACHMENT_BYTES,
+	readBotAttachmentsFromFiles,
+	revokeAttachmentBlobUrls,
+} from "./BotAttachments";
 import type { BotDrawerTab } from "./BotChatPanel";
 import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
@@ -97,6 +104,19 @@ const EMPTY_GROUP_MESSAGES: BotGroupMessage[] = [];
 const EMPTY_STREAMING_MAP: Record<string, string> = {};
 const EMPTY_STEPS: BotToolStep[] = [];
 
+function escapeAttrSelector(value: string): string {
+	if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+		return CSS.escape(value);
+	}
+	return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function textContainsMention(text: string, botName: string): boolean {
+	const escaped = escapeRegExp(botName);
+	const pattern = new RegExp(`(?:^|\\s)@${escaped}(?=$|[\\s,.:;!?()\\[\\]{}"'，。！？；：、])`, "i");
+	return pattern.test(text);
+}
+
 type MentionCandidate =
 	| { kind: "everyone"; id: "__everyone__"; name: "everyone"; role?: string }
 	| { kind: "bot"; id: string; name: string; role?: string; bot: BotProfile };
@@ -112,6 +132,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	activeRunByBotId,
 	groupStepsByRun,
 	showToolSteps,
+	cancellingRunIds,
 	onCancelRun,
 }: {
 	groupId: string;
@@ -120,6 +141,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	activeRunByBotId: Map<string, BotRun>;
 	groupStepsByRun: Map<string, BotToolStep[]>;
 	showToolSteps: boolean;
+	cancellingRunIds: ReadonlySet<string>;
 	onCancelRun: (runId: string) => void;
 }) {
 	const t = useT();
@@ -128,56 +150,70 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 		() => Object.entries(streamingMap).filter(([, text]) => text.length > 0),
 		[streamingMap],
 	);
-	const runningMemberBots = useMemo(() => {
+	const runningBotEntries = useMemo(() => {
 		const streamingIds = new Set(streamingEntries.map(([id]) => id));
-		return memberBots.filter(b => activeRunByBotId.has(b.id) && !streamingIds.has(b.id));
-	}, [memberBots, activeRunByBotId, streamingEntries]);
+		const entries: Array<{ botId: string; bot?: BotProfile; run: BotRun }> = [];
+		const seen = new Set<string>();
+		for (const member of memberBots) {
+			const run = activeRunByBotId.get(member.id);
+			if (run && !streamingIds.has(member.id)) {
+				entries.push({ botId: member.id, bot: member, run });
+				seen.add(member.id);
+			}
+		}
+		for (const [botId, run] of activeRunByBotId) {
+			if (seen.has(botId) || streamingIds.has(botId)) continue;
+			entries.push({ botId, bot: botById.get(botId), run });
+		}
+		return entries;
+	}, [memberBots, botById, activeRunByBotId, streamingEntries]);
 
 	return (
 		<>
-			{runningMemberBots.map(member => {
-				const activeRun = activeRunByBotId.get(member.id);
-				const activeRunId = activeRun?.id;
-				const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+			{runningBotEntries.map(({ botId, bot: member, run: activeRun }) => {
+				const activeRunId = activeRun.id;
+				const activeSteps = groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS;
 				const runningStep =
 					activeSteps.find(step => step.state === "running") ?? activeSteps[activeSteps.length - 1];
-				const isRetrying = Boolean(
-					activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0,
-				);
+				const isRetrying = typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0;
+				const isCancelling = cancellingRunIds.has(activeRunId);
 				const progressLabel = isRetrying
 					? t("bots.retrying", {
-							attempt: activeRun?.retryAttempt ?? 1,
-							max: activeRun?.retryMaxAttempts ?? 3,
+							attempt: activeRun.retryAttempt ?? 1,
+							max: activeRun.retryMaxAttempts ?? 3,
 						})
 					: showToolSteps
 						? t("bots.thinking")
 						: friendlyToolProgressLabel(runningStep, botById, t) || t("bots.thinking");
 				return (
-					<div key={`thinking-${member.id}`} className="omp-msg-enter flex items-start gap-3">
+					<div key={`thinking-${botId}`} className="omp-msg-enter flex items-start gap-3">
 						<div className="mt-0.5 shrink-0">
-							<BotAvatar
-								botId={member.id}
-								color={member.avatarColor}
-								interactive={false}
-								shape={member.avatarShape}
-								size={34}
-								state="working"
-							/>
+							{member ? (
+								<BotAvatar
+									botId={member.id}
+									color={member.avatarColor}
+									interactive={false}
+									shape={member.avatarShape}
+									size={34}
+									state="working"
+								/>
+							) : (
+								<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
+							)}
 						</div>
 						<div className="flex min-w-0 flex-1 flex-col gap-1.5">
 							<div className="flex items-center gap-2">
-								<span className="text-omp-sm font-semibold text-(--omp-text)">{member.name}</span>
-								{activeRunId && (
-									<button
-										type="button"
-										onClick={() => onCancelRun(activeRunId)}
-										title={t("bots.stopRun")}
-										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
-									>
-										<Square size={9} className="fill-current" />
-										<span>{t("bots.stopRun")}</span>
-									</button>
-								)}
+								<span className="text-omp-sm font-semibold text-(--omp-text)">{member?.name ?? botId}</span>
+								<button
+									type="button"
+									disabled={isCancelling}
+									onClick={() => onCancelRun(activeRunId)}
+									title={t("bots.stopRun")}
+									className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-45"
+								>
+									<Square size={9} className="fill-current" />
+									<span>{t("bots.stopRun")}</span>
+								</button>
 							</div>
 							{showToolSteps && activeSteps.length > 0 && <ToolRunGroup steps={activeSteps} />}
 							{(isRetrying || !(showToolSteps && activeSteps.length > 0)) && (
@@ -192,6 +228,9 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 									>
 										{isRetrying ? <RotateCw size={12} className="animate-spin shrink-0" /> : <WorkingDots />}
 										<span>{progressLabel}</span>
+										{isRetrying && activeRun.retryReason && (
+											<span className="truncate text-omp-xxs opacity-80">· {activeRun.retryReason}</span>
+										)}
 									</div>
 								</div>
 							)}
@@ -204,6 +243,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 				const senderBot = botById.get(botId);
 				const activeRunId = activeRunByBotId.get(botId)?.id;
 				const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+				const isCancelling = Boolean(activeRunId && cancellingRunIds.has(activeRunId));
 				return (
 					<div key={`stream-${botId}`} className="flex items-start gap-3">
 						<div className="mt-0.5 shrink-0">
@@ -226,9 +266,10 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 								{activeRunId && (
 									<button
 										type="button"
+										disabled={isCancelling}
 										onClick={() => onCancelRun(activeRunId)}
 										title={t("bots.stopRun")}
-										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error)"
+										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-45"
 									>
 										<Square size={9} className="fill-current" />
 										<span>{t("bots.stopRun")}</span>
@@ -250,7 +291,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 interface GroupMessageRowProps {
 	msg: BotGroupMessage;
 	senderBot?: BotProfile;
-	fallbackBotId?: string;
+	attachmentBotId?: string;
 	showTimeGap: boolean;
 	isGroupedContinuation: boolean;
 	animateItem: boolean;
@@ -275,7 +316,7 @@ interface GroupMessageRowProps {
 const GroupMessageRow = memo(function GroupMessageRow({
 	msg,
 	senderBot,
-	fallbackBotId,
+	attachmentBotId,
 	showTimeGap,
 	isGroupedContinuation,
 	animateItem,
@@ -292,7 +333,6 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	onViewCardAction,
 }: GroupMessageRowProps) {
 	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
-	const attachmentBotId = msg.senderBotId ?? fallbackBotId;
 	const handleUserQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
 	const handleBotQuote = useCallback(
 		() => onQuote(toBlockquote(msg.content), senderBot?.name),
@@ -573,13 +613,27 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 
 	const [dragActive, setDragActive] = useState(false);
 	const [sending, setSending] = useState(false);
+	const [stopping, setStopping] = useState(false);
+	const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set());
+	const sendingCountRef = useRef(0);
+	const composerSendingRef = useRef(false);
+	const stoppingRef = useRef(false);
+	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
+	const mountedRef = useRef(true);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [mentionState, setMentionState] = useState<{ filter: string; start: number; end: number } | null>(null);
 	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
 	const [connectorsOpen, setConnectorsOpen] = useState(false);
-	const primaryGroupBotId = group.adminBotId ?? bots.find(b => group.memberIds.includes(b.id))?.id;
+	const botById = useMemo(() => {
+		const map = new Map<string, BotProfile>();
+		for (const bot of bots) map.set(bot.id, bot);
+		return map;
+	}, [bots]);
+	const primaryGroupBotId =
+		(group.adminBotId && botById.has(group.adminBotId) ? group.adminBotId : undefined) ??
+		bots.find(b => group.memberIds.includes(b.id))?.id;
 	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
 	const matchingPendingOAuth =
 		pendingOAuth &&
@@ -598,6 +652,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
 	const timeNow = useMinuteTick(true);
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
+	const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, boolean>>({});
+	const resolvingApprovalsRef = useRef<Set<string>>(new Set());
 	const [findOpen, setFindOpen] = useState(false);
 	const [findFocusNonce, setFindFocusNonce] = useState(0);
 	const [findScrollNonce, setFindScrollNonce] = useState(0);
@@ -610,6 +666,45 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 	const mentionContainerRef = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear transient UI state when group or host mode changes without remount
+	useEffect(() => {
+		setActionError(null);
+		setMentionState(null);
+		setConnectorsOpen(false);
+		setSlashDismissed(false);
+		setFindOpen(false);
+		setFindQuery("");
+		setExpandedApprovals({});
+		setPendingJumpTarget(null);
+		setHighlightedRunId(null);
+		setHighlightedMessageId(null);
+		dragDepthRef.current = 0;
+		setDragActive(false);
+	}, [group.id, hostMode]);
+
+	useEffect(() => {
+		if (!dragActive) return;
+		const resetDrag = () => {
+			dragDepthRef.current = 0;
+			setDragActive(false);
+		};
+		window.addEventListener("dragend", resetDrag);
+		window.addEventListener("drop", resetDrag);
+		window.addEventListener("blur", resetDrag);
+		return () => {
+			window.removeEventListener("dragend", resetDrag);
+			window.removeEventListener("drop", resetDrag);
+			window.removeEventListener("blur", resetDrag);
+		};
+	}, [dragActive]);
 
 	useEffect(() => {
 		if (!targetKey) return;
@@ -629,11 +724,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const visibleGroupMsgs = useMemo(() => messages.filter(msg => !isHiddenBotStubMessage(msg)), [messages]);
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
-	const botById = useMemo(() => {
-		const map = new Map<string, BotProfile>();
-		for (const bot of bots) map.set(bot.id, bot);
-		return map;
-	}, [bots]);
 
 	const mentionCandidates = useMemo<MentionCandidate[]>(() => {
 		if (!mentionState) return [];
@@ -683,12 +773,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const activeRunByBotId = useMemo(() => {
 		const map = new Map<string, BotRun>();
 		for (const run of groupRuns) {
-			if (run.state === "running" && group.memberIds.includes(run.botId) && !map.has(run.botId)) {
+			if (run.state === "running" && !map.has(run.botId)) {
 				map.set(run.botId, run);
 			}
 		}
 		return map;
-	}, [groupRuns, group.memberIds]);
+	}, [groupRuns]);
 
 	const queuedGroupRuns = useMemo(
 		() => groupRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
@@ -906,6 +996,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return extras.slice(-5);
 	}, [groupStepsByRun, messages, activeRunByBotId]);
 
+	const subApprovals = useMemo(() => approvals.filter(a => !a.groupId), [approvals]);
+
 	const groupPendingApprovals = useMemo(() => {
 		const activeDelegationTargetBots = new Set(
 			groupDelegations.filter(d => d.state === "running" || d.state === "waiting").map(d => d.toBotId),
@@ -1071,7 +1163,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	useEffect(() => {
 		if (!activeFindMsgId) return;
 		void findScrollNonce;
-		const node = scrollContainerRef.current?.querySelector<HTMLElement>(`[data-bot-message-id="${activeFindMsgId}"]`);
+		const node = scrollContainerRef.current?.querySelector<HTMLElement>(
+			`[data-bot-message-id="${escapeAttrSelector(activeFindMsgId)}"]`,
+		);
 		node?.scrollIntoView({ block: "center", behavior: "smooth" });
 	}, [activeFindMsgId, findScrollNonce]);
 
@@ -1130,11 +1224,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			const root = scrollContainerRef.current;
 			if (!root || visibleGroupMsgs.length === 0) return null;
 			if (pendingJumpTarget.messageId) {
-				const byMsg = root.querySelector<HTMLElement>(`[data-bot-message-id="${pendingJumpTarget.messageId}"]`);
+				const byMsg = root.querySelector<HTMLElement>(
+					`[data-bot-message-id="${escapeAttrSelector(pendingJumpTarget.messageId)}"]`,
+				);
 				if (byMsg) return byMsg;
 			}
 			if (pendingJumpTarget.runId) {
-				return root.querySelector<HTMLElement>(`[data-run-id="${pendingJumpTarget.runId}"]`);
+				return root.querySelector<HTMLElement>(`[data-run-id="${escapeAttrSelector(pendingJumpTarget.runId)}"]`);
 			}
 			return null;
 		};
@@ -1180,22 +1276,27 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.defaultPrevented) return;
-			if (event.key === "Escape") {
-				event.preventDefault();
-				event.stopPropagation();
-				setMentionState(null);
-			}
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key !== "Escape") return;
+			if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			event.preventDefault();
+			event.stopPropagation();
+			setMentionState(null);
 		};
 		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
 			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [mentionPopoverOpen]);
 
-	const updateMentionAtCaret = useCallback((value: string, caret: number) => {
+	const updateMentionAtCaret = useCallback((value: string, caret: number, selectionEnd?: number) => {
+		if (selectionEnd !== undefined && selectionEnd !== caret) {
+			setMentionState(null);
+			return;
+		}
 		const before = value.slice(0, caret);
 		const match = before.match(/(?:^|\s)@([^\s@]*)$/);
 		if (!match) {
@@ -1204,14 +1305,20 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 		const token = match[1] ?? "";
 		const start = caret - token.length - 1;
-		setMentionState({ filter: token, start, end: caret });
-		setMentionSelectedIdx(0);
+		setMentionState(prev => {
+			if (prev && prev.filter === token && prev.start === start && prev.end === caret) {
+				return prev;
+			}
+			setMentionSelectedIdx(0);
+			return { filter: token, start, end: caret };
+		});
 	}, []);
 
-	const handleDraftChange = (value: string, caret?: number) => {
+	const handleDraftChange = (value: string, caret?: number, selectionEnd?: number) => {
 		useInputHistoryStore.getState().resetNav();
+		if (slashDismissed) setSlashDismissed(false);
 		setDraft(value);
-		updateMentionAtCaret(value, caret ?? value.length);
+		updateMentionAtCaret(value, caret ?? value.length, selectionEnd);
 	};
 
 	const insertMention = (botName: string) => {
@@ -1219,10 +1326,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		const active = mentionState;
 		let next: string;
 		let nextCaret: number;
-		if (active && active.start >= 0 && active.end <= current.length) {
-			const inserted = `@${botName} `;
-			next = `${current.slice(0, active.start)}${inserted}${current.slice(active.end)}`;
-			nextCaret = active.start + inserted.length;
+		if (active && active.start >= 0 && active.end <= current.length && current[active.start] === "@") {
+			const suffix = current.slice(active.end);
+			const hasLeadingSpace = /^[ \t]/.test(suffix);
+			const inserted = hasLeadingSpace ? `@${botName}` : `@${botName} `;
+			next = `${current.slice(0, active.start)}${inserted}${suffix}`;
+			nextCaret = active.start + inserted.length + (hasLeadingSpace ? 1 : 0);
 		} else {
 			const inserted = `@${botName} `;
 			const spacer = current && !/\s$/.test(current) ? " " : "";
@@ -1245,6 +1354,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			const prefixed = mentionName ? `@${mentionName}\n${quoteMarkdown}` : quoteMarkdown;
 			const next = insertQuote(current, caret, prefixed);
 			setDraft(next.text);
+			setMentionState(null);
 			requestAnimationFrame(() => {
 				textareaRef.current?.focus();
 				textareaRef.current?.setSelectionRange?.(next.caret, next.caret);
@@ -1256,6 +1366,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const handleEditResend = useCallback(
 		(text: string) => {
 			setDraft(text);
+			setMentionState(null);
 			requestAnimationFrame(() => {
 				textareaRef.current?.focus();
 				textareaRef.current?.setSelectionRange?.(text.length, text.length);
@@ -1268,14 +1379,31 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		async (fileList: FileList | File[]) => {
 			const files = Array.from(fileList);
 			if (files.length === 0) return;
+			const startHostMode = hostMode;
 			try {
-				const parsed = await readBotAttachmentsFromFiles(files, hostMode !== "local");
+				const parsed = await readBotAttachmentsFromFiles(files, startHostMode !== "local", {
+					onOversized: skipped => {
+						if (!mountedRef.current || useBotHostStore.getState().hostMode !== startHostMode) return;
+						setActionError(
+							t("bots.attachmentTooLarge", {
+								names: skipped.map(item => item.name).join(", "),
+								max: formatAttachmentSize(MAX_REMOTE_ATTACHMENT_BYTES),
+							}),
+						);
+					},
+				});
+				if (!mountedRef.current || useBotHostStore.getState().hostMode !== startHostMode) {
+					revokeAttachmentBlobUrls(parsed);
+					return;
+				}
 				if (parsed.length > 0) setPendingAttachments(prev => [...prev, ...parsed]);
 			} catch (err) {
-				setActionError(botErrorMessage(err));
+				if (mountedRef.current && useBotHostStore.getState().hostMode === startHostMode) {
+					setActionError(botErrorMessage(err));
+				}
 			}
 		},
-		[hostMode, setPendingAttachments],
+		[hostMode, setPendingAttachments, t],
 	);
 
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1316,11 +1444,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const sendGroupContent = useCallback(
 		async (text: string, attachmentsToSend?: BotAttachment[], options?: { fromComposer?: boolean }) => {
 			const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
+			if (fromComposer && composerSendingRef.current) return;
 			const trimmed = text.trim();
+			const startState = useBotHostStore.getState();
+			const startHostMode = startState.hostMode;
+			const startHostUrl = startState.connection?.baseUrl ?? null;
 			const list = fromComposer
-				? (useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
+				? (startState.draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
 				: (attachmentsToSend ?? []);
 			if (!trimmed && list.length === 0) return;
+			if (fromComposer) composerSendingRef.current = true;
+			sendingCountRef.current += 1;
 			setSending(true);
 			setActionError(null);
 			clearUnreadDivider(targetKey);
@@ -1336,43 +1470,117 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				else await sendGroupMessage(group.id, trimmed);
 				scrollToBottom();
 			} catch (err) {
-				if (fromComposer) {
-					setTargetDraft(targetKey, { text: trimmed, attachments: list });
+				const currentState = useBotHostStore.getState();
+				const hostChanged =
+					currentState.hostMode !== startHostMode || (currentState.connection?.baseUrl ?? null) !== startHostUrl;
+				if (!hostChanged) {
+					if (fromComposer) {
+						const liveDraft = currentState.draftsByTarget[targetKey];
+						const nextText = liveDraft?.text?.trim() ? liveDraft.text : trimmed;
+						const nextAttachments = liveDraft?.attachments?.length ? liveDraft.attachments : list;
+						setTargetDraft(targetKey, { text: nextText, attachments: nextAttachments });
+					}
+					if (mountedRef.current) setActionError(botErrorMessage(err));
 				}
-				setActionError(botErrorMessage(err));
+				throw err;
 			} finally {
-				setSending(false);
+				if (fromComposer) composerSendingRef.current = false;
+				sendingCountRef.current = Math.max(0, sendingCountRef.current - 1);
+				if (mountedRef.current && sendingCountRef.current === 0) setSending(false);
 			}
 		},
 		[clearTargetDraft, clearUnreadDivider, group.id, scrollToBottom, sendGroupMessage, setTargetDraft, targetKey],
 	);
 
-	const handleSend = () => sendGroupContent(draft, undefined, { fromComposer: true });
+	const handleResolveApproval = useCallback(
+		async (approvalId: string, approved: boolean, choice?: string) => {
+			if (resolvingApprovalsRef.current.has(approvalId)) return;
+			resolvingApprovalsRef.current.add(approvalId);
+			setResolvingApprovals(prev => ({ ...prev, [approvalId]: true }));
+			try {
+				await resolveApproval(approvalId, approved, choice);
+			} catch (err) {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+			} finally {
+				resolvingApprovalsRef.current.delete(approvalId);
+				if (mountedRef.current) {
+					setResolvingApprovals(prev => {
+						if (!prev[approvalId]) return prev;
+						const next = { ...prev };
+						delete next[approvalId];
+						return next;
+					});
+				}
+			}
+		},
+		[resolveApproval],
+	);
+
+	const handleAnswerDelegation = useCallback(
+		async (workRef: string, answer: string) => {
+			const res = await answerDelegation(workRef, answer);
+			if (!res.ok && res.error && mountedRef.current) setActionError(res.error);
+			return res;
+		},
+		[answerDelegation],
+	);
+
+	const handleSelectBot = useCallback(
+		(id: string) => {
+			if (onSelectBot) onSelectBot(id);
+			else setActiveBotId(id);
+		},
+		[onSelectBot, setActiveBotId],
+	);
+
+	const handleSend = () => {
+		const liveDraft = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? draft;
+		return sendGroupContent(liveDraft, undefined, { fromComposer: true }).catch(() => undefined);
+	};
 
 	const handleRetryBotMessage = useCallback(
 		(prompt: BotGroupMessage, botName?: string) => {
 			let retryText = prompt.content;
-			if (botName && memberBots.length > 1 && !retryText.toLowerCase().includes(`@${botName.toLowerCase()}`)) {
+			if (botName && memberBots.length > 1 && !textContainsMention(retryText, botName)) {
 				retryText = retryText.trim() ? `@${botName} ${retryText.trim()}` : `@${botName}`;
 			}
-			void sendGroupContent(retryText, prompt.attachments ?? [], { fromComposer: false });
+			void sendGroupContent(retryText, prompt.attachments ?? [], { fromComposer: false }).catch(() => undefined);
 		},
 		[memberBots.length, sendGroupContent],
 	);
 
 	const handleViewCardAction = useCallback(
 		async (messageId: string, value: string, options?: { dismissed?: boolean }) => {
-			await answerViewCard("group", group.id, messageId, value, options?.dismissed);
+			const ok = await answerViewCard("group", group.id, messageId, value, options?.dismissed);
+			if (!ok) {
+				const state = useBotHostStore.getState();
+				const isDisconnected =
+					state.hostMode !== "local" && (!state.connection || state.connectionState !== "connected");
+				if (mountedRef.current) {
+					setActionError(isDisconnected ? t("bots.error.notConnected") : t("bots.error.generic"));
+				}
+				throw new Error("View card answer failed.");
+			}
 			if (!options?.dismissed) {
 				await sendGroupContent(value, [], { fromComposer: false });
 			}
 		},
-		[answerViewCard, group.id, sendGroupContent],
+		[answerViewCard, group.id, sendGroupContent, t],
 	);
 
 	const handleCancelMemberRun = useCallback(
 		(runId: string) => {
-			void cancelRun(runId).catch(err => setActionError(botErrorMessage(err)));
+			if (cancellingRunIdsRef.current.has(runId)) return;
+			cancellingRunIdsRef.current.add(runId);
+			setCancellingRunIds(new Set(cancellingRunIdsRef.current));
+			void cancelRun(runId)
+				.catch(err => {
+					if (mountedRef.current) setActionError(botErrorMessage(err));
+				})
+				.finally(() => {
+					cancellingRunIdsRef.current.delete(runId);
+					if (mountedRef.current) setCancellingRunIds(new Set(cancellingRunIdsRef.current));
+				});
 		},
 		[cancelRun],
 	);
@@ -1384,7 +1592,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		try {
 			await loadOlderGroupMessages(group.id);
 		} catch (err) {
-			setActionError(botErrorMessage(err));
+			if (mountedRef.current) setActionError(botErrorMessage(err));
 			return;
 		}
 		requestAnimationFrame(() => {
@@ -1396,7 +1604,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	}, [group.id, loadOlderGroupMessages]);
 
 	const handleRetryFailedGroupRuns = () => {
-		if (!retryableGroupUserMessage || failedGroupRuns.length === 0) return;
+		if (!retryableGroupUserMessage || failedGroupRuns.length === 0 || sending) return;
 		let retryText = retryableGroupUserMessage.content;
 		const failedBotIds = new Set(failedGroupRuns.map(run => run.botId));
 		const isSubset = memberBots.length > 1 && failedBotIds.size < memberBots.length;
@@ -1404,22 +1612,30 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			const failedNames = failedGroupRuns
 				.map(run => botById.get(run.botId)?.name)
 				.filter((name): name is string => Boolean(name));
-			const missingMentions = failedNames.filter(
-				name => !retryText.toLowerCase().includes(`@${name.toLowerCase()}`),
-			);
+			if (failedNames.length === 0) return;
+			const missingMentions = failedNames.filter(name => !textContainsMention(retryText, name));
 			if (missingMentions.length > 0) {
 				const prefix = missingMentions.map(name => `@${name}`).join(" ");
 				retryText = retryText.trim() ? `${prefix} ${retryText.trim()}` : prefix;
 			}
 		}
-		void sendGroupContent(retryText, retryableGroupUserMessage.attachments ?? [], { fromComposer: false });
+		void sendGroupContent(retryText, retryableGroupUserMessage.attachments ?? [], { fromComposer: false }).catch(
+			() => undefined,
+		);
 	};
 
 	const handleStopGroupRuns = async () => {
-		if (activeGroupRuns.length === 0) return;
-		const results = await Promise.allSettled(activeGroupRuns.map(run => cancelRun(run.id)));
-		const rejected = results.find((res): res is PromiseRejectedResult => res.status === "rejected");
-		if (rejected) setActionError(botErrorMessage(rejected.reason));
+		if (activeGroupRuns.length === 0 || stoppingRef.current) return;
+		stoppingRef.current = true;
+		setStopping(true);
+		try {
+			const results = await Promise.allSettled(activeGroupRuns.map(run => cancelRun(run.id)));
+			const rejected = results.find((res): res is PromiseRejectedResult => res.status === "rejected");
+			if (rejected && mountedRef.current) setActionError(botErrorMessage(rejected.reason));
+		} finally {
+			stoppingRef.current = false;
+			if (mountedRef.current) setStopping(false);
+		}
 	};
 
 	const hasTranscript =
@@ -1461,7 +1677,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		tabId: activeTabId,
 		textareaRef,
 		send: text => {
-			void sendGroupContent(text);
+			void sendGroupContent(text).catch(() => undefined);
 		},
 		getDraft: () => useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "",
 		setDraft,
@@ -1492,8 +1708,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const handleSelectSlash = (item: BotSlashItem) => {
 		setSlashDismissed(false);
 		if (item.kind === "skill" && item.insertText) {
-			setDraft(item.insertText);
-			textareaRef.current?.focus();
+			const nextText = item.insertText;
+			setDraft(nextText);
+			requestAnimationFrame(() => {
+				textareaRef.current?.focus();
+				textareaRef.current?.setSelectionRange?.(nextText.length, nextText.length);
+			});
 			return;
 		}
 		setDraft("");
@@ -1502,7 +1722,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		} else if (item.id === "logs") {
 			onOpenDrawer?.("activity", "logs");
 		} else if (item.id === "compact") {
-			void sendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false });
+			void sendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
 		}
 	};
 
@@ -1632,18 +1852,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 													delegations={item.delegations}
 													botsById={botById}
 													mode={displayPrefs.delegationDisplay}
-													approvals={approvals.filter(a => !a.groupId)}
-													onResolveApproval={(id, approved, choice) =>
-														resolveApproval(id, approved, choice).catch(err =>
-															setActionError(botErrorMessage(err)),
-														)
-													}
-													onAnswerDelegation={async (workRef, answer) => {
-														const res = await answerDelegation(workRef, answer);
-														if (!res.ok && res.error) setActionError(res.error);
-														return res;
-													}}
-													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
+													approvals={subApprovals}
+													onResolveApproval={handleResolveApproval}
+													onAnswerDelegation={handleAnswerDelegation}
+													onSelectBot={handleSelectBot}
 												/>
 											</div>
 										</Fragment>
@@ -1653,7 +1865,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 									const delegation = item.delegation;
 									const pendingSubApproval =
 										delegation.state === "running" || delegation.state === "waiting"
-											? approvals.find(a => !a.groupId && a.botId === delegation.toBotId)
+											? subApprovals.find(a => a.botId === delegation.toBotId)
 											: undefined;
 									return (
 										<Fragment key={item.id}>
@@ -1666,17 +1878,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 													mode={displayPrefs.delegationDisplay}
 													livePhrase={workingPhrases[delegation.toBotId]}
 													pendingApproval={pendingSubApproval}
-													onResolveApproval={(id, approved, choice) =>
-														resolveApproval(id, approved, choice).catch(err =>
-															setActionError(botErrorMessage(err)),
-														)
-													}
-													onAnswerDelegation={async (workRef, answer) => {
-														const res = await answerDelegation(workRef, answer);
-														if (!res.ok && res.error) setActionError(res.error);
-														return res;
-													}}
-													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
+													onResolveApproval={handleResolveApproval}
+													onAnswerDelegation={handleAnswerDelegation}
+													onSelectBot={handleSelectBot}
 												/>
 											</div>
 										</Fragment>
@@ -1726,6 +1930,15 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 									(!msg.runId || !prevMsg.runId || prevMsg.runId === msg.runId) &&
 									!shouldBreakMessageGroup(prevMsg.createdAt, msg.createdAt);
 
+								const attachmentBotId =
+									(msg.senderBotId && (botById.size === 0 || botById.has(msg.senderBotId))
+										? msg.senderBotId
+										: undefined) ??
+									msg.mentions?.find(id => botById.has(id)) ??
+									primaryGroupBotId ??
+									msg.senderBotId ??
+									msg.mentions?.[0];
+
 								return (
 									<Fragment key={msg.id}>
 										{timeSeparator}
@@ -1733,7 +1946,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										<GroupMessageRow
 											msg={msg}
 											senderBot={senderBot}
-											fallbackBotId={primaryGroupBotId}
+											attachmentBotId={attachmentBotId}
 											showTimeGap={showTimeGap}
 											isGroupedContinuation={isGroupedContinuation}
 											animateItem={animateItem}
@@ -1807,11 +2020,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								activeRunByBotId={activeRunByBotId}
 								groupStepsByRun={groupStepsByRun}
 								showToolSteps={displayPrefs.showToolSteps}
+								cancellingRunIds={cancellingRunIds}
 								onCancelRun={handleCancelMemberRun}
 							/>
 
 							{queuedGroupRuns.map(run => {
 								const queuedBot = botById.get(run.botId);
+								const isCancellingQueued = cancellingRunIds.has(run.id);
 								return (
 									<div
 										key={`group-queued-${run.id}`}
@@ -1835,10 +2050,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											<span className="text-omp-xxs text-(--omp-dim)">{t("bots.runState.queued")}</span>
 											<button
 												type="button"
+												disabled={isCancellingQueued}
 												onClick={() => handleCancelMemberRun(run.id)}
 												aria-label={t("bots.cancelQueued")}
 												title={t("bots.cancelQueued")}
-												className="rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+												className="rounded-full p-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-45"
 											>
 												<X size={12} />
 											</button>
@@ -1991,9 +2207,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										<Button
 											size="sm"
 											variant="secondary"
+											disabled={Boolean(resolvingApprovals[approval.id])}
 											onClick={() =>
-												void resolveApproval(approval.id, false).catch(err =>
-													setActionError(botErrorMessage(err)),
+												void handleResolveApproval(
+													approval.id,
+													false,
+													hasExplicitOptions ? denyLabel : undefined,
 												)
 											}
 										>
@@ -2005,12 +2224,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 												key={option}
 												size="sm"
 												variant={index === 0 ? "primary" : "secondary"}
+												disabled={Boolean(resolvingApprovals[approval.id])}
 												onClick={() =>
-													void resolveApproval(
+													void handleResolveApproval(
 														approval.id,
 														true,
 														hasExplicitOptions ? option : undefined,
-													).catch(err => setActionError(botErrorMessage(err)))
+													)
 												}
 											>
 												{index === 0 && <Check size={12} className="mr-1" />}
@@ -2036,6 +2256,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 							<div
 								id="bot-group-mention-listbox"
 								role="listbox"
+								data-yields-to-dialog=""
 								aria-label={t("bots.mentionPopover")}
 								data-bot-mention-popover=""
 								className="omp-bot-card absolute bottom-full left-0 z-20 mb-2 flex max-h-56 w-64 max-w-full flex-col gap-0.5 overflow-y-auto p-1.5 shadow-(--omp-shadow-lg)"
@@ -2049,9 +2270,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											role="option"
 											aria-selected={active}
 											onMouseDown={event => {
-												event.preventDefault();
-												insertMention(candidate.name);
+												if (event.button === 0) event.preventDefault();
 											}}
+											onClick={() => insertMention(candidate.name)}
 											onMouseEnter={() => setMentionSelectedIdx(index)}
 											className={cx(
 												"omp-bot-row flex items-center gap-2 px-2.5 py-1.5 text-left text-omp-xs text-(--omp-text)",
@@ -2187,12 +2408,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 									}
 									onPaste={handlePaste}
 									onChange={event =>
-										handleDraftChange(event.target.value, event.target.selectionStart ?? undefined)
+										handleDraftChange(
+											event.target.value,
+											event.target.selectionStart ?? undefined,
+											event.target.selectionEnd ?? undefined,
+										)
 									}
 									onSelect={event =>
 										updateMentionAtCaret(
 											event.currentTarget.value,
 											event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+											event.currentTarget.selectionEnd ?? undefined,
 										)
 									}
 									onKeyDown={event => {
@@ -2291,8 +2517,16 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											}
 										}
 										const sendPressed = shiftEnterToSend
-											? event.key === "Enter" && event.shiftKey
-											: event.key === "Enter" && !event.shiftKey;
+											? event.key === "Enter" &&
+												event.shiftKey &&
+												!event.metaKey &&
+												!event.ctrlKey &&
+												!event.altKey
+											: event.key === "Enter" &&
+												!event.shiftKey &&
+												!event.metaKey &&
+												!event.ctrlKey &&
+												!event.altKey;
 										if (sendPressed) {
 											event.preventDefault();
 											void handleSend();
@@ -2321,10 +2555,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								{activeGroupRuns.length > 0 && !hasDraftOrFiles ? (
 									<button
 										type="button"
+										disabled={stopping}
 										aria-label={t("bots.stopRun")}
 										title={t("bots.stopRun")}
 										onClick={() => void handleStopGroupRuns()}
-										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110"
+										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
 									>
 										<Square size={12} className="fill-current" />
 									</button>
@@ -2333,10 +2568,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										{activeGroupRuns.length > 0 && (
 											<button
 												type="button"
+												disabled={stopping}
 												aria-label={t("bots.stopRun")}
 												title={t("bots.stopRun")}
 												onClick={() => void handleStopGroupRuns()}
-												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110"
+												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
 											>
 												<Square size={11} className="fill-current" />
 											</button>

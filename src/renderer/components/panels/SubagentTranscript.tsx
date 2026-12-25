@@ -14,7 +14,7 @@ import { useT } from "../../lib/i18n";
 import { messageText } from "../../lib/messages";
 import { toast } from "../../stores/toast";
 import { Button, Spinner } from "../common";
-import { registerTranscriptToolCalls } from "./subagent-graph";
+import { isLiveSubagentStatus, registerTranscriptToolCalls } from "./subagent-graph";
 
 interface TranscriptState {
 	loading: boolean;
@@ -60,12 +60,12 @@ export const SubagentTranscript = memo(function SubagentTranscript({ agent }: { 
 					setState(prev => ({ ...prev, loading: false, hasMore: false }));
 					return;
 				}
-				const data = response.data as {
+				const data = (response.data ?? {}) as {
 					messages?: AgentMessage[];
 					nextByte?: number;
 					reset?: boolean;
 				};
-				const incoming = data.messages ?? [];
+				const incoming = Array.isArray(data.messages) ? data.messages : [];
 				if (tabId) withSessionRuntime(tabId, () => registerTranscriptToolCalls(agent.id, incoming));
 				else registerTranscriptToolCalls(agent.id, incoming);
 				setState(prev => ({
@@ -74,7 +74,7 @@ export const SubagentTranscript = memo(function SubagentTranscript({ agent }: { 
 					nextByte: data.nextByte ?? fromByte,
 					// A still-running agent keeps its load-more affordance even when
 					// caught up (0 new messages) — it doubles as the refresh button.
-					hasMore: incoming.length > 0 || statusRef.current === "started",
+					hasMore: incoming.length > 0 || isLiveSubagentStatus(statusRef.current),
 				}));
 			} catch (cause) {
 				if (version === generation.current) {

@@ -24,7 +24,10 @@ export function storedDepth(value: unknown): TaskDepth {
 	const depth = value as Partial<{ kind: string; rounds: number }>;
 	if (depth.kind === "check" || depth.kind === "goal") return { kind: depth.kind };
 	if (depth.kind === "research") {
-		const rounds = typeof depth.rounds === "number" ? Math.round(depth.rounds) : RESEARCH_ROUNDS.default;
+		const rounds =
+			typeof depth.rounds === "number" && Number.isFinite(depth.rounds)
+				? Math.round(depth.rounds)
+				: RESEARCH_ROUNDS.default;
 		return { kind: "research", rounds: Math.min(RESEARCH_ROUNDS.max, Math.max(RESEARCH_ROUNDS.min, rounds)) };
 	}
 	return DEFAULT_TASK_DEPTH;

@@ -31,6 +31,8 @@ export interface TodoSnapshot {
 
 /** Archive cap — the transcript keeps the newest snapshots, drops the oldest. */
 const HISTORY_LIMIT = 30;
+/** Monotonic suffix so snapshots recorded in the same millisecond at cap never share a React key. */
+let nextSnapshotSeq = 0;
 
 export interface TodoStore {
 	phases: UiTodoPhase[];
@@ -138,7 +140,7 @@ function archiveChange(history: readonly TodoSnapshot[], phases: readonly TodoPh
 	const next =
 		previous && fingerprintTodo(previous.phases) === fingerprintTodo(archivedPhases)
 			? [...history.slice(0, -1), { ...previous, phases: archivedPhases }]
-			: [...history, { id: `todo-snapshot-${ts}-${history.length}`, ts, phases: archivedPhases }];
+			: [...history, { id: `todo-snapshot-${ts}-${++nextSnapshotSeq}`, ts, phases: archivedPhases }];
 	if (next.length > HISTORY_LIMIT) next.shift();
 	return next;
 }

@@ -121,9 +121,23 @@ export function mergeAuthoritativeConnectorItem(
 	prev: BotConnectorItem | undefined,
 	fresh: BotConnectorItem,
 ): BotConnectorItem {
+	const definedFresh: Partial<BotConnectorItem> = {};
+	for (const [key, value] of Object.entries(fresh) as Array<
+		[keyof BotConnectorItem, BotConnectorItem[keyof BotConnectorItem]]
+	>) {
+		if (value !== undefined) {
+			(definedFresh as Record<string, unknown>)[key] = value;
+		}
+	}
 	const merged: BotConnectorItem = {
 		...prev,
-		...fresh,
+		...definedFresh,
+		itemType: fresh.itemType,
+		id: fresh.id,
+		name:
+			fresh.itemType === "plugin" && prev?.name && prev.name.toLowerCase() === fresh.name.toLowerCase()
+				? prev.name
+				: fresh.name,
 		proposedMcp: undefined,
 	};
 	if (fresh.itemType === "mcp") {
@@ -175,9 +189,11 @@ export async function mapWithConcurrency<T, R>(
 	limit: number,
 	fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
+	if (items.length === 0) return [];
+	const concurrency = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 1;
 	const results: R[] = new Array(items.length);
 	let next = 0;
-	const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
 		while (next < items.length) {
 			const index = next++;
 			results[index] = await fn(items[index]!);

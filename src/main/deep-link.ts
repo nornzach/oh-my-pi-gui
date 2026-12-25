@@ -5,12 +5,15 @@
 import { isAbsolute, resolve } from "node:path";
 import { app } from "electron";
 import type { DeepLinkPayload } from "../shared/ipc-types";
-import { isDeepLink, launchArguments, launchFolder, parseLaunchArgv } from "./launch-argv";
+import { isDeepLink, isExistingDirectory, launchArguments, launchFolder, parseLaunchArgv } from "./launch-argv";
 import type { SpawnWindow, WindowManager } from "./window";
 
 const PROTOCOL = "omp";
+/** Valid single-segment session id characters (blocks slashes, control chars, traversal, unbounded payloads). */
+const SESSION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 /** Valid session JSONL entry id characters for `?message=<entry-id>` deep links. */
 const MESSAGE_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+const MAX_QUEUED_LAUNCH_EVENTS = 32;
 
 /**
  * Parse an `omp://` deep link into a renderer payload.
@@ -35,7 +38,7 @@ export function parseDeepLinkUrl(url: string): DeepLinkPayload | null {
 	}
 	if (host === "session") {
 		const sessionId = parsed.pathname.replace(/^\/+|\/+$/g, "");
-		if (!sessionId) return null;
+		if (!sessionId || !SESSION_ID_RE.test(sessionId) || sessionId.includes("..")) return null;
 		const rawMessage = parsed.searchParams.get("message")?.trim() ?? "";
 		const messageId = rawMessage && MESSAGE_ID_RE.test(rawMessage) ? rawMessage : undefined;
 		return messageId ? { action: "switch-session", sessionId, messageId } : { action: "switch-session", sessionId };
@@ -54,7 +57,7 @@ let handler: ((url: string) => void) | undefined;
 app.on("open-url", (event, url) => {
 	event.preventDefault();
 	if (handler) handler(url);
-	else beforeSetup.push(url);
+	else if (beforeSetup.length < MAX_QUEUED_LAUNCH_EVENTS) beforeSetup.push(url);
 });
 
 /** Same replay story for `open -a omp ~/code/x`, which arrives as an open-file. */
@@ -64,7 +67,7 @@ let fileHandler: ((path: string) => void) | undefined;
 app.on("open-file", (event, path) => {
 	event.preventDefault();
 	if (fileHandler) fileHandler(path);
-	else filesBeforeSetup.push(path);
+	else if (filesBeforeSetup.length < MAX_QUEUED_LAUNCH_EVENTS) filesBeforeSetup.push(path);
 });
 
 /** The workspace this launch was pointed at (`omp ~/code/x`), if any. */
@@ -110,10 +113,17 @@ export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnW
  * one. Relative paths resolve against the launcher's cwd, which is never the
  * workspace the user pointed at, so they are refused rather than guessed.
  */
-export function handleOpenPath(path: string, windowManager: WindowManager, spawnWindow: SpawnWindow): void {
+export function handleOpenPath(
+	path: string,
+	windowManager: WindowManager,
+	spawnWindow: SpawnWindow,
+	directoryExists: (target: string) => boolean = isExistingDirectory,
+): void {
 	if (!isAbsolute(path)) return;
 	const target = resolve(path);
+	if (!directoryExists(target)) return;
 	for (const win of windowManager.getAllWindows()) {
+		if (win.isDestroyed()) continue;
 		if (windowManager.recordFor(win)?.cwd !== target) continue;
 		if (win.isMinimized()) win.restore();
 		win.show();
@@ -128,7 +138,7 @@ function handleDeepLink(url: string, windowManager: WindowManager, spawnWindow: 
 	if (!payload) return;
 
 	const win = windowManager.getMainWindow() ?? spawnWindow();
-	if (!win) return;
+	if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
 	windowManager.revealWindow(win);
 	windowManager.openDeepLink(win, payload);
 }

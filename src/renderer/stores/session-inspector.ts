@@ -43,7 +43,7 @@ export function connectSessionInspector(): () => void {
 		if (outgoing) {
 			const updated = next.tabs.find(tab => tab.id === outgoing.id);
 			const owner = inspectorOwner(updated && sameConversation(outgoing, updated) ? updated : outgoing);
-			if (panelVisible) views.set(owner, { panelTab, diffScope });
+			if (panelVisible && (updated || !owner.startsWith("tab:"))) views.set(owner, { panelTab, diffScope });
 			else views.delete(owner);
 		}
 		const view = incoming && views.get(inspectorOwner(incoming));

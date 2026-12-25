@@ -1,4 +1,5 @@
 import { List, Rocket, Send, Skull, Tv } from "lucide-react";
+import { OutputText } from "../../lib/ansi";
 import { cx, formatDuration, resultText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
@@ -441,7 +442,7 @@ function VibeView({ op, args, result, isError, isPartial, partialResult }: ToolR
 
 			{op === "wait" && !isPartial && text.trim() && (
 				<pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-[var(--omp-code-bg)] px-2 py-1.5 font-mono text-omp-sm leading-[1.45] text-[var(--omp-tool-output)]">
-					{text}
+					<OutputText text={text} />
 				</pre>
 			)}
 
@@ -476,7 +477,7 @@ function VibeView({ op, args, result, isError, isPartial, partialResult }: ToolR
 							: "bg-[var(--omp-code-bg)] text-[var(--omp-tool-output)]",
 					)}
 				>
-					{text}
+					<OutputText text={text} />
 				</pre>
 			)}
 		</div>

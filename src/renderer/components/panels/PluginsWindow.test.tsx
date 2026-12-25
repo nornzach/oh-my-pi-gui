@@ -569,4 +569,227 @@ describe("a plugin's page", () => {
 		const input = document.body.querySelector('input[aria-label="Search plugins"]') as unknown as { value: string };
 		expect(input.value).toBe("channels");
 	});
+
+	it("returns to the list on Escape from detail, and lets ConfirmDialog own Escape while open", async () => {
+		installAgent({ plugins: [SLACK] });
+		await openPage();
+		await clickButton("Open Slack");
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+
+		// Open trust ConfirmDialog on top of PluginDetail.
+		await clickButton("Install");
+		expect(pageText()).toContain("Trust and install");
+
+		// Escape closes only ConfirmDialog, leaving PluginDetail open.
+		const esc1 = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+		Object.defineProperty(esc1, "key", { value: "Escape" });
+		await act(async () => {
+			window.dispatchEvent(esc1);
+			document.dispatchEvent(esc1);
+		});
+		await flush();
+		const activeDialogText = () =>
+			[...document.body.querySelectorAll('[role="dialog"]')].map(el => el.textContent ?? "").join("\n");
+		expect(activeDialogText()).not.toContain("Trust and install");
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+
+		// Second Escape returns from PluginDetail to the list without closing PluginsWindow.
+		const esc2 = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+		Object.defineProperty(esc2, "key", { value: "Escape" });
+		await act(async () => {
+			window.dispatchEvent(esc2);
+		});
+		await flush();
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(false);
+		expect(useUiStore.getState().pluginsOpen).toBe(true);
+	});
+
+	it("drops a pending trust dialog when the Plugins page closes", async () => {
+		installAgent({ plugins: [SLACK] });
+		await openPage();
+		await clickButton("Install");
+		expect(
+			[...document.body.querySelectorAll('[role="dialog"]')].some(el =>
+				(el.textContent ?? "").includes("Trust and install"),
+			),
+		).toBe(true);
+
+		await act(async () => useUiStore.getState().closePlugins());
+		await flush();
+		expect(document.body.querySelectorAll('[role="dialog"]')).toHaveLength(0);
+	});
+
+	it("still installs if persisting trusted catalogs rejects, and suppresses non-http external links", async () => {
+		const fake = installAgent({
+			plugins: [
+				{
+					...SLACK,
+					repository: "git@github.com:slackapi/slack-mcp-plugin.git",
+					homepage: "javascript:alert(1)",
+				},
+			],
+		});
+		const ompPrefs = (window as unknown as { omp: { prefs: { set: Mock } } }).omp.prefs;
+		ompPrefs.set.mockRejectedValueOnce(new Error("disk full"));
+
+		await openPage();
+		await clickButton("Open Slack");
+		expect(buttons().some(button => button.textContent?.trim() === "Homepage")).toBe(false);
+		const repoButton = buttons().find(button => button.textContent?.trim() === "Repository");
+		expect(repoButton?.getAttribute("title")).toBe("https://github.com/slackapi/slack-mcp-plugin");
+
+		await clickButton("Install");
+		await clickButton("Trust and install");
+		expect(installs(fake)).toHaveLength(1);
+	});
+
+	it("prevents concurrent refresh runs and keeps every marketplace refresh failure", async () => {
+		const fake = installAgent({
+			marketplaces: [
+				{ name: "m1", source: "a/m1" },
+				{ name: "m2", source: "b/m2" },
+			],
+		});
+		const gate = Promise.withResolvers<unknown>();
+		const base = fake.marketplaceAction.getMockImplementation();
+		fake.marketplaceAction.mockImplementation(async (payload: { action: string; marketplace?: string }) => {
+			if (payload.action === "update" && payload.marketplace === "m1") return gate.promise;
+			if (payload.action === "update" && payload.marketplace === "m2") return ok({ ok: false, error: "m2 offline" });
+			return base?.(payload);
+		});
+		await openPage();
+		const refreshButton = buttons().find(
+			button => button.getAttribute("aria-label") === "Check catalogs for updates",
+		);
+		if (!refreshButton) throw new Error("no refresh button");
+		await act(async () => {
+			handlerProps(refreshButton).onClick?.({ stopPropagation() {}, preventDefault() {} });
+			handlerProps(refreshButton).onClick?.({ stopPropagation() {}, preventDefault() {} });
+		});
+		gate.resolve(ok({ ok: false, error: "m1 offline" }));
+		await flush();
+
+		const updates = fake.marketplaceAction.mock.calls.filter(
+			([payload]) => (payload as { action: string }).action === "update",
+		);
+		expect(updates).toHaveLength(2);
+		expect(pageText()).toContain("m1 offline");
+		expect(pageText()).toContain("m2 offline");
+	});
+
+	it("does not strand seeding state if PluginsWindow closes while readPlugins is awaiting", async () => {
+		const fake = installAgent({
+			marketplaces: [{ name: "ponytail", source: "me/ponytail" }],
+			offered: [],
+		});
+		const readGate = Promise.withResolvers<unknown>();
+		const base = fake.marketplaceAction.getMockImplementation();
+		fake.marketplaceAction.mockImplementation(async (payload: { action: string }) => {
+			if (payload.action === "list_available") return readGate.promise;
+			return base?.(payload);
+		});
+
+		useUiStore.getState().openPlugins();
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<PluginsWindow />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+
+		// Close while readPlugins is still pending (before addDefaults ever runs).
+		await act(async () => useUiStore.getState().closePlugins());
+		readGate.resolve(ok({ ok: true, plugins: [SLACK] }));
+		await flush();
+
+		// Mark defaults already offered and restore normal list_available, then reopen.
+		fake.prefs.set(OFFERED_PREF, DEFAULT_SOURCES);
+		fake.marketplaceAction.mockImplementation(base as never);
+		await act(async () => useUiStore.getState().openPlugins());
+		await flush();
+
+		// Seeding must NOT be stranded: Install and Refresh buttons are enabled.
+		expect(pageText()).not.toContain(`of ${DEFAULT_SOURCES.length}`);
+		const installBtn = buttons().find(button => button.textContent?.trim() === "Install");
+		expect(installBtn).toBeTruthy();
+		expect(installBtn?.hasAttribute("disabled")).toBe(false);
+	});
+
+	it("keeps trust ConfirmDialog cancelable when sidecar disconnects while open", async () => {
+		installAgent({ plugins: [SLACK] });
+		await openPage();
+		await clickButton("Install");
+		expect(pageText()).toContain("Trust and install");
+
+		// Sidecar disconnects while the trust dialog is open.
+		await act(async () => {
+			useSessionStore.setState({ status: "starting" });
+		});
+		await flush();
+
+		const confirmBtn = buttons().find(button => button.textContent?.trim() === "Trust and install");
+		const cancelBtn = buttons().find(button => button.textContent?.trim() === "Cancel");
+		expect(confirmBtn?.hasAttribute("disabled")).toBe(true);
+		expect(cancelBtn?.hasAttribute("disabled")).toBe(false);
+
+		await clickButton("Cancel");
+		const dialogs = [...document.body.querySelectorAll('[role="dialog"]')];
+		expect(dialogs.some(el => (el.textContent ?? "").includes("Trust and install"))).toBe(false);
+	});
+
+	it("does not steal Escape from open menus, listboxes, [data-owns-escape], or defaultPrevented events on PluginDetail", async () => {
+		installAgent({ plugins: [SLACK] });
+		await openPage();
+		await clickButton("Open Slack");
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+
+		const fireEsc = async (opts: { target?: EventTarget; preventDefault?: boolean } = {}) => {
+			const esc = new Event("keydown", { bubbles: true, cancelable: true }) as unknown as KeyboardEvent;
+			Object.defineProperty(esc, "key", { value: "Escape" });
+			if (opts.preventDefault) esc.preventDefault();
+			await act(async () => {
+				(opts.target ?? window).dispatchEvent(esc);
+			});
+			await flush();
+		};
+
+		// 1. Open [role="menu"] (e.g. ContextMenu / LinkMenu).
+		const menu = document.createElement("div");
+		menu.setAttribute("role", "menu");
+		document.body.appendChild(menu as never);
+		await fireEsc();
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+		menu.remove();
+
+		// 2. Open [role="listbox"] (e.g. TabSearchMenu).
+		const listbox = document.createElement("div");
+		listbox.setAttribute("role", "listbox");
+		document.body.appendChild(listbox as never);
+		await fireEsc();
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+		listbox.remove();
+
+		// 3. Target inside [data-owns-escape].
+		const owned = document.createElement("div");
+		owned.setAttribute("data-owns-escape", "");
+		const inner = document.createElement("input");
+		owned.appendChild(inner as never);
+		document.body.appendChild(owned as never);
+		await fireEsc({ target: inner as unknown as EventTarget });
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+		owned.remove();
+
+		// 4. Already defaultPrevented.
+		await fireEsc({ preventDefault: true });
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(true);
+
+		// 5. Plain Escape navigates back to the list.
+		await fireEsc();
+		expect(buttons().some(button => button.textContent?.trim() === "All plugins")).toBe(false);
+	});
 });

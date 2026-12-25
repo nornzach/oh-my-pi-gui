@@ -63,7 +63,15 @@ export function PluginLogo({ owner, title, size = 40 }: { owner: string | null; 
 			style={src ? style : { ...style, backgroundColor: `hsl(${avatarHue(title)} 45% 42%)`, fontSize: size * 0.42 }}
 		>
 			{src ? (
-				<img alt="" className="size-full object-cover" onError={() => setSrc(null)} src={src} />
+				<img
+					alt=""
+					className="size-full object-cover"
+					onError={() => {
+						if (owner) loadedLogos.delete(owner);
+						setSrc(null);
+					}}
+					src={src}
+				/>
 			) : (
 				(title[0]?.toUpperCase() ?? "?")
 			)}

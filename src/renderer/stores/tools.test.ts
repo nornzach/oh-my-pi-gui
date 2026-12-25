@@ -248,4 +248,46 @@ describe("tools store delta-mode streaming", () => {
 
 		expect(store.getState().activeTools.get("read:0")).toMatchObject({ toolName: "read", streamingArgs: "{" });
 	});
+
+	it("binds a pre-named toolcall_start block immediately and normalizes null/malformed args to {}", () => {
+		const store = createToolsStore();
+		store.getState().applyEvents([
+			messageStart,
+			{
+				type: "message_update",
+				message: { role: "assistant" },
+				assistantMessageEvent: {
+					type: "toolcall_start",
+					contentIndex: 0,
+					block: {
+						type: "toolCall",
+						id: "read:named",
+						name: "read",
+						arguments: null as unknown as Record<string, unknown>,
+					},
+				},
+			},
+		]);
+		expect(store.getState().activeTools.get("read:named")).toMatchObject({
+			toolName: "read",
+			args: {},
+			status: "pending",
+		});
+
+		store.getState().hydrateMessages([
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "bad:1",
+						name: "bash",
+						arguments: ["not-an-object"] as unknown as Record<string, unknown>,
+					},
+				],
+				timestamp: 1,
+			},
+		]);
+		expect(store.getState().activeTools.get("bad:1")?.args).toEqual({});
+	});
 });

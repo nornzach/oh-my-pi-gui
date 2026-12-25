@@ -93,17 +93,28 @@ export const useSchedulerStore = create<SchedulerStore>()((set, get) => ({
 
 	connect: () => {
 		const api = window.omp.scheduler;
+		let active = true;
+		let sawSnapshot = false;
+		let sawNotices = false;
 		void api.snapshot().then(
-			snapshot => set({ snapshot }),
+			snapshot => {
+				if (active && !sawSnapshot) set({ snapshot });
+			},
 			() => {},
 		);
 		void api.notices().then(
-			notices => set({ notices }),
+			notices => {
+				if (active && !sawNotices) set({ notices });
+			},
 			() => {},
 		);
 		const unsubscribers = [
-			api.onNotices(notices => set({ notices })),
-			api.onSnapshot(snapshot =>
+			api.onNotices(notices => {
+				sawNotices = true;
+				set({ notices });
+			}),
+			api.onSnapshot(snapshot => {
+				sawSnapshot = true;
 				set(state => {
 					// Progress only lives while a run does; drop entries for runs that ended.
 					const running = new Set(snapshot.runs.filter(run => run.state === "running").map(run => run.id));
@@ -111,12 +122,13 @@ export const useSchedulerStore = create<SchedulerStore>()((set, get) => ({
 					for (const [runId, value] of Object.entries(state.progress))
 						if (running.has(runId)) progress[runId] = value;
 					return { snapshot, progress };
-				}),
-			),
+				});
+			}),
 			api.onProgress((runId, progress) => set(state => ({ progress: { ...state.progress, [runId]: progress } }))),
 			api.onOpen(target => get().openTasks(target)),
 		];
 		return () => {
+			active = false;
 			for (const unsubscribe of unsubscribers) unsubscribe();
 		};
 	},
@@ -150,16 +162,23 @@ export const useSchedulerStore = create<SchedulerStore>()((set, get) => ({
 
 	save: async (draft, taskId) => {
 		const api = window.omp.scheduler;
-		const result = taskId ? await api.update(taskId, configOf(draft)) : await api.create(draft);
-		// A new task opens in the Tasks view, wherever it was created from.
-		if (result.ok)
-			set(taskId ? { selectedTaskId: result.task.id } : { selectedTaskId: result.task.id, view: "tasks" });
-		return result;
+		try {
+			const result = taskId ? await api.update(taskId, configOf(draft)) : await api.create(draft);
+			// A new task opens in the Tasks view, wherever it was created from.
+			if (result.ok)
+				set(taskId ? { selectedTaskId: result.task.id } : { selectedTaskId: result.task.id, view: "tasks" });
+			return result;
+		} catch (error) {
+			failed(error);
+			return { ok: false, problems: [] };
+		}
 	},
 	runNow: async taskId => {
 		try {
 			const run = await window.omp.scheduler.runNow(taskId);
-			if (run) toast({ variant: "info", message: translate("tasks.toast.started") });
+			if (run && (run.state === "queued" || run.state === "running")) {
+				toast({ variant: "info", message: translate("tasks.toast.started") });
+			}
 		} catch (error) {
 			failed(error);
 		}
@@ -186,8 +205,8 @@ export const useSchedulerStore = create<SchedulerStore>()((set, get) => ({
 	},
 	remove: async taskId => {
 		try {
-			await window.omp.scheduler.remove(taskId);
-			if (get().selectedTaskId === taskId) set({ selectedTaskId: null });
+			const deleted = await window.omp.scheduler.remove(taskId);
+			if (deleted && get().selectedTaskId === taskId) set({ selectedTaskId: null });
 		} catch (error) {
 			failed(error);
 		}

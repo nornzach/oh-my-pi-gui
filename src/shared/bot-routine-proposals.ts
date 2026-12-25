@@ -1,5 +1,5 @@
 import type { BotRoutine, BotRoutineProposal, BotRoutineProposalAction } from "./bot-protocol";
-import { isValidTimeZone, nextFireAfter, parseCron, scheduleProblem } from "./schedule";
+import { isValidCalendarDatePrefix, isValidTimeZone, nextFireAfter, parseCron, scheduleProblem } from "./schedule";
 import type { TaskSchedule } from "./scheduler-types";
 
 export interface RoutineProposalStore {
@@ -84,10 +84,29 @@ function bool(value: unknown, field: string): boolean {
 	return value;
 }
 
+const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/i;
+
 function instant(value: unknown, field: string): number {
 	const raw = text(value, field, 64);
-	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
+	const match = ISO_INSTANT_RE.exec(raw);
+	if (!match) {
 		throw new Error(`${field} must be an ISO date-time with an explicit timezone offset.`);
+	}
+	if (!isValidCalendarDatePrefix(raw)) {
+		throw new Error(`${field} must be a valid calendar date.`);
+	}
+	const hour = Number(match[4]);
+	const minute = Number(match[5]);
+	const second = Number(match[6]);
+	if (hour > 23 || minute > 59 || second > 59) {
+		throw new Error(`${field} must be an ISO date-time.`);
+	}
+	if (match[9] !== undefined && match[10] !== undefined) {
+		const offsetHours = Number(match[9]);
+		const offsetMinutes = Number(match[10]);
+		if (offsetHours > 23 || offsetMinutes > 59) {
+			throw new Error(`${field} must be an ISO date-time with an explicit timezone offset.`);
+		}
 	}
 	const parsed = Date.parse(raw);
 	if (!Number.isFinite(parsed)) throw new Error(`${field} must be an ISO date-time.`);
@@ -264,6 +283,9 @@ export function prepareRoutineProposal(
 		if (enabled && !current.enabled && store.listRoutines(botId).filter(routine => routine.enabled).length >= 50) {
 			throw new Error("This bot already has 50 enabled routines. Pause or delete one first.");
 		}
+		if (enabled && !hasSchedule(input) && nextFireAfter(schedule, now) === null) {
+			throw new Error("The schedule has no future run.");
+		}
 		return {
 			botId,
 			runId,
@@ -275,6 +297,15 @@ export function prepareRoutineProposal(
 			enabled,
 			expectedUpdatedAt: current.updatedAt,
 		};
+	}
+
+	if (normalizedAction === "resume") {
+		if (!current.enabled && store.listRoutines(botId).filter(routine => routine.enabled).length >= 50) {
+			throw new Error("This bot already has 50 enabled routines. Pause or delete one first.");
+		}
+		if (nextFireAfter(current.schedule, now) === null) {
+			throw new Error("The schedule has no future run.");
+		}
 	}
 
 	return {

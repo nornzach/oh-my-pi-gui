@@ -3,7 +3,7 @@
  * it costs, and one button to turn it on.
  */
 import { Brain, Cpu, Eye, HardDrive } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { RpcMemoryOverview } from "../../../shared/rpc-types";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
@@ -26,7 +26,30 @@ function Fact({ icon, title, children }: { icon: ReactNode; title: string; child
 export function MemoryIntro({ overview, onEnable }: { overview: RpcMemoryOverview; onEnable: () => Promise<boolean> }) {
 	const t = useT();
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
 	const model = overview.models.read ?? overview.models.consolidate;
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	const enable = async () => {
+		if (busyRef.current) return;
+		busyRef.current = true;
+		setBusy(true);
+		try {
+			await onEnable();
+		} catch {
+			// Caller reports transport failures; reset busy state cleanly.
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(false);
+		}
+	};
 
 	return (
 		<div className="flex min-h-full items-center justify-center px-8 py-10">
@@ -59,18 +82,7 @@ export function MemoryIntro({ overview, onEnable }: { overview: RpcMemoryOvervie
 					</Fact>
 				</ul>
 				<div className="mt-8 flex items-center gap-3">
-					<Button
-						loading={busy}
-						onClick={async () => {
-							setBusy(true);
-							try {
-								await onEnable();
-							} finally {
-								setBusy(false);
-							}
-						}}
-						variant="primary"
-					>
+					<Button loading={busy} onClick={() => void enable()} variant="primary">
 						{t("memory.intro.enable")}
 					</Button>
 					<span className="text-omp-xs text-(--omp-dim)">
@@ -83,8 +95,33 @@ export function MemoryIntro({ overview, onEnable }: { overview: RpcMemoryOvervie
 }
 
 /** Memory runs on another backend (e.g. Hindsight); this window manages only local memory. */
-export function OtherBackend({ backend, onSwitch }: { backend: string; onSwitch: () => void }) {
+export function OtherBackend({ backend, onSwitch }: { backend: string; onSwitch: () => Promise<boolean> | void }) {
 	const t = useT();
+	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	const switchToLocal = async () => {
+		if (busyRef.current) return;
+		busyRef.current = true;
+		setBusy(true);
+		try {
+			await onSwitch();
+		} catch {
+			// Caller reports transport failures; reset busy state cleanly.
+		} finally {
+			busyRef.current = false;
+			if (mountedRef.current) setBusy(false);
+		}
+	};
+
 	return (
 		<div className="flex min-h-full items-center justify-center px-8 py-10">
 			<div className="w-full max-w-md text-center">
@@ -95,7 +132,7 @@ export function OtherBackend({ backend, onSwitch }: { backend: string; onSwitch:
 					<Button onClick={() => useUiStore.getState().openSettings("memory")} size="sm" variant="secondary">
 						{t("memory.menu.settings")}
 					</Button>
-					<Button onClick={onSwitch} size="sm" variant="ghost">
+					<Button loading={busy} onClick={() => void switchToLocal()} size="sm" variant="ghost">
 						{t("memory.other.switch")}
 					</Button>
 				</div>

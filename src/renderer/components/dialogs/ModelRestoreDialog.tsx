@@ -5,13 +5,15 @@
  * reopen it bound to the current model, or stay where they are.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ModelInfo } from "../../../shared/rpc-types";
 import { switchSessionNow } from "../../hooks/use-session-switch";
+import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal } from "../common";
 
@@ -25,6 +27,7 @@ export function ModelRestoreDialog() {
 	const tabId = useTabsStore(s => s.activeTabId);
 	const sessionId = useSessionStore(s => s.sessionId);
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
 	const valid = prompt?.originTabId === tabId && prompt.originSessionId === sessionId;
 	useEffect(() => {
 		if (!prompt || busy) return;
@@ -35,7 +38,8 @@ export function ModelRestoreDialog() {
 	const currentLabel = current ? (current.name ?? `${current.provider}/${current.id}`) : null;
 
 	const openWith = async (model: ModelInfo) => {
-		if (!prompt || !valid || busy) return;
+		if (!prompt || !valid || busyRef.current || busy) return;
+		busyRef.current = true;
 		setBusy(true);
 		try {
 			const switched = await switchSessionNow(prompt.session, { provider: model.provider, modelId: model.id });
@@ -43,7 +47,10 @@ export function ModelRestoreDialog() {
 				useUiStore.getState().closeSessionPicker();
 				close();
 			}
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRestore.title"), message: describeError(cause) });
 		} finally {
+			busyRef.current = false;
 			setBusy(false);
 		}
 	};

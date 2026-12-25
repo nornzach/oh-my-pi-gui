@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import { usePluginActivationStore } from "../stores/plugin-activation";
 import { useSessionStore } from "../stores/session";
 import { useTabsStore } from "../stores/tabs";
+import { useToastStore } from "../stores/toast";
 import {
 	handlePluginActivation,
 	type PluginActivationOrigin,
@@ -28,6 +29,7 @@ function activateTab(tabId = "t1", sessionId = "s1"): void {
 
 afterEach(() => {
 	usePluginActivationStore.getState().reset();
+	useToastStore.setState({ toasts: [] });
 	useSessionStore.setState({
 		sessionId: undefined,
 		sessionFile: null,
@@ -135,5 +137,56 @@ describe("restartForActivation verification", () => {
 		stubOmp({ commandForTab: vi.fn(async () => okPlugins([])) });
 		activateTab();
 		expect(await restartForActivation([ENABLED], ORIGIN, FAST)).toBe("missing");
+	});
+
+	it("stops verification polling immediately without error toast when the origin tab closes", async () => {
+		const commandForTab = vi.fn(async () => okPlugins([]));
+		stubOmp({ commandForTab });
+		activateTab();
+
+		let pollStep = 0;
+		const outcome = await restartForActivation([ENABLED], ORIGIN, {
+			verifyAttempts: 5,
+			verifyIntervalMs: 0,
+			wait: async () => {
+				pollStep += 1;
+				if (pollStep === 1) {
+					// Close the origin tab t1 before the first poll completes.
+					useTabsStore.setState(state => ({
+						tabs: state.tabs.filter(tab => tab.id !== "t1"),
+						activeTabId: "t2",
+					}));
+				}
+			},
+		});
+
+		expect(outcome).toBeUndefined();
+		expect(commandForTab).not.toHaveBeenCalled();
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+	});
+
+	it("does not re-enter attempt() in watchPluginActivation .finally after teardown", async () => {
+		const restartGate = Promise.withResolvers<void>();
+		const restart = vi.fn(() => restartGate.promise);
+		const commandForTab = vi.fn(async () => okPlugins([{ id: ENABLED.pluginId, name: "demo", enabled: true }]));
+		stubOmp({ restart, commandForTab });
+		activateTab();
+
+		usePluginActivationStore.getState().requestActivation(ENABLED, "t1", "s1");
+		const unwatch = watchPluginActivation();
+		expect(restart).toHaveBeenCalledTimes(1);
+
+		// Enqueue another activation while the first restart is in flight, then tear down watcher.
+		usePluginActivationStore
+			.getState()
+			.requestActivation({ pluginId: "second@market", expected: "enabled" }, "t1", "s1");
+		unwatch();
+
+		restartGate.reject(new Error("restart aborted"));
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		// Because watcher was torn down, .finally must NOT invoke attempt() and consume the second activation.
+		expect(restart).toHaveBeenCalledTimes(1);
+		expect(usePluginActivationStore.getState().pendingByTab.t1?.targets).toHaveLength(1);
 	});
 });

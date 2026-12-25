@@ -142,4 +142,58 @@ describe("Local Bot Migration Export", () => {
 		expect(parsed.mcpServers.api.headers?.["X-Api-Key"]).toBe(`\${MY_API_KEY}`);
 		expect(parsed.mcpServers.api.oauth?.clientSecret).toBeUndefined();
 	});
+
+	it("filters excluded entries before maxFiles and reports accurate skippedCount on truncation", async () => {
+		const exactDir = await makeTempDir("omp-mig-exact-");
+		await fs.writeFile(path.join(exactDir, "a.txt"), "a");
+		await fs.writeFile(path.join(exactDir, "b.txt"), "b");
+		await fs.writeFile(path.join(exactDir, "c.txt"), "c");
+		await fs.mkdir(path.join(exactDir, "node_modules/pkg"), { recursive: true });
+		await fs.writeFile(path.join(exactDir, "node_modules/pkg/z.js"), "ignored");
+		await fs.mkdir(path.join(exactDir, ".git"), { recursive: true });
+		await fs.writeFile(path.join(exactDir, ".git/HEAD"), "ref");
+		await fs.writeFile(path.join(exactDir, ".DS_Store"), "mac");
+		await fs.writeFile(path.join(exactDir, ".env"), "SECRET=1");
+
+		// Exactly 3 eligible files with maxFiles=3 + excluded dirs/files must NOT report truncated.
+		const exactPacked = await packWorkspaceDirTarGzBase64(exactDir, { maxFiles: 3 });
+		expect(exactPacked.fileCount).toBe(3);
+		expect(exactPacked.skippedCount).toBe(0);
+		expect(exactPacked.truncated).toBe(false);
+
+		// Adding 2 more eligible files exceeds maxFiles=3 and must report skippedCount=2 (never 0).
+		await fs.writeFile(path.join(exactDir, "d.txt"), "d");
+		await fs.writeFile(path.join(exactDir, "e.txt"), "e");
+		const truncPacked = await packWorkspaceDirTarGzBase64(exactDir, { maxFiles: 3 });
+		expect(truncPacked.fileCount).toBe(3);
+		expect(truncPacked.skippedCount).toBe(2);
+		expect(truncPacked.truncated).toBe(true);
+	});
+
+	it("blocks symlink workspace escaping managedWorkRoot and handles non-finite maxMessagesPerBot", async () => {
+		const tmpDir = await makeTempDir("omp-mig-symlink-");
+		const outsideDir = await makeTempDir("omp-mig-outside-");
+		await fs.writeFile(path.join(outsideDir, "private.txt"), "external secret");
+
+		const wsRoot = path.join(tmpDir, "workspaces");
+		await fs.mkdir(wsRoot, { recursive: true });
+		const store = new LocalBotStore(path.join(tmpDir, "local-bots.db"));
+		cleanups.push(() => store.close());
+
+		const escapedBot = store.createBot({ name: "Symlink Bot" });
+		await fs.symlink(outsideDir, path.join(wsRoot, escapedBot.id));
+		store.addMessage(escapedBot.id, "user", "Hello world");
+
+		const bundle = await buildLocalMigrationBundle(store, bot => path.join(wsRoot, bot.id), {
+			includeWorkspaces: true,
+			includeAgentSeed: false,
+			includeMessages: true,
+			maxMessagesPerBot: Number.NaN,
+			managedWorkRoot: wsRoot,
+		});
+
+		expect(bundle.workspaceArchives?.[escapedBot.id]).toBeUndefined();
+		expect(bundle.warnings?.some(w => w.includes("Symlink Bot") && w.includes("external"))).toBe(true);
+		expect(bundle.messages?.some(m => m.content === "Hello world")).toBe(true);
+	});
 });

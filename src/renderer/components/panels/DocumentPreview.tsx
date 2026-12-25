@@ -30,7 +30,10 @@ function sandboxSource(html: string): string {
 		"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'\">";
 	const styles =
 		"<style>html{background:#fff;color:#1c2024}body{margin:18px;font-family:system-ui,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}a{color:inherit}hr{border:0;border-top:1px solid #ddd}</style>";
-	return sanitized.replace(/<head\b[^>]*>/i, tag => tag + policy + styles);
+	if (/<head\b[^>]*>/i.test(sanitized)) {
+		return sanitized.replace(/<head\b[^>]*>/i, tag => tag + policy + styles);
+	}
+	return `<head>${policy}${styles}</head>${sanitized}`;
 }
 
 /** Script-free isolated preview for local HTML and Quick Look's generated Office pages. */
@@ -45,7 +48,8 @@ export function DocumentPreview({
 }) {
 	const t = useT();
 	const [selected, setSelected] = useState(0);
-	const page = pages[selected] ?? pages[0];
+	const activeIndex = selected < pages.length ? selected : 0;
+	const page = pages[activeIndex] ?? pages[0];
 	const source = useMemo(() => sandboxSource(page?.html ?? ""), [page]);
 	return (
 		<div className="flex h-full min-h-0 flex-col">
@@ -53,7 +57,7 @@ export function DocumentPreview({
 				<div className="flex shrink-0 gap-1 overflow-x-auto border-b border-(--omp-border-muted) px-2 py-1.5">
 					{pages.map((item, index) => (
 						<button
-							aria-pressed={selected === index}
+							aria-pressed={activeIndex === index}
 							className="omp-pressable shrink-0 rounded-md px-2.5 py-1 text-omp-sm hover:bg-(--omp-bg-tertiary) aria-pressed:bg-(--omp-selected-bg) aria-pressed:text-(--omp-accent)"
 							key={index}
 							onClick={() => setSelected(index)}

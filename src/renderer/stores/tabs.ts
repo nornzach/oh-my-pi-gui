@@ -130,7 +130,7 @@ export type TabDropSide = "before" | "after";
 // resolve out of order and leave main targeting the wrong sidecar.
 let switchVersion = 0;
 let routingChain: Promise<void> = Promise.resolve();
-let ratioFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let ratioFlushTimer: NodeJS.Timeout | null = null;
 
 /**
  * Tabs the user closed in this window. Late IPC frames for these ids must be
@@ -217,6 +217,7 @@ function syncTabOrder(tabs: readonly SessionTab[]): void {
 }
 
 function clampRatio(ratio: number): number {
+	if (!Number.isFinite(ratio)) return 0.5;
 	return Math.min(0.8, Math.max(0.2, ratio));
 }
 
@@ -1027,7 +1028,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		},
 
 		applyTabStatus: payload => {
-			if (isTabClosed(payload.tabId)) return;
+			if (isTabClosed(payload.tabId) || isTabClosing(payload.tabId)) return;
 			const state = get();
 			const active = state.activeTabId === payload.tabId;
 			const previous = state.tabs.find(tab => tab.id === payload.tabId);
@@ -1306,17 +1307,26 @@ export function settleTabPlanApproval(
 export function useSessionTabs(): void {
 	useEffect(() => syncSessionFolders(() => void useTabsStore.getState().refreshFolderView()), []);
 	useEffect(() => {
+		let disposed = false;
+		const pendingTimers = new Set<NodeJS.Timeout>();
+		const scheduleTimer = (fn: () => void) => {
+			const timer = setTimeout(() => {
+				pendingTimers.delete(timer);
+				if (!disposed) fn();
+			}, 0);
+			pendingTimers.add(timer);
+		};
 		void useTabsStore
 			.getState()
 			.reconcileTabs()
 			.then(converged => {
-				if (!converged) return;
+				if (!converged || disposed) return;
 				// A restored sidecar can already be ready before either renderer
 				// subscription attaches. GET_TABS is the durable boot snapshot, so
 				// use it as the final hydration fallback after the active route has
 				// converged. Session metadata can arrive before the transcript, so
 				// an existing session id cannot prove that history was restored.
-				setTimeout(() => {
+				scheduleTimer(() => {
 					const state = useTabsStore.getState();
 					for (const tabId of visibleTabIds(state)) {
 						const tab = state.tabs.find(entry => entry.id === tabId);
@@ -1325,69 +1335,80 @@ export function useSessionTabs(): void {
 						session.getState().setStatus("ready", tab.cwd);
 						void hydrateTabSession(tabId);
 					}
-				}, 0);
-			});
-		const subscribe = window.omp.events.onTabStatus;
-		if (typeof subscribe !== "function") return;
-		return subscribe.call(window.omp.events, payload => {
-			const previousStatus = useTabsStore.getState().tabs.find(entry => entry.id === payload.tabId)?.status;
-			useTabsStore.getState().applyTabStatus(payload);
-			if (payload.status !== "ready") return;
-			const state = useTabsStore.getState();
-			const tab = state.tabs.find(entry => entry.id === payload.tabId);
-			const visible = visibleTabIds(state).includes(payload.tabId);
-			// Every ready tab streams its subagent frames: the sidebar lists the
-			// agents of background tabs too (plan/24 §7). Idempotent server-side.
-			// A background tab needs a tab-addressed command; the active-tab
-			// fallback would land on the wrong sidecar.
-			if (visible || typeof window.omp.rpc.commandForTab === "function") {
-				void ensureTabRuntime(payload.tabId).command({
-					type: "set_subagent_subscription",
-					level: SUBAGENT_SUBSCRIPTION_LEVEL,
 				});
-			}
-			if (visible) {
-				if (!tab?.pendingSessionPath && previousStatus !== "ready" && previousStatus !== "running") {
-					// Light TAB_STATUS is registered before the full active-tab channel.
-					// If ready raced SET_ACTIVE_TAB, the full ready event was already
-					// missed. Restore history on the connection transition, including
-					// when metadata arrived first; idle metadata and run-end updates
-					// do not need another transcript fetch.
-					setTimeout(() => {
-						if (!visibleTabIds(useTabsStore.getState()).includes(payload.tabId)) return;
-						void hydrateTabSession(payload.tabId);
-					}, 0);
-				}
-			}
-			if (!tab?.pendingSessionPath || !visibleTabIds(state).includes(tab.id)) return;
-			// Clear before the RPC so a duplicate ready push can't re-enter.
-			const sessionPath = tab.pendingSessionPath;
-			useTabsStore.setState(current => ({
-				tabs: current.tabs.map(entry =>
-					entry.id === tab.id ? { ...entry, pendingSessionPath: undefined } : entry,
-				),
-			}));
-			void (async () => {
-				// A sidecar spawned WITH --session is already on the pending
-				// session by the time it reports ready: switching again would
-				// abort the in-flight resume. Gate on get_state and only switch
-				// when the sidecar's sessionFile differs (a failed read keeps
-				// the old behavior — switch unconditionally).
-				const runtime = ensureTabRuntime(tab.id);
-				const currentState = await runtime.command({ type: "get_state" });
-				const currentFile =
-					currentState.success && currentState.data != null
-						? (currentState.data as RpcSessionState).sessionFile
-						: undefined;
-				if (currentFile !== sessionPath) {
-					const response = await runtime.command({ type: "switch_session", sessionPath });
-					if (!response.success) {
-						toast({ variant: "error", title: translate("sidebar.openFailed"), message: response.error });
-						return;
-					}
-				}
-				await hydrateTabSession(tab.id);
-			})();
-		});
+			})
+			.catch(() => {});
+		const subscribe = window.omp.events.onTabStatus;
+		const unsubscribe =
+			typeof subscribe === "function"
+				? subscribe.call(window.omp.events, payload => {
+						const previousStatus = useTabsStore.getState().tabs.find(entry => entry.id === payload.tabId)?.status;
+						useTabsStore.getState().applyTabStatus(payload);
+						if (payload.status !== "ready") return;
+						const state = useTabsStore.getState();
+						const tab = state.tabs.find(entry => entry.id === payload.tabId);
+						const visible = visibleTabIds(state).includes(payload.tabId);
+						// Every ready tab streams its subagent frames: the sidebar lists the
+						// agents of background tabs too (plan/24 §7). Idempotent server-side.
+						// A background tab needs a tab-addressed command; the active-tab
+						// fallback would land on the wrong sidecar.
+						if (visible || typeof window.omp.rpc.commandForTab === "function") {
+							void ensureTabRuntime(payload.tabId).command({
+								type: "set_subagent_subscription",
+								level: SUBAGENT_SUBSCRIPTION_LEVEL,
+							});
+						}
+						if (visible) {
+							if (!tab?.pendingSessionPath && previousStatus !== "ready" && previousStatus !== "running") {
+								// Light TAB_STATUS is registered before the full active-tab channel.
+								// If ready raced SET_ACTIVE_TAB, the full ready event was already
+								// missed. Restore history on the connection transition, including
+								// when metadata arrived first; idle metadata and run-end updates
+								// do not need another transcript fetch.
+								scheduleTimer(() => {
+									if (!visibleTabIds(useTabsStore.getState()).includes(payload.tabId)) return;
+									void hydrateTabSession(payload.tabId);
+								});
+							}
+						}
+						if (!tab?.pendingSessionPath || !visibleTabIds(state).includes(tab.id)) return;
+						// Clear before the RPC so a duplicate ready push can't re-enter.
+						const sessionPath = tab.pendingSessionPath;
+						useTabsStore.setState(current => ({
+							tabs: current.tabs.map(entry =>
+								entry.id === tab.id ? { ...entry, pendingSessionPath: undefined } : entry,
+							),
+						}));
+						void (async () => {
+							// A sidecar spawned WITH --session is already on the pending
+							// session by the time it reports ready: switching again would
+							// abort the in-flight resume. Gate on get_state and only switch
+							// when the sidecar's sessionFile differs (a failed read keeps
+							// the old behavior — switch unconditionally).
+							const runtime = ensureTabRuntime(tab.id);
+							const currentState = await runtime.command({ type: "get_state" });
+							const currentFile =
+								currentState.success && currentState.data != null
+									? (currentState.data as RpcSessionState).sessionFile
+									: undefined;
+							if (currentFile !== sessionPath) {
+								const response = await runtime.command({ type: "switch_session", sessionPath });
+								if (!response.success) {
+									toast({ variant: "error", title: translate("sidebar.openFailed"), message: response.error });
+									return;
+								}
+							}
+							await hydrateTabSession(tab.id);
+						})().catch(error => {
+							toast({ variant: "error", title: translate("sidebar.openFailed"), message: String(error) });
+						});
+					})
+				: undefined;
+		return () => {
+			disposed = true;
+			for (const timer of pendingTimers) clearTimeout(timer);
+			pendingTimers.clear();
+			unsubscribe?.();
+		};
 	}, []);
 }

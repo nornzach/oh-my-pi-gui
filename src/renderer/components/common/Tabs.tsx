@@ -38,11 +38,20 @@ export function Tabs({ tabs, activeId, onChange, compact, className, ariaLabel }
 		let next: number;
 		if (event.key === "Home") next = 0;
 		else if (event.key === "End") next = enabled.length - 1;
+		else if (current < 0) next = event.key === "ArrowLeft" ? enabled.length - 1 : 0;
 		else if (event.key === "ArrowRight") next = (current + 1) % enabled.length;
 		else next = (current - 1 + enabled.length) % enabled.length;
-		onChange(enabled[next].id);
+		const nextId = enabled[next].id;
+		onChange(nextId);
 		requestAnimationFrame(() => {
-			listRef.current?.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(enabled[next].id)}"]`)?.focus();
+			const buttons = listRef.current?.querySelectorAll<HTMLElement>("[data-tab-id]");
+			if (!buttons) return;
+			for (const button of buttons) {
+				if (button.getAttribute("data-tab-id") === nextId) {
+					button.focus();
+					break;
+				}
+			}
 		});
 	};
 

@@ -133,11 +133,9 @@ export async function packWorkspaceDirTarGzBase64(
 		return { base64: null, fileCount: 0, skippedCount: 0, truncated: false };
 	}
 
+	const MAX_SKIPPED_COUNT_SCAN = 10_000;
 	const walk = async (dir: string, relPrefix: string): Promise<void> => {
-		if (entries.length >= maxFiles || totalBytes >= maxBytes) {
-			truncated = true;
-			return;
-		}
+		if (skippedCount >= MAX_SKIPPED_COUNT_SCAN) return;
 		let dirents: Dirent[];
 		try {
 			dirents = await fs.readdir(dir, { withFileTypes: true });
@@ -146,10 +144,7 @@ export async function packWorkspaceDirTarGzBase64(
 		}
 		dirents.sort((a, b) => a.name.localeCompare(b.name));
 		for (const dirent of dirents) {
-			if (entries.length >= maxFiles || totalBytes >= maxBytes) {
-				truncated = true;
-				break;
-			}
+			if (skippedCount >= MAX_SKIPPED_COUNT_SCAN) break;
 			if (dirent.isSymbolicLink()) continue;
 			const fullPath = path.join(dir, dirent.name);
 			const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
@@ -159,6 +154,11 @@ export async function packWorkspaceDirTarGzBase64(
 				continue;
 			}
 			if (!dirent.isFile() || EXCLUDED_FILES.has(dirent.name) || SENSITIVE_FILE_RE.test(dirent.name)) continue;
+			if (entries.length >= maxFiles || totalBytes >= maxBytes) {
+				truncated = true;
+				skippedCount += 1;
+				continue;
+			}
 			if (!splitUstarName(relPath)) {
 				skippedCount += 1;
 				continue;
@@ -176,6 +176,15 @@ export async function packWorkspaceDirTarGzBase64(
 					continue;
 				}
 				const content = await fs.readFile(fullPath);
+				if (content.byteLength > MAX_SINGLE_FILE_BYTES) {
+					skippedCount += 1;
+					continue;
+				}
+				if (totalBytes + content.byteLength > maxBytes) {
+					truncated = true;
+					skippedCount += 1;
+					continue;
+				}
 				totalBytes += content.byteLength;
 				const mode = (st.mode & 0o111) !== 0 ? 0o755 : 0o644;
 				entries.push({
@@ -185,7 +194,8 @@ export async function packWorkspaceDirTarGzBase64(
 					mode,
 				});
 			} catch {
-				// skip unreadable files
+				// skip unreadable files and surface accurately in warnings
+				skippedCount += 1;
 			}
 		}
 	};
@@ -200,10 +210,17 @@ export async function packWorkspaceDirTarGzBase64(
 	};
 }
 
-function isInsideManagedRoot(dirPath: string, managedRoot: string): boolean {
+async function isInsideManagedRoot(dirPath: string, managedRoot: string): Promise<boolean> {
 	const resolvedDir = path.resolve(dirPath);
 	const resolvedRoot = path.resolve(managedRoot);
-	return resolvedDir === resolvedRoot || resolvedDir.startsWith(`${resolvedRoot}${path.sep}`);
+	const lexicalOk = resolvedDir === resolvedRoot || resolvedDir.startsWith(`${resolvedRoot}${path.sep}`);
+	if (!lexicalOk) return false;
+	try {
+		const [realDir, realRoot] = await Promise.all([fs.realpath(resolvedDir), fs.realpath(resolvedRoot)]);
+		return realDir === realRoot || realDir.startsWith(`${realRoot}${path.sep}`);
+	} catch {
+		return lexicalOk;
+	}
 }
 
 export async function buildLocalMigrationBundle(
@@ -214,7 +231,9 @@ export async function buildLocalMigrationBundle(
 	const includeWorkspaces = options?.includeWorkspaces !== false;
 	const includeAgentSeed = options?.includeAgentSeed !== false;
 	const includeMessages = options?.includeMessages === true;
-	const maxMessagesPerBot = Math.max(1, Math.min(200, options?.maxMessagesPerBot ?? 80));
+	const maxMessagesPerBot = Number.isFinite(options?.maxMessagesPerBot)
+		? Math.max(1, Math.min(200, Math.floor(options!.maxMessagesPerBot!)))
+		: 80;
 	const filterIds = Array.isArray(options?.botIds) && options.botIds.length > 0 ? new Set(options.botIds) : null;
 	const warnings: string[] = [];
 
@@ -315,7 +334,7 @@ export async function buildLocalMigrationBundle(
 		let totalB64Bytes = 0;
 		for (const bot of selectedBots) {
 			const dir = getWorkspaceDir(bot);
-			if (options?.managedWorkRoot && !isInsideManagedRoot(dir, options.managedWorkRoot)) {
+			if (options?.managedWorkRoot && !(await isInsideManagedRoot(dir, options.managedWorkRoot))) {
 				warnings.push(`Skipped workspace for "${bot.name}": points to an external local folder (${dir}).`);
 				continue;
 			}

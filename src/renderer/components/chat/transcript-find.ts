@@ -90,8 +90,32 @@ export function findTextSpans(texts: readonly string[], query: string): { start:
 	};
 	const spans: { start: TextPoint; end: TextPoint }[] = [];
 	const lower = joined.toLowerCase();
+	if (lower.length === joined.length) {
+		for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + needle.length)) {
+			spans.push({ start: point(at, "start"), end: point(at + needle.length, "end") });
+		}
+		return spans;
+	}
+	// Some Unicode characters expand in UTF-16 length when lowercased (e.g. "İ" → "i\u0307").
+	// Map each lowered code-unit boundary back to its original UTF-16 offset so DOM Ranges
+	// stay accurate and never throw IndexSizeError past the end of a Text node.
+	const lowerToOrigStart: number[] = [];
+	const lowerToOrigEnd: number[] = [];
+	let origIndex = 0;
+	for (const char of joined) {
+		const nextOrig = origIndex + char.length;
+		const folded = char.toLowerCase();
+		for (let k = 0; k < folded.length; k++) {
+			lowerToOrigStart.push(origIndex);
+			lowerToOrigEnd.push(nextOrig);
+		}
+		origIndex = nextOrig;
+	}
 	for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + needle.length)) {
-		spans.push({ start: point(at, "start"), end: point(at + needle.length, "end") });
+		const rawStart = lowerToOrigStart[at] ?? joined.length;
+		const rawEnd = lowerToOrigEnd[at + needle.length - 1] ?? joined.length;
+		if (rawEnd <= rawStart) continue;
+		spans.push({ start: point(rawStart, "start"), end: point(rawEnd, "end") });
 	}
 	return spans;
 }

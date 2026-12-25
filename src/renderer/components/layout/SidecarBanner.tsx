@@ -19,6 +19,7 @@ export function SidecarBanner() {
 	const sidecarRestart = useUiStore(s => s.sidecarRestart);
 	const sidecarDismissed = useUiStore(s => s.sidecarDismissed);
 	const clearSidecarError = useUiStore(s => s.clearSidecarError);
+	const setSidecarError = useUiStore(s => s.setSidecarError);
 	const dismissSidecarBanner = useUiStore(s => s.dismissSidecarBanner);
 
 	const restarting = status === "restarting";
@@ -76,7 +77,9 @@ export function SidecarBanner() {
 				type="button"
 				onClick={() => {
 					clearSidecarError();
-					void window.omp.sidecar.restart();
+					void Promise.resolve(window.omp.sidecar.restart()).catch(error => {
+						setSidecarError(describeError(error));
+					});
 				}}
 				className="omp-pressable flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--omp-border-muted)] px-2.5 py-1 text-omp-sm font-medium text-[var(--omp-text)] hover:bg-[var(--omp-selected-bg)]"
 			>

@@ -1,5 +1,5 @@
 import { Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcActiveTool, RpcActiveToolsResult, RpcToolSource } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
@@ -25,31 +25,45 @@ export function ActiveToolsDialog() {
 	const [query, setQuery] = useState("");
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const requestSeq = useRef(0);
 
 	const reload = useCallback(async (): Promise<void> => {
+		const seq = ++requestSeq.current;
 		if (!sidecarReady) {
 			setError(t("common.notConnected"));
 			setTools([]);
+			setLoading(false);
 			return;
 		}
 		setLoading(true);
 		setError(null);
 		try {
 			const response = await tabRpc.getActiveTools();
-			if (response.success) setTools((response.data as RpcActiveToolsResult).tools);
-			else setError(describeError(response.error));
+			if (seq !== requestSeq.current) return;
+			if (response.success) {
+				const data = response.data as RpcActiveToolsResult | undefined;
+				setTools(Array.isArray(data?.tools) ? data.tools : []);
+			} else {
+				setError(describeError(response.error));
+			}
 		} catch (cause) {
-			setError(describeError(cause));
+			if (seq === requestSeq.current) setError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (seq === requestSeq.current) setLoading(false);
 		}
 	}, [sidecarReady, t, tabRpc.getActiveTools]);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!open) {
+			requestSeq.current++;
+			return;
+		}
 		setTools([]);
 		setQuery("");
 		void reload();
+		return () => {
+			requestSeq.current++;
+		};
 	}, [open, reload]);
 
 	const groups = useMemo(() => {

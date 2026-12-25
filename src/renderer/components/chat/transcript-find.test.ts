@@ -45,4 +45,12 @@ describe("findTextSpans", () => {
 		]);
 		expect(findTextSpans(texts, "run bun")).toEqual([{ start: { node: 0, offset: 0 }, end: { node: 1, offset: 3 } }]);
 	});
+
+	it("maps offsets back to original UTF-16 indices when lowercasing expands length (e.g. Turkish İ)", () => {
+		// "İ" (1 UTF-16 code unit) lowercases to "i\u0307" (2 UTF-16 code units).
+		const texts = ["İfoo"];
+		const spans = findTextSpans(texts, "foo");
+		expect(spans).toEqual([{ start: { node: 0, offset: 1 }, end: { node: 0, offset: 4 } }]);
+		expect(spans[0]!.end.offset).toBeLessThanOrEqual(texts[0]!.length);
+	});
 });

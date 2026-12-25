@@ -318,4 +318,184 @@ describe("ModesPanel GoalTab live non-enabled statuses", () => {
 		});
 		expect(document.body.textContent).not.toContain("--until bun test");
 	});
+
+	it("clears stale errors after silent revalidation succeeds and displays inline errors in VibeTab", async () => {
+		const getVibeMode = vi
+			.fn()
+			.mockResolvedValueOnce({
+				type: "response",
+				command: "get_vibe_mode",
+				success: true,
+				data: { enabled: false },
+			})
+			.mockResolvedValueOnce({
+				type: "response",
+				command: "get_vibe_mode",
+				success: false,
+				error: "temporary disconnect",
+			});
+		const setVibeMode = vi.fn(async () => ({
+			type: "response",
+			command: "set_vibe_mode",
+			success: true,
+			data: { enabled: true },
+		}));
+		Object.assign(window as unknown as Record<string, unknown>, {
+			omp: {
+				rpc: { getVibeMode, setVibeMode },
+				events: { onBatch: () => () => {} },
+			},
+		});
+		// Open while disconnected -> sets notConnected error.
+		useSessionStore.setState({ status: "starting", sessionId: "s-vibe" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<ModesPanel initialTab="vibe" onClose={() => {}} open />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+		expect(document.body.textContent).toContain("Agent not connected");
+
+		// Sidecar becomes ready -> silent revalidation succeeds and clears stale error.
+		await act(async () => {
+			useSessionStore.setState({ status: "ready" });
+		});
+		await flush();
+		expect(document.body.textContent).not.toContain("Agent not connected");
+
+		// A subsequent failed Refresh renders inline error even though state is already loaded.
+		const refreshBtn = Array.from(document.body.querySelectorAll("button")).find(
+			b => b.textContent?.trim() === "Refresh",
+		);
+		expect(refreshBtn).toBeTruthy();
+		await act(async () => {
+			refreshBtn?.click();
+		});
+		await flush();
+		expect(document.body.textContent).toContain("temporary disconnect");
+	});
+
+	it("clears busy after setGoal even when goal_updated, Refresh, or sub-tab switches run mid-mutation", async () => {
+		let batchListener: ((events: unknown[]) => void) | null = null;
+		let goalState: RpcGoalState = {
+			enabled: true,
+			status: "active",
+			objective: "Ship release",
+			tokensUsed: 100,
+			timeUsedSeconds: 10,
+		};
+		const getGoal = vi.fn(
+			async (): Promise<RpcResponse> => ({
+				type: "response",
+				command: "get_goal",
+				success: true,
+				data: goalState,
+			}),
+		);
+		const firstMutation = Promise.withResolvers<RpcResponse>();
+		const setGoal = vi
+			.fn<(payload: unknown) => Promise<RpcResponse>>()
+			.mockImplementationOnce(() => firstMutation.promise)
+			.mockImplementation(async () => {
+				goalState = { ...goalState, enabled: true, status: "active" };
+				return { type: "response", command: "set_goal", success: true, data: goalState };
+			});
+		const getVibeMode = vi.fn(
+			async (): Promise<RpcResponse> => ({
+				type: "response",
+				command: "get_vibe_mode",
+				success: true,
+				data: { enabled: false },
+			}),
+		);
+		Object.assign(window as unknown as Record<string, unknown>, {
+			omp: {
+				rpc: { getGoal, setGoal, getVibeMode },
+				events: {
+					onBatch: (cb: (events: unknown[]) => void) => {
+						batchListener = cb;
+						return () => {
+							batchListener = null;
+						};
+					},
+				},
+			},
+		});
+		useSessionStore.setState({ status: "ready", sessionId: "s-goal-race" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<ModesPanel initialTab="goal" onClose={() => {}} open />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+
+		const findBtn = (label: string) =>
+			(Array.from(document.body.querySelectorAll("button")) as HTMLButtonElement[]).find(
+				b => b.textContent?.trim() === label,
+			);
+
+		// Start Pause mutation (stays pending).
+		const pauseBtn = findBtn("Pause");
+		expect(pauseBtn).toBeTruthy();
+		await act(async () => {
+			pauseBtn?.click();
+		});
+		expect(findBtn("Drop goal")?.disabled).toBe(true);
+
+		// Trigger live goal_updated, Refresh, and a sub-tab round-trip while setGoal is still in flight.
+		goalState = { ...goalState, enabled: false, status: "paused" };
+		await act(async () => {
+			batchListener?.([{ type: "goal_updated" }]);
+		});
+		await flush();
+		await act(async () => {
+			findBtn("Refresh")?.click();
+		});
+		await flush();
+		const findTab = (label: string) =>
+			(Array.from(document.body.querySelectorAll('button[role="tab"]')) as HTMLButtonElement[]).find(b =>
+				b.textContent?.startsWith(label),
+			);
+		await act(async () => {
+			findTab("Vibe")?.click();
+		});
+		await flush();
+		await act(async () => {
+			findTab("Goal")?.click();
+		});
+		await flush();
+
+		// Now the original setGoal resolves; busy MUST clear so Resume & Drop are clickable.
+		firstMutation.resolve({
+			type: "response",
+			command: "set_goal",
+			success: true,
+			data: goalState,
+		});
+		await flush();
+
+		const resumeBtn = findBtn("Resume");
+		const dropBtn = findBtn("Drop goal");
+		expect(resumeBtn).toBeTruthy();
+		expect(resumeBtn?.disabled).toBe(false);
+		expect(dropBtn?.disabled).toBe(false);
+
+		// Follow-up mutation works immediately (proving busyRef.current also cleared).
+		await act(async () => {
+			resumeBtn?.click();
+		});
+		await flush();
+		expect(setGoal).toHaveBeenCalledTimes(2);
+		expect(setGoal).toHaveBeenLastCalledWith({ action: "resume" });
+	});
 });

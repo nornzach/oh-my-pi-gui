@@ -21,6 +21,7 @@ import { useNotificationsStore } from "../../stores/notifications";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
+import { Modal } from "../common/Modal";
 import { NotificationBell, useSchedulerUnreadNoticeCount, useUnreadNoticeCount } from "./NotificationBell";
 import { ViewControlsPopover } from "./ViewControlsPopover";
 
@@ -232,6 +233,51 @@ describe("ViewControlsPopover", () => {
 		});
 		expect(useUiStore.getState().settingsOpen).toBe(true);
 		expect(useUiStore.getState().settingsTab).toBe("gui");
+	});
+
+	it("yields Escape to an overlying Modal and closes on the next Escape", async () => {
+		const closeModal = vi.fn();
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		mountedRoot = root;
+		mountedContainer = container;
+		const renderState = async (modalOpen: boolean) => {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<ViewControlsPopover className="h-8 w-8" />
+						<Modal open={modalOpen} onClose={closeModal} title="Overlay">
+							<button type="button">Inside</button>
+						</Modal>
+					</I18nProvider>,
+				);
+			});
+		};
+
+		await renderState(false);
+		const trigger = container.querySelector<HTMLButtonElement>("[data-view-controls-trigger]");
+		await act(async () => {
+			trigger?.click();
+		});
+		expect(trigger?.getAttribute("aria-expanded")).toBe("true");
+
+		await renderState(true);
+		await act(async () => {
+			document.dispatchEvent(
+				Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" }),
+			);
+		});
+		expect(closeModal).toHaveBeenCalledTimes(1);
+		expect(trigger?.getAttribute("aria-expanded")).toBe("true");
+
+		await renderState(false);
+		await act(async () => {
+			document.dispatchEvent(
+				Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" }),
+			);
+		});
+		expect(trigger?.getAttribute("aria-expanded")).toBe("false");
 	});
 });
 

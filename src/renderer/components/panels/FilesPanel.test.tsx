@@ -23,13 +23,14 @@ import { useFileTabs } from "./file-tabs";
 // DOMPurify needs a browser DOM; this unit test exercises the preview status, not sanitization.
 vi.mock("dompurify", () => ({ default: { sanitize: (html: string) => html } }));
 
-const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
+const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 
 const globals = globalThis as Record<string, unknown>;
 globals.document = document;
 globals.window = window;
 globals.Event = Event;
 globals.HTMLElement = HTMLElement;
+globals.Element = Element;
 globals.Node = Node;
 globals.IS_REACT_ACT_ENVIRONMENT = true;
 globals.requestAnimationFrame = (callback: () => void) => setTimeout(callback, 0);
@@ -336,5 +337,72 @@ describe("FilesPanel preview", () => {
 
 		expect(shownImage()).toBeNull();
 		expect(shownText()).toContain("the newer file");
+	});
+
+	it("stops Escape propagation when cancelling inline file creation", async () => {
+		const createEntry = vi.fn(async () => ({ ok: true, path: "new.ts" }));
+		await open("a.txt", { read: vi.fn(async () => text("hello")), createEntry });
+
+		const newFileBtn = document.querySelector('button[aria-label="New file"]');
+		if (!newFileBtn) throw new Error("new file button missing");
+		await dispatch(newFileBtn as unknown as Element, new Event("click", { bubbles: true, cancelable: true }));
+
+		const input = document.querySelector('input[aria-label="path/to/file.ts"]') as HTMLElement | null;
+		if (!input) throw new Error("create input missing");
+		Object.assign(input as unknown as Record<string, unknown>, {
+			attachEvent: () => {},
+			detachEvent: () => {},
+		});
+
+		const bubbled: Event[] = [];
+		const onBodyKey = (event: Event) => bubbled.push(event);
+		document.body.addEventListener("keydown", onBodyKey);
+		try {
+			await dispatch(input as unknown as Element, new Event("focusin", { bubbles: true }));
+			const esc = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.assign(esc, { key: "Escape", isComposing: false, keyCode: 0 });
+			await dispatch(input as unknown as Element, esc);
+			expect(esc.defaultPrevented).toBe(true);
+			expect(bubbled).toHaveLength(0);
+			// Inline bar closed cleanly.
+			expect(document.querySelector('input[aria-label="path/to/file.ts"]')).toBeNull();
+		} finally {
+			document.body.removeEventListener("keydown", onBodyKey);
+		}
+	});
+
+	it("closes all open tabs for a deleted folder without re-opening another deleted tab", async () => {
+		const deleteEntry = vi.fn(async () => ({ ok: true }));
+		const createEntry = vi.fn(async () => ({ ok: true }));
+		useSessionStore.setState({ cwd: "/work" });
+		useFileTabs.getState().open("/work", "dir/a.ts", null, 1);
+		useFileTabs.getState().open("/work", "dir/b.ts", null, 2);
+		useFileTabs.getState().open("/work", "keep.ts", null, 3);
+		// Make dir/a.ts the active tab.
+		await open("dir/a.ts", {
+			read: vi.fn(async () => text("hello")),
+			createEntry,
+			deleteEntry,
+		});
+
+		const trashBtn = document.querySelector('button[aria-label="Move to Trash"]');
+		if (!trashBtn) throw new Error("trash button missing");
+		await dispatch(trashBtn as unknown as Element, new Event("click", { bubbles: true, cancelable: true }));
+
+		// Confirm delete in ConfirmDialog (deletes dir/a.ts cleanly; also verify no stale tabs remain).
+		const confirmBtn = [...document.querySelectorAll("button")].find(
+			btn => btn.textContent?.trim() === "Move to Trash",
+		);
+		if (!confirmBtn) throw new Error("confirm button missing");
+		await dispatch(confirmBtn as unknown as Element, new Event("click", { bubbles: true, cancelable: true }));
+
+		expect(deleteEntry).toHaveBeenCalledWith({ path: "dir/a.ts", tabId: undefined });
+		const remaining =
+			useFileTabs
+				.getState()
+				.workspaces.get("/work")
+				?.tabs.map(t => t.path) ?? [];
+		expect(remaining).not.toContain("dir/a.ts");
+		expect(remaining).toContain("keep.ts");
 	});
 });

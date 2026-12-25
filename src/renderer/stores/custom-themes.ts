@@ -48,7 +48,9 @@ export function loadCustomThemes(themes: IpcCustomThemes): void {
 /** Reads the folder once and follows it; call once at App boot. Returns the teardown. */
 export function initCustomThemes(): () => void {
 	let pushed = false;
+	let disposed = false;
 	const unsubscribe = window.omp.themes.onChanged(themes => {
+		if (disposed) return;
 		pushed = true;
 		loadCustomThemes(themes);
 	});
@@ -56,11 +58,14 @@ export function initCustomThemes(): () => void {
 		.list()
 		.then(themes => {
 			// A change pushed meanwhile is newer than this read.
-			if (!pushed) loadCustomThemes(themes);
+			if (!disposed && !pushed) loadCustomThemes(themes);
 		})
 		.catch(() => {
 			// Without the files a custom theme on screen would wait for them forever.
-			if (!pushed) setCustomThemes(new Map());
+			if (!disposed && !pushed) setCustomThemes(new Map());
 		});
-	return unsubscribe;
+	return () => {
+		disposed = true;
+		unsubscribe();
+	};
 }

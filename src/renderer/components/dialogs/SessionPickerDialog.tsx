@@ -39,6 +39,7 @@ import { mergeContentMatches, rankSessions, type SessionSortMode, shortModelId }
 import { browsableSessions, foldAutomaticForkFamilies } from "../../lib/session-tree";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
+import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Button, kbdClass, Modal, Spinner } from "../common";
 import { anchorFromEvent, ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
@@ -80,6 +81,8 @@ export function SessionPickerDialog() {
 	const listboxId = useId();
 	// Per-scope listings cached for the dialog's lifetime so toggling is instant.
 	const listsRef = useRef<{ local?: SessionInfo[]; global?: SessionInfo[] }>({});
+	const listGenRef = useRef(0);
+	const switchingRef = useRef(false);
 	const searchGenerationRef = useRef(0);
 
 	const effectiveShowPath = showPath ?? scope === "global";
@@ -90,6 +93,7 @@ export function SessionPickerDialog() {
 	   reads it. */
 	// biome-ignore lint/correctness/useExhaustiveDependencies: retry re-reads by bump
 	useEffect(() => {
+		const gen = ++listGenRef.current;
 		if (!open) return;
 		setQuery("");
 		setScope("global");
@@ -97,6 +101,7 @@ export function SessionPickerDialog() {
 		setShowPath(null);
 		setLoading(true);
 		setError(null);
+		switchingRef.current = false;
 		setSwitching(null);
 		setActiveIndex(0);
 		setContentSearch(null);
@@ -110,23 +115,28 @@ export function SessionPickerDialog() {
 		void (async () => {
 			try {
 				const global = browsableSessions(await window.omp.sessions.list("global"));
-				if (cancelled) return;
+				if (cancelled || listGenRef.current !== gen) return;
 				listsRef.current.global = global;
 				setSessions(global);
 				setScope("global");
 			} catch (cause) {
-				if (!cancelled) setError(describeError(cause));
+				if (!cancelled && listGenRef.current === gen) setError(describeError(cause));
 			} finally {
-				if (!cancelled) setLoading(false);
+				if (!cancelled && listGenRef.current === gen) setLoading(false);
 			}
 		})();
 		return () => {
 			cancelled = true;
+			listGenRef.current += 1;
 		};
 	}, [attempt, open]);
 
 	useEffect(() => {
-		if (!open || sessions.length === 0 || !window.omp?.rpc || typeof tabRpc.getSessionLease !== "function") return;
+		if (!open || !window.omp?.rpc || typeof tabRpc.getSessionLease !== "function") return;
+		if (sessions.length === 0) {
+			setHeldSessionIds(new Set());
+			return;
+		}
 		const ids = sessions
 			.map(item => item.id)
 			.filter((id): id is string => Boolean(id) && id !== sessionId)
@@ -153,19 +163,22 @@ export function SessionPickerDialog() {
 	}, [open, sessions, sessionId, tabRpc]);
 
 	const switchScope = async (target: SessionScope) => {
-		if (target === scope || loading) return;
+		if (target === scope || loading || switchingRef.current || switching !== null) return;
+		const gen = ++listGenRef.current;
+		setRowMenu(null);
 		setLoading(true);
 		setError(null);
 		setActiveIndex(0);
 		try {
 			const list = listsRef.current[target] ?? browsableSessions(await window.omp.sessions.list(target));
+			if (listGenRef.current !== gen) return;
 			listsRef.current[target] = list;
 			setSessions(list);
 			setScope(target);
 		} catch (cause) {
-			setError(describeError(cause));
+			if (listGenRef.current === gen) setError(describeError(cause));
 		} finally {
-			setLoading(false);
+			if (listGenRef.current === gen) setLoading(false);
 		}
 	};
 
@@ -259,7 +272,7 @@ export function SessionPickerDialog() {
 	}, [activeIndex]);
 
 	const select = async (session: SessionInfo) => {
-		if (switching !== null) return;
+		if (switchingRef.current || switching !== null) return;
 		// Busy sessions route to the switch dialog (new window vs abort) — close
 		// the picker first so it doesn't sit behind the modal.
 		if (isFocusedTabBusy()) {
@@ -267,11 +280,16 @@ export function SessionPickerDialog() {
 			requestSessionSwitch(session);
 			return;
 		}
+		const gen = listGenRef.current;
+		switchingRef.current = true;
 		setSwitching(session.path);
 		try {
-			if (await switchSessionNow(session)) close();
+			if ((await switchSessionNow(session)) && listGenRef.current === gen) close();
+		} catch (cause) {
+			toast({ variant: "error", message: describeError(cause) });
 		} finally {
-			setSwitching(null);
+			switchingRef.current = false;
+			if (listGenRef.current === gen) setSwitching(null);
 		}
 	};
 
@@ -336,7 +354,10 @@ export function SessionPickerDialog() {
 			ariaLabel={t("sessionPicker.searchLabel")}
 			bodyClassName="p-0"
 			chromeless
-			onClose={close}
+			onClose={() => {
+				if (switchingRef.current || switching !== null) return;
+				close();
+			}}
 			open={open}
 			placement="top"
 			size="picker"
@@ -352,7 +373,10 @@ export function SessionPickerDialog() {
 						aria-expanded={showOptions}
 						aria-label={t("sessionPicker.searchLabel")}
 						className="min-w-0 flex-1 bg-transparent text-omp-md text-(--omp-text) placeholder:text-(--omp-dim) focus:outline-none"
-						onChange={event => setQuery(event.target.value)}
+						onChange={event => {
+							setQuery(event.target.value);
+							setActiveIndex(0);
+						}}
 						onKeyDown={onKeyDown}
 						placeholder={t("sessionPicker.placeholder")}
 						ref={inputRef}
@@ -362,7 +386,12 @@ export function SessionPickerDialog() {
 					<button
 						aria-label={scope === "local" ? t("sessionPicker.scopeToGlobal") : t("sessionPicker.scopeToLocal")}
 						aria-pressed={scope === "global"}
-						className={cx(toggleButton, scope === "global" && "border-(--omp-border-accent) text-(--omp-accent)")}
+						className={cx(
+							toggleButton,
+							"disabled:opacity-50",
+							scope === "global" && "border-(--omp-border-accent) text-(--omp-accent)",
+						)}
+						disabled={loading || switching !== null}
 						onClick={() => void switchScope(scope === "local" ? "global" : "local")}
 						title={scope === "local" ? t("sessionPicker.scopeToGlobal") : t("sessionPicker.scopeToLocal")}
 						type="button"

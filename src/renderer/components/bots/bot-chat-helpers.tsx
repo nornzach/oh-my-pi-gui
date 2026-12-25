@@ -11,6 +11,7 @@ import {
 } from "react";
 import { insertDictated } from "../../lib/dictation";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useNowTick } from "../../lib/now-tick";
 import type { TabRpc } from "../../lib/tab-rpc";
 import { useSettingsStore } from "../../stores/settings";
@@ -64,7 +65,7 @@ export const UserMessageText = memo(function UserMessageText({ content }: { cont
 	if (!content.includes(">")) {
 		return <div className="omp-user-bubble-content whitespace-pre-wrap break-words">{content}</div>;
 	}
-	const lines = content.split("\n");
+	const lines = content.split(/\r?\n/);
 	const segments: Array<{ kind: "quote" | "text"; lines: string[] }> = [];
 	for (const line of lines) {
 		const quoteMatch = /^\s*>\s?(.*)$/.exec(line);
@@ -111,17 +112,22 @@ export function handleTablistArrowKey<T extends string>(
 	activeKey: T,
 	onSelect: (next: T) => void,
 ): void {
-	if (keys.length === 0) return;
+	if (keys.length === 0 || isImeKeyEvent(event.nativeEvent)) return;
 	const idx = keys.indexOf(activeKey);
+	const safeIdx = Math.max(idx, 0);
 	let nextIdx = -1;
-	if (event.key === "ArrowRight") nextIdx = (idx + 1) % keys.length;
-	else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + keys.length) % keys.length;
+	if (event.key === "ArrowRight") nextIdx = (safeIdx + 1) % keys.length;
+	else if (event.key === "ArrowLeft") nextIdx = (safeIdx - 1 + keys.length) % keys.length;
 	else if (event.key === "Home") nextIdx = 0;
 	else if (event.key === "End") nextIdx = keys.length - 1;
 	if (nextIdx === -1) return;
 	event.preventDefault();
 	const nextKey = keys[nextIdx];
-	if (nextKey !== undefined) onSelect(nextKey);
+	if (nextKey !== undefined) {
+		onSelect(nextKey);
+		const tabs = event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]');
+		tabs[nextIdx]?.focus();
+	}
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -234,6 +240,7 @@ export function useBotDictation(options: {
 			rec.interimResults = false;
 			rec.lang = typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
 			rec.onresult = event => {
+				if (recognitionRef.current !== rec) return;
 				let appended = "";
 				for (let i = event.resultIndex; i < event.results.length; i += 1) {
 					const res = event.results[i];
@@ -248,13 +255,21 @@ export function useBotDictation(options: {
 					const end = el && el.value === draft ? (el.selectionEnd ?? start) : start;
 					const next = insertDictated(draft, start, end, appended);
 					setDraftRef.current(next.value);
+					requestAnimationFrame(() => {
+						const curEl = options.textareaRef.current;
+						if (curEl && curEl.value === next.value) {
+							curEl.setSelectionRange?.(next.caret, next.caret);
+						}
+					});
 				}
 			};
 			rec.onend = () => {
+				if (recognitionRef.current !== rec) return;
 				recognitionRef.current = null;
 				setBrowserRecording(false);
 			};
 			rec.onerror = () => {
+				if (recognitionRef.current !== rec) return;
 				recognitionRef.current = null;
 				setBrowserRecording(false);
 			};
@@ -266,6 +281,25 @@ export function useBotDictation(options: {
 			setBrowserRecording(false);
 		}
 	}, [options.textareaRef, stopBrowser]);
+
+	useEffect(() => {
+		if (options.tabId) cancelBrowser();
+	}, [cancelBrowser, options.tabId]);
+
+	useEffect(() => {
+		if (options.tabId || !browserRecording) return;
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (isImeKeyEvent(event) || event.defaultPrevented) return;
+			if (event.key === "Escape") {
+				if (document.querySelector('[role="dialog"]')) return;
+				event.preventDefault();
+				event.stopPropagation();
+				cancelBrowser();
+			}
+		};
+		document.addEventListener("keydown", onKeyDown);
+		return () => document.removeEventListener("keydown", onKeyDown);
+	}, [browserRecording, cancelBrowser, options.tabId]);
 
 	useEffect(() => () => cancelBrowser(), [cancelBrowser]);
 

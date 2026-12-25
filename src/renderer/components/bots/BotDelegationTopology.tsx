@@ -19,6 +19,7 @@ import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { formatDelegationSummary } from "./delegation-format";
@@ -161,17 +162,39 @@ function InlineAskBackInput({
 	const t = useT();
 	const [draft, setDraft] = useState("");
 	const [busy, setBusy] = useState(false);
+	const busyRef = useRef(false);
 	const [error, setError] = useState<string | null>(null);
+	const workRefRef = useRef(delegation.workRef);
+	const mountedRef = useRef(true);
+	workRefRef.current = delegation.workRef;
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back state when switching delegation target
+	useEffect(() => {
+		busyRef.current = false;
+		setDraft("");
+		setBusy(false);
+		setError(null);
+	}, [delegation.id, delegation.workRef]);
 
 	const submit = (event: FormEvent) => {
 		event.preventDefault();
 		const text = draft.trim();
-		if (!text || busy) return;
+		if (!text || busy || busyRef.current) return;
+		const targetWorkRef = delegation.workRef;
+		busyRef.current = true;
 		setBusy(true);
 		setError(null);
 		void Promise.resolve()
-			.then(() => onAnswerDelegation(delegation.workRef, text))
+			.then(() => onAnswerDelegation(targetWorkRef, text))
 			.then(res => {
+				if (!mountedRef.current || workRefRef.current !== targetWorkRef) return;
 				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
 					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
 					setError(typeof rawErr === "string" && rawErr ? rawErr : t("bots.error.generic"));
@@ -180,9 +203,15 @@ function InlineAskBackInput({
 				setDraft("");
 			})
 			.catch(err => {
+				if (!mountedRef.current || workRefRef.current !== targetWorkRef) return;
 				setError(err instanceof Error ? err.message : String(err));
 			})
-			.finally(() => setBusy(false));
+			.finally(() => {
+				if (workRefRef.current === targetWorkRef) {
+					busyRef.current = false;
+					if (mountedRef.current) setBusy(false);
+				}
+			});
 	};
 
 	return (
@@ -206,6 +235,11 @@ function InlineAskBackInput({
 					onChange={e => {
 						setDraft(e.target.value);
 						if (error) setError(null);
+					}}
+					onKeyDown={e => {
+						if (e.key === "Enter" && isImeKeyEvent(e.nativeEvent)) {
+							e.preventDefault();
+						}
 					}}
 					placeholder={t("bots.delegation.answerPlaceholder", { name: toBotName })}
 					className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-accent) focus:outline-none focus:ring-2 focus:ring-(--omp-accent)/25"
@@ -236,16 +270,42 @@ function InlineApprovalStrip({
 	onResolveApproval: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 }) {
 	const t = useT();
-	const [busy, setBusy] = useState(false);
+	const [busyId, setBusyId] = useState<string | null>(null);
+	const busyIdRef = useRef<string | null>(null);
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	useEffect(() => {
+		if (busyIdRef.current && busyIdRef.current !== approval.id) {
+			busyIdRef.current = null;
+		}
+		setBusyId(prev => (prev && prev !== approval.id ? null : prev));
+	}, [approval.id]);
+
+	const busy = busyId === approval.id;
 	const { allowOptions, denyLabel, hasExplicitOptions } = partitionApprovalOptions(
 		approval.options,
 		t("bots.allow"),
 		t("bots.deny"),
 	);
 	const trigger = (approved: boolean, choice?: string) => {
-		if (busy) return;
-		setBusy(true);
-		void Promise.resolve(onResolveApproval(approval.id, approved, choice)).finally(() => setBusy(false));
+		const targetId = approval.id;
+		if (busy || busyIdRef.current === targetId) return;
+		busyIdRef.current = targetId;
+		setBusyId(targetId);
+		void Promise.resolve()
+			.then(() => onResolveApproval(targetId, approved, choice))
+			.catch(() => undefined)
+			.finally(() => {
+				if (busyIdRef.current === targetId) busyIdRef.current = null;
+				if (mountedRef.current) setBusyId(cur => (cur === targetId ? null : cur));
+			});
 	};
 	return (
 		<div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/30 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs">
@@ -431,6 +491,7 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 
 						{delegation.state === "waiting" && onAnswerDelegation && (
 							<InlineAskBackInput
+								key={delegation.id}
 								delegation={delegation}
 								toBotName={targetName}
 								onAnswerDelegation={onAnswerDelegation}
@@ -438,7 +499,11 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 						)}
 
 						{pendingApproval && onResolveApproval && (
-							<InlineApprovalStrip approval={pendingApproval} onResolveApproval={onResolveApproval} />
+							<InlineApprovalStrip
+								key={pendingApproval.id}
+								approval={pendingApproval}
+								onResolveApproval={onResolveApproval}
+							/>
 						)}
 					</div>
 				</div>
@@ -599,7 +664,12 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 			if (!prev) {
 				edgeMap.set(key, { delegation: d, count: 1 });
 			} else {
-				const preferNew = isDelegationLive(d.state) && !isDelegationLive(prev.delegation.state);
+				const dLive = isDelegationLive(d.state);
+				const prevLive = isDelegationLive(prev.delegation.state);
+				const preferNew =
+					(dLive && !prevLive) ||
+					(dLive === prevLive &&
+						(d.updatedAt || d.createdAt) > (prev.delegation.updatedAt || prev.delegation.createdAt));
 				edgeMap.set(key, {
 					delegation: preferNew ? d : prev.delegation,
 					count: prev.count + 1,
@@ -654,7 +724,8 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 
 	if (!graph) return null;
 
-	const selectedBot = selectedBotId ? botsById.get(selectedBotId) : null;
+	const effectiveSelectedBotId = selectedBotId && graph.positions.has(selectedBotId) ? selectedBotId : null;
+	const selectedBot = effectiveSelectedBotId ? botsById.get(effectiveSelectedBotId) : null;
 	const pillClipId = `${svgUid}-pill-clip`;
 	const markerStates: BotDelegation["state"][] = ["queued", "running", "waiting", "done", "failed", "cancelled"];
 
@@ -662,6 +733,9 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 		if (event.key === "Enter" || event.key === " ") {
 			event.preventDefault();
 			setSelectedBotId(prev => (prev === id ? null : id));
+		} else if (event.key === "Escape" && effectiveSelectedBotId !== null) {
+			event.preventDefault();
+			setSelectedBotId(null);
 		}
 	};
 
@@ -723,9 +797,9 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 						if (!from || !to) return null;
 						const live = isDelegationLive(delegation.state);
 						const dimmed =
-							selectedBotId !== null &&
-							delegation.fromBotId !== selectedBotId &&
-							delegation.toBotId !== selectedBotId;
+							effectiveSelectedBotId !== null &&
+							delegation.fromBotId !== effectiveSelectedBotId &&
+							delegation.toBotId !== effectiveSelectedBotId;
 						const halfW = graph.pillHalfW;
 						const isSelf = delegation.fromBotId === delegation.toBotId;
 						const sameCol = !isSelf && Math.abs(to.x - from.x) < 4;
@@ -808,7 +882,7 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 						const name = bot?.name ?? id;
 						const displayLabel = truncateDisplayWidth(name, 11);
 						const live = graph.liveNodes.has(id);
-						const isSelected = selectedBotId === id;
+						const isSelected = effectiveSelectedBotId === id;
 						return (
 							<g
 								key={id}
@@ -818,7 +892,9 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 								aria-label={name}
 								transform={`translate(${pos.x}, ${pos.y})`}
 								onClick={() => setSelectedBotId(prev => (prev === id ? null : id))}
-								onDoubleClick={() => onSelectBot?.(id)}
+								onDoubleClick={() => {
+									if (bot) onSelectBot?.(bot.id);
+								}}
 								onKeyDown={event => handleNodeKeyDown(event, id)}
 								className="group cursor-pointer focus:outline-none"
 							>

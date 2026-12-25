@@ -142,4 +142,73 @@ describe("SecuritySettingsPage scan", () => {
 		expect(setSetting).not.toHaveBeenCalled();
 		expect(securityStart).toHaveBeenCalledWith({ kind: "working_tree" });
 	});
+
+	it("handles getSecurityScan rejection cleanly and drops stale scan selections", async () => {
+		const scan1 = Promise.withResolvers<RpcResponse>();
+		const scan2 = Promise.withResolvers<RpcResponse>();
+		const getSecurityScan = vi.fn((id: string) => (id === "scan-1" ? scan1.promise : scan2.promise));
+		((window as unknown as Record<string, unknown>).omp as { rpc: Record<string, unknown> }).rpc.getSecurityScan =
+			getSecurityScan;
+		getSecurityDashboard.mockResolvedValue(
+			ok(
+				"get_security_dashboard",
+				dashboard({
+					enabled: true,
+					scans: [
+						{
+							id: "scan-1",
+							status: "completed",
+							producer: "scanner-1",
+							target: { kind: "working_tree", displayName: "Working tree" },
+							findingCount: 1,
+							createdAt: "2026-01-01T00:00:00Z",
+						},
+						{
+							id: "scan-2",
+							status: "completed",
+							producer: "scanner-2",
+							target: { kind: "repository", displayName: "Repository" },
+							findingCount: 0,
+							createdAt: "2026-01-02T00:00:00Z",
+						},
+					],
+				}),
+			),
+		);
+		await mount();
+
+		const scanButtons = Array.from(document.body.querySelectorAll("aside button")) as HTMLButtonElement[];
+		expect(scanButtons.length).toBeGreaterThanOrEqual(2);
+
+		await act(async () => {
+			scanButtons[0]?.click();
+			scanButtons[1]?.click();
+		});
+
+		scan2.resolve(
+			ok("get_security_scan", {
+				scan: {
+					id: "scan-2",
+					status: "completed",
+					producer: "scanner-2",
+					target: { kind: "repository" },
+					findingCount: 0,
+					createdAt: "2026-01-02T00:00:00Z",
+				},
+				findings: [],
+			}),
+		);
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(bodyText()).toContain("scanner-2");
+
+		// Late rejection of the superseded first click must not overwrite or throw unhandled.
+		scan1.reject(new Error("stale scan failed"));
+		await act(async () => {
+			await Promise.resolve();
+		});
+		expect(bodyText()).toContain("scanner-2");
+		expect(bodyText()).not.toContain("stale scan failed");
+	});
 });

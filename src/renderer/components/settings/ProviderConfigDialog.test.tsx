@@ -386,6 +386,18 @@ describe("ProviderConfigDialog", () => {
 		await click(translate("providerCfg.list.delete"));
 		expect(text()).toContain(translate("providerCfg.delete.inUse", { model: "Mock One" }));
 	});
+
+	it("rejects non-object extraBody JSON and prevents saving invalid extraBody", async () => {
+		useUiStore.getState().openProviderConfig(mockProvider());
+		await mountDialog();
+
+		await click(translate("providerCfg.form.advanced"));
+		await change("textarea", "[1, 2, 3]");
+		await click(translate("providerCfg.form.save"));
+
+		expect(upsertProvider).not.toHaveBeenCalled();
+		expect(text()).toContain(translate("providerCfg.form.extraBodyInvalid"));
+	});
 });
 
 describe("mergeFetchedModels", () => {

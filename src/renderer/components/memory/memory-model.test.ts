@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 import type { SessionInfo } from "../../../shared/ipc-types";
 import type { RpcMemoryOverview, RpcMemorySource } from "../../../shared/rpc-types";
-import { groupSources, memoryProjects, memoryStatus } from "./memory-model";
+import { compactTokens, groupSources, memoryProjects, memoryStatus } from "./memory-model";
 
 function source(threadId: string, state: RpcMemorySource["state"], updatedAt = 0): RpcMemorySource {
 	return { threadId, state, updatedAt };
@@ -112,5 +112,17 @@ describe("memoryProjects", () => {
 			["/code/beta", "Beta app"],
 			["/home/me/work", "Work"],
 		]);
+	});
+});
+
+describe("compactTokens", () => {
+	it("guards non-finite and negative values instead of producing NaNk or Infinityk", () => {
+		expect(compactTokens(Number.NaN)).toBe("0");
+		expect(compactTokens(Number.POSITIVE_INFINITY)).toBe("0");
+		expect(compactTokens(-42)).toBe("0");
+		expect(compactTokens(0)).toBe("0");
+		expect(compactTokens(850)).toBe("850");
+		expect(compactTokens(1250)).toBe("1.3k");
+		expect(compactTokens(12400)).toBe("12k");
 	});
 });

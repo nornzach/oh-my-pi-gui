@@ -8,7 +8,7 @@ import { useTabRpc } from "../../../lib/tab-rpc";
  */
 
 import { Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RpcGitStatus, RpcPrCreateResult, RpcPrDraftResult } from "../../../../shared/rpc-types";
 import { useT } from "../../../lib/i18n";
 import { usePrCenterStore } from "../../../stores/pr-center";
@@ -78,9 +78,11 @@ function PrForm({
 	};
 	const [drafting, setDrafting] = useState(false);
 	const [creating, setCreating] = useState(false);
+	const busyRef = useRef(false);
 
 	const aiDraft = async () => {
-		if (!sidecarReady || drafting) return;
+		if (!sidecarReady || busyRef.current) return;
+		busyRef.current = true;
 		setDrafting(true);
 		try {
 			const response = await tabRpc.prDraft({ base, head });
@@ -96,12 +98,14 @@ function PrForm({
 		} catch (error) {
 			toast({ variant: "error", title: t("prCenter.draftFailed"), message: String(error) });
 		} finally {
+			busyRef.current = false;
 			setDrafting(false);
 		}
 	};
 
 	const submit = async () => {
-		if (!sidecarReady || !title.trim() || creating || drafting) return;
+		if (!sidecarReady || !title.trim() || busyRef.current) return;
+		busyRef.current = true;
 		setCreating(true);
 		try {
 			const response = await tabRpc.prCreate({ title: title.trim(), body, base, head, draft });
@@ -112,7 +116,7 @@ function PrForm({
 			const result = response.data as RpcPrCreateResult | undefined;
 			if (result) {
 				toast({ variant: "success", message: t("prCenter.created", { number: String(result.number) }) });
-				void window.omp.system.openExternal(result.url);
+				if (/^https?:\/\//i.test(result.url)) void window.omp.system.openExternal(result.url);
 			}
 			void usePrCenterStore.getState().refresh();
 			drafts.delete(draftKey);
@@ -120,6 +124,7 @@ function PrForm({
 		} catch (error) {
 			toast({ variant: "error", title: t("prCenter.createFailed"), message: String(error) });
 		} finally {
+			busyRef.current = false;
 			setCreating(false);
 		}
 	};

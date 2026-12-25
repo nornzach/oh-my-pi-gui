@@ -29,18 +29,33 @@ export function HandoffDialog() {
 	const stopRequested = useRef(false);
 	const openRef = useRef(open);
 	openRef.current = open;
+	const mountedRef = useRef(true);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 
 	useEffect(() => {
 		if (!open || activeRpc.current) return;
 		setError(null);
 		setLocalMode(false);
-		requestAnimationFrame(() => textRef.current?.focus());
+		let cancelled = false;
+		const rafId = requestAnimationFrame(() => {
+			if (!cancelled) textRef.current?.focus();
+		});
+		return () => {
+			cancelled = true;
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+		};
 	}, [open]);
 
 	const reportError = (cause: unknown) => {
 		const message = describeError(cause);
-		setError(message);
-		if (!openRef.current) toast({ variant: "error", message });
+		if (mountedRef.current) setError(message);
+		if (!openRef.current || !mountedRef.current) toast({ variant: "error", message });
 	};
 
 	const cancel = async () => {
@@ -58,7 +73,7 @@ export function HandoffDialog() {
 			if (!response.success) throw new Error(response.error);
 		} catch (cause) {
 			stopRequested.current = false;
-			setStopping(false);
+			if (mountedRef.current) setStopping(false);
 			reportError(cause);
 		}
 	};
@@ -89,8 +104,10 @@ export function HandoffDialog() {
 				: undefined;
 			// Core returns {} (or { savedPath } for local handoff). Never fork or replace
 			// live transcript state here; manual_compaction_end refreshes it safely.
-			setInstructions("");
-			setLocalMode(false);
+			if (mountedRef.current) {
+				setInstructions("");
+				setLocalMode(false);
+			}
 			close();
 			toast({
 				variant: "success",
@@ -106,8 +123,10 @@ export function HandoffDialog() {
 		} finally {
 			activeRpc.current = null;
 			stopRequested.current = false;
-			setRunning(false);
-			setStopping(false);
+			if (mountedRef.current) {
+				setRunning(false);
+				setStopping(false);
+			}
 		}
 	};
 

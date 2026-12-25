@@ -78,6 +78,21 @@ interface ModelsFile {
 	providers: Record<string, unknown>;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidProviderId(id: string): boolean {
+	return (
+		typeof id === "string" &&
+		id.trim().length > 0 &&
+		id.trim() === id &&
+		id !== "__proto__" &&
+		id !== "constructor" &&
+		id !== "prototype"
+	);
+}
+
 function readModelsFile(): ModelsFile {
 	const file = modelsPath();
 	if (!existsSync(file)) return { doc: parseDocument(""), providers: {} };
@@ -85,10 +100,10 @@ function readModelsFile(): ModelsFile {
 	const issue = doc.errors[0] ?? doc.warnings[0];
 	if (doc.errors.length > 0) throw new Error(`${file}: ${issue?.message ?? "invalid YAML"}`);
 	const contents = doc.toJS();
-	const providers = contents?.providers;
+	const providers = isPlainRecord(contents) ? contents.providers : undefined;
 	return {
 		doc,
-		providers: typeof providers === "object" && providers !== null ? (providers as Record<string, unknown>) : {},
+		providers: isPlainRecord(providers) ? providers : {},
 	};
 }
 
@@ -114,7 +129,9 @@ function writeModelsFile(doc: Document): void {
 
 function maskApiKey(key: unknown): { hasApiKey: boolean; apiKeyPreview?: string } {
 	if (typeof key !== "string" || key.length === 0) return { hasApiKey: false };
-	return { hasApiKey: true, apiKeyPreview: `•••${key.slice(-MASK_PREVIEW_LEN)}` };
+	// Short keys would be disclosed in full (or nearly full) by a 4-char suffix preview.
+	const apiKeyPreview = key.length <= MASK_PREVIEW_LEN + 2 ? "••••" : `•••${key.slice(-MASK_PREVIEW_LEN)}`;
+	return { hasApiKey: true, apiKeyPreview };
 }
 
 // ============================================================================
@@ -135,9 +152,9 @@ function asBoolean(value: unknown): boolean | undefined {
 }
 
 function asStringRecord(value: unknown): Record<string, string> | undefined {
-	if (!value || typeof value !== "object") return undefined;
+	if (!isPlainRecord(value)) return undefined;
 	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+	for (const [k, v] of Object.entries(value)) {
 		if (typeof v === "string") out[k] = v;
 	}
 	return Object.keys(out).length > 0 ? out : undefined;
@@ -150,8 +167,8 @@ function asApi(value: unknown): CustomProviderApi | undefined {
 }
 
 function asCost(value: unknown): CustomProviderModelCost | undefined {
-	if (!value || typeof value !== "object") return undefined;
-	const rec = value as Record<string, unknown>;
+	if (!isPlainRecord(value)) return undefined;
+	const rec = value;
 	const cost: CustomProviderModelCost = {};
 	if (asNumber(rec.input) !== undefined) cost.input = asNumber(rec.input);
 	if (asNumber(rec.output) !== undefined) cost.output = asNumber(rec.output);
@@ -181,8 +198,8 @@ function thinkingEfforts(rec: Record<string, unknown>): CustomModelEffort[] {
 }
 
 function asThinking(value: unknown): CustomProviderModelThinking | undefined {
-	if (!value || typeof value !== "object") return undefined;
-	const rec = value as Record<string, unknown>;
+	if (!isPlainRecord(value)) return undefined;
+	const rec = value;
 	if (typeof rec.mode !== "string" || !THINKING_MODES.has(rec.mode)) return undefined;
 	const efforts = thinkingEfforts(rec);
 	if (efforts.length === 0) return undefined;
@@ -205,8 +222,8 @@ function asInput(value: unknown): Array<"text" | "image"> | undefined {
 }
 
 function asDiscovery(value: unknown): CustomProviderDiscovery | undefined {
-	if (!value || typeof value !== "object") return undefined;
-	const rec = value as Record<string, unknown>;
+	if (!isPlainRecord(value)) return undefined;
+	const rec = value;
 	if (typeof rec.type !== "string" || !DISCOVERY_TYPES.has(rec.type)) return undefined;
 	const discovery: CustomProviderDiscovery = { type: rec.type as CustomProviderDiscovery["type"] };
 	const timeoutMs = asNumber(rec.timeoutMs);
@@ -215,8 +232,8 @@ function asDiscovery(value: unknown): CustomProviderDiscovery | undefined {
 }
 
 function modelToView(raw: unknown): CustomProviderModelInput | null {
-	if (!raw || typeof raw !== "object") return null;
-	const m = raw as Record<string, unknown>;
+	if (!isPlainRecord(raw)) return null;
+	const m = raw;
 	const id = asString(m.id);
 	if (!id) return null;
 	const view: CustomProviderModelInput = { id };
@@ -358,19 +375,52 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 	return { id: input.id, ...merged };
 }
 
+function validateModelNumbers(model: CustomProviderModelInput): void {
+	if (model.contextWindow !== undefined && (!Number.isSafeInteger(model.contextWindow) || model.contextWindow < 1)) {
+		throw new Error(`${model.id}: contextWindow must be a positive integer`);
+	}
+	if (model.maxTokens !== undefined && (!Number.isSafeInteger(model.maxTokens) || model.maxTokens < 1)) {
+		throw new Error(`${model.id}: maxTokens must be a positive integer`);
+	}
+	if (
+		model.premiumMultiplier !== undefined &&
+		(!Number.isFinite(model.premiumMultiplier) || model.premiumMultiplier < 0)
+	) {
+		throw new Error(`${model.id}: premiumMultiplier must be a non-negative number`);
+	}
+	if (model.cost) {
+		for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+			const val = model.cost[field];
+			if (val !== undefined && (!Number.isFinite(val) || val < 0)) {
+				throw new Error(`${model.id}: cost.${field} must be a non-negative number`);
+			}
+		}
+	}
+}
+
 /** Insert or update a custom provider. Keeps the stored apiKey unless the input
  * re-supplies one or sets `clearApiKey`. */
 export function upsertModelsProvider(input: CustomProviderInput): void {
+	if (!isValidProviderId(input.id)) {
+		throw new Error(`Invalid provider id: "${input.id}"`);
+	}
 	if (!asApi(input.api)) throw new Error(`Unsupported provider protocol: ${input.api}`);
+	if (
+		input.discovery?.timeoutMs !== undefined &&
+		(!Number.isSafeInteger(input.discovery.timeoutMs) || input.discovery.timeoutMs < 1)
+	) {
+		throw new Error("discovery.timeoutMs must be a positive integer");
+	}
 	for (const model of input.models) {
 		if (model.api && !(CUSTOM_MODEL_APIS as readonly string[]).includes(model.api))
 			throw new Error(`Unsupported model protocol: ${model.api}`);
+		validateModelNumbers(model);
 	}
 	if (BUILTIN_PROVIDERS.has(input.id)) {
 		throw new Error(`"${input.id}" is a built-in provider id; choose a distinct custom id.`);
 	}
 	const data = readModelsFile();
-	const existingRaw = data.providers[input.id];
+	const existingRaw = Object.hasOwn(data.providers, input.id) ? data.providers[input.id] : undefined;
 	const existing = toView(input.id, existingRaw);
 	if (
 		input.type !== undefined &&
@@ -458,11 +508,14 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 
 /** Delete a custom provider entry (built-ins cannot be removed here). */
 export function deleteModelsProvider(id: string): void {
+	if (!isValidProviderId(id)) {
+		throw new Error(`Invalid provider id: "${id}"`);
+	}
 	if (BUILTIN_PROVIDERS.has(id)) {
 		throw new Error(`"${id}" is a built-in provider and cannot be removed from the GUI.`);
 	}
 	const data = readModelsFile();
-	if (!(id in data.providers)) return;
+	if (!Object.hasOwn(data.providers, id)) return;
 	data.doc.deleteIn(["providers", id]);
 	writeModelsFile(data.doc);
 }

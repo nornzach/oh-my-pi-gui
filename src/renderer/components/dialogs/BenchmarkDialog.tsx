@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { IpcBenchmarkModelReport, IpcBenchmarkProfile, IpcBenchmarkRunResult } from "../../../shared/ipc-types";
 import { formatUsd } from "../../lib/chart";
 import { describeError } from "../../lib/errors";
@@ -25,19 +25,37 @@ export function BenchmarkDialog({ open, onClose }: { open: boolean; onClose: () 
 	const [runs, setRuns] = useState(3);
 	const [parallel, setParallel] = useState(2);
 	const [running, setRunning] = useState(false);
+	const [aborting, setAborting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	// The benchmark writes its diagnostics to stderr on both success and failure,
 	// so a run that produced no rows still has a reason to show.
 	const [stderr, setStderr] = useState<string | null>(null);
 	const [result, setResult] = useState<IpcBenchmarkRunResult | null>(null);
+	const mountedRef = useRef(true);
+	const runningRef = useRef(false);
+	const abortingRef = useRef(false);
+	const wasOpenRef = useRef(false);
+	const modelsRef = useRef(models);
+	modelsRef.current = models;
 
 	useEffect(() => {
-		if (!open || models) return;
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
+	// Seed the active model only on open transition so removing the last chip
+	// does not immediately re-add it.
+	useEffect(() => {
+		const opening = open && !wasOpenRef.current;
+		wasOpenRef.current = open;
+		if (!opening || modelsRef.current) return;
 		if (activeModel) setModels(`${activeModel.provider}/${activeModel.id}`);
-	}, [activeModel, models, open]);
+	}, [activeModel, open]);
 
 	const close = () => {
-		if (!running) onClose();
+		if (!runningRef.current && !running) onClose();
 	};
 	const selectors = [
 		...new Set(
@@ -58,27 +76,40 @@ export function BenchmarkDialog({ open, onClose }: { open: boolean; onClose: () 
 		parallel >= 1 &&
 		parallel <= 8;
 	const abort = async () => {
+		if (!runningRef.current || abortingRef.current) return;
+		abortingRef.current = true;
+		setAborting(true);
 		try {
 			await window.omp.bench.abort();
 		} catch (cause) {
-			setError(describeError(cause));
+			if (mountedRef.current) setError(describeError(cause));
+		} finally {
+			abortingRef.current = false;
+			if (mountedRef.current) setAborting(false);
 		}
 	};
 	const run = async () => {
-		if (running || !valid) return;
+		if (runningRef.current || running || !valid) return;
+		runningRef.current = true;
 		setRunning(true);
 		setError(null);
 		setStderr(null);
 		try {
 			const next = await window.omp.bench.run({ models: selectors, profile, runs, parallel });
+			if (!mountedRef.current) return;
 			const output = next.stderr?.trim();
 			setStderr(output ? output : null);
 			if (next.success) setResult(next);
 			else setError(next.error);
 		} catch (cause) {
-			setError(describeError(cause));
+			if (mountedRef.current) setError(describeError(cause));
 		} finally {
-			setRunning(false);
+			runningRef.current = false;
+			abortingRef.current = false;
+			if (mountedRef.current) {
+				setRunning(false);
+				setAborting(false);
+			}
 		}
 	};
 
@@ -136,18 +167,18 @@ export function BenchmarkDialog({ open, onClose }: { open: boolean; onClose: () 
 						label={t("benchmark.runs")}
 						max={20}
 						min={1}
-						onChange={event => setRuns(Number(event.target.value))}
+						onChange={event => setRuns(event.target.value === "" ? Number.NaN : Number(event.target.value))}
 						type="number"
-						value={runs}
+						value={Number.isFinite(runs) ? runs : ""}
 					/>
 					<Input
 						disabled={running}
 						label={t("benchmark.parallel")}
 						max={8}
 						min={1}
-						onChange={event => setParallel(Number(event.target.value))}
+						onChange={event => setParallel(event.target.value === "" ? Number.NaN : Number(event.target.value))}
 						type="number"
-						value={parallel}
+						value={Number.isFinite(parallel) ? parallel : ""}
 					/>
 				</div>
 				<p className="text-omp-sm text-(--omp-muted)">
@@ -157,7 +188,7 @@ export function BenchmarkDialog({ open, onClose }: { open: boolean; onClose: () 
 				</p>
 				<div className="flex justify-end gap-2">
 					{running && (
-						<Button onClick={() => void abort()} variant="danger">
+						<Button disabled={aborting} loading={aborting} onClick={() => void abort()} variant="danger">
 							{t("common.cancel")}
 						</Button>
 					)}

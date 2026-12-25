@@ -21,6 +21,7 @@ import { ClipboardList, History, ListCollapse, Play, Save, Send } from "lucide-r
 import type { ReactNode } from "react";
 import { useRef, useState } from "react";
 import { usePlanApproval } from "../../hooks/use-plan-approval";
+import { describeError } from "../../lib/errors";
 import { basename } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
@@ -91,6 +92,8 @@ export function PlanApprovalDialog() {
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 	const maintenance = useSessionStore(state => state.manualMaintenance);
 	const planBody = useRef<HTMLDivElement>(null);
+	const inFlightRef = useRef(false);
+	const [pickingSave, setPickingSave] = useState(false);
 	const [selection, setSelection] = useState<{ proposal: typeof pending; quote: string } | null>(null);
 	const captureSelection = () => {
 		const selected = window.getSelection();
@@ -112,19 +115,38 @@ export function PlanApprovalDialog() {
 	if (!pending) return null;
 
 	const respond = async (kind: SubmitKind, option?: PlanApprovalOption) => {
-		if (!sidecarReady || submitting !== null) return;
+		if (!sidecarReady || inFlightRef.current || submitting !== null || pickingSave) return;
 		const target = pending;
 		const originTabId = useTabsStore.getState().activeTabId;
 		const originSessionId = useSessionStore.getState().sessionId;
 		const trimmed = feedback.trim();
-		const savePath =
-			kind === "approve" && option === "save"
-				? await window.omp.system.showSaveDialog(
-						`${useSessionStore.getState().cwd}/${target.suggestedFileName ?? basename(target.planFilePath)}`,
-						[{ name: "Markdown", extensions: ["md"] }],
-					)
-				: undefined;
-		if (option === "save" && !savePath) return;
+		inFlightRef.current = true;
+		let savePath: string | null | undefined;
+		if (kind === "approve" && option === "save") {
+			setPickingSave(true);
+			try {
+				savePath = await window.omp.system.showSaveDialog(
+					`${useSessionStore.getState().cwd}/${target.suggestedFileName ?? basename(target.planFilePath)}`,
+					[{ name: "Markdown", extensions: ["md"] }],
+				);
+			} catch (cause) {
+				inFlightRef.current = false;
+				setPickingSave(false);
+				toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
+				return;
+			}
+			setPickingSave(false);
+			if (
+				!savePath ||
+				usePlanApprovalStore.getState().pending !== target ||
+				usePlanApprovalStore.getState().submitting !== null ||
+				useTabsStore.getState().activeTabId !== originTabId ||
+				useSessionStore.getState().sessionId !== originSessionId
+			) {
+				inFlightRef.current = false;
+				return;
+			}
+		}
 		setSubmitting(kind === "approve" ? { kind, option } : { kind });
 		try {
 			const response =
@@ -186,19 +208,21 @@ export function PlanApprovalDialog() {
 			});
 		} catch (cause) {
 			settleTabPlanApproval(originTabId, originSessionId, target, { submitting: null });
-			toast({ variant: "error", title: t("planApproval.failed"), message: String(cause) });
+			toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
+		} finally {
+			inFlightRef.current = false;
 		}
 	};
 
 	// Esc, backdrop click, and the X button all answer planApproval(false).
 	const requestDismiss = () => {
-		if (submitting !== null) return;
+		if (inFlightRef.current || submitting !== null || pickingSave) return;
 		void respond("dismiss");
 	};
 
 	const approveOptions = approveOptionsOf(pending.options);
 	const showRefine = pending.options.length === 0 || pending.options.includes("refine");
-	const busy = submitting !== null;
+	const busy = submitting !== null || pickingSave;
 
 	return (
 		<Modal
@@ -267,14 +291,19 @@ export function PlanApprovalDialog() {
 				{submitting?.kind === "approve" && submitting.option === "compact" && maintenance && (
 					<LongTaskStatus
 						label={t("chat.maintenance.compact")}
-						onStop={() => void tabRpc.abort()}
+						onStop={() =>
+							void tabRpc.abort().catch(cause => {
+								toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
+							})
+						}
 						slowHint={t("chat.maintenance.slow")}
 						startedAt={maintenance.startedAt}
 					/>
 				)}
 				<div className="flex flex-wrap items-center justify-end gap-2">
 					<Button
-						disabled={!sidecarReady}
+						disabled={!sidecarReady || busy}
+						loading={submitting?.kind === "dismiss"}
 						onClick={requestDismiss}
 						size="sm"
 						title={!sidecarReady ? t("sidecar.notResponding") : undefined}

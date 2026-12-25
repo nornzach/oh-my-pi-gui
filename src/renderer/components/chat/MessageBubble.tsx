@@ -222,12 +222,15 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 	const t = useT();
 	const rpc = useTabRpc();
 	const [retrying, setRetrying] = useState(false);
+	const retryingRef = useRef(false);
 	const readOnly = useReadOnlyTranscript();
 	const isLatest = useMessagesStore(s => (s.liveMessages.at(-1) ?? s.messages.at(-1)) === message);
 	const idle = useSessionStore(s => !s.isStreaming && s.retryInfo === null && s.status === "ready");
 	const stillTrying = useSessionStore(s => s.isStreaming || s.retryInfo !== null) && isLatest && !readOnly;
 	if (isSilentAbort(message)) return null;
 	const retry = async () => {
+		if (retryingRef.current) return;
+		retryingRef.current = true;
 		setRetrying(true);
 		try {
 			const response = await rpc.retry();
@@ -236,8 +239,9 @@ function MessageError({ message, repeats = 1 }: { message: AgentMessage; repeats
 				toast({ variant: "warning", title: t("palette.retryNothing"), message: t("palette.retryNothingDesc") });
 			}
 		} catch (cause) {
-			toast({ variant: "error", title: t("chat.error.retryFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("chat.error.retryFailed"), message: describeError(cause) });
 		} finally {
+			retryingRef.current = false;
 			setRetrying(false);
 		}
 	};
@@ -681,7 +685,25 @@ function ExecutionBubble({ message }: { message: AgentMessage }) {
 	// on completion, mirroring the bash flow.
 	const running = message.running === true;
 	const [abortSent, setAbortSent] = useState(false);
+	const abortSentRef = useRef(false);
 	const readOnly = useReadOnlyTranscript();
+	const handleAbortEval = async () => {
+		if (abortSentRef.current) return;
+		abortSentRef.current = true;
+		setAbortSent(true);
+		try {
+			const response = await rpc.abortEval();
+			if (!response.success) {
+				abortSentRef.current = false;
+				setAbortSent(false);
+				toast({ variant: "error", message: describeError(response.error) });
+			}
+		} catch (cause) {
+			abortSentRef.current = false;
+			setAbortSent(false);
+			toast({ variant: "error", message: describeError(cause) });
+		}
+	};
 	const python = message.role === "pythonExecution";
 	const input = python ? message.code : message.command;
 	const status = running
@@ -721,10 +743,7 @@ function ExecutionBubble({ message }: { message: AgentMessage }) {
 							type="button"
 							disabled={abortSent}
 							title={t("common.cancel")}
-							onClick={() => {
-								setAbortSent(true);
-								void rpc.abortEval();
-							}}
+							onClick={() => void handleAbortEval()}
 							className="omp-pressable flex items-center rounded-full px-2 py-0.5 text-omp-xxs font-medium tracking-wide text-[var(--omp-error)] hover:bg-[var(--omp-error-dim)] disabled:opacity-50"
 						>
 							{t("common.cancel")}
@@ -997,11 +1016,14 @@ export const MessageBubble = memo(function MessageBubble({
 	const rpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const [copied, setCopied] = useState(false);
+	const copyTimerRef = useRef<number | null>(null);
 	const [branching, setBranching] = useState(false);
+	const branchingRef = useRef(false);
 	const [editing, setEditing] = useState(false);
 	const [bookmarkEditing, setBookmarkEditing] = useState(false);
 	const [bookmarkDraft, setBookmarkDraft] = useState("");
 	const [bookmarkSaving, setBookmarkSaving] = useState(false);
+	const bookmarkSavingRef = useRef(false);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
 	const entryLabel = useEntryLabelsStore(state =>
@@ -1012,6 +1034,11 @@ export const MessageBubble = memo(function MessageBubble({
 	const readOnly = useReadOnlyTranscript();
 	const messageKey = `${message.entryId ?? ""}:${message.timestamp ?? ""}`;
 	const prevMessageKeyRef = useRef(messageKey);
+	useEffect(() => {
+		return () => {
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+		};
+	}, []);
 	useEffect(() => {
 		if (prevMessageKeyRef.current !== messageKey) {
 			prevMessageKeyRef.current = messageKey;
@@ -1025,7 +1052,9 @@ export const MessageBubble = memo(function MessageBubble({
 		setBookmarkEditing(true);
 	};
 	const commitBookmark = async (value: string | undefined) => {
-		if (!message.entryId || bookmarkSaving) return;
+		if (!message.entryId || bookmarkSavingRef.current) return;
+		const originKey = messageKey;
+		bookmarkSavingRef.current = true;
 		setBookmarkSaving(true);
 		try {
 			const ok = await saveEntryLabel(labelSessionKey, message.entryId, value, rpc);
@@ -1033,8 +1062,9 @@ export const MessageBubble = memo(function MessageBubble({
 				toast({ variant: "error", message: t("chat.bookmark.saveFailed") });
 				return;
 			}
-			setBookmarkEditing(false);
+			if (prevMessageKeyRef.current === originKey) setBookmarkEditing(false);
 		} finally {
+			bookmarkSavingRef.current = false;
 			setBookmarkSaving(false);
 		}
 	};
@@ -1102,35 +1132,42 @@ export const MessageBubble = memo(function MessageBubble({
 		void copyText(text).then(ok => {
 			if (!ok) return;
 			setCopied(true);
-			window.setTimeout(() => setCopied(false), 1400);
+			if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+			copyTimerRef.current = window.setTimeout(() => {
+				copyTimerRef.current = null;
+				setCopied(false);
+			}, 1400);
 		});
 	};
 
 	const handleBranch = async () => {
-		if (branching || switchPending) return;
+		if (branchingRef.current || switchPending) return;
+		branchingRef.current = true;
 		setBranching(true);
 		try {
 			const result = await forkSessionFromMessageInNewTab(message, rpc, tabId);
 			if (result === "saved") toast({ variant: "warning", message: t("chat.branchSaved") });
 		} catch (cause) {
-			toast({ variant: "error", title: t("sessionTree.forkFailed"), message: String(cause) });
+			toast({ variant: "error", title: t("sessionTree.forkFailed"), message: describeError(cause) });
 		} finally {
+			branchingRef.current = false;
 			setBranching(false);
 		}
 	};
 
 	const handleEdit = () => {
-		if (branching || switchPending) return;
+		if (branchingRef.current || switchPending) return;
 		setEditing(true);
 	};
 
 	const handleCancelEdit = () => {
-		if (branching) return;
+		if (branchingRef.current) return;
 		setEditing(false);
 	};
 
 	const handleSubmitEdit = async (draft: string, images: ImageContent[], audios: AudioContent[] = []) => {
-		if (branching || switchPending) return;
+		if (branchingRef.current || switchPending) return;
+		branchingRef.current = true;
 		setBranching(true);
 		try {
 			const result = await resendEditedMessage(message, draft, images, rpc, tabId, audios);
@@ -1142,6 +1179,7 @@ export const MessageBubble = memo(function MessageBubble({
 		} catch (cause) {
 			toast({ variant: "error", title: t("branchPicker.failed"), message: describeError(cause) });
 		} finally {
+			branchingRef.current = false;
 			setBranching(false);
 		}
 	};
@@ -1216,9 +1254,12 @@ export const MessageBubble = memo(function MessageBubble({
 												if (event.key === "Enter") event.preventDefault();
 												return;
 											}
-											if (event.key === "Escape") {
-												event.preventDefault();
-												setBookmarkEditing(false);
+											if (
+												onEscape(event, () => {
+													if (!bookmarkSaving) setBookmarkEditing(false);
+												})
+											) {
+												event.stopPropagation();
 											}
 										}}
 										className="h-6 min-w-0 flex-1 rounded border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-input-focus-border)"
@@ -1239,9 +1280,10 @@ export const MessageBubble = memo(function MessageBubble({
 									)}
 									<button
 										type="button"
+										disabled={bookmarkSaving}
 										aria-label={t("common.cancel")}
 										onClick={() => setBookmarkEditing(false)}
-										className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
+										className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text) disabled:opacity-50"
 									>
 										<X size={12} />
 									</button>
@@ -1498,9 +1540,12 @@ export const MessageBubble = memo(function MessageBubble({
 									if (event.key === "Enter") event.preventDefault();
 									return;
 								}
-								if (event.key === "Escape") {
-									event.preventDefault();
-									setBookmarkEditing(false);
+								if (
+									onEscape(event, () => {
+										if (!bookmarkSaving) setBookmarkEditing(false);
+									})
+								) {
+									event.stopPropagation();
 								}
 							}}
 							className="h-6 min-w-0 flex-1 rounded border border-(--omp-input-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) outline-none focus:border-(--omp-input-focus-border)"
@@ -1521,9 +1566,10 @@ export const MessageBubble = memo(function MessageBubble({
 						)}
 						<button
 							type="button"
+							disabled={bookmarkSaving}
 							aria-label={t("common.cancel")}
 							onClick={() => setBookmarkEditing(false)}
-							className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text)"
+							className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:text-(--omp-text) disabled:opacity-50"
 						>
 							<X size={12} />
 						</button>

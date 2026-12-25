@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type { BotMigrationBundle } from "../../shared/bot-protocol";
 import { packEntriesTarGz } from "../local-bot/migration-export";
 import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
-import { NativeHostSupervisor } from "./native-supervisor";
+import { NativeHostSupervisor, rewriteVirtualPathsInShellScript, validateNativeWorkDir } from "./native-supervisor";
 import { BotEventBus, BotRuntime } from "./runtime";
 import { parseSafeTarGz } from "./safe-tar";
 import { BotHostServer } from "./server";
@@ -61,7 +61,7 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		await fs.writeFile(outsideFile, "top-secret");
 		await fs.symlink(outsideFile, path.join(wsDir, "escape.txt"));
 		await fs.symlink(outsideDir, path.join(wsDir, "escape-dir"));
-		await expect(sup.readFile(botId, "/data/workspace/escape.txt")).rejects.toThrow(/Not a regular file/);
+		await expect(sup.readFile(botId, "/data/workspace/escape.txt")).rejects.toThrow(/symlink|Not a regular file/i);
 		await expect(
 			sup.writeFile(botId, "/data/workspace/escape-dir/newsub/pwn.txt", new TextEncoder().encode("bad")),
 		).rejects.toThrow(/symlink/i);
@@ -454,5 +454,178 @@ describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API",
 		});
 		expect(upgradeRes.status).toBe(200);
 		expect(((await upgradeRes.json()) as { status: string }).status).toBe("restarting");
+
+		// 5. Path traversal on native Files API returns HTTP 400 (not 500).
+		const traversalRes = await fetch(
+			`${baseUrl}/api/bots/${mappedOpsId}/files?path=${encodeURIComponent("/data/workspace/../../etc/passwd")}`,
+			{ headers: { authorization: `Bearer ${token}` } },
+		);
+		expect(traversalRes.status).toBe(400);
+	});
+});
+
+describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process group cleanup", () => {
+	test("awaits stderr drain before closing exec session on immediate startup crash", async () => {
+		const dataDir = await makeTempDir("omp-native-stderr-");
+		const agentDir = await makeTempDir("omp-native-stderr-agent-");
+		const crashBin = path.join(dataDir, "crash-omp.sh");
+		await fs.writeFile(crashBin, "#!/bin/sh\necho 'SQLiteError: duplicate column name: frecency' >&2\nexit 1\n", {
+			mode: 0o755,
+		});
+
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, ompBin: crashBin, platform: "darwin" });
+		const botId = "33333333-3333-4333-8333-333333333333";
+		const frames: unknown[] = [];
+		const closedSignal = Promise.withResolvers<void>();
+
+		await sup.connectExec(
+			{
+				id: botId,
+				name: "Crash Bot",
+				avatar: "bot",
+				instructions: "",
+				model: "",
+				engine: "omp",
+				isMain: false,
+				status: "ready",
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+			},
+			"routine-tok",
+			frame => frames.push(frame),
+			() => closedSignal.resolve(),
+		);
+
+		await closedSignal.promise;
+		const errorMessages = frames
+			.filter(
+				(f): f is { type: string; level?: string; message?: string } =>
+					typeof f === "object" && f !== null && "type" in f && (f as { type: unknown }).type === "log",
+			)
+			.map(f => f.message ?? "");
+		expect(errorMessages.some(msg => msg.includes("duplicate column name: frecency"))).toBe(true);
+	});
+
+	test("rewrites /data/.omp/agent, /data/.omp/agent/sessions, and /data/workspace safely inside sh -c scripts", async () => {
+		const baseDir = await makeTempDir("omp-native-space ");
+		const dataDir = path.join(baseDir, "host data");
+		const agentDir = path.join(baseDir, "isolated agent");
+		await fs.mkdir(path.join(agentDir, "skills", "migrated-skill"), { recursive: true });
+		await fs.writeFile(path.join(agentDir, "skills", "migrated-skill", "SKILL.md"), "# Migrated Skill\n");
+
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
+		const botId = "44444444-4444-4444-8444-444444444444";
+		await sup.writeFile(botId, "/data/workspace/hello.txt", new TextEncoder().encode("ws-ok"));
+
+		// Unquoted, double-quoted, and single-quoted virtual paths all resolve safely even with spaces in host path.
+		const skillRes = await sup.command(botId, ["sh", "-c", 'cat "/data/.omp/agent/skills/migrated-skill/SKILL.md"']);
+		expect(skillRes.exitCode).toBe(0);
+		expect(skillRes.stdout).toContain("# Migrated Skill");
+
+		const wsRes = await sup.command(botId, ["sh", "-c", "test -d /data/workspace && cat /data/workspace/hello.txt"]);
+		expect(wsRes.exitCode).toBe(0);
+		expect(wsRes.stdout.trim()).toBe("ws-ok");
+
+		// Boundary check: unrelated prefix /tmp/data/workspace must NOT be rewritten.
+		const rewritten = rewriteVirtualPathsInShellScript("echo /tmp/data/workspace /data/workspace2 /data/workspace", {
+			sessionDir: "/s",
+			agentDir: "/a",
+			workspaceDir: "/w dir",
+		});
+		expect(rewritten.script).toBe("echo /tmp/data/workspace /data/workspace2 '/w dir'");
+	});
+
+	test("kills entire process group on command timeout so grandchild processes do not leak", async () => {
+		const dataDir = await makeTempDir("omp-native-pgid-");
+		const agentDir = await makeTempDir("omp-native-pgid-agent-");
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: process.platform });
+		const botId = "55555555-5555-4555-8555-555555555555";
+		const pidFile = path.join(dataDir, "grandchild.pid");
+
+		const res = await sup.command(botId, ["sh", "-c", `sleep 30 & echo $! > "${pidFile}"; wait`], undefined, {
+			timeoutMs: 1_000,
+		});
+		expect(res.exitCode).toBe(124);
+
+		const grandchildPid = Number.parseInt((await fs.readFile(pidFile, "utf8")).trim(), 10);
+		expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+		await Bun.sleep(100);
+		let alive = false;
+		try {
+			process.kill(grandchildPid, 0);
+			alive = true;
+		} catch {
+			alive = false;
+		}
+		expect(alive).toBe(false);
+	});
+
+	test("applyAgentSeed initializes a pre-existing 0-byte agent.db cleanly (SB-P1-3)", async () => {
+		const dataDir = await makeTempDir("omp-native-zero-db-");
+		const agentDir = await makeTempDir("omp-native-zero-agent-");
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
+
+		// Simulate a 0-byte placeholder agent.db left by an earlier aborted boot.
+		const targetDbPath = path.join(agentDir, "agent.db");
+		await fs.writeFile(targetDbPath, new Uint8Array());
+
+		const seedSrcDir = await makeTempDir("omp-native-zero-src-");
+		const seedDbPath = path.join(seedSrcDir, "agent.db");
+		const seedDb = new Database(seedDbPath);
+		seedDb.exec(`
+			CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+			CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INT, last_used_at INT, frecency REAL, frecency_at INT, frecency_count INT);
+			CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INT, last_used_at INT, frecency REAL, frecency_at INT, frecency_count INT);
+			CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, salt TEXT);
+			INSERT INTO auth_credentials (provider, credential_type, data, created_at, updated_at)
+				VALUES ('deepseek', 'api_key', '{"type":"api_key","key":"seeded-key"}', 1, 1);
+		`);
+		seedDb.close();
+
+		const seedTar = packEntriesTarGz([
+			{ relPath: "agent.db", content: await fs.readFile(seedDbPath), mtimeSec: 1_700_000_000 },
+		]).toString("base64");
+		await sup.applyAgentSeed(seedTar);
+
+		const verifyDb = new Database(targetDbPath, { readonly: true });
+		try {
+			const rows = verifyDb.query("SELECT provider, data FROM auth_credentials").all() as Array<{
+				provider: string;
+				data: string;
+			}>;
+			expect(rows).toEqual([{ provider: "deepseek", data: '{"type":"api_key","key":"seeded-key"}' }]);
+			const ver = verifyDb.query("SELECT MAX(version) AS version FROM schema_version").get() as { version: number };
+			expect(ver.version).toBe(8);
+		} finally {
+			verifyDb.close();
+		}
+	});
+
+	test("hardens validateNativeWorkDir against symlinks/case, quotes $(...) subshells, and reports missing stats (R8)", async () => {
+		const tmpDir = await makeTempDir("omp-native-r8-");
+		const linkToEtc = path.join(tmpDir, "etc-link");
+		await fs.symlink("/etc", linkToEtc);
+		expect(validateNativeWorkDir(linkToEtc)).toBeNull();
+		if (process.platform === "darwin") {
+			expect(validateNativeWorkDir("/ETC")).toBeNull();
+			expect(validateNativeWorkDir("/system")).toBeNull();
+			expect(validateNativeWorkDir("/private/var/root/sub")).toBeNull();
+		}
+
+		// Nested $(...) inside double quotes uses single-quote escaping so spaces/semicolons cannot split or inject.
+		const rewritten = rewriteVirtualPathsInShellScript('echo "$(ls /data/workspace/file.txt)"', {
+			sessionDir: "/tmp/s dir",
+			agentDir: "/tmp/a dir",
+			workspaceDir: "/tmp/ws;evil dir",
+		});
+		expect(rewritten.script).toBe("echo \"$(ls '/tmp/ws;evil dir'/file.txt)\"");
+
+		// Unprovisioned bot reports state: "missing" in getContainerStats.
+		const sup = new NativeHostSupervisor({
+			dataDir: path.join(tmpDir, "data"),
+			agentDir: path.join(tmpDir, "agent"),
+		});
+		const stats = await sup.getContainerStats("99999999-9999-4999-8999-999999999999");
+		expect(stats.state).toBe("missing");
 	});
 });

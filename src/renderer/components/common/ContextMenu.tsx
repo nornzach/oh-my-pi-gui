@@ -47,41 +47,73 @@ interface ContextMenuProps {
 export function ContextMenu({ items, editor, x, y, placement = "below", label, trigger, onClose }: ContextMenuProps) {
 	const editing = !!editor;
 	const menuRef = useRef<HTMLDivElement>(null);
+	const restoreFocusRef = useRef(false);
 	const [activeIndex, setActiveIndex] = useState(() => items.findIndex(item => !item.disabled));
 	const [pos, setPos] = useState({ left: x, top: y });
 
+	// Keep activeIndex valid if items change while the menu stays open.
+	useEffect(() => {
+		setActiveIndex(current => {
+			if (current >= 0 && current < items.length && !items[current]?.disabled) return current;
+			return items.findIndex(item => !item.disabled);
+		});
+	}, [items]);
+
 	// Clamp inside the viewport once mounted (menu height is content-driven).
+	const itemCount = items.length;
 	useLayoutEffect(() => {
+		void itemCount;
+		void editing;
 		const el = menuRef.current;
 		if (!el) return;
-		const left = Math.min(x, window.innerWidth - el.offsetWidth - 8);
-		const top = placement === "above" ? y - el.offsetHeight : Math.min(y, window.innerHeight - el.offsetHeight - 8);
+		const width = Number.isFinite(el.offsetWidth) ? el.offsetWidth : 0;
+		const height = Number.isFinite(el.offsetHeight) ? el.offsetHeight : 0;
+		const winW = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : x + width + 8;
+		const winH = Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : y + height + 8;
+		const left = Math.min(x, winW - width - 8);
+		const top = placement === "above" ? y - height : Math.min(y, winH - height - 8);
 		setPos({ left: Math.max(8, left), top: Math.max(8, top) });
-	}, [x, y, placement]);
+	}, [x, y, placement, itemCount, editing]);
 
 	const onCloseRef = useRef(onClose);
 	onCloseRef.current = onClose;
 
+	// Capture the opener once on mount and restore focus on unmount ONLY when
+	// closed via keyboard (Escape / Tab). Restoring unconditionally on outside
+	// pointer clicks steals focus from whatever control the user just clicked.
 	useEffect(() => {
-		// Restore focus to the element that opened the menu — unmounting the
-		// focused item otherwise drops focus to <body>. The restore runs ONLY
-		// on unmount (onClose is read through a ref): re-running per render
-		// would steal focus back to the trigger while the menu stays open.
 		const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		return () => {
+			if (restoreFocusRef.current && restore?.isConnected) restore.focus();
+		};
+	}, []);
+
+	useEffect(() => {
 		const onDown = (event: PointerEvent) => {
 			// The trigger opens this menu from `click`, so its preceding pointerdown
 			// has already finished before this effect is installed. Listening for the
 			// next pointer press avoids treating the opening click itself as an
 			// outside dismissal while still closing before a later outside click.
 			const target = event.target as globalThis.Node | null;
-			if (!menuRef.current?.contains(target) && !trigger?.contains(target)) onCloseRef.current();
+			if (!menuRef.current?.contains(target) && !trigger?.contains(target)) {
+				restoreFocusRef.current = false;
+				onCloseRef.current();
+			}
 		};
 		const onKey = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event)) return;
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (!editing && event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				restoreFocusRef.current = true;
+				onCloseRef.current();
+				return;
+			}
 			// Tab leaves an open menu for background controls while it stays
 			// visible — close instead, per menu-button behavior.
 			if (!editing && event.key === "Tab") {
 				event.preventDefault();
+				restoreFocusRef.current = true;
 				onCloseRef.current();
 			}
 		};
@@ -90,7 +122,6 @@ export function ContextMenu({ items, editor, x, y, placement = "below", label, t
 		return () => {
 			document.removeEventListener("pointerdown", onDown);
 			document.removeEventListener("keydown", onKey, true);
-			if (restore?.isConnected) restore.focus();
 		};
 	}, [trigger, editing]);
 
@@ -103,6 +134,7 @@ export function ContextMenu({ items, editor, x, y, placement = "below", label, t
 
 	const step = (delta: number) => {
 		setActiveIndex(current => {
+			if (items.length === 0) return -1;
 			for (let i = 1; i <= items.length; i++) {
 				const next = (current + delta * i + items.length) % items.length;
 				if (!items[next]?.disabled) return next;
@@ -114,17 +146,19 @@ export function ContextMenu({ items, editor, x, y, placement = "below", label, t
 	return createPortal(
 		<div
 			ref={menuRef}
+			data-owns-escape=""
 			role={editing ? "group" : "menu"}
 			tabIndex={-1}
 			aria-label={label}
 			style={{ left: pos.left, top: pos.top }}
 			onKeyDown={event => {
-				if (editing) return;
+				if (editing || event.defaultPrevented || isImeKeyEvent(event)) return;
 				if (event.key === "Escape") {
 					event.preventDefault();
 					// The menu owns this keypress: without stopping it, a dialog behind
 					// the menu takes the same Escape and closes with it.
 					event.stopPropagation();
+					restoreFocusRef.current = true;
 					onClose();
 				} else if (event.key === "ArrowDown") {
 					event.preventDefault();

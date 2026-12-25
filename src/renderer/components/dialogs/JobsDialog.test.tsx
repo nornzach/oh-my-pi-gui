@@ -6,11 +6,13 @@
 
 import { parseHTML } from "linkedom";
 import { act } from "react";
-import type { Root } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RpcJobsResult, RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
+import { JobsDialog } from "./JobsDialog";
+import { JobWidgetCard } from "./JobWidgetCard";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 Object.assign(globalThis as Record<string, unknown>, {
@@ -24,10 +26,12 @@ Object.assign(globalThis as Record<string, unknown>, {
 });
 
 const getJobs = vi.fn<() => Promise<RpcResponse>>();
-(window as unknown as { omp: { rpc: { getJobs: typeof getJobs } } }).omp = { rpc: { getJobs } };
-
-const { createRoot } = await import("react-dom/client");
-const { JobsDialog } = await import("./JobsDialog");
+const cancelJob = vi.fn<(jobId: string) => Promise<RpcResponse>>();
+(
+	window as unknown as {
+		omp: { rpc: { getJobs: typeof getJobs; cancelJob: typeof cancelJob } };
+	}
+).omp = { rpc: { getJobs, cancelJob } };
 
 let container: InstanceType<typeof HTMLElement>;
 let root: Root;
@@ -54,6 +58,7 @@ afterEach(async () => {
 	await act(async () => root?.unmount());
 	container?.remove();
 	getJobs.mockReset();
+	cancelJob.mockReset();
 	useUiStore.getState().closeJobs();
 });
 
@@ -134,5 +139,93 @@ describe("JobsDialog", () => {
 		expect(text).toContain("extension");
 		expect(text).toContain("42%");
 		expect(text).toContain("indexing workspace");
+	});
+
+	it("blocks synchronous double-cancel and ignores stale cancel results across close/reopen", async () => {
+		const deferred = Promise.withResolvers<RpcResponse>();
+		cancelJob.mockReturnValue(deferred.promise);
+		const job = {
+			id: "j-run",
+			type: "bash",
+			status: "running",
+			label: "sleep 10",
+			startTime: Date.now() - 5_000,
+		} as const;
+		await openWith({ jobs: [job] });
+		const stopBtn = document.querySelector('button[data-cancel-job="j-run"]') as HTMLElement | null;
+		expect(stopBtn).not.toBeNull();
+		const reactKey = Object.getOwnPropertyNames(stopBtn).find(k => k.startsWith("__reactProps$"));
+		const onClick = (stopBtn as unknown as Record<string, { onClick?: () => void }>)[reactKey!]?.onClick;
+		await act(async () => {
+			onClick?.();
+			onClick?.();
+		});
+		expect(cancelJob).toHaveBeenCalledTimes(1);
+
+		// Close and reopen before cancel resolves; stale error must not corrupt new open.
+		getJobs.mockResolvedValue({ command: "get_jobs", data: { jobs: [] }, success: true, type: "response" });
+		await act(async () => {
+			useUiStore.getState().closeJobs();
+		});
+		await act(async () => {
+			useUiStore.getState().openJobs();
+		});
+		await act(async () => {
+			deferred.resolve({ command: "cancel_job", success: false, error: "stale cancel error", type: "response" });
+			await Promise.resolve();
+		});
+		expect(document.body.textContent ?? "").not.toContain("stale cancel error");
+	});
+
+	it("clamps JobWidgetCard spark/bars/meter math and guards NaN values", async () => {
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container);
+		await act(async () => {
+			root.render(
+				<JobWidgetCard
+					widget={{
+						title: "Metrics",
+						state: "live",
+						updatedAt: 1,
+						blocks: [
+							{
+								kind: "spark",
+								label: "CPU",
+								last: "150%",
+								min: 0,
+								max: 100,
+								values: [150, Number.NaN],
+								marks: [{ value: Number.NaN, label: "bad" }],
+							},
+							{
+								kind: "bars",
+								label: "Queues",
+								max: Number.NaN,
+								items: [{ label: "a", value: Number.NaN, text: "n/a" }],
+							},
+							{
+								kind: "meter",
+								label: "Mem",
+								value: Number.NaN,
+								text: "n/a",
+							},
+						],
+					}}
+				/>,
+			);
+		});
+		const rects = Array.from(container.querySelectorAll("rect"));
+		expect(rects).toHaveLength(2);
+		for (const rect of rects) {
+			const h = Number(rect.getAttribute("height"));
+			const y = Number(rect.getAttribute("y"));
+			expect(Number.isFinite(h)).toBe(true);
+			expect(Number.isFinite(y)).toBe(true);
+			expect(y).toBeGreaterThanOrEqual(0);
+			expect(h).toBeLessThanOrEqual(100);
+		}
+		expect(container.querySelectorAll("line")).toHaveLength(0);
+		expect(container.innerHTML).not.toContain("NaN");
 	});
 });

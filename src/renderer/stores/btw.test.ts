@@ -291,6 +291,36 @@ describe("createBtwStore", () => {
 		});
 		expect(store.getState().branchableId).toBe("explicit-1");
 	});
+
+	it("discards stale ask and steer mutations when reset() runs while they are in flight", async () => {
+		const askDeferred = Promise.withResolvers<RpcResponse>();
+		const steerDeferred = Promise.withResolvers<RpcResponse>();
+		const command = vi.fn(async (cmd: RpcCommand) => {
+			if (cmd.type === "btw") return askDeferred.promise;
+			if (cmd.type === "btw_steer") return steerDeferred.promise;
+			return ok(cmd.type);
+		});
+		const store = createBtwStore(command);
+
+		const askPromise = store.getState().ask("old question");
+		store.getState().reset();
+		askDeferred.resolve(ok("btw", { record: record({ id: "old-topic", status: "complete", answer: "stale" }) }));
+		await askPromise;
+
+		expect(store.getState().records).toEqual([]);
+		expect(store.getState().selectedId).toBeNull();
+
+		store.getState().applyFrame({
+			type: "btw_record",
+			record: record({ id: "t-steer", status: "complete", answer: "ready", createdAt: 10 }),
+		});
+		const steerPromise = store.getState().steer("t-steer");
+		store.getState().reset();
+		steerDeferred.resolve(ok("btw_steer", { sent: true }));
+		await steerPromise;
+
+		expect(store.getState().steeredKeys.size).toBe(0);
+	});
 });
 
 describe("btw record helpers", () => {

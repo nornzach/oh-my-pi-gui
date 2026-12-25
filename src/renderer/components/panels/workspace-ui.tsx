@@ -235,22 +235,26 @@ export function DiffFileCard({
 }) {
 	return (
 		<div className="omp-diff-card" data-expanded={expanded}>
-			<button
-				type="button"
-				aria-expanded={expanded}
-				onClick={onToggle}
+			<div
 				onContextMenu={onContextMenu}
 				className="omp-diff-card-header flex h-8 w-full min-w-0 items-center gap-2 px-3 text-left text-omp-sm"
 			>
-				<ChevronRight
-					aria-hidden="true"
-					size={13}
-					className={cx("omp-disclosure-chevron shrink-0 text-(--omp-dim)", expanded && "rotate-90")}
-				/>
-				{leading}
-				<span className="min-w-0 flex-1">{label}</span>
+				<button
+					type="button"
+					aria-expanded={expanded}
+					onClick={onToggle}
+					className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
+				>
+					<ChevronRight
+						aria-hidden="true"
+						size={13}
+						className={cx("omp-disclosure-chevron shrink-0 text-(--omp-dim)", expanded && "rotate-90")}
+					/>
+					{leading}
+					<span className="min-w-0 flex-1">{label}</span>
+				</button>
 				{trailing}
-			</button>
+			</div>
 			{expanded && <div className="omp-diff-card-body">{children}</div>}
 		</div>
 	);

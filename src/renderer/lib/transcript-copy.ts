@@ -6,12 +6,14 @@
  */
 
 import type { AgentMessage, MessageContent, TodoPhase, TodoTask } from "../../shared/rpc-types";
-import { hydrateSession } from "../hooks/use-rpc-events";
+import { hydrateSession, hydrateTabSession } from "../hooks/use-rpc-events";
+import { focusedRuntimeTabId, sessionRuntime } from "../stores/session-runtime-context";
 import { toast } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { copyText } from "./format";
 import { translate } from "./i18n";
 import { isNarrationThinkingBlock, messageText } from "./messages";
+import { focusedTabRpc } from "./tab-rpc";
 
 /** Tool-call argument/rendered-result cap so one dump stays paste-friendly. */
 const TOOL_ARGS_CHAR_LIMIT = 600;
@@ -183,7 +185,7 @@ function currentTodoPhases(): TodoPhase[] {
 
 /** /dump: full transcript as markdown → clipboard → toast. */
 export async function dumpTranscriptToClipboard(): Promise<void> {
-	const response = await window.omp.rpc.getTranscript();
+	const response = await focusedTabRpc().getTranscript();
 	if (!response.success) throw new Error(response.error);
 	const messages = (response.data as { messages?: AgentMessage[] } | undefined)?.messages ?? [];
 	if (messages.length === 0) {
@@ -256,9 +258,13 @@ export function parseTodoPhasesJson(value: unknown): TodoPhase[] {
 
 /** /todo import: open dialog → read JSON → validate → set_todos RPC → toast. */
 export async function importTodosFromFile(): Promise<void> {
+	const originTabId = focusedRuntimeTabId();
+	const originRuntime = sessionRuntime(originTabId);
+	const rpc = focusedTabRpc();
 	const picked = await window.omp.system.showOpenDialog([{ name: "JSON", extensions: ["json"] }]);
 	const path = picked?.[0];
 	if (!path) return;
+	if (originTabId && sessionRuntime(originTabId) !== originRuntime) return;
 	const read = await window.omp.fs.read(path, 4 * 1024 * 1024);
 	if (!read.ok || read.binary || read.truncated) throw new Error(translate("todoCmd.importReadFailed"));
 	let parsed: unknown;
@@ -268,8 +274,10 @@ export async function importTodosFromFile(): Promise<void> {
 		throw new Error(translate("todoCmd.importInvalid"));
 	}
 	const phases = parseTodoPhasesJson(parsed);
-	const response = await window.omp.rpc.setTodos(phases);
+	if (originTabId && sessionRuntime(originTabId) !== originRuntime) return;
+	const response = await rpc.setTodos(phases);
 	if (!response.success) throw new Error(response.error);
-	await hydrateSession();
+	if (originTabId) await hydrateTabSession(originTabId);
+	else await hydrateSession();
 	toast({ variant: "success", message: translate("todoCmd.imported", { count: taskCount(phases) }) });
 }
