@@ -189,4 +189,25 @@ describe("restartForActivation verification", () => {
 		expect(restart).toHaveBeenCalledTimes(1);
 		expect(usePluginActivationStore.getState().pendingByTab.t1?.targets).toHaveLength(1);
 	});
+
+	it("does not fall back to another scope when verifying a scoped uninstall", async () => {
+		const commandForTab = vi.fn(async () => ({
+			type: "response" as const,
+			command: "get_plugins",
+			success: true,
+			data: {
+				plugins: [{ id: "demo@market", name: "demo", scope: "user", enabled: true }],
+			},
+		}));
+		stubOmp({ commandForTab });
+		activateTab();
+
+		// Project copy was uninstalled; only the user copy remains enabled.
+		const outcome = await restartForActivation(
+			[{ pluginId: "demo@market", expected: "disabled", scope: "project" }],
+			ORIGIN,
+			FAST,
+		);
+		expect(outcome).toBe("restarted");
+	});
 });

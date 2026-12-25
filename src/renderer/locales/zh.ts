@@ -4840,6 +4840,7 @@ export const zh: Record<string, string> = {
 	"memory.erase.confirm": "清除记忆",
 	"memory.error.title": "记忆",
 	"memory.error.pinnedOff": "记忆仍处于关闭状态，因为项目或命令行设置将其关闭。请在那里修改 memory.backend 以开启。",
+	"memory.error.pinnedOn": "记忆仍处于开启状态，因为项目或命令行设置将其开启。请在那里修改 memory.backend 以关闭。",
 	"memory.edit.empty": "请先输入内容。",
 	"memory.edit.not_found": "内容在你打开后已变化，已重新加载。请再试一次。",
 	"memory.edit.full": "笔记已满（50 条）。删除一条后才能添加。",

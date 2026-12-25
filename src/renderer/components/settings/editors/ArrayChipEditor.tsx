@@ -23,23 +23,30 @@ export interface ArrayChipEditorProps {
 	ordered?: boolean;
 	/** Fixed schema choices; when present, prevent arbitrary values. */
 	options?: Array<{ value: string; label: string }>;
+	/** Keep duplicate entries (e.g. repeated CLI flags like `-e`, `-v`). Default false. */
+	allowDuplicates?: boolean;
+	/** Split entered text on commas (default true; disable for CLI args or paths containing commas). */
+	splitCommas?: boolean;
 }
 
-export function ArrayChipEditor({ values, onCommit, disabled, placeholder, ordered, options }: ArrayChipEditorProps) {
+export function ArrayChipEditor({
+	values,
+	onCommit,
+	disabled,
+	placeholder,
+	ordered,
+	options,
+	allowDuplicates = false,
+	splitCommas = true,
+}: ArrayChipEditorProps) {
 	const t = useT();
 	const [draft, setDraft] = useState("");
 	const inputRef = useRef<HTMLInputElement | HTMLSelectElement>(null);
 	const availableOptions = options?.filter(option => !values.includes(option.value));
 
 	const add = (raw: string) => {
-		const items = [
-			...new Set(
-				raw
-					.split(",")
-					.map(s => s.trim())
-					.filter(s => s.length > 0 && !values.includes(s)),
-			),
-		];
+		const parts = (splitCommas ? raw.split(",") : [raw]).map(s => s.trim()).filter(s => s.length > 0);
+		const items = allowDuplicates ? parts : [...new Set(parts.filter(s => !values.includes(s)))];
 		if (items.length === 0) return;
 		onCommit([...values, ...items]);
 		setDraft("");
@@ -60,7 +67,7 @@ export function ArrayChipEditor({ values, onCommit, disabled, placeholder, order
 
 	const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
 		if (isImeKeyEvent(event)) return;
-		if (event.key === "Enter" || event.key === ",") {
+		if (event.key === "Enter" || (splitCommas && event.key === ",")) {
 			event.preventDefault();
 			add(draft);
 		} else if (event.key === "Backspace" && draft === "" && values.length > 0) {

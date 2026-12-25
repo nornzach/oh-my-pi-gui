@@ -312,6 +312,44 @@ describe("ConversationIndex", () => {
 		expect(buildSnippet("aaaaa", ["aaa", "aa"])).toBe(`${MARK_OPEN}aaa${MARK_CLOSE}${MARK_OPEN}aa${MARK_CLOSE}`);
 	});
 
+	it("decodes multi-byte UTF-8 CJK text crossing a 2 MiB read chunk boundary without corrupting bytes or offsets", async () => {
+		// Build a ~2.1 MiB session file out of valid messages (< MAX_BODY_CHARS each)
+		// so a 3-byte CJK character straddles the exact 2 MiB CHUNK_BYTES split.
+		const parts: string[] = [header("s-utf8", "/proj/utf8")];
+		let totalBytes = Buffer.byteLength(parts[0], "utf8");
+		let i = 0;
+		const pad = "汉".repeat(5_000); // 15,000 UTF-8 bytes (< MAX_BODY_CHARS)
+		while (totalBytes < 2 * 1024 * 1024 - 8_000) {
+			const line = message(`p${i++}`, "user", pad, 1000 + i);
+			parts.push(line);
+			totalBytes += Buffer.byteLength(line, "utf8");
+		}
+		// Place a boundary message spanning across byte 2 * 1024 * 1024.
+		const boundaryLine = message(
+			"u-boundary",
+			"user",
+			`${"汉".repeat(3_000)}边界标记ALPHA${"汉".repeat(1_000)}`,
+			5000,
+		);
+		parts.push(boundaryLine);
+		const file = await session("-proj-utf8-", "utf8.jsonl", parts.join(""));
+		await index.refresh();
+
+		const initial = index.search("边界标记ALPHA");
+		expect(initial.results).toHaveLength(1);
+		expect(initial.results[0]?.hits[0]?.entryId).toBe("u-boundary");
+		expect(initial.results[0]?.hits[0]?.snippet).not.toContain("\uFFFD");
+
+		// Incremental append must start from the exact raw byte offset of the last line.
+		await touchLater();
+		await appendFile(file, message("a1", "assistant", "后续追加BETA成功", 6000));
+		await index.refresh();
+
+		const appended = index.search("后续追加BETA成功");
+		expect(appended.results).toHaveLength(1);
+		expect(appended.results[0]?.hits.map(hit => hit.entryId)).toEqual(["a1"]);
+	});
+
 	it("returns unavailable cleanly after close() and allows idempotent close()", async () => {
 		index.close();
 		expect(() => index.close()).not.toThrow();

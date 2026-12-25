@@ -3,7 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expect, test } from "vitest";
 import type { IpcCustomThemes } from "../shared/ipc-types";
-import { CustomThemesWatcher, deleteCustomTheme, readCustomThemes, saveCustomTheme } from "./custom-themes";
+import {
+	CustomThemesWatcher,
+	deleteCustomTheme,
+	readCustomThemes,
+	saveCustomTheme,
+	themeFileStem,
+} from "./custom-themes";
 
 test("reads every theme file in name order and reports the ones it cannot use", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-themes-test-"));
@@ -77,6 +83,9 @@ test("a theme from the editor gets a file named after it, numbered when the name
 		expect(await saveCustomTheme(dir, { theme })).toBe("ocean-dusk.json");
 		expect(await saveCustomTheme(dir, { theme })).toBe("ocean-dusk-2.json");
 		expect(await saveCustomTheme(dir, { theme: { name: "海洋" } })).toBe("theme.json");
+		expect(themeFileStem("CON")).toBe("con-theme");
+		expect(themeFileStem("NUL")).toBe("nul-theme");
+		expect(themeFileStem("COM1")).toBe("com1-theme");
 
 		const { files } = await readCustomThemes(dir);
 		expect(files.find(file => file.fileName === "ocean-dusk.json")?.data).toEqual(theme);

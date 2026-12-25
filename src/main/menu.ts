@@ -188,7 +188,8 @@ export function createMenu(windowManager: WindowManager, spawnWindow: SpawnWindo
 				{ type: "separator" },
 				{
 					label: mainT("browser.reload", language),
-					accelerator: "CmdOrCtrl+R",
+					// On Windows/Linux, Ctrl+R belongs to composer.history (`⌃R`), so use F5 there.
+					accelerator: mac ? "Cmd+R" : "F5",
 					click: () => {
 						const win = windowManager.getTargetWindow();
 						if (

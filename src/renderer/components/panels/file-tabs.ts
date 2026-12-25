@@ -50,6 +50,7 @@ interface FileTabsStore {
 	open(cwd: string, path: string, line: number | null, request: number): void;
 	remove(cwd: string, id: string): void;
 	changeView(cwd: string, id: string, view: FileView): void;
+	clearWorkspace(cwd: string): void;
 }
 
 export const useFileTabs = create<FileTabsStore>()((set, get) => {
@@ -119,5 +120,12 @@ export const useFileTabs = create<FileTabsStore>()((set, get) => {
 				...workspace,
 				tabs: workspace.tabs.map(tab => (tab.id === id ? { ...tab, view } : tab)),
 			})),
+		clearWorkspace: cwd =>
+			set(state => {
+				if (!state.workspaces.has(cwd)) return state;
+				const workspaces = new Map(state.workspaces);
+				workspaces.delete(cwd);
+				return { workspaces };
+			}),
 	};
 });

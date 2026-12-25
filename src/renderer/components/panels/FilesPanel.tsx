@@ -169,6 +169,11 @@ export function FilesPanel() {
 		expanded,
 	);
 	const [preview, setPreview] = useState<PreviewState | null>(null);
+	const [refreshNonce, setRefreshNonce] = useState(0);
+	const refreshAll = useCallback(() => {
+		refresh();
+		setRefreshNonce(n => n + 1);
+	}, [refresh]);
 	const [treeShare, setTreeShare] = useState(32);
 	const [editError, setEditError] = useState<{ id: string; failure: FileEditFailure; detail?: string } | null>(null);
 	const [closingTab, setClosingTab] = useState<WorkspaceFileTab | null>(null);
@@ -494,13 +499,14 @@ export function FilesPanel() {
 		});
 	}, [t]);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: requestId and refreshNonce re-read the file from disk.
 	useEffect(() => {
 		if (filePreviewPath) void openPreview(filePreviewPath);
 		else setPreview(null);
 		return () => {
 			previewVersion.current++;
 		};
-	}, [filePreviewPath, openPreview]);
+	}, [filePreviewPath, openPreview, requestId, refreshNonce]);
 
 	const insertMention = useCallback(
 		(path: string) => {
@@ -563,7 +569,11 @@ export function FilesPanel() {
 	const activePreview = preview?.path === filePreviewPath ? preview : null;
 	const formattedFile = !!filePreviewPath && hasFormattedPreview(filePreviewPath);
 	const formattedPreview = formattedFile && activeTab?.view === "preview";
-	const previewDraft = useFileDrafts(state => (formattedPreview ? state.drafts.get(draftId)?.content : undefined));
+	const previewDraft = useFileDrafts(state => {
+		if (!formattedPreview) return undefined;
+		const draft = state.drafts.get(draftId);
+		return draft && (draft.saving || draft.content !== draft.initial) ? draft.content : undefined;
+	});
 	// An SVG draws on the same terms: a link that named a line wants its source.
 	const previewImage = filePreviewLine === null || !activePreview?.content ? (activePreview?.image ?? null) : null;
 	const editing = hasDraft && !formattedPreview && !previewImage;
@@ -573,8 +583,13 @@ export function FilesPanel() {
 		!previewImage &&
 		typeof activePreview?.content === "string" &&
 		typeof window.omp?.fs?.openEdit === "function";
+	// Reload disk content into clean drafts whenever the file is opened, revisited (requestId),
+	// switched from Preview to Source, or manually refreshed — never clobbering dirty/saving drafts.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: requestId and refreshNonce re-sync clean drafts from disk.
 	useEffect(() => {
-		if (!filePreviewPath || !wantsEditor || hasDraft) return;
+		if (!filePreviewPath || !wantsEditor) return;
+		const existing = useFileDrafts.getState().drafts.get(draftId);
+		if (existing && (existing.saving || existing.content !== existing.initial)) return;
 		let cancelled = false;
 		setEditError(null);
 		void window.omp.fs
@@ -582,22 +597,28 @@ export function FilesPanel() {
 			.then(result => {
 				if (cancelled) return;
 				if (result.ok) {
-					if (!useFileDrafts.getState().drafts.has(draftId)) {
+					const latest = useFileDrafts.getState().drafts.get(draftId);
+					if (latest && (latest.saving || latest.content !== latest.initial)) return;
+					if (!latest || latest.revision !== result.revision || latest.content !== result.content) {
 						setFileDraft(draftId, {
 							initial: result.content,
 							content: result.content,
 							revision: result.revision,
 						});
 					}
-				} else setEditError({ id: draftId, failure: result.reason, detail: result.detail });
+				} else if (!useFileDrafts.getState().drafts.has(draftId)) {
+					setEditError({ id: draftId, failure: result.reason, detail: result.detail });
+				}
 			})
 			.catch(error => {
-				if (!cancelled) setEditError({ id: draftId, failure: "io", detail: describeError(error) });
+				if (!cancelled && !useFileDrafts.getState().drafts.has(draftId)) {
+					setEditError({ id: draftId, failure: "io", detail: describeError(error) });
+				}
 			});
 		return () => {
 			cancelled = true;
 		};
-	}, [draftId, filePreviewPath, tabId, wantsEditor, hasDraft]);
+	}, [draftId, filePreviewPath, tabId, wantsEditor, requestId, refreshNonce]);
 	const fallbackPreview = useMemo(
 		() =>
 			formattedPreview
@@ -963,7 +984,7 @@ export function FilesPanel() {
 					<ToolbarIconButton label={t("cmd.dirs")} onClick={() => useUiStore.getState().openWorkspaceDirs()}>
 						<FolderOpen size={14} />
 					</ToolbarIconButton>
-					<ToolbarIconButton label={t("filesPanel.refresh")} disabled={!directory} onClick={refresh}>
+					<ToolbarIconButton label={t("filesPanel.refresh")} disabled={!directory} onClick={refreshAll}>
 						<RefreshCw size={14} />
 					</ToolbarIconButton>
 				</PanelToolbar>

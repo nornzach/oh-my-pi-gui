@@ -622,10 +622,10 @@ export function App() {
 				}
 				case "hotkeys":
 					if (ui.botsOpen) {
-						ui.openSettings("hotkeys");
+						ui.openSettings("shortcuts");
 						return;
 					}
-					if (ui.hotkeysOpen) ui.closeHotkeys();
+					if (activeWorkspacePage(ui) === "hotkeysOpen") ui.closeHotkeys();
 					else ui.openHotkeys();
 					return;
 			}
@@ -741,11 +741,9 @@ export function App() {
 				ui.commandPaletteOpen ||
 				ui.modelPickerOpen ||
 				ui.settingsOpen ||
-				ui.statsDashboardOpen ||
 				ui.benchmarkOpen ||
 				ui.sessionPickerOpen ||
-				ui.branchPickerOpen ||
-				ui.hotkeysOpen;
+				ui.branchPickerOpen;
 			if (event.key === "Escape") {
 				// Don't abort when an overlay/dropdown already consumed this Escape to
 				// dismiss itself (its handler ran first + preventDefault).

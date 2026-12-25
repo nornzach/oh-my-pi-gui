@@ -204,7 +204,7 @@ export function BranchPickerDialog() {
 		busyRef.current = true;
 		setBranching(entry.entryId);
 		try {
-			const result = await branchSessionFromEntry(entry.entryId);
+			const result = await branchSessionFromEntry(entry.entryId, tabId, tabRpc);
 			if (result === "cancelled") {
 				toast({ variant: "info", message: t("branchPicker.cancelled") });
 				return;

@@ -29,13 +29,19 @@ export function parseLaunchArgv(
 	argv: readonly string[],
 	protocol: string,
 	directoryExists: (path: string) => boolean = isExistingDirectory,
+	workingDirectory?: string,
 ): LaunchRequest {
 	for (const arg of argv) {
 		if (isDeepLink(arg, protocol)) return { kind: "url", url: arg };
 	}
+	const baseDir =
+		typeof workingDirectory === "string" && workingDirectory.length > 0 && path.isAbsolute(workingDirectory)
+			? workingDirectory
+			: undefined;
 	for (const arg of argv) {
-		if (arg.startsWith("-")) continue;
-		if (directoryExists(arg)) return { kind: "path", path: arg };
+		if (!arg || arg.startsWith("-")) continue;
+		const candidate = !path.isAbsolute(arg) && baseDir ? path.resolve(baseDir, arg) : arg;
+		if (directoryExists(candidate)) return { kind: "path", path: candidate };
 	}
 	return { kind: "focus" };
 }

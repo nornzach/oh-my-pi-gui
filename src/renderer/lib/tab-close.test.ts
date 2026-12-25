@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { IpcSpawnTabPayload, IpcTabInfo } from "../../shared/ipc-types";
 import type { RpcResponse } from "../../shared/rpc-types";
+import { setFileDraft, useFileDrafts } from "../components/panels/WorkspaceFileEditor";
 import { useComposerStore } from "../stores/composer";
 import { useMessagesStore } from "../stores/messages";
 import { useSessionStore } from "../stores/session";
@@ -231,6 +232,21 @@ describe("closeActiveTab", () => {
 
 		expect(closeActiveTab()).toBe("closed");
 		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("a"));
+	});
+
+	it("arms close confirmation when closing the last tab for a workspace with unsaved file drafts", () => {
+		const draftId = JSON.stringify(["/work/a", "src/app.ts"]);
+		setFileDraft(draftId, { initial: "old", content: "edited", revision: "r1" });
+		try {
+			useTabsStore.setState({
+				tabs: [tab("a", { cwd: "/work/a" }), tab("b", { cwd: "/work/b" })],
+				activeTabId: "a",
+			});
+			expect(closeActiveTab()).toBe("armed");
+			expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "a" });
+		} finally {
+			useFileDrafts.setState({ drafts: new Map() });
+		}
 	});
 
 	it("does nothing without an active tab", () => {

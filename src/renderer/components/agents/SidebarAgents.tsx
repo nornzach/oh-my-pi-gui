@@ -18,6 +18,7 @@ import { subagentHandlePrefix } from "../../lib/session-title";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import { useSessionStore } from "../../stores/session";
 import { SessionRuntimeProvider, sessionRuntime } from "../../stores/session-runtime-context";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { subagentPrimaryLabel } from "../panels/subagent-graph";
 import { useAgentHoverCard } from "./AgentHoverCard";
@@ -171,7 +172,12 @@ function SidebarAgentRows({
 }) {
 	const t = useT();
 	const cut = useMemo(() => cutAgentTree(rows, SIDEBAR_AGENT_LIMIT), [rows]);
-	const openDrawer = () => useUiStore.getState().setPanelTab("agents");
+	const openDrawer = () => {
+		if (useTabsStore.getState().activeTabId !== tabId) {
+			void useTabsStore.getState().switchTab(tabId);
+		}
+		useUiStore.getState().setPanelTab("agents");
+	};
 	return (
 		<div className="omp-sidebar-agents relative" role="group">
 			{layout.lines.map(x => (

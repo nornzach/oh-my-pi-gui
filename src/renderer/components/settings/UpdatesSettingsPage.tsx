@@ -98,7 +98,11 @@ export function UpdatesSettingsPage() {
 				if (active) setGuiVersion(v);
 			})
 			.catch(() => {});
-		void check();
+		// Don't re-trigger updater.check() on mount when a download is already active or ready to install.
+		const currentState = useUpdaterStore.getState().status.state;
+		if (currentState !== "downloading" && currentState !== "downloaded") {
+			void check();
+		}
 		return () => {
 			active = false;
 		};

@@ -91,9 +91,12 @@ export function PlanApprovalDialog() {
 	const setSubmitting = usePlanApprovalStore(state => state.setSubmitting);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
 	const maintenance = useSessionStore(state => state.manualMaintenance);
+	const activeTabId = useTabsStore(state => state.activeTabId);
+	const currentTabKey = activeTabId ?? "__default__";
 	const planBody = useRef<HTMLDivElement>(null);
-	const inFlightRef = useRef(false);
-	const [pickingSave, setPickingSave] = useState(false);
+	const inFlightByTabRef = useRef(new Set<string>());
+	const [pickingSaveTab, setPickingSaveTab] = useState<string | null>(null);
+	const pickingSave = pickingSaveTab === currentTabKey;
 	const [selection, setSelection] = useState<{ proposal: typeof pending; quote: string } | null>(null);
 	const captureSelection = () => {
 		const selected = window.getSelection();
@@ -115,27 +118,29 @@ export function PlanApprovalDialog() {
 	if (!pending) return null;
 
 	const respond = async (kind: SubmitKind, option?: PlanApprovalOption) => {
-		if (!sidecarReady || inFlightRef.current || submitting !== null || pickingSave) return;
-		const target = pending;
 		const originTabId = useTabsStore.getState().activeTabId;
+		const tabKey = originTabId ?? "__default__";
+		if (!sidecarReady || inFlightByTabRef.current.has(tabKey) || submitting !== null || pickingSaveTab === tabKey)
+			return;
+		const target = pending;
 		const originSessionId = useSessionStore.getState().sessionId;
 		const trimmed = feedback.trim();
-		inFlightRef.current = true;
+		inFlightByTabRef.current.add(tabKey);
 		let savePath: string | null | undefined;
 		if (kind === "approve" && option === "save") {
-			setPickingSave(true);
+			setPickingSaveTab(tabKey);
 			try {
 				savePath = await window.omp.system.showSaveDialog(
 					`${useSessionStore.getState().cwd}/${target.suggestedFileName ?? basename(target.planFilePath)}`,
 					[{ name: "Markdown", extensions: ["md"] }],
 				);
 			} catch (cause) {
-				inFlightRef.current = false;
-				setPickingSave(false);
+				inFlightByTabRef.current.delete(tabKey);
+				setPickingSaveTab(prev => (prev === tabKey ? null : prev));
 				toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
 				return;
 			}
-			setPickingSave(false);
+			setPickingSaveTab(prev => (prev === tabKey ? null : prev));
 			if (
 				!savePath ||
 				usePlanApprovalStore.getState().pending !== target ||
@@ -143,7 +148,7 @@ export function PlanApprovalDialog() {
 				useTabsStore.getState().activeTabId !== originTabId ||
 				useSessionStore.getState().sessionId !== originSessionId
 			) {
-				inFlightRef.current = false;
+				inFlightByTabRef.current.delete(tabKey);
 				return;
 			}
 		}
@@ -210,13 +215,13 @@ export function PlanApprovalDialog() {
 			settleTabPlanApproval(originTabId, originSessionId, target, { submitting: null });
 			toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
 		} finally {
-			inFlightRef.current = false;
+			inFlightByTabRef.current.delete(tabKey);
 		}
 	};
 
 	// Esc, backdrop click, and the X button all answer planApproval(false).
 	const requestDismiss = () => {
-		if (inFlightRef.current || submitting !== null || pickingSave) return;
+		if (inFlightByTabRef.current.has(currentTabKey) || submitting !== null || pickingSave) return;
 		void respond("dismiss");
 	};
 
@@ -292,7 +297,7 @@ export function PlanApprovalDialog() {
 					<LongTaskStatus
 						label={t("chat.maintenance.compact")}
 						onStop={() =>
-							void tabRpc.abort().catch(cause => {
+							void tabRpc.abortCompaction().catch(cause => {
 								toast({ variant: "error", title: t("planApproval.failed"), message: describeError(cause) });
 							})
 						}

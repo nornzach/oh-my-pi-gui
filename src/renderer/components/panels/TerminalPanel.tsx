@@ -18,6 +18,7 @@ import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { IS_MAC } from "../../lib/keymap";
 import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll";
 import { useTabsStore } from "../../stores/tabs";
 import {
@@ -149,8 +150,9 @@ export function TerminalPanel() {
 	const active = terminals.find(terminal => terminal.terminalId === activeId) ?? null;
 	const containerRef = useRef<HTMLDivElement>(null);
 	const [error, setError] = useState<string | null>(null);
-	const [opening, setOpening] = useState(false);
-	const openingRef = useRef(false);
+	const [openingTabs, setOpeningTabs] = useState<ReadonlySet<string>>(() => new Set());
+	const openingTabsRef = useRef<Set<string>>(new Set());
+	const opening = Boolean(tabId && openingTabs.has(tabId));
 	const activeTabIdRef = useRef(tabId);
 	activeTabIdRef.current = tabId;
 
@@ -161,18 +163,18 @@ export function TerminalPanel() {
 	}, [tabId]);
 
 	const startShell = useCallback(async (): Promise<void> => {
-		if (!tabId || openingRef.current) return;
+		if (!tabId || openingTabsRef.current.has(tabId)) return;
 		const originTabId = tabId;
-		openingRef.current = true;
-		setOpening(true);
+		openingTabsRef.current.add(originTabId);
+		setOpeningTabs(new Set(openingTabsRef.current));
 		setError(null);
 		try {
 			await openTerminal(originTabId);
 		} catch (err) {
 			if (activeTabIdRef.current === originTabId) setError(describeError(err));
 		} finally {
-			openingRef.current = false;
-			setOpening(false);
+			openingTabsRef.current.delete(originTabId);
+			setOpeningTabs(new Set(openingTabsRef.current));
 		}
 	}, [tabId]);
 
@@ -183,9 +185,14 @@ export function TerminalPanel() {
 		let cancelled = false;
 		void syncTerminals(tabId).then(async () => {
 			if (cancelled || autoOpenedTabs.has(tabId)) return;
-			autoOpenedTabs.add(tabId);
 			const existing = useTerminalsStore.getState().byTab[tabId]?.terminals.length ?? 0;
-			if (existing === 0) await startShell();
+			if (existing > 0) {
+				autoOpenedTabs.add(tabId);
+				return;
+			}
+			if (openingTabsRef.current.has(tabId)) return;
+			autoOpenedTabs.add(tabId);
+			await startShell();
 		});
 		return () => {
 			cancelled = true;
@@ -321,7 +328,8 @@ export function TerminalPanel() {
 			data-terminal-panel=""
 			className="flex h-full flex-col"
 			onKeyDown={event => {
-				if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && active) {
+				const findMod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+				if (findMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f" && active) {
 					event.preventDefault();
 					event.stopPropagation();
 					setSearchOpen(true);

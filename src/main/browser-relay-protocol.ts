@@ -21,6 +21,13 @@ export type RelayRpcRequest =
 	| { op: "detach"; tabId: number }
 	| { op: "send"; tabId: number; sessionId?: string; method: string; params?: Record<string, unknown> }
 	| { op: "createTab"; url: string; active?: boolean }
+	| {
+			op: "navigateTab";
+			tabId: number;
+			action: "goto" | "back" | "forward" | "reload";
+			url?: string;
+			timeoutMs?: number;
+	  }
 	| { op: "removeTab"; tabId: number }
 	| { op: "activateTab"; tabId: number }
 	| { op: "group"; tabIds: number[]; title: string; color: string }

@@ -118,16 +118,39 @@ describe("pr-center store", () => {
 		expect(Object.keys(usePrCenterStore.getState().expandedFiles)).toHaveLength(0);
 	});
 
-	it("checkout opens a worktree-bound tab named pr-<N>", async () => {
+	it("checkout opens a worktree-bound tab with the local workspace baseCwd (not GitHub slug)", async () => {
 		const spawn = installMockOmp().tabs.spawn;
+		useTabsStore.setState({
+			tabs: [{ id: "tab-repo", cwd: "/repo/widgets", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-repo",
+		});
 		await usePrCenterStore.getState().probe();
 		await usePrCenterStore.getState().checkout(42);
 		expect(spawn).toHaveBeenCalledWith({
 			cwd: "/wt/42-deadbeef",
 			sessionPath: undefined,
 			kind: "agent",
-			worktree: { name: "pr-42", branch: "pr-42", baseCwd: "acme/widgets" },
+			worktree: { name: "pr-42", branch: "pr-42", baseCwd: "/repo/widgets" },
 		});
+	});
+
+	it("probe clears previous repo selection, detail, and expanded diffs when switching repositories", async () => {
+		const omp = installMockOmp();
+		await usePrCenterStore.getState().probe();
+		await usePrCenterStore.getState().select(42);
+		await usePrCenterStore.getState().toggleFile("src/a.ts");
+		expect(usePrCenterStore.getState().detail?.number).toBe(42);
+		expect(Object.keys(usePrCenterStore.getState().expandedFiles)).toHaveLength(1);
+
+		// Switch to Repo B (also available): must clear Repo A's selected PR and detail!
+		omp.rpc.prRepo.mockResolvedValue(ok({ available: true, repo: "other/repo", defaultBranch: "main" }));
+		omp.rpc.prList.mockResolvedValue(ok([{ ...LIST_ITEM, number: 7, title: "Repo B PR" }]));
+		await usePrCenterStore.getState().probe();
+		const state = usePrCenterStore.getState();
+		expect(state.repo?.available && state.repo.repo).toBe("other/repo");
+		expect(state.selected).toBeNull();
+		expect(state.detail).toBeNull();
+		expect(Object.keys(state.expandedFiles)).toHaveLength(0);
 	});
 
 	it("checkout failure toasts instead of spawning", async () => {

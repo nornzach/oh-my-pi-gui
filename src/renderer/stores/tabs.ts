@@ -553,6 +553,23 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			set({ reconciled: true });
 			return false;
 		}
+		// Pre-initialize/replace tab runtimes BEFORE committing the updated tab list to
+		// Zustand so synchronous subscribers (e.g. active-tab banner/heartbeat sync) never
+		// observe a missing or stale runtime for any reconciled tab.
+		const prevById = new Map(get().tabs.map(tab => [tab.id, tab]));
+		for (const info of list) {
+			if (closedTabIds.has(info.tabId) || closingTabIds.has(info.tabId)) continue;
+			const existing = prevById.get(info.tabId);
+			const sessionChanged =
+				(existing?.sessionId !== undefined &&
+					info.sessionId !== undefined &&
+					existing.sessionId !== info.sessionId) ||
+				(existing?.sessionPath !== undefined &&
+					info.sessionPath !== undefined &&
+					existing.sessionPath !== info.sessionPath);
+			if (sessionChanged) replaceTabRuntime(info.tabId);
+			else ensureTabRuntime(info.tabId);
+		}
 		set(state => {
 			const leftovers = new Map(state.tabs.map(tab => [tab.id, tab]));
 			const merged: SessionTab[] = [];
@@ -570,10 +587,6 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					(existing?.sessionPath !== undefined &&
 						info.sessionPath !== undefined &&
 						existing.sessionPath !== info.sessionPath);
-				if (sessionChanged) {
-					replaceTabRuntime(info.tabId);
-				}
-				ensureTabRuntime(info.tabId);
 				merged.push({
 					id: info.tabId,
 					folderTabId: info.folderTabId,
@@ -1342,11 +1355,13 @@ export function useSessionTabs(): void {
 		const unsubscribe =
 			typeof subscribe === "function"
 				? subscribe.call(window.omp.events, payload => {
+						if (isTabClosed(payload.tabId) || isTabClosing(payload.tabId)) return;
 						const previousStatus = useTabsStore.getState().tabs.find(entry => entry.id === payload.tabId)?.status;
 						useTabsStore.getState().applyTabStatus(payload);
 						if (payload.status !== "ready") return;
 						const state = useTabsStore.getState();
 						const tab = state.tabs.find(entry => entry.id === payload.tabId);
+						if (!tab || isTabClosed(payload.tabId) || isTabClosing(payload.tabId)) return;
 						const visible = visibleTabIds(state).includes(payload.tabId);
 						// Every ready tab streams its subagent frames: the sidebar lists the
 						// agents of background tabs too (plan/24 §7). Idempotent server-side.

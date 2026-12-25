@@ -1215,8 +1215,11 @@ export function InputArea() {
 			tabId: runtimeTabId,
 			sessionId: sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId,
 		};
+		const snapshotStart = textareaRef.current?.selectionStart ?? text.length;
+		const snapshotEnd = textareaRef.current?.selectionEnd ?? snapshotStart;
 		const stillOrigin = () =>
 			origin.tabId !== null &&
+			runtimeTabIdRef.current === origin.tabId &&
 			sessionRuntimeStore<SessionStore>(origin.tabId, "session")?.getState().sessionId === origin.sessionId;
 		void (async () => {
 			try {
@@ -1226,11 +1229,12 @@ export function InputArea() {
 				const data = response.data as { url?: string } | undefined;
 				if (!data?.url) throw new Error("write_local_paste returned no URL");
 				const el = textareaRef.current;
-				const start = el?.selectionStart ?? text.length;
-				const end = el?.selectionEnd ?? start;
+				const start = el && el.value === text ? (el.selectionStart ?? snapshotStart) : snapshotStart;
+				const end = el && el.value === text ? (el.selectionEnd ?? snapshotEnd) : snapshotEnd;
 				const insert = `${data.url} `;
 				setText(currentText => `${currentText.slice(0, start)}${insert}${currentText.slice(end)}`);
 				requestAnimationFrame(() => {
+					if (!stillOrigin()) return;
 					const target = textareaRef.current;
 					if (!target) return;
 					target.focus();
@@ -1272,7 +1276,14 @@ export function InputArea() {
 	// Mic dictation (stt.enabled): words appear while the user speaks and land at the
 	// caret as each phrase ends. Like the TUI composer mic, sending waits until the
 	// capture is over, unless stt.submitTrigger sends a spoken message itself.
-	const dictation = useDictation({ rpc, tabId: runtimeTabId, textareaRef, send: draft => send(draft) });
+	const dictation = useDictation({
+		rpc,
+		tabId: runtimeTabId,
+		textareaRef,
+		send: draft => send(draft),
+		getDraft: () => sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer")?.getState().draft ?? text,
+		setDraft: value => setText(value),
+	});
 	const dictating = dictation.view !== null;
 	const dictationPhase = dictation.view?.phase;
 

@@ -345,7 +345,7 @@ export function ModelValueSelect({
 									</>
 								)}
 								{filtered.map(renderOption)}
-								{filtered.length === 0 && !queryIsCustom && (
+								{filtered.length === 0 && (!allowCustom || !queryIsCustom) && (
 									<div className="px-2 py-6 text-center text-omp-xs text-(--omp-dim)">
 										{options.length === 0
 											? t("modelValue.noneAvailable", { noun })

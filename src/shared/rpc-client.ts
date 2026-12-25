@@ -359,13 +359,14 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 			source?: string;
 			scope?: "user" | "project";
 		}) => rpcCommand({ type: "marketplace_action", ...payload }, 180_000),
-		getPluginDetail: (pluginId: string) => rpcCommand({ type: "get_plugin_detail", pluginId }, 30_000),
-		setPluginFeatures: (pluginId: string, features: string[]) =>
-			rpcCommand({ type: "set_plugin_features", pluginId, features }),
-		setPluginSetting: (pluginId: string, key: string, value: unknown) =>
-			rpcCommand({ type: "set_plugin_setting", pluginId, key, value }),
-		deletePluginSetting: (pluginId: string, key: string) =>
-			rpcCommand({ type: "delete_plugin_setting", pluginId, key }),
+		getPluginDetail: (pluginId: string, scope?: "user" | "project") =>
+			rpcCommand({ type: "get_plugin_detail", pluginId, ...(scope ? { scope } : {}) }, 30_000),
+		setPluginFeatures: (pluginId: string, features: string[], scope?: "user" | "project") =>
+			rpcCommand({ type: "set_plugin_features", pluginId, features, ...(scope ? { scope } : {}) }),
+		setPluginSetting: (pluginId: string, key: string, value: unknown, scope?: "user" | "project") =>
+			rpcCommand({ type: "set_plugin_setting", pluginId, key, value, ...(scope ? { scope } : {}) }),
+		deletePluginSetting: (pluginId: string, key: string, scope?: "user" | "project") =>
+			rpcCommand({ type: "delete_plugin_setting", pluginId, key, ...(scope ? { scope } : {}) }),
 		getDirectories: () => rpcCommand({ type: "get_directories" }),
 		addDirectory: (path: string) => rpcCommand({ type: "add_directory", path }),
 		removeDirectory: (path: string) => rpcCommand({ type: "remove_directory", path }),

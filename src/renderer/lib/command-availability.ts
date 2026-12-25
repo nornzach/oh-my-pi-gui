@@ -14,16 +14,26 @@ import type { SessionKind } from "../../shared/ipc-types";
  */
 export const CHAT_DEAD_COMMANDS: ReadonlySet<string> = new Set([
 	"plan",
+	"plan-review",
 	"precise",
 	"goal",
+	"guided-goal",
 	"loop",
 	"vibe",
 	"modes",
+	"ratchet",
+	"omfg",
 	"task",
 	"tan",
 	"security",
 	"tree",
 	"git",
+	"wt",
+	"tools",
+	"force",
+	"todo",
+	"agents",
+	"hub",
 	// Chat tabs hide the terminal panel, so a CLI surface opened there would
 	// spawn a process with no way to see or drive it.
 	"cleanse",

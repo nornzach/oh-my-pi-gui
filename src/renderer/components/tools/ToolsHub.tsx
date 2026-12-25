@@ -58,14 +58,17 @@ import {
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { prefillComposer } from "../../lib/command-registry";
 import { cx } from "../../lib/format";
-import { useT } from "../../lib/i18n";
+import { translate, useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { isRecording, subscribeRecording, toggleRecording } from "../../lib/recording";
 import { openHandoffDialog } from "../../stores/fork-handoff";
 import { useModelStore } from "../../stores/model";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useSessionStore } from "../../stores/session";
+import { useTabsStore } from "../../stores/tabs";
+import { toast } from "../../stores/toast";
 import { useToolsHubStore } from "../../stores/tools-hub";
-import { type PanelTab, useUiStore } from "../../stores/ui";
+import { CHAT_PANEL_TABS, type PanelTab, useUiStore } from "../../stores/ui";
 
 type ToolCategoryId =
 	"models" | "workspace" | "collaboration" | "observability" | "automation" | "extensions" | "system";
@@ -124,12 +127,37 @@ const CATEGORIES: ToolCategory[] = [
 	{ id: "system", titleKey: "toolsHub.category.system", descriptionKey: "toolsHub.category.systemDesc", icon: Wrench },
 ];
 
+function activeTabSnapshot() {
+	const state = useTabsStore.getState();
+	return state.tabs.find(tab => tab.id === state.activeTabId) ?? null;
+}
+
 function openPanel(tab: PanelTab): void {
+	const current = activeTabSnapshot();
+	if (!current || (current.kind === "chat" && !CHAT_PANEL_TABS.has(tab))) {
+		toast({ variant: "info", message: translate("common.notConnected") });
+		return;
+	}
+	useUiStore.getState().returnToConversation();
 	useUiStore.getState().setPanelTab(tab);
+}
+
+function openWorkspaceChanges(): void {
+	const current = activeTabSnapshot();
+	if (!current || current.kind === "chat") {
+		toast({ variant: "info", message: translate("common.notConnected") });
+		return;
+	}
+	useUiStore.getState().returnToConversation();
+	useUiStore.getState().openChanges("repository");
 }
 
 function runCommand(command: string): () => void {
 	return () => {
+		if (!activeTabSnapshot()) {
+			toast({ variant: "info", message: translate("common.notConnected") });
+			return;
+		}
 		useUiStore.getState().returnToConversation();
 		prefillComposer(command);
 	};
@@ -265,7 +293,7 @@ function buildToolFeatures(status: FeatureStatus): ToolFeature[] {
 			icon: GitCompareArrows,
 			category: "workspace",
 			keywords: "diff review edits repository timeline",
-			action: () => ui().openChanges("repository"),
+			action: () => openWorkspaceChanges(),
 		},
 		{
 			id: "files",
@@ -310,7 +338,7 @@ function buildToolFeatures(status: FeatureStatus): ToolFeature[] {
 			icon: GitBranch,
 			category: "workspace",
 			keywords: "stage commit diff vcs",
-			action: () => ui().openChanges("repository"),
+			action: () => openWorkspaceChanges(),
 		},
 
 		// Collaboration
@@ -368,8 +396,7 @@ function buildToolFeatures(status: FeatureStatus): ToolFeature[] {
 			icon: Mic,
 			category: "collaboration",
 			keywords: "dictate stt speech to text composer",
-			action: runCommand("/settings "),
-			command: true,
+			action: () => ui().openSettings("speech"),
 		},
 
 		// Observability
@@ -899,6 +926,17 @@ export function ToolsHub() {
 	useEffect(() => {
 		void hydrate();
 	}, [hydrate]);
+
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Escape" || event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (document.querySelector('[role="dialog"]')) return;
+			event.preventDefault();
+			useUiStore.getState().returnToConversation();
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, []);
 
 	const features = useMemo(
 		() =>

@@ -817,7 +817,11 @@ function McpTab({
 			delete rest[server.name];
 			return rest;
 		});
+		const hadActiveReauth = server.name in reauthPhaseRef.current;
 		setReauthPhase(server.name, null);
+		if (hadActiveReauth) {
+			void tabRpc.mcpReauthCancel(server.name).catch(() => {});
+		}
 		void mutation.run(
 			server.name,
 			null,

@@ -8,6 +8,7 @@
  * (explicit window close stays on ⇧⌘W / the window close button).
  */
 
+import { hasDirtyFileDraftsForCwd } from "../components/panels/WorkspaceFileEditor";
 import { newSessionNow } from "../hooks/use-session-switch";
 import { useAgentPagesStore } from "../stores/agent-pages";
 import { type ComposerStore, useComposerStore } from "../stores/composer";
@@ -35,7 +36,14 @@ export interface LiveTabRuntime {
 /** True when closing this tab destroys work, so the close needs a confirmation. */
 export function tabNeedsCloseConfirm(tab: SessionTab, live: LiveTabRuntime): boolean {
 	const activeRuntime = tab.id === live.activeTabId && (live.streaming || live.compacting);
-	return tabSignalPresentation(tab, activeRuntime).running || tab.status === "starting";
+	if (tabSignalPresentation(tab, activeRuntime).running || tab.status === "starting") return true;
+	if (tab.cwd && hasDirtyFileDraftsForCwd(tab.cwd)) {
+		const anotherTabSharesCwd = useTabsStore
+			.getState()
+			.tabs.some(entry => entry.id !== tab.id && !isTabClosing(entry.id) && entry.cwd === tab.cwd);
+		if (!anotherTabSharesCwd) return true;
+	}
+	return false;
 }
 
 /** What a close request ended up doing. `"reset"` = the last tab stayed open and

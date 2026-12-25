@@ -14,6 +14,7 @@ import { rmSync } from "node:fs";
 import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { StringDecoder } from "node:string_decoder";
 import { setImmediate as nextTick, setTimeout as sleep } from "node:timers/promises";
 import type {
 	ConversationHit,
@@ -761,27 +762,38 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
 				info.size >= previous.indexed_bytes &&
 				(await tailAt(handle, previous.indexed_bytes)) === previous.tail;
 			let offset = append ? previous.indexed_bytes : 0;
+			let indexedBytes = offset;
 			const parsed: ParsedMessage[] = [];
+			// Track line boundaries in raw bytes (not re-encoded string length) and decode
+			// with StringDecoder so multi-byte UTF-8 (CJK/emoji) straddling a 2 MiB chunk
+			// boundary never turns into U+FFFD or skews incremental `indexedBytes`.
+			const decoder = new StringDecoder("utf8");
 			let carry = "";
 			while (offset < info.size) {
 				const length = Math.min(CHUNK_BYTES, info.size - offset);
 				const buffer = Buffer.alloc(length);
 				const { bytesRead } = await handle.read(buffer, 0, length, offset);
 				if (bytesRead === 0) break;
-				const text = carry + buffer.toString("utf8", 0, bytesRead);
-				const lastNewline = text.lastIndexOf("\n");
-				// Only whole lines count; a trailing partial line is read again next pass.
-				const complete = lastNewline === -1 ? "" : text.slice(0, lastNewline);
-				carry = lastNewline === -1 ? text : text.slice(lastNewline + 1);
-				for (const line of complete.split("\n")) {
-					const message = parseMessageLine(line);
-					if (message) parsed.push(message);
+				const slice = buffer.subarray(0, bytesRead);
+				const lastNlByte = slice.lastIndexOf(0x0a);
+				if (lastNlByte !== -1) {
+					const upToNl = slice.subarray(0, lastNlByte + 1);
+					const remainder = slice.subarray(lastNlByte + 1);
+					const complete = carry + decoder.write(upToNl);
+					carry = decoder.write(remainder);
+					indexedBytes = offset + lastNlByte + 1;
+					for (const line of complete.split("\n")) {
+						if (!line) continue;
+						const message = parseMessageLine(line);
+						if (message) parsed.push(message);
+					}
+				} else {
+					carry += decoder.write(slice);
 				}
 				offset += bytesRead;
 				await nextTick();
 				if (this.#closed) return;
 			}
-			const indexedBytes = info.size - Buffer.byteLength(carry, "utf8");
 			const tail = await tailAt(handle, indexedBytes);
 			if (this.#closed) return;
 			this.#db.exec("BEGIN");

@@ -890,4 +890,80 @@ describe("SidecarManager warm spare", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	it("clears parked warm-spare frames on respawn after crash so extension_ui_request still delivers", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-spare-crash-"));
+		const attemptPath = path.join(tempDir, "attempt.txt");
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				'import { createInterface } from "node:readline";',
+				`const n = fs.existsSync(${JSON.stringify(attemptPath)}) ? Number(fs.readFileSync(${JSON.stringify(attemptPath)}, "utf8")) + 1 : 1;`,
+				`fs.writeFileSync(${JSON.stringify(attemptPath)}, String(n));`,
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				"if (n === 1) {",
+				"\t// Crash before ready while still adopted as a warm spare.",
+				"\tsetTimeout(() => process.exit(2), 40);",
+				"} else {",
+				'\tout({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] });',
+				'\tout({ type: "extension_ui_request", id: "after-respawn", method: "confirm", title: "Confirm", message: "ok?" });',
+				'\tcreateInterface({ input: process.stdin }).on("line", line => {',
+				"\t\tconst cmd = JSON.parse(line);",
+				'\t\tout({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} });',
+				"\t});",
+				"}",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir, fresh: true });
+		const prompt = Promise.withResolvers<string>();
+		sidecar.on("extensionUi", (req: { id: string }) => prompt.resolve(req.id));
+		try {
+			sidecar.prewarm();
+			sidecar.adopt(sessionPath);
+			expect(await prompt.promise).toBe("after-respawn");
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	it("forwards tool_stream_update and rpc_frame_error through the agent event channel", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-extra-events-"));
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				'out({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] });',
+				'out({ type: "tool_stream_update", toolCallId: "tc-1", delta: "chunk" });',
+				'out({ type: "rpc_frame_error", code: "oversize", originalType: "message_update", bytes: 2048, limitBytes: 1024 });',
+				'out({ type: "turn_end" });',
+				"process.stdin.resume();",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir });
+		const events: Array<{ type: string }> = [];
+		const done = Promise.withResolvers<void>();
+		sidecar.on("events", (batch: Array<{ type: string }>) => {
+			events.push(...batch);
+			if (batch.some(ev => ev.type === "turn_end")) done.resolve();
+		});
+		try {
+			sidecar.start();
+			await done.promise;
+			expect(events.map(ev => ev.type)).toEqual(["tool_stream_update", "rpc_frame_error", "turn_end"]);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
 });

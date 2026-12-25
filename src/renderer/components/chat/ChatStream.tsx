@@ -872,9 +872,10 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		if (match) goToMatch(match, findQuery);
 	};
 	findActions.current = { changeQuery: changeFindQuery, step: stepFind };
+	const findPaneKey = tabId ?? "default";
 	const closeFind = () => {
 		setFindOpen(false);
-		paintFindHighlights([], null);
+		paintFindHighlights([], null, findPaneKey);
 		parentRef.current?.focus({ preventScroll: true });
 	};
 	// Repaint after every render while open: rows mount and unmount as the reader scrolls.
@@ -882,7 +883,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		if (!findOpen) return;
 		const scroller = parentRef.current;
 		if (!scroller || findMatches.length === 0) {
-			paintFindHighlights([], null);
+			paintFindHighlights([], null, findPaneKey);
 			return;
 		}
 		const current = findMatches[findCurrent];
@@ -897,9 +898,9 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 			if (current?.rowIndex === index)
 				currentRange = ranges[Math.min(current.occurrence, ranges.length - 1)] ?? null;
 		}
-		paintFindHighlights(all, currentRange);
+		paintFindHighlights(all, currentRange, findPaneKey);
 	});
-	useEffect(() => () => paintFindHighlights([], null), []);
+	useEffect(() => () => paintFindHighlights([], null, findPaneKey), [findPaneKey]);
 
 	// Messages hydrate via hydrateSession (use-rpc-events) on sidecar ready —
 	// no separate fetch here (that would double-download the transcript).

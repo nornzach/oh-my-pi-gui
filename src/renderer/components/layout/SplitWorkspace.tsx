@@ -274,6 +274,7 @@ export function SplitWorkspace() {
 			(tab.sessionId ? sessionsById.get(tab.sessionId) : undefined);
 		return (
 			<SessionPane
+				key={tabId}
 				tabId={tabId}
 				split={isSplit}
 				label={tabDisplayTitle(tab, tabs, indexedSession, t("sidebar.untitled"))}

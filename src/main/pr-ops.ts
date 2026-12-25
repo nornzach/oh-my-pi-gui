@@ -50,7 +50,7 @@ async function runGhWithStdin(
 ): Promise<{ stdout: string; stderr: string }> {
 	const env = await ghEnv(proxyEnv);
 	const { promise, resolve, reject } = Promise.withResolvers<{ stdout: string; stderr: string }>();
-	const child = spawn("gh", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("gh", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 	let stdout = "";
 	let stderr = "";
 	let settled = false;
@@ -98,10 +98,19 @@ function isValidPrNumber(prNumber: number): boolean {
 	return Number.isSafeInteger(prNumber) && prNumber >= 1;
 }
 
+const GH_REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function repoFlagArgs(repo?: string): string[] {
+	const trimmed = typeof repo === "string" ? repo.trim() : "";
+	if (!trimmed || !GH_REPO_SLUG_RE.test(trimmed)) return [];
+	return ["--repo", trimmed];
+}
+
 export async function getPrComments(
 	cwd: string | null,
 	prNumber: number,
 	proxyEnv?: ProxyEnvProvider,
+	repo?: string,
 ): Promise<IpcPrCommentsResult> {
 	if (!cwd || !isValidPrNumber(prNumber)) {
 		return { ok: false, comments: [], reviews: [], error: "Invalid PR reference" };
@@ -109,7 +118,7 @@ export async function getPrComments(
 	try {
 		const { stdout } = await runGh(
 			cwd,
-			["pr", "view", String(prNumber), "--json", "comments,reviews,state"],
+			["pr", "view", String(prNumber), ...repoFlagArgs(repo), "--json", "comments,reviews,state"],
 			proxyEnv,
 		);
 		const parsed: unknown = JSON.parse(stdout);
@@ -168,30 +177,32 @@ export async function submitPrReview(
 	action: "approve" | "request-changes" | "comment",
 	body: string,
 	proxyEnv?: ProxyEnvProvider,
+	repo?: string,
 ): Promise<IpcPrActionResult> {
 	if (!cwd || !isValidPrNumber(prNumber)) {
 		return { ok: false, error: "Invalid PR reference" };
 	}
 	const trimmed = typeof body === "string" ? body.trim() : "";
+	const repoArgs = repoFlagArgs(repo);
 	let args: string[];
 	let useStdin = false;
 	switch (action) {
 		case "approve":
 			if (trimmed) {
-				args = ["pr", "review", String(prNumber), "--approve", "--body-file", "-"];
+				args = ["pr", "review", String(prNumber), ...repoArgs, "--approve", "--body-file", "-"];
 				useStdin = true;
 			} else {
-				args = ["pr", "review", String(prNumber), "--approve"];
+				args = ["pr", "review", String(prNumber), ...repoArgs, "--approve"];
 			}
 			break;
 		case "request-changes":
 			if (!trimmed) return { ok: false, error: "A comment body is required" };
-			args = ["pr", "review", String(prNumber), "--request-changes", "--body-file", "-"];
+			args = ["pr", "review", String(prNumber), ...repoArgs, "--request-changes", "--body-file", "-"];
 			useStdin = true;
 			break;
 		case "comment":
 			if (!trimmed) return { ok: false, error: "A comment body is required" };
-			args = ["pr", "comment", String(prNumber), "--body-file", "-"];
+			args = ["pr", "comment", String(prNumber), ...repoArgs, "--body-file", "-"];
 			useStdin = true;
 			break;
 		default:
@@ -212,6 +223,7 @@ export async function mergePr(
 	prNumber: number,
 	method: "merge" | "squash" | "rebase",
 	proxyEnv?: ProxyEnvProvider,
+	repo?: string,
 ): Promise<IpcPrActionResult> {
 	if (!cwd || !isValidPrNumber(prNumber)) {
 		return { ok: false, error: "Invalid PR reference" };
@@ -231,7 +243,11 @@ export async function mergePr(
 			return { ok: false, error: "Invalid merge method" };
 	}
 	try {
-		const { stdout, stderr } = await runGh(cwd, ["pr", "merge", String(prNumber), flag], proxyEnv);
+		const { stdout, stderr } = await runGh(
+			cwd,
+			["pr", "merge", String(prNumber), ...repoFlagArgs(repo), flag],
+			proxyEnv,
+		);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {
 		return { ok: false, error: errorText(cause) };

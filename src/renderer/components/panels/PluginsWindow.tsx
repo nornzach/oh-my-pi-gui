@@ -8,7 +8,7 @@
  */
 
 import { Puzzle, RefreshCw, Search, Settings2, ShieldAlert, X } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
@@ -36,6 +36,7 @@ const TOP_CATEGORIES = 12;
 export function PluginsWindow() {
 	const t = useT();
 	const open = useUiStore(s => s.pluginsOpen);
+	const settingsOpen = useUiStore(s => s.settingsOpen);
 	const close = useUiStore(s => s.closePlugins);
 	const catalog = usePluginCatalog(open);
 	const categoryLabel = usePluginCategoryLabel();
@@ -47,12 +48,21 @@ export function PluginsWindow() {
 	const [allCategories, setAllCategories] = useState(false);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [pendingInstall, setPendingInstall] = useState<CatalogPlugin | null>(null);
+	const wasSettingsOpenRef = useRef(false);
 
 	// Opening the page starts at the list. Closing drops any open trust dialog so it cannot float over the workspace.
 	useLayoutEffect(() => {
 		if (open) setSelectedId(null);
 		else setPendingInstall(null);
 	}, [open]);
+
+	// Reload catalogs/plugins when returning from Settings (user may have added/removed marketplaces or toggled plugins).
+	useEffect(() => {
+		if (open && wasSettingsOpenRef.current && !settingsOpen && catalog.canAct) {
+			void catalog.reload();
+		}
+		wasSettingsOpenRef.current = settingsOpen;
+	}, [open, settingsOpen, catalog.canAct, catalog.reload]);
 
 	const { plugins, marketplaces, busy, canAct, actionErrors, runAction, isCatalogTrusted, trustCatalog } = catalog;
 	// A catalog removed in Settings while it was selected falls back to all of them.

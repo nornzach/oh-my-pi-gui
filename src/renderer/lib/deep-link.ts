@@ -17,6 +17,7 @@ import { translate } from "./i18n";
 
 export async function handleDeepLinkAction(link: DeepLinkPayload): Promise<void> {
 	if (link.action === "new-session") {
+		useUiStore.getState().returnToConversation();
 		if (isFocusedTabBusy()) {
 			toast({
 				variant: "warning",

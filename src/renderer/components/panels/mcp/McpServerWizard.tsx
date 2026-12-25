@@ -392,15 +392,22 @@ export function McpServerWizardForm({
 						<div>
 							<FieldLabel>{t("mcp.wizard.args")}</FieldLabel>
 							<ArrayChipEditor
+								allowDuplicates
 								disabled={busy}
 								onCommit={args => patch({ args })}
 								placeholder={t("mcp.wizard.argsPlaceholder")}
+								splitCommas={false}
 								values={values.args}
 							/>
 						</div>
 						<div>
 							<FieldLabel>{t("mcp.wizard.env")}</FieldLabel>
-							<RecordKvEditor disabled={busy} onCommit={env => patch({ env })} value={values.env} />
+							<RecordKvEditor
+								disabled={busy}
+								onCommit={env => patch({ env })}
+								stringValuesOnly
+								value={values.env}
+							/>
 						</div>
 					</>
 				) : (
@@ -424,6 +431,7 @@ export function McpServerWizardForm({
 								disabled={busy}
 								maskValues
 								onCommit={headers => patch({ headers })}
+								stringValuesOnly
 								value={values.headers}
 							/>
 						</div>

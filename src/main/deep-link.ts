@@ -98,12 +98,17 @@ export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnW
 	if (launch.kind === "url") handler(launch.url);
 
 	// Windows/Linux (and `open -n` on macOS): the refused second instance hands
-	// over its argv. Only omp:// URLs used to be read, so a workspace path was
-	// dropped and the launch did nothing at all.
-	app.on("second-instance", (_event, argv) => {
-		const request = parseLaunchArgv(launchArguments(argv, process.defaultApp), PROTOCOL);
+	// over its argv AND its workingDirectory so relative paths (`omp .`, `omp ./proj`)
+	// resolve against the caller's shell directory instead of being silently dropped.
+	app.on("second-instance", (_event, argv, workingDirectory) => {
+		const request = parseLaunchArgv(
+			launchArguments(argv, process.defaultApp),
+			PROTOCOL,
+			isExistingDirectory,
+			workingDirectory,
+		);
 		if (request.kind === "url") handleDeepLink(request.url, windowManager, spawnWindow);
-		else if (request.kind === "path") handleOpenPath(request.path, windowManager, spawnWindow);
+		else if (request.kind === "path" && handleOpenPath(request.path, windowManager, spawnWindow)) return;
 		else if (!windowManager.revealAllHiddenOrTarget()) spawnWindow();
 	});
 }
@@ -112,25 +117,27 @@ export function setupDeepLinks(windowManager: WindowManager, spawnWindow: SpawnW
  * Bring the window already showing this workspace forward, or open it in a new
  * one. Relative paths resolve against the launcher's cwd, which is never the
  * workspace the user pointed at, so they are refused rather than guessed.
+ * Returns true when a window was focused or spawned for the path.
  */
 export function handleOpenPath(
 	path: string,
 	windowManager: WindowManager,
 	spawnWindow: SpawnWindow,
 	directoryExists: (target: string) => boolean = isExistingDirectory,
-): void {
-	if (!isAbsolute(path)) return;
+): boolean {
+	if (!isAbsolute(path)) return false;
 	const target = resolve(path);
-	if (!directoryExists(target)) return;
+	if (!directoryExists(target)) return false;
 	for (const win of windowManager.getAllWindows()) {
 		if (win.isDestroyed()) continue;
 		if (windowManager.recordFor(win)?.cwd !== target) continue;
 		if (win.isMinimized()) win.restore();
 		win.show();
 		win.focus();
-		return;
+		return true;
 	}
 	spawnWindow(target);
+	return true;
 }
 
 function handleDeepLink(url: string, windowManager: WindowManager, spawnWindow: SpawnWindow): void {

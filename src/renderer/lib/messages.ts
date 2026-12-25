@@ -18,7 +18,7 @@ import { preserveComposerDraftAcrossSessionChange } from "../stores/tab-runtime"
 import { useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { translate } from "./i18n";
-import type { TabRpc } from "./tab-rpc";
+import { createTabRpc, focusedTabRpc, type TabRpc } from "./tab-rpc";
 
 /**
  * Message-level actions shared between the command palette and the global
@@ -138,10 +138,11 @@ export async function abortActiveTurn(
 	rpc: Pick<TabRpc, "abort" | "abortRetry"> = window.omp.rpc,
 	tabId?: string | null,
 ): Promise<RpcResponse> {
-	const retrying = useSessionStore.getState().retryInfo !== null;
+	const sessionStore = (tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null) ?? useSessionStore;
+	const retrying = sessionStore.getState().retryInfo !== null;
 	if (retrying) {
 		resetRetryPending(tabId ?? undefined);
-		useSessionStore.setState({ retryInfo: null, awaitingModelSince: null });
+		sessionStore.setState({ retryInfo: null, awaitingModelSince: null });
 		try {
 			await rpc.abortRetry();
 		} catch {
@@ -211,12 +212,18 @@ function fillComposerAfterBranch(
 }
 
 /** Branch from a user entry, restoring its draft and refreshing the session. */
-export async function branchSessionFromEntry(entryId: string): Promise<"branched" | "cancelled"> {
-	const tabId = useTabsStore.getState().activeTabId;
+export async function branchSessionFromEntry(
+	entryId: string,
+	targetTabId = useTabsStore.getState().activeTabId,
+	rpc?: Pick<TabRpc, "branch">,
+): Promise<"branched" | "cancelled"> {
+	const tabId = targetTabId;
+	const runtime = tabId ? sessionRuntime(tabId) : null;
+	const effectiveRpc = rpc ?? (runtime ? createTabRpc(runtime.command) : window.omp.rpc);
 	const sessionStore = tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null;
 	const originSessionId = sessionStore?.getState().sessionId ?? useSessionStore.getState().sessionId;
 	const isStreaming = sessionStore?.getState().isStreaming ?? useSessionStore.getState().isStreaming;
-	const response = isStreaming ? await window.omp.rpc.branch(entryId, true) : await window.omp.rpc.branch(entryId);
+	const response = isStreaming ? await effectiveRpc.branch(entryId, true) : await effectiveRpc.branch(entryId);
 	if (!response.success) throw new Error(response.error);
 	const data = response.data as { cancelled?: boolean; text?: string } | undefined;
 	if (data?.cancelled) return "cancelled";
@@ -420,8 +427,11 @@ interface DequeuedMessage {
  * their original delivery lane, in order. `onEmpty` fires when nothing was
  * queued; RPC failures throw for the caller to surface.
  */
-export async function restoreQueuedMessages(onEmpty: () => void): Promise<void> {
-	const response = await window.omp.rpc.dequeue();
+export async function restoreQueuedMessages(onEmpty: () => void, tabId?: string | null): Promise<void> {
+	const originTabId = tabId ?? useTabsStore.getState().activeTabId;
+	const originRuntime = originTabId ? sessionRuntime(originTabId) : null;
+	const originRpc = originRuntime ? createTabRpc(originRuntime.command) : focusedTabRpc();
+	const response = await originRpc.dequeue();
 	if (!response.success) throw new Error(response.error);
 	const data = response.data as { messages?: DequeuedMessage[] } | undefined;
 	const messages = data?.messages ?? [];
@@ -431,10 +441,12 @@ export async function restoreQueuedMessages(onEmpty: () => void): Promise<void> 
 	}
 	const restored = messages[messages.length - 1];
 	// Fill the composer first so the message being edited is safe even if a
-	// re-queue below fails; InputArea owns the "omp:fill-composer" listener.
+	// re-queue below fails; pin originTabId so switching tabs mid-await never
+	// injects into the wrong composer.
 	window.dispatchEvent(
 		new CustomEvent("omp:fill-composer", {
 			detail: {
+				...(originTabId ? { tabId: originTabId } : {}),
 				text: restored.text,
 				images: restored.images,
 				...(restored.audios?.length ? { audios: restored.audios } : {}),
@@ -442,16 +454,16 @@ export async function restoreQueuedMessages(onEmpty: () => void): Promise<void> 
 			},
 		}),
 	);
-	// Re-queue sequentially through each message's original delivery lane.
+	// Re-queue sequentially through each message's original delivery lane on the pinned origin tab.
 	for (const queued of messages.slice(0, -1)) {
 		const requeue =
 			queued.mode === "steer"
 				? queued.audios?.length
-					? await window.omp.rpc.steer(queued.text, queued.images, queued.audios)
-					: await window.omp.rpc.steer(queued.text, queued.images)
+					? await originRpc.steer(queued.text, queued.images, queued.audios)
+					: await originRpc.steer(queued.text, queued.images)
 				: queued.audios?.length
-					? await window.omp.rpc.followUp(queued.text, queued.images, queued.audios)
-					: await window.omp.rpc.followUp(queued.text, queued.images);
+					? await originRpc.followUp(queued.text, queued.images, queued.audios)
+					: await originRpc.followUp(queued.text, queued.images);
 		if (!requeue.success) throw new Error(requeue.error);
 	}
 }

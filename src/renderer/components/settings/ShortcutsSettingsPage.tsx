@@ -24,6 +24,7 @@ import {
 	type ShortcutEntry,
 	serializeChord,
 	shortcutEntry,
+	shortcutLabelKey,
 	shortcutSectionRows,
 } from "../../lib/keymap";
 import { toast } from "../../stores/toast";
@@ -85,8 +86,8 @@ export function ShortcutsSettingsPage() {
 	const [toggleStatus, setToggleStatus] = useState<IpcWindowToggleStatus | null>(null);
 
 	const label = (id: string) => {
-		const entry = shortcutEntry(id);
-		return entry ? t(entry.labelKey) : id;
+		const key = shortcutLabelKey(id);
+		return key ? t(key) : id;
 	};
 
 	const save = (entry: ShortcutEntry, chord: string) => {
@@ -221,6 +222,10 @@ export function ShortcutsSettingsPage() {
 								<X size={12} />
 							</button>
 						</span>
+					) : entry.id === "tab.select" ? (
+						<Kbd className="opacity-80" variant="keycap">
+							{keys}
+						</Kbd>
 					) : (
 						<button
 							aria-label={t("shortcuts.change", { action: t(entry.labelKey) })}
@@ -242,6 +247,14 @@ export function ShortcutsSettingsPage() {
 								aria-label={t("hotkeys.remap.reset")}
 								className="flex size-6 items-center justify-center rounded text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
 								onClick={() => {
+									const defaults = defaultChords(entry);
+									const blocking = defaults
+										.map(chord => findShortcutConflict(entry.id, chord, effective))
+										.find(c => c?.kind === "error");
+									if (blocking) {
+										toast({ variant: "error", message: conflictText(blocking) });
+										return;
+									}
 									setKeymapOverride(entry.id, []);
 									toast({
 										variant: "success",
@@ -260,6 +273,17 @@ export function ShortcutsSettingsPage() {
 						label={t(entry.labelKey)}
 						onChange={value => {
 							if (!value && active) setRecording(null);
+							if (value) {
+								const restored = (useUiStore.getState().keymapOverrides[entry.id] ??
+									defaultChords(entry)) as string[];
+								const blocking = restored
+									.map(chord => findShortcutConflict(entry.id, chord, effective))
+									.find(c => c?.kind === "error");
+								if (blocking) {
+									toast({ variant: "error", message: conflictText(blocking) });
+									return;
+								}
+							}
 							setShortcutEnabled(entry.id, value);
 						}}
 					/>

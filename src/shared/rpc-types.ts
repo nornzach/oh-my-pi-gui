@@ -355,10 +355,17 @@ export type RpcCommand =
 			source?: string;
 			scope?: "user" | "project";
 	  }
-	| { id?: string; type: "get_plugin_detail"; pluginId: string }
-	| { id?: string; type: "set_plugin_features"; pluginId: string; features: string[] }
-	| { id?: string; type: "set_plugin_setting"; pluginId: string; key: string; value: unknown }
-	| { id?: string; type: "delete_plugin_setting"; pluginId: string; key: string }
+	| { id?: string; type: "get_plugin_detail"; pluginId: string; scope?: "user" | "project" }
+	| { id?: string; type: "set_plugin_features"; pluginId: string; features: string[]; scope?: "user" | "project" }
+	| {
+			id?: string;
+			type: "set_plugin_setting";
+			pluginId: string;
+			key: string;
+			value: unknown;
+			scope?: "user" | "project";
+	  }
+	| { id?: string; type: "delete_plugin_setting"; pluginId: string; key: string; scope?: "user" | "project" }
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_stop" }
 	| { id?: string; type: "live_mute"; muted?: boolean }
@@ -3115,6 +3122,7 @@ export type AgentSessionEvent =
 	| {
 			type: "rpc_frame_error";
 			error: string;
+			originalType?: string;
 			droppedType?: string;
 	  }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean }

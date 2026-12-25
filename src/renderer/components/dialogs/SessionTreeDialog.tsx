@@ -484,7 +484,7 @@ export function SessionTreeDialog() {
 		branchingRef.current = entryId;
 		setBranching(entryId);
 		try {
-			const result = await branchSessionFromEntry(entryId);
+			const result = await branchSessionFromEntry(entryId, tabId, tabRpc);
 			if (result === "cancelled") {
 				toast({ variant: "info", message: t("sessionTree.branchCancelled") });
 				return;

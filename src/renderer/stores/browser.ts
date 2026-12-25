@@ -4,6 +4,7 @@
  */
 import { create } from "zustand";
 import type { IpcBrowserState } from "../../shared/ipc-types";
+import { isTabClosed, isTabClosing } from "./tabs";
 
 interface BrowserStore {
 	byTab: Record<string, IpcBrowserState>;
@@ -20,6 +21,7 @@ export const useBrowserStore = create<BrowserStore>()(() => ({ byTab: {}, reveal
  * or reloading the window would yank the drawer around.
  */
 export function applyBrowserState(state: IpcBrowserState, options: { reveal: boolean }): void {
+	if (isTabClosed(state.tabId) || isTabClosing(state.tabId)) return;
 	const previous = useBrowserStore.getState().byTab[state.tabId];
 	const known = new Set(previous?.pages.map(page => page.pageId));
 	const agentOpened =

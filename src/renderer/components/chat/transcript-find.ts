@@ -140,11 +140,24 @@ export function findRangesInRow(row: HTMLElement, query: string): Range[] {
 	return ranges;
 }
 
-/** Replace the window's find highlights; empty lists clear them. */
-export function paintFindHighlights(all: readonly Range[], current: Range | null): void {
+const highlightsByPane = new Map<string, { all: readonly Range[]; current: Range | null }>();
+
+/** Update one pane's find highlights and repaint the merged window Highlights without clobbering split peers. */
+export function paintFindHighlights(all: readonly Range[], current: Range | null, paneKey = "default"): void {
 	if (typeof CSS === "undefined" || !("highlights" in CSS) || typeof Highlight === "undefined") return;
-	if (all.length === 0) CSS.highlights.delete(FIND_HIGHLIGHT);
-	else CSS.highlights.set(FIND_HIGHLIGHT, new Highlight(...all));
-	if (current) CSS.highlights.set(FIND_HIGHLIGHT_CURRENT, new Highlight(current));
-	else CSS.highlights.delete(FIND_HIGHLIGHT_CURRENT);
+	if (all.length === 0 && current === null) {
+		highlightsByPane.delete(paneKey);
+	} else {
+		highlightsByPane.set(paneKey, { all, current });
+	}
+	const mergedAll: Range[] = [];
+	const mergedCurrent: Range[] = [];
+	for (const entry of highlightsByPane.values()) {
+		for (const range of entry.all) mergedAll.push(range);
+		if (entry.current) mergedCurrent.push(entry.current);
+	}
+	if (mergedAll.length === 0) CSS.highlights.delete(FIND_HIGHLIGHT);
+	else CSS.highlights.set(FIND_HIGHLIGHT, new Highlight(...mergedAll));
+	if (mergedCurrent.length === 0) CSS.highlights.delete(FIND_HIGHLIGHT_CURRENT);
+	else CSS.highlights.set(FIND_HIGHLIGHT_CURRENT, new Highlight(...mergedCurrent));
 }

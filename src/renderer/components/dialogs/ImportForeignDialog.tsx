@@ -176,7 +176,10 @@ export function ImportForeignDialog() {
 			setSelected(failed);
 			if (importedCount === 0) return;
 			if (sessions.length === 1 && firstImported) {
-				const tabId = await useTabsStore.getState().openTab({ sessionPath: firstImported.sessionPath });
+				const tabId = await useTabsStore.getState().openTab({
+					cwd: firstImported.cwd || undefined,
+					sessionPath: firstImported.sessionPath,
+				});
 				if (!mountedRef.current) return;
 				if (tabId) {
 					importingRef.current = false;

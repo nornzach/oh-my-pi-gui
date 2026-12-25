@@ -115,21 +115,31 @@ export function buildModelRows(input: {
 	providers: ProviderInfo[];
 	roles: ModelRoleEntry[] | null;
 	usage: UsageReport[] | null;
+	keylessProviders?: ReadonlySet<string>;
 }): Row[] {
 	const providerById = new Map(input.providers.map(provider => [provider.id, provider]));
 	const usageByProvider = new Map((input.usage ?? []).map(report => [report.provider, report]));
+	const roleMatchesKey = (role: ModelRoleEntry, provider: string, modelId: string, fullKey: string): boolean => {
+		if (role.selected) {
+			return role.selected.provider === provider && role.selected.id === modelId;
+		}
+		if (!role.model) return false;
+		const stripped = role.model.replace(/:(?:minimal|low|medium|high|xhigh|off|auto)$/i, "");
+		return role.model === fullKey || stripped === fullKey;
+	};
 	return input.models.map(model => {
 		const key = `${model.provider}/${model.id}`;
 		const provider = providerById.get(model.provider);
 		const report = usageByProvider.get(model.provider);
+		const isKeyless = input.keylessProviders?.has(model.provider) === true;
 		return {
 			key,
 			provider: model.provider,
 			providerName: provider?.name ?? model.provider,
 			id: model.id,
 			name: typeof model.name === "string" && model.name.length > 0 && model.name !== model.id ? model.name : null,
-			authKnown: provider !== undefined,
-			authenticated: provider?.authenticated ?? false,
+			authKnown: provider !== undefined || isKeyless,
+			authenticated: (provider?.authenticated ?? false) || isKeyless,
 			authKind: provider?.authKind,
 			disabled: provider?.disabled ?? false,
 			contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : null,
@@ -139,7 +149,7 @@ export function buildModelRows(input: {
 			supportsAudio: Boolean(model.input?.includes("audio")),
 			intelligence: typeof model.int === "number" && Number.isFinite(model.int) ? model.int : null,
 			tps: typeof model.tps === "number" && Number.isFinite(model.tps) ? model.tps : null,
-			roles: input.roles?.filter(role => role.model === key) ?? [],
+			roles: input.roles?.filter(role => roleMatchesKey(role, model.provider, model.id, key)) ?? [],
 			quota: report ? tightestLimit(report) : null,
 		};
 	});
@@ -276,6 +286,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	const [roles, setRoles] = useState<ModelRoleEntry[] | null>(null);
 	const [roleMeta, setRoleMeta] = useState<ModelRoleMetadata[] | null>(null);
 	const [usage, setUsage] = useState<UsageReport[] | null>(null);
+	const [keylessProviders, setKeylessProviders] = useState<ReadonlySet<string>>(() => new Set());
 	const [loading, setLoading] = useState(false);
 	const [fatalError, setFatalError] = useState<string | null>(null);
 	const [failedSections, setFailedSections] = useState<string[]>([]);
@@ -300,13 +311,19 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 		// One forced read for both catalog columns: models and providers must come
 		// from the same generation, and a non-forced one is satisfied by a
 		// still-fresh cache row after a credential or models.yml change.
-		const [catalogR, rolesR, metaR, usageR] = await Promise.allSettled([
+		const [catalogR, rolesR, metaR, usageR, customR] = await Promise.allSettled([
 			refreshProviders(true),
 			tabRpc.getModelRoles(),
 			tabRpc.getModelRoleMetadata(),
 			tabRpc.getUsage(),
+			window.omp?.models?.listProviders ? window.omp.models.listProviders() : Promise.resolve([]),
 		]);
 		if (loadSeqRef.current !== seq) return;
+		if (customR.status === "fulfilled" && Array.isArray(customR.value)) {
+			setKeylessProviders(
+				new Set(customR.value.filter(cfg => !cfg.builtin && cfg.auth === "none").map(cfg => cfg.id)),
+			);
+		}
 		const failed: string[] = [];
 
 		if (catalogR.status === "rejected") {
@@ -358,8 +375,8 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	const metaById = useMemo(() => new Map((roleMeta ?? []).map(m => [m.id, m])), [roleMeta]);
 
 	const rows = useMemo<Row[]>(
-		() => buildModelRows({ models, providers, roles, usage }),
-		[models, providers, roles, usage],
+		() => buildModelRows({ models, providers, roles, usage, keylessProviders }),
+		[models, providers, roles, usage, keylessProviders],
 	);
 
 	const providerOptions = useMemo(() => {

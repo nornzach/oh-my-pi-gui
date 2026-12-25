@@ -137,6 +137,11 @@ export class Scheduler {
 		const lastAlive = Number(store.getMeta("heartbeat") ?? "") || null;
 		for (const task of store.listTasks()) {
 			if (task.state !== "active") continue;
+			if (this.#paused) {
+				// Slots passed while globally paused are not owed; avoid recording bogus missed runs on restart.
+				this.#nextFire.set(task.id, nextFireAfter(task.schedule, now));
+				continue;
+			}
 			// The last beat can predate a slot the last process already handled; the ledger knows.
 			const since = Math.max(lastAlive ?? task.updatedAt, task.updatedAt, store.lastScheduledFor(task.id) ?? 0);
 			this.#nextFire.set(task.id, this.#catchUp(task, since, now));
@@ -714,6 +719,11 @@ export class Scheduler {
 					this.#save(entry.run);
 					this.#changed();
 				},
+				onWorktree: worktree => {
+					entry.run.worktree = worktree;
+					this.#save(entry.run);
+					this.#changed();
+				},
 			})
 			.catch(
 				(error): RunResult => ({
@@ -743,7 +753,7 @@ export class Scheduler {
 			sessionPath: result.sessionPath ?? entry.run.sessionPath,
 			model: result.model,
 			usage: result.usage,
-			worktree: result.worktree,
+			worktree: result.worktree ?? entry.run.worktree,
 			report: result.report,
 			rounds: result.rounds,
 			blocked: result.blocked,

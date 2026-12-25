@@ -15,6 +15,7 @@ import {
 } from "../lib/theme";
 import type { CustomThemeSelection } from "../lib/themes";
 import { useTabsStore } from "./tabs";
+import { toast } from "./toast";
 
 export type { ThemeMode };
 
@@ -212,6 +213,11 @@ interface UiStore {
 	/** The banner was dismissed by the user. A new diagnostic — or the sidecar
 	 * coming back — clears it; the one that was closed stays hidden. */
 	sidecarDismissed: boolean;
+	/** Per-tab sidecar banner state so errors/dismissals never leak across tabs. */
+	sidecarBannerByTab: Record<
+		string,
+		{ error: string | null; restart: SidecarRestartProgress | null; dismissed: boolean }
+	>;
 	dismissedConfigWarnings: ReadonlySet<string>;
 	theme: ThemeMode;
 	fontSize: number;
@@ -387,9 +393,11 @@ interface UiStore {
 	/** Close UI whose data or actions belong to the outgoing tab. */
 	closeSessionOverlays: () => void;
 	/** In-flight sidebar/picker session switch: keep the outgoing transcript painted. */
-	setSidecarError: (error: string | null, restart?: SidecarRestartProgress | null) => void;
-	clearSidecarError: () => void;
-	dismissSidecarBanner: () => void;
+	setSidecarError: (error: string | null, restart?: SidecarRestartProgress | null, tabId?: string | null) => void;
+	clearSidecarError: (tabId?: string | null) => void;
+	dismissSidecarBanner: (tabId?: string | null) => void;
+	syncSidecarBannerForTab: (tabId: string | null) => void;
+	forgetSidecarBannerForTab: (tabId: string) => void;
 	dismissConfigWarnings: (keys: string[]) => void;
 	setTheme: (theme: ThemeMode) => void;
 	setFontSize: (size: number) => void;
@@ -579,7 +587,11 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	closeModelRoles: () => set({ modelRolesOpen: false }),
 	statsDashboardOpen: false,
 	openStatsDashboard: () => set(workspacePagePatch("statsDashboardOpen")),
-	closeStatsDashboard: () => set({ statsDashboardOpen: false }),
+	closeStatsDashboard: () =>
+		set(state => ({
+			statsDashboardOpen: false,
+			workspacePage: state.workspacePage === "statsDashboardOpen" ? null : state.workspacePage,
+		})),
 	feedbackOpen: false,
 	feedbackPrefill: null,
 	openFeedback: prefill => set({ feedbackOpen: true, feedbackPrefill: prefill ?? null }),
@@ -719,32 +731,26 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	requestModelRestore: prompt => set({ modelRestorePrompt: prompt }),
 	closeModelRestore: () => set({ modelRestorePrompt: null }),
 	closeSessionOverlays: () =>
-		set({
-			workspacePage: null,
-			toolsOpen: false,
+		set(state => ({
+			...CLOSED_WORKSPACE_PAGES,
+			// Stats Dashboard is a global window across tab switches (tabs.test.tsx);
+			// keep both `statsDashboardOpen` and `workspacePage` in sync to avoid split-brain.
+			statsDashboardOpen: state.statsDashboardOpen,
+			workspacePage:
+				state.workspacePage === "statsDashboardOpen" && state.statsDashboardOpen ? "statsDashboardOpen" : null,
 			botsOpen: false,
 			commandPaletteOpen: false,
 			modelPickerOpen: false,
 			settingsOpen: false,
-			extensionsOpen: false,
-			inventoryOpen: false,
-			modesOpen: false,
-			agentHubOpen: false,
-			memoryOpen: false,
 			importDialogOpen: false,
 			copySelectorOpen: false,
-			contextReportOpen: false,
-			activeToolsOpen: false,
 			shareSessionOpen: false,
 			exportSessionOpen: false,
-			jobsOpen: false,
-			workspaceDirsOpen: false,
 			forceToolOpen: false,
 			secretsOpen: false,
 			btwRequest: null,
 			collabOpen: false,
 			collabJoinLink: null,
-			debugOpen: false,
 			liveOpen: false,
 			composerEditorOpen: false,
 			composerEditorInitial: null,
@@ -752,27 +758,88 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 			worktreeDialog: null,
 			worktreeClosePrompt: null,
 			armedCloseTab: null,
-			prCenterOpen: false,
-			pluginsOpen: false,
 			conversationSearchOpen: false,
 			filePreviewPath: null,
 			filePreviewImage: null,
 			filePreviewLine: null,
 			sessionPickerOpen: false,
 			branchPickerOpen: false,
-			sessionTreeOpen: false,
-			sessionInfoOpen: false,
 			sessionSwitchPrompt: null,
 			modelRestorePrompt: null,
-		}),
+		})),
 	sidecarError: null as string | null,
 	sidecarRestart: null as SidecarRestartProgress | null,
 	sidecarDismissed: false,
+	sidecarBannerByTab: {},
 	dismissedConfigWarnings: new Set(),
-	setSidecarError: (error, restart = null) =>
-		set({ sidecarError: error, sidecarRestart: restart, sidecarDismissed: false }),
-	clearSidecarError: () => set({ sidecarError: null, sidecarRestart: null, sidecarDismissed: false }),
-	dismissSidecarBanner: () => set({ sidecarDismissed: true }),
+	setSidecarError: (error, restart = null, tabId) =>
+		set(state => {
+			const activeId = useTabsStore.getState().activeTabId;
+			const targetId = tabId ?? activeId;
+			const entry = { error, restart, dismissed: false };
+			const nextByTab = targetId ? { ...state.sidecarBannerByTab, [targetId]: entry } : state.sidecarBannerByTab;
+			if (!targetId || targetId === activeId) {
+				return {
+					sidecarBannerByTab: nextByTab,
+					sidecarError: error,
+					sidecarRestart: restart,
+					sidecarDismissed: false,
+				};
+			}
+			return { sidecarBannerByTab: nextByTab };
+		}),
+	clearSidecarError: tabId =>
+		set(state => {
+			const activeId = useTabsStore.getState().activeTabId;
+			const targetId = tabId ?? activeId;
+			const nextByTab = { ...state.sidecarBannerByTab };
+			if (targetId) delete nextByTab[targetId];
+			if (!targetId || targetId === activeId) {
+				return {
+					sidecarBannerByTab: nextByTab,
+					sidecarError: null,
+					sidecarRestart: null,
+					sidecarDismissed: false,
+				};
+			}
+			return { sidecarBannerByTab: nextByTab };
+		}),
+	dismissSidecarBanner: tabId =>
+		set(state => {
+			const activeId = useTabsStore.getState().activeTabId;
+			const targetId = tabId ?? activeId;
+			const prev = targetId ? state.sidecarBannerByTab[targetId] : undefined;
+			const nextByTab = targetId
+				? {
+						...state.sidecarBannerByTab,
+						[targetId]: {
+							error: prev?.error ?? state.sidecarError,
+							restart: prev?.restart ?? state.sidecarRestart,
+							dismissed: true,
+						},
+					}
+				: state.sidecarBannerByTab;
+			if (!targetId || targetId === activeId) {
+				return { sidecarBannerByTab: nextByTab, sidecarDismissed: true };
+			}
+			return { sidecarBannerByTab: nextByTab };
+		}),
+	syncSidecarBannerForTab: tabId =>
+		set(state => {
+			const entry = tabId ? state.sidecarBannerByTab[tabId] : undefined;
+			return {
+				sidecarError: entry?.error ?? null,
+				sidecarRestart: entry?.restart ?? null,
+				sidecarDismissed: entry?.dismissed ?? false,
+			};
+		}),
+	forgetSidecarBannerForTab: tabId =>
+		set(state => {
+			if (!(tabId in state.sidecarBannerByTab)) return state;
+			const nextByTab = { ...state.sidecarBannerByTab };
+			delete nextByTab[tabId];
+			return { sidecarBannerByTab: nextByTab };
+		}),
 	dismissConfigWarnings: keys =>
 		set(state => ({ dismissedConfigWarnings: new Set([...state.dismissedConfigWarnings, ...keys]) })),
 	setTheme: theme => set({ theme }),
@@ -818,23 +885,37 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setKeymapOverride: (actionId, chords) => {
 		// Fresh object per mutation so subscribers (and App's compiled-map memo)
 		// see a new reference; untouched overrides keep their identity.
-		const next = { ...get().keymapOverrides };
+		const previous = get().keymapOverrides;
+		const next = { ...previous };
 		if (chords.length === 0) delete next[actionId];
 		else next[actionId] = chords;
 		set({ keymapOverrides: next });
-		void window.omp.prefs.set(KEYMAP_OVERRIDES_PREF, next).catch(() => {});
+		void window.omp.prefs.set(KEYMAP_OVERRIDES_PREF, next).catch(cause => {
+			set({ keymapOverrides: previous });
+			toast({ variant: "error", message: cause instanceof Error ? cause.message : String(cause) });
+		});
 	},
 	setShortcutEnabled: (id, enabled) => {
-		const current = get().keymapDisabled;
-		if (current.includes(id) !== enabled) return;
-		const next = enabled ? current.filter(other => other !== id) : [...current, id];
+		const previous = get().keymapDisabled;
+		if (previous.includes(id) !== enabled) return;
+		const next = enabled ? previous.filter(other => other !== id) : [...previous, id];
 		set({ keymapDisabled: next });
-		void window.omp.prefs.set(KEYMAP_DISABLED_PREF, next).catch(() => {});
+		void window.omp.prefs.set(KEYMAP_DISABLED_PREF, next).catch(cause => {
+			set({ keymapDisabled: previous });
+			toast({ variant: "error", message: cause instanceof Error ? cause.message : String(cause) });
+		});
 	},
 	resetKeymapOverrides: () => {
+		const prevOverrides = get().keymapOverrides;
+		const prevDisabled = get().keymapDisabled;
 		set({ keymapOverrides: {}, keymapDisabled: [] });
-		void window.omp.prefs.set(KEYMAP_OVERRIDES_PREF, {}).catch(() => {});
-		void window.omp.prefs.set(KEYMAP_DISABLED_PREF, []).catch(() => {});
+		void Promise.all([
+			window.omp.prefs.set(KEYMAP_OVERRIDES_PREF, {}),
+			window.omp.prefs.set(KEYMAP_DISABLED_PREF, []),
+		]).catch(cause => {
+			set({ keymapOverrides: prevOverrides, keymapDisabled: prevDisabled });
+			toast({ variant: "error", message: cause instanceof Error ? cause.message : String(cause) });
+		});
 	},
 }));
 

@@ -29,6 +29,7 @@ import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { Button, ConfirmDialog } from "../common";
+import { useFileTabs } from "./file-tabs";
 
 /** Theme-synced syntax highlighting backed by the active theme's `--omp-syntax-*` tokens. */
 const ompSyntaxHighlight = HighlightStyle.define([
@@ -98,6 +99,43 @@ export function setFileDraft(id: string, draft: FileDraft | null): void {
 		if (draft) drafts.set(id, draft);
 		else drafts.delete(id);
 		return { drafts };
+	});
+}
+
+/** Extract the workspace cwd embedded in a file-tab draft key (`JSON.stringify([cwd, relPath])`). */
+export function draftWorkspaceCwd(draftId: string): string | null {
+	try {
+		const parsed = JSON.parse(draftId) as unknown;
+		return Array.isArray(parsed) && typeof parsed[0] === "string" ? parsed[0] : null;
+	} catch {
+		return null;
+	}
+}
+
+/** True when any file draft belonging to `cwd` has unsaved edits or an in-flight save. */
+export function hasDirtyFileDraftsForCwd(cwd: string): boolean {
+	if (!cwd) return false;
+	for (const [id, draft] of useFileDrafts.getState().drafts.entries()) {
+		if (draftWorkspaceCwd(id) !== cwd) continue;
+		if (draft.saving || draft.content !== draft.initial) return true;
+	}
+	return false;
+}
+
+/** Drop all file drafts and open file tabs for a workspace whose last tab just closed. */
+export function purgeFileDraftsForCwd(cwd: string): void {
+	if (!cwd) return;
+	useFileTabs.getState().clearWorkspace(cwd);
+	useFileDrafts.setState(state => {
+		let changed = false;
+		const drafts = new Map(state.drafts);
+		for (const id of drafts.keys()) {
+			if (draftWorkspaceCwd(id) === cwd) {
+				drafts.delete(id);
+				changed = true;
+			}
+		}
+		return changed ? { drafts } : state;
 	});
 }
 
@@ -343,6 +381,15 @@ export function WorkspaceFileEditor({
 		view.dispatch({ effects: wrapCompartment.current.reconfigure(wordWrap ? EditorView.lineWrapping : []) });
 	}, [wordWrap]);
 
+	// Keep a mounted editor in sync when a clean draft is reloaded from disk (e.g. after agent edits).
+	useEffect(() => {
+		const view = currentView.current;
+		if (!view || !draft || draft.saving || draft.content !== draft.initial) return;
+		if (view.state.doc.toString() === draft.content) return;
+		view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: draft.content } });
+	}, [draft]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: draft?.revision re-applies line jump after a clean disk reload.
 	useEffect(() => {
 		const view = currentView.current;
 		const snapshot = useFileDrafts.getState().drafts.get(draftId);
@@ -350,7 +397,7 @@ export function WorkspaceFileEditor({
 		const anchor = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
 		view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
 		setFileDraft(draftId, { ...snapshot, lastLineRequest: lineRequest });
-	}, [draftId, line, lineRequest]);
+	}, [draftId, line, lineRequest, draft?.revision]);
 
 	useEffect(() => {
 		const onFind = (event: Event) => {

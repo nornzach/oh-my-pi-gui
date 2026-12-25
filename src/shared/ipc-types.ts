@@ -1639,6 +1639,7 @@ export interface IpcPromptTemplate {
 export interface IpcPromptTemplateSavePayload {
 	name: string;
 	previousName?: string;
+	createOnly?: boolean;
 	scope: "user" | "project";
 	description?: string;
 	argumentHint?: string;
@@ -1893,10 +1894,10 @@ export interface OmpApi {
 			source?: string;
 			scope?: "user" | "project";
 		}): Promise<RpcResponse>;
-		getPluginDetail(pluginId: string): Promise<RpcResponse>;
-		setPluginFeatures(pluginId: string, features: string[]): Promise<RpcResponse>;
-		setPluginSetting(pluginId: string, key: string, value: unknown): Promise<RpcResponse>;
-		deletePluginSetting(pluginId: string, key: string): Promise<RpcResponse>;
+		getPluginDetail(pluginId: string, scope?: "user" | "project"): Promise<RpcResponse>;
+		setPluginFeatures(pluginId: string, features: string[], scope?: "user" | "project"): Promise<RpcResponse>;
+		setPluginSetting(pluginId: string, key: string, value: unknown, scope?: "user" | "project"): Promise<RpcResponse>;
+		deletePluginSetting(pluginId: string, key: string, scope?: "user" | "project"): Promise<RpcResponse>;
 		getDirectories(): Promise<RpcResponse>;
 		addDirectory(path: string): Promise<RpcResponse>;
 		removeDirectory(path: string): Promise<RpcResponse>;
@@ -2382,14 +2383,20 @@ export interface OmpApi {
 		remove(scope: "user" | "project", name: string, tabId?: string): Promise<{ ok: boolean; error?: string }>;
 	};
 	pr: {
-		comments(prNumber: number, tabId?: string): Promise<IpcPrCommentsResult>;
+		comments(prNumber: number, tabId?: string, repo?: string): Promise<IpcPrCommentsResult>;
 		review(
 			prNumber: number,
 			action: "approve" | "request-changes" | "comment",
 			body: string,
 			tabId?: string,
+			repo?: string,
 		): Promise<IpcPrActionResult>;
-		merge(prNumber: number, method: "merge" | "squash" | "rebase", tabId?: string): Promise<IpcPrActionResult>;
+		merge(
+			prNumber: number,
+			method: "merge" | "squash" | "rebase",
+			tabId?: string,
+			repo?: string,
+		): Promise<IpcPrActionResult>;
 	};
 	checkpoints: {
 		capture(

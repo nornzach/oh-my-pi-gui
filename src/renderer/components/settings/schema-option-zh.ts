@@ -98,6 +98,9 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Keep the system awake while the agent is running a turn (macOS `caffeinate -i`)":
 		"在代理进行轮次操作期间保持系统运行（macOS `caffeinate -i`）",
 	"Never classify prompts for prewalk": "不要对 prewalk 的提示进行分类",
+	"Classify each task and report the decision without arming prewalk":
+		"对每个任务进行分类并报告决策结果，不启用 prewalk",
+	"Do not show the mode in the status line": "不在状态栏中显示模式",
 	"Classify each task and report the decision, and whether Escalate would plan on another model, without arming prewalk":
 		"对每个任务进行分类并报告决策结果，以及 Escalate 是否计划使用其他模型，无需进行预步行操作。",
 	"For confidently front-loaded tasks, arm a handoff from the active model to the auto target; the next task starts back on the planning model":

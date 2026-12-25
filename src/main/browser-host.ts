@@ -519,6 +519,78 @@ class TabBrowser {
 				this.#load(page, request.url);
 				return { tab: this.#snapshot(page) };
 			}
+			case "navigateTab": {
+				const page = this.#requirePage(request.tabId);
+				if (page.driven) this.#agentWorks(page);
+				const contents = page.view.webContents;
+				const timeoutMs = Math.min(Math.max(Math.floor(request.timeoutMs ?? 15_000), 100), 90_000);
+				if (request.action === "goto") {
+					const targetUrl = typeof request.url === "string" ? request.url.trim() : "";
+					if (!targetUrl || !isPageUrl(targetUrl)) {
+						throw new Error(`Blocked or invalid address: ${targetUrl || "(empty)"}`);
+					}
+					let timedOut = false;
+					const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<void>();
+					const timer = setTimeout(() => {
+						timedOut = true;
+						resolveTimeout();
+					}, timeoutMs);
+					const loadPromise = contents.loadURL(targetUrl).catch((err: unknown) => {
+						// Ignore post-timeout rejections and ERR_ABORTED (-3) from redirects/superseded loads
+						// so detached loadURL() calls never trigger unhandled promise rejections in main.
+						if (timedOut) return;
+						const code = (err as { errno?: number; code?: string } | null)?.errno;
+						const strCode = (err as { code?: string } | null)?.code;
+						if (code === -3 || strCode === "ERR_ABORTED") return;
+						throw err;
+					});
+					try {
+						await Promise.race([loadPromise, timeoutPromise]);
+					} finally {
+						clearTimeout(timer);
+					}
+				} else if (request.action === "back" || request.action === "forward" || request.action === "reload") {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					let settled = false;
+					const done = () => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						contents.off("did-stop-loading", done);
+						contents.off("did-fail-load", onFailLoad);
+						contents.off("destroyed", done);
+						resolve();
+					};
+					const onFailLoad = (
+						_event: Electron.Event,
+						errorCode: number,
+						_errorDescription: string,
+						_validatedURL: string,
+						isMainFrame: boolean,
+					) => {
+						if (!isMainFrame || errorCode === -3) return;
+						done();
+					};
+					const timer = setTimeout(done, timeoutMs);
+					contents.once("did-stop-loading", done);
+					contents.on("did-fail-load", onFailLoad);
+					contents.once("destroyed", done);
+					if (request.action === "back") {
+						if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+						else done();
+					} else if (request.action === "forward") {
+						if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+						else done();
+					} else {
+						contents.reload();
+					}
+					await promise;
+				} else {
+					throw new Error(`Unsupported navigateTab action: ${String(request.action)}`);
+				}
+				this.#pageUpdated(page);
+				return { tab: this.#snapshot(page) };
+			}
 			case "removeTab":
 				this.#closePage(request.tabId);
 				return {};
@@ -552,6 +624,10 @@ class TabBrowser {
 				this.#layout();
 				this.#changed();
 				return {};
+			default: {
+				const unknownOp = (request as { op?: unknown }).op;
+				throw new Error(`Unsupported browser relay RPC op: ${String(unknownOp)}`);
+			}
 		}
 	}
 
@@ -924,7 +1000,7 @@ class TabBrowser {
 		const separate = (): void => {
 			if (items.length > 0 && items.at(-1)?.type !== "separator") items.push({ type: "separator" });
 		};
-		if (params.linkURL && isPageUrl(params.linkURL)) {
+		if (params.linkURL && isAllowedNavigationFrom(contents.getURL(), params.linkURL)) {
 			const link = params.linkURL;
 			items.push({ label: mainT("browser.openLinkInNewPage", language), click: () => this.openForUser(link) });
 			if (/^https?:\/\//i.test(link)) {

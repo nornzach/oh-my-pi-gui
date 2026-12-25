@@ -217,10 +217,13 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 		return true;
 	}
 	if (name === "precise" && args) {
+		// Pin the originating tab's RPC before awaiting so switching tabs mid-toggle
+		// never sends the prompt to a different session.
+		const originRpc = focusedTabRpc();
 		void Promise.resolve(
 			item.affordance.kind === "toggle" && !item.affordance.get() ? item.affordance.set(true) : undefined,
 		)
-			.then(() => focusedTabRpc().prompt(args))
+			.then(() => originRpc.prompt(args))
 			.catch(cause => {
 				toast({ variant: "error", title: translate("palette.failed"), message: String(cause) });
 			});
@@ -230,6 +233,15 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 		const normalized = args.trim().toLowerCase();
 		const mapped = normalized === "aside" ? "on" : normalized === "steer" ? "off" : args;
 		return runGuiAffordance(item.affordance, mapped);
+	}
+	if (name === "git" && args && item.affordance.kind === "submenu") {
+		const trimmed = args.trim();
+		const lowerArgs = trimmed.toLowerCase();
+		if (lowerArgs !== "panel" && lowerArgs !== "tui") {
+			const tuiItem = item.affordance.items.find(sub => sub.name === "git tui");
+			const forwarded = lowerArgs.startsWith("tui ") ? trimmed.slice(4).trim() : trimmed;
+			if (tuiItem) return runGuiAffordance(tuiItem.affordance, forwarded || undefined);
+		}
 	}
 	return runGuiAffordance(item.affordance, args);
 }

@@ -108,6 +108,8 @@ async function writeThemeFileAtomic(targetPath: string, text: string): Promise<v
 	}
 }
 
+const WINDOWS_RESERVED_THEME_STEM = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 /** A file name from a theme's name: lowercase ASCII words joined by dashes, or "theme". */
 export function themeFileStem(name: string): string {
 	const stem = name
@@ -117,7 +119,8 @@ export function themeFileStem(name: string): string {
 		.replace(/[^a-z0-9]+/g, "-")
 		.slice(0, 48)
 		.replace(/^-+|-+$/g, "");
-	return stem || "theme";
+	if (!stem) return "theme";
+	return WINDOWS_RESERVED_THEME_STEM.test(stem) ? `${stem}-theme` : stem;
 }
 
 /**

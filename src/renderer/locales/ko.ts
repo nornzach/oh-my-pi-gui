@@ -4740,6 +4740,8 @@ export const ko: Locale = {
 	"memory.error.title": "메모리",
 	"memory.error.pinnedOff":
 		"프로젝트 또는 명령줄 설정에 의해 메모리가 꺼져 있습니다. 켜려면 해당 위치에서 memory.backend를 변경하세요.",
+	"memory.error.pinnedOn":
+		"프로젝트 또는 명령줄 설정에 의해 메모리가 켜져 있습니다. 끄려면 해당 위치에서 memory.backend를 변경하세요.",
 	"memory.edit.empty": "먼저 내용을 입력하세요.",
 	"memory.edit.not_found": "연 이후에 내용이 변경되어 다시 불러왔습니다. 다시 시도하세요.",
 	"memory.edit.full": "메모가 가득 찼습니다(50개). 새로 추가하려면 기존 메모를 하나 제거하세요.",

@@ -29,6 +29,7 @@ import {
 	sanitizeDisabled,
 	sanitizeOverrides,
 	serializeChord,
+	shortcutLabelKey,
 } from "./keymap";
 
 /** Canonical form of an input chord; throws when the chord does not parse. */
@@ -266,6 +267,25 @@ describe("findShortcutConflict", () => {
 			reason: "taken",
 			otherId: "composer.history",
 		});
+	});
+
+	it("blocks fixed menu accelerators on each platform without colliding with non-mac Ctrl+R history search", () => {
+		expect(findShortcutConflict("retry", "⌘R", {}, true)).toEqual({
+			kind: "error",
+			reason: "taken",
+			otherId: "menu.reload",
+		});
+		expect(findShortcutConflict("retry", "⇧⌘R", {}, true)?.otherId).toBe("menu.forceReload");
+		expect(findShortcutConflict("retry", "⌘G", {}, true)?.otherId).toBe("menu.findNext");
+		expect(findShortcutConflict("retry", "⇧⌃R", {}, false)?.otherId).toBe("menu.forceReload");
+		// Off macOS, browser reload moved to F5 so Ctrl+R remains owned by composer.history (warning, not menu error).
+		expect(findShortcutConflict("retry", "⌃R", {}, false)).toEqual({
+			kind: "warning",
+			reason: "composer",
+			otherId: "composer.history",
+		});
+		expect(shortcutLabelKey("menu.reload")).toBe("appError.reload");
+		expect(shortcutLabelKey("menu.findNext")).toBe("hotkeys.row.findStepMenu");
 	});
 });
 

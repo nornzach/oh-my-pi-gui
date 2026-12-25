@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { SidecarBanner } from "./SidecarBanner";
 
@@ -58,7 +59,13 @@ afterEach(async () => {
 	});
 	container.remove();
 	useSessionStore.getState().reset();
-	useUiStore.setState({ sidecarError: null, sidecarRestart: null, sidecarDismissed: false });
+	useTabsStore.setState({ tabs: [], activeTabId: null });
+	useUiStore.setState({
+		sidecarError: null,
+		sidecarRestart: null,
+		sidecarDismissed: false,
+		sidecarBannerByTab: {},
+	});
 	restart.mockClear();
 });
 
@@ -143,5 +150,30 @@ describe("SidecarBanner", () => {
 		expect(restart).toHaveBeenCalledOnce();
 		expect(useUiStore.getState().sidecarError).toBeTruthy();
 		expect(container.textContent).toContain("Agent unavailable");
+	});
+
+	it("isolates sidecar banner errors per tab and switches cleanly across healthy/crashed tabs", async () => {
+		useTabsStore.setState({ activeTabId: "tab-a" });
+		useSessionStore.getState().setStatus("error", "/tmp/a");
+		useUiStore.getState().setSidecarError("Tab A crashed", null, "tab-a");
+		await mount(<SidecarBanner />);
+		expect(container.textContent).toContain("Agent unavailable");
+
+		// Switching to healthy tab-b clears visible banner without deleting tab-a's entry.
+		await act(async () => {
+			useTabsStore.setState({ activeTabId: "tab-b" });
+			useSessionStore.getState().setStatus("ready", "/tmp/b");
+			useUiStore.getState().syncSidecarBannerForTab("tab-b");
+		});
+		expect(container.textContent).toBe("");
+
+		// Switching back to tab-a restores its banner.
+		await act(async () => {
+			useTabsStore.setState({ activeTabId: "tab-a" });
+			useSessionStore.getState().setStatus("error", "/tmp/a");
+			useUiStore.getState().syncSidecarBannerForTab("tab-a");
+		});
+		expect(container.textContent).toContain("Agent unavailable");
+		expect((container as unknown as Element).querySelector("[title]")?.getAttribute("title")).toBe("Tab A crashed");
 	});
 });

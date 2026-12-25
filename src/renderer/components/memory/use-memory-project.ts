@@ -53,6 +53,8 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	const routeReady = useActiveTabRouteReady();
 	const connected = sidecarReady && routeReady;
 	const [overview, setOverview] = useState<RpcMemoryOverview | null>(null);
+	const overviewRootRef = useRef<string | null>(null);
+	overviewRootRef.current = overview?.root ?? null;
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const request = useRef(0);
@@ -141,9 +143,23 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	// Another session or process may consolidate this project while the window is open.
 	useEffect(() => {
 		if (!open || !cwd || !connected) return;
+		const normalizeRoot = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 		let timer: number | undefined;
 		const unsubscribe = window.omp.events.onMemoryChanged(change => {
 			if (change.memoryRoots.length === 0) return;
+			const currentRoot = overviewRootRef.current;
+			if (currentRoot) {
+				const expected = normalizeRoot(currentRoot);
+				const matchesThisProject = change.memoryRoots.some(root => {
+					const normalized = normalizeRoot(root);
+					return (
+						normalized === expected ||
+						normalized.startsWith(`${expected}/`) ||
+						expected.startsWith(`${normalized}/`)
+					);
+				});
+				if (!matchesThisProject) return;
+			}
 			window.clearTimeout(timer);
 			timer = window.setTimeout(() => void reload(), CHANGE_SETTLE_MS);
 		});
@@ -217,6 +233,12 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 				if (enabled && effective !== "local") {
 					// A project or `--config` layer pins memory off; the global switch cannot win.
 					toast({ variant: "warning", title: t("memory.error.title"), message: t("memory.error.pinnedOff") });
+					if (mountedRef.current && cwdRef.current === activeCwd) await reload();
+					return false;
+				}
+				if (!enabled && effective !== "off") {
+					// A project or `--config` layer pins memory on; the global switch cannot turn it off.
+					toast({ variant: "warning", title: t("memory.error.title"), message: t("memory.error.pinnedOn") });
 					if (mountedRef.current && cwdRef.current === activeCwd) await reload();
 					return false;
 				}

@@ -443,12 +443,18 @@ describe("run location", () => {
 
 describe("worktree runs", () => {
 	const bashLog: string[] = [];
-	const worktreeHandlers = (files: string[], verifyExit?: number): Partial<Record<string, Handler>> => ({
+	const worktreeHandlers = (
+		files: string[],
+		verifyExit?: number,
+		selfCommits = 0,
+	): Partial<Record<string, Handler>> => ({
 		worktree_create: () => ({ path: "/wt/run", branch: "omp/gui/task-check-ci-bbbbcccc", baseCwd: "/work/repo" }),
 		get_git_changes: () => ({ isRepo: true, files: files.map(path => ({ path, status: " M" })) }),
 		bash: cmd => {
 			const script = (cmd as { command: string }).command;
 			bashLog.push(script);
+			if (script.includes("rev-list --count")) return { output: `${selfCommits}\n`, exitCode: 0 };
+			if (script.includes("diff --name-only")) return { output: "src/committed.ts\n", exitCode: 0 };
 			if (script.startsWith("git add")) return { output: "", exitCode: 0 };
 			if (script.includes("worktree remove")) return { output: "", exitCode: 0 };
 			return { output: `ran ${script}\nline 2`, exitCode: verifyExit };
@@ -468,8 +474,12 @@ describe("worktree runs", () => {
 		expect(sidecar.restartedTo).toBe("/wt/run");
 		expect(result.changedFiles).toEqual(["src/a.ts"]);
 		expect(result.verification).toMatchObject({ state: "passed", exitCode: 0 });
-		expect(bashLog[0]).toBe("bun test");
-		expect(bashLog[1]).toMatch(/^git add -A && \(git commit -q -m 'omp task: Check CI \(run 0000aaaabbbbcccc\)'/);
+		const verifyIndex = bashLog.indexOf("bun test");
+		const commitIndex = bashLog.findIndex(script =>
+			/^git add -A && \(git commit -q -m 'omp task: Check CI \(run 0000aaaabbbbcccc\)'/.test(script),
+		);
+		expect(verifyIndex).toBeGreaterThanOrEqual(0);
+		expect(commitIndex).toBeGreaterThan(verifyIndex);
 		expect(result.worktree).toMatchObject({ path: "/wt/run", committed: true, removed: false });
 	});
 
@@ -483,10 +493,86 @@ describe("worktree runs", () => {
 			},
 			worktreeHandlers([]),
 		);
-		expect(bashLog).toHaveLength(1);
-		expect(bashLog[0]).toContain("worktree remove --force '/wt/run'");
-		expect(bashLog[0]).toContain("branch -D 'omp/gui/task-check-ci-bbbbcccc'");
+		const removalCmd = bashLog.find(script => script.includes("worktree remove"));
+		expect(removalCmd).toBeDefined();
+		expect(removalCmd).toContain("worktree remove --force '/wt/run'");
+		expect(removalCmd).toContain("branch -D 'omp/gui/task-check-ci-bbbbcccc'");
 		expect(result.worktree?.removed).toBe(true);
+	});
+
+	it("preserves worktree and branch when the agent committed its own changes (no git branch -D data loss)", async () => {
+		bashLog.length = 0;
+		const { result } = await run(
+			config({ tools: "full" }),
+			fake => {
+				fake.callTool("task_report", { ...goodReport, status: "done" });
+				fake.finishPrompt();
+			},
+			worktreeHandlers([], 0, 1),
+		);
+		expect(bashLog.some(script => script.includes("worktree remove"))).toBe(false);
+		expect(bashLog.some(script => script.includes("branch -D"))).toBe(false);
+		expect(result.changedFiles).toEqual(["src/committed.ts"]);
+		expect(result.worktree).toMatchObject({ path: "/wt/run", committed: true, removed: false });
+	});
+
+	it("collects both self-committed files and uncommitted files and preserves committed=true if final git commit fails", async () => {
+		bashLog.length = 0;
+		const baseHandlers = worktreeHandlers(["src/dirty.ts"], 0, 1);
+		const { result } = await run(
+			config({ tools: "full" }),
+			fake => {
+				fake.callTool("task_report", { ...goodReport, status: "done" });
+				fake.finishPrompt();
+			},
+			{
+				...baseHandlers,
+				bash: cmd => {
+					if (cmd.type === "bash" && cmd.command.includes("git add -A")) {
+						return { output: "pre-commit hook failed", exitCode: 1 };
+					}
+					return baseHandlers.bash?.(cmd);
+				},
+			},
+		);
+		expect(result.changedFiles).toEqual(["src/dirty.ts", "src/committed.ts"]);
+		expect(result.worktree).toMatchObject({ path: "/wt/run", committed: true, removed: false });
+	});
+
+	it("cleans up created worktree on post-worktree blocked_config (missing model)", async () => {
+		bashLog.length = 0;
+		const { result } = await run(config({ tools: "full", model: "missing/model" }), () => {}, {
+			...worktreeHandlers([]),
+			get_state: () => ({ sessionFile: "/tmp/session.jsonl", model: null }),
+		});
+		expect(result.state).toBe("blocked_config");
+		expect(bashLog.some(script => script.includes("worktree remove --force '/wt/run'"))).toBe(true);
+		expect(result.worktree?.removed).toBe(true);
+	});
+
+	it("cancelling during verify aborts bash and records cancelled instead of succeeded", async () => {
+		const controller = new AbortController();
+		const baseHandlers = worktreeHandlers(["src/a.ts"]);
+		const { result, sidecar } = await run(
+			config({ tools: "workspace", verify: { command: "sleep 60", timeoutMs: 10_000 } }),
+			fake => {
+				fake.callTool("task_report", goodReport);
+				fake.finishPrompt();
+			},
+			{
+				...baseHandlers,
+				bash: cmd => {
+					if (cmd.type === "bash" && cmd.command === "sleep 60") {
+						controller.abort();
+						return { output: "", exitCode: 0 };
+					}
+					return baseHandlers.bash?.(cmd);
+				},
+			},
+			controller.signal,
+		);
+		expect(result.state).toBe("cancelled");
+		expect(sidecar.fired.some(cmd => cmd.type === "abort_bash")).toBe(true);
 	});
 
 	it("maps verify exit codes: 1 is a failed check, anything else is a broken one", async () => {

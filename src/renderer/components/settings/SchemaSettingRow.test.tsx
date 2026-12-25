@@ -226,4 +226,19 @@ describe("SchemaSettingRow save outcome", () => {
 		expect(stopped).toHaveBeenCalledOnce();
 		expect(setSetting).not.toHaveBeenCalled();
 	});
+
+	it("uses the JSON textarea editor instead of flat RecordKvEditor for empty nested record paths", async () => {
+		await mount(
+			entry({
+				path: "retry.fallbackChains",
+				label: "Fallback Chains",
+				type: "record",
+				value: {},
+				default: {},
+			}),
+			{},
+		);
+
+		expect((container as unknown as Element).querySelector("textarea")).not.toBeNull();
+	});
 });

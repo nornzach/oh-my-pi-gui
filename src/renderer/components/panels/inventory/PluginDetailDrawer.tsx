@@ -348,7 +348,9 @@ export function PluginDetailDrawer({
 			return;
 		}
 		try {
-			const res = await tabRpc.getPluginDetail(pluginId);
+			const res = plugin.scope
+				? await tabRpc.getPluginDetail(pluginId, plugin.scope)
+				: await tabRpc.getPluginDetail(pluginId);
 			if (request !== loadRequestRef.current || !mountedRef.current) return;
 			if (res.success && res.data && typeof res.data === "object") {
 				setDetail(res.data as RpcPluginDetail);
@@ -360,7 +362,7 @@ export function PluginDetailDrawer({
 		} finally {
 			if (request === loadRequestRef.current && mountedRef.current) setLoading(false);
 		}
-	}, [pluginId, sidecarReady, t, tabRpc.getPluginDetail]);
+	}, [plugin.scope, pluginId, sidecarReady, t, tabRpc.getPluginDetail]);
 
 	useEffect(() => {
 		void load();
@@ -414,7 +416,11 @@ export function PluginDetailDrawer({
 				return;
 			}
 			const data = res.data as { activation?: string } | undefined;
-			await handlePluginActivation(data?.activation, { pluginId, expected: next ? "enabled" : "disabled" }, origin);
+			await handlePluginActivation(
+				data?.activation,
+				{ pluginId, expected: next ? "enabled" : "disabled", scope: plugin.scope },
+				origin,
+			);
 			if (!isPluginActivationOriginActive(origin)) return;
 			await load();
 			await onChanged();
@@ -453,14 +459,16 @@ export function PluginDetailDrawer({
 		setFeaturesBusy(true);
 		setFeaturesError(null);
 		try {
-			const res = await tabRpc.setPluginFeatures(pluginId, featuresDraft);
+			const res = await (plugin.scope
+				? tabRpc.setPluginFeatures(pluginId, featuresDraft, plugin.scope)
+				: tabRpc.setPluginFeatures(pluginId, featuresDraft));
 			const failure = mutationError(res, t("pluginDetail.unknownError"));
 			if (failure !== null) {
 				if (isPluginActivationOriginActive(origin) && mountedRef.current) setFeaturesError(failure);
 				return;
 			}
 			const data = res.data as { activation?: string } | undefined;
-			await handlePluginActivation(data?.activation, { pluginId, expected: "enabled" }, origin);
+			await handlePluginActivation(data?.activation, { pluginId, expected: "enabled", scope: plugin.scope }, origin);
 			if (!isPluginActivationOriginActive(origin)) return;
 			if (mountedRef.current) setFeaturesDraft(null);
 			await load();
@@ -541,7 +549,9 @@ export function PluginDetailDrawer({
 					continue;
 				}
 				try {
-					const res = await tabRpc.setPluginSetting(pluginId, field.key, assembled.value);
+					const res = await (plugin.scope
+						? tabRpc.setPluginSetting(pluginId, field.key, assembled.value, plugin.scope)
+						: tabRpc.setPluginSetting(pluginId, field.key, assembled.value));
 					const failure = mutationError(res, t("pluginDetail.unknownError"));
 					if (failure !== null) {
 						// Server-side validation — keep the user's input in place.
@@ -581,7 +591,9 @@ export function PluginDetailDrawer({
 		resetBusyRef.current = true;
 		setResetBusy(true);
 		try {
-			const res = await tabRpc.deletePluginSetting(pluginId, field.key);
+			const res = await (plugin.scope
+				? tabRpc.deletePluginSetting(pluginId, field.key, plugin.scope)
+				: tabRpc.deletePluginSetting(pluginId, field.key));
 			const failure = mutationError(res, t("pluginDetail.unknownError"));
 			if (failure !== null) {
 				if (mountedRef.current) setFieldErrors(prev => ({ ...prev, [field.key]: failure }));

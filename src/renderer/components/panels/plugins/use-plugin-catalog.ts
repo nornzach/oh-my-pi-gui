@@ -251,7 +251,14 @@ export function usePluginCatalog(open: boolean): PluginCatalogState {
 				}
 			} finally {
 				seedingRef.current = false;
-				if (mountedRef.current) setSeeding(null);
+				if (mountedRef.current) {
+					setSeeding(null);
+					// If the window closed and reopened while seeding was in flight, `load()` may have
+					// yielded to `showLatest()` and left `status === "loading"`; settle it cleanly.
+					if (!aborted && routeRef.current === startRoute) {
+						setStatus(prev => (prev === "loading" ? "ready" : prev));
+					}
+				}
 			}
 			if (aborted || !mountedRef.current || routeRef.current !== startRoute || firstFailure === null) return;
 			if (latest === null || latest.length === 0) {

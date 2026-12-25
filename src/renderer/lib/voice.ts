@@ -14,6 +14,7 @@
 import type { SynthesizeSpeechResult } from "../../shared/rpc-types";
 import { useMessagesStore } from "../stores/messages";
 import { useSessionStore } from "../stores/session";
+import { onFocusedSessionRuntimeChange } from "../stores/session-runtime-context";
 import { useSettingsStore } from "../stores/settings";
 import { toast } from "../stores/toast";
 import { translate } from "./i18n";
@@ -296,9 +297,16 @@ export function startVoiceAutoSpeak(): () => void {
 		})();
 	});
 
+	// Clear buffered yield-mode assistant text on tab switch so Tab A's reply
+	// is never spoken when Tab B's turn finishes without a new assistant message.
+	const unsubscribeFocus = onFocusedSessionRuntimeChange(() => {
+		lastRunAssistantText = null;
+	});
+
 	return () => {
 		disposed = true;
 		lastRunAssistantText = null;
+		unsubscribeFocus();
 		unsubscribeMessages();
 		unsubscribeSession();
 	};

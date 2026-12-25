@@ -225,7 +225,7 @@ describe("ImportForeignDialog", () => {
 		await act(async () => importBtn?.dispatchEvent(new Event("click", { bubbles: true, cancelable: true })));
 		await flush();
 
-		expect(openTab).toHaveBeenCalledWith({ sessionPath: "/tmp/s1.jsonl" });
+		expect(openTab).toHaveBeenCalledWith({ cwd: "/work", sessionPath: "/tmp/s1.jsonl" });
 		expect(useUiStore.getState().importDialogOpen).toBe(false);
 	});
 

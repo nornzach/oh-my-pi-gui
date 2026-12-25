@@ -10,7 +10,8 @@ import {
 import { useT } from "../../lib/i18n";
 import { onEscape } from "../../lib/keymap";
 import type { TabRpc } from "../../lib/tab-rpc";
-import { useComposerStore } from "../../stores/composer";
+import { type ComposerStore, useComposerStore } from "../../stores/composer";
+import { sessionRuntimeStore } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 
 export interface ComposerDictation {
@@ -50,14 +51,22 @@ export function useDictation(options: {
 	const setDraftRef = useRef(options.setDraft);
 	setDraftRef.current = options.setDraft;
 
-	const readDraft = useCallback(
-		() => (getDraftRef.current ? getDraftRef.current() : useComposerStore.getState().draft),
-		[],
+	const readDraft = useCallback(() => {
+		if (getDraftRef.current) return getDraftRef.current();
+		const store = tabId ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null;
+		return (store ?? useComposerStore).getState().draft;
+	}, [tabId]);
+	const writeDraft = useCallback(
+		(value: string) => {
+			if (setDraftRef.current) {
+				setDraftRef.current(value);
+				return;
+			}
+			const store = tabId ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null;
+			(store ?? useComposerStore).getState().setDraft(value);
+		},
+		[tabId],
 	);
-	const writeDraft = useCallback((value: string) => {
-		if (setDraftRef.current) setDraftRef.current(value);
-		else useComposerStore.getState().setDraft(value);
-	}, []);
 
 	/** The draft and the caret to edit at. */
 	const target = useCallback(() => {

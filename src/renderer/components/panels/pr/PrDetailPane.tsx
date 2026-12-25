@@ -92,6 +92,8 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 	const checkingOut = usePrCenterStore(state => state.checkingOut);
 	const listState = usePrCenterStore(state => state.listState);
 	const selected = usePrCenterStore(state => state.selected);
+	const repo = usePrCenterStore(state => state.repo);
+	const repoSlug = repo?.available ? repo.repo : undefined;
 	const error = usePrCenterStore(state => state.error);
 	const activeTabId = useTabsStore(state => state.activeTabId);
 	const [bodyExpanded, setBodyExpanded] = useState(false);
@@ -100,6 +102,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 	const [reviews, setReviews] = useState<IpcPrReviewEntry[]>([]);
 	const [prState, setPrState] = useState<string | null>(null);
 	const [commentsLoading, setCommentsLoading] = useState(false);
+	const [commentsError, setCommentsError] = useState<string | null>(null);
 	const [reviewBody, setReviewBody] = useState("");
 	const [reviewBusy, setReviewBusy] = useState(false);
 	const reviewBusyRef = useRef(false);
@@ -114,21 +117,27 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 			if (!hasPrOps) return;
 			const reqId = ++commentsReqRef.current;
 			setCommentsLoading(true);
+			setCommentsError(null);
 			try {
-				const res = await window.omp.pr.comments(prNumber, activeTabId ?? undefined);
+				const res = await window.omp.pr.comments(prNumber, activeTabId ?? undefined, repoSlug);
 				if (reqId !== commentsReqRef.current || selectedPrRef.current !== prNumber) return;
 				if (res.ok) {
 					setComments(res.comments);
 					setReviews(res.reviews);
 					setPrState(res.state ?? null);
+					setCommentsError(null);
+				} else {
+					setCommentsError(res.error ?? t("common.unknownError"));
 				}
-			} catch {
-				// Keep existing list on transient gh error.
+			} catch (cause) {
+				if (reqId === commentsReqRef.current && selectedPrRef.current === prNumber) {
+					setCommentsError(describeError(cause));
+				}
 			} finally {
 				if (reqId === commentsReqRef.current) setCommentsLoading(false);
 			}
 		},
-		[hasPrOps, activeTabId],
+		[hasPrOps, activeTabId, repoSlug, t],
 	);
 
 	useEffect(() => {
@@ -137,6 +146,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 		setReviews([]);
 		setPrState(null);
 		setCommentsLoading(false);
+		setCommentsError(null);
 		setReviewBody("");
 		setBodyExpanded(false);
 		setConfirmMerge(false);
@@ -173,7 +183,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 		reviewBusyRef.current = true;
 		setReviewBusy(true);
 		try {
-			const res = await window.omp.pr.review(targetNumber, action, body, activeTabId ?? undefined);
+			const res = await window.omp.pr.review(targetNumber, action, body, activeTabId ?? undefined, repoSlug);
 			if (!res.ok) {
 				toast({
 					variant: "error",
@@ -184,7 +194,12 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 			}
 			if (selectedPrRef.current === targetNumber) setReviewBody("");
 			toast({ variant: "success", message: t("prCenter.reviewSubmitted") });
-			if (selectedPrRef.current === targetNumber) await loadComments(targetNumber);
+			if (selectedPrRef.current === targetNumber) {
+				await Promise.allSettled([
+					loadComments(targetNumber),
+					usePrCenterStore.getState().refreshDetail(targetNumber),
+				]);
+			}
 			void usePrCenterStore.getState().refresh();
 		} catch (cause) {
 			toast({ variant: "error", title: t("prCenter.reviewFailed"), message: describeError(cause) });
@@ -201,7 +216,7 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 		reviewBusyRef.current = true;
 		setReviewBusy(true);
 		try {
-			const res = await window.omp.pr.merge(targetNumber, mergeMethod, activeTabId ?? undefined);
+			const res = await window.omp.pr.merge(targetNumber, mergeMethod, activeTabId ?? undefined, repoSlug);
 			if (!res.ok) {
 				toast({
 					variant: "error",
@@ -211,7 +226,14 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 				return;
 			}
 			toast({ variant: "success", message: t("prCenter.merged", { number: String(targetNumber) }) });
-			if (selectedPrRef.current === targetNumber) setPrState("MERGED");
+			if (selectedPrRef.current === targetNumber) {
+				setPrState("MERGED");
+				if (usePrCenterStore.getState().listState === "open") {
+					usePrCenterStore.setState({ selected: null, detail: null, expandedFiles: {} });
+				} else {
+					void usePrCenterStore.getState().select(targetNumber);
+				}
+			}
 			void usePrCenterStore.getState().refresh();
 		} catch (cause) {
 			toast({ variant: "error", title: t("prCenter.mergeFailed"), message: describeError(cause) });
@@ -418,6 +440,19 @@ export function PrDetailPane({ onCreateOpen }: { onCreateOpen: () => void }) {
 						</h3>
 						{commentsLoading && <Spinner size="sm" />}
 					</div>
+					{commentsError && (
+						<div className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/40 bg-(--omp-error)/5 px-3 py-2 text-omp-xs text-(--omp-error)">
+							<span className="min-w-0 truncate">{commentsError}</span>
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={commentsLoading}
+								onClick={() => void loadComments(detail.number)}
+							>
+								{t("common.retry")}
+							</Button>
+						</div>
+					)}
 					{(reviews.length > 0 || comments.length > 0) && (
 						<div className="flex flex-col gap-2">
 							{reviews.map(review => (

@@ -900,11 +900,18 @@ export function SettingsWindow() {
 		return () => document.removeEventListener("keydown", onKeyDown, true);
 	}, [open]);
 
-	// Global search covers every GUI-relevant schema setting across all tabs.
-	// TUI-only entries never appear in results.
+	// Global search covers every GUI-relevant schema setting across all tabs,
+	// EXCEPT when the user is on a management page (Skills, MCP, Hooks, Commands,
+	// Resources) whose internal search bar is hidden in favor of filtering by `query`.
+	const isManagementSearchTab =
+		tab === SKILLS_TAB_ID ||
+		tab === MCP_TAB_ID ||
+		tab === RESOURCES_TAB_ID ||
+		tab === HOOKS_TAB_ID ||
+		tab === COMMANDS_TAB_ID;
 	const searchGroups = useMemo(() => {
 		const q = query.trim().toLowerCase();
-		if (!q) return null;
+		if (!q || isManagementSearchTab) return null;
 		const matches = (sidecarReady ? (schema?.entries ?? []) : []).filter(entry => {
 			if (!isSettingVisibleInGui(entry, values, "global")) return false;
 			return matchesSettingSearch(entry, q);
@@ -917,7 +924,7 @@ export function SettingsWindow() {
 			byTab.set(key, list);
 		}
 		return byTab;
-	}, [query, schema, sidecarReady, values]);
+	}, [isManagementSearchTab, query, schema, sidecarReady, values]);
 	// Master-detail pages size their panes to the window instead of scrolling the page.
 	const fillsHeight = searchGroups === null && FILL_HEIGHT_TAB_IDS.has(tab);
 
@@ -2180,6 +2187,7 @@ export function SettingsWindow() {
 															<ArrayChipEditor
 																onCommit={dirs => updateLaunchProfile({ addDirs: dirs })}
 																placeholder={t("settings.launch.addDirsPlaceholder")}
+																splitCommas={false}
 																values={launchProfile.addDirs ?? []}
 															/>
 															<div className="mt-1.5">

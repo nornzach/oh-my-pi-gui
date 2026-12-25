@@ -2,7 +2,7 @@
  * models-config.ts tests: verify enum correctness, merge-preserve semantics,
  * toView/upsert round-trip fidelity.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -420,6 +420,21 @@ providers:
 			// ProvidersWindow tells the user `~/.omp/agent/models.yml`.
 			expect(modelsPath()).toBe(join(testDir, "models.yml"));
 			expect(existsSync(join(testDir, "models.yaml"))).toBe(false);
+			if (process.platform !== "win32") {
+				expect(statSync(modelsPath()).mode & 0o777).toBe(0o600);
+			}
+		});
+
+		test("initializes an empty or null providers: block instead of throwing", () => {
+			writeFileSync(modelsPath(), "providers:\n", "utf8");
+			upsertModelsProvider({
+				id: "fresh-provider",
+				api: "openai-completions",
+				baseUrl: "https://api.test.com/v1",
+				auth: "none",
+				models: [{ id: "m1" }],
+			});
+			expect(listModelsProviders().find(p => p.id === "fresh-provider")?.models[0]?.id).toBe("m1");
 		});
 	});
 

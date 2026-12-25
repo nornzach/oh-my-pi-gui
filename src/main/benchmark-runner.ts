@@ -145,7 +145,7 @@ export class BenchmarkRunner {
 		this.#terminationReason = null;
 		let child: ChildProcess;
 		try {
-			child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+			child = spawn(binaryPath, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 		} catch (error) {
 			return { success: false, error: error instanceof Error ? error.message : String(error) };
 		}

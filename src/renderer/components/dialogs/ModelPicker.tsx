@@ -142,7 +142,9 @@ export function ModelPicker() {
 
 	const [query, setQuery] = useState("");
 	const [providers, setProviders] = useState<LoginProvider[]>([]);
-	const [switching, setSwitching] = useState<string | null>(null);
+	const currentTabKey = tabId ?? "__default__";
+	const [switchingByTab, setSwitchingByTab] = useState<Record<string, string>>({});
+	const switching = switchingByTab[currentTabKey] ?? null;
 	const [settingDefault, setSettingDefault] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
@@ -174,7 +176,7 @@ export function ModelPicker() {
 
 	const requestVersion = useRef(0);
 	const roleSearchVersion = useRef(0);
-	const switchingRef = useRef(false);
+	const switchingTabsRef = useRef(new Set<string>());
 	const settingDefaultRef = useRef(false);
 
 	const dismiss = useCallback(() => {
@@ -560,12 +562,13 @@ export function ModelPicker() {
 		roleOptions?: { role?: string; thinkingLevel?: ThinkingLevel | "auto" },
 		optionKeyOverride?: string,
 	) => {
-		if (!sidecarReady || switchingRef.current || switching !== null) return;
+		const originTabKey = currentTabKey;
+		if (!sidecarReady || switchingTabsRef.current.has(originTabKey) || switching !== null) return;
 		const version = requestVersion.current;
 		const key = optionKeyOverride ?? `${provider}/${modelId}`;
 		const desiredSpeed = speedOverride ?? (roleQuery === null ? parsedQuery.speed : null);
-		switchingRef.current = true;
-		setSwitching(key);
+		switchingTabsRef.current.add(originTabKey);
+		setSwitchingByTab(prev => ({ ...prev, [originTabKey]: key }));
 		try {
 			// TUI parity: picking a model whose context window is smaller than the
 			// live session usage compacts with the CURRENT model first, then
@@ -608,6 +611,11 @@ export function ModelPicker() {
 					toast({ variant: "warning", title: t("modelPicker.failed"), message: slowRes.error });
 				}
 			} else if (desiredSpeed) {
+				// Clear global Anthropic Slow Mode before arming Fast/UltraFast so both cannot stay on.
+				const slowRes = await tabRpc.setSlowMode(false);
+				if (!slowRes.success) {
+					toast({ variant: "warning", title: t("modelPicker.failed"), message: slowRes.error });
+				}
 				const fastRes = await tabRpc.setFastMode(true, desiredSpeed === "ultrafast" ? true : undefined);
 				if (!fastRes.success) {
 					toast({ variant: "warning", title: t("modelPicker.failed"), message: fastRes.error });
@@ -626,8 +634,12 @@ export function ModelPicker() {
 		} catch (cause) {
 			toast({ variant: "error", title: t("modelPicker.failed"), message: describeError(cause) });
 		} finally {
-			switchingRef.current = false;
-			setSwitching(null);
+			switchingTabsRef.current.delete(originTabKey);
+			setSwitchingByTab(prev => {
+				if (!(originTabKey in prev)) return prev;
+				const { [originTabKey]: _removed, ...rest } = prev;
+				return rest;
+			});
 		}
 	};
 

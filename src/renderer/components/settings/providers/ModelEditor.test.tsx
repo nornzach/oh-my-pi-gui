@@ -133,4 +133,41 @@ describe("ModelEditor pricing", () => {
 		await typeInto(multInput, "1.5");
 		expect(latest?.premiumMultiplier).toBe(1.5);
 	});
+
+	it("treats omitted supportsTools as checked by default and writes false only when unchecked", async () => {
+		let latest: ModelRow | undefined;
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<Harness onUpdate={model => (latest = model)} />
+				</I18nProvider>,
+			);
+		});
+
+		const expand = document.querySelector("button") as unknown as TestElement;
+		await dispatch(expand, new Event("click", { bubbles: true, cancelable: true }));
+
+		const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]')) as unknown as Array<
+			HTMLInputElement & Record<string, unknown>
+		>;
+		// Capability checkboxes: [0] reasoning, [1] supportsTools, [2] omitMaxOutputTokens
+		const supportsToolsBox = checkboxes[1];
+		expect(supportsToolsBox.checked).toBe(true);
+
+		const toggleCheckbox = async (box: HTMLInputElement & Record<string, unknown>, checked: boolean) => {
+			box.checked = checked;
+			const propsKey = Object.getOwnPropertyNames(box).find(key => key.startsWith("__reactProps$"));
+			const props = (propsKey ? box[propsKey] : {}) as { onChange?: (event: object) => void };
+			await act(async () => props.onChange?.({ target: box, currentTarget: box }));
+		};
+
+		await toggleCheckbox(supportsToolsBox, false);
+		expect(latest?.supportsTools).toBe(false);
+
+		await toggleCheckbox(supportsToolsBox, true);
+		expect(latest?.supportsTools).toBeUndefined();
+	});
 });

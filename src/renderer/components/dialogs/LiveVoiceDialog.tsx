@@ -11,6 +11,7 @@ import { describeError } from "../../lib/errors";
 import { useLang, useT } from "../../lib/i18n";
 import { INITIAL_LIVE_STATE, type LiveViewState, reduceLiveFrame } from "../../lib/live-state";
 import { acceptsActiveTabEvents } from "../../lib/tab-routing";
+import { useSessionStore } from "../../stores/session";
 import { useRuntimeTabId, useTabCommand } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -288,17 +289,44 @@ export function LiveVoiceDialog() {
 		[command],
 	);
 
+	const sidecarStatus = useSessionStore(s => s.status);
+	const sidecarDown = sidecarStatus === "error" || sidecarStatus === "exited" || sidecarStatus === "restarting";
+	const stopFailedRef = useRef(false);
+	useEffect(() => {
+		if (!open) stopFailedRef.current = false;
+	}, [open]);
+	useEffect(() => {
+		if (sidecarDown && activeRef.current) {
+			activeRef.current = false;
+			stopFailedRef.current = false;
+			dispatch({ kind: "patch", patch: { active: false } });
+		}
+	}, [sidecarDown]);
+
 	const close = useCallback(async () => {
 		if (stoppingRef.current || (busy && !state.active)) return;
 		if (state.active) {
+			// If the sidecar already went down or a previous live_stop attempt failed,
+			// force-clear active and close so the user is never trapped in the modal.
+			if (sidecarDown || stopFailedRef.current) {
+				activeRef.current = false;
+				stopFailedRef.current = false;
+				dispatch({ kind: "patch", patch: { active: false } });
+				closeStore();
+				return;
+			}
 			// Supersede an in-flight live_start: live_stop cancels the connect.
 			stoppingRef.current = true;
 			setStopping(true);
 			const nextVersion = ++generation.current;
 			try {
-				if (!(await run("live_stop"))) return;
+				if (!(await run("live_stop"))) {
+					if (nextVersion === generation.current) stopFailedRef.current = true;
+					return;
+				}
 				if (nextVersion !== generation.current) return;
 				activeRef.current = false;
+				stopFailedRef.current = false;
 			} finally {
 				if (nextVersion === generation.current) {
 					stoppingRef.current = false;
@@ -307,7 +335,7 @@ export function LiveVoiceDialog() {
 			}
 		}
 		closeStore();
-	}, [busy, closeStore, run, state.active]);
+	}, [busy, closeStore, run, sidecarDown, state.active]);
 
 	const connecting = busy && state.phase === "connecting";
 	const audioDisabled = busy || savingAudio || loadingAudio;

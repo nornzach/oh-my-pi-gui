@@ -183,7 +183,10 @@ export function FirstRunOnboardingDialog() {
 						<Button
 							className="mt-auto w-full"
 							icon={<Bot size={14} />}
-							onClick={openProviders}
+							onClick={() => {
+								dismiss();
+								openProviders();
+							}}
 							trailingIcon={<ArrowRight size={13} />}
 						>
 							{t("onboarding.provider.action")}
@@ -202,7 +205,10 @@ export function FirstRunOnboardingDialog() {
 						<Button
 							className="mt-auto w-full"
 							icon={<FileCode2 size={14} />}
-							onClick={() => openProviderConfig()}
+							onClick={() => {
+								dismiss();
+								openProviderConfig();
+							}}
 							trailingIcon={<ArrowRight size={13} />}
 						>
 							{t("onboarding.custom.action")}

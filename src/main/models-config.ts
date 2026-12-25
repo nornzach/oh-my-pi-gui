@@ -13,7 +13,7 @@
  * upserts merge over the existing entry instead of replacing it, so a rich
  * hand-written config never loses data to a GUI edit.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isMap, parseDocument } from "yaml";
@@ -119,7 +119,9 @@ function writeModelsFile(doc: Document): void {
 	mkdirSync(path.dirname(file), { recursive: true });
 	const tmp = `${file}.tmp-${process.pid}-${tmpCounter++}`;
 	try {
-		writeFileSync(tmp, String(doc), "utf8");
+		// models.yml holds plaintext custom provider apiKey values: enforce 0o600 permissions.
+		writeFileSync(tmp, String(doc), { encoding: "utf8", mode: 0o600 });
+		chmodSync(tmp, 0o600);
 		renameSync(tmp, file);
 	} catch (error) {
 		rmSync(tmp, { force: true });
@@ -502,7 +504,13 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 			if (key in entry) data.doc.setIn(["providers", input.id, key], entry[key]);
 			else data.doc.deleteIn(["providers", input.id, key]);
 		}
-	} else data.doc.setIn(["providers", input.id], entry);
+	} else {
+		// Ensure root `providers` is a YAML map (handles empty `providers:`, `providers: null`, or non-map).
+		if (!isMap(data.doc.get("providers", true))) {
+			data.doc.set("providers", data.doc.createNode({}));
+		}
+		data.doc.setIn(["providers", input.id], entry);
+	}
 	writeModelsFile(data.doc);
 }
 

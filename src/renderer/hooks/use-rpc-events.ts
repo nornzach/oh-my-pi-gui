@@ -435,6 +435,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				if (open.has(tab.id)) continue;
 				pendingTurnCheckpoints.delete(tab.id);
 				preTurnAssistantCost.delete(tab.id);
+				useUiStore.getState().forgetSidecarBannerForTab(tab.id);
 			}
 		});
 		function reduceEvents(events: AgentSessionEvent[], tabId: string): void {
@@ -851,7 +852,8 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							break;
 						}
 						case "rpc_frame_error": {
-							const reason = event.droppedType ? `${event.error} (${event.droppedType})` : event.error;
+							const frameType = event.originalType ?? event.droppedType;
+							const reason = frameType ? `${event.error} (${frameType})` : event.error;
 							useToastStore.getState().push({
 								variant: "warning",
 								title: translate("events.frameDropped"),
@@ -894,10 +896,10 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						probing = false;
 						if (!acceptsActiveTabEvents() || useTabsStore.getState().activeTabId !== probeTabId) return;
 						if (!res.success) {
-							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"));
+							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
 							return;
 						}
-						useUiStore.getState().clearSidecarError();
+						useUiStore.getState().clearSidecarError(probeTabId);
 						// The probe already paid for the tokenised context reading, so let it
 						// keep the usage ring honest: a session that idles between turns never
 						// lands a get_state snapshot any other way.
@@ -911,7 +913,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					.catch(() => {
 						probing = false;
 						if (!acceptsActiveTabEvents() || useTabsStore.getState().activeTabId !== probeTabId) return;
-						useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"));
+						useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
 					});
 			}, heartbeatMs);
 		};
@@ -944,7 +946,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					useExtensionUiStore.getState().clearAll();
 					usePlanApprovalStore.getState().clearProposal();
 				});
-				if (isFocused()) useUiStore.getState().clearSidecarError();
+				useUiStore.getState().clearSidecarError(statusTabId);
 			}
 			if (payload.status === "error") {
 				crashedRestartReasons.delete(statusTabId);
@@ -980,15 +982,16 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				}
 				// One-shot boot health check: verify the command loop is live.
 				void (async () => {
+					const runtime = sessionRuntime(statusTabId);
 					try {
-						const runtime = sessionRuntime(statusTabId);
 						const command = runtime?.command ?? activeTabCommand;
 						const res = await command({ type: "get_state" });
-						if (runtime && sessionRuntime(statusTabId) !== runtime) return;
+						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
+							return;
 						if (!res.success) {
-							if (isFocused()) useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"));
+							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, statusTabId);
 						} else {
-							if (isFocused()) useUiStore.getState().clearSidecarError();
+							useUiStore.getState().clearSidecarError(statusTabId);
 							if (runtime) {
 								void hydrateTabSession(statusTabId);
 							} else {
@@ -1010,7 +1013,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							void command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
 						}
 					} catch {
-						if (isFocused()) useUiStore.getState().setSidecarError(translate("events.sidecarHealthFailed"));
+						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
+							return;
+						useUiStore.getState().setSidecarError(translate("events.sidecarHealthFailed"), null, statusTabId);
 					}
 				})();
 			} else if (payload.status === "error" || payload.status === "exited" || payload.status === "restarting") {
@@ -1021,15 +1026,31 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					// The command queue died with the process, so a probe would fail and
 					// overwrite the crash reason with a generic "not responding".
 					stopHeartbeat();
-					useUiStore
-						.getState()
-						.setSidecarError(
-							payload.message ?? translate("events.sidecarProcessFailed"),
-							payload.restart ?? null,
-						);
 				}
+				useUiStore
+					.getState()
+					.setSidecarError(
+						payload.message ?? translate("events.sidecarProcessFailed"),
+						payload.restart ?? null,
+						statusTabId,
+					);
 			}
 		};
+
+		// Keep SidecarBanner state & liveness heartbeat synchronized when switching tabs.
+		let lastFocusedTabId = useTabsStore.getState().activeTabId;
+		const unsubActiveTabSync = useTabsStore.subscribe(state => {
+			const nextTabId = state.activeTabId;
+			if (nextTabId === lastFocusedTabId) return;
+			lastFocusedTabId = nextTabId;
+			useUiStore.getState().syncSidecarBannerForTab(nextTabId);
+			const nextStatus = nextTabId
+				? (sessionRuntimeStore<SessionStore>(nextTabId, "session")?.getState().status ??
+					state.tabs.find(t => t.id === nextTabId)?.status)
+				: null;
+			if (nextStatus === "ready" || nextStatus === "running") startHeartbeat();
+			else stopHeartbeat();
+		});
 
 		const unsubStatus =
 			typeof window.omp.events.onTabSidecarStatus === "function"
@@ -1160,6 +1181,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		const unsubExtensionUi = window.omp.events.onExtensionUi((request, sourceTabId) => {
 			if (!BLOCKING_UI_METHODS[request.method]) return;
 			const tabId = sourceTabId ?? focusedTabId();
+			if (closedTabFrame(tabId)) return;
 			const tab = useTabsStore.getState().tabs.find(item => item.id === tabId);
 			const sessionName = tab?.title || "Oh My Pi";
 			const body =
@@ -1200,6 +1222,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		return () => {
 			disposed = true;
 			stopHeartbeat();
+			unsubActiveTabSync();
 			unsubscribeClosedTabs();
 			unsubscribe();
 			unsubStatus();

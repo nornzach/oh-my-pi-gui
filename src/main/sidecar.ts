@@ -97,7 +97,9 @@ const AGENT_EVENT_TYPES: Record<string, true> = {
 	message_end: true,
 	tool_execution_start: true,
 	tool_execution_update: true,
+	tool_stream_update: true,
 	tool_execution_end: true,
+	rpc_frame_error: true,
 	auto_compaction_start: true,
 	auto_compaction_end: true,
 	manual_compaction_start: true,
@@ -391,6 +393,12 @@ export class SidecarManager extends EventEmitter {
 		this.#generation++;
 		this.#lastStderr = [];
 		this.#bootedThisSpawn = false;
+		// If an adopted warm spare crashed before emitting `ready`, this respawn opens the
+		// adopted session directly via `--session` and will never enter `#bindAdopted()`.
+		// Drop `#parkedFrames` so UI/error frames from the respawned child are never swallowed.
+		if (this.#bindOnReady) {
+			this.#parkedFrames = null;
+		}
 		this.#bindOnReady = null;
 		const { binaryPath, sourceCli, cwd, extraFlags } = this.#options;
 		if (this.#options.packaged && !sourceCli && !isUsableBundledOmp(binaryPath)) {
@@ -455,6 +463,8 @@ export class SidecarManager extends EventEmitter {
 
 		this.#child = child;
 		this.#startedAt = Date.now();
+		// Guard against async EPIPE if the child exits while stdin is being written.
+		child.stdin?.on("error", () => {});
 
 		// Set up RPC client with stdin writer
 		const send = (frame: object) => {
@@ -462,9 +472,10 @@ export class SidecarManager extends EventEmitter {
 			if (Buffer.byteLength(line, "utf8") > MAX_RPC_STDIN_BYTES) {
 				throw new RpcPreSendError("RPC command exceeds 64 MiB transport limit");
 			}
-			if (child.stdin?.writable) {
-				child.stdin.write(line);
+			if (!child.stdin?.writable) {
+				throw new RpcPreSendError("Sidecar stdin is not writable");
 			}
+			child.stdin.write(line);
 		};
 		this.#rpcClient = new RpcClient(send);
 		// Startup extensions can open a form or searchSelect before ready. Request the representations the GUI renders first.

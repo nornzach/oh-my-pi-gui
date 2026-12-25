@@ -129,4 +129,36 @@ describe("RecordKvEditor", () => {
 		await type(keyInput(0), "toString");
 		expect(committed).toEqual([{ toString: "polluted" }]);
 	});
+
+	it("preserves numeric, hex, leading-zero, and boolean values verbatim as strings when stringValuesOnly is true", async () => {
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<RecordKvEditor onCommit={onCommit} stringValuesOnly value={{}} />
+				</I18nProvider>,
+			);
+		});
+
+		const cases: Array<[string, string]> = [
+			["PIN", "001234"],
+			["HEX", "0x10"],
+			["FLAG", "true"],
+			["SNOWFLAKE", "7123456789012345678"],
+		];
+		for (const [key, rawVal] of cases) {
+			const addButton = [...document.body.querySelectorAll("button")].find(button =>
+				button.textContent?.includes(translate("settings.editors.kvAdd")),
+			);
+			await act(async () => {
+				addButton?.dispatchEvent(new window.Event("click", { bubbles: true }));
+			});
+			await type(keyInput(0), key);
+			await type(valueInput(0), rawVal);
+			expect(committed.at(-1)?.[key]).toBe(rawVal);
+			expect(typeof committed.at(-1)?.[key]).toBe("string");
+		}
+	});
 });

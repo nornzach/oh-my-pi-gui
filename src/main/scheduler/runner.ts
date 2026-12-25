@@ -101,6 +101,8 @@ export interface RunInput {
 	onProgress(progress: RunProgress): void;
 	/** The run's session file, as soon as the sidecar names it. */
 	onSession?(sessionPath: string): void;
+	/** The run's created worktree, immediately upon creation so crash/quit can still sweep it. */
+	onWorktree?(worktree: RunWorktree): void;
 }
 
 export type RunEndState = "succeeded" | "failed" | "cancelled" | "timed_out" | "blocked_config";
@@ -281,22 +283,36 @@ interface BashOutcome {
 	timedOut: boolean;
 }
 
-async function bash(sidecar: RunSidecar, script: string, timeoutMs: number): Promise<BashOutcome> {
+async function bash(
+	sidecar: RunSidecar,
+	script: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<BashOutcome> {
+	if (signal?.aborted) throw new RunStop("cancelled", "Cancelled");
 	const client = sidecar.rpcClient;
 	if (!client) throw new Error("The agent is not connected");
+	const onAbort = () => {
+		client.fire({ type: "abort_bash" });
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		const data = await command<{ output?: string; exitCode?: number; timedOut?: boolean; cancelled?: boolean }>(
 			sidecar,
 			{ type: "bash", command: script, excludeFromContext: true },
 			timeoutMs,
 		);
+		if (signal?.aborted || data.cancelled === true) throw new RunStop("cancelled", "Cancelled");
 		return { output: data.output ?? "", exitCode: data.exitCode, timedOut: data.timedOut === true };
 	} catch (error) {
+		if (signal?.aborted) throw new RunStop("cancelled", "Cancelled");
 		if (error instanceof Error && error.message.startsWith("RPC timeout")) {
 			client.fire({ type: "abort_bash" });
 			return { output: "", exitCode: undefined, timedOut: true };
 		}
 		throw error;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -325,6 +341,8 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 	let progressTimer: NodeJS.Timeout | null = null;
 	let sidecar: RunSidecar | null = null;
 	let worktree: RunWorktree | undefined;
+	let hasUncommittedChanges = false;
+	let hasSelfCommits = false;
 	let sessionPath: string | undefined;
 	let model: string | undefined;
 	let usage: RunUsage | undefined;
@@ -441,6 +459,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 				throw new RunStop("blocked_config", `Could not create a worktree: ${message}`, "config");
 			}
 			worktree = { ...created, removed: false, committed: false };
+			input.onWorktree?.(worktree);
 			sidecar.restart(created.path);
 			await waitForReady(sidecar, input.signal);
 		}
@@ -540,7 +559,9 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		}
 
 		if (config.verify) {
-			const result = await bash(sidecar, config.verify.command, config.verify.timeoutMs);
+			if (input.signal.aborted) throw new RunStop("cancelled", "Cancelled");
+			const result = await bash(sidecar, config.verify.command, config.verify.timeoutMs, input.signal);
+			if (input.signal.aborted) throw new RunStop("cancelled", "Cancelled");
 			verification = {
 				state: result.timedOut
 					? "error"
@@ -553,12 +574,19 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 				outputTail: outputTail(result.output),
 			};
 		}
+		if (input.signal.aborted) throw new RunStop("cancelled", "Cancelled");
 		await settleWorktree();
 		return finish("succeeded");
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const stop = error instanceof RunStop ? error : new RunStop("failed", message, classifyRunError({ message }));
-		if (sidecar && (stop.state === "timed_out" || stop.state === "cancelled" || stop.state === "failed")) {
+		if (
+			sidecar &&
+			(stop.state === "timed_out" ||
+				stop.state === "cancelled" ||
+				stop.state === "failed" ||
+				(stop.state === "blocked_config" && worktree !== undefined))
+		) {
 			await collect().catch(() => {});
 			await settleWorktree().catch(() => {});
 		}
@@ -582,8 +610,40 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			if (!sessionPath && stats.sessionFile) sessionPath = stats.sessionFile;
 		}
 		if (worktree) {
+			hasUncommittedChanges = false;
+			hasSelfCommits = false;
+			const collected = new Set<string>();
 			const changes = await command<RpcGitChanges>(target, { type: "get_git_changes" }).catch(() => null);
-			if (changes?.isRepo) changedFiles = changes.files.map(file => file.path);
+			if (changes?.isRepo) {
+				for (const file of changes.files) collected.add(file.path);
+				hasUncommittedChanges = changes.files.length > 0;
+			}
+			// Always check whether the agent already committed changes to the worktree
+			// branch (even if uncommitted files also remain) so `changedFiles` includes
+			// committed files and `settleWorktree()` never loses committed task output!
+			const base = shellQuote(worktree.baseCwd);
+			const branch = shellQuote(worktree.branch);
+			const countRes = await bash(
+				target,
+				`git -C ${base} rev-list --count HEAD..${branch}`,
+				COMMAND_TIMEOUT_MS,
+			).catch(() => null);
+			const commitCount = countRes?.exitCode === 0 ? Number.parseInt(countRes.output.trim(), 10) : 0;
+			if (Number.isFinite(commitCount) && commitCount > 0) {
+				hasSelfCommits = true;
+				const diffRes = await bash(
+					target,
+					`git -C ${base} diff --name-only HEAD..${branch}`,
+					COMMAND_TIMEOUT_MS,
+				).catch(() => null);
+				if (diffRes?.exitCode === 0) {
+					for (const line of diffRes.output.split(/\r?\n/)) {
+						const trimmed = line.trim();
+						if (trimmed) collected.add(trimmed);
+					}
+				}
+			}
+			changedFiles = [...collected];
 		}
 	}
 
@@ -591,17 +651,34 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 	async function settleWorktree(): Promise<void> {
 		const target = sidecar;
 		if (!target || !worktree || target.status !== "ready") return;
-		if (changedFiles.length > 0) {
+		if (hasUncommittedChanges || (changedFiles.length > 0 && !hasSelfCommits)) {
 			const message = shellQuote(`omp task: ${clip(config.title, 60)} (run ${input.runId})`);
 			const result = await bash(
 				target,
 				`git add -A && (git commit -q -m ${message} || git -c user.name='omp scheduled task' -c user.email='omp-task@localhost' commit -q -m ${message})`,
 				COMMAND_TIMEOUT_MS,
 			);
-			worktree = { ...worktree, committed: result.exitCode === 0 };
+			worktree = { ...worktree, committed: result.exitCode === 0 || hasSelfCommits };
 			return;
 		}
-		const result = await bash(target, worktreeRemovalScript(worktree, true), COMMAND_TIMEOUT_MS);
+		if (hasSelfCommits) {
+			worktree = { ...worktree, committed: true };
+			return;
+		}
+		const removalScript = `cd ${shellQuote(worktree.baseCwd)} && ${worktreeRemovalScript(worktree, true)}`;
+		if (process.platform === "win32") {
+			// On Windows, the running sidecar holds an open CWD handle on `worktree.path`.
+			// Dispose it first so `git worktree remove --force` does not fail with EACCES/EBUSY.
+			target.off("events", onEvents);
+			target.off("extensionUi", onUi);
+			target.off("hostToolCall", onHostTool);
+			target.dispose();
+			sidecar = null;
+			const code = await runMaintenanceScript(deps, worktree.baseCwd, worktreeRemovalScript(worktree, true));
+			if (code === 0) worktree = { ...worktree, removed: true };
+			return;
+		}
+		const result = await bash(target, removalScript, COMMAND_TIMEOUT_MS);
 		if (result.exitCode === 0) worktree = { ...worktree, removed: true };
 	}
 }

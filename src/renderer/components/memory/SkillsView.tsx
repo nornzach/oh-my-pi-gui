@@ -106,9 +106,15 @@ function SkillCard({
 			mountedRef.current = false;
 		};
 	}, []);
-	// Only the read of the skill as it is now counts: once omp rewrites it, an
-	// older read would review — or diff — words the person never saw.
-	const detail = loaded && loaded.modifiedAt === skill.modifiedAt ? loaded : null;
+	// Only the read of the skill as it is now (or our freshly saved detail when list
+	// refresh transiently lags) counts: once omp externally rewrites it to a newer
+	// modifiedAt, refetch so the user never diffs stale words.
+	const detail =
+		loaded &&
+		(loaded.modifiedAt === skill.modifiedAt ||
+			(loaded.modifiedAt !== undefined && skill.modifiedAt !== undefined && loaded.modifiedAt >= skill.modifiedAt))
+			? loaded
+			: null;
 
 	// Read the skill when the card opens, and again after omp rewrites it.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: modifiedAt is the rewrite signal

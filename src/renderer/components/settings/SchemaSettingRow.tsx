@@ -348,15 +348,30 @@ function SchemaSettingRow({
 		if (entry.type === "array" || entry.type === "record") {
 			const masked = entry.secret === true && !revealed;
 			// Structured editors for the common shapes; JSON stays the fallback.
+			// Empty `{}` / `[]` make `.every(...)` vacuously true, so nested/object
+			// schemas must be explicitly excluded from the flat chip/KV editors.
+			const OBJECT_ARRAY_PATHS = new Set([
+				"bash.patterns",
+				"bashInterceptor.patterns",
+				"auth.accountPolicies",
+				"toolInterceptor.rules",
+			]);
+			const NESTED_RECORD_PATHS = new Set([
+				"images.urls.options",
+				"images.urls.credentials",
+				"retry.fallbackChains",
+				"modelPresets",
+				"modelTags",
+				"task.agentAccountPools",
+				"task.agentModelOverrides",
+				"task.agentMcp",
+			]);
 			const stringArray =
 				entry.type === "array" &&
-				// Empty rule lists still contain objects; the current value cannot
-				// determine their editor until the first rule exists.
-				entry.path !== "bash.patterns" &&
-				entry.path !== "bashInterceptor.patterns" &&
+				!OBJECT_ARRAY_PATHS.has(entry.path) &&
 				Array.isArray(value) &&
 				(value as unknown[]).every(item => typeof item === "string");
-			const nestedRecord = entry.path === "images.urls.options" || entry.path === "images.urls.credentials";
+			const nestedRecord = NESTED_RECORD_PATHS.has(entry.path);
 			const flatRecord =
 				entry.type === "record" &&
 				!nestedRecord &&

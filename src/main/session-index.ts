@@ -10,13 +10,20 @@
  * next refresh instead of needing a background poll.
  */
 import { mkdirSync } from "node:fs";
-import { type FileHandle, open, readdir, rm, stat } from "node:fs/promises";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { type FileHandle, open, readdir, realpath, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import type { SessionForkTrigger, SessionInfo, SessionKind } from "../shared/ipc-types";
 import { agentDir } from "./agent-paths";
 import { buildSnippet, searchTerms } from "./conversation-index";
 import { StampedLru } from "./session-cache";
+import { resolveWithin } from "./workspace-paths";
+
+function pathsEqualForHost(a: string, b: string): boolean {
+	const ra = resolve(a);
+	const rb = resolve(b);
+	return sep === "\\" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
 
 const TITLE_SLOT_BYTES = 256;
 const TAIL_BYTES = 32 * 1024;
@@ -218,6 +225,10 @@ export class SessionIndex {
 		this.#watcher.on("add", path => this.#invalidate(path));
 		this.#watcher.on("change", path => this.#invalidate(path));
 		this.#watcher.on("unlink", path => this.#invalidate(path));
+		// Guard against ENOSPC/EMFILE/EACCES watcher errors crashing the Electron main process.
+		this.#watcher.on("error", err => {
+			console.warn(`[session-index] watcher error: ${err instanceof Error ? err.message : String(err)}`);
+		});
 	}
 
 	stop(): void {
@@ -277,7 +288,7 @@ export class SessionIndex {
 			) {
 				return false;
 			}
-			return scope === "global" || (info.cwd != null && resolve(info.cwd) === localCwd);
+			return scope === "global" || (info.cwd != null && pathsEqualForHost(info.cwd, localCwd));
 		});
 
 		// Sort by conversation activity (modified) descending, breaking ties by
@@ -344,9 +355,16 @@ export class SessionIndex {
 	}
 
 	async deleteSession(sessionPath: string): Promise<void> {
-		const target = resolve(sessionPath);
-		const root = `${resolve(this.#sessionsDir)}${sep}`;
-		if (!target.startsWith(root) || !target.endsWith(".jsonl")) throw new Error("Invalid session path");
+		const target = resolveWithin(this.#sessionsDir, sessionPath);
+		if (!target?.endsWith(".jsonl")) throw new Error("Invalid session path");
+		// Verify the parent directory does not escape sessionsDir via a symlink before unlinking.
+		const [realRoot, realParent] = await Promise.all([
+			realpath(this.#sessionsDir).catch(() => resolve(this.#sessionsDir)),
+			realpath(dirname(target)).catch(() => null),
+		]);
+		if (realParent && !resolveWithin(realRoot, realParent)) {
+			throw new Error("Invalid session path");
+		}
 		await rm(target, { force: true });
 		this.#parseCache.delete(target);
 		this.#textCache.delete(target);
@@ -650,7 +668,7 @@ export class SessionIndex {
 				firstMessage = this.#parseSessionInitTask(headText);
 			}
 
-			const id = header?.id ?? filePath.split("/").pop()?.replace(".jsonl", "") ?? "unknown";
+			const id = header?.id ?? (basename(filePath, ".jsonl") || "unknown");
 			// Mirror Core's session-listing.ts: when no conversation entry carries a
 			// timestamp (e.g. an untouched fork or bookkeeping-only tail), fall back
 			// to the session header's creation time rather than file mtime so opening

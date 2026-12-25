@@ -25,6 +25,10 @@ type Health = "healthy" | "failed" | "unknown";
  * render its dot as success for anything that was not an explicit failure, so a
  * freshly added host looked reachable before it had ever been tested.
  */
+function hostTestKey(scope: RpcSshHostInfo["scope"], name: string): string {
+	return `${scope}:${name}`;
+}
+
 function hostHealth(host: RpcSshHostInfo | undefined, result: RpcSshTestResult | undefined): Health {
 	if (result?.ok === false) return "failed";
 	if (result?.ok === true || host?.os !== undefined) return "healthy";
@@ -135,8 +139,13 @@ export function SshSettingsPage() {
 		void load();
 	}, [load]);
 
+	const activeTestKey = hostTestKey(!creating && selected ? selected.scope : draft.scope, draft.name.trim());
+	const isReadOnlyNative = !creating && selected !== undefined && !selected.editable;
+
 	const reachable = useMemo(
-		() => data?.hosts.filter(host => hostHealth(host, tests[host.name]) === "healthy").length ?? 0,
+		() =>
+			data?.hosts.filter(host => hostHealth(host, tests[hostTestKey(host.scope, host.name)]) === "healthy").length ??
+			0,
 		[data?.hosts, tests],
 	);
 
@@ -167,7 +176,7 @@ export function SshSettingsPage() {
 	};
 
 	const save = async () => {
-		if (!sidecarReady || saving) return;
+		if (!sidecarReady || saving || isReadOnlyNative) return;
 		if (!draft.name.trim() || !draft.host.trim()) {
 			setError(t("ssh.validation.required"));
 			return;
@@ -233,7 +242,8 @@ export function SshSettingsPage() {
 			if (!response.success) setError(describeError(response.error));
 			else {
 				const result = response.data as RpcSshTestResult;
-				setTests(current => ({ ...current, [result.name]: result }));
+				const key = hostTestKey(!creating && selected ? selected.scope : draft.scope, result.name);
+				setTests(current => ({ ...current, [key]: result }));
 				if (!result.ok) setError(result.error ?? t("ssh.test.failed"));
 			}
 		} catch (cause) {
@@ -277,8 +287,9 @@ export function SshSettingsPage() {
 			</div>
 		);
 
-	const detailHealth = hostHealth(selected, tests[draft.name]);
-	const tested = tests[draft.name]?.ok === true;
+	const activeTest = tests[activeTestKey];
+	const detailHealth = hostHealth(selected, activeTest);
+	const tested = activeTest?.ok === true;
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col">
@@ -341,7 +352,7 @@ export function SshSettingsPage() {
 					</div>
 					<div className="divide-y divide-(--omp-border-muted)">
 						{data?.hosts.map(host => {
-							const health = hostHealth(host, tests[host.name]);
+							const health = hostHealth(host, tests[hostTestKey(host.scope, host.name)]);
 							const failed = health === "failed";
 							const healthy = health === "healthy";
 							return (
@@ -423,11 +434,13 @@ export function SshSettingsPage() {
 
 					<div className="space-y-3">
 						<Input
+							disabled={isReadOnlyNative}
 							label={t("ssh.form.alias")}
 							onChange={event => setDraft(current => ({ ...current, name: event.target.value }))}
 							value={draft.name}
 						/>
 						<Input
+							disabled={isReadOnlyNative}
 							label={t("ssh.form.host")}
 							onChange={event => setDraft(current => ({ ...current, host: event.target.value }))}
 							placeholder="build.example.com"
@@ -435,11 +448,13 @@ export function SshSettingsPage() {
 						/>
 						<div className="grid grid-cols-[1fr_90px] gap-2">
 							<Input
+								disabled={isReadOnlyNative}
 								label={t("ssh.form.user")}
 								onChange={event => setDraft(current => ({ ...current, username: event.target.value }))}
 								value={draft.username ?? ""}
 							/>
 							<Input
+								disabled={isReadOnlyNative}
 								label={t("ssh.form.port")}
 								min={1}
 								max={65535}
@@ -459,7 +474,8 @@ export function SshSettingsPage() {
 								{t("ssh.form.scope")}
 							</span>
 							<select
-								className="h-9 w-full rounded-lg border border-(--omp-input-border) bg-(--omp-input-bg) px-3 text-omp-md text-(--omp-text)"
+								className="h-9 w-full rounded-lg border border-(--omp-input-border) bg-(--omp-input-bg) px-3 text-omp-md text-(--omp-text) disabled:opacity-60"
+								disabled={isReadOnlyNative}
 								onChange={event =>
 									setDraft(current => ({ ...current, scope: event.target.value as "user" | "project" }))
 								}
@@ -476,13 +492,14 @@ export function SshSettingsPage() {
 							<div className="flex gap-2">
 								<Input
 									className="font-mono text-omp-sm"
+									disabled={isReadOnlyNative}
 									onChange={event => setDraft(current => ({ ...current, keyPath: event.target.value }))}
 									placeholder="~/.ssh/id_ed25519"
 									value={draft.keyPath ?? ""}
 								/>
 								<Button
 									aria-label={t("ssh.chooseKey")}
-									disabled={!sidecarReady}
+									disabled={!sidecarReady || isReadOnlyNative}
 									icon={<FolderOpen size={13} />}
 									onClick={() => void chooseKey()}
 									size="sm"
@@ -490,13 +507,15 @@ export function SshSettingsPage() {
 							</div>
 						</div>
 						<TextArea
+							disabled={isReadOnlyNative}
 							label={t("ssh.form.description")}
 							onChange={event => setDraft(current => ({ ...current, description: event.target.value }))}
 							rows={2}
 							value={draft.description ?? ""}
 						/>
 						<button
-							className="flex w-full items-start justify-between gap-3 rounded-lg border border-(--omp-border-muted) px-3 py-2.5 text-left"
+							className="flex w-full items-start justify-between gap-3 rounded-lg border border-(--omp-border-muted) px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-60"
+							disabled={isReadOnlyNative}
 							onClick={() => setDraft(current => ({ ...current, compat: !current.compat }))}
 							role="switch"
 							aria-checked={draft.compat === true}
@@ -533,15 +552,17 @@ export function SshSettingsPage() {
 						>
 							{t("ssh.test")}
 						</Button>
-						<Button
-							disabled={!sidecarReady || testing || deleting || loading}
-							loading={saving}
-							onClick={() => void save()}
-							size="sm"
-							variant="primary"
-						>
-							{t("ssh.save")}
-						</Button>
+						{!isReadOnlyNative && (
+							<Button
+								disabled={!sidecarReady || testing || deleting || loading}
+								loading={saving}
+								onClick={() => void save()}
+								size="sm"
+								variant="primary"
+							>
+								{t("ssh.save")}
+							</Button>
+						)}
 					</div>
 
 					{selected?.editable &&
@@ -558,22 +579,20 @@ export function SshSettingsPage() {
 								warning={t("ssh.deleteWarning")}
 							/>
 						)}
-					{tests[draft.name] && (
+					{activeTest && (
 						<div
-							className={`mt-3 rounded-lg border bg-transparent px-3 py-2 ${tests[draft.name].ok ? "border-(--omp-success)" : "border-(--omp-error)"}`}
+							className={`mt-3 rounded-lg border bg-transparent px-3 py-2 ${activeTest.ok ? "border-(--omp-success)" : "border-(--omp-error)"}`}
 						>
 							<div
-								className={`flex items-center gap-2 text-omp-xs font-medium ${tests[draft.name].ok ? "text-(--omp-success)" : "text-(--omp-error)"}`}
+								className={`flex items-center gap-2 text-omp-xs font-medium ${activeTest.ok ? "text-(--omp-success)" : "text-(--omp-error)"}`}
 							>
-								{tests[draft.name].ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
-								{tests[draft.name].ok ? t("ssh.test.success") : t("ssh.test.failed")}
+								{activeTest.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
+								{activeTest.ok ? t("ssh.test.success") : t("ssh.test.failed")}
 							</div>
 							<p className="mt-1 text-omp-xxs leading-relaxed text-(--omp-muted)">
-								{tests[draft.name].ok
-									? [tests[draft.name].os, tests[draft.name].shell, tests[draft.name].transferShell]
-											.filter(Boolean)
-											.join(" · ")
-									: tests[draft.name].error}
+								{activeTest.ok
+									? [activeTest.os, activeTest.shell, activeTest.transferShell].filter(Boolean).join(" · ")
+									: activeTest.error}
 							</p>
 						</div>
 					)}

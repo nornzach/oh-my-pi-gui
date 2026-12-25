@@ -21,10 +21,12 @@ import {
 	translateChordForPlatform,
 } from "../../shared/settings-transfer";
 import { loadCustomThemes } from "../stores/custom-themes";
+import { useCustomProvidersStore, useModelStore } from "../stores/model";
 import { useSidebarPrefs } from "../stores/sidebar-prefs";
 import { type GuiDisplayPreferences, type PanelTab, useUiStore } from "../stores/ui";
 import { validComposerSize } from "./composer-size";
 import { EDITABLE_SHORTCUTS, effectiveOverrides, findShortcutConflict, type KeymapOverrides } from "./keymap";
+import { applyCodeLineNumbersSnapshot } from "./markdown";
 import type { TabRpc } from "./tab-rpc";
 import { normalizeFontFamily } from "./theme";
 import { applyThemeByName, getPersistedThemeSelection, resolveThemeSelection } from "./themes";
@@ -321,6 +323,9 @@ export async function hotApplyImportedGuiPrefs(
 	) {
 		uiPatch.panelTab = appliedGuiPrefs.defaultPanelTab as PanelTab;
 	}
+	if (typeof appliedGuiPrefs.codeLineNumbers === "boolean") {
+		applyCodeLineNumbersSnapshot(appliedGuiPrefs.codeLineNumbers);
+	}
 	if (Object.keys(uiPatch).length > 0) {
 		useUiStore.setState(uiPatch);
 	}
@@ -424,6 +429,22 @@ export async function runSettingsImport(
 		mainResult.appliedCustomThemes,
 		options.setLang,
 	);
+
+	// 4. Refresh live custom provider configs & provider auth state when credentials were imported
+	if (categories.includes("credentials") && importedCounts.credentials > 0) {
+		if (typeof window !== "undefined" && typeof window.omp?.models?.listProviders === "function") {
+			try {
+				const providers = await window.omp.models.listProviders();
+				useCustomProvidersStore.getState().setConfigs(providers);
+			} catch {
+				// Best-effort refresh; Providers window reloads on open.
+			}
+		}
+		void useModelStore
+			.getState()
+			.refreshProviders(true)
+			.catch(() => {});
+	}
 
 	return {
 		summary: {

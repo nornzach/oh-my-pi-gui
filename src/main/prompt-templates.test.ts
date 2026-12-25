@@ -136,5 +136,16 @@ describe("prompt-templates main CRUD", () => {
 		const disk = await fs.readFile(path.join(promptsDir, "bom-seq.md"), "utf-8");
 		expect(disk).toContain("tags:\n- security\n- audit");
 		expect(disk).not.toContain("multiline ignored continuation");
+
+		// Creating a new template (`createOnly: true`) must refuse overwriting an existing template.
+		const clobber = await savePromptTemplate(cwd, {
+			name: "bom-seq",
+			createOnly: true,
+			scope: "project",
+			body: "Should not overwrite",
+		});
+		expect(clobber.ok).toBe(false);
+		expect(clobber.error).toContain("already exists");
+		expect(await fs.readFile(path.join(promptsDir, "bom-seq.md"), "utf-8")).toContain("Body line");
 	});
 });

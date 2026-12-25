@@ -61,6 +61,7 @@ export class StatsServerManager extends EventEmitter {
 		try {
 			child = spawn(this.#binaryPath, args, {
 				stdio: ["ignore", "pipe", "pipe"],
+				windowsHide: true,
 				env: dropUnsupportedProxies({
 					...process.env,
 					PI_NOTIFICATIONS: "off",
@@ -79,11 +80,14 @@ export class StatsServerManager extends EventEmitter {
 		this.#child = child;
 
 		let stdout = "";
+		let portCaptured = false;
 		child.stdout?.on("data", (chunk: Buffer) => {
+			if (portCaptured) return;
 			stdout = (stdout + chunk.toString("utf-8")).slice(-4096);
 			const text = stripVTControlCharacters(stdout);
 			const match = /http:\/\/(?:localhost|127\.0\.0\.1):([0-9]+)(?=[\s/])/.exec(text);
 			if (match && Number(match[1]) > 0) {
+				portCaptured = true;
 				this.#port = Number(match[1]);
 				this.#budget.noteReady();
 				console.log(`[stats-server] ready on http://localhost:${this.#port}`);
@@ -100,6 +104,7 @@ export class StatsServerManager extends EventEmitter {
 			this.#child = null;
 			if (this.#disposed) return;
 			if (code === 0) {
+				this.#port = 0;
 				this.emit("exit", code);
 				return;
 			}

@@ -9,10 +9,12 @@ import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 
 export function SidecarBanner() {
 	const t = useT();
+	const activeTabId = useTabsStore(s => s.activeTabId);
 	const status = useSessionStore(s => s.status);
 	const cwd = useSessionStore(s => s.cwd);
 	const sidecarError = useUiStore(s => s.sidecarError);
@@ -76,9 +78,12 @@ export function SidecarBanner() {
 			<button
 				type="button"
 				onClick={() => {
-					clearSidecarError();
-					void Promise.resolve(window.omp.sidecar.restart()).catch(error => {
-						setSidecarError(describeError(error));
+					const targetTabId = activeTabId;
+					clearSidecarError(targetTabId);
+					void Promise.resolve(
+						targetTabId ? window.omp.sidecar.restart({ tabId: targetTabId }) : window.omp.sidecar.restart(),
+					).catch(error => {
+						setSidecarError(describeError(error), null, targetTabId);
 					});
 				}}
 				className="omp-pressable flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--omp-border-muted)] px-2.5 py-1 text-omp-sm font-medium text-[var(--omp-text)] hover:bg-[var(--omp-selected-bg)]"
@@ -88,7 +93,7 @@ export function SidecarBanner() {
 			</button>
 			<button
 				type="button"
-				onClick={dismissSidecarBanner}
+				onClick={() => dismissSidecarBanner(activeTabId)}
 				aria-label={t("common.close")}
 				className="omp-pressable flex shrink-0 items-center justify-center rounded-md p-1 text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 			>

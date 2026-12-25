@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { purgeFileDraftsForCwd } from "../components/panels/WorkspaceFileEditor";
 import { applyBrowserState, forgetTabBrowser, useBrowserStore } from "../stores/browser";
 import { connectSessionInspector } from "../stores/session-inspector";
 import { useTabsStore } from "../stores/tabs";
@@ -49,16 +50,18 @@ export function useWorkspaceSurfaces(): void {
 		};
 	}, []);
 
-	// A closed tab took its sidecar, terminals, and pages with it.
+	// A closed tab took its sidecar, terminals, pages, and any unshared file drafts with it.
 	useEffect(
 		() =>
 			useTabsStore.subscribe((state, previous) => {
 				if (state.tabs === previous.tabs) return;
 				const open = new Set(state.tabs.map(tab => tab.id));
+				const openCwds = new Set(state.tabs.map(tab => tab.cwd).filter(Boolean));
 				for (const tab of previous.tabs) {
 					if (open.has(tab.id)) continue;
 					forgetTabTerminals(tab.id);
 					forgetTabBrowser(tab.id);
+					if (tab.cwd && !openCwds.has(tab.cwd)) purgeFileDraftsForCwd(tab.cwd);
 				}
 			}),
 		[],

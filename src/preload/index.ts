@@ -706,11 +706,17 @@ const api: OmpApi = {
 	},
 
 	pr: {
-		comments: (prNumber: number, tabId?: string) => ipcRenderer.invoke(IPC_COMMANDS.PR_COMMENTS, { prNumber, tabId }),
-		review: (prNumber: number, action: "approve" | "request-changes" | "comment", body: string, tabId?: string) =>
-			ipcRenderer.invoke(IPC_COMMANDS.PR_REVIEW, { prNumber, action, body, tabId }),
-		merge: (prNumber: number, method: "merge" | "squash" | "rebase", tabId?: string) =>
-			ipcRenderer.invoke(IPC_COMMANDS.PR_MERGE, { prNumber, method, tabId }),
+		comments: (prNumber: number, tabId?: string, repo?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.PR_COMMENTS, { prNumber, tabId, repo }),
+		review: (
+			prNumber: number,
+			action: "approve" | "request-changes" | "comment",
+			body: string,
+			tabId?: string,
+			repo?: string,
+		) => ipcRenderer.invoke(IPC_COMMANDS.PR_REVIEW, { prNumber, action, body, tabId, repo }),
+		merge: (prNumber: number, method: "merge" | "squash" | "rebase", tabId?: string, repo?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.PR_MERGE, { prNumber, method, tabId, repo }),
 	},
 
 	checkpoints: {

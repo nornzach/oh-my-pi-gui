@@ -4950,6 +4950,8 @@ export const en: Record<string, string> = {
 	"memory.error.title": "Memory",
 	"memory.error.pinnedOff":
 		"Memory stays off because a project or command-line setting turns it off. Change memory.backend there to turn it on.",
+	"memory.error.pinnedOn":
+		"Memory stays on because a project or command-line setting turns it on. Change memory.backend there to turn it off.",
 	"memory.edit.empty": "Write something first.",
 	"memory.edit.not_found": "This changed since you opened it — it's been reloaded. Try again.",
 	"memory.edit.full": "Notes are full (50). Remove one to add another.",

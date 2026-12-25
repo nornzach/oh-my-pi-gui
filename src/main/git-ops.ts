@@ -408,7 +408,7 @@ export async function gitRevertPatch(cwd: string | null, patch: string): Promise
 
 	const env = await gitEnv();
 	const { promise, resolve } = Promise.withResolvers<IpcGitOpResult>();
-	const child = spawn("git", args, { cwd: runCwd, env, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("git", args, { cwd: runCwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 	let stdout = "";
 	let stderr = "";
 	let settled = false;

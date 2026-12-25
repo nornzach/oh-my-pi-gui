@@ -39,6 +39,17 @@ describe("parseLaunchArgv", () => {
 	it("only asks for focus when nothing names a link or a workspace", () => {
 		expect(parseLaunchArgv(["/tmp/not-a-directory"], "omp", () => false)).toEqual({ kind: "focus" });
 	});
+
+	it("resolves relative paths (e.g. `omp .`, `omp ./app`) against a second-instance workingDirectory", () => {
+		expect(parseLaunchArgv(["."], "omp", exists, "/workspace/app")).toEqual({
+			kind: "path",
+			path: path.resolve("/workspace/app", "."),
+		});
+		expect(parseLaunchArgv(["./app"], "omp", exists, "/workspace")).toEqual({
+			kind: "path",
+			path: path.resolve("/workspace", "./app"),
+		});
+	});
 });
 
 describe("launchFolder", () => {

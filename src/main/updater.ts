@@ -138,55 +138,63 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 		await fs.promises.rm(partialPath, { force: true });
 		existing = 0;
 	}
-	const response = await net.fetch(assetUrl, existing > 0 ? { headers: { range: `bytes=${existing}-` } } : undefined);
-	const plan = planInstallerTransfer(existing, {
-		status: response.status,
-		contentRange: response.headers.get("content-range") ?? undefined,
-	});
-	if (!response.ok || !response.body) {
-		// A 416 means the offset is past the release's bytes, so the partial could
-		// never complete; everything else leaves it for the next attempt.
-		if (response.status === 416) await fs.promises.rm(partialPath, { force: true });
-		throw new UpdateFailure("download-failed", `${mainT("updates.downloadFailed")} (${response.status})`);
-	}
-
-	const contentLength = Number(response.headers.get("content-length"));
-	const total = asset.size ?? (Number.isFinite(contentLength) ? contentLength + plan.offset : 0);
-	const startedAt = performance.now();
-	let transferred = plan.offset;
-	let lastProgressAt = 0;
-	const file = await fs.promises.open(partialPath, plan.append ? "a" : "w");
-
-	try {
-		const reader = response.body.getReader();
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			let offset = 0;
-			while (offset < value.byteLength) {
-				const { bytesWritten } = await file.write(value, offset, value.byteLength - offset);
-				offset += bytesWritten;
-			}
-			transferred += value.byteLength;
-			const now = performance.now();
-			if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || (total > 0 && transferred === total)) {
-				const elapsedSeconds = Math.max((now - startedAt) / 1000, 0.001);
-				broadcast({
-					state: "downloading",
-					version,
-					mode: "manual",
-					percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0,
-					bytesPerSecond: Math.round(transferred / elapsedSeconds),
-					transferred,
-					total,
-				});
-				lastProgressAt = now;
-			}
+	// If a prior transfer already wrote all `asset.size` bytes to `.partial` and crashed
+	// before renaming, verify SHA-512 directly instead of issuing a 416 Range request.
+	const alreadyComplete = asset.size !== undefined && asset.size > 0 && existing === asset.size;
+	if (!alreadyComplete) {
+		const response = await net.fetch(
+			assetUrl,
+			existing > 0 ? { headers: { range: `bytes=${existing}-` } } : undefined,
+		);
+		const plan = planInstallerTransfer(existing, {
+			status: response.status,
+			contentRange: response.headers.get("content-range") ?? undefined,
+		});
+		if (!response.ok || !response.body) {
+			// A 416 means the offset is past the release's bytes, so the partial could
+			// never complete; everything else leaves it for the next attempt.
+			if (response.status === 416) await fs.promises.rm(partialPath, { force: true });
+			throw new UpdateFailure("download-failed", `${mainT("updates.downloadFailed")} (${response.status})`);
 		}
-		await file.sync();
-	} finally {
-		// Bytes already written stay: an interrupted transfer resumes from here.
-		await file.close();
+
+		const contentLength = Number(response.headers.get("content-length"));
+		const total = asset.size ?? (Number.isFinite(contentLength) ? contentLength + plan.offset : 0);
+		const startedAt = performance.now();
+		let transferred = plan.offset;
+		let lastProgressAt = 0;
+		const file = await fs.promises.open(partialPath, plan.append ? "a" : "w");
+
+		try {
+			const reader = response.body.getReader();
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				let offset = 0;
+				while (offset < value.byteLength) {
+					const { bytesWritten } = await file.write(value, offset, value.byteLength - offset);
+					offset += bytesWritten;
+				}
+				transferred += value.byteLength;
+				const now = performance.now();
+				if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || (total > 0 && transferred === total)) {
+					const elapsedSeconds = Math.max((now - startedAt) / 1000, 0.001);
+					broadcast({
+						state: "downloading",
+						version,
+						mode: "manual",
+						percent: total > 0 ? Math.min(100, Math.round((transferred / total) * 100)) : 0,
+						bytesPerSecond: Math.round(transferred / elapsedSeconds),
+						transferred,
+						total,
+					});
+					lastProgressAt = now;
+				}
+			}
+			await file.sync();
+		} finally {
+			// Bytes already written stay: an interrupted transfer resumes from here.
+			await file.close();
+		}
 	}
 
 	if ((await sha512FileBase64(partialPath)) !== asset.sha512) {
@@ -232,8 +240,14 @@ export function setupUpdater(): void {
 	// unless forced. Pair with OMP_DEV_UPDATE_MODE=manual to exercise the DMG path.
 	if (process.env.OMP_DEV_UPDATE_CHECK === "1") autoUpdater.forceDevUpdateConfig = true;
 
-	autoUpdater.on("checking-for-update", () => broadcast({ state: "checking" }));
+	const isTransferActiveOrReady = () => current.state === "downloading" || current.state === "downloaded";
+
+	autoUpdater.on("checking-for-update", () => {
+		if (isTransferActiveOrReady()) return;
+		broadcast({ state: "checking" });
+	});
 	autoUpdater.on("update-available", info => {
+		if (isTransferActiveOrReady()) return;
 		activeUpdate = info;
 		manualInstaller = undefined;
 		downloadedInstallerPath = undefined;
@@ -256,7 +270,10 @@ export function setupUpdater(): void {
 		}
 		broadcast({ state: "available", version: info.version, notes: notesOf(info), mode: installMode });
 	});
-	autoUpdater.on("update-not-available", () => broadcast({ state: "not-available", version: appVersion() }));
+	autoUpdater.on("update-not-available", () => {
+		if (isTransferActiveOrReady()) return;
+		broadcast({ state: "not-available", version: appVersion() });
+	});
 	autoUpdater.on("download-progress", progress => {
 		if (installMode !== "automatic") return;
 		broadcast({
@@ -273,6 +290,9 @@ export function setupUpdater(): void {
 		broadcast({ state: "downloaded", version: info.version, mode: "automatic" }),
 	);
 	autoUpdater.on("error", error => {
+		// Never let a background check failure overwrite a ready-to-install update
+		// or an active manual DMG download handled outside electron-updater.
+		if (current.state === "downloaded" || (current.state === "downloading" && current.mode === "manual")) return;
 		// If quitAndInstall failed internally without quitting, release the quit latch.
 		cancelPendingQuitApproval();
 		// Passive poll failures remain unobtrusive. Explicit IPC actions catch
@@ -281,6 +301,8 @@ export function setupUpdater(): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.UPDATER_CHECK, async () => {
+		// Never clobber an active download or a ready-to-install downloaded update.
+		if (isTransferActiveOrReady() || current.state === "checking") return current;
 		broadcast({ state: "checking" });
 		try {
 			await autoUpdater.checkForUpdates();
@@ -293,20 +315,33 @@ export function setupUpdater(): void {
 	});
 	ipcMain.handle(IPC_COMMANDS.UPDATER_DOWNLOAD, async () => {
 		if (current.state !== "available") return current;
+		const targetVersion = current.version;
+		const targetMode = current.mode;
 		try {
-			if (current.mode === "manual") {
+			if (targetMode === "manual") {
 				if (!manualInstaller) throw new UpdateFailure("installer-missing", mainT("updates.installerMissing"));
 				broadcast({
 					state: "downloading",
-					version: current.version,
+					version: targetVersion,
 					mode: "manual",
 					percent: 0,
 					bytesPerSecond: 0,
 					transferred: 0,
 					total: manualInstaller.size ?? 0,
 				});
-				await downloadManualInstaller(activeUpdate?.version ?? current.version, manualInstaller);
+				await downloadManualInstaller(activeUpdate?.version ?? targetVersion, manualInstaller);
 			} else {
+				// Transition out of "available" synchronously BEFORE awaiting so rapid double-clicks
+				// or multiple windows cannot invoke autoUpdater.downloadUpdate() concurrently.
+				broadcast({
+					state: "downloading",
+					version: targetVersion,
+					mode: "automatic",
+					percent: 0,
+					bytesPerSecond: 0,
+					transferred: 0,
+					total: 0,
+				});
 				await autoUpdater.downloadUpdate();
 			}
 		} catch (error) {
@@ -338,23 +373,20 @@ export function setupUpdater(): void {
 	ipcMain.handle(IPC_COMMANDS.UPDATER_GET_STATUS, () => current);
 	ipcMain.handle(IPC_COMMANDS.UPDATER_VERSION, () => appVersion());
 
-	// First check once the app settles; then every 4h.
-	setTimeout(() => {
+	// First check once the app settles; then every 4h (never clobbering active/downloaded updates).
+	const runPassiveCheck = (resetToIdleOnError: boolean) => {
+		if (isTransferActiveOrReady() || current.state === "checking") return;
 		autoUpdater
 			.checkForUpdates()
 			.then(() => {
+				if (isTransferActiveOrReady()) return;
 				const settled = settleIncompleteUpdateCheck(current, false);
 				if (settled !== current) broadcast(settled);
 			})
-			.catch(() => broadcast({ state: "idle" }));
-	}, 3000);
-	setInterval(() => {
-		autoUpdater
-			.checkForUpdates()
-			.then(() => {
-				const settled = settleIncompleteUpdateCheck(current, false);
-				if (settled !== current) broadcast(settled);
-			})
-			.catch(() => {});
-	}, CHECK_INTERVAL_MS);
+			.catch(() => {
+				if (resetToIdleOnError && !isTransferActiveOrReady()) broadcast({ state: "idle" });
+			});
+	};
+	setTimeout(() => runPassiveCheck(true), 3000);
+	setInterval(() => runPassiveCheck(false), CHECK_INTERVAL_MS);
 }

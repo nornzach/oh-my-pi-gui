@@ -412,6 +412,13 @@ function subscribeCodeLineNumbers(listener: () => void): () => void {
 	};
 }
 
+/** Live-update the in-memory codeLineNumbers snapshot after a settings import without re-writing prefs. */
+export function applyCodeLineNumbersSnapshot(next: boolean): void {
+	codeLineNumbersVersion++;
+	codeLineNumbersHydrated = true;
+	setCodeLineNumbersSnapshot(next);
+}
+
 /** Settings GUI-tab write path: flip every mounted code block live + persist. */
 export async function setCodeLineNumbersPref(next: boolean): Promise<boolean> {
 	return saveGuiPreference("codeLineNumbers", next, () => {

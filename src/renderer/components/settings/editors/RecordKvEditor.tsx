@@ -27,6 +27,8 @@ export interface RecordKvEditorProps {
 	valuePlaceholder?: string;
 	/** Render free-text value cells as password inputs (secret env vars / headers). */
 	maskValues?: boolean;
+	/** Keep values verbatim as strings without numeric/boolean coercion (required for env vars & HTTP headers). */
+	stringValuesOnly?: boolean;
 }
 
 function toPrimitive(input: string): Primitive {
@@ -52,7 +54,10 @@ export function RecordKvEditor({
 	keyPlaceholder,
 	valuePlaceholder,
 	maskValues,
+	stringValuesOnly = false,
 }: RecordKvEditorProps) {
+	const parseValue = (input: string): Primitive =>
+		stringValuesOnly || valueOptions || valueKind === "model" ? input : toPrimitive(input);
 	const t = useT();
 	const entries = Object.entries(value);
 	/** Row whose last rename collided, plus the name that collides with it. */
@@ -94,7 +99,7 @@ export function RecordKvEditor({
 		}
 		setCollision(null);
 		setDraft(null);
-		onCommit({ ...value, [key]: valueOptions || valueKind === "model" ? next.value : toPrimitive(next.value) });
+		onCommit({ ...value, [key]: parseValue(next.value) });
 	};
 
 	return (
@@ -154,7 +159,7 @@ export function RecordKvEditor({
 								defaultValue={typeof v === "string" ? v : String(v)}
 								disabled={disabled}
 								onBlur={e => {
-									const nv = toPrimitive(e.target.value);
+									const nv = parseValue(e.target.value);
 									if (nv !== v) setEntry(index, k, nv);
 								}}
 								onChange={() => {}}

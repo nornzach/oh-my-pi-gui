@@ -10,6 +10,10 @@ import { shell } from "electron";
 import type { IpcFsCrudResult } from "../shared/ipc-types";
 import { resolveWithin, toAbsolutePath } from "./workspace-paths";
 
+function toRelativePosix(root: string, abs: string): string {
+	return path.relative(root, abs).split(path.sep).join("/");
+}
+
 async function resolveSafeNewPath(
 	cwd: string | null,
 	target: string,
@@ -86,7 +90,7 @@ export async function createWorkspaceEntry(
 			const handle = await fs.open(safe.abs, "wx");
 			await handle.close();
 		}
-		return { ok: true, path: path.relative(safe.root, safe.abs) };
+		return { ok: true, path: toRelativePosix(safe.root, safe.abs) };
 	} catch (cause) {
 		return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
 	}
@@ -101,7 +105,7 @@ export async function renameWorkspaceEntry(
 	if ("error" in fromSafe) return { ok: false, error: fromSafe.error };
 	const toSafe = await resolveSafeNewPath(cwd, toPath);
 	if ("error" in toSafe) return { ok: false, error: toSafe.error };
-	if (fromSafe.abs === toSafe.abs) return { ok: true, path: path.relative(toSafe.root, toSafe.abs) };
+	if (fromSafe.abs === toSafe.abs) return { ok: true, path: toRelativePosix(toSafe.root, toSafe.abs) };
 	// Reject moving a directory into itself BEFORE creating any intermediate directories.
 	if (resolveWithin(fromSafe.abs, toSafe.abs)) {
 		return { ok: false, error: "Cannot move a directory inside itself" };
@@ -118,7 +122,7 @@ export async function renameWorkspaceEntry(
 		}
 		await fs.mkdir(path.dirname(toSafe.abs), { recursive: true });
 		await fs.rename(fromSafe.abs, toSafe.abs);
-		return { ok: true, path: path.relative(toSafe.root, toSafe.abs) };
+		return { ok: true, path: toRelativePosix(toSafe.root, toSafe.abs) };
 	} catch (cause) {
 		return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
 	}
@@ -129,7 +133,7 @@ export async function deleteWorkspaceEntry(cwd: string | null, targetPath: strin
 	if ("error" in safe) return { ok: false, error: safe.error };
 	try {
 		await shell.trashItem(safe.abs);
-		return { ok: true, path: path.relative(safe.root, safe.abs) };
+		return { ok: true, path: toRelativePosix(safe.root, safe.abs) };
 	} catch (cause) {
 		return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
 	}

@@ -294,8 +294,11 @@ export async function savePromptTemplate(
 				existingTargetStat.dev === existingOldStat.dev &&
 				existingTargetStat.ino === existingOldStat.ino,
 		);
-		// Refuse silently clobbering a distinct existing template during a rename.
-		if (oldPath && existingTargetStat && !isSameFileCaseRename) {
+		// Refuse silently clobbering an existing template when creating a new template or renaming onto another.
+		if (
+			(payload.createOnly && !prevName && existingTargetStat) ||
+			(oldPath && existingTargetStat && !isSameFileCaseRename)
+		) {
 			return { ok: false, error: `Template "${name}" already exists.` };
 		}
 

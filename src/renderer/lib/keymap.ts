@@ -551,6 +551,24 @@ export interface ShortcutConflict {
  * win over warnings. Menu and system shortcuts take keys before any page sees
  * them, so any overlap with one is an error, in either direction.
  */
+const RESERVED_MENU_CHORDS_MAC: ReadonlyArray<{ chord: string; id: string; labelKey: string }> = [
+	{ chord: "⌘R", id: "menu.reload", labelKey: "appError.reload" },
+	{ chord: "⇧⌘R", id: "menu.forceReload", labelKey: "appError.reload" },
+	{ chord: "⌘G", id: "menu.findNext", labelKey: "hotkeys.row.findStepMenu" },
+	{ chord: "⇧⌘G", id: "menu.findPrevious", labelKey: "hotkeys.row.findStepMenu" },
+];
+const RESERVED_MENU_CHORDS_NON_MAC: ReadonlyArray<{ chord: string; id: string; labelKey: string }> = [
+	{ chord: "⇧⌃R", id: "menu.forceReload", labelKey: "appError.reload" },
+];
+const RESERVED_MENU_LABEL_KEYS = new Map<string, string>(
+	[...RESERVED_MENU_CHORDS_MAC, ...RESERVED_MENU_CHORDS_NON_MAC].map(item => [item.id, item.labelKey]),
+);
+
+/** Resolve the localized label key for any editable shortcut or reserved menu chord id. */
+export function shortcutLabelKey(id: string): string | undefined {
+	return shortcutById.get(id)?.labelKey ?? RESERVED_MENU_LABEL_KEYS.get(id);
+}
+
 export function findShortcutConflict(
 	id: string,
 	chord: string,
@@ -560,6 +578,12 @@ export function findShortcutConflict(
 	const self = shortcutById.get(id);
 	const target = canonicalChord(chord);
 	if (!self || !target) return null;
+	const reserved = mac ? RESERVED_MENU_CHORDS_MAC : RESERVED_MENU_CHORDS_NON_MAC;
+	for (const menuShortcut of reserved) {
+		if (canonicalChord(menuShortcut.chord) === target) {
+			return { kind: "error", reason: "taken", otherId: menuShortcut.id };
+		}
+	}
 	let warning: ShortcutConflict | null = null;
 	for (const other of SHORTCUT_ENTRIES) {
 		if (other.id === id) continue;

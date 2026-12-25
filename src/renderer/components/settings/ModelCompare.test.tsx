@@ -163,6 +163,32 @@ describe("buildModelRows", () => {
 		expect(rows[0]).toMatchObject({ name: "Rich Model", contextWindow: 200_000, costIn: 3, costOut: 15 });
 		expect(rows[1]).toMatchObject({ name: null, contextWindow: null, costIn: null, costOut: null });
 	});
+
+	it("matches roles carrying thinking suffixes via role.selected and marks keyless custom providers authenticated", () => {
+		const rows = buildModelRows({
+			models: [
+				model({ provider: "anthropic", id: "claude-opus" }),
+				model({ provider: "local-vllm", id: "qwen-32b" }),
+			],
+			providers: [
+				provider({ id: "anthropic", authenticated: true }),
+				provider({ id: "local-vllm", authenticated: false }),
+			],
+			roles: [
+				role({
+					id: "default",
+					model: "anthropic/claude-opus:high",
+					selected: { provider: "anthropic", id: "claude-opus" },
+				}),
+				role({ id: "slow", model: "local-vllm/qwen-32b:medium" }),
+			],
+			usage: null,
+			keylessProviders: new Set(["local-vllm"]),
+		});
+		expect(rows[0].roles.map(r => r.id)).toEqual(["default"]);
+		expect(rows[1].roles.map(r => r.id)).toEqual(["slow"]);
+		expect(rows[1]).toMatchObject({ authKnown: true, authenticated: true });
+	});
 });
 
 describe("ModelCompare", () => {

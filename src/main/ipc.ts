@@ -1320,6 +1320,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			if (!response.success) throw new Error(response.error);
 			const cancelled = (response.data as { cancelled?: boolean } | undefined)?.cancelled ?? false;
 			if (cancelled) throw new Error("Session deletion was cancelled");
+			// Clear the tab's session ownership claim immediately (even if entry.sessionId was not yet hydrated).
+			sidecarPool.noteSessionFile(owner.tabId, null);
 			return;
 		}
 		// Either no tab claims the file, or the claiming tab has no process (a
@@ -1550,7 +1552,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		async (event, payload: IpcSessionsSearchPayload): Promise<SessionContentMatch[]> => {
 			const scope = payload?.scope === "local" ? "local" : "global";
 			const query = typeof payload?.query === "string" ? payload.query : "";
-			const candidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
+			const allCandidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
+			const runSessions = deps.schedulerHost?.runSessionPaths();
+			const candidates = runSessions?.size
+				? allCandidates.filter(session => !runSessions.has(session.path))
+				: allCandidates;
 			const matchedPaths = await sessionIndex.searchContent(
 				query,
 				candidates.map(info => info.path),
@@ -2454,8 +2460,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 
 	// PR comments & review mutations
-	ipcMain.handle(IPC_COMMANDS.PR_COMMENTS, (event, payload: { prNumber: number; tabId?: string }) =>
-		getPrComments(cwdFor(deps, event, payload?.tabId), payload?.prNumber, deps.proxyEnv),
+	ipcMain.handle(IPC_COMMANDS.PR_COMMENTS, (event, payload: { prNumber: number; tabId?: string; repo?: string }) =>
+		getPrComments(cwdFor(deps, event, payload?.tabId), payload?.prNumber, deps.proxyEnv, payload?.repo),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.PR_REVIEW,
@@ -2466,6 +2472,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				action: "approve" | "request-changes" | "comment";
 				body: string;
 				tabId?: string;
+				repo?: string;
 			},
 		) =>
 			submitPrReview(
@@ -2474,12 +2481,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				payload?.action,
 				payload?.body,
 				deps.proxyEnv,
+				payload?.repo,
 			),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.PR_MERGE,
-		(event, payload: { prNumber: number; method: "merge" | "squash" | "rebase"; tabId?: string }) =>
-			mergePr(cwdFor(deps, event, payload?.tabId), payload?.prNumber, payload?.method, deps.proxyEnv),
+		(event, payload: { prNumber: number; method: "merge" | "squash" | "rebase"; tabId?: string; repo?: string }) =>
+			mergePr(cwdFor(deps, event, payload?.tabId), payload?.prNumber, payload?.method, deps.proxyEnv, payload?.repo),
 	);
 
 	// Workspace file checkpoints

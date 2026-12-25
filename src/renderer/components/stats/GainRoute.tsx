@@ -112,7 +112,13 @@ export function GainRoute({ range, refreshKey }: { range: StatsRange; refreshKey
 								value={safeCompact(overall.savedTokens)}
 							/>
 							<MetricCard label={t("stats.gain.compactions")} value={safeCompact(overall.hits)} />
-							<MetricCard label={t("stats.gain.reduction")} value={formatPercent(overall.reductionPercent, 0)} />
+							<MetricCard
+								label={t("stats.gain.reduction")}
+								value={formatPercent(
+									overall.reductionPercent !== null ? overall.reductionPercent * 100 : null,
+									0,
+								)}
+							/>
 							<MetricCard label={t("stats.gain.bytesSaved")} value={safeCompact(overall.savedBytes)} />
 						</div>
 						<SectionTitle>{t("stats.gain.daily")}</SectionTitle>
@@ -132,7 +138,7 @@ export function GainRoute({ range, refreshKey }: { range: StatsRange; refreshKey
 								<span className="text-(--omp-dim)">{t("stats.gain.hits", { count: totals.hits })}</span>
 								{totals.reductionPercent != null && Number.isFinite(totals.reductionPercent) && (
 									<span className="ml-auto text-(--omp-success)">
-										−{formatPercent(totals.reductionPercent, 0)}
+										−{formatPercent(totals.reductionPercent * 100, 0)}
 									</span>
 								)}
 							</div>

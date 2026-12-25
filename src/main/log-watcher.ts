@@ -227,8 +227,14 @@ export class LogWatcher {
 			file.partial = lines.pop() ?? "";
 			file.offset = fileStat.size;
 			for (const line of lines) if (line.trim()) this.#pushLine(line);
-		} catch {
-			// A rotated or temporarily unreadable file is retried by the poll.
+		} catch (err) {
+			// If the log file was removed, close its FSWatcher and drop it from #files to avoid leaks.
+			if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+				file.watcher?.close();
+				file.watcher = null;
+				this.#files.delete(file.path);
+				this.#idle.delete(file.path);
+			}
 		} finally {
 			file.reading = false;
 		}

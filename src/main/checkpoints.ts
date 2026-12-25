@@ -85,7 +85,7 @@ async function gitEnv(extra?: Record<string, string>): Promise<NodeJS.ProcessEnv
 
 function spawnGitWithStdin(cwd: string, args: string[], env: NodeJS.ProcessEnv, stdinData: Buffer): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
-	const child = spawn("git", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("git", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
 	let stdout = "";
 	let stderr = "";
 	let settled = false;

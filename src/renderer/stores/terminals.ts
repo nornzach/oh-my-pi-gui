@@ -24,6 +24,7 @@ import type {
 import { translate } from "../lib/i18n";
 import { registerTerminalLinks, terminalLinkHandler } from "../lib/terminal-links";
 import { unseenOutput } from "../lib/terminal-output";
+import { isTabClosed, isTabClosing } from "./tabs";
 
 export interface TabTerminals {
 	terminals: RpcTerminalInfo[];
@@ -255,6 +256,7 @@ function markExited(tabId: string, terminalId: string, exitCode: number | undefi
 // ── frames and commands ─────────────────────────────────────────────────────
 
 export function handleTerminalFrame(tabId: string, frame: RpcTerminalFrame): void {
+	if (isTabClosed(tabId) || isTabClosing(tabId)) return;
 	switch (frame.type) {
 		case "terminal_opened": {
 			const { terminal } = frame;
@@ -284,21 +286,30 @@ export function handleTerminalFrame(tabId: string, frame: RpcTerminalFrame): voi
 }
 
 async function adoptTerminal(tabId: string, info: RpcTerminalInfo): Promise<void> {
+	if (isTabClosed(tabId) || isTabClosing(tabId)) return;
 	const view = createView(tabId, info);
 	view.pending = [];
 	try {
 		const response = await command(tabId, { type: "terminal_snapshot", terminalId: info.terminalId });
+		if (isTabClosed(tabId) || isTabClosing(tabId)) {
+			disposeView(tabId, info.terminalId);
+			return;
+		}
 		if (response.success && views.get(viewKey(tabId, info.terminalId)) === view) {
 			const snapshot = response.data as RpcTerminalSnapshot;
 			view.term.write(snapshot.data);
 			view.shownSeq = snapshot.seq;
 		}
 	} catch {
+		if (isTabClosed(tabId) || isTabClosing(tabId)) {
+			disposeView(tabId, info.terminalId);
+			return;
+		}
 		// Without a snapshot the view starts from the next live frame.
 	}
 	const pending = view.pending ?? [];
 	view.pending = null;
-	if (views.get(viewKey(tabId, info.terminalId)) !== view) return;
+	if (isTabClosed(tabId) || isTabClosing(tabId) || views.get(viewKey(tabId, info.terminalId)) !== view) return;
 	for (const frame of pending) writeOutput(view, frame);
 }
 
@@ -309,13 +320,14 @@ const syncing = new Map<string, Promise<void>>();
  * not seen and drop the ones that are gone (a restarted sidecar has none).
  */
 export function syncTerminals(tabId: string): Promise<void> {
+	if (isTabClosed(tabId) || isTabClosing(tabId)) return Promise.resolve();
 	const inFlight = syncing.get(tabId);
 	if (inFlight) return inFlight;
 	const run = (async () => {
 		let terminals: RpcTerminalInfo[];
 		try {
 			const response = await command(tabId, { type: "terminal_list" });
-			if (!response.success) return;
+			if (!response.success || isTabClosed(tabId) || isTabClosing(tabId)) return;
 			terminals = (response.data as { terminals?: RpcTerminalInfo[] } | undefined)?.terminals ?? [];
 		} catch {
 			return;
@@ -337,9 +349,14 @@ export function syncTerminals(tabId: string): Promise<void> {
 
 /** Start a login shell in the tab's workspace and show it. */
 export async function openTerminal(tabId: string, size?: { cols: number; rows: number }): Promise<string | null> {
+	if (isTabClosed(tabId) || isTabClosing(tabId)) return null;
 	const response = await command(tabId, { type: "terminal_open", ...(size ?? {}) });
 	if (!response.success) throw new Error(response.error);
 	const info = response.data as RpcTerminalInfo;
+	if (isTabClosed(tabId) || isTabClosing(tabId)) {
+		void command(tabId, { type: "terminal_close", terminalId: info.terminalId }).catch(() => {});
+		return null;
+	}
 	if (!views.has(viewKey(tabId, info.terminalId))) createView(tabId, info);
 	upsertInfo(tabId, info, true);
 	return info.terminalId;

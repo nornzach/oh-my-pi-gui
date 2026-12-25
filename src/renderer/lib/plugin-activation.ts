@@ -17,21 +17,27 @@ interface ActivationTiming {
 export interface PluginActivationOrigin {
 	tabId: string;
 	sessionId: string | null;
+	/** True when captured on a fresh tab with no persisted session file yet (restart mints a new UUID). */
+	freshTab?: boolean;
 }
 
 export function capturePluginActivationOrigin(): PluginActivationOrigin | null {
 	if (!acceptsActiveTabEvents()) return null;
 	const tabId = useTabsStore.getState().activeTabId;
 	if (!tabId) return null;
-	return { tabId, sessionId: useSessionStore.getState().sessionId ?? null };
+	const session = useSessionStore.getState();
+	return { tabId, sessionId: session.sessionId ?? null, freshTab: !session.sessionFile };
 }
 
 export function isPluginActivationOriginActive(origin: PluginActivationOrigin): boolean {
-	return (
-		acceptsActiveTabEvents() &&
-		useTabsStore.getState().activeTabId === origin.tabId &&
-		(useSessionStore.getState().sessionId ?? null) === origin.sessionId
-	);
+	if (!acceptsActiveTabEvents() || useTabsStore.getState().activeTabId !== origin.tabId) return false;
+	const session = useSessionStore.getState();
+	if (origin.freshTab) {
+		// A fresh-tab restart spawns a new empty session with a new UUID; treat it as the same origin
+		// as long as the user didn't switch the tab onto a different persisted session file.
+		return !session.sessionFile || (session.sessionId ?? null) === origin.sessionId;
+	}
+	return (session.sessionId ?? null) === origin.sessionId;
 }
 
 export async function restartForActivation(
@@ -67,17 +73,23 @@ export async function restartForActivation(
 			const res = await window.omp.rpc.commandForTab(origin.tabId, { type: "get_plugins" });
 			if (!isOriginTabOpen()) return undefined;
 			if (!res.success) continue;
-			const data = res.data as { plugins?: Array<{ id?: string; name: string; enabled: boolean }> } | undefined;
-			const plugins = new Map(
-				(data?.plugins ?? []).map(plugin => [plugin.id ?? plugin.name, plugin.enabled] as const),
-			);
-			if (
-				targets.every(target =>
-					target.expected === "enabled"
-						? plugins.get(target.pluginId) === true
-						: plugins.get(target.pluginId) !== true,
-				)
-			) {
+			const data = res.data as
+				| { plugins?: Array<{ id?: string; name: string; scope?: "user" | "project"; enabled: boolean }> }
+				| undefined;
+			const pluginsById = new Map<string, boolean>();
+			const pluginsByScopeAndId = new Map<string, boolean>();
+			for (const plugin of data?.plugins ?? []) {
+				const id = plugin.id ?? plugin.name;
+				if (!pluginsById.has(id)) pluginsById.set(id, plugin.enabled);
+				if (plugin.scope) pluginsByScopeAndId.set(`${plugin.scope}:${id}`, plugin.enabled);
+			}
+			const isEnabled = (target: PluginActivationTarget): boolean => {
+				if (target.scope) {
+					return pluginsByScopeAndId.get(`${target.scope}:${target.pluginId}`) === true;
+				}
+				return pluginsById.get(target.pluginId) === true;
+			};
+			if (targets.every(target => (target.expected === "enabled" ? isEnabled(target) : !isEnabled(target)))) {
 				const names = targets.map(target => target.pluginId).join(", ");
 				toast({ variant: "success", message: translate("pluginActivation.restarted", { name: names }) });
 				if (isPluginActivationOriginActive(origin)) void refreshPluginThemes();
@@ -112,7 +124,7 @@ export async function handlePluginActivation(
 		isCompacting ||
 		useSessionStore.getState().switchPending !== null
 	) {
-		usePluginActivationStore.getState().requestActivation(target, origin.tabId, origin.sessionId);
+		usePluginActivationStore.getState().requestActivation(target, origin.tabId, origin.sessionId, origin.freshTab);
 		toast({ variant: "info", message: translate("pluginActivation.waiting", { name: target.pluginId }) });
 		return "queued";
 	}
@@ -143,7 +155,11 @@ export function watchPluginActivation(): () => void {
 		const taken = usePluginActivationStore.getState().takeActivation(tabId);
 		if (!taken) return;
 		activating = true;
-		void restartForActivation(taken.targets, { tabId, sessionId: taken.sessionId }).finally(() => {
+		void restartForActivation(taken.targets, {
+			tabId,
+			sessionId: taken.sessionId,
+			...(taken.freshTab ? { freshTab: true } : {}),
+		}).finally(() => {
 			activating = false;
 			if (!unwatched) attempt();
 		});

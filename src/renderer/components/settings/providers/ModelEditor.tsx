@@ -272,8 +272,8 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 						<label className="flex items-center gap-2">
 							<input
 								type="checkbox"
-								checked={model.supportsTools === true}
-								onChange={e => onUpdate(model.key, { supportsTools: e.target.checked || undefined })}
+								checked={model.supportsTools !== false}
+								onChange={e => onUpdate(model.key, { supportsTools: e.target.checked ? undefined : false })}
 								disabled={readonly || disabled}
 								className="h-4 w-4 rounded border-(--omp-input-border)"
 							/>

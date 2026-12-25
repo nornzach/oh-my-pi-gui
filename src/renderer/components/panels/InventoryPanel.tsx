@@ -516,7 +516,7 @@ function PluginsTab({
 			const data = res.data as { activation?: string } | undefined;
 			await handlePluginActivation(
 				data?.activation,
-				{ pluginId: plugin.id ?? plugin.name, expected: next ? "enabled" : "disabled" },
+				{ pluginId: plugin.id ?? plugin.name, expected: next ? "enabled" : "disabled", scope: plugin.scope },
 				origin,
 			);
 			if (isPluginActivationOriginActive(origin)) await resource.reload();
@@ -1003,6 +1003,7 @@ function TemplatesTab({
 				{
 					name: editor.name,
 					previousName: editor.previousName,
+					createOnly: !editor.previousName,
 					scope: editor.scope,
 					description: editor.description,
 					argumentHint: editor.argumentHint,

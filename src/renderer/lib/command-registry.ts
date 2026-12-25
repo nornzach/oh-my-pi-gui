@@ -58,6 +58,50 @@ import {
 import { isRecording, startRecording, stopRecording } from "./recording";
 import { accessLocalDirectory } from "./session-directory";
 import { findTextLinks } from "./terminal-links";
+
+/** Split a slash-command argument string into argv tokens, honoring single/double quotes and backslash escapes. */
+export function splitShellArgs(input: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: "'" | '"' | null = null;
+	let inToken = false;
+	for (let i = 0; i < input.length; i++) {
+		const ch = input[i];
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			else current += ch;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < input.length) {
+			inToken = true;
+			current += input[++i];
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') quote = null;
+			else current += ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (inToken) {
+				tokens.push(current);
+				current = "";
+				inToken = false;
+			}
+			continue;
+		}
+		inToken = true;
+		current += ch;
+	}
+	if (inToken) tokens.push(current);
+	return tokens;
+}
+
 import { copyTodosToClipboard, dumpTranscriptToClipboard, exportTodos, importTodosFromFile } from "./transcript-copy";
 import { cycleChatWidthPreference, toggleCompactDensityPreference } from "./view-preferences";
 import { addWorkspaceDirectory, pickAndMoveSession, pickWorkspaceDirectory } from "./workspace-dirs";
@@ -613,13 +657,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 			],
 		},
 	});
-	add({
-		name: "seance",
-		label: t("cmd.seance"),
-		description: t("cmd.seance.desc"),
-		category: "session",
-		affordance: p("/seance ", "<session id|path> [--model <selector>]"),
-	});
+	// `/seance` was removed from Core; omit from Command Palette so it never leaks as a raw user prompt.
 	add({
 		name: "rename",
 		label: t("cmd.rename"),
@@ -1156,7 +1194,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("cmd.cleanse"),
 		description: t("cmd.cleanse.desc"),
 		category: "tools",
-		affordance: { kind: "action", run: () => runCliInTerminal("cleanse") },
+		affordance: {
+			kind: "action",
+			run: args => {
+				const parsed = args?.trim() ? splitShellArgs(args.trim()) : [];
+				return runCliInTerminal("cleanse", parsed.length > 0 ? parsed : undefined);
+			},
+		},
 	});
 
 	// ═══════════════════════════════════════════════════════════════════
@@ -1581,7 +1625,13 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 					label: t("cmd.git.tui"),
 					description: t("cmd.git.tui.desc"),
 					category: "workspace",
-					affordance: { kind: "action", run: () => runCliInTerminal("git") },
+					affordance: {
+						kind: "action",
+						run: args => {
+							const parsed = args?.trim() ? splitShellArgs(args.trim()) : [];
+							return runCliInTerminal("git", parsed.length > 0 ? parsed : undefined);
+						},
+					},
 				},
 			],
 		},
@@ -1753,7 +1803,7 @@ export function buildCommandMenu(ctx: CommandRegistryContext): CommandMenuItem[]
 		label: t("schedule.title"),
 		description: t("schedule.whenPlaceholder"),
 		category: "session",
-		affordance: p("/schedule ", "<when> <prompt>"),
+		affordance: { kind: "window", open: () => useSchedulerStore.getState().openTasks() },
 	});
 	add({
 		name: "prs",

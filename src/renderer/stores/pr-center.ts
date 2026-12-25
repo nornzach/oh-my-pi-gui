@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { RpcPrDetail, RpcPrListItem, RpcPrRepo } from "../../shared/rpc-types";
 import { describeError } from "../lib/errors";
 import { translate } from "../lib/i18n";
+import { useSessionStore } from "./session";
 import { useTabsStore } from "./tabs";
 import { toast } from "./toast";
 
@@ -28,6 +29,7 @@ interface PrCenterStore {
 	refresh: () => Promise<void>;
 	setListState: (state: "open" | "closed" | "merged" | "all") => void;
 	select: (number: number) => Promise<void>;
+	refreshDetail: (number: number) => Promise<void>;
 	toggleFile: (path: string) => Promise<void>;
 	checkout: (number: number) => Promise<void>;
 	reset: () => void;
@@ -81,7 +83,22 @@ export const usePrCenterStore = create<PrCenterStore>()((set, get) => ({
 				});
 				return;
 			}
-			set({ repo });
+			const prevRepo = get().repo;
+			const repoChanged = !prevRepo?.available || prevRepo.repo !== repo.repo;
+			if (repoChanged) {
+				selectRequestSeq++;
+				fileRequestTokens.clear();
+				set({
+					repo,
+					list: [],
+					selected: null,
+					detail: null,
+					detailLoading: false,
+					expandedFiles: {},
+				});
+			} else {
+				set({ repo });
+			}
 			await get().refresh();
 		} catch (error) {
 			if (seq !== probeRequestSeq) return;
@@ -133,6 +150,20 @@ export const usePrCenterStore = create<PrCenterStore>()((set, get) => ({
 		}
 	},
 
+	refreshDetail: async number => {
+		if (get().selected !== number) return;
+		const seq = ++selectRequestSeq;
+		try {
+			const response = await window.omp.rpc.prGet(number);
+			if (seq !== selectRequestSeq || get().selected !== number) return;
+			if (response.success) {
+				set({ detail: response.data as RpcPrDetail, detailLoading: false });
+			}
+		} catch {
+			// Preserve currently shown PR detail on transient silent refresh failure.
+		}
+	},
+
 	toggleFile: async path => {
 		const current = get().expandedFiles[path];
 		if (current) {
@@ -177,13 +208,15 @@ export const usePrCenterStore = create<PrCenterStore>()((set, get) => ({
 				return;
 			}
 			const result = response.data as { path: string; branch: string };
-			const repo = get().repo;
+			const tabsState = useTabsStore.getState();
+			const activeTab = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId);
+			const baseCwd = activeTab?.worktree?.baseCwd || activeTab?.cwd || useSessionStore.getState().cwd || "";
 			const tabId = await useTabsStore.getState().openTab({
 				cwd: result.path,
 				worktree: {
 					name: `pr-${number}`,
 					branch: result.branch,
-					baseCwd: repo?.available ? repo.repo : "",
+					baseCwd,
 				},
 			});
 			if (tabId)

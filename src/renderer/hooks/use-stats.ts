@@ -70,7 +70,9 @@ function useStatsResource<T>(path: string, params: Record<string, string> | unde
 						if (active) setState(previous => ({ ...previous, isLoading: false, error: starting }));
 					} else if (active) {
 						setState(previous => ({ ...previous, isLoading: true, error: null }));
+						if (retryTimer !== undefined) window.clearTimeout(retryTimer);
 						retryTimer = window.setTimeout(() => {
+							retryTimer = undefined;
 							if (active) void load();
 						}, STARTING_RETRY_MS);
 					}

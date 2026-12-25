@@ -129,6 +129,13 @@ describe("LiveVoiceDialog", () => {
 		});
 		await flush();
 		expect(useUiStore.getState().liveOpen).toBe(true);
+
+		// A subsequent close click after a failed live_stop must force-close instead of trapping the user.
+		await act(async () => {
+			reactProps(endBtn ?? null).onClick?.();
+		});
+		await flush();
+		expect(useUiStore.getState().liveOpen).toBe(false);
 	});
 
 	it("resets busy on reopen after an abandoned live_start and sends live_stop on external close while active", async () => {

@@ -12,6 +12,7 @@ import type { RpcPrListItem } from "../../../shared/rpc-types";
 import { avatarHue, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { usePrCenterStore } from "../../stores/pr-center";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner, Tabs } from "../common";
 import { PrCreateDialog } from "./pr/PrCreateDialog";
@@ -62,6 +63,7 @@ export function PrCenterWindow() {
 	const t = useT();
 	const open = useUiStore(state => state.prCenterOpen);
 	const close = useUiStore(state => state.closePrCenter);
+	const activeTabId = useTabsStore(state => state.activeTabId);
 	const repo = usePrCenterStore(state => state.repo);
 	const list = usePrCenterStore(state => state.list);
 	const listState = usePrCenterStore(state => state.listState);
@@ -84,8 +86,11 @@ export function PrCenterWindow() {
 			: undefined;
 
 	useEffect(() => {
-		if (open) void usePrCenterStore.getState().probe();
-	}, [open]);
+		if (!open) return;
+		// Re-probe whenever PR Center opens OR the active tab switches repos while docked open.
+		void activeTabId;
+		void usePrCenterStore.getState().probe();
+	}, [open, activeTabId]);
 
 	const stateTabs = (["open", "closed", "merged", "all"] as const).map(state => ({
 		id: state,
