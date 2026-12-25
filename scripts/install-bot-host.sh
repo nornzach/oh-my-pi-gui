@@ -1358,7 +1358,7 @@ PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
 # On Linux hosts with Tailscale MagicDNS (100.100.100.100) or systemd-resolved stub (127.0.0.53),
 # isolated Docker bridge containers often fail all lookups with getaddrinfo EAI_AGAIN unless
 # real upstream resolvers are passed via OMP_BOT_DNS.
-if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS" = "linux" ]; then
+if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
   HOST_RESOLV_SERVERS=""
   for resolv_file in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
     if [ -r "$resolv_file" ]; then
