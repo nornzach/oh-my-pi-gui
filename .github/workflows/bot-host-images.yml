@@ -13,6 +13,7 @@ on:
       - "src/main/bot-host/**"
       - "src/main/rpc-bridge.ts"
       - "src/shared/**"
+      - "sidecar-source.json"
       - ".github/workflows/bot-host-images.yml"
 
 permissions:
@@ -81,10 +82,17 @@ jobs:
         run: |
           cp core/packages/gui/resources/omp.linux-amd64 /tmp/omp-linux-amd64
           cp core/packages/gui/resources/omp.linux-arm64 /tmp/omp-linux-arm64
+          sha256sum /tmp/omp-linux-amd64 | awk '{print $1}' > /tmp/omp-linux-amd64.sha256
+          sha256sum /tmp/omp-linux-arm64 | awk '{print $1}' > /tmp/omp-linux-arm64.sha256
           if gh release view sidecar-latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload sidecar-latest /tmp/omp-linux-amd64 /tmp/omp-linux-arm64 --clobber --repo "${{ github.repository }}"
+            gh release upload sidecar-latest \
+              /tmp/omp-linux-amd64 /tmp/omp-linux-amd64.sha256 \
+              /tmp/omp-linux-arm64 /tmp/omp-linux-arm64.sha256 \
+              --clobber --repo "${{ github.repository }}"
           else
-            gh release create sidecar-latest /tmp/omp-linux-amd64 /tmp/omp-linux-arm64 \
+            gh release create sidecar-latest \
+              /tmp/omp-linux-amd64 /tmp/omp-linux-amd64.sha256 \
+              /tmp/omp-linux-arm64 /tmp/omp-linux-arm64.sha256 \
               --repo "${{ github.repository }}" \
               --title "Native Bot Host Sidecars (rolling)" \
               --notes "Prebuilt fork omp CLI sidecars (with GUI connector/MCP/plugin RPC support) for Native Bot Host installs." \

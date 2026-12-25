@@ -6282,6 +6282,7 @@ export const en: Record<string, string> = {
 	"bots.migration.includeWorkspaces": "Copy bot workspace files (up to 15 MB per bot)",
 	"bots.migration.includeAgentSeed": "Copy local API keys, models, skills & portable MCP config",
 	"bots.migration.includeMessages": "Copy recent direct chat history",
+	"bots.migration.pauseLocalRoutines": "Pause migrated local routines after sync (prevents duplicate runs)",
 	"bots.migration.start": "Start Sync",
 	"bots.migration.syncing": "Syncing…",
 	"bots.migration.connectFirst": "Connect to a remote host before syncing local bots.",

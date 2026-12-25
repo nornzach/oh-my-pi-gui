@@ -465,7 +465,7 @@ export class LocalDockerManager {
 		proxyEnv: Record<string, string>,
 	): Promise<string> {
 		const seedDir = path.join(this.#userDataDir, "agent-seed");
-		const hasSeed = await materializeLocalAgentSeedDir(seedDir);
+		const hasSeed = await materializeLocalAgentSeedDir(seedDir, undefined, { includePlugins: true });
 		const proxyLines = Object.entries(proxyEnv).map(([k, v]) => `      ${k}: ${JSON.stringify(v)}`);
 		// Mount agent-seed into supervisor via Compose volume (handles Windows C:\ paths & non-1000 Linux UIDs)
 		// and let supervisor copy writable files (including auth.json) into bot containers via `docker exec`.

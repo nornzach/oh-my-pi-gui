@@ -88,9 +88,12 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		const sup = new NativeHostSupervisor({ dataDir, agentDir, platform: "darwin" });
 		const botId = "22222222-2222-4222-8222-222222222222";
 
-		// Existing remote auth.json must NOT be overwritten by applyAgentSeed, while mcp.json merges & strips secrets,
-		// agent.db merges missing providers (like devin) without overwriting existing ones, and models.yml merges providers.
-		await fs.writeFile(path.join(agentDir, "auth.json"), '{"existing":true}');
+		// Existing remote auth.json keys must NOT be overwritten by applyAgentSeed, while missing providers merge in;
+		// mcp.json merges & preserves auth headers, agent.db merges missing providers (like devin), models.yml merges providers.
+		await fs.writeFile(
+			path.join(agentDir, "auth.json"),
+			JSON.stringify({ existing: true, anthropic: { type: "api_key", key: "keep-remote" } }),
+		);
 		await fs.writeFile(
 			path.join(agentDir, "models.yml"),
 			"providers:\n  remoteOnly:\n    baseUrl: https://remote.example.com/v1\n",
@@ -132,7 +135,16 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		);
 
 		const seedTar = packEntriesTarGz([
-			{ relPath: "auth.json", content: Buffer.from('{"overwritten":true}'), mtimeSec: 1_700_000_000 },
+			{
+				relPath: "auth.json",
+				content: Buffer.from(
+					JSON.stringify({
+						anthropic: { type: "api_key", key: "should-not-overwrite" },
+						deepseek: { type: "api_key", key: "seeded-deepseek" },
+					}),
+				),
+				mtimeSec: 1_700_000_000,
+			},
 			{ relPath: "agent.db", content: seedDbBytes, mtimeSec: 1_700_000_000 },
 			{
 				relPath: "models.yml",
@@ -157,10 +169,24 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 			},
 			{ relPath: "extensions/evil.ts", content: Buffer.from("process.exit(1)"), mtimeSec: 1_700_000_000 },
 			{ relPath: "skills/demo/SKILL.md", content: Buffer.from("# Demo Skill\n"), mtimeSec: 1_700_000_000 },
+			{
+				relPath: "skills/demo/run.sh",
+				content: Buffer.from("#!/bin/sh\necho ok\n"),
+				mtimeSec: 1_700_000_000,
+				mode: 0o755,
+			},
 		]).toString("base64");
 		await sup.applyAgentSeed(seedTar);
 
-		expect(await fs.readFile(path.join(agentDir, "auth.json"), "utf8")).toBe('{"existing":true}');
+		const mergedAuth = JSON.parse(await fs.readFile(path.join(agentDir, "auth.json"), "utf8")) as Record<
+			string,
+			unknown
+		>;
+		expect(mergedAuth).toEqual({
+			existing: true,
+			anthropic: { type: "api_key", key: "keep-remote" },
+			deepseek: { type: "api_key", key: "seeded-deepseek" },
+		});
 		const mergedDb = new Database(remoteDbPath, { readonly: true });
 		try {
 			const rows = mergedDb.query("SELECT provider, data FROM auth_credentials ORDER BY provider").all() as Array<{
@@ -187,6 +213,9 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 		// Non-allowlisted extensions/ must NOT be extracted.
 		await expect(fs.stat(path.join(agentDir, "extensions/evil.ts"))).rejects.toThrow();
 		expect(await fs.readFile(path.join(agentDir, "skills/demo/SKILL.md"), "utf8")).toBe("# Demo Skill\n");
+		// Executable scripts inside skills/ preserve owner +x bit (0o700) without leaking group/world bits.
+		const skillScriptStat = await fs.stat(path.join(agentDir, "skills/demo/run.sh"));
+		expect(skillScriptStat.mode & 0o777).toBe(0o700);
 
 		// Valid workspace extraction preserves executable bit.
 		const validTar = packEntriesTarGz([
@@ -307,7 +336,12 @@ describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API",
 		const { token } = (await pairRes.json()) as { token: string };
 		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-		// 1. /health includes bootId + native capabilities.
+		// 1. /health includes bootId + native capabilities and dynamically gates fork-omp-rpc.
+		runtime.setForkOmpRpcSupported(false);
+		const healthNoFork = (await (await fetch(`${baseUrl}/health`)).json()) as { capabilities: string[] };
+		expect(healthNoFork.capabilities).not.toContain("fork-omp-rpc");
+		runtime.setForkOmpRpcSupported(true);
+
 		const healthRes = await fetch(`${baseUrl}/health`);
 		const health = (await healthRes.json()) as {
 			bootId: string;
@@ -321,6 +355,13 @@ describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API",
 		expect(health.capabilities).toContain("host-upgrade");
 		expect(health.capabilities).toContain("migration-import");
 		expect(health.capabilities).toContain("native-host");
+		expect(health.capabilities).toContain("fork-omp-rpc");
+
+		// Bootstrap exposes real native workDir on BotComputer.
+		const bootRes = await fetch(`${baseUrl}/api/bootstrap`, { headers: authHeaders });
+		expect(bootRes.status).toBe(200);
+		const bootSnap = (await bootRes.json()) as { computers: Record<string, { workDir?: string }> };
+		expect(bootSnap.computers[chief.id]?.workDir).toBe(supervisor.workspaceDirFor(chief.id));
 
 		// 2. Native mode rejects container VNC ticket requests cleanly with 409.
 		const vncTicketRes = await fetch(`${baseUrl}/api/bots/${chief.id}/computer/vnc/ticket`, {
@@ -709,11 +750,23 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 		]);
 
 		const oldMacWs = "/Users/zach/Library/Application Support/omp/local-bots/workspaces/local-lark-id";
+		const oldChiefWs = "/Users/zach/Library/Application Support/omp/local-bots/workspaces/local-chief-id";
 		const res = await runtime.importMigrationBundle(
 			{
 				version: 1,
 				exportedAt: Date.now(),
 				bots: [
+					{
+						sourceBotId: "local-chief-id",
+						sourceWorkspaceDir: oldChiefWs,
+						name: "Chief",
+						role: "Lead",
+						avatar: "bot",
+						instructions: `Inspect Lark script at ${oldMacWs}/feishu_user.py`,
+						model: "",
+						approvalMode: "smart-auto",
+						isMain: true,
+					},
 					{
 						sourceBotId: "local-lark-id",
 						sourceWorkspaceDir: oldMacWs,
@@ -726,7 +779,16 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 						isMain: false,
 					},
 				],
-				groups: [],
+				groups: [
+					{
+						sourceGroupId: "grp-1",
+						name: "Ops Squad",
+						notice: `Shared script lives in ${oldMacWs}/feishu_user.py`,
+						memberSourceBotIds: ["local-chief-id", "local-lark-id"],
+						adminSourceBotId: "local-chief-id",
+						mode: "admin",
+					},
+				],
 				routines: [
 					{
 						sourceBotId: "local-lark-id",
@@ -736,10 +798,25 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 						enabled: true,
 					},
 				],
-				memories: [],
+				memories: [
+					{
+						scope: "bot",
+						scopeId: "local-lark-id",
+						kind: "procedure",
+						content: `Helper located at ${oldMacWs}/feishu_user.py`,
+					},
+				],
+				messages: [
+					{
+						sourceBotId: "local-lark-id",
+						role: "assistant",
+						content: `Saved report to ${oldMacWs}/out.md`,
+						createdAt: Date.now() - 10_000,
+					},
+				],
 				agentSeedTarGzBase64: Buffer.from(seedTar).toString("base64"),
 			},
-			{ includeAgentSeed: true, conflictStrategy: "merge" },
+			{ includeAgentSeed: true, includeMessages: true, conflictStrategy: "merge" },
 		);
 
 		expect(res.ok).toBe(true);
@@ -768,12 +845,112 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 			"# slack-search\n",
 		);
 
-		// 3. Bot instructions & routine prompt automatically rewrote old macOS workspace path to target bot's workspace dir.
+		// 3. Cross-bot instructions, group notice, routine prompt, memory, and messages all rewrite old macOS paths.
+		const mappedChiefId = res.botIdMap["local-chief-id"]!;
 		const mappedId = res.botIdMap["local-lark-id"]!;
 		const expectedTargetWs = sup.workspaceDirFor(mappedId);
+		const migratedChief = store.getBot(mappedChiefId)!;
 		const migratedBot = store.getBot(mappedId)!;
+		const migratedGroup = store.listGroups().find(g => g.name === "Ops Squad")!;
 		const migratedRoutine = store.listRoutines().find(r => r.botId === mappedId)!;
+		const migratedMem = store.listMemories({ scope: "bot", scopeId: mappedId })[0]!;
+		const migratedMsg = store.listMessages(mappedId, 10)[0]!;
+		expect(migratedChief.instructions).toBe(`Inspect Lark script at ${expectedTargetWs}/feishu_user.py`);
 		expect(migratedBot.instructions).toBe(`Run python3 ${expectedTargetWs}/feishu_user.py`);
+		expect(migratedGroup.notice).toBe(`Shared script lives in ${expectedTargetWs}/feishu_user.py`);
 		expect(migratedRoutine.prompt).toBe(`Execute ${expectedTargetWs}/feishu_user.py chats 3`);
+		expect(migratedMem.content).toBe(`Helper located at ${expectedTargetWs}/feishu_user.py`);
+		expect(migratedMsg.content).toBe(`Saved report to ${expectedTargetWs}/out.md`);
+	});
+
+	test("Native runtime listSkills filters disabled skills, reads location, and stages attachments with real workspace paths", async () => {
+		const tmpRoot = await makeTempDir("omp-native-rpc-skills-");
+		const dataDir = path.join(tmpRoot, "host-data");
+		const agentDir = path.join(tmpRoot, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const promptCapturePath = path.join(tmpRoot, "captured-prompt.txt");
+		const fakeOmpBin = path.join(tmpRoot, "fake-omp.mjs");
+		await fs.writeFile(
+			fakeOmpBin,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				'console.log(JSON.stringify({ type: "ready" }));',
+				"const decoder = new TextDecoder();",
+				'let buf = "";',
+				"for await (const chunk of Bun.stdin.stream()) {",
+				"  buf += decoder.decode(chunk, { stream: true });",
+				"  for (;;) {",
+				'    const nl = buf.indexOf("\\n");',
+				"    if (nl < 0) break;",
+				"    const line = buf.slice(0, nl).trim();",
+				"    buf = buf.slice(nl + 1);",
+				"    if (!line) continue;",
+				"    const cmd = JSON.parse(line);",
+				'    if (cmd.type === "get_skills") {',
+				"      console.log(JSON.stringify({ id: cmd.id, type: 'response', command: 'get_skills', success: true, data: { skills: [",
+				"        { name: 'slack-search', source: 'skill', description: 'Search Slack', location: '/remote/skills/slack-search/SKILL.md', enabled: true },",
+				"        { name: 'disabled-one', source: 'skill', description: 'Disabled', location: '/remote/skills/disabled/SKILL.md', enabled: false },",
+				"      ] } }));",
+				'    } else if (cmd.type === "prompt") {',
+				`      fs.writeFileSync(${JSON.stringify(promptCapturePath)}, String(cmd.message ?? ""), "utf8");`,
+				"      console.log(JSON.stringify({ id: cmd.id, type: 'response', command: 'prompt', success: true }));",
+				"      console.log(JSON.stringify({ type: 'agent_end', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Done' }] }] }));",
+				"    } else {",
+				"      console.log(JSON.stringify({ id: cmd.id, type: 'response', command: cmd.type, success: true, data: {} }));",
+				"    }",
+				"  }",
+				"}",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+
+		const sup = new NativeHostSupervisor({ dataDir, agentDir, ompBin: fakeOmpBin, platform: process.platform });
+		const store = new BotStore(path.join(tmpRoot, "bot-host.db"));
+		cleanups.push(() => store.close());
+		const chief = store.ensureChiefBot();
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup, events, { hostBackend: "native", hostPlatform: process.platform });
+		cleanups.push(() => runtime.dispose());
+
+		const skills = await runtime.listSkills(chief.id);
+		expect(skills).toEqual([
+			{
+				name: "slack-search",
+				description: "Search Slack",
+				path: "/remote/skills/slack-search/SKILL.md",
+				source: "skill",
+			},
+		]);
+
+		const csvBytes = Buffer.from("a,b\n1,2\n");
+		const run = await runtime.sendMessage(chief.id, "Analyze this file", [
+			{
+				id: "att-1",
+				kind: "file",
+				name: "report.csv",
+				mimeType: "text/csv",
+				size: csvBytes.byteLength,
+				data: csvBytes.toString("base64"),
+			},
+		]);
+		expect(run.id).toBeTruthy();
+
+		// Wait briefly for the fake RPC script to capture the prompt.
+		let captured = "";
+		for (let i = 0; i < 40; i += 1) {
+			captured = await fs.readFile(promptCapturePath, "utf8").catch(() => "");
+			if (captured) break;
+			await Bun.sleep(50);
+		}
+		const realWs = sup.workspaceDirFor(chief.id);
+		expect(captured).toContain(path.join(realWs, "attachments"));
+		expect(captured).not.toContain("/data/workspace/attachments");
+
+		// Persisted user message attachment retains virtual /data/workspace/ prefix for download API compatibility.
+		const msgs = store.listMessages(chief.id, 5);
+		const userMsg = msgs.find(m => m.role === "user");
+		expect(userMsg?.attachments?.[0]?.path).toMatch(/^\/data\/workspace\/attachments\/.+\.csv$/);
 	});
 });

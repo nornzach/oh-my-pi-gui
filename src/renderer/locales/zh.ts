@@ -6138,6 +6138,7 @@ export const zh: Record<string, string> = {
 	"bots.migration.includeWorkspaces": "拷贝各 Bot 的工作区文件（单个上限 15 MB）",
 	"bots.migration.includeAgentSeed": "同步本地模型密钥、模型配置、技能与便携 MCP",
 	"bots.migration.includeMessages": "同步近期私聊消息记录",
+	"bots.migration.pauseLocalRoutines": "同步后暂停本地已迁移的定时任务（避免两边重复触发）",
 	"bots.migration.start": "开始同步",
 	"bots.migration.syncing": "正在同步…",
 	"bots.migration.connectFirst": "请先连接到远程主机，再执行本地 Bot 同步。",

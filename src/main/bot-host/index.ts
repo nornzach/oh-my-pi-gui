@@ -51,6 +51,7 @@ if (role === "supervisor") {
 	const runtime = new BotRuntime(store, supervisor, events, {
 		hostBackend,
 		hostPlatform: process.platform,
+		forkOmpRpcSupported: hostBackend !== "native",
 	});
 	const scheduler = new RoutineScheduler(
 		store,
@@ -82,14 +83,17 @@ if (role === "supervisor") {
 	});
 	if (nativeSupervisor) {
 		const nativeHostDir = process.env.OMP_BOT_HOST_DIR?.trim() || path.dirname(nativeDataDir);
-		void ensureNativeForkOmpBinary({
+		const explicitBin = Boolean(process.env.OMP_BOT_BIN?.trim());
+		const ompReadyPromise = ensureNativeForkOmpBinary({
 			currentBin: nativeSupervisor.ompBin,
 			hostDir: nativeHostDir,
+			explicitBin,
 		})
 			.then(res => {
+				runtime.setForkOmpRpcSupported(res.supportsConnectorRpc);
 				if (res.upgraded && res.binPath !== nativeSupervisor.ompBin) {
 					nativeSupervisor.setOmpBin(res.binPath);
-					runtime.recycleSessions();
+					runtime.recycleSessions({ emitConnectorsUpdated: true });
 					console.log(`[bot-host] upgraded native omp sidecar to ${res.binPath} (${res.source})`);
 				} else if (!res.supportsConnectorRpc) {
 					console.warn(
@@ -99,7 +103,11 @@ if (role === "supervisor") {
 			})
 			.catch(error => {
 				console.warn("[bot-host] native omp sidecar check failed:", error);
+			})
+			.finally(() => {
+				runtime.setOmpReadyGate(null);
 			});
+		runtime.setOmpReadyGate(ompReadyPromise);
 	}
 
 	const shutdown = () => {

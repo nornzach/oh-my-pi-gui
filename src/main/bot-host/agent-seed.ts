@@ -567,12 +567,33 @@ const PORTABLE_MARKETPLACE_CATALOG_RE =
 	/(?:^|[/\\])plugins[/\\]cache[/\\]marketplaces[/\\]([a-zA-Z0-9._-]+)[/\\]marketplace\.json$/;
 
 function joinTargetOmpPath(targetOmpRoot: string, ...segments: string[]): string {
-	const usePosix = targetOmpRoot.startsWith("/");
 	const cleanRoot = targetOmpRoot.replace(/[/\\]+$/, "");
+	if (!cleanRoot) {
+		return segments.join("/");
+	}
+	const usePosix = cleanRoot.startsWith("/");
 	if (usePosix) {
 		return [cleanRoot, ...segments].join("/");
 	}
 	return path.join(cleanRoot, ...segments);
+}
+
+/**
+ * Merge legacy `auth.json` provider records non-destructively, keeping existing remote keys
+ * while adding missing provider keys from the incoming seed.
+ */
+export function mergeAuthJsonStrings(existingRaw: string | null, seedRaw: string): string {
+	if (!existingRaw?.trim()) return seedRaw;
+	try {
+		const existing = JSON.parse(existingRaw) as unknown;
+		const seed = JSON.parse(seedRaw) as unknown;
+		if (isPlainRecord(existing) && isPlainRecord(seed)) {
+			return `${JSON.stringify({ ...seed, ...existing }, null, 2)}\n`;
+		}
+	} catch {
+		// fall back to incoming seed when existing auth.json is malformed
+	}
+	return seedRaw;
 }
 
 /**

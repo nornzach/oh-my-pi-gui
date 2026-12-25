@@ -109,7 +109,6 @@ export const HOST_CAPABILITIES = [
 	"migration-import",
 	"seed-merge-v2",
 	"migration-ecosystem-v2",
-	"fork-omp-rpc",
 ] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -642,6 +641,7 @@ export class BotHostServer {
 			typeof this.#runtime.getHostInfo === "function" ? this.#runtime.getHostInfo().canSelfUpgrade : false;
 		return [
 			...HOST_CAPABILITIES,
+			...(this.#runtime.forkOmpRpcSupported !== false ? ["fork-omp-rpc"] : []),
 			...(canSelfUpgrade ? ["host-upgrade"] : []),
 			...(hostBackend === "native" ? ["native-host"] : []),
 		];
@@ -652,6 +652,8 @@ export class BotHostServer {
 		const server = Bun.serve<EventSocket>({
 			port,
 			hostname,
+			// Disable Bun's 10s default idleTimeout so long-running OAuth (300s), plugin installs (120s), image pulls (450s), and migrations (180s) never reset mid-flight.
+			idleTimeout: 0,
 			fetch: async (request, server) => {
 				const url = new URL(request.url);
 				const requestHost = trustProxy
@@ -1203,7 +1205,10 @@ export class BotHostServer {
 				const bots = this.#store.listBots();
 				const computers: Record<string, BotComputer> = {};
 				for (const bot of bots) {
-					computers[bot.id] = this.#store.getComputer(bot.id);
+					const stored = this.#store.getComputer(bot.id);
+					const nativeWorkDir =
+						this.#runtime.hostBackend === "native" ? this.#runtime.workspaceDirFor?.(bot.id) : undefined;
+					computers[bot.id] = nativeWorkDir ? { ...stored, workDir: nativeWorkDir } : stored;
 				}
 				return json({
 					bots,

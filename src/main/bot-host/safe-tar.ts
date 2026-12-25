@@ -341,8 +341,8 @@ export async function extractSafeTarEntries(
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 
-		const execBit = !privateMode && (entry.mode & 0o111) !== 0;
-		const fileMode = privateMode ? 0o600 : execBit ? 0o755 : 0o644;
+		const hasExec = (entry.mode & 0o111) !== 0;
+		const fileMode = privateMode ? (hasExec ? 0o700 : 0o600) : hasExec ? 0o755 : 0o644;
 		const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
 		const handle = await fs.open(destPath, flags, fileMode);
 		try {

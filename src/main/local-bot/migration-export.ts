@@ -12,13 +12,15 @@ import type {
 	BotMigrationRoutineRecord,
 	BotProfile,
 } from "../../shared/bot-protocol";
-import { buildLocalAgentSeedTarGzBase64 } from "./agent-seed";
+import { buildLocalAgentSeedDetailed } from "./agent-seed";
 import type { LocalBotStore } from "./store";
 
 const DEFAULT_MAX_WORKSPACE_BYTES = 15 * 1024 * 1024;
-const DEFAULT_MAX_WORKSPACE_FILES = 400;
+const DEFAULT_MAX_WORKSPACE_FILES = 1_000;
 const MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_ARCHIVE_BASE64_BYTES = 32 * 1024 * 1024;
+/** Stay well below server MAX_MIGRATION_BODY_BYTES (50 MiB) after JSON metadata overhead. */
+const MAX_TOTAL_BUNDLE_BASE64_BYTES = 44 * 1024 * 1024;
 
 const EXCLUDED_DIRS = new Set([
 	"node_modules",
@@ -28,11 +30,28 @@ const EXCLUDED_DIRS = new Set([
 	".venv",
 	"venv",
 	"__pycache__",
+	".pytest_cache",
+	".mypy_cache",
+	".ruff_cache",
+	"coverage",
+	"htmlcov",
 	".next",
 	".nuxt",
+	".svelte-kit",
+	".astro",
+	".parcel-cache",
 	".cache",
+	".playwright",
+	"browser-profile",
+	".bun",
+	"out",
 	"target",
+	"Pods",
+	".gradle",
 	".turbo",
+	"tmp",
+	".tmp",
+	"logs",
 	".ssh",
 	".aws",
 	".gnupg",
@@ -134,8 +153,12 @@ export async function packWorkspaceDirTarGzBase64(
 	}
 
 	const MAX_SKIPPED_COUNT_SCAN = 10_000;
-	const walk = async (dir: string, relPrefix: string): Promise<void> => {
-		if (skippedCount >= MAX_SKIPPED_COUNT_SCAN) return;
+	// Breadth-first traversal so root scripts/configs are always packed before deep subdirectories,
+	// with root-level `attachments/` deferred to the end so old uploads cannot crowd out scripts.
+	const queue: Array<{ dir: string; relPrefix: string }> = [{ dir: rootResolved, relPrefix: "" }];
+	const deferredQueue: Array<{ dir: string; relPrefix: string }> = [];
+
+	const processNextDir = async (dir: string, relPrefix: string): Promise<void> => {
 		let dirents: Dirent[];
 		try {
 			dirents = await fs.readdir(dir, { withFileTypes: true });
@@ -143,6 +166,7 @@ export async function packWorkspaceDirTarGzBase64(
 			return;
 		}
 		dirents.sort((a, b) => a.name.localeCompare(b.name));
+		const childDirs: Array<{ dir: string; relPrefix: string }> = [];
 		for (const dirent of dirents) {
 			if (skippedCount >= MAX_SKIPPED_COUNT_SCAN) break;
 			if (dirent.isSymbolicLink()) continue;
@@ -150,7 +174,11 @@ export async function packWorkspaceDirTarGzBase64(
 			const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
 			if (dirent.isDirectory()) {
 				if (EXCLUDED_DIRS.has(dirent.name)) continue;
-				await walk(fullPath, relPath);
+				if (!relPrefix && dirent.name === "attachments") {
+					deferredQueue.push({ dir: fullPath, relPrefix: relPath });
+				} else {
+					childDirs.push({ dir: fullPath, relPrefix: relPath });
+				}
 				continue;
 			}
 			if (!dirent.isFile() || EXCLUDED_FILES.has(dirent.name) || SENSITIVE_FILE_RE.test(dirent.name)) continue;
@@ -198,9 +226,15 @@ export async function packWorkspaceDirTarGzBase64(
 				skippedCount += 1;
 			}
 		}
+		for (const child of childDirs) {
+			queue.push(child);
+		}
 	};
 
-	await walk(rootResolved, "");
+	while (skippedCount < MAX_SKIPPED_COUNT_SCAN && (queue.length > 0 || deferredQueue.length > 0)) {
+		const next = queue.length > 0 ? queue.shift()! : deferredQueue.shift()!;
+		await processNextDir(next.dir, next.relPrefix);
+	}
 	if (entries.length === 0) return { base64: null, fileCount: 0, skippedCount, truncated };
 	return {
 		base64: packEntriesTarGz(entries).toString("base64"),
@@ -226,7 +260,7 @@ async function isInsideManagedRoot(dirPath: string, managedRoot: string): Promis
 export async function buildLocalMigrationBundle(
 	store: LocalBotStore,
 	getWorkspaceDir: (bot: BotProfile) => string,
-	options?: BotMigrationExportOptions & { managedWorkRoot?: string },
+	options?: BotMigrationExportOptions & { managedWorkRoot?: string; agentDir?: string },
 ): Promise<BotMigrationBundle> {
 	const includeWorkspaces = options?.includeWorkspaces !== false;
 	const includeAgentSeed = options?.includeAgentSeed !== false;
@@ -288,6 +322,7 @@ export async function buildLocalMigrationBundle(
 		.listRoutines()
 		.filter(r => selectedBotIds.has(r.botId))
 		.map(r => ({
+			sourceRoutineId: r.id,
 			sourceBotId: r.botId,
 			name: r.name,
 			prompt: r.prompt,
@@ -336,9 +371,47 @@ export async function buildLocalMigrationBundle(
 		if (collected.length > 0) messages = collected;
 	}
 
+	// Build the agent seed archive BEFORE workspace archives so its size is accounted for in the
+	// combined HTTP body budget (< 50 MiB server limit) and warnings surface cleanly.
+	let agentSeedTarGzBase64: string | null | undefined;
+	if (includeAgentSeed) {
+		const seedRes = await buildLocalAgentSeedDetailed(options?.agentDir, {
+			includeMcpSecrets: true,
+			includePlugins: true,
+		});
+		for (const w of seedRes.warnings) warnings.push(w);
+		if (seedRes.skippedSealedProviders.length > 0) {
+			const sealedSet = new Set(seedRes.skippedSealedProviders.map(p => p.toLowerCase()));
+			const affectedBots = selectedBots
+				.filter(b => {
+					const rawModel = b.model?.trim() ?? "";
+					const slash = rawModel.indexOf("/");
+					return slash > 0 && sealedSet.has(rawModel.slice(0, slash).toLowerCase());
+				})
+				.map(b => `${b.name} (${b.model})`);
+			if (affectedBots.length > 0) {
+				warnings.push(
+					`Bots using machine-sealed credentials must be re-authenticated on the remote host: ${affectedBots.join(", ")}.`,
+				);
+			}
+		}
+		if (seedRes.base64 && seedRes.base64.length > MAX_TOTAL_BUNDLE_BASE64_BYTES) {
+			warnings.push(
+				"Agent seed archive exceeded the 44 MB migration transfer limit and was skipped (consider cleaning large plugin caches).",
+			);
+		} else {
+			agentSeedTarGzBase64 = seedRes.base64;
+		}
+	}
+
 	let workspaceArchives: Record<string, string> | undefined;
 	if (includeWorkspaces) {
 		const archives: Record<string, string> = {};
+		const seedBytes = agentSeedTarGzBase64?.length ?? 0;
+		const workspaceBudget = Math.max(
+			0,
+			Math.min(MAX_TOTAL_ARCHIVE_BASE64_BYTES, MAX_TOTAL_BUNDLE_BASE64_BYTES - seedBytes),
+		);
 		let totalB64Bytes = 0;
 		for (const bot of selectedBots) {
 			const dir = getWorkspaceDir(bot);
@@ -353,9 +426,9 @@ export async function buildLocalMigrationBundle(
 				);
 			}
 			if (packed.base64) {
-				if (totalB64Bytes + packed.base64.length > MAX_TOTAL_ARCHIVE_BASE64_BYTES) {
+				if (totalB64Bytes + packed.base64.length > workspaceBudget) {
 					warnings.push(
-						`Skipped workspace for "${bot.name}": total migration bundle reached the 32 MB transfer limit.`,
+						`Skipped workspace for "${bot.name}": total migration bundle reached the transfer size limit.`,
 					);
 					continue;
 				}
@@ -366,14 +439,6 @@ export async function buildLocalMigrationBundle(
 		if (Object.keys(archives).length > 0) {
 			workspaceArchives = archives;
 		}
-	}
-
-	let agentSeedTarGzBase64: string | null | undefined;
-	if (includeAgentSeed) {
-		agentSeedTarGzBase64 = await buildLocalAgentSeedTarGzBase64(undefined, {
-			includeMcpSecrets: true,
-			includePlugins: true,
-		});
 	}
 
 	return {

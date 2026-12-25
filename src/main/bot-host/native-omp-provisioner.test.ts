@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -50,16 +51,19 @@ describe("native-omp-provisioner", () => {
 		const hostDir = await makeTempDir("omp-host-prov-");
 		const downloadedUrls: string[] = [];
 
-		// Tier 1: GitHub release succeeds
+		// Tier 1: GitHub release succeeds with matching SHA-256 verification
+		const payloadV1 = "fake-fork-binary-v1";
+		const shaV1 = createHash("sha256").update(payloadV1).digest("hex");
 		const res1 = await ensureNativeForkOmpBinary({
 			currentBin: "/usr/local/bin/upstream-omp",
 			hostDir,
 			platform: "linux",
 			arch: "x64",
 			probe: async bin => bin.includes("omp.tmp") || bin === path.join(hostDir, "bin", "omp"),
+			fetchExpectedSha256: async () => shaV1,
 			download: async (url, dest) => {
 				downloadedUrls.push(url);
-				await fs.writeFile(dest, "fake-fork-binary", { mode: 0o755 });
+				await fs.writeFile(dest, payloadV1, { mode: 0o755 });
 				return true;
 			},
 			extractFromDocker: async () => false,
@@ -69,6 +73,7 @@ describe("native-omp-provisioner", () => {
 		expect(res1.source).toBe("github-release");
 		expect(res1.binPath).toBe(path.join(hostDir, "bin", "omp"));
 		expect(downloadedUrls[0]).toContain("omp-linux-amd64");
+		expect((await fs.readFile(path.join(hostDir, "bin", "omp.sha256"), "utf8")).trim()).toBe(shaV1);
 
 		// Second call reuses already-managed binary without re-downloading.
 		const res2 = await ensureNativeForkOmpBinary({
@@ -77,6 +82,7 @@ describe("native-omp-provisioner", () => {
 			platform: "linux",
 			arch: "x64",
 			probe: async bin => bin === path.join(hostDir, "bin", "omp"),
+			fetchExpectedSha256: async () => shaV1,
 			download: async () => {
 				throw new Error("should not download again");
 			},
@@ -84,24 +90,66 @@ describe("native-omp-provisioner", () => {
 		expect(res2.source).toBe("managed-bin");
 		expect(res2.binPath).toBe(path.join(hostDir, "bin", "omp"));
 
-		// Tier 2: When GitHub release is unavailable, Linux falls back to Docker headless image extraction.
+		// forceCheckUpdate downloads a newer binary when remote digest changes.
+		const payloadV2 = "fake-fork-binary-v2";
+		const shaV2 = createHash("sha256").update(payloadV2).digest("hex");
+		const resUpdated = await ensureNativeForkOmpBinary({
+			currentBin: path.join(hostDir, "bin", "omp"),
+			hostDir,
+			platform: "linux",
+			arch: "x64",
+			forceCheckUpdate: true,
+			probe: async bin => bin.includes("omp.tmp") || bin === path.join(hostDir, "bin", "omp"),
+			fetchExpectedSha256: async () => shaV2,
+			download: async (_url, dest) => {
+				await fs.writeFile(dest, payloadV2, { mode: 0o755 });
+				return true;
+			},
+		});
+		expect(resUpdated.upgraded).toBe(true);
+		expect(resUpdated.source).toBe("github-release");
+		expect(await fs.readFile(path.join(hostDir, "bin", "omp"), "utf8")).toBe(payloadV2);
+		expect((await fs.readFile(path.join(hostDir, "bin", "omp.sha256"), "utf8")).trim()).toBe(shaV2);
+
+		// explicitBin honors user-specified OMP_BOT_BIN before managed bin if it passes probe.
+		const resExplicit = await ensureNativeForkOmpBinary({
+			currentBin: "/custom/my-fork-omp",
+			hostDir,
+			platform: "linux",
+			arch: "x64",
+			explicitBin: true,
+			probe: async bin => bin === "/custom/my-fork-omp",
+			fetchExpectedSha256: async () => null,
+		});
+		expect(resExplicit.source).toBe("current-bin");
+		expect(resExplicit.binPath).toBe("/custom/my-fork-omp");
+
+		// Tier 2: SHA-256 mismatch rejects GitHub download and falls back to Docker (retrying with forcePull=true if cached image fails probe).
 		const hostDir2 = await makeTempDir("omp-host-prov-docker-");
-		const extractedImages: string[] = [];
+		const dockerPullFlags: boolean[] = [];
 		const res3 = await ensureNativeForkOmpBinary({
 			currentBin: "/usr/local/bin/upstream-omp",
 			hostDir: hostDir2,
 			platform: "linux",
 			arch: "arm64",
-			probe: async bin => bin.includes("omp.tmp") || bin === path.join(hostDir2, "bin", "omp"),
-			download: async () => false,
-			extractFromDocker: async (image, dest) => {
-				extractedImages.push(image);
-				await fs.writeFile(dest, "fake-docker-fork-binary", { mode: 0o755 });
+			probe: async bin => {
+				if (bin === path.join(hostDir2, "bin", "omp")) return true;
+				const content = await fs.readFile(bin, "utf8").catch(() => "");
+				return content === "fresh-pulled-fork-binary";
+			},
+			fetchExpectedSha256: async () => "0".repeat(64),
+			download: async (_url, dest) => {
+				await fs.writeFile(dest, "tampered-binary", { mode: 0o755 });
+				return true;
+			},
+			extractFromDocker: async (_image, dest, forcePull = false) => {
+				dockerPullFlags.push(forcePull);
+				await fs.writeFile(dest, forcePull ? "fresh-pulled-fork-binary" : "stale-cached-upstream", { mode: 0o755 });
 				return true;
 			},
 		});
 		expect(res3.upgraded).toBe(true);
 		expect(res3.source).toBe("docker-image");
-		expect(extractedImages[0]).toContain("omp-bot-headless");
+		expect(dockerPullFlags).toEqual([false, true]);
 	});
 });

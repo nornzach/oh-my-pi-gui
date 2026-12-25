@@ -81,6 +81,11 @@ interface MarkdownRendererProps {
 	 * re-tokenize the whole fence on every frame.
 	 */
 	streaming?: boolean;
+	/**
+	 * Disable probing or opening local host filesystem paths, local images/videos,
+	 * and local-only workspace navigation (used when rendering remote Bot messages).
+	 */
+	disableLocalPaths?: boolean;
 }
 
 // Hoisted to module scope: stable plugin arrays and component maps keep
@@ -319,6 +324,7 @@ function SessionMarkdownLink({
 }
 
 function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
+	const disableLocalPaths = useContext(DisableLocalPaths);
 	if (!href || href.startsWith("#")) {
 		return (
 			<InsideLink.Provider value={true}>
@@ -330,6 +336,9 @@ function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 	}
 	const sessionTarget = parseSessionLinkUrl(href);
 	if (sessionTarget) {
+		if (disableLocalPaths) {
+			return <code className={INLINE_CODE_CLASS}>{children}</code>;
+		}
 		return (
 			<InsideLink.Provider value={true}>
 				<SessionMarkdownLink href={href} target={sessionTarget}>
@@ -339,6 +348,9 @@ function ExternalLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 		);
 	}
 	const fileTarget = fileTargetFromHref(href);
+	if (fileTarget && disableLocalPaths) {
+		return <code className={INLINE_CODE_CLASS}>{children}</code>;
+	}
 	return (
 		<InsideLink.Provider value={true}>
 			{fileTarget ? (
@@ -412,6 +424,11 @@ export async function setCodeLineNumbersPref(next: boolean): Promise<boolean> {
 /** MarkdownRenderer prop → Pre, threading around the static components map. */
 const CodeLineNumbersOverride = createContext<boolean | undefined>(undefined);
 const StreamingContent = createContext(false);
+const DisableLocalPaths = createContext(false);
+
+export function MarkdownDisableLocalPathsProvider({ disabled, children }: { disabled: boolean; children: ReactNode }) {
+	return <DisableLocalPaths.Provider value={disabled}>{children}</DisableLocalPaths.Provider>;
+}
 
 export function useCodeLineNumbers(): boolean {
 	const override = useContext(CodeLineNumbersOverride);
@@ -550,6 +567,7 @@ function InternalUriChip({
 	target: string;
 	text: string;
 }) {
+	const disableLocalPaths = useContext(DisableLocalPaths);
 	const [copied, setCopied] = useState(false);
 	const copiedTimerRef = useRef<number | null>(null);
 	useEffect(
@@ -569,22 +587,24 @@ function InternalUriChip({
 						? Brain
 						: ScrollText;
 	const handleClick = () => {
-		const ui = useUiStore.getState();
-		if (scheme === "skill") {
-			ui.openSettings("skills");
-			return;
-		}
-		if (scheme === "memory") {
-			ui.openMemory();
-			return;
-		}
-		if (scheme === "pr") {
-			ui.openPrCenter();
-			const prNumber = Number.parseInt(target.replace(/^#/, "").split("/")[0] ?? "", 10);
-			if (Number.isInteger(prNumber) && prNumber > 0) {
-				void usePrCenterStore.getState().select(prNumber);
+		if (!disableLocalPaths) {
+			const ui = useUiStore.getState();
+			if (scheme === "skill") {
+				ui.openSettings("skills");
+				return;
 			}
-			return;
+			if (scheme === "memory") {
+				ui.openMemory();
+				return;
+			}
+			if (scheme === "pr") {
+				ui.openPrCenter();
+				const prNumber = Number.parseInt(target.replace(/^#/, "").split("/")[0] ?? "", 10);
+				if (Number.isInteger(prNumber) && prNumber > 0) {
+					void usePrCenterStore.getState().select(prNumber);
+				}
+				return;
+			}
 		}
 		void copyText(text).then(ok => {
 			if (!ok) return;
@@ -657,6 +677,7 @@ function CommitHashChip({ hash }: { hash: string }) {
 function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 	const insideLink = useContext(InsideLink);
 	const streaming = useContext(StreamingContent);
+	const disableLocalPaths = useContext(DisableLocalPaths);
 	const text = textOf(children);
 	const pathText = useMarkdownFilePath(text);
 	if (!insideLink && isWebUrl(text)) {
@@ -668,13 +689,21 @@ function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 			</WebLink>
 		);
 	}
-	const sessionTarget = !insideLink ? parseSessionLinkUrl(text) : null;
+	const sessionTarget = !insideLink && !disableLocalPaths ? parseSessionLinkUrl(text) : null;
 	if (sessionTarget) {
 		return <SessionProtocolChip text={text} target={sessionTarget} />;
 	}
 	const protocolChip = !insideLink ? parseProtocolChip(text) : null;
 	if (protocolChip) {
 		if (protocolChip.scheme === "agent") {
+			if (disableLocalPaths) {
+				return (
+					<code {...props} data-omp-chip="agent" className={STRUCTURED_CHIP_CLASS}>
+						<Bot aria-hidden className="shrink-0 text-[var(--omp-status-subagents)]" size={11} />
+						<span>{text}</span>
+					</code>
+				);
+			}
 			return <AgentProtocolChip text={text} target={protocolChip.target} />;
 		}
 		if (protocolChip.scheme === "proc") {
@@ -690,7 +719,7 @@ function InlineCode({ children, ...props }: ComponentPropsWithoutRef<"code">) {
 	if (!insideLink && isInlineCommitHash(text)) {
 		return <CommitHashChip hash={text} />;
 	}
-	if (!insideLink && !streaming && looksLikeFilePath(text)) {
+	if (!insideLink && !streaming && !disableLocalPaths && looksLikeFilePath(text)) {
 		return (
 			<PathCode text={pathText} plainClassName={INLINE_CODE_CLASS} linkClassName={LINKED_CODE_CLASS}>
 				{children}
@@ -1010,8 +1039,16 @@ function LocalMarkdownVideo({
 
 function MarkdownVideo({ src, title, autoPlay }: ComponentPropsWithoutRef<"video">) {
 	const t = useT();
+	const disableLocalPaths = useContext(DisableLocalPaths);
 	const classified = classifyImageSrc(src);
-	if (classified.kind !== "local") return <MarkdownImageFallback alt={title || t("markdown.video")} />;
+	if (classified.kind !== "local" || disableLocalPaths) {
+		return (
+			<MarkdownImageFallback
+				alt={title || t("markdown.video")}
+				path={classified.kind === "local" ? classified.path : undefined}
+			/>
+		);
+	}
 	return (
 		<LocalMarkdownVideo path={classified.path} label={title || t("markdown.video")} autoPlay={autoPlay === true} />
 	);
@@ -1019,10 +1056,14 @@ function MarkdownVideo({ src, title, autoPlay }: ComponentPropsWithoutRef<"video
 
 function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"img">) {
 	const t = useT();
+	const disableLocalPaths = useContext(DisableLocalPaths);
 	const classified = classifyImageSrc(typeof src === "string" ? src : undefined);
 	const altText = typeof alt === "string" ? alt : "";
 	if (classified.kind === "none") return <MarkdownImageFallback alt={altText} />;
 	if (classified.kind === "local") {
+		if (disableLocalPaths) {
+			return <MarkdownImageFallback alt={altText} path={classified.path} />;
+		}
 		if (/\.(?:mp4|webm)$/i.test(classified.path)) {
 			return <LocalMarkdownVideo path={classified.path} label={altText} />;
 		}
@@ -1150,16 +1191,21 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
 	codeLineNumbers,
 	singleDollarTextMath = true,
 	streaming = false,
+	disableLocalPaths,
 }: MarkdownRendererProps) {
+	const parentDisabled = useContext(DisableLocalPaths);
+	const effectiveDisableLocalPaths = disableLocalPaths ?? parentDisabled;
 	return (
 		<div className="markdown-body text-[1em] leading-[1.5]">
-			<StreamingContent.Provider value={streaming}>
-				<CodeLineNumbersOverride.Provider value={codeLineNumbers}>
-					<MarkdownSourcePath.Provider value={sourcePath}>
-						<MarkdownTree content={content} singleDollarTextMath={singleDollarTextMath} />
-					</MarkdownSourcePath.Provider>
-				</CodeLineNumbersOverride.Provider>
-			</StreamingContent.Provider>
+			<DisableLocalPaths.Provider value={effectiveDisableLocalPaths}>
+				<StreamingContent.Provider value={streaming}>
+					<CodeLineNumbersOverride.Provider value={codeLineNumbers}>
+						<MarkdownSourcePath.Provider value={sourcePath}>
+							<MarkdownTree content={content} singleDollarTextMath={singleDollarTextMath} />
+						</MarkdownSourcePath.Provider>
+					</CodeLineNumbersOverride.Provider>
+				</StreamingContent.Provider>
+			</DisableLocalPaths.Provider>
 		</div>
 	);
 });

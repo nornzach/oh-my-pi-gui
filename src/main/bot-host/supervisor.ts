@@ -11,6 +11,7 @@ import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import {
 	ensureAgentDbSchemaVersion,
 	mergeAgentDbCredentials,
+	mergeAuthJsonStrings,
 	mergeInstalledPluginsJson,
 	mergeMarketplacesJson,
 	mergeModelsYamlStrings,
@@ -835,27 +836,6 @@ async function writeContainerFileBytes(
 	}
 }
 
-function mergeAuthJsonStrings(existingRaw: string | null, seedRaw: string): string {
-	if (!existingRaw?.trim()) return seedRaw;
-	try {
-		const existing = JSON.parse(existingRaw) as unknown;
-		const seed = JSON.parse(seedRaw) as unknown;
-		if (
-			existing &&
-			typeof existing === "object" &&
-			!Array.isArray(existing) &&
-			seed &&
-			typeof seed === "object" &&
-			!Array.isArray(seed)
-		) {
-			return `${JSON.stringify({ ...(existing as Record<string, unknown>), ...(seed as Record<string, unknown>) }, null, 2)}\n`;
-		}
-	} catch {
-		// fall back to incoming seed when existing auth.json is malformed
-	}
-	return seedRaw;
-}
-
 function repairAndCheckpointAgentDb(dbPath: string): void {
 	const db = new Database(dbPath);
 	try {
@@ -963,16 +943,50 @@ export async function applySeedToHostDir(targetSeedDir: string, sourceDir: strin
 			if (item.isDirectory()) {
 				await copyTreeSafe(srcFull, dstFull);
 			} else if (item.isFile()) {
-				const bytes = await fs.readFile(srcFull).catch(() => null);
+				const [st, bytes] = await Promise.all([
+					fs.stat(srcFull).catch(() => null),
+					fs.readFile(srcFull).catch(() => null),
+				]);
 				if (bytes && bytes.byteLength > 0) {
-					await fs.writeFile(dstFull, bytes, { mode: 0o600 });
+					const mode = st && (st.mode & 0o111) !== 0 ? 0o700 : 0o600;
+					await fs.writeFile(dstFull, bytes, { mode });
+					await fs.chmod(dstFull, mode).catch(() => undefined);
 				}
 			}
 		}
 	};
 
-	for (const folder of ["skills", "managed-skills", "omp-plugins"] as const) {
+	for (const folder of ["skills", "managed-skills"] as const) {
 		await copyTreeSafe(path.join(sourceDir, folder), path.join(targetSeedDir, folder));
+	}
+
+	// Smart-merge omp-plugins registries (keeping portable relative paths in /omp-seed) and copy plugin caches additively.
+	const srcPluginsRoot = path.join(sourceDir, "omp-plugins");
+	const dstPluginsRoot = path.join(targetSeedDir, "omp-plugins");
+	await copyTreeSafe(path.join(srcPluginsRoot, "cache"), path.join(dstPluginsRoot, "cache"));
+	try {
+		const seedInstalled = await fs.readFile(path.join(srcPluginsRoot, "installed_plugins.json"), "utf8");
+		if (seedInstalled.trim()) {
+			await fs.mkdir(dstPluginsRoot, { recursive: true, mode: 0o700 });
+			const dstInstalledPath = path.join(dstPluginsRoot, "installed_plugins.json");
+			const existingInstalled = await fs.readFile(dstInstalledPath, "utf8").catch(() => null);
+			const merged = mergeInstalledPluginsJson(existingInstalled, seedInstalled, "");
+			await fs.writeFile(dstInstalledPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	try {
+		const seedMarketplaces = await fs.readFile(path.join(srcPluginsRoot, "marketplaces.json"), "utf8");
+		if (seedMarketplaces.trim()) {
+			await fs.mkdir(dstPluginsRoot, { recursive: true, mode: 0o700 });
+			const dstMarketplacesPath = path.join(dstPluginsRoot, "marketplaces.json");
+			const existingMarketplaces = await fs.readFile(dstMarketplacesPath, "utf8").catch(() => null);
+			const merged = mergeMarketplacesJson(existingMarketplaces, seedMarketplaces, "");
+			await fs.writeFile(dstMarketplacesPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 	}
 
 	// Preserve non-root host ownership on /omp-seed files when supervisor runs as UID 0 so SSH redeploys stay writable.
@@ -1295,12 +1309,15 @@ async function seedContainerAgentFilesFromSupervisor(
 				if (item.isDirectory()) {
 					await walk(full, rel);
 				} else if (item.isFile()) {
-					const bytes = await fs.readFile(full).catch(() => null);
+					const [st, bytes] = await Promise.all([
+						fs.stat(full).catch(() => null),
+						fs.readFile(full).catch(() => null),
+					]);
 					if (bytes && bytes.byteLength > 0) {
 						out.push({
 							path: prefix ? `${prefix}/${rel}` : rel,
 							kind: "file",
-							mode: 0o600,
+							mode: st && (st.mode & 0o111) !== 0 ? 0o755 : 0o600,
 							content: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
 						});
 					}
@@ -1424,24 +1441,57 @@ async function seedContainerAgentFiles(
 		'  if [ -d "/omp-seed/$dir" ]; then',
 		'    mkdir -p "/data/.omp/agent/$dir"',
 		overwrite
-			? '    cp -R "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true'
-			: '    cp -Rn "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true',
+			? '    cp -Rp "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || cp -R "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true'
+			: '    cp -Rnp "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || cp -Rn "/omp-seed/$dir/." "/data/.omp/agent/$dir/" 2>/dev/null || true',
 		"  fi",
 		"done",
+		'if [ -d "/omp-seed/omp-plugins/cache" ]; then',
+		"  mkdir -p /data/.omp/plugins/cache",
+		'  cp -Rp "/omp-seed/omp-plugins/cache/." "/data/.omp/plugins/cache/" 2>/dev/null || cp -R "/omp-seed/omp-plugins/cache/." "/data/.omp/plugins/cache/" 2>/dev/null || true',
+		"fi",
 	].join("\n");
 	await docker(["exec", containerNameValue, "sh", "-c", script], undefined, 15_000);
-	// Merge mcp.json safely when mounted inside bot container.
+	// Merge mcp.json, installed_plugins.json, and marketplaces.json safely when mounted inside bot container.
 	const seedMcp = await readContainerFileText(containerNameValue, "/omp-seed/mcp.json");
 	if (seedMcp?.trim()) {
 		const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json");
 		if (!existingMcp || overwrite) {
-			const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+			const merged = mergeMcpJsonStrings(existingMcp, seedMcp, {
+				includeSecrets: overwrite || process.env.OMP_BOT_SEED_MCP_SECRETS === "1",
+				preferSeed: overwrite,
+			});
 			await writeContainerFileBytes(
 				containerNameValue,
 				"/data/.omp/agent/mcp.json",
 				new TextEncoder().encode(merged),
 			);
 		}
+	}
+	const seedInstalled = await readContainerFileText(
+		containerNameValue,
+		"/omp-seed/omp-plugins/installed_plugins.json",
+	);
+	if (seedInstalled?.trim()) {
+		const existingInstalled = await readContainerFileText(
+			containerNameValue,
+			"/data/.omp/plugins/installed_plugins.json",
+		);
+		const merged = mergeInstalledPluginsJson(existingInstalled, seedInstalled, "/data/.omp");
+		await writeContainerFileBytes(
+			containerNameValue,
+			"/data/.omp/plugins/installed_plugins.json",
+			new TextEncoder().encode(merged),
+		);
+	}
+	const seedMarketplaces = await readContainerFileText(containerNameValue, "/omp-seed/omp-plugins/marketplaces.json");
+	if (seedMarketplaces?.trim()) {
+		const existingMarketplaces = await readContainerFileText(containerNameValue, "/data/.omp/marketplaces.json");
+		const merged = mergeMarketplacesJson(existingMarketplaces, seedMarketplaces, "/data/.omp");
+		await writeContainerFileBytes(
+			containerNameValue,
+			"/data/.omp/marketplaces.json",
+			new TextEncoder().encode(merged),
+		);
 	}
 }
 
@@ -1505,6 +1555,8 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 	return Bun.serve<ExecSocket>({
 		port,
 		hostname: "0.0.0.0",
+		// Disable Bun's 10s default idleTimeout so docker pull/reset/command/apply-seed requests (up to 600s) never drop mid-flight.
+		idleTimeout: 0,
 		fetch: async (request, server) => {
 			try {
 				const url = new URL(request.url);

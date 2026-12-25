@@ -861,6 +861,7 @@ export interface BotMigrationGroupRecord {
 }
 
 export interface BotMigrationRoutineRecord {
+	sourceRoutineId?: string;
 	sourceBotId: string;
 	name: string;
 	prompt: string;
@@ -925,6 +926,8 @@ export interface BotMigrationImportOptions {
 	includeWorkspaces?: boolean;
 	includeAgentSeed?: boolean;
 	includeMessages?: boolean;
+	/** Pause migrated enabled local routines after a successful remote sync to avoid duplicate cron runs. */
+	pauseLocalRoutines?: boolean;
 }
 
 export interface BotMigrationResult {

@@ -196,4 +196,45 @@ describe("Local Bot Migration Export", () => {
 		expect(bundle.warnings?.some(w => w.includes("Symlink Bot") && w.includes("external"))).toBe(true);
 		expect(bundle.messages?.some(m => m.content === "Hello world")).toBe(true);
 	});
+
+	it("packs root scripts breadth-first before large subdirectories/attachments and populates sourceRoutineId", async () => {
+		const wsDir = await makeTempDir("omp-mig-bfs-");
+		await fs.mkdir(path.join(wsDir, "attachments"), { recursive: true });
+		await fs.mkdir(path.join(wsDir, "aaa-data"), { recursive: true });
+		for (let i = 0; i < 6; i += 1) {
+			await fs.writeFile(path.join(wsDir, "attachments", `upload-${i}.txt`), `upload ${i}`);
+			await fs.writeFile(path.join(wsDir, "aaa-data", `row-${i}.txt`), `row ${i}`);
+		}
+		// Root file sorting AFTER both `aaa-data` and `attachments` lexicographically must STILL be packed first!
+		await fs.writeFile(path.join(wsDir, "zeta_script.py"), "print('hi')\n");
+
+		const packed = await packWorkspaceDirTarGzBase64(wsDir, { maxFiles: 3 });
+		expect(packed.fileCount).toBe(3);
+		expect(packed.truncated).toBe(true);
+		const tarText = gunzipSync(Buffer.from(packed.base64!, "base64")).toString("utf8");
+		expect(tarText).toContain("zeta_script.py");
+		expect(tarText).toContain("aaa-data/");
+		expect(tarText).not.toContain("attachments/");
+
+		// Verify exported routine carries sourceRoutineId for local pause-after-sync.
+		const tmpDir = await makeTempDir("omp-mig-routine-id-");
+		const store = new LocalBotStore(path.join(tmpDir, "local-bots.db"));
+		cleanups.push(() => store.close());
+		const chief = store.ensureChiefBot(path.join(tmpDir, "workspaces"));
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Morning Digest",
+				prompt: "Summarize updates",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				enabled: true,
+			},
+			Date.now() + 60_000,
+		);
+		const bundle = await buildLocalMigrationBundle(store, () => wsDir, {
+			includeWorkspaces: false,
+			includeAgentSeed: false,
+		});
+		expect(bundle.routines[0]?.sourceRoutineId).toBe(routine.id);
+	});
 });

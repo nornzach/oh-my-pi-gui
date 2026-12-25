@@ -6160,6 +6160,7 @@ export const th: Record<string, string> = {
 	"bots.migration.includeWorkspaces": "คัดลอกไฟล์พื้นที่ทำงานของบอท (สูงสุด 15 MB ต่อบอท)",
 	"bots.migration.includeAgentSeed": "คัดลอกคีย์ API โมเดล skills และ MCP แบบพกพา",
 	"bots.migration.includeMessages": "คัดลอกประวัติแชทส่วนตัวล่าสุด",
+	"bots.migration.pauseLocalRoutines": "หยุดงานประจำในเครื่องที่ย้ายแล้วชั่วคราวหลังซิงค์ (ป้องกันการรันซ้ำ)",
 	"bots.migration.start": "เริ่มซิงค์",
 	"bots.migration.syncing": "กำลังซิงค์…",
 	"bots.migration.connectFirst": "โปรดเชื่อมต่อโฮสต์ระยะไกลก่อนซิงค์บอทในเครื่อง",

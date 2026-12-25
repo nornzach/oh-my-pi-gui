@@ -1278,13 +1278,24 @@ export class LocalBotRuntime {
 			const rawSkills = (res.data as { skills?: unknown }).skills;
 			if (!Array.isArray(rawSkills)) return [];
 			return rawSkills
-				.filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.name === "string")
-				.map(item => ({
-					name: String(item.name),
-					...(typeof item.description === "string" ? { description: item.description } : {}),
-					...(typeof item.source === "string" ? { source: item.source } : {}),
-					...(typeof item.path === "string" ? { path: item.path } : {}),
-				}));
+				.filter(
+					(item): item is Record<string, unknown> =>
+						isRecord(item) && typeof item.name === "string" && item.enabled !== false,
+				)
+				.map(item => {
+					const skillPath =
+						typeof item.location === "string"
+							? item.location
+							: typeof item.path === "string"
+								? item.path
+								: undefined;
+					return {
+						name: String(item.name),
+						...(typeof item.description === "string" ? { description: item.description } : {}),
+						...(typeof item.source === "string" ? { source: item.source } : {}),
+						...(skillPath ? { path: skillPath } : {}),
+					};
+				});
 		} catch {
 			return [];
 		}

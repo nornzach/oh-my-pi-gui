@@ -33,9 +33,11 @@ function lastTextElement(root: Element): Element | null {
 export const StreamingMarkdown = memo(function StreamingMarkdown({
 	content,
 	throttle = true,
+	disableLocalPaths,
 }: {
 	content: string;
 	throttle?: boolean;
+	disableLocalPaths?: boolean;
 }) {
 	const tailLength = useRef(0);
 	const interval = tailLength.current > LARGE_TAIL_CHARS ? LARGE_TAIL_FLUSH_MS : STREAM_FORMAT_FLUSH_MS;
@@ -65,11 +67,13 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 		<div className="omp-streaming" ref={rootRef}>
 			{segments.blocks.map(block => (
 				<div className="omp-streaming-block" key={block.end}>
-					<MarkdownRenderer content={block.content} />
+					<MarkdownRenderer content={block.content} disableLocalPaths={disableLocalPaths} />
 				</div>
 			))}
 			<div className="omp-streaming-tail">
-				{tail.markdown && <MarkdownRenderer content={tail.markdown} streaming />}
+				{tail.markdown && (
+					<MarkdownRenderer content={tail.markdown} streaming disableLocalPaths={disableLocalPaths} />
+				)}
 				{tail.plain && <div className="omp-streaming-plain">{tail.plain}</div>}
 			</div>
 		</div>

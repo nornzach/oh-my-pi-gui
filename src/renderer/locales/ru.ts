@@ -6128,6 +6128,8 @@ export const ru: Record<string, string> = {
 	"bots.migration.includeWorkspaces": "Копировать файлы рабочих областей (до 15 МБ на бота)",
 	"bots.migration.includeAgentSeed": "Копировать API-ключи, модели, skills и переносимый MCP",
 	"bots.migration.includeMessages": "Копировать недавнюю историю личных чатов",
+	"bots.migration.pauseLocalRoutines":
+		"Приостановить перенесённые локальные расписания после синхронизации (без дублей)",
 	"bots.migration.start": "Начать синхронизацию",
 	"bots.migration.syncing": "Синхронизация…",
 	"bots.migration.connectFirst": "Сначала подключитесь к удалённому хосту.",

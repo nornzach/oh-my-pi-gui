@@ -6070,6 +6070,7 @@ export const ko: Locale = {
 	"bots.migration.includeWorkspaces": "봇 워크스페이스 파일 복사 (봇당 최대 15 MB)",
 	"bots.migration.includeAgentSeed": "로컬 API 키, 모델, 스킬 및 이식 가능한 MCP 복사",
 	"bots.migration.includeMessages": "최근 1:1 대화 기록 복사",
+	"bots.migration.pauseLocalRoutines": "동기화 후 마이그레이션된 로컬 루틴 일시 중지 (중복 실행 방지)",
 	"bots.migration.start": "동기화 시작",
 	"bots.migration.syncing": "동기화 중…",
 	"bots.migration.connectFirst": "로컬 봇을 동기화하기 전에 원격 호스트에 연결하세요.",

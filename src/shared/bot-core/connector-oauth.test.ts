@@ -249,4 +249,32 @@ describe("ConnectorOAuthTracker", () => {
 		expect(errRes).toEqual({ ok: false, error: "host unreachable" });
 		expect(events.some(e => e.type === "oauth.resolved" && e.requestId === "missing-req")).toBe(true);
 	});
+
+	it("prefers real external provider url over localhost launchUrl for remote OAuth compatibility", () => {
+		const { tracker, events, openedUrls } = createHarness();
+		const transport: FakeTransport = { name: "remote-sidecar" };
+
+		tracker.handleExtensionUi("bot-remote", transport, {
+			type: "extension_ui_request",
+			id: "open-slack-remote",
+			method: "open_url",
+			url: "https://slack.com/oauth/v2_user/authorize?client_id=123",
+			launchUrl: "http://localhost:3118/launch",
+		});
+		tracker.handleExtensionUi("bot-remote", transport, {
+			type: "extension_ui_request",
+			id: "input-slack-remote",
+			method: "input",
+			title: "Slack OAuth",
+			authCodeFor: "open-slack-remote",
+		});
+
+		expect(openedUrls).toEqual([
+			{ botId: "bot-remote", url: "https://slack.com/oauth/v2_user/authorize?client_id=123" },
+		]);
+		const pendingEvt = events.find(e => e.type === "oauth.pending" && e.requestId === "input-slack-remote");
+		expect(pendingEvt && pendingEvt.type === "oauth.pending" ? pendingEvt.url : undefined).toBe(
+			"https://slack.com/oauth/v2_user/authorize?client_id=123",
+		);
+	});
 });

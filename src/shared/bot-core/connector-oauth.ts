@@ -87,7 +87,8 @@ export class ConnectorOAuthTracker<TTransport> {
 	handleExtensionUi(botId: string, transport: TTransport, request: ExtensionUIRequest): boolean {
 		this.#sweepExpired();
 		if (request.method === "open_url") {
-			const targetUrl = String(request.launchUrl || request.url || "").trim();
+			// Prefer the provider's real external authorization URL over launchUrl (which may point to a remote host's localhost callback server).
+			const targetUrl = String(request.url || request.launchUrl || "").trim();
 			const isHttpUrl = HTTP_URL_RE.test(targetUrl);
 			const connectorId = this.#activeReauth.get(botId);
 			const entryKey = oauthEntryKey(botId, request.id);

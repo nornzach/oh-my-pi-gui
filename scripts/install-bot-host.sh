@@ -861,14 +861,26 @@ install_native_host() {
   # 3. Ensure our fork omp CLI sidecar (with get_mcp_servers/get_plugins/get_marketplaces RPC support) is provisioned
   echo "[phase:pulling-images] Verifying omp CLI sidecar (with connector/MCP/plugin RPC support)..."
   CURRENT_OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
-  OMP_BIN="$(cd "$APP_DIR" && "$BUN_BIN" -e '
+  EXPLICIT_OMP_BIN_FLAG="0"
+  if [ -n "${OMP_BOT_BIN:-}" ]; then
+    EXPLICIT_OMP_BIN_FLAG="1"
+  fi
+  OMP_PROBE_OUT="$(cd "$APP_DIR" && "$BUN_BIN" -e '
     import { ensureNativeForkOmpBinary } from "./src/main/bot-host/native-omp-provisioner";
     const res = await ensureNativeForkOmpBinary({
       currentBin: process.argv[1] || "",
       hostDir: process.argv[2],
+      explicitBin: process.argv[3] === "1",
     });
-    if (res.binPath) process.stdout.write(res.binPath);
-  ' "$CURRENT_OMP_BIN" "$INSTALL_DIR" 2>/dev/null || true)"
+    process.stdout.write(`${res.supportsConnectorRpc ? "1" : "0"}|${res.source}|${res.binPath}`);
+  ' "$CURRENT_OMP_BIN" "$INSTALL_DIR" "$EXPLICIT_OMP_BIN_FLAG" 2>/dev/null || true)"
+  OMP_SUPPORTS_RPC="${OMP_PROBE_OUT%%|*}"
+  OMP_REST="${OMP_PROBE_OUT#*|}"
+  OMP_BIN="${OMP_REST#*|}"
+  if [ "$OMP_PROBE_OUT" = "$OMP_BIN" ]; then
+    OMP_BIN=""
+    OMP_SUPPORTS_RPC="0"
+  fi
   if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
     if ! command -v omp >/dev/null 2>&1; then
       echo "[phase:pulling-images] Falling back to npm omp CLI installation..."
@@ -876,10 +888,14 @@ install_native_host() {
       export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
     fi
     OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
+    OMP_SUPPORTS_RPC="0"
   fi
   if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
     echo "[omp-bot-host] Failed to locate executable 'omp' CLI after installation." >&2
     exit 1
+  fi
+  if [ "$OMP_SUPPORTS_RPC" != "1" ]; then
+    echo "[omp-bot-host] Warning: omp binary at $OMP_BIN lacks connector/plugin RPC support; install omp.app or check GitHub Release access to enable remote Connectors." >&2
   fi
   OMP_CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omp-ver-XXXXXX")"
   CLEANUP_DIRS+=("$OMP_CHECK_DIR")
@@ -894,14 +910,17 @@ install_native_host() {
   if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
     mkdir -p "$HOME/.omp/agent"
     chmod 700 "$HOME/.omp/agent"
-    (cd "$APP_DIR" && printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | "$BUN_BIN" -e '
+    SEED_ERR=""
+    if ! SEED_ERR="$(cd "$APP_DIR" && printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | "$BUN_BIN" -e '
       import { NativeHostSupervisor } from "./src/main/bot-host/native-supervisor";
       const b64 = (await new Response(Bun.stdin.stream()).text()).trim();
       if (b64) {
         const sup = new NativeHostSupervisor({ dataDir: process.argv[1], agentDir: process.argv[2] });
         await sup.applyAgentSeed(b64);
       }
-    ' "$INSTALL_DIR/data" "$HOME/.omp/agent") >/dev/null 2>&1 || true
+    ' "$INSTALL_DIR/data" "$HOME/.omp/agent" 2>&1)"; then
+      echo "[omp-bot-host] Warning: local agent seed merge failed: ${SEED_ERR:-unknown error}" >&2
+    fi
     unset OMP_BOT_AGENT_SEED_TGZ_B64
   fi
 
@@ -962,6 +981,28 @@ set -euo pipefail
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
 GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch -q --depth=1 origin main && GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" reset -q --hard origin/main
+# Refresh managed fork omp sidecar if a newer digest is published, and keep .env's OMP_BOT_BIN in sync.
+if [ -f "$INSTALL_DIR/.env" ]; then
+  set -a
+  . "$INSTALL_DIR/.env"
+  set +a
+fi
+NEXT_OMP_BIN="\$(cd "$APP_DIR" && "$BUN_BIN" -e '
+  import { ensureNativeForkOmpBinary } from "./src/main/bot-host/native-omp-provisioner";
+  const res = await ensureNativeForkOmpBinary({
+    currentBin: process.env.OMP_BOT_BIN || "",
+    hostDir: process.argv[1],
+    forceCheckUpdate: true,
+  });
+  if (res.supportsConnectorRpc && res.binPath) process.stdout.write(res.binPath);
+' "$INSTALL_DIR" 2>/dev/null || true)"
+if [ -n "\$NEXT_OMP_BIN" ] && [ -x "\$NEXT_OMP_BIN" ] && [ -f "$INSTALL_DIR/.env" ]; then
+  TMP_ENV="$INSTALL_DIR/.env.tmp.\$\$"
+  grep -v '^OMP_BOT_BIN=' "$INSTALL_DIR/.env" > "\$TMP_ENV" || true
+  printf 'OMP_BOT_BIN=%q\n' "\$NEXT_OMP_BIN" >> "\$TMP_ENV"
+  chmod 600 "\$TMP_ENV"
+  mv -f "\$TMP_ENV" "$INSTALL_DIR/.env"
+fi
 has_systemd_user_upgrade() {
   command -v systemctl >/dev/null 2>&1 || return 1
   local state=""
@@ -1208,14 +1249,43 @@ fi
 EOF
     chmod +x "$INSTALL_DIR/run-tunnel.sh"
 
-    if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
-      CF_PLIST="$HOME/Library/LaunchAgents/sh.omp.bot-host-tunnel.plist"
-      launchctl bootout "gui/$(id -u)/sh.omp.bot-host-tunnel" 2>/dev/null || launchctl unload "$CF_PLIST" 2>/dev/null || true
-      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
-      : > "$TUNNEL_LOG"
-      CF_LAUNCHD_STARTED="0"
-      if has_macos_gui_session; then
-        cat > "$CF_PLIST" <<EOF
+    # Preserve active Quick Tunnel URL on SSH redeploy when cloudflared is already running for the same origin port.
+    NATIVE_CF_REUSED="0"
+    if [ -z "$TUNNEL_TOKEN" ] && [ -z "$PUBLIC_URL" ] && [ ! -f "$INSTALL_DIR/.tunnel.env" ]; then
+      EXISTING_CF_URL=""
+      if [ -f "$INSTALL_DIR/.tunnel-url" ]; then
+        EXISTING_CF_URL="$(tr -d ' \r\n' < "$INSTALL_DIR/.tunnel-url" 2>/dev/null || true)"
+      fi
+      if [ -z "$EXISTING_CF_URL" ]; then
+        EXISTING_CF_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true)"
+      fi
+      CF_SAME_ORIGIN="0"
+      if [ -f "$INSTALL_DIR/run-tunnel.sh" ] && grep -Fq "http://${TUNNEL_ORIGIN_HOST}:${PORT_NUM}" "$INSTALL_DIR/run-tunnel.sh" 2>/dev/null; then
+        CF_SAME_ORIGIN="1"
+      fi
+      CF_ALIVE="0"
+      if [ "$OS_KERNEL_INIT" = "Darwin" ] && launchctl print "gui/$(id -u)/sh.omp.bot-host-tunnel" >/dev/null 2>&1; then
+        CF_ALIVE="1"
+      elif has_systemd_user && [ "$(systemctl --user is-active omp-bot-host-tunnel.service 2>/dev/null || true)" = "active" ]; then
+        CF_ALIVE="1"
+      elif [ -f "$INSTALL_DIR/cloudflared.pid" ] && kill -0 "$(cat "$INSTALL_DIR/cloudflared.pid" 2>/dev/null || echo 0)" 2>/dev/null; then
+        CF_ALIVE="1"
+      fi
+      if [ "$CF_SAME_ORIGIN" = "1" ] && [ "$CF_ALIVE" = "1" ] && [ -n "$EXISTING_CF_URL" ]; then
+        HOST_URL="$EXISTING_CF_URL"
+        NATIVE_CF_REUSED="1"
+      fi
+    fi
+
+    if [ "$NATIVE_CF_REUSED" = "0" ]; then
+      if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+        CF_PLIST="$HOME/Library/LaunchAgents/sh.omp.bot-host-tunnel.plist"
+        launchctl bootout "gui/$(id -u)/sh.omp.bot-host-tunnel" 2>/dev/null || launchctl unload "$CF_PLIST" 2>/dev/null || true
+        stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
+        : > "$TUNNEL_LOG"
+        CF_LAUNCHD_STARTED="0"
+        if has_macos_gui_session; then
+          cat > "$CF_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1230,22 +1300,22 @@ EOF
 </dict>
 </plist>
 EOF
-        if launchctl bootstrap "gui/$(id -u)" "$CF_PLIST" 2>/dev/null || launchctl load -w "$CF_PLIST" 2>/dev/null; then
-          CF_LAUNCHD_STARTED="1"
+          if launchctl bootstrap "gui/$(id -u)" "$CF_PLIST" 2>/dev/null || launchctl load -w "$CF_PLIST" 2>/dev/null; then
+            CF_LAUNCHD_STARTED="1"
+          fi
         fi
-      fi
-      if [ "$CF_LAUNCHD_STARTED" != "1" ]; then
-        rm -f "$CF_PLIST"
-        nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
-        echo $! > "$INSTALL_DIR/cloudflared.pid"
-      fi
-    elif has_systemd_user; then
-      UNIT_DIR="$HOME/.config/systemd/user"
-      mkdir -p "$UNIT_DIR"
-      systemctl --user stop omp-bot-host-tunnel.service 2>/dev/null || true
-      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
-      : > "$TUNNEL_LOG"
-      cat > "$UNIT_DIR/omp-bot-host-tunnel.service" <<EOF
+        if [ "$CF_LAUNCHD_STARTED" != "1" ]; then
+          rm -f "$CF_PLIST"
+          nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
+          echo $! > "$INSTALL_DIR/cloudflared.pid"
+        fi
+      elif has_systemd_user; then
+        UNIT_DIR="$HOME/.config/systemd/user"
+        mkdir -p "$UNIT_DIR"
+        systemctl --user stop omp-bot-host-tunnel.service 2>/dev/null || true
+        stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
+        : > "$TUNNEL_LOG"
+        cat > "$UNIT_DIR/omp-bot-host-tunnel.service" <<EOF
 [Unit]
 Description=omp Native Bot Host Tunnel
 After=omp-bot-host.service
@@ -1260,17 +1330,18 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
-      if ! (systemctl --user daemon-reload >/dev/null 2>&1 \
-        && systemctl --user enable -q omp-bot-host-tunnel.service >/dev/null 2>&1 \
-        && systemctl --user restart omp-bot-host-tunnel.service >/dev/null 2>&1); then
+        if ! (systemctl --user daemon-reload >/dev/null 2>&1 \
+          && systemctl --user enable -q omp-bot-host-tunnel.service >/dev/null 2>&1 \
+          && systemctl --user restart omp-bot-host-tunnel.service >/dev/null 2>&1); then
+          nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
+          echo $! > "$INSTALL_DIR/cloudflared.pid"
+        fi
+      else
+        stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
+        : > "$TUNNEL_LOG"
         nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
         echo $! > "$INSTALL_DIR/cloudflared.pid"
       fi
-    else
-      stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
-      : > "$TUNNEL_LOG"
-      nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
-      echo $! > "$INSTALL_DIR/cloudflared.pid"
     fi
 
     if [ -z "$HOST_URL" ]; then
@@ -1291,6 +1362,10 @@ EOF
         fi
         exit 1
       fi
+    fi
+    if [ -z "$TUNNEL_TOKEN" ] && [ -n "$HOST_URL" ]; then
+      printf '%s\n' "$HOST_URL" > "$INSTALL_DIR/.tunnel-url"
+      chmod 600 "$INSTALL_DIR/.tunnel-url"
     fi
   else
     # Switching to direct mode: ensure any previous cloudflared tunnel service/process is stopped and disabled.
@@ -1334,7 +1409,9 @@ if [ -z "$SUPERVISOR_TOKEN" ]; then
 fi
 
 DOCKER_SEED_MERGE_TGZ=""
+DOCKER_SEED_RECEIVED="0"
 if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
+  DOCKER_SEED_RECEIVED="1"
   SEED_DIR="$INSTALL_DIR/agent-seed"
   # Never rm -rf "$SEED_DIR": preserve the directory inode so an already-running supervisor's /omp-seed bind mount never detaches.
   mkdir -p "$SEED_DIR"
@@ -1364,15 +1441,24 @@ if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
     for skill_root in skills managed-skills; do
       if [ -d "$DOCKER_SEED_EXTRACT/$skill_root" ]; then
         mkdir -p "$SEED_DIR/$skill_root"
-        cp -R "$DOCKER_SEED_EXTRACT/$skill_root/." "$SEED_DIR/$skill_root/" 2>/dev/null || true
+        cp -Rp "$DOCKER_SEED_EXTRACT/$skill_root/." "$SEED_DIR/$skill_root/" 2>/dev/null || cp -R "$DOCKER_SEED_EXTRACT/$skill_root/." "$SEED_DIR/$skill_root/" 2>/dev/null || true
       fi
     done
+    if [ -d "$DOCKER_SEED_EXTRACT/omp-plugins" ]; then
+      if [ ! -d "$SEED_DIR/omp-plugins" ]; then
+        mkdir -p "$SEED_DIR/omp-plugins"
+        cp -Rp "$DOCKER_SEED_EXTRACT/omp-plugins/." "$SEED_DIR/omp-plugins/" 2>/dev/null || cp -R "$DOCKER_SEED_EXTRACT/omp-plugins/." "$SEED_DIR/omp-plugins/" 2>/dev/null || true
+      else
+        NEEDS_SUPERVISOR_MERGE="1"
+      fi
+    fi
     if [ "$(id -u)" = "1000" ]; then
       find "$SEED_DIR" -type d -exec chmod 700 {} + 2>/dev/null || true
-      find "$SEED_DIR" -type f -exec chmod 600 {} + 2>/dev/null || true
+      # Preserve owner execute bits on skill/plugin scripts while keeping files owner-private.
+      find "$SEED_DIR" -type f -exec chmod u+rw,go-rwx {} + 2>/dev/null || true
     else
       find "$SEED_DIR" -type d -exec chmod 755 {} + 2>/dev/null || true
-      find "$SEED_DIR" -type f -exec chmod 644 {} + 2>/dev/null || true
+      find "$SEED_DIR" -type f -exec chmod u+rw,go+r,go-w {} + 2>/dev/null || true
     fi
     OMP_BOT_AGENT_SEED_DIR="$SEED_DIR"
     if [ "$NEEDS_SUPERVISOR_MERGE" = "1" ]; then
@@ -1454,6 +1540,10 @@ PERSIST_OMP_BOT_CPUS="${OMP_BOT_CPUS:-$(read_prev_env OMP_BOT_CPUS)}"
 PERSIST_OMP_BOT_MEMORY_MB="${OMP_BOT_MEMORY_MB:-$(read_prev_env OMP_BOT_MEMORY_MB)}"
 PERSIST_OMP_BOT_TRUST_PROXY="${OMP_BOT_TRUST_PROXY:-$(read_prev_env OMP_BOT_TRUST_PROXY)}"
 PERSIST_OMP_BOT_DOCKER_SOCK="${OMP_BOT_DOCKER_SOCK:-$(read_prev_env OMP_BOT_DOCKER_SOCK)}"
+PERSIST_OMP_BOT_SEED_MCP_SECRETS="${OMP_BOT_SEED_MCP_SECRETS:-$(read_prev_env OMP_BOT_SEED_MCP_SECRETS)}"
+if [ -z "$PERSIST_OMP_BOT_SEED_MCP_SECRETS" ] && [ "$DOCKER_SEED_RECEIVED" = "1" ]; then
+  PERSIST_OMP_BOT_SEED_MCP_SECRETS="1"
+fi
 
 cat > "$ENV_FILE" <<EOF
 SUPERVISOR_TOKEN=$SUPERVISOR_TOKEN
@@ -1463,6 +1553,7 @@ OMP_BOT_HEADLESS_IMAGE=$HEADLESS_IMAGE
 OMP_BOT_BIND=$BIND_ADDR
 OMP_BOT_AUTH_FILE=${OMP_BOT_AUTH_FILE:-}
 OMP_BOT_AGENT_SEED_DIR=${OMP_BOT_AGENT_SEED_DIR:-}
+OMP_BOT_SEED_MCP_SECRETS=${PERSIST_OMP_BOT_SEED_MCP_SECRETS}
 OMP_BOT_AUTH_GATEWAY_URL=${PERSIST_OMP_BOT_AUTH_GATEWAY_URL}
 OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE=${PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE}
 OMP_BOT_AUTH_GATEWAY_MODELS=${PERSIST_OMP_BOT_AUTH_GATEWAY_MODELS}
@@ -1584,6 +1675,7 @@ services:
       OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_AUTH_FILE: \${OMP_BOT_AUTH_FILE:-}
       OMP_BOT_AGENT_SEED_DIR: ${OMP_BOT_AGENT_SEED_DIR:-}
+      OMP_BOT_SEED_MCP_SECRETS: \${OMP_BOT_SEED_MCP_SECRETS:-}
       OMP_BOT_AUTH_GATEWAY_URL: \${OMP_BOT_AUTH_GATEWAY_URL:-}
       OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE: \${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}
       OMP_BOT_AUTH_GATEWAY_MODELS: \${OMP_BOT_AUTH_GATEWAY_MODELS:-}

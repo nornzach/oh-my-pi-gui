@@ -533,6 +533,8 @@ export class BotRuntime {
 	#idleSweepTimer: NodeJS.Timeout | null = null;
 	#upgradeInProgress = false;
 	#upgradeWatchdogTimer: NodeJS.Timeout | null = null;
+	#forkOmpRpcSupported: boolean;
+	#ompReadyGate: Promise<void> | null = null;
 	#disposed = false;
 	#nextId = 0;
 
@@ -548,6 +550,7 @@ export class BotRuntime {
 			hostBackend?: RemoteHostBackend;
 			hostPlatform?: string;
 			upgradeCommand?: string;
+			forkOmpRpcSupported?: boolean;
 		},
 	) {
 		this.#store = store;
@@ -555,6 +558,7 @@ export class BotRuntime {
 		this.#events = events;
 		this.#hostBackend = options?.hostBackend ?? supervisor.backend ?? "docker";
 		this.#hostPlatform = options?.hostPlatform ?? process.platform;
+		this.#forkOmpRpcSupported = options?.forkOmpRpcSupported ?? true;
 		this.#upgradeCommand = options?.upgradeCommand?.trim() || process.env.OMP_BOT_UPGRADE_CMD?.trim() || null;
 		this.#maxRunRetries = Math.max(0, options?.maxRunRetries ?? BOT_RUN_MAX_RETRIES);
 		this.#retryBaseDelayMs = Math.max(1, options?.retryBaseDelayMs ?? BOT_RUN_RETRY_BASE_MS);
@@ -583,6 +587,26 @@ export class BotRuntime {
 
 	get hostPlatform(): string {
 		return this.#hostPlatform;
+	}
+
+	get forkOmpRpcSupported(): boolean {
+		return this.#forkOmpRpcSupported;
+	}
+
+	setForkOmpRpcSupported(supported: boolean): void {
+		this.#forkOmpRpcSupported = supported;
+	}
+
+	setOmpReadyGate(promise: Promise<void> | null): void {
+		this.#ompReadyGate = promise;
+	}
+
+	workspaceDirFor(botId: string): string | undefined {
+		try {
+			return this.#supervisor.workspaceDirFor?.(botId);
+		} catch {
+			return undefined;
+		}
 	}
 
 	#sweepIdleSessions(): void {
@@ -1008,6 +1032,16 @@ export class BotRuntime {
 		const persisted: BotAttachment[] = [];
 		const images: ImageContent[] = [];
 		const lines: string[] = [];
+		const isNative = this.#hostBackend === "native";
+		const singleNativeWs =
+			isNative && (!extraTargetBotIds || extraTargetBotIds.length === 0)
+				? this.#supervisor.workspaceDirFor?.(botId)
+				: undefined;
+		const toPromptPath = (virtualPath: string): string => {
+			if (!isNative || !virtualPath.startsWith("/data/workspace/")) return virtualPath;
+			const rel = virtualPath.slice("/data/workspace/".length);
+			return singleNativeWs ? path.join(singleNativeWs, rel) : `./${rel}`;
+		};
 		const allTargets = [...new Set([botId, ...(extraTargetBotIds ?? [])])];
 		// Ensure target Docker containers are running before staging files so stopped/uncreated containers never drop attachments (SB-P1-5).
 		if (
@@ -1074,16 +1108,21 @@ export class BotRuntime {
 					: {}),
 			});
 			if (stagedPath) {
-				lines.push(`- [${att.kind}] ${attName} (${attMime}, ${attSize} B) -> ${stagedPath}`);
+				lines.push(`- [${att.kind}] ${attName} (${attMime}, ${attSize} B) -> ${toPromptPath(stagedPath)}`);
 			} else {
 				lines.push(
 					`- [${att.kind}] ${attName} (${attMime}, ${attSize} B) [not staged: file data was not uploaded]`,
 				);
 			}
 		}
+		const stagedHeader = isNative
+			? singleNativeWs
+				? `[Attached files saved in ${path.join(singleNativeWs, "attachments")}]`
+				: "[Attached files saved in ./attachments inside your workspace]"
+			: "[Attached files saved in /data/workspace/attachments]";
 		const promptSuffix =
 			lines.length > 0
-				? `\n\n[Attached files saved in /data/workspace/attachments]\n${lines.join("\n")}\nInspect inline images directly when supported, or read/process the staged paths with your tools.`
+				? `\n\n${stagedHeader}\n${lines.join("\n")}\nInspect inline images directly when supported, or read/process the staged paths with your tools.`
 				: "";
 		return { persisted, images, promptSuffix };
 	}
@@ -1708,12 +1747,17 @@ export class BotRuntime {
 					container.memoryMb !== null &&
 					container.memoryMb !== undefined &&
 					Math.abs(container.memoryMb - bot.containerMemoryMb) > 16));
+		const nativeWorkDir =
+			this.#hostBackend === "native"
+				? (this.#supervisor.workspaceDirFor?.(botId) ?? existing.workDir)
+				: existing.workDir;
 		const computer: BotComputer = {
 			...existing,
 			botId,
 			state: container.state,
 			containerId: container.id,
 			ip: container.ip,
+			...(nativeWorkDir ? { workDir: nativeWorkDir } : {}),
 			takeover: container.state === "running" ? existing.takeover : false,
 			profile: actualProfile,
 			image: container.image ?? existing.image ?? null,
@@ -2064,7 +2108,15 @@ export class BotRuntime {
 					const name =
 						m.senderKind === "user" ? "User" : (latestBots.find(b => b.id === m.senderBotId)?.name ?? "Bot");
 					const attSummary = m.attachments?.length
-						? ` [Attachments: ${m.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
+						? ` [Attachments: ${m.attachments
+								.map(a => {
+									const displayPath =
+										this.#hostBackend === "native" && a.path?.startsWith("/data/workspace/")
+											? `./${a.path.slice("/data/workspace/".length)}`
+											: a.path;
+									return `${a.name}${displayPath ? ` (${displayPath})` : ""}`;
+								})
+								.join(", ")}]`
 						: "";
 					return `[${name}]: ${m.content}${attSummary}`;
 				})
@@ -2805,6 +2857,7 @@ export class BotRuntime {
 				typeof this.#supervisor.listSessionFiles === "function"
 					? await this.#supervisor.listSessionFiles(botId).catch(() => [])
 					: await this.#supervisor.listFiles(botId, "/data/.omp/agent/sessions").catch(() => []);
+			const nativeCwd = this.#supervisor.workspaceDirFor?.(botId) ?? "/data/workspace";
 			return entries
 				.filter(entry => entry.kind === "file" && entry.name.endsWith(".jsonl"))
 				.sort((a, b) => b.updatedAt - a.updatedAt)
@@ -2812,7 +2865,7 @@ export class BotRuntime {
 				.map(entry => ({
 					id: path.posix.basename(entry.path, ".jsonl"),
 					path: entry.path,
-					cwd: "/data/workspace",
+					cwd: nativeCwd,
 					title: path.posix.basename(entry.path, ".jsonl"),
 					firstMessage: "",
 					messageCount: 0,
@@ -2916,9 +2969,23 @@ export class BotRuntime {
 	#createRemoteOmpBridge(bot: BotProfile): OmpEcosystemBridge {
 		return new OmpEcosystemBridge({
 			runRpc: (cmd, timeoutMs) => this.#sendRpcCommand(bot, cmd, timeoutMs),
-			// Each remote bot container has its own isolated /data volume; Core already reloads
-			// the acting container's sidecar, so never broadcast reload_plugins to unrelated containers.
-			reloadOtherSidecars: async () => {},
+			// Docker containers have isolated /data volumes; Native mode shares ~/.omp across all bots,
+			// so broadcast reload_plugins (or mark busy sessions stale) to sibling Native sessions.
+			reloadOtherSidecars: async () => {
+				if (this.#hostBackend !== "native") return;
+				for (const [otherBotId, sess] of this.#sessions) {
+					if (otherBotId === bot.id) continue;
+					if (this.#running.has(otherBotId) || this.#activeRuns.has(otherBotId)) {
+						this.#staleSessions.add(otherBotId);
+						continue;
+					}
+					try {
+						sess.session.send({ type: "reload_plugins", id: `reload-${randomUUID().slice(0, 8)}` });
+					} catch {
+						this.#closeSession(otherBotId);
+					}
+				}
+			},
 			readRawMcpConfig: (name, scope) => this.#readRawMcpConfig(bot, name, scope),
 			fetchStats: async (endpoint, params) => this.#queryRemoteUsageStats(endpoint, params),
 			listSessions: async () => await this.#listContainerSessions(bot.id),
@@ -2944,13 +3011,24 @@ export class BotRuntime {
 			const res = await this.#sendRpcCommand(bot, { type: "get_skills" }, 15_000);
 			if (!res.success || !isRecord(res.data) || !Array.isArray(res.data.skills)) return [];
 			return res.data.skills
-				.filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.name === "string")
-				.map(item => ({
-					name: String(item.name),
-					...(typeof item.description === "string" ? { description: item.description } : {}),
-					...(typeof item.source === "string" ? { source: item.source } : {}),
-					...(typeof item.path === "string" ? { path: item.path } : {}),
-				}));
+				.filter(
+					(item): item is Record<string, unknown> =>
+						isRecord(item) && typeof item.name === "string" && item.enabled !== false,
+				)
+				.map(item => {
+					const skillPath =
+						typeof item.location === "string"
+							? item.location
+							: typeof item.path === "string"
+								? item.path
+								: undefined;
+					return {
+						name: String(item.name),
+						...(typeof item.description === "string" ? { description: item.description } : {}),
+						...(typeof item.source === "string" ? { source: item.source } : {}),
+						...(skillPath ? { path: skillPath } : {}),
+					};
+				});
 		} catch {
 			return [];
 		}
@@ -3337,6 +3415,9 @@ export class BotRuntime {
 			};
 			let lastErrorLog: string | null = null;
 			try {
+				if (this.#ompReadyGate) {
+					await this.#ompReadyGate.catch(() => undefined);
+				}
 				session = await this.#supervisor.connectExec(
 					sessionBot,
 					routineToken,
@@ -3936,15 +4017,19 @@ export class BotRuntime {
 		}
 	}
 
-	recycleSessions(): void {
+	recycleSessions(options?: { emitConnectorsUpdated?: boolean }): void {
 		for (const botId of [...this.#sessions.keys()]) {
-			if (this.#running.has(botId) || this.#activeRuns.has(botId)) {
+			const hasInFlightRpc = [...this.#rpcWaiters.values()].some(w => w.botId === botId);
+			if (this.#running.has(botId) || this.#activeRuns.has(botId) || hasInFlightRpc) {
 				this.#staleSessions.add(botId);
 			} else {
 				this.#closeSession(botId);
 			}
 		}
 		this.#modelsCache = null;
+		if (options?.emitConnectorsUpdated) {
+			this.#events.emit({ type: "connectors.updated", botId: "" });
+		}
 	}
 
 	#closeSession(botId: string): void {
@@ -5557,7 +5642,7 @@ export class BotRuntime {
 				"migration-import",
 				"seed-merge-v2",
 				"migration-ecosystem-v2",
-				"fork-omp-rpc",
+				...(this.#forkOmpRpcSupported ? ["fork-omp-rpc"] : []),
 				...(canSelfUpgrade ? ["host-upgrade"] : []),
 				...(this.#hostBackend === "native" ? ["native-host"] : []),
 			],
@@ -5687,6 +5772,7 @@ export class BotRuntime {
 
 		const remoteChief = this.#store.ensureChiefBot();
 		const sourceWorkspaceBySourceBotId = new Map<string, string>();
+		const updatedOrCreatedBotIds = new Set<string>();
 		const rewriteWorkspacePaths = (text: string, sourceBotId: string, targetBotId: string): string => {
 			const srcWs = sourceWorkspaceBySourceBotId.get(sourceBotId);
 			if (!srcWs || !text || !targetBotId) return text;
@@ -5762,6 +5848,7 @@ export class BotRuntime {
 				botIdMap[src.sourceBotId] = remoteChief.id;
 				if (conflictStrategy === "merge") {
 					await this.updateBot(remoteChief.id, buildBotPatch(remoteChief.id));
+					updatedOrCreatedBotIds.add(remoteChief.id);
 					botsUpdated += 1;
 				} else {
 					botsSkipped += 1;
@@ -5776,6 +5863,7 @@ export class BotRuntime {
 					botsSkipped += 1;
 				} else {
 					await this.updateBot(existing.id, buildBotPatch(existing.id));
+					updatedOrCreatedBotIds.add(existing.id);
 					botsUpdated += 1;
 				}
 				continue;
@@ -5785,6 +5873,7 @@ export class BotRuntime {
 				...buildBotPatch(""),
 			});
 			botIdMap[src.sourceBotId] = created.id;
+			updatedOrCreatedBotIds.add(created.id);
 			if (typeof src.instructions === "string" && sourceWorkspaceBySourceBotId.has(src.sourceBotId)) {
 				const rewritten = rewriteWorkspacePaths(src.instructions, src.sourceBotId, created.id);
 				if (rewritten !== created.instructions) {
@@ -5793,6 +5882,42 @@ export class BotRuntime {
 			}
 			existingByName.set(key, this.#store.getBot(created.id) ?? created);
 			botsCreated += 1;
+		}
+
+		// Build a longest-prefix-first replacement table across ALL mapped bots so cross-bot
+		// references (instructions, group notices, routines, memories, messages) rewrite cleanly.
+		const workspaceReplacementBySrc = new Map<string, string>();
+		for (const [sourceBotId, srcWs] of sourceWorkspaceBySourceBotId) {
+			const targetBotId = botIdMap[sourceBotId];
+			if (!targetBotId) continue;
+			const cleanSrc = srcWs.replace(/[/\\]+$/, "");
+			const cleanDst = (this.#supervisor.workspaceDirFor?.(targetBotId) ?? "/data/workspace").replace(/[/\\]+$/, "");
+			if (cleanSrc && cleanSrc !== cleanDst) {
+				workspaceReplacementBySrc.set(cleanSrc, cleanDst);
+			}
+		}
+		const allWorkspacePathPairs = [...workspaceReplacementBySrc.entries()]
+			.sort((a, b) => b[0].length - a[0].length)
+			.map(([src, dst]) => ({ src, dst }));
+		const rewriteAllWorkspacePaths = (text: string): string => {
+			if (!text || allWorkspacePathPairs.length === 0) return text;
+			let out = text;
+			for (const pair of allWorkspacePathPairs) {
+				out = out.replaceAll(`${pair.src}/`, `${pair.dst}/`).replaceAll(pair.src, pair.dst);
+			}
+			return out;
+		};
+
+		// Second pass on created/updated bot instructions for cross-bot workspace path references.
+		if (allWorkspacePathPairs.length > 0) {
+			for (const targetBotId of updatedOrCreatedBotIds) {
+				const botRecord = this.#store.getBot(targetBotId);
+				if (!botRecord?.instructions) continue;
+				const rewritten = rewriteAllWorkspacePaths(botRecord.instructions);
+				if (rewritten !== botRecord.instructions) {
+					await this.updateBot(targetBotId, { instructions: rewritten });
+				}
+			}
 		}
 
 		const existingGroupsByName = new Map<string, BotGroup>();
@@ -5821,7 +5946,7 @@ export class BotRuntime {
 					const mergedMembers = [...new Set([...existing.memberIds, ...mappedMembers])];
 					this.updateGroup(existing.id, {
 						memberIds: mergedMembers,
-						notice: srcGroup.notice ?? existing.notice,
+						notice: srcGroup.notice !== undefined ? rewriteAllWorkspacePaths(srcGroup.notice) : existing.notice,
 						mode: srcGroup.mode === "admin" || srcGroup.mode === "everyone" ? srcGroup.mode : existing.mode,
 						adminBotId: mappedAdmin ?? existing.adminBotId,
 						...(srcGroup.section !== undefined ? { section: srcGroup.section } : {}),
@@ -5833,7 +5958,7 @@ export class BotRuntime {
 				const created = this.createGroup({
 					name: srcGroup.name.trim(),
 					memberIds: mappedMembers,
-					notice: srcGroup.notice ?? "",
+					notice: rewriteAllWorkspacePaths(srcGroup.notice ?? ""),
 					mode: srcGroup.mode === "admin" || srcGroup.mode === "everyone" ? srcGroup.mode : "everyone",
 					adminBotId: mappedAdmin,
 					...(srcGroup.section !== undefined ? { section: srcGroup.section } : {}),
@@ -5871,10 +5996,10 @@ export class BotRuntime {
 				warnings.push(`Skipped routine "${srcRoutine.name}": ${scheduleCheck.error}`);
 				continue;
 			}
-			const rewrittenPrompt = rewriteWorkspacePaths(srcRoutine.prompt, srcRoutine.sourceBotId, targetBotId);
+			const rewrittenPrompt = rewriteAllWorkspacePaths(srcRoutine.prompt);
 			const rewrittenPrecheck =
 				typeof srcRoutine.precheckCommand === "string"
-					? rewriteWorkspacePaths(srcRoutine.precheckCommand, srcRoutine.sourceBotId, targetBotId)
+					? rewriteAllWorkspacePaths(srcRoutine.precheckCommand)
 					: srcRoutine.precheckCommand;
 			const dedupKey = `${srcRoutine.name.trim().toLowerCase()}|${canonicalScheduleKey(scheduleCheck.schedule)}`;
 			let existingMap = existingRoutinesByBot.get(targetBotId);
@@ -5944,14 +6069,15 @@ export class BotRuntime {
 				if (!mapped) continue;
 				scopeId = mapped;
 			}
-			const dedupKey = `${srcMem.scope}|${scopeId}|${srcMem.content.trim().toLowerCase()}`;
+			const rewrittenContent = rewriteAllWorkspacePaths(srcMem.content.trim());
+			const dedupKey = `${srcMem.scope}|${scopeId}|${rewrittenContent.toLowerCase()}`;
 			if (existingMemories.has(dedupKey)) continue;
 			try {
 				this.addMemory({
 					scope: srcMem.scope,
 					scopeId,
 					kind: srcMem.kind ?? "note",
-					content: srcMem.content.trim(),
+					content: rewrittenContent,
 					pinned: srcMem.pinned === true,
 					author: srcMem.author || "migration",
 				});
@@ -5979,9 +6105,10 @@ export class BotRuntime {
 					typeof srcMsg.createdAt === "number" && Number.isFinite(srcMsg.createdAt) && srcMsg.createdAt > 0
 						? Math.min(Math.round(srcMsg.createdAt), Date.now())
 						: Date.now();
-				const msgKey = `${srcMsg.role}|${createdAt}|${srcMsg.content.trim()}`;
+				const rewrittenMsg = rewriteAllWorkspacePaths(srcMsg.content);
+				const msgKey = `${srcMsg.role}|${createdAt}|${rewrittenMsg.trim()}`;
 				if (existingSet.has(msgKey)) continue;
-				const added = this.#store.addMessage(targetBotId, srcMsg.role, srcMsg.content, null, { createdAt });
+				const added = this.#store.addMessage(targetBotId, srcMsg.role, rewrittenMsg, null, { createdAt });
 				this.#events.emit({ type: "message.created", message: added });
 				existingSet.add(msgKey);
 				maxImportedTsByBot.set(targetBotId, Math.max(maxImportedTsByBot.get(targetBotId) ?? 0, added.createdAt));
@@ -6066,7 +6193,9 @@ export class BotRuntime {
 					} else {
 						await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, mappedTargets);
 						agentSeedApplied = true;
-						this.#modelsCache = null;
+						// Native bots share ~/.omp/agent: recycle ALL active sessions (idle closed immediately,
+						// busy/in-flight marked stale) so pre-existing remote bots pick up the new seed too.
+						this.recycleSessions({ emitConnectorsUpdated: true });
 					}
 				}
 			} catch (err) {
@@ -6101,7 +6230,10 @@ export class BotRuntime {
 		}
 
 		for (const targetBotId of new Set(Object.values(botIdMap))) {
-			if (!this.#running.has(targetBotId) && !this.#activeRuns.has(targetBotId)) {
+			const hasInFlightRpc = [...this.#rpcWaiters.values()].some(w => w.botId === targetBotId);
+			if (this.#running.has(targetBotId) || this.#activeRuns.has(targetBotId) || hasInFlightRpc) {
+				this.#staleSessions.add(targetBotId);
+			} else {
 				this.#closeSession(targetBotId);
 			}
 		}

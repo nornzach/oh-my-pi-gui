@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,15 +12,19 @@ const DEFAULT_HEADLESS_IMAGE = process.env.OMP_BOT_HEADLESS_IMAGE?.trim() || "gh
 const PROBE_TIMEOUT_MS = 10_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const DOCKER_TIMEOUT_MS = 180_000;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export interface EnsureNativeForkOmpOptions {
 	currentBin: string;
 	hostDir: string;
 	platform?: NodeJS.Platform;
 	arch?: string;
+	explicitBin?: boolean;
+	forceCheckUpdate?: boolean;
 	probe?: (binPath: string) => Promise<boolean>;
 	download?: (url: string, destPath: string) => Promise<boolean>;
-	extractFromDocker?: (image: string, destPath: string) => Promise<boolean>;
+	fetchExpectedSha256?: (shaUrl: string) => Promise<string | null>;
+	extractFromDocker?: (image: string, destPath: string, forcePull?: boolean) => Promise<boolean>;
 }
 
 export interface EnsureNativeForkOmpResult {
@@ -40,15 +46,39 @@ function sidecarAssetName(platform: NodeJS.Platform, arch: string): string | nul
 async function isExecutableFile(filePath: string): Promise<boolean> {
 	try {
 		const st = await fs.stat(filePath);
-		return st.isFile() && st.size > 0;
+		if (!st.isFile() || st.size === 0) return false;
+		await fs.access(filePath, fsConstants.X_OK);
+		return true;
 	} catch {
 		return false;
+	}
+}
+
+async function sha256OfFile(filePath: string): Promise<string> {
+	const bytes = await fs.readFile(filePath);
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function defaultFetchExpectedSha256(shaUrl: string): Promise<string | null> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), 15_000);
+	try {
+		const res = await fetch(shaUrl, { redirect: "follow", signal: controller.signal });
+		if (!res.ok) return null;
+		const text = (await res.text()).trim();
+		const token = text.split(/\s+/)[0] ?? "";
+		return SHA256_HEX_RE.test(token) ? token.toLowerCase() : null;
+	} catch {
+		return null;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
 /**
  * Verify that `ompBin` supports our fork's GUI connector RPC commands (`get_mcp_servers`),
  * rejecting upstream npm `@oh-my-pi/pi-coding-agent` builds that return `Unknown command`.
+ * Isolates `HOME` + `PI_CODING_AGENT_DIR` so host plugins/MCPs never slow down or time out the probe.
  */
 export async function probeOmpSupportsConnectorRpc(ompBin: string): Promise<boolean> {
 	const trimmed = ompBin.trim();
@@ -64,6 +94,7 @@ export async function probeOmpSupportsConnectorRpc(ompBin: string): Promise<bool
 			stderr: "ignore",
 			env: {
 				...process.env,
+				HOME: tempAgentDir,
 				PI_CODING_AGENT_DIR: tempAgentDir,
 				OMP_CODING_AGENT_DIR: tempAgentDir,
 			},
@@ -182,13 +213,12 @@ async function runCmd(args: string[], timeoutMs: number): Promise<{ stdout: stri
 	}
 }
 
-async function defaultExtractFromDocker(image: string, destPath: string): Promise<boolean> {
+async function defaultExtractFromDocker(image: string, destPath: string, forcePull = false): Promise<boolean> {
 	const dockerBin = Bun.which("docker");
 	if (!dockerBin) return false;
 	let containerId = "";
 	try {
-		// Ensure image exists locally (pull if missing; ignore pull error if already cached).
-		const inspect = await runCmd([dockerBin, "image", "inspect", image], 10_000);
+		const inspect = forcePull ? { exitCode: 1 } : await runCmd([dockerBin, "image", "inspect", image], 10_000);
 		if (inspect.exitCode !== 0) {
 			const pulled = await runCmd([dockerBin, "pull", image], DOCKER_TIMEOUT_MS);
 			if (pulled.exitCode !== 0) return false;
@@ -214,7 +244,8 @@ async function defaultExtractFromDocker(image: string, destPath: string): Promis
  * Ensure a Native Bot Host is running our fork's `omp` sidecar (which supports
  * `get_mcp_servers`, `get_plugins`, `get_marketplaces`, `mcp_add`, `marketplace_action`, etc.).
  * If the currently configured binary is upstream npm `@oh-my-pi/pi-coding-agent`, downloads
- * or extracts our fork sidecar into `<hostDir>/bin/omp` atomically.
+ * or extracts our fork sidecar into `<hostDir>/bin/omp` atomically. When `forceCheckUpdate`
+ * is set (during `upgrade.sh`), refreshes `<hostDir>/bin/omp` if a newer digest is published.
  */
 export async function ensureNativeForkOmpBinary(
 	options: EnsureNativeForkOmpOptions,
@@ -223,14 +254,43 @@ export async function ensureNativeForkOmpBinary(
 	const arch = options.arch ?? process.arch;
 	const probe = options.probe ?? probeOmpSupportsConnectorRpc;
 	const download = options.download ?? defaultDownloadBinary;
+	const fetchExpectedSha256 = options.fetchExpectedSha256 ?? defaultFetchExpectedSha256;
 	const extractFromDocker = options.extractFromDocker ?? defaultExtractFromDocker;
 
 	const managedDir = path.join(options.hostDir, "bin");
 	const managedBin = path.join(managedDir, "omp");
+	const managedShaFile = path.join(managedDir, "omp.sha256");
+	const assetName = sidecarAssetName(platform, arch);
 
-	// 1. Check already-managed fork sidecar in <hostDir>/bin/omp.
-	if (await isExecutableFile(managedBin)) {
-		if (await probe(managedBin)) {
+	// 1. Honor an explicitly configured OMP_BOT_BIN override if it already passes the connector RPC probe.
+	if (options.explicitBin && options.currentBin && !options.forceCheckUpdate) {
+		if (await probe(options.currentBin)) {
+			return {
+				binPath: options.currentBin,
+				upgraded: false,
+				supportsConnectorRpc: true,
+				source: "current-bin",
+			};
+		}
+	}
+
+	// 2. Check already-managed fork sidecar in <hostDir>/bin/omp (with optional SHA-256 update check during upgrades).
+	const hasManaged = await isExecutableFile(managedBin);
+	if (hasManaged && (await probe(managedBin))) {
+		if (options.forceCheckUpdate && assetName) {
+			const remoteSha = await fetchExpectedSha256(`${DEFAULT_SIDECAR_RELEASE_BASE}/${assetName}.sha256`);
+			const localSha = (await fs.readFile(managedShaFile, "utf8").catch(() => "")).trim().toLowerCase();
+			const actualLocalSha = localSha || (await sha256OfFile(managedBin).catch(() => ""));
+			if (!remoteSha || remoteSha === actualLocalSha) {
+				return {
+					binPath: managedBin,
+					upgraded: path.resolve(managedBin) !== path.resolve(options.currentBin),
+					supportsConnectorRpc: true,
+					source: "managed-bin",
+				};
+			}
+			// Fall through to download the newer published digest (keeping existing managedBin intact if download fails).
+		} else {
 			return {
 				binPath: managedBin,
 				upgraded: path.resolve(managedBin) !== path.resolve(options.currentBin),
@@ -240,17 +300,23 @@ export async function ensureNativeForkOmpBinary(
 		}
 	}
 
-	// 2. Check currently configured binary.
-	if (options.currentBin && (await probe(options.currentBin))) {
-		return {
-			binPath: options.currentBin,
-			upgraded: false,
-			supportsConnectorRpc: true,
-			source: "current-bin",
-		};
+	// 3. Check currently configured binary when not forcing a sidecar update.
+	if (
+		!options.forceCheckUpdate &&
+		options.currentBin &&
+		path.resolve(options.currentBin) !== path.resolve(managedBin)
+	) {
+		if (await probe(options.currentBin)) {
+			return {
+				binPath: options.currentBin,
+				upgraded: false,
+				supportsConnectorRpc: true,
+				source: "current-bin",
+			};
+		}
 	}
 
-	// 3. On macOS, reuse bundled fork sidecar from installed omp.app if present.
+	// 4. On macOS, reuse bundled fork sidecar from installed omp.app if present.
 	if (platform === "darwin") {
 		const macCandidates = [
 			"/Applications/omp.app/Contents/Resources/omp",
@@ -260,7 +326,7 @@ export async function ensureNativeForkOmpBinary(
 			if ((await isExecutableFile(candidate)) && (await probe(candidate))) {
 				return {
 					binPath: candidate,
-					upgraded: true,
+					upgraded: path.resolve(candidate) !== path.resolve(options.currentBin),
 					supportsConnectorRpc: true,
 					source: "macos-app",
 				};
@@ -268,22 +334,29 @@ export async function ensureNativeForkOmpBinary(
 		}
 	}
 
-	// 4. Provision fork sidecar into <hostDir>/bin/omp (Tier 1: GitHub Release, Tier 2: Linux Docker headless image).
+	// 5. Provision fork sidecar into <hostDir>/bin/omp (Tier 1: GitHub Release + SHA-256 check, Tier 2: Linux Docker headless image).
 	await fs.mkdir(managedDir, { recursive: true, mode: 0o700 });
 	const tmpBin = path.join(managedDir, `omp.tmp.${process.pid}.${Date.now()}`);
 
-	const assetName = sidecarAssetName(platform, arch);
 	if (assetName) {
 		try {
 			const url = `${DEFAULT_SIDECAR_RELEASE_BASE}/${assetName}`;
-			if ((await download(url, tmpBin)) && (await probe(tmpBin))) {
-				await fs.rename(tmpBin, managedBin);
-				return {
-					binPath: managedBin,
-					upgraded: true,
-					supportsConnectorRpc: true,
-					source: "github-release",
-				};
+			const expectedSha = await fetchExpectedSha256(`${url}.sha256`);
+			if (await download(url, tmpBin)) {
+				const actualSha = await sha256OfFile(tmpBin).catch(() => "");
+				const digestOk = !expectedSha || (actualSha !== "" && actualSha === expectedSha);
+				if (digestOk && (await probe(tmpBin))) {
+					await fs.rename(tmpBin, managedBin);
+					if (actualSha) {
+						await fs.writeFile(managedShaFile, `${actualSha}\n`, { mode: 0o600 }).catch(() => undefined);
+					}
+					return {
+						binPath: managedBin,
+						upgraded: true,
+						supportsConnectorRpc: true,
+						source: "github-release",
+					};
+				}
 			}
 		} finally {
 			await fs.rm(tmpBin, { force: true }).catch(() => undefined);
@@ -291,19 +364,35 @@ export async function ensureNativeForkOmpBinary(
 	}
 
 	if (platform === "linux") {
-		try {
-			if ((await extractFromDocker(DEFAULT_HEADLESS_IMAGE, tmpBin)) && (await probe(tmpBin))) {
-				await fs.rename(tmpBin, managedBin);
-				return {
-					binPath: managedBin,
-					upgraded: true,
-					supportsConnectorRpc: true,
-					source: "docker-image",
-				};
+		for (const forcePull of [false, true]) {
+			try {
+				if ((await extractFromDocker(DEFAULT_HEADLESS_IMAGE, tmpBin, forcePull)) && (await probe(tmpBin))) {
+					const actualSha = await sha256OfFile(tmpBin).catch(() => "");
+					await fs.rename(tmpBin, managedBin);
+					if (actualSha) {
+						await fs.writeFile(managedShaFile, `${actualSha}\n`, { mode: 0o600 }).catch(() => undefined);
+					}
+					return {
+						binPath: managedBin,
+						upgraded: true,
+						supportsConnectorRpc: true,
+						source: "docker-image",
+					};
+				}
+			} finally {
+				await fs.rm(tmpBin, { force: true }).catch(() => undefined);
 			}
-		} finally {
-			await fs.rm(tmpBin, { force: true }).catch(() => undefined);
 		}
+	}
+
+	// If forceCheckUpdate failed offline, retain the still-valid managedBin rather than downgrading to fallback.
+	if (hasManaged && (await probe(managedBin))) {
+		return {
+			binPath: managedBin,
+			upgraded: path.resolve(managedBin) !== path.resolve(options.currentBin),
+			supportsConnectorRpc: true,
+			source: "managed-bin",
+		};
 	}
 
 	return {

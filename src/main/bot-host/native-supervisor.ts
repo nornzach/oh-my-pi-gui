@@ -11,6 +11,7 @@ import { ChunkReassembler } from "../rpc-bridge";
 import {
 	ensureAgentDbSchemaVersion,
 	mergeAgentDbCredentials,
+	mergeAuthJsonStrings,
 	mergeInstalledPluginsJson,
 	mergeMarketplacesJson,
 	mergeModelsYamlStrings,
@@ -122,6 +123,8 @@ export function validateNativeWorkDir(raw: string): string | null {
 }
 
 function resolveDefaultOmpBin(explicit?: string, dataDir?: string): string {
+	const candidate = explicit?.trim() || process.env.OMP_BOT_BIN?.trim();
+	if (candidate) return candidate;
 	// Prefer a managed fork sidecar in <hostDir>/bin/omp over a generic PATH omp (which may be upstream npm).
 	const hostDir = process.env.OMP_BOT_HOST_DIR?.trim() || (dataDir ? path.dirname(path.resolve(dataDir)) : "");
 	if (hostDir) {
@@ -132,8 +135,6 @@ function resolveDefaultOmpBin(explicit?: string, dataDir?: string): string {
 			// not provisioned yet
 		}
 	}
-	const candidate = explicit?.trim() || process.env.OMP_BOT_BIN?.trim();
-	if (candidate) return candidate;
 	const onPath = Bun.which("omp");
 	if (onPath) return onPath;
 	const home = os.homedir();
@@ -744,14 +745,17 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const entries = await parseSafeTarGzBase64(tarGzBase64, { allowPath: isAllowedAgentSeedPath });
 		if (entries.length === 0) return;
 		await fs.mkdir(this.#agentDir, { recursive: true, mode: 0o700 });
-		const ompRoot = path.dirname(path.resolve(this.#agentDir));
+		const ompRoot = this.#explicitAgentDir
+			? path.dirname(path.resolve(this.#agentDir))
+			: path.join(os.homedir(), process.env.PI_CONFIG_DIR?.trim() || ".omp");
 
 		const specialNames = new Set(["agent.db", "models.yml", "auth.json", "config.yml", "mcp.json"]);
 		const pluginEntries = entries.filter(e => e.path.startsWith("omp-plugins/"));
 		const directEntries = entries.filter(e => !specialNames.has(e.path) && !e.path.startsWith("omp-plugins/"));
-		const onlyIfMissingEntries = entries.filter(e => e.path === "auth.json" || e.path === "config.yml");
+		const onlyIfMissingEntries = entries.filter(e => e.path === "config.yml");
 		const agentDbEntry = entries.find(e => e.path === "agent.db" && e.kind === "file");
 		const modelsEntry = entries.find(e => e.path === "models.yml" && e.kind === "file");
+		const authEntry = entries.find(e => e.path === "auth.json" && e.kind === "file");
 		const mcpEntry = entries.find(e => e.path === "mcp.json" && e.kind === "file");
 
 		if (onlyIfMissingEntries.length > 0) {
@@ -788,6 +792,12 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			const existingModels = await fs.readFile(modelsPath, "utf8").catch(() => null);
 			const merged = mergeModelsYamlStrings(existingModels, new TextDecoder().decode(modelsEntry.content));
 			await writePrivateFileNoFollow(modelsPath, merged);
+		}
+		if (authEntry) {
+			const authPath = path.join(this.#agentDir, "auth.json");
+			const existingAuth = await fs.readFile(authPath, "utf8").catch(() => null);
+			const merged = mergeAuthJsonStrings(existingAuth, new TextDecoder().decode(authEntry.content));
+			await writePrivateFileNoFollow(authPath, merged);
 		}
 		if (mcpEntry) {
 			const mcpPath = path.join(this.#agentDir, "mcp.json");
@@ -873,6 +883,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			return arg;
 		});
 
+		const locale = process.env.LC_ALL || process.env.LANG || "C.UTF-8";
 		const child = Bun.spawn(mappedArgs, {
 			cwd: workspaceDir,
 			stdin: stdin !== undefined ? "pipe" : "ignore",
@@ -881,10 +892,12 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			detached: process.platform !== "win32",
 			env: {
 				...process.env,
-				LANG: process.env.LANG || "en_US.UTF-8",
-				LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
+				LANG: process.env.LANG || locale,
+				LC_ALL: locale,
 				OMP_BOT_ID: botId,
-				...(this.#explicitAgentDir ? { PI_CODING_AGENT_DIR: this.#agentDir } : {}),
+				...(this.#explicitAgentDir
+					? { PI_CODING_AGENT_DIR: this.#agentDir, OMP_CODING_AGENT_DIR: this.#agentDir }
+					: {}),
 			},
 		});
 		let procSet = this.#activeProcs.get(botId);
@@ -1126,6 +1139,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (bot.model?.trim()) args.push(`--model=${bot.model.trim()}`);
 		if (instructions) args.push("--append-system-prompt", promptPath);
 
+		const locale = process.env.LC_ALL || process.env.LANG || "C.UTF-8";
 		const child = Bun.spawn(args, {
 			cwd: workspaceDir,
 			stdin: "pipe",
@@ -1134,10 +1148,12 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			detached: process.platform !== "win32",
 			env: {
 				...process.env,
-				LANG: process.env.LANG || "en_US.UTF-8",
-				LC_ALL: process.env.LC_ALL || "en_US.UTF-8",
+				LANG: process.env.LANG || locale,
+				LC_ALL: locale,
 				OMP_BOT_ID: bot.id,
-				...(this.#explicitAgentDir ? { PI_CODING_AGENT_DIR: this.#agentDir } : {}),
+				...(this.#explicitAgentDir
+					? { PI_CODING_AGENT_DIR: this.#agentDir, OMP_CODING_AGENT_DIR: this.#agentDir }
+					: {}),
 			},
 		});
 		let procSet = this.#activeProcs.get(bot.id);

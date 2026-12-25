@@ -10,6 +10,7 @@ import { buildSafeTarGz, type SafeTarEntry } from "../bot-host/safe-tar";
 export interface AgentSeedFile {
 	name: string;
 	content: Buffer;
+	executable?: boolean;
 }
 
 export interface SqliteSchemaStatement {
@@ -143,12 +144,17 @@ async function collectDirectorySeedFiles(
 			} else if (entry.isFile()) {
 				if (SKIPPED_SEED_FILES.has(entry.name)) continue;
 				try {
-					const raw = await fs.readFile(fullPath);
+					const [st, raw] = await Promise.all([fs.stat(fullPath), fs.readFile(fullPath)]);
 					if (raw.byteLength === 0 || raw.byteLength > limits.maxFileBytes) continue;
 					if (state.totalBytes + raw.byteLength > limits.maxTotalBytes) continue;
 					state.totalBytes += raw.byteLength;
 					state.fileCount += 1;
-					results.push({ name: `${tarPrefix}/${nextRel}`, content: raw });
+					const executable = (st.mode & 0o111) !== 0;
+					results.push({
+						name: `${tarPrefix}/${nextRel}`,
+						content: raw,
+						...(executable ? { executable: true } : {}),
+					});
 				} catch {
 					// skip unreadable file
 				}
@@ -201,7 +207,7 @@ async function collectSkillSeedFiles(agentDir: string, folder: "skills" | "manag
  * so plugin-provided MCP servers (e.g. `slack:slack`) and skills (e.g. `skill://slack-search`)
  * migrate cleanly to remote hosts with rewritten paths.
  */
-async function collectInstalledPluginSeedFiles(agentDir: string): Promise<AgentSeedFile[]> {
+async function collectInstalledPluginSeedFiles(agentDir: string, warnings?: string[]): Promise<AgentSeedFile[]> {
 	const ompRoot = path.dirname(path.resolve(agentDir));
 	const pluginsRoot = path.join(ompRoot, "plugins");
 	const pluginCacheRoot = path.join(pluginsRoot, "cache", "plugins");
@@ -261,8 +267,32 @@ async function collectInstalledPluginSeedFiles(agentDir: string): Promise<AgentS
 						content: Buffer.from(portableJson, "utf8"),
 					});
 					for (const dirName of [...cacheDirsToPack].sort()) {
+						const pluginAbsDir = path.join(pluginCacheRoot, dirName);
+						if (warnings) {
+							try {
+								const pkgRaw = await fs.readFile(path.join(pluginAbsDir, "package.json"), "utf8");
+								const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, unknown> };
+								const hasDeps =
+									pkg.dependencies &&
+									typeof pkg.dependencies === "object" &&
+									Object.keys(pkg.dependencies).length > 0;
+								if (hasDeps) {
+									const hasNodeModules = await fs
+										.stat(path.join(pluginAbsDir, "node_modules"))
+										.then(s => s.isDirectory())
+										.catch(() => false);
+									if (hasNodeModules) {
+										warnings.push(
+											`Plugin "${dirName}" has npm dependencies whose node_modules/ were skipped; reinstall or run bun install on the remote host if needed.`,
+										);
+									}
+								}
+							} catch {
+								// package.json is optional
+							}
+						}
 						const files = await collectDirectorySeedFiles(
-							path.join(pluginCacheRoot, dirName),
+							pluginAbsDir,
 							`omp-plugins/cache/plugins/${dirName}`,
 							{
 								maxFileBytes: MAX_PLUGIN_FILE_BYTES,
@@ -482,10 +512,13 @@ export function ensureAgentDbSchemaVersion(db: SqliteSchemaDb): number {
  * active, unsealed `auth_credentials` (and auth metadata + `schema_version`) using in-process
  * `node:sqlite` (zero external `sqlite3` CLI dependency across macOS/Windows/Linux).
  */
-export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> {
+export async function exportPrunedAuthDbDetailed(
+	sourceDbPath: string,
+): Promise<{ bytes: Buffer | null; skippedSealedProviders: string[] }> {
 	let tempDir: string | null = null;
 	let sourceDb: DatabaseSync | null = null;
 	let snapshotDb: DatabaseSync | null = null;
+	const skippedSealedProviders: string[] = [];
 	try {
 		await fs.access(sourceDbPath);
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-seed-"));
@@ -508,9 +541,22 @@ export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer |
 		const hasAuthCreds = snapshotDb
 			.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials';")
 			.get() as { name: string } | undefined;
-		if (!hasAuthCreds) return null;
+		if (!hasAuthCreds) return { bytes: null, skippedSealedProviders };
 
 		const authCols = getTableColumns(snapshotDb, "auth_credentials");
+		if (authCols.has("salt")) {
+			const sealedCond = authCols.has("disabled_cause")
+				? "salt IS NOT NULL AND disabled_cause IS NULL"
+				: "salt IS NOT NULL";
+			const sealedRows = snapshotDb
+				.prepare(`SELECT DISTINCT provider FROM auth_credentials WHERE ${sealedCond};`)
+				.all() as Array<{ provider?: string }>;
+			for (const row of sealedRows) {
+				if (typeof row.provider === "string" && row.provider.trim()) {
+					skippedSealedProviders.push(row.provider.trim());
+				}
+			}
+		}
 		const pruneConds: string[] = [];
 		if (authCols.has("disabled_cause")) pruneConds.push("disabled_cause IS NOT NULL");
 		if (authCols.has("salt")) pruneConds.push("salt IS NOT NULL");
@@ -533,16 +579,16 @@ export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer |
 		snapshotDb = null;
 
 		if (!Number.isFinite(activeCount) || activeCount <= 0) {
-			return null;
+			return { bytes: null, skippedSealedProviders };
 		}
 
 		const content = await fs.readFile(snapshotPath);
 		if (content.byteLength === 0 || content.byteLength > MAX_AGENT_DB_BYTES) {
-			return null;
+			return { bytes: null, skippedSealedProviders };
 		}
-		return content;
+		return { bytes: content, skippedSealedProviders };
 	} catch {
-		return null;
+		return { bytes: null, skippedSealedProviders };
 	} finally {
 		try {
 			sourceDb?.close();
@@ -560,20 +606,32 @@ export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer |
 	}
 }
 
+export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer | null> {
+	return (await exportPrunedAuthDbDetailed(sourceDbPath)).bytes;
+}
+
 export interface LocalAgentSeedOptions {
 	includeMcpSecrets?: boolean;
 	includePlugins?: boolean;
 }
 
-export async function collectLocalAgentSeedFiles(
+export async function collectLocalAgentSeedFilesDetailed(
 	agentDir = resolveAgentDir(),
 	options?: LocalAgentSeedOptions,
-): Promise<AgentSeedFile[]> {
+): Promise<{ files: AgentSeedFile[]; warnings: string[]; skippedSealedProviders: string[] }> {
 	const files: AgentSeedFile[] = [];
+	const warnings: string[] = [];
 
-	const prunedDb = await exportPrunedAuthDb(path.join(agentDir, "agent.db"));
+	const { bytes: prunedDb, skippedSealedProviders } = await exportPrunedAuthDbDetailed(
+		path.join(agentDir, "agent.db"),
+	);
 	if (prunedDb) {
 		files.push({ name: "agent.db", content: prunedDb });
+	}
+	if (skippedSealedProviders.length > 0) {
+		warnings.push(
+			`Machine-sealed credentials were not copied for provider(s): ${skippedSealedProviders.join(", ")}. Re-authenticate them on the remote host if needed.`,
+		);
 	}
 
 	try {
@@ -622,7 +680,7 @@ export async function collectLocalAgentSeedFiles(
 	const [userSkills, managedSkills, pluginFiles] = await Promise.all([
 		collectSkillSeedFiles(agentDir, "skills"),
 		collectSkillSeedFiles(agentDir, "managed-skills"),
-		options?.includePlugins ? collectInstalledPluginSeedFiles(agentDir) : Promise.resolve([]),
+		options?.includePlugins ? collectInstalledPluginSeedFiles(agentDir, warnings) : Promise.resolve([]),
 	]);
 	for (const skill of [...userSkills, ...managedSkills].slice(0, MAX_SEEDED_SKILL_FILES)) {
 		files.push(skill);
@@ -631,29 +689,44 @@ export async function collectLocalAgentSeedFiles(
 		files.push(pf);
 	}
 
-	return files;
+	return { files, warnings, skippedSealedProviders };
+}
+
+export async function collectLocalAgentSeedFiles(
+	agentDir = resolveAgentDir(),
+	options?: LocalAgentSeedOptions,
+): Promise<AgentSeedFile[]> {
+	return (await collectLocalAgentSeedFilesDetailed(agentDir, options)).files;
 }
 
 /**
- * Pack seed files into a POSIX ustar/PAX `.tar.gz` buffer (supporting long paths > 100 bytes).
+ * Pack seed files into a POSIX ustar/PAX `.tar.gz` buffer (supporting long paths > 100 bytes
+ * and preserving owner execute bits on skill/plugin scripts).
  */
 export function packSeedTarGz(files: readonly AgentSeedFile[]): Buffer {
 	const entries: SafeTarEntry[] = files.map(file => ({
 		path: file.name,
 		kind: "file",
-		mode: 0o600,
+		mode: file.executable ? 0o700 : 0o600,
 		content: new Uint8Array(file.content.buffer, file.content.byteOffset, file.content.byteLength),
 	}));
 	return Buffer.from(buildSafeTarGz(entries));
+}
+
+export async function buildLocalAgentSeedDetailed(
+	agentDir = resolveAgentDir(),
+	options?: LocalAgentSeedOptions,
+): Promise<{ base64: string | null; warnings: string[]; skippedSealedProviders: string[] }> {
+	const { files, warnings, skippedSealedProviders } = await collectLocalAgentSeedFilesDetailed(agentDir, options);
+	if (files.length === 0) return { base64: null, warnings, skippedSealedProviders };
+	return { base64: packSeedTarGz(files).toString("base64"), warnings, skippedSealedProviders };
 }
 
 export async function buildLocalAgentSeedTarGzBase64(
 	agentDir = resolveAgentDir(),
 	options?: LocalAgentSeedOptions,
 ): Promise<string | null> {
-	const files = await collectLocalAgentSeedFiles(agentDir, options);
-	if (files.length === 0) return null;
-	return packSeedTarGz(files).toString("base64");
+	return (await buildLocalAgentSeedDetailed(agentDir, options)).base64;
 }
 
 export async function materializeLocalAgentSeedDir(
@@ -667,7 +740,9 @@ export async function materializeLocalAgentSeedDir(
 	for (const file of files) {
 		const dest = path.join(targetDir, ...file.name.split("/"));
 		await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
-		await fs.writeFile(dest, file.content, { mode: 0o600 });
+		const mode = file.executable ? 0o700 : 0o600;
+		await fs.writeFile(dest, file.content, { mode });
+		await fs.chmod(dest, mode).catch(() => undefined);
 	}
 	return true;
 }

@@ -7,7 +7,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "./i18n";
-import { classifyImageSrc, MarkdownRenderer } from "./markdown";
+import { classifyImageSrc, MarkdownDisableLocalPathsProvider, MarkdownRenderer } from "./markdown";
 
 function render(content: string): string {
 	return renderToStaticMarkup(
@@ -94,5 +94,28 @@ describe("markdown images", () => {
 	it("keeps file: URLs for local resolution instead of dropping the src", () => {
 		const html = render("![snap](file:///tmp/snap.png)");
 		expect(html).toContain("/tmp/snap.png");
+	});
+
+	it("isolates remote bot markdown from local file links, local images, and internal omp:// URIs", () => {
+		const html = renderToStaticMarkup(
+			<I18nProvider>
+				<MarkdownDisableLocalPathsProvider disabled>
+					<MarkdownRenderer
+						content={[
+							"![remote-snap](/home/zach/shot.png)",
+							"[local-link](file:///Users/zach/secret.md)",
+							"Path `/Users/zach/project/app.ts` and `omp://settings/mcp`",
+						].join("\n\n")}
+					/>
+				</MarkdownDisableLocalPathsProvider>
+			</I18nProvider>,
+		);
+		expect(html).toContain("/home/zach/shot.png");
+		expect(html).not.toContain("<img");
+		expect(html).not.toContain('href="file://');
+		expect(html).toContain("local-link");
+		expect(html).toContain("/Users/zach/project/app.ts");
+		expect(html).toContain("omp://settings/mcp");
+		expect(html).not.toContain("<a ");
 	});
 });

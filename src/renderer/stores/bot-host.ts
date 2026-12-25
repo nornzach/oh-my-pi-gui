@@ -6082,6 +6082,24 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				const rawResult = (await res.json()) as BotMigrationResult;
 				const combinedWarnings = [...(bundle.warnings ?? []), ...(rawResult.warnings ?? [])];
+				if (rawResult.ok && options?.pauseLocalRoutines && bridge.updateRoutine) {
+					const localRoutineIds = [
+						...new Set(
+							(bundle.routines ?? [])
+								.filter(r => r.enabled !== false && typeof r.sourceRoutineId === "string" && r.sourceRoutineId)
+								.map(r => r.sourceRoutineId!),
+						),
+					];
+					for (const routineId of localRoutineIds) {
+						try {
+							await bridge.updateRoutine(routineId, { enabled: false });
+						} catch (pauseErr) {
+							combinedWarnings.push(
+								`Failed to pause local routine ${routineId}: ${pauseErr instanceof Error ? pauseErr.message : String(pauseErr)}`,
+							);
+						}
+					}
+				}
 				const result: BotMigrationResult = { ...rawResult, warnings: combinedWarnings };
 				if (gen !== modeSwitchGeneration || get().connection !== targetConn) {
 					return result;

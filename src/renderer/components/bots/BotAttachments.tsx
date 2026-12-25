@@ -220,7 +220,8 @@ async function openOrDownloadAttachment(
 	botId?: string,
 ): Promise<void> {
 	if (!attachment.path) return;
-	if (hostMode !== "local" && botId) {
+	if (hostMode !== "local") {
+		if (!botId) return;
 		try {
 			const blob = await useBotHostStore.getState().downloadFile(botId, attachment.path);
 			const url = URL.createObjectURL(blob);
@@ -270,7 +271,11 @@ function BotImageAttachment({ attachment, botId }: { attachment: BotAttachment; 
 		setDiskImageUrl(null);
 		let cancelled = false;
 		let objectUrl: string | null = null;
-		if (hostMode !== "local" && botId) {
+		if (hostMode !== "local") {
+			if (!botId) {
+				setDiskImageUrl(null);
+				return;
+			}
 			void useBotHostStore
 				.getState()
 				.downloadFile(botId, attachment.path)
@@ -363,7 +368,11 @@ function BotVideoAttachment({ attachment, botId }: { attachment: BotAttachment; 
 		let openedUrl: string | null = null;
 		let objectUrl: string | null = null;
 		// Remote/Docker containers store attachments inside container paths; fetch via authenticated downloadFile (#26).
-		if (hostMode !== "local" && botId) {
+		if (hostMode !== "local") {
+			if (!botId) {
+				setDiskVideoUrl(null);
+				return;
+			}
 			void useBotHostStore
 				.getState()
 				.downloadFile(botId, attachment.path)

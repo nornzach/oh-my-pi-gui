@@ -174,6 +174,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 	const [includeWorkspaces, setIncludeWorkspaces] = useState(true);
 	const [includeAgentSeed, setIncludeAgentSeed] = useState(true);
 	const [includeMessages, setIncludeMessages] = useState(false);
+	const [pauseLocalRoutines, setPauseLocalRoutines] = useState(true);
 	const [syncResult, setSyncResult] = useState<BotMigrationResult | null>(null);
 
 	const copiedTimerRef = useRef<number | null>(null);
@@ -377,6 +378,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 				includeWorkspaces,
 				includeAgentSeed,
 				includeMessages,
+				pauseLocalRoutines,
 				conflictStrategy: "merge",
 			});
 			if (sessionId !== modalSessionRef.current) return;
@@ -457,6 +459,16 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 					className="accent-(--omp-accent)"
 				/>
 				<span>{t("bots.migration.includeMessages")}</span>
+			</label>
+			<label className="flex cursor-pointer items-center gap-2 text-(--omp-text-secondary)">
+				<input
+					type="checkbox"
+					checked={pauseLocalRoutines}
+					disabled={migratingToRemote}
+					onChange={e => setPauseLocalRoutines(e.target.checked)}
+					className="accent-(--omp-accent)"
+				/>
+				<span>{t("bots.migration.pauseLocalRoutines")}</span>
 			</label>
 			{syncResult && (
 				<div
