@@ -316,6 +316,39 @@ function summarizePreflightPayload(payload: RawRemotePreflightPayload): string {
 
 const BASE64_PATTERN = /^[A-Za-z0-9+/=]+$/;
 const KILL_ESCALATION_MS = 2_000;
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const MAX_DEPLOY_ERROR_CHARS = 600;
+
+function sanitizeTerminalLine(raw: string): string {
+	const stripped = raw.replace(ANSI_ESCAPE_PATTERN, "");
+	if (!stripped.includes("\r")) return stripped.trim();
+	const segments = stripped.split("\r");
+	for (let i = segments.length - 1; i >= 0; i -= 1) {
+		const candidate = segments[i]?.trim() ?? "";
+		if (candidate) return candidate;
+	}
+	return "";
+}
+
+function summarizeDeployError(
+	errorLines: readonly string[],
+	code: number | null,
+	signal: NodeJS.Signals | null,
+): string {
+	const cleaned = errorLines.map(line => line.trim()).filter(Boolean);
+	const markerLines = cleaned.filter(line => line.includes("[omp-bot-host]"));
+	const chosen = (markerLines.length > 0 ? markerLines : cleaned).slice(-6);
+	const deduped: string[] = [];
+	for (const line of chosen) {
+		if (deduped.at(-1) !== line) deduped.push(line);
+	}
+	const joined = deduped.join("\n").trim();
+	if (!joined) {
+		return `SSH deployment failed (exit ${code ?? "null"}${signal ? `, ${signal}` : ""}).`;
+	}
+	if (joined.length <= MAX_DEPLOY_ERROR_CHARS) return joined;
+	return `…${joined.slice(-(MAX_DEPLOY_ERROR_CHARS - 1)).trimStart()}`;
+}
 
 function terminateChildWithEscalation(child: ChildProcess): NodeJS.Timeout {
 	try {
@@ -611,7 +644,7 @@ export class SshBotDeployer {
 			const errorLines: string[] = [];
 
 			const handleLine = (rawLine: string, isErr: boolean) => {
-				const line = rawLine.trim();
+				const line = sanitizeTerminalLine(rawLine);
 				if (!line) return;
 
 				const preflightMatch = PREFLIGHT_JSON_PATTERN.exec(line);
@@ -720,9 +753,7 @@ export class SshBotDeployer {
 					return;
 				}
 				if (code !== 0) {
-					const detail =
-						errorLines.slice(-4).join(" ").trim() ||
-						`SSH deployment failed (exit ${code ?? "null"}${signal ? `, ${signal}` : ""}).`;
+					const detail = summarizeDeployError(errorLines, code, signal);
 					emitIfActive("error", detail);
 					deferred.reject(new Error(detail));
 					return;

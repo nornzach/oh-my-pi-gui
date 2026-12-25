@@ -71,6 +71,7 @@ import type {
 } from "../../shared/bot-protocol";
 import { inferMcpTransport, isConnectorActive, mergeAuthoritativeConnectorItem } from "../../shared/connector-utils";
 import type { TaskSchedule } from "../../shared/scheduler-types";
+import { describeError } from "../lib/errors";
 import { translate } from "../lib/i18n";
 import { useToastStore } from "./toast";
 import { useUiStore } from "./ui";
@@ -6195,7 +6196,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} catch (error) {
 				if (dGen === deployGeneration && startModeGen === modeSwitchGeneration) {
 					set({
-						error: error instanceof Error ? error.message : String(error),
+						error: describeError(error),
 					});
 				}
 				throw error;

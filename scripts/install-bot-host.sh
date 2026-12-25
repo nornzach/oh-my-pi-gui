@@ -137,7 +137,7 @@ if [ "$RESOLVED_BACKEND" = "auto" ]; then
   # Preserve an existing installation's backend on upgrade/re-run before falling back to OS detection.
   if [ -f "$INSTALL_DIR/.env" ] && grep -Eq '^OMP_BOT_BACKEND="?native"?' "$INSTALL_DIR/.env" 2>/dev/null; then
     RESOLVED_BACKEND="native"
-  elif [ -f "$INSTALL_DIR/compose.yml" ] && [ ! -d "$INSTALL_DIR/app" ]; then
+  elif [ -f "$INSTALL_DIR/compose.yml" ]; then
     RESOLVED_BACKEND="docker"
   elif [ "$OS_KERNEL_INIT" = "Darwin" ]; then
     RESOLVED_BACKEND="native"
@@ -773,6 +773,61 @@ stop_native_tunnel() {
   rm -f "$INSTALL_DIR/run-tunnel.sh" "$INSTALL_DIR/.tunnel.env"
 }
 
+stop_native_host_if_present() {
+  local port="${1:-}"
+  stop_native_tunnel
+  if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
+    local plist="$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
+    launchctl bootout "gui/$(id -u)/sh.omp.bot-host" 2>/dev/null || launchctl unload "$plist" 2>/dev/null || true
+    rm -f "$plist"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit="$HOME/.config/systemd/user/omp-bot-host.service"
+    if [ -f "$unit" ] || has_systemd_user; then
+      systemctl --user disable --now omp-bot-host.service >/dev/null 2>&1 || systemctl --user stop omp-bot-host.service >/dev/null 2>&1 || true
+      rm -f "$unit"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
+  stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$port"
+}
+
+stop_docker_stack_if_present() {
+  if [ -f "$INSTALL_DIR/compose.yml" ] && command -v docker >/dev/null 2>&1; then
+    echo "[omp-bot-host] Stopping existing Docker Bot Host stack before switching to Native mode..."
+    docker compose -f "$INSTALL_DIR/compose.yml" --profile tunnel --profile tunnel-named down >/dev/null 2>&1 || true
+  fi
+}
+
+describe_port_holder() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tlnp "sport = :${port}" 2>/dev/null | tail -n +2 | head -n 2 | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | tail -n +2 | head -n 2 | awk '{print $1 "(pid=" $2 ")"}' | tr '\n' ' ' | sed 's/^ //; s/ $//'
+  fi
+}
+
+resolve_utf8_locale() {
+  case "${LC_ALL:-${LANG:-}}" in
+    *.UTF-8|*.utf8)
+      printf '%s' "${LC_ALL:-${LANG:-}}"
+      return 0
+      ;;
+  esac
+  if command -v locale >/dev/null 2>&1; then
+    local available=""
+    available="$(locale -a 2>/dev/null || true)"
+    for cand in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+      if printf '%s\n' "$available" | grep -Fxq "$cand"; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    done
+  fi
+  printf '%s' "C.UTF-8"
+}
+
 install_native_host() {
   echo "[phase:uploading-config] Preparing Native Bot Host in $INSTALL_DIR..."
   mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin"
@@ -810,16 +865,16 @@ install_native_host() {
   APP_DIR="$INSTALL_DIR/app"
   echo "[phase:pulling-images] Syncing lightweight Bot Host runtime (zero Docker, zero Electron)..."
   if [ -d "$APP_DIR/.git" ]; then
-    git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
-    git -C "$APP_DIR" fetch --depth=1 origin main
-    git -C "$APP_DIR" reset --hard origin/main
+    GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
+    GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch -q --depth=1 origin main
+    GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" reset -q --hard origin/main
   else
     rm -rf "$APP_DIR"
-    if git clone --depth=1 --filter=blob:none --sparse "$GUI_REPO_URL" "$APP_DIR" 2>/dev/null; then
-      git -C "$APP_DIR" sparse-checkout set src/main src/shared
+    if GIT_TERMINAL_PROMPT=0 git clone -q --depth=1 --filter=blob:none --sparse "$GUI_REPO_URL" "$APP_DIR" 2>/dev/null; then
+      GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
     else
       rm -rf "$APP_DIR"
-      git clone --depth=1 "$GUI_REPO_URL" "$APP_DIR"
+      GIT_TERMINAL_PROMPT=0 git clone -q --depth=1 "$GUI_REPO_URL" "$APP_DIR"
     fi
   fi
 
@@ -906,6 +961,7 @@ install_native_host() {
   PORT_NUM="${PORT_NUM:-8080}"
   LOG_FILE="$INSTALL_DIR/logs/bot-host.log"
   TUNNEL_LOG="$INSTALL_DIR/logs/cloudflared.log"
+  SAFE_UTF8_LOCALE="$(resolve_utf8_locale)"
 
   # Quote every value cleanly in .env (0600)
   {
@@ -916,8 +972,7 @@ install_native_host() {
     printf 'OMP_BOT_HOST_DIR=%q\n' "$INSTALL_DIR"
     printf 'OMP_BOT_DB=%q\n' "$INSTALL_DIR/data/bot-host.db"
     printf 'OMP_BOT_BIN=%q\n' "$OMP_BIN"
-    printf 'LANG=%q\n' "en_US.UTF-8"
-    printf 'LC_ALL=%q\n' "en_US.UTF-8"
+    printf 'LANG=%q\n' "$SAFE_UTF8_LOCALE"
   } > "$INSTALL_DIR/.env"
   chmod 600 "$INSTALL_DIR/.env"
 
@@ -934,9 +989,12 @@ install_native_host() {
   cat > "$INSTALL_DIR/run.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "\${OMP_BOT_LOG_FILE:-}" ]; then
+  mkdir -p "\$(dirname "\$OMP_BOT_LOG_FILE")"
+  exec >> "\$OMP_BOT_LOG_FILE" 2>&1
+fi
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
-export LANG="en_US.UTF-8"
-export LC_ALL="en_US.UTF-8"
+export LANG="$SAFE_UTF8_LOCALE"
 set -a
 . "$INSTALL_DIR/.env"
 set +a
@@ -950,8 +1008,8 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
-git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
-git -C "$APP_DIR" fetch --depth=1 origin main && git -C "$APP_DIR" reset --hard origin/main
+GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
+GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch -q --depth=1 origin main && GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" reset -q --hard origin/main
 has_systemd_user_upgrade() {
   command -v systemctl >/dev/null 2>&1 || return 1
   local state=""
@@ -1018,6 +1076,9 @@ EOF
   chmod +x "$INSTALL_DIR/upgrade.sh"
 
   echo "[phase:starting-services] Starting Native Bot Host service..."
+  # Stop any prior Docker stack in $INSTALL_DIR so port $PORT_NUM is never held by an old Docker host container.
+  stop_docker_stack_if_present
+  SYSTEMD_ACTIVE="0"
   if [ "$OS_KERNEL_INIT" = "Darwin" ]; then
     PLIST_PATH="$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
     mkdir -p "$HOME/Library/LaunchAgents"
@@ -1037,8 +1098,7 @@ EOF
   <array><string>/usr/bin/env</string><string>bash</string><string>$INSTALL_DIR/run.sh</string></array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>LANG</key><string>en_US.UTF-8</string>
-    <key>LC_ALL</key><string>en_US.UTF-8</string>
+    <key>LANG</key><string>$SAFE_UTF8_LOCALE</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -1061,7 +1121,7 @@ EOF
   elif has_systemd_user; then
     UNIT_DIR="$HOME/.config/systemd/user"
     mkdir -p "$UNIT_DIR"
-    systemctl --user stop omp-bot-host.service 2>/dev/null || true
+    systemctl --user stop omp-bot-host.service >/dev/null 2>&1 || true
     stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$PORT_NUM"
     : > "$LOG_FILE"
     cat > "$UNIT_DIR/omp-bot-host.service" <<EOF
@@ -1071,20 +1131,25 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment="OMP_BOT_LOG_FILE=$LOG_FILE"
 ExecStart=/usr/bin/env bash "$INSTALL_DIR/run.sh"
 Restart=always
 RestartSec=3
-StandardOutput=append:$LOG_FILE
-StandardError=append:$LOG_FILE
 
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload
-    systemctl --user enable omp-bot-host.service
-    systemctl --user restart omp-bot-host.service
-    if command -v loginctl >/dev/null 2>&1; then
-      loginctl enable-linger "$(whoami)" 2>/dev/null || true
+    if systemctl --user daemon-reload >/dev/null 2>&1 \
+      && systemctl --user enable -q omp-bot-host.service >/dev/null 2>&1 \
+      && systemctl --user restart omp-bot-host.service >/dev/null 2>&1; then
+      SYSTEMD_ACTIVE="1"
+      if command -v loginctl >/dev/null 2>&1; then
+        loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
+      fi
+    else
+      echo "[omp-bot-host] systemd --user start failed; falling back to background process..."
+      nohup "$INSTALL_DIR/run.sh" >> "$LOG_FILE" 2>&1 </dev/null &
+      echo $! > "$INSTALL_DIR/bot-host.pid"
     fi
   else
     stop_pid_and_wait "$INSTALL_DIR/bot-host.pid" "$PORT_NUM"
@@ -1103,7 +1168,25 @@ EOF
     sleep 1
   done
   if [ -z "$PAIRING_CODE" ]; then
-    echo "[omp-bot-host] Timed out waiting for native Bot Host pairing code. Check $LOG_FILE." >&2
+    LOG_TAIL="$(tail -n 10 "$LOG_FILE" 2>/dev/null | tr '\r' '\n' | grep -v '^[[:space:]]*$' | tail -n 6 || true)"
+    if [ -z "$LOG_TAIL" ] && [ "$SYSTEMD_ACTIVE" = "1" ] && command -v journalctl >/dev/null 2>&1; then
+      LOG_TAIL="$(journalctl --user -u omp-bot-host.service -n 8 --no-pager -o cat 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 6 || true)"
+    fi
+    PORT_HOLDER=""
+    if is_port_listening "$PORT_NUM"; then
+      PORT_HOLDER="$(describe_port_holder "$PORT_NUM" || true)"
+    fi
+    echo "[omp-bot-host] Timed out waiting for native Bot Host pairing code (port ${PORT_NUM})." >&2
+    if [ -n "$PORT_HOLDER" ]; then
+      echo "[omp-bot-host] Port ${PORT_NUM} is already in use by: ${PORT_HOLDER}" >&2
+    fi
+    if [ -n "$LOG_TAIL" ]; then
+      while IFS= read -r err_line; do
+        echo "[omp-bot-host] ${err_line}" >&2
+      done <<< "$LOG_TAIL"
+    else
+      echo "[omp-bot-host] No output recorded in $LOG_FILE." >&2
+    fi
     exit 1
   fi
 
@@ -1158,6 +1241,10 @@ EOF
     cat > "$INSTALL_DIR/run-tunnel.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "\${OMP_BOT_TUNNEL_LOG_FILE:-}" ]; then
+  mkdir -p "\$(dirname "\$OMP_BOT_TUNNEL_LOG_FILE")"
+  exec >> "\$OMP_BOT_TUNNEL_LOG_FILE" 2>&1
+fi
 if [ -f "$INSTALL_DIR/.tunnel.env" ]; then
   set -a
   . "$INSTALL_DIR/.tunnel.env"
@@ -1213,18 +1300,20 @@ After=omp-bot-host.service
 
 [Service]
 Type=simple
+Environment="OMP_BOT_TUNNEL_LOG_FILE=$TUNNEL_LOG"
 ExecStart=/usr/bin/env bash "$INSTALL_DIR/run-tunnel.sh"
 Restart=always
 RestartSec=3
-StandardOutput=append:$TUNNEL_LOG
-StandardError=append:$TUNNEL_LOG
 
 [Install]
 WantedBy=default.target
 EOF
-      systemctl --user daemon-reload
-      systemctl --user enable omp-bot-host-tunnel.service
-      systemctl --user restart omp-bot-host-tunnel.service
+      if ! (systemctl --user daemon-reload >/dev/null 2>&1 \
+        && systemctl --user enable -q omp-bot-host-tunnel.service >/dev/null 2>&1 \
+        && systemctl --user restart omp-bot-host-tunnel.service >/dev/null 2>&1); then
+        nohup "$INSTALL_DIR/run-tunnel.sh" >> "$TUNNEL_LOG" 2>&1 </dev/null &
+        echo $! > "$INSTALL_DIR/cloudflared.pid"
+      fi
     else
       stop_pid_and_wait "$INSTALL_DIR/cloudflared.pid"
       : > "$TUNNEL_LOG"
@@ -1241,7 +1330,13 @@ EOF
         sleep 1
       done
       if [ -z "$HOST_URL" ]; then
-        echo "[omp-bot-host] Timed out waiting for Cloudflare Quick Tunnel URL. Check $TUNNEL_LOG." >&2
+        TUNNEL_TAIL="$(tail -n 6 "$TUNNEL_LOG" 2>/dev/null | tr '\r' '\n' | grep -v '^[[:space:]]*$' | tail -n 4 || true)"
+        echo "[omp-bot-host] Timed out waiting for Cloudflare Quick Tunnel URL." >&2
+        if [ -n "$TUNNEL_TAIL" ]; then
+          while IFS= read -r err_line; do
+            echo "[omp-bot-host] ${err_line}" >&2
+          done <<< "$TUNNEL_TAIL"
+        fi
         exit 1
       fi
     fi
@@ -1264,6 +1359,10 @@ EOF
 if [ "$RESOLVED_BACKEND" = "native" ]; then
   install_native_host
 fi
+
+# Stop any prior Native Bot Host service before binding the Docker host port.
+DOCKER_PRE_PORT="${BIND_ADDR##*:}"
+stop_native_host_if_present "${DOCKER_PRE_PORT:-8080}"
 
 echo "[phase:uploading-config] Preparing $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"

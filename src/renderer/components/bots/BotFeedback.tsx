@@ -138,7 +138,9 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	if (connected && !isConnecting && !reconnecting && !error) return null;
 	const failed = !!error && !reconnecting;
 	const Icon = failed ? AlertTriangle : isConnecting || reconnecting ? LoaderCircle : WifiOff;
-	const message = error ?? t(isConnecting || reconnecting ? "bots.connection.connecting" : "bots.connection.offline");
+	const message = error
+		? describeError(error)
+		: t(isConnecting || reconnecting ? "bots.connection.connecting" : "bots.connection.offline");
 	return (
 		<div
 			aria-live="polite"
@@ -161,7 +163,9 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 				}
 				size={13}
 			/>
-			<span className="min-w-0 flex-1 break-words">{message}</span>
+			<span className="line-clamp-3 min-w-0 flex-1 break-words" title={message}>
+				{message}
+			</span>
 			{!isConnecting && (
 				<button
 					type="button"

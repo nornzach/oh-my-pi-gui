@@ -463,4 +463,40 @@ describe("SshBotDeployer", () => {
 		expect(res1.ok).toBe(false);
 		expect(res2.ok).toBe(true);
 	});
+
+	it("collapses carriage-return progress chatter and surfaces [omp-bot-host] failure diagnostics cleanly", async () => {
+		const scriptPath = await makeInstallerScript();
+		const progress: RemoteDeployProgress[] = [];
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			onProgress: p => progress.push(p),
+			spawnProcess: () => {
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stderr.write(
+						"Updating files:   1% (2/132)\rUpdating files:  50% (66/132)\rUpdating files: 100% (132/132), done.\n",
+					);
+					child.stderr.write("Created symlink /home/zach/.config/systemd/user/omp-bot-host.service.\n");
+					child.stderr.write("[omp-bot-host] Timed out waiting for native Bot Host pairing code (port 8080).\n");
+					child.stderr.write("[omp-bot-host] Port 8080 is already in use by: docker-proxy\n");
+					child.stderr.end();
+					child.emit("close", 1, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		let caught: unknown;
+		try {
+			await deployer.deploy({ host: "198.51.100.40", username: "zach", syncAuth: false });
+		} catch (err) {
+			caught = err;
+		}
+		const message = caught instanceof Error ? caught.message : String(caught);
+		expect(message).toContain("Timed out waiting for native Bot Host pairing code");
+		expect(message).toContain("Port 8080 is already in use by: docker-proxy");
+		expect(message).not.toContain("1% (2/132)");
+		expect(message).not.toContain("Created symlink");
+		expect(progress.some(p => p.message.includes("1% (2/132)"))).toBe(false);
+	});
 });

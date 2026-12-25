@@ -714,12 +714,16 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 				{/* Live progress + logs */}
 				{(remoteDeploying || progress) && (
 					<div className="omp-bot-surface-subtle flex flex-col gap-2 p-3">
-						<div className="flex items-center justify-between gap-2 text-omp-xs">
-							<span className="inline-flex items-center gap-1.5 font-medium text-(--omp-text)">
-								{remoteDeploying && <Spinner size="sm" />}
-								{progress?.message || t("bots.remoteDeploy.running")}
+						<div className="flex items-start justify-between gap-2 text-omp-xs">
+							<span className="inline-flex min-w-0 flex-1 items-center gap-1.5 font-medium text-(--omp-text)">
+								{remoteDeploying && <Spinner size="sm" className="shrink-0" />}
+								<span className="line-clamp-2 min-w-0 break-words">
+									{progress?.message || t("bots.remoteDeploy.running")}
+								</span>
 							</span>
-							<span className="font-mono text-omp-xxs text-(--omp-muted)">{progress?.percent ?? 0}%</span>
+							<span className="shrink-0 font-mono text-omp-xxs text-(--omp-muted)">
+								{progress?.percent ?? 0}%
+							</span>
 						</div>
 						<div
 							role="progressbar"
