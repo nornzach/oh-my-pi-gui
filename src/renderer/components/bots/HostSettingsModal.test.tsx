@@ -104,10 +104,20 @@ describe("HostSettingsModal", () => {
 		expect(upgradeRemoteHost).toHaveBeenCalledWith("host-1");
 		expect(document.body.textContent).toContain("Remote host upgraded and reconnected.");
 
-		// Once upgraded to current capabilities (smart-auto + migration-import), Upgrade button hides cleanly.
+		// Older v2 host missing seed-merge-v2 MUST still show Upgrade button.
 		await act(async () => {
 			useBotHostStore.setState({
-				hostCapabilities: ["smart-auto", "host-upgrade", "migration-import", "native-host"],
+				hostCapabilities: ["smart-auto", "host-upgrade", "migration-import"],
+			});
+		});
+		expect(
+			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
+		).toBeDefined();
+
+		// Once upgraded to current capabilities (smart-auto + migration-import + seed-merge-v2), Upgrade button hides cleanly.
+		await act(async () => {
+			useBotHostStore.setState({
+				hostCapabilities: ["smart-auto", "host-upgrade", "migration-import", "seed-merge-v2", "native-host"],
 			});
 		});
 		expect(
@@ -149,7 +159,7 @@ describe("HostSettingsModal", () => {
 			hostBackend: "native",
 			connectionState: "connected",
 			connection: { baseUrl: "https://orphan.example.com", token: "tok" },
-			hostCapabilities: ["smart-auto", "migration-import"],
+			hostCapabilities: ["smart-auto", "migration-import", "seed-merge-v2"],
 			savedRemoteHosts: [],
 			loadSavedRemoteHosts: vi.fn(async () => []),
 			disconnect,
@@ -278,7 +288,7 @@ describe("HostSettingsModal", () => {
 			connected: true,
 			connectionState: "connected",
 			connection: { baseUrl: "http://100.64.0.9:8080", token: "tok" },
-			hostCapabilities: ["smart-auto", "migration-import", "native-host"],
+			hostCapabilities: ["smart-auto", "migration-import", "seed-merge-v2", "native-host"],
 			savedRemoteHosts: [
 				{
 					id: "host-failover",

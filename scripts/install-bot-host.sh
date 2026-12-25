@@ -1355,6 +1355,28 @@ PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
 PERSIST_NO_PROXY="${NO_PROXY:-$(read_prev_env NO_PROXY)}"
 PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
 PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
+# On Linux hosts with Tailscale MagicDNS (100.100.100.100) or systemd-resolved stub (127.0.0.53),
+# isolated Docker bridge containers often fail all lookups with getaddrinfo EAI_AGAIN unless
+# real upstream resolvers are passed via OMP_BOT_DNS.
+if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS" = "linux" ]; then
+  HOST_RESOLV_SERVERS=""
+  for resolv_file in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+    if [ -r "$resolv_file" ]; then
+      HOST_RESOLV_SERVERS="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {
+        ns=$2
+        if (ns !~ /^127\./ && ns != "::1" && ns != "100.100.100.100") print ns
+      }' "$resolv_file" | head -n 3 | paste -sd, - || true)"
+      [ -n "$HOST_RESOLV_SERVERS" ] && break
+    fi
+  done
+  if [ -r /etc/resolv.conf ] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+(100\.100\.100\.100|127\.)' /etc/resolv.conf; then
+    if [ -n "$HOST_RESOLV_SERVERS" ]; then
+      PERSIST_OMP_BOT_DNS="${HOST_RESOLV_SERVERS},223.5.5.5,1.1.1.1,8.8.8.8"
+    else
+      PERSIST_OMP_BOT_DNS="223.5.5.5,1.1.1.1,8.8.8.8"
+    fi
+  fi
+fi
 PERSIST_OMP_BOT_AUTH_GATEWAY_URL="${OMP_BOT_AUTH_GATEWAY_URL:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_URL)}"
 PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE="${OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE)}"
 PERSIST_OMP_BOT_AUTH_GATEWAY_MODELS="${OMP_BOT_AUTH_GATEWAY_MODELS:-$(read_prev_env OMP_BOT_AUTH_GATEWAY_MODELS)}"

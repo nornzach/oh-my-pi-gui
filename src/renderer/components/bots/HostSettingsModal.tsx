@@ -56,7 +56,11 @@ interface SavedHostHealthProbe {
 
 function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: string[] | undefined): boolean {
 	if (Array.isArray(capabilities)) {
-		return !capabilities.includes("smart-auto") || !capabilities.includes("migration-import");
+		return (
+			!capabilities.includes("smart-auto") ||
+			!capabilities.includes("migration-import") ||
+			!capabilities.includes("seed-merge-v2")
+		);
 	}
 	if (hostVersion) {
 		const parsed = Number.parseInt(hostVersion, 10);
@@ -403,7 +407,9 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 		hostMode !== "local" &&
 		connectionState === "connected" &&
 		hostBootstrapLoaded &&
-		(!hasHostCapability("smart-auto") || !hasHostCapability("migration-import"));
+		(!hasHostCapability("smart-auto") ||
+			!hasHostCapability("migration-import") ||
+			!hasHostCapability("seed-merge-v2"));
 	const remoteActionBusy = migratingToRemote || remoteDeploying || remoteUpgradingHostId !== null;
 	const dockerBusy = dockerStarting || dockerStopping;
 	const showLegacyHostBanner =

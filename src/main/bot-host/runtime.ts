@@ -5533,6 +5533,7 @@ export class BotRuntime {
 				"ask-back-answer",
 				"message-search",
 				"migration-import",
+				"seed-merge-v2",
 				...(canSelfUpgrade ? ["host-upgrade"] : []),
 				...(this.#hostBackend === "native" ? ["native-host"] : []),
 			],

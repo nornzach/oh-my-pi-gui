@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
+import * as dns from "node:dns/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -639,18 +640,43 @@ async function validateExecContainer(
 }
 
 const DNS_IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
+const FALLBACK_PUBLIC_DNS = ["223.5.5.5", "1.1.1.1", "8.8.8.8"] as const;
+let cachedDefaultDnsFallback: boolean | null = null;
 
-function resolveBotDnsArgs(): string[] {
-	const raw = process.env.OMP_BOT_DNS?.trim();
-	if (!raw) return [];
-	const args: string[] = [];
-	for (const token of raw.split(/[\s,]+/)) {
-		const trimmed = token.trim();
-		if (trimmed && DNS_IP_RE.test(trimmed)) {
-			args.push("--dns", trimmed);
-		}
+async function defaultDockerDnsHealthy(): Promise<boolean> {
+	if (cachedDefaultDnsFallback !== null) return !cachedDefaultDnsFallback;
+	const timeout = Promise.withResolvers<never>();
+	const timer = setTimeout(() => timeout.reject(new Error("dns_probe_timeout")), 2_000);
+	try {
+		await Promise.race([dns.lookup("one.one.one.one"), timeout.promise]);
+		cachedDefaultDnsFallback = false;
+		return true;
+	} catch {
+		cachedDefaultDnsFallback = true;
+		return false;
+	} finally {
+		clearTimeout(timer);
 	}
-	return args;
+}
+
+async function resolveBotDnsArgs(): Promise<string[]> {
+	const raw = process.env.OMP_BOT_DNS?.trim();
+	if (raw) {
+		const args: string[] = [];
+		for (const token of raw.split(/[\s,]+/)) {
+			const trimmed = token.trim();
+			if (trimmed && DNS_IP_RE.test(trimmed)) {
+				args.push("--dns", trimmed);
+			}
+		}
+		return args;
+	}
+	if (await defaultDockerDnsHealthy()) return [];
+	const fallbackArgs: string[] = [];
+	for (const server of FALLBACK_PUBLIC_DNS) {
+		fallbackArgs.push("--dns", server);
+	}
+	return fallbackArgs;
 }
 
 const PROXY_ENV_KEYS = [
@@ -728,7 +754,7 @@ async function createContainer(
 		const val = process.env[key]?.trim();
 		if (val) proxyRunArgs.push("-e", `${key}=${val}`);
 	}
-	const dnsRunArgs = resolveBotDnsArgs();
+	const dnsRunArgs = await resolveBotDnsArgs();
 	await docker(["volume", "create", volume]);
 	const runArgs = [
 		"run",
