@@ -108,6 +108,7 @@ export const HOST_CAPABILITIES = [
 	"message-search",
 	"migration-import",
 	"seed-merge-v2",
+	"migration-ecosystem-v2",
 ] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

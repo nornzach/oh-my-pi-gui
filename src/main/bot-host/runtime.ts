@@ -5545,6 +5545,7 @@ export class BotRuntime {
 				"message-search",
 				"migration-import",
 				"seed-merge-v2",
+				"migration-ecosystem-v2",
 				...(canSelfUpgrade ? ["host-upgrade"] : []),
 				...(this.#hostBackend === "native" ? ["native-host"] : []),
 			],
@@ -5673,6 +5674,17 @@ export class BotRuntime {
 		}
 
 		const remoteChief = this.#store.ensureChiefBot();
+		const sourceWorkspaceBySourceBotId = new Map<string, string>();
+		const rewriteWorkspacePaths = (text: string, sourceBotId: string, targetBotId: string): string => {
+			const srcWs = sourceWorkspaceBySourceBotId.get(sourceBotId);
+			if (!srcWs || !text || !targetBotId) return text;
+			const targetWs = this.#supervisor.workspaceDirFor?.(targetBotId) ?? "/data/workspace";
+			const cleanSrc = srcWs.replace(/[/\\]+$/, "");
+			const cleanDst = targetWs.replace(/[/\\]+$/, "");
+			if (!cleanSrc || cleanSrc === cleanDst) return text;
+			return text.replaceAll(`${cleanSrc}/`, `${cleanDst}/`).replaceAll(cleanSrc, cleanDst);
+		};
+
 		const existingByName = new Map<string, BotProfile>();
 		for (const b of this.#store.listBots()) {
 			if (!b.isMain) {
@@ -5711,12 +5723,17 @@ export class BotRuntime {
 					: typeof src.maxRunCostUsd === "number" && Number.isFinite(src.maxRunCostUsd) && src.maxRunCostUsd > 0
 						? src.maxRunCostUsd
 						: undefined;
-			const commonPatch: UpdateBotInput = {
+			if (typeof src.sourceWorkspaceDir === "string" && src.sourceWorkspaceDir.trim()) {
+				sourceWorkspaceBySourceBotId.set(src.sourceBotId, src.sourceWorkspaceDir.trim());
+			}
+			const buildBotPatch = (targetBotId: string): UpdateBotInput => ({
 				...(typeof src.role === "string" ? { role: src.role } : {}),
 				...(typeof src.avatar === "string" ? { avatar: src.avatar } : {}),
 				...(typeof src.avatarShape === "string" && src.avatarShape ? { avatarShape: src.avatarShape } : {}),
 				...(typeof src.avatarColor === "string" && src.avatarColor ? { avatarColor: src.avatarColor } : {}),
-				...(typeof src.instructions === "string" ? { instructions: src.instructions } : {}),
+				...(typeof src.instructions === "string"
+					? { instructions: rewriteWorkspacePaths(src.instructions, src.sourceBotId, targetBotId) }
+					: {}),
 				...(typeof src.model === "string" ? { model: src.model } : {}),
 				...(safeApprovalMode ? { approvalMode: safeApprovalMode } : {}),
 				...(safeActMode ? { actMode: safeActMode } : {}),
@@ -5728,11 +5745,11 @@ export class BotRuntime {
 				...(safeMaxRunCost !== undefined ? { maxRunCostUsd: safeMaxRunCost } : {}),
 				...(src.section !== undefined ? { section: src.section } : {}),
 				...(typeof src.pinned === "boolean" ? { pinned: src.pinned } : {}),
-			};
+			});
 			if (src.isMain) {
 				botIdMap[src.sourceBotId] = remoteChief.id;
 				if (conflictStrategy === "merge") {
-					await this.updateBot(remoteChief.id, commonPatch);
+					await this.updateBot(remoteChief.id, buildBotPatch(remoteChief.id));
 					botsUpdated += 1;
 				} else {
 					botsSkipped += 1;
@@ -5746,17 +5763,23 @@ export class BotRuntime {
 				if (conflictStrategy === "skip") {
 					botsSkipped += 1;
 				} else {
-					await this.updateBot(existing.id, commonPatch);
+					await this.updateBot(existing.id, buildBotPatch(existing.id));
 					botsUpdated += 1;
 				}
 				continue;
 			}
 			const created = await this.createBot({
 				name: src.name.trim(),
-				...commonPatch,
+				...buildBotPatch(""),
 			});
 			botIdMap[src.sourceBotId] = created.id;
-			existingByName.set(key, created);
+			if (typeof src.instructions === "string" && sourceWorkspaceBySourceBotId.has(src.sourceBotId)) {
+				const rewritten = rewriteWorkspacePaths(src.instructions, src.sourceBotId, created.id);
+				if (rewritten !== created.instructions) {
+					await this.updateBot(created.id, { instructions: rewritten });
+				}
+			}
+			existingByName.set(key, this.#store.getBot(created.id) ?? created);
 			botsCreated += 1;
 		}
 
@@ -5818,14 +5841,14 @@ export class BotRuntime {
 			return `once:${schedule.at}`;
 		};
 
-		const existingRoutinesByBot = new Map<string, Set<string>>();
+		const existingRoutinesByBot = new Map<string, Map<string, BotRoutine>>();
 		for (const r of this.#store.listRoutines()) {
-			let set = existingRoutinesByBot.get(r.botId);
-			if (!set) {
-				set = new Set();
-				existingRoutinesByBot.set(r.botId, set);
+			let map = existingRoutinesByBot.get(r.botId);
+			if (!map) {
+				map = new Map();
+				existingRoutinesByBot.set(r.botId, map);
 			}
-			set.add(`${r.name.trim().toLowerCase()}|${canonicalScheduleKey(r.schedule)}`);
+			map.set(`${r.name.trim().toLowerCase()}|${canonicalScheduleKey(r.schedule)}`, r);
 		}
 		for (const srcRoutine of bundle.routines ?? []) {
 			const targetBotId = botIdMap[srcRoutine.sourceBotId];
@@ -5836,9 +5859,30 @@ export class BotRuntime {
 				warnings.push(`Skipped routine "${srcRoutine.name}": ${scheduleCheck.error}`);
 				continue;
 			}
+			const rewrittenPrompt = rewriteWorkspacePaths(srcRoutine.prompt, srcRoutine.sourceBotId, targetBotId);
+			const rewrittenPrecheck =
+				typeof srcRoutine.precheckCommand === "string"
+					? rewriteWorkspacePaths(srcRoutine.precheckCommand, srcRoutine.sourceBotId, targetBotId)
+					: srcRoutine.precheckCommand;
 			const dedupKey = `${srcRoutine.name.trim().toLowerCase()}|${canonicalScheduleKey(scheduleCheck.schedule)}`;
-			let existingSet = existingRoutinesByBot.get(targetBotId);
-			if (existingSet?.has(dedupKey)) {
+			let existingMap = existingRoutinesByBot.get(targetBotId);
+			const existingRoutine = existingMap?.get(dedupKey);
+			if (existingRoutine) {
+				if (
+					conflictStrategy === "merge" &&
+					(existingRoutine.prompt !== rewrittenPrompt ||
+						(rewrittenPrecheck !== undefined && existingRoutine.precheckCommand !== rewrittenPrecheck))
+				) {
+					const updated = this.#store.updateRoutine(existingRoutine.id, {
+						prompt: rewrittenPrompt,
+						...(rewrittenPrecheck !== undefined ? { precheckCommand: rewrittenPrecheck } : {}),
+					});
+					if (updated) {
+						this.#events.emit({ type: "routine.updated", routine: updated });
+						existingMap?.set(dedupKey, updated);
+						routinesSynced += 1;
+					}
+				}
 				continue;
 			}
 			try {
@@ -5846,11 +5890,11 @@ export class BotRuntime {
 					{
 						botId: targetBotId,
 						name: srcRoutine.name.trim(),
-						prompt: srcRoutine.prompt,
+						prompt: rewrittenPrompt,
 						schedule: scheduleCheck.schedule,
 						enabled: routineEnabled,
 						...(srcRoutine.mode ? { mode: srcRoutine.mode } : {}),
-						...(srcRoutine.precheckCommand !== undefined ? { precheckCommand: srcRoutine.precheckCommand } : {}),
+						...(rewrittenPrecheck !== undefined ? { precheckCommand: rewrittenPrecheck } : {}),
 						...(srcRoutine.model !== undefined ? { model: srcRoutine.model } : {}),
 						...(srcRoutine.gateModel !== undefined ? { gateModel: srcRoutine.gateModel } : {}),
 						...(srcRoutine.suppressNoop !== undefined ? { suppressNoop: srcRoutine.suppressNoop } : {}),
@@ -5859,11 +5903,11 @@ export class BotRuntime {
 					scheduleCheck.nextRunAt,
 				);
 				this.#events.emit({ type: "routine.updated", routine: created });
-				if (!existingSet) {
-					existingSet = new Set();
-					existingRoutinesByBot.set(targetBotId, existingSet);
+				if (!existingMap) {
+					existingMap = new Map();
+					existingRoutinesByBot.set(targetBotId, existingMap);
 				}
-				existingSet.add(dedupKey);
+				existingMap.set(dedupKey, created);
 				routinesSynced += 1;
 			} catch (err) {
 				warnings.push(`Skipped routine "${srcRoutine.name}": ${err instanceof Error ? err.message : String(err)}`);

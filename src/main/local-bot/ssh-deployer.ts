@@ -611,7 +611,10 @@ export class SshBotDeployer {
 				preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
 			}
 			if (validated.syncAuth) {
-				const seedTarGzB64 = await buildLocalAgentSeedTarGzBase64();
+				const seedTarGzB64 = await buildLocalAgentSeedTarGzBase64(undefined, {
+					includeMcpSecrets: true,
+					includePlugins: true,
+				});
 				if (seedTarGzB64) {
 					const cleanSeed = seedTarGzB64.replace(/\s+/g, "");
 					if (cleanSeed && BASE64_PATTERN.test(cleanSeed)) {

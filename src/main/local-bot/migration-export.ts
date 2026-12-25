@@ -241,27 +241,35 @@ export async function buildLocalMigrationBundle(
 	const selectedBots = filterIds ? allBots.filter(b => filterIds.has(b.id)) : allBots;
 	const selectedBotIds = new Set(selectedBots.map(b => b.id));
 
-	const bots: BotMigrationBotRecord[] = selectedBots.map(b => ({
-		sourceBotId: b.id,
-		name: b.name,
-		...(b.role !== undefined ? { role: b.role } : {}),
-		avatar: b.avatar,
-		...(b.avatarShape ? { avatarShape: b.avatarShape } : {}),
-		...(b.avatarColor ? { avatarColor: b.avatarColor } : {}),
-		instructions: b.instructions,
-		model: b.model,
-		isMain: b.isMain,
-		approvalMode: b.approvalMode ?? "inherit",
-		...(b.actMode ? { actMode: b.actMode } : {}),
-		...(b.computerEnabled !== undefined ? { computerEnabled: b.computerEnabled } : {}),
-		...(b.computerTakeover ? { computerTakeover: b.computerTakeover } : {}),
-		...(b.crossInstance !== undefined ? { crossInstance: b.crossInstance } : {}),
-		...(b.approvalTimeoutSec !== undefined ? { approvalTimeoutSec: b.approvalTimeoutSec } : {}),
-		...(b.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: b.dailyBudgetUsd } : {}),
-		...(b.maxRunCostUsd !== undefined ? { maxRunCostUsd: b.maxRunCostUsd } : {}),
-		...(b.section !== undefined ? { section: b.section } : {}),
-		...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
-	}));
+	const bots: BotMigrationBotRecord[] = await Promise.all(
+		selectedBots.map(async b => {
+			const wsDir = getWorkspaceDir(b);
+			const includeSourceWs =
+				!options?.managedWorkRoot || (await isInsideManagedRoot(wsDir, options.managedWorkRoot));
+			return {
+				sourceBotId: b.id,
+				...(includeSourceWs ? { sourceWorkspaceDir: path.resolve(wsDir) } : {}),
+				name: b.name,
+				...(b.role !== undefined ? { role: b.role } : {}),
+				avatar: b.avatar,
+				...(b.avatarShape ? { avatarShape: b.avatarShape } : {}),
+				...(b.avatarColor ? { avatarColor: b.avatarColor } : {}),
+				instructions: b.instructions,
+				model: b.model,
+				isMain: b.isMain,
+				approvalMode: b.approvalMode ?? "inherit",
+				...(b.actMode ? { actMode: b.actMode } : {}),
+				...(b.computerEnabled !== undefined ? { computerEnabled: b.computerEnabled } : {}),
+				...(b.computerTakeover ? { computerTakeover: b.computerTakeover } : {}),
+				...(b.crossInstance !== undefined ? { crossInstance: b.crossInstance } : {}),
+				...(b.approvalTimeoutSec !== undefined ? { approvalTimeoutSec: b.approvalTimeoutSec } : {}),
+				...(b.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: b.dailyBudgetUsd } : {}),
+				...(b.maxRunCostUsd !== undefined ? { maxRunCostUsd: b.maxRunCostUsd } : {}),
+				...(b.section !== undefined ? { section: b.section } : {}),
+				...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+			};
+		}),
+	);
 
 	const selectedGroups = store.listGroups().filter(g => g.memberIds.some(memberId => selectedBotIds.has(memberId)));
 	const selectedGroupIds = new Set(selectedGroups.map(g => g.id));
@@ -362,7 +370,10 @@ export async function buildLocalMigrationBundle(
 
 	let agentSeedTarGzBase64: string | null | undefined;
 	if (includeAgentSeed) {
-		agentSeedTarGzBase64 = await buildLocalAgentSeedTarGzBase64();
+		agentSeedTarGzBase64 = await buildLocalAgentSeedTarGzBase64(undefined, {
+			includeMcpSecrets: true,
+			includePlugins: true,
+		});
 	}
 
 	return {

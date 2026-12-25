@@ -8,7 +8,7 @@ import { packEntriesTarGz } from "../local-bot/migration-export";
 import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
 import { NativeHostSupervisor, rewriteVirtualPathsInShellScript, validateNativeWorkDir } from "./native-supervisor";
 import { BotEventBus, BotRuntime } from "./runtime";
-import { parseSafeTarGz } from "./safe-tar";
+import { buildSafeTarGz, parseSafeTarGz } from "./safe-tar";
 import { BotHostServer } from "./server";
 import { BotStore } from "./store";
 
@@ -182,7 +182,7 @@ describe("NativeHostSupervisor & Native Desktop Tools", () => {
 			mcpServers: Record<string, { headers?: Record<string, string> }>;
 		};
 		expect(mergedMcp.mcpServers.existingSrv).toBeDefined();
-		expect(mergedMcp.mcpServers.seededSrv?.headers?.Authorization).toBeUndefined();
+		expect(mergedMcp.mcpServers.seededSrv?.headers?.Authorization).toBe("Bearer literal-secret");
 		expect(mergedMcp.mcpServers.seededSrv?.headers?.["X-Keep"]).toBe(`Bearer \${API_TOKEN}`);
 		// Non-allowlisted extensions/ must NOT be extracted.
 		await expect(fs.stat(path.join(agentDir, "extensions/evil.ts"))).rejects.toThrow();
@@ -627,5 +627,153 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 		});
 		const stats = await sup.getContainerStats("99999999-9999-4999-8999-999999999999");
 		expect(stats.state).toBe("missing");
+	});
+
+	test("migrates MCP auth headers, marketplace plugins, and rewrites bot/routine workspace paths on Native host", async () => {
+		const tmpRoot = await makeTempDir("omp-native-eco-");
+		const dataDir = path.join(tmpRoot, "host-data");
+		const ompRoot = path.join(tmpRoot, "remote-omp");
+		const agentDir = path.join(ompRoot, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		// Simulate an older broken headerless norn-m entry already on remote host + a remote-only MCP server.
+		await fs.writeFile(
+			path.join(agentDir, "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					"norn-m": { type: "http", url: "https://norn.example/mcp" },
+					"remote-only": { type: "http", url: "https://remote.internal/mcp" },
+				},
+			}),
+			"utf8",
+		);
+
+		const sup = new NativeHostSupervisor({ dataDir, agentDir });
+		const store = new BotStore(path.join(tmpRoot, "bot-host.db"));
+		cleanups.push(() => store.close());
+		store.ensureChiefBot();
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup, events, { hostBackend: "native", hostPlatform: process.platform });
+		cleanups.push(() => runtime.dispose());
+
+		const seedTar = buildSafeTarGz([
+			{
+				path: "mcp.json",
+				kind: "file",
+				mode: 0o600,
+				content: new TextEncoder().encode(
+					JSON.stringify({
+						mcpServers: {
+							"norn-m": {
+								type: "http",
+								url: "https://norn.example/mcp",
+								headers: { Authorization: "Bearer synced-norn-key" },
+							},
+						},
+					}),
+				),
+			},
+			{
+				path: "omp-plugins/installed_plugins.json",
+				kind: "file",
+				mode: 0o600,
+				content: new TextEncoder().encode(
+					JSON.stringify({
+						version: 2,
+						plugins: {
+							"slack@claude-plugins-official": [
+								{
+									scope: "user",
+									installPath: "plugins/cache/plugins/claude-plugins-official___slack___1.4.1",
+									version: "1.4.1",
+								},
+							],
+						},
+					}),
+				),
+			},
+			{
+				path: "omp-plugins/cache/plugins/claude-plugins-official___slack___1.4.1/.mcp.json",
+				kind: "file",
+				mode: 0o600,
+				content: new TextEncoder().encode(
+					JSON.stringify({ mcpServers: { slack: { type: "http", url: "https://mcp.slack.com/mcp" } } }),
+				),
+			},
+			{
+				path: "omp-plugins/cache/plugins/claude-plugins-official___slack___1.4.1/skills/slack-search/SKILL.md",
+				kind: "file",
+				mode: 0o600,
+				content: new TextEncoder().encode("# slack-search\n"),
+			},
+		]);
+
+		const oldMacWs = "/Users/zach/Library/Application Support/omp/local-bots/workspaces/local-lark-id";
+		const res = await runtime.importMigrationBundle(
+			{
+				version: 1,
+				exportedAt: Date.now(),
+				bots: [
+					{
+						sourceBotId: "local-lark-id",
+						sourceWorkspaceDir: oldMacWs,
+						name: "Lark",
+						role: "Digest",
+						avatar: "bird",
+						instructions: `Run python3 ${oldMacWs}/feishu_user.py`,
+						model: "",
+						approvalMode: "smart-auto",
+						isMain: false,
+					},
+				],
+				groups: [],
+				routines: [
+					{
+						sourceBotId: "local-lark-id",
+						name: "Hourly Digest",
+						prompt: `Execute ${oldMacWs}/feishu_user.py chats 3`,
+						schedule: { kind: "interval", everyMs: 60 * 60_000, anchor: Date.now() },
+						enabled: true,
+					},
+				],
+				memories: [],
+				agentSeedTarGzBase64: Buffer.from(seedTar).toString("base64"),
+			},
+			{ includeAgentSeed: true, conflictStrategy: "merge" },
+		);
+
+		expect(res.ok).toBe(true);
+		expect(res.agentSeedApplied).toBe(true);
+
+		// 1. norn-m auth header updated over older headerless entry, while remote-only MCP stays intact.
+		const mergedMcp = JSON.parse(await fs.readFile(path.join(agentDir, "mcp.json"), "utf8")) as {
+			mcpServers: Record<string, Record<string, unknown>>;
+		};
+		expect(mergedMcp.mcpServers["norn-m"]?.headers).toEqual({ Authorization: "Bearer synced-norn-key" });
+		expect(mergedMcp.mcpServers["remote-only"]?.url).toBe("https://remote.internal/mcp");
+
+		// 2. Installed plugin registry & cache extracted under remote ~/.omp/plugins with rewritten installPath.
+		const installed = JSON.parse(
+			await fs.readFile(path.join(ompRoot, "plugins", "installed_plugins.json"), "utf8"),
+		) as { plugins: Record<string, Array<{ installPath: string }>> };
+		const expectedPluginRoot = path.join(
+			ompRoot,
+			"plugins",
+			"cache",
+			"plugins",
+			"claude-plugins-official___slack___1.4.1",
+		);
+		expect(installed.plugins["slack@claude-plugins-official"]?.[0]?.installPath).toBe(expectedPluginRoot);
+		expect(await fs.readFile(path.join(expectedPluginRoot, "skills", "slack-search", "SKILL.md"), "utf8")).toBe(
+			"# slack-search\n",
+		);
+
+		// 3. Bot instructions & routine prompt automatically rewrote old macOS workspace path to target bot's workspace dir.
+		const mappedId = res.botIdMap["local-lark-id"]!;
+		const expectedTargetWs = sup.workspaceDirFor(mappedId);
+		const migratedBot = store.getBot(mappedId)!;
+		const migratedRoutine = store.listRoutines().find(r => r.botId === mappedId)!;
+		expect(migratedBot.instructions).toBe(`Run python3 ${expectedTargetWs}/feishu_user.py`);
+		expect(migratedRoutine.prompt).toBe(`Execute ${expectedTargetWs}/feishu_user.py chats 3`);
 	});
 });

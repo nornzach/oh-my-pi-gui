@@ -2,10 +2,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { gzipSync } from "node:zlib";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { isSensitiveSecretKey, redactBotSecrets } from "../../shared/bot-core/secrets";
 import { agentDir as resolveAgentDir } from "../agent-paths";
+import { buildSafeTarGz, type SafeTarEntry } from "../bot-host/safe-tar";
 
 export interface AgentSeedFile {
 	name: string;
@@ -28,8 +28,14 @@ const MAX_AUTH_JSON_BYTES = 512 * 1024;
 const MAX_AGENT_DB_BYTES = 2 * 1024 * 1024;
 const MAX_MCP_JSON_BYTES = 512 * 1024;
 const MAX_CONFIG_YML_BYTES = 128 * 1024;
-const MAX_SKILL_FILE_BYTES = 64 * 1024;
-const MAX_SEEDED_SKILLS = 40;
+const MAX_SKILL_FILE_BYTES = 256 * 1024;
+const MAX_SEEDED_SKILL_FILES = 200;
+const MAX_PLUGIN_FILE_BYTES = 512 * 1024;
+const MAX_PLUGIN_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_PLUGIN_FILES = 600;
+const SKIPPED_SEED_DIRS = new Set([".git", "node_modules", "tests", ".changeset", "__pycache__", ".venv", "venv"]);
+const SKIPPED_SEED_FILES = new Set([".DS_Store", "Thumbs.db"]);
+const SAFE_PLUGIN_DIR_RE = /^[a-zA-Z0-9._-]+$/;
 const ENV_PLACEHOLDER_GLOBAL_RE = /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g;
 const SAFE_PLACEHOLDER_REMAINDER_RE = /^(?:(?:Bearer|Basic|Token|ApiKey|Bot)\s+)?[\s:=,/-]*$/i;
 
@@ -103,29 +109,221 @@ export function sanitizePortableConfigYaml(rawYaml: string): string | null {
 	}
 }
 
+async function collectDirectorySeedFiles(
+	absDir: string,
+	tarPrefix: string,
+	limits: { maxFileBytes: number; maxTotalBytes: number; maxFiles: number; skipDirs?: Set<string> },
+	state: { totalBytes: number; fileCount: number },
+): Promise<AgentSeedFile[]> {
+	const results: AgentSeedFile[] = [];
+	const skipDirs = limits.skipDirs ?? SKIPPED_SEED_DIRS;
+	const walk = async (curAbs: string, curRel: string) => {
+		if (state.fileCount >= limits.maxFiles || state.totalBytes >= limits.maxTotalBytes) return;
+		let entries: Array<{
+			name: string;
+			isDirectory: () => boolean;
+			isFile: () => boolean;
+			isSymbolicLink: () => boolean;
+		}>;
+		try {
+			entries = await fs.readdir(curAbs, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		entries.sort((a, b) => a.name.localeCompare(b.name));
+		for (const entry of entries) {
+			if (state.fileCount >= limits.maxFiles || state.totalBytes >= limits.maxTotalBytes) break;
+			if (entry.isSymbolicLink()) continue;
+			if (entry.name.includes("\0") || entry.name.includes("\n") || entry.name.includes("\r")) continue;
+			const fullPath = path.join(curAbs, entry.name);
+			const nextRel = curRel ? `${curRel}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) {
+				if (skipDirs.has(entry.name)) continue;
+				await walk(fullPath, nextRel);
+			} else if (entry.isFile()) {
+				if (SKIPPED_SEED_FILES.has(entry.name)) continue;
+				try {
+					const raw = await fs.readFile(fullPath);
+					if (raw.byteLength === 0 || raw.byteLength > limits.maxFileBytes) continue;
+					if (state.totalBytes + raw.byteLength > limits.maxTotalBytes) continue;
+					state.totalBytes += raw.byteLength;
+					state.fileCount += 1;
+					results.push({ name: `${tarPrefix}/${nextRel}`, content: raw });
+				} catch {
+					// skip unreadable file
+				}
+			}
+		}
+	};
+	await walk(absDir, "");
+	return results;
+}
+
 async function collectSkillSeedFiles(agentDir: string, folder: "skills" | "managed-skills"): Promise<AgentSeedFile[]> {
 	const results: AgentSeedFile[] = [];
 	const root = path.join(agentDir, folder);
+	const state = { totalBytes: 0, fileCount: 0 };
 	try {
 		const entries = await fs.readdir(root, { withFileTypes: true });
+		entries.sort((a, b) => a.name.localeCompare(b.name));
 		for (const entry of entries) {
-			if (results.length >= MAX_SEEDED_SKILLS) break;
-			if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
-			const relName = `${folder}/${entry.name}/SKILL.md`;
-			if (Buffer.byteLength(relName, "utf8") > 96) continue;
-			const skillPath = path.join(root, entry.name, "SKILL.md");
-			try {
-				const raw = await fs.readFile(skillPath);
-				if (raw.byteLength > 0 && raw.byteLength <= MAX_SKILL_FILE_BYTES) {
-					results.push({ name: relName, content: raw });
-				}
-			} catch {
-				// skip missing SKILL.md
+			if (state.fileCount >= MAX_SEEDED_SKILL_FILES) break;
+			if (
+				!entry.isDirectory() ||
+				entry.isSymbolicLink() ||
+				entry.name.startsWith(".") ||
+				!SAFE_PLUGIN_DIR_RE.test(entry.name)
+			) {
+				continue;
 			}
+			const skillDir = path.join(root, entry.name);
+			const files = await collectDirectorySeedFiles(
+				skillDir,
+				`${folder}/${entry.name}`,
+				{
+					maxFileBytes: MAX_SKILL_FILE_BYTES,
+					maxTotalBytes: 2 * 1024 * 1024,
+					maxFiles: MAX_SEEDED_SKILL_FILES,
+				},
+				state,
+			);
+			results.push(...files);
 		}
 	} catch {
 		// folder is optional
 	}
+	return results;
+}
+
+/**
+ * Collect user-scope installed marketplace plugins (`~/.omp/plugins/installed_plugins.json`,
+ * `~/.omp/marketplaces.json`, and portable files under `~/.omp/plugins/cache/plugins/<dir>`)
+ * so plugin-provided MCP servers (e.g. `slack:slack`) and skills (e.g. `skill://slack-search`)
+ * migrate cleanly to remote hosts with rewritten paths.
+ */
+async function collectInstalledPluginSeedFiles(agentDir: string): Promise<AgentSeedFile[]> {
+	const ompRoot = path.dirname(path.resolve(agentDir));
+	const pluginsRoot = path.join(ompRoot, "plugins");
+	const pluginCacheRoot = path.join(pluginsRoot, "cache", "plugins");
+	const marketplaceCacheRoot = path.join(pluginsRoot, "cache", "marketplaces");
+	const results: AgentSeedFile[] = [];
+	const state = { totalBytes: 0, fileCount: 0 };
+
+	// 1. Installed user-scope marketplace plugins + their cached plugin trees
+	try {
+		const rawInstalled = await fs.readFile(path.join(pluginsRoot, "installed_plugins.json"), "utf8");
+		const parsed = JSON.parse(rawInstalled) as unknown;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const root = parsed as Record<string, unknown>;
+			const pluginsMap = root.plugins;
+			if (pluginsMap && typeof pluginsMap === "object" && !Array.isArray(pluginsMap)) {
+				const portablePlugins: Record<string, unknown[]> = {};
+				const cacheDirsToPack = new Set<string>();
+				for (const [pluginKey, rawEntries] of Object.entries(pluginsMap as Record<string, unknown>)) {
+					if (!Array.isArray(rawEntries)) continue;
+					const keptEntries: Record<string, unknown>[] = [];
+					for (const item of rawEntries) {
+						if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+						const rec = item as Record<string, unknown>;
+						if (rec.scope !== undefined && rec.scope !== "user") continue;
+						const installPath = typeof rec.installPath === "string" ? rec.installPath.trim() : "";
+						if (!installPath) continue;
+						const relFromCache = path.relative(pluginCacheRoot, path.resolve(installPath));
+						if (
+							!relFromCache ||
+							relFromCache.startsWith("..") ||
+							path.isAbsolute(relFromCache) ||
+							relFromCache.includes("/") ||
+							relFromCache.includes("\\") ||
+							!SAFE_PLUGIN_DIR_RE.test(relFromCache)
+						) {
+							continue;
+						}
+						cacheDirsToPack.add(relFromCache);
+						keptEntries.push({
+							...rec,
+							scope: "user",
+							installPath: `plugins/cache/plugins/${relFromCache}`,
+						});
+					}
+					if (keptEntries.length > 0) {
+						portablePlugins[pluginKey] = keptEntries;
+					}
+				}
+				if (Object.keys(portablePlugins).length > 0) {
+					const portableJson = `${JSON.stringify(
+						{ version: typeof root.version === "number" ? root.version : 2, plugins: portablePlugins },
+						null,
+						2,
+					)}\n`;
+					results.push({
+						name: "omp-plugins/installed_plugins.json",
+						content: Buffer.from(portableJson, "utf8"),
+					});
+					for (const dirName of [...cacheDirsToPack].sort()) {
+						const files = await collectDirectorySeedFiles(
+							path.join(pluginCacheRoot, dirName),
+							`omp-plugins/cache/plugins/${dirName}`,
+							{
+								maxFileBytes: MAX_PLUGIN_FILE_BYTES,
+								maxTotalBytes: MAX_PLUGIN_TOTAL_BYTES,
+								maxFiles: MAX_PLUGIN_FILES,
+							},
+							state,
+						);
+						results.push(...files);
+					}
+				}
+			}
+		}
+	} catch {
+		// installed_plugins.json is optional
+	}
+
+	// 2. Marketplaces registry + cached marketplace.json catalogs
+	try {
+		const rawMarketplaces = await fs.readFile(path.join(ompRoot, "marketplaces.json"), "utf8");
+		const parsed = JSON.parse(rawMarketplaces) as unknown;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const root = parsed as Record<string, unknown>;
+			if (Array.isArray(root.marketplaces) && root.marketplaces.length > 0) {
+				const portableList: Record<string, unknown>[] = [];
+				for (const item of root.marketplaces) {
+					if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+					const rec = { ...(item as Record<string, unknown>) };
+					const name = typeof rec.name === "string" ? rec.name.trim() : "";
+					if (!name || !SAFE_PLUGIN_DIR_RE.test(name)) continue;
+					rec.catalogPath = `plugins/cache/marketplaces/${name}/marketplace.json`;
+					portableList.push(rec);
+					try {
+						const catalogBytes = await fs.readFile(path.join(marketplaceCacheRoot, name, "marketplace.json"));
+						if (catalogBytes.byteLength > 0 && catalogBytes.byteLength <= MAX_PLUGIN_FILE_BYTES) {
+							results.push({
+								name: `omp-plugins/cache/marketplaces/${name}/marketplace.json`,
+								content: catalogBytes,
+							});
+						}
+					} catch {
+						// cached catalog json is optional
+					}
+				}
+				if (portableList.length > 0) {
+					const portableJson = `${JSON.stringify(
+						{ version: typeof root.version === "number" ? root.version : 1, marketplaces: portableList },
+						null,
+						2,
+					)}\n`;
+					results.push({
+						name: "omp-plugins/marketplaces.json",
+						content: Buffer.from(portableJson, "utf8"),
+					});
+				}
+			}
+		}
+	} catch {
+		// marketplaces.json is optional
+	}
+
 	return results;
 }
 
@@ -146,10 +344,13 @@ function stripLiteralSecretsFromRecord(rec: Record<string, unknown>): Record<str
 }
 
 /**
- * Filter host-specific absolute-path stdio MCP entries (e.g. `/Users/...`, `/opt/homebrew/...`, `C:\...`)
- * and strip plaintext literal secrets (preserving `${ENV_VAR}` references) while keeping HTTP/SSE and portable stdio servers.
+ * Filter host-specific absolute-path stdio MCP entries (e.g. `/Users/...`, `/opt/homebrew/...`, `C:\...`).
+ * Strips plaintext literal secrets (preserving `${ENV_VAR}` references) by default; pass
+ * `{ includeSecrets: true }` during explicit user-triggered migration so authenticated HTTP/SSE
+ * MCP servers (e.g. `norn-m`, `exa`) keep their headers/tokens on the remote host.
  */
-export function sanitizePortableMcpJson(rawJson: string): string | null {
+export function sanitizePortableMcpJson(rawJson: string, options?: { includeSecrets?: boolean }): string | null {
+	const includeSecrets = options?.includeSecrets === true;
 	try {
 		const parsed = JSON.parse(rawJson) as unknown;
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -172,34 +373,36 @@ export function sanitizePortableMcpJson(rawJson: string): string | null {
 			if (!hasUrl && typeof rec.cwd === "string" && HOST_SPECIFIC_STDIO_PATH_RE.test(rec.cwd.trim())) {
 				delete rec.cwd;
 			}
-			if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
-				const cleanHeaders = stripLiteralSecretsFromRecord(rec.headers as Record<string, unknown>);
-				if (Object.keys(cleanHeaders).length > 0) rec.headers = cleanHeaders;
-				else delete rec.headers;
-			}
-			if (rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)) {
-				const cleanEnv = stripLiteralSecretsFromRecord(rec.env as Record<string, unknown>);
-				if (Object.keys(cleanEnv).length > 0) rec.env = cleanEnv;
-				else delete rec.env;
-			}
-			if (typeof rec.url === "string" && rec.url.trim() && !isEnvVarReference(rec.url)) {
-				try {
-					const parsedUrl = new URL(rec.url.trim());
-					if (parsedUrl.username || parsedUrl.password) {
-						parsedUrl.username = "";
-						parsedUrl.password = "";
-						rec.url = parsedUrl.toString();
-					}
-				} catch {
-					// keep non-URL or templated string as-is
+			if (!includeSecrets) {
+				if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
+					const cleanHeaders = stripLiteralSecretsFromRecord(rec.headers as Record<string, unknown>);
+					if (Object.keys(cleanHeaders).length > 0) rec.headers = cleanHeaders;
+					else delete rec.headers;
 				}
-			}
-			for (const authKey of ["oauth", "auth"] as const) {
-				const rawAuth = rec[authKey];
-				if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
-					const cleanAuth = stripLiteralSecretsFromRecord(rawAuth as Record<string, unknown>);
-					if (Object.keys(cleanAuth).length > 0) rec[authKey] = cleanAuth;
-					else delete rec[authKey];
+				if (rec.env && typeof rec.env === "object" && !Array.isArray(rec.env)) {
+					const cleanEnv = stripLiteralSecretsFromRecord(rec.env as Record<string, unknown>);
+					if (Object.keys(cleanEnv).length > 0) rec.env = cleanEnv;
+					else delete rec.env;
+				}
+				if (typeof rec.url === "string" && rec.url.trim() && !isEnvVarReference(rec.url)) {
+					try {
+						const parsedUrl = new URL(rec.url.trim());
+						if (parsedUrl.username || parsedUrl.password) {
+							parsedUrl.username = "";
+							parsedUrl.password = "";
+							rec.url = parsedUrl.toString();
+						}
+					} catch {
+						// keep non-URL or templated string as-is
+					}
+				}
+				for (const authKey of ["oauth", "auth"] as const) {
+					const rawAuth = rec[authKey];
+					if (rawAuth && typeof rawAuth === "object" && !Array.isArray(rawAuth)) {
+						const cleanAuth = stripLiteralSecretsFromRecord(rawAuth as Record<string, unknown>);
+						if (Object.keys(cleanAuth).length > 0) rec[authKey] = cleanAuth;
+						else delete rec[authKey];
+					}
 				}
 			}
 			kept[name] = rec;
@@ -357,7 +560,15 @@ export async function exportPrunedAuthDb(sourceDbPath: string): Promise<Buffer |
 	}
 }
 
-export async function collectLocalAgentSeedFiles(agentDir = resolveAgentDir()): Promise<AgentSeedFile[]> {
+export interface LocalAgentSeedOptions {
+	includeMcpSecrets?: boolean;
+	includePlugins?: boolean;
+}
+
+export async function collectLocalAgentSeedFiles(
+	agentDir = resolveAgentDir(),
+	options?: LocalAgentSeedOptions,
+): Promise<AgentSeedFile[]> {
 	const files: AgentSeedFile[] = [];
 
 	const prunedDb = await exportPrunedAuthDb(path.join(agentDir, "agent.db"));
@@ -383,11 +594,11 @@ export async function collectLocalAgentSeedFiles(agentDir = resolveAgentDir()): 
 		// legacy auth.json is optional
 	}
 
-	// ECO-1: Portable ecosystem sync (filtered mcp.json, non-secret config.yml, skills/, managed-skills/).
+	// ECO-1: Portable ecosystem sync (filtered mcp.json, non-secret config.yml, skills/, managed-skills/, optional plugins/).
 	try {
 		const rawMcp = await fs.readFile(path.join(agentDir, "mcp.json"), "utf8");
 		if (Buffer.byteLength(rawMcp, "utf8") > 0 && Buffer.byteLength(rawMcp, "utf8") <= MAX_MCP_JSON_BYTES) {
-			const sanitizedMcp = sanitizePortableMcpJson(rawMcp);
+			const sanitizedMcp = sanitizePortableMcpJson(rawMcp, { includeSecrets: options?.includeMcpSecrets === true });
 			if (sanitizedMcp) {
 				files.push({ name: "mcp.json", content: Buffer.from(sanitizedMcp, "utf8") });
 			}
@@ -408,71 +619,49 @@ export async function collectLocalAgentSeedFiles(agentDir = resolveAgentDir()): 
 		// config.yml is optional
 	}
 
-	const [userSkills, managedSkills] = await Promise.all([
+	const [userSkills, managedSkills, pluginFiles] = await Promise.all([
 		collectSkillSeedFiles(agentDir, "skills"),
 		collectSkillSeedFiles(agentDir, "managed-skills"),
+		options?.includePlugins ? collectInstalledPluginSeedFiles(agentDir) : Promise.resolve([]),
 	]);
-	for (const skill of [...userSkills, ...managedSkills].slice(0, MAX_SEEDED_SKILLS)) {
+	for (const skill of [...userSkills, ...managedSkills].slice(0, MAX_SEEDED_SKILL_FILES)) {
 		files.push(skill);
+	}
+	for (const pf of pluginFiles) {
+		files.push(pf);
 	}
 
 	return files;
 }
 
-function writeTarOctal(buf: Buffer, offset: number, length: number, value: number): void {
-	const octal = Math.max(0, Math.floor(value)).toString(8);
-	const padded = octal.padStart(length - 1, "0").slice(-(length - 1));
-	buf.write(padded, offset, length - 1, "ascii");
-	buf[offset + length - 1] = 0;
-}
-
 /**
- * Pack seed files into a minimal POSIX ustar `.tar.gz` buffer with zero external binaries.
+ * Pack seed files into a POSIX ustar/PAX `.tar.gz` buffer (supporting long paths > 100 bytes).
  */
 export function packSeedTarGz(files: readonly AgentSeedFile[]): Buffer {
-	const chunks: Buffer[] = [];
-	const mtime = Math.floor(Date.now() / 1000);
-
-	for (const file of files) {
-		const header = Buffer.alloc(512, 0);
-		header.write(file.name, 0, 100, "utf8");
-		writeTarOctal(header, 100, 8, 0o600);
-		writeTarOctal(header, 108, 8, 0);
-		writeTarOctal(header, 116, 8, 0);
-		writeTarOctal(header, 124, 12, file.content.byteLength);
-		writeTarOctal(header, 136, 12, mtime);
-		header.fill(0x20, 148, 156); // checksum placeholder spaces
-		header[156] = 0x30; // '0' regular file
-		header.write("ustar\0", 257, 6, "ascii");
-		header.write("00", 263, 2, "ascii");
-
-		let checksum = 0;
-		for (let i = 0; i < 512; i += 1) {
-			checksum += header[i]!;
-		}
-		writeTarOctal(header, 148, 7, checksum);
-		header[155] = 0x20;
-
-		chunks.push(header);
-		chunks.push(file.content);
-		const remainder = file.content.byteLength % 512;
-		if (remainder !== 0) {
-			chunks.push(Buffer.alloc(512 - remainder, 0));
-		}
-	}
-
-	chunks.push(Buffer.alloc(1024, 0));
-	return gzipSync(Buffer.concat(chunks), { level: 9 });
+	const entries: SafeTarEntry[] = files.map(file => ({
+		path: file.name,
+		kind: "file",
+		mode: 0o600,
+		content: new Uint8Array(file.content.buffer, file.content.byteOffset, file.content.byteLength),
+	}));
+	return Buffer.from(buildSafeTarGz(entries));
 }
 
-export async function buildLocalAgentSeedTarGzBase64(agentDir = resolveAgentDir()): Promise<string | null> {
-	const files = await collectLocalAgentSeedFiles(agentDir);
+export async function buildLocalAgentSeedTarGzBase64(
+	agentDir = resolveAgentDir(),
+	options?: LocalAgentSeedOptions,
+): Promise<string | null> {
+	const files = await collectLocalAgentSeedFiles(agentDir, options);
 	if (files.length === 0) return null;
 	return packSeedTarGz(files).toString("base64");
 }
 
-export async function materializeLocalAgentSeedDir(targetDir: string, agentDir = resolveAgentDir()): Promise<boolean> {
-	const files = await collectLocalAgentSeedFiles(agentDir);
+export async function materializeLocalAgentSeedDir(
+	targetDir: string,
+	agentDir = resolveAgentDir(),
+	options?: LocalAgentSeedOptions,
+): Promise<boolean> {
+	const files = await collectLocalAgentSeedFiles(agentDir, options);
 	if (files.length === 0) return false;
 	await fs.mkdir(targetDir, { recursive: true, mode: 0o700 });
 	for (const file of files) {

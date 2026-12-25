@@ -8,7 +8,13 @@ import type { Subprocess } from "bun";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
-import { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
+import {
+	ensureAgentDbSchemaVersion,
+	mergeAgentDbCredentials,
+	mergeInstalledPluginsJson,
+	mergeMarketplacesJson,
+	mergeModelsYamlStrings,
+} from "./agent-seed";
 import type {
 	BotActMode,
 	BotComputerTakeover,
@@ -713,9 +719,11 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const entries = await parseSafeTarGzBase64(tarGzBase64, { allowPath: isAllowedAgentSeedPath });
 		if (entries.length === 0) return;
 		await fs.mkdir(this.#agentDir, { recursive: true, mode: 0o700 });
+		const ompRoot = path.dirname(path.resolve(this.#agentDir));
 
 		const specialNames = new Set(["agent.db", "models.yml", "auth.json", "config.yml", "mcp.json"]);
-		const directEntries = entries.filter(e => !specialNames.has(e.path));
+		const pluginEntries = entries.filter(e => e.path.startsWith("omp-plugins/"));
+		const directEntries = entries.filter(e => !specialNames.has(e.path) && !e.path.startsWith("omp-plugins/"));
 		const onlyIfMissingEntries = entries.filter(e => e.path === "auth.json" || e.path === "config.yml");
 		const agentDbEntry = entries.find(e => e.path === "agent.db" && e.kind === "file");
 		const modelsEntry = entries.find(e => e.path === "models.yml" && e.kind === "file");
@@ -759,8 +767,47 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (mcpEntry) {
 			const mcpPath = path.join(this.#agentDir, "mcp.json");
 			const existingMcp = await fs.readFile(mcpPath, "utf8").catch(() => null);
-			const merged = mergeMcpJsonStrings(existingMcp, new TextDecoder().decode(mcpEntry.content));
+			const merged = mergeMcpJsonStrings(existingMcp, new TextDecoder().decode(mcpEntry.content), {
+				includeSecrets: true,
+				preferSeed: true,
+			});
 			await writePrivateFileNoFollow(mcpPath, merged);
+		}
+		if (pluginEntries.length > 0) {
+			const pluginsDir = path.join(ompRoot, "plugins");
+			await fs.mkdir(pluginsDir, { recursive: true, mode: 0o700 });
+			const cacheEntries = pluginEntries
+				.filter(e => e.path.startsWith("omp-plugins/cache/"))
+				.map(e => ({ ...e, path: e.path.slice("omp-plugins/".length) }));
+			if (cacheEntries.length > 0) {
+				await extractSafeTarEntries(cacheEntries, pluginsDir, { privateMode: true });
+			}
+			const installedEntry = pluginEntries.find(
+				e => e.path === "omp-plugins/installed_plugins.json" && e.kind === "file",
+			);
+			if (installedEntry) {
+				const installedPath = path.join(pluginsDir, "installed_plugins.json");
+				const existingInstalled = await fs.readFile(installedPath, "utf8").catch(() => null);
+				const merged = mergeInstalledPluginsJson(
+					existingInstalled,
+					new TextDecoder().decode(installedEntry.content),
+					ompRoot,
+				);
+				await writePrivateFileNoFollow(installedPath, merged);
+			}
+			const marketplacesEntry = pluginEntries.find(
+				e => e.path === "omp-plugins/marketplaces.json" && e.kind === "file",
+			);
+			if (marketplacesEntry) {
+				const marketplacesPath = path.join(ompRoot, "marketplaces.json");
+				const existingMarketplaces = await fs.readFile(marketplacesPath, "utf8").catch(() => null);
+				const merged = mergeMarketplacesJson(
+					existingMarketplaces,
+					new TextDecoder().decode(marketplacesEntry.content),
+					ompRoot,
+				);
+				await writePrivateFileNoFollow(marketplacesPath, merged);
+			}
 		}
 	}
 

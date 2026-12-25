@@ -561,3 +561,114 @@ export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes:
 		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 	}
 }
+
+const PORTABLE_PLUGIN_CACHE_RE = /(?:^|[/\\])plugins[/\\]cache[/\\]plugins[/\\]([a-zA-Z0-9._-]+)$/;
+const PORTABLE_MARKETPLACE_CATALOG_RE =
+	/(?:^|[/\\])plugins[/\\]cache[/\\]marketplaces[/\\]([a-zA-Z0-9._-]+)[/\\]marketplace\.json$/;
+
+function joinTargetOmpPath(targetOmpRoot: string, ...segments: string[]): string {
+	const usePosix = targetOmpRoot.startsWith("/");
+	const cleanRoot = targetOmpRoot.replace(/[/\\]+$/, "");
+	if (usePosix) {
+		return [cleanRoot, ...segments].join("/");
+	}
+	return path.join(cleanRoot, ...segments);
+}
+
+/**
+ * Merge `installed_plugins.json` non-destructively while rewriting portable/source
+ * `installPath` values to `<targetOmpRoot>/plugins/cache/plugins/<dirName>`.
+ */
+export function mergeInstalledPluginsJson(existingRaw: string | null, seedRaw: string, targetOmpRoot: string): string {
+	try {
+		const seedParsed = JSON.parse(seedRaw) as unknown;
+		if (!isPlainRecord(seedParsed) || !isPlainRecord(seedParsed.plugins)) {
+			return existingRaw?.trim() ? existingRaw : seedRaw;
+		}
+		const existingParsed = existingRaw?.trim() ? (JSON.parse(existingRaw) as unknown) : null;
+		const existingPlugins =
+			isPlainRecord(existingParsed) && isPlainRecord(existingParsed.plugins)
+				? ({ ...existingParsed.plugins } as Record<string, unknown>)
+				: {};
+
+		for (const [pluginKey, rawEntries] of Object.entries(seedParsed.plugins)) {
+			if (!Array.isArray(rawEntries)) continue;
+			const rewrittenEntries: Record<string, unknown>[] = [];
+			for (const item of rawEntries) {
+				if (!isPlainRecord(item)) continue;
+				const rawPath = typeof item.installPath === "string" ? item.installPath.trim() : "";
+				const match = PORTABLE_PLUGIN_CACHE_RE.exec(rawPath);
+				if (!match?.[1]) continue;
+				rewrittenEntries.push({
+					...item,
+					scope: "user",
+					installPath: joinTargetOmpPath(targetOmpRoot, "plugins", "cache", "plugins", match[1]),
+				});
+			}
+			if (rewrittenEntries.length === 0) continue;
+			const prevEntries = Array.isArray(existingPlugins[pluginKey])
+				? (existingPlugins[pluginKey] as unknown[]).filter(e => isPlainRecord(e) && e.scope !== "user")
+				: [];
+			existingPlugins[pluginKey] = [...rewrittenEntries, ...prevEntries];
+		}
+
+		const version =
+			(isPlainRecord(existingParsed) && typeof existingParsed.version === "number"
+				? existingParsed.version
+				: undefined) ?? (typeof seedParsed.version === "number" ? seedParsed.version : 2);
+		return `${JSON.stringify({ version, plugins: existingPlugins }, null, 2)}\n`;
+	} catch {
+		return existingRaw?.trim() ? existingRaw : seedRaw;
+	}
+}
+
+/**
+ * Merge `marketplaces.json` non-destructively by marketplace `name`, rewriting
+ * portable/source `catalogPath` values to `<targetOmpRoot>/plugins/cache/marketplaces/<name>/marketplace.json`.
+ */
+export function mergeMarketplacesJson(existingRaw: string | null, seedRaw: string, targetOmpRoot: string): string {
+	try {
+		const seedParsed = JSON.parse(seedRaw) as unknown;
+		if (!isPlainRecord(seedParsed) || !Array.isArray(seedParsed.marketplaces)) {
+			return existingRaw?.trim() ? existingRaw : seedRaw;
+		}
+		const existingParsed = existingRaw?.trim() ? (JSON.parse(existingRaw) as unknown) : null;
+		const existingList =
+			isPlainRecord(existingParsed) && Array.isArray(existingParsed.marketplaces)
+				? (existingParsed.marketplaces as unknown[]).filter(isPlainRecord)
+				: [];
+		const byName = new Map<string, Record<string, unknown>>();
+		for (const item of existingList) {
+			if (typeof item.name === "string" && item.name.trim()) {
+				byName.set(item.name.trim().toLowerCase(), { ...item });
+			}
+		}
+		for (const item of seedParsed.marketplaces) {
+			if (!isPlainRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+			const key = item.name.trim().toLowerCase();
+			if (byName.has(key)) continue;
+			const next: Record<string, unknown> = { ...item };
+			if (typeof next.catalogPath === "string") {
+				const match = PORTABLE_MARKETPLACE_CATALOG_RE.exec(next.catalogPath.trim());
+				if (match?.[1]) {
+					next.catalogPath = joinTargetOmpPath(
+						targetOmpRoot,
+						"plugins",
+						"cache",
+						"marketplaces",
+						match[1],
+						"marketplace.json",
+					);
+				}
+			}
+			byName.set(key, next);
+		}
+		const version =
+			(isPlainRecord(existingParsed) && typeof existingParsed.version === "number"
+				? existingParsed.version
+				: undefined) ?? (typeof seedParsed.version === "number" ? seedParsed.version : 1);
+		return `${JSON.stringify({ version, marketplaces: Array.from(byName.values()) }, null, 2)}\n`;
+	} catch {
+		return existingRaw?.trim() ? existingRaw : seedRaw;
+	}
+}

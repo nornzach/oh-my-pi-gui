@@ -878,78 +878,18 @@ install_native_host() {
     fi
   fi
 
-  # 4. Safely merge sanitized local agent seed into ~/.omp/agent without clobbering existing credentials
+  # 4. Safely merge local agent seed (agent.db, models.yml, mcp.json, skills, installed plugins) into ~/.omp without clobbering existing credentials
   if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
     mkdir -p "$HOME/.omp/agent"
     chmod 700 "$HOME/.omp/agent"
-    SEED_TMP="$(mktemp -d "${TMPDIR:-/tmp}/omp-seed-XXXXXX")"
-    CLEANUP_DIRS+=("$SEED_TMP")
-    chmod 700 "$SEED_TMP"
-    if (printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -d 2>/dev/null || printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | base64 -D 2>/dev/null) | tar -xzf - --no-same-owner --no-same-permissions -C "$SEED_TMP" 2>/dev/null; then
-      # Smart-merge agent.db, models.yml, and mcp.json using bot-host helpers so an empty or existing DB/config still receives seeded credentials.
-      if [ -f "$SEED_TMP/agent.db" ] && [ -s "$SEED_TMP/agent.db" ]; then
-        if [ ! -s "$HOME/.omp/agent/agent.db" ]; then
-          cp "$SEED_TMP/agent.db" "$HOME/.omp/agent/agent.db"
-          chmod 600 "$HOME/.omp/agent/agent.db"
-          (cd "$APP_DIR" && "$BUN_BIN" -e '
-            import { Database } from "bun:sqlite";
-            import { ensureAgentDbSchemaVersion } from "./src/main/bot-host/agent-seed";
-            const db = new Database(process.argv[1]);
-            try { ensureAgentDbSchemaVersion(db); } finally { db.close(); }
-          ' "$HOME/.omp/agent/agent.db") >/dev/null 2>&1 || true
-        else
-          (cd "$APP_DIR" && "$BUN_BIN" -e '
-            import * as fs from "node:fs/promises";
-            import { mergeAgentDbCredentials } from "./src/main/bot-host/agent-seed";
-            const bytes = new Uint8Array(await fs.readFile(process.argv[2]));
-            await mergeAgentDbCredentials(process.argv[1], bytes);
-          ' "$HOME/.omp/agent/agent.db" "$SEED_TMP/agent.db") >/dev/null 2>&1 || true
-        fi
-      fi
-      if [ -f "$SEED_TMP/models.yml" ] && [ -s "$SEED_TMP/models.yml" ]; then
-        if [ ! -s "$HOME/.omp/agent/models.yml" ]; then
-          cp "$SEED_TMP/models.yml" "$HOME/.omp/agent/models.yml"
-          chmod 600 "$HOME/.omp/agent/models.yml"
-        else
-          (cd "$APP_DIR" && "$BUN_BIN" -e '
-            import * as fs from "node:fs/promises";
-            import { mergeModelsYamlStrings } from "./src/main/bot-host/agent-seed";
-            const existing = await fs.readFile(process.argv[1], "utf8");
-            const seed = await fs.readFile(process.argv[2], "utf8");
-            const merged = mergeModelsYamlStrings(existing, seed);
-            await fs.writeFile(process.argv[1], merged, { encoding: "utf8", mode: 0o600 });
-          ' "$HOME/.omp/agent/models.yml" "$SEED_TMP/models.yml") >/dev/null 2>&1 || true
-        fi
-      fi
-      if [ -f "$SEED_TMP/mcp.json" ] && [ -s "$SEED_TMP/mcp.json" ]; then
-        if [ ! -s "$HOME/.omp/agent/mcp.json" ]; then
-          cp "$SEED_TMP/mcp.json" "$HOME/.omp/agent/mcp.json"
-          chmod 600 "$HOME/.omp/agent/mcp.json"
-        else
-          (cd "$APP_DIR" && "$BUN_BIN" -e '
-            import * as fs from "node:fs/promises";
-            import { mergeMcpJsonStrings } from "./src/main/bot-host/supervisor";
-            const existing = await fs.readFile(process.argv[1], "utf8");
-            const seed = await fs.readFile(process.argv[2], "utf8");
-            const merged = mergeMcpJsonStrings(existing, seed);
-            await fs.writeFile(process.argv[1], merged, { encoding: "utf8", mode: 0o600 });
-          ' "$HOME/.omp/agent/mcp.json" "$SEED_TMP/mcp.json") >/dev/null 2>&1 || true
-        fi
-      fi
-      for f in auth.json config.yml; do
-        if [ -f "$SEED_TMP/$f" ] && [ -s "$SEED_TMP/$f" ] && [ ! -s "$HOME/.omp/agent/$f" ]; then
-          cp "$SEED_TMP/$f" "$HOME/.omp/agent/$f"
-          chmod 600 "$HOME/.omp/agent/$f"
-        fi
-      done
-      for skill_root in skills managed-skills; do
-        if [ -d "$SEED_TMP/$skill_root" ]; then
-          mkdir -p "$HOME/.omp/agent/$skill_root"
-          cp -Rn "$SEED_TMP/$skill_root/." "$HOME/.omp/agent/$skill_root/" 2>/dev/null || true
-        fi
-      done
-    fi
-    rm -rf "$SEED_TMP"
+    (cd "$APP_DIR" && printf '%s' "$OMP_BOT_AGENT_SEED_TGZ_B64" | "$BUN_BIN" -e '
+      import { NativeHostSupervisor } from "./src/main/bot-host/native-supervisor";
+      const b64 = (await new Response(Bun.stdin.stream()).text()).trim();
+      if (b64) {
+        const sup = new NativeHostSupervisor({ dataDir: process.argv[1], agentDir: process.argv[2] });
+        await sup.applyAgentSeed(b64);
+      }
+    ' "$INSTALL_DIR/data" "$HOME/.omp/agent") >/dev/null 2>&1 || true
     unset OMP_BOT_AGENT_SEED_TGZ_B64
   fi
 

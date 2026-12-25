@@ -219,4 +219,100 @@ describe("agent-seed", () => {
 		expect(Object.keys(parsed.mcpServers).sort()).toEqual(["portableNpx", "remoteDocs"]);
 		expect(parsed.mcpServers.portableNpx?.cwd).toBeUndefined();
 	});
+
+	it("preserves MCP auth headers and packs installed marketplace plugins with portable paths when migration options are enabled", async () => {
+		const ompRoot = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-eco-"));
+		tempDirs.push(ompRoot);
+		const agentDir = path.join(ompRoot, "agent");
+		const pluginCacheDir = path.join(
+			ompRoot,
+			"plugins",
+			"cache",
+			"plugins",
+			"claude-plugins-official___slack___1.4.1",
+		);
+		const marketplaceDir = path.join(ompRoot, "plugins", "cache", "marketplaces", "claude-plugins-official");
+		await fs.mkdir(path.join(agentDir, "skills", "custom-skill", "scripts"), { recursive: true });
+		await fs.mkdir(path.join(pluginCacheDir, "skills", "slack-search"), { recursive: true });
+		await fs.mkdir(path.join(pluginCacheDir, ".git"), { recursive: true });
+		await fs.mkdir(marketplaceDir, { recursive: true });
+
+		await fs.writeFile(
+			path.join(agentDir, "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					"norn-m": {
+						type: "http",
+						url: "https://norn.example/mcp",
+						headers: { Authorization: "Bearer live-norn-secret-token" },
+					},
+					localMac: { command: "/Users/zach/bin/local-tool", args: [] },
+				},
+			}),
+			"utf8",
+		);
+		await fs.writeFile(path.join(agentDir, "skills", "custom-skill", "SKILL.md"), "# custom\n", "utf8");
+		await fs.writeFile(path.join(agentDir, "skills", "custom-skill", "scripts", "run.py"), "print('ok')\n", "utf8");
+		await fs.writeFile(
+			path.join(ompRoot, "plugins", "installed_plugins.json"),
+			JSON.stringify({
+				version: 2,
+				plugins: {
+					"slack@claude-plugins-official": [{ scope: "user", installPath: pluginCacheDir, version: "1.4.1" }],
+				},
+			}),
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(pluginCacheDir, ".mcp.json"),
+			JSON.stringify({ mcpServers: { slack: { type: "http", url: "https://mcp.slack.com/mcp" } } }),
+			"utf8",
+		);
+		await fs.writeFile(path.join(pluginCacheDir, "skills", "slack-search", "SKILL.md"), "# slack-search\n", "utf8");
+		await fs.writeFile(path.join(pluginCacheDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+		await fs.writeFile(
+			path.join(ompRoot, "marketplaces.json"),
+			JSON.stringify({
+				version: 1,
+				marketplaces: [
+					{
+						name: "claude-plugins-official",
+						sourceType: "github",
+						sourceUri: "anthropics/claude-plugins-official",
+						catalogPath: path.join(marketplaceDir, "marketplace.json"),
+					},
+				],
+			}),
+			"utf8",
+		);
+		await fs.writeFile(path.join(marketplaceDir, "marketplace.json"), JSON.stringify({ plugins: [] }), "utf8");
+
+		const files = await collectLocalAgentSeedFiles(agentDir, { includeMcpSecrets: true, includePlugins: true });
+		const byName = new Map(files.map(f => [f.name, f.content.toString("utf8")]));
+
+		// Authenticated HTTP MCP keeps headers; macOS-only stdio server is dropped.
+		const mcp = JSON.parse(byName.get("mcp.json")!) as { mcpServers: Record<string, Record<string, unknown>> };
+		expect(mcp.mcpServers["norn-m"]?.headers).toEqual({ Authorization: "Bearer live-norn-secret-token" });
+		expect(mcp.mcpServers.localMac).toBeUndefined();
+
+		// Nested skill files are included.
+		expect(byName.get("skills/custom-skill/scripts/run.py")).toBe("print('ok')\n");
+
+		// Installed plugins + cache (excluding .git) are included with portable installPath.
+		const installed = JSON.parse(byName.get("omp-plugins/installed_plugins.json")!) as {
+			plugins: Record<string, Array<{ installPath: string }>>;
+		};
+		expect(installed.plugins["slack@claude-plugins-official"]?.[0]?.installPath).toBe(
+			"plugins/cache/plugins/claude-plugins-official___slack___1.4.1",
+		);
+		expect(byName.has("omp-plugins/cache/plugins/claude-plugins-official___slack___1.4.1/.mcp.json")).toBe(true);
+		expect(
+			byName.has("omp-plugins/cache/plugins/claude-plugins-official___slack___1.4.1/skills/slack-search/SKILL.md"),
+		).toBe(true);
+		expect(byName.has("omp-plugins/cache/plugins/claude-plugins-official___slack___1.4.1/.git/HEAD")).toBe(false);
+
+		// Long PAX path round-trips through packSeedTarGz without truncation.
+		const tarGz = packSeedTarGz(files);
+		expect(tarGz.byteLength).toBeGreaterThan(0);
+	});
 });

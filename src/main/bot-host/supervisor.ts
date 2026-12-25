@@ -8,7 +8,13 @@ import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
-import { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
+import {
+	ensureAgentDbSchemaVersion,
+	mergeAgentDbCredentials,
+	mergeInstalledPluginsJson,
+	mergeMarketplacesJson,
+	mergeModelsYamlStrings,
+} from "./agent-seed";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
 	buildSafeTarGz,
@@ -920,7 +926,7 @@ export async function applySeedToHostDir(targetSeedDir: string, sourceDir: strin
 		if (seedMcp.trim()) {
 			const targetMcpPath = path.join(targetSeedDir, "mcp.json");
 			const existingMcp = await fs.readFile(targetMcpPath, "utf8").catch(() => null);
-			const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+			const merged = mergeMcpJsonStrings(existingMcp, seedMcp, { includeSecrets: true, preferSeed: true });
 			await fs.writeFile(targetMcpPath, merged, { encoding: "utf8", mode: 0o600 });
 		}
 	} catch (err) {
@@ -937,28 +943,36 @@ export async function applySeedToHostDir(targetSeedDir: string, sourceDir: strin
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 	}
 
-	for (const folder of ["skills", "managed-skills"] as const) {
-		const dirPath = path.join(sourceDir, folder);
-		let entries: Array<{ name: string; isDirectory: () => boolean }>;
+	const copyTreeSafe = async (srcRoot: string, dstRoot: string): Promise<void> => {
+		let items: Array<{
+			name: string;
+			isDirectory: () => boolean;
+			isFile: () => boolean;
+			isSymbolicLink: () => boolean;
+		}>;
 		try {
-			entries = await fs.readdir(dirPath, { withFileTypes: true });
+			items = await fs.readdir(srcRoot, { withFileTypes: true });
 		} catch {
-			continue;
+			return;
 		}
-		for (const entry of entries) {
-			if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
-			const skillFile = path.join(dirPath, entry.name, "SKILL.md");
-			try {
-				const bytes = await fs.readFile(skillFile);
-				if (bytes.byteLength > 0) {
-					const destDir = path.join(targetSeedDir, folder, entry.name);
-					await fs.mkdir(destDir, { recursive: true, mode: 0o700 });
-					await fs.writeFile(path.join(destDir, "SKILL.md"), bytes, { mode: 0o600 });
+		await fs.mkdir(dstRoot, { recursive: true, mode: 0o700 });
+		for (const item of items) {
+			if (item.isSymbolicLink() || item.name === "." || item.name === "..") continue;
+			const srcFull = path.join(srcRoot, item.name);
+			const dstFull = path.join(dstRoot, item.name);
+			if (item.isDirectory()) {
+				await copyTreeSafe(srcFull, dstFull);
+			} else if (item.isFile()) {
+				const bytes = await fs.readFile(srcFull).catch(() => null);
+				if (bytes && bytes.byteLength > 0) {
+					await fs.writeFile(dstFull, bytes, { mode: 0o600 });
 				}
-			} catch {
-				// optional SKILL.md
 			}
 		}
+	};
+
+	for (const folder of ["skills", "managed-skills", "omp-plugins"] as const) {
+		await copyTreeSafe(path.join(sourceDir, folder), path.join(targetSeedDir, folder));
 	}
 
 	// Preserve non-root host ownership on /omp-seed files when supervisor runs as UID 0 so SSH redeploys stay writable.
@@ -1069,7 +1083,7 @@ export function sanitizeSeedMcpJson(seedRaw: string, options?: { includeSecrets?
 export function mergeMcpJsonStrings(
 	existingRaw: string | null,
 	seedRaw: string,
-	options?: { includeSecrets?: boolean },
+	options?: { includeSecrets?: boolean; preferSeed?: boolean },
 ): string {
 	const safeSeedRaw = sanitizeSeedMcpJson(seedRaw, options);
 	try {
@@ -1084,8 +1098,10 @@ export function mergeMcpJsonStrings(
 			seed.mcpServers && typeof seed.mcpServers === "object" && !Array.isArray(seed.mcpServers)
 				? (seed.mcpServers as Record<string, unknown>)
 				: {};
-		// Keep container-installed MCP entries intact while merging new/updated host entries.
-		return `${JSON.stringify({ ...seed, ...existing, mcpServers: { ...seedServers, ...existingServers } }, null, 2)}\n`;
+		const mergedServers = options?.preferSeed
+			? { ...existingServers, ...seedServers }
+			: { ...seedServers, ...existingServers };
+		return `${JSON.stringify({ ...seed, ...existing, mcpServers: mergedServers }, null, 2)}\n`;
 	} catch {
 		return existingRaw?.trim() ? existingRaw : safeSeedRaw;
 	}
@@ -1239,7 +1255,10 @@ async function seedContainerAgentFilesFromSupervisor(
 		if (seedMcp.trim()) {
 			const existingMcp = await readContainerFileText(containerNameValue, "/data/.omp/agent/mcp.json", runDocker);
 			if (!existingMcp || overwrite) {
-				const merged = mergeMcpJsonStrings(existingMcp, seedMcp);
+				const merged = mergeMcpJsonStrings(existingMcp, seedMcp, {
+					includeSecrets: overwrite || process.env.OMP_BOT_SEED_MCP_SECRETS === "1",
+					preferSeed: overwrite,
+				});
 				await writeContainerFileBytes(
 					containerNameValue,
 					"/data/.omp/agent/mcp.json",
@@ -1265,30 +1284,109 @@ async function seedContainerAgentFilesFromSupervisor(
 		// optional config.yml
 	}
 
-	for (const folder of ["skills", "managed-skills"]) {
-		const dirPath = path.join(seedDir, folder);
-		try {
-			const entries = await fs.readdir(dirPath, { withFileTypes: true });
-			for (const entry of entries) {
-				if (!entry.isDirectory() || entry.name.startsWith(".") || !/^[a-zA-Z0-9._-]+$/.test(entry.name)) continue;
-				const skillFile = path.join(dirPath, entry.name, "SKILL.md");
-				try {
-					const bytes = await fs.readFile(skillFile);
-					if (bytes.byteLength > 0) {
-						await writeContainerFileBytes(
-							containerNameValue,
-							`/data/.omp/agent/${folder}/${entry.name}/SKILL.md`,
-							bytes,
-							{ onlyIfMissing: !overwrite, runDockerBytes },
-						);
+	const collectTreeEntries = async (absDir: string, prefix: string): Promise<SafeTarEntry[]> => {
+		const out: SafeTarEntry[] = [];
+		const walk = async (curAbs: string, curRel: string) => {
+			const items = await fs.readdir(curAbs, { withFileTypes: true }).catch(() => []);
+			for (const item of items) {
+				if (item.isSymbolicLink() || item.name === "." || item.name === "..") continue;
+				const full = path.join(curAbs, item.name);
+				const rel = curRel ? `${curRel}/${item.name}` : item.name;
+				if (item.isDirectory()) {
+					await walk(full, rel);
+				} else if (item.isFile()) {
+					const bytes = await fs.readFile(full).catch(() => null);
+					if (bytes && bytes.byteLength > 0) {
+						out.push({
+							path: prefix ? `${prefix}/${rel}` : rel,
+							kind: "file",
+							mode: 0o600,
+							content: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+						});
 					}
-				} catch {
-					// optional SKILL.md
 				}
 			}
-		} catch {
-			// optional skills folder
+		};
+		await walk(absDir, "");
+		return out;
+	};
+
+	const skillEntries: SafeTarEntry[] = [];
+	for (const folder of ["skills", "managed-skills"] as const) {
+		const entries = await collectTreeEntries(path.join(seedDir, folder), folder);
+		skillEntries.push(...entries);
+	}
+	if (skillEntries.length > 0) {
+		const skillTar = buildSafeTarGz(skillEntries);
+		await runDockerBytes(
+			[
+				"exec",
+				"-i",
+				containerNameValue,
+				"sh",
+				"-c",
+				"mkdir -p /data/.omp/agent && tar -xzf - --no-same-owner --no-same-permissions -C /data/.omp/agent",
+			],
+			skillTar,
+			60_000,
+		);
+	}
+
+	// Seed marketplace plugins + plugin caches into /data/.omp/plugins (with installPath rewritten to /data/.omp/...).
+	const pluginSeedDir = path.join(seedDir, "omp-plugins");
+	const pluginCacheEntries = await collectTreeEntries(path.join(pluginSeedDir, "cache"), "cache");
+	if (pluginCacheEntries.length > 0) {
+		const pluginTar = buildSafeTarGz(pluginCacheEntries);
+		await runDockerBytes(
+			[
+				"exec",
+				"-i",
+				containerNameValue,
+				"sh",
+				"-c",
+				"mkdir -p /data/.omp/plugins && tar -xzf - --no-same-owner --no-same-permissions -C /data/.omp/plugins",
+			],
+			pluginTar,
+			60_000,
+		);
+	}
+	try {
+		const seedInstalled = await fs.readFile(path.join(pluginSeedDir, "installed_plugins.json"), "utf8");
+		if (seedInstalled.trim()) {
+			const existingInstalled = await readContainerFileText(
+				containerNameValue,
+				"/data/.omp/plugins/installed_plugins.json",
+				runDocker,
+			);
+			const merged = mergeInstalledPluginsJson(existingInstalled, seedInstalled, "/data/.omp");
+			await writeContainerFileBytes(
+				containerNameValue,
+				"/data/.omp/plugins/installed_plugins.json",
+				new TextEncoder().encode(merged),
+				{ runDockerBytes },
+			);
 		}
+	} catch {
+		// optional installed_plugins.json
+	}
+	try {
+		const seedMarketplaces = await fs.readFile(path.join(pluginSeedDir, "marketplaces.json"), "utf8");
+		if (seedMarketplaces.trim()) {
+			const existingMarketplaces = await readContainerFileText(
+				containerNameValue,
+				"/data/.omp/marketplaces.json",
+				runDocker,
+			);
+			const merged = mergeMarketplacesJson(existingMarketplaces, seedMarketplaces, "/data/.omp");
+			await writeContainerFileBytes(
+				containerNameValue,
+				"/data/.omp/marketplaces.json",
+				new TextEncoder().encode(merged),
+				{ runDockerBytes },
+			);
+		}
+	} catch {
+		// optional marketplaces.json
 	}
 }
 

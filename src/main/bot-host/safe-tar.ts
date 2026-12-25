@@ -22,11 +22,19 @@ export interface SafeTarLimits {
 }
 
 const ALLOWED_AGENT_SEED_ROOT_FILES = new Set(["agent.db", "models.yml", "auth.json", "config.yml", "mcp.json"]);
-const ALLOWED_AGENT_SEED_SKILL_RE = /^(?:skills|managed-skills)\/[a-zA-Z0-9._-]+\/SKILL\.md$/;
+const ALLOWED_AGENT_SEED_SKILL_RE = /^(?:skills|managed-skills)\/[a-zA-Z0-9._-]+\/.+$/;
+const ALLOWED_AGENT_SEED_PLUGIN_FILES = new Set([
+	"omp-plugins/marketplaces.json",
+	"omp-plugins/installed_plugins.json",
+]);
+const ALLOWED_AGENT_SEED_PLUGIN_CACHE_RE =
+	/^omp-plugins\/cache\/(?:plugins\/[a-zA-Z0-9._-]+\/.+|marketplaces\/[a-zA-Z0-9._-]+\/marketplace\.json)$/;
 
 export function isAllowedAgentSeedPath(relPath: string): boolean {
 	if (ALLOWED_AGENT_SEED_ROOT_FILES.has(relPath)) return true;
-	return ALLOWED_AGENT_SEED_SKILL_RE.test(relPath);
+	if (ALLOWED_AGENT_SEED_PLUGIN_FILES.has(relPath)) return true;
+	if (ALLOWED_AGENT_SEED_SKILL_RE.test(relPath)) return true;
+	return ALLOWED_AGENT_SEED_PLUGIN_CACHE_RE.test(relPath);
 }
 
 export function normalizeSafeTarPath(raw: string): string | null {

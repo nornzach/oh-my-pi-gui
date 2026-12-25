@@ -828,6 +828,7 @@ export interface RemoteHostUpgradeResult {
 
 export interface BotMigrationBotRecord {
 	sourceBotId: string;
+	sourceWorkspaceDir?: string;
 	name: string;
 	isMain?: boolean;
 	role?: string;
