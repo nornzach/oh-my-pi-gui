@@ -538,7 +538,7 @@ export const zh: Record<string, string> = {
 	"bots.remoteDeploy.tunnelMode": "Cloudflare Tunnel（HTTPS）",
 	"bots.remoteDeploy.tunnelDesc": "免域名免证书，自动生成加密 HTTPS 隧道地址。",
 	"bots.remoteDeploy.directMode": "IP / Tailscale 直连",
-	"bots.remoteDeploy.directDesc": "在服务器内网或 Tailscale 网络直接开放 8080 端口。",
+	"bots.remoteDeploy.directDesc": "在服务器内网或 Tailscale 网络直接开放 18780 端口。",
 	"bots.remoteDeploy.advanced": "高级选项（隧道 Token / 自定义域名 / 宿主端口）",
 	"bots.remoteDeploy.tunnelToken": "Cloudflare Tunnel Token（可选）",
 	"bots.remoteDeploy.tunnelTokenPlaceholder": "留空将自动使用 trycloudflare.com 临时 HTTPS 隧道",

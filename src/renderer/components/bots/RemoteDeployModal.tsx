@@ -601,7 +601,7 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 										disabled={busy}
 										value={hostPort}
 										onChange={event => setHostPort(event.target.value)}
-										placeholder="8080"
+										placeholder="18780"
 									/>
 								</div>
 							</div>

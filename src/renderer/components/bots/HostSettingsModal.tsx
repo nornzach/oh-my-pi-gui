@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+	DEFAULT_BOT_HOST_PORT,
 	findMatchingSavedRemoteHost,
 	getSavedHostCandidateUrls,
 	matchesSavedRemoteHost,
@@ -37,11 +38,12 @@ export interface HostSettingsModalProps {
 }
 
 function extractPort(hostUrl: string | null): string {
-	if (!hostUrl) return "8080";
+	const fallback = String(DEFAULT_BOT_HOST_PORT);
+	if (!hostUrl) return fallback;
 	try {
-		return new URL(hostUrl).port || "8080";
+		return new URL(hostUrl).port || fallback;
 	} catch {
-		return "8080";
+		return fallback;
 	}
 }
 

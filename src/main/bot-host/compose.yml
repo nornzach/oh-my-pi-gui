@@ -51,7 +51,7 @@ services:
       OMP_BOT_PORT: 8080
       OMP_BOT_TRUST_PROXY: ${OMP_BOT_TRUST_PROXY:-0}
     ports:
-      - "${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
+      - "${OMP_BOT_BIND:-127.0.0.1:18780}:8080"
     volumes:
       - bot-host-data:/data
     depends_on:

@@ -29,14 +29,14 @@ describe("bot-host-url shared helpers", () => {
 			}),
 		).toEqual(["https://expired.trycloudflare.com", "https://bots.example.com", "http://100.90.162.47:8080"]);
 
-		// Defaults hostPort to 8080 when omitted, and brackets bare IPv6 sshHost.
-		expect(DEFAULT_BOT_HOST_PORT).toBe(8080);
+		// Defaults hostPort to 18780 when omitted, and brackets bare IPv6 sshHost.
+		expect(DEFAULT_BOT_HOST_PORT).toBe(18780);
 		expect(
 			getSavedHostCandidateUrls({
 				baseUrl: "https://tunnel.trycloudflare.com",
 				sshHost: "fd7a:115c:a1e0::1",
 			}),
-		).toEqual(["https://tunnel.trycloudflare.com", "http://[fd7a:115c:a1e0::1]:8080"]);
+		).toEqual(["https://tunnel.trycloudflare.com", "http://[fd7a:115c:a1e0::1]:18780"]);
 
 		// Deduplicates equivalent canonical URLs and respects primaryUrl first.
 		expect(
@@ -52,13 +52,17 @@ describe("bot-host-url shared helpers", () => {
 		).toEqual(["http://100.90.162.47:8080", "https://bots.example.com"]);
 	});
 
-	it("identifies loopback Local Docker URLs on default port 8080 and legacy port 4195", () => {
+	it("identifies loopback Local Docker URLs on default port 18780 and legacy ports 8080 and 4195", () => {
+		expect(isLocalDockerHostUrl("http://127.0.0.1:18780")).toBe(true);
+		expect(isLocalDockerHostUrl("http://localhost:18780/")).toBe(true);
+		expect(isLocalDockerHostUrl("http://[::1]:18780")).toBe(true);
 		expect(isLocalDockerHostUrl("http://127.0.0.1:8080")).toBe(true);
 		expect(isLocalDockerHostUrl("http://localhost:8080/")).toBe(true);
 		expect(isLocalDockerHostUrl("http://[::1]:8080")).toBe(true);
 		expect(isLocalDockerHostUrl("http://127.0.0.1:4195")).toBe(true);
 		expect(isLocalDockerHostUrl("http://localhost:4195")).toBe(true);
 		expect(isLocalDockerHostUrl("http://[::1]:4195")).toBe(true);
+		expect(isLocalDockerHostUrl("http://100.90.162.47:18780")).toBe(false);
 		expect(isLocalDockerHostUrl("http://100.90.162.47:8080")).toBe(false);
 		expect(isLocalDockerHostUrl("https://vps.example.com")).toBe(false);
 		expect(isLocalDockerHostUrl("http://127.0.0.1:9999")).toBe(false);

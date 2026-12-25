@@ -452,7 +452,7 @@ describe("HostSettingsModal", () => {
 		}
 	});
 
-	it("ignores stale upgrade callbacks after close, guards Docker Stop on remoteActionBusy, and defaults Docker port to 8080", async () => {
+	it("ignores stale upgrade callbacks after close, guards Docker Stop on remoteActionBusy, and defaults Docker port to 18780", async () => {
 		const deferredUpgrade = Promise.withResolvers<{
 			ok: boolean;
 			status: "restarting" | "upgraded" | "needs_ssh" | "cancelled" | "failed";
@@ -495,14 +495,14 @@ describe("HostSettingsModal", () => {
 		const onClose = vi.fn();
 		await mount(<HostSettingsModal open onClose={onClose} />);
 
-		// Expand Local Docker section: port fallback is 8080 (not 4195), and Stop button disables during remoteActionBusy.
+		// Expand Local Docker section: port fallback is 18780 (not 8080 or 4195), and Stop button disables during remoteActionBusy.
 		const dockerToggle = Array.from(document.querySelectorAll("button")).find(btn =>
 			btn.textContent?.includes("Local Docker"),
 		);
 		await act(async () => {
 			dockerToggle?.click();
 		});
-		expect(document.body.textContent).toContain("8080");
+		expect(document.body.textContent).toContain("18780");
 		expect(document.body.textContent).not.toContain("4195");
 
 		await act(async () => {

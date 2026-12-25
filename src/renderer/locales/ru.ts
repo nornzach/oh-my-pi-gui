@@ -540,7 +540,7 @@ export const ru: Record<string, string> = {
 	"bots.remoteDeploy.tunnelMode": "Туннель Cloudflare (HTTPS)",
 	"bots.remoteDeploy.tunnelDesc": "Готовый HTTPS-адрес без домена и открытых портов.",
 	"bots.remoteDeploy.directMode": "Прямой IP / Tailscale",
-	"bots.remoteDeploy.directDesc": "Открыть порт 8080 в частной сети или Tailscale.",
+	"bots.remoteDeploy.directDesc": "Открыть порт 18780 в частной сети или Tailscale.",
 	"bots.remoteDeploy.advanced": "Дополнительно (токен туннеля / свой URL / порт хоста)",
 	"bots.remoteDeploy.tunnelToken": "Токен Cloudflare Tunnel (необязательно)",
 	"bots.remoteDeploy.tunnelTokenPlaceholder": "Пусто — автоматический URL trycloudflare.com",

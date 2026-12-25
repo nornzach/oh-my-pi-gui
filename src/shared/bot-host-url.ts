@@ -5,11 +5,11 @@ export type SavedRemoteHostUrlFields = Pick<SavedRemoteHost, "baseUrl"> &
 
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 
-export const DEFAULT_BOT_HOST_PORT = 8080;
+export const DEFAULT_BOT_HOST_PORT = 18780;
 
 /**
  * Returns true if `raw` points to a loopback Local Docker Bot Host URL
- * (default port 8080, plus legacy port 4195).
+ * (default port 18780, plus legacy ports 8080 and 4195).
  */
 export function isLocalDockerHostUrl(raw: string | null | undefined): boolean {
 	const normalized = normalizeHostUrl(raw);
@@ -20,7 +20,7 @@ export function isLocalDockerHostUrl(raw: string | null | undefined): boolean {
 		const host = parsed.hostname.toLowerCase();
 		const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
 		if (!isLoopback) return false;
-		return parsed.port === String(DEFAULT_BOT_HOST_PORT) || parsed.port === "4195";
+		return parsed.port === String(DEFAULT_BOT_HOST_PORT) || parsed.port === "8080" || parsed.port === "4195";
 	} catch {
 		return false;
 	}
@@ -53,7 +53,7 @@ export function normalizeHostUrl(raw: string | null | undefined): string {
 /**
  * Build ordered, deduplicated HTTP(S) candidate URLs for a saved remote host.
  * Tries `primaryUrl` (when provided), `baseUrl`, `publicUrl`, and direct `http://${sshHost}:${hostPort}`
- * (defaulting `hostPort` to 8080) so failover connections match the same saved host record.
+ * (defaulting `hostPort` to 18780) so failover connections match the same saved host record.
  */
 export function getSavedHostCandidateUrls(
 	host?: SavedRemoteHostUrlFields | null,

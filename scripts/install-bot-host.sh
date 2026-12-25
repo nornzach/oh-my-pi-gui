@@ -32,7 +32,7 @@ BACKEND_CHOICE="${OMP_BOT_BACKEND:-auto}"
 EXPOSURE_MODE="cloudflare-tunnel"
 TUNNEL_TOKEN="${CLOUDFLARED_TUNNEL_TOKEN:-}"
 PUBLIC_URL=""
-BIND_ADDR="127.0.0.1:8080"
+BIND_ADDR="127.0.0.1:18780"
 CONTROL_IMAGE="${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}"
 DESKTOP_IMAGE="${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}"
 HEADLESS_IMAGE="${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}"
@@ -152,8 +152,8 @@ if [ "$RESOLVED_BACKEND" = "auto" ]; then
   fi
 fi
 
-if [ "$EXPOSURE_MODE" = "direct" ] && [ "$BIND_ADDR" = "127.0.0.1:8080" ]; then
-  BIND_ADDR="0.0.0.0:8080"
+if [ "$EXPOSURE_MODE" = "direct" ] && [ "$BIND_ADDR" = "127.0.0.1:18780" ]; then
+  BIND_ADDR="0.0.0.0:18780"
 fi
 
 json_escape() {
@@ -489,7 +489,7 @@ run_preflight() {
 
   # 5. Port Availability & Existing Stack Detection
   local port_num="${BIND_ADDR##*:}"
-  port_num="${port_num:-8080}"
+  port_num="${port_num:-18780}"
   local existing_omp="0"
   local legacy_conflict=""
   if [ "$RESOLVED_BACKEND" = "native" ]; then
@@ -958,7 +958,7 @@ install_native_host() {
     BIND_HOST="$( [ "$EXPOSURE_MODE" = "direct" ] && echo "0.0.0.0" || echo "127.0.0.1" )"
   fi
   PORT_NUM="${BIND_ADDR##*:}"
-  PORT_NUM="${PORT_NUM:-8080}"
+  PORT_NUM="${PORT_NUM:-18780}"
   LOG_FILE="$INSTALL_DIR/logs/bot-host.log"
   TUNNEL_LOG="$INSTALL_DIR/logs/cloudflared.log"
   SAFE_UTF8_LOCALE="$(resolve_utf8_locale)"
@@ -1362,7 +1362,7 @@ fi
 
 # Stop any prior Native Bot Host service before binding the Docker host port.
 DOCKER_PRE_PORT="${BIND_ADDR##*:}"
-stop_native_host_if_present "${DOCKER_PRE_PORT:-8080}"
+stop_native_host_if_present "${DOCKER_PRE_PORT:-18780}"
 
 echo "[phase:uploading-config] Preparing $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
@@ -1671,7 +1671,7 @@ services:
       OMP_BOT_PORT: 8080
       OMP_BOT_TRUST_PROXY: \${OMP_BOT_TRUST_PROXY:-0}
     ports:
-      - "\${OMP_BOT_BIND:-127.0.0.1:8080}:8080"
+      - "\${OMP_BOT_BIND:-127.0.0.1:18780}:8080"
     volumes:
       - bot-host-data:/data
     depends_on:
@@ -1839,7 +1839,7 @@ fi
 echo "[phase:waiting-tunnel] Waiting for host health, pairing code, and endpoint..."
 DOCKER_BIND_HOST="${BIND_ADDR%:*}"
 DOCKER_PORT_NUM="${BIND_ADDR##*:}"
-DOCKER_PORT_NUM="${DOCKER_PORT_NUM:-8080}"
+DOCKER_PORT_NUM="${DOCKER_PORT_NUM:-18780}"
 HEALTH_PROBE_HOST="127.0.0.1"
 if [ -n "$DOCKER_BIND_HOST" ] && [ "$DOCKER_BIND_HOST" != "$BIND_ADDR" ] && [ "$DOCKER_BIND_HOST" != "0.0.0.0" ] && [ "$DOCKER_BIND_HOST" != "::" ] && [ "$DOCKER_BIND_HOST" != "[::]" ]; then
   HEALTH_PROBE_HOST="$DOCKER_BIND_HOST"
@@ -1929,7 +1929,7 @@ if [ -z "$HOST_URL" ]; then
   else
     PORT_NUM="${BIND_ADDR##*:}"
     HOST_IP="$(detect_host_ip)"
-    HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM:-8080}"
+    HOST_URL="http://${HOST_IP:-127.0.0.1}:${PORT_NUM:-18780}"
   fi
 fi
 

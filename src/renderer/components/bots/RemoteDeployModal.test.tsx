@@ -228,7 +228,7 @@ describe("RemoteDeployModal", () => {
 		const publicUrlInput = document.querySelector(
 			'input[placeholder="https://bots.example.com"]',
 		) as HTMLInputElement | null;
-		const hostPortInput = document.querySelector('input[placeholder="8080"]') as HTMLInputElement | null;
+		const hostPortInput = document.querySelector('input[placeholder="18780"]') as HTMLInputElement | null;
 		expect(identityInput?.value).toBe("~/.ssh/custom_key");
 		expect(remoteDirInput?.value).toBe("/opt/omp-bots");
 		expect(publicUrlInput?.value).toBe("https://old.example.com");
@@ -360,7 +360,7 @@ describe("RemoteDeployModal", () => {
 				advBtn?.click();
 			});
 
-			const hostPortInput = document.querySelector('input[placeholder="8080"]') as HTMLInputElement | null;
+			const hostPortInput = document.querySelector('input[placeholder="18780"]') as HTMLInputElement | null;
 			const publicUrlInput = document.querySelector(
 				'input[placeholder="https://bots.example.com"]',
 			) as HTMLInputElement | null;

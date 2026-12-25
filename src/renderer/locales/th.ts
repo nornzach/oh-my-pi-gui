@@ -538,7 +538,7 @@ export const th: Record<string, string> = {
 	"bots.remoteDeploy.tunnelMode": "อุโมงค์ Cloudflare (HTTPS)",
 	"bots.remoteDeploy.tunnelDesc": "ได้ลิงก์ HTTPS ทันทีโดยไม่ต้องมีโดเมนหรือเปิดพอร์ต",
 	"bots.remoteDeploy.directMode": "เชื่อมต่อตรง IP / Tailscale",
-	"bots.remoteDeploy.directDesc": "เปิดพอร์ต 8080 โดยตรงในเครือข่ายส่วนตัวหรือ Tailscale",
+	"bots.remoteDeploy.directDesc": "เปิดพอร์ต 18780 โดยตรงในเครือข่ายส่วนตัวหรือ Tailscale",
 	"bots.remoteDeploy.advanced": "ตัวเลือกขั้นสูง (Tunnel Token / URL / พอร์ตโฮสต์)",
 	"bots.remoteDeploy.tunnelToken": "Cloudflare Tunnel Token (ไม่บังคับ)",
 	"bots.remoteDeploy.tunnelTokenPlaceholder": "เว้นว่างเพื่อสร้างลิงก์ trycloudflare.com อัตโนมัติ",

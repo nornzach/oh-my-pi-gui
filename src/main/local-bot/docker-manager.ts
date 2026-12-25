@@ -29,7 +29,7 @@ const MINT_PAIRING_CODE_SCRIPT = [
 const PAIRING_CODE_RE = /^[A-Z0-9]{6,16}$/;
 const MINTED_PAIRING_CODE_TTL_MS = 9 * 60_000;
 
-const LOCAL_HOST_URL = "http://127.0.0.1:8080";
+const LOCAL_HOST_URL = "http://127.0.0.1:18780";
 const DEFAULT_CONTROL_IMAGE = process.env.OMP_BOT_CONTROL_IMAGE || "ghcr.io/nornzach/omp-bot-control:latest";
 const DEFAULT_DESKTOP_IMAGE = process.env.OMP_BOT_DESKTOP_IMAGE || "ghcr.io/nornzach/omp-bot-desktop:latest";
 const LOCAL_CONTROL_IMAGE = "omp-bot-control:local";
@@ -489,7 +489,7 @@ export class LocalDockerManager {
 			"  host:",
 			`    image: ${JSON.stringify(controlImage)}`,
 			"    ports:",
-			'      - "127.0.0.1:8080:8080"',
+			'      - "127.0.0.1:18780:8080"',
 			"    environment:",
 			`      SUPERVISOR_TOKEN: ${JSON.stringify(token)}`,
 			`      OMP_BOT_IMAGE: ${JSON.stringify(desktopImage)}`,

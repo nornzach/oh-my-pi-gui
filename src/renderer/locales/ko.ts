@@ -544,7 +544,7 @@ export const ko: Locale = {
 	"bots.remoteDeploy.tunnelMode": "Cloudflare 터널 (HTTPS)",
 	"bots.remoteDeploy.tunnelDesc": "도메인이나 방화벽 포트 개방 없이 자동 설정 HTTPS URL을 사용합니다.",
 	"bots.remoteDeploy.directMode": "직접 IP / Tailscale",
-	"bots.remoteDeploy.directDesc": "사설 네트워크 또는 Tailscale에서 포트 8080을 직접 노출합니다.",
+	"bots.remoteDeploy.directDesc": "사설 네트워크 또는 Tailscale에서 포트 18780을 직접 노출합니다.",
 	"bots.remoteDeploy.advanced": "고급 옵션 (터널 토큰 / 사용자 지정 URL / 호스트 포트)",
 	"bots.remoteDeploy.tunnelToken": "Cloudflare Tunnel 토큰 (선택 사항)",
 	"bots.remoteDeploy.tunnelTokenPlaceholder": "자동 trycloudflare.com HTTPS URL을 사용하려면 비워 두세요",

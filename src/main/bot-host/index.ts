@@ -64,7 +64,7 @@ if (role === "supervisor") {
 		},
 	);
 	const server = new BotHostServer(store, runtime);
-	const port = parsePort(process.env.OMP_BOT_PORT, 8080);
+	const port = parsePort(process.env.OMP_BOT_PORT, hostBackend === "native" ? 18780 : 8080);
 	// Native host defaults to loopback (127.0.0.1) unless OMP_BOT_HOST explicitly binds an interface (e.g. 0.0.0.0 in direct mode).
 	const hostname = process.env.OMP_BOT_HOST?.trim() || (hostBackend === "native" ? "127.0.0.1" : "0.0.0.0");
 	const botsToDrain = runtime.reconcileState();

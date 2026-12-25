@@ -544,7 +544,7 @@ export const en: Record<string, string> = {
 	"bots.remoteDeploy.tunnelMode": "Cloudflare Tunnel (HTTPS)",
 	"bots.remoteDeploy.tunnelDesc": "Zero-config HTTPS URL, no domain or open firewall ports needed.",
 	"bots.remoteDeploy.directMode": "Direct IP / Tailscale",
-	"bots.remoteDeploy.directDesc": "Expose port 8080 directly on your private network or Tailscale.",
+	"bots.remoteDeploy.directDesc": "Expose port 18780 directly on your private network or Tailscale.",
 	"bots.remoteDeploy.advanced": "Advanced options (tunnel token / custom URL / host port)",
 	"bots.remoteDeploy.tunnelToken": "Cloudflare Tunnel Token (optional)",
 	"bots.remoteDeploy.tunnelTokenPlaceholder": "Leave blank for an automatic trycloudflare.com HTTPS URL",

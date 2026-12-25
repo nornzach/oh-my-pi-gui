@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { DEFAULT_BOT_HOST_PORT } from "../../shared/bot-host-url";
 import type {
 	RemoteDeployBackendChoice,
 	RemoteDeployPhase,
@@ -663,7 +664,7 @@ export class SshBotDeployer {
 					const emitted = urlMatch[1];
 					if (validated.exposureMode === "direct" && !validated.publicUrl) {
 						let emittedHost = "";
-						let port = String(validated.hostPort ?? 8080);
+						let port = String(validated.hostPort ?? DEFAULT_BOT_HOST_PORT);
 						try {
 							const parsed = new URL(emitted);
 							emittedHost = parsed.hostname.toLowerCase();
