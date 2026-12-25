@@ -2646,12 +2646,21 @@ describe("BotRuntime", () => {
 		expect(await runtime.listModels(idleBot.id)).toEqual([]);
 		expect(modelsQueryCount).toBe(1);
 
-		// Track applyAgentSeed targets + build minimal valid gzip tar archive (2 zero blocks).
-		const appliedTargets: Array<readonly string[] | undefined> = [];
+		// Track applyAgentSeed targets + options + build minimal valid gzip tar archive (2 zero blocks).
+		const appliedCalls: Array<{
+			ids?: readonly string[];
+			options?: { skipHostSeed?: boolean };
+		}> = [];
 		(
-			supervisor as unknown as { applyAgentSeed: (b64: string, ids?: readonly string[]) => Promise<void> }
-		).applyAgentSeed = async (_b64: string, ids?: readonly string[]) => {
-			appliedTargets.push(ids);
+			supervisor as unknown as {
+				applyAgentSeed: (
+					b64: string,
+					ids?: readonly string[],
+					options?: { skipHostSeed?: boolean },
+				) => Promise<void>;
+			}
+		).applyAgentSeed = async (_b64: string, ids?: readonly string[], options?: { skipHostSeed?: boolean }) => {
+			appliedCalls.push({ ids, options });
 		};
 
 		// Hold busyBot in an active run while migration runs.
@@ -2695,9 +2704,11 @@ describe("BotRuntime", () => {
 			{ includeAgentSeed: true },
 		);
 		expect(result.agentSeedApplied).toBe(true);
-		// Busy Docker bot must be deferred while idle bot is updated.
-		expect(appliedTargets).toHaveLength(1);
-		expect(appliedTargets[0]).toEqual([idleBot.id]);
+		// Host /omp-seed must be updated first ([]), then only idle non-stopped bots receive container updates (with skipHostSeed: true).
+		expect(appliedCalls).toEqual([
+			{ ids: [], options: undefined },
+			{ ids: [idleBot.id], options: { skipHostSeed: true } },
+		]);
 		expect(result.warnings.some(w => w.includes("Deferred container seed update"))).toBe(true);
 
 		// Spawn a tracked background process via workspace_exec_bg while busyRun is active, then verify runtime.dispose() triggers cleanup kill.

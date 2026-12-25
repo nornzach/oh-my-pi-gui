@@ -30,7 +30,7 @@ export function isAllowedAgentSeedPath(relPath: string): boolean {
 }
 
 export function normalizeSafeTarPath(raw: string): string | null {
-	if (!raw || raw.includes("\0")) return null;
+	if (!raw || raw.includes("\0") || raw.includes("\n") || raw.includes("\r")) return null;
 	const cleaned = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 	if (!cleaned || cleaned === ".") return null;
 	if (cleaned.startsWith("/") || /^[A-Za-z]:/.test(cleaned)) return null;

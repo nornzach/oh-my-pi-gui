@@ -872,7 +872,8 @@ export class BotRuntime {
 		return this.#store.listLogs(botId, limit);
 	}
 
-	async reconcile(): Promise<void> {
+	/** Synchronous DB/queue recovery on boot so HTTP `/health` can bind immediately without waiting on container boots. */
+	reconcileState(): Set<string> {
 		const persistedQueue = new Map(this.#store.listQueuedRuns().map(item => [item.runId, item]));
 		const botsToDrain = new Set<string>();
 		for (const run of this.#store.listActiveRuns()) {
@@ -947,6 +948,11 @@ export class BotRuntime {
 		for (const approval of this.#store.listPendingApprovals()) this.#settleApproval(approval.id, false);
 		this.#store.failStaleToolStepsAndDelegations();
 		this.#store.ensureChiefBot();
+		return botsToDrain;
+	}
+
+	/** Asynchronous container provisioning and queued-run drain after HTTP server is live. */
+	async reconcileComputers(botsToDrain: ReadonlySet<string>): Promise<void> {
 		await Promise.allSettled(
 			this.#store
 				.listBots()
@@ -956,6 +962,11 @@ export class BotRuntime {
 		for (const botId of botsToDrain) {
 			if (!this.#running.has(botId)) void this.#drain(botId);
 		}
+	}
+
+	async reconcile(): Promise<void> {
+		const botsToDrain = this.reconcileState();
+		await this.reconcileComputers(botsToDrain);
 	}
 
 	async deleteBot(botId: string): Promise<void> {
@@ -5932,30 +5943,74 @@ export class BotRuntime {
 				const mappedTargets = [...new Set(Object.values(botIdMap))];
 				const idleTargets: string[] = [];
 				const busyTargets: string[] = [];
+				const stoppedTargets: string[] = [];
 				// Close idle RPC sessions BEFORE updating agent.db/models.yml; skip live-container replacement on Docker bots mid-run (SB-P2-2).
 				for (const targetBotId of mappedTargets) {
-					if (!this.#running.has(targetBotId) && !this.#activeRuns.has(targetBotId)) {
-						this.#closeSession(targetBotId);
-						idleTargets.push(targetBotId);
-					} else {
+					if (this.#running.has(targetBotId) || this.#activeRuns.has(targetBotId)) {
 						busyTargets.push(targetBotId);
+						continue;
 					}
+					const targetBot = this.#store.getBot(targetBotId);
+					if (this.#hostBackend === "docker" && targetBot?.status === "stopped") {
+						stoppedTargets.push(targetBotId);
+						continue;
+					}
+					this.#closeSession(targetBotId);
+					idleTargets.push(targetBotId);
 				}
 				if (typeof this.#supervisor.applyAgentSeed === "function") {
-					const seedTargets = this.#hostBackend === "docker" ? idleTargets : mappedTargets;
 					if (this.#hostBackend === "docker") {
-						for (const targetBotId of seedTargets) {
-							const targetBot = this.#store.getBot(targetBotId);
-							if (targetBot) await this.#ensureComputer(targetBot);
+						// Always update host /omp-seed FIRST so a single broken container never blocks /omp-seed or healthy bots.
+						await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, []);
+						agentSeedApplied = true;
+						this.#modelsCache = null;
+
+						const readyTargets: string[] = [];
+						const maxConcurrency = 3;
+						let cursor = 0;
+						const workers = Array.from({ length: Math.min(maxConcurrency, idleTargets.length) }, async () => {
+							while (cursor < idleTargets.length) {
+								const targetBotId = idleTargets[cursor++]!;
+								const targetBot = this.#store.getBot(targetBotId);
+								if (!targetBot) continue;
+								try {
+									await this.#ensureComputer(targetBot);
+									readyTargets.push(targetBotId);
+								} catch (botErr) {
+									warnings.push(
+										`Agent seed skipped for "${targetBot.name}": ${botErr instanceof Error ? botErr.message : String(botErr)}`,
+									);
+								}
+							}
+						});
+						await Promise.all(workers);
+
+						for (const targetBotId of readyTargets) {
+							try {
+								await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, [targetBotId], {
+									skipHostSeed: true,
+								});
+							} catch (botErr) {
+								const name = this.#store.getBot(targetBotId)?.name ?? targetBotId;
+								warnings.push(
+									`Agent seed container update failed for "${name}": ${botErr instanceof Error ? botErr.message : String(botErr)}`,
+								);
+							}
 						}
-					}
-					await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, seedTargets);
-					agentSeedApplied = true;
-					this.#modelsCache = null;
-					if (this.#hostBackend === "docker" && busyTargets.length > 0) {
-						warnings.push(
-							`Deferred container seed update for ${busyTargets.length} busy bot(s); host /omp-seed was updated.`,
-						);
+						if (busyTargets.length > 0) {
+							warnings.push(
+								`Deferred container seed update for ${busyTargets.length} busy bot(s); host /omp-seed was updated.`,
+							);
+						}
+						if (stoppedTargets.length > 0) {
+							warnings.push(
+								`Skipped live container seed for ${stoppedTargets.length} stopped bot(s); host /omp-seed was updated.`,
+							);
+						}
+					} else {
+						await this.#supervisor.applyAgentSeed(bundle.agentSeedTarGzBase64, mappedTargets);
+						agentSeedApplied = true;
+						this.#modelsCache = null;
 					}
 				}
 			} catch (err) {

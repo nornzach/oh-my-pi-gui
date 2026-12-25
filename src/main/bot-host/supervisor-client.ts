@@ -170,7 +170,11 @@ export interface BotHostSupervisor {
 	): Promise<ExecSession>;
 	resetSessions?(botId: string): Promise<void>;
 	extractWorkspaceArchive?(botId: string, tarGzBase64: string): Promise<void>;
-	applyAgentSeed?(tarGzBase64: string, botIds?: readonly string[]): Promise<void>;
+	applyAgentSeed?(
+		tarGzBase64: string,
+		botIds?: readonly string[],
+		options?: { skipHostSeed?: boolean },
+	): Promise<void>;
 }
 
 export class SupervisorClient implements BotHostSupervisor {
@@ -350,15 +354,21 @@ export class SupervisorClient implements BotHostSupervisor {
 		});
 	}
 
-	async applyAgentSeed(tarGzBase64: string, botIds?: readonly string[]): Promise<void> {
+	async applyAgentSeed(
+		tarGzBase64: string,
+		botIds?: readonly string[],
+		options?: { skipHostSeed?: boolean },
+	): Promise<void> {
 		const raw = Buffer.from(tarGzBase64, "base64");
 		if (raw.byteLength === 0) return;
 		// Always update host-level /omp-seed so future bots receive synced credentials even when 0 bots exist yet.
-		await this.#request("/seed/apply", {
-			method: "POST",
-			headers: { "content-type": "application/gzip" },
-			body: new Blob([Uint8Array.from(raw)]),
-		});
+		if (!options?.skipHostSeed) {
+			await this.#request("/seed/apply", {
+				method: "POST",
+				headers: { "content-type": "application/gzip" },
+				body: new Blob([Uint8Array.from(raw)]),
+			});
+		}
 		if (!botIds || botIds.length === 0) return;
 		for (const botId of botIds) {
 			try {

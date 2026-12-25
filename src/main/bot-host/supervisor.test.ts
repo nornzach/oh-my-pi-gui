@@ -7,6 +7,7 @@ import { gzipSync } from "node:zlib";
 import type { BotProfile } from "./protocol";
 import { buildSafeTarGz, parseSafeTarGz } from "./safe-tar";
 import {
+	resolveBotDnsArgs,
 	type SupervisorDependencies,
 	sanitizeSeedMcpJson,
 	startSupervisor,
@@ -726,5 +727,114 @@ describe("Supervisor HTTP/WS integration", () => {
 		expect(exitCode).not.toBe(0);
 		expect(stderr).toMatch(/symlink|escapes|invalid/i);
 		expect(await fs.stat(path.join(tmpOutside, "escape.txt")).catch(() => null)).toBeNull();
+	});
+
+	test("resolveBotDnsArgs validates IPs, deduplicates, and caps to 3 DNS servers", () => {
+		expect(resolveBotDnsArgs("")).toEqual([]);
+		expect(resolveBotDnsArgs("not-an-ip deadbeef 999.999.999.999 1.1.1.1, 8.8.8.8 1.1.1.1 9.9.9.9 4.2.2.1")).toEqual([
+			"--dns",
+			"1.1.1.1",
+			"--dns",
+			"8.8.8.8",
+			"--dns",
+			"9.9.9.9",
+		]);
+		expect(resolveBotDnsArgs("2606:4700:4700::1111 1.1.1.1")).toEqual([
+			"--dns",
+			"2606:4700:4700::1111",
+			"--dns",
+			"1.1.1.1",
+		]);
+	});
+
+	test("POST /containers/:id/reset with pull=true aborts before rm -f if docker pull fails", async () => {
+		const botId = "99999999-9999-4999-9999-999999999999";
+		const dockerCommands: string[][] = [];
+		const { baseUrl, token } = startTestSupervisor({
+			runDocker: async args => {
+				dockerCommands.push(args);
+				if (args[0] === "pull") {
+					return { stdout: "", stderr: "network unreachable", exitCode: 1 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		});
+
+		const res = await fetch(`${baseUrl}/containers/${botId}/reset`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ profile: "desktop", pull: true }),
+		});
+		expect(res.status).toBe(500);
+		expect(dockerCommands.length).toBe(1);
+		expect(dockerCommands[0]?.[0]).toBe("pull");
+		expect(dockerCommands.some(cmd => cmd[0] === "rm")).toBe(false);
+	});
+
+	test("POST /containers/:id/extract-workspace allows unrelated workspace symlinks while rejecting target symlinks", async () => {
+		const botId = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+		const tmpRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-supervisor-ws-")));
+		cleanups.push(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+		const tmpWs = path.join(tmpRoot, "workspace");
+		const tmpOutside = path.join(tmpRoot, "outside");
+		await fs.mkdir(path.join(tmpWs, "node_modules/.bin"), { recursive: true });
+		await fs.mkdir(tmpOutside, { recursive: true });
+		await fs.writeFile(path.join(tmpWs, "node_modules/tool.js"), "// tool\n");
+		// Unrelated project symlink (e.g. npm/bun bin link) must NOT block extracting other workspace files.
+		await fs.symlink("../tool.js", path.join(tmpWs, "node_modules/.bin/tool"));
+		// Escape symlink inside workspace pointing outside /data/workspace.
+		await fs.symlink(tmpOutside, path.join(tmpWs, "escape-link"));
+
+		const { baseUrl, token } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDockerBytes: async (args, stdin) => {
+				const rawScript = args[5] ?? "";
+				const realpathShim = 'realpath() { if [ "$1" = "-e" ]; then shift; fi; command realpath "$@"; }\n';
+				const script = realpathShim + rawScript.replaceAll("/data/workspace", tmpWs);
+				const patchedStdin =
+					stdin && rawScript.includes("while IFS= read -r target")
+						? new TextEncoder().encode(new TextDecoder().decode(stdin).replaceAll("/data/workspace", tmpWs))
+						: stdin;
+				const child = Bun.spawn(["sh", "-c", script], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				if (patchedStdin) child.stdin.write(patchedStdin);
+				child.stdin.end();
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(child.stdout).arrayBuffer(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				return { stdout: new Uint8Array(stdout), stderr, exitCode };
+			},
+		});
+
+		// 1) Safe file extraction succeeds even though node_modules/.bin/tool symlink exists.
+		const okArchive = Buffer.from(
+			buildTarGzBase64([{ name: "src/app.ts", content: "export const ok = 1;\n" }]),
+			"base64",
+		);
+		const okRes = await fetch(`${baseUrl}/containers/${botId}/extract-workspace`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/gzip" },
+			body: okArchive,
+		});
+		expect(okRes.status).toBe(200);
+		expect(await fs.readFile(path.join(tmpWs, "src/app.ts"), "utf8")).toBe("export const ok = 1;\n");
+
+		// 2) Extracting through an ancestor symlink is still rejected with HTTP 400.
+		const badArchive = Buffer.from(buildTarGzBase64([{ name: "escape-link/pwn.txt", content: "bad" }]), "base64");
+		const badRes = await fetch(`${baseUrl}/containers/${botId}/extract-workspace`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/gzip" },
+			body: badArchive,
+		});
+		expect(badRes.status).toBe(400);
+		expect(await fs.stat(path.join(tmpOutside, "pwn.txt")).catch(() => null)).toBeNull();
 	});
 });

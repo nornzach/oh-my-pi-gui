@@ -449,11 +449,11 @@ run_preflight() {
   local disk_gb_str=""
   local mem_gb_str=""
   if [ -n "$disk_kb" ]; then
-    disk_gb_str="$(awk -v kb="$disk_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
+    disk_gb_str="$(LC_ALL=C awk -v kb="$disk_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
     SUMMARY_DISK_FREE_GB="$disk_gb_str"
   fi
   if [ -n "$mem_mb" ]; then
-    mem_gb_str="$(awk -v mb="$mem_mb" 'BEGIN {printf "%.1f", mb / 1024}')"
+    mem_gb_str="$(LC_ALL=C awk -v mb="$mem_mb" 'BEGIN {printf "%.1f", mb / 1024}')"
     SUMMARY_MEM_GB="$mem_gb_str"
   fi
 
@@ -502,8 +502,16 @@ run_preflight() {
     fi
   elif [ "$docker_ok" = "1" ]; then
     local omp_containers=""
-    omp_containers="$(docker ps -a --filter 'name=omp-bot-host-host' --format '{{.Names}}' 2>/dev/null || true)"
+    if [ -f "$INSTALL_DIR/compose.yml" ]; then
+      omp_containers="$(docker compose -f "$INSTALL_DIR/compose.yml" ps -q host 2>/dev/null || true)"
+    fi
+    if [ -z "$omp_containers" ]; then
+      omp_containers="$(docker ps -a --filter 'name=omp-bot-host-host' --format '{{.Names}}' 2>/dev/null || true)"
+    fi
     if [ -n "$omp_containers" ]; then
+      existing_omp="1"
+      SUMMARY_EXISTING_STACK="true"
+    elif command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
     fi
@@ -916,6 +924,9 @@ install_native_host() {
   if [ -n "$TUNNEL_TOKEN" ]; then
     printf 'TUNNEL_TOKEN=%q\n' "$TUNNEL_TOKEN" > "$INSTALL_DIR/.tunnel.env"
     chmod 600 "$INSTALL_DIR/.tunnel.env"
+  elif [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -n "$PUBLIC_URL" ] && [ -f "$INSTALL_DIR/.tunnel.env" ]; then
+    # Preserve existing Named Tunnel token across SSH upgrades when caller omits TUNNEL_TOKEN.
+    :
   else
     rm -f "$INSTALL_DIR/.tunnel.env"
   fi
@@ -1031,6 +1042,7 @@ EOF
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardOutPath</key><string>$LOG_FILE</string>
   <key>StandardErrorPath</key><string>$LOG_FILE</string>
 </dict>
@@ -1354,24 +1366,31 @@ PERSIST_HTTPS_PROXY="${HTTPS_PROXY:-$(read_prev_env HTTPS_PROXY)}"
 PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
 PERSIST_NO_PROXY="${NO_PROXY:-$(read_prev_env NO_PROXY)}"
 PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
+# Preserve existing Named Cloudflare Tunnel token across SSH upgrades when caller omits CLOUDFLARED_TUNNEL_TOKEN.
+if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -z "$TUNNEL_TOKEN" ] && [ -n "$PUBLIC_URL" ]; then
+  TUNNEL_TOKEN="$(read_prev_env CLOUDFLARED_TUNNEL_TOKEN)"
+fi
 PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
-# On Linux hosts with Tailscale MagicDNS (100.100.100.100) or systemd-resolved stub (127.0.0.53),
+# On Linux hosts with Tailscale MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) or systemd-resolved stub (127.0.0.53),
 # isolated Docker bridge containers often fail all lookups with getaddrinfo EAI_AGAIN unless
-# real upstream resolvers are passed via OMP_BOT_DNS.
+# real upstream resolvers (capped to 3 for Docker/glibc MAXNS) are passed via OMP_BOT_DNS / compose dns:.
 if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
-  HOST_RESOLV_SERVERS=""
+  HOST_RESOLV_SERVER=""
   for resolv_file in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
     if [ -r "$resolv_file" ]; then
-      HOST_RESOLV_SERVERS="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {
+      HOST_RESOLV_SERVER="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {
         ns=$2
-        if (ns !~ /^127\./ && ns != "::1" && ns != "100.100.100.100") print ns
-      }' "$resolv_file" | head -n 3 | paste -sd, - || true)"
-      [ -n "$HOST_RESOLV_SERVERS" ] && break
+        if (ns ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ns !~ /^127\./ && ns != "100.100.100.100") {
+          print ns
+          exit
+        }
+      }' "$resolv_file" || true)"
+      [ -n "$HOST_RESOLV_SERVER" ] && break
     fi
   done
-  if [ -r /etc/resolv.conf ] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+(100\.100\.100\.100|127\.)' /etc/resolv.conf; then
-    if [ -n "$HOST_RESOLV_SERVERS" ]; then
-      PERSIST_OMP_BOT_DNS="${HOST_RESOLV_SERVERS},223.5.5.5,1.1.1.1,8.8.8.8"
+  if [ -r /etc/resolv.conf ] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+(100\.100\.100\.100|127\.|fd7a:115c:a1e0::53)' /etc/resolv.conf; then
+    if [ -n "$HOST_RESOLV_SERVER" ] && [ "$HOST_RESOLV_SERVER" != "223.5.5.5" ] && [ "$HOST_RESOLV_SERVER" != "1.1.1.1" ]; then
+      PERSIST_OMP_BOT_DNS="${HOST_RESOLV_SERVER},223.5.5.5,1.1.1.1"
     else
       PERSIST_OMP_BOT_DNS="223.5.5.5,1.1.1.1,8.8.8.8"
     fi
@@ -1419,6 +1438,22 @@ if docker network inspect omp-bot >/dev/null 2>&1; then
   fi
 fi
 
+NET_CONTROL_EXTERNAL="false"
+if docker network inspect omp-bot-control >/dev/null 2>&1; then
+  NET_CTRL_OWNER="$(docker network inspect omp-bot-control --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
+  if [ "$NET_CTRL_OWNER" != "$PROJECT_NAME" ]; then
+    NET_CONTROL_EXTERNAL="true"
+  fi
+fi
+
+NET_EDGE_EXTERNAL="false"
+if docker network inspect omp-bot-edge >/dev/null 2>&1; then
+  NET_EDGE_OWNER="$(docker network inspect omp-bot-edge --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
+  if [ "$NET_EDGE_OWNER" != "$PROJECT_NAME" ]; then
+    NET_EDGE_EXTERNAL="true"
+  fi
+fi
+
 VOL_EXTERNAL="false"
 if docker volume inspect omp-bot-host-data >/dev/null 2>&1; then
   VOL_OWNER="$(docker volume inspect omp-bot-host-data --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
@@ -1430,6 +1465,35 @@ fi
 NET_BOT_BLOCK=$'    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.enable_icc: "false"'
 if [ "$NET_EXTERNAL" = "true" ]; then
   NET_BOT_BLOCK="    external: true"
+fi
+
+NET_CONTROL_BLOCK=$'    internal: true'
+if [ "$NET_CONTROL_EXTERNAL" = "true" ]; then
+  NET_CONTROL_BLOCK="    external: true"
+fi
+
+NET_EDGE_BLOCK=""
+if [ "$NET_EDGE_EXTERNAL" = "true" ]; then
+  NET_EDGE_BLOCK=$'\n    external: true'
+fi
+
+COMPOSE_DNS_BLOCK=""
+if [ -n "${PERSIST_OMP_BOT_DNS:-}" ]; then
+  dns_lines=""
+  dns_count=0
+  old_ifs="$IFS"
+  IFS=','
+  for dns_ip in $PERSIST_OMP_BOT_DNS; do
+    dns_ip="$(printf '%s' "$dns_ip" | tr -d '[:space:]')"
+    if [ -n "$dns_ip" ] && [ "$dns_count" -lt 3 ]; then
+      dns_lines="${dns_lines}"$'\n'"      - ${dns_ip}"
+      dns_count=$((dns_count + 1))
+    fi
+  done
+  IFS="$old_ifs"
+  if [ -n "$dns_lines" ]; then
+    COMPOSE_DNS_BLOCK=$'\n'"    dns:${dns_lines}"
+  fi
 fi
 
 VOL_EXTERNAL_LINE=""
@@ -1514,7 +1578,7 @@ services:
     depends_on:
       supervisor:
         condition: service_healthy
-    restart: unless-stopped
+    restart: unless-stopped${COMPOSE_DNS_BLOCK}
     networks: [omp-control, omp-edge]
 
   cloudflared:
@@ -1522,7 +1586,7 @@ services:
     profiles: ["tunnel"]
     command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
     depends_on: [host]
-    restart: unless-stopped
+    restart: unless-stopped${COMPOSE_DNS_BLOCK}
     networks: [omp-edge]
 
   cloudflared-named:
@@ -1532,15 +1596,15 @@ services:
     environment:
       TUNNEL_TOKEN: \${CLOUDFLARED_TUNNEL_TOKEN:-}
     depends_on: [host]
-    restart: unless-stopped
+    restart: unless-stopped${COMPOSE_DNS_BLOCK}
     networks: [omp-edge]
 
 networks:
   omp-control:
     name: omp-bot-control
-    internal: true
+${NET_CONTROL_BLOCK}
   omp-edge:
-    name: omp-bot-edge
+    name: omp-bot-edge${NET_EDGE_BLOCK}
   omp-bot:
     name: omp-bot
 ${NET_BOT_BLOCK}
@@ -1564,17 +1628,6 @@ if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ]; then
   fi
 fi
 
-if [ "$SKIP_PULL" != "1" ]; then
-  echo "[phase:pulling-images] Pulling Bot Host and desktop container images..."
-  if [ -n "$TUNNEL_PROFILE" ]; then
-    docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
-  else
-    docker compose pull supervisor host
-  fi
-  docker pull "$DESKTOP_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $DESKTOP_IMAGE (will retry on first bot boot)."
-  docker pull "$HEADLESS_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $HEADLESS_IMAGE (will retry when creating a headless bot)."
-fi
-
 PREV_HOST_CID="$(docker compose ps -q host 2>/dev/null || true)"
 PREV_HOST_STARTED=""
 if [ -n "$PREV_HOST_CID" ]; then
@@ -1582,11 +1635,29 @@ if [ -n "$PREV_HOST_CID" ]; then
 fi
 PREV_CF_CID=""
 PREV_CF_STARTED=""
+PREV_CF_RUNNING="0"
 if [ "$TUNNEL_SERVICE" = "cloudflared" ]; then
   PREV_CF_CID="$(docker compose --profile tunnel ps -q cloudflared 2>/dev/null || true)"
   if [ -n "$PREV_CF_CID" ]; then
     PREV_CF_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$PREV_CF_CID" 2>/dev/null || true)"
+    if [ "$(docker inspect -f '{{.State.Running}}' "$PREV_CF_CID" 2>/dev/null || true)" = "true" ]; then
+      PREV_CF_RUNNING="1"
+    fi
   fi
+fi
+
+if [ "$SKIP_PULL" != "1" ]; then
+  echo "[phase:pulling-images] Pulling Bot Host and desktop container images..."
+  if [ "$TUNNEL_SERVICE" = "cloudflared" ] && [ "$PREV_CF_RUNNING" = "1" ]; then
+    # Preserve active Quick Tunnel URL by skipping cloudflared pull/recreate on SSH upgrade.
+    docker compose pull supervisor host
+  elif [ -n "$TUNNEL_PROFILE" ]; then
+    docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
+  else
+    docker compose pull supervisor host
+  fi
+  docker pull "$DESKTOP_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $DESKTOP_IMAGE (will retry on first bot boot)."
+  docker pull "$HEADLESS_IMAGE" || echo "[omp-bot-host] Warning: could not pre-pull $HEADLESS_IMAGE (will retry when creating a headless bot)."
 fi
 
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1611,7 +1682,13 @@ if [ -n "$TUNNEL_PROFILE" ]; then
     docker compose --profile tunnel-named stop cloudflared-named >/dev/null 2>&1 || true
     docker compose --profile tunnel-named rm -f cloudflared-named >/dev/null 2>&1 || true
   fi
-  docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
+  if [ "$TUNNEL_SERVICE" = "cloudflared" ] && [ "$PREV_CF_RUNNING" = "1" ]; then
+    docker compose --profile tunnel-named stop cloudflared-named >/dev/null 2>&1 || true
+    docker compose --profile tunnel-named rm -f cloudflared-named >/dev/null 2>&1 || true
+    docker compose up -d supervisor host
+  else
+    docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
+  fi
 else
   docker compose --profile tunnel --profile tunnel-named stop cloudflared cloudflared-named >/dev/null 2>&1 || true
   docker compose --profile tunnel --profile tunnel-named rm -f cloudflared cloudflared-named >/dev/null 2>&1 || true
@@ -1713,10 +1790,10 @@ if [ -z "$PAIRING_CODE" ]; then
     }
   ' 2>/dev/null | grep -oE '^[A-Z0-9]{6,16}$' || true)"
 fi
-if [ -z "$PAIRING_CODE" ]; then
+if [ -z "$PAIRING_CODE" ] && [ "$HOST_UNCHANGED" = "0" ]; then
   PAIRING_CODE="$(docker compose logs --tail 200 host 2>&1 | grep -oE 'pairing code [A-Z0-9]{6,16}' | tail -n 1 | awk '{print $3}' || true)"
 fi
-if [ -z "$PAIRING_CODE" ] && [ -f "$INSTALL_DIR/.pairing-code" ]; then
+if [ -z "$PAIRING_CODE" ] && [ "$HOST_UNCHANGED" = "0" ] && [ -f "$INSTALL_DIR/.pairing-code" ]; then
   PAIRING_CODE="$(cat "$INSTALL_DIR/.pairing-code" 2>/dev/null | grep -oE '^[A-Z0-9]{6,16}$' || true)"
 fi
 
@@ -1735,21 +1812,14 @@ if [ -z "$HOST_URL" ]; then
       if [ -z "$HOST_URL" ] && [ -f "$INSTALL_DIR/.tunnel-url" ]; then
         HOST_URL="$(cat "$INSTALL_DIR/.tunnel-url" 2>/dev/null | grep -oE '^https://[a-z0-9-]+\.trycloudflare\.com$' || true)"
       fi
-    fi
-    if [ -z "$HOST_URL" ]; then
-      for cf_iter in $(seq 1 35); do
+    else
+      for _ in $(seq 1 35); do
         HOST_URL="$(docker compose --profile tunnel logs --since "$START_TS" cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
-        if [ -z "$HOST_URL" ] && [ "$cf_iter" -ge 5 ]; then
-          HOST_URL="$(docker compose --profile tunnel logs --tail 200 cloudflared 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
-        fi
         if [ -n "$HOST_URL" ]; then
           break
         fi
         sleep 1
       done
-    fi
-    if [ -z "$HOST_URL" ] && [ -f "$INSTALL_DIR/.tunnel-url" ]; then
-      HOST_URL="$(cat "$INSTALL_DIR/.tunnel-url" 2>/dev/null | grep -oE '^https://[a-z0-9-]+\.trycloudflare\.com$' || true)"
     fi
     if [ -z "$HOST_URL" ]; then
       echo "[omp-bot-host] Timed out waiting for Cloudflare Quick Tunnel URL. Check 'docker compose --profile tunnel logs cloudflared'." >&2
@@ -1775,7 +1845,13 @@ if [ "${TUNNEL_SERVICE:-}" = "cloudflared" ]; then
   docker compose up -d supervisor host
 elif [ -n "${TUNNEL_PROFILE:-}" ]; then
   docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
-  docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
+  if [ "$TUNNEL_SERVICE" = "cloudflared" ] && [ "$PREV_CF_RUNNING" = "1" ]; then
+    docker compose --profile tunnel-named stop cloudflared-named >/dev/null 2>&1 || true
+    docker compose --profile tunnel-named rm -f cloudflared-named >/dev/null 2>&1 || true
+    docker compose up -d supervisor host
+  else
+    docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
+  fi
 else
   docker compose pull supervisor host
   docker compose up -d supervisor host

@@ -67,18 +67,15 @@ if (role === "supervisor") {
 	const port = parsePort(process.env.OMP_BOT_PORT, 8080);
 	// Native host defaults to loopback (127.0.0.1) unless OMP_BOT_HOST explicitly binds an interface (e.g. 0.0.0.0 in direct mode).
 	const hostname = process.env.OMP_BOT_HOST?.trim() || (hostBackend === "native" ? "127.0.0.1" : "0.0.0.0");
-	void runtime
-		.reconcile()
-		.catch(error => {
-			console.error("[bot-host] reconcile failed:", error);
-		})
-		.finally(() => {
-			server.start(port, hostname);
-			scheduler.start();
-			console.log(
-				`[bot-host] ready (${hostBackend}/${process.platform} on ${hostname}:${port}); pairing code ${server.pairing.code}`,
-			);
-		});
+	const botsToDrain = runtime.reconcileState();
+	server.start(port, hostname);
+	scheduler.start();
+	console.log(
+		`[bot-host] ready (${hostBackend}/${process.platform} on ${hostname}:${port}); pairing code ${server.pairing.code}`,
+	);
+	void runtime.reconcileComputers(botsToDrain).catch(error => {
+		console.error("[bot-host] background container reconcile failed:", error);
+	});
 
 	const shutdown = () => {
 		scheduler.stop();

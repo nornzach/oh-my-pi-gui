@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import * as dns from "node:dns/promises";
 import * as fs from "node:fs/promises";
+import { isIP } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
@@ -639,44 +639,21 @@ async function validateExecContainer(
 	return null;
 }
 
-const DNS_IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
-const FALLBACK_PUBLIC_DNS = ["223.5.5.5", "1.1.1.1", "8.8.8.8"] as const;
-let cachedDefaultDnsFallback: boolean | null = null;
+const MAX_CONTAINER_DNS_SERVERS = 3;
 
-async function defaultDockerDnsHealthy(): Promise<boolean> {
-	if (cachedDefaultDnsFallback !== null) return !cachedDefaultDnsFallback;
-	const timeout = Promise.withResolvers<never>();
-	const timer = setTimeout(() => timeout.reject(new Error("dns_probe_timeout")), 2_000);
-	try {
-		await Promise.race([dns.lookup("one.one.one.one"), timeout.promise]);
-		cachedDefaultDnsFallback = false;
-		return true;
-	} catch {
-		cachedDefaultDnsFallback = true;
-		return false;
-	} finally {
-		clearTimeout(timer);
+export function resolveBotDnsArgs(rawOverride?: string): string[] {
+	const raw = (rawOverride ?? process.env.OMP_BOT_DNS)?.trim();
+	if (!raw) return [];
+	const seen = new Set<string>();
+	const args: string[] = [];
+	for (const token of raw.split(/[\s,]+/)) {
+		const trimmed = token.trim();
+		if (!trimmed || isIP(trimmed) === 0 || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		args.push("--dns", trimmed);
+		if (seen.size >= MAX_CONTAINER_DNS_SERVERS) break;
 	}
-}
-
-async function resolveBotDnsArgs(): Promise<string[]> {
-	const raw = process.env.OMP_BOT_DNS?.trim();
-	if (raw) {
-		const args: string[] = [];
-		for (const token of raw.split(/[\s,]+/)) {
-			const trimmed = token.trim();
-			if (trimmed && DNS_IP_RE.test(trimmed)) {
-				args.push("--dns", trimmed);
-			}
-		}
-		return args;
-	}
-	if (await defaultDockerDnsHealthy()) return [];
-	const fallbackArgs: string[] = [];
-	for (const server of FALLBACK_PUBLIC_DNS) {
-		fallbackArgs.push("--dns", server);
-	}
-	return fallbackArgs;
+	return args;
 }
 
 const PROXY_ENV_KEYS = [
@@ -754,7 +731,7 @@ async function createContainer(
 		const val = process.env[key]?.trim();
 		if (val) proxyRunArgs.push("-e", `${key}=${val}`);
 	}
-	const dnsRunArgs = await resolveBotDnsArgs();
+	const dnsRunArgs = resolveBotDnsArgs();
 	await docker(["volume", "create", volume]);
 	const runArgs = [
 		"run",
@@ -983,6 +960,26 @@ export async function applySeedToHostDir(targetSeedDir: string, sourceDir: strin
 			}
 		}
 	}
+
+	// Preserve non-root host ownership on /omp-seed files when supervisor runs as UID 0 so SSH redeploys stay writable.
+	if (typeof process.getuid === "function" && process.getuid() === 0) {
+		try {
+			const rootStat = await fs.stat(targetSeedDir);
+			if (rootStat.uid !== 0 || rootStat.gid !== 0) {
+				const chownTree = async (dir: string): Promise<void> => {
+					const items = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+					for (const item of items) {
+						const full = path.join(dir, item.name);
+						await fs.chown(full, rootStat.uid, rootStat.gid).catch(() => undefined);
+						if (item.isDirectory()) await chownTree(full);
+					}
+				};
+				await chownTree(targetSeedDir);
+			}
+		} catch {
+			// best-effort ownership sync
+		}
+	}
 }
 
 const ENV_PLACEHOLDER_GLOBAL_RE = /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/g;
@@ -1106,14 +1103,13 @@ async function seedContainerAgentFilesFromSupervisor(
 	},
 ): Promise<void> {
 	const overwrite = options?.overwritePortable === true;
-	const overwriteAuth = options?.overwriteAuth === true;
 	const skipAuth = options?.skipAuth === true;
 	const runDocker = options?.runDocker ?? docker;
 	const runDockerBytes = options?.runDockerBytes ?? dockerBytes;
 	await runDocker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
 
 	if (!skipAuth) {
-		// Smart-merge agent.db using shared helpers (preserves remote-only providers/accounts & repairs schema_version).
+		// Smart-merge agent.db using shared helpers (always non-destructive: preserves remote-only providers/accounts & repairs schema_version).
 		try {
 			const seedDbBytes = new Uint8Array(await fs.readFile(path.join(seedDir, "agent.db")));
 			if (seedDbBytes.byteLength > 0) {
@@ -1122,46 +1118,79 @@ async function seedContainerAgentFilesFromSupervisor(
 					"/data/.omp/agent/agent.db",
 					runDockerBytes,
 				);
-				if (!existingDbBytes || overwriteAuth) {
-					const mergeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-container-db-"));
-					try {
-						await fs.chmod(mergeDir, 0o700);
-						const targetDbPath = path.join(mergeDir, "agent.db");
-						if (existingDbBytes && existingDbBytes.byteLength > 0) {
-							await fs.writeFile(targetDbPath, existingDbBytes, { mode: 0o600 });
-							// Pull SQLite WAL/SHM sidecars if present so uncommitted credentials replay cleanly before merge.
-							for (const suffix of ["-wal", "-shm"] as const) {
-								const sidecar = await readContainerFileBytes(
-									containerNameValue,
-									`/data/.omp/agent/agent.db${suffix}`,
-									runDockerBytes,
-								);
-								if (sidecar && sidecar.byteLength > 0) {
-									await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
-								}
+				const mergeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-container-db-"));
+				try {
+					await fs.chmod(mergeDir, 0o700);
+					const targetDbPath = path.join(mergeDir, "agent.db");
+					if (existingDbBytes && existingDbBytes.byteLength > 0) {
+						await fs.writeFile(targetDbPath, existingDbBytes, { mode: 0o600 });
+						// Pull SQLite WAL/SHM sidecars if present so uncommitted credentials replay cleanly before merge.
+						for (const suffix of ["-wal", "-shm"] as const) {
+							const sidecar = await readContainerFileBytes(
+								containerNameValue,
+								`/data/.omp/agent/agent.db${suffix}`,
+								runDockerBytes,
+							);
+							if (sidecar && sidecar.byteLength > 0) {
+								await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
 							}
-							await mergeAgentDbCredentials(targetDbPath, seedDbBytes);
-							repairAndCheckpointAgentDb(targetDbPath);
-						} else {
-							await fs.writeFile(targetDbPath, seedDbBytes, { mode: 0o600 });
-							repairAndCheckpointAgentDb(targetDbPath);
 						}
-						const mergedBytes = new Uint8Array(await fs.readFile(targetDbPath));
-						await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/agent.db", mergedBytes, {
-							onlyIfMissing: !overwriteAuth,
+						await mergeAgentDbCredentials(targetDbPath, seedDbBytes);
+						repairAndCheckpointAgentDb(targetDbPath);
+					} else {
+						await fs.writeFile(targetDbPath, seedDbBytes, { mode: 0o600 });
+						repairAndCheckpointAgentDb(targetDbPath);
+					}
+					const mergedBytes = new Uint8Array(await fs.readFile(targetDbPath));
+					await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/agent.db", mergedBytes, {
+						onlyIfMissing: false,
+						removeSqliteSidecars: true,
+						runDockerBytes,
+					});
+				} finally {
+					await fs.rm(mergeDir, { recursive: true, force: true }).catch(() => undefined);
+				}
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				// Even when /omp-seed/agent.db is absent, repair any broken schema_version on an existing container agent.db.
+				const existingDbBytes = await readContainerFileBytes(
+					containerNameValue,
+					"/data/.omp/agent/agent.db",
+					runDockerBytes,
+				);
+				if (existingDbBytes && existingDbBytes.byteLength > 0) {
+					const repairDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-db-repair-"));
+					try {
+						const targetDbPath = path.join(repairDir, "agent.db");
+						await fs.writeFile(targetDbPath, existingDbBytes, { mode: 0o600 });
+						for (const suffix of ["-wal", "-shm"] as const) {
+							const sidecar = await readContainerFileBytes(
+								containerNameValue,
+								`/data/.omp/agent/agent.db${suffix}`,
+								runDockerBytes,
+							);
+							if (sidecar && sidecar.byteLength > 0) {
+								await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
+							}
+						}
+						repairAndCheckpointAgentDb(targetDbPath);
+						const repairedBytes = new Uint8Array(await fs.readFile(targetDbPath));
+						await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/agent.db", repairedBytes, {
+							onlyIfMissing: false,
 							removeSqliteSidecars: true,
 							runDockerBytes,
 						});
 					} finally {
-						await fs.rm(mergeDir, { recursive: true, force: true }).catch(() => undefined);
+						await fs.rm(repairDir, { recursive: true, force: true }).catch(() => undefined);
 					}
 				}
+			} else {
+				throw err;
 			}
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 
-		// Smart-merge models.yml using shared helper (preserves remote-only providers/models while syncing new ones).
+		// Smart-merge models.yml using shared helper (always non-destructive: preserves remote-only providers/models while syncing new ones).
 		try {
 			const seedModels = await fs.readFile(path.join(seedDir, "models.yml"), "utf8");
 			if (seedModels.trim()) {
@@ -1170,21 +1199,19 @@ async function seedContainerAgentFilesFromSupervisor(
 					"/data/.omp/agent/models.yml",
 					runDocker,
 				);
-				if (!existingModels?.trim() || overwriteAuth) {
-					const merged = mergeModelsYamlStrings(existingModels, seedModels);
-					await writeContainerFileBytes(
-						containerNameValue,
-						"/data/.omp/agent/models.yml",
-						new TextEncoder().encode(merged),
-						{ onlyIfMissing: !overwriteAuth, runDockerBytes },
-					);
-				}
+				const merged = mergeModelsYamlStrings(existingModels, seedModels);
+				await writeContainerFileBytes(
+					containerNameValue,
+					"/data/.omp/agent/models.yml",
+					new TextEncoder().encode(merged),
+					{ onlyIfMissing: false, runDockerBytes },
+				);
 			}
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 
-		// Smart-merge legacy auth.json so remote-only keys survive.
+		// Smart-merge legacy auth.json so remote-only keys survive while syncing new ones.
 		try {
 			const seedAuth = await fs.readFile(path.join(seedDir, "auth.json"), "utf8");
 			if (seedAuth.trim()) {
@@ -1193,15 +1220,13 @@ async function seedContainerAgentFilesFromSupervisor(
 					"/data/.omp/agent/auth.json",
 					runDocker,
 				);
-				if (!existingAuth?.trim() || overwriteAuth) {
-					const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
-					await writeContainerFileBytes(
-						containerNameValue,
-						"/data/.omp/agent/auth.json",
-						new TextEncoder().encode(merged),
-						{ onlyIfMissing: !overwriteAuth, runDockerBytes },
-					);
-				}
+				const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
+				await writeContainerFileBytes(
+					containerNameValue,
+					"/data/.omp/agent/auth.json",
+					new TextEncoder().encode(merged),
+					{ onlyIfMissing: false, runDockerBytes },
+				);
 			}
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -1626,8 +1651,20 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						return Response.json(
 							await withContainerLock(id, async () => {
+								if (body?.pull === true) {
+									const profile: BotContainerProfile =
+										typeof body.profile === "string" &&
+										ALLOWED_PROFILES.has(body.profile as BotContainerProfile)
+											? (body.profile as BotContainerProfile)
+											: "desktop";
+									const image = resolveTrustedImage(profile, body.image);
+									const pulled = await runDocker(["pull", image], undefined, 300_000);
+									if (pulled.exitCode !== 0) {
+										throw new Error(pulled.stderr.trim() || `Could not pull image ${image}.`);
+									}
+								}
 								await runDocker(["rm", "-f", containerName(id)], undefined, 30_000);
-								return await createContainer(id, body);
+								return await createContainer(id, body ? { ...body, pull: false } : undefined);
 							}),
 						);
 					}
@@ -1742,28 +1779,46 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						const fileEntries = entries.filter(e => e.kind === "file");
 						return await withContainerLock(id, async () => {
-							// Reject if any pre-existing symlink inside /data/workspace could be traversed (fail-closed on probe error).
-							const symlinkProbe = await runDocker(
-								[
-									"exec",
-									container,
-									"sh",
-									"-c",
-									"mkdir -p /data/workspace && find /data/workspace -type l -print -quit",
-								],
-								undefined,
-								15_000,
-							);
-							if (symlinkProbe.exitCode !== 0 || symlinkProbe.stdout.trim()) {
-								return Response.json(
-									{
-										error:
-											symlinkProbe.exitCode !== 0
-												? "Failed to verify /data/workspace symlink safety."
-												: "Refusing to extract workspace archive while symlinks exist in /data/workspace.",
-									},
-									{ status: 400 },
+							// Validate ONLY the target paths & ancestor directories of entries being extracted (so unrelated project symlinks like node_modules/.bin/* don't block workspace sync).
+							const pathsToCheck = new Set<string>();
+							for (const entry of entries) {
+								const parts = entry.path.split("/").filter(Boolean);
+								let cur = "/data/workspace";
+								for (const part of parts) {
+									cur = `${cur}/${part}`;
+									pathsToCheck.add(cur);
+								}
+							}
+							if (pathsToCheck.size > 0) {
+								const probeInput = new TextEncoder().encode(`${Array.from(pathsToCheck).join("\n")}\n`);
+								const probeScript = [
+									"mkdir -p /data/workspace",
+									'root=$(realpath -e -- /data/workspace 2>/dev/null) || { echo "Invalid /data/workspace." >&2; exit 2; }',
+									'case "$root" in /data/workspace) ;; *) echo "Workspace symlink escape." >&2; exit 3 ;; esac',
+									"while IFS= read -r target; do",
+									'  [ -n "$target" ] || continue',
+									'  if [ -L "$target" ]; then echo "Refusing to extract over symlink: $target" >&2; exit 4; fi',
+									'  if [ -e "$target" ]; then',
+									'    real_t=$(realpath -e -- "$target" 2>/dev/null) || { echo "Invalid target: $target" >&2; exit 2; }',
+									'    case "$real_t" in /data/workspace|/data/workspace/*) ;; *) echo "Target escapes /data/workspace: $target" >&2; exit 3 ;; esac',
+									"  fi",
+									"done",
+								].join("\n");
+								const symlinkProbe = await runDockerBytes(
+									["exec", "-i", container, "sh", "-c", probeScript],
+									probeInput,
+									15_000,
 								);
+								if (symlinkProbe.exitCode !== 0) {
+									return Response.json(
+										{
+											error:
+												symlinkProbe.stderr.trim() ||
+												"Refusing to extract workspace archive over symlinks.",
+										},
+										{ status: 400 },
+									);
+								}
 							}
 							if (fileEntries.length > 0) {
 								// Repack exclusively from validated SafeTarEntry objects so untrusted raw tar headers never reach tar.
@@ -1908,7 +1963,8 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 				if (cause instanceof RequestBodyError) {
 					return Response.json({ error: cause.message }, { status: cause.status });
 				}
-				throw cause;
+				const message = cause instanceof Error ? cause.message : String(cause);
+				return Response.json({ error: message || "Supervisor internal error." }, { status: 500 });
 			}
 		},
 		websocket: {
