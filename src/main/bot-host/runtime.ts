@@ -3936,6 +3936,17 @@ export class BotRuntime {
 		}
 	}
 
+	recycleSessions(): void {
+		for (const botId of [...this.#sessions.keys()]) {
+			if (this.#running.has(botId) || this.#activeRuns.has(botId)) {
+				this.#staleSessions.add(botId);
+			} else {
+				this.#closeSession(botId);
+			}
+		}
+		this.#modelsCache = null;
+	}
+
 	#closeSession(botId: string): void {
 		this.#bumpSessionGeneration(botId);
 		const state = this.#sessions.get(botId);
@@ -5546,6 +5557,7 @@ export class BotRuntime {
 				"migration-import",
 				"seed-merge-v2",
 				"migration-ecosystem-v2",
+				"fork-omp-rpc",
 				...(canSelfUpgrade ? ["host-upgrade"] : []),
 				...(this.#hostBackend === "native" ? ["native-host"] : []),
 			],

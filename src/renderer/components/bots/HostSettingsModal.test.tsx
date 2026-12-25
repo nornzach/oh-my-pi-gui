@@ -123,6 +123,7 @@ describe("HostSettingsModal", () => {
 					"migration-import",
 					"seed-merge-v2",
 					"migration-ecosystem-v2",
+					"fork-omp-rpc",
 					"native-host",
 				],
 			});
@@ -166,7 +167,13 @@ describe("HostSettingsModal", () => {
 			hostBackend: "native",
 			connectionState: "connected",
 			connection: { baseUrl: "https://orphan.example.com", token: "tok" },
-			hostCapabilities: ["smart-auto", "migration-import", "seed-merge-v2", "migration-ecosystem-v2"],
+			hostCapabilities: [
+				"smart-auto",
+				"migration-import",
+				"seed-merge-v2",
+				"migration-ecosystem-v2",
+				"fork-omp-rpc",
+			],
 			savedRemoteHosts: [],
 			loadSavedRemoteHosts: vi.fn(async () => []),
 			disconnect,
@@ -295,7 +302,14 @@ describe("HostSettingsModal", () => {
 			connected: true,
 			connectionState: "connected",
 			connection: { baseUrl: "http://100.64.0.9:8080", token: "tok" },
-			hostCapabilities: ["smart-auto", "migration-import", "seed-merge-v2", "migration-ecosystem-v2", "native-host"],
+			hostCapabilities: [
+				"smart-auto",
+				"migration-import",
+				"seed-merge-v2",
+				"migration-ecosystem-v2",
+				"fork-omp-rpc",
+				"native-host",
+			],
 			savedRemoteHosts: [
 				{
 					id: "host-failover",

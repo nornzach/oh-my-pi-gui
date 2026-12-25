@@ -62,7 +62,8 @@ function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: 
 			!capabilities.includes("smart-auto") ||
 			!capabilities.includes("migration-import") ||
 			!capabilities.includes("seed-merge-v2") ||
-			!capabilities.includes("migration-ecosystem-v2")
+			!capabilities.includes("migration-ecosystem-v2") ||
+			!capabilities.includes("fork-omp-rpc")
 		);
 	}
 	if (hostVersion) {
@@ -413,7 +414,8 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 		(!hasHostCapability("smart-auto") ||
 			!hasHostCapability("migration-import") ||
 			!hasHostCapability("seed-merge-v2") ||
-			!hasHostCapability("migration-ecosystem-v2"));
+			!hasHostCapability("migration-ecosystem-v2") ||
+			!hasHostCapability("fork-omp-rpc"));
 	const remoteActionBusy = migratingToRemote || remoteDeploying || remoteUpgradingHostId !== null;
 	const dockerBusy = dockerStarting || dockerStopping;
 	const showLegacyHostBanner =

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ensureNativeForkOmpBinary } from "./native-omp-provisioner";
 import { NativeHostSupervisor } from "./native-supervisor";
 import type { RemoteHostBackend } from "./protocol";
 import { BotEventBus, BotRuntime } from "./runtime";
@@ -31,7 +32,7 @@ if (role === "supervisor") {
 	const defaultDbPath = hostBackend === "native" ? path.join(nativeDataDir, "bot-host.db") : "/data/bot-host.db";
 	const store = new BotStore(process.env.OMP_BOT_DB?.trim() || defaultDbPath);
 	store.ensureChiefBot();
-	const supervisor: BotHostSupervisor =
+	const nativeSupervisor =
 		hostBackend === "native"
 			? new NativeHostSupervisor({
 					dataDir: nativeDataDir,
@@ -39,10 +40,13 @@ if (role === "supervisor") {
 					ompBin: process.env.OMP_BOT_BIN?.trim() || undefined,
 					getBotWorkDir: botId => store.getBot(botId)?.workDir ?? null,
 				})
-			: new SupervisorClient(
-					process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
-					process.env.SUPERVISOR_TOKEN ?? "",
-				);
+			: null;
+	const supervisor: BotHostSupervisor =
+		nativeSupervisor ??
+		new SupervisorClient(
+			process.env.OMP_BOT_SUPERVISOR_URL ?? "http://supervisor:7800",
+			process.env.SUPERVISOR_TOKEN ?? "",
+		);
 	const events = new BotEventBus();
 	const runtime = new BotRuntime(store, supervisor, events, {
 		hostBackend,
@@ -76,6 +80,27 @@ if (role === "supervisor") {
 	void runtime.reconcileComputers(botsToDrain).catch(error => {
 		console.error("[bot-host] background container reconcile failed:", error);
 	});
+	if (nativeSupervisor) {
+		const nativeHostDir = process.env.OMP_BOT_HOST_DIR?.trim() || path.dirname(nativeDataDir);
+		void ensureNativeForkOmpBinary({
+			currentBin: nativeSupervisor.ompBin,
+			hostDir: nativeHostDir,
+		})
+			.then(res => {
+				if (res.upgraded && res.binPath !== nativeSupervisor.ompBin) {
+					nativeSupervisor.setOmpBin(res.binPath);
+					runtime.recycleSessions();
+					console.log(`[bot-host] upgraded native omp sidecar to ${res.binPath} (${res.source})`);
+				} else if (!res.supportsConnectorRpc) {
+					console.warn(
+						`[bot-host] native omp binary (${res.binPath}) lacks connector RPC support (get_mcp_servers/get_plugins).`,
+					);
+				}
+			})
+			.catch(error => {
+				console.warn("[bot-host] native omp sidecar check failed:", error);
+			});
+	}
 
 	const shutdown = () => {
 		scheduler.stop();

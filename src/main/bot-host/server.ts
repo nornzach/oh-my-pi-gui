@@ -109,6 +109,7 @@ export const HOST_CAPABILITIES = [
 	"migration-import",
 	"seed-merge-v2",
 	"migration-ecosystem-v2",
+	"fork-omp-rpc",
 ] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

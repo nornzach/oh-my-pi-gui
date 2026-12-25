@@ -121,13 +121,29 @@ export function validateNativeWorkDir(raw: string): string | null {
 	return canonical;
 }
 
-function resolveDefaultOmpBin(explicit?: string): string {
+function resolveDefaultOmpBin(explicit?: string, dataDir?: string): string {
+	// Prefer a managed fork sidecar in <hostDir>/bin/omp over a generic PATH omp (which may be upstream npm).
+	const hostDir = process.env.OMP_BOT_HOST_DIR?.trim() || (dataDir ? path.dirname(path.resolve(dataDir)) : "");
+	if (hostDir) {
+		const managed = path.join(hostDir, "bin", "omp");
+		try {
+			if (Bun.file(managed).size > 0) return managed;
+		} catch {
+			// not provisioned yet
+		}
+	}
 	const candidate = explicit?.trim() || process.env.OMP_BOT_BIN?.trim();
 	if (candidate) return candidate;
 	const onPath = Bun.which("omp");
 	if (onPath) return onPath;
 	const home = os.homedir();
 	const fallbacks = [
+		...(process.platform === "darwin"
+			? [
+					"/Applications/omp.app/Contents/Resources/omp",
+					path.join(home, "Applications", "omp.app", "Contents", "Resources", "omp"),
+				]
+			: []),
 		path.join(home, ".bun", "bin", "omp"),
 		path.join(home, ".local", "bin", "omp"),
 		"/opt/homebrew/bin/omp",
@@ -432,7 +448,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	readonly #dataDir: string;
 	readonly #agentDir: string;
 	readonly #explicitAgentDir: boolean;
-	readonly #ompBin: string;
+	#ompBin: string;
 	readonly #platform: NodeJS.Platform;
 	readonly #getBotWorkDir?: (botId: string) => string | null;
 	readonly #botStates = new Map<string, NativeBotRecord>();
@@ -442,9 +458,18 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		this.#dataDir = path.resolve(options.dataDir);
 		this.#explicitAgentDir = Boolean(options.agentDir?.trim());
 		this.#agentDir = path.resolve(options.agentDir ?? path.join(os.homedir(), ".omp", "agent"));
-		this.#ompBin = resolveDefaultOmpBin(options.ompBin);
+		this.#ompBin = resolveDefaultOmpBin(options.ompBin, this.#dataDir);
 		this.#platform = options.platform ?? process.platform;
 		this.#getBotWorkDir = options.getBotWorkDir;
+	}
+
+	get ompBin(): string {
+		return this.#ompBin;
+	}
+
+	setOmpBin(nextBin: string): void {
+		const trimmed = nextBin.trim();
+		if (trimmed) this.#ompBin = trimmed;
 	}
 
 	get platform(): NodeJS.Platform {

@@ -841,27 +841,7 @@ install_native_host() {
   fi
   BUN_BIN="$(command -v bun)"
 
-  # 2. Ensure omp CLI is available and verified
-  if ! command -v omp >/dev/null 2>&1; then
-    echo "[phase:pulling-images] Installing omp CLI..."
-    "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent
-    export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
-  fi
-  OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
-  if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
-    echo "[omp-bot-host] Failed to locate executable 'omp' CLI after installation." >&2
-    exit 1
-  fi
-  OMP_CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omp-ver-XXXXXX")"
-  CLEANUP_DIRS+=("$OMP_CHECK_DIR")
-  if ! PI_CODING_AGENT_DIR="$OMP_CHECK_DIR" OMP_CODING_AGENT_DIR="$OMP_CHECK_DIR" "$OMP_BIN" --version >/dev/null 2>&1; then
-    rm -rf "$OMP_CHECK_DIR"
-    echo "[omp-bot-host] 'omp' binary at $OMP_BIN failed health check." >&2
-    exit 1
-  fi
-  rm -rf "$OMP_CHECK_DIR"
-
-  # 3. Sync ONLY bot-host + shared TypeScript sources via git sparse-checkout (cone mode: directories only, zero Electron / bun install!)
+  # 2. Sync ONLY bot-host + shared TypeScript sources via git sparse-checkout (cone mode: directories only, zero Electron / bun install!)
   APP_DIR="$INSTALL_DIR/app"
   echo "[phase:pulling-images] Syncing lightweight Bot Host runtime (zero Docker, zero Electron)..."
   if [ -d "$APP_DIR/.git" ]; then
@@ -877,6 +857,38 @@ install_native_host() {
       GIT_TERMINAL_PROMPT=0 git clone -q --depth=1 "$GUI_REPO_URL" "$APP_DIR"
     fi
   fi
+
+  # 3. Ensure our fork omp CLI sidecar (with get_mcp_servers/get_plugins/get_marketplaces RPC support) is provisioned
+  echo "[phase:pulling-images] Verifying omp CLI sidecar (with connector/MCP/plugin RPC support)..."
+  CURRENT_OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
+  OMP_BIN="$(cd "$APP_DIR" && "$BUN_BIN" -e '
+    import { ensureNativeForkOmpBinary } from "./src/main/bot-host/native-omp-provisioner";
+    const res = await ensureNativeForkOmpBinary({
+      currentBin: process.argv[1] || "",
+      hostDir: process.argv[2],
+    });
+    if (res.binPath) process.stdout.write(res.binPath);
+  ' "$CURRENT_OMP_BIN" "$INSTALL_DIR" 2>/dev/null || true)"
+  if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
+    if ! command -v omp >/dev/null 2>&1; then
+      echo "[phase:pulling-images] Falling back to npm omp CLI installation..."
+      "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent
+      export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+    fi
+    OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"
+  fi
+  if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
+    echo "[omp-bot-host] Failed to locate executable 'omp' CLI after installation." >&2
+    exit 1
+  fi
+  OMP_CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omp-ver-XXXXXX")"
+  CLEANUP_DIRS+=("$OMP_CHECK_DIR")
+  if ! PI_CODING_AGENT_DIR="$OMP_CHECK_DIR" OMP_CODING_AGENT_DIR="$OMP_CHECK_DIR" "$OMP_BIN" --version >/dev/null 2>&1; then
+    rm -rf "$OMP_CHECK_DIR"
+    echo "[omp-bot-host] 'omp' binary at $OMP_BIN failed health check." >&2
+    exit 1
+  fi
+  rm -rf "$OMP_CHECK_DIR"
 
   # 4. Safely merge local agent seed (agent.db, models.yml, mcp.json, skills, installed plugins) into ~/.omp without clobbering existing credentials
   if [ -n "${OMP_BOT_AGENT_SEED_TGZ_B64:-}" ]; then
