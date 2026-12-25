@@ -8,6 +8,7 @@ import type {
 	ProviderDiscoveryState,
 	ProviderInfo,
 	ProvidersResult,
+	RpcPreferredModel,
 	RpcSessionState,
 	ThinkingLevel,
 } from "../../shared/rpc-types";
@@ -19,6 +20,8 @@ export type ModelSpeed = "standard" | "fast" | "ultrafast";
 
 export interface ModelStore {
 	model: ModelInfo | null;
+	/** Primary model standing by for automatic return after usage fallback, or null. */
+	preferredModel: RpcPreferredModel | null;
 	thinkingLevel: ThinkingLevel | undefined;
 	/** Configured selector ("auto" or a level) — what the composer picker checks, vs the effective `thinkingLevel`. */
 	thinkingConfigured: ThinkingLevel | "auto" | undefined;
@@ -46,6 +49,7 @@ export interface ModelStore {
 	catalogRefreshPending: boolean;
 	catalogGeneration: number;
 	setFromState: (state: RpcSessionState) => void;
+	setPreferredModel: (preferredModel: RpcPreferredModel | null) => void;
 	/** Fetch the model list from the active sidecar and commit it under its
 	 * catalog generation. Force after any mutation that can change the catalog. */
 	refreshAvailableModels: (forceRefresh?: boolean) => Promise<AvailableModelsResult>;
@@ -74,6 +78,7 @@ interface CatalogSnapshot {
 
 const initialState = {
 	model: null as ModelInfo | null,
+	preferredModel: null as RpcPreferredModel | null,
 	thinkingLevel: undefined as ThinkingLevel | undefined,
 	thinkingConfigured: undefined as ThinkingLevel | "auto" | undefined,
 	availableThinkingLevels: [] as ThinkingLevel[],
@@ -152,6 +157,7 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 				speedSeq += 1;
 				set({
 					model: state.model ?? null,
+					...(state.preferredModel !== undefined ? { preferredModel: state.preferredModel } : {}),
 					thinkingLevel: state.thinkingLevel,
 					thinkingConfigured: state.thinkingConfigured,
 					availableThinkingLevels: state.availableThinkingLevels ?? [],
@@ -167,6 +173,7 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					tokensPerSecond: state.tokensPerSecond,
 				});
 			},
+			setPreferredModel: preferredModel => set({ preferredModel }),
 			/** Both catalog reads describe the same generation axis, so they commit
 			 * through one path: whatever a response actually carried is applied, and
 			 * anything older than the applied generation is dropped. */

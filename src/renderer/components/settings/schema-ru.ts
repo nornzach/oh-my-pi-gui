@@ -393,7 +393,11 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"spotlight.experiment.enabled": {
 		label: "Эксперимент Spotlight",
 		description:
-			"Результаты вывода инструмента Shape и поиска ранга с помощью Stencil Spotlight, а также запись каждого результата формирования в сессию.",
+			"Обрабатывать вывод инструментов, ранжировать результаты find и сжимать контекст с помощью Stencil Spotlight, записывая каждый результат в сессию.",
+	},
+	"spotlight.experiment.find": {
+		label: "Ранжирование find через Spotlight",
+		description: "Использовать ли Spotlight для ранжирования файлов-кандидатов в find, когда включён эксперимент.",
 	},
 	"auth.broker.url": {
 		label: "auth.broker.url",
@@ -2751,7 +2755,16 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	steeringTarget: {
 		label: "Цель управления (Enter во время работы)",
 		description:
-			"Что делает Enter во время работы агента: steer отправляет сообщение агенту; aside отвечает сразу от имени агента в боковом диалоге на время запуска и передаёт агенту только запросы, требующие действия.",
+			"Что делает Enter во время работы агента: steer отправляет сообщение агенту; aside отвечает сразу от имени агента в боковом диалоге на время запуска и передаёт агенту только запросы, требующие действия (быстрое двойное нажатие Enter отправляет напрямую агенту).",
+	},
+	"aside.holdLatest": {
+		label: "Удерживать последний боковой ответ",
+		description:
+			"Держать последний боковой ответ (при цели управления aside) внизу диалога, пока вы его не свернёте, не придёт новый или не ответит агент; при отключении ответы остаются на месте отправки.",
+	},
+	"task.agentSpotlightOverrides": {
+		label: "Переопределения Spotlight для субагентов",
+		description: "Индивидуально включает или отключает эксперимент Spotlight по имени агента (true или false).",
 	},
 	"tools.textToolCalls": {
 		label: "Опасно включить текстовые вызовы инструментов",

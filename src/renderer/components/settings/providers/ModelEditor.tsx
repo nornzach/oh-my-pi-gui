@@ -7,7 +7,11 @@
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { modelApiSupportsKind } from "../../../../shared/custom-provider";
-import { CUSTOM_MODEL_EFFORTS, type CustomProviderModelInput } from "../../../../shared/ipc-types";
+import {
+	CUSTOM_MODEL_EFFORTS,
+	type CustomModelInputModality,
+	type CustomProviderModelInput,
+} from "../../../../shared/ipc-types";
 import { CUSTOM_MODEL_APIS } from "../../../../shared/provider-contract.generated";
 import { useT } from "../../../lib/i18n";
 import { Button } from "../../common";
@@ -108,10 +112,10 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 		}
 	};
 
-	const toggleInput = (modality: "text" | "image") => {
+	const toggleInput = (modality: CustomModelInputModality) => {
 		const current = model.input ?? [];
 		const next = current.includes(modality)
-			? current.filter((m: "text" | "image") => m !== modality)
+			? current.filter((m: CustomModelInputModality) => m !== modality)
 			: [...current, modality];
 		onUpdate(model.key, { input: next.length > 0 ? next : undefined });
 	};
@@ -296,7 +300,7 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 						<span className="text-omp-sm font-medium text-(--omp-text)">
 							{t("providerCfg.form.inputModalities")}
 						</span>
-						<div className="flex gap-3">
+						<div className="flex flex-wrap gap-3">
 							<label className="flex items-center gap-2">
 								<input
 									type="checkbox"
@@ -316,6 +320,26 @@ function ModelEditor({ model, providerApi, readonly, disabled, onUpdate, onRemov
 									className="h-4 w-4 rounded border-(--omp-input-border)"
 								/>
 								<span className="text-omp-sm text-(--omp-text)">{t("providerCfg.form.inputImage")}</span>
+							</label>
+							<label className="flex items-center gap-2">
+								<input
+									type="checkbox"
+									checked={model.input?.includes("audio") ?? false}
+									onChange={() => toggleInput("audio")}
+									disabled={readonly || disabled}
+									className="h-4 w-4 rounded border-(--omp-input-border)"
+								/>
+								<span className="text-omp-sm text-(--omp-text)">{t("providerCfg.form.inputAudio")}</span>
+							</label>
+							<label className="flex items-center gap-2">
+								<input
+									type="checkbox"
+									checked={model.input?.includes("video") ?? false}
+									onChange={() => toggleInput("video")}
+									disabled={readonly || disabled}
+									className="h-4 w-4 rounded border-(--omp-input-border)"
+								/>
+								<span className="text-omp-sm text-(--omp-text)">{t("providerCfg.form.inputVideo")}</span>
 							</label>
 						</div>
 					</div>

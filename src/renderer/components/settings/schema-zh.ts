@@ -399,7 +399,11 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"spotlight.experiment.enabled": {
 		label: "聚焦实验",
-		description: "用 Stencil Spotlight 整理工具输出并为 find 结果排序，将整理后的每条结果记入会话。",
+		description: "用 Stencil Spotlight 整理工具输出、为 find 结果排序并压缩上下文，将整理后的每条结果记入会话。",
+	},
+	"spotlight.experiment.find": {
+		label: "Spotlight 排序 find 结果",
+		description: "开启聚焦实验时，是否使用 Spotlight 为 find 候选文件排序。",
 	},
 	"providers.openai-codex.codeMode": {
 		label: "Codex 代码模式",
@@ -2238,7 +2242,16 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	steeringTarget: {
 		label: "引导目标",
 		description:
-			"代理工作时按 Enter 的行为：steer 将消息直接发给代理；aside 在当前运行的侧边对话中立即以代理口吻回复，仅将必须处理的请求转发为引导消息。",
+			"代理工作时按 Enter 的行为：steer 将消息直接发给代理；aside 在当前运行的侧边对话中立即以代理口吻回复，仅将必须处理的请求转发为引导消息（快速连按两次 Enter 可直接发给代理）。",
+	},
+	"aside.holdLatest": {
+		label: "保留最新侧边回复",
+		description:
+			"在折叠、收到新侧边回复或代理回复前，将最新的侧边回复（引导目标为 aside）保持在对话底部；关闭后每条侧边回复留在发送位置。",
+	},
+	"task.agentSpotlightOverrides": {
+		label: "子代理 Spotlight 覆盖",
+		description: "按子代理名称单独启用或关闭 Spotlight 实验（映射为 true 或 false）。",
 	},
 	"tools.textToolCalls": {
 		label: "危险地启用行内文本工具调用",

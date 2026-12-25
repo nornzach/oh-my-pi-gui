@@ -10,7 +10,9 @@ import {
 	Check,
 	ChevronRight,
 	ClipboardCheck,
+	Clock,
 	Cpu,
+	Film,
 	GitCompareArrows,
 	History,
 	Layers,
@@ -46,7 +48,7 @@ import type {
 import { applyModelInfo, hydrateTabSession, refreshModelState } from "../../hooks/use-rpc-events";
 import { prefillComposer } from "../../lib/command-registry";
 import { describeError, describeProviderError } from "../../lib/errors";
-import { cx, formatTokens } from "../../lib/format";
+import { cx, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { IS_MAC } from "../../lib/keymap";
@@ -118,6 +120,7 @@ export function ModelPicker() {
 	const availableModels = useModelStore(state => state.availableModels);
 	const catalogProviders = useModelStore(state => state.providers);
 	const current = useModelStore(state => state.model);
+	const preferredModel = useModelStore(state => state.preferredModel);
 	const fastModeEnabled = useModelStore(state => state.fastModeEnabled);
 	const fastModeUltrafast = useModelStore(state => state.fastModeUltrafast);
 	const slowModeEnabled = useModelStore(state => state.slowModeEnabled);
@@ -242,6 +245,10 @@ export function ModelPicker() {
 				setRolesByKey(new Map());
 				return;
 			}
+			if (result.preferredModel !== undefined) {
+				const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
+				modelStore.getState().setPreferredModel(result.preferredModel ?? null);
+			}
 			setPickerRecentRows(extractPickerRecentRows(result, fallback, MAX_RECENT_MODELS));
 			const nextRoles = new Map<string, RpcModelPickerRole[]>();
 			for (const row of result.rows) {
@@ -251,7 +258,7 @@ export function ModelPicker() {
 			}
 			setRolesByKey(nextRoles);
 		},
-		[],
+		[tabId],
 	);
 
 	const refreshPickerMetadata = useCallback(
@@ -870,6 +877,15 @@ export function ModelPicker() {
 										<span>{t("modelPicker.badge.audio")}</span>
 									</span>
 								)}
+								{model.input?.includes("video") && (
+									<span
+										className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-omp-xxs text-(--omp-muted)"
+										title={t("modelPicker.badge.videoHint")}
+									>
+										<Film aria-hidden="true" size={10} />
+										<span>{t("modelPicker.badge.video")}</span>
+									</span>
+								)}
 							</div>
 							{roles && roles.length > 0 && (
 								<div className="flex flex-wrap items-center gap-1">
@@ -1041,6 +1057,29 @@ export function ModelPicker() {
 						</Badge>
 					)}
 				</div>
+				{preferredModel && (
+					<div
+						data-preferred-model-banner=""
+						className="flex items-center gap-2 border-b border-(--omp-border-muted) px-3.5 py-1.5 text-omp-xxs text-(--omp-muted)"
+					>
+						<Clock aria-hidden="true" size={11} className="shrink-0 text-(--omp-accent)" />
+						<span className="min-w-0 flex-1 truncate">
+							{t("modelPicker.preferredBanner", { model: preferredModel.selector })}
+							{(() => {
+								const targetMs = preferredModel.returnsAt ?? preferredModel.resetsAt;
+								if (!targetMs) return "";
+								const remaining = targetMs - Date.now();
+								if (remaining <= 0) return "";
+								return ` · ${t(
+									preferredModel.returnsAt
+										? "modelPicker.preferredBannerReturns"
+										: "modelPicker.preferredBannerResetsIn",
+									{ duration: formatDuration(remaining) },
+								)}`;
+							})()}
+						</span>
+					</div>
+				)}
 				<div
 					className="min-h-0 flex-1 overflow-y-auto p-1.5"
 					id={listboxId}
@@ -1181,6 +1220,16 @@ export function ModelPicker() {
 																	title={t("modelPicker.badge.audioHint")}
 																>
 																	<Volume2 aria-hidden="true" size={10} />
+																</span>
+															)}
+															{targetModel?.input?.includes("video") && (
+																<span
+																	role="img"
+																	aria-label={t("modelPicker.badge.videoHint")}
+																	className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+																	title={t("modelPicker.badge.videoHint")}
+																>
+																	<Film aria-hidden="true" size={10} />
 																</span>
 															)}
 														</div>

@@ -323,7 +323,16 @@ export const TH_SETTINGS: Record<string, { label?: string; description?: string 
 	steeringTarget: {
 		label: "เป้าหมายการสั่งงานระหว่างทำงาน",
 		description:
-			"สิ่งที่ปุ่ม Enter ทำขณะเอเจนต์กำลังทำงาน: steer ส่งข้อความไปยังเอเจนต์โดยตรง; aside ตอบกลับทันทีในบทสนทนาด้านข้างและส่งต่อเฉพาะคำขอที่เอเจนต์ต้องดำเนินการ",
+			"สิ่งที่ปุ่ม Enter ทำขณะเอเจนต์กำลังทำงาน: steer ส่งข้อความไปยังเอเจนต์โดยตรง; aside ตอบกลับทันทีในบทสนทนาด้านข้างและส่งต่อเฉพาะคำขอที่เอเจนต์ต้องดำเนินการ (กด Enter สองครั้งติดกันอย่างรวดเร็วเพื่อส่งตรงไปยังเอเจนต์)",
+	},
+	"aside.holdLatest": {
+		label: "ตรึงคำตอบด้านข้างล่าสุดไว้ด้านล่าง",
+		description:
+			"คงคำตอบด้านข้างล่าสุด (เมื่อเป้าหมายการสั่งงานเป็น aside) ไว้ที่ด้านล่างของบทสนทนาจนกว่าคุณจะพับเก็บ มีคำตอบใหม่ หรือเอเจนต์ตอบกลับ หากปิดไว้แต่ละคำตอบด้านข้างจะอยู่ที่ตำแหน่งที่ส่ง",
+	},
+	"task.agentSpotlightOverrides": {
+		label: "การกำหนดค่า Spotlight แยกตามซับเอเจนต์",
+		description: "เปิดหรือปิดการทดลอง Spotlight แยกตามชื่อเอเจนต์ (แผนที่ค่า true หรือ false)",
 	},
 	"tools.textToolCalls": {
 		label: "เปิดใช้การเรียกเครื่องมือแบบข้อความอย่างเสี่ยงอันตราย",
@@ -2086,7 +2095,11 @@ export const TH_SETTINGS: Record<string, { label?: string; description?: string 
 	"spotlight.experiment.enabled": {
 		label: "การทดลอง Spotlight",
 		description:
-			"ผลลัพธ์จากเครื่องมือ Shape และการค้นหาคำตอบตามอันดับด้วย Stencil Spotlight และบันทึกผลลัพธ์ของรูปทรงแต่ละแบบให้กับเซสชัน",
+			"จัดรูปผลลัพธ์เครื่องมือ จัดอันดับผลการค้นหา find และย่อบริบทด้วย Stencil Spotlight พร้อมบันทึกผลลัพธ์แต่ละรายการลงในเซสชัน",
+	},
+	"spotlight.experiment.find": {
+		label: "จัดอันดับ find ด้วย Spotlight",
+		description: "กำหนดว่าจะใช้ Spotlight จัดอันดับไฟล์ที่ค้นพบใน find หรือไม่เมื่อเปิดการทดลอง",
 	},
 	"composer.providerIcon": {
 		label: "ไอคอนผู้ให้บริการ",

@@ -6,6 +6,7 @@ import {
 	ChevronDown,
 	Clock,
 	CornerDownRight,
+	FlaskConical,
 	History,
 	KeyRound,
 	ListEnd,
@@ -36,6 +37,7 @@ import type {
 } from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
+import { hydrateTabSession } from "../../hooks/use-rpc-events";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
 import { sendPredictionFeedback } from "../../lib/composer-prediction";
 import { useDisplayPreference } from "../../lib/display-preferences";
@@ -507,7 +509,7 @@ export function InputArea() {
 		planModeEnabled ||
 		preciseModeEnabled ||
 		prewalkArmed ||
-		steeringTarget === "steer" ||
+		steeringTarget === "aside" ||
 		loopActive ||
 		vibeModeEnabled ||
 		goalActive ||
@@ -2388,6 +2390,7 @@ export function InputArea() {
 									<ChevronDown aria-hidden="true" size={13} className="shrink-0 text-[var(--omp-dim)]" />
 								</button>
 								{!isChat && <AdvisorBadge />}
+								<DosesBadge disabled={collabReadOnly || !routeReady || status !== "ready" || isStreaming} />
 
 								{compactRunSettings ? (
 									<div className="relative shrink-0">
@@ -2737,6 +2740,46 @@ export function InputArea() {
 				{isChat ? <ChatContextBar /> : <ContextStrategyBar />}
 			</div>
 		</div>
+	);
+}
+
+function DosesBadge({ disabled }: { disabled: boolean }) {
+	const t = useT();
+	const tabRpc = useTabRpc();
+	const tabId = useRuntimeTabId();
+	const model = useModelStore(s => s.model);
+	const doses = useSessionStore(s => s.sampling?.doses ?? null);
+	if (!doses || !model || doses.modelId !== model.id || doses.neurons.length === 0) return null;
+	const summary = doses.neurons
+		.map(({ layer, neuron, dose }) => `L${layer}N${neuron}${dose < 0 ? "" : "+"}${dose}`)
+		.join(" ");
+	const clearDoses = () => {
+		if (disabled) return;
+		void tabRpc
+			.prompt("/dose off")
+			.then(async response => {
+				if (!response.success) {
+					toast({ variant: "error", message: response.error });
+					return;
+				}
+				if (tabId) await hydrateTabSession(tabId);
+			})
+			.catch(error => toast({ variant: "error", message: describeError(error) }));
+	};
+	return (
+		<button
+			type="button"
+			data-doses-badge=""
+			disabled={disabled}
+			onClick={clearDoses}
+			title={t("chat.doses.clearHint", { doses: summary })}
+			aria-label={t("chat.doses.clearHint", { doses: summary })}
+			className="omp-pressable flex h-7 max-w-36 shrink-0 items-center gap-1 rounded-full border border-(--omp-border-accent) bg-(--omp-accent-dim) px-2 text-omp-xxs font-medium text-(--omp-accent) hover:brightness-110 disabled:opacity-40"
+		>
+			<FlaskConical aria-hidden="true" size={11} className="shrink-0" />
+			<span className="truncate font-mono">{summary}</span>
+			<X aria-hidden="true" size={10} className="shrink-0 opacity-75" />
+		</button>
 	);
 }
 

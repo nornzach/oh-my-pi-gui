@@ -8,8 +8,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
+	extractAudioContent,
 	extractImageDataUrl,
 	extractImageDataUrls,
+	extractVideoReference,
 	formatBytes,
 	formatClock,
 	formatDuration,
@@ -18,6 +20,7 @@ import {
 	resultDetails,
 	resultText,
 	sanitizeToolText,
+	svgMarkupToDataUrl,
 } from "./format";
 
 describe("formatShortClock", () => {
@@ -177,5 +180,51 @@ describe("non-finite number guards", () => {
 		expect(formatBytes(-5)).toBe("0 B");
 		expect(formatClock(Number.NaN)).toBe("");
 		expect(formatClock(Number.POSITIVE_INFINITY)).toBe("");
+	});
+});
+
+describe("audio/video extraction and script-safe SVG preview", () => {
+	it("extracts inline audio and video reference blocks from tool envelopes", () => {
+		expect(
+			extractAudioContent({
+				content: [
+					{ type: "text", text: "Read audio file" },
+					{ type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+				],
+			}),
+		).toEqual({ data: "UklGRg==", mimeType: "audio/wav" });
+
+		expect(
+			extractVideoReference({
+				content: [
+					{
+						type: "video",
+						sourcePath: "/tmp/demo.mov",
+						mimeType: "video/quicktime",
+						durationSeconds: 4.5,
+						preview: { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+					},
+				],
+			}),
+		).toEqual({
+			sourcePath: "/tmp/demo.mov",
+			mimeType: "video/quicktime",
+			byteSize: undefined,
+			durationSeconds: 4.5,
+			previewDataUrl: "data:image/jpeg;base64,AAAA",
+		});
+	});
+
+	it("sanitizes SVG markup for script-safe <img> rendering and rejects partial SVG", () => {
+		expect(svgMarkupToDataUrl("<svg><rect width='10' height='10'")).toBeNull();
+		const url = svgMarkupToDataUrl(
+			'<svg viewBox="0 0 10 10" onload="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)"><rect width="10" height="10"/></a></svg>',
+		);
+		expect(url).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
+		const decoded = decodeURIComponent(url!.slice("data:image/svg+xml;charset=utf-8,".length));
+		expect(decoded).toContain('xmlns="http://www.w3.org/2000/svg"');
+		expect(decoded).not.toContain("<script");
+		expect(decoded).not.toContain("onload=");
+		expect(decoded).not.toContain("javascript:");
 	});
 });

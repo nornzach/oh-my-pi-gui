@@ -15,8 +15,8 @@
 /** Every compaction method the agent knows, in its default order (`DEFAULT_COMPACTION_METHOD_ORDER`). */
 export const COMPACTION_METHODS = [
 	"remote",
-	"snapcompact",
 	"handoff",
+	"snapcompact",
 	"spotlight",
 	"shake",
 	"smolscan",
@@ -134,10 +134,13 @@ export const STRATEGIES: Record<StrategyId, StrategyDefinition> = {
 export const STRATEGY_IDS: readonly StrategyId[] = ["balanced", "preserve", "notes"];
 
 /**
- * The agent's default order before omp 19.4.11 added Spotlight and Smolscan.
- * GUI 1.3.0 and older saved it to the config when Balanced was picked.
+ * Prior default orders before omp 19.4.11 (Spotlight/Smolscan) and omp 19.8.13 (handoff before snapcompact).
+ * Existing user configs carrying either order stay classified as Balanced.
  */
-const LEGACY_BALANCED_ORDER: readonly CompactionMethod[] = ["remote", "snapcompact", "handoff", "shake", "soft"];
+const LEGACY_BALANCED_ORDERS: readonly (readonly CompactionMethod[])[] = [
+	["remote", "snapcompact", "handoff", "shake", "soft"],
+	["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"],
+];
 
 function sameOrder(left: readonly string[], right: readonly string[]): boolean {
 	return left.length === right.length && left.every((method, index) => method === right[index]);
@@ -150,7 +153,7 @@ export function detectStrategy(config: CompactionConfig): StrategyView {
 		const definition = STRATEGIES[id];
 		const orderMatches =
 			sameOrder(config.methodOrder, definition.methodOrder) ||
-			(id === "balanced" && sameOrder(config.methodOrder, LEGACY_BALANCED_ORDER));
+			(id === "balanced" && LEGACY_BALANCED_ORDERS.some(legacy => sameOrder(config.methodOrder, legacy)));
 		if (orderMatches && config.keepRecentTokens === definition.keepRecentTokens) return id;
 	}
 	return "custom";

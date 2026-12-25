@@ -938,6 +938,7 @@ export interface RpcBrowserHostInfo {
 /** One /btw turn (upstream wire shape: `session/btw-history`). */
 export interface BtwHistoryTurn {
 	question: string;
+	images?: readonly ImageContent[];
 	answer: string;
 	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
 	createdAt: number;
@@ -957,25 +958,72 @@ export interface BtwHistoryRecord extends BtwHistoryTurn {
 	inject?: BtwInjectState;
 }
 
-/** An answer around its closed `<inject>` block (the agent's `splitBtwInject`). */
+/** An answer around its closed `<inject>` or verbatim `<inject/>` block (the agent's `splitBtwInject`). */
 export interface BtwInjectParts {
 	before: string;
 	inject: string;
 	after: string;
+	verbatim?: boolean;
+}
+
+const BTW_INJECT_OPEN = "<inject>";
+const BTW_INJECT_CLOSE = "</inject>";
+const BTW_INJECT_SELF_RE = /<inject\s*\/>/g;
+
+function findLastSelfClosingBtwInject(answer: string): { start: number; end: number } | undefined {
+	let last: { start: number; end: number } | undefined;
+	for (const match of answer.matchAll(BTW_INJECT_SELF_RE)) {
+		if (match.index === undefined) continue;
+		last = { start: match.index, end: match.index + match[0].length };
+	}
+	return last;
 }
 
 /**
- * Split an answer at its last closed `<inject>` block: the last opener with a close after it,
- * paired with the first close after it, so a tag mentioned in prose cannot capture the block.
+ * Split an answer at its last closed `<inject>` or verbatim `<inject/>` block:
+ * the last opener with a close after it, paired with the first close after it,
+ * so a tag mentioned in prose cannot capture the block.
  */
-export function splitBtwInject(answer: string): BtwInjectParts | undefined {
-	const lastClose = answer.lastIndexOf("</inject>");
-	const open = lastClose === -1 ? -1 : answer.lastIndexOf("<inject>", lastClose - "<inject>".length);
-	if (open === -1) return undefined;
-	const close = answer.indexOf("</inject>", open + "<inject>".length);
-	const inject = answer.slice(open + "<inject>".length, close).trim();
+export function splitBtwInject(answer: string, question?: string): BtwInjectParts | undefined {
+	const lastClose = answer.lastIndexOf(BTW_INJECT_CLOSE);
+	const pairedOpen = lastClose === -1 ? -1 : answer.lastIndexOf(BTW_INJECT_OPEN, lastClose - BTW_INJECT_OPEN.length);
+	const selfClosing = findLastSelfClosingBtwInject(answer);
+	const trimmedQuestion = question?.trim();
+
+	if (selfClosing !== undefined && (pairedOpen === -1 || selfClosing.start > pairedOpen)) {
+		if (!trimmedQuestion) return undefined;
+		return {
+			before: answer.slice(0, selfClosing.start),
+			inject: trimmedQuestion,
+			after: answer.slice(selfClosing.end),
+			verbatim: true,
+		};
+	}
+	if (pairedOpen === -1) return undefined;
+	const close = answer.indexOf(BTW_INJECT_CLOSE, pairedOpen + BTW_INJECT_OPEN.length);
+	const inner = answer.slice(pairedOpen + BTW_INJECT_OPEN.length, close).trim();
+	const verbatim = !inner;
+	const inject = inner || trimmedQuestion;
 	if (!inject) return undefined;
-	return { before: answer.slice(0, open), inject, after: answer.slice(close + "</inject>".length) };
+	return {
+		before: answer.slice(0, pairedOpen),
+		inject,
+		after: answer.slice(close + BTW_INJECT_CLOSE.length),
+		...(verbatim ? { verbatim: true } : {}),
+	};
+}
+
+/** Remove closed `<inject>...</inject>` and `<inject/>` tags from an answer when rendered as plain prose. */
+export function stripBtwInjectMarkup(answer: string): string {
+	let text = answer.replace(BTW_INJECT_SELF_RE, "");
+	for (;;) {
+		const lastClose = text.lastIndexOf(BTW_INJECT_CLOSE);
+		const open = lastClose === -1 ? -1 : text.lastIndexOf(BTW_INJECT_OPEN, lastClose - BTW_INJECT_OPEN.length);
+		if (open === -1) break;
+		const close = text.indexOf(BTW_INJECT_CLOSE, open + BTW_INJECT_OPEN.length);
+		text = text.slice(0, open) + text.slice(close + BTW_INJECT_CLOSE.length);
+	}
+	return text.trim();
 }
 
 /** The latest (or root) turn of a btw record. */
@@ -1038,6 +1086,10 @@ export interface RpcBtwAsideState {
 	delivery?: RpcBtwAsideDelivery;
 	handBack?: RpcBtwAsideHandBack;
 	injectedText?: string;
+	/** True when `<inject/>` forwarded the user's question verbatim without rephrasing. */
+	verbatim?: boolean;
+	/** Client-only optimistic double-Enter staging state before dispatch to Core. */
+	staged?: boolean;
 }
 
 export interface RpcBtwAsideFrame {
@@ -1816,11 +1868,22 @@ export interface ModelInfo {
 	input?: string[];
 	/** Catalog-resolved quirks (an opaque bag here); the context strategy reads only `supportsServerCompaction`. */
 	compat?: object;
+	/** True when the model supports `/dose` sampling presets. */
+	supportsDoses?: boolean;
+}
+
+/** Primary model that will auto-return after usage fallback or suppression window recovery. */
+export interface RpcPreferredModel {
+	selector: string;
+	returnsAt?: number;
+	resetsAt?: number;
 }
 
 export interface RpcSessionState {
 	collab?: RpcCollabState;
 	model?: ModelInfo | null;
+	/** Primary model standing by for automatic return after usage fallback, or null. */
+	preferredModel?: RpcPreferredModel | null;
 	thinkingLevel: ThinkingLevel | undefined;
 	/** Configured selector: "auto" while auto mode is active, else the effective level. */
 	thinkingConfigured?: ThinkingLevel | "auto";
@@ -2434,6 +2497,18 @@ export interface AudioContent {
 	type: "audio";
 	data: string;
 	mimeType: string;
+	format?: { type: string; sampleRate?: number };
+	durationSeconds?: number;
+	sourcePath?: string;
+}
+
+export interface VideoReferenceContent {
+	type: "video";
+	sourcePath?: string;
+	mimeType?: string;
+	byteSize?: number;
+	durationSeconds?: number;
+	preview?: ImageContent;
 }
 
 export interface PendingColdCompaction {
@@ -2531,11 +2606,14 @@ export interface AgentMessage {
 		byteSize?: number;
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		audio?: AudioContent;
+		video?: VideoReferenceContent;
 	}>;
 	[key: string]: unknown;
 }
 
-export type MessageContent = TextContent | ImageContent | AudioContent | ThinkingContent | ToolCallContent;
+export type MessageContent =
+	TextContent | ImageContent | AudioContent | VideoReferenceContent | ThinkingContent | ToolCallContent;
 
 export interface TextContent {
 	type: "text";
@@ -2799,6 +2877,8 @@ export interface RpcModelPickerResult {
 	recent: number;
 	/** Matching rows before the limit. */
 	total: number;
+	/** Primary model standing by for automatic return after usage fallback, or null. */
+	preferredModel?: RpcPreferredModel | null;
 }
 
 // ============================================================================
@@ -3255,6 +3335,17 @@ export interface RpcSecretsResult {
 	ephemeral: RpcSessionEphemeralSecret[];
 }
 
+export interface RpcNeuronDose {
+	readonly layer: number;
+	readonly neuron: number;
+	readonly dose: number;
+}
+
+export interface RpcModelDoses {
+	readonly modelId: string;
+	readonly neurons: readonly RpcNeuronDose[];
+}
+
 export interface RpcSamplingState {
 	temperature?: number;
 	topP?: number;
@@ -3264,6 +3355,8 @@ export interface RpcSamplingState {
 		topP?: number;
 		topK?: number;
 	};
+	/** Active `/dose` neuron steering for the session, or null when off. */
+	doses?: RpcModelDoses | null;
 }
 
 export interface RpcSessionOAuthAccount {

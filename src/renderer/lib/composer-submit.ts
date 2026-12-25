@@ -271,7 +271,7 @@ export function planComposerSubmit(input: {
 		mode,
 		commands,
 		continueShortcuts,
-		steeringTarget = "aside",
+		steeringTarget = "steer",
 		rpc = window.omp.rpc,
 	} = input;
 	const hasAudioPayload = Boolean(audios && audios.length > 0);

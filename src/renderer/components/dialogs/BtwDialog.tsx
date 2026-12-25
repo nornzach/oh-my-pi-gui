@@ -259,13 +259,30 @@ export function BtwDialog() {
 						<div className="space-y-4">
 							<div className="flex flex-col items-end gap-1">
 								<div className="max-w-[85%] rounded-xl border border-[var(--omp-user-msg-border)] bg-[var(--omp-user-msg-bg)] px-3.5 py-3 text-omp-lg leading-[1.6] text-[var(--omp-text)]">
+									{latest.images && latest.images.length > 0 ? (
+										<div className="mb-2 flex flex-wrap gap-1.5">
+											{latest.images.map((image, imgIdx) => (
+												<img
+													alt={`Attachment ${imgIdx + 1}`}
+													className="max-h-24 max-w-36 rounded-md border border-(--omp-border-muted) object-cover"
+													key={`latest-img-${imgIdx}`}
+													src={`data:${image.mimeType};base64,${image.data}`}
+												/>
+											))}
+										</div>
+									) : null}
 									<MarkdownRenderer content={latest.question} />
 								</div>
 								<div className="text-omp-xs tabular-nums text-(--omp-dim)">{formatClock(latest.createdAt)}</div>
 							</div>
 							<div className="flex flex-col items-start gap-1.5">
 								{answerText ? (
-									<BtwAnswer answer={answerText} inject={record.inject} recordId={record.id} />
+									<BtwAnswer
+										answer={answerText}
+										inject={record.inject}
+										question={latest.question}
+										recordId={record.id}
+									/>
 								) : running ? (
 									<div className="flex items-center gap-2 py-3 text-omp-md text-(--omp-dim)">
 										<Spinner size="sm" /> {t("btw.thinking")}

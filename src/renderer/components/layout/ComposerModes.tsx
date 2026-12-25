@@ -68,7 +68,7 @@ export function ComposerModes() {
 		planModeEnabled ? t("input.plan.label") : null,
 		preciseModeEnabled ? t("modesPanel.tabs.precise") : null,
 		prewalkArmed ? t("cmd.prewalk") : null,
-		steeringTarget === "steer" ? t("input.steer.label") : null,
+		steeringTarget === "aside" ? t("input.aside.label") : null,
 		goalStatusInFooter && goalActive ? t("modesPanel.tabs.goal") : null,
 		loopActive ? t("modesPanel.tabs.loop") : null,
 		vibeModeEnabled ? t("modesPanel.tabs.vibe") : null,

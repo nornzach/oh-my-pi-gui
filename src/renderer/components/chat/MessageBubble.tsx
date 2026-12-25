@@ -27,6 +27,7 @@ import type {
 	ImageContent,
 	MessageContent,
 	ToolCallContent,
+	VideoReferenceContent,
 } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
@@ -72,8 +73,8 @@ import { Collapse, CollapseButton } from "../common/Collapse";
 import { CopyButton } from "../common/CopyButton";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
+import { InlineAudioAttachment, InlineVideoAttachment, InlineVideoReference } from "../common/MediaAttachment";
 import { TechnicalDetails } from "../common/TechnicalDetails";
-import { audioBase64ToBytes } from "../layout/input-area-utils";
 import { PathLink } from "../tools/PathLink";
 import { type RunningIndicator, ToolCard } from "../tools/ToolCard";
 import { CodeBlock } from "./CodeBlock";
@@ -106,85 +107,6 @@ const COMPACTION_METHOD_KEYS: Record<string, string> = {
 	shake: "chat.context.compactionMethod.shake",
 	smolscan: "chat.context.compactionMethod.smolscan",
 };
-
-function InlineVideoAttachment({ filePath }: { filePath: string }) {
-	const tabId = useRuntimeTabId();
-	const [videoUrl, setVideoUrl] = useState<string | null>(null);
-	const [failed, setFailed] = useState(false);
-
-	useEffect(() => {
-		let cancelled = false;
-		let opened: string | null = null;
-		setVideoUrl(null);
-		setFailed(false);
-		const fsApi = typeof window !== "undefined" ? window.omp?.fs : undefined;
-		if (!fsApi?.openVideo) {
-			setFailed(true);
-			return;
-		}
-		fsApi
-			.openVideo(filePath, tabId ?? undefined)
-			.then(result => {
-				opened = result.url;
-				if (cancelled) {
-					if (opened) void fsApi.releaseVideo?.(opened);
-				} else {
-					setVideoUrl(result.url);
-				}
-			})
-			.catch(() => {
-				if (!cancelled) setFailed(true);
-			});
-		return () => {
-			cancelled = true;
-			if (opened) void fsApi.releaseVideo?.(opened);
-		};
-	}, [filePath, tabId]);
-
-	return (
-		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
-			{videoUrl && !failed && (
-				<video
-					controls
-					playsInline
-					preload="metadata"
-					className="max-h-56 max-w-xs rounded"
-					src={videoUrl}
-					onError={() => setFailed(true)}
-				>
-					<track kind="captions" />
-				</video>
-			)}
-			<FileAttachmentCard path={filePath} />
-		</div>
-	);
-}
-
-function InlineAudioAttachment({ audio }: { audio: AudioContent }) {
-	const [blobUrl, setBlobUrl] = useState<string | null>(null);
-
-	useEffect(() => {
-		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-		try {
-			const bytes = audioBase64ToBytes(audio.data);
-			const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType || "audio/mpeg" }));
-			setBlobUrl(url);
-			return () => {
-				URL.revokeObjectURL(url);
-			};
-		} catch {
-			setBlobUrl(null);
-			return;
-		}
-	}, [audio.data, audio.mimeType]);
-
-	if (!blobUrl) return null;
-	return (
-		<audio controls preload="metadata" className="h-9 max-w-xs rounded-md" src={blobUrl}>
-			<track kind="captions" />
-		</audio>
-	);
-}
 
 function InlineImage({ image }: { image: ImageContent }) {
 	const t = useT();
@@ -1187,6 +1109,7 @@ export const MessageBubble = memo(function MessageBubble({
 	if (isUser) {
 		const userImages = userMentions.blocks.filter((block): block is ImageContent => block.type === "image");
 		const userAudios = userMentions.blocks.filter((block): block is AudioContent => block.type === "audio");
+		const userVideos = userMentions.blocks.filter((block): block is VideoReferenceContent => block.type === "video");
 		const isVideoFilePath = (filePath: string) => /\.(?:mp4|mov|webm|m4v|mkv|ogv)$/i.test(filePath);
 		const userBlocks = userMentions.blocks.map((block, i) => {
 			if (block.type === "text" && isRenderableMessageText(block.text)) {
@@ -1313,7 +1236,8 @@ export const MessageBubble = memo(function MessageBubble({
 							)}
 							{((!editing && userMentions.files.length > 0) ||
 								userImages.length > 0 ||
-								userAudios.length > 0) && (
+								userAudios.length > 0 ||
+								userVideos.length > 0) && (
 								<div className="mb-1.5 flex flex-wrap items-start gap-2" data-message-attachments>
 									{!editing &&
 										userMentions.files.map(filePath =>
@@ -1328,6 +1252,9 @@ export const MessageBubble = memo(function MessageBubble({
 									))}
 									{userAudios.map((audio, index) => (
 										<InlineAudioAttachment key={`audio-${index}`} audio={audio} />
+									))}
+									{userVideos.map((video, index) => (
+										<InlineVideoReference key={`video-${index}`} video={video} />
 									))}
 								</div>
 							)}

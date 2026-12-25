@@ -316,7 +316,16 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	steeringTarget: {
 		label: "스티어링 대상",
 		description:
-			"에이전트 작업 중 Enter 동작: steer는 메시지를 에이전트에 직접 보내고, aside는 실행당 하나의 사이드 대화에서 즉시 응답하며 조치가 필요한 요청만 에이전트에 전달합니다.",
+			"에이전트 작업 중 Enter 동작: steer는 메시지를 에이전트에 직접 보내고, aside는 실행당 하나의 사이드 대화에서 즉시 응답하며 조치가 필요한 요청만 에이전트에 전달합니다(Enter를 빠르게 두 번 누르면 에이전트에 바로 전송).",
+	},
+	"aside.holdLatest": {
+		label: "최신 사이드 응답 고정",
+		description:
+			"접거나 새 사이드 응답이 오거나 에이전트가 답변하기 전까지 최신 사이드 응답(스티어링 대상: aside)을 대화 하단에 유지합니다. 끄면 각 사이드 응답이 보낸 위치에 남습니다.",
+	},
+	"task.agentSpotlightOverrides": {
+		label: "서브에이전트 Spotlight 재정의",
+		description: "에이전트 이름별로 Spotlight 실험 활성 여부를 개별 지정합니다(true 또는 false).",
 	},
 	"tools.textToolCalls": {
 		label: "인밴드 텍스트 도구 호출 위험 허용",
@@ -2277,7 +2286,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"spotlight.experiment.enabled": {
 		label: "Spotlight 실험",
 		description:
-			"Stencil Spotlight로 도구 출력을 다듬고 find 결과의 순위를 매기며, 다듬어진 각 결과를 세션에 기록합니다.",
+			"Stencil Spotlight로 도구 출력을 다듬고 find 결과의 순위를 매기며 컨텍스트를 압축하고, 다듬어진 각 결과를 세션에 기록합니다.",
+	},
+	"spotlight.experiment.find": {
+		label: "Spotlight find 순위 지정",
+		description: "Spotlight 실험이 켜져 있을 때 find 후보 파일의 순위를 Spotlight로 매길지 여부입니다.",
 	},
 	"ssh.multiplexing": {
 		label: "SSH 멀티플렉싱",

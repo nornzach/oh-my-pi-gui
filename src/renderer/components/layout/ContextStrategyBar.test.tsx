@@ -124,8 +124,8 @@ describe("ContextStrategyBar", () => {
 
 		const row = container.textContent ?? "";
 		expect(row).toContain("Balanced");
-		// No server compaction, reads images: the default order lands on the image archive.
-		expect(row).toContain("Image archive");
+		// No server compaction: the default order (v19.8.14+) lands on Handoff before snapcompact.
+		expect(row).toContain("Handoff");
 		// 262,144 less the 15% reserve.
 		expect(row).toContain("at 222.8k");
 		// A defaults user on a model the defaults serve poorly is nudged, quietly.
@@ -238,7 +238,7 @@ describe("ContextStrategyBar", () => {
 			["compaction.enabled", true, "runtime"],
 			[
 				"compaction.methodOrder",
-				["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"],
+				["remote", "handoff", "snapcompact", "spotlight", "shake", "smolscan", "soft"],
 				"runtime",
 			],
 		]);

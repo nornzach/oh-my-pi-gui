@@ -354,6 +354,86 @@ export function extractImageDataUrl(value: unknown): string | null {
 	return collectImageDataUrls(value, SINGLE_IMAGE_KEYS)[0] ?? null;
 }
 
+function collectAudioContents(value: unknown, depth = 0): Array<{ data: string; mimeType: string }> {
+	if (value == null || depth > 4) return [];
+	if (Array.isArray(value)) return value.flatMap(item => collectAudioContents(item, depth + 1));
+	if (typeof value === "object") {
+		const r = value as Record<string, unknown>;
+		if (r.type === "audio" && typeof r.data === "string") {
+			const mimeType = typeof r.mimeType === "string" && r.mimeType ? r.mimeType : "audio/mpeg";
+			return [{ data: r.data, mimeType }];
+		}
+		if (Array.isArray(r.content)) return collectAudioContents(r.content, depth + 1);
+	}
+	return [];
+}
+
+/** Find the first inline audio content block inside an unknown tool result. */
+export function extractAudioContent(value: unknown): { data: string; mimeType: string } | null {
+	return collectAudioContents(value)[0] ?? null;
+}
+
+export interface ExtractedVideoReference {
+	sourcePath?: string;
+	mimeType?: string;
+	byteSize?: number;
+	durationSeconds?: number;
+	previewDataUrl?: string;
+}
+
+function collectVideoReferences(value: unknown, depth = 0): ExtractedVideoReference[] {
+	if (value == null || depth > 4) return [];
+	if (Array.isArray(value)) return value.flatMap(item => collectVideoReferences(item, depth + 1));
+	if (typeof value === "object") {
+		const r = value as Record<string, unknown>;
+		if (r.type === "video") {
+			const preview = r.preview && typeof r.preview === "object" ? extractImageDataUrl(r.preview) : null;
+			return [
+				{
+					sourcePath: typeof r.sourcePath === "string" ? r.sourcePath : undefined,
+					mimeType: typeof r.mimeType === "string" ? r.mimeType : undefined,
+					byteSize: typeof r.byteSize === "number" ? r.byteSize : undefined,
+					durationSeconds: typeof r.durationSeconds === "number" ? r.durationSeconds : undefined,
+					...(preview ? { previewDataUrl: preview } : {}),
+				},
+			];
+		}
+		if (Array.isArray(r.content)) return collectVideoReferences(r.content, depth + 1);
+	}
+	return [];
+}
+
+/** Find the first video reference content block inside an unknown tool result. */
+export function extractVideoReference(value: unknown): ExtractedVideoReference | null {
+	return collectVideoReferences(value)[0] ?? null;
+}
+
+const MAX_SVG_PREVIEW_CHARS = 256 * 1024;
+const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*<svg(?=[\s>])/i;
+const SVG_END_RE = /<\/svg\s*>/i;
+const SVG_XMLNS_RE = /<svg\b[^>]*\bxmlns\s*=/i;
+
+/**
+ * Strip active content (`<script>`, `<foreignObject>`, inline `on*` handlers,
+ * `javascript:` hrefs) and return a script-safe `data:image/svg+xml` URL for
+ * rendering inside `<img>`.
+ */
+export function svgMarkupToDataUrl(text: string): string | null {
+	if (!text || text.length > MAX_SVG_PREVIEW_CHARS) return null;
+	const trimmed = text.trim();
+	if (!SVG_START_RE.test(trimmed) || !SVG_END_RE.test(trimmed)) return null;
+	const sanitized = trimmed
+		.replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
+		.replace(/<script\b[^>]*\/>/gi, "")
+		.replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, "")
+		.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+		.replace(/\b(?:xlink:)?href\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, "");
+	const normalized = SVG_XMLNS_RE.test(sanitized)
+		? sanitized
+		: sanitized.replace(/<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+}
+
 /** Copy text to the clipboard (Chromium renderer). Resolves true on success. */
 export async function copyText(text: string): Promise<boolean> {
 	try {

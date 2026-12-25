@@ -20,7 +20,18 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * read defensively below and degrade to "—" when unavailable.
  */
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, RefreshCw, ScatterChart, Search, Table2, Volume2 } from "lucide-react";
+import {
+	ArrowDown,
+	ArrowUp,
+	ArrowUpDown,
+	Check,
+	Film,
+	RefreshCw,
+	ScatterChart,
+	Search,
+	Table2,
+	Volume2,
+} from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
@@ -71,6 +82,7 @@ export interface Row {
 	costOut: number | null;
 	pricingStatus: ModelInfo["pricingStatus"];
 	supportsAudio: boolean;
+	supportsVideo: boolean;
 	intelligence: number | null;
 	tps: number | null;
 	roles: ModelRoleEntry[];
@@ -147,6 +159,7 @@ export function buildModelRows(input: {
 			costOut: typeof model.cost?.output === "number" ? model.cost.output : null,
 			pricingStatus: model.pricingStatus,
 			supportsAudio: Boolean(model.input?.includes("audio")),
+			supportsVideo: Boolean(model.input?.includes("video")),
 			intelligence: typeof model.int === "number" && Number.isFinite(model.int) ? model.int : null,
 			tps: typeof model.tps === "number" && Number.isFinite(model.tps) ? model.tps : null,
 			roles: input.roles?.filter(role => roleMatchesKey(role, model.provider, model.id, key)) ?? [],
@@ -658,6 +671,16 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 														title={t("modelPicker.badge.audioHint")}
 													>
 														<Volume2 aria-hidden="true" size={11} />
+													</span>
+												)}
+												{row.supportsVideo && (
+													<span
+														role="img"
+														aria-label={t("modelPicker.badge.videoHint")}
+														className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+														title={t("modelPicker.badge.videoHint")}
+													>
+														<Film aria-hidden="true" size={11} />
 													</span>
 												)}
 											</div>

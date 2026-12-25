@@ -46,6 +46,8 @@ export interface BtwStore {
 	/** Send the full completed `/btw` conversation of `recordId` as a steer prompt into the main session. */
 	steer: (recordId: string) => Promise<{ sent: boolean; reason?: string }>;
 	dismissAside: (asideId: string) => void;
+	stageAside: (aside: RpcBtwAsideState) => void;
+	unstageAside: (asideId: string) => void;
 	clearSettledAsides: () => void;
 	consumePendingRestores: () => ReadonlyArray<{ text: string; images?: ImageContent[] }>;
 	applyFrame: (frame: RpcBtwFrame) => void;
@@ -228,6 +230,19 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			set(state => ({
 				asides: state.asides.filter(item => item.id !== asideId),
 			})),
+		stageAside: aside =>
+			set(state => {
+				const index = state.asides.findIndex(item => item.id === aside.id);
+				if (index === -1) return { asides: [...state.asides, aside] };
+				const asides = state.asides.slice();
+				asides[index] = aside;
+				return { asides };
+			}),
+		unstageAside: asideId =>
+			set(state => {
+				const next = state.asides.filter(item => item.id !== asideId);
+				return next.length === state.asides.length ? state : { asides: next };
+			}),
 		clearSettledAsides: () =>
 			set(state => {
 				const remaining = state.asides.filter(item => item.status === "running");
@@ -243,10 +258,21 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			if (frame.type === "btw_aside") {
 				set(state => {
 					const index = state.asides.findIndex(item => item.id === frame.aside.id);
-					if (index === -1) return { asides: [...state.asides, frame.aside] };
-					const asides = state.asides.slice();
-					asides[index] = frame.aside;
-					return { asides };
+					if (index !== -1) {
+						const asides = state.asides.slice();
+						asides[index] = frame.aside;
+						return { asides };
+					}
+					// Replace the matching client-staged double-Enter card in place to avoid flicker.
+					const stagedIndex = state.asides.findIndex(
+						item => item.staged === true && item.question === frame.aside.question,
+					);
+					if (stagedIndex !== -1) {
+						const asides = state.asides.slice();
+						asides[stagedIndex] = frame.aside;
+						return { asides };
+					}
+					return { asides: [...state.asides, frame.aside] };
 				});
 				return;
 			}

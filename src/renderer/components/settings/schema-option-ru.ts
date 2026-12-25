@@ -468,6 +468,8 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Cooldown expiry": "По окончании периода ожидания",
 	"Return to the primary model after its suppression window ends":
 		"Возвращаться к основной модели после окончания периода её блокировки",
+	"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback":
+		"Возвращаться к основной модели после окончания периода блокировки или восстановления лимита после резервного переключения",
 	Never: "Никогда",
 	"Stay on the fallback model until manually changed": "Оставаться на резервной модели до ручного переключения",
 	"3 minutes": "3 минуты",

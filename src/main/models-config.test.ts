@@ -690,5 +690,27 @@ providers:
 				}),
 			).toThrow(/cost\.input/);
 		});
+
+		test("preserves audio and video input modalities across models.yml round-trips", () => {
+			upsertModelsProvider({
+				id: "multimodal-srv",
+				api: "google-generative-ai",
+				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+				auth: "none",
+				models: [{ id: "gemini-mm", input: ["text", "image", "audio", "video"] }],
+			});
+			const loaded = listModelsProviders().find(p => p.id === "multimodal-srv");
+			expect(loaded?.models[0]?.input).toEqual(["text", "image", "audio", "video"]);
+			// Re-saving via GUI round-trip retains every modality without dropping audio/video.
+			upsertModelsProvider({
+				id: "multimodal-srv",
+				api: "google-generative-ai",
+				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+				auth: "none",
+				models: [{ ...loaded!.models[0], name: "Gemini MM" }],
+			});
+			const reloaded = listModelsProviders().find(p => p.id === "multimodal-srv");
+			expect(reloaded?.models[0]?.input).toEqual(["text", "image", "audio", "video"]);
+		});
 	});
 });

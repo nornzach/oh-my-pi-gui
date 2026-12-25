@@ -8,6 +8,7 @@ function videoMime(header: Buffer): string | null {
 	if (header.length >= 12 && header.toString("ascii", 4, 8) === "ftyp") {
 		const brand = header.toString("ascii", 8, 12);
 		if (/^(isom|iso[2-9]|mp4[12]|avc1|M4V |dash)$/.test(brand)) return "video/mp4";
+		if (brand === "qt  ") return "video/quicktime";
 	}
 	if (header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])) && header.includes("webm")) {
 		return "video/webm";
@@ -25,7 +26,7 @@ export class VideoFiles {
 			if (!(await file.stat()).isFile()) throw new Error("Not a file");
 			const header = Buffer.alloc(512);
 			const { bytesRead } = await file.read(header, 0, header.length, 0);
-			if (!videoMime(header.subarray(0, bytesRead))) throw new Error("Not a supported MP4/WebM video");
+			if (!videoMime(header.subarray(0, bytesRead))) throw new Error("Not a supported MP4/WebM/QuickTime video");
 		} finally {
 			await file.close();
 		}

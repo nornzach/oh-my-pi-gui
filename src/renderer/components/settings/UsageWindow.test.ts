@@ -59,6 +59,12 @@ describe("provider quota values", () => {
 		expect(valueText({ unit: "unknown", used: 5 })).toBe("剩余额度未知");
 		expect(valueText({ unit: "unknown" })).toBe("剩余额度未知");
 	});
+
+	it("renders used count instead of unknown for uncapped credit accounts (e.g. Devin ACU)", () => {
+		expect(valueText({ unit: "credits", used: 12.5 })).toBe("已用 12.5 credits");
+		expect(valueText({ unit: "usd", used: 4.75 })).toBe("已用 4.75 usd");
+		expect(limitHasDetail({ id: "devin:acu", label: "ACU", unit: "credits", used: 12.5 })).toBe(true);
+	});
 });
 
 function report(resets: Array<number | undefined>): UsageReport {

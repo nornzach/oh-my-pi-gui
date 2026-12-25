@@ -1,6 +1,6 @@
 import { Check, CornerDownLeft } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { type BtwInjectState, splitBtwInject } from "../../../shared/rpc-types";
+import { type BtwInjectState, splitBtwInject, stripBtwInjectMarkup } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -15,7 +15,17 @@ import { Button } from "../common";
  * record's state and is passed only for its latest turn: older turns, and
  * answers asked while the setting was off, render as plain Markdown.
  */
-export function BtwAnswer({ answer, recordId, inject }: { answer: string; recordId: string; inject?: BtwInjectState }) {
+export function BtwAnswer({
+	answer,
+	question,
+	recordId,
+	inject,
+}: {
+	answer: string;
+	question?: string;
+	recordId: string;
+	inject?: BtwInjectState;
+}) {
 	const t = useT();
 	const injectIntoSession = useBtwStore(state => state.inject);
 	const [sending, setSending] = useState(false);
@@ -36,8 +46,11 @@ export function BtwAnswer({ answer, recordId, inject }: { answer: string; record
 		}
 	}, [recordId]);
 
-	const parts = inject ? splitBtwInject(answer) : undefined;
-	if (!parts) return <MarkdownRenderer content={answer} />;
+	const parts = inject ? splitBtwInject(answer, question) : undefined;
+	if (!parts?.inject) {
+		const cleaned = stripBtwInjectMarkup(answer);
+		return cleaned ? <MarkdownRenderer content={cleaned} /> : null;
+	}
 
 	const sent = inject === "sent";
 	const isSending = inject === "sending" || sending;

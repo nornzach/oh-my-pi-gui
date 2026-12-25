@@ -217,9 +217,13 @@ function asThinking(value: unknown): CustomProviderModelThinking | undefined {
 	return thinking;
 }
 
-function asInput(value: unknown): Array<"text" | "image"> | undefined {
+const VALID_INPUT_MODALITIES = new Set(["text", "image", "audio", "video"]);
+
+function asInput(value: unknown): Array<"text" | "image" | "audio" | "video"> | undefined {
 	if (!Array.isArray(value)) return undefined;
-	const out = value.filter((v): v is "text" | "image" => v === "text" || v === "image");
+	const out = value.filter(
+		(v): v is "text" | "image" | "audio" | "video" => typeof v === "string" && VALID_INPUT_MODALITIES.has(v),
+	);
 	return out.length > 0 ? out : undefined;
 }
 

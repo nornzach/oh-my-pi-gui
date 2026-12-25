@@ -3,10 +3,12 @@ import {
 	Bot,
 	Brain,
 	Check,
+	Code2,
 	GitBranch,
 	GitCommitHorizontal,
 	GitPullRequest,
 	History,
+	Image as ImageIcon,
 	ImageOff,
 	ScrollText,
 	SquareTerminal,
@@ -45,7 +47,7 @@ import { useSubagentsStore } from "../stores/subagents";
 import { useUiStore } from "../stores/ui";
 import { saveGuiPreference } from "./display-preferences";
 import { previewFile } from "./file-actions";
-import { copyText } from "./format";
+import { copyText, svgMarkupToDataUrl } from "./format";
 import { useT } from "./i18n";
 import { type FileTarget, isWebUrl, looksLikeFilePath, parseFileTarget } from "./link-targets";
 import { parseDirectiveSegments, rehypeInlineTags, remarkCodeMeta } from "./markdown-directives";
@@ -794,6 +796,78 @@ function Li({ children, className, ...props }: ComponentPropsWithoutRef<"li">) {
 
 const FENCE_LANGUAGE_RE = /(?:^|\s)language-(\S+)/;
 
+function SvgFenceBlock({
+	code,
+	language,
+	showLineNumbers,
+	streaming,
+}: {
+	code: string;
+	language: string;
+	showLineNumbers: boolean;
+	streaming: boolean;
+}) {
+	const t = useT();
+	const [showSource, setShowSource] = useState(false);
+	const [failedUrl, setFailedUrl] = useState<string | null>(null);
+	const svgUrl = !streaming ? svgMarkupToDataUrl(code) : null;
+	const canShowDrawing = Boolean(svgUrl) && failedUrl !== svgUrl;
+
+	if (!canShowDrawing || showSource) {
+		return (
+			<div className="my-2 flex flex-col gap-1">
+				{canShowDrawing && (
+					<div className="flex justify-end">
+						<button
+							type="button"
+							onClick={() => setShowSource(false)}
+							className="omp-pressable inline-flex items-center gap-1 rounded border border-[var(--omp-border-muted)] px-1.5 py-0.5 font-sans text-omp-xs text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+						>
+							<ImageIcon aria-hidden size={11} />
+							<span>{t("tools.read.viewDrawing")}</span>
+						</button>
+					</div>
+				)}
+				<SharedCodeBlock
+					code={code}
+					language={language}
+					showLineNumbers={showLineNumbers}
+					onToggleLineNumbers={() => void setCodeLineNumbersPref(!showLineNumbers)}
+					highlight={!streaming}
+					maxHeightClass={PREVIEW_SCROLL_CODE}
+				/>
+			</div>
+		);
+	}
+
+	return (
+		<div
+			data-svg-fence=""
+			className="my-2 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)]"
+		>
+			<div className="flex items-center justify-between border-b border-[var(--omp-border-muted)] px-2.5 py-1 text-omp-xs text-[var(--omp-dim)]">
+				<span className="font-mono uppercase">svg</span>
+				<button
+					type="button"
+					onClick={() => setShowSource(true)}
+					className="omp-pressable inline-flex items-center gap-1 rounded border border-[var(--omp-border-muted)] px-1.5 py-0.5 font-sans text-omp-xs text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+				>
+					<Code2 aria-hidden size={11} />
+					<span>{t("tools.read.viewSource")}</span>
+				</button>
+			</div>
+			<div className="flex justify-center p-2">
+				<ZoomableImage
+					src={svgUrl!}
+					alt="SVG diagram"
+					onError={() => setFailedUrl(svgUrl)}
+					className={`${PREVIEW_HEIGHT_LG} rounded-md bg-white/95 object-contain p-2`} // surface-ok: light canvas so dark-stroke SVGs stay visible on dark themes
+				/>
+			</div>
+		</div>
+	);
+}
+
 function Pre({ children }: ComponentPropsWithoutRef<"pre">) {
 	const showLineNumbers = useCodeLineNumbers();
 	const streaming = useContext(StreamingContent);
@@ -815,6 +889,16 @@ function Pre({ children }: ComponentPropsWithoutRef<"pre">) {
 	const langLower = language?.toLowerCase();
 	if (langLower === "diff" || langLower === "patch") {
 		return <DiffFenceBlock code={rawCode} meta={codeMeta} sourcePath={sourcePath} />;
+	}
+	if (langLower === "svg") {
+		return (
+			<SvgFenceBlock
+				code={rawCode}
+				language={language ?? "svg"}
+				showLineNumbers={showLineNumbers}
+				streaming={streaming}
+			/>
+		);
 	}
 	return (
 		<SharedCodeBlock

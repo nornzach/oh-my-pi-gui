@@ -22,6 +22,8 @@ export interface SettingsStore {
 	interruptMode: "immediate" | "wait";
 	/** Where messages sent while the agent works go (`steer` or `aside`). */
 	steeringTarget: "steer" | "aside";
+	/** Keep the latest settled aside card expanded until a newer aside arrives (`aside.holdLatest`). */
+	asideHoldLatest: boolean;
 	autoCompaction: boolean;
 	autoRetry: boolean;
 	/** Agent `hideThinkingBlock` setting: suppress the reasoning block entirely. */
@@ -100,7 +102,8 @@ const initialState = {
 	steeringMode: "one-at-a-time" as const,
 	followUpMode: "one-at-a-time" as const,
 	interruptMode: "immediate" as const,
-	steeringTarget: "aside" as const,
+	steeringTarget: "steer" as const,
+	asideHoldLatest: true,
 	autoCompaction: true,
 	autoRetry: true,
 	// Schema defaults (settings-schema.ts): blocks shown, prose-only elision on.
@@ -228,6 +231,7 @@ const RUNTIME_MODE_SYNC_PATHS = [
 	"followUpMode",
 	"interruptMode",
 	"steeringTarget",
+	"aside.holdLatest",
 	"usage.refreshInterval",
 	"secrets.enabled",
 	"input.continueShortcuts",
@@ -296,6 +300,8 @@ async function syncDisplaySettings(
 			if (interruptMode === "immediate" || interruptMode === "wait") partial.interruptMode = interruptMode;
 			const steeringTarget = values?.steeringTarget;
 			if (steeringTarget === "steer" || steeringTarget === "aside") partial.steeringTarget = steeringTarget;
+			const asideHoldLatest = values?.["aside.holdLatest"];
+			if (typeof asideHoldLatest === "boolean") partial.asideHoldLatest = asideHoldLatest;
 			const usageRefreshInterval = values?.["usage.refreshInterval"];
 			if (typeof usageRefreshInterval === "string" && USAGE_REFRESH_INTERVALS.has(usageRefreshInterval)) {
 				partial.usageRefreshInterval = usageRefreshInterval as UsageRefreshInterval;

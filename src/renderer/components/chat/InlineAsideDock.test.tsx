@@ -2,6 +2,7 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { splitBtwInject, stripBtwInjectMarkup } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
 import { useUiStore } from "../../stores/ui";
@@ -58,6 +59,42 @@ describe("splitAsideAnswer", () => {
 			prose: "middle",
 			request: "second",
 		});
+	});
+
+	it("resolves verbatim <inject/> tags against the user question and strips partial streaming prefixes", () => {
+		expect(splitAsideAnswer("Passing that straight over.<inject/>", false, "Use bun:sqlite")).toEqual({
+			prose: "Passing that straight over.",
+			request: "Use bun:sqlite",
+			verbatim: true,
+		});
+		expect(splitAsideAnswer("On it. <inject />", false, "Keep tests fast")).toEqual({
+			prose: "On it.",
+			request: "Keep tests fast",
+			verbatim: true,
+		});
+		expect(splitAsideAnswer("Checking <inject/", true, "Keep tests fast")).toEqual({
+			prose: "Checking",
+		});
+		expect(splitAsideAnswer("Checking <inject /", true, "Keep tests fast")).toEqual({
+			prose: "Checking",
+		});
+	});
+});
+
+describe("splitBtwInject & stripBtwInjectMarkup", () => {
+	it("resolves verbatim <inject/> without letting prose <inject> mentions capture a later block", () => {
+		expect(splitBtwInject("Forwarding verbatim.<inject/>", "Use bun:sqlite")).toEqual({
+			before: "Forwarding verbatim.",
+			inject: "Use bun:sqlite",
+			after: "",
+			verbatim: true,
+		});
+		expect(splitBtwInject("Talk about <inject> syntax, then <inject>Run lint</inject>")).toEqual({
+			before: "Talk about <inject> syntax, then ",
+			inject: "Run lint",
+			after: "",
+		});
+		expect(stripBtwInjectMarkup("Answer body.<inject/> <inject>steered</inject>")).toBe("Answer body.");
 	});
 });
 
@@ -319,6 +356,70 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 			cancelDeferred.resolve({ type: "response", command: "btw_cancel", success: true, data: { cancelled: true } });
 			await Promise.resolve();
 		});
+		delete (window as unknown as { omp?: unknown }).omp;
+	});
+
+	it("suppresses redundant verbatim request echo, shows double-Enter hint on staged cards, and offers Retry steer on failed delivery", async () => {
+		const command = vi.fn(async () => ({
+			type: "response" as const,
+			command: "btw_inject",
+			success: true,
+			data: { sent: true },
+		}));
+		(window as unknown as { omp?: unknown }).omp = { rpc: { command } };
+
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: {
+				id: "aside-verbatim",
+				recordId: "rec-v",
+				question: "Switch to bun:sqlite",
+				answer: "Sending now.<inject/>",
+				status: "complete",
+				delivery: "failed",
+				injectedText: "Switch to bun:sqlite",
+				verbatim: true,
+			},
+		});
+		useBtwStore.getState().stageAside({
+			id: "staged-1",
+			question: "Wait a sec",
+			answer: "",
+			status: "running",
+			staged: true,
+		});
+
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InlineAsideDock />
+				</I18nProvider>,
+			);
+		});
+
+		const stagedCard = document.body.querySelector('[data-aside-id="staged-1"]');
+		expect(stagedCard?.textContent).toContain("Press Enter again to steer directly");
+
+		const verbatimCard = document.body.querySelector('[data-aside-id="aside-verbatim"]');
+		// Expand folded failed card to inspect body and Retry steer button.
+		const expandBtn = verbatimCard?.querySelector('button[aria-expanded="false"]') ?? null;
+		if (expandBtn) {
+			await act(async () => {
+				reactProps(expandBtn).onClick?.();
+			});
+		}
+		expect(verbatimCard?.textContent).toContain("Sending now.");
+		expect(verbatimCard?.textContent).not.toContain("<inject/>");
+		const retryBtn = [...(verbatimCard?.querySelectorAll("button") ?? [])].find(btn =>
+			btn.textContent?.includes("Retry steer"),
+		);
+		expect(retryBtn).toBeTruthy();
+		await act(async () => {
+			reactProps(retryBtn ?? null).onClick?.();
+			await Promise.resolve();
+		});
+		expect(command).toHaveBeenCalledWith({ type: "btw_inject", recordId: "rec-v" }, undefined);
 		delete (window as unknown as { omp?: unknown }).omp;
 	});
 });

@@ -3,17 +3,21 @@ import { useState } from "react";
 import {
 	basename,
 	dirname,
+	extractAudioContent,
 	extractImageDataUrl,
+	extractVideoReference,
 	headLines,
 	languageFromPath,
 	resultDetails,
 	resultText,
 	sanitizeToolText,
+	svgMarkupToDataUrl,
 } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_HEIGHT_LG, PREVIEW_SCROLL_LG, READ_PREVIEW_LINES } from "../../lib/preview";
 import { CodeBlock } from "../chat/CodeBlock";
 import { ZoomableImage } from "../common/ImageViewer";
+import { InlineAudioAttachment, InlineVideoAttachment } from "../common/MediaAttachment";
 import { ProcReadRenderer } from "./CoordinationRenderer";
 import { GitlabRenderer } from "./GitlabRenderer";
 import { PathLink } from "./PathLink";
@@ -41,21 +45,10 @@ function stripReadSelector(path: string): string {
 	return index > 1 ? path.slice(0, index) : path;
 }
 
-const MAX_SVG_PREVIEW_CHARS = 256 * 1024;
-const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*<svg(?=[\s>])/i;
-const SVG_END_RE = /<\/svg\s*>/i;
-const SVG_XMLNS_RE = /<svg\b[^>]*\bxmlns\s*=/i;
-
 /** Build a script-safe `<img>` data URL when a full `.svg` text read contains complete `<svg>…</svg>` markup. */
 export function svgPreviewDataUrl(path: string, text: string): string | null {
 	if (!/\.svg$/i.test(path)) return null;
-	if (!text || text.length > MAX_SVG_PREVIEW_CHARS) return null;
-	const trimmed = text.trim();
-	if (!SVG_START_RE.test(trimmed) || !SVG_END_RE.test(trimmed)) return null;
-	const normalized = SVG_XMLNS_RE.test(trimmed)
-		? trimmed
-		: trimmed.replace(/<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
+	return svgMarkupToDataUrl(text);
 }
 
 const INTERNAL_URI_RE =
@@ -97,6 +90,8 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 	const isInternalUri = internalUriMatch !== null && !details.resolvedPath;
 	const display = details.displayContent;
 	const image = extractImageDataUrl(effective);
+	const audio = !image ? extractAudioContent(effective) : null;
+	const video = !image && !audio ? extractVideoReference(effective) : null;
 	const rawText = display?.text ?? resultText(effective);
 	const isRangedRead =
 		(display?.startLine !== undefined && display.startLine > 1) ||
@@ -104,7 +99,9 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 		args.limit !== undefined ||
 		stripReadSelector(path) !== path;
 	const svgUrl =
-		!image && !isError && !isPartial && !isRangedRead && !isInternalUri ? svgPreviewDataUrl(basePath, rawText) : null;
+		!image && !audio && !video && !isError && !isPartial && !isRangedRead && !isInternalUri
+			? svgPreviewDataUrl(basePath, rawText)
+			: null;
 	const canShowSvgDrawing = Boolean(svgUrl) && failedSvgUrl !== svgUrl;
 	const showSvgSource = Boolean(svgUrl) && showSvgSourceFor === svgUrl;
 	const { head, omitted } = headLines(rawText, READ_PREVIEW_LINES);
@@ -148,6 +145,16 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 					alt={path || t("tools.image.alt")}
 					className={`${PREVIEW_HEIGHT_LG} rounded-md border border-[var(--omp-border-muted)] object-contain`}
 				/>
+			) : audio ? (
+				<div className="flex flex-col gap-1.5" data-read-audio="">
+					<InlineAudioAttachment audio={audio} />
+					{head && <div className="text-omp-xs text-[var(--omp-dim)]">{head}</div>}
+				</div>
+			) : video ? (
+				<div className="flex flex-col gap-1.5" data-read-video="">
+					<InlineVideoAttachment filePath={video.sourcePath ?? basePath} previewSrc={video.previewDataUrl} />
+					{head && <div className="text-omp-xs text-[var(--omp-dim)]">{head}</div>}
+				</div>
 			) : canShowSvgDrawing && svgUrl && !showSvgSource ? (
 				<ZoomableImage
 					src={svgUrl}

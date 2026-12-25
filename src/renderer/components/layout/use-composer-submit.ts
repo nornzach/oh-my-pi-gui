@@ -40,6 +40,16 @@ import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { appendMentions, droppedFileMention, isAudioFilePath } from "./input-area-utils";
 
+/** Mirror Core's `DIRECT_DOUBLE_ENTER_MS`: second Enter within 400ms steers directly instead of asking aside. */
+export const DIRECT_DOUBLE_ENTER_MS = 400;
+
+interface PendingStagedAside {
+	at: number;
+	direct: () => void;
+	commitNow: () => void;
+	cancel: () => void;
+}
+
 /** Mirror Core's `parseScheduleCommand`: `/schedule [list | cancel <id|all> | <when> <prompt…>]`. */
 function parseScheduleArgs(
 	args: string,
@@ -96,7 +106,17 @@ export function useComposerSubmit({
 	const activeTabId = useTabsStore(state => state.activeTabId);
 	const runtimeTabId = contextTabId ?? activeTabId;
 	const connectingToast = useRef<number | null>(null);
+	const pendingStagedAsideRef = useRef<PendingStagedAside | null>(null);
+	const stagedAsideSeqRef = useRef(0);
+	const asideSendOrderRef = useRef<Promise<void>>(Promise.resolve());
 	const pendingRestores = useBtwStore(state => state.pendingRestores);
+	useEffect(() => {
+		if (!runtimeTabId) return;
+		return () => {
+			pendingStagedAsideRef.current?.cancel();
+			pendingStagedAsideRef.current = null;
+		};
+	}, [runtimeTabId]);
 	useEffect(() => {
 		if (status !== "ready" || connectingToast.current === null) return;
 		useToastStore.getState().dismiss(connectingToast.current);
@@ -143,11 +163,22 @@ export function useComposerSubmit({
 			const audios = isolated ? [] : composerState.audios;
 			const activeImages = isolated ? [] : images;
 			const { sending: inFlight, submissionUncertain } = composerState;
-			if (
-				inFlight ||
-				submissionUncertain ||
-				(!message && activeImages.length === 0 && audios.length === 0 && files.length === 0)
-			) {
+			const emptyDraft = !message && activeImages.length === 0 && audios.length === 0 && files.length === 0;
+			// Second Enter on an empty composer within DIRECT_DOUBLE_ENTER_MS promotes
+			// the staged aside straight to a direct steer on the main session.
+			const staged = pendingStagedAsideRef.current;
+			if (staged) {
+				if (!isolated && mode === "steer" && emptyDraft && Date.now() - staged.at < DIRECT_DOUBLE_ENTER_MS) {
+					pendingStagedAsideRef.current = null;
+					staged.direct();
+					return true;
+				}
+				if (!emptyDraft) {
+					pendingStagedAsideRef.current = null;
+					staged.commitNow();
+				}
+			}
+			if (inFlight || submissionUncertain || emptyDraft) {
 				return false;
 			}
 			if (status !== "ready") {
@@ -596,13 +627,85 @@ export function useComposerSubmit({
 				return true;
 			}
 			if (submit.kind === "aside") {
+				const originBtw = sessionRuntimeStore<BtwStore>(originTabId, "btw") ?? useBtwStore;
+				const originSessionId = (originSession ?? useSessionStore).getState().sessionId;
 				const previousImages = activeImages;
 				const previousAudios = audios;
+				const stagedId = `staged-aside-${++stagedAsideSeqRef.current}`;
 				clearComposerOnSend();
-				setSending(true);
-				void submit
-					.request()
-					.then(async response => {
+				originBtw.getState().stageAside({
+					id: stagedId,
+					question: expandedMessage,
+					...(payload.length > 0 ? { images: payload } : {}),
+					answer: "",
+					status: "running",
+					staged: true,
+				});
+
+				const { promise: outcomePromise, resolve: resolveOutcome } = Promise.withResolvers<
+					"direct" | "aside" | "cancel"
+				>();
+				const timer = window.setTimeout(() => resolveOutcome("aside"), DIRECT_DOUBLE_ENTER_MS);
+				const entry: PendingStagedAside = {
+					at: Date.now(),
+					direct: () => {
+						window.clearTimeout(timer);
+						resolveOutcome("direct");
+					},
+					commitNow: () => {
+						window.clearTimeout(timer);
+						resolveOutcome("aside");
+					},
+					cancel: () => {
+						window.clearTimeout(timer);
+						originBtw.getState().unstageAside(stagedId);
+						resolveOutcome("cancel");
+					},
+				};
+				pendingStagedAsideRef.current = entry;
+
+				const dispatchDirectSteer = async () => {
+					if (!originStillActive()) {
+						restoreDraft(message, previousImages, files, previousAudios);
+						return;
+					}
+					const steerRes = await submit.fallbackSteer();
+					if (!steerRes.success) {
+						if (steerRes.code === "rpc_delivery_unknown") markUncertain();
+						restoreDraft(message, previousImages, files, previousAudios);
+						showSendError(t("input.sendFailed"), steerRes.error);
+						return;
+					}
+					useInputHistoryStore.getState().record(historyMessage, originCwd);
+					dropReferencedPastes(message);
+				};
+
+				const prevChain = asideSendOrderRef.current;
+				const runNext = async () => {
+					const outcome = await outcomePromise;
+					if (pendingStagedAsideRef.current === entry) pendingStagedAsideRef.current = null;
+					if (outcome === "cancel") return;
+					await prevChain;
+					const currentSession = (originSession ?? useSessionStore).getState();
+					if (currentSession.sessionId !== originSessionId) {
+						originBtw.getState().unstageAside(stagedId);
+						restoreDraft(message, previousImages, files, previousAudios);
+						return;
+					}
+					if (outcome === "direct" || !currentSession.isStreaming) {
+						originBtw.getState().unstageAside(stagedId);
+						try {
+							await dispatchDirectSteer();
+						} catch (error) {
+							markUncertain();
+							restoreDraft(message, previousImages, files, previousAudios);
+							showSendError(t("input.sendFailed"), describeError(error));
+						}
+						return;
+					}
+					try {
+						const response = await submit.request();
+						originBtw.getState().unstageAside(stagedId);
 						const data = response.success ? (response.data as { accepted?: boolean } | undefined) : undefined;
 						if (response.success && data?.accepted === true) {
 							useInputHistoryStore.getState().record(historyMessage, originCwd);
@@ -611,33 +714,20 @@ export function useComposerSubmit({
 						}
 						// Sidecar declined aside (e.g. another /btw running, main went idle, or pre-19.8 sidecar): fall back to normal steer.
 						if (response.success || /unknown command/i.test(response.error ?? "")) {
-							if (!originStillActive()) {
-								restoreDraft(message, previousImages, files, previousAudios);
-								return;
-							}
-							const steerRes = await submit.fallbackSteer();
-							if (!steerRes.success) {
-								if (steerRes.code === "rpc_delivery_unknown") markUncertain();
-								restoreDraft(message, previousImages, files, previousAudios);
-								showSendError(t("input.sendFailed"), steerRes.error);
-								return;
-							}
-							useInputHistoryStore.getState().record(historyMessage, originCwd);
-							dropReferencedPastes(message);
+							await dispatchDirectSteer();
 							return;
 						}
 						if (response.code === "rpc_delivery_unknown") markUncertain();
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), response.error);
-					})
-					.catch(error => {
+					} catch (error) {
+						originBtw.getState().unstageAside(stagedId);
 						markUncertain();
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), describeError(error));
-					})
-					.finally(() => {
-						if (originStillActive()) setSending(false);
-					});
+					}
+				};
+				asideSendOrderRef.current = runNext();
 				return true;
 			}
 			if (submit.kind === "handled") {

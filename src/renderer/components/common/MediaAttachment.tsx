@@ -1,0 +1,102 @@
+import { useEffect, useState } from "react";
+import type { AudioContent, VideoReferenceContent } from "../../../shared/rpc-types";
+import { useT } from "../../lib/i18n";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { audioBase64ToBytes } from "../layout/input-area-utils";
+import { FileAttachmentCard } from "./FileAttachmentCard";
+import { ZoomableImage } from "./ImageViewer";
+
+export function InlineVideoAttachment({ filePath, previewSrc }: { filePath?: string; previewSrc?: string }) {
+	const t = useT();
+	const tabId = useRuntimeTabId();
+	const [videoUrl, setVideoUrl] = useState<string | null>(null);
+	const [failed, setFailed] = useState(false);
+
+	useEffect(() => {
+		let cancelled = false;
+		let opened: string | null = null;
+		setVideoUrl(null);
+		setFailed(false);
+		if (!filePath) {
+			setFailed(true);
+			return;
+		}
+		const fsApi = typeof window !== "undefined" ? window.omp?.fs : undefined;
+		if (!fsApi?.openVideo) {
+			setFailed(true);
+			return;
+		}
+		fsApi
+			.openVideo(filePath, tabId ?? undefined)
+			.then(result => {
+				opened = result.url;
+				if (cancelled) {
+					if (opened) void fsApi.releaseVideo?.(opened);
+				} else {
+					setVideoUrl(result.url);
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setFailed(true);
+			});
+		return () => {
+			cancelled = true;
+			if (opened) void fsApi.releaseVideo?.(opened);
+		};
+	}, [filePath, tabId]);
+
+	return (
+		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
+			{videoUrl && !failed ? (
+				<video
+					controls
+					playsInline
+					preload="metadata"
+					className="max-h-56 max-w-xs rounded"
+					src={videoUrl}
+					onError={() => setFailed(true)}
+				>
+					<track kind="captions" />
+				</video>
+			) : previewSrc ? (
+				<ZoomableImage
+					src={previewSrc}
+					alt={filePath || t("tools.image.alt")}
+					className="max-h-48 max-w-xs rounded object-contain"
+				/>
+			) : null}
+			{filePath && <FileAttachmentCard path={filePath} />}
+		</div>
+	);
+}
+
+export function InlineVideoReference({ video }: { video: VideoReferenceContent }) {
+	const previewSrc = video.preview ? `data:${video.preview.mimeType};base64,${video.preview.data}` : undefined;
+	return <InlineVideoAttachment filePath={video.sourcePath} previewSrc={previewSrc} />;
+}
+
+export function InlineAudioAttachment({ audio }: { audio: Pick<AudioContent, "data" | "mimeType"> }) {
+	const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
+	useEffect(() => {
+		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+		try {
+			const bytes = audioBase64ToBytes(audio.data);
+			const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType || "audio/mpeg" }));
+			setBlobUrl(url);
+			return () => {
+				URL.revokeObjectURL(url);
+			};
+		} catch {
+			setBlobUrl(null);
+			return;
+		}
+	}, [audio.data, audio.mimeType]);
+
+	if (!blobUrl) return null;
+	return (
+		<audio controls preload="metadata" className="h-9 max-w-xs rounded-md" src={blobUrl}>
+			<track kind="captions" />
+		</audio>
+	);
+}

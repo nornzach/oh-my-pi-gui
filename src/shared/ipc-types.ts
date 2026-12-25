@@ -849,6 +849,9 @@ export interface CustomProviderDiscovery {
 	timeoutMs?: number;
 }
 
+export const CUSTOM_MODEL_INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+export type CustomModelInputModality = (typeof CUSTOM_MODEL_INPUT_MODALITIES)[number];
+
 export interface CustomProviderModelInput {
 	kind?: string;
 	id: string;
@@ -861,7 +864,7 @@ export interface CustomProviderModelInput {
 	/** Structured thinking config; required `efforts` when present. */
 	thinking?: CustomProviderModelThinking;
 	/** Input modalities the model accepts. */
-	input?: ("text" | "image")[];
+	input?: CustomModelInputModality[];
 	supportsTools?: boolean;
 	cost?: CustomProviderModelCost;
 	premiumMultiplier?: number;

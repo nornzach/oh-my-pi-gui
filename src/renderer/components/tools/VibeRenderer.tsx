@@ -32,6 +32,8 @@ interface VibeScreen {
 	queued: number;
 	turnStartedAt?: number;
 	turnMessage?: string;
+	completionPercent?: number;
+	stage?: string;
 	currentTool?: string;
 	currentToolArgs?: string;
 	lastIntent?: string;
@@ -80,6 +82,8 @@ function asScreen(value: unknown): VibeScreen | undefined {
 		queued: asNumber(r.queued) ?? 0,
 		turnStartedAt: asNumber(r.turnStartedAt),
 		turnMessage: asString(r.turnMessage),
+		completionPercent: asNumber(r.completionPercent),
+		stage: asString(r.stage),
 		currentTool: asString(r.currentTool),
 		currentToolArgs: asString(r.currentToolArgs),
 		lastIntent: asString(r.lastIntent),
@@ -200,6 +204,14 @@ function ScreenCard({ screen, now, settledStatus }: { screen: VibeScreen; now: n
 						: t(STATE_LABEL_KEY[screen.state ?? ""] ?? "tools.vibe.state.starting")}
 				</span>
 				<span className="text-[var(--omp-dim)] tabular-nums">{turnsLabel}</span>
+				{live && screen.completionPercent != null && (
+					<span
+						data-vibe-completion=""
+						className="rounded bg-[var(--omp-selected-bg)] px-1 py-px text-[var(--omp-accent)] tabular-nums"
+					>
+						{Math.max(0, Math.min(100, Math.round(screen.completionPercent)))}%
+					</span>
+				)}
 				{screen.turnStartedAt != null && live && (
 					<span className="text-[var(--omp-dim)] tabular-nums">
 						{formatDuration(Math.max(0, now - screen.turnStartedAt))}
@@ -215,6 +227,14 @@ function ScreenCard({ screen, now, settledStatus }: { screen: VibeScreen; now: n
 								<span className="shrink-0 font-semibold text-[var(--omp-accent)]">&gt;</span>
 								<span className="truncate text-[var(--omp-dim)]" title={screen.turnMessage}>
 									{screen.turnMessage}
+								</span>
+							</div>
+						)}
+						{screen.stage && (
+							<div data-vibe-stage="" className="flex gap-1.5">
+								<span className="shrink-0 text-[var(--omp-accent)]">•</span>
+								<span className="truncate font-medium text-[var(--omp-text-secondary)]" title={screen.stage}>
+									{screen.stage}
 								</span>
 							</div>
 						)}

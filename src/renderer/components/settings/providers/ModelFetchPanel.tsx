@@ -4,6 +4,7 @@
  */
 
 import { useMemo, useState } from "react";
+import { CUSTOM_MODEL_INPUT_MODALITIES, type CustomModelInputModality } from "../../../../shared/ipc-types";
 import type { DiscoveredModel } from "../../../../shared/rpc-types";
 import { formatTokens } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
@@ -14,6 +15,15 @@ import type { ModelRow } from "./ModelEditor";
 const PRESELECT_LIMIT = 20;
 
 function modelRowFrom(model: DiscoveredModel, key: number): ModelRow {
+	const modalities = (model.input ?? []).filter((m): m is CustomModelInputModality =>
+		(CUSTOM_MODEL_INPUT_MODALITIES as readonly string[]).includes(m),
+	);
+	const hasNonText = modalities.some(m => m !== "text");
+	const input: CustomModelInputModality[] | undefined = hasNonText
+		? modalities.includes("text")
+			? modalities
+			: ["text", ...modalities]
+		: undefined;
 	return {
 		key,
 		id: model.id,
@@ -22,7 +32,7 @@ function modelRowFrom(model: DiscoveredModel, key: number): ModelRow {
 		...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
 		...(model.reasoning ? { reasoning: true } : {}),
 		// Text only is what a row means when it says nothing.
-		...(model.input.includes("image") ? { input: ["text", "image"] as ("text" | "image")[] } : {}),
+		...(input ? { input } : {}),
 	};
 }
 

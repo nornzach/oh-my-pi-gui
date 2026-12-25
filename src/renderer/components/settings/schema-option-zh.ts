@@ -489,6 +489,8 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Do not spend reserve quota or select a fallback": "不使用预留配额，也不选择回退模型",
 	"Cooldown expiry": "冷却期结束",
 	"Return to the primary model after its suppression window ends": "主模型的抑制期结束后切回该模型",
+	"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback":
+		"主模型的抑制期结束后，或在用量回退后额度恢复时自动切回主模型",
 	Never: "从不",
 	"Stay on the fallback model until manually changed": "保持使用回退模型，直到手动更改",
 	all: "全部",

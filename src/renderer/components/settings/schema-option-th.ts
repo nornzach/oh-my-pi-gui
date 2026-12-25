@@ -363,6 +363,8 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Cooldown expiry": "ระยะเวลาการพักผ่อนสิ้นสุด",
 	"Return to the primary model after its suppression window ends":
 		"เมื่อช่องเวลาการปิดการทำงานสิ้นสุดลง ให้กลับไปใช้งานโมเดลหลักอีกครั้ง",
+	"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback":
+		"กลับไปใช้โมเดลหลักหลังสิ้นสุดช่วงระงับการใช้งาน หรือเมื่อโควตาฟื้นตัวหลังสลับไปใช้โมเดลสำรอง",
 	Never: "ไม่เคย",
 	"Stay on the fallback model until manually changed": "ให้อยู่ในโหมดการใช้งานสำรองจนกว่าจะมีการเปลี่ยนแปลงโดยผู้ใช้",
 	"3 minutes": "3 นาที",

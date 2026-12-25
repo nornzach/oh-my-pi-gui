@@ -48,11 +48,13 @@ describe("modelProfile", () => {
 
 describe("expectedMethod", () => {
 	it("skips methods the model cannot run, in order", () => {
-		// The default order on a vision model without server compaction lands on the image archive.
-		expect(expectedMethod(config(), vision)).toBe("snapcompact");
+		// Upstream v19.8.14 puts handoff ahead of snapcompact; remote still wins when server-side.
+		expect(expectedMethod(config(), vision)).toBe("handoff");
 		expect(expectedMethod(config(), native)).toBe("remote");
-		// Text-only without server compaction falls past both to the handoff document.
 		expect(expectedMethod(config(), textOnly)).toBe("handoff");
+		// Explicit snapcompact-first order lands on snapcompact for vision models and falls past it for text-only.
+		expect(expectedMethod(config({ methodOrder: ["remote", "snapcompact", "handoff"] }), vision)).toBe("snapcompact");
+		expect(expectedMethod(config({ methodOrder: ["remote", "snapcompact", "handoff"] }), textOnly)).toBe("handoff");
 	});
 
 	it("names the notes mode over any method order", () => {
@@ -74,9 +76,13 @@ describe("detectStrategy", () => {
 		expect(detectStrategy(config({ methodOrder: ["handoff", "shake"] }))).toBe("custom");
 	});
 
-	it("still reads the order older versions saved for Balanced as Balanced", () => {
-		const saved = { methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"] as const };
-		expect(detectStrategy(config({ methodOrder: [...saved.methodOrder] }))).toBe("balanced");
+	it("still reads the orders older versions saved for Balanced as Balanced", () => {
+		const savedOld = { methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"] as const };
+		expect(detectStrategy(config({ methodOrder: [...savedOld.methodOrder] }))).toBe("balanced");
+		const savedPrior = {
+			methodOrder: ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"] as const,
+		};
+		expect(detectStrategy(config({ methodOrder: [...savedPrior.methodOrder] }))).toBe("balanced");
 	});
 
 	it("round-trips: applying a strategy's patch yields that strategy", () => {

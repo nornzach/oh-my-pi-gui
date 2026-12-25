@@ -14,6 +14,7 @@ import {
 	Loader2,
 	MessagesSquare,
 	PanelRightOpen,
+	RotateCw,
 	Square,
 	X,
 } from "lucide-react";
@@ -24,14 +25,16 @@ import { copyText, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useBtwStore } from "../../stores/btw";
+import { useSettingsStore } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { useReadOnlyTranscript } from "./transcript-mode";
 
 const INJECT_OPEN = "<inject>";
 const INJECT_CLOSE = "</inject>";
+const INJECT_SELF_PREFIX = "<inject/>";
 
-/** Strip a trailing partial prefix of `tag` (e.g. `<in` or `</inj`) while streaming. */
+/** Strip a trailing partial prefix of `<inject>`, `<inject/>`, `<inject />`, or `</inject>` while streaming. */
 function stripTrailingTagPrefix(text: string, tag: string): string {
 	const maxLen = Math.min(text.length, tag.length - 1);
 	for (let len = maxLen; len > 0; len--) {
@@ -40,43 +43,75 @@ function stripTrailingTagPrefix(text: string, tag: string): string {
 	return text;
 }
 
-/**
- * Split prose and `<inject>` request cleanly:
- * - Removes closed `<inject>...</inject>` blocks (including empty `<inject></inject>`) from prose.
- * - Handles unclosed trailing `<inject>...` blocks while streaming (even after an earlier closed block).
- * - Suppresses trailing partial `<inject>` / `</inject>` prefixes during live streaming.
- */
-export function splitAsideAnswer(answer: string, streaming = false): { prose: string; request?: string } {
-	let remaining = answer;
-	let request: string | undefined;
+function stripTrailingOpenInjectPrefix(text: string): string {
+	const strippedSpaced = text.replace(/<inject\s+\/?$/, "");
+	if (strippedSpaced !== text) return strippedSpaced;
+	const strippedSelf = stripTrailingTagPrefix(text, INJECT_SELF_PREFIX);
+	if (strippedSelf !== text) return strippedSelf;
+	return stripTrailingTagPrefix(text, INJECT_OPEN);
+}
 
-	// Extract all closed `<inject>...</inject>` blocks; last non-empty block wins as the request.
+const INJECT_TAG_RE = /<inject\s*\/>|<inject>/g;
+
+/**
+ * Split prose and `<inject>` / verbatim `<inject/>` request cleanly:
+ * - Removes closed `<inject>...</inject>` blocks and self-closing `<inject/>` tags from prose.
+ * - Resolves verbatim `<inject/>` or empty `<inject></inject>` against `question` when provided.
+ * - Handles unclosed trailing `<inject>...` blocks and partial tag prefixes while streaming.
+ */
+export function splitAsideAnswer(
+	answer: string,
+	streaming = false,
+	question?: string,
+): { prose: string; request?: string; verbatim?: boolean } {
 	let prose = "";
-	while (remaining.length > 0) {
-		const open = remaining.indexOf(INJECT_OPEN);
-		if (open === -1) {
-			prose += remaining;
-			remaining = "";
+	let request: string | undefined;
+	let verbatim = false;
+	let cursor = 0;
+
+	while (cursor < answer.length) {
+		INJECT_TAG_RE.lastIndex = cursor;
+		const match = INJECT_TAG_RE.exec(answer);
+		if (!match) {
+			prose += answer.slice(cursor);
 			break;
 		}
-		const close = remaining.indexOf(INJECT_CLOSE, open + INJECT_OPEN.length);
+		prose += answer.slice(cursor, match.index);
+		const tag = match[0];
+		if (tag.endsWith("/>")) {
+			const trimmedQuestion = question?.trim();
+			if (trimmedQuestion) {
+				request = trimmedQuestion;
+				verbatim = true;
+			}
+			cursor = match.index + tag.length;
+			continue;
+		}
+		const afterOpen = match.index + tag.length;
+		const close = answer.indexOf(INJECT_CLOSE, afterOpen);
 		if (close === -1) {
-			// Unclosed trailing `<inject>` (streaming or malformed).
-			prose += remaining.slice(0, open);
-			const rawPending = remaining.slice(open + INJECT_OPEN.length);
+			const rawPending = answer.slice(afterOpen);
 			const cleanedPending = (streaming ? stripTrailingTagPrefix(rawPending, INJECT_CLOSE) : rawPending).trim();
-			if (cleanedPending) request = cleanedPending;
-			remaining = "";
+			if (cleanedPending) {
+				request = cleanedPending;
+				verbatim = false;
+			}
+			cursor = answer.length;
 			break;
 		}
-		prose += remaining.slice(0, open);
-		const inner = remaining.slice(open + INJECT_OPEN.length, close).trim();
-		if (inner) request = inner;
-		remaining = remaining.slice(close + INJECT_CLOSE.length);
+		const inner = answer.slice(afterOpen, close).trim();
+		if (inner) {
+			request = inner;
+			verbatim = false;
+		} else if (question?.trim()) {
+			request = question.trim();
+			verbatim = true;
+		}
+		cursor = close + INJECT_CLOSE.length;
 	}
 
-	if (streaming) prose = stripTrailingTagPrefix(prose, INJECT_OPEN);
-	return { prose: prose.trim(), ...(request ? { request } : {}) };
+	if (streaming) prose = stripTrailingOpenInjectPrefix(prose);
+	return { prose: prose.trim(), ...(request ? { request } : {}), ...(verbatim ? { verbatim: true } : {}) };
 }
 
 function AsideCard({
@@ -85,6 +120,7 @@ function AsideCard({
 	onToggleFold,
 	onDismiss,
 	onCancel,
+	onRetrySteer,
 	onOpenInBtw,
 }: {
 	aside: RpcBtwAsideState;
@@ -92,12 +128,15 @@ function AsideCard({
 	onToggleFold: (id: string) => void;
 	onDismiss: (id: string) => void;
 	onCancel: (recordId: string) => Promise<void>;
+	onRetrySteer: (recordId: string) => Promise<void>;
 	onOpenInBtw: (recordId: string) => void;
 }) {
 	const t = useT();
 	const [copied, setCopied] = useState(false);
 	const [cancelling, setCancelling] = useState(false);
+	const [retrying, setRetrying] = useState(false);
 	const cancellingRef = useRef(false);
+	const retryingRef = useRef(false);
 	useEffect(() => {
 		if (!copied) return undefined;
 		const timer = setTimeout(() => setCopied(false), 1500);
@@ -125,22 +164,40 @@ function AsideCard({
 			setCancelling(false);
 		}
 	};
-	const { prose, request } = splitAsideAnswer(aside.answer, running);
+	const handleRetrySteer = async () => {
+		if (!aside.recordId || retryingRef.current) return;
+		retryingRef.current = true;
+		setRetrying(true);
+		try {
+			await onRetrySteer(aside.recordId);
+		} finally {
+			retryingRef.current = false;
+			setRetrying(false);
+		}
+	};
+	const { prose, request, verbatim: parsedVerbatim } = splitAsideAnswer(aside.answer, running, aside.question);
 	const effectiveRequest = aside.injectedText?.trim() || request;
+	const isVerbatimEcho =
+		(aside.verbatim === true || parsedVerbatim === true) &&
+		effectiveRequest !== undefined &&
+		effectiveRequest.trim() === aside.question.trim();
 	const copyable = prose || effectiveRequest || "";
 	const passed = aside.delivery === "sent" && effectiveRequest !== undefined;
 	const hasError = aside.status === "error" && Boolean(aside.error);
-	const statusNote = aside.handBack
-		? aside.handBack === "agent"
-			? { text: t("btw.aside.handBackAgent"), tone: "text-(--omp-dim)" }
-			: { text: t("btw.aside.handBackEditor"), tone: "text-(--omp-dim)" }
-		: effectiveRequest !== undefined && aside.delivery
-			? aside.delivery === "sending"
-				? { text: t("btw.aside.deliverySending"), tone: "text-(--omp-dim)" }
-				: aside.delivery === "sent"
-					? { text: t("btw.aside.deliverySent"), tone: "text-(--omp-success)" }
-					: { text: t("btw.aside.deliveryFailed"), tone: "text-(--omp-warning)" }
-			: null;
+	const statusNote = aside.staged
+		? { text: t("btw.aside.doubleEnterHint"), tone: "text-(--omp-dim)" }
+		: aside.handBack
+			? aside.handBack === "agent"
+				? { text: t("btw.aside.handBackAgent"), tone: "text-(--omp-dim)" }
+				: { text: t("btw.aside.handBackEditor"), tone: "text-(--omp-dim)" }
+			: effectiveRequest !== undefined && aside.delivery
+				? aside.delivery === "sending"
+					? { text: t("btw.aside.deliverySending"), tone: "text-(--omp-dim)" }
+					: aside.delivery === "sent"
+						? { text: t("btw.aside.deliverySent"), tone: "text-(--omp-success)" }
+						: { text: t("btw.aside.deliveryFailed"), tone: "text-(--omp-warning)" }
+				: null;
+	const canRetrySteer = aside.delivery === "failed" && Boolean(aside.recordId) && !aside.handBack;
 	const hasCollapsibleBody = Boolean(prose || hasError || statusNote);
 	const isFolded = hasCollapsibleBody && folded;
 
@@ -250,7 +307,7 @@ function AsideCard({
 					<MarkdownRenderer content={prose} />
 				</div>
 			)}
-			{effectiveRequest && (
+			{effectiveRequest && !isVerbatimEcho && (
 				<div className="mt-1.5 flex items-start gap-1.5 text-omp-xs text-(--omp-muted)">
 					<ArrowRight aria-hidden="true" size={12} className="mt-0.5 shrink-0 text-(--omp-accent)" />
 					<span className="min-w-0 break-words whitespace-pre-wrap">{effectiveRequest}</span>
@@ -258,8 +315,22 @@ function AsideCard({
 			)}
 			{!isFolded && hasError && <div className="mt-1.5 text-omp-xs text-(--omp-error)">{aside.error}</div>}
 			{!isFolded && statusNote && (
-				<div aria-live="polite" className={cx("mt-1.5 text-omp-xxs font-medium", statusNote.tone)}>
-					{statusNote.text}
+				<div
+					aria-live="polite"
+					className={cx("mt-1.5 flex items-center gap-2 text-omp-xxs font-medium", statusNote.tone)}
+				>
+					<span>{statusNote.text}</span>
+					{canRetrySteer && (
+						<button
+							type="button"
+							disabled={retrying}
+							onClick={() => void handleRetrySteer()}
+							className="omp-pressable inline-flex items-center gap-1 rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs text-(--omp-text) hover:bg-(--omp-selected-bg) disabled:opacity-50"
+						>
+							<RotateCw aria-hidden="true" size={10} className={retrying ? "animate-spin" : undefined} />
+							{t("btw.aside.retrySteer")}
+						</button>
+					)}
 				</div>
 			)}
 		</div>
@@ -272,7 +343,9 @@ export function InlineAsideDock() {
 	const asides = useBtwStore(state => state.asides);
 	const dismissAside = useBtwStore(state => state.dismissAside);
 	const cancelAside = useBtwStore(state => state.cancel);
+	const injectAside = useBtwStore(state => state.inject);
 	const selectRecord = useBtwStore(state => state.select);
+	const asideHoldLatest = useSettingsStore(state => state.asideHoldLatest);
 	const [foldOverrides, setFoldOverrides] = useState<Record<string, boolean>>({});
 	// Prune overrides for asides cleared on turn boundaries (`clearSettledAsides`) or store reset.
 	useEffect(() => {
@@ -296,7 +369,7 @@ export function InlineAsideDock() {
 	return (
 		<div className="mb-2 flex max-h-64 w-full shrink-0 flex-col gap-2 overflow-y-auto">
 			{asides.map(aside => {
-				const defaultFolded = aside.id !== latestId && aside.status !== "running";
+				const defaultFolded = aside.status !== "running" && (!asideHoldLatest || aside.id !== latestId);
 				const folded = foldOverrides[aside.id] ?? defaultFolded;
 				return (
 					<AsideCard
@@ -318,6 +391,16 @@ export function InlineAsideDock() {
 								toast({ variant: "error", title: t("btw.cancel"), message: describeError(cause) });
 							})
 						}
+						onRetrySteer={async recordId => {
+							try {
+								const res = await injectAside(recordId);
+								if (!res.sent) {
+									toast({ variant: "error", message: res.reason ?? t("btw.injectNotSent") });
+								}
+							} catch (cause) {
+								toast({ variant: "error", title: t("btw.injectNotSent"), message: describeError(cause) });
+							}
+						}}
 						onOpenInBtw={recordId => {
 							selectRecord(recordId);
 							useUiStore.getState().setPanelTab("btw");

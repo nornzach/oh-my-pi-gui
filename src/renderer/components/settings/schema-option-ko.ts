@@ -1021,6 +1021,8 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Retry stops with no visible assistant message; tool calls are excluded (default)":
 		"표시되는 어시스턴트 메시지가 없는 중단을 재시도하며 도구 호출은 제외 (기본값)",
 	"Return to the primary model after its suppression window ends": "억제 기간이 끝나면 기본 모델로 복귀",
+	"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback":
+		"억제 기간이 끝나거나 사용량 폴백 후 한도가 회복되면 기본 모델로 복귀",
 	"Review every primary update (tool-call round).": "모든 기본 업데이트(도구 호출 라운드)를 검토합니다.",
 	"Review only at final yields (once per run).": "최종 결과 출력 시에만 검토합니다 (실행당 1회).",
 	Rindo: "Rindo",
