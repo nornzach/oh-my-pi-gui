@@ -4,11 +4,22 @@ import { Readable } from "node:stream";
 
 export const VIDEO_SCHEME = "omp-video";
 
+const ISO_BMFF_VIDEO_BRAND = /^(isom|iso[2-9]|mp4[12]|avc1|av01|hev1|hvc1|M4V |M4VH|M4VP|dash|3gp[4-9]|qt {2})$/;
+const LEGACY_MOV_ATOM = /^(moov|wide|mdat|free|skip|pnot)$/;
+
 function videoMime(header: Buffer): string | null {
 	if (header.length >= 12 && header.toString("ascii", 4, 8) === "ftyp") {
-		const brand = header.toString("ascii", 8, 12);
-		if (/^(isom|iso[2-9]|mp4[12]|avc1|M4V |dash)$/.test(brand)) return "video/mp4";
-		if (brand === "qt  ") return "video/quicktime";
+		const major = header.toString("ascii", 8, 12);
+		// Chromium rejects `video/quicktime` under `nosniff` even though its FFmpeg
+		// mov/mp4 demuxer plays QuickTime containers cleanly when served as `video/mp4`.
+		if (ISO_BMFF_VIDEO_BRAND.test(major)) return "video/mp4";
+		const boxSize = Math.min(header.readUInt32BE(0), header.length);
+		for (let offset = 16; offset + 4 <= boxSize; offset += 4) {
+			if (ISO_BMFF_VIDEO_BRAND.test(header.toString("ascii", offset, offset + 4))) return "video/mp4";
+		}
+	}
+	if (header.length >= 8 && header.readUInt32BE(0) >= 8 && LEGACY_MOV_ATOM.test(header.toString("ascii", 4, 8))) {
+		return "video/mp4";
 	}
 	if (header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])) && header.includes("webm")) {
 		return "video/webm";

@@ -51,72 +51,103 @@ function stripTrailingOpenInjectPrefix(text: string): string {
 	return stripTrailingTagPrefix(text, INJECT_OPEN);
 }
 
-const INJECT_TAG_RE = /<inject\s*\/>|<inject>/g;
+const INJECT_SELF_RE = /<inject\s*\/>/g;
+
+function findLastSelfClosing(text: string): { start: number; end: number } | undefined {
+	let last: { start: number; end: number } | undefined;
+	for (const match of text.matchAll(INJECT_SELF_RE)) {
+		if (match.index === undefined) continue;
+		last = { start: match.index, end: match.index + match[0].length };
+	}
+	return last;
+}
 
 /**
- * Split prose and `<inject>` / verbatim `<inject/>` request cleanly:
- * - Removes closed `<inject>...</inject>` blocks and self-closing `<inject/>` tags from prose.
+ * Split prose and `<inject>` / verbatim `<inject/>` request mirroring Core's `splitBtwInject`:
+ * - Anchors on the last closed paired `<inject>...</inject>` or self-closing `<inject/>` tag
+ *   so an `<inject>` mention in prose never swallows text before a later real block.
  * - Resolves verbatim `<inject/>` or empty `<inject></inject>` against `question` when provided.
- * - Handles unclosed trailing `<inject>...` blocks and partial tag prefixes while streaming.
+ * - Handles unclosed trailing `<inject>...` blocks and partial tag prefixes only while streaming.
  */
 export function splitAsideAnswer(
 	answer: string,
 	streaming = false,
 	question?: string,
 ): { prose: string; request?: string; verbatim?: boolean } {
-	let prose = "";
+	const trimmedQuestion = question?.trim();
+	const lastClose = answer.lastIndexOf(INJECT_CLOSE);
+	const pairedOpen = lastClose === -1 ? -1 : answer.lastIndexOf(INJECT_OPEN, lastClose - INJECT_OPEN.length);
+	const selfClosing = findLastSelfClosing(answer);
+
+	let prefix: string;
+	let suffix = "";
 	let request: string | undefined;
 	let verbatim = false;
-	let cursor = 0;
 
-	while (cursor < answer.length) {
-		INJECT_TAG_RE.lastIndex = cursor;
-		const match = INJECT_TAG_RE.exec(answer);
-		if (!match) {
-			prose += answer.slice(cursor);
-			break;
-		}
-		prose += answer.slice(cursor, match.index);
-		const tag = match[0];
-		if (tag.endsWith("/>")) {
-			const trimmedQuestion = question?.trim();
-			if (trimmedQuestion) {
-				request = trimmedQuestion;
-				verbatim = true;
-			}
-			cursor = match.index + tag.length;
-			continue;
-		}
-		const afterOpen = match.index + tag.length;
-		const close = answer.indexOf(INJECT_CLOSE, afterOpen);
-		if (close === -1) {
-			const rawPending = answer.slice(afterOpen);
-			const cleanedPending = (streaming ? stripTrailingTagPrefix(rawPending, INJECT_CLOSE) : rawPending).trim();
-			if (cleanedPending) {
-				request = cleanedPending;
-				verbatim = false;
-			}
-			cursor = answer.length;
-			break;
-		}
-		const inner = answer.slice(afterOpen, close).trim();
-		if (inner) {
-			request = inner;
-			verbatim = false;
-		} else if (question?.trim()) {
-			request = question.trim();
+	if (selfClosing !== undefined && (pairedOpen === -1 || selfClosing.start > pairedOpen)) {
+		prefix = answer.slice(0, selfClosing.start);
+		suffix = answer.slice(selfClosing.end);
+		if (trimmedQuestion) {
+			request = trimmedQuestion;
 			verbatim = true;
 		}
-		cursor = close + INJECT_CLOSE.length;
+	} else if (pairedOpen !== -1) {
+		const close = answer.indexOf(INJECT_CLOSE, pairedOpen + INJECT_OPEN.length);
+		prefix = answer.slice(0, pairedOpen);
+		suffix = answer.slice(close + INJECT_CLOSE.length);
+		const inner = answer.slice(pairedOpen + INJECT_OPEN.length, close).trim();
+		if (inner) {
+			request = inner;
+			verbatim = trimmedQuestion !== undefined && inner === trimmedQuestion;
+		} else if (trimmedQuestion) {
+			request = trimmedQuestion;
+			verbatim = true;
+		}
+	} else if (streaming) {
+		const open = answer.lastIndexOf(INJECT_OPEN);
+		if (open !== -1) {
+			prefix = answer.slice(0, open);
+			const pending = stripTrailingTagPrefix(answer.slice(open + INJECT_OPEN.length), INJECT_CLOSE).trim();
+			if (pending) request = pending;
+		} else {
+			prefix = stripTrailingOpenInjectPrefix(answer);
+		}
+	} else {
+		return { prose: answer.trim() };
 	}
 
-	if (streaming) prose = stripTrailingOpenInjectPrefix(prose);
-	return { prose: prose.trim(), ...(request ? { request } : {}), ...(verbatim ? { verbatim: true } : {}) };
+	// While streaming after a closed block, check if a new unclosed `<inject>...` opened in the suffix.
+	if (streaming && suffix) {
+		const nextOpen = suffix.lastIndexOf(INJECT_OPEN);
+		if (nextOpen !== -1) {
+			const pending = stripTrailingTagPrefix(suffix.slice(nextOpen + INJECT_OPEN.length), INJECT_CLOSE).trim();
+			suffix = suffix.slice(0, nextOpen);
+			if (pending) {
+				request = pending;
+				verbatim = false;
+			}
+		} else {
+			suffix = stripTrailingOpenInjectPrefix(suffix);
+		}
+	}
+
+	// Strip any earlier closed `<inject>` blocks from `prefix` cleanly (also backwards, matching Core).
+	let cleanPrefix = prefix.replace(INJECT_SELF_RE, "");
+	for (;;) {
+		const prevClose = cleanPrefix.lastIndexOf(INJECT_CLOSE);
+		const prevOpen = prevClose === -1 ? -1 : cleanPrefix.lastIndexOf(INJECT_OPEN, prevClose - INJECT_OPEN.length);
+		if (prevOpen === -1) break;
+		const close = cleanPrefix.indexOf(INJECT_CLOSE, prevOpen + INJECT_OPEN.length);
+		cleanPrefix = cleanPrefix.slice(0, prevOpen) + cleanPrefix.slice(close + INJECT_CLOSE.length);
+	}
+	const prose = (cleanPrefix + suffix).trim();
+	return { prose, ...(request ? { request } : {}), ...(verbatim ? { verbatim: true } : {}) };
 }
 
 function AsideCard({
 	aside,
 	folded,
+	canRetryRecord,
 	onToggleFold,
 	onDismiss,
 	onCancel,
@@ -125,6 +156,7 @@ function AsideCard({
 }: {
 	aside: RpcBtwAsideState;
 	folded: boolean;
+	canRetryRecord: boolean;
 	onToggleFold: (id: string) => void;
 	onDismiss: (id: string) => void;
 	onCancel: (recordId: string) => Promise<void>;
@@ -197,7 +229,7 @@ function AsideCard({
 						? { text: t("btw.aside.deliverySent"), tone: "text-(--omp-success)" }
 						: { text: t("btw.aside.deliveryFailed"), tone: "text-(--omp-warning)" }
 				: null;
-	const canRetrySteer = aside.delivery === "failed" && Boolean(aside.recordId) && !aside.handBack;
+	const canRetrySteer = canRetryRecord && aside.delivery === "failed" && Boolean(aside.recordId) && !aside.handBack;
 	const hasCollapsibleBody = Boolean(prose || hasError || statusNote);
 	const isFolded = hasCollapsibleBody && folded;
 
@@ -369,13 +401,17 @@ export function InlineAsideDock() {
 	return (
 		<div className="mb-2 flex max-h-64 w-full shrink-0 flex-col gap-2 overflow-y-auto">
 			{asides.map(aside => {
-				const defaultFolded = aside.status !== "running" && (!asideHoldLatest || aside.id !== latestId);
+				const defaultFolded = asideHoldLatest && aside.status !== "running" && aside.id !== latestId;
 				const folded = foldOverrides[aside.id] ?? defaultFolded;
+				const canRetryRecord =
+					Boolean(aside.recordId) &&
+					asides.findLast(candidate => candidate.recordId === aside.recordId)?.id === aside.id;
 				return (
 					<AsideCard
 						key={aside.id}
 						aside={aside}
 						folded={folded}
+						canRetryRecord={canRetryRecord}
 						onToggleFold={id => toggleFold(id, folded)}
 						onDismiss={id => {
 							setFoldOverrides(prev => {

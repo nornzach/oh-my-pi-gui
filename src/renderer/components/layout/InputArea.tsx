@@ -37,7 +37,7 @@ import type {
 } from "../../../shared/rpc-types";
 import { useFollowUpModifierHeld } from "../../hooks/use-follow-up-modifier";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
-import { hydrateTabSession } from "../../hooks/use-rpc-events";
+import { hydrateSession, hydrateTabSession, recordPendingSlashCommand } from "../../hooks/use-rpc-events";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
 import { sendPredictionFeedback } from "../../lib/composer-prediction";
 import { useDisplayPreference } from "../../lib/display-preferences";
@@ -2749,12 +2749,17 @@ function DosesBadge({ disabled }: { disabled: boolean }) {
 	const tabId = useRuntimeTabId();
 	const model = useModelStore(s => s.model);
 	const doses = useSessionStore(s => s.sampling?.doses ?? null);
+	const [clearing, setClearing] = useState(false);
+	const clearingRef = useRef(false);
 	if (!doses || !model || doses.modelId !== model.id || doses.neurons.length === 0) return null;
 	const summary = doses.neurons
 		.map(({ layer, neuron, dose }) => `L${layer}N${neuron}${dose < 0 ? "" : "+"}${dose}`)
 		.join(" ");
 	const clearDoses = () => {
-		if (disabled) return;
+		if (disabled || clearingRef.current) return;
+		clearingRef.current = true;
+		setClearing(true);
+		if (tabId) recordPendingSlashCommand(tabId, "/dose off");
 		void tabRpc
 			.prompt("/dose off")
 			.then(async response => {
@@ -2763,14 +2768,19 @@ function DosesBadge({ disabled }: { disabled: boolean }) {
 					return;
 				}
 				if (tabId) await hydrateTabSession(tabId);
+				else await hydrateSession();
 			})
-			.catch(error => toast({ variant: "error", message: describeError(error) }));
+			.catch(error => toast({ variant: "error", message: describeError(error) }))
+			.finally(() => {
+				clearingRef.current = false;
+				setClearing(false);
+			});
 	};
 	return (
 		<button
 			type="button"
 			data-doses-badge=""
-			disabled={disabled}
+			disabled={disabled || clearing}
 			onClick={clearDoses}
 			title={t("chat.doses.clearHint", { doses: summary })}
 			aria-label={t("chat.doses.clearHint", { doses: summary })}

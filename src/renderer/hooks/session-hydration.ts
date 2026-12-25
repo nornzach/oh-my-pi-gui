@@ -82,6 +82,9 @@ function applyNonEventSessionFields(state: RpcSessionState): void {
 		...(state.defaultModelPreset !== undefined ? { defaultModelPreset: state.defaultModelPreset } : {}),
 		...(state.sampling !== undefined ? { sampling: state.sampling } : {}),
 	});
+	if (state.preferredModel !== undefined) {
+		useModelStore.getState().setPreferredModel(state.preferredModel ?? null);
+	}
 }
 
 /**
@@ -783,8 +786,13 @@ export async function hydrateTabSession(tabId: string, fallbackName?: string): P
 		// background, whose frames would otherwise stay silent on return.
 		// Idempotent server-side.
 		void runtime.command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
-	} else if (!sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().model) {
-		void refreshModelState(tabId);
+	} else {
+		if (wireState != null) {
+			withSessionRuntime(tabId, () => applyNonEventSessionFields(wireState));
+		}
+		if (!sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().model) {
+			void refreshModelState(tabId);
+		}
 	}
 
 	if (messagesResult.status === "fulfilled" && messagesResult.value.success) {

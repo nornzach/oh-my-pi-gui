@@ -859,8 +859,9 @@ function SvgFenceBlock({
 			<div className="flex justify-center p-2">
 				<ZoomableImage
 					src={svgUrl!}
-					alt="SVG diagram"
+					alt={t("chat.diagram")}
 					onError={() => setFailedUrl(svgUrl)}
+					viewerBackground="rgba(255, 255, 255, 0.95)"
 					className={`${PREVIEW_HEIGHT_LG} rounded-md bg-white/95 object-contain p-2`} // surface-ok: light canvas so dark-stroke SVGs stay visible on dark themes
 				/>
 			</div>
@@ -1155,7 +1156,7 @@ function MarkdownImage({ src, alt, title, ...props }: ComponentPropsWithoutRef<"
 		if (disableLocalPaths) {
 			return <MarkdownImageFallback alt={altText} path={classified.path} />;
 		}
-		if (/\.(?:mp4|webm)$/i.test(classified.path)) {
+		if (/\.(?:mp4|mov|webm|m4v)$/i.test(classified.path)) {
 			return <LocalMarkdownVideo path={classified.path} label={altText} />;
 		}
 		return (

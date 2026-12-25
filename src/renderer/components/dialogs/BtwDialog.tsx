@@ -12,6 +12,7 @@ import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner, TextArea } from "../common";
+import { ZoomableImage } from "../common/ImageViewer";
 import { isInlineImage } from "../layout/input-area-utils";
 import { BtwAnswer } from "../panels/BtwAnswer";
 
@@ -262,9 +263,9 @@ export function BtwDialog() {
 									{latest.images && latest.images.length > 0 ? (
 										<div className="mb-2 flex flex-wrap gap-1.5">
 											{latest.images.map((image, imgIdx) => (
-												<img
-													alt={`Attachment ${imgIdx + 1}`}
-													className="max-h-24 max-w-36 rounded-md border border-(--omp-border-muted) object-cover"
+												<ZoomableImage
+													alt={t("chat.attachedImage")}
+													className="max-h-24 max-w-36 rounded-md border border-(--omp-border-muted) object-contain"
 													key={`latest-img-${imgIdx}`}
 													src={`data:${image.mimeType};base64,${image.data}`}
 												/>

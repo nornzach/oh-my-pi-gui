@@ -1011,7 +1011,7 @@ export const ru: Record<string, string> = {
 	"contextStrategy.capability.noNative": "Сжатие на сервере недоступно",
 	"contextStrategy.strategy.balanced": "Сбалансированная",
 	"contextStrategy.strategy.balanced.desc":
-		"Настройки агента по умолчанию: сжатие на сервере, если провайдер его поддерживает, затем архив изображений, затем сводки.",
+		"Настройки агента по умолчанию: сжатие на сервере, если провайдер его поддерживает, затем передача контекста, затем архив изображений.",
 	"contextStrategy.strategy.preserve": "Сохранить подробности",
 	"contextStrategy.strategy.preserve.desc":
 		"Перемещает объёмный вывод инструментов в ссылки для последующего просмотра, затем создаёт передачу контекста. Больше недавней истории сохраняется дословно.",
@@ -1027,7 +1027,7 @@ export const ru: Record<string, string> = {
 	"contextStrategy.reason.native":
 		"Провайдер этой модели сжимает контекст на сервере, поэтому настройки по умолчанию подходят.",
 	"contextStrategy.reason.vision":
-		"Для этой модели сжатие на сервере недоступно: настройки по умолчанию сохранят историю как изображения, обрезая старый вывод инструментов. «Сохранить подробности» позволяет этого избежать.",
+		"Для этой модели сжатие на сервере недоступно: настройки по умолчанию создают передачу контекста, переписывающую старую историю. «Сохранить подробности» сохраняет вывод инструментов доступным для повторного просмотра.",
 	"contextStrategy.reason.text":
 		"Для этой модели сжатие на сервере недоступно: настройки по умолчанию используют текстовые сводки, переписывающие старую историю. «Сохранить подробности» сохраняет вывод инструментов доступным для повторного просмотра.",
 	"contextStrategy.method.remote": "Сжатие на сервере",
@@ -3265,10 +3265,10 @@ export const ru: Record<string, string> = {
 	"modelPicker.badge.beta": "бета",
 	"modelPicker.badge.audio": "аудио",
 	"modelPicker.badge.audioHint": "Поддерживает аудиовложения WAV/MP3",
-	"modelPicker.badge.video": "Видео",
+	"modelPicker.badge.video": "видео",
 	"modelPicker.badge.videoHint": "Поддерживает видеоввод",
 	"modelPicker.preferredBanner": "Временная замена для {model} — автоматический возврат после восстановления",
-	"modelPicker.preferredBannerReturns": "возврат через {duration}",
+	"modelPicker.preferredBannerManual": "Временная замена для {model} — выберите её, чтобы вернуться",
 	"modelPicker.preferredBannerResetsIn": "сброс через {duration}",
 	"modelPicker.badge.recommended": "рекомендуется",
 	"modelPicker.intelligence": "INT {value}",

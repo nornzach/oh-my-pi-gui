@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { splitBtwInject, stripBtwInjectMarkup } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
+import { useSettingsStore } from "../../stores/settings";
 import { useUiStore } from "../../stores/ui";
 import { CustomMessageCard, isCustomMessageCardType } from "./CustomMessageCard";
 import { InlineAsideDock, splitAsideAnswer } from "./InlineAsideDock";
@@ -77,6 +78,15 @@ describe("splitAsideAnswer", () => {
 		});
 		expect(splitAsideAnswer("Checking <inject /", true, "Keep tests fast")).toEqual({
 			prose: "Checking",
+		});
+		// Prose mentioning <inject> before a real closed block must stay intact (matching Core splitBtwInject).
+		expect(splitAsideAnswer("Use an <inject> tag when needed.\n<inject>Run tests</inject>")).toEqual({
+			prose: "Use an <inject> tag when needed.",
+			request: "Run tests",
+		});
+		// Completed answers with an unclosed <inject> mention must not fabricate a steer preview.
+		expect(splitAsideAnswer("The <inject> tag tells main what to do.", false)).toEqual({
+			prose: "The <inject> tag tells main what to do.",
 		});
 	});
 });
@@ -421,5 +431,72 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 		});
 		expect(command).toHaveBeenCalledWith({ type: "btw_inject", recordId: "rec-v" }, undefined);
 		delete (window as unknown as { omp?: unknown }).omp;
+	});
+
+	it("keeps finished cards expanded when aside.holdLatest is false and reconciles delivery on btw_record", async () => {
+		useSettingsStore.setState({ asideHoldLatest: false });
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: {
+				id: "aside-keep-1",
+				recordId: "rec-keep",
+				question: "First",
+				answer: "First body visible",
+				status: "complete",
+				delivery: "failed",
+				injectedText: "First",
+			},
+		});
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: {
+				id: "aside-keep-2",
+				recordId: "rec-keep",
+				question: "Second",
+				answer: "Second body visible",
+				status: "complete",
+				delivery: "failed",
+				injectedText: "Second",
+			},
+		});
+
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<InlineAsideDock />
+				</I18nProvider>,
+			);
+		});
+
+		const firstCard = document.body.querySelector('[data-aside-id="aside-keep-1"]');
+		const secondCard = document.body.querySelector('[data-aside-id="aside-keep-2"]');
+		expect(firstCard?.getAttribute("data-aside-folded")).toBeNull();
+		expect(secondCard?.getAttribute("data-aside-folded")).toBeNull();
+		expect(firstCard?.textContent).toContain("First body visible");
+		// Only the latest card sharing recordId offers Retry steer.
+		expect(firstCard?.textContent).not.toContain("Retry steer");
+		expect(secondCard?.textContent).toContain("Retry steer");
+
+		// A btw_record frame with inject: "sent" reconciles the latest aside card to passed state.
+		await act(async () => {
+			useBtwStore.getState().applyFrame({
+				type: "btw_record",
+				branchable: false,
+				record: {
+					id: "rec-keep",
+					leafId: null,
+					question: "Second",
+					answer: "Second body visible<inject/>",
+					status: "complete",
+					createdAt: 1,
+					updatedAt: 2,
+					inject: "sent",
+				},
+			});
+		});
+		expect(secondCard?.getAttribute("data-aside-passed")).toBe("true");
+		expect(secondCard?.textContent).not.toContain("Retry steer");
+		useSettingsStore.getState().reset();
 	});
 });

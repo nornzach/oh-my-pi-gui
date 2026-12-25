@@ -7,6 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
+import type { BtwStore } from "../../stores/btw";
 import { type ComposerStore, useComposerStore } from "../../stores/composer";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import {
@@ -14,10 +15,11 @@ import {
 	SessionRuntimeProvider,
 	sessionRuntimeStore,
 } from "../../stores/session-runtime-context";
+import type { SettingsStore } from "../../stores/settings";
 import { ensureTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
 import { useToastStore } from "../../stores/toast";
-import { useComposerSubmit } from "./use-composer-submit";
+import { DIRECT_DOUBLE_ENTER_MS, useComposerSubmit } from "./use-composer-submit";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 Object.assign(globalThis as Record<string, unknown>, {
@@ -33,7 +35,7 @@ Object.assign(globalThis as Record<string, unknown>, {
 let send: () => boolean = () => false;
 let root: Root | null = null;
 
-function Harness({ status }: { status: string }) {
+function Harness({ status, isStreaming = false }: { status: string; isStreaming?: boolean }) {
 	const text = useComposerStore(s => s.draft);
 	const images = useComposerStore(s => s.images);
 	const sending = useComposerStore(s => s.sending);
@@ -45,7 +47,7 @@ function Harness({ status }: { status: string }) {
 		images,
 		sending,
 		status,
-		isStreaming: false,
+		isStreaming,
 		queuedMessageCount: 0,
 		commands: [],
 		emojiAutocomplete: false,
@@ -184,5 +186,125 @@ describe("useComposerSubmit error recovery", () => {
 		expect(composer?.getState().draft).toBe("!ls");
 		expect(composer?.getState().files).toEqual([file]);
 		expect(composer?.getState().audios).toEqual([audio]);
+	});
+});
+
+describe("double-Enter aside staging", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("promotes a staged aside straight to steer on a second empty Enter within 400ms", async () => {
+		vi.useFakeTimers();
+		const commandForTab = vi.fn(async (_tabId: string, cmd: { type: string }) => ({
+			type: "response" as const,
+			command: cmd.type,
+			success: true as const,
+			data: cmd.type === "btw_aside" ? { accepted: true } : {},
+		}));
+		Object.assign(window, { omp: { rpc: { commandForTab } } });
+		const runtime = ensureTabRuntime("tab-1");
+		sessionRuntimeStore<SessionStore>("tab-1", "session")?.setState({
+			sessionId: "s-1",
+			status: "ready",
+			cwd: "/work",
+			isStreaming: true,
+			lastStopReason: null,
+		});
+		sessionRuntimeStore<SettingsStore>("tab-1", "settings")?.setState({ steeringTarget: "aside" });
+		const composer = sessionRuntimeStore<ComposerStore>("tab-1", "composer");
+		const btw = sessionRuntimeStore<BtwStore>("tab-1", "btw");
+		composer?.setState({ draft: "Switch to sqlite" });
+		useTabsStore.setState({
+			activeTabId: "tab-1",
+			tabs: [{ id: "tab-1", kind: "session", cwd: "/work", title: "work" } as never],
+		});
+
+		const host = document.createElement("div");
+		root = createRoot(host as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<Harness status="ready" isStreaming />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		await act(async () => {
+			expect(send()).toBe(true);
+		});
+		expect(btw?.getState().asides).toHaveLength(1);
+		expect(btw?.getState().asides[0]?.staged).toBe(true);
+		expect(commandForTab).not.toHaveBeenCalled();
+
+		// Second empty Enter within 400ms promotes straight to steer without calling btw_aside.
+		await act(async () => {
+			vi.advanceTimersByTime(100);
+			expect(send()).toBe(true);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(btw?.getState().asides).toHaveLength(0);
+		expect(commandForTab).toHaveBeenCalledTimes(1);
+		expect(commandForTab).toHaveBeenCalledWith(
+			"tab-1",
+			expect.objectContaining({ type: "steer", message: "Switch to sqlite" }),
+			undefined,
+		);
+	});
+
+	it("restores draft instead of starting a new turn when main aborts during the 400ms staging window", async () => {
+		vi.useFakeTimers();
+		const commandForTab = vi.fn(async (_tabId: string, cmd: { type: string }) => ({
+			type: "response" as const,
+			command: cmd.type,
+			success: true as const,
+			data: {},
+		}));
+		Object.assign(window, { omp: { rpc: { commandForTab } } });
+		const runtime = ensureTabRuntime("tab-1");
+		const session = sessionRuntimeStore<SessionStore>("tab-1", "session");
+		session?.setState({
+			sessionId: "s-1",
+			status: "ready",
+			cwd: "/work",
+			isStreaming: true,
+			lastStopReason: null,
+		});
+		sessionRuntimeStore<SettingsStore>("tab-1", "settings")?.setState({ steeringTarget: "aside" });
+		const composer = sessionRuntimeStore<ComposerStore>("tab-1", "composer");
+		composer?.setState({ draft: "Hold on" });
+		useTabsStore.setState({
+			activeTabId: "tab-1",
+			tabs: [{ id: "tab-1", kind: "session", cwd: "/work", title: "work" } as never],
+		});
+
+		const host = document.createElement("div");
+		root = createRoot(host as unknown as globalThis.Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<Harness status="ready" isStreaming />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		await act(async () => {
+			send();
+		});
+		// User clicks Stop during the 400ms hold.
+		session?.setState({ isStreaming: false, lastStopReason: "aborted" });
+		await act(async () => {
+			vi.advanceTimersByTime(DIRECT_DOUBLE_ENTER_MS + 20);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(commandForTab).not.toHaveBeenCalled();
+		expect(composer?.getState().draft).toBe("Hold on");
 	});
 });

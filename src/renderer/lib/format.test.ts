@@ -199,31 +199,39 @@ describe("audio/video extraction and script-safe SVG preview", () => {
 				content: [
 					{
 						type: "video",
+						videoId: "vid-1",
 						sourcePath: "/tmp/demo.mov",
 						mimeType: "video/quicktime",
-						durationSeconds: 4.5,
+						metadata: { durationSeconds: 4.5, fileSize: 1024, width: 1280, height: 720 },
 						preview: { type: "image", data: "AAAA", mimeType: "image/jpeg" },
 					},
 				],
 			}),
 		).toEqual({
+			videoId: "vid-1",
 			sourcePath: "/tmp/demo.mov",
 			mimeType: "video/quicktime",
-			byteSize: undefined,
+			byteSize: 1024,
 			durationSeconds: 4.5,
+			width: 1280,
+			height: 720,
 			previewDataUrl: "data:image/jpeg;base64,AAAA",
 		});
 	});
 
-	it("sanitizes SVG markup for script-safe <img> rendering and rejects partial SVG", () => {
+	it("sanitizes SVG markup without corrupting text nodes/comments and rejects trailing garbage", () => {
 		expect(svgMarkupToDataUrl("<svg><rect width='10' height='10'")).toBeNull();
+		expect(svgMarkupToDataUrl("<svg><rect/></svg> trailing prose")).toBeNull();
 		const url = svgMarkupToDataUrl(
-			'<svg viewBox="0 0 10 10" onload="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)"><rect width="10" height="10"/></a></svg>',
+			'<svg viewBox="0 0 100 30" data-xmlns="fake" onload="alert(1)"><!-- one=1 --><scr<script/>ipt>alert(2)</script><foreignObject width="10"/><a href="&#106;avascript:alert(3)"><text x="5" y="20">only = 1 once="yes"</text></a></svg>',
 		);
 		expect(url).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
 		const decoded = decodeURIComponent(url!.slice("data:image/svg+xml;charset=utf-8,".length));
 		expect(decoded).toContain('xmlns="http://www.w3.org/2000/svg"');
+		expect(decoded).toContain('<text x="5" y="20">only = 1 once="yes"</text>');
+		expect(decoded).toContain("<!-- one=1 -->");
 		expect(decoded).not.toContain("<script");
+		expect(decoded).not.toContain("<foreignObject");
 		expect(decoded).not.toContain("onload=");
 		expect(decoded).not.toContain("javascript:");
 	});

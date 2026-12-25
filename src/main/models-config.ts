@@ -20,8 +20,10 @@ import { type Document, isMap, parseDocument } from "yaml";
 import { customProviderNeedsApiKey, modelApiSupportsKind } from "../shared/custom-provider";
 import {
 	CUSTOM_MODEL_EFFORTS,
+	CUSTOM_MODEL_INPUT_MODALITIES,
 	CUSTOM_PROVIDER_APIS,
 	type CustomModelEffort,
+	type CustomModelInputModality,
 	type CustomProviderApi,
 	type CustomProviderDiscovery,
 	type CustomProviderInput,
@@ -217,14 +219,17 @@ function asThinking(value: unknown): CustomProviderModelThinking | undefined {
 	return thinking;
 }
 
-const VALID_INPUT_MODALITIES = new Set(["text", "image", "audio", "video"]);
+const VALID_INPUT_MODALITIES: ReadonlySet<string> = new Set(CUSTOM_MODEL_INPUT_MODALITIES);
 
-function asInput(value: unknown): Array<"text" | "image" | "audio" | "video"> | undefined {
+function asInput(value: unknown): CustomModelInputModality[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	const out = value.filter(
-		(v): v is "text" | "image" | "audio" | "video" => typeof v === "string" && VALID_INPUT_MODALITIES.has(v),
-	);
-	return out.length > 0 ? out : undefined;
+	const seen = new Set<CustomModelInputModality>();
+	for (const entry of value) {
+		if (typeof entry === "string" && VALID_INPUT_MODALITIES.has(entry)) {
+			seen.add(entry as CustomModelInputModality);
+		}
+	}
+	return seen.size > 0 ? [...seen] : undefined;
 }
 
 function asDiscovery(value: unknown): CustomProviderDiscovery | undefined {
@@ -363,7 +368,7 @@ function mergeModel(existingModels: unknown, input: CustomProviderModelInput): R
 	} else {
 		delete merged.thinking;
 	}
-	setOrDelete(merged, "input", input.input && input.input.length > 0 ? input.input : undefined);
+	setOrDelete(merged, "input", asInput(input.input));
 	setOrDelete(merged, "supportsTools", input.supportsTools);
 	setOrDelete(merged, "cost", input.cost && Object.keys(input.cost).length > 0 ? input.cost : undefined);
 	setOrDelete(merged, "premiumMultiplier", input.premiumMultiplier);

@@ -152,7 +152,11 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 				</div>
 			) : video ? (
 				<div className="flex flex-col gap-1.5" data-read-video="">
-					<InlineVideoAttachment filePath={video.sourcePath ?? basePath} previewSrc={video.previewDataUrl} />
+					<InlineVideoAttachment
+						filePath={video.sourcePath ?? basePath}
+						previewSrc={video.previewDataUrl}
+						showCard={false}
+					/>
 					{head && <div className="text-omp-xs text-[var(--omp-dim)]">{head}</div>}
 				</div>
 			) : canShowSvgDrawing && svgUrl && !showSvgSource ? (
@@ -160,6 +164,7 @@ export function ReadRenderer({ args, result, isError, isPartial, partialResult }
 					src={svgUrl}
 					alt={basename(basePath) || t("tools.image.alt")}
 					onError={() => setFailedSvgUrl(svgUrl)}
+					viewerBackground="rgba(255, 255, 255, 0.95)"
 					className={`${PREVIEW_HEIGHT_LG} rounded-md border border-[var(--omp-border-muted)] bg-white/95 object-contain p-2`} // surface-ok: light canvas so dark-stroke SVGs stay visible on dark themes
 				/>
 			) : isError ? (

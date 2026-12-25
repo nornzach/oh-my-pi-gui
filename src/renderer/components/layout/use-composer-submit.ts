@@ -44,6 +44,7 @@ import { appendMentions, droppedFileMention, isAudioFilePath } from "./input-are
 export const DIRECT_DOUBLE_ENTER_MS = 400;
 
 interface PendingStagedAside {
+	tabId: string;
 	at: number;
 	direct: () => void;
 	commitNow: () => void;
@@ -108,13 +109,20 @@ export function useComposerSubmit({
 	const connectingToast = useRef<number | null>(null);
 	const pendingStagedAsideRef = useRef<PendingStagedAside | null>(null);
 	const stagedAsideSeqRef = useRef(0);
-	const asideSendOrderRef = useRef<Promise<void>>(Promise.resolve());
+	const asideSendOrderByTabRef = useRef<Map<string, Promise<void>>>(new Map());
 	const pendingRestores = useBtwStore(state => state.pendingRestores);
 	useEffect(() => {
 		if (!runtimeTabId) return;
 		return () => {
-			pendingStagedAsideRef.current?.cancel();
+			const staged = pendingStagedAsideRef.current;
+			if (!staged || staged.tabId !== runtimeTabId) return;
 			pendingStagedAsideRef.current = null;
+			// Tab switch / remount while tab is still alive: flush immediately instead of dropping draft.
+			if (useTabsStore.getState().tabs.some(tab => tab.id === staged.tabId)) {
+				staged.commitNow();
+			} else {
+				staged.cancel();
+			}
 		};
 	}, [runtimeTabId]);
 	useEffect(() => {
@@ -632,10 +640,11 @@ export function useComposerSubmit({
 				const previousImages = activeImages;
 				const previousAudios = audios;
 				const stagedId = `staged-aside-${++stagedAsideSeqRef.current}`;
+				const stagedQuestion = submit.question.trim();
 				clearComposerOnSend();
 				originBtw.getState().stageAside({
 					id: stagedId,
-					question: expandedMessage,
+					question: stagedQuestion,
 					...(payload.length > 0 ? { images: payload } : {}),
 					answer: "",
 					status: "running",
@@ -647,6 +656,7 @@ export function useComposerSubmit({
 				>();
 				const timer = window.setTimeout(() => resolveOutcome("aside"), DIRECT_DOUBLE_ENTER_MS);
 				const entry: PendingStagedAside = {
+					tabId: originTabId,
 					at: Date.now(),
 					direct: () => {
 						window.clearTimeout(timer);
@@ -664,38 +674,61 @@ export function useComposerSubmit({
 				};
 				pendingStagedAsideRef.current = entry;
 
-				const dispatchDirectSteer = async () => {
+				const dispatchFallback = async (asPrompt: boolean) => {
 					if (!originStillActive()) {
 						restoreDraft(message, previousImages, files, previousAudios);
 						return;
 					}
-					const steerRes = await submit.fallbackSteer();
-					if (!steerRes.success) {
-						if (steerRes.code === "rpc_delivery_unknown") markUncertain();
+					const res = asPrompt ? await submit.fallbackPrompt() : await submit.fallbackSteer();
+					if (!res.success) {
+						if (res.code === "rpc_delivery_unknown") markUncertain();
 						restoreDraft(message, previousImages, files, previousAudios);
-						showSendError(t("input.sendFailed"), steerRes.error);
+						showSendError(t("input.sendFailed"), res.error);
 						return;
 					}
 					useInputHistoryStore.getState().record(historyMessage, originCwd);
 					dropReferencedPastes(message);
 				};
 
-				const prevChain = asideSendOrderRef.current;
+				const prevChain = asideSendOrderByTabRef.current.get(originTabId) ?? Promise.resolve();
 				const runNext = async () => {
 					const outcome = await outcomePromise;
 					if (pendingStagedAsideRef.current === entry) pendingStagedAsideRef.current = null;
 					if (outcome === "cancel") return;
-					await prevChain;
+					await prevChain.catch(() => {});
+					if (!originStillActive()) {
+						originBtw.getState().unstageAside(stagedId);
+						restoreDraft(message, previousImages, files, previousAudios);
+						return;
+					}
 					const currentSession = (originSession ?? useSessionStore).getState();
 					if (currentSession.sessionId !== originSessionId) {
 						originBtw.getState().unstageAside(stagedId);
 						restoreDraft(message, previousImages, files, previousAudios);
 						return;
 					}
-					if (outcome === "direct" || !currentSession.isStreaming) {
+					if (!currentSession.isStreaming) {
+						originBtw.getState().unstageAside(stagedId);
+						// If the run ended due to user Stop/abort or error during staging, restore to composer
+						// instead of firing an unintended new LLM turn (matches Core `btw_aside_restore`).
+						if (currentSession.lastStopReason === "aborted" || currentSession.lastStopReason === "error") {
+							restoreDraft(message, previousImages, files, previousAudios);
+							toast({ variant: "info", message: t("btw.aside.restoredToEditor") });
+							return;
+						}
+						try {
+							await dispatchFallback(true);
+						} catch (error) {
+							markUncertain();
+							restoreDraft(message, previousImages, files, previousAudios);
+							showSendError(t("input.sendFailed"), describeError(error));
+						}
+						return;
+					}
+					if (outcome === "direct") {
 						originBtw.getState().unstageAside(stagedId);
 						try {
-							await dispatchDirectSteer();
+							await dispatchFallback(false);
 						} catch (error) {
 							markUncertain();
 							restoreDraft(message, previousImages, files, previousAudios);
@@ -712,9 +745,18 @@ export function useComposerSubmit({
 							dropReferencedPastes(message);
 							return;
 						}
-						// Sidecar declined aside (e.g. another /btw running, main went idle, or pre-19.8 sidecar): fall back to normal steer.
+						// Sidecar declined aside (e.g. main went idle/stopped, or pre-19.8 sidecar).
 						if (response.success || /unknown command/i.test(response.error ?? "")) {
-							await dispatchDirectSteer();
+							const latestSession = (originSession ?? useSessionStore).getState();
+							if (
+								!latestSession.isStreaming &&
+								(latestSession.lastStopReason === "aborted" || latestSession.lastStopReason === "error")
+							) {
+								restoreDraft(message, previousImages, files, previousAudios);
+								toast({ variant: "info", message: t("btw.aside.restoredToEditor") });
+								return;
+							}
+							await dispatchFallback(!latestSession.isStreaming);
 							return;
 						}
 						if (response.code === "rpc_delivery_unknown") markUncertain();
@@ -727,7 +769,8 @@ export function useComposerSubmit({
 						showSendError(t("input.sendFailed"), describeError(error));
 					}
 				};
-				asideSendOrderRef.current = runNext();
+				const nextChain = runNext().catch(() => {});
+				asideSendOrderByTabRef.current.set(originTabId, nextChain);
 				return true;
 			}
 			if (submit.kind === "handled") {

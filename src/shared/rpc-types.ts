@@ -1002,9 +1002,9 @@ export function splitBtwInject(answer: string, question?: string): BtwInjectPart
 	if (pairedOpen === -1) return undefined;
 	const close = answer.indexOf(BTW_INJECT_CLOSE, pairedOpen + BTW_INJECT_OPEN.length);
 	const inner = answer.slice(pairedOpen + BTW_INJECT_OPEN.length, close).trim();
-	const verbatim = !inner;
 	const inject = inner || trimmedQuestion;
 	if (!inject) return undefined;
+	const verbatim = !inner || (trimmedQuestion !== undefined && inner === trimmedQuestion);
 	return {
 		before: answer.slice(0, pairedOpen),
 		inject,
@@ -1875,7 +1875,7 @@ export interface ModelInfo {
 /** Primary model that will auto-return after usage fallback or suppression window recovery. */
 export interface RpcPreferredModel {
 	selector: string;
-	returnsAt?: number;
+	returns?: boolean;
 	resetsAt?: number;
 }
 
@@ -2502,13 +2502,24 @@ export interface AudioContent {
 	sourcePath?: string;
 }
 
+export interface VideoReferenceMetadata {
+	durationSeconds?: number;
+	width?: number;
+	height?: number;
+	sourceFps?: number;
+	hasAudio?: boolean;
+	fileSize?: number;
+}
+
 export interface VideoReferenceContent {
 	type: "video";
+	videoId?: string;
 	sourcePath?: string;
 	mimeType?: string;
 	byteSize?: number;
 	durationSeconds?: number;
 	preview?: ImageContent;
+	metadata?: VideoReferenceMetadata;
 }
 
 export interface PendingColdCompaction {

@@ -61,16 +61,34 @@ describe("local video streaming", () => {
 		files.releaseOwner(1);
 		expect((await files.respond(new Request(url))).status).toBe(404);
 	});
-	it("serves QuickTime .mov files as video/quicktime with byte range seeking", async () => {
+	it("serves QuickTime .mov (ftyp qt and legacy moov) and compatible-brand MP4 as video/mp4 with seeking", async () => {
 		const mov = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from("ftypqt  "), Buffer.alloc(1024, 9)]);
 		const movPath = path.join(dir, "capture.mov");
 		await fs.writeFile(movPath, mov);
 		const url = await files.open(movPath, 1);
 		const full = await files.respond(new Request(url));
 		expect(full.status).toBe(200);
-		expect(full.headers.get("Content-Type")).toBe("video/quicktime");
+		expect(full.headers.get("Content-Type")).toBe("video/mp4");
 		const ranged = await files.respond(new Request(url, { headers: { Range: "bytes=0-15" } }));
 		expect(ranged.status).toBe(206);
 		expect(Buffer.from(await ranged.arrayBuffer())).toEqual(mov.subarray(0, 16));
+
+		const compat = Buffer.concat([
+			Buffer.from([0, 0, 0, 24]),
+			Buffer.from("ftypXXXX"),
+			Buffer.alloc(4, 0),
+			Buffer.from("qt  isom"),
+			Buffer.alloc(512, 3),
+		]);
+		const compatPath = path.join(dir, "compat.mov");
+		await fs.writeFile(compatPath, compat);
+		const compatUrl = await files.open(compatPath, 1);
+		expect((await files.respond(new Request(compatUrl))).headers.get("Content-Type")).toBe("video/mp4");
+
+		const legacyMov = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("moov"), Buffer.alloc(128, 1)]);
+		const legacyPath = path.join(dir, "legacy.mov");
+		await fs.writeFile(legacyPath, legacyMov);
+		const legacyUrl = await files.open(legacyPath, 1);
+		expect((await files.respond(new Request(legacyUrl))).headers.get("Content-Type")).toBe("video/mp4");
 	});
 });

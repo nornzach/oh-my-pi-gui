@@ -272,7 +272,13 @@ export function SessionInfoDialog() {
 			const nextState = res.data as RpcSamplingState | undefined;
 			const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
 			if (nextState && originSession && originSession.getState().sessionId === originSessionId) {
-				originSession.setState({ sampling: nextState });
+				const existingDoses = originSession.getState().sampling?.doses;
+				originSession.setState({
+					sampling:
+						nextState.doses === undefined && existingDoses !== undefined
+							? { ...nextState, doses: existingDoses }
+							: nextState,
+				});
 				if (activeTabRef.current === originTabId) {
 					const nextValue = nextState[parameter];
 					setSamplingDraft(prev => ({

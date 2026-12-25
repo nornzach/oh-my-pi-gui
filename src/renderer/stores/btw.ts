@@ -265,7 +265,7 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 					}
 					// Replace the matching client-staged double-Enter card in place to avoid flicker.
 					const stagedIndex = state.asides.findIndex(
-						item => item.staged === true && item.question === frame.aside.question,
+						item => item.staged === true && item.question.trim() === frame.aside.question.trim(),
 					);
 					if (stagedIndex !== -1) {
 						const asides = state.asides.slice();
@@ -323,9 +323,29 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 						: latest.status === "running" || state.branchableId === record.id
 							? null
 							: state.branchableId;
+				let asides = state.asides;
+				if (record.inject) {
+					const targetIndex = state.asides.findLastIndex(item => item.recordId === record.id);
+					if (targetIndex !== -1) {
+						const existing = state.asides[targetIndex]!;
+						const mappedDelivery =
+							record.inject === "sending"
+								? "sending"
+								: record.inject === "sent"
+									? "sent"
+									: existing.delivery === "sending"
+										? "failed"
+										: existing.delivery;
+						if (mappedDelivery && mappedDelivery !== existing.delivery) {
+							asides = state.asides.slice();
+							asides[targetIndex] = { ...existing, delivery: mappedDelivery };
+						}
+					}
+				}
 				return {
 					records: upsertRecord(state.records, record),
 					branchableId,
+					asides,
 				};
 			});
 		},

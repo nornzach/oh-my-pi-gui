@@ -134,31 +134,23 @@ export function limitValueText(
 	) {
 		return t("usage.valueDebt", { amount: `$${Math.abs(limit.remaining).toFixed(2)}` });
 	}
+	const formatCount = (value: number) => {
+		const maxFractionDigits = limit.unit?.toLowerCase() === "kwh" ? 4 : 2;
+		return new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
+	};
+	const unit = limit.unit && limit.unit !== "unknown" ? ` ${limit.unit}` : "";
 	const usedFraction = limitUsedFraction(limit);
 	if (hasRemainingCount(limit) && limit.used !== undefined && limit.limit !== undefined) {
-		const unit = limit.unit && limit.unit !== "unknown" ? ` ${limit.unit}` : "";
-		const maxFractionDigits = limit.unit?.toLowerCase() === "kwh" ? 4 : 2;
-		const fmt = (value: number) =>
-			new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
-		if (hasUncappedUsedCount(limit) && limit.used !== undefined) {
-			const unit = limit.unit && limit.unit !== "unknown" ? ` ${limit.unit}` : "";
-			const maxFractionDigits = limit.unit?.toLowerCase() === "kwh" ? 4 : 2;
-			const fmt = (value: number) =>
-				new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
-			return t("usage.valueUsed", { value: `${fmt(limit.used)}${unit}` });
-		}
 		if (usedFraction !== undefined && usedFraction > 1) {
-			return t("usage.valueOverUsed", { percent: `${fmt(limit.used)} / ${fmt(limit.limit)}${unit}` });
+			return t("usage.valueOverUsed", {
+				percent: `${formatCount(limit.used)} / ${formatCount(limit.limit)}${unit}`,
+			});
 		}
 		const left = limit.status === "exhausted" ? 0 : Math.max(0, limit.limit - limit.used);
-		return t("usage.valueRemaining", { value: `${fmt(left)} / ${fmt(limit.limit)}${unit}` });
+		return t("usage.valueRemaining", { value: `${formatCount(left)} / ${formatCount(limit.limit)}${unit}` });
 	}
 	if (hasUncappedUsedCount(limit) && limit.used !== undefined) {
-		const unit = limit.unit && limit.unit !== "unknown" ? ` ${limit.unit}` : "";
-		const maxFractionDigits = limit.unit?.toLowerCase() === "kwh" ? 4 : 2;
-		const fmt = (value: number) =>
-			new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
-		return t("usage.valueUsed", { value: `${fmt(limit.used)}${unit}` });
+		return t("usage.valueUsed", { value: `${formatCount(limit.used)}${unit}` });
 	}
 	if (usedFraction !== undefined && usedFraction > 1) {
 		return t("usage.valueOverUsed", { percent: `${Math.round(usedFraction * 100)}%` });

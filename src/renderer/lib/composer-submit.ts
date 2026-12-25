@@ -78,6 +78,7 @@ export type ComposerSubmit =
 			images: ImageContent[];
 			request: () => Promise<RpcResponse>;
 			fallbackSteer: () => Promise<RpcResponse>;
+			fallbackPrompt: () => Promise<RpcResponse>;
 	  }
 	/** Exact `/clear` — native clear_context RPC path (lib/messages.clearSessionContext). */
 	| { kind: "clear" }
@@ -321,7 +322,13 @@ export function planComposerSubmit(input: {
 		return { kind: "send", request: () => resume() };
 	}
 	if (!isSlashCommand && isStreaming) {
-		if (mode !== "followUp" && steeringTarget === "aside" && !audioAttached && rpc.btwAside) {
+		if (
+			mode !== "followUp" &&
+			steeringTarget === "aside" &&
+			!audioAttached &&
+			wireMessage.trim().length > 0 &&
+			rpc.btwAside
+		) {
 			const btwAside = rpc.btwAside;
 			return {
 				kind: "aside",
@@ -330,6 +337,8 @@ export function planComposerSubmit(input: {
 				request: () => btwAside(wireMessage, images),
 				fallbackSteer: () =>
 					hasAudioPayload ? rpc.steer(wireMessage, images, audios) : rpc.steer(wireMessage, images),
+				fallbackPrompt: () =>
+					hasAudioPayload ? rpc.prompt(wireMessage, images, undefined, audios) : rpc.prompt(wireMessage, images),
 			};
 		}
 		return {

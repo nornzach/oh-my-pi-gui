@@ -24,6 +24,7 @@ import { useBtwStore } from "../../stores/btw";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { Badge, type BadgeVariant, Button, Spinner, TextArea } from "../common";
+import { ZoomableImage } from "../common/ImageViewer";
 import { BtwAnswer } from "./BtwAnswer";
 
 const STATUS_LABEL_KEYS: Record<BtwHistoryTurn["status"], string | null> = {
@@ -329,9 +330,9 @@ export function BtwPanel() {
 											{turn.images && turn.images.length > 0 ? (
 												<div className="mb-2 flex flex-wrap gap-1.5">
 													{turn.images.map((image, imgIdx) => (
-														<img
-															alt={`Attachment ${imgIdx + 1}`}
-															className="max-h-24 max-w-36 rounded-md border border-(--omp-border-muted) object-cover"
+														<ZoomableImage
+															alt={t("chat.attachedImage")}
+															className="max-h-24 max-w-36 rounded-md border border-(--omp-border-muted) object-contain"
 															key={`${record.id}:${index}:img:${imgIdx}`}
 															src={`data:${image.mimeType};base64,${image.data}`}
 														/>

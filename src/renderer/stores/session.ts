@@ -55,6 +55,8 @@ export interface SessionStore {
 	sessionFile: string | null;
 	cwd: string;
 	isStreaming: boolean;
+	/** Stop reason of the most recent completed run (`stop` | `aborted` | `error` | null while running). */
+	lastStopReason: string | null;
 	isCompacting: boolean;
 	isBackgroundCompacting: boolean;
 	/** Client clock (Date.now()) of the current turn_start while no assistant
@@ -142,6 +144,7 @@ const initialState = {
 	sessionFile: null,
 	cwd: "",
 	isStreaming: false,
+	lastStopReason: null as string | null,
 	isCompacting: false,
 	isBackgroundCompacting: false,
 	awaitingModelSince: null,
@@ -204,6 +207,7 @@ export const createSessionStore = () => {
 					sessionFile: state.sessionFile ?? null,
 					cwd: state.cwd,
 					isStreaming: state.isStreaming,
+					...(state.isStreaming ? { lastStopReason: null } : {}),
 					isCompacting: state.isCompacting,
 					isBackgroundCompacting: state.isBackgroundCompacting === true,
 					...(state.isBackgroundCompacting && !current.manualMaintenance

@@ -468,6 +468,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// can trail by the whole first reply, or never come at all.
 							useSessionStore.setState({
 								isStreaming: true,
+								lastStopReason: null,
 								awaitingModelSince: Date.now(),
 								advisorWait: null,
 								retryInfo: null,
@@ -544,7 +545,14 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							break;
 						}
 						case "agent_end": {
-							useSessionStore.setState({ isStreaming: false, awaitingModelSince: null, advisorWait: null });
+							const lastAssistantStopReason =
+								event.messages?.findLast(message => message.role === "assistant")?.stopReason ?? null;
+							useSessionStore.setState({
+								isStreaming: false,
+								lastStopReason: lastAssistantStopReason,
+								awaitingModelSince: null,
+								advisorWait: null,
+							});
 							notifyOnAgentEnd(tabId, event);
 							toastOnAgentError(tabId, event);
 							// Bind the committed user entryId from THIS turn's `event.messages` onto the
@@ -729,6 +737,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 									.filter(Boolean)
 									.join(" — "),
 							});
+							void refreshModelState(tabId);
 							break;
 						}
 						case "retry_fallback_succeeded": {

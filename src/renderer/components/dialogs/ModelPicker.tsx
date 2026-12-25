@@ -52,6 +52,7 @@ import { cx, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { IS_MAC } from "../../lib/keymap";
+import { useNowTick } from "../../lib/now-tick";
 import {
 	extractPickerRecentRows,
 	hasExplicitDefaultRole,
@@ -121,6 +122,7 @@ export function ModelPicker() {
 	const catalogProviders = useModelStore(state => state.providers);
 	const current = useModelStore(state => state.model);
 	const preferredModel = useModelStore(state => state.preferredModel);
+	const now = useNowTick(open && preferredModel !== null && preferredModel.resetsAt !== undefined);
 	const fastModeEnabled = useModelStore(state => state.fastModeEnabled);
 	const fastModeUltrafast = useModelStore(state => state.fastModeUltrafast);
 	const slowModeEnabled = useModelStore(state => state.slowModeEnabled);
@@ -1064,19 +1066,19 @@ export function ModelPicker() {
 					>
 						<Clock aria-hidden="true" size={11} className="shrink-0 text-(--omp-accent)" />
 						<span className="min-w-0 flex-1 truncate">
-							{t("modelPicker.preferredBanner", { model: preferredModel.selector })}
-							{(() => {
-								const targetMs = preferredModel.returnsAt ?? preferredModel.resetsAt;
-								if (!targetMs) return "";
-								const remaining = targetMs - Date.now();
-								if (remaining <= 0) return "";
-								return ` · ${t(
-									preferredModel.returnsAt
-										? "modelPicker.preferredBannerReturns"
-										: "modelPicker.preferredBannerResetsIn",
-									{ duration: formatDuration(remaining) },
-								)}`;
-							})()}
+							{t(
+								preferredModel.returns === false
+									? "modelPicker.preferredBannerManual"
+									: "modelPicker.preferredBanner",
+								{ model: preferredModel.selector },
+							)}
+							{preferredModel.returns !== false &&
+							preferredModel.resetsAt !== undefined &&
+							preferredModel.resetsAt > now
+								? ` · ${t("modelPicker.preferredBannerResetsIn", {
+										duration: formatDuration(preferredModel.resetsAt - now),
+									})}`
+								: ""}
 						</span>
 					</div>
 				)}

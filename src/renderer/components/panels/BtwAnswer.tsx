@@ -48,8 +48,8 @@ export function BtwAnswer({
 
 	const parts = inject ? splitBtwInject(answer, question) : undefined;
 	if (!parts?.inject) {
-		const cleaned = stripBtwInjectMarkup(answer);
-		return cleaned ? <MarkdownRenderer content={cleaned} /> : null;
+		const rendered = inject !== undefined ? stripBtwInjectMarkup(answer) : answer;
+		return rendered ? <MarkdownRenderer content={rendered} /> : null;
 	}
 
 	const sent = inject === "sent";

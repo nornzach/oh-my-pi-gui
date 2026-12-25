@@ -1025,7 +1025,7 @@ export const en: Record<string, string> = {
 	"contextStrategy.capability.noNative": "No server compaction",
 	"contextStrategy.strategy.balanced": "Balanced",
 	"contextStrategy.strategy.balanced.desc":
-		"The agent's defaults: server compaction when the provider offers it, then image archive, then summaries.",
+		"The agent's defaults: server compaction when the provider offers it, then handoff, then image archive.",
 	"contextStrategy.strategy.preserve": "Preserve detail",
 	"contextStrategy.strategy.preserve.desc":
 		"Moves heavy tool output to recoverable references, then writes a handoff. Keeps more recent history verbatim.",
@@ -1040,7 +1040,7 @@ export const en: Record<string, string> = {
 	"contextStrategy.suggested": "{strategy} is recommended for this model",
 	"contextStrategy.reason.native": "This model's provider compacts on the server, so the defaults suit it.",
 	"contextStrategy.reason.vision":
-		"No server compaction for this model: the defaults would archive history as images, which truncates old tool output. Preserve detail avoids that.",
+		"No server compaction for this model: the defaults write a handoff summary that rewrites old history. Preserve detail keeps tool output recoverable.",
 	"contextStrategy.reason.text":
 		"No server compaction for this model: the defaults fall back to text summaries that rewrite old history. Preserve detail keeps tool output recoverable.",
 	"contextStrategy.method.remote": "Server compaction",
@@ -3370,10 +3370,10 @@ export const en: Record<string, string> = {
 	"modelPicker.badge.beta": "beta",
 	"modelPicker.badge.audio": "audio",
 	"modelPicker.badge.audioHint": "Accepts WAV/MP3 audio attachments",
-	"modelPicker.badge.video": "Video",
+	"modelPicker.badge.video": "video",
 	"modelPicker.badge.videoHint": "Accepts video input",
 	"modelPicker.preferredBanner": "Standing in for {model} — returns automatically once recovered",
-	"modelPicker.preferredBannerReturns": "returns in {duration}",
+	"modelPicker.preferredBannerManual": "Standing in for {model} while unavailable — pick it to switch back",
 	"modelPicker.preferredBannerResetsIn": "resets in {duration}",
 	"modelPicker.badge.recommended": "recommended",
 	"modelPicker.intelligence": "INT {value}",

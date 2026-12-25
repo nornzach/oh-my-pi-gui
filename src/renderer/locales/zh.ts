@@ -1004,7 +1004,7 @@ export const zh: Record<string, string> = {
 	"contextStrategy.capability.noVision": "仅文本",
 	"contextStrategy.capability.noNative": "无服务端压缩",
 	"contextStrategy.strategy.balanced": "均衡",
-	"contextStrategy.strategy.balanced.desc": "代理默认：提供商支持时用服务端压缩，其次图片归档，再次摘要。",
+	"contextStrategy.strategy.balanced.desc": "代理默认：提供商支持时用服务端压缩，其次交接文档，再次图片归档。",
 	"contextStrategy.strategy.preserve": "保留细节",
 	"contextStrategy.strategy.preserve.desc": "先把大段工具输出换成可找回的引用，再生成交接文档，并保留更多最近原文。",
 	"contextStrategy.strategy.notes": "笔记模式",
@@ -1016,7 +1016,7 @@ export const zh: Record<string, string> = {
 	"contextStrategy.suggested": "推荐此模型使用「{strategy}」",
 	"contextStrategy.reason.native": "该模型的提供商在服务端压缩，默认设置即可。",
 	"contextStrategy.reason.vision":
-		"该模型没有服务端压缩：默认会把历史归档为图片，旧的工具输出会被截断。「保留细节」可避免这一点。",
+		"该模型没有服务端压缩：默认会生成交接文档并改写旧历史。「保留细节」让工具输出可被找回。",
 	"contextStrategy.reason.text":
 		"该模型没有服务端压缩：默认会退回文字摘要并改写旧历史。「保留细节」让工具输出可被找回。",
 	"contextStrategy.method.remote": "服务端压缩",
@@ -3287,7 +3287,7 @@ export const zh: Record<string, string> = {
 	"modelPicker.badge.video": "视频",
 	"modelPicker.badge.videoHint": "支持视频输入",
 	"modelPicker.preferredBanner": "当前暂代 {model} — 恢复后将自动切回",
-	"modelPicker.preferredBannerReturns": "{duration} 后切回",
+	"modelPicker.preferredBannerManual": "当前暂代 {model} — 可手动选择切回",
 	"modelPicker.preferredBannerResetsIn": "{duration} 后重置",
 	"modelPicker.badge.recommended": "推荐",
 	"modelPicker.intelligence": "智力 {value}",

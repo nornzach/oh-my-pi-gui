@@ -1010,7 +1010,7 @@ export const ko: Locale = {
 	"contextStrategy.capability.noNative": "서버 압축 미지원",
 	"contextStrategy.strategy.balanced": "균형",
 	"contextStrategy.strategy.balanced.desc":
-		"에이전트 기본값: 제공자가 지원하면 서버 압축을 사용하고, 이후 이미지 보관, 요약 순으로 진행합니다.",
+		"에이전트 기본값: 제공자가 지원하면 서버 압축을 사용하고, 이후 인계 문서, 이미지 보관 순으로 진행합니다.",
 	"contextStrategy.strategy.preserve": "세부 내용 보존",
 	"contextStrategy.strategy.preserve.desc":
 		"큰 도구 출력을 복원 가능한 참조로 옮긴 뒤 인계 문서를 작성합니다. 최근 기록을 원문 그대로 더 오래 유지합니다.",
@@ -1025,7 +1025,7 @@ export const ko: Locale = {
 	"contextStrategy.suggested": "이 모델에는 {strategy} 전략을 권장합니다",
 	"contextStrategy.reason.native": "이 모델의 제공자가 서버 측 압축을 지원하므로 기본값이 적합합니다.",
 	"contextStrategy.reason.vision":
-		"이 모델은 서버 압축을 지원하지 않습니다. 기본값은 기록을 이미지로 보관해 이전 도구 출력을 잘라냅니다. 세부 내용 보존 전략을 사용하면 이를 피할 수 있습니다.",
+		"이 모델은 서버 압축을 지원하지 않습니다. 기본값은 이전 기록을 다시 쓰는 인계 문서를 작성합니다. 세부 내용 보존 전략은 도구 출력을 복원 가능하게 유지합니다.",
 	"contextStrategy.reason.text":
 		"이 모델은 서버 압축을 지원하지 않습니다. 기본값은 이전 기록을 다시 쓰는 텍스트 요약으로 대체됩니다. 세부 내용 보존 전략은 도구 출력을 복원 가능하게 유지합니다.",
 	"contextStrategy.method.remote": "서버 압축",
@@ -3243,7 +3243,7 @@ export const ko: Locale = {
 	"modelPicker.badge.video": "비디오",
 	"modelPicker.badge.videoHint": "비디오 입력 지원",
 	"modelPicker.preferredBanner": "{model} 대체 실행 중 — 회복 시 자동 복귀",
-	"modelPicker.preferredBannerReturns": "{duration} 후 복귀",
+	"modelPicker.preferredBannerManual": "{model} 대체 실행 중 — 직접 선택해 복귀할 수 있습니다",
 	"modelPicker.preferredBannerResetsIn": "{duration} 후 초기화",
 	"modelPicker.badge.recommended": "추천",
 	"modelPicker.intelligence": "지능 {value}",

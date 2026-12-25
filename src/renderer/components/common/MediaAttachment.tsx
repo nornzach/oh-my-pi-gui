@@ -6,7 +6,15 @@ import { audioBase64ToBytes } from "../layout/input-area-utils";
 import { FileAttachmentCard } from "./FileAttachmentCard";
 import { ZoomableImage } from "./ImageViewer";
 
-export function InlineVideoAttachment({ filePath, previewSrc }: { filePath?: string; previewSrc?: string }) {
+export function InlineVideoAttachment({
+	filePath,
+	previewSrc,
+	showCard = true,
+}: {
+	filePath?: string;
+	previewSrc?: string;
+	showCard?: boolean;
+}) {
 	const t = useT();
 	const tabId = useRuntimeTabId();
 	const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -45,6 +53,10 @@ export function InlineVideoAttachment({ filePath, previewSrc }: { filePath?: str
 		};
 	}, [filePath, tabId]);
 
+	const hasVisual = Boolean((videoUrl && !failed) || previewSrc);
+	const renderCard = showCard && Boolean(filePath);
+	if (!hasVisual && !renderCard) return null;
+
 	return (
 		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
 			{videoUrl && !failed ? (
@@ -65,7 +77,7 @@ export function InlineVideoAttachment({ filePath, previewSrc }: { filePath?: str
 					className="max-h-48 max-w-xs rounded object-contain"
 				/>
 			) : null}
-			{filePath && <FileAttachmentCard path={filePath} />}
+			{renderCard && filePath && <FileAttachmentCard path={filePath} />}
 		</div>
 	);
 }
@@ -77,11 +89,20 @@ export function InlineVideoReference({ video }: { video: VideoReferenceContent }
 
 export function InlineAudioAttachment({ audio }: { audio: Pick<AudioContent, "data" | "mimeType"> }) {
 	const [blobUrl, setBlobUrl] = useState<string | null>(null);
+	const [failed, setFailed] = useState(false);
 
 	useEffect(() => {
-		if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+		setFailed(false);
+		if (!audio.data.trim() || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+			setBlobUrl(null);
+			return;
+		}
 		try {
 			const bytes = audioBase64ToBytes(audio.data);
+			if (bytes.byteLength === 0) {
+				setBlobUrl(null);
+				return;
+			}
 			const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType || "audio/mpeg" }));
 			setBlobUrl(url);
 			return () => {
@@ -93,9 +114,15 @@ export function InlineAudioAttachment({ audio }: { audio: Pick<AudioContent, "da
 		}
 	}, [audio.data, audio.mimeType]);
 
-	if (!blobUrl) return null;
+	if (!blobUrl || failed) return null;
 	return (
-		<audio controls preload="metadata" className="h-9 max-w-xs rounded-md" src={blobUrl}>
+		<audio
+			controls
+			preload="metadata"
+			className="h-9 max-w-xs rounded-md"
+			src={blobUrl}
+			onError={() => setFailed(true)}
+		>
 			<track kind="captions" />
 		</audio>
 	);

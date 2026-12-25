@@ -374,10 +374,13 @@ export function extractAudioContent(value: unknown): { data: string; mimeType: s
 }
 
 export interface ExtractedVideoReference {
+	videoId?: string;
 	sourcePath?: string;
 	mimeType?: string;
 	byteSize?: number;
 	durationSeconds?: number;
+	width?: number;
+	height?: number;
 	previewDataUrl?: string;
 }
 
@@ -388,12 +391,31 @@ function collectVideoReferences(value: unknown, depth = 0): ExtractedVideoRefere
 		const r = value as Record<string, unknown>;
 		if (r.type === "video") {
 			const preview = r.preview && typeof r.preview === "object" ? extractImageDataUrl(r.preview) : null;
+			const meta =
+				r.metadata && typeof r.metadata === "object" && !Array.isArray(r.metadata)
+					? (r.metadata as Record<string, unknown>)
+					: undefined;
+			const byteSize =
+				typeof meta?.fileSize === "number"
+					? meta.fileSize
+					: typeof r.byteSize === "number"
+						? r.byteSize
+						: undefined;
+			const durationSeconds =
+				typeof meta?.durationSeconds === "number"
+					? meta.durationSeconds
+					: typeof r.durationSeconds === "number"
+						? r.durationSeconds
+						: undefined;
 			return [
 				{
+					...(typeof r.videoId === "string" ? { videoId: r.videoId } : {}),
 					sourcePath: typeof r.sourcePath === "string" ? r.sourcePath : undefined,
 					mimeType: typeof r.mimeType === "string" ? r.mimeType : undefined,
-					byteSize: typeof r.byteSize === "number" ? r.byteSize : undefined,
-					durationSeconds: typeof r.durationSeconds === "number" ? r.durationSeconds : undefined,
+					byteSize,
+					durationSeconds,
+					...(typeof meta?.width === "number" ? { width: meta.width } : {}),
+					...(typeof meta?.height === "number" ? { height: meta.height } : {}),
 					...(preview ? { previewDataUrl: preview } : {}),
 				},
 			];
@@ -410,27 +432,112 @@ export function extractVideoReference(value: unknown): ExtractedVideoReference |
 
 const MAX_SVG_PREVIEW_CHARS = 256 * 1024;
 const SVG_START_RE = /^(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*<svg(?=[\s>])/i;
-const SVG_END_RE = /<\/svg\s*>/i;
-const SVG_XMLNS_RE = /<svg\b[^>]*\bxmlns\s*=/i;
+const SVG_END_RE = /<\/svg\s*>\s*(?:<!--[\s\S]*?-->\s*)*$/i;
+const SVG_ROOT_XMLNS_RE = /^<svg\b[^>]*?(?:^|\s)xmlns\s*=/i;
+const UNSAFE_SVG_HREF_RE = /^(?:javascript|vbscript|data\s*:\s*text\/html)/i;
+
+function isUnsafeSvgHref(raw: string): boolean {
+	const decoded = raw
+		.replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+		.replace(/&#(\d+);?/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+		.replace(/[\x00-\x20]+/g, "");
+	return UNSAFE_SVG_HREF_RE.test(decoded);
+}
+
+function sanitizeSvgWithDom(trimmed: string): string | null | undefined {
+	if (typeof DOMParser === "undefined" || typeof XMLSerializer === "undefined") return undefined;
+	try {
+		const doc = new DOMParser().parseFromString(trimmed, "image/svg+xml");
+		const root = doc.documentElement;
+		if (root?.localName.toLowerCase() !== "svg") return null;
+		if (doc.getElementsByTagName("parsererror").length > 0) return null;
+		const queue: Element[] = [root];
+		while (queue.length > 0) {
+			const el = queue.pop()!;
+			const tag = el.localName.toLowerCase();
+			if (tag === "script" || tag === "foreignobject") {
+				el.parentNode?.removeChild(el);
+				continue;
+			}
+			if (tag === "set" || tag === "animate" || tag === "animatemotion" || tag === "animatetransform") {
+				const targetAttr = (el.getAttribute("attributeName") ?? "").trim().toLowerCase();
+				if (targetAttr.startsWith("on") || targetAttr === "href" || targetAttr === "xlink:href") {
+					el.parentNode?.removeChild(el);
+					continue;
+				}
+			}
+			for (const attr of Array.from(el.attributes)) {
+				const name = attr.name.toLowerCase();
+				if (name.startsWith("on")) {
+					el.removeAttribute(attr.name);
+					continue;
+				}
+				if ((name === "href" || name === "xlink:href") && isUnsafeSvgHref(attr.value)) {
+					el.removeAttribute(attr.name);
+				}
+			}
+			for (let i = 0; i < el.children.length; i++) {
+				const child = el.children[i];
+				if (child) queue.push(child);
+			}
+		}
+		if (!root.getAttribute("xmlns")) {
+			root.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+		}
+		return new XMLSerializer().serializeToString(root);
+	} catch {
+		return undefined;
+	}
+}
+
+function sanitizeSvgTagFallback(trimmed: string): string {
+	let current = trimmed;
+	let previous = "";
+	while (current !== previous) {
+		previous = current;
+		current = current
+			.replace(
+				/<(?:[a-z0-9_-]+:)?(?:script|foreignObject)\b[\s\S]*?<\/(?:[a-z0-9_-]+:)?(?:script|foreignObject)\s*>/gi,
+				"",
+			)
+			.replace(/<(?:[a-z0-9_-]+:)?(?:script|foreignObject)\b[^>]*\/>/gi, "");
+	}
+	current = current.replace(
+		/<(?!!--|\?|\/)([a-z0-9_:-]+)((?:\s+[^<>]*?)?)(\/?)>/gi,
+		(match, tag: string, attrs: string, selfClose: string) => {
+			if (!attrs) return match;
+			const cleanedAttrs = attrs.replace(
+				/\s+([a-z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+				(attrMatch, attrName: string, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+					const lower = attrName.toLowerCase();
+					if (lower.startsWith("on")) return "";
+					const val = dq ?? sq ?? uq ?? "";
+					if ((lower === "href" || lower === "xlink:href") && isUnsafeSvgHref(val)) return "";
+					return attrMatch;
+				},
+			);
+			return `<${tag}${cleanedAttrs}${selfClose}>`;
+		},
+	);
+	return current.replace(/<svg\b[^>]*>/i, openTag =>
+		SVG_ROOT_XMLNS_RE.test(openTag)
+			? openTag
+			: openTag.replace(/^<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"'),
+	);
+}
 
 /**
  * Strip active content (`<script>`, `<foreignObject>`, inline `on*` handlers,
- * `javascript:` hrefs) and return a script-safe `data:image/svg+xml` URL for
- * rendering inside `<img>`.
+ * unsafe `href` schemes, and SMIL event/href mutations) and return a script-safe
+ * `data:image/svg+xml` URL for rendering inside `<img>`.
  */
 export function svgMarkupToDataUrl(text: string): string | null {
 	if (!text || text.length > MAX_SVG_PREVIEW_CHARS) return null;
 	const trimmed = text.trim();
 	if (!SVG_START_RE.test(trimmed) || !SVG_END_RE.test(trimmed)) return null;
-	const sanitized = trimmed
-		.replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
-		.replace(/<script\b[^>]*\/>/gi, "")
-		.replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, "")
-		.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-		.replace(/\b(?:xlink:)?href\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, "");
-	const normalized = SVG_XMLNS_RE.test(sanitized)
-		? sanitized
-		: sanitized.replace(/<svg(?=[\s>])/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+	const domSanitized = sanitizeSvgWithDom(trimmed);
+	if (domSanitized === null) return null;
+	const normalized = domSanitized ?? sanitizeSvgTagFallback(trimmed);
 	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalized)}`;
 }
 

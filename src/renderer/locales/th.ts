@@ -1005,7 +1005,7 @@ export const th: Record<string, string> = {
 	"contextStrategy.capability.noNative": "ไม่มีการย่อบริบทฝั่งเซิร์ฟเวอร์",
 	"contextStrategy.strategy.balanced": "สมดุล",
 	"contextStrategy.strategy.balanced.desc":
-		"ค่าเริ่มต้นของ agent: ย่อบริบทฝั่งเซิร์ฟเวอร์ถ้าผู้ให้บริการรองรับ จากนั้นเก็บถาวรเป็นรูปภาพ แล้วจึงสรุปด้วยข้อความ",
+		"ค่าเริ่มต้นของ agent: ย่อบริบทฝั่งเซิร์ฟเวอร์ถ้าผู้ให้บริการรองรับ จากนั้นเขียน handoff แล้วจึงเก็บถาวรเป็นรูปภาพ",
 	"contextStrategy.strategy.preserve": "รักษารายละเอียด",
 	"contextStrategy.strategy.preserve.desc":
 		"ย้ายผลลัพธ์เครื่องมือขนาดใหญ่ไปเป็นอ้างอิงที่กู้คืนได้ แล้วเขียน handoff คงประวัติล่าสุดแบบต้นฉบับไว้มากกว่า",
@@ -1018,7 +1018,7 @@ export const th: Record<string, string> = {
 	"contextStrategy.suggested": "แนะนำ {strategy} สำหรับโมเดลนี้",
 	"contextStrategy.reason.native": "ผู้ให้บริการของโมเดลนี้ย่อบริบทบนเซิร์ฟเวอร์ ค่าเริ่มต้นจึงเหมาะสม",
 	"contextStrategy.reason.vision":
-		"โมเดลนี้ไม่มีการย่อบริบทฝั่งเซิร์ฟเวอร์ ค่าเริ่มต้นจะเก็บประวัติเป็นรูปภาพซึ่งตัดทอนผลลัพธ์เครื่องมือเก่า โหมดรักษารายละเอียดช่วยเลี่ยงปัญหานี้ได้",
+		"โมเดลนี้ไม่มีการย่อบริบทฝั่งเซิร์ฟเวอร์ ค่าเริ่มต้นจะเขียนเอกสาร handoff ที่เขียนทับประวัติเก่า โหมดรักษารายละเอียดทำให้ผลลัพธ์เครื่องมือกู้คืนได้",
 	"contextStrategy.reason.text":
 		"โมเดลนี้ไม่มีการย่อบริบทฝั่งเซิร์ฟเวอร์ ค่าเริ่มต้นจะหันไปใช้บทสรุปข้อความที่เขียนทับประวัติเก่า โหมดรักษารายละเอียดทำให้ผลลัพธ์เครื่องมือกู้คืนได้",
 	"contextStrategy.method.remote": "ย่อบริบทฝั่งเซิร์ฟเวอร์",
@@ -3285,7 +3285,7 @@ export const th: Record<string, string> = {
 	"modelPicker.badge.video": "วิดีโอ",
 	"modelPicker.badge.videoHint": "รองรับอินพุตวิดีโอ",
 	"modelPicker.preferredBanner": "ทำงานแทน {model} ชั่วคราว — จะสลับกลับอัตโนมัติเมื่อพร้อมใช้งาน",
-	"modelPicker.preferredBannerReturns": "สลับกลับใน {duration}",
+	"modelPicker.preferredBannerManual": "ทำงานแทน {model} ชั่วคราว — เลือกโมเดลเดิมเพื่อสลับกลับ",
 	"modelPicker.preferredBannerResetsIn": "รีเซ็ตใน {duration}",
 	"modelPicker.badge.recommended": "แนะนำ",
 	"modelPicker.intelligence": "INT {value}",
