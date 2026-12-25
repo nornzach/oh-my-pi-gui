@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-25
+
+### Added
+
+- **OMP Core v19.8.14 Sync & Upstream Feature Parity**:
+  - Bundled OMP Core `19.8.14` (`185e80f25e72ddf5903ad1200121ebe2e6818ce5`) with verified bidirectional RPC wire conformance (`AudioContent`, `VideoReferenceContent`, `UserContent`) and unified `cacheRate` accounting across CLI, stats web dashboard, and GUI.
+  - **Mid-Turn Asides & Double-Enter Direct Steer**: Added 400ms double-Enter direct-steer staging (`DIRECT_DOUBLE_ENTER_MS`) with per-tab serialized dispatch, stop/abort draft restoration, verbatim `<inject/>` resolution, `aside.holdLatest` setting support, inline `Retry steer` recovery, and `<ZoomableImage>` attachment rendering in `/btw` panels and dialogs.
+  - **Model Capabilities, Quota Recovery & Neuron Doses**: Added `video` modality badges in `ModelPicker` and `ModelCompare`, full `audio`/`video` round-trip support in `models.yml` and `ModelEditor`, live `preferredModel` auto-return / manual-return recovery banners with countdown ticking, `/dose` dynamic argument completions, and an active composer `/dose` pill with one-click `/dose off`.
+  - **Native Media & Diagrams**: Added QuickTime `.mov` / compatible-brand MP4 streaming playback (`fs-video`), native audio & video rendering in `ReadRenderer` and `MessageBubble`, script-safe DOM-sanitized ```` ```svg ```` fenced diagram previews with light-canvas lightbox support, `VibeRenderer` live `completionPercent` & `stage` indicators, and uncapped credit usage display (e.g. Devin ACU) in `UsageWindow`.
+  - Updated `compaction.methodOrder` defaults (`handoff` before `snapcompact`), `steeringTarget` default (`steer`), and synchronized all 5 UI locales (`en`, `zh`, `ko`, `ru`, `th`) plus all 4 Core settings schema translations.
+- **Remote Native Host Mode & Full Local-to-Remote Bot Migration**:
+  - Added **Native Host** remote execution alongside Docker sandboxing so remote macOS/Linux hosts can run bots directly against host apps and tools, with automatic fork `omp` sidecar provisioning (`get_mcp_servers` / `get_plugins` / `get_marketplaces` RPC parity).
+  - Added one-click **Local-to-Remote Bot Migration** syncing bots, workspaces (with path rewriting), provider auth/models, MCP auth headers, marketplace plugins, nested skills, and routines, plus resilient non-blocking host switching and default Bot Host port moved to `18780` to avoid common port conflicts.
+
+### Fixed
+
+- **75-Bug Full-Surface Desktop Hardening (Non-Bot)**:
+  - Hardened main-process IPC/lifecycle, multi-tab hydration & switch-back races, Settings schema/provider editing, Workspace file editor/CRUD, Terminal PTYs, Scheduler, PR Center, Stats dashboard, and overlay/dialog focus & Escape handling across two full audit-and-expansion passes.
+- **20-Round Bot, Remote Host & Upgrade Reliability Pass**:
+  - Hardened remote SSH deploy/upgrade flows (Docker/Native backend switching, portable systemd logging, `OS_KERNEL_INIT` unbound variable fix, Docker DNS auto-fallback on Tailscale/stub hosts, `seed-merge-v2` capability negotiation, `extract-workspace` / `apply-seed` supervisor routing, hidden upgrade button when already current), isolated local Plugins/MCP shortcuts on remote/Docker hosts, and aligned Core `rpc-btw` dual-lane concurrency, store locking, and cancellation semantics.
+
 ## [1.7.3] - 2026-12-24
 
 ### Added
