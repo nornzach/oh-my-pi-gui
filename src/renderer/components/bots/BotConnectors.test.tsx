@@ -1737,4 +1737,35 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 
 		expect(runConnectorAction).not.toHaveBeenCalled();
 	});
+
+	it("hides local Plugins and MCP Settings shortcut buttons when connected to a remote or local-docker host", () => {
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connectorSnapshot: {
+				query: "",
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 1,
+			},
+			connectorSnapshotBotId: "chief",
+			connectorsLoading: false,
+		});
+
+		const { container } = mount(<BotConnectorPopover open botId="chief" onClose={() => {}} />);
+		expect(container.querySelector('button[aria-label="Open Plugins"]')).toBeNull();
+		expect(container.querySelector('button[aria-label="MCP Settings"]')).toBeNull();
+
+		act(() => {
+			useBotHostStore.setState({ hostMode: "local-docker" });
+		});
+		expect(container.querySelector('button[aria-label="Open Plugins"]')).toBeNull();
+		expect(container.querySelector('button[aria-label="MCP Settings"]')).toBeNull();
+
+		act(() => {
+			useBotHostStore.setState({ hostMode: "local" });
+		});
+		expect(container.querySelector('button[aria-label="Open Plugins"]')).not.toBeNull();
+		expect(container.querySelector('button[aria-label="MCP Settings"]')).not.toBeNull();
+	});
 });

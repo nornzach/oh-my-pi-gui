@@ -31,6 +31,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	const onCloseRef = useRef(onClose);
 	onCloseRef.current = onClose;
 
+	const hostMode = useBotHostStore(s => s.hostMode);
 	const snapshot = useBotHostStore(s => s.connectorSnapshot);
 	const snapshotBotId = useBotHostStore(s => s.connectorSnapshotBotId);
 	const loading = useBotHostStore(s => s.connectorsLoading);
@@ -229,24 +230,28 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 						<Plus size={12} />
 						{t("bots.connectors.addMcpShort")}
 					</button>
-					<button
-						type="button"
-						aria-label={t("bots.connectors.openPlugins")}
-						title={t("bots.connectors.openPlugins")}
-						onClick={handleOpenPluginsPage}
-						className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
-					>
-						<Puzzle size={12} />
-					</button>
-					<button
-						type="button"
-						aria-label={t("bots.connectors.openMcpSettings")}
-						title={t("bots.connectors.openMcpSettings")}
-						onClick={handleOpenMcpSettings}
-						className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
-					>
-						<SlidersHorizontal size={12} />
-					</button>
+					{hostMode === "local" && (
+						<>
+							<button
+								type="button"
+								aria-label={t("bots.connectors.openPlugins")}
+								title={t("bots.connectors.openPlugins")}
+								onClick={handleOpenPluginsPage}
+								className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<Puzzle size={12} />
+							</button>
+							<button
+								type="button"
+								aria-label={t("bots.connectors.openMcpSettings")}
+								title={t("bots.connectors.openMcpSettings")}
+								onClick={handleOpenMcpSettings}
+								className="omp-bot-row flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<SlidersHorizontal size={12} />
+							</button>
+						</>
+					)}
 					<button
 						type="button"
 						aria-label={t("bots.connectors.refresh")}
