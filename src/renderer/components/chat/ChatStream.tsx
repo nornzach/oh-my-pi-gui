@@ -396,7 +396,17 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const tabHasHistory = useTabsStore(state =>
 		tabAwaitsTranscript(state.tabs.find(candidate => candidate.id === tabId)),
 	);
-	const awaitingTranscript = status === "starting" && (tabHasHistory || readOnly !== null);
+	// A transcript that is on its way must never be mistaken for an empty session:
+	// the sidecar can report ready before the hydrate lands (#139). Until a hydrate
+	// has populated the message store (`totalMessages > 0`, also for a genuinely
+	// empty transcript), keep the loading view for any tab that has history or is
+	// still starting.
+	const totalMessages = useMessagesStore(s => s.totalMessages);
+	const transcriptUnhydrated = totalMessages === 0;
+	const awaitingTranscript =
+		(readOnly !== null || (transcriptUnhydrated && (tabHasHistory || status === "starting"))) &&
+		status !== "error" &&
+		status !== "exited";
 
 	const virtualizer = useVirtualizer({
 		count: rows.length,
