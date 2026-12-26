@@ -810,12 +810,20 @@ kbd,
 		linear-gradient(to right, transparent, var(--omp-sidebar-bg) 14px);
 }
 
-/* Recency, model badge, fork badge, and family counts step aside for session actions. */
+/* Recency, model badge, fork badge, and family counts step aside for session actions.
+   The model badge leaves the flex flow while hidden so the title takes its width;
+   it hides in one paint (no exit fade) to avoid flicker while the title reflows. */
 .omp-sidebar-time,
-.omp-sidebar-session-row .omp-session-model-badge,
 .omp-sidebar-session-row [data-fork-trigger],
 .omp-sidebar-session-row .omp-sidebar-agent-pill {
 	transition: opacity var(--omp-motion-fast) var(--omp-ease);
+}
+
+.omp-sidebar-session-row[data-has-actions="true"]:hover .omp-session-model-badge,
+.omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-session-model-badge,
+.omp-sidebar-session-row[data-actions-open="true"] .omp-session-model-badge {
+	display: none;
+	pointer-events: none;
 }
 
 .omp-sidebar-session-row[data-has-actions="true"]:hover .omp-sidebar-time,
@@ -827,9 +835,6 @@ kbd,
 	opacity: 0;
 }
 
-.omp-sidebar-session-row[data-has-actions="true"]:hover .omp-session-model-badge,
-.omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) .omp-session-model-badge,
-.omp-sidebar-session-row[data-actions-open="true"] .omp-session-model-badge,
 .omp-sidebar-session-row[data-has-actions="true"]:hover [data-fork-trigger],
 .omp-sidebar-session-row[data-has-actions="true"]:is(:focus-visible, :has(:focus-visible)) [data-fork-trigger],
 .omp-sidebar-session-row[data-actions-open="true"] [data-fork-trigger] {
