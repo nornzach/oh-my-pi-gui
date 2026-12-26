@@ -1,8 +1,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
+import { Transform } from "node:stream";
+import { createGzip } from "node:zlib";
 import { DEFAULT_BOT_HOST_PORT } from "../../shared/bot-host-url";
 import type {
 	RemoteDeployBackendChoice,
@@ -29,7 +32,10 @@ const HOST_URL_PATTERN = /^OMP_BOT_HOST_URL=(https?:\/\/\S+)$/;
 const BACKEND_PATTERN = /^OMP_BOT_BACKEND=(native|docker)$/;
 const PREFLIGHT_JSON_PATTERN = /^OMP_BOT_PREFLIGHT_JSON=(\{.*\})$/;
 const PHASE_MARKER_PATTERN = /^\[phase:([a-z-]+)\]\s*(.*)$/;
+const SIDECAR_PROBE_PATTERN = /^OMP_SIDECAR_PROBE=([^\r\n]+)$/;
 const PREFLIGHT_TIMEOUT_MS = 35_000;
+const SIDECAR_PROBE_TIMEOUT_MS = 20_000;
+const SIDECAR_UPLOAD_PROGRESS_INTERVAL_MS = 1_000;
 
 const PHASE_PERCENT: Record<RemoteDeployPhase, number> = {
 	connecting: 10,
@@ -46,6 +52,9 @@ export type SshSpawnFn = (command: string, args: string[]) => ChildProcess;
 
 export interface SshBotDeployerOptions {
 	installerScriptPath: string;
+	localSidecarPath?: string | null;
+	localPlatform?: NodeJS.Platform;
+	localArch?: string;
 	spawnProcess?: SshSpawnFn;
 	onProgress?: (progress: RemoteDeployProgress) => void;
 }
@@ -174,10 +183,25 @@ export function validateRemoteDeployRequest(req: RemoteDeployRequest): Validated
 	};
 }
 
-export function buildSshDeployArgs(
-	validated: ValidatedRemoteDeployRequest,
-	options?: { preflightOnly?: boolean },
-): string[] {
+function shellSingleQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function normalizeTargetPlatform(raw: string): "darwin" | "linux" | null {
+	const v = raw.trim().toLowerCase();
+	if (v === "darwin") return "darwin";
+	if (v === "linux") return "linux";
+	return null;
+}
+
+function normalizeTargetArch(raw: string): "arm64" | "x64" | null {
+	const v = raw.trim().toLowerCase();
+	if (v === "arm64" || v === "aarch64") return "arm64";
+	if (v === "x64" || v === "x86_64" || v === "amd64") return "x64";
+	return null;
+}
+
+function buildSshBaseArgs(validated: ValidatedRemoteDeployRequest): string[] {
 	const sshArgs: string[] = [
 		"-o",
 		"BatchMode=yes",
@@ -196,6 +220,63 @@ export function buildSshDeployArgs(
 		sshArgs.push("-i", validated.identityFile, "-o", "IdentitiesOnly=yes");
 	}
 	sshArgs.push("--", `${validated.username}@${validated.host}`);
+	return sshArgs;
+}
+
+const REMOTE_SIDECAR_PROBE_SCRIPT = [
+	'DIR="$1"',
+	'BACKEND="$2"',
+	'case "$DIR" in "~") DIR="$HOME" ;; "~/"*) DIR="$HOME/$(printf \'%s\' "$DIR" | cut -c3-)" ;; esac',
+	'OS="$(uname -s 2>/dev/null || echo unknown)"',
+	'ARCH="$(uname -m 2>/dev/null || echo unknown)"',
+	'RESOLVED="$BACKEND"',
+	'if [ "$RESOLVED" = "auto" ]; then',
+	'  if [ -f "$DIR/.env" ] && grep -Eq \'^OMP_BOT_BACKEND="?native"?\' "$DIR/.env" 2>/dev/null; then RESOLVED="native"',
+	'  elif [ -f "$DIR/compose.yml" ]; then RESOLVED="docker"',
+	'  elif [ "$OS" = "Darwin" ]; then RESOLVED="native"',
+	'  elif ! command -v docker >/dev/null 2>&1; then RESOLVED="native"',
+	'  else RESOLVED="docker"',
+	"  fi",
+	"fi",
+	'SHA=""',
+	'if [ -x "$DIR/bin/omp" ] && [ -r "$DIR/bin/omp.sha256" ]; then',
+	'  SHA="$(awk \'{print $1; exit}\' "$DIR/bin/omp.sha256" 2>/dev/null || true)"',
+	"fi",
+	'HAS_GUNZIP="0"',
+	'if command -v gunzip >/dev/null 2>&1; then HAS_GUNZIP="1"; fi',
+	'printf \'OMP_SIDECAR_PROBE=%s|%s|%s|%s|%s\\n\' "$OS" "$ARCH" "$RESOLVED" "$SHA" "$HAS_GUNZIP"',
+].join("\n");
+
+const REMOTE_SIDECAR_RECEIVE_SCRIPT = [
+	"set -eu",
+	'DIR="$1"',
+	'EXPECTED_SHA="$2"',
+	'USE_GZIP="$3"',
+	'case "$DIR" in "~") DIR="$HOME" ;; "~/"*) DIR="$HOME/$(printf \'%s\' "$DIR" | cut -c3-)" ;; esac',
+	'mkdir -p "$DIR/bin"',
+	'chmod 700 "$DIR" "$DIR/bin" 2>/dev/null || true',
+	'TMP="$DIR/bin/omp.upload.$$"',
+	"trap 'rm -f \"$TMP\"' EXIT",
+	'if [ "$USE_GZIP" = "1" ]; then gunzip -c > "$TMP"; else cat > "$TMP"; fi',
+	'ACTUAL_SHA=""',
+	'if command -v shasum >/dev/null 2>&1; then ACTUAL_SHA="$(shasum -a 256 "$TMP" | awk \'{print $1}\')"',
+	'elif command -v sha256sum >/dev/null 2>&1; then ACTUAL_SHA="$(sha256sum "$TMP" | awk \'{print $1}\')"',
+	"fi",
+	'if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then',
+	'  echo "Sidecar SHA-256 mismatch after transfer (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >&2',
+	"  exit 1",
+	"fi",
+	'chmod 755 "$TMP"',
+	'mv -f "$TMP" "$DIR/bin/omp"',
+	'printf \'%s\\n\' "$EXPECTED_SHA" > "$DIR/bin/omp.sha256"',
+	'chmod 600 "$DIR/bin/omp.sha256"',
+].join("\n");
+
+export function buildSshDeployArgs(
+	validated: ValidatedRemoteDeployRequest,
+	options?: { preflightOnly?: boolean },
+): string[] {
+	const sshArgs = buildSshBaseArgs(validated);
 
 	const remoteFlags: string[] = ["--mode", validated.exposureMode];
 	if (validated.backend !== "auto") remoteFlags.push("--backend", validated.backend);
@@ -211,7 +292,7 @@ export function buildSshDeployArgs(
 
 	// Pass flags via bash -s -- ... using single-quoted literals (every value was already allowlist-validated).
 	// Sensitive tunnel tokens are injected via stdin env preamble rather than CLI argv so they never leak in `ps`.
-	const quotedFlags = remoteFlags.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+	const quotedFlags = remoteFlags.map(arg => shellSingleQuote(arg)).join(" ");
 	sshArgs.push(`bash -s -- ${quotedFlags}`);
 	return sshArgs;
 }
@@ -370,6 +451,9 @@ function terminateChildWithEscalation(child: ChildProcess): NodeJS.Timeout {
 
 export class SshBotDeployer {
 	readonly #installerScriptPath: string;
+	readonly #localSidecarPath: string | null;
+	readonly #localPlatform: NodeJS.Platform;
+	readonly #localArch: string;
 	readonly #spawnProcess: SshSpawnFn;
 	readonly #onProgress: ((progress: RemoteDeployProgress) => void) | undefined;
 	#activeChild: ChildProcess | null = null;
@@ -377,9 +461,13 @@ export class SshBotDeployer {
 	#deploying = false;
 	#deploySeq = 0;
 	#activeCancelRun: (() => void) | null = null;
+	#cachedSidecarDigest: { path: string; size: number; mtimeMs: number; sha256: string } | null = null;
 
 	constructor(options: SshBotDeployerOptions) {
 		this.#installerScriptPath = options.installerScriptPath;
+		this.#localSidecarPath = options.localSidecarPath?.trim() || null;
+		this.#localPlatform = options.localPlatform ?? process.platform;
+		this.#localArch = options.localArch ?? process.arch;
 		this.#spawnProcess =
 			options.spawnProcess ??
 			((cmd, args) =>
@@ -575,6 +663,7 @@ export class SshBotDeployer {
 		let runCancelled = false;
 		let killTimer: NodeJS.Timeout | null = null;
 		let spawnedChild: ChildProcess | null = null;
+		let activeUploadCleanup: (() => void) | null = null;
 
 		const clearKillTimer = () => {
 			if (killTimer) {
@@ -591,6 +680,8 @@ export class SshBotDeployer {
 
 		const cancelRun = () => {
 			runCancelled = true;
+			activeUploadCleanup?.();
+			activeUploadCleanup = null;
 			if (spawnedChild) {
 				clearKillTimer();
 				killTimer = terminateChildWithEscalation(spawnedChild);
@@ -629,11 +720,28 @@ export class SshBotDeployer {
 				emitIfActive("error", "Remote deployment cancelled.");
 				throw new Error("Remote deployment cancelled.");
 			}
-			const sshArgs = buildSshDeployArgs(validated);
 
 			let currentPhase: RemoteDeployPhase = "connecting";
 			emitIfActive(currentPhase, `Connecting to ${validated.username}@${validated.host}:${validated.port}…`);
 
+			await this.#syncLocalSidecarIfCompatible(validated, {
+				isCancelled: () => runCancelled,
+				setActiveChild: child => {
+					spawnedChild = child;
+					this.#activeChild = child;
+				},
+				setUploadCleanup: fn => {
+					activeUploadCleanup = fn;
+				},
+				emit: emitIfActive,
+			});
+
+			if (runCancelled) {
+				emitIfActive("error", "Remote deployment cancelled.");
+				throw new Error("Remote deployment cancelled.");
+			}
+
+			const sshArgs = buildSshDeployArgs(validated);
 			const child = this.#spawnProcess("ssh", sshArgs);
 			spawnedChild = child;
 			this.#activeChild = child;
@@ -795,6 +903,245 @@ export class SshBotDeployer {
 			if (this.#deploySeq === runId) {
 				this.#deploying = false;
 			}
+		}
+	}
+
+	async #computeLocalSidecarInfo(filePath: string): Promise<{ sha256: string; size: number } | null> {
+		let stat: { isFile(): boolean; size: number; mtimeMs: number };
+		try {
+			stat = await fs.stat(filePath);
+		} catch {
+			return null;
+		}
+		if (!stat.isFile() || stat.size === 0) return null;
+		if (
+			this.#cachedSidecarDigest &&
+			this.#cachedSidecarDigest.path === filePath &&
+			this.#cachedSidecarDigest.size === stat.size &&
+			this.#cachedSidecarDigest.mtimeMs === stat.mtimeMs
+		) {
+			return { sha256: this.#cachedSidecarDigest.sha256, size: stat.size };
+		}
+
+		const hash = createHash("sha256");
+		const deferred = Promise.withResolvers<string>();
+		const stream = createReadStream(filePath);
+		stream.on("data", chunk => {
+			hash.update(chunk);
+		});
+		stream.on("error", err => deferred.reject(err));
+		stream.on("end", () => deferred.resolve(hash.digest("hex")));
+
+		try {
+			const sha256 = await deferred.promise;
+			this.#cachedSidecarDigest = { path: filePath, size: stat.size, mtimeMs: stat.mtimeMs, sha256 };
+			return { sha256, size: stat.size };
+		} catch {
+			return null;
+		}
+	}
+
+	async #syncLocalSidecarIfCompatible(
+		validated: ValidatedRemoteDeployRequest,
+		hooks: {
+			isCancelled: () => boolean;
+			setActiveChild: (child: ChildProcess | null) => void;
+			setUploadCleanup: (fn: (() => void) | null) => void;
+			emit: (phase: RemoteDeployPhase, message: string) => void;
+		},
+	): Promise<void> {
+		if (validated.backend === "docker") return;
+		if (!this.#localSidecarPath) return;
+		const localPlatform = normalizeTargetPlatform(this.#localPlatform);
+		const localArch = normalizeTargetArch(this.#localArch);
+		if (!localPlatform || !localArch) return;
+
+		const localInfo = await this.#computeLocalSidecarInfo(this.#localSidecarPath);
+		if (!localInfo || hooks.isCancelled()) return;
+
+		const remoteDirArg = validated.remoteDir ?? "~/.omp-bot-host";
+		const probeCmd = [
+			"sh -c",
+			shellSingleQuote(REMOTE_SIDECAR_PROBE_SCRIPT),
+			"_",
+			shellSingleQuote(remoteDirArg),
+			shellSingleQuote(validated.backend),
+		].join(" ");
+		const probeArgs = [...buildSshBaseArgs(validated), probeCmd];
+
+		const probeChild = this.#spawnProcess("ssh", probeArgs);
+		hooks.setActiveChild(probeChild);
+		const probeDeferred = Promise.withResolvers<{
+			os: string;
+			arch: string;
+			resolvedBackend: string;
+			remoteSha: string;
+			hasGunzip: boolean;
+		} | null>();
+		let probeSettled = false;
+		let probeStdout = "";
+		let probeKillTimer: NodeJS.Timeout | null = null;
+		const probeTimer = setTimeout(() => {
+			probeKillTimer = terminateChildWithEscalation(probeChild);
+		}, SIDECAR_PROBE_TIMEOUT_MS);
+
+		const finishProbe = (
+			result: {
+				os: string;
+				arch: string;
+				resolvedBackend: string;
+				remoteSha: string;
+				hasGunzip: boolean;
+			} | null,
+		) => {
+			clearTimeout(probeTimer);
+			if (probeKillTimer) {
+				clearTimeout(probeKillTimer);
+				probeKillTimer = null;
+			}
+			hooks.setActiveChild(null);
+			if (probeSettled) return;
+			probeSettled = true;
+			probeDeferred.resolve(result);
+		};
+
+		probeChild.stdout?.on("data", (chunk: Buffer) => {
+			probeStdout += chunk.toString("utf8");
+		});
+		probeChild.on("error", () => finishProbe(null));
+		probeChild.on("close", code => {
+			if (code !== 0) {
+				finishProbe(null);
+				return;
+			}
+			for (const line of probeStdout.split(/\r?\n/)) {
+				const match = SIDECAR_PROBE_PATTERN.exec(line.trim());
+				if (match?.[1]) {
+					const [os = "", arch = "", resolvedBackend = "", remoteSha = "", hasGunzip = "0"] = match[1].split("|");
+					finishProbe({
+						os,
+						arch,
+						resolvedBackend,
+						remoteSha: remoteSha.trim().toLowerCase(),
+						hasGunzip: hasGunzip.trim() === "1",
+					});
+					return;
+				}
+			}
+			finishProbe(null);
+		});
+		probeChild.stdin?.on("error", () => {});
+		try {
+			probeChild.stdin?.end();
+		} catch {
+			// ignore
+		}
+
+		const probeResult = await probeDeferred.promise;
+		if (!probeResult || hooks.isCancelled()) return;
+		if (probeResult.resolvedBackend !== "native") return;
+
+		const remotePlatform = normalizeTargetPlatform(probeResult.os);
+		const remoteArch = normalizeTargetArch(probeResult.arch);
+		if (remotePlatform !== localPlatform || remoteArch !== localArch) return;
+
+		if (probeResult.remoteSha === localInfo.sha256) {
+			hooks.emit("uploading-config", "Remote omp sidecar already matches local version.");
+			return;
+		}
+
+		const totalMb = Math.max(1, Math.round(localInfo.size / (1024 * 1024)));
+		hooks.emit(
+			"uploading-config",
+			`Syncing local omp sidecar (${localPlatform}/${localArch}, ${totalMb} MB) over SSH…`,
+		);
+
+		const useGzip = probeResult.hasGunzip;
+		const receiveCmd = [
+			"sh -c",
+			shellSingleQuote(REMOTE_SIDECAR_RECEIVE_SCRIPT),
+			"_",
+			shellSingleQuote(remoteDirArg),
+			shellSingleQuote(localInfo.sha256),
+			shellSingleQuote(useGzip ? "1" : "0"),
+		].join(" ");
+		const uploadArgs = [...buildSshBaseArgs(validated), receiveCmd];
+		const uploadChild = this.#spawnProcess("ssh", uploadArgs);
+		hooks.setActiveChild(uploadChild);
+
+		const uploadDeferred = Promise.withResolvers<{ ok: boolean; err: string }>();
+		let uploadSettled = false;
+		let uploadStderr = "";
+		let transferred = 0;
+		let lastReportedAt = 0;
+
+		const readStream = createReadStream(this.#localSidecarPath);
+		const gzipStream = useGzip ? createGzip({ level: 1 }) : null;
+		const progressStream = new Transform({
+			transform(chunk: Buffer, _encoding, callback) {
+				transferred += chunk.length;
+				const now = Date.now();
+				if (now - lastReportedAt >= SIDECAR_UPLOAD_PROGRESS_INTERVAL_MS || transferred >= localInfo.size) {
+					lastReportedAt = now;
+					const pct = Math.min(100, Math.round((transferred / localInfo.size) * 100));
+					const sentMb = Math.min(totalMb, Math.round(transferred / (1024 * 1024)));
+					hooks.emit("uploading-config", `Syncing local omp sidecar (${pct}% · ${sentMb}/${totalMb} MB)…`);
+				}
+				callback(null, chunk);
+			},
+		});
+
+		const destroyStreams = () => {
+			readStream.destroy();
+			progressStream.destroy();
+			gzipStream?.destroy();
+		};
+		hooks.setUploadCleanup(destroyStreams);
+
+		const finishUpload = (ok: boolean, err = "") => {
+			hooks.setUploadCleanup(null);
+			hooks.setActiveChild(null);
+			if (uploadSettled) return;
+			uploadSettled = true;
+			if (!ok) destroyStreams();
+			uploadDeferred.resolve({ ok, err });
+		};
+
+		uploadChild.stderr?.on("data", (chunk: Buffer) => {
+			uploadStderr += chunk.toString("utf8");
+		});
+		uploadChild.stdin?.on("error", () => {});
+		readStream.on("error", err => finishUpload(false, err.message));
+		progressStream.on("error", err => finishUpload(false, err.message));
+		gzipStream?.on("error", err => finishUpload(false, err.message));
+		uploadChild.on("error", err => finishUpload(false, err.message));
+		uploadChild.on("close", code => {
+			if (code === 0) {
+				finishUpload(true);
+			} else {
+				finishUpload(false, uploadStderr.trim() || `exit ${code ?? "null"}`);
+			}
+		});
+
+		if (uploadChild.stdin) {
+			if (gzipStream) {
+				readStream.pipe(progressStream).pipe(gzipStream).pipe(uploadChild.stdin);
+			} else {
+				readStream.pipe(progressStream).pipe(uploadChild.stdin);
+			}
+		} else {
+			finishUpload(false, "SSH stdin stream unavailable");
+		}
+
+		const uploadOutcome = await uploadDeferred.promise;
+		if (hooks.isCancelled()) return;
+		if (uploadOutcome.ok) {
+			hooks.emit("uploading-config", "Local omp sidecar synced and verified on remote host.");
+		} else {
+			hooks.emit(
+				"uploading-config",
+				`Local sidecar SSH sync skipped (${uploadOutcome.err}); installer will provision sidecar remotely.`,
+			);
 		}
 	}
 

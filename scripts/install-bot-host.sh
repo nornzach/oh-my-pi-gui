@@ -872,19 +872,41 @@ install_native_host() {
       hostDir: process.argv[2],
       explicitBin: process.argv[3] === "1",
     });
-    process.stdout.write(`${res.supportsConnectorRpc ? "1" : "0"}|${res.source}|${res.binPath}`);
+    const diag = (res.diagnostic || "").replace(/[\r\n|]+/g, " ").trim();
+    process.stdout.write(`${res.supportsConnectorRpc ? "1" : "0"}|${res.source}|${res.binPath}|${diag}`);
   ' "$CURRENT_OMP_BIN" "$INSTALL_DIR" "$EXPLICIT_OMP_BIN_FLAG" 2>/dev/null || true)"
-  OMP_SUPPORTS_RPC="${OMP_PROBE_OUT%%|*}"
-  OMP_REST="${OMP_PROBE_OUT#*|}"
-  OMP_BIN="${OMP_REST#*|}"
-  if [ "$OMP_PROBE_OUT" = "$OMP_BIN" ]; then
-    OMP_BIN=""
-    OMP_SUPPORTS_RPC="0"
+  IFS='|' read -r OMP_SUPPORTS_RPC OMP_SOURCE OMP_BIN OMP_DIAG <<< "$OMP_PROBE_OUT" || true
+  OMP_SUPPORTS_RPC="${OMP_SUPPORTS_RPC:-0}"
+  OMP_BIN="${OMP_BIN:-}"
+  OMP_DIAG="${OMP_DIAG:-}"
+  if [ "$OMP_SUPPORTS_RPC" != "1" ] && [ -n "$OMP_DIAG" ]; then
+    echo "[omp-bot-host] Sidecar auto-provision note: $OMP_DIAG" >&2
   fi
   if [ -z "$OMP_BIN" ] || [ ! -x "$OMP_BIN" ]; then
     if ! command -v omp >/dev/null 2>&1; then
       echo "[phase:pulling-images] Falling back to npm omp CLI installation..."
-      "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent
+      NPM_FALLBACK_OK="0"
+      for npm_attempt in 1 2; do
+        if "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent; then
+          NPM_FALLBACK_OK="1"
+          break
+        fi
+        if [ "$npm_attempt" -lt 2 ]; then
+          echo "[omp-bot-host] npm install attempt ${npm_attempt} failed, retrying..." >&2
+          sleep 2
+        fi
+      done
+      if [ "$NPM_FALLBACK_OK" != "1" ] && [ -z "${NPM_CONFIG_REGISTRY:-}${BUN_CONFIG_REGISTRY:-}" ]; then
+        echo "[phase:pulling-images] Retrying npm omp CLI installation via npmmirror..."
+        if NPM_CONFIG_REGISTRY="https://registry.npmmirror.com" "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent --registry=https://registry.npmmirror.com; then
+          NPM_FALLBACK_OK="1"
+        fi
+      fi
+      if [ "$NPM_FALLBACK_OK" != "1" ]; then
+        echo "[omp-bot-host] Failed to provision omp CLI: fork sidecar download (${OMP_DIAG:-unavailable}) and npm fallback both failed." >&2
+        echo "[omp-bot-host] Remediation: ensure outbound HTTPS access to GitHub/npm (or configure proxy), install omp.app on this Mac, or re-deploy from omp GUI so it pushes the local sidecar directly over SSH." >&2
+        exit 1
+      fi
       export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
     fi
     OMP_BIN="${OMP_BOT_BIN:-$(command -v omp || true)}"

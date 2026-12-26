@@ -890,6 +890,7 @@ if (gotLock) {
 					remoteDeployer = new SshBotDeployer({
 						installerScriptPath:
 							installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+						localSidecarPath: resolveBundledOmp(),
 						onProgress: progress => {
 							for (const win of windowManager.getAllWindows()) {
 								if (!win.isDestroyed() && !win.webContents.isDestroyed()) {

@@ -1,9 +1,11 @@
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteDeployProgress } from "../../shared/bot-protocol";
 import { buildSshDeployArgs, parseSshTarget, SshBotDeployer, validateRemoteDeployRequest } from "./ssh-deployer";
@@ -14,11 +16,14 @@ class FakeChildProcess extends EventEmitter {
 	readonly stderr = new PassThrough();
 	killed = false;
 	written = "";
+	readonly writtenChunks: Buffer[] = [];
 
 	constructor() {
 		super();
 		this.stdin.on("data", chunk => {
-			this.written += chunk.toString("utf8");
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			this.writtenChunks.push(buf);
+			this.written += buf.toString("utf8");
 		});
 	}
 
@@ -498,5 +503,210 @@ describe("SshBotDeployer", () => {
 		expect(message).not.toContain("1% (2/132)");
 		expect(message).not.toContain("Created symlink");
 		expect(progress.some(p => p.message.includes("1% (2/132)"))).toBe(false);
+	});
+
+	it("syncs matching local sidecar over SSH (gzipped) before native deploy, skips when SHA matches, and skips cross-platform or docker", async () => {
+		const scriptPath = await makeInstallerScript();
+		const sidecarDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-sidecar-"));
+		cleanups.push(() => fs.rm(sidecarDir, { recursive: true, force: true }));
+		const sidecarPath = path.join(sidecarDir, "omp");
+		const sidecarBytes = Buffer.from("fake-darwin-arm64-omp-binary-payload-".repeat(128));
+		await fs.writeFile(sidecarPath, sidecarBytes, { mode: 0o755 });
+		const expectedSha = createHash("sha256").update(sidecarBytes).digest("hex");
+
+		// 1. Same platform/arch (darwin/arm64) + remote missing sidecar → probes, streams gzipped sidecar, then deploys.
+		const spawnedCommands: string[] = [];
+		let uploadedPayload = Buffer.alloc(0);
+		const progress: RemoteDeployProgress[] = [];
+		const deployer = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			localSidecarPath: sidecarPath,
+			localPlatform: "darwin",
+			localArch: "arm64",
+			onProgress: p => progress.push(p),
+			spawnProcess: (_cmd, args) => {
+				const remoteCmd = args.at(-1) ?? "";
+				spawnedCommands.push(remoteCmd);
+				const child = new FakeChildProcess();
+				if (remoteCmd.includes("OMP_SIDECAR_PROBE=")) {
+					queueMicrotask(() => {
+						child.stdout.write("OMP_SIDECAR_PROBE=Darwin|arm64|native||1\n");
+						child.stdout.end();
+						child.emit("close", 0, null);
+					});
+				} else if (remoteCmd.includes("omp.upload.$$")) {
+					child.stdin.on("end", () => {
+						uploadedPayload = Buffer.concat(child.writtenChunks);
+						child.emit("close", 0, null);
+					});
+				} else {
+					queueMicrotask(() => {
+						child.stdout.write("OMP_BOT_BACKEND=native\n");
+						child.stdout.write("OMP_BOT_HOST_URL=http://100.109.33.119:18780\n");
+						child.stdout.write("OMP_BOT_PAIRING_CODE=MAC123\n");
+						child.stdout.end();
+						child.emit("close", 0, null);
+					});
+				}
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		const res1 = await deployer.deploy({
+			host: "100.109.33.119",
+			username: "zach",
+			backend: "native",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		expect(res1.pairingCode).toBe("MAC123");
+		expect(spawnedCommands).toHaveLength(3);
+		expect(spawnedCommands[1]).toContain(expectedSha);
+		expect(gunzipSync(uploadedPayload).equals(sidecarBytes)).toBe(true);
+		expect(progress.some(p => p.message.includes("synced and verified"))).toBe(true);
+
+		// 2. Remote already has matching SHA-256 → skips upload (only probe + deploy).
+		const cmdsSkip: string[] = [];
+		const deployerSkip = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			localSidecarPath: sidecarPath,
+			localPlatform: "darwin",
+			localArch: "arm64",
+			spawnProcess: (_cmd, args) => {
+				const remoteCmd = args.at(-1) ?? "";
+				cmdsSkip.push(remoteCmd);
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					if (remoteCmd.includes("OMP_SIDECAR_PROBE=")) {
+						child.stdout.write(`OMP_SIDECAR_PROBE=Darwin|arm64|native|${expectedSha}|1\n`);
+					} else {
+						child.stdout.write("OMP_BOT_BACKEND=native\n");
+						child.stdout.write("OMP_BOT_HOST_URL=http://100.109.33.119:18780\n");
+						child.stdout.write("OMP_BOT_PAIRING_CODE=MAC456\n");
+					}
+					child.stdout.end();
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const res2 = await deployerSkip.deploy({
+			host: "100.109.33.119",
+			username: "zach",
+			backend: "native",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		expect(res2.pairingCode).toBe("MAC456");
+		expect(cmdsSkip).toHaveLength(2);
+
+		// 3. Cross-platform (darwin/arm64 → Linux/x86_64) skips upload (only probe + deploy).
+		const cmdsCross: string[] = [];
+		const deployerCross = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			localSidecarPath: sidecarPath,
+			localPlatform: "darwin",
+			localArch: "arm64",
+			spawnProcess: (_cmd, args) => {
+				const remoteCmd = args.at(-1) ?? "";
+				cmdsCross.push(remoteCmd);
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					if (remoteCmd.includes("OMP_SIDECAR_PROBE=")) {
+						child.stdout.write("OMP_SIDECAR_PROBE=Linux|x86_64|native||1\n");
+					} else {
+						child.stdout.write("OMP_BOT_BACKEND=native\n");
+						child.stdout.write("OMP_BOT_HOST_URL=http://10.0.0.5:18780\n");
+						child.stdout.write("OMP_BOT_PAIRING_CODE=LNX789\n");
+					}
+					child.stdout.end();
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const res3 = await deployerCross.deploy({
+			host: "10.0.0.5",
+			username: "ubuntu",
+			backend: "native",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		expect(res3.pairingCode).toBe("LNX789");
+		expect(cmdsCross).toHaveLength(2);
+
+		// 4. Docker backend skips even the sidecar probe (1 command: deploy only).
+		const cmdsDocker: string[] = [];
+		const deployerDocker = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			localSidecarPath: sidecarPath,
+			localPlatform: "darwin",
+			localArch: "arm64",
+			spawnProcess: (_cmd, args) => {
+				cmdsDocker.push(args.at(-1) ?? "");
+				const child = new FakeChildProcess();
+				queueMicrotask(() => {
+					child.stdout.write("OMP_BOT_BACKEND=docker\n");
+					child.stdout.write("OMP_BOT_HOST_URL=http://10.0.0.6:18780\n");
+					child.stdout.write("OMP_BOT_PAIRING_CODE=DCK111\n");
+					child.stdout.end();
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+		const res4 = await deployerDocker.deploy({
+			host: "10.0.0.6",
+			username: "ubuntu",
+			backend: "docker",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		expect(res4.pairingCode).toBe("DCK111");
+		expect(cmdsDocker).toHaveLength(1);
+
+		// 5. Upload failure falls back cleanly to installer script instead of aborting deployment.
+		const cmdsFallback: string[] = [];
+		const deployerFallback = new SshBotDeployer({
+			installerScriptPath: scriptPath,
+			localSidecarPath: sidecarPath,
+			localPlatform: "darwin",
+			localArch: "arm64",
+			spawnProcess: (_cmd, args) => {
+				const remoteCmd = args.at(-1) ?? "";
+				cmdsFallback.push(remoteCmd);
+				const child = new FakeChildProcess();
+				if (remoteCmd.includes("OMP_SIDECAR_PROBE=")) {
+					queueMicrotask(() => {
+						child.stdout.write("OMP_SIDECAR_PROBE=Darwin|arm64|native||0\n");
+						child.stdout.end();
+						child.emit("close", 0, null);
+					});
+				} else if (remoteCmd.includes("omp.upload.$$")) {
+					queueMicrotask(() => {
+						child.stderr.write("No space left on device\n");
+						child.emit("close", 1, null);
+					});
+				} else {
+					queueMicrotask(() => {
+						child.stdout.write("OMP_BOT_BACKEND=native\n");
+						child.stdout.write("OMP_BOT_HOST_URL=http://100.109.33.119:18780\n");
+						child.stdout.write("OMP_BOT_PAIRING_CODE=FBK222\n");
+						child.stdout.end();
+						child.emit("close", 0, null);
+					});
+				}
+				return child as unknown as ChildProcess;
+			},
+		});
+		const res5 = await deployerFallback.deploy({
+			host: "100.109.33.119",
+			username: "zach",
+			backend: "native",
+			exposureMode: "direct",
+			syncAuth: false,
+		});
+		expect(res5.pairingCode).toBe("FBK222");
+		expect(cmdsFallback).toHaveLength(3);
 	});
 });

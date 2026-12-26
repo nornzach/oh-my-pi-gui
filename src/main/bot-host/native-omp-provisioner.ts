@@ -32,6 +32,7 @@ export interface EnsureNativeForkOmpResult {
 	upgraded: boolean;
 	supportsConnectorRpc: boolean;
 	source: "managed-bin" | "current-bin" | "macos-app" | "github-release" | "docker-image" | "fallback";
+	diagnostic?: string;
 }
 
 function sidecarAssetName(platform: NodeJS.Platform, arch: string): string | null {
@@ -59,20 +60,30 @@ async function sha256OfFile(filePath: string): Promise<string> {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
+function isTransientHttpStatus(status: number): boolean {
+	return status === 408 || status === 429 || status >= 500;
+}
+
 async function defaultFetchExpectedSha256(shaUrl: string): Promise<string | null> {
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), 15_000);
-	try {
-		const res = await fetch(shaUrl, { redirect: "follow", signal: controller.signal });
-		if (!res.ok) return null;
-		const text = (await res.text()).trim();
-		const token = text.split(/\s+/)[0] ?? "";
-		return SHA256_HEX_RE.test(token) ? token.toLowerCase() : null;
-	} catch {
-		return null;
-	} finally {
-		clearTimeout(timer);
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 15_000);
+		try {
+			const res = await fetch(shaUrl, { redirect: "follow", signal: controller.signal });
+			if (res.ok) {
+				const text = (await res.text()).trim();
+				const token = text.split(/\s+/)[0] ?? "";
+				return SHA256_HEX_RE.test(token) ? token.toLowerCase() : null;
+			}
+			if (!isTransientHttpStatus(res.status)) return null;
+		} catch {
+			// retry transient network failure
+		} finally {
+			clearTimeout(timer);
+		}
+		if (attempt === 0) await Bun.sleep(1_000);
 	}
+	return null;
 }
 
 /**
@@ -176,22 +187,80 @@ export async function probeOmpSupportsConnectorRpc(ompBin: string): Promise<bool
 	}
 }
 
-async function defaultDownloadBinary(url: string, destPath: string): Promise<boolean> {
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
-	try {
-		const res = await fetch(url, { redirect: "follow", signal: controller.signal });
-		if (!res.ok) return false;
-		const bytes = new Uint8Array(await res.arrayBuffer());
-		if (bytes.byteLength < 1024 * 1024) return false;
-		await fs.writeFile(destPath, bytes, { mode: 0o755 });
-		await fs.chmod(destPath, 0o755);
-		return true;
-	} catch {
-		return false;
-	} finally {
-		clearTimeout(timer);
+interface DownloadAttemptOutcome {
+	ok: boolean;
+	reason?: string;
+}
+
+async function defaultDownloadBinaryWithDetail(url: string, destPath: string): Promise<DownloadAttemptOutcome> {
+	let lastReason = "download failed";
+	let hardClientError = false;
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+		try {
+			const res = await fetch(url, { redirect: "follow", signal: controller.signal });
+			if (!res.ok) {
+				lastReason = `HTTP ${res.status}`;
+				if (!isTransientHttpStatus(res.status)) {
+					hardClientError = true;
+					return { ok: false, reason: lastReason };
+				}
+			} else {
+				const bytes = new Uint8Array(await res.arrayBuffer());
+				if (bytes.byteLength < 1024 * 1024) {
+					return { ok: false, reason: `unexpected small payload (${bytes.byteLength} bytes)` };
+				}
+				await fs.writeFile(destPath, bytes, { mode: 0o755 });
+				await fs.chmod(destPath, 0o755);
+				return { ok: true };
+			}
+		} catch (err) {
+			lastReason = err instanceof Error ? err.message : String(err);
+		} finally {
+			clearTimeout(timer);
+		}
+		if (attempt === 0) await Bun.sleep(1_500);
 	}
+
+	// Fall back to curl on transient fetch/TLS/proxy failures (never on HTTP 404/403).
+	if (!hardClientError) {
+		const curlBin = Bun.which("curl");
+		if (curlBin) {
+			const res = await runCmd(
+				[
+					curlBin,
+					"-fsSL",
+					"--retry",
+					"2",
+					"--retry-delay",
+					"1",
+					"--connect-timeout",
+					"15",
+					"--max-time",
+					"120",
+					"-o",
+					destPath,
+					url,
+				],
+				DOWNLOAD_TIMEOUT_MS + 10_000,
+			);
+			if (res.exitCode === 0) {
+				try {
+					const st = await fs.stat(destPath);
+					if (st.isFile() && st.size >= 1024 * 1024) {
+						await fs.chmod(destPath, 0o755);
+						return { ok: true };
+					}
+					lastReason = `curl downloaded unexpected small payload (${st.size} bytes)`;
+				} catch {
+					// fall through
+				}
+			}
+		}
+	}
+
+	return { ok: false, reason: lastReason };
 }
 
 async function runCmd(args: string[], timeoutMs: number): Promise<{ stdout: string; exitCode: number }> {
@@ -253,9 +322,10 @@ export async function ensureNativeForkOmpBinary(
 	const platform = options.platform ?? process.platform;
 	const arch = options.arch ?? process.arch;
 	const probe = options.probe ?? probeOmpSupportsConnectorRpc;
-	const download = options.download ?? defaultDownloadBinary;
+	const customDownload = options.download;
 	const fetchExpectedSha256 = options.fetchExpectedSha256 ?? defaultFetchExpectedSha256;
 	const extractFromDocker = options.extractFromDocker ?? defaultExtractFromDocker;
+	const diagnostics: string[] = [];
 
 	const managedDir = path.join(options.hostDir, "bin");
 	const managedBin = path.join(managedDir, "omp");
@@ -342,10 +412,15 @@ export async function ensureNativeForkOmpBinary(
 		try {
 			const url = `${DEFAULT_SIDECAR_RELEASE_BASE}/${assetName}`;
 			const expectedSha = await fetchExpectedSha256(`${url}.sha256`);
-			if (await download(url, tmpBin)) {
+			const outcome: DownloadAttemptOutcome = customDownload
+				? { ok: await customDownload(url, tmpBin) }
+				: await defaultDownloadBinaryWithDetail(url, tmpBin);
+			if (outcome.ok) {
 				const actualSha = await sha256OfFile(tmpBin).catch(() => "");
 				const digestOk = !expectedSha || (actualSha !== "" && actualSha === expectedSha);
-				if (digestOk && (await probe(tmpBin))) {
+				if (!digestOk) {
+					diagnostics.push(`${assetName} SHA-256 verification failed`);
+				} else if (await probe(tmpBin)) {
 					await fs.rename(tmpBin, managedBin);
 					if (actualSha) {
 						await fs.writeFile(managedShaFile, `${actualSha}\n`, { mode: 0o600 }).catch(() => undefined);
@@ -356,11 +431,17 @@ export async function ensureNativeForkOmpBinary(
 						supportsConnectorRpc: true,
 						source: "github-release",
 					};
+				} else {
+					diagnostics.push(`${assetName} failed connector RPC probe`);
 				}
+			} else {
+				diagnostics.push(`GitHub Release ${assetName} unavailable (${outcome.reason ?? "download failed"})`);
 			}
 		} finally {
 			await fs.rm(tmpBin, { force: true }).catch(() => undefined);
 		}
+	} else {
+		diagnostics.push(`no prebuilt sidecar asset mapping for ${platform}/${arch}`);
 	}
 
 	if (platform === "linux") {
@@ -400,5 +481,6 @@ export async function ensureNativeForkOmpBinary(
 		upgraded: false,
 		supportsConnectorRpc: false,
 		source: "fallback",
+		...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
 	};
 }

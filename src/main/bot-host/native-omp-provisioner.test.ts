@@ -152,4 +152,46 @@ describe("native-omp-provisioner", () => {
 		expect(res3.source).toBe("docker-image");
 		expect(dockerPullFlags).toEqual([false, true]);
 	});
+
+	test("resolves macOS darwin-arm64 and darwin-amd64 sidecar assets and reports fallback diagnostics", async () => {
+		const hostDir = await makeTempDir("omp-host-prov-darwin-");
+		const requestedUrls: string[] = [];
+		const payload = "fake-darwin-arm64-sidecar";
+		const sha = createHash("sha256").update(payload).digest("hex");
+
+		const resOk = await ensureNativeForkOmpBinary({
+			currentBin: "",
+			hostDir,
+			platform: "darwin",
+			arch: "arm64",
+			probe: async bin => bin.includes("omp.tmp") || bin === path.join(hostDir, "bin", "omp"),
+			fetchExpectedSha256: async () => sha,
+			download: async (url, dest) => {
+				requestedUrls.push(url);
+				await fs.writeFile(dest, payload, { mode: 0o755 });
+				return true;
+			},
+		});
+		expect(resOk.supportsConnectorRpc).toBe(true);
+		expect(resOk.source).toBe("github-release");
+		expect(requestedUrls[0]).toContain("omp-darwin-arm64");
+
+		const hostDirFail = await makeTempDir("omp-host-prov-darwin-fail-");
+		const resFail = await ensureNativeForkOmpBinary({
+			currentBin: "",
+			hostDir: hostDirFail,
+			platform: "darwin",
+			arch: "x64",
+			probe: async () => false,
+			fetchExpectedSha256: async () => null,
+			download: async url => {
+				requestedUrls.push(url);
+				return false;
+			},
+		});
+		expect(resFail.supportsConnectorRpc).toBe(false);
+		expect(resFail.source).toBe("fallback");
+		expect(requestedUrls[1]).toContain("omp-darwin-amd64");
+		expect(resFail.diagnostic).toContain("omp-darwin-amd64");
+	});
 });

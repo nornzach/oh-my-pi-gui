@@ -19,6 +19,7 @@ on:
 permissions:
   contents: write
   packages: write
+  actions: read
 
 jobs:
   publish-control:
@@ -135,3 +136,117 @@ jobs:
             ${{ inputs.tag != '' && format('ghcr.io/nornzach/omp-bot-headless:{0}', inputs.tag) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  build-macos-sidecars:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+            asset: omp-darwin-arm64
+            sidecar: omp
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+            asset: omp-darwin-amd64
+            sidecar: omp.x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nornzach/oh-my-pi
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: core/packages/gui
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: core/package.json
+      - name: Install workspace dependencies
+        working-directory: core
+        run: bun install
+      - name: Record macOS native toolchain identity
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = '${{ matrix.machine }}'
+          rustc_ver=$(rustc --version 2>/dev/null || echo none)
+          macos_ver=$(sw_vers -productVersion 2>/dev/null || echo unknown)
+          sdk_ver=$(xcrun --show-sdk-version 2>/dev/null || echo unknown)
+          printf 'value=%s | macos=%s | sdk=%s | machine=%s | profile=ci\n' \
+            "$rustc_ver" "$macos_ver" "$sdk_ver" "$(uname -m)" >> "$GITHUB_OUTPUT"
+      - name: Restore verified native addon cache
+        id: native-cache
+        uses: ./core/packages/gui/.github/actions/native-cache-restore
+        with:
+          core_dir: core
+          gui_dir: core/packages/gui
+          target: darwin-${{ matrix.arch }}
+          addon_filename: pi_natives.darwin-${{ matrix.arch }}.node
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          extra: profile=ci
+          gh_token: ${{ github.token }}
+      - name: Build native addon from Core source
+        if: steps.native-cache.outputs.hit != 'true'
+        working-directory: core
+        env:
+          OMP_NATIVE_CARGO_PROFILE: ci
+        run: |
+          set -euo pipefail
+          bun --cwd=packages/natives run build
+          test -s "packages/natives/native/pi_natives.darwin-${{ matrix.arch }}.node"
+      - name: Compile and smoke-test macOS sidecar
+        working-directory: core/packages/gui
+        run: |
+          set -euo pipefail
+          mkdir -p resources
+          bun scripts/build-bundled-omp.ts --out "$PWD/resources/${{ matrix.sidecar }}"
+          test "$(lipo -archs "$PWD/resources/${{ matrix.sidecar }}")" = '${{ matrix.machine }}'
+          bun scripts/smoke-sidecar.mjs "$PWD/resources/${{ matrix.sidecar }}"
+          mkdir -p /tmp/sidecar-out
+          cp "$PWD/resources/${{ matrix.sidecar }}" "/tmp/sidecar-out/${{ matrix.asset }}"
+          shasum -a 256 "/tmp/sidecar-out/${{ matrix.asset }}" | awk '{print $1}' > "/tmp/sidecar-out/${{ matrix.asset }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-${{ matrix.asset }}
+          path: /tmp/sidecar-out/*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-macos-sidecars:
+    needs: [publish-desktop, build-macos-sidecars]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sidecar-omp-darwin-*
+          path: /tmp/macos-sidecars
+          merge-multiple: true
+      - name: Upload standalone macOS fork sidecars for Native Bot Host
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -lh /tmp/macos-sidecars
+          if gh release view sidecar-latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload sidecar-latest \
+              /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
+              /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
+              --clobber --repo "${{ github.repository }}"
+          else
+            gh release create sidecar-latest \
+              /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
+              /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
+              --repo "${{ github.repository }}" \
+              --title "Native Bot Host Sidecars (rolling)" \
+              --notes "Prebuilt fork omp CLI sidecars (with GUI connector/MCP/plugin RPC support) for Native Bot Host installs." \
+              --prerelease
+          fi
