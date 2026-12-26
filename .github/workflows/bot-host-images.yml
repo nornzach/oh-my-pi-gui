@@ -221,7 +221,7 @@ jobs:
           if-no-files-found: error
 
   publish-macos-sidecars:
-    needs: [publish-desktop, build-macos-sidecars]
+    needs: [build-macos-sidecars]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
@@ -236,17 +236,14 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh /tmp/macos-sidecars
-          if gh release view sidecar-latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload sidecar-latest \
-              /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
-              /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
-              --clobber --repo "${{ github.repository }}"
-          else
+          if ! gh release view sidecar-latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create sidecar-latest \
-              /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
-              /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
               --repo "${{ github.repository }}" \
               --title "Native Bot Host Sidecars (rolling)" \
               --notes "Prebuilt fork omp CLI sidecars (with GUI connector/MCP/plugin RPC support) for Native Bot Host installs." \
-              --prerelease
+              --prerelease || true
           fi
+          gh release upload sidecar-latest \
+            /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
+            /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
+            --clobber --repo "${{ github.repository }}"
