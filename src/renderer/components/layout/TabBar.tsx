@@ -18,6 +18,7 @@ import {
 	ChevronDown,
 	Columns2,
 	Copy,
+	Folder,
 	FolderPlus,
 	GitBranch,
 	GitBranchPlus,
@@ -121,6 +122,8 @@ function TabChip({
 	visible,
 	label,
 	workspaceLabel,
+	projectLabel,
+	showProjectName,
 	width,
 	paired,
 	dropProps,
@@ -137,6 +140,8 @@ function TabChip({
 	visible: boolean;
 	label: string;
 	workspaceLabel: string;
+	projectLabel: string;
+	showProjectName: boolean;
 	width: TabWidth;
 	/** A half of a merged split-pair chip: the pair draws the frame and takes drops. */
 	paired: boolean;
@@ -222,7 +227,13 @@ function TabChip({
 			className={cx(
 				"no-drag group relative flex shrink cursor-pointer items-center gap-1.5 overflow-hidden text-omp-xs select-none",
 				CHIP_WIDTH[width],
-				paired ? "h-[22px] rounded-md px-1.5" : "omp-tab-unit h-6 rounded-md px-2",
+				paired
+					? showProjectName
+						? "h-[30px] rounded-md px-1.5"
+						: "h-[22px] rounded-md px-1.5"
+					: showProjectName
+						? "omp-tab-unit h-8 rounded-md px-2"
+						: "omp-tab-unit h-6 rounded-md px-2",
 				selected
 					? "bg-[var(--omp-selected-bg)] font-medium text-[var(--omp-text)]"
 					: visible || active
@@ -251,12 +262,20 @@ function TabChip({
 					{t("tabs.confirmClose")}
 				</span>
 			) : (
-				<span className="min-w-0 flex-1 leading-tight">
+				<span className={cx("min-w-0 flex-1", showProjectName ? "leading-[1.1]" : "leading-tight")}>
 					{/* Long titles truncate; the chip's tooltip carries the full title. */}
 					<span className="block truncate" data-tab-title>
 						{label}
 					</span>
-					{/* One line per tab; the workspace stays in the tooltip and for assistive tech. */}
+					{showProjectName && projectLabel !== label && (
+						<span
+							className="block truncate text-omp-xxs leading-[1.1] text-[var(--omp-muted)]"
+							data-tab-project-name
+						>
+							{projectLabel}
+						</span>
+					)}
+					{/* The workspace stays in the tooltip and for assistive tech. */}
 					<span className="sr-only" data-tab-workspace>
 						{workspaceLabel}
 					</span>
@@ -320,11 +339,13 @@ function TabChip({
 function PairChip({
 	unit,
 	onScreen,
+	tall,
 	dropProps,
 	children,
 }: {
 	unit: TabUnit;
 	onScreen: boolean;
+	tall: boolean;
 	dropProps: ChipDropProps;
 	children: ReactNode;
 }) {
@@ -336,7 +357,8 @@ function PairChip({
 			data-tab-pair=""
 			{...dropProps}
 			className={cx(
-				"omp-tab-unit no-drag relative flex h-6 shrink items-center gap-0.5 rounded-md pr-0.5 pl-1.5",
+				"omp-tab-unit no-drag relative flex shrink items-center gap-0.5 rounded-md pr-0.5 pl-1.5",
+				tall ? "h-[30px]" : "h-6",
 				onScreen
 					? "bg-[var(--omp-selected-bg)]/40 ring-1 ring-inset ring-[var(--omp-border)]"
 					: "ring-1 ring-inset ring-[var(--omp-border-muted)]",
@@ -377,6 +399,7 @@ export function TabBar({
 	const moveTab = useTabsStore(s => s.moveTab);
 	const tabWidth = useUiStore(s => s.tabWidth);
 	const tabRows = useUiStore(s => s.tabRows);
+	const tabProjectName = useUiStore(s => s.tabProjectName);
 	const hasLiveDraft = useComposerStore(s => s.draft.trim().length > 0);
 	const liveAttachmentCount = useComposerStore(s => s.images.length + s.audios.length + s.files.length);
 	const liveMessageCount = useSessionStore(s => s.messageCount);
@@ -421,6 +444,7 @@ export function TabBar({
 	};
 	const workspaceOf = (tab: SessionTab) =>
 		tab.kind === "chat" ? t("sidebar.chats") : (groupAliases[tab.cwd] ?? basename(tab.cwd) ?? tab.cwd);
+	const projectOf = (tab: SessionTab) => groupAliases[tab.cwd] ?? basename(tab.cwd) ?? tab.cwd;
 
 	// The strip tracks a drag that started on one of its chips (the split
 	// workspace listens to the same signal for its pane drop zones).
@@ -455,7 +479,7 @@ export function TabBar({
 		);
 	}, [multiRow]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: chip count, width and labels change the strip's extent.
-	useLayoutEffect(measure, [measure, units, tabWidth, sessions]);
+	useLayoutEffect(measure, [measure, units, tabWidth, tabProjectName, sessions]);
 	useEffect(() => {
 		const strip = stripRef.current;
 		if (!strip || typeof ResizeObserver === "undefined") return;
@@ -669,6 +693,8 @@ export function TabBar({
 			visible={visible.includes(tab.id)}
 			label={labelOf(tab)}
 			workspaceLabel={workspaceOf(tab)}
+			projectLabel={projectOf(tab)}
+			showProjectName={tabProjectName}
 			width={tabWidth}
 			paired={paired}
 			dropProps={dropProps}
@@ -737,10 +763,13 @@ export function TabBar({
 			<div
 				className={
 					embedded
-						? cx("flex min-w-0 flex-1 gap-1", multiRow ? "items-start" : "h-6 items-center")
+						? cx(
+								"flex min-w-0 flex-1 gap-1",
+								multiRow ? "items-start" : tabProjectName ? "h-8 items-center" : "h-6 items-center",
+							)
 						: cx(
 								"drag-region flex shrink-0 gap-1 border-b border-[var(--omp-border-muted)] bg-[var(--omp-titlebar-bg)] px-2",
-								multiRow ? "min-h-8 items-start py-1" : "h-8 items-center",
+								multiRow ? "min-h-8 items-start py-1" : tabProjectName ? "h-10 items-center" : "h-8 items-center",
 							)
 				}
 			>
@@ -787,6 +816,7 @@ export function TabBar({
 								<PairChip
 									unit={unit}
 									onScreen={unit.tabs.some(tab => visible.includes(tab.id))}
+									tall={tabProjectName}
 									dropProps={unitDropProps(unit)}
 								>
 									{unit.tabs.map((tab, index) => (
@@ -987,6 +1017,7 @@ export function TabBar({
 					const nextTabWidth: TabWidth =
 						tabWidth === "compact" ? "default" : tabWidth === "default" ? "wide" : "compact";
 					const nextTabRows = tabRows === "multi" ? "single" : "multi";
+					const nextTabProjectName = !tabProjectName;
 					items.push(
 						{
 							id: "tab-bar-width",
@@ -1008,6 +1039,17 @@ export function TabBar({
 								setTabMenu(null);
 								void saveGuiPreference("tabRows", nextTabRows, () =>
 									useUiStore.getState().setTabRows(nextTabRows),
+								);
+							},
+						},
+						{
+							id: "tab-bar-project-name",
+							label: t("settings.gui.tabProjectName"),
+							icon: tabProjectName ? Check : Folder,
+							onSelect: () => {
+								setTabMenu(null);
+								void saveGuiPreference("tabProjectName", nextTabProjectName, () =>
+									useUiStore.getState().setTabProjectName(nextTabProjectName),
 								);
 							},
 						},

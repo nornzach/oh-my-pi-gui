@@ -275,6 +275,7 @@ export async function hotApplyImportedGuiPrefs(
 		"confirmSessionDelete",
 		"closeToTray",
 		"singleTabMode",
+		"tabProjectName",
 		"collapseLargePastes",
 		"askInline",
 		"approvalInline",
@@ -313,6 +314,9 @@ export async function hotApplyImportedGuiPrefs(
 	}
 	if (appliedGuiPrefs.tabRows === "single" || appliedGuiPrefs.tabRows === "multi") {
 		uiPatch.tabRows = appliedGuiPrefs.tabRows;
+	}
+	if (typeof appliedGuiPrefs.tabProjectName === "boolean") {
+		uiPatch.tabProjectName = appliedGuiPrefs.tabProjectName;
 	}
 	if (appliedGuiPrefs.linkOpenMode === "panel" || appliedGuiPrefs.linkOpenMode === "external") {
 		uiPatch.linkOpenMode = appliedGuiPrefs.linkOpenMode;

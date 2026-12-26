@@ -48,6 +48,8 @@ interface TestElement {
 	querySelector(selector: string): TestElement | null;
 	querySelectorAll(selector: string): TestElement[];
 	appendChild(child: TestElement): void;
+	parentElement: TestElement | null;
+	readonly childNodes: ArrayLike<TestElement>;
 }
 
 function ok(data: unknown): RpcResponse {
@@ -278,6 +280,7 @@ afterEach(async () => {
 		workspacePage: null,
 		toolsOpen: false,
 		statsDashboardOpen: false,
+		tabProjectName: false,
 	});
 	vi.restoreAllMocks();
 	omp = installMockOmp();
@@ -438,6 +441,61 @@ describe("TabBar", () => {
 		).toBe(true);
 		expect(longChip?.getAttribute("title")).toContain("A deliberately long session title");
 		expect(longChip?.querySelector("[data-tab-title]")?.getAttribute("class")).toContain("truncate");
+		expect(longChip?.querySelector("[data-tab-project-name]")).toBeNull();
+	});
+
+	it("shows the project name below the title when tabProjectName is enabled", async () => {
+		useUiStore.setState({ tabProjectName: true });
+		useTabsStore.setState({
+			tabs: [
+				{
+					kind: "agent",
+					id: "t0",
+					cwd: "/work/alpha",
+					status: "ready",
+					title: "Long session title",
+					unreadDone: false,
+				},
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		const chip = chips()[0];
+		const project = chip?.querySelector("[data-tab-project-name]");
+		expect(project?.textContent).toBe("alpha");
+		expect(project?.getAttribute("class")).toContain("truncate");
+		const titleBlock = chip?.querySelector("[data-tab-title]")?.parentElement ?? null;
+		const children = Array.from(titleBlock?.childNodes ?? []) as TestElement[];
+		const titleIndex = children.findIndex(node => node.getAttribute?.("data-tab-title") !== null);
+		const projectIndex = children.findIndex(node => node.getAttribute?.("data-tab-project-name") !== null);
+		expect(titleIndex).toBeGreaterThanOrEqual(0);
+		expect(projectIndex).toBe(titleIndex + 1);
+		expect(chip?.getAttribute("class")).toContain("h-8");
+		// Workspace stays in the tooltip and for assistive tech.
+		expect(tabWorkspaces()).toEqual(["alpha"]);
+	});
+
+	it("skips the project label when it would duplicate the title", async () => {
+		useUiStore.setState({ tabProjectName: true });
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/work/gui", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/work/alpha", status: "ready", title: "alpha", unreadDone: false },
+				{ kind: "chat", id: "t2", cwd: "/work/beta", status: "ready", title: "Quick chat", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		// A titled tab whose title equals its workspace skips the duplicate line;
+		// a chat tab keeps the workspace available since its title is generic.
+		expect(tabTitles()).toEqual(["gui", "alpha", "Quick chat"]);
+		expect(chips()[0]?.querySelector("[data-tab-project-name]")).toBeNull();
+		expect(chips()[1]?.querySelector("[data-tab-project-name]")).toBeNull();
+		expect(chips()[2]?.querySelector("[data-tab-project-name]")?.textContent).toBe("beta");
 	});
 
 	it("hides the close button at the single-tab floor and shows it with two tabs", async () => {
@@ -1075,6 +1133,19 @@ describe("TabBar chip labels (F-HYDRATE)", () => {
 		await mount(<TabBar />);
 
 		expect(tabWorkspaces()).toEqual(["Production API"]);
+	});
+
+	it("uses the workspace alias as the visible project name when tabProjectName is enabled", async () => {
+		useUiStore.setState({ tabProjectName: true });
+		useSidebarPrefs.setState({ groupAliases: { "/work/infron": "Production API" } });
+		useTabsStore.setState({
+			tabs: [{ kind: "agent", id: "t0", cwd: "/work/infron", status: "ready", title: "Release", unreadDone: false }],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		expect(chips()[0]?.querySelector("[data-tab-project-name]")?.textContent).toBe("Production API");
 	});
 
 	it("shows tab actions without requiring a context click", async () => {
