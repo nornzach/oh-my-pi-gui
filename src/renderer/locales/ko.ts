@@ -2537,6 +2537,8 @@ export const ko: Locale = {
 	"settings.gui.tabWidth.wideDesc": "긴 제목도 읽기 쉽게 표시됩니다.",
 	"settings.gui.tabRows": "탭을 여러 줄로 줄바꿈",
 	"settings.gui.tabRowsDesc": "스크롤 전에 최대 3줄까지 표시하며, 탭 바 높이가 이에 맞춰 늘어납니다.",
+	"settings.gui.tabProjectName": "탭에 프로젝트 이름 표시",
+	"settings.gui.tabProjectNameDesc": "각 탭의 세션 제목 아래에 프로젝트 이름을 표시합니다.",
 	"settings.gui.singleTabMode": "단일 탭 모드",
 	"settings.gui.singleTabModeDesc":
 		"유휴 세션을 열 때 현재 탭을 재사용하며, 실행 중인 세션은 확인 대화상자 없이 백그라운드에서 계속 실행되어 언제든 다시 돌아올 수 있습니다.",

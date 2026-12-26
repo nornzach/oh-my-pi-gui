@@ -2556,6 +2556,8 @@ export const ru: Record<string, string> = {
 	"settings.gui.tabWidth.wideDesc": "Длинные названия остаются читаемыми.",
 	"settings.gui.tabRows": "Переносить вкладки на несколько строк",
 	"settings.gui.tabRowsDesc": "До трёх строк, дальше прокрутка; панель растёт по высоте.",
+	"settings.gui.tabProjectName": "Показывать имя проекта на вкладках",
+	"settings.gui.tabProjectNameDesc": "Показывать имя проекта под заголовком сессии на каждой вкладке.",
 	"settings.gui.singleTabMode": "Режим одной вкладки",
 	"settings.gui.singleTabModeDesc":
 		"Переиспользовать текущую свободную вкладку при открытии сессий; запущенные сессии тихо продолжают работу в фоне и к ним можно вернуться в любой момент.",

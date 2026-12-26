@@ -391,6 +391,7 @@ export function SettingsWindow() {
 	const chatWidth = useUiStore(state => state.chatWidth);
 	const tabWidth = useUiStore(state => state.tabWidth);
 	const tabRows = useUiStore(state => state.tabRows);
+	const tabProjectName = useUiStore(state => state.tabProjectName);
 	const singleTabMode = useUiStore(state => state.singleTabMode);
 	const linkOpenMode = useUiStore(state => state.linkOpenMode);
 	const chatImagePopup = useUiStore(state => state.chatImagePopup);
@@ -665,6 +666,9 @@ export function SettingsWindow() {
 	const applyTabRows = (multi: boolean) => {
 		const next = multi ? "multi" : "single";
 		return saveGuiPreference("tabRows", next, () => useUiStore.getState().setTabRows(next));
+	};
+	const applyTabProjectName = (next: boolean) => {
+		return saveGuiPreference("tabProjectName", next, () => useUiStore.getState().setTabProjectName(next));
 	};
 	const applySingleTabMode = (next: boolean) => {
 		return saveGuiPreference("singleTabMode", next, () => useUiStore.getState().setSingleTabMode(next));
@@ -1750,6 +1754,13 @@ export function SettingsWindow() {
 																description={t("settings.gui.tabRowsDesc")}
 																label={t("settings.gui.tabRows")}
 																onChange={applyTabRows}
+															/>
+															<Toggle
+																className="omp-settings-row"
+																checked={tabProjectName}
+																description={t("settings.gui.tabProjectNameDesc")}
+																label={t("settings.gui.tabProjectName")}
+																onChange={applyTabProjectName}
 															/>
 															<div id="setting-gui-singleTabMode" className="scroll-mt-4">
 																<Toggle

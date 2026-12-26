@@ -116,6 +116,7 @@ function TabChip({
 	visible,
 	label,
 	workspaceLabel,
+	showProjectName,
 	width,
 	paired,
 	dropProps,
@@ -132,6 +133,7 @@ function TabChip({
 	visible: boolean;
 	label: string;
 	workspaceLabel: string;
+	showProjectName: boolean;
 	width: TabWidth;
 	/** A half of a merged split-pair chip: the pair draws the frame and takes drops. */
 	paired: boolean;
@@ -248,7 +250,12 @@ function TabChip({
 					<span className="block truncate" data-tab-title>
 						{label}
 					</span>
-					{/* One line per tab; the workspace stays in the tooltip and for assistive tech. */}
+					{showProjectName && (
+						<span className="block truncate text-omp-xs text-[var(--omp-muted)]" data-tab-project-name>
+							{workspaceLabel}
+						</span>
+					)}
+					{/* The workspace stays in the tooltip and for assistive tech even when shown. */}
 					<span className="sr-only" data-tab-workspace>
 						{workspaceLabel}
 					</span>
@@ -363,6 +370,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 	const moveTab = useTabsStore(s => s.moveTab);
 	const tabWidth = useUiStore(s => s.tabWidth);
 	const tabRows = useUiStore(s => s.tabRows);
+	const tabProjectName = useUiStore(s => s.tabProjectName);
 	const hasLiveDraft = useComposerStore(s => s.draft.trim().length > 0);
 	const liveAttachmentCount = useComposerStore(s => s.images.length + s.audios.length + s.files.length);
 	const liveMessageCount = useSessionStore(s => s.messageCount);
@@ -441,7 +449,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 		);
 	}, [multiRow]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: chip count, width and labels change the strip's extent.
-	useLayoutEffect(measure, [measure, units, tabWidth, sessions]);
+	useLayoutEffect(measure, [measure, units, tabWidth, tabProjectName, sessions]);
 	useEffect(() => {
 		const strip = stripRef.current;
 		if (!strip || typeof ResizeObserver === "undefined") return;
@@ -653,6 +661,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 			visible={visible.includes(tab.id)}
 			label={labelOf(tab)}
 			workspaceLabel={workspaceOf(tab)}
+			showProjectName={tabProjectName}
 			width={tabWidth}
 			paired={paired}
 			dropProps={dropProps}
@@ -965,6 +974,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					const nextTabWidth: TabWidth =
 						tabWidth === "compact" ? "default" : tabWidth === "default" ? "wide" : "compact";
 					const nextTabRows = tabRows === "multi" ? "single" : "multi";
+					const nextTabProjectName = !tabProjectName;
 					items.push(
 						{
 							id: "tab-bar-width",
@@ -985,6 +995,17 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 								setTabMenu(null);
 								void saveGuiPreference("tabRows", nextTabRows, () =>
 									useUiStore.getState().setTabRows(nextTabRows),
+								);
+							},
+						},
+						{
+							id: "tab-bar-project-name",
+							label: t("settings.gui.tabProjectName"),
+							icon: tabProjectName ? Check : FolderPlus,
+							onSelect: () => {
+								setTabMenu(null);
+								void saveGuiPreference("tabProjectName", nextTabProjectName, () =>
+									useUiStore.getState().setTabProjectName(nextTabProjectName),
 								);
 							},
 						},

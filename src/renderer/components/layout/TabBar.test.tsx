@@ -47,6 +47,8 @@ interface TestElement {
 	querySelector(selector: string): TestElement | null;
 	querySelectorAll(selector: string): TestElement[];
 	appendChild(child: TestElement): void;
+	parentElement: TestElement | null;
+	children: TestElement[];
 }
 
 function ok(data: unknown): RpcResponse {
@@ -270,7 +272,7 @@ afterEach(async () => {
 	// The arm-confirm and worktree-prompt flags live in the UI store; a chip left
 	// armed by the previous test renders ✓/✕ instead of ×, so the next test's
 	// `[aria-label="Close tab"]` query finds nothing.
-	useUiStore.setState({ armedCloseTab: null, worktreeClosePrompt: null });
+	useUiStore.setState({ armedCloseTab: null, worktreeClosePrompt: null, tabProjectName: false });
 	vi.restoreAllMocks();
 	omp = installMockOmp();
 });
@@ -430,6 +432,40 @@ describe("TabBar", () => {
 		).toBe(true);
 		expect(longChip?.getAttribute("title")).toContain("A deliberately long session title");
 		expect(longChip?.querySelector("[data-tab-title]")?.getAttribute("class")).toContain("truncate");
+		expect(longChip?.querySelector("[data-tab-project-name]")).toBeNull();
+	});
+
+	it("shows the project name above the title when tabProjectName is enabled", async () => {
+		useUiStore.setState({ tabProjectName: true });
+		useTabsStore.setState({
+			tabs: [
+				{
+					kind: "agent",
+					id: "t0",
+					cwd: "/work/alpha",
+					status: "ready",
+					title: "Long session title",
+					unreadDone: false,
+				},
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		const chip = chips()[0];
+		const titleBlock = chip?.querySelector("[data-tab-title]")?.parentElement ?? null;
+		const project = titleBlock?.querySelector("[data-tab-project-name]");
+		expect(project?.textContent).toBe("alpha");
+		expect(project?.getAttribute("class")).toContain("truncate");
+		// Project name comes after the session title in the chip.
+		const children = titleBlock?.children ?? [];
+		const projectIndex = children.findIndex(child => child.getAttribute("data-tab-project-name") !== null);
+		const titleIndex = children.findIndex(child => child.getAttribute("data-tab-title") !== null);
+		expect(projectIndex).toBeGreaterThanOrEqual(0);
+		expect(titleIndex).toBe(projectIndex - 1);
+		// Workspace still stays available for assistive tech.
+		expect(tabWorkspaces()).toEqual(["alpha"]);
 	});
 
 	it("hides the close button at the single-tab floor and shows it with two tabs", async () => {

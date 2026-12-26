@@ -2544,6 +2544,8 @@ export const zh: Record<string, string> = {
 	"settings.gui.tabWidth.wideDesc": "较长的标题也能看清。",
 	"settings.gui.tabRows": "标签页多行显示",
 	"settings.gui.tabRowsDesc": "最多三行，超出后滚动；标签栏随之变高。",
+	"settings.gui.tabProjectName": "标签页显示项目名称",
+	"settings.gui.tabProjectNameDesc": "在标签页标题下方显示项目名称。",
 	"settings.gui.singleTabMode": "单标签页模式",
 	"settings.gui.singleTabModeDesc":
 		"打开会话时复用或替换空闲标签页；当前会话正在运行时静默切走并保留在后台继续运行，随时点击即可切回。",

@@ -2551,6 +2551,8 @@ export const th: Record<string, string> = {
 	"settings.gui.tabWidth.wideDesc": "ชื่อยาวยังอ่านได้สบาย",
 	"settings.gui.tabRows": "จัดแท็บเป็นหลายแถว",
 	"settings.gui.tabRowsDesc": "ได้สูงสุดสามแถวก่อนแถบจะเลื่อน โดยแถบจะขยายให้พอดีกับจำนวนแถว",
+	"settings.gui.tabProjectName": "แสดงชื่อโปรเจกต์บนแท็บ",
+	"settings.gui.tabProjectNameDesc": "แสดงชื่อโปรเจกต์ใต้ชื่อเซสชันในแต่ละแท็บ",
 	"settings.gui.singleTabMode": "โหมดแท็บเดียว",
 	"settings.gui.singleTabModeDesc":
 		"ใช้แท็บที่ว่างอยู่ซ้ำเมื่อเปิดเซสชัน ส่วนเซสชันที่กำลังทำงานจะทำงานต่อเบื้องหลังอย่างเงียบๆ และคลิกกลับมาดูได้ตลอดเวลา",

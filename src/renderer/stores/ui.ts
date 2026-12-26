@@ -253,6 +253,8 @@ interface UiStore {
 	chatWidth: ChatWidth;
 	tabWidth: TabWidth;
 	tabRows: TabRows;
+	/** Show the workspace/project name below the session title inside each tab chip. */
+	tabProjectName: boolean;
 	/** Reuse/replace the active tab when opening sessions instead of accumulating multiple tabs (#112). */
 	singleTabMode: boolean;
 	/** Where plain left-clicks on http(s) links open: built-in browser panel or system browser (#65). */
@@ -414,6 +416,7 @@ interface UiStore {
 	setChatWidth: (width: ChatWidth) => void;
 	setTabWidth: (width: TabWidth) => void;
 	setTabRows: (rows: TabRows) => void;
+	setTabProjectName: (enabled: boolean) => void;
 	setSingleTabMode: (enabled: boolean) => void;
 	setLinkOpenMode: (mode: LinkOpenMode) => void;
 	setCollapseLargePastes: (enabled: boolean) => void;
@@ -487,6 +490,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	chatWidth: readPrepaintChatWidth(),
 	tabWidth: "default",
 	tabRows: "single",
+	tabProjectName: false,
 	singleTabMode: false,
 	linkOpenMode: "panel",
 	collapseLargePastes: true,
@@ -857,6 +861,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	setChatWidth: width => set({ chatWidth: width }),
 	setTabWidth: width => set({ tabWidth: width }),
 	setTabRows: rows => set({ tabRows: rows }),
+	setTabProjectName: enabled => set({ tabProjectName: enabled }),
 	setSingleTabMode: enabled => set({ singleTabMode: enabled }),
 	setLinkOpenMode: mode => set({ linkOpenMode: mode }),
 	setCollapseLargePastes: enabled => set({ collapseLargePastes: enabled }),
