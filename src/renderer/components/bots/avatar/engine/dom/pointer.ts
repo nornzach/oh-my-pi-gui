@@ -3,10 +3,28 @@
  * are installed while at least one avatar asks for them and removed after the
  * last one lets go.
  */
-import { setPointer } from "./clock";
+import { onAvatarClockPauseChange, setPointer } from "./clock";
 
 let users = 0;
+let paused = false;
 let detach: (() => void) | null = null;
+
+function syncListeners(): void {
+	if (typeof window === "undefined") return;
+	if (!paused && users > 0) {
+		if (!detach) detach = attach();
+	} else if (detach) {
+		detach();
+		detach = null;
+	}
+}
+
+/** Suspend global pointer listeners while the warm-mounted Bots workspace is hidden (#140). */
+onAvatarClockPauseChange(next => {
+	if (paused === next) return;
+	paused = next;
+	syncListeners();
+});
 
 function attach(): () => void {
 	const move = (e: PointerEvent) => setPointer({ x: e.clientX, y: e.clientY });
@@ -38,14 +56,13 @@ function attach(): () => void {
 /** Start tracking the pointer; call the returned function to stop. Safe to call many times. */
 export function trackPointer(): () => void {
 	if (typeof window === "undefined") return () => {};
-	if (users++ === 0) detach = attach();
+	users++;
+	syncListeners();
 	let released = false;
 	return () => {
 		if (released) return;
 		released = true;
-		if (--users === 0) {
-			detach?.();
-			detach = null;
-		}
+		users = Math.max(0, users - 1);
+		syncListeners();
 	};
 }

@@ -4,8 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { ModelInfo, ProviderInfo, RpcModelPickerResult } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
-import { useModelStore } from "../../stores/model";
+import { createModelStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
+import { type SessionRuntime, SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
 import { ModelPicker } from "./ModelPicker";
 
@@ -178,6 +179,7 @@ afterEach(async () => {
 	await act(async () => root.unmount());
 	container.remove();
 	useUiStore.setState({ modelPickerOpen: false });
+	useModelStore.getState().reset();
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
@@ -430,4 +432,219 @@ describe("ModelPicker", () => {
 		});
 		expect(useUiStore.getState().modelPickerOpen).toBe(true);
 	});
+
+	it("renders cached availableModels immediately on open while RPC refreshes are still pending (#142)", async () => {
+		const pendingLogin = Promise.withResolvers<{ success: true; command: string; data: { providers: [] } }>();
+		const pendingModels = Promise.withResolvers<{
+			models: ModelInfo[];
+			discoveryStates: [];
+			refreshPending: boolean;
+			generation: number;
+		}>();
+		const pendingPicker = Promise.withResolvers<{ success: true; command: string; data: RpcModelPickerResult }>();
+
+		(window as unknown as { omp: { rpc: { getLoginProviders: Mock } } }).omp.rpc.getLoginProviders.mockReturnValue(
+			pendingLogin.promise,
+		);
+		getModelPickerMock.mockReturnValue(pendingPicker.promise);
+		useModelStore.setState({
+			refreshAvailableModels: vi.fn(() => pendingModels.promise),
+			refreshProviders: vi.fn(async () => ({
+				providers: PROVIDERS,
+				models: MODELS,
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 1,
+			})),
+		});
+
+		// Render WITHOUT settling any of the 3 RPC promises.
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ModelPicker />
+				</I18nProvider>,
+			);
+		});
+
+		// Cached models must already be visible with no loading spinner.
+		expect(document.body.textContent).not.toContain("Loading models");
+		expect(document.body.textContent).toContain("Claude Opus 4.6");
+		expect(document.body.textContent).toContain("Anthropic");
+
+		// Resolving getModelPicker later enriches Recent models and role chips seamlessly.
+		await act(async () => {
+			pendingPicker.resolve({ success: true, command: "get_model_picker", data: PICKER_BROWSE });
+			pendingLogin.resolve({ success: true, command: "get_login_providers", data: { providers: [] } });
+			pendingModels.resolve({ models: MODELS, discoveryStates: [], refreshPending: false, generation: 2 });
+			await vi.advanceTimersByTimeAsync(20);
+		});
+		expect(document.body.querySelector('section[aria-label="Recent models"]')?.textContent).toContain("default");
+	});
+
+	it("holds the loading state on a 0-model cold start until providers settle and refreshes metadata on catalogGeneration bumps", async () => {
+		const pendingLogin = Promise.withResolvers<{ success: true; command: string; data: { providers: [] } }>();
+		(window as unknown as { omp: { rpc: { getLoginProviders: Mock } } }).omp.rpc.getLoginProviders.mockReturnValue(
+			pendingLogin.promise,
+		);
+		useModelStore.setState({
+			availableModels: [],
+			providers: [],
+			catalogGeneration: 1,
+			refreshAvailableModels: vi.fn(async () => ({
+				models: [],
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 1,
+			})),
+			refreshProviders: vi.fn(async () => ({
+				providers: [],
+				models: [],
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 1,
+			})),
+		});
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ModelPicker />
+				</I18nProvider>,
+			);
+			await vi.advanceTimersByTimeAsync(10);
+		});
+
+		// modelsPromise resolved with 0 models, but login providers is still pending:
+		// must stay in loading state rather than flashing the empty/sign-in state.
+		expect(document.body.textContent).toContain("Loading models");
+
+		await act(async () => {
+			pendingLogin.resolve({ success: true, command: "get_login_providers", data: { providers: [] } });
+			await vi.advanceTimersByTimeAsync(20);
+		});
+
+		// Once a background model_catalog_update bumps catalogGeneration while open,
+		// the picker re-fetches metadata via getModelPicker.
+		getModelPickerMock.mockClear();
+		await act(async () => {
+			useModelStore.setState({ catalogGeneration: 2 });
+			await vi.advanceTimersByTimeAsync(20);
+		});
+		expect(getModelPickerMock).toHaveBeenCalledWith("", 1000);
+	});
+
+	it("does not double-fire get_model_picker when load() itself bumps catalogGeneration, and paints same-cwd tab models in 0ms", async () => {
+		// Tab 1 in `/work/shared` loads catalog generation 2 via real createModelStore.
+		const tab1ModelStore = createModelStore(async command => ({
+			type: "response",
+			command: command.type,
+			success: true,
+			data: {
+				providers: PROVIDERS,
+				models: MODELS,
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 2,
+			},
+		}));
+		tab1ModelStore.getState().bindWorkspaceCwd("/work/shared");
+		await tab1ModelStore.getState().refreshProviders(false);
+
+		// Tab 2 in the same `/work/shared` starts with a fresh store whose own sidecar RPC is slow.
+		const slowTab2Catalog = Promise.withResolvers<{
+			type: "response";
+			command: string;
+			success: true;
+			data: {
+				providers: ProviderInfo[];
+				models: ModelInfo[];
+				discoveryStates: [];
+				refreshPending: boolean;
+				generation: number;
+			};
+		}>();
+		const tab2ModelStore = createModelStore(() => slowTab2Catalog.promise);
+		const tab2SessionStore = createSessionStoreForTest("/work/shared");
+		const runtime2: SessionRuntime = {
+			tabId: "tab-2",
+			command: async cmd => {
+				if (cmd.type === "get_model_picker") {
+					return getModelPickerMock(cmd.query, cmd.limit);
+				}
+				return { type: "response", command: cmd.type, success: true, data: {} };
+			},
+			stores: new Map<SessionRuntime["stores"] extends Map<infer K, unknown> ? K : never, never>([
+				["model", tab2ModelStore as never],
+				["session", tab2SessionStore as never],
+			]),
+		};
+
+		getModelPickerMock.mockClear();
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime2}>
+						<ModelPicker />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		// 0ms paint in Tab 2 before slowTab2Catalog resolves!
+		expect(document.body.textContent).not.toContain("Loading models");
+		expect(document.body.textContent).toContain("Anthropic");
+
+		// Now Tab 2's own catalog refresh settles and bumps catalogGeneration 0 -> 1:
+		// load() must NOT trigger a second duplicate get_model_picker("", 1000)!
+		await act(async () => {
+			slowTab2Catalog.resolve({
+				type: "response",
+				command: "get_providers",
+				success: true,
+				data: {
+					providers: PROVIDERS,
+					models: MODELS,
+					discoveryStates: [],
+					refreshPending: false,
+					generation: 1,
+				},
+			});
+			await vi.advanceTimersByTimeAsync(20);
+		});
+
+		const browseCalls = getModelPickerMock.mock.calls.filter(call => call[0] === "");
+		expect(browseCalls).toHaveLength(1);
+
+		// External model_catalog_update push (generation 3) DOES trigger refreshPickerMetadata.
+		await act(async () => {
+			tab2ModelStore.getState().applyCatalogUpdate({
+				type: "model_catalog_update",
+				models: MODELS,
+				providers: PROVIDERS,
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 3,
+			});
+			await vi.advanceTimersByTimeAsync(20);
+		});
+		const browseCallsAfterPush = getModelPickerMock.mock.calls.filter(call => call[0] === "");
+		expect(browseCallsAfterPush).toHaveLength(2);
+	});
 });
+
+function createSessionStoreForTest(cwd: string) {
+	const state = {
+		...useSessionStore.getState(),
+		cwd,
+		status: "ready" as const,
+		contextUsage: null,
+		collab: null,
+	};
+	return {
+		getState: () => state,
+		getInitialState: () => state,
+		setState: () => {},
+		subscribe: () => () => {},
+	};
+}

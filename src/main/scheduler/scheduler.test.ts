@@ -941,4 +941,46 @@ describe("a month of operation", () => {
 		expect(fired).toBeGreaterThan(600);
 		expect(missed).toBeGreaterThan(150);
 	}, 120_000);
+
+	it("maintains an accurate cached Set in store.runSessionPaths() across saveRun, deleteRun, and deleteTask", () => {
+		const scheduler = makeScheduler();
+		const taskA = created(scheduler, { title: "Task A" });
+		const taskB = created(scheduler, { title: "Task B" });
+
+		// Initial queued run without sessionPath.
+		const baseRun = {
+			taskRevision: 1,
+			trigger: "manual" as const,
+			scheduledFor: null,
+			createdAt: T0,
+			state: "queued" as const,
+			blocked: [],
+			changedFiles: [],
+			verification: { state: "none" as const },
+			review: { state: "none" as const },
+		};
+		store.saveRun({ ...baseRun, id: "r1", taskId: taskA.id });
+		expect([...store.runSessionPaths()]).toEqual([]);
+
+		// Run acquires sessionPath on transition to running/succeeded.
+		store.saveRun({ ...baseRun, id: "r1", taskId: taskA.id, state: "succeeded", sessionPath: "/sessions/r1.jsonl" });
+		store.saveRun({ ...baseRun, id: "r2", taskId: taskA.id, state: "succeeded", sessionPath: "/sessions/r2.jsonl" });
+		store.saveRun({ ...baseRun, id: "r3", taskId: taskB.id, state: "succeeded", sessionPath: "/sessions/r3.jsonl" });
+		expect(store.runSessionPaths()).toEqual(
+			new Set(["/sessions/r1.jsonl", "/sessions/r2.jsonl", "/sessions/r3.jsonl"]),
+		);
+
+		// Returned Set is isolated from caller mutation.
+		const snapshot = store.runSessionPaths();
+		snapshot.clear();
+		expect(store.runSessionPaths().size).toBe(3);
+
+		// Deleting a single run updates the cached Set immediately.
+		store.deleteRun("r1");
+		expect(store.runSessionPaths()).toEqual(new Set(["/sessions/r2.jsonl", "/sessions/r3.jsonl"]));
+
+		// Deleting an entire task removes all of that task's run session paths.
+		store.deleteTask(taskA.id);
+		expect(store.runSessionPaths()).toEqual(new Set(["/sessions/r3.jsonl"]));
+	});
 });

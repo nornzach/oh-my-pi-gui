@@ -17,18 +17,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * everything.
  */
 
-import {
-	ArrowLeft,
-	Check,
-	ChevronsUpDown,
-	MessageSquare,
-	Pause,
-	Pencil,
-	Play,
-	RefreshCw,
-	Square,
-	X,
-} from "lucide-react";
+import { ArrowLeft, Check, ChevronsUpDown, MessageSquare, Pause, Play, RefreshCw, Square, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcAgentDefinitionInfo, SubagentSnapshot } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
@@ -40,10 +29,12 @@ import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useSubagentsStore } from "../../stores/subagents";
 import { toast } from "../../stores/toast";
+import { useUiStore } from "../../stores/ui";
 import { subagentActivity } from "../agents/agent-activity";
 import { Badge, Button, Input, Modal, Spinner, type TabItem, Tabs } from "../common";
 import { hasBlockingPopup, isTopmostDialog } from "../common/dialog-layer";
 import { SwitchTrack } from "../common/SwitchTrack";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
 import { type AgentSettingsRpc, type AgentSettingsState, useAgentSettings } from "./agent-hub-settings";
 import { SubagentTranscript } from "./SubagentTranscript";
 import {
@@ -207,35 +198,21 @@ const DefinitionRow = memo(function DefinitionRow({
 	entry,
 	state,
 	busy,
-	editing,
 	onToggle,
-	onBeginModelEdit,
-	onCancelModelEdit,
 	onSaveModel,
 	onCyclePrewalk,
 }: {
 	entry: DefinitionEntry;
 	state: AgentSettingsState;
 	busy: boolean;
-	editing: boolean;
 	onToggle: (name: string, disabled: boolean) => void;
-	onBeginModelEdit: (name: string) => void;
-	onCancelModelEdit: () => void;
 	onSaveModel: (name: string, raw: string) => void;
 	onCyclePrewalk: (name: string) => void;
 }) {
 	const t = useT();
-	const [draft, setDraft] = useState("");
 	const disabled = state.disabledAgents.includes(entry.name);
 	const override = state.modelOverrides[entry.name]?.trim() || undefined;
 	const prewalk = prewalkStateOf(state.prewalkOverrides, entry.name);
-
-	// Seed the draft when this row enters edit mode.
-	useEffect(() => {
-		if (editing) setDraft(override ?? "");
-	}, [editing, override]);
-
-	const submit = () => onSaveModel(entry.name, draft);
 
 	return (
 		<div className="rounded-lg border border-(--omp-border-muted) bg-transparent px-3 py-2">
@@ -259,52 +236,21 @@ const DefinitionRow = memo(function DefinitionRow({
 			</div>
 			{entry.description && <p className="mt-1 text-omp-xs leading-relaxed text-(--omp-dim)">{entry.description}</p>}
 			<div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
-				<span className="flex items-center gap-1.5 text-omp-sm">
+				<div className="flex items-center gap-1.5 text-omp-sm">
 					<span className="text-(--omp-dim)">{t("agentHub.defs.modelLabel")}</span>
-					{editing ? (
-						<span className="flex items-center gap-1">
-							<Input
-								autoFocus
-								className="h-6 w-52 text-omp-sm"
-								disabled={busy}
-								mono
-								onChange={event => setDraft(event.target.value)}
-								onKeyDown={event => {
-									// Enter submits; Escape is owned by the Modal (closes the window),
-									// matching every other GUI dialog's edit-in-place behavior.
-									if (isImeKeyEvent(event)) return;
-									if (event.key === "Enter") submit();
-								}}
-								placeholder={t("agentHub.defs.modelPlaceholder")}
-								value={draft}
-							/>
-							<Button disabled={busy} onClick={submit} size="sm" variant="secondary">
-								{t("common.save")}
-							</Button>
-							<Button disabled={busy} onClick={onCancelModelEdit} size="sm" variant="ghost">
-								{t("common.cancel")}
-							</Button>
-						</span>
-					) : (
-						<>
-							{/* One field-like control: the value is what you click to change it. */}
-							<button
-								aria-label={`${t("agentHub.defs.modelLabel")}: ${override ?? t("agentHub.defs.modelSession")} — ${t("agentHub.defs.modelEdit")}`}
-								className={cx(
-									AGENT_FIELD_BUTTON,
-									override ? "font-mono text-(--omp-text)" : "text-(--omp-muted)",
-								)}
-								disabled={busy}
-								onClick={() => onBeginModelEdit(entry.name)}
-								title={t("agentHub.defs.modelEdit")}
-								type="button"
-							>
-								<span className="truncate">{override ?? t("agentHub.defs.modelSession")}</span>
-								<Pencil aria-hidden className="shrink-0 text-(--omp-dim)" size={11} />
-							</button>
-						</>
-					)}
-				</span>
+					<div className="min-w-44 max-w-64">
+						<ModelValueSelect
+							allowCustom
+							ariaLabel={`${t("agentHub.defs.modelLabel")}: ${override ?? t("agentHub.defs.modelSession")}`}
+							disabled={busy}
+							kind="model"
+							onCommit={value => onSaveModel(entry.name, value)}
+							placeholder={t("agentHub.defs.modelSession")}
+							triggerClassName="h-7 py-0.5 text-omp-xs"
+							value={override ?? ""}
+						/>
+					</div>
+				</div>
 				<span className="flex items-center gap-1.5 text-omp-sm">
 					<span className="text-(--omp-dim)">{t("agentHub.defs.prewalkLabel")}</span>
 					<button
@@ -333,7 +279,6 @@ function DefinitionsTab({ rpc }: { rpc: AgentSettingsRpc }) {
 	const subagents = useSubagentsStore(s => s.subagents);
 	const [query, setQuery] = useState("");
 	const [sourceFilter, setSourceFilter] = useState<DefinitionSourceFilter>("all");
-	const [editingName, setEditingName] = useState<string | null>(null);
 
 	// Start with every definition discovered for the workspace, then retain
 	// settings-only and live-session names in case a definition was removed.
@@ -399,7 +344,6 @@ function DefinitionsTab({ rpc }: { rpc: AgentSettingsRpc }) {
 			const modelOverrides = { ...state.modelOverrides };
 			if (value) modelOverrides[name] = value;
 			else delete modelOverrides[name];
-			setEditingName(null);
 			void rpc.mutate({ ...state, modelOverrides }, () =>
 				tabRpc.setSetting("task.agentModelOverrides", modelOverrides),
 			);
@@ -466,7 +410,7 @@ function DefinitionsTab({ rpc }: { rpc: AgentSettingsRpc }) {
 			</div>
 			<div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
 				{!loadedState ? (
-					rpc.loading ? (
+					rpc.loading || !rpc.error ? (
 						<div className="m-auto">
 							<Spinner label={t("common.loading")} />
 						</div>
@@ -498,11 +442,8 @@ function DefinitionsTab({ rpc }: { rpc: AgentSettingsRpc }) {
 							filtered.map(entry => (
 								<DefinitionRow
 									busy={rpc.busy || !rpc.ready}
-									editing={editingName === entry.name}
 									entry={entry}
 									key={entry.name}
-									onBeginModelEdit={setEditingName}
-									onCancelModelEdit={() => setEditingName(null)}
 									onCyclePrewalk={cyclePrewalk}
 									onSaveModel={saveModel}
 									onToggle={toggleAgent}
@@ -552,10 +493,10 @@ const HubRow = memo(function HubRow({
 	now: number;
 	/** "confirming" = inline ✓/✕ abort confirm; "working" = RPC in flight. */
 	actionState: "idle" | "confirming" | "working";
-	onView: () => void;
-	onAbort: () => void;
-	onRevive: () => void;
-	onAbortConfirm: () => void;
+	onView: (id: string) => void;
+	onAbort: (id: string) => void;
+	onRevive: (id: string) => void;
+	onAbortConfirm: (id: string) => void;
 	onAbortCancel: () => void;
 	sidecarReady: boolean;
 }) {
@@ -578,7 +519,7 @@ const HubRow = memo(function HubRow({
 			<div className="flex items-center">
 				<button
 					className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 py-2 text-left"
-					onClick={onView}
+					onClick={() => onView(agent.id)}
 					type="button"
 				>
 					<Badge dot pulse={meta.live} variant={meta.variant}>
@@ -596,7 +537,7 @@ const HubRow = memo(function HubRow({
 				<button
 					type="button"
 					title={t("agentHub.hub.viewMessages")}
-					onClick={onView}
+					onClick={() => onView(agent.id)}
 					className="omp-pressable mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-accent)"
 				>
 					<MessageSquare size={11} />
@@ -606,7 +547,7 @@ const HubRow = memo(function HubRow({
 						type="button"
 						disabled={actionState === "working" || !sidecarReady}
 						title={!sidecarReady ? t("agentHub.notConnected") : t("agentHub.hub.abortAgent")}
-						onClick={onAbort}
+						onClick={() => onAbort(agent.id)}
 						className="omp-pressable mr-2 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-error-dim) hover:text-(--omp-error) disabled:opacity-40"
 					>
 						<Square size={10} fill="currentColor" />
@@ -618,7 +559,7 @@ const HubRow = memo(function HubRow({
 							type="button"
 							disabled={!sidecarReady}
 							title={t("agentHub.hub.confirmAbort")}
-							onClick={onAbortConfirm}
+							onClick={() => onAbortConfirm(agent.id)}
 							className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] bg-transparent text-(--omp-error)"
 						>
 							<Check size={12} />
@@ -638,7 +579,7 @@ const HubRow = memo(function HubRow({
 						type="button"
 						disabled={actionState === "working" || !sidecarReady}
 						title={!sidecarReady ? t("agentHub.notConnected") : t("agentHub.hub.reviveAgent")}
-						onClick={onRevive}
+						onClick={() => onRevive(agent.id)}
 						className="omp-pressable mr-2 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-accent) disabled:opacity-40"
 					>
 						<RefreshCw size={11} />
@@ -722,7 +663,7 @@ function AgentTranscriptDrawer({ agent, onClose }: { agent: SubagentSnapshot; on
 	);
 }
 
-function HubTab() {
+function HubTab({ active }: { active: boolean }) {
 	const tabRpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const t = useT();
@@ -773,7 +714,7 @@ function HubTab() {
 	}, [subagents]);
 
 	const hasRunning = liveCount > 0;
-	const now = useNowTick(hasRunning);
+	const now = useNowTick(active && hasRunning);
 
 	// Session-scoped abort: stops the active turn (subagents included).
 	const abortTurn = useCallback(async () => {
@@ -818,10 +759,13 @@ function HubTab() {
 	// The store refresh MERGES, so finished agents survive the fetch.
 	const [rowAction, setRowAction] = useState<{ id: string; state: "confirming" | "working" } | null>(null);
 
-	const refreshSubagents = useCallback(() => {
-		if (!sidecarReady) return;
-		return refreshStoreSubagents();
-	}, [sidecarReady, refreshStoreSubagents]);
+	const refreshSubagents = useCallback(
+		(options?: { force?: boolean }) => {
+			if (!sidecarReady) return;
+			return refreshStoreSubagents(options);
+		},
+		[sidecarReady, refreshStoreSubagents],
+	);
 
 	const subagentReason = useCallback(
 		(reason: string | undefined): string => {
@@ -861,7 +805,7 @@ function HubTab() {
 					});
 					return;
 				}
-				await refreshSubagents();
+				await refreshSubagents({ force: true });
 			} catch (cause) {
 				toast({ variant: "error", title: t("agentHub.hub.abortAgentFailed"), message: String(cause) });
 			} finally {
@@ -892,7 +836,7 @@ function HubTab() {
 					});
 					return;
 				}
-				await refreshSubagents();
+				await refreshSubagents({ force: true });
 			} catch (cause) {
 				toast({ variant: "error", title: t("agentHub.hub.reviveFailed"), message: String(cause) });
 			} finally {
@@ -901,6 +845,22 @@ function HubTab() {
 			}
 		},
 		[sidecarReady, t, subagentReason, refreshSubagents, tabRpc.reviveSubagent],
+	);
+
+	const handleViewAgent = useCallback((id: string) => setViewingId(id), []);
+	const handleStartAbort = useCallback((id: string) => setRowAction({ id, state: "confirming" }), []);
+	const handleAbortAgent = useCallback(
+		(id: string) => {
+			void abortAgent(id);
+		},
+		[abortAgent],
+	);
+	const handleCancelAbort = useCallback(() => setRowAction(null), []);
+	const handleReviveAgent = useCallback(
+		(id: string) => {
+			void reviveAgent(id);
+		},
+		[reviveAgent],
 	);
 
 	return (
@@ -956,7 +916,7 @@ function HubTab() {
 								<Button
 									icon={<RefreshCw size={12} />}
 									disabled={!sidecarReady}
-									onClick={() => void refreshSubagents()}
+									onClick={() => void refreshSubagents({ force: true })}
 									size="sm"
 									title={!sidecarReady ? t("agentHub.notConnected") : t("common.retry")}
 									variant="secondary"
@@ -977,13 +937,13 @@ function HubTab() {
 						<HubRow
 							agent={agent}
 							key={agent.id}
-							now={now}
-							onView={() => setViewingId(agent.id)}
+							now={isLiveSubagentStatus(agent.status) ? now : 0}
+							onView={handleViewAgent}
 							actionState={rowAction?.id === agent.id ? rowAction.state : "idle"}
-							onAbort={() => setRowAction({ id: agent.id, state: "confirming" })}
-							onAbortConfirm={() => void abortAgent(agent.id)}
-							onAbortCancel={() => setRowAction(null)}
-							onRevive={() => void reviveAgent(agent.id)}
+							onAbort={handleStartAbort}
+							onAbortConfirm={handleAbortAgent}
+							onAbortCancel={handleCancelAbort}
+							onRevive={handleReviveAgent}
 							sidecarReady={sidecarReady}
 						/>
 					))
@@ -1003,6 +963,8 @@ function HubTab() {
 
 export function AgentHubWindow({ open, onClose, initialTab = "definitions" }: AgentHubWindowProps) {
 	const t = useT();
+	const botsOpen = useUiStore(s => s.botsOpen);
+	const active = open && !botsOpen;
 	const [tab, setTab] = useState<AgentHubTabId>(initialTab);
 	const [prevOpen, setPrevOpen] = useState(open);
 	const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
@@ -1012,8 +974,9 @@ export function AgentHubWindow({ open, onClose, initialTab = "definitions" }: Ag
 		setPrevInitialTab(initialTab);
 		if (open) setTab(initialTab);
 	}
-	const settings = useAgentSettings(open, tab === "definitions");
+	const settings = useAgentSettings(active, tab === "definitions");
 	const runningCount = useSubagentsStore(s => {
+		if (!active) return 0;
 		let count = 0;
 		for (const agent of s.subagents.values()) if (subagentActivity(agent) === "working") count += 1;
 		return count;
@@ -1042,7 +1005,7 @@ export function AgentHubWindow({ open, onClose, initialTab = "definitions" }: Ag
 					tabs={tabs}
 				/>
 				{tab === "definitions" && <DefinitionsTab rpc={settings} />}
-				{tab === "hub" && <HubTab />}
+				{tab === "hub" && <HubTab active={active} />}
 			</div>
 		</Modal>
 	);

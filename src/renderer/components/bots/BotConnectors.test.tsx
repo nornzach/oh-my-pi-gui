@@ -10,6 +10,7 @@ import type {
 } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { applyConnectorMutationToState, connectorItemKey, useBotHostStore } from "../../stores/bot-host";
+import { useUiStore } from "../../stores/ui";
 import { BotConnectorCard, BotConnectorOAuthBar, resetTrustedCatalogCacheForTests } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
@@ -93,6 +94,15 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 		document.body.innerHTML = "";
 		delete (window as unknown as { omp?: unknown }).omp;
 		resetConnectorStoreState();
+		useUiStore.setState({
+			botsOpen: false,
+			settingsOpen: false,
+			settingsTab: "gui",
+			pluginsOpen: false,
+			workspacePage: null,
+			workspaceReturnBots: false,
+			workspaceReturnSettingsTab: null,
+		});
 	});
 
 	it("renders inline connectors viewCard with trust gate, Authorize, Inspect config, and Bind MCP", async () => {
@@ -1767,5 +1777,50 @@ describe("Bot inline connectors (cards, popover, wizard, OAuth, store sync)", ()
 		});
 		expect(container.querySelector('button[aria-label="Open Plugins"]')).not.toBeNull();
 		expect(container.querySelector('button[aria-label="MCP Settings"]')).not.toBeNull();
+	});
+
+	it("routes MCP Settings to Settings → mcp over BotWindow and preserves Bots return on Open Plugins", () => {
+		useBotHostStore.setState({
+			hostMode: "local",
+			connectorSnapshot: {
+				query: "",
+				items: [],
+				connectedCount: 0,
+				installedPluginCount: 0,
+				marketplaceCount: 1,
+			},
+			connectorSnapshotBotId: "chief",
+			connectorsLoading: false,
+		});
+		useUiStore.setState({ botsOpen: true, settingsOpen: false, settingsTab: "gui" });
+
+		const onClose = vi.fn();
+		const { container } = mount(<BotConnectorPopover open botId="chief" onClose={onClose} />);
+		const mcpBtn = container.querySelector('button[aria-label="MCP Settings"]') as HTMLButtonElement | null;
+		expect(mcpBtn).not.toBeNull();
+
+		act(() => {
+			mcpBtn?.click();
+		});
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(useUiStore.getState()).toMatchObject({
+			settingsOpen: true,
+			settingsTab: "mcp",
+			botsOpen: true,
+		});
+
+		// Re-test Open Plugins: captures workspaceReturnBots so returning restores Bots.
+		useUiStore.setState({ botsOpen: true, settingsOpen: false, pluginsOpen: false, workspacePage: null });
+		const pluginsBtn = container.querySelector('button[aria-label="Open Plugins"]') as HTMLButtonElement | null;
+		expect(pluginsBtn).not.toBeNull();
+		act(() => {
+			pluginsBtn?.click();
+		});
+		expect(useUiStore.getState()).toMatchObject({
+			pluginsOpen: true,
+			workspacePage: "pluginsOpen",
+			botsOpen: false,
+			workspaceReturnBots: true,
+		});
 	});
 });

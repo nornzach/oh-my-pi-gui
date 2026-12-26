@@ -2966,4 +2966,234 @@ describe("LocalBotRuntime", () => {
 			detached: true,
 		});
 	});
+
+	it("protects bots with active OAuth, active out-of-band RPCs, or queued runs from LRU sidecar eviction", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-lru-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const sidecarsByCwd = new Map<string, FakeSidecar>();
+		const disposedCwds: string[] = [];
+		const rpcGate = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxCachedSidecars: 1,
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sidecar = new FakeSidecar(spec, async (sc, cmd) => {
+					if (cmd.type === "prompt") {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+							},
+						] as never);
+						queueMicrotask(() => {
+							sc.emit("events", [{ type: "agent_end", messages: [] }] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (cmd.type === "get_skills") {
+						await rpcGate.promise;
+					}
+				});
+				const origDispose = sidecar.dispose.bind(sidecar);
+				sidecar.dispose = () => {
+					disposedCwds.push(spec.cwd);
+					origDispose();
+				};
+				sidecarsByCwd.set(spec.cwd, sidecar);
+				return sidecar;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			rpcGate.resolve();
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const botA = runtime.getBootstrap().bots[0]!;
+		const botB = runtime.createBot({ name: "BotB" });
+		const botC = runtime.createBot({ name: "BotC" });
+
+		// Warm botA's sidecar via a normal message.
+		const runA = await runtime.sendMessage(botA.id, "warm A");
+		await vi.waitFor(() => expect(store.getRun(runA.id)?.state).toBe("succeeded"));
+		const sidecarA = sidecarsByCwd.get(botA.workDir!)!;
+		expect(sidecarA.status).toBe("ready");
+
+		// 1) Active OAuth on botA protects botA when botB runs (maxCachedSidecars = 1).
+		sidecarA.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "oauth-open-a",
+			method: "open_url",
+			url: "https://auth.example.com/a",
+		});
+		sidecarA.emit("extensionUi", {
+			type: "extension_ui_request",
+			id: "oauth-input-a",
+			method: "input",
+			title: "OAuth code",
+			authCodeFor: "oauth-open-a",
+		});
+		const runB = await runtime.sendMessage(botB.id, "warm B");
+		await vi.waitFor(() => expect(store.getRun(runB.id)?.state).toBe("succeeded"));
+		expect(sidecarA.status).toBe("ready");
+		expect(disposedCwds).not.toContain(botA.workDir!);
+		expect(disposedCwds).toContain(botB.workDir!);
+
+		// 2) Resolve OAuth on botA, then start an out-of-band RPC on botA (listSkills -> get_skills).
+		expect(runtime.submitConnectorOAuth("oauth-input-a", "code-a")).toEqual({ ok: true });
+		const skillsPromise = runtime.listSkills(botA.id);
+		await vi.waitFor(() => expect(sidecarA.commands.some(c => c.type === "get_skills")).toBe(true));
+
+		// Running botC must NOT evict botA (in-flight RPC), while truly idle botC is evicted after finishing.
+		const runC = await runtime.sendMessage(botC.id, "warm C");
+		await vi.waitFor(() => expect(store.getRun(runC.id)?.state).toBe("succeeded"));
+		expect(sidecarA.status).toBe("ready");
+		expect(disposedCwds).not.toContain(botA.workDir!);
+		expect(disposedCwds).toContain(botC.workDir!);
+
+		// 3) Once botA's RPC finishes and it becomes idle, a new run on botB evicts botA.
+		rpcGate.resolve();
+		await skillsPromise;
+		const runB2 = await runtime.sendMessage(botB.id, "evict idle A");
+		await vi.waitFor(() => expect(store.getRun(runB2.id)?.state).toBe("succeeded"));
+		expect(disposedCwds).toContain(botA.workDir!);
+	});
+
+	it("cleans #pendingBoots when a queued boot slot waiter is cancelled so subsequent runs succeed", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bootcancel-"));
+		const store = new LocalBotStore(":memory:");
+		const bootGateA = Promise.withResolvers<void>();
+		let botABootStarted = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxConcurrentBoots: 1,
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type === "prompt") {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "booted-ok" }] },
+							},
+						] as never);
+						queueMicrotask(() => {
+							sc.emit("events", [{ type: "agent_end", messages: [] }] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				});
+				if (!botABootStarted) {
+					botABootStarted = true;
+					sidecar.start = () => {
+						void bootGateA.promise.then(() => {
+							sidecar.status = "ready";
+							sidecar.emit("status", { status: "ready" });
+						});
+					};
+				}
+				return sidecar;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			bootGateA.resolve();
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const botA = runtime.getBootstrap().bots[0]!;
+		const botB = runtime.createBot({ name: "QueuedBootBot" });
+
+		// Occupy the sole boot slot with botA, then queue botB behind it and cancel botB while waiting for the slot.
+		const runA = await runtime.sendMessage(botA.id, "hold slot");
+		const runB1 = await runtime.sendMessage(botB.id, "cancel while queued");
+		await new Promise(resolve => setTimeout(resolve, 10));
+		await runtime.cancelRun(runB1.id);
+		await vi.waitFor(() => expect(store.getRun(runB1.id)?.state).toBe("cancelled"));
+
+		// Release botA's boot slot and verify a fresh run for botB boots cleanly without seeing a leaked #pendingBoots entry.
+		bootGateA.resolve();
+		await vi.waitFor(() => expect(store.getRun(runA.id)?.state).toBe("succeeded"));
+		const runB2 = await runtime.sendMessage(botB.id, "fresh run after cancel");
+		await vi.waitFor(() => expect(store.getRun(runB2.id)?.state).toBe("succeeded"));
+		expect(store.listMessages(botB.id).some(m => m.role === "assistant" && m.content === "booted-ok")).toBe(true);
+	});
+
+	it("refreshes group transcript between waves in 5+ bot groups so later waves see earlier replies and can [PASS]", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-group5-"));
+		const store = new LocalBotStore(":memory:");
+		const promptsByBotDir = new Map<string, string>();
+		let bot5Dir = "";
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxCachedSidecars: 6,
+			maxConcurrentBoots: 4,
+			createSidecar: (spec: LocalBotSidecarSpec) =>
+				new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const prompt = String(cmd.message ?? "");
+					promptsByBotDir.set(spec.cwd, prompt);
+					const reply = spec.cwd === bot5Dir && prompt.includes("Wave1Answer") ? "[PASS]" : "Wave1Answer";
+					sc.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: reply }] },
+						},
+					] as never);
+					queueMicrotask(() => {
+						sc.emit("events", [{ type: "agent_end", messages: [] }] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		runtime.init();
+		const b1 = runtime.getBootstrap().bots[0]!;
+		const b2 = runtime.createBot({ name: "Member2" });
+		const b3 = runtime.createBot({ name: "Member3" });
+		const b4 = runtime.createBot({ name: "Member4" });
+		const b5 = runtime.createBot({ name: "Member5" });
+		bot5Dir = b5.workDir!;
+
+		const group = runtime.createGroup({
+			name: "Five Bot Squad",
+			memberIds: [b1.id, b2.id, b3.id, b4.id, b5.id],
+			adminBotId: b1.id,
+			mode: "everyone",
+		});
+
+		await runtime.sendGroupMessage(group.id, "Who can handle this?");
+		await vi.waitFor(() => {
+			const runs = store.listRuns().filter(r => r.groupId === group.id);
+			expect(runs).toHaveLength(5);
+			expect(runs.every(r => r.state === "succeeded")).toBe(true);
+		});
+
+		expect(promptsByBotDir.get(bot5Dir)).toContain("Wave1Answer");
+		const botReplies = store.listGroupMessages(group.id).filter(m => m.senderKind === "bot");
+		expect(botReplies.some(m => m.senderBotId === b5.id)).toBe(false);
+		expect(botReplies).toHaveLength(4);
+	});
 });

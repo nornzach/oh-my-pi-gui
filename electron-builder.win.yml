@@ -19,7 +19,7 @@ protocols:
     schemes:
       - omp
 asar: true
-compression: maximum
+compression: normal
 
 win:
   icon: resources/icon.ico

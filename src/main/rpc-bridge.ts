@@ -31,6 +31,15 @@ interface PendingChunks {
 	chunks: Buffer[];
 }
 
+function base64Sextet(code: number): number {
+	if (code >= 65 && code <= 90) return code - 65; // A-Z
+	if (code >= 97 && code <= 122) return code - 71; // a-z
+	if (code >= 48 && code <= 57) return code + 4; // 0-9
+	if (code === 43) return 62; // '+'
+	if (code === 47) return 63; // '/'
+	return -1;
+}
+
 function decodeBase64(data: unknown): Buffer {
 	if (
 		typeof data !== "string" ||
@@ -39,9 +48,20 @@ function decodeBase64(data: unknown): Buffer {
 	) {
 		throw new Error("Invalid RPC chunk data");
 	}
-	const bytes = Buffer.from(data, "base64");
-	if (bytes.toString("base64") !== data) throw new Error("Invalid RPC chunk data");
-	return bytes;
+	// Canonical RFC 4648 check in O(1) without re-encoding the buffer back to a string:
+	// the regex already enforces length % 4 === 0 and standard alphabet, so non-canonical
+	// input can only have non-zero unused trailing bits before `=` (2 bits) or `==` (4 bits).
+	const len = data.length;
+	if (data.charCodeAt(len - 1) === 61 /* '=' */) {
+		if (data.charCodeAt(len - 2) === 61 /* '=' */) {
+			if ((base64Sextet(data.charCodeAt(len - 3)) & 0x0f) !== 0) {
+				throw new Error("Invalid RPC chunk data");
+			}
+		} else if ((base64Sextet(data.charCodeAt(len - 2)) & 0x03) !== 0) {
+			throw new Error("Invalid RPC chunk data");
+		}
+	}
+	return Buffer.from(data, "base64");
 }
 
 /**

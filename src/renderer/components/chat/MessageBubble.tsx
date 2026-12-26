@@ -31,7 +31,7 @@ import type {
 } from "../../../shared/rpc-types";
 import { OutputText } from "../../lib/ansi";
 import { splitAttachmentMentions } from "../../lib/attachment-mentions";
-import { DiffView, parseDiff } from "../../lib/diff";
+import { DiffView } from "../../lib/diff";
 import { describeError, describeProviderError, isCyberPolicyError } from "../../lib/errors";
 import {
 	basename,
@@ -108,14 +108,93 @@ const COMPACTION_METHOD_KEYS: Record<string, string> = {
 	smolscan: "chat.context.compactionMethod.smolscan",
 };
 
+const LARGE_INLINE_IMAGE_BASE64_CHARS = 100_000;
+const inlineImageBlobCache = new Map<string, { url: string; refs: number }>();
+
+function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
+	const ctor = Uint8Array as typeof Uint8Array & { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> };
+	if (typeof ctor.fromBase64 === "function") return ctor.fromBase64(base64);
+	const binary = atob(base64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
+function acquireInlineImageBlobUrl(mimeType: string, data: string): string | null {
+	if (typeof window === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+		return null;
+	}
+	const key = `${mimeType}\0${data}`;
+	const existing = inlineImageBlobCache.get(key);
+	if (existing) {
+		existing.refs += 1;
+		return existing.url;
+	}
+	try {
+		const blob = new Blob([decodeBase64Bytes(data)], { type: mimeType });
+		const url = URL.createObjectURL(blob);
+		if (typeof url !== "string" || !url.startsWith("blob:")) return null;
+		inlineImageBlobCache.set(key, { url, refs: 1 });
+		return url;
+	} catch {
+		return null;
+	}
+}
+
+function releaseInlineImageBlobUrl(mimeType: string, data: string): void {
+	const key = `${mimeType}\0${data}`;
+	const entry = inlineImageBlobCache.get(key);
+	if (!entry) return;
+	entry.refs -= 1;
+	if (entry.refs <= 0) {
+		inlineImageBlobCache.delete(key);
+		if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+			try {
+				URL.revokeObjectURL(entry.url);
+			} catch {
+				/* already revoked */
+			}
+		}
+	}
+}
+
 function InlineImage({ image }: { image: ImageContent }) {
 	const t = useT();
-	const src = `data:${image.mimeType};base64,${image.data}`;
+	const canUseBlob =
+		image.data.length > LARGE_INLINE_IMAGE_BASE64_CHARS &&
+		typeof window !== "undefined" &&
+		typeof URL !== "undefined" &&
+		typeof URL.createObjectURL === "function";
+	const [blobUrl, setBlobUrl] = useState<string | null>(null);
+	const [blobFailed, setBlobFailed] = useState(false);
+	useEffect(() => {
+		if (!canUseBlob) {
+			setBlobUrl(null);
+			setBlobFailed(false);
+			return;
+		}
+		const url = acquireInlineImageBlobUrl(image.mimeType, image.data);
+		if (!url) {
+			setBlobUrl(null);
+			setBlobFailed(true);
+			return;
+		}
+		setBlobFailed(false);
+		setBlobUrl(url);
+		return () => releaseInlineImageBlobUrl(image.mimeType, image.data);
+	}, [canUseBlob, image.mimeType, image.data]);
+	const src = canUseBlob && !blobFailed ? (blobUrl ?? undefined) : `data:${image.mimeType};base64,${image.data}`;
 	return (
 		<ZoomableImage
 			src={src}
 			alt={t("chat.attachedImage")}
-			onOpenInPanel={() => useUiStore.getState().openImagePreview(src, t("chat.attachedImage"))}
+			decoding="async"
+			loading="lazy"
+			onOpenInPanel={() =>
+				useUiStore
+					.getState()
+					.openImagePreview(`data:${image.mimeType};base64,${image.data}`, t("chat.attachedImage"))
+			}
 			className="my-1 max-h-48 max-w-64 rounded-md border border-[var(--omp-border-muted)] object-contain"
 		/>
 	);
@@ -307,6 +386,46 @@ function extractBashFileChanges(result: unknown): BashFileChange[] {
 	return out;
 }
 
+/**
+ * Cheaply count added/removed lines in a unified or numbered diff without
+ * running full `parseDiff`, keeping heavy diff parsing lazy until expanded.
+ */
+function countDiffLines(diff: string): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	let offset = 0;
+	let sawHunk = false;
+	while (offset <= diff.length) {
+		const nl = diff.indexOf("\n", offset);
+		const end = nl === -1 ? diff.length : nl;
+		const len = end - offset;
+		if (len > 0) {
+			const ch = diff.charCodeAt(offset);
+			if (
+				ch === 64 /* '@' */ &&
+				diff.startsWith("@@", offset) &&
+				(diff.charCodeAt(offset + 2) === 32 ||
+					diff.charCodeAt(offset + 2) === 9 ||
+					diff.charCodeAt(offset + 2) === 45)
+			) {
+				sawHunk = true;
+			} else if (
+				(ch === 100 /* 'd' */ && diff.startsWith("diff --git ", offset)) ||
+				(ch === 73 /* 'I' */ && diff.startsWith("Index: ", offset))
+			) {
+				sawHunk = false;
+			} else if (ch === 43 /* '+' */) {
+				if (sawHunk || !diff.startsWith("+++", offset)) added += 1;
+			} else if (ch === 45 /* '-' */) {
+				if (sawHunk || !diff.startsWith("---", offset)) removed += 1;
+			}
+		}
+		if (nl === -1) break;
+		offset = nl + 1;
+	}
+	return { added, removed };
+}
+
 function BashFileChangeCard({ change }: { change: BashFileChange }) {
 	const t = useT();
 	const [open, setOpen] = useState(false);
@@ -315,18 +434,7 @@ function BashFileChangeCard({ change }: { change: BashFileChange }) {
 	const isDelete = change.op === "delete";
 	const isWrite = change.tool === "write";
 	const Icon = isMove ? ArrowRightLeft : isDelete ? Trash2 : isWrite ? FilePlus2 : Pencil;
-	const stats = change.diff
-		? (() => {
-				const rows = parseDiff(change.diff);
-				let added = 0;
-				let removed = 0;
-				for (const row of rows) {
-					if (row.type === "add") added += 1;
-					else if (row.type === "remove") removed += 1;
-				}
-				return { added, removed };
-			})()
-		: null;
+	const stats = useMemo(() => (change.diff ? countDiffLines(change.diff) : null), [change.diff]);
 	const hasBody = Boolean(change.diff || change.content);
 	return (
 		<div className="overflow-hidden rounded-lg border border-[var(--omp-border-muted)]">
@@ -445,10 +553,9 @@ function aggregateDiffCounts(changes: readonly BashFileChange[]): { added: numbe
 	let removed = 0;
 	for (const change of changes) {
 		if (!change.diff) continue;
-		for (const row of parseDiff(change.diff)) {
-			if (row.type === "add") added += 1;
-			else if (row.type === "remove") removed += 1;
-		}
+		const counts = countDiffLines(change.diff);
+		added += counts.added;
+		removed += counts.removed;
 	}
 	return { added, removed };
 }
@@ -891,7 +998,7 @@ function UserMessageEditor({
 			<textarea
 				ref={textareaRef}
 				aria-label={t("chat.editMessageLabel")}
-				className="w-full resize-none overflow-y-auto rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-2 text-omp-xl leading-[1.6] text-[var(--omp-text)] outline-none focus:ring-1 focus:ring-[var(--omp-accent)]"
+				className="w-full resize-none overflow-y-auto rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-2 text-omp-lg leading-[1.6] text-[var(--omp-text)] outline-none focus:ring-1 focus:ring-[var(--omp-accent)]"
 				disabled={submitting}
 				onChange={event => {
 					setDraft(event.target.value);
@@ -1114,7 +1221,7 @@ export const MessageBubble = memo(function MessageBubble({
 		const userBlocks = userMentions.blocks.map((block, i) => {
 			if (block.type === "text" && isRenderableMessageText(block.text)) {
 				return (
-					<div key={i} className="text-omp-xl leading-[1.6] text-[var(--omp-text)]">
+					<div key={i} className="text-omp-lg leading-[1.6] text-[var(--omp-text)]">
 						<MarkdownRenderer content={block.text} singleDollarTextMath={false} />
 					</div>
 				);
@@ -1513,7 +1620,9 @@ export const MessageBubble = memo(function MessageBubble({
 				)}
 				{blocks}
 				{showMessageError && <MessageError message={message} repeats={repeats} />}
-				{(!intermediate || hasToolCalls) && <UsageRow message={message} />}
+				{(!intermediate || hasToolCalls) && (
+					<UsageRow message={message} hideTimestamp={showActions && Boolean(timestamp)} />
+				)}
 				{showActions && (
 					<div className="omp-message-actions mt-1 flex h-6 items-center gap-1 text-omp-xs tabular-nums text-[var(--omp-dim)]">
 						{timestamp && (

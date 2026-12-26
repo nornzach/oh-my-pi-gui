@@ -27,7 +27,8 @@ function statusOf(status: string | undefined): "pending" | "success" | "error" |
 function statusDot(status: "pending" | "success" | "error" | "aborted"): string {
 	if (status === "error") return "bg-(--omp-error)";
 	if (status === "aborted") return "bg-(--omp-warning)";
-	return "bg-(--omp-accent)";
+	if (status === "pending") return "bg-(--omp-accent)";
+	return "bg-(--omp-dim)/45";
 }
 
 export function ReadGroupCard({

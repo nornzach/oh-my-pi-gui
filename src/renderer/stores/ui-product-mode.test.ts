@@ -28,4 +28,12 @@ describe("Bot product mode", () => {
 		useUiStore.getState().returnToConversation();
 		expect(useUiStore.getState()).toMatchObject({ botsOpen: false, workspacePage: null });
 	});
+
+	it("closes Settings when opening Bots so Settings cannot trap Bots beneath its overlay", () => {
+		useUiStore.getState().openSettings();
+		expect(useUiStore.getState().settingsOpen).toBe(true);
+
+		useUiStore.getState().openBots();
+		expect(useUiStore.getState()).toMatchObject({ botsOpen: true, settingsOpen: false });
+	});
 });

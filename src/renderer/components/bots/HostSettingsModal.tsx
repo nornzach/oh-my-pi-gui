@@ -113,7 +113,12 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 	return { state: "offline" };
 }
 
-export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
+export function HostSettingsModal(props: HostSettingsModalProps) {
+	if (!props.open) return null;
+	return <HostSettingsModalBody {...props} />;
+}
+
+function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const t = useT();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
@@ -217,7 +222,11 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 
 	useEffect(() => {
 		return () => {
+			modalSessionRef.current += 1;
+			dockerCheckGenRef.current += 1;
+			connectAttemptGenRef.current += 1;
 			healthProbeAbortRef.current?.abort();
+			healthProbeAbortRef.current = null;
 			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
 		};
 	}, []);
@@ -268,6 +277,8 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 			setRemoteUrl("");
 			setAddOpen(false);
 			setAddTab("deploy");
+			setDeployModalOpen(false);
+			setDeployInitialHost(null);
 			setRemoveHostTarget(null);
 			setSyncOpen(false);
 			setSyncResult(null);
@@ -1369,7 +1380,7 @@ export function HostSettingsModal({ open, onClose }: HostSettingsModalProps) {
 			</Modal>
 
 			<RemoteDeployModal
-				open={deployModalOpen}
+				open={open && deployModalOpen}
 				initialHost={deployInitialHost}
 				onClose={() => {
 					setDeployModalOpen(false);

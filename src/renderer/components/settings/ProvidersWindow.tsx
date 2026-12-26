@@ -380,11 +380,15 @@ export function ProviderRow({
 	);
 }
 
-export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
+export interface ProvidersCatalogBodyProps {
+	active: boolean;
+	embedded?: boolean;
+	pollMs?: number;
+}
+
+export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000 }: ProvidersCatalogBodyProps) {
 	const tabRpc = useTabRpc();
 	const t = useT();
-	const open = useUiStore(s => s.providersOpen);
-	const close = useUiStore(s => s.closeProviders);
 	const openProviderConfig = useUiStore(s => s.openProviderConfig);
 	const providerConfigOpen = useUiStore(s => s.providerConfigOpen);
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
@@ -405,6 +409,7 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	const [pendingLogout, setPendingLogout] = useState<{ id: string; name: string } | null>(null);
 	const [query, setQuery] = useState("");
 	const requestVersion = useRef(0);
+	const loadingRef = useRef(false);
 
 	// The provider list is catalog state, not window state: a `get_providers` read
 	// and a tab-routed `model_catalog_update` push describe the same catalog
@@ -414,36 +419,66 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	const load = useCallback(
 		async (forceRefresh = false): Promise<ProvidersResult | undefined> => {
 			const version = ++requestVersion.current;
+			loadingRef.current = true;
 			setLoading(true);
 			setError(null);
 			if (!sidecarReady) {
+				if (embedded) {
+					// SettingsWindow renders its own connection notice; keep local models.yml editable offline.
+					try {
+						const configs = await window.omp.models.listProviders();
+						if (version === requestVersion.current) {
+							setCustomConfigs(configs);
+							setConfigError(null);
+						}
+					} catch (reason) {
+						if (version === requestVersion.current) {
+							markCustomConfigsError();
+							setConfigError(t("providers.configFailed", { details: describeError(reason) }));
+						}
+					} finally {
+						if (version === requestVersion.current) {
+							loadingRef.current = false;
+							setLoading(false);
+						}
+					}
+					return undefined;
+				}
 				setError(t("providers.notConnected"));
+				loadingRef.current = false;
 				setLoading(false);
 				return undefined;
 			}
 			try {
-				const [providerResult, configsResult] = await Promise.allSettled([
-					refreshProviders(forceRefresh),
-					window.omp.models.listProviders(),
-				]);
+				const providerPromise = refreshProviders(forceRefresh);
+				const configsPromise = window.omp.models.listProviders();
+				// Commit local models.yml immediately instead of blocking behind RPC discovery.
+				void configsPromise
+					.then(configs => {
+						if (version !== requestVersion.current) return;
+						setCustomConfigs(configs);
+						setConfigError(null);
+					})
+					.catch(reason => {
+						if (version !== requestVersion.current) return;
+						markCustomConfigsError();
+						setConfigError(t("providers.configFailed", { details: describeError(reason) }));
+					});
+				const [providerResult] = await Promise.allSettled([providerPromise, configsPromise]);
 				if (version !== requestVersion.current) return undefined;
-				if (configsResult.status === "fulfilled") {
-					setCustomConfigs(configsResult.value);
-					setConfigError(null);
-				} else {
-					markCustomConfigsError();
-					setConfigError(t("providers.configFailed", { details: describeError(configsResult.reason) }));
-				}
 				if (providerResult.status === "rejected") {
 					const cause = providerResult.reason;
 					setError(describeError(cause));
 				}
 				return providerResult.status === "fulfilled" ? providerResult.value : undefined;
 			} finally {
-				if (version === requestVersion.current) setLoading(false);
+				if (version === requestVersion.current) {
+					loadingRef.current = false;
+					setLoading(false);
+				}
 			}
 		},
-		[markCustomConfigsError, refreshProviders, setCustomConfigs, sidecarReady, t],
+		[embedded, markCustomConfigsError, refreshProviders, setCustomConfigs, sidecarReady, t],
 	);
 
 	// A read can be superseded by a tab switch; the store guard replaces the list,
@@ -451,26 +486,27 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 	// biome-ignore lint/correctness/useExhaustiveDependencies: tabRpc is the only signal that the task these responses belong to changed.
 	useEffect(() => {
 		requestVersion.current++;
+		loadingRef.current = false;
 		setLoading(false);
 		setError(null);
 	}, [tabRpc]);
 
 	useEffect(() => {
 		// ProviderConfigDialog is an independent overlay. Reload when it closes so
-		// the still-open provider window reflects add/edit/delete immediately.
-		if (open && !providerConfigOpen) void load();
-	}, [open, providerConfigOpen, load]);
+		// the still-open provider list reflects add/edit/delete immediately.
+		if (active && !providerConfigOpen) void load();
+	}, [active, providerConfigOpen, load]);
 
 	useEffect(() => {
-		// `refreshPending` means the sidecar gave up waiting on discovery for this
-		// read. Nothing pushes the answer into a settings window, so keep asking —
-		// each poll is a cheap cache-aware read that reports the flag back.
-		if (!open || !refreshPending) return;
+		// `refreshPending` means background discovery is still running. Core pushes
+		// `model_catalog_update` when it settles, so keep only a gentle fallback poll
+		// (default 10s, never overlapping an in-flight read) in case a push was missed.
+		if (!active || !refreshPending) return;
 		const timer = setInterval(() => {
-			void load();
+			if (!loadingRef.current) void load();
 		}, pollMs);
 		return () => clearInterval(timer);
-	}, [open, refreshPending, load, pollMs]);
+	}, [active, refreshPending, load, pollMs]);
 
 	const handleLogin = async (providerId: string) => {
 		if (busyProvider !== null) return;
@@ -634,9 +670,15 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 					providerName={providers.find(p => p.id === apiKeyFor)?.name ?? apiKeyFor}
 				/>
 			)}
-			<Modal dockable open={open} onClose={close} title={t("providers.title")} size="lg">
-				<div className="flex max-h-[70vh] flex-col gap-4 overflow-y-auto">
-					<div className="flex items-center justify-between">
+			<div className={embedded ? "flex flex-col gap-4" : "mx-auto flex w-full max-w-5xl flex-col gap-4"}>
+				<div
+					className={
+						embedded
+							? "sticky top-0 z-10 -mt-1 flex flex-col gap-3 bg-(--omp-bg-primary) pt-1 pb-2.5" /* surface-ok: sticky providers toolbar covers scrolling rows */
+							: "sticky top-0 z-10 flex flex-col gap-3 bg-(--omp-bg-primary) pt-3 pb-2.5" /* surface-ok: sticky providers toolbar covers scrolling rows */
+					}
+				>
+					<div className="flex flex-wrap items-center justify-between gap-2">
 						<span className="omp-section-label">
 							{t("providers.authenticated")}
 							<span className="omp-section-count">{authenticated.length}</span>
@@ -685,179 +727,173 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 							aria-label={t("providers.search")}
 						/>
 					)}
+				</div>
 
-					{rejectedConfig && (
-						<div
-							role="alert"
-							className="flex items-center gap-2 rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
-						>
-							<span className="min-w-0 flex-1">
-								{t("providers.modelsYmlRejected", { id: rejectedConfig.id })}
-							</span>
-							<Button size="sm" variant="secondary" onClick={() => openProviderConfig(rejectedConfig)}>
-								{t("providers.fixProvider")}
-							</Button>
-						</div>
-					)}
+				{rejectedConfig && (
+					<div
+						role="alert"
+						className="flex items-center gap-2 rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
+					>
+						<span className="min-w-0 flex-1">{t("providers.modelsYmlRejected", { id: rejectedConfig.id })}</span>
+						<Button size="sm" variant="secondary" onClick={() => openProviderConfig(rejectedConfig)}>
+							{t("providers.fixProvider")}
+						</Button>
+					</div>
+				)}
 
-					{configError && (
-						<div
-							role="alert"
-							className="rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
-						>
-							{configError}
-						</div>
-					)}
-					{/* Whether rows are on screen decides the claim: stale catalog, or nothing loaded. */}
-					{error && (
-						<div
-							role="alert"
-							className="rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
-						>
-							<span className="font-semibold">
-								{providers.length > 0 ? t("providers.stale") : t("providers.loadFailed")}
-							</span>{" "}
-							{error}
-						</div>
-					)}
-					{discoveryErrors.length > 0 && (
-						<div className="rounded-md border border-[var(--omp-warning)]/35 bg-[var(--omp-warning)]/10 px-3 py-2 text-omp-md text-[var(--omp-text-secondary)]">
-							{t("providers.discoveryFailed", { details: discoveryErrors.join("; ") })}
-						</div>
-					)}
-					{refreshPending && (
-						<div
-							className="flex items-center gap-2 rounded-md bg-[var(--omp-bg-tertiary)] px-3 py-2 text-omp-md text-[var(--omp-muted)]" // surface-ok: transient discovery status banner
-						>
-							<Spinner size="sm" />
-							{t("providers.refreshPending")}
-						</div>
-					)}
-					{loading && providers.length === 0 && (
-						<div className="flex items-center justify-center py-8">
-							<Spinner />
-						</div>
-					)}
+				{configError && (
+					<div
+						role="alert"
+						className="rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
+					>
+						{configError}
+					</div>
+				)}
+				{/* Whether rows are on screen decides the claim: stale catalog, or nothing loaded. */}
+				{error && (
+					<div
+						role="alert"
+						className="rounded-md bg-[var(--omp-tool-error-bg)] px-3 py-2 text-omp-md text-[var(--omp-error)]"
+					>
+						<span className="font-semibold">
+							{providers.length > 0 ? t("providers.stale") : t("providers.loadFailed")}
+						</span>{" "}
+						{error}
+					</div>
+				)}
+				{discoveryErrors.length > 0 && (
+					<div className="rounded-md border border-[var(--omp-warning)]/35 bg-[var(--omp-warning)]/10 px-3 py-2 text-omp-md text-[var(--omp-text-secondary)]">
+						{t("providers.discoveryFailed", { details: discoveryErrors.join("; ") })}
+					</div>
+				)}
+				{refreshPending && (
+					<div
+						className="flex items-center gap-2 rounded-md bg-[var(--omp-bg-tertiary)] px-3 py-2 text-omp-md text-[var(--omp-muted)]" // surface-ok: transient discovery status banner
+					>
+						<Spinner size="sm" />
+						{t("providers.refreshPending")}
+					</div>
+				)}
+				{loading && providers.length === 0 && (
+					<div className="flex items-center justify-center py-8">
+						<Spinner />
+					</div>
+				)}
 
-					{!loading && customConfigsSettled && !error && readyCount === 0 && (
-						<div className="omp-empty-hint rounded-md border border-[var(--omp-border-muted)] px-3 py-4 text-center text-omp-md text-[var(--omp-muted)]">
-							{t("providers.noAuth")}
-						</div>
-					)}
+				{!loading && customConfigsSettled && !error && readyCount === 0 && (
+					<div className="omp-empty-hint rounded-md border border-[var(--omp-border-muted)] px-3 py-4 text-center text-omp-md text-[var(--omp-muted)]">
+						{t("providers.noAuth")}
+					</div>
+				)}
 
-					{authenticated.length > 0 && (
+				{authenticated.length > 0 && (
+					<div className="flex flex-col gap-2">
+						{authenticated.map(p => (
+							<ProviderRow
+								key={p.id}
+								provider={p}
+								customConfigs={customConfigs}
+								customConfigsStatus={customConfigsStatus}
+								onLogin={handleLogin}
+								onApiKey={setApiKeyFor}
+								onLogout={requestLogout}
+								onEdit={handleEdit}
+								// One credential flow at a time: a second Login would overwrite the
+								// first one's waiting state and its result toast.
+								busy={busyProvider !== null}
+								signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
+								sidecarReady={sidecarReady}
+								t={t}
+							/>
+						))}
+					</div>
+				)}
+
+				{customConfigsSettled && unauthenticated.length > 0 && (
+					<>
+						<span className="omp-section-label">
+							{t("providers.available")}
+							<span className="omp-section-count">{unauthenticated.length}</span>
+						</span>
 						<div className="flex flex-col gap-2">
-							{authenticated.map(p => (
-								<ProviderRow
-									key={p.id}
-									provider={p}
-									customConfigs={customConfigs}
-									customConfigsStatus={customConfigsStatus}
-									onLogin={handleLogin}
-									onApiKey={setApiKeyFor}
-									onLogout={requestLogout}
-									onEdit={handleEdit}
-									// One credential flow at a time: a second Login would overwrite the
-									// first one's waiting state and its result toast.
-									busy={busyProvider !== null}
-									signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
-									sidecarReady={sidecarReady}
-									t={t}
-								/>
-							))}
-						</div>
-					)}
-
-					{customConfigsSettled && unauthenticated.length > 0 && (
-						<>
-							<span className="omp-section-label">
-								{t("providers.available")}
-								<span className="omp-section-count">{unauthenticated.length}</span>
-							</span>
-							<div className="flex flex-col gap-2">
-								{availableEntries.map(entry => {
-									const renderRow = (p: ProviderInfo) => (
-										<ProviderRow
-											key={p.id}
-											provider={p}
-											customConfigs={customConfigs}
-											customConfigsStatus={customConfigsStatus}
-											onLogin={handleLogin}
-											onApiKey={setApiKeyFor}
-											onLogout={requestLogout}
-											onEdit={handleEdit}
-											// One credential flow at a time: a second Login would overwrite the
-											// first one's waiting state and its result toast.
-											busy={busyProvider !== null}
-											signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
-											sidecarReady={sidecarReady}
-											t={t}
-										/>
-									);
-									if (entry.kind === "single") return renderRow(entry.provider);
-									return (
-										<div
-											className="flex flex-col gap-2 rounded-xl border border-[var(--omp-border-muted)] p-2.5"
-											key={`group:${entry.title}`}
-										>
-											<div className="flex items-center justify-between gap-2 px-1">
-												<div className="flex min-w-0 items-baseline gap-2">
-													<span className="shrink-0 text-omp-sm font-semibold text-[var(--omp-text-secondary)]">
-														{entry.title}
-													</span>
-													{entry.label && entry.label !== entry.title && (
-														<span className="truncate text-omp-xs text-[var(--omp-dim)]">
-															{entry.label}
-														</span>
-													)}
-												</div>
-												{entry.connectedCount > 0 && (
-													<Badge variant="success" dot>
-														{t("providers.groupConnected", { count: entry.connectedCount })}
-													</Badge>
+							{availableEntries.map(entry => {
+								const renderRow = (p: ProviderInfo) => (
+									<ProviderRow
+										key={p.id}
+										provider={p}
+										customConfigs={customConfigs}
+										customConfigsStatus={customConfigsStatus}
+										onLogin={handleLogin}
+										onApiKey={setApiKeyFor}
+										onLogout={requestLogout}
+										onEdit={handleEdit}
+										// One credential flow at a time: a second Login would overwrite the
+										// first one's waiting state and its result toast.
+										busy={busyProvider !== null}
+										signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
+										sidecarReady={sidecarReady}
+										t={t}
+									/>
+								);
+								if (entry.kind === "single") return renderRow(entry.provider);
+								return (
+									<div
+										className="flex flex-col gap-2 rounded-xl border border-[var(--omp-border-muted)] p-2.5"
+										key={`group:${entry.title}`}
+									>
+										<div className="flex items-center justify-between gap-2 px-1">
+											<div className="flex min-w-0 items-baseline gap-2">
+												<span className="shrink-0 text-omp-sm font-semibold text-[var(--omp-text-secondary)]">
+													{entry.title}
+												</span>
+												{entry.label && entry.label !== entry.title && (
+													<span className="truncate text-omp-xs text-[var(--omp-dim)]">{entry.label}</span>
 												)}
 											</div>
-											<div className="flex flex-col gap-1.5">{entry.providers.map(p => renderRow(p))}</div>
+											{entry.connectedCount > 0 && (
+												<Badge variant="success" dot>
+													{t("providers.groupConnected", { count: entry.connectedCount })}
+												</Badge>
+											)}
 										</div>
-									);
-								})}
-							</div>
-						</>
-					)}
-
-					{needle && authenticated.length === 0 && unauthenticated.length === 0 && (
-						<div className="px-3 py-4 text-center text-omp-md text-[var(--omp-dim)]">
-							{t("providers.noMatch", { query: query.trim() })}
-						</div>
-					)}
-
-					<div className="omp-note rounded-md border border-[var(--omp-border-muted)] px-3 py-2.5">
-						<div className="mb-1 text-omp-sm font-semibold text-[var(--omp-text)]">
-							{t("providers.customTitle")}
-						</div>
-						<div className="text-omp-xs leading-[1.5] text-[var(--omp-muted)]">
-							{t("providers.customHelp", {
-								file: "~/.omp/agent/models.yml",
-								baseUrl: "baseUrl",
-								apiKey: "apiKey",
-								models: "models",
+										<div className="flex flex-col gap-1.5">{entry.providers.map(p => renderRow(p))}</div>
+									</div>
+								);
 							})}
 						</div>
-						<div className="mt-1 text-omp-xs leading-[1.5] text-[var(--omp-dim)]">
-							{t("providers.customRouteHint")}
-						</div>
-						{/* A provider the session lists no models for is absent from the rows above,
-						which reads as "the add did nothing". Name it and say why. */}
-						{!loading && providers.length > 0 && unlistedConfigs.length > 0 && !rejectedConfig && (
-							<div className="mt-2 text-omp-xs leading-[1.5] text-[var(--omp-warning)]">
-								{t("providers.customWithoutModels", {
-									ids: unlistedConfigs.map(config => config.id).join(", "),
-								})}
-							</div>
-						)}
+					</>
+				)}
+
+				{needle && authenticated.length === 0 && unauthenticated.length === 0 && (
+					<div className="px-3 py-4 text-center text-omp-md text-[var(--omp-dim)]">
+						{t("providers.noMatch", { query: query.trim() })}
 					</div>
+				)}
+
+				<div className="omp-note rounded-md border border-[var(--omp-border-muted)] px-3 py-2.5">
+					<div className="mb-1 text-omp-sm font-semibold text-[var(--omp-text)]">{t("providers.customTitle")}</div>
+					<div className="text-omp-xs leading-[1.5] text-[var(--omp-muted)]">
+						{t("providers.customHelp", {
+							file: "~/.omp/agent/models.yml",
+							baseUrl: "baseUrl",
+							apiKey: "apiKey",
+							models: "models",
+						})}
+					</div>
+					<div className="mt-1 text-omp-xs leading-[1.5] text-[var(--omp-dim)]">
+						{t("providers.customRouteHint")}
+					</div>
+					{/* A provider the session lists no models for is absent from the rows above,
+						which reads as "the add did nothing". Name it and say why. */}
+					{!loading && providers.length > 0 && unlistedConfigs.length > 0 && !rejectedConfig && (
+						<div className="mt-2 text-omp-xs leading-[1.5] text-[var(--omp-warning)]">
+							{t("providers.customWithoutModels", {
+								ids: unlistedConfigs.map(config => config.id).join(", "),
+							})}
+						</div>
+					)}
 				</div>
-			</Modal>
+			</div>
 			<ConfirmDialog
 				open={pendingLogout !== null}
 				title={t("providers.logoutTitle", { provider: pendingLogout?.name ?? "" })}
@@ -871,5 +907,22 @@ export function ProvidersWindow({ pollMs = 2_500 }: { pollMs?: number }) {
 				}}
 			/>
 		</>
+	);
+}
+
+export function ProvidersWindow({ pollMs = 10_000 }: { pollMs?: number }) {
+	const t = useT();
+	const open = useUiStore(s => s.providersOpen);
+	const close = useUiStore(s => s.closeProviders);
+	const [openSeq, setOpenSeq] = useState(0);
+	const [wasOpen, setWasOpen] = useState(false);
+	if (open !== wasOpen) {
+		setWasOpen(open);
+		if (open) setOpenSeq(seq => seq + 1);
+	}
+	return (
+		<Modal bodyClassName="px-4 pb-4 pt-0" dockable open={open} onClose={close} title={t("providers.title")} size="lg">
+			<ProvidersCatalogBody key={openSeq} active={open} pollMs={pollMs} />
+		</Modal>
 	);
 }

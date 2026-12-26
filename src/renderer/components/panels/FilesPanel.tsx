@@ -24,11 +24,12 @@ import {
 	Trash2,
 	X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type DocumentPage, HTML_DOCUMENT, OFFICE_DOCUMENT, TABLE_DOCUMENT } from "../../../shared/document-preview";
 import type { FileEditFailure, FsTreeEntry } from "../../../shared/ipc-types";
 import { isSessionOutputPath } from "../../../shared/session-output";
 import { describeError } from "../../lib/errors";
+import { setFileDraft, useFileDrafts } from "../../lib/file-drafts";
 import { basename, copyText, formatBytes } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -55,8 +56,9 @@ import {
 	type WorkspaceFileTab,
 } from "./file-tabs";
 import { useWorkspaceExplorer } from "./use-workspace-explorer";
-import { setFileDraft, useFileDrafts, WorkspaceFileEditor } from "./WorkspaceFileEditor";
 import { FileLabel, PanelEmpty, PanelSearch, PanelToolbar, ToolbarIconButton } from "./workspace-ui";
+
+const WorkspaceFileEditor = lazy(() => import("./WorkspaceFileEditor").then(m => ({ default: m.WorkspaceFileEditor })));
 
 const PREVIEW_MAX_BYTES = 200_000;
 const SVG_NAME = /\.svg$/i;
@@ -631,21 +633,39 @@ export function FilesPanel() {
 
 	// A link that named a line (`src/a.ts:42`) lands on it: scrolled into view
 	// a third of the way down, with the line marked.
-	const markedLine = filePreviewLine !== null && filePreviewLine <= previewLines ? filePreviewLine : null;
+	const markedLine =
+		filePreviewLine !== null && filePreviewLine >= 1 && filePreviewLine <= previewLines ? filePreviewLine : null;
 	const previewScrollRef = useRef<HTMLDivElement>(null);
 	/** The file's text (code or rendered Markdown), without the line numbers. */
 	const previewContentRef = useRef<HTMLElement | null>(null);
 	const setPreviewContent = useCallback((node: HTMLElement | null) => {
 		previewContentRef.current = node;
 	}, []);
+	const gutterNumbers = useMemo(() => {
+		if (previewLines <= 0) return { prefix: "", marked: null as number | null, suffix: "" };
+		if (markedLine === null) {
+			const lines = new Array<number>(previewLines);
+			for (let i = 0; i < previewLines; i++) lines[i] = i + 1;
+			return { prefix: lines.join("\n"), marked: null, suffix: "" };
+		}
+		const before: number[] = [];
+		for (let i = 1; i < markedLine; i++) before.push(i);
+		const after: number[] = [];
+		for (let i = markedLine + 1; i <= previewLines; i++) after.push(i);
+		return {
+			prefix: before.length > 0 ? `${before.join("\n")}\n` : "",
+			marked: markedLine,
+			suffix: after.length > 0 ? `\n${after.join("\n")}` : "",
+		};
+	}, [previewLines, markedLine]);
 	const gutterRef = useRef<HTMLDivElement>(null);
 	const [lineBand, setLineBand] = useState<{ top: number; height: number } | null>(null);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the rows are measured from the DOM, so a newly loaded file at the same line must measure again.
 	useLayoutEffect(() => {
 		const gutter = gutterRef.current;
 		const scroller = previewScrollRef.current;
-		const row = markedLine && gutter ? gutter.children[markedLine - 1] : undefined;
-		if (!gutter || !scroller || !(row instanceof HTMLElement)) {
+		const row = markedLine && gutter ? gutter.querySelector<HTMLElement>("[data-marked]") : null;
+		if (!gutter || !scroller || !row) {
 			setLineBand(null);
 			return;
 		}
@@ -779,14 +799,23 @@ export function FilesPanel() {
 					</p>
 				)}
 				{editing ? (
-					<WorkspaceFileEditor
-						key={draftId}
-						draftId={draftId}
-						path={filePreviewPath}
-						tabId={tabId}
-						line={filePreviewLine}
-						lineRequest={activeTab.lineRequest}
-					/>
+					<Suspense
+						fallback={
+							<div className="flex items-center gap-2 p-4">
+								<Spinner size="sm" />
+								<span className="text-omp-sm text-(--omp-dim)">{t("filesPanel.reading")}</span>
+							</div>
+						}
+					>
+						<WorkspaceFileEditor
+							key={draftId}
+							draftId={draftId}
+							path={filePreviewPath}
+							tabId={tabId}
+							line={filePreviewLine}
+							lineRequest={activeTab.lineRequest}
+						/>
+					</Suspense>
 				) : (
 					<div
 						ref={previewScrollRef}
@@ -855,17 +884,15 @@ export function FilesPanel() {
 								<div
 									ref={gutterRef}
 									aria-hidden="true"
-									className="sticky left-0 shrink-0 select-none bg-(--omp-code-bg) pr-3 pl-3 text-right text-(--omp-dim) opacity-70"
+									className="sticky left-0 shrink-0 select-none whitespace-pre bg-(--omp-code-bg) pr-3 pl-3 text-right text-(--omp-dim) opacity-70"
 								>
-									{Array.from({ length: previewLines }, (_, index) => (
-										<div
-											key={index}
-											data-marked={index + 1 === markedLine || undefined}
-											className={index + 1 === markedLine ? "font-semibold text-(--omp-accent)" : undefined}
-										>
-											{index + 1}
-										</div>
-									))}
+									{gutterNumbers.prefix}
+									{gutterNumbers.marked !== null && (
+										<span data-marked="" className="inline-block font-semibold text-(--omp-accent)">
+											{gutterNumbers.marked}
+										</span>
+									)}
+									{gutterNumbers.suffix}
 								</div>
 								<pre ref={setPreviewContent} className="m-0 pr-4 whitespace-pre text-(--omp-text) [tab-size:4]">
 									{fallbackPreview.content}

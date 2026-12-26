@@ -18,7 +18,6 @@ import {
 	ChevronsUpDown,
 	Columns2,
 	FilePen,
-	GitCompareArrows,
 	History,
 	type LucideIcon,
 	MessageSquarePlus,
@@ -28,13 +27,15 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { prefillComposer } from "../../lib/command-registry";
-import { DiffView, parseDiff } from "../../lib/diff";
-import { cx, formatClock, formatTimeAgo, resultDetails, resultText, unlistedChangeCount } from "../../lib/format";
+import { DiffView } from "../../lib/diff";
+import { buildEditCandidates, type DiffCandidate } from "../../lib/edit-candidates";
+import { cx, formatClock, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { PREVIEW_TEXT_CHARS } from "../../lib/preview";
 import { useSessionStore } from "../../stores/session";
-import { type ToolEntry, useToolsStore } from "../../stores/tools";
-import { type DiffScope, useUiStore } from "../../stores/ui";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
+import { type ToolEntry, type ToolsStore, useToolsStore } from "../../stores/tools";
+import { useUiStore } from "../../stores/ui";
 import { ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
 import { Glide } from "../common/Glide";
 import { RepositoryChanges } from "./RepositoryChanges";
@@ -48,175 +49,7 @@ import {
 	ToolbarIconButton,
 } from "./workspace-ui";
 
-const DIFF_TOOLS = new Set(["edit", "apply_patch", "ast_edit", "write"]);
-const CHANGE_CARRIER_TOOLS = new Set(["bash", "eval"]);
-
-export interface DiffCandidate {
-	id: string;
-	toolName: string;
-	file: string;
-	diff: string;
-	op?: string;
-	timestamp: number;
-	adds: number;
-	removes: number;
-	isError: boolean;
-	isContent: boolean;
-	isVirtual: boolean;
-	/** The call behind this edit changed more files than it listed. */
-	isCapped: boolean;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function asAnyString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function isVirtualPath(filePath: string): boolean {
-	return /^[a-z][a-z0-9+.-]*:\/\//i.test(filePath) && !filePath.startsWith("file://");
-}
-
-function normalizeCandidatePath(filePath: string, cwd?: string): string {
-	if (isVirtualPath(filePath)) return filePath;
-	let normalized = filePath.replace(/\\/g, "/");
-	if (normalized.startsWith("file://")) {
-		try {
-			normalized = decodeURIComponent(new URL(normalized).pathname);
-		} catch {
-			// Keep original string if malformed.
-		}
-	}
-	normalized = normalized.replace(/\/+/g, "/");
-	if (cwd) {
-		let base = cwd.replace(/\\/g, "/").replace(/\/+/g, "/");
-		if (base.length > 1 && base.endsWith("/")) base = base.slice(0, -1);
-		if (normalized === base) return ".";
-		const prefix = base === "/" ? "/" : `${base}/`;
-		if (normalized.startsWith(prefix)) {
-			normalized = normalized.slice(prefix.length);
-		} else if (
-			/^[a-z]:\//i.test(base) &&
-			/^[a-z]:\//i.test(normalized) &&
-			normalized.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
-		) {
-			normalized = normalized.slice(prefix.length);
-		}
-	}
-	while (normalized.startsWith("./")) normalized = normalized.slice(2);
-	const parts: string[] = [];
-	const absolute = normalized.startsWith("/");
-	for (const part of normalized.split("/")) {
-		if (!part || part === ".") continue;
-		if (part === ".." && parts.length > 0 && parts.at(-1) !== "..") {
-			parts.pop();
-		} else {
-			parts.push(part);
-		}
-	}
-	if (parts.length === 0) return absolute ? "/" : filePath;
-	return absolute ? `/${parts.join("/")}` : parts.join("/");
-}
-
-/** Best-effort file name from tool args, result details, or hashline input header. */
-function deriveFile(args: Record<string, unknown>, diff: string, details: Record<string, unknown> | undefined): string {
-	const path =
-		asString(args.path) ??
-		asString(args.file_path) ??
-		asString(args.file) ??
-		asString(details?.path) ??
-		asString(details?.resolvedPath);
-	if (path) return path;
-	const header = diff.match(/^\[([^\]#]+)#/);
-	return header?.[1] ?? "edit";
-}
-
-/** Keep multi-file results distinct; failed or pending writes are never counted as applied changes. */
-export function buildEditCandidates(activeTools: ReadonlyMap<string, ToolEntry>, cwd?: string): DiffCandidate[] {
-	const out: DiffCandidate[] = [];
-	for (const [id, entry] of activeTools) {
-		if (entry.status !== "done" && entry.status !== "error") continue;
-		if (CHANGE_CARRIER_TOOLS.has(entry.toolName)) {
-			const details = resultDetails(entry.result);
-			const changes = details?.changes;
-			if (!Array.isArray(changes)) continue;
-			const isCapped = unlistedChangeCount(entry.result) > 0;
-			for (const [changeIndex, rawChange] of changes.entries()) {
-				const change = asRecord(rawChange);
-				if (!change || (change.tool !== "edit" && change.tool !== "write")) continue;
-				const args = asRecord(change.args);
-				const inner = asRecord(change.inner);
-				const rawFilePath = asString(args?.path) ?? asString(inner?.path) ?? asString(inner?.resolvedPath);
-				if (!rawFilePath) continue;
-				const op = asString(inner?.op) ?? asString(args?.op) ?? undefined;
-				const actualDiff = asString(inner?.diff);
-				const content = change.tool === "write" ? asAnyString(args?.content) : null;
-				const diff = actualDiff ?? content ?? (op === "delete" ? "" : null);
-				if (diff === null) continue;
-				const isContent = !actualDiff;
-				const rows = isContent ? [] : parseDiff(diff);
-				const file = normalizeCandidatePath(rawFilePath, cwd);
-				out.push({
-					id: `${id}:change:${changeIndex}`,
-					toolName: change.tool,
-					file,
-					diff,
-					op,
-					timestamp: entry.endTime ?? entry.startTime,
-					adds: rows.filter(row => row.type === "add").length,
-					removes: rows.filter(row => row.type === "remove").length,
-					isError: false,
-					isContent,
-					isVirtual: isVirtualPath(file),
-					isCapped,
-				});
-			}
-			continue;
-		}
-		if (!DIFF_TOOLS.has(entry.toolName)) continue;
-		const details = resultDetails(entry.result);
-		const files = Array.isArray(details?.perFileResults) ? details.perFileResults : [details ?? {}];
-		for (const [index, raw] of files.entries()) {
-			if (!raw || typeof raw !== "object") continue;
-			const fileResult = raw as Record<string, unknown>;
-			const isError =
-				fileResult.error != null || fileResult.isError === true || (entry.isError && files.length === 1);
-			const op = asString(fileResult.op) ?? asString(entry.args.op) ?? undefined;
-			const actualDiff = asString(fileResult.diff);
-			const isContent = isError || !actualDiff;
-			const diff = isError
-				? (asString(fileResult.error) ?? resultText(entry.result))
-				: (actualDiff ??
-					(entry.toolName === "write" ? asAnyString(entry.args.content) : null) ??
-					(op === "delete" ? "" : null));
-			if (diff === null) continue;
-			const rawFile = asString(fileResult.path) ?? deriveFile(entry.args, diff, details);
-			const file = normalizeCandidatePath(rawFile, cwd);
-			const rows = isContent ? [] : parseDiff(diff);
-			out.push({
-				id: `${id}:${index}`,
-				toolName: entry.toolName,
-				file,
-				diff,
-				op,
-				timestamp: entry.endTime ?? entry.startTime,
-				adds: rows.filter(row => row.type === "add").length,
-				removes: rows.filter(row => row.type === "remove").length,
-				isError,
-				isContent,
-				isVirtual: isVirtualPath(file),
-				isCapped: false,
-			});
-		}
-	}
-	return out.sort((a, b) => b.timestamp - a.timestamp);
-}
+export { buildEditCandidates, type DiffCandidate };
 
 function EditPreview({ entry }: { entry: DiffCandidate }) {
 	const t = useT();
@@ -607,9 +440,9 @@ function SessionEdits({ candidates, split }: { candidates: DiffCandidate[]; spli
 
 // ─── Panel ──────────────────────────────────────────────────────────────────
 
-const MODES: { id: DiffScope; icon: LucideIcon }[] = [
-	{ id: "repository", icon: GitCompareArrows },
-	{ id: "current", icon: FilePen },
+const PRIMARY_MODES: { id: "repository" | "current" }[] = [{ id: "repository" }, { id: "current" }];
+
+const SECONDARY_MODES: { id: "timeline" | "artifacts"; icon: LucideIcon }[] = [
 	{ id: "timeline", icon: History },
 	{ id: "artifacts", icon: Package },
 ];
@@ -618,34 +451,62 @@ const EMPTY_TOOLS: ReadonlyMap<string, ToolEntry> = new Map();
 
 export function DiffPanel() {
 	const t = useT();
+	const tabId = useRuntimeTabId();
 	const [split, setSplit] = useState(false);
 	// Store-owned so the transcript's "Review" link can open a specific scope.
 	const mode = useUiStore(state => state.diffScope);
 	const setMode = useUiStore(state => state.setDiffScope);
-	const activeTools = useToolsStore(state => (mode === "repository" ? EMPTY_TOOLS : state.activeTools));
+	// Subscribe only to settled tool completions — never recompute candidates on 60 Hz toolcall_delta!
+	const settledVersion = useToolsStore(state => (mode === "repository" ? -1 : state.settledVersion));
+	const toolsStore = sessionRuntimeStore<ToolsStore>(tabId, "tools") ?? useToolsStore;
 	const scopeButtonRef = useRef<HTMLButtonElement>(null);
 	const [scopeMenu, setScopeMenu] = useState<ContextMenuAnchor | null>(null);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const cwd = useSessionStore(state => state.cwd);
-	const allCandidates = useMemo(() => buildEditCandidates(activeTools, cwd), [activeTools, cwd]);
+	const allCandidates = useMemo(() => {
+		if (settledVersion < 0) return buildEditCandidates(EMPTY_TOOLS, cwd);
+		return buildEditCandidates(toolsStore.getState().activeTools, cwd);
+	}, [settledVersion, toolsStore, cwd]);
 	const candidates = useMemo(
 		() => allCandidates.filter(entry => (mode === "artifacts" ? entry.isVirtual : !entry.isVirtual)),
 		[allCandidates, mode],
 	);
-	const current = MODES.find(entry => entry.id === mode) ?? MODES[0]!;
-	const ScopeIcon = current.icon;
+	const primaryActive = mode === "repository" || mode === "current";
+	const secondaryActive = !primaryActive;
+	const SecondaryIcon = mode === "artifacts" ? Package : History;
 	const showLayout = mode === "repository" || (mode === "current" && candidates.some(entry => !entry.isContent));
 
 	return (
 		<div className="flex h-full flex-col">
 			<span className="sr-only">{t("diffPanel.title")}</span>
 			<PanelToolbar className="border-b border-(--omp-border-muted)">
+				<div className="omp-segmented min-w-0 shrink" role="group" aria-label={t("diffPanel.scope.aria")}>
+					{primaryActive && <Glide activeKey={mode} selector='[aria-pressed="true"]' variant="thumb" />}
+					{PRIMARY_MODES.map(entry => (
+						<button
+							key={entry.id}
+							type="button"
+							aria-pressed={mode === entry.id}
+							title={t(`diffPanel.mode.${entry.id}Description`)}
+							onClick={() => setMode(entry.id)}
+							className="flex h-6 min-w-0 items-center px-2 text-omp-xs font-medium"
+						>
+							<span className="truncate">{t(`diffPanel.mode.${entry.id}`)}</span>
+						</button>
+					))}
+				</div>
 				<button
 					ref={scopeButtonRef}
 					type="button"
 					aria-label={t("diffPanel.scope.aria")}
 					aria-haspopup="menu"
 					aria-expanded={scopeMenu !== null}
+					aria-pressed={secondaryActive || undefined}
+					title={
+						secondaryActive
+							? t(`diffPanel.mode.${mode}Description`)
+							: `${t("diffPanel.mode.timeline")} · ${t("diffPanel.mode.artifacts")}`
+					}
 					onClick={event => {
 						if (scopeMenu) {
 							setScopeMenu(null);
@@ -657,11 +518,14 @@ export function DiffPanel() {
 							y: (Number.isFinite(rect.bottom) ? rect.bottom : 40) + 4,
 						});
 					}}
-					className="omp-pressable -ml-1.5 flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-omp-md font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
+					className={cx(
+						"omp-pressable flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-omp-xs font-medium hover:bg-(--omp-selected-bg) hover:text-(--omp-text)",
+						secondaryActive ? "bg-(--omp-selected-bg) text-(--omp-text)" : "text-(--omp-muted)",
+					)}
 				>
-					<ScopeIcon aria-hidden="true" size={14} className="shrink-0 text-(--omp-muted)" />
-					<span className="truncate">{t(`diffPanel.mode.${mode}`)}</span>
-					<ChevronDown aria-hidden="true" size={13} className="shrink-0 text-(--omp-dim)" />
+					<SecondaryIcon aria-hidden="true" size={13} className="shrink-0" />
+					{secondaryActive && <span className="max-w-24 truncate">{t(`diffPanel.mode.${mode}`)}</span>}
+					<ChevronDown aria-hidden="true" size={11} className="shrink-0 text-(--omp-dim)" />
 				</button>
 				<span className="flex-1" />
 				<ToolbarIconButton
@@ -729,7 +593,7 @@ export function DiffPanel() {
 					y={scopeMenu.y}
 					trigger={scopeButtonRef.current}
 					onClose={() => setScopeMenu(null)}
-					items={MODES.map(entry => ({
+					items={SECONDARY_MODES.map(entry => ({
 						id: `diff-mode-${entry.id}`,
 						label: t(`diffPanel.mode.${entry.id}`),
 						description: t(`diffPanel.mode.${entry.id}Description`),

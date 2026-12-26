@@ -9,6 +9,7 @@ import { Button } from "../common";
 import { scheduleLabel, untilLabel } from "../tasks/task-format";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface RoutineProposalCardProps {
 	proposal: BotRoutineProposal;
@@ -45,7 +46,8 @@ export function RoutineProposalCard({ proposal, onDismiss }: RoutineProposalCard
 		setError(null);
 	}, [proposal.id, proposal.state]);
 
-	const now = useMinuteTick(true);
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive);
 	const nextRunAt =
 		proposal.action !== "delete" && proposal.schedule && proposal.enabled
 			? nextFireAfter(proposal.schedule, pending ? Math.max(proposal.createdAt, now) : proposal.createdAt)

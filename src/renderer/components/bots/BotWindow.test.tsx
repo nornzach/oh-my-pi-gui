@@ -1267,4 +1267,288 @@ describe("BotWindow", () => {
 		});
 		expect(document.querySelector('[role="dialog"]')).toBeNull();
 	});
+
+	it("stays quiet when warm-mounted inactive and avoids redundant restoreConnection when already connected (#140)", async () => {
+		const bot = makeBot({ id: "bot-warm", name: "WarmBot" });
+		const restoreConnection = vi.fn(async () => {});
+		const clearActiveUnread = vi.fn();
+		const cancelRun = vi.fn(async () => {});
+		seedBot(bot);
+		useBotHostStore.setState({
+			activeBotId: bot.id,
+			activeTarget: { kind: "bot", id: bot.id },
+			runs: [makeRun("run-active", "running", 100)],
+			restoreConnection,
+			clearActiveUnread,
+			cancelRun,
+		});
+
+		await mount(<BotWindow active />);
+		expect(restoreConnection).toHaveBeenCalledTimes(1);
+		expect(clearActiveUnread).toHaveBeenCalledTimes(1);
+
+		// Deactivate (simulate returning to coding mode while BotWindow stays warm-mounted).
+		restoreConnection.mockClear();
+		clearActiveUnread.mockClear();
+		const focusSearchSpy = vi.fn();
+		window.addEventListener("omp:bots-focus-search", focusSearchSpy);
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			),
+		);
+
+		// Global shortcuts and focus-based unread clearing must NOT fire while inactive.
+		await act(async () => {
+			window.dispatchEvent(new Event("focus"));
+			const cmdK = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(cmdK, "key", { value: "k" });
+			Object.defineProperty(cmdK, "metaKey", { value: true });
+			window.dispatchEvent(cmdK);
+			const esc = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(esc, "key", { value: "Escape" });
+			window.dispatchEvent(esc);
+		});
+		expect(clearActiveUnread).not.toHaveBeenCalled();
+		expect(focusSearchSpy).not.toHaveBeenCalled();
+		expect(cancelRun).not.toHaveBeenCalled();
+		window.removeEventListener("omp:bots-focus-search", focusSearchSpy);
+
+		// Re-activate while still connected: must NOT re-run restoreConnection, but DOES clear unread.
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			),
+		);
+		expect(restoreConnection).not.toHaveBeenCalled();
+		expect(clearActiveUnread).toHaveBeenCalledTimes(1);
+
+		// If connection dropped while inactive, re-activating triggers restoreConnection again.
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			),
+		);
+		useBotHostStore.setState({ connectionState: "disconnected", connected: false, connecting: false });
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			),
+		);
+		expect(restoreConnection).toHaveBeenCalledTimes(1);
+	});
+
+	it("shows connecting state instead of empty onboarding before local restore settles and closes inline find bar on deactivate", async () => {
+		useUiStore.setState({ botsOpen: true });
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connected: false,
+			connecting: false,
+			restoreAttempted: false,
+			error: null,
+			bots: [],
+			restoreConnection: vi.fn(async () => {}),
+		});
+		await mount(<BotWindow active />);
+		expect(document.body.textContent).toContain("Connecting");
+		expect(document.body.textContent).not.toContain("Create Bot");
+
+		// Now seed a bot, open the inline find bar, and verify deactivating BotWindow closes it cleanly.
+		await act(async () => {
+			seedBot(makeBot({ id: "bot-find", name: "FindBot" }));
+		});
+		await act(async () => {
+			const findEv = new Event("omp:bots-find");
+			Object.defineProperty(findEv, "detail", { value: "find" });
+			window.dispatchEvent(findEv);
+		});
+		expect(document.querySelector("[data-bot-find-bar]")).not.toBeNull();
+
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			),
+		);
+		expect(document.querySelector("[data-bot-find-bar]")).toBeNull();
+	});
+
+	it("renders empty starters instead of a permanent spinner for new bots/groups and failed local bootstrap, and toggles data-bots-overlay with active", async () => {
+		const createdBot = makeBot({ id: "bot-fresh", name: "FreshBot" });
+		useUiStore.setState({ botsOpen: true });
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connected: false,
+			connecting: false,
+			connectionState: "disconnected",
+			restoreAttempted: true,
+			error: "Local host failed to boot",
+			bots: [createdBot],
+			activeBotId: createdBot.id,
+			activeTarget: { kind: "bot", id: createdBot.id },
+			messages: {},
+			messagesLoadedByBot: {},
+			restoreConnection: vi.fn(async () => {}),
+		});
+
+		await mount(<BotWindow active />);
+		expect(document.querySelector("[data-bots-overlay]")).not.toBeNull();
+		// Disconnected / failed local connection must NOT spin forever on awaitingInitialMessages
+		expect(document.querySelector("main .animate-spin")).toBeNull();
+		expect(document.body.textContent).toContain("FreshBot");
+
+		// When inactive, data-bots-overlay is removed so BrowserPanel never treats hidden BotWindow as a covering overlay
+		await act(async () =>
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			),
+		);
+		expect(document.querySelector("[data-bots-overlay]")).toBeNull();
+
+		// Switch to newly created group with groupMessagesLoaded: true -> shows empty room hint instead of spinner
+		await act(async () => {
+			useBotHostStore.setState({
+				connected: true,
+				connectionState: "connected",
+				error: null,
+				groups: [
+					{
+						id: "grp-fresh",
+						name: "Fresh Room",
+						notice: "Welcome to the new room",
+						memberIds: [createdBot.id],
+						adminBotId: createdBot.id,
+						mode: "everyone",
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+				groupMessages: { "grp-fresh": [] },
+				groupMessagesLoaded: { "grp-fresh": true },
+				activeTarget: { kind: "group", id: "grp-fresh" },
+			});
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			);
+		});
+		expect(document.querySelector("main .animate-spin")).toBeNull();
+		expect(document.body.textContent).toContain("Welcome to the new room");
+	});
+
+	it("preserves scrolled-up position across 0x0 hidden scroll events, defers unread/jump consumption while hidden, and windows >80 messages with auto-expand on scroll-top", async () => {
+		const bot = makeBot({ id: "bot-win", name: "WindowBot" });
+		const baseTs = new Date(2026, 11, 10, 10, 0, 0).getTime();
+		const manyMessages: BotMessage[] = Array.from({ length: 110 }, (_, i) => ({
+			id: `msg-${i + 1}`,
+			botId: bot.id,
+			runId: `run-${i + 1}`,
+			role: i % 2 === 0 ? "user" : "assistant",
+			source: "chat",
+			content: `Message number ${i + 1}`,
+			createdAt: baseTs + i * 1000,
+		}));
+
+		seedBot(bot);
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: bot.id },
+			messagesLoadedByBot: { [bot.id]: true },
+			messages: { [bot.id]: manyMessages },
+		});
+
+		await mount(<BotWindow active />);
+
+		// Progressive tail windowing: initially renders last 80 rows (msg-31..msg-110), keeping DOM capped.
+		expect(document.querySelector('[data-bot-message-id="msg-110"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-message-id="msg-1"]')).toBeNull();
+		expect(document.querySelectorAll("[data-bot-message-id]").length).toBe(80);
+		// Top windowed row still renders a date divider.
+		expect(document.querySelectorAll("[data-bot-date-divider]").length).toBeGreaterThanOrEqual(1);
+
+		const scroller = document.querySelector(".omp-bot-transcript-scroll") as HTMLDivElement;
+		let mockScrollHeight = 2000;
+		let mockClientHeight = 400;
+		Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
+		Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => mockClientHeight });
+
+		// Scroll up into mid-history (unpinning from bottom)
+		scroller.scrollTop = 600;
+		await act(async () => {
+			scroller.dispatchEvent(new Event("scroll"));
+		});
+
+		// Hide BotWindow (warm-mounted display:none collapses dimensions to 0x0 and emits native scroll event)
+		mockScrollHeight = 0;
+		mockClientHeight = 0;
+		scroller.scrollTop = 0;
+		await act(async () => {
+			scroller.dispatchEvent(new Event("scroll"));
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			);
+		});
+
+		// Re-activate BotWindow without pending jump first to verify savedScrollTop (600) was NOT wiped by 0x0 hidden scroll!
+		mockScrollHeight = 2000;
+		mockClientHeight = 400;
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			);
+		});
+		expect(scroller.scrollTop).toBe(600);
+
+		// Scrolling near top (<= 160px) automatically expands the progressive tail window to include msg-1!
+		scroller.scrollTop = 40;
+		await act(async () => {
+			scroller.dispatchEvent(new Event("scroll"));
+		});
+		expect(document.querySelector('[data-bot-message-id="msg-1"]')).not.toBeNull();
+		expect(document.querySelectorAll("[data-bot-message-id]").length).toBe(110);
+
+		// Hide BotWindow again, queue jumpToRunRequest while hidden -> deferred until active=true!
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			useBotHostStore.getState().requestJumpToRun({ kind: "bot", id: bot.id }, "run-5", "msg-5");
+		});
+		expect(useBotHostStore.getState().jumpToRunRequest).not.toBeNull();
+
+		const scrollIntoViewSpy = vi.fn();
+		(HTMLElement.prototype as unknown as { scrollIntoView?: () => void }).scrollIntoView = scrollIntoViewSpy;
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			);
+		});
+		expect(useBotHostStore.getState().jumpToRunRequest).toBeNull();
+		expect(document.querySelector('[data-bot-message-id="msg-5"]')).not.toBeNull();
+		expect(scrollIntoViewSpy).toHaveBeenCalled();
+	});
 });

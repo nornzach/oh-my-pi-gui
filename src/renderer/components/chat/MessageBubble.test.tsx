@@ -7,6 +7,7 @@ import type { AgentMessage, ImageContent } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
+import { useSettingsStore } from "../../stores/settings";
 import { useToastStore } from "../../stores/toast";
 import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
@@ -136,6 +137,53 @@ describe("MessageBubble tool messages", () => {
 			await act(async () => useToolsStore.getState().hydrateMessages([call, result({ changes })]));
 			expect(container.textContent).toContain("Changed 2 files");
 			expect(container.textContent).not.toContain("not listed");
+		} finally {
+			await act(async () => root.unmount());
+			container.remove();
+		}
+	});
+
+	it("displays +N / -M diff line counts in collapsed BashFileChangeCard headers without expanding DiffView", async () => {
+		const call: AgentMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_bash_diff", name: "bash", arguments: { command: "sed -i ..." } }],
+			timestamp: "2026-08-12T00:00:00.000Z",
+		};
+		const diff = [
+			"--- a/src/example.ts",
+			"+++ b/src/example.ts",
+			"@@ -1,3 +1,4 @@",
+			" const keep = 1;",
+			"-const oldOne = 2;",
+			"+const newOne = 2;",
+			"+const newTwo = 3;",
+		].join("\n");
+		const res: AgentMessage = {
+			role: "toolResult",
+			toolCallId: "call_bash_diff",
+			toolName: "bash",
+			content: [{ type: "text", text: "done" }],
+			details: {
+				changes: [{ tool: "edit", args: { path: "src/example.ts" }, inner: { diff } }],
+			},
+			timestamp: "2026-08-12T00:00:01.000Z",
+		};
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		const root = createRoot(container);
+		try {
+			useToolsStore.getState().hydrateMessages([call, res]);
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={call} />
+					</I18nProvider>,
+				);
+			});
+			// Collapsed header must show +2 / -1 without mounting the expanded diff body.
+			expect(container.textContent).toContain("+2");
+			expect(container.textContent).toContain("-1");
+			expect(container.querySelector(".omp-collapse")).toBeNull();
 		} finally {
 			await act(async () => root.unmount());
 			container.remove();
@@ -329,6 +377,50 @@ describe("MessageBubble user content", () => {
 		expect(html).toContain("$.reasoning_effort.required");
 		expect(html).toContain("$.reasoning_effort.default");
 		expect(html).not.toContain("katex");
+	});
+
+	it("renders user bubble prose at text-omp-lg and avoids duplicating assistant timestamps inside UsageRow", () => {
+		const userHtml = renderToStaticMarkup(
+			<I18nProvider>
+				<MessageBubble
+					message={{
+						role: "user",
+						content: [{ type: "text", text: "Balanced size" }],
+						timestamp: "2026-08-13T14:30:00.000Z",
+					}}
+				/>
+			</I18nProvider>,
+		);
+		expect(userHtml).toContain("text-omp-lg");
+		expect(userHtml).not.toContain("text-omp-xl");
+
+		const initialSettings = useSettingsStore.getInitialState();
+		const prevShowUsage = initialSettings.showTokenUsage;
+		initialSettings.showTokenUsage = true;
+		try {
+			const nowIso = new Date().toISOString();
+			const d = new Date(nowIso);
+			const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+			const assistantHtml = renderToStaticMarkup(
+				<I18nProvider>
+					<MessageBubble
+						message={{
+							role: "assistant",
+							model: "kimi-k3",
+							duration: 1200,
+							content: [{ type: "text", text: "Single timestamp" }],
+							usage: { input: 500, output: 120, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
+							timestamp: nowIso,
+						}}
+					/>
+				</I18nProvider>,
+			);
+			const matches = assistantHtml.match(new RegExp(`>${hhmm}<`, "g")) ?? [];
+			expect(matches).toHaveLength(1);
+			expect(assistantHtml).toContain("kimi-k3");
+		} finally {
+			initialSettings.showTokenUsage = prevShowUsage;
+		}
 	});
 });
 

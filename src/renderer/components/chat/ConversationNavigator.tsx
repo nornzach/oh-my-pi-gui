@@ -49,7 +49,7 @@ export function ConversationNavigator({ activeIndex, anchors, onNavigate }: Conv
 						setPreviewIndex(null);
 					}}
 					className={cx(
-						"omp-pressable mb-1.5 flex size-5 items-center justify-center rounded-full border transition-colors",
+						"omp-pressable pointer-events-auto mb-1.5 flex size-5 items-center justify-center rounded-full border transition-colors",
 						bookmarkedOnly
 							? "border-(--omp-warning) bg-(--omp-warning)/20 text-(--omp-warning)"
 							: "border-(--omp-border-muted) bg-(--omp-bg-elevated) text-(--omp-muted) hover:text-(--omp-warning)",
@@ -79,11 +79,7 @@ export function ConversationNavigator({ activeIndex, anchors, onNavigate }: Conv
 									preview: anchor.label ? `[${anchor.label}] ${preview}` : preview,
 								})}
 								tabIndex={isCurrent || (!hasActiveVisible && index === 0) ? 0 : -1}
-								className={cx(
-									"omp-conversation-nav-marker",
-									isCurrent && "is-active",
-									bookmarked && "!bg-[var(--omp-warning)] ring-1 ring-[var(--omp-warning)]/60",
-								)}
+								className={cx("omp-conversation-nav-marker", isCurrent && "is-active")}
 								onBlur={() => setPreviewIndex(current => (current === index ? null : current))}
 								onClick={() => onNavigate(anchor.rowIndex)}
 								onFocus={() => setPreviewIndex(index)}

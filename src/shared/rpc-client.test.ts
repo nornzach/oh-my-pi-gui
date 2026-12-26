@@ -343,4 +343,223 @@ describe("model RPC timeouts", () => {
 			data: { messages: [restored, result] },
 		});
 	});
+
+	it("paints the tail page immediately via onPartialPage and backfills earlier pages via prevCursor", async () => {
+		const m1 = { role: "user" as const, entryId: "e1", content: "one", timestamp: 1 };
+		const m2 = {
+			role: "assistant" as const,
+			entryId: "e2",
+			content: [{ type: "text" as const, text: "two" }],
+			timestamp: 2,
+		};
+		const m3 = { role: "user" as const, entryId: "e3", content: "three", timestamp: 3 };
+		const partialSnapshots: Array<{ count: number; startOffset?: number }> = [];
+		const sent: Array<{ tail?: boolean; cursor?: string; limit?: number }> = [];
+		const rpc = createSessionRpcClient(async command => {
+			if (command.type !== "get_transcript_page") {
+				return { type: "response", command: command.type, success: false, error: "unexpected" };
+			}
+			sent.push({ tail: command.tail, cursor: command.cursor, limit: command.limit });
+			if (command.tail === true) {
+				return {
+					type: "response",
+					command: "get_transcript_page",
+					success: true,
+					data: {
+						messages: [m3],
+						totalMessages: 3,
+						prevCursor: "prev-2",
+						startOffset: 2,
+						sessionId: "s-tail",
+						bodyRevision: 1,
+					},
+				};
+			}
+			if (command.cursor === "prev-2") {
+				return {
+					type: "response",
+					command: "get_transcript_page",
+					success: true,
+					data: {
+						messages: [m1, m2],
+						totalMessages: 3,
+						startOffset: 0,
+						sessionId: "s-tail",
+						bodyRevision: 1,
+					},
+				};
+			}
+			return { type: "response", command: command.type, success: false, error: "bad cursor" };
+		});
+
+		const res = await rpc.getTranscript({
+			onPartialPage: page => {
+				partialSnapshots.push({ count: page.messages.length, startOffset: page.startOffset });
+			},
+		});
+		expect(sent).toEqual([
+			{ tail: true, cursor: undefined, limit: 128 },
+			{ tail: undefined, cursor: "prev-2", limit: 256 },
+		]);
+		expect(partialSnapshots).toEqual([{ count: 1, startOffset: 2 }]);
+		expect(res).toEqual({
+			type: "response",
+			command: "get_transcript",
+			success: true,
+			data: { messages: [m1, m2, m3], sessionId: "s-tail", bodyRevision: 1 },
+		});
+	});
+
+	it.each([
+		{
+			label: "sessionId changes mid-backfill",
+			backfillSessionId: "s-other",
+			backfillBodyRevision: 1,
+		},
+		{
+			label: "bodyRevision changes mid-backfill",
+			backfillSessionId: "s-tail",
+			backfillBodyRevision: 2,
+		},
+	])(
+		"falls back to full paged fetch when $label during prevCursor backfill",
+		async ({ backfillSessionId, backfillBodyRevision }) => {
+			const m1 = { role: "user" as const, entryId: "e1", content: "one", timestamp: 1 };
+			const m2 = {
+				role: "assistant" as const,
+				entryId: "e2",
+				content: [{ type: "text" as const, text: "two" }],
+				timestamp: 2,
+			};
+			const fresh = { role: "user" as const, entryId: "f1", content: "clean full snapshot", timestamp: 3 };
+			const sent: Array<{ tail?: boolean; cursor?: string }> = [];
+			const rpc = createSessionRpcClient(async command => {
+				if (command.type !== "get_transcript_page") {
+					return { type: "response", command: command.type, success: false, error: "unexpected" };
+				}
+				sent.push({ tail: command.tail, cursor: command.cursor });
+				if (command.tail === true) {
+					return {
+						type: "response",
+						command: "get_transcript_page",
+						success: true,
+						data: {
+							messages: [m2],
+							totalMessages: 2,
+							prevCursor: "prev-1",
+							startOffset: 1,
+							sessionId: "s-tail",
+							bodyRevision: 1,
+						},
+					};
+				}
+				if (command.cursor === "prev-1") {
+					return {
+						type: "response",
+						command: "get_transcript_page",
+						success: true,
+						data: {
+							messages: [m1],
+							totalMessages: 2,
+							startOffset: 0,
+							sessionId: backfillSessionId,
+							bodyRevision: backfillBodyRevision,
+						},
+					};
+				}
+				// Clean fallbackFull() forward paged fetch.
+				return {
+					type: "response",
+					command: "get_transcript_page",
+					success: true,
+					data: {
+						messages: [fresh],
+						totalMessages: 1,
+						sessionId: backfillSessionId,
+						bodyRevision: backfillBodyRevision,
+					},
+				};
+			});
+
+			const res = await rpc.getTranscript({ onPartialPage: () => {} });
+			expect(sent).toEqual([
+				{ tail: true, cursor: undefined },
+				{ tail: undefined, cursor: "prev-1" },
+				{ tail: undefined, cursor: undefined },
+			]);
+			expect(res).toEqual({
+				type: "response",
+				command: "get_transcript",
+				success: true,
+				data: {
+					messages: [fresh],
+					sessionId: backfillSessionId,
+					bodyRevision: backfillBodyRevision,
+				},
+			});
+		},
+	);
+
+	it("falls back to standard forward paging when an older sidecar ignores tail: true", async () => {
+		const m1 = { role: "user" as const, entryId: "e1", content: "one", timestamp: 1 };
+		const m2 = {
+			role: "assistant" as const,
+			entryId: "e2",
+			content: [{ type: "text" as const, text: "two" }],
+			timestamp: 2,
+		};
+		let partialCalled = false;
+		const rpc = createSessionRpcClient(async command => {
+			if (command.type !== "get_transcript_page") {
+				return { type: "response", command: command.type, success: false, error: "unexpected" };
+			}
+			if (command.cursor === undefined) {
+				// Older sidecar ignores `tail: true` and returns page 0 with `nextCursor` only.
+				return {
+					type: "response",
+					command: "get_transcript_page",
+					success: true,
+					data: { messages: [m1], totalMessages: 2, nextCursor: "fwd-1" },
+				};
+			}
+			return {
+				type: "response",
+				command: "get_transcript_page",
+				success: true,
+				data: { messages: [m2], totalMessages: 2 },
+			};
+		});
+
+		const res = await rpc.getTranscript({
+			onPartialPage: () => {
+				partialCalled = true;
+			},
+		});
+		expect(partialCalled).toBe(false);
+		expect(res).toEqual({
+			type: "response",
+			command: "get_transcript",
+			success: true,
+			data: { messages: [m1, m2] },
+		});
+	});
+
+	it("forwards optional includeEntries and maxBytes on getSubagentMessages", async () => {
+		const seen: unknown[] = [];
+		const rpc = createSessionRpcClient(async command => {
+			seen.push(command);
+			return { type: "response", command: command.type, success: true, data: { messages: [], nextByte: 0 } };
+		});
+		await rpc.getSubagentMessages("sub-1", "/tmp/sub.jsonl", 64, { includeEntries: false, maxBytes: 131_072 });
+		expect(seen).toEqual([
+			{
+				type: "get_subagent_messages",
+				subagentId: "sub-1",
+				sessionFile: "/tmp/sub.jsonl",
+				fromByte: 64,
+				includeEntries: false,
+				maxBytes: 131_072,
+			},
+		]);
+	});
 });

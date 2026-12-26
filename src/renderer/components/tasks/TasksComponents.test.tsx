@@ -355,4 +355,38 @@ describe("InsightsView", () => {
 		expect(useToastStore.getState().toasts.some(entry => entry.variant === "error")).toBe(true);
 		expect(container.querySelector(".animate-spin")).toBeNull();
 	});
+
+	it("clears loading spinner in TasksView and RunsView when scheduler.snapshot() rejects and recovers on Retry", async () => {
+		const snapMock = vi
+			.fn<() => Promise<SchedulerSnapshot>>()
+			.mockRejectedValueOnce(new Error("scheduler ipc offline"))
+			.mockResolvedValueOnce(makeSnapshot([makeTask("t-recovered")], [makeRun("r-recovered", "t-recovered")]));
+		(schedulerApi as Record<string, unknown>).snapshot = snapMock;
+		useSchedulerStore.setState({ snapshot: null });
+
+		await mount(<TasksView onNew={() => {}} />);
+		expect(snapMock).toHaveBeenCalledTimes(1);
+		expect(container.querySelector(".animate-spin")).toBeNull();
+		expect(useToastStore.getState().toasts.some(entry => entry.variant === "error")).toBe(true);
+
+		const retryBtn = [...container.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "Retry");
+		expect(retryBtn).toBeDefined();
+		await click(retryBtn ?? null);
+		expect(snapMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toContain("Task t-recovered");
+
+		// Also verify RunsView clears loading spinner on snapshot() rejection instead of spinning forever
+		useToastStore.setState({ toasts: [] });
+		useSchedulerStore.setState({ snapshot: null });
+		snapMock.mockRejectedValueOnce(new Error("runs snapshot offline"));
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<RunsView />
+				</I18nProvider>,
+			);
+		});
+		expect(container.querySelector(".animate-spin")).toBeNull();
+		expect(useToastStore.getState().toasts.some(entry => entry.variant === "error")).toBe(true);
+	});
 });

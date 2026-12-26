@@ -24,6 +24,7 @@ import { useNowTick } from "../../lib/now-tick";
 import { PREVIEW_SCROLL_SM } from "../../lib/preview";
 import { Collapse, CollapseButton } from "../common/Collapse";
 import { CopyButton } from "../common/CopyButton";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export function WorkingDots({ className }: { className?: string }) {
 	return (
@@ -133,9 +134,10 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 	embedded = false,
 }: ToolRunGroupProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const runningStep = steps.find(step => step.state === "running");
-	const liveNow = useNowTick(Boolean(runningStep));
+	const liveNow = useNowTick(workspaceActive && Boolean(runningStep));
 
 	if (steps.length === 0) return null;
 

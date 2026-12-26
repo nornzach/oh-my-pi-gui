@@ -81,8 +81,28 @@ type DragState =
 			moved: boolean;
 	  };
 
-/** Cosmetic node drag offsets, keyed by session id — visual only, never sent on the wire. */
+/** Cosmetic node drag offsets, keyed by tab+session id — visual only, never sent on the wire. */
 const dragOffsetsBySession = new Map<string, DragOffsets>();
+const MAX_SESSION_TREE_SWR_ENTRIES = 16;
+const sessionTreeSwrCache = new Map<string, SessionTreeModel>();
+
+function sessionTreeCacheKey(tabId: string | null, sessionId: string): string {
+	return `${tabId ?? "__default__"}::${sessionId || "__empty__"}`;
+}
+
+function writeSessionTreeSwrCache(key: string, model: SessionTreeModel): void {
+	if (sessionTreeSwrCache.has(key)) sessionTreeSwrCache.delete(key);
+	sessionTreeSwrCache.set(key, model);
+	while (sessionTreeSwrCache.size > MAX_SESSION_TREE_SWR_ENTRIES) {
+		const oldest = sessionTreeSwrCache.keys().next().value;
+		if (oldest === undefined) break;
+		sessionTreeSwrCache.delete(oldest);
+	}
+}
+
+export function clearSessionTreeSwrCache(): void {
+	sessionTreeSwrCache.clear();
+}
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
@@ -155,18 +175,27 @@ function filterTreeEntries(entries: SessionTreeEntry[], mode: TreeFilterMode): S
 }
 
 export function SessionTreeDialog() {
+	const open = useUiStore(state => state.sessionTreeOpen);
+	if (!open) return null;
+	return <SessionTreeDialogOpen open={open} />;
+}
+
+function SessionTreeDialogOpen({ open }: { open: boolean }) {
 	const tabRpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const t = useT();
-	const open = useUiStore(state => state.sessionTreeOpen);
 	const close = useUiStore(state => state.closeSessionTree);
 	const sessionName = useSessionStore(state => state.sessionName);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
-	const sessionKey = sessionId || "session";
+	const sessionKey = sessionTreeCacheKey(tabId, sessionId);
+	const initialCached = sidecarReady ? (sessionTreeSwrCache.get(sessionKey) ?? null) : null;
 
-	const [model, setModel] = useState<SessionTreeModel | null>(null);
-	const [loading, setLoading] = useState(false);
+	const [model, setModel] = useState<SessionTreeModel | null>(() => initialCached);
+	const modelRef = useRef<SessionTreeModel | null>(model);
+	modelRef.current = model;
+	const loadedSessionKeyRef = useRef<string | null>(initialCached ? sessionKey : null);
+	const [loading, setLoading] = useState(() => sidecarReady && initialCached === null);
 	const [branching, setBranching] = useState<string | null>(null);
 	/** Set while a switch writes a summary of the branch it leaves: one model call. */
 	const [summarizingSince, setSummarizingSince] = useState<number | null>(null);
@@ -209,6 +238,11 @@ export function SessionTreeDialog() {
 	}, [transform, size, offsets]);
 
 	const [attempt, setAttempt] = useState(0);
+	const [activeSessionKey, setActiveSessionKey] = useState(sessionKey);
+	if (sessionKey !== activeSessionKey) {
+		setActiveSessionKey(sessionKey);
+		setAttempt(0);
+	}
 
 	useEffect(() => {
 		void open;
@@ -222,9 +256,6 @@ export function SessionTreeDialog() {
 		};
 	}, [open, tabId]);
 
-	/* The retry button's bump is the only reason this effect re-runs; nothing inside
-	   reads it. */
-	// biome-ignore lint/correctness/useExhaustiveDependencies: retry re-reads by bump
 	useEffect(() => {
 		const gen = ++loadGenRef.current;
 		if (!open) return;
@@ -235,12 +266,23 @@ export function SessionTreeDialog() {
 		setSummarizingSince(null);
 		setSavingLabel(false);
 		if (!sidecarReady) {
+			loadedSessionKeyRef.current = null;
 			setModel(null);
 			setError(t("sessionTree.notConnected"));
 			setLoading(false);
 			return;
 		}
-		setLoading(true);
+		const cachedModel = attempt === 0 ? (sessionTreeSwrCache.get(sessionKey) ?? null) : null;
+		const hasCachedForSession = cachedModel !== null;
+		if (!hasCachedForSession) {
+			loadedSessionKeyRef.current = null;
+			setModel(null);
+			setLoading(true);
+		} else {
+			loadedSessionKeyRef.current = sessionKey;
+			setModel(cachedModel);
+			setLoading(false);
+		}
 		setSummaryInstructions("");
 		setError(null);
 		setSelectedId(null);
@@ -252,10 +294,16 @@ export function SessionTreeDialog() {
 		let cancelled = false;
 		loadSessionTreeModel(tabRpc)
 			.then(result => {
-				if (!cancelled && loadGenRef.current === gen) setModel(result);
+				if (!cancelled && loadGenRef.current === gen) {
+					loadedSessionKeyRef.current = sessionKey;
+					writeSessionTreeSwrCache(sessionKey, result);
+					setModel(result);
+					if (attempt !== 0) setAttempt(0);
+				}
 			})
 			.catch(cause => {
-				if (!cancelled && loadGenRef.current === gen) {
+				if (!cancelled && loadGenRef.current === gen && !hasCachedForSession) {
+					loadedSessionKeyRef.current = null;
 					setModel(null);
 					setError(describeError(cause));
 				}
@@ -626,15 +674,17 @@ export function SessionTreeDialog() {
 		const labelSessionKey = `${tabId ?? "default"}:${sessionId || "none"}`;
 		const applyLabel = (value: string | undefined) => {
 			if (loadGenRef.current === gen) {
-				setModel(
-					current =>
-						current && {
-							...current,
-							entries: current.entries.map(entry =>
-								entry.entryId === entryId ? { ...entry, label: value } : entry,
-							),
-						},
-				);
+				setModel(current => {
+					if (!current) return current;
+					const updated: SessionTreeModel = {
+						...current,
+						entries: current.entries.map(entry =>
+							entry.entryId === entryId ? { ...entry, label: value } : entry,
+						),
+					};
+					writeSessionTreeSwrCache(sessionKey, updated);
+					return updated;
+				});
 			}
 			useEntryLabelsStore.getState().setOne(labelSessionKey, entryId, value);
 		};

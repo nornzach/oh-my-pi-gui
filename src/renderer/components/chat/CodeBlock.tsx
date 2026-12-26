@@ -46,8 +46,52 @@ const LANGUAGE_ALIASES: Record<string, string> = {
 	zsh: "bash",
 	yml: "yaml",
 	md: "markdown",
+	text: "plaintext",
+	txt: "plaintext",
+	log: "plaintext",
+	ansi: "plaintext",
+	raw: "plaintext",
 	"": "plaintext",
 };
+
+const HIGHLIGHT_CACHE_MAX_ENTRIES = 256;
+const HIGHLIGHT_CACHE_MAX_CHARS = 2_000_000;
+const highlightCache = new Map<string, { html: string; chars: number }>();
+let highlightCacheChars = 0;
+
+function readHighlightCache(key: string): string | undefined {
+	const hit = highlightCache.get(key);
+	if (!hit) return undefined;
+	highlightCache.delete(key);
+	highlightCache.set(key, hit);
+	return hit.html;
+}
+
+function writeHighlightCache(key: string, html: string, chars: number): void {
+	if (chars > HIGHLIGHT_CACHE_MAX_CHARS) return;
+	const prev = highlightCache.get(key);
+	if (prev) {
+		highlightCacheChars -= prev.chars;
+		highlightCache.delete(key);
+	}
+	highlightCache.set(key, { html, chars });
+	highlightCacheChars += chars;
+	while (
+		(highlightCache.size > HIGHLIGHT_CACHE_MAX_ENTRIES || highlightCacheChars > HIGHLIGHT_CACHE_MAX_CHARS) &&
+		highlightCache.size > 1
+	) {
+		const oldest = highlightCache.keys().next().value;
+		if (oldest === undefined) break;
+		const entry = highlightCache.get(oldest);
+		if (entry) highlightCacheChars -= entry.chars;
+		highlightCache.delete(oldest);
+	}
+}
+
+export function clearCodeHighlightCache(): void {
+	highlightCache.clear();
+	highlightCacheChars = 0;
+}
 
 function normalizeLanguage(lang: string | undefined): string {
 	if (!lang) return "plaintext";
@@ -131,12 +175,17 @@ export function CodeBlock({
 }: CodeBlockProps) {
 	const t = useT();
 	const lang = normalizeLanguage(language);
-	// Only a language the source named: an unlabeled fence is still
-	// auto-highlighted, but "plaintext" over highlighted code would be wrong.
 	const label = showLanguage && language ? lang : null;
 	const [copied, setCopied] = useState(false);
 	const copyTimerRef = useRef<number | null>(null);
-	const tokenize = highlight && !highlightedHtml && Boolean(code) && (code?.length ?? 0) <= HIGHLIGHT_CHAR_CAP;
+	// Never run 36-grammar hljs.highlightAuto on unlabeled or plaintext blocks:
+	// a single 20 KB log fence stalls the main thread 160-300 ms on scroll.
+	const tokenize =
+		highlight &&
+		!highlightedHtml &&
+		lang !== "plaintext" &&
+		Boolean(code) &&
+		(code?.length ?? 0) <= HIGHLIGHT_CHAR_CAP;
 	const [hljsReady, setHljsReady] = useState(() => getLoadedHljs() !== null);
 
 	useEffect(() => {
@@ -159,10 +208,13 @@ export function CodeBlock({
 	const hlHtml = useMemo(() => {
 		if (!tokenize || !code || !hljsReady) return null;
 		const hljs = getLoadedHljs();
-		if (!hljs) return null;
-		return lang !== "plaintext" && hljs.getLanguage(lang)
-			? hljs.highlight(code, { language: lang }).value
-			: hljs.highlightAuto(code).value;
+		if (!hljs?.getLanguage(lang)) return null;
+		const cacheKey = `${lang}\u0000${code}`;
+		const cached = readHighlightCache(cacheKey);
+		if (cached !== undefined) return cached;
+		const value = hljs.highlight(code, { language: lang }).value;
+		writeHighlightCache(cacheKey, value, code.length);
+		return value;
 	}, [code, lang, tokenize, hljsReady]);
 
 	// Final rendered HTML: pre-highlighted input, lazy hljs output, or escaped

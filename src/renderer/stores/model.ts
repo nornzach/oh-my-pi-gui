@@ -48,6 +48,10 @@ export interface ModelStore {
 	discoveryStates: ProviderDiscoveryState[];
 	catalogRefreshPending: boolean;
 	catalogGeneration: number;
+	/** Monotonic counter incremented exclusively by external `model_catalog_update` pushes. */
+	catalogPushCount: number;
+	/** Bind this tab's workspace cwd so same-project tabs share a 0ms SWR catalog seed. */
+	bindWorkspaceCwd: (cwd: string) => void;
 	setFromState: (state: RpcSessionState) => void;
 	setPreferredModel: (preferredModel: RpcPreferredModel | null) => void;
 	/** Fetch the model list from the active sidecar and commit it under its
@@ -97,18 +101,60 @@ const initialState = {
 	discoveryStates: [] as ProviderDiscoveryState[],
 	catalogRefreshPending: false,
 	catalogGeneration: 0,
+	catalogPushCount: 0,
 };
 
-export const createModelStore = (command: TabCommand = activeTabCommand) =>
+export interface WorkspaceCatalogCacheEntry {
+	models: ModelInfo[];
+	providers: ProviderInfo[];
+}
+
+const MAX_WORKSPACE_CATALOG_ENTRIES = 24;
+const workspaceCatalogByCwd = new Map<string, WorkspaceCatalogCacheEntry>();
+
+function normalizeWorkspaceCwd(cwd: string | null | undefined): string {
+	return typeof cwd === "string" ? cwd.trim() : "";
+}
+
+function writeWorkspaceCatalogCache(cwd: string, models: ModelInfo[], providers: ProviderInfo[]): void {
+	const key = normalizeWorkspaceCwd(cwd);
+	if (!key) return;
+	const existing = workspaceCatalogByCwd.get(key);
+	if (models.length === 0 && providers.length === 0 && !existing) return;
+	if (existing) workspaceCatalogByCwd.delete(key);
+	workspaceCatalogByCwd.set(key, {
+		models,
+		providers: providers.length > 0 || !existing ? providers : existing.providers,
+	});
+	while (workspaceCatalogByCwd.size > MAX_WORKSPACE_CATALOG_ENTRIES) {
+		const oldest = workspaceCatalogByCwd.keys().next().value;
+		if (oldest === undefined) break;
+		workspaceCatalogByCwd.delete(oldest);
+	}
+}
+
+export function getWorkspaceModelCatalog(cwd: string): WorkspaceCatalogCacheEntry | undefined {
+	const key = normalizeWorkspaceCwd(cwd);
+	return key ? workspaceCatalogByCwd.get(key) : undefined;
+}
+
+export function clearWorkspaceModelCatalogCache(): void {
+	workspaceCatalogByCwd.clear();
+}
+
+export const createModelStore = (command: TabCommand = activeTabCommand, initialCwd?: string) =>
 	createStore<ModelStore>()((set, get) => {
 		let catalogPushSeq = 0;
 		let resetEpoch = 0;
 		let speedSeq = 0;
+		let boundCwd = normalizeWorkspaceCwd(initialCwd);
+		const initialSeed = boundCwd ? workspaceCatalogByCwd.get(boundCwd) : undefined;
 		/** Commit one catalog read or push, dropping stale generations and stale in-flight reads. */
 		const applyCatalog = (
 			snapshot: CatalogSnapshot,
 			source: "push" | { readAtPushSeq: number; forceRefresh: boolean },
 		): void => {
+			let committed = false;
 			set(state => {
 				if (snapshot.generation < state.catalogGeneration) return {};
 				if (source === "push" && snapshot.refreshPending === false) {
@@ -127,14 +173,20 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 					// drop the entire stale pre-settle read snapshot so models/providers/discoveryStates do not regress.
 					return {};
 				}
+				committed = true;
 				return {
 					...(snapshot.models ? { availableModels: snapshot.models } : {}),
 					...(snapshot.providers ? { providers: snapshot.providers } : {}),
 					...(snapshot.discoveryStates ? { discoveryStates: snapshot.discoveryStates } : {}),
 					...(snapshot.refreshPending !== undefined ? { catalogRefreshPending: snapshot.refreshPending } : {}),
 					catalogGeneration: snapshot.generation,
+					...(source === "push" ? { catalogPushCount: state.catalogPushCount + 1 } : {}),
 				};
 			});
+			if (committed && boundCwd) {
+				const latest = get();
+				writeWorkspaceCatalogCache(boundCwd, latest.availableModels, latest.providers);
+			}
 		};
 		const readCatalog = async (
 			type: "get_available_models" | "get_providers",
@@ -153,8 +205,51 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 		};
 		return {
 			...initialState,
+			...(initialSeed
+				? {
+						availableModels: initialSeed.models,
+						providers: initialSeed.providers,
+						catalogGeneration: 0,
+					}
+				: {}),
+			bindWorkspaceCwd: cwd => {
+				const key = normalizeWorkspaceCwd(cwd);
+				if (!key) return;
+				const prevCwd = boundCwd;
+				boundCwd = key;
+				const current = get();
+				if (current.catalogGeneration > 0) {
+					if (prevCwd === "" || prevCwd === key) {
+						writeWorkspaceCatalogCache(key, current.availableModels, current.providers);
+					}
+					return;
+				}
+				if (prevCwd === "" && (current.availableModels.length > 0 || current.providers.length > 0)) {
+					writeWorkspaceCatalogCache(key, current.availableModels, current.providers);
+					return;
+				}
+				const cached = workspaceCatalogByCwd.get(key);
+				if (prevCwd !== key) {
+					set({
+						availableModels: cached?.models ?? [],
+						providers: cached?.providers ?? [],
+						catalogGeneration: 0,
+					});
+					return;
+				}
+				if (cached && current.availableModels.length === 0 && current.providers.length === 0) {
+					set({
+						availableModels: cached.models,
+						providers: cached.providers,
+						catalogGeneration: 0,
+					});
+				}
+			},
 			setFromState: state => {
 				speedSeq += 1;
+				if (typeof state.cwd === "string" && state.cwd.trim()) {
+					get().bindWorkspaceCwd(state.cwd);
+				}
 				set({
 					model: state.model ?? null,
 					...(state.preferredModel !== undefined ? { preferredModel: state.preferredModel } : {}),
@@ -243,6 +338,7 @@ export const createModelStore = (command: TabCommand = activeTabCommand) =>
 				catalogPushSeq = 0;
 				resetEpoch += 1;
 				speedSeq += 1;
+				boundCwd = "";
 				set(initialState);
 			},
 		};
@@ -271,6 +367,7 @@ const defaultModelStore = createModelStore();
 const baseDefaultReset = defaultModelStore.getState().reset;
 defaultModelStore.setState({
 	reset: () => {
+		clearWorkspaceModelCatalogCache();
 		baseDefaultReset();
 		useCustomProvidersStore.getState().reset();
 	},

@@ -207,7 +207,7 @@ export function FirstRunOnboardingDialog() {
 							icon={<FileCode2 size={14} />}
 							onClick={() => {
 								dismiss();
-								openProviderConfig();
+								openProviderConfig("new");
 							}}
 							trailingIcon={<ArrowRight size={13} />}
 						>

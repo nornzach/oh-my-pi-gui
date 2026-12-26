@@ -1,19 +1,91 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+	createContext,
+	type ReactNode,
+	useCallback,
+	useContext,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
 import { isLanguage, type Language, languageDetails, languageFromLocale } from "../../shared/languages";
 import { en } from "../locales/en";
-import { ko } from "../locales/ko";
-import { ru } from "../locales/ru";
-import { th } from "../locales/th";
-import { zh } from "../locales/zh";
 
 export type Locale = Record<string, string>;
 export type Lang = Language;
 
-const LOCALES: Record<Lang, Locale> = { en, ko, ru, th, zh };
+const LOCALES: Partial<Record<Lang, Locale>> = { en };
+const LOCALE_PROMISES: Partial<Record<Lang, Promise<Locale>>> = {};
+let localeVersion = 0;
+const localeListeners = new Set<() => void>();
+
+function notifyLocaleLoaded(): void {
+	localeVersion += 1;
+	for (const listener of localeListeners) listener();
+}
+
+function subscribeLocales(listener: () => void): () => void {
+	localeListeners.add(listener);
+	return () => localeListeners.delete(listener);
+}
+
+function getLocaleVersion(): number {
+	return localeVersion;
+}
+
+export function ensureLocaleLoaded(lang: Lang): Promise<Locale> {
+	const existing = LOCALES[lang];
+	if (existing) return Promise.resolve(existing);
+	const inFlight = LOCALE_PROMISES[lang];
+	if (inFlight) return inFlight;
+	let load: Promise<Locale>;
+	switch (lang) {
+		case "zh":
+			load = import("../locales/zh").then(m => m.zh);
+			break;
+		case "ko":
+			load = import("../locales/ko").then(m => m.ko);
+			break;
+		case "ru":
+			load = import("../locales/ru").then(m => m.ru);
+			break;
+		case "th":
+			load = import("../locales/th").then(m => m.th);
+			break;
+		default:
+			return Promise.resolve(en);
+	}
+	const tracked = load
+		.then(locale => {
+			LOCALES[lang] = locale;
+			notifyLocaleLoaded();
+			return locale;
+		})
+		.catch(() => {
+			delete LOCALE_PROMISES[lang];
+			return en;
+		});
+	LOCALE_PROMISES[lang] = tracked;
+	return tracked;
+}
+
+export function ensureAllLocalesLoaded(): Promise<Locale[]> {
+	return Promise.all((["zh", "ko", "ru", "th"] as const).map(ensureLocaleLoaded));
+}
+
 const LANG_KEY = "omp.lang";
 
 export function localizedLabels(key: string): string[] {
-	return Object.values(LOCALES).map(locale => locale[key] ?? "");
+	// Trigger background loading for settings search across all languages while returning loaded dictionaries synchronously.
+	if (!LOCALES.zh || !LOCALES.ko || !LOCALES.ru || !LOCALES.th) {
+		void ensureAllLocalesLoaded();
+	}
+	const out: string[] = [];
+	for (const locale of Object.values(LOCALES)) {
+		if (locale) out.push(locale[key] ?? "");
+	}
+	return out;
 }
 
 function readStoredLanguage(): Lang | undefined {
@@ -46,13 +118,24 @@ export function getFormattingLocale(): string {
 
 function translateForLang(lang: Lang, key: string, params?: Record<string, string | number>): string {
 	const locale = LOCALES[lang];
-	let str = locale[key] ?? en[key] ?? key;
+	if (!locale && lang !== "en") {
+		void ensureLocaleLoaded(lang);
+	}
+	let str = locale?.[key] ?? en[key] ?? key;
 	if (params) {
 		for (const [k, v] of Object.entries(params)) {
 			str = str.replaceAll(`{${k}}`, () => String(v));
 		}
 	}
 	return str;
+}
+
+// Kick off active non-English locale immediately in production; preload all in Vitest so sync tests stay instant.
+if (import.meta.env.MODE === "test") {
+	await ensureAllLocalesLoaded();
+} else if (typeof window !== "undefined") {
+	const initial = getCurrentLanguage();
+	if (initial !== "en") void ensureLocaleLoaded(initial);
 }
 
 /**
@@ -74,7 +157,12 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({ children }: { children: ReactNode }) {
 	const [lang, setLangState] = useState<Lang>(getCurrentLanguage);
+	const loadedRev = useSyncExternalStore(subscribeLocales, getLocaleVersion, getLocaleVersion);
 	const userSelected = useRef(false);
+
+	useEffect(() => {
+		if (lang !== "en") void ensureLocaleLoaded(lang);
+	}, [lang]);
 
 	useEffect(() => {
 		const prefs = window.omp?.prefs;
@@ -123,9 +211,10 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 		void window.omp?.prefs?.set("language", next).catch(() => {});
 	}, []);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: loadedRev refreshes t() once a lazy locale chunk resolves.
 	const t = useCallback(
 		(key: string, params?: Record<string, string | number>): string => translateForLang(lang, key, params),
-		[lang],
+		[lang, loadedRev],
 	);
 
 	const value = useMemo(() => ({ lang, setLang, t }), [lang, setLang, t]);

@@ -1,5 +1,5 @@
 import { ArrowRightLeft, Circle, FilePlus2, Pencil, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { DiffView } from "../../lib/diff";
 import { describeError } from "../../lib/errors";
 import { basename, cx, dirname, headLines, sanitizeToolText } from "../../lib/format";
@@ -330,7 +330,7 @@ function EditHeader({
 			: op === "delete"
 				? t("tools.edit.op.delete")
 				: t("tools.edit.op.edit"));
-	const stats = diff ? diffStats(diff) : null;
+	const stats = useMemo(() => (diff ? diffStats(diff) : null), [diff]);
 	return (
 		<div className="flex items-center gap-1.5 font-mono text-omp-sm">
 			<Icon size={12} className={cx("shrink-0", isError ? "text-[var(--omp-error)]" : "text-[var(--omp-dim)]")} />
@@ -396,10 +396,12 @@ function EditHeader({
 function PerFileEditBlock({
 	file,
 	canRevert,
+	isPartial,
 	toolCallId,
 }: {
 	file: EditPerFileResult;
 	canRevert?: boolean;
+	isPartial?: boolean;
 	toolCallId?: string;
 }) {
 	const t = useT();
@@ -447,7 +449,12 @@ function PerFileEditBlock({
 				canRevert={canRevert}
 				toolCallId={toolCallId}
 			/>
-			<DiffView diff={file.diff} filePath={displayPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
+			<DiffView
+				diff={file.diff}
+				filePath={displayPath}
+				isPartial={isPartial}
+				className={cx("rounded", PREVIEW_SCROLL_LG)}
+			/>
 		</div>
 	);
 }
@@ -459,7 +466,14 @@ function PerFileEditBlock({
  * (edits[] pairs, patch diff, apply_patch input, legacy old/new strings)
  * while streaming or for history entries without details.
  */
-export function EditRenderer({ toolCallId, args, result, isError, isPartial, partialResult }: ToolRendererProps) {
+export const EditRenderer = memo(function EditRenderer({
+	toolCallId,
+	args,
+	result,
+	isError,
+	isPartial,
+	partialResult,
+}: ToolRendererProps) {
 	const t = useT();
 	const details = resultDetails(result) ?? resultDetails(partialResult);
 	const perFileResults = asPerFileResults(details?.perFileResults);
@@ -492,6 +506,7 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 						key={`${index}:${file.path}`}
 						file={file}
 						canRevert={!isPartial}
+						isPartial={isPartial}
 						toolCallId={toolCallId ? `${toolCallId}:${index}` : undefined}
 					/>
 				))}
@@ -551,7 +566,12 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 						canRevert={!isPartial}
 						toolCallId={toolCallId}
 					/>
-					<DiffView diff={detailDiff} filePath={rawPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
+					<DiffView
+						diff={detailDiff}
+						filePath={rawPath}
+						isPartial={isPartial}
+						className={cx("rounded", PREVIEW_SCROLL_LG)}
+					/>
 				</div>
 			);
 		}
@@ -574,7 +594,12 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 		return (
 			<div className="flex flex-col gap-1.5">
 				<EditHeader op={op} path={rawPath} moveTo={rename} diff={argDiff} />
-				<DiffView diff={argDiff} filePath={rawPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
+				<DiffView
+					diff={argDiff}
+					filePath={rawPath}
+					isPartial={isPartial}
+					className={cx("rounded", PREVIEW_SCROLL_LG)}
+				/>
 			</div>
 		);
 	}
@@ -616,6 +641,7 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 								<DiffView
 									diff={entryDiff}
 									filePath={entryPath ?? rawPath}
+									isPartial={isPartial}
 									className={cx("rounded", PREVIEW_SCROLL_LG)}
 								/>
 							</div>
@@ -630,6 +656,7 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 								<DiffView
 									diff={oldNewDiff(entryOld, entryNew)}
 									filePath={entryPath ?? rawPath}
+									isPartial={isPartial}
 									className={cx("rounded", PREVIEW_SCROLL_LG)}
 								/>
 							</div>
@@ -677,7 +704,12 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 		return (
 			<div className="flex flex-col gap-1.5">
 				<EditHeader op={op} path={rawPath} moveTo={rename} diff={fallbackDiff} />
-				<DiffView diff={fallbackDiff} filePath={rawPath} className={cx("rounded", PREVIEW_SCROLL_LG)} />
+				<DiffView
+					diff={fallbackDiff}
+					filePath={rawPath}
+					isPartial={isPartial}
+					className={cx("rounded", PREVIEW_SCROLL_LG)}
+				/>
 			</div>
 		);
 	}
@@ -696,4 +728,4 @@ export function EditRenderer({ toolCallId, args, result, isError, isPartial, par
 			<div className="text-omp-sm italic text-[var(--omp-dim)]">{t("tools.edit.applied")}</div>
 		</div>
 	);
-}
+});

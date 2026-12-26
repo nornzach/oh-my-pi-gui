@@ -40,9 +40,32 @@ let pointer: Pointer | null = null;
 const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
 let lastTickNow = 0;
 let highRefresh = false;
+let paused = false;
+const pauseListeners = new Set<(paused: boolean) => void>();
+
+export function onAvatarClockPauseChange(listener: (next: boolean) => void): () => void {
+	pauseListeners.add(listener);
+	if (paused) listener(true);
+	return () => {
+		pauseListeners.delete(listener);
+	};
+}
 
 function isHidden(): boolean {
-	return typeof document !== "undefined" && document.hidden === true;
+	return paused || (typeof document !== "undefined" && document.hidden === true);
+}
+
+/** Pause/resume the shared avatar clock while the warm-mounted Bots workspace is hidden (#140). */
+export function setAvatarClockPaused(next: boolean): void {
+	if (paused === next) return;
+	paused = next;
+	for (const listener of pauseListeners) listener(paused);
+	if (paused) {
+		cancelPendingWake();
+		lastTickNow = 0;
+	} else if (subscribers.size > 0 || parked.size > 0) {
+		requestFrame();
+	}
 }
 
 function cancelPendingWake() {

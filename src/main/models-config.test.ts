@@ -52,42 +52,46 @@ describe("models-config", () => {
 	});
 
 	describe("upsert and list", () => {
-		test.each(["models", "modelOverrides"])("an incompatible protocol preserves the original %s file", location => {
-			const provider = {
-				auth: "none",
-				baseUrl: "https://example.test",
-				api: "openai-responses",
-				models: [{ id: "demo", ...(location === "models" ? { kind: "chat" } : {}) }],
-				...(location === "modelOverrides" ? { modelOverrides: { demo: { kind: "chat" } } } : {}),
-			};
-			const original = JSON.stringify({ providers: { example: provider } });
-			writeFileSync(modelsPath(), original);
-			expect(() =>
-				upsertModelsProvider({
-					...listModelsProviders()[0],
-					baseUrl: provider.baseUrl,
+		test.each(["models", "modelOverrides"])(
+			"an incompatible protocol preserves the original %s file",
+			async location => {
+				const provider = {
+					auth: "none",
+					baseUrl: "https://example.test",
 					api: "openai-responses",
-					models: [{ id: "demo", api: "openai-embeddings" }],
-				}),
-			).toThrow(/demo.*openai-embeddings.*chat/);
-			expect(readFileSync(modelsPath(), "utf8")).toBe(original);
-		});
+					models: [{ id: "demo", ...(location === "models" ? { kind: "chat" } : {}) }],
+					...(location === "modelOverrides" ? { modelOverrides: { demo: { kind: "chat" } } } : {}),
+				};
+				const original = JSON.stringify({ providers: { example: provider } });
+				writeFileSync(modelsPath(), original);
+				const [loaded] = await listModelsProviders();
+				await expect(
+					upsertModelsProvider({
+						...loaded,
+						baseUrl: provider.baseUrl,
+						api: "openai-responses",
+						models: [{ id: "demo", api: "openai-embeddings" }],
+					}),
+				).rejects.toThrow(/demo.*openai-embeddings.*chat/);
+				expect(readFileSync(modelsPath(), "utf8")).toBe(original);
+			},
+		);
 		test.each(["openrouter", "future-protocol"])(
 			"editing a URL preserves %s discovery until explicitly cleared",
-			type => {
+			async type => {
 				const discovery = { type, filter: ["demo"], timeoutMs: 7000 };
 				writeFileSync(
 					modelsPath(),
 					JSON.stringify({ providers: { example: { baseUrl: "https://old.test", discovery } } }),
 				);
-				const [view] = listModelsProviders();
-				upsertModelsProvider({ ...view, api: "openai-completions", baseUrl: "https://new.test" });
+				const [view] = await listModelsProviders();
+				await upsertModelsProvider({ ...view, api: "openai-completions", baseUrl: "https://new.test" });
 				expect(parse(readFileSync(modelsPath(), "utf8")).providers.example.discovery).toEqual(discovery);
-				upsertModelsProvider({ ...view, api: "openai-completions", clearDiscovery: true });
+				await upsertModelsProvider({ ...view, api: "openai-completions", clearDiscovery: true });
 				expect(parse(readFileSync(modelsPath(), "utf8")).providers.example.discovery).toBeUndefined();
 			},
 		);
-		test("round-trips a discovery-only Anthropic Messages provider", () => {
+		test("round-trips a discovery-only Anthropic Messages provider", async () => {
 			const input: CustomProviderInput = {
 				id: "messages-provider",
 				api: "anthropic-messages",
@@ -95,15 +99,15 @@ describe("models-config", () => {
 				discovery: { type: "openai-models-list" },
 				models: [],
 			};
-			upsertModelsProvider(input);
+			await upsertModelsProvider(input);
 
-			const saved = listModelsProviders().find(provider => provider.id === input.id);
+			const saved = (await listModelsProviders()).find(provider => provider.id === input.id);
 			expect(saved?.api).toBe("anthropic-messages");
 			expect(saved?.discovery).toEqual({ type: "openai-models-list" });
 			expect(saved?.models).toEqual([]);
 		});
 
-		test("creates new provider with minimal fields", () => {
+		test("creates new provider with minimal fields", async () => {
 			const input: CustomProviderInput = {
 				id: "test-provider",
 				api: "openai-completions",
@@ -111,9 +115,9 @@ describe("models-config", () => {
 				auth: "none",
 				models: [{ id: "test-model" }],
 			};
-			upsertModelsProvider(input);
+			await upsertModelsProvider(input);
 
-			const providers = listModelsProviders();
+			const providers = await listModelsProviders();
 			const saved = providers.find(p => p.id === "test-provider");
 			expect(saved).toBeDefined();
 			expect(saved?.api).toBe("openai-completions");
@@ -122,7 +126,7 @@ describe("models-config", () => {
 			expect(saved?.models[0].id).toBe("test-model");
 		});
 
-		test("preserves apiKey when not re-supplied on edit", () => {
+		test("preserves apiKey when not re-supplied on edit", async () => {
 			const input: CustomProviderInput = {
 				id: "secure-provider",
 				api: "openai-completions",
@@ -130,7 +134,7 @@ describe("models-config", () => {
 				apiKey: "sk-original-key",
 				models: [{ id: "model-a" }],
 			};
-			upsertModelsProvider(input);
+			await upsertModelsProvider(input);
 
 			// Edit without apiKey
 			const edit: CustomProviderInput = {
@@ -139,15 +143,15 @@ describe("models-config", () => {
 				baseUrl: "https://api.test.com/v2",
 				models: [{ id: "model-a" }],
 			};
-			upsertModelsProvider(edit);
+			await upsertModelsProvider(edit);
 
-			const providers = listModelsProviders();
+			const providers = await listModelsProviders();
 			const saved = providers.find(p => p.id === "secure-provider");
 			expect(saved?.hasApiKey).toBe(true);
 			expect(saved?.baseUrl).toBe("https://api.test.com/v2");
 		});
 
-		test("merges extraBody into existing compat without dropping other compat fields", () => {
+		test("merges extraBody into existing compat without dropping other compat fields", async () => {
 			const path = modelsPath();
 			writeFileSync(
 				path,
@@ -175,9 +179,9 @@ providers:
 				extraBody: { temperature: 0.5 },
 				models: [{ id: "model-a" }],
 			};
-			upsertModelsProvider(edit);
+			await upsertModelsProvider(edit);
 
-			const raw = parse(require("node:fs").readFileSync(path, "utf8"));
+			const raw = parse(readFileSync(path, "utf8"));
 			const saved = raw.providers["compat-provider"];
 
 			expect(saved.compat.supportsStore).toBe(true);
@@ -185,7 +189,7 @@ providers:
 			expect(saved.compat.extraBody).toEqual({ temperature: 0.5 });
 		});
 
-		test("GUI form round-trip: full model fields preserve all hand-written config", () => {
+		test("GUI form round-trip: full model fields preserve all hand-written config", async () => {
 			const path = modelsPath();
 			const yaml = `
 providers:
@@ -218,7 +222,7 @@ providers:
 `;
 			writeFileSync(path, yaml, "utf8");
 
-			const providers = listModelsProviders();
+			const providers = await listModelsProviders();
 			const loaded = providers.find(p => p.id === "rich-provider")!;
 			expect(loaded).toBeDefined();
 
@@ -234,9 +238,9 @@ providers:
 					},
 				],
 			};
-			upsertModelsProvider(guiInput);
+			await upsertModelsProvider(guiInput);
 
-			const raw = parse(require("node:fs").readFileSync(path, "utf8"));
+			const raw = parse(readFileSync(path, "utf8"));
 			const saved = raw.providers["rich-provider"];
 
 			// Provider-level unrendered preserved
@@ -262,7 +266,7 @@ providers:
 			expect(saved.models[0].unrenderedField).toBe("kept");
 		});
 
-		test("keeps a legacy thinking ladder through a GUI edit", () => {
+		test("keeps a legacy thinking ladder through a GUI edit", async () => {
 			const file = modelsPath();
 			writeFileSync(
 				file,
@@ -286,7 +290,7 @@ providers:
 				"utf8",
 			);
 
-			const loaded = listModelsProviders().find(provider => provider.id === "legacy-thinking");
+			const loaded = (await listModelsProviders()).find(provider => provider.id === "legacy-thinking");
 			if (!loaded) throw new Error("legacy-thinking provider missing after parse");
 			// The agent normalizes both legacy shapes to an ordered `efforts`
 			// ladder. A view that loses it renders "no thinking" for a thinking
@@ -294,7 +298,7 @@ providers:
 			expect(loaded.models[0].thinking).toEqual({ mode: "effort", efforts: ["low", "medium", "high"] });
 			expect(loaded.models[1].thinking).toEqual({ mode: "budget", efforts: ["minimal", "medium"] });
 
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "legacy-thinking",
 				api: "openai-completions",
 				baseUrl: "https://api.test.com/v1",
@@ -317,7 +321,7 @@ providers:
 			});
 		});
 
-		test("drops a stored API key only when the edit explicitly asks", () => {
+		test("drops a stored API key only when the edit explicitly asks", async () => {
 			const file = modelsPath();
 			writeFileSync(
 				file,
@@ -338,28 +342,28 @@ providers:
 				models: [],
 			};
 			// The key field is masked, so submitting it blank means "not re-typed".
-			upsertModelsProvider(base);
+			await upsertModelsProvider(base);
 			expect(parse(readFileSync(file, "utf8")).providers.keyed.apiKey).toBe("sk-stored-secret");
 
 			// Explicit removal is the only path that erases the secret — without
 			// it the key is undeletable short of dropping the whole provider.
-			upsertModelsProvider({ ...base, clearApiKey: true });
+			await upsertModelsProvider({ ...base, clearApiKey: true });
 			expect(parse(readFileSync(file, "utf8")).providers.keyed).not.toHaveProperty("apiKey");
 		});
 
-		test("rejects built-in provider upsert", () => {
+		test("rejects built-in provider upsert", async () => {
 			const input: CustomProviderInput = {
 				id: "openai",
 				api: "openai-completions",
 				baseUrl: "https://evil.com/v1",
 				models: [{ id: "fake-model" }],
 			};
-			expect(() => upsertModelsProvider(input)).toThrow("built-in provider");
+			await expect(upsertModelsProvider(input)).rejects.toThrow("built-in provider");
 		});
 	});
 
 	describe("save integrity", () => {
-		test("a GUI edit leaves hand-written comments and unrelated providers in place", () => {
+		test("a GUI edit leaves hand-written comments and unrelated providers in place", async () => {
 			const file = modelsPath();
 			writeFileSync(
 				file,
@@ -381,7 +385,7 @@ providers:
 				"utf8",
 			);
 
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "edited",
 				api: "openai-completions",
 				baseUrl: "https://api.test.com/v2",
@@ -396,8 +400,8 @@ providers:
 			expect(parse(text).providers.edited.baseUrl).toBe("https://api.test.com/v2");
 		});
 
-		test("a save swaps the file in one step and leaves no partial write behind", () => {
-			upsertModelsProvider({
+		test("a save swaps the file in one step and leaves no partial write behind", async () => {
+			await upsertModelsProvider({
 				id: "atomic",
 				api: "openai-completions",
 				baseUrl: "https://api.test.com/v1",
@@ -409,8 +413,8 @@ providers:
 			expect(readdirSync(testDir)).toEqual(["models.yml"]);
 		});
 
-		test("a fresh install writes the path the settings window points at", () => {
-			upsertModelsProvider({
+		test("a fresh install writes the path the settings window points at", async () => {
+			await upsertModelsProvider({
 				id: "first",
 				api: "openai-completions",
 				baseUrl: "https://api.test.com/v1",
@@ -425,66 +429,66 @@ providers:
 			}
 		});
 
-		test("initializes an empty or null providers: block instead of throwing", () => {
+		test("initializes an empty or null providers: block instead of throwing", async () => {
 			writeFileSync(modelsPath(), "providers:\n", "utf8");
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "fresh-provider",
 				api: "openai-completions",
 				baseUrl: "https://api.test.com/v1",
 				auth: "none",
 				models: [{ id: "m1" }],
 			});
-			expect(listModelsProviders().find(p => p.id === "fresh-provider")?.models[0]?.id).toBe("m1");
+			expect((await listModelsProviders()).find(p => p.id === "fresh-provider")?.models[0]?.id).toBe("m1");
 		});
 	});
 
 	describe("entries the agent would reject", () => {
 		// The agent drops every provider in models.yml when one entry is invalid,
 		// so writing this shape empties the model picker of all custom models.
-		test("refuses a keyless provider with models instead of writing it", () => {
+		test("refuses a keyless provider with models instead of writing it", async () => {
 			const file = modelsPath();
 			writeFileSync(
 				file,
 				"providers:\n  working:\n    api: openai-completions\n    baseUrl: http://127.0.0.1:1/v1\n    auth: none\n    models:\n      - id: m0\n",
 				"utf8",
 			);
-			expect(() =>
+			await expect(
 				upsertModelsProvider({
 					id: "local-llm",
 					api: "openai-completions",
 					baseUrl: "http://127.0.0.1:9/v1",
 					models: [{ id: "m1" }],
 				}),
-			).toThrow("no API key");
+			).rejects.toThrow("no API key");
 			expect(Object.keys(parse(readFileSync(file, "utf8")).providers)).toEqual(["working"]);
 		});
 
-		test("accepts the keyless forms the agent allows", () => {
-			upsertModelsProvider({
+		test("accepts the keyless forms the agent allows", async () => {
+			await upsertModelsProvider({
 				id: "local-llm",
 				api: "openai-completions",
 				baseUrl: "http://127.0.0.1:9/v1",
 				auth: "none",
 				models: [{ id: "m1" }],
 			});
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "discovered",
 				api: "openai-completions",
 				baseUrl: "http://127.0.0.1:9/v1",
 				discovery: { type: "openai-models-list" },
 				models: [],
 			});
-			expect(listModelsProviders().map(provider => provider.id)).toEqual(["local-llm", "discovered"]);
+			expect((await listModelsProviders()).map(provider => provider.id)).toEqual(["local-llm", "discovered"]);
 		});
 
-		test("refuses removing the only key of a provider that still lists models", () => {
+		test("refuses removing the only key of a provider that still lists models", async () => {
 			const file = modelsPath();
 			writeFileSync(
 				file,
 				"providers:\n  keyed:\n    api: openai-completions\n    baseUrl: https://api.test.com/v1\n    apiKey: sk-stored\n    models:\n      - id: m1\n",
 				"utf8",
 			);
-			expect(() =>
+			await expect(
 				upsertModelsProvider({
 					id: "keyed",
 					api: "openai-completions",
@@ -492,13 +496,13 @@ providers:
 					clearApiKey: true,
 					models: [{ id: "m1" }],
 				}),
-			).toThrow("no API key");
+			).rejects.toThrow("no API key");
 			expect(parse(readFileSync(file, "utf8")).providers.keyed.apiKey).toBe("sk-stored");
 		});
 	});
 
 	describe("delete", () => {
-		test("removes custom provider", () => {
+		test("removes custom provider", async () => {
 			const input: CustomProviderInput = {
 				id: "deletable",
 				api: "openai-completions",
@@ -506,42 +510,42 @@ providers:
 				apiKey: "sk-test",
 				models: [{ id: "model-a" }],
 			};
-			upsertModelsProvider(input);
-			expect(listModelsProviders().some(p => p.id === "deletable")).toBe(true);
+			await upsertModelsProvider(input);
+			expect((await listModelsProviders()).some(p => p.id === "deletable")).toBe(true);
 
-			deleteModelsProvider("deletable");
-			expect(listModelsProviders().some(p => p.id === "deletable")).toBe(false);
+			await deleteModelsProvider("deletable");
+			expect((await listModelsProviders()).some(p => p.id === "deletable")).toBe(false);
 		});
 
-		test("rejects built-in provider deletion", () => {
-			expect(() => deleteModelsProvider("anthropic")).toThrow("built-in provider");
+		test("rejects built-in provider deletion", async () => {
+			await expect(deleteModelsProvider("anthropic")).rejects.toThrow("built-in provider");
 		});
 	});
 
 	describe("built-in roster", () => {
-		test("rejects catalog built-ins outside the historic short list", () => {
+		test("rejects catalog built-ins outside the historic short list", async () => {
 			// The guard's job is to stop the GUI writing a models.yml entry that
 			// the agent reads as an override of a built-in provider. These three
 			// are real built-ins the GUI list predated.
 			for (const id of ["meta", "ollama-cloud", "venice"]) {
-				expect(() =>
+				await expect(
 					upsertModelsProvider({ id, api: "openai-completions", baseUrl: "https://evil.test/v1", models: [] }),
-				).toThrow("built-in provider");
-				expect(() => deleteModelsProvider(id)).toThrow("built-in provider");
+				).rejects.toThrow("built-in provider");
+				await expect(deleteModelsProvider(id)).rejects.toThrow("built-in provider");
 			}
 		});
 
-		test("flags a hand-written built-in override as built-in, not as a custom provider", () => {
+		test("flags a hand-written built-in override as built-in, not as a custom provider", async () => {
 			writeFileSync(
 				modelsPath(),
 				"providers:\n  meta:\n    api: openai-completions\n    baseUrl: https://x.test/v1\n",
 			);
-			expect(listModelsProviders().find(p => p.id === "meta")?.builtin).toBe(true);
+			expect((await listModelsProviders()).find(p => p.id === "meta")?.builtin).toBe(true);
 		});
 	});
 
 	describe("toView fidelity", () => {
-		test("tolerates malformed file content without throwing", () => {
+		test("tolerates malformed file content without throwing", async () => {
 			const path = modelsPath();
 			writeFileSync(
 				path,
@@ -558,7 +562,7 @@ providers:
 				"utf8",
 			);
 
-			const providers = listModelsProviders();
+			const providers = await listModelsProviders();
 			const saved = providers.find(p => p.id === "broken-provider");
 			expect(saved).toBeDefined();
 			expect(saved?.api).toBe("openai-completions"); // fallback
@@ -569,7 +573,7 @@ providers:
 	});
 
 	describe("v19.4.4 provider type, supportsNoneToolChoice, and fallbackImageCountBudget", () => {
-		test("round-trips provider endpoint type and model compat.supportsNoneToolChoice without dropping unknown compat flags", () => {
+		test("round-trips provider endpoint type and model compat.supportsNoneToolChoice without dropping unknown compat flags", async () => {
 			writeFileSync(
 				modelsPath(),
 				`providers:
@@ -584,7 +588,7 @@ providers:
 `,
 				"utf8",
 			);
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "local-vllm",
 				api: "anthropic-messages",
 				type: "vllm",
@@ -593,7 +597,7 @@ providers:
 				models: [{ id: "my-model", supportsNoneToolChoice: false }],
 			});
 
-			const saved = listModelsProviders().find(p => p.id === "local-vllm");
+			const saved = (await listModelsProviders()).find(p => p.id === "local-vllm");
 			expect(saved?.type).toBe("vllm");
 			expect(saved?.models[0]?.supportsNoneToolChoice).toBe(false);
 			const yamlText = readFileSync(modelsPath(), "utf8");
@@ -602,22 +606,22 @@ providers:
 			expect(yamlText).toContain("customFlag: true");
 		});
 
-		test("reads, writes, and clears root fallbackImageCountBudget including on missing or empty files", () => {
-			expect(getFallbackImageCountBudget()).toBeNull();
+		test("reads, writes, and clears root fallbackImageCountBudget including on missing or empty files", async () => {
+			expect(await getFallbackImageCountBudget()).toBeNull();
 			// Clearing before models.yml exists or when comment-only must not throw.
-			expect(() => setFallbackImageCountBudget(null)).not.toThrow();
+			await expect(setFallbackImageCountBudget(null)).resolves.toBeUndefined();
 			writeFileSync(modelsPath(), "# comment only\n", "utf8");
-			expect(() => setFallbackImageCountBudget(null)).not.toThrow();
-			expect(() => setFallbackImageCountBudget(12)).not.toThrow();
-			expect(getFallbackImageCountBudget()).toBe(12);
-			setFallbackImageCountBudget("off");
-			expect(getFallbackImageCountBudget()).toBe("off");
-			setFallbackImageCountBudget(null);
-			expect(getFallbackImageCountBudget()).toBeNull();
-			expect(() => setFallbackImageCountBudget(0)).toThrow();
+			await expect(setFallbackImageCountBudget(null)).resolves.toBeUndefined();
+			await expect(setFallbackImageCountBudget(12)).resolves.toBeUndefined();
+			expect(await getFallbackImageCountBudget()).toBe(12);
+			await setFallbackImageCountBudget("off");
+			expect(await getFallbackImageCountBudget()).toBe("off");
+			await setFallbackImageCountBudget(null);
+			expect(await getFallbackImageCountBudget()).toBeNull();
+			await expect(setFallbackImageCountBudget(0)).rejects.toThrow();
 		});
 
-		test("preserves an unchanged hand-written endpoint type alias on provider update", () => {
+		test("preserves an unchanged hand-written endpoint type alias on provider update", async () => {
 			writeFileSync(
 				modelsPath(),
 				`providers:
@@ -631,7 +635,7 @@ providers:
 `,
 				"utf8",
 			);
-			expect(() =>
+			await expect(
 				upsertModelsProvider({
 					id: "alias-srv",
 					api: "openai-completions",
@@ -640,25 +644,25 @@ providers:
 					auth: "none",
 					models: [{ id: "qwen" }],
 				}),
-			).not.toThrow();
-			expect(listModelsProviders().find(p => p.id === "alias-srv")?.type).toBe("llama-server");
+			).resolves.toBeUndefined();
+			expect((await listModelsProviders()).find(p => p.id === "alias-srv")?.type).toBe("llama-server");
 		});
 
-		test("masks short API keys without disclosing the full secret and rejects invalid ids/numbers", () => {
-			upsertModelsProvider({
+		test("masks short API keys without disclosing the full secret and rejects invalid ids/numbers", async () => {
+			await upsertModelsProvider({
 				id: "short-key-srv",
 				api: "openai-completions",
 				baseUrl: "http://localhost:8080/v1",
 				apiKey: "abc1",
 				models: [{ id: "m1" }],
 			});
-			const view = listModelsProviders().find(p => p.id === "short-key-srv");
+			const view = (await listModelsProviders()).find(p => p.id === "short-key-srv");
 			expect(view?.hasApiKey).toBe(true);
 			expect(view?.apiKeyPreview).toBe("••••");
 			expect(view?.apiKeyPreview).not.toContain("abc1");
 
 			for (const badId of ["", "  ", "__proto__", "constructor", "prototype"]) {
-				expect(() =>
+				await expect(
 					upsertModelsProvider({
 						id: badId,
 						api: "openai-completions",
@@ -666,11 +670,11 @@ providers:
 						auth: "none",
 						models: [],
 					}),
-				).toThrow(/Invalid provider id/);
-				expect(() => deleteModelsProvider(badId)).toThrow(/Invalid provider id/);
+				).rejects.toThrow(/Invalid provider id/);
+				await expect(deleteModelsProvider(badId)).rejects.toThrow(/Invalid provider id/);
 			}
 
-			expect(() =>
+			await expect(
 				upsertModelsProvider({
 					id: "bad-num",
 					api: "openai-completions",
@@ -678,9 +682,9 @@ providers:
 					auth: "none",
 					models: [{ id: "m1", contextWindow: -100 }],
 				}),
-			).toThrow(/contextWindow/);
+			).rejects.toThrow(/contextWindow/);
 
-			expect(() =>
+			await expect(
 				upsertModelsProvider({
 					id: "bad-cost",
 					api: "openai-completions",
@@ -688,28 +692,28 @@ providers:
 					auth: "none",
 					models: [{ id: "m1", cost: { input: Number.NaN } }],
 				}),
-			).toThrow(/cost\.input/);
+			).rejects.toThrow(/cost\.input/);
 		});
 
-		test("preserves audio and video input modalities across models.yml round-trips", () => {
-			upsertModelsProvider({
+		test("preserves audio and video input modalities across models.yml round-trips", async () => {
+			await upsertModelsProvider({
 				id: "multimodal-srv",
 				api: "google-generative-ai",
 				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 				auth: "none",
 				models: [{ id: "gemini-mm", input: ["text", "image", "audio", "video"] }],
 			});
-			const loaded = listModelsProviders().find(p => p.id === "multimodal-srv");
+			const loaded = (await listModelsProviders()).find(p => p.id === "multimodal-srv");
 			expect(loaded?.models[0]?.input).toEqual(["text", "image", "audio", "video"]);
 			// Re-saving via GUI round-trip retains every modality without dropping audio/video.
-			upsertModelsProvider({
+			await upsertModelsProvider({
 				id: "multimodal-srv",
 				api: "google-generative-ai",
 				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 				auth: "none",
 				models: [{ ...loaded!.models[0], name: "Gemini MM" }],
 			});
-			const reloaded = listModelsProviders().find(p => p.id === "multimodal-srv");
+			const reloaded = (await listModelsProviders()).find(p => p.id === "multimodal-srv");
 			expect(reloaded?.models[0]?.input).toEqual(["text", "image", "audio", "video"]);
 		});
 	});

@@ -189,9 +189,16 @@ export function useAgentTranscript(
 				if (incoming.length > 0 || fresh) {
 					const messages = fresh ? incoming : [...messagesStore.getState().messages, ...incoming];
 					messagesStore.setState({ messages, totalMessages: messages.length });
-					storeOf<ToolsStore>(runtime, "tools")
-						.getState()
-						.hydrateMessages(messages, { turnIsLive: workingRef.current });
+					const toolsStore = storeOf<ToolsStore>(runtime, "tools").getState() as ToolsStore & {
+						appendHydratedMessages?: ToolsStore["hydrateMessages"];
+					};
+					const turnIsLive = workingRef.current;
+					if (fresh) {
+						toolsStore.hydrateMessages(messages, { turnIsLive });
+					} else {
+						toolsStore.appendHydratedMessages?.(incoming, { turnIsLive }) ??
+							toolsStore.hydrateMessages(messages, { turnIsLive });
+					}
 					withSessionRuntime(runtime.tabId, () => registerTranscriptToolCalls(agentId, incoming));
 				} else if (!workingRef.current) {
 					const toolsStore = storeOf<ToolsStore>(runtime, "tools").getState();

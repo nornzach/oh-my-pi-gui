@@ -64,6 +64,10 @@ export function clearPastes(): void {
 	blobs.clear();
 }
 
+export function hasStoredPastes(): boolean {
+	return blobs.size > 0;
+}
+
 // Accept markers with edited-away suffixes so the agent receives the paste text.
 const MARKER_RE = /\[Paste #(\d+)(?:, (?:\+\d+ lines|\d+ chars))?\]/g;
 
@@ -86,6 +90,25 @@ export function expandPasteMarkers(draft: string): string {
 		const blob = blobs.get(Number(idText));
 		return blob ? blob.content : marker;
 	});
+}
+
+/**
+ * Check whether `draft` or any referenced paste blob contains `needle` without
+ * allocating a full expanded copy of large paste payloads on every keystroke.
+ */
+export function draftContainsSubstring(draft: string, needle: string): boolean {
+	if (!needle) return true;
+	if (draft.includes(needle)) return true;
+	if (blobs.size === 0 || !draft.includes("[Paste #")) return false;
+	const checked = new Set<number>();
+	for (const match of draft.matchAll(MARKER_RE)) {
+		const id = Number(match[1]);
+		if (checked.has(id)) continue;
+		checked.add(id);
+		const blob = blobs.get(id);
+		if (blob?.content.includes(needle)) return true;
+	}
+	return false;
 }
 
 /**

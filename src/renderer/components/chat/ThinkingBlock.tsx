@@ -9,6 +9,7 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import { isRenderableMessageText } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import {
+	canonicalizeThinking,
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 	reportedReasoningTokens,
@@ -111,26 +112,45 @@ export function ThinkingBlock({
 
 	const content = live ? streamingThinking : (text ?? "");
 	const isTitles = live ? streamingThinkingTitles : titles;
+	// O(lastLine) backward scan instead of splitting/mapping the entire thinking buffer on every tick.
 	const latestTitle = useMemo(() => {
 		if (!isTitles || !content) return undefined;
-		const lines = content
-			.split("\n")
-			.map(line => line.trim())
-			.filter(Boolean);
-		return lines.at(-1);
+		let end = content.length;
+		while (end > 0) {
+			const nl = content.lastIndexOf("\n", end - 1);
+			const line = content.slice(nl + 1, end).trim();
+			if (line.length > 0) return line;
+			end = nl;
+		}
+		return undefined;
 	}, [isTitles, content]);
 	const isLive = live && thinkingLive && !thinkingEnded && (content.length > 0 || streamingThinkingActive);
-	// Formatting, word/line counts, and Markdown parse share the same bounded cadence as reply text.
-	// Previously a long reasoning stream reprocessed its entire growing prefix
-	// on every 16 ms event batch, even while the block was collapsed.
-	const displayContent = useThrottledText(hideThinkingBlock ? "" : content, live ? STREAM_FORMAT_FLUSH_MS : 0);
-	const formatted = useMemo(
-		() => (hideThinkingBlock ? "" : formatThinkingForDisplay(displayContent, proseOnly)),
-		[displayContent, hideThinkingBlock, proseOnly],
+	// When collapsed while live (`!open && isLive`), disable the rAF throttle,
+	// `formatThinkingForDisplay`, and word/line splitting completely.
+	const throttleEnabled = !hideThinkingBlock && (!isLive || open);
+	const displayContent = useThrottledText(
+		hideThinkingBlock ? "" : content,
+		live ? STREAM_FORMAT_FLUSH_MS : 0,
+		throttleEnabled,
 	);
+	const skipCollapsedFormat = hideThinkingBlock || !open;
+	const formatted = useMemo(
+		() => (skipCollapsedFormat ? "" : formatThinkingForDisplay(displayContent, proseOnly)),
+		[displayContent, skipCollapsedFormat, proseOnly],
+	);
+	const displayable = useMemo(() => {
+		if (hideThinkingBlock || !content) return false;
+		if (!skipCollapsedFormat) return hasDisplayableThinking(content, formatted);
+		if (canonicalizeThinking(content).length === 0) return false;
+		// Short comment-noise-only payloads (e.g. `<!-- -->`) still need the pulse check.
+		if (content.length < 128 && content.includes("<!--")) {
+			return formatThinkingForDisplay(content, proseOnly).trim().length > 0;
+		}
+		return true;
+	}, [hideThinkingBlock, content, skipCollapsedFormat, formatted, proseOnly]);
 	// Stay on the live pulse while reasoning is active with empty deltas or before
 	// the first throttled markdown flush lands, preventing a flicker to null.
-	const emptyLivePulse = isLive && (!content || !hasDisplayableThinking(content, formatted));
+	const emptyLivePulse = isLive && (!content || !displayable);
 
 	const resolvedLevel: ThinkingLevel = level ?? storeLevel ?? "medium";
 	// Theme tokens only cover off..xhigh; "max"/"persistent" map to xhigh and "inherit" to medium.
@@ -259,13 +279,13 @@ export function ThinkingBlock({
 	}, [showPulse]);
 
 	const { words, lines } = useMemo(() => {
-		if (compact || hideThinkingBlock || !formatted) return { words: 0, lines: 0 };
+		if (!open || compact || hideThinkingBlock || !formatted) return { words: 0, lines: 0 };
 		const trimmed = formatted.trim();
 		return {
 			words: trimmed ? trimmed.split(/\s+/).length : 0,
 			lines: formatted.split("\n").length,
 		};
-	}, [compact, hideThinkingBlock, formatted]);
+	}, [open, compact, hideThinkingBlock, formatted]);
 
 	if (!content && !emptyLivePulse) return null;
 
@@ -298,7 +318,7 @@ export function ThinkingBlock({
 		);
 	}
 
-	if (!hasDisplayableThinking(content, formatted)) return null;
+	if (!displayable) return null;
 
 	return (
 		<div
@@ -341,7 +361,7 @@ export function ThinkingBlock({
 				)}
 				<span className="omp-thinking-level shrink-0 text-[var(--omp-dim)]">{LEVEL_LABEL[resolvedLevel]}</span>
 				{gauge}
-				{!compact && (
+				{open && !compact && (words > 0 || lines > 0) && (
 					<span className="omp-thinking-count shrink-0 whitespace-nowrap tabular-nums text-[var(--omp-dim)]">
 						{t("chat.thinking.words", { count: words.toLocaleString(), plural: words === 1 ? "" : "s" })} ·{" "}
 						{t("chat.thinking.lines", { count: lines.toLocaleString(), plural: lines === 1 ? "" : "s" })}

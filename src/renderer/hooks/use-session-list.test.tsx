@@ -195,4 +195,33 @@ describe("useSessionList silent refresh", () => {
 		await flush();
 		expect(probeText('[data-testid="count"]')).toBe("2");
 	});
+
+	it("shares a single sessions.list fetch and subscription across multiple mounted consumers", async () => {
+		listResult = [session("/s/one.jsonl")];
+		const omp = installMockOmp();
+		container = document.createElement("div") as never;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<div>
+					<Probe />
+					<Probe />
+					<Probe />
+					<Probe />
+				</div>,
+			);
+		});
+		await flush();
+		expect(omp.sessions.list).toHaveBeenCalledTimes(1);
+		expect(omp.events.onSessionsChanged).toHaveBeenCalledTimes(1);
+
+		listResult = [session("/s/one.jsonl"), session("/s/two.jsonl")];
+		await act(async () => {
+			onSessionsChanged?.();
+		});
+		await flush(400);
+		expect(omp.sessions.list).toHaveBeenCalledTimes(2);
+	});
 });

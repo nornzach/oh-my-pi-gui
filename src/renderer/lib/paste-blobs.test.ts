@@ -6,11 +6,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	clearPastes,
+	draftContainsSubstring,
 	dropPaste,
 	dropReferencedPastes,
 	expandPasteMarker,
 	expandPasteMarkers,
 	findPasteMarkers,
+	hasStoredPastes,
 	isMarkerSized,
 	pasteMarkerText,
 	referencedPasteIds,
@@ -177,5 +179,18 @@ describe("composer paste controls", () => {
 		expect(removePasteMarker(`summary ${marker} thanks`, "summary ".length)).toBe("summary thanks");
 		expect(removePasteMarker(`${marker}\nnext`, 0)).toBe("next");
 		expect(removePasteMarker(`previous\n${marker}`, "previous\n".length)).toBe("previous");
+	});
+
+	it("checks paste presence and substring membership without expanding large blobs", () => {
+		expect(hasStoredPastes()).toBe(false);
+		expect(draftContainsSubstring("plain sk-live-secret text", "sk-live-secret")).toBe(true);
+		expect(draftContainsSubstring("plain text", "sk-live-secret")).toBe(false);
+
+		const blob = storePaste(`${"a".repeat(2000)}\nsk-paste-secret\n${"b".repeat(2000)}`);
+		const marker = pasteMarkerText(blob.id, blob.content);
+		expect(hasStoredPastes()).toBe(true);
+		expect(draftContainsSubstring(`review ${marker}`, "sk-paste-secret")).toBe(true);
+		expect(draftContainsSubstring(`review ${marker}`, "not-present")).toBe(false);
+		expect(draftContainsSubstring("marker deleted", "sk-paste-secret")).toBe(false);
 	});
 });

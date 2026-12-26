@@ -3522,6 +3522,7 @@ export const zh: Record<string, string> = {
 	"chat.exec.noOutput": "（无输出）",
 	"chat.exec.truncated": "… 输出已截断 …",
 	"ansi.outputClipped": "… 已省略较早的 {count} 字符 …",
+	"ansi.showFullOutput": "显示完整输出",
 	"chat.transcript.label": "对话记录",
 	"chat.context.compacted": "上下文已压缩",
 	"chat.context.compactedBy": "压缩方式：{method}",
@@ -4068,6 +4069,7 @@ export const zh: Record<string, string> = {
 	"subagent.loadingTranscript": "正在加载记录…",
 	"subagent.noEntries": "还没有记录条目。",
 	"subagent.loadMore": "加载更多",
+	"subagent.loadEarlier": "加载更早的 {count} 条",
 
 	// Subagent panel
 	"subagentPanel.viewAria": "子代理视图",
@@ -5402,7 +5404,7 @@ export const zh: Record<string, string> = {
 	"chat.commandOutput": "命令输出",
 	"context.compactions": "已压缩 {count} 次",
 	"context.compactionsBadge": "×{count}",
-	"schedule.button": "定时发送",
+	"schedule.button": "稍后发送",
 	"schedule.title": "稍后发送",
 	"schedule.whenPlaceholder": "如 15m、2h30m、14:30 或 reset",
 	"schedule.preset5m": "5 分钟后",
@@ -6175,4 +6177,8 @@ export const zh: Record<string, string> = {
 	"bots.remoteDeploy.saveOnly": "仅保存 SSH 信息",
 	"bots.hostSwitcher.reconnecting": "正在重连…",
 	"bots.hostUpgrade.timedOut": "已触发升级，但等待主机重新上线超时，请检查服务器或通过 SSH 重新部署。",
+	"settings.backToSettings": "返回设置",
+	"settings.backToBots": "返回机器人",
+	"settings.providers.advancedProtocol": "高级协议与传输参数",
+	"titlebar.changeWorkspace": "更换工作目录…",
 };

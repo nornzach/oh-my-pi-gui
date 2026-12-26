@@ -40,6 +40,7 @@ import { useTabsStore } from "../stores/tabs";
 import { useToastStore } from "../stores/toast";
 import { useTodoStore } from "../stores/todo";
 import { type ToolsStore, useToolsStore } from "../stores/tools";
+import { useTranscriptFocusStore } from "../stores/transcript-focus";
 import { useUiStore } from "../stores/ui";
 import { hydrateSession, hydrateTabSession, useRpcEvents } from "./use-rpc-events";
 
@@ -1852,6 +1853,299 @@ describe("hydrateSession streaming reconcile (F-HYDRATE)", () => {
 
 		expect(sessionRuntimeStore<MessagesStore>("t-page", "messages")?.getState().messages).toEqual([hydrated]);
 		expect(commandForTab.mock.calls.some(call => call[1]?.type === "get_transcript_page")).toBe(true);
+	});
+
+	it("coalesces concurrent hydrateTabSession waves only when opted in, clears on core settle, and keys on pendingSessionPath/initialState", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-coalesce");
+		const transcriptGate = Promise.withResolvers<RpcResponse>();
+		const goalGate = Promise.withResolvers<RpcResponse>();
+		const m1: AgentMessage = { role: "user", entryId: "e1", content: "coalesced", timestamp: 1 };
+		const original = commandForTab.getMockImplementation()!;
+		let getStateCalls = 0;
+		let transcriptCalls = 0;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") {
+				getStateCalls += 1;
+				return success({ sessionId: "sess-c", isStreaming: false, todoPhases: [] });
+			}
+			if (command.type === "get_transcript_page") {
+				transcriptCalls += 1;
+				return transcriptGate.promise;
+			}
+			if (command.type === "get_goal") {
+				return goalGate.promise;
+			}
+			return original(tabId, command);
+		});
+
+		const initialState = success({ sessionId: "sess-c", isStreaming: false, todoPhases: [] });
+		const first = hydrateTabSession("t-coalesce", undefined, initialState, { coalesce: true });
+		const second = hydrateTabSession("t-coalesce", undefined, undefined, { coalesce: true });
+		const third = hydrateTabSession("t-coalesce", undefined, initialState, { coalesce: true });
+		expect(second).toBe(first);
+		expect(third).toBe(first);
+
+		// Different initialState session identity must NOT coalesce.
+		const otherState = success({ sessionId: "sess-other", isStreaming: false, todoPhases: [] });
+		const fourth = hydrateTabSession("t-coalesce", undefined, otherState, { coalesce: true });
+		expect(fourth).not.toBe(first);
+
+		// Explicit post-mutation hydration (coalesce omitted / false) must NOT coalesce.
+		const explicit = hydrateTabSession("t-coalesce", undefined, initialState);
+		expect(explicit).not.toBe(fourth);
+
+		// Changing pendingSessionPath invalidates coalescing.
+		useTabsStore.setState(s => ({
+			tabs: s.tabs.map(tab => (tab.id === "t-coalesce" ? { ...tab, pendingSessionPath: "/p/next.jsonl" } : tab)),
+		}));
+		const withPending = hydrateTabSession("t-coalesce", undefined, initialState, { coalesce: true });
+		expect(withPending).not.toBe(explicit);
+
+		// Reset pendingSessionPath and verify coalescer entry is cleared immediately
+		// when coreResult settles, even while secondary RPCs (get_goal) are still pending.
+		useTabsStore.setState(s => ({
+			tabs: s.tabs.map(tab => (tab.id === "t-coalesce" ? { ...tab, pendingSessionPath: undefined } : tab)),
+		}));
+		const activeWave = hydrateTabSession("t-coalesce", undefined, initialState, { coalesce: true });
+		transcriptGate.resolve(success({ messages: [m1], totalMessages: 1, sessionId: "sess-c", bodyRevision: 0 }));
+		// Wait until coreResult settles and commits the transcript while goalGate remains unresolved.
+		await vi.waitFor(() =>
+			expect(sessionRuntimeStore<MessagesStore>("t-coalesce", "messages")?.getState().messages).toEqual([m1]),
+		);
+
+		const afterCoreSettled = hydrateTabSession("t-coalesce", undefined, initialState, { coalesce: true });
+		expect(afterCoreSettled).not.toBe(activeWave);
+
+		goalGate.resolve(success({ enabled: false }));
+		await Promise.all([first, second, third, fourth, explicit, withPending, activeWave, afterCoreSettled]);
+
+		expect(getStateCalls).toBe(0);
+		expect(transcriptCalls).toBeGreaterThanOrEqual(4);
+		expect(sessionRuntimeStore<MessagesStore>("t-coalesce", "messages")?.getState().messages).toEqual([m1]);
+	});
+
+	it("paints the fast-tail page before earlier pages finish backfilling on cold hydrateTabSession", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-tail");
+		const older: AgentMessage = { role: "user", entryId: "e1", content: "earlier", timestamp: 1 };
+		const newest: AgentMessage = {
+			role: "assistant",
+			entryId: "e2",
+			content: [{ type: "text", text: "latest" }],
+			timestamp: 2,
+		};
+		const backfillGate = Promise.withResolvers<RpcResponse>();
+		const original = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({ sessionId: "sess-tail", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				if (command.tail === true) {
+					return success({
+						messages: [newest],
+						totalMessages: 2,
+						prevCursor: "prev-1",
+						startOffset: 1,
+						sessionId: "sess-tail",
+						bodyRevision: 0,
+					});
+				}
+				return backfillGate.promise;
+			}
+			return original(tabId, command);
+		});
+
+		const paintedTail = Promise.withResolvers<void>();
+		const unsub = sessionRuntimeStore<MessagesStore>("t-tail", "messages")!.subscribe(state => {
+			if (state.messages.length === 1 && state.messages[0]?.entryId === "e2") paintedTail.resolve();
+		});
+		const hydration = hydrateTabSession("t-tail");
+		await paintedTail.promise;
+		unsub();
+		expect(sessionRuntimeStore<MessagesStore>("t-tail", "messages")?.getState().messages).toEqual([newest]);
+		expect(sessionRuntimeStore<MessagesStore>("t-tail", "messages")?.getState().transcriptBackfilling).toBe(true);
+
+		backfillGate.resolve(
+			success({ messages: [older], totalMessages: 2, startOffset: 0, sessionId: "sess-tail", bodyRevision: 0 }),
+		);
+		await hydration;
+		expect(sessionRuntimeStore<MessagesStore>("t-tail", "messages")?.getState().messages).toEqual([older, newest]);
+		expect(sessionRuntimeStore<MessagesStore>("t-tail", "messages")?.getState().transcriptBackfilling).toBe(false);
+	});
+
+	it("skips fast-tail when a search focus target is pending or the tab is already streaming", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-tail-gate");
+		const m1: AgentMessage = { role: "user", entryId: "e1", content: "msg", timestamp: 1 };
+		const tailFlags: Array<boolean | undefined> = [];
+		const original = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({
+					sessionId: "sess-gate",
+					sessionFile: "/s/gate.jsonl",
+					isStreaming: false,
+					todoPhases: [],
+				});
+			if (command.type === "get_transcript_page") {
+				tailFlags.push(command.tail);
+				return success({ messages: [m1], totalMessages: 1, sessionId: "sess-gate", bodyRevision: 0 });
+			}
+			return original(tabId, command);
+		});
+
+		// Case 1: pending transcript focus target suppresses fast-tail.
+		useTranscriptFocusStore.getState().focus("/s/gate.jsonl", "e1");
+		try {
+			await hydrateTabSession("t-tail-gate");
+			expect(tailFlags).toEqual([undefined]);
+		} finally {
+			useTranscriptFocusStore.setState({ target: null });
+		}
+
+		// Case 2: already streaming suppresses fast-tail.
+		tailFlags.length = 0;
+		sessionRuntimeStore<MessagesStore>("t-tail-gate", "messages")?.getState().reset();
+		sessionRuntimeStore<SessionStore>("t-tail-gate", "session")?.setState({ isStreaming: true });
+		await hydrateTabSession("t-tail-gate");
+		expect(tailFlags).toEqual([undefined]);
+	});
+
+	it("uses partialTailBaseline to avoid duplicating evicted messages, merges older tools on live churn, and reverts hydrated flag on failure", async () => {
+		const { commandForTab } = installTabRoutedMockOmp();
+
+		// Scenario A: evicted pre-compaction message in partialTailBaseline is NOT duplicated at bottom,
+		// AND live events arriving during backfill preserve live tools while merging older backfilled tools.
+		seedReadyTab("t-tail-integrity");
+		const oldToolCall: AgentMessage = {
+			role: "assistant",
+			entryId: "e1",
+			content: [{ type: "toolCall", id: "old-tool", name: "read", arguments: { path: "old.ts" } }],
+			timestamp: 1,
+		};
+		const oldToolResult: AgentMessage = {
+			role: "toolResult",
+			entryId: "e2",
+			toolCallId: "old-tool",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: 2,
+		};
+		const evictedMsg: AgentMessage = { role: "user", entryId: "e-evicted", content: "pre-compaction", timestamp: 3 };
+		const keptTail: AgentMessage = { role: "user", entryId: "e4", content: "kept", timestamp: 4 };
+		const liveCall: AgentMessage = {
+			role: "assistant",
+			entryId: "e5",
+			content: [{ type: "toolCall", id: "live-tool", name: "bash", arguments: { command: "ls" } }],
+			timestamp: 5,
+		};
+
+		const backfillGate = Promise.withResolvers<RpcResponse>();
+		const original = commandForTab.getMockImplementation()!;
+		let fallbackCalled = false;
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state") return success({ sessionId: "sess-int", isStreaming: true, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				if (command.tail === true) {
+					return success({
+						messages: [evictedMsg, keptTail],
+						totalMessages: 4,
+						prevCursor: "prev-1",
+						startOffset: 2,
+						sessionId: "sess-int",
+						bodyRevision: 1,
+					});
+				}
+				if (command.cursor === "prev-1") {
+					return backfillGate.promise;
+				}
+				fallbackCalled = true;
+				return success({
+					messages: [oldToolCall, oldToolResult, keptTail],
+					totalMessages: 3,
+					sessionId: "sess-int",
+					bodyRevision: 2,
+				});
+			}
+			return original(tabId, command);
+		});
+
+		const tailCommitted = Promise.withResolvers<void>();
+		const unsub = sessionRuntimeStore<MessagesStore>("t-tail-integrity", "messages")!.subscribe(state => {
+			if (state.transcriptBackfilling) tailCommitted.resolve();
+		});
+		const hydration = hydrateTabSession("t-tail-integrity");
+		await tailCommitted.promise;
+		unsub();
+
+		// Simulate a live turn starting and committing while backfill is in flight.
+		sessionRuntimeStore<SessionStore>("t-tail-integrity", "session")?.getState().bumpEventVersion(1);
+		sessionRuntimeStore<MessagesStore>("t-tail-integrity", "messages")
+			?.getState()
+			.applyEvents([{ type: "agent_end", messages: [liveCall] }]);
+		sessionRuntimeStore<ToolsStore>("t-tail-integrity", "tools")
+			?.getState()
+			.applyEvents([
+				{ type: "message_end", message: liveCall },
+				{ type: "tool_execution_start", toolCallId: "live-tool", toolName: "bash", args: { command: "ls" } },
+			]);
+
+		// Backfill reports a bodyRevision mismatch -> triggers fallbackFull() returning compacted history without e-evicted.
+		backfillGate.resolve(
+			success({
+				messages: [oldToolCall, oldToolResult],
+				totalMessages: 4,
+				startOffset: 0,
+				sessionId: "sess-int",
+				bodyRevision: 2,
+			}),
+		);
+		await hydration;
+
+		expect(fallbackCalled).toBe(true);
+		const msgState = sessionRuntimeStore<MessagesStore>("t-tail-integrity", "messages")!.getState();
+		expect(msgState.transcriptBackfilling).toBe(false);
+		expect(msgState.messages.map(m => m.entryId)).toEqual(["e1", "e2", "e4", "e5"]);
+		expect(msgState.messages.some(m => m.entryId === "e-evicted")).toBe(false);
+
+		const toolsState = sessionRuntimeStore<ToolsStore>("t-tail-integrity", "tools")!.getState();
+		expect(toolsState.activeTools.get("old-tool")?.status).toBe("done");
+		expect(toolsState.activeTools.get("live-tool")?.status).toBe("running");
+		expect(toolsState.liveToolCount).toBe(1);
+
+		// Scenario B: session_busy failure after partialTailCommitted reverts both transcriptBackfilling and transcriptHydrated.
+		seedReadyTab("t-tail-busy");
+		commandForTab.mockImplementation(async (tabId, command) => {
+			if (command.type === "get_state")
+				return success({ sessionId: "sess-busy", isStreaming: false, todoPhases: [] });
+			if (command.type === "get_transcript_page") {
+				if (command.tail === true) {
+					return success({
+						messages: [keptTail],
+						totalMessages: 2,
+						prevCursor: "prev-busy",
+						startOffset: 1,
+						sessionId: "sess-busy",
+						bodyRevision: 1,
+					});
+				}
+				return {
+					type: "response",
+					command: "get_transcript_page",
+					success: false,
+					code: "session_busy",
+					error: "busy",
+				};
+			}
+			return original(tabId, command);
+		});
+
+		await hydrateTabSession("t-tail-busy");
+		const busyMsgs = sessionRuntimeStore<MessagesStore>("t-tail-busy", "messages")!.getState();
+		expect(busyMsgs.transcriptBackfilling).toBe(false);
+		expect(busyMsgs.transcriptHydrated).toBe(false);
 	});
 
 	it("hydrates an already-loaded tab incrementally via afterEntryId and preserves local-only rows", async () => {

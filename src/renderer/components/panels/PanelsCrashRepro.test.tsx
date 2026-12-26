@@ -150,12 +150,7 @@ describe("panels under running state", () => {
 		});
 		await mount(<DiffPanel />);
 		await act(async () => {
-			const scope = document.querySelector('button[aria-label="Choose which changes to show"]');
-			if (!scope) throw new Error("change scope picker missing");
-			scope.dispatchEvent(new Event("click", { bubbles: true }));
-		});
-		await act(async () => {
-			const edits = Array.from(document.querySelectorAll('[role="menu"] button')).find(button =>
+			const edits = Array.from(document.querySelectorAll("button")).find(button =>
 				(button.textContent ?? "").startsWith("Session edits"),
 			);
 			if (!edits) throw new Error("Session edits scope missing");
@@ -199,7 +194,10 @@ describe("panels under running state", () => {
 			chevron.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
 		});
 		await flush();
-		expect(getSubagentMessages).toHaveBeenCalledWith("sub-1", "/tmp/sub-1.jsonl", 0);
+		expect(getSubagentMessages).toHaveBeenCalledWith("sub-1", "/tmp/sub-1.jsonl", 0, {
+			includeEntries: false,
+			maxBytes: 512 * 1024,
+		});
 		expect(document.body.textContent).toContain("Transcript loaded");
 
 		const graphButton = Array.from(document.querySelectorAll('button[aria-pressed="false"]')).at(-1);

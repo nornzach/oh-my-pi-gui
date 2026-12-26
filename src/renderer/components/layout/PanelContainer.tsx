@@ -58,7 +58,7 @@ interface InspectorTabProps {
 	onSelect: () => void;
 }
 
-/** One view in the header's switcher; beside window buttons the row can run out of room, so the selected tab scrolls into view. */
+/** Fixed-width icon tab in the header's switcher so clicking never shifts sibling buttons horizontally. */
 function InspectorTab({ label, description, icon: Icon, active, signal, onSelect }: InspectorTabProps) {
 	const ref = useActiveChipInView<HTMLButtonElement>(active);
 	return (
@@ -69,10 +69,10 @@ function InspectorTab({ label, description, icon: Icon, active, signal, onSelect
 			aria-pressed={active}
 			type="button"
 			onClick={onSelect}
-			className="relative flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap px-2.5 text-omp-md font-medium"
+			className="relative flex h-7 w-7 shrink-0 items-center justify-center"
 		>
 			<Icon size={14} />
-			<span className="omp-inspector-tab-label">{label}</span>
+			<span className="sr-only">{label}</span>
 			{signal && (
 				<span
 					aria-hidden
@@ -91,9 +91,14 @@ function InspectorTab({ label, description, icon: Icon, active, signal, onSelect
  * files it touched. Hidden by default; the bare toggle opens it on Overview,
  * while the activity peek, the transcript's "Review" link, a file link or /btw open their own tab.
  */
-export function PanelContainer({ closing = false }: { closing?: boolean } = {}) {
+/** Cached across remounts so reopening the inspector never snaps from 28% default width (#140). */
+let cachedPanelWidth: number | "full" | null = null;
+
+export function PanelContainer({ closing = false, hidden = false }: { closing?: boolean; hidden?: boolean } = {}) {
 	const t = useT();
 	const panelTab = useUiStore(s => s.panelTab);
+	const panelVisible = useUiStore(s => s.panelVisible);
+	const botsOpen = useUiStore(s => s.botsOpen);
 	const setPanelTab = useUiStore(s => s.setPanelTab);
 	const togglePanel = useUiStore(s => s.togglePanel);
 	const activeTabId = useTabsStore(s => s.activeTabId);
@@ -102,10 +107,13 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 	const isChat = useActiveTabKind() === "chat";
 	const visibleTabs = isChat ? TABS.filter(tab => CHAT_PANEL_TABS.has(tab.id)) : TABS;
 	const visiblePanelTab = isChat && !CHAT_PANEL_TABS.has(panelTab) ? "files" : panelTab;
+	const activeTabMeta = visibleTabs.find(tab => tab.id === visiblePanelTab) ?? visibleTabs[0];
 	const agentsSignal = useAgentsTabSignal();
+	const isHidden = hidden || botsOpen;
+	const isPanelActive = panelVisible && !closing && !isHidden;
 
 	const viewportWidth = useViewportWidth();
-	const [width, setWidth] = useState<number | "full" | null>(null);
+	const [width, setWidth] = useState<number | "full" | null>(cachedPanelWidth);
 	const dragging = useRef(false);
 	const minWidth = Math.min(MIN_WIDTH, viewportWidth);
 	const panelWidth =
@@ -122,9 +130,13 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 			.get(PANEL_WIDTH_PREF)
 			.then(value => {
 				if (cancelled) return;
-				if (value === "full") setWidth(current => current ?? "full");
-				else if (typeof value === "number" && Number.isFinite(value)) {
-					setWidth(current => current ?? Math.max(MIN_WIDTH, Math.round(value)));
+				if (value === "full") {
+					cachedPanelWidth = "full";
+					setWidth(current => current ?? "full");
+				} else if (typeof value === "number" && Number.isFinite(value)) {
+					const clamped = Math.max(MIN_WIDTH, Math.round(value));
+					cachedPanelWidth = clamped;
+					setWidth(current => current ?? clamped);
 				}
 			})
 			.catch(() => {});
@@ -134,7 +146,9 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 	}, []);
 
 	useEffect(() => {
-		if (width === null || typeof window.omp?.prefs?.set !== "function") return;
+		if (width === null) return;
+		cachedPanelWidth = width;
+		if (typeof window.omp?.prefs?.set !== "function") return;
 		const timer = window.setTimeout(() => {
 			void window.omp.prefs.set(PANEL_WIDTH_PREF, width).catch(() => {});
 		}, 150);
@@ -161,24 +175,25 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 	return (
 		<aside
 			aria-busy={!routeReady}
-			aria-hidden={closing || undefined}
+			aria-hidden={closing || isHidden || undefined}
 			data-inspector-left-edge={viewportWidth - panelWidth < 78 ? "" : undefined}
-			inert={closing || undefined}
+			inert={closing || isHidden || undefined}
 			className={cx(
 				"omp-inspector flex h-full flex-col border-l border-[var(--omp-border-muted)]",
 				overlay ? "absolute inset-y-0 right-0 z-30 shadow-[var(--omp-shadow-lg)]" : "relative shrink-0",
 				closing ? "omp-slide-out-right pointer-events-none" : "omp-slide-in-right",
 				!routeReady && "pointer-events-none",
+				isHidden && "hidden",
 			)}
 			style={{ width: panelWidth }}
 		>
 			{/* One header row: the view switcher and the close control. The panel's
 	    name is announced, not printed — the tabs already say what it holds. */}
-			<div className="omp-inspector-header drag-region flex h-12 shrink-0 items-center gap-2 border-b border-[var(--omp-border-muted)] pl-3">
+			<div className="omp-inspector-header drag-region flex h-9 shrink-0 items-center gap-2 border-b border-[var(--omp-border-muted)] pl-2.5">
 				<h2 className="sr-only">
 					{t("panel.title")} — {t("panel.subtitle")}
 				</h2>
-				<div className="omp-segmented omp-tab-scroller no-drag" onWheel={scrollStripOnWheel}>
+				<div className="omp-segmented omp-tab-scroller no-drag shrink-0" onWheel={scrollStripOnWheel}>
 					<Glide activeKey={visiblePanelTab} selector='[aria-pressed="true"]' variant="thumb" />
 					{visibleTabs.map(({ id, labelKey, icon }) => {
 						const active = visiblePanelTab === id;
@@ -205,21 +220,29 @@ export function PanelContainer({ closing = false }: { closing?: boolean } = {}) 
 						);
 					})}
 				</div>
+				{activeTabMeta && (
+					<span
+						data-inspector-active-label=""
+						className="omp-inspector-active-label min-w-0 flex-1 truncate text-omp-xs font-medium text-[var(--omp-muted)]"
+					>
+						{t(activeTabMeta.labelKey)}
+					</span>
+				)}
 				<button
 					type="button"
 					onClick={togglePanel}
 					aria-label={t("panel.close")}
 					title={t("panel.close")}
-					className="omp-pressable no-drag ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					className="omp-pressable no-drag ml-auto flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 				>
-					<X size={16} />
+					<X size={14} />
 				</button>
 			</div>
-			<div key={visiblePanelTab} className="omp-surface-enter min-h-0 flex-1 overflow-hidden">
+			<div key={visiblePanelTab} className="min-h-0 flex-1 overflow-hidden">
 				<PanelErrorBoundary key={`${activeTabId ?? "no-tab"}:${visiblePanelTab}`}>
 					{visiblePanelTab === "overview" && <OverviewPanel />}
 					{visiblePanelTab === "activity" && <WorkspaceDock />}
-					{visiblePanelTab === "agents" && <AgentRoster />}
+					{visiblePanelTab === "agents" && <AgentRoster active={isPanelActive} />}
 					{visiblePanelTab === "btw" && <BtwPanel />}
 					{visiblePanelTab === "diff" && <DiffPanel />}
 					{visiblePanelTab === "files" && <FilesPanel />}

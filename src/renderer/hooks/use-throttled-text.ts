@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
-/** Smooth presentation cadence for growing Markdown/reasoning streams (~60 FPS). */
-export const STREAM_FORMAT_FLUSH_MS = 14;
+/** Smooth presentation cadence for growing Markdown/reasoning streams (aligned with EventBatcher's 32ms flush). */
+export const STREAM_FORMAT_FLUSH_MS = 32;
 
 function requestPresentationFrame(callback: FrameRequestCallback): number {
 	if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
@@ -47,11 +47,16 @@ export function computeSmoothStreamStep(backlog: number): number {
  * Align a growing stream to browser paint frames with adaptive smooth catch-up.
  * Bursty IPC deltas release smoothly across frames instead of jumping in chunks,
  * while reduced-motion mode or `intervalMs <= 0` commits immediately.
+ *
+ * When `enabled` is `false` (e.g. a collapsed ThinkingBlock), no frames are
+ * scheduled and no slicing occurs; flipping `enabled` back to `true` syncs
+ * immediately to the latest text.
  */
-export function useThrottledText(text: string, intervalMs: number): string {
+export function useThrottledText(text: string, intervalMs: number, enabled = true): string {
 	const [displayed, setDisplayed] = useState(text);
 	const latestRef = useRef(text);
 	const displayedRef = useRef(text);
+	const wasEnabledRef = useRef(enabled);
 	const frameRequestRef = useRef<number | undefined>(undefined);
 	const lastCommitRef = useRef(0);
 
@@ -65,12 +70,26 @@ export function useThrottledText(text: string, intervalMs: number): string {
 	useEffect(() => {
 		latestRef.current = text;
 
-		// Reset/replacement streams or disabled throttling commit immediately.
-		if (!text.startsWith(displayedRef.current) || intervalMs <= 0) {
+		if (!enabled) {
+			wasEnabledRef.current = false;
+			if (frameRequestRef.current !== undefined) {
+				cancelPresentationFrame(frameRequestRef.current);
+				frameRequestRef.current = undefined;
+			}
+			return;
+		}
+
+		const justEnabled = !wasEnabledRef.current;
+		wasEnabledRef.current = true;
+
+		// Reset/replacement streams, re-enabling after pause, or disabled throttling commit immediately.
+		if (justEnabled || !text.startsWith(displayedRef.current) || intervalMs <= 0) {
 			if (frameRequestRef.current !== undefined) cancelPresentationFrame(frameRequestRef.current);
 			frameRequestRef.current = undefined;
-			displayedRef.current = text;
-			setDisplayed(text);
+			if (displayedRef.current !== text) {
+				displayedRef.current = text;
+				setDisplayed(text);
+			}
 			return;
 		}
 
@@ -110,7 +129,14 @@ export function useThrottledText(text: string, intervalMs: number): string {
 		};
 
 		frameRequestRef.current = requestPresentationFrame(commitOnFrame);
-	}, [text, intervalMs]);
+	}, [text, intervalMs, enabled]);
 
+	// Synchronously return `text` on the render where `enabled` transitions
+	// `false -> true` (or throttling is disabled via `intervalMs <= 0`), so
+	// expanding a collapsed ThinkingBlock or finishing reasoning while collapsed
+	// never flashes stale empty text for 1 frame before the effect commits.
+	if (enabled && (!wasEnabledRef.current || intervalMs <= 0)) {
+		return text;
+	}
 	return displayed;
 }

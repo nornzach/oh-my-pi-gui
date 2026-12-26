@@ -84,6 +84,18 @@ export class ConnectorOAuthTracker<TTransport> {
 		return this.#activeReauth.get(botId);
 	}
 
+	hasActiveForBot(botId: string): boolean {
+		this.#sweepExpired();
+		if (this.#activeReauth.has(botId)) return true;
+		for (const entry of this.#pending.values()) {
+			if (entry.botId === botId) return true;
+		}
+		for (const entry of this.#recentOpenUrls.values()) {
+			if (entry.botId === botId) return true;
+		}
+		return false;
+	}
+
 	handleExtensionUi(botId: string, transport: TTransport, request: ExtensionUIRequest): boolean {
 		this.#sweepExpired();
 		if (request.method === "open_url") {

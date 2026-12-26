@@ -159,6 +159,7 @@ describe("FirstRunOnboardingDialog", () => {
 		expect(useUiStore.getState().providersOpen).toBe(true);
 		await act(async () => buttonNamed("Configure custom provider").click());
 		expect(useUiStore.getState().providerConfigOpen).toBe(true);
+		expect(useUiStore.getState().providerConfigEdit).toBe("new");
 
 		omp.rpc.getProviders.mockResolvedValue(
 			success([provider({ id: "deepseek", authenticated: true, modelCount: 2 })]),

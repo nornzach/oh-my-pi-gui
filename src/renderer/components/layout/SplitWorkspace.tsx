@@ -16,7 +16,7 @@ import { useT } from "../../lib/i18n";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import { useSessionStore } from "../../stores/session";
 import { SessionRuntimeProvider } from "../../stores/session-runtime-context";
-import { ensureTabRuntime } from "../../stores/tab-runtime";
+import { ensureTabRuntime, useTabRuntime } from "../../stores/tab-runtime";
 import {
 	type SplitAxis,
 	type SplitPlacement,
@@ -100,7 +100,7 @@ function PaneDropOverlay({ axis, ratio, firstPane }: { axis: SplitAxis; ratio: n
 
 function SessionPane({ tabId, split, label }: { tabId: string; split: boolean; label: string }) {
 	const t = useT();
-	const runtime = ensureTabRuntime(tabId);
+	const runtime = useTabRuntime(tabId) ?? ensureTabRuntime(tabId);
 	const tab = useTabsStore(state => state.tabs.find(entry => entry.id === tabId));
 	const active = useTabsStore(state => state.activeTabId === tabId);
 	const switchTab = useTabsStore(state => state.switchTab);

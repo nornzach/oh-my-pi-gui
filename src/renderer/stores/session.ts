@@ -3,6 +3,7 @@ import { createStore } from "zustand/vanilla";
 import type { DroppedProxy } from "../../shared/proxy";
 import type {
 	ActiveModelPreset,
+	AvailableCommand,
 	CacheWarmingContext,
 	ContextUsage,
 	PendingColdCompaction,
@@ -128,6 +129,10 @@ export interface SessionStore {
 	advisorStatus: RpcAdvisorStatus | null;
 	/** Effective sampling values and session-scoped overrides (`/sampling`). */
 	sampling: RpcSamplingState | null;
+	/** Per-tab slash commands pushed via `available_commands_update` (reused by composer without double-fetching). */
+	availableCommands: AvailableCommand[];
+	availableCommandsLoaded: boolean;
+	setAvailableCommands: (commands: AvailableCommand[]) => void;
 	setFromState: (state: RpcSessionState) => void;
 	setStatus: (status: SidecarStatus, cwd: string) => void;
 	reset: () => void;
@@ -181,6 +186,8 @@ const initialState = {
 	proxyWarnings: [] as DroppedProxy[],
 	advisorStatus: null as RpcAdvisorStatus | null,
 	sampling: null as RpcSamplingState | null,
+	availableCommands: [] as AvailableCommand[],
+	availableCommandsLoaded: false,
 };
 
 export const createSessionStore = () => {
@@ -194,6 +201,12 @@ export const createSessionStore = () => {
 		setSwitchPending: switchPending => set({ switchPending }),
 		saveTranscriptView: transcriptView => set({ transcriptView }),
 		pinTranscriptToBottom: () => set(state => ({ transcriptPinNonce: state.transcriptPinNonce + 1 })),
+		setAvailableCommands: commands =>
+			set(state =>
+				state.availableCommands === commands && state.availableCommandsLoaded
+					? state
+					: { availableCommands: commands, availableCommandsLoaded: true },
+			),
 		setFromState: state =>
 			set(current => {
 				const sessionChanged = current.sessionId !== "" && current.sessionId !== state.sessionId;
@@ -259,7 +272,14 @@ export const createSessionStore = () => {
 							: {}),
 				};
 			}),
-		setStatus: (status, cwd) => set({ status, cwd }),
+		setStatus: (status, cwd) =>
+			set({
+				status,
+				cwd,
+				...(status === "error" || status === "exited" || status === "restarting"
+					? { isStreaming: false, awaitingModelSince: null, isCompacting: false, compactionInfo: null }
+					: {}),
+			}),
 		reset: () => {
 			liveEventVersion = 0;
 			set(initialState);

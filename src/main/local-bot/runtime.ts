@@ -634,6 +634,7 @@ export class LocalBotRuntime {
 	readonly #currentRunIdByBot = new Map<string, string>();
 	readonly #active = new Map<string, ActiveExecution>();
 	readonly #sidecars = new Map<string, CachedSidecar>();
+	readonly #activeRpcCounts = new Map<string, number>();
 	readonly #approvalWaiters = new Map<string, ApprovalWaiter>();
 	readonly #cancelledRuns = new Set<string>();
 	readonly #freshSessionBots = new Set<string>();
@@ -902,6 +903,8 @@ export class LocalBotRuntime {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#flushCoalescedStderrBroadcasts();
+		this.#store.flushLogs();
 		this.#fileWatcher.dispose();
 		if (this.#schedulerTimer) clearInterval(this.#schedulerTimer);
 		this.#schedulerTimer = null;
@@ -953,6 +956,7 @@ export class LocalBotRuntime {
 			cached.sidecar.dispose();
 		}
 		this.#sidecars.clear();
+		this.#activeRpcCounts.clear();
 		this.#oauth.dispose();
 		this.#pendingConnectorNotes.clear();
 		for (const proc of this.#bgProcesses.values()) {
@@ -1061,14 +1065,75 @@ export class LocalBotRuntime {
 	sweepIdleSidecars(now = Date.now()): number {
 		let reclaimed = 0;
 		for (const [key, cached] of this.#sidecars) {
-			if (this.#running.has(cached.botId)) continue;
+			if (
+				this.#running.has(cached.botId) ||
+				this.#active.has(cached.botId) ||
+				(this.#queues.get(cached.botId)?.length ?? 0) > 0 ||
+				(this.#activeRpcCounts.get(cached.botId) ?? 0) > 0 ||
+				this.#oauth.hasActiveForBot(cached.botId)
+			) {
+				continue;
+			}
 			if (now - cached.lastUsedAt < this.#idleSidecarTimeoutMs) continue;
 			cached.disposed = true;
+			this.#oauth.clearForTransport(cached.sidecar, true);
 			cached.sidecar.dispose();
 			this.#sidecars.delete(key);
 			reclaimed += 1;
 		}
 		return reclaimed;
+	}
+
+	#pendingStderrBroadcasts = new Map<
+		string,
+		{ botId: string; level: BotLogEntry["level"]; runId: string | null; lines: string[]; createdAt: number }
+	>();
+	#stderrBroadcastTimer: NodeJS.Timeout | null = null;
+
+	#flushCoalescedStderrBroadcasts(): void {
+		if (this.#stderrBroadcastTimer !== null) {
+			clearTimeout(this.#stderrBroadcastTimer);
+			this.#stderrBroadcastTimer = null;
+		}
+		if (this.#pendingStderrBroadcasts.size === 0) return;
+		const items = [...this.#pendingStderrBroadcasts.values()];
+		this.#pendingStderrBroadcasts.clear();
+		for (const item of items) {
+			this.#emit({
+				type: "log",
+				botId: item.botId,
+				level: item.level,
+				message: item.lines.join("\n").slice(0, 4_000),
+				runId: item.runId,
+				createdAt: item.createdAt,
+			});
+		}
+	}
+
+	#queueStderrLog(botId: string, message: string, runId: string | null = null): void {
+		const trimmed = message.trim();
+		if (!trimmed) return;
+		this.#store.queueLog(botId, "error", trimmed, runId, entry => {
+			if (this.#disposed) return;
+			const key = `${entry.botId}\u0000${entry.runId ?? ""}`;
+			const existing = this.#pendingStderrBroadcasts.get(key);
+			if (existing) {
+				existing.lines.push(entry.message);
+				existing.createdAt = entry.createdAt;
+			} else {
+				this.#pendingStderrBroadcasts.set(key, {
+					botId: entry.botId,
+					level: entry.level,
+					runId: entry.runId,
+					lines: [entry.message],
+					createdAt: entry.createdAt,
+				});
+			}
+			if (this.#stderrBroadcastTimer === null) {
+				this.#stderrBroadcastTimer = setTimeout(() => this.#flushCoalescedStderrBroadcasts(), 16);
+				this.#stderrBroadcastTimer.unref?.();
+			}
+		});
 	}
 
 	#recordLog(botId: string, level: BotLogEntry["level"], message: string, runId: string | null = null): void {
@@ -1086,7 +1151,9 @@ export class LocalBotRuntime {
 	}
 
 	listLogs(botId?: string, limit = 200): BotLogEntry[] {
-		return this.#store.listLogs(botId, limit);
+		const logs = this.#store.listLogs(botId, limit);
+		this.#flushCoalescedStderrBroadcasts();
+		return logs;
 	}
 
 	tickScheduler(now = Date.now()): void {
@@ -1597,6 +1664,46 @@ export class LocalBotRuntime {
 		});
 	}
 
+	#findCachedForSidecar(sidecar: LocalBotSidecar): CachedSidecar | undefined {
+		for (const entry of this.#sidecars.values()) {
+			if (entry.sidecar === sidecar) return entry;
+		}
+		return undefined;
+	}
+
+	async #runTrackedSidecarRpc(
+		sidecar: LocalBotSidecar,
+		command: RpcCommand,
+		timeoutMs: number | undefined,
+		cached?: CachedSidecar,
+		fallbackBotId?: string,
+	): Promise<RpcResponse> {
+		const client = sidecar.rpcClient;
+		if (!client) {
+			throw new Error("Bot RPC client is unavailable.");
+		}
+		const resolvedCached = cached ?? this.#findCachedForSidecar(sidecar);
+		const botId = resolvedCached?.botId ?? fallbackBotId;
+		if (resolvedCached && !resolvedCached.disposed) {
+			resolvedCached.lastUsedAt = Date.now();
+		}
+		if (botId) {
+			this.#activeRpcCounts.set(botId, (this.#activeRpcCounts.get(botId) ?? 0) + 1);
+		}
+		try {
+			return await client.command(command, timeoutMs);
+		} finally {
+			if (resolvedCached && !resolvedCached.disposed) {
+				resolvedCached.lastUsedAt = Date.now();
+			}
+			if (botId) {
+				const remaining = (this.#activeRpcCounts.get(botId) ?? 1) - 1;
+				if (remaining <= 0) this.#activeRpcCounts.delete(botId);
+				else this.#activeRpcCounts.set(botId, remaining);
+			}
+		}
+	}
+
 	async #runOmpRpc(
 		command: RpcCommand,
 		timeoutMs?: number,
@@ -1606,14 +1713,14 @@ export class LocalBotRuntime {
 	): Promise<RpcResponse> {
 		if (preferredSidecar?.status === "ready" && preferredSidecar.rpcClient) {
 			options?.onSelected?.(preferredSidecar);
-			return await preferredSidecar.rpcClient.command(command, timeoutMs);
+			return await this.#runTrackedSidecarRpc(preferredSidecar, command, timeoutMs, undefined, preferredBotId);
 		}
 		// Prefer the targeted bot's own ready sidecar before anything else (#23).
 		if (preferredBotId) {
 			const own = this.#findReadyBotSidecar(preferredBotId);
 			if (own?.sidecar.rpcClient) {
 				options?.onSelected?.(own.sidecar);
-				return await own.sidecar.rpcClient.command(command, timeoutMs);
+				return await this.#runTrackedSidecarRpc(own.sidecar, command, timeoutMs, own, preferredBotId);
 			}
 		}
 		const allowGuiFallback = options?.allowGuiFallback ?? !preferredBotId;
@@ -1621,7 +1728,7 @@ export class LocalBotRuntime {
 			const anyReady = this.#findAnyReadyBotSidecar();
 			if (anyReady?.sidecar.rpcClient) {
 				options?.onSelected?.(anyReady.sidecar);
-				return await anyReady.sidecar.rpcClient.command(command, timeoutMs);
+				return await this.#runTrackedSidecarRpc(anyReady.sidecar, command, timeoutMs, anyReady);
 			}
 		}
 		if (allowGuiFallback && this.#ompEcosystem?.runGuiRpc) {
@@ -1643,7 +1750,7 @@ export class LocalBotRuntime {
 			throw new Error("Bot RPC client is unavailable.");
 		}
 		options?.onSelected?.(cached.sidecar);
-		return await cached.sidecar.rpcClient.command(command, timeoutMs);
+		return await this.#runTrackedSidecarRpc(cached.sidecar, command, timeoutMs, cached, targetBot.id);
 	}
 
 	async #reloadOtherPlugins(exclude: LocalBotSidecar | "gui" | null): Promise<void> {
@@ -2626,16 +2733,12 @@ export class LocalBotRuntime {
 		);
 		this.#emit({ type: "group.message.created", message: userMessage });
 
-		const buildPrompt = () => {
-			const latestBots = this.#store.listBots();
+		const botNameById = new Map(allBots.map(b => [b.id, b.name]));
+		const buildGroupPrompt = (): string => {
 			const history = this.#store
-				.listGroupMessages(groupId)
-				.slice(-16)
+				.listGroupMessages(groupId, 16)
 				.map(item => {
-					const sender =
-						item.senderKind === "user"
-							? "User"
-							: (latestBots.find(b => b.id === item.senderBotId)?.name ?? "Bot");
+					const sender = item.senderKind === "user" ? "User" : (botNameById.get(item.senderBotId ?? "") ?? "Bot");
 					const attSummary = item.attachments?.length
 						? ` [Attachments: ${item.attachments.map(a => `${a.name}${a.path ? ` (${a.path})` : ""}`).join(", ")}]`
 						: "";
@@ -2657,6 +2760,7 @@ export class LocalBotRuntime {
 				.filter(Boolean)
 				.join("\n");
 		};
+		const hoistedPrompt = targets.length <= MAX_PARALLEL_GROUP_BOTS ? buildGroupPrompt() : null;
 
 		const rootKey = randomUUID();
 		const turnId = randomUUID();
@@ -2666,54 +2770,64 @@ export class LocalBotRuntime {
 			this.#activeGroupTurnsByGroup.set(groupId, groupTurns);
 		}
 		groupTurns.add(turnId);
+		const runTarget = async (target: BotProfile, groupPrompt: string): Promise<void> => {
+			if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+			try {
+				const { run, promise } = await this.#enqueue(target.id, groupPrompt, "message", null, "queue", {
+					source: "chat",
+					routineName: null,
+					groupId,
+					depth: 0,
+					rootKey,
+					images: staged.images,
+				});
+				const replyText = await promise;
+				if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+				if (replyText.trim() && !isPassReply(replyText)) {
+					const botMsg = this.#store.addGroupMessage(
+						groupId,
+						"bot",
+						target.id,
+						replyText.trim(),
+						[],
+						"visible",
+						run.id,
+					);
+					this.#emit({ type: "group.message.created", message: botMsg });
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (
+					this.#disposed ||
+					this.#cancelledGroupTurns.has(turnId) ||
+					!this.#store.getGroup(groupId) ||
+					/\brun cancelled\b/i.test(message)
+				) {
+					return;
+				}
+				const sysMsg = this.#store.addGroupMessage(
+					groupId,
+					"system",
+					target.id,
+					`${target.name}: ${message}`,
+					[],
+					"visible",
+				);
+				this.#emit({ type: "group.message.created", message: sysMsg });
+			}
+		};
 		void (async () => {
 			try {
-				await runWithConcurrency(targets, MAX_PARALLEL_GROUP_BOTS, async target => {
-					if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
-					try {
-						const { run, promise } = await this.#enqueue(target.id, buildPrompt(), "message", null, "queue", {
-							source: "chat",
-							routineName: null,
-							groupId,
-							depth: 0,
-							rootKey,
-							images: staged.images,
-						});
-						const replyText = await promise;
-						if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
-						if (replyText.trim() && !isPassReply(replyText)) {
-							const botMsg = this.#store.addGroupMessage(
-								groupId,
-								"bot",
-								target.id,
-								replyText.trim(),
-								[],
-								"visible",
-								run.id,
-							);
-							this.#emit({ type: "group.message.created", message: botMsg });
-						}
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						if (
-							this.#disposed ||
-							this.#cancelledGroupTurns.has(turnId) ||
-							!this.#store.getGroup(groupId) ||
-							/\brun cancelled\b/i.test(message)
-						) {
-							return;
-						}
-						const sysMsg = this.#store.addGroupMessage(
-							groupId,
-							"system",
-							target.id,
-							`${target.name}: ${message}`,
-							[],
-							"visible",
-						);
-						this.#emit({ type: "group.message.created", message: sysMsg });
+				if (hoistedPrompt !== null) {
+					await runWithConcurrency(targets, MAX_PARALLEL_GROUP_BOTS, target => runTarget(target, hoistedPrompt));
+				} else {
+					for (let offset = 0; offset < targets.length; offset += MAX_PARALLEL_GROUP_BOTS) {
+						if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) break;
+						const wave = targets.slice(offset, offset + MAX_PARALLEL_GROUP_BOTS);
+						const wavePrompt = buildGroupPrompt();
+						await runWithConcurrency(wave, MAX_PARALLEL_GROUP_BOTS, target => runTarget(target, wavePrompt));
 					}
-				});
+				}
 			} finally {
 				this.#cancelledGroupTurns.delete(turnId);
 				const activeSet = this.#activeGroupTurnsByGroup.get(groupId);
@@ -2759,7 +2873,14 @@ export class LocalBotRuntime {
 		if (this.#sidecars.size <= this.#maxCachedSidecars) return;
 		const idleCandidates = [...this.#sidecars.entries()]
 			.filter(
-				([key, entry]) => entry.botId !== excludeBotId && !this.#running.has(entry.botId) && key === entry.botId,
+				([key, entry]) =>
+					entry.botId !== excludeBotId &&
+					key === entry.botId &&
+					!this.#running.has(entry.botId) &&
+					!this.#active.has(entry.botId) &&
+					(this.#queues.get(entry.botId)?.length ?? 0) === 0 &&
+					(this.#activeRpcCounts.get(entry.botId) ?? 0) === 0 &&
+					!this.#oauth.hasActiveForBot(entry.botId),
 			)
 			.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
 		while (this.#sidecars.size > this.#maxCachedSidecars && idleCandidates.length > 0) {
@@ -2979,7 +3100,7 @@ export class LocalBotRuntime {
 					break;
 				} catch (error) {
 					const err = error instanceof Error ? error : new Error(String(error));
-					const hadApproval = this.#store.listApprovals(botId).some(approval => approval.runId === next.run.id);
+					const hadApproval = this.#store.hasApprovalForRun(next.run.id);
 					const hadToolSteps = this.#store.listToolStepsForRun(next.run.id).length > 0;
 					const hadAssistantMessage = !next.groupId && this.#store.hasAssistantMessageForRun(next.run.id);
 					const hadDelegation = this.#delegatedRuns.has(next.run.id);
@@ -3186,7 +3307,11 @@ export class LocalBotRuntime {
 					this.#disposeBotSidecars(botId);
 				}
 				if (current) this.#emit({ type: "run.updated", run: current });
-				if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
+				if ((this.#queues.get(botId)?.length ?? 0) > 0) {
+					void this.#drain(botId);
+				} else {
+					this.#evictLruSidecars();
+				}
 			}
 		}
 	}
@@ -3349,19 +3474,17 @@ export class LocalBotRuntime {
 
 		let bootPromise: Promise<CachedSidecar> | undefined;
 		bootPromise = (async () => {
-			const slot = this.#acquireBootSlot(isCancelled);
-			registerCancel?.(slot.cancel);
-			let slotHeld = true;
-			if (slot.promise) {
-				try {
-					await slot.promise;
-				} catch (err) {
-					slotHeld = false;
-					throw err;
-				}
-			}
+			let slotHeld = false;
 			let sidecar: LocalBotSidecar | null = null;
 			try {
+				const slot = this.#acquireBootSlot(isCancelled);
+				if (!slot.promise) {
+					slotHeld = true;
+				} else {
+					registerCancel?.(slot.cancel);
+					await slot.promise;
+					slotHeld = true;
+				}
 				assertBootStillValid();
 				mkdirSync(cwd, { recursive: true });
 				const sessionDir = this.#scopeSessionDir(bot.id, scope);
@@ -3398,11 +3521,18 @@ export class LocalBotRuntime {
 				assertBootStillValid();
 				sidecar = this.#createSidecar({ cwd, fresh, flags });
 				this.#bootingSidecars.add(sidecar);
-				// Capture sidecar stderr diagnostics to persistent bot_logs + live log events (OBS-2).
+				// Capture sidecar stderr diagnostics to batched persistent bot_logs + coalesced live log events (OBS-2).
 				sidecar.on("stderr", (chunk: string) => {
+					const runId = this.#currentRunIdByBot.get(bot.id) ?? null;
 					for (const line of String(chunk ?? "").split(/\r?\n/)) {
 						if (!line.trim()) continue;
-						this.#recordLog(bot.id, "error", line, this.#currentRunIdByBot.get(bot.id) ?? null);
+						this.#queueStderrLog(bot.id, line, runId);
+					}
+				});
+				sidecar.on("status", (statusPayload: SidecarStatusPayload) => {
+					if (statusPayload.status === "exited" || statusPayload.status === "error") {
+						this.#store.flushLogs();
+						this.#flushCoalescedStderrBroadcasts();
 					}
 				});
 				// Support OAuth `open_url`, manual code `input`, and `cancel` UI requests both inside and outside prompt turns.
@@ -3529,7 +3659,13 @@ export class LocalBotRuntime {
 		})();
 
 		this.#pendingBoots.set(key, bootPromise);
-		return await bootPromise;
+		try {
+			return await bootPromise;
+		} finally {
+			if (this.#pendingBoots.get(key) === bootPromise) {
+				this.#pendingBoots.delete(key);
+			}
+		}
 	}
 
 	async #execute(bot: BotProfile, queued: QueuedRun): Promise<string> {

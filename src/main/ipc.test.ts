@@ -385,4 +385,79 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 		const prefsSet = handleMap.get(IPC_COMMANDS.PREFS_SET)!;
 		expect(() => prefsSet({ sender }, { key: "", value: 1 })).toThrow("Invalid preference key");
 	});
+
+	it("acknowledges APP_FILE_DRAFTS synchronously via event.returnValue = null", () => {
+		const handler = onMap.get(IPC_COMMANDS.APP_FILE_DRAFTS);
+		expect(handler).toBeDefined();
+		const syncEvent: { sender: MockSender; senderFrame: Record<string, never>; returnValue?: unknown } = {
+			sender,
+			senderFrame: sender.mainFrame,
+		};
+		handler?.(syncEvent, true);
+		expect(syncEvent.returnValue).toBeNull();
+	});
+
+	it("touches activity on STATS_URL/STATS_FETCH and revives STATS_FETCH if server stopped mid-request", async () => {
+		const statsClient = { port: 44123, fetch: vi.fn() };
+		const statsRestart = vi.fn(() => "scheduled" as const);
+		const statsTouch = vi.fn();
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient,
+			statsRestart,
+			statsTouch,
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const statsUrl = handleMap.get(IPC_COMMANDS.STATS_URL)!;
+		const statsFetch = handleMap.get(IPC_COMMANDS.STATS_FETCH)!;
+
+		expect(await statsUrl({ sender })).toEqual({ url: "http://127.0.0.1:44123" });
+		expect(statsTouch).toHaveBeenCalledTimes(1);
+
+		// Simulate idle shutdown racing mid-request: port resets to 0 before fetch rejects.
+		statsClient.fetch.mockImplementationOnce(async () => {
+			statsClient.port = 0;
+			throw new Error("ECONNREFUSED");
+		});
+		const midStop = await statsFetch({ sender }, { path: "/api/stats/models" });
+		expect(statsTouch).toHaveBeenCalledTimes(2);
+		expect(statsRestart).toHaveBeenCalledTimes(1);
+		expect(midStop).toMatchObject({ unavailable: true });
+
+		// A normal error while the server is still listening is NOT treated as unavailable.
+		statsClient.port = 44123;
+		statsClient.fetch.mockRejectedValueOnce(new Error("HTTP 500"));
+		const realErr = await statsFetch({ sender }, { path: "/api/stats/models" });
+		expect(statsRestart).toHaveBeenCalledTimes(1);
+		expect(realErr).toEqual({ error: "HTTP 500", unavailable: false });
+	});
 });

@@ -32,6 +32,7 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { connectorItemKey, deriveConnectorItemAfterAction, useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Spinner } from "../common";
 import { CopyButton } from "../common/CopyButton";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 const CONNECTOR_TEST_TOOLS_LIMIT = 8;
 const TRUSTED_CATALOGS_PREF = "pluginCatalogsTrusted";
@@ -435,6 +436,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	onMutated,
 }: BotConnectorRowProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const rowKey = connectorItemKey(initialItem.itemType, initialItem.id);
 	const liveStoreItem = useBotHostStore(s =>
 		!botId || s.connectorSnapshotBotId === botId ? s.connectorItemsByKey[rowKey] : undefined,
@@ -1124,7 +1126,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			)}
 
 			<ConfirmDialog
-				open={confirmUninstallOpen}
+				open={workspaceActive && confirmUninstallOpen}
 				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmUninstallOpen(false)}
 				onConfirm={() => {
@@ -1138,7 +1140,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				cancelLabel={t("common.cancel")}
 			/>
 			<ConfirmDialog
-				open={confirmRemoveMcpOpen}
+				open={workspaceActive && confirmRemoveMcpOpen}
 				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmRemoveMcpOpen(false)}
 				onConfirm={() => {
@@ -1152,7 +1154,7 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				cancelLabel={t("common.cancel")}
 			/>
 			<ConfirmDialog
-				open={confirmTrustOpen}
+				open={workspaceActive && confirmTrustOpen}
 				confirmDisabled={isAnyBusy}
 				onCancel={() => setConfirmTrustOpen(false)}
 				onConfirm={() => {

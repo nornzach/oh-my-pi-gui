@@ -85,4 +85,14 @@ describe("UsageRow TTFT and time segments", () => {
 		});
 		expect(html).toBe("");
 	});
+
+	it("suppresses the HH:MM timestamp when hideTimestamp is set while keeping other metrics", () => {
+		const html = renderToStaticMarkup(
+			<I18nProvider>
+				<UsageRow message={{ ...baseMessage, timestamp: "2026-08-05T14:30:00.000Z" }} hideTimestamp />
+			</I18nProvider>,
+		);
+		expect(html).toContain("kimi-k3");
+		expect(html).not.toMatch(/>\d{2}:\d{2}</);
+	});
 });

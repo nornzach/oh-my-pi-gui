@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useSessionStore } from "../stores/session";
 import { useSubagentsStore } from "../stores/subagents";
+import { useUiStore } from "../stores/ui";
 import { useTabGuard } from "./use-tab-guard";
 
 /** Poll cadence while a turn streams (covers frame-less parked/idle transitions). */
@@ -19,10 +20,11 @@ export function useSubagentStreamPoll(pollMs = STREAM_POLL_MS): void {
 	const { capture, isActive } = useTabGuard();
 	const isStreaming = useSessionStore(s => s.isStreaming);
 	const hasAgents = useSubagentsStore(state => state.subagents.size > 0);
+	const botsOpen = useUiStore(s => s.botsOpen);
 	const refresh = useSubagentsStore(state => state.refresh);
 
 	useEffect(() => {
-		if (!isStreaming || !hasAgents) return;
+		if (!isStreaming || !hasAgents || botsOpen) return;
 		const timer = setInterval(() => {
 			if (typeof document !== "undefined" && document.hidden) return;
 			// A poll resolving after a tab/session switch must not paint this
@@ -33,5 +35,5 @@ export function useSubagentStreamPoll(pollMs = STREAM_POLL_MS): void {
 			void refresh({ expect: () => isActive(origin) });
 		}, pollMs);
 		return () => clearInterval(timer);
-	}, [capture, hasAgents, isActive, isStreaming, pollMs, refresh]);
+	}, [botsOpen, capture, hasAgents, isActive, isStreaming, pollMs, refresh]);
 }

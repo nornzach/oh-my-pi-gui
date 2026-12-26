@@ -25,8 +25,10 @@ import {
 	type DragEvent,
 	Fragment,
 	memo,
+	type RefObject,
 	useCallback,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -57,7 +59,7 @@ import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { TranscriptQuoteAction } from "../chat/TranscriptQuoteAction";
-import { Button, ConfirmDialog } from "../common";
+import { Button, ConfirmDialog, Spinner } from "../common";
 import { Collapse } from "../common/Collapse";
 import { Glide } from "../common/Glide";
 import { DictationStrip } from "../layout/DictationStrip";
@@ -82,8 +84,10 @@ import {
 	type BotDrawerFocus,
 	botChatWidthClass,
 	handleTablistArrowKey,
+	type LocalDraftComposerHandle,
 	UserMessageText,
 	useBotDictation,
+	useLocalDraftText,
 } from "./bot-chat-helpers";
 import {
 	formatBotDateDivider,
@@ -94,6 +98,7 @@ import {
 	shouldBreakMessageGroup,
 	shouldShowTimeGapDivider,
 } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { DelegationCard } from "./DelegationCard";
 import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-format";
 import { RoutineProposalCard } from "./RoutineProposalCard";
@@ -110,10 +115,83 @@ export interface BotChatPanelProps {
 const SCROLL_BOTTOM_THRESHOLD = 24;
 const JUMP_TO_LATEST_SHOW_THRESHOLD = 160;
 const AUTO_RECEIPT_WINDOW_MS = 90 * 1000;
+const INITIAL_TIMELINE_WINDOW = 80;
+const TIMELINE_WINDOW_STEP = 60;
+const TOP_EXPAND_SCROLL_THRESHOLD = 160;
+const FETCH_OLDER_WINDOW_EXPAND = 220;
 const EMPTY_MESSAGES: BotMessage[] = [];
 const EMPTY_ATTACHMENTS: BotAttachment[] = [];
 const EMPTY_STEPS: BotToolStep[] = [];
+const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_APPROVALS: BotApproval[] = [];
+const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
+const EMPTY_DELEGATIONS: BotDelegation[] = [];
+const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
+const EMPTY_PHRASES_MAP: Record<string, string> = {};
 const FILTER_KEYS = ["all", "chat", "routines"] as const;
+
+/** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
+function collectBotDelegations(allDelegations: readonly BotDelegation[], botId: string): BotDelegation[] {
+	const roots: BotDelegation[] = [];
+	const childrenByParentRef = new Map<string, BotDelegation[]>();
+	for (const d of allDelegations) {
+		if (d.fromBotId === botId && !d.groupId && roots.length < 20) {
+			roots.push(d);
+		}
+		if (d.parentWorkRef) {
+			const list = childrenByParentRef.get(d.parentWorkRef);
+			if (list) list.push(d);
+			else childrenByParentRef.set(d.parentWorkRef, [d]);
+		}
+	}
+	if (roots.length === 0) return EMPTY_DELEGATIONS;
+	const byId = new Map<string, BotDelegation>();
+	const queue: string[] = [];
+	for (const root of roots) {
+		byId.set(root.id, root);
+		queue.push(root.workRef);
+	}
+	for (let q = 0; q < queue.length; q += 1) {
+		const children = childrenByParentRef.get(queue[q]!);
+		if (!children) continue;
+		for (const child of children) {
+			if (byId.has(child.id)) continue;
+			byId.set(child.id, child);
+			queue.push(child.workRef);
+		}
+	}
+	return [...byId.values()].sort((a, b) => {
+		if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+		if (b.parentWorkRef === a.workRef) return -1;
+		if (a.parentWorkRef === b.workRef) return 1;
+		return 0;
+	});
+}
+
+const BotRelativeTime = memo(function BotRelativeTime({ ts, className }: { ts: number; className?: string }) {
+	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive);
+	const labels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
+	return (
+		<span title={formatBotExactDateTime(ts)} className={className}>
+			{formatBotMessageTimestamp(ts, now, labels)}
+		</span>
+	);
+});
+
+const BotDateDividerText = memo(function BotDateDividerText({ ts, className }: { ts: number; className?: string }) {
+	const t = useT();
+	const { lang } = useLang();
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive);
+	const labels = useMemo(() => ({ today: t("bots.today"), yesterday: t("bots.yesterday") }), [t]);
+	return (
+		<span title={formatBotExactDateTime(ts)} className={className}>
+			{formatBotDateDivider(ts, now, lang, labels)}
+		</span>
+	);
+});
 
 function findElementByDataAttr(root: HTMLElement | null, attr: string, value: string): HTMLElement | null {
 	if (!root) return null;
@@ -165,9 +243,12 @@ const BotLiveTurn = memo(function BotLiveTurn({
 	botsById: Map<string, BotProfile>;
 }) {
 	const t = useT();
-	const streamingText = useBotHostStore(s => s.streaming[bot.id] ?? "");
-	const workingPhrase = useBotHostStore(s => s.workingPhrases[bot.id]);
-	const activeRunSteps = useBotHostStore(s => (activeRun ? (s.toolSteps[activeRun.id] ?? EMPTY_STEPS) : EMPTY_STEPS));
+	const workspaceActive = useBotWorkspaceActive();
+	const streamingText = useBotHostStore(s => (workspaceActive ? (s.streaming[bot.id] ?? "") : ""));
+	const workingPhrase = useBotHostStore(s => (workspaceActive ? s.workingPhrases[bot.id] : undefined));
+	const activeRunSteps = useBotHostStore(s =>
+		workspaceActive && activeRun ? (s.toolSteps[activeRun.id] ?? EMPTY_STEPS) : EMPTY_STEPS,
+	);
 	const isWorking = Boolean(activeRun) || bot.status === "provisioning";
 	const [justFinished, setJustFinished] = useState(false);
 	const prevWorkingRef = useRef(isWorking);
@@ -275,13 +356,6 @@ interface BotMessageRowProps {
 	regeneratePrompt: BotMessage | null;
 	handoffExpanded: boolean;
 	sending: boolean;
-	timeNow: number;
-	timeLabels: {
-		today: string;
-		yesterday: string;
-		justNow: string;
-		minutesAgo: (count: number) => string;
-	};
 	onQuote: (quoteMarkdown: string) => void;
 	onEdit: (text: string) => void;
 	onRetryPrompt: (prompt: BotMessage) => void;
@@ -303,8 +377,6 @@ const BotMessageRow = memo(function BotMessageRow({
 	regeneratePrompt,
 	handoffExpanded,
 	sending,
-	timeNow,
-	timeLabels,
 	onQuote,
 	onEdit,
 	onRetryPrompt,
@@ -352,12 +424,7 @@ const BotMessageRow = memo(function BotMessageRow({
 						onEdit={handleEdit}
 					/>
 					{!showTimeGap && (
-						<span
-							title={formatBotExactDateTime(msg.createdAt)}
-							className="text-omp-xxs tabular-nums text-(--omp-dim)"
-						>
-							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-						</span>
+						<BotRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
 					)}
 				</div>
 			</div>
@@ -397,12 +464,10 @@ const BotMessageRow = memo(function BotMessageRow({
 								#{msg.workRef}
 							</span>
 						)}
-						<span
-							title={formatBotExactDateTime(msg.createdAt)}
+						<BotRelativeTime
+							ts={msg.createdAt}
 							className="ml-auto shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-						>
-							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-						</span>
+						/>
 					</div>
 					<div
 						className={
@@ -509,12 +574,7 @@ const BotMessageRow = memo(function BotMessageRow({
 						</span>
 					)}
 					{!showTimeGap && (
-						<span
-							title={formatBotExactDateTime(msg.createdAt)}
-							className="text-omp-xxs tabular-nums text-(--omp-dim)"
-						>
-							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-						</span>
+						<BotRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
 					)}
 				</div>
 
@@ -546,9 +606,401 @@ const BotMessageRow = memo(function BotMessageRow({
 	);
 });
 
+interface BotComposerInputProps {
+	bot: BotProfile;
+	targetKey: string;
+	textareaRef: RefObject<HTMLTextAreaElement | null>;
+	composerHandleRef: RefObject<LocalDraftComposerHandle | null>;
+	activeRun: BotRun | null;
+	cancellingActiveRun: boolean;
+	sending: boolean;
+	sendingRef: RefObject<boolean>;
+	shiftEnterToSend: boolean;
+	onAttachFiles: (files: FileList | File[]) => Promise<void>;
+	onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+	onSendText: (
+		text: string,
+		attachmentsToSend?: BotAttachment[],
+		options?: { fromComposer?: boolean },
+	) => Promise<void>;
+	onCancelRun: (runId: string) => Promise<void>;
+	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
+	onConfirmReset: () => void;
+	onActionError: (msg: string | null) => void;
+}
+
+const BotComposerInput = memo(function BotComposerInput({
+	bot,
+	targetKey,
+	textareaRef,
+	composerHandleRef,
+	activeRun,
+	cancellingActiveRun,
+	sending,
+	sendingRef,
+	shiftEnterToSend,
+	onAttachFiles,
+	onPaste,
+	onSendText,
+	onCancelRun,
+	onOpenDrawer,
+	onConfirmReset,
+	onActionError,
+}: BotComposerInputProps) {
+	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const rpc = useTabRpc();
+	const activeTabId = useTabsStore(s => s.activeTabId);
+	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
+	const pendingAttachments = useBotHostStore(s => s.draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS);
+	const pendingOAuth = useBotHostStore(s => (workspaceActive ? s.pendingOAuth : null));
+	const matchingPendingOAuth =
+		pendingOAuth && (!pendingOAuth.botId || pendingOAuth.botId === bot.id) ? pendingOAuth : null;
+	const activeConnectorCount = useBotHostStore(s =>
+		workspaceActive && s.connectorSnapshot && s.connectorSnapshotBotId === bot.id
+			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
+			: null,
+	);
+	const { draft, setDraftDebounced, setDraftImmediate, flushDraft } = useLocalDraftText(targetKey);
+	composerHandleRef.current = { flushDraft, setDraftImmediate };
+
+	const fileInputRef = useRef<HTMLInputElement>(null);
+	const [connectorsOpen, setConnectorsOpen] = useState(false);
+	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
+	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+	const [slashDismissed, setSlashDismissed] = useState(false);
+
+	useEffect(() => {
+		if (!workspaceActive) {
+			setConnectorsOpen(false);
+			setSlashDismissed(true);
+		}
+	}, [workspaceActive]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset composer popovers when switching bots
+	useEffect(() => {
+		setConnectorsOpen(false);
+		setSlashDismissed(false);
+	}, [bot.id]);
+
+	const setPendingAttachments = useCallback(
+		(updater: BotAttachment[] | ((prev: BotAttachment[]) => BotAttachment[])) => {
+			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS;
+			const next = typeof updater === "function" ? updater(current) : updater;
+			setTargetDraft(targetKey, { attachments: next });
+		},
+		[setTargetDraft, targetKey],
+	);
+
+	const submitComposer = useCallback(() => {
+		const text = flushDraft();
+		void onSendText(text).catch(() => undefined);
+	}, [flushDraft, onSendText]);
+
+	const { dictation, canDictate } = useBotDictation({
+		rpc,
+		tabId: activeTabId,
+		textareaRef,
+		send: text => {
+			const live = flushDraft();
+			void onSendText(text || live).catch(() => undefined);
+		},
+		getDraft: () => flushDraft(),
+		setDraft: setDraftImmediate,
+	});
+
+	const slashOpen =
+		!connectorsOpen && !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
+	const slashQuery = slashOpen ? draft.slice(1) : "";
+	useEffect(() => {
+		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
+	}, [slashItems.length]);
+	useEffect(() => {
+		if (!draft.startsWith("/")) {
+			setSlashDismissed(false);
+		} else if (!slashDismissed && !draft.includes("\n") && !draft.includes(" ")) {
+			setConnectorsOpen(false);
+		}
+	}, [draft, slashDismissed]);
+
+	const handleSelectSlash = (item: BotSlashItem) => {
+		setSlashDismissed(false);
+		if (item.kind === "skill" && item.insertText) {
+			const inserted = item.insertText;
+			setDraftImmediate(inserted);
+			requestAnimationFrame(() => {
+				if (!textareaRef.current) return;
+				textareaRef.current.focus();
+				textareaRef.current.setSelectionRange?.(inserted.length, inserted.length);
+			});
+			return;
+		}
+		setDraftImmediate("");
+		if (item.id === "reset") {
+			onConfirmReset();
+		} else if (item.id === "memory") {
+			onOpenDrawer?.("settings", "memory");
+		} else if (item.id === "routine") {
+			onOpenDrawer?.("routines");
+		} else if (item.id === "logs") {
+			onOpenDrawer?.("activity", "logs");
+		} else if (item.id === "compact") {
+			void onSendText(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
+		}
+	};
+
+	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
+
+	return (
+		<>
+			{matchingPendingOAuth && !connectorsOpen && (
+				<div className="mb-2">
+					<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
+				</div>
+			)}
+
+			<div className="relative">
+				<BotSlashPopover
+					id="bot-slash-listbox"
+					open={slashOpen}
+					query={slashQuery}
+					selectedIndex={slashSelectedIdx}
+					scope="bot"
+					botId={bot.id}
+					onSelect={handleSelectSlash}
+					onItemsChange={setSlashItems}
+					onDismiss={() => setSlashDismissed(true)}
+					onHoverIndex={setSlashSelectedIdx}
+				/>
+				<BotConnectorPopover open={connectorsOpen} botId={bot.id} onClose={() => setConnectorsOpen(false)} />
+				<div className="omp-bot-composer flex flex-col">
+					{dictation.view && (
+						<div className="px-2 pt-2">
+							<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
+						</div>
+					)}
+					<BotAttachmentTray
+						attachments={pendingAttachments}
+						onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
+					/>
+					<div className="flex items-end gap-1.5 py-2 pr-2 pl-2">
+						<input
+							ref={fileInputRef}
+							type="file"
+							multiple
+							accept="image/*,video/*,*/*"
+							className="hidden"
+							onChange={event => {
+								if (event.target.files) void onAttachFiles(event.target.files);
+								event.target.value = "";
+							}}
+						/>
+						<button
+							type="button"
+							aria-label={t("bots.attachFiles")}
+							title={t("bots.attachFiles")}
+							onClick={() => fileInputRef.current?.click()}
+							className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
+						>
+							<Paperclip size={16} />
+						</button>
+						<button
+							type="button"
+							data-bot-connector-trigger=""
+							aria-label={t("bots.connectors.popoverTitle")}
+							aria-expanded={connectorsOpen}
+							title={t("bots.connectors.popoverTitle")}
+							onClick={() => {
+								setConnectorsOpen(prev => {
+									const next = !prev;
+									if (next) setSlashDismissed(true);
+									return next;
+								});
+							}}
+							className={`omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full ${
+								connectorsOpen
+									? "omp-bot-row-active text-(--omp-accent)"
+									: "text-(--omp-muted) hover:text-(--omp-text)"
+							}`}
+						>
+							<Plug size={15} />
+							{activeConnectorCount !== null && activeConnectorCount > 0 && (
+								<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
+							)}
+						</button>
+						<textarea
+							ref={textareaRef}
+							rows={1}
+							value={draft}
+							placeholder={t("bots.messagePlaceholder", { name: bot.name })}
+							aria-label={t("bots.messagePlaceholder", { name: bot.name })}
+							aria-expanded={slashOpen && slashItems.length > 0 ? true : undefined}
+							aria-controls={slashOpen && slashItems.length > 0 ? "bot-slash-listbox" : undefined}
+							aria-activedescendant={
+								slashOpen && slashItems.length > 0 ? `bot-slash-listbox-option-${slashSelectedIdx}` : undefined
+							}
+							onPaste={onPaste}
+							onBlur={() => flushDraft()}
+							onChange={event => {
+								useInputHistoryStore.getState().resetNav();
+								if (slashDismissed) setSlashDismissed(false);
+								setDraftDebounced(event.target.value);
+							}}
+							onKeyDown={event => {
+								if (isImeKeyEvent(event.nativeEvent)) return;
+								if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
+									event.preventDefault();
+									if (dictation.view.phase === "recording") dictation.stop();
+									return;
+								}
+								if (slashOpen && slashItems.length > 0) {
+									if (event.key === "ArrowDown") {
+										event.preventDefault();
+										setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
+										return;
+									}
+									if (event.key === "ArrowUp") {
+										event.preventDefault();
+										setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
+										return;
+									}
+									if (event.key === "Tab" || event.key === "Enter") {
+										event.preventDefault();
+										const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
+										if (picked) handleSelectSlash(picked);
+										return;
+									}
+									if (event.key === "Escape") {
+										event.preventDefault();
+										event.stopPropagation();
+										setSlashDismissed(true);
+										return;
+									}
+								}
+								if (
+									event.key === "ArrowUp" &&
+									!event.shiftKey &&
+									!event.metaKey &&
+									!event.ctrlKey &&
+									!event.altKey
+								) {
+									const el = event.currentTarget;
+									const beforeCaret = el.value.slice(0, el.selectionStart ?? 0);
+									if (!beforeCaret.includes("\n")) {
+										const recalled = useInputHistoryStore
+											.getState()
+											.prev(draft, { cwd: targetKey, owner: targetKey });
+										if (recalled !== undefined) {
+											event.preventDefault();
+											setDraftImmediate(recalled);
+										}
+										return;
+									}
+								}
+								if (
+									event.key === "ArrowDown" &&
+									!event.shiftKey &&
+									!event.metaKey &&
+									!event.ctrlKey &&
+									!event.altKey
+								) {
+									const el = event.currentTarget;
+									const afterCaret = el.value.slice(el.selectionEnd ?? el.value.length);
+									if (!afterCaret.includes("\n")) {
+										const recalled = useInputHistoryStore
+											.getState()
+											.next({ cwd: targetKey, owner: targetKey });
+										if (recalled !== undefined) {
+											event.preventDefault();
+											setDraftImmediate(recalled);
+										}
+										return;
+									}
+								}
+								const hasModifier = event.metaKey || event.ctrlKey || event.altKey;
+								const sendPressed =
+									!hasModifier &&
+									(shiftEnterToSend
+										? event.key === "Enter" && event.shiftKey
+										: event.key === "Enter" && !event.shiftKey);
+								if (sendPressed) {
+									event.preventDefault();
+									if (!event.repeat && !sendingRef.current) {
+										submitComposer();
+									}
+								}
+							}}
+							className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
+						/>
+						{canDictate && (
+							<button
+								type="button"
+								aria-label={t("voice.dictation.region")}
+								title={t("voice.dictation.region")}
+								aria-pressed={dictation.view !== null}
+								onClick={dictation.toggle}
+								className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
+									dictation.view !== null
+										? "bg-(--omp-error-dim) text-(--omp-error)"
+										: "text-(--omp-muted) hover:text-(--omp-text)"
+								}`}
+							>
+								<Mic size={15} />
+							</button>
+						)}
+						{activeRun && !hasDraftOrFiles ? (
+							<button
+								type="button"
+								disabled={cancellingActiveRun}
+								aria-label={t("bots.stopRun")}
+								title={t("bots.stopRun")}
+								onClick={() => void onCancelRun(activeRun.id)}
+								className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
+							>
+								<Square size={12} className="fill-current" />
+							</button>
+						) : (
+							<>
+								{activeRun && (
+									<button
+										type="button"
+										disabled={cancellingActiveRun}
+										aria-label={t("bots.stopRun")}
+										title={t("bots.stopRun")}
+										onClick={() => void onCancelRun(activeRun.id)}
+										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
+									>
+										<Square size={11} className="fill-current" />
+									</button>
+								)}
+								<button
+									type="button"
+									aria-label={t("bots.send")}
+									disabled={!hasDraftOrFiles || sending}
+									onClick={submitComposer}
+									className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
+										hasDraftOrFiles && !sending
+											? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
+											: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
+									}`}
+								>
+									<ArrowUp size={16} strokeWidth={2.25} />
+								</button>
+							</>
+						)}
+					</div>
+					<BotComposerQuickControls bot={bot} onError={onActionError} />
+				</div>
+			</div>
+		</>
+	);
+});
+
 export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelProps) {
 	const t = useT();
-	const { lang } = useLang();
+	const workspaceActive = useBotWorkspaceActive();
+	const workspaceActiveRef = useRef(workspaceActive);
+	workspaceActiveRef.current = workspaceActive;
 	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
 	const chatWidth = useUiStore(s => s.chatWidth);
 	const colWidthClass = botChatWidthClass(chatWidth);
@@ -559,54 +1011,64 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const loadingOlder = useBotHostStore(s => Boolean(s.loadingOlderByTarget[targetKey]));
 	const optimisticQueuedIds = useBotHostStore(s => s.optimisticQueuedIds);
 	const messages = rawMessages ?? EMPTY_MESSAGES;
-	const hasStreamingText = useBotHostStore(s => Boolean(s.streaming[bot.id]));
+	const hasStreamingText = useBotHostStore(s => workspaceActive && Boolean(s.streaming[bot.id]));
 	const botRuns = useBotHostStore(
-		useShallow(s => s.runs.filter((run: BotRun) => run.botId === bot.id && !run.groupId)),
+		useShallow(s =>
+			workspaceActive ? s.runs.filter((run: BotRun) => run.botId === bot.id && !run.groupId) : EMPTY_RUNS,
+		),
 	);
 	const approvals = useBotHostStore(
-		useShallow(s => s.approvals.filter((item: BotApproval) => item.state === "pending" && !item.groupId)),
+		useShallow(s =>
+			workspaceActive
+				? s.approvals.filter((item: BotApproval) => item.state === "pending" && !item.groupId)
+				: EMPTY_APPROVALS,
+		),
 	);
 	const botRawProposals = useBotHostStore(
-		useShallow(s => s.routineProposals.filter((p: BotRoutineProposal) => p.botId === bot.id)),
+		useShallow(s =>
+			workspaceActive ? s.routineProposals.filter((p: BotRoutineProposal) => p.botId === bot.id) : EMPTY_PROPOSALS,
+		),
 	);
 	const bots = useBotHostStore(s => s.bots);
-	const workingPhrases = useBotHostStore(s => s.workingPhrases);
-	const botDelegations = useBotHostStore(
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const rawDelegations = useBotHostStore(s =>
+		workspaceActive && s.displayPrefs.delegationDisplay !== "hidden" ? s.delegations : EMPTY_DELEGATIONS,
+	);
+	const botDelegations = useMemo(() => collectBotDelegations(rawDelegations, bot.id), [rawDelegations, bot.id]);
+	const runningDelegationBotIds = useMemo(
+		() => [...new Set(botDelegations.filter(d => d.state === "running").map(d => d.toBotId))],
+		[botDelegations],
+	);
+	const workingPhrases = useBotHostStore(
 		useShallow(s => {
-			const roots = s.delegations.filter(d => d.fromBotId === bot.id && !d.groupId).slice(0, 20);
-			if (roots.length === 0) return [] as BotDelegation[];
-			const byId = new Map<string, BotDelegation>();
-			const knownRefs = new Set<string>();
-			for (const d of roots) {
-				byId.set(d.id, d);
-				knownRefs.add(d.workRef);
+			if (!workspaceActive || runningDelegationBotIds.length === 0) return EMPTY_PHRASES_MAP;
+			const picked: Record<string, string> = {};
+			for (const id of runningDelegationBotIds) {
+				const phrase = s.workingPhrases[id];
+				if (phrase) picked[id] = phrase;
 			}
-			let grew = true;
-			while (grew) {
-				grew = false;
-				for (const d of s.delegations) {
-					if (byId.has(d.id)) continue;
-					if (d.parentWorkRef && knownRefs.has(d.parentWorkRef)) {
-						byId.set(d.id, d);
-						knownRefs.add(d.workRef);
-						grew = true;
-					}
-				}
-			}
-			return [...byId.values()].sort((a, b) => {
-				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
-				if (b.parentWorkRef === a.workRef) return -1;
-				if (a.parentWorkRef === b.workRef) return 1;
-				return 0;
-			});
+			return picked;
 		}),
 	);
-	const toolSteps = useBotHostStore(s => s.toolSteps);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
-	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connected = useBotHostStore(s => s.connected);
+	const connecting = useBotHostStore(s => s.connecting);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const restoreAttempted = useBotHostStore(s => s.restoreAttempted);
+	const hostError = useBotHostStore(s => s.error);
+	const canAwaitInitialMessages =
+		connected ||
+		connectionState === "connected" ||
+		connecting ||
+		connectionState === "connecting" ||
+		(hostMode === "local" &&
+			!restoreAttempted &&
+			hostError === null &&
+			typeof window !== "undefined" &&
+			Boolean(window.omp?.bots));
+	const awaitingInitialMessages = !messagesLoaded && canAwaitInitialMessages;
 	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
-	const storedDraft = useBotHostStore(s => s.draftsByTarget[targetKey]);
 	const unreadDividerMessageId = useBotHostStore(s => s.unreadDividerMessageIdByTarget[targetKey]);
 	const jumpToRunRequest = useBotHostStore(s => s.jumpToRunRequest);
 	const sendMessage = useBotHostStore(s => s.sendMessage);
@@ -623,15 +1085,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
-	const rpc = useTabRpc();
-	const activeTabId = useTabsStore(s => s.activeTabId);
 	const takeover = useBotHostStore(s => s.takeover);
 	const release = useBotHostStore(s => s.release);
 
-	const draft = storedDraft?.text ?? "";
-	const pendingAttachments = storedDraft?.attachments ?? EMPTY_ATTACHMENTS;
+	const composerHandleRef = useRef<LocalDraftComposerHandle | null>(null);
 	const setDraft = useCallback(
-		(next: string) => setTargetDraft(targetKey, { text: next }),
+		(next: string) => {
+			if (composerHandleRef.current) {
+				composerHandleRef.current.setDraftImmediate(next);
+			} else {
+				setTargetDraft(targetKey, { text: next });
+			}
+		},
 		[setTargetDraft, targetKey],
 	);
 	const setPendingAttachments = useCallback(
@@ -647,12 +1112,12 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const [sending, setSending] = useState(false);
 	const sendingRef = useRef(false);
 	const mountedRef = useRef(true);
-	const fileInputRef = useRef<HTMLInputElement>(null);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
-	const timeNow = useMinuteTick(true);
+	const [renderedWindowCount, setRenderedWindowCount] = useState(INITIAL_TIMELINE_WINDOW);
+	const pendingWindowScrollAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 	const [transcriptFilter, setTranscriptFilter] = useState<"all" | "chat" | "routines">("all");
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
 	const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, boolean>>({});
@@ -661,18 +1126,6 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
 	const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
 	const [dismissedReceipts, setDismissedReceipts] = useState<Record<string, boolean>>({});
-	const [connectorsOpen, setConnectorsOpen] = useState(false);
-	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
-	const matchingPendingOAuth =
-		pendingOAuth && (!pendingOAuth.botId || pendingOAuth.botId === bot.id) ? pendingOAuth : null;
-	const activeConnectorCount = useBotHostStore(s =>
-		s.connectorSnapshot && s.connectorSnapshotBotId === bot.id
-			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
-			: null,
-	);
-	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
-	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
-	const [slashDismissed, setSlashDismissed] = useState(false);
 	const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 	const [resettingSession, setResettingSession] = useState(false);
 	const resettingSessionRef = useRef(false);
@@ -699,6 +1152,19 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	}, [targetKey]);
 
 	const activeRun = useMemo(() => botRuns.find(run => run.state === "running") ?? null, [botRuns]);
+	const activeRunId = activeRun?.id ?? null;
+	const toolSteps = useBotHostStore(
+		useShallow(s => {
+			if (!workspaceActive || !s.displayPrefs.showToolSteps) return EMPTY_TOOL_STEPS_MAP;
+			const picked: Record<string, BotToolStep[]> = {};
+			for (const [runId, steps] of Object.entries(s.toolSteps)) {
+				if (runId === activeRunId || steps.length === 0) continue;
+				const first = steps[0]!;
+				if (first.botId === bot.id && !first.groupId) picked[runId] = steps;
+			}
+			return picked;
+		}),
+	);
 	const queuedRuns = useMemo(
 		() => botRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
 		[botRuns],
@@ -740,6 +1206,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	}, [nonQueuedMessages, hasRoutineMessages, transcriptFilter]);
 
 	const scrollContainerRef = useRef<HTMLDivElement>(null);
+	const savedScrollTopRef = useRef<number | null>(null);
+	const prevWorkspaceActiveRef = useRef(workspaceActive);
 	const transcriptContentRef = useRef<HTMLDivElement>(null);
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -757,7 +1225,14 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		const latest = latestSettledRun;
 		if (latest?.state !== "failed" || !latest.error || dismissedFailedRunIds[latest.id]) return null;
 		const failedAt = latest.endedAt ?? latest.createdAt;
-		const lastAssistant = [...messages].reverse().find(m => m.role === "assistant" && m.runId !== latest.id);
+		let lastAssistant: BotMessage | undefined;
+		for (let i = messages.length - 1; i >= 0; i -= 1) {
+			const m = messages[i];
+			if (m && m.role === "assistant" && m.runId !== latest.id) {
+				lastAssistant = m;
+				break;
+			}
+		}
 		if (lastAssistant && lastAssistant.createdAt > failedAt) return null;
 		return latest;
 	}, [latestSettledRun, dismissedFailedRunIds, messages]);
@@ -765,7 +1240,14 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		const latest = latestSettledRun;
 		if (latest?.state !== "cancelled" || dismissedFailedRunIds[latest.id]) return null;
 		const endedAt = latest.endedAt ?? latest.createdAt;
-		const lastAssistant = [...messages].reverse().find(m => m.role === "assistant" && m.runId !== latest.id);
+		let lastAssistant: BotMessage | undefined;
+		for (let i = messages.length - 1; i >= 0; i -= 1) {
+			const m = messages[i];
+			if (m && m.role === "assistant" && m.runId !== latest.id) {
+				lastAssistant = m;
+				break;
+			}
+		}
 		if (lastAssistant && lastAssistant.createdAt > endedAt) return null;
 		return latest;
 	}, [latestSettledRun, dismissedFailedRunIds, messages]);
@@ -815,7 +1297,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	);
 	const proposalsPresence = useOverlayPresence(hasVisibleProposals);
 
-	const hasActiveRunSteps = useBotHostStore(s => Boolean(activeRun && (s.toolSteps[activeRun.id]?.length ?? 0) > 0));
+	const hasActiveRunSteps = useBotHostStore(s =>
+		Boolean(workspaceActive && activeRun && (s.toolSteps[activeRun.id]?.length ?? 0) > 0),
+	);
 	const firstAssistantMsgIdByRun = useMemo(() => {
 		const map = new Map<string, string>();
 		for (const msg of visibleMessages) {
@@ -982,15 +1466,17 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const retryTargetRun = visibleFailedRun ?? visibleCancelledRun;
 	const retryableUserMessage = useMemo(() => {
 		if (retryTargetRun?.trigger !== "message") return null;
-		const exact = [...cleanedMessages]
-			.reverse()
-			.find(
-				msg =>
-					msg.role === "user" &&
-					msg.runId === retryTargetRun.id &&
-					(msg.content.trim() || (msg.attachments && msg.attachments.length > 0)),
-			);
-		if (exact) return exact;
+		for (let i = cleanedMessages.length - 1; i >= 0; i -= 1) {
+			const msg = cleanedMessages[i];
+			if (
+				msg &&
+				msg.role === "user" &&
+				msg.runId === retryTargetRun.id &&
+				(msg.content.trim() || (msg.attachments && msg.attachments.length > 0))
+			) {
+				return msg;
+			}
+		}
 		for (let i = cleanedMessages.length - 1; i >= 0; i -= 1) {
 			const msg = cleanedMessages[i];
 			if (
@@ -1043,6 +1529,34 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	);
 
 	useEffect(() => {
+		if (!workspaceActive) {
+			setFindOpen(false);
+		}
+	}, [workspaceActive]);
+
+	// Restore scrollTop when returning to a warm-mounted BotWindow hidden via display:none (#140).
+	useLayoutEffect(() => {
+		const wasActive = prevWorkspaceActiveRef.current;
+		prevWorkspaceActiveRef.current = workspaceActive;
+		if (!workspaceActive || wasActive) return;
+		const el = scrollContainerRef.current;
+		if (!el) return;
+		const hasPendingJump =
+			Boolean(pendingJumpTarget) ||
+			(jumpToRunRequest?.target.kind === "bot" && jumpToRunRequest.target.id === bot.id);
+		const hasPendingUnread = Boolean(
+			unreadDividerMessageId && scrolledUnreadIdRef.current !== unreadDividerMessageId,
+		);
+		if (hasPendingJump || hasPendingUnread) return;
+		if (pinnedToBottomRef.current) {
+			el.scrollTop = el.scrollHeight;
+		} else if (savedScrollTopRef.current !== null) {
+			el.scrollTop = savedScrollTopRef.current;
+		}
+	}, [workspaceActive, pendingJumpTarget, jumpToRunRequest, bot.id, unreadDividerMessageId]);
+
+	useEffect(() => {
+		if (!workspaceActive) return;
 		const onBotsFind = (event: Event) => {
 			if (document.querySelector('[role="dialog"]')) return;
 			const cmd = (event as CustomEvent<"find" | "next" | "previous">).detail;
@@ -1059,9 +1573,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		};
 		window.addEventListener("omp:bots-find", onBotsFind);
 		return () => window.removeEventListener("omp:bots-find", onBotsFind);
-	}, [stepFind]);
+	}, [stepFind, workspaceActive]);
 
 	useEffect(() => {
+		if (!workspaceActive) return;
 		if (jumpToRunRequest?.target.kind !== "bot" || jumpToRunRequest.target.id !== bot.id) return;
 		if (transcriptFilter !== "all") setTranscriptFilter("all");
 		const targetRunId = jumpToRunRequest.runId || null;
@@ -1079,10 +1594,66 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			setHighlightedMessageId(targetMessageId);
 		}
 		clearJumpToRun();
-	}, [jumpToRunRequest, bot.id, transcriptFilter, unreadDividerMessageId, clearJumpToRun]);
+	}, [workspaceActive, jumpToRunRequest, bot.id, transcriptFilter, unreadDividerMessageId, clearJumpToRun]);
+
+	const effectiveWindowCount = useMemo(() => {
+		let needed = renderedWindowCount;
+		const ensureIndexVisible = (idx: number) => {
+			if (idx >= 0) needed = Math.max(needed, timelineEntries.length - idx + 4);
+		};
+		if (unreadDividerMessageId) {
+			ensureIndexVisible(
+				timelineEntries.findIndex(e => e.item.kind === "message" && e.item.message.id === unreadDividerMessageId),
+			);
+		}
+		if (activeFindMsgId) {
+			ensureIndexVisible(
+				timelineEntries.findIndex(e => e.item.kind === "message" && e.item.message.id === activeFindMsgId),
+			);
+		}
+		if (pendingJumpTarget) {
+			if (pendingJumpTarget.messageId) {
+				ensureIndexVisible(
+					timelineEntries.findIndex(
+						e => e.item.kind === "message" && e.item.message.id === pendingJumpTarget.messageId,
+					),
+				);
+			}
+			if (pendingJumpTarget.runId) {
+				ensureIndexVisible(
+					timelineEntries.findIndex(
+						e => e.item.kind === "message" && e.item.message.runId === pendingJumpTarget.runId,
+					),
+				);
+			}
+		}
+		return Math.min(timelineEntries.length, needed);
+	}, [renderedWindowCount, timelineEntries, unreadDividerMessageId, activeFindMsgId, pendingJumpTarget]);
+	const hiddenEarlierCount = Math.max(0, timelineEntries.length - effectiveWindowCount);
+	if (effectiveWindowCount > renderedWindowCount) {
+		setRenderedWindowCount(effectiveWindowCount);
+	}
+	const windowedTimelineEntries = useMemo(
+		() => (hiddenEarlierCount > 0 ? timelineEntries.slice(hiddenEarlierCount) : timelineEntries),
+		[timelineEntries, hiddenEarlierCount],
+	);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: preserve scroll anchor immediately after progressive tail window expansion
+	useLayoutEffect(() => {
+		const anchor = pendingWindowScrollAnchorRef.current;
+		if (!anchor) return;
+		pendingWindowScrollAnchorRef.current = null;
+		const el = scrollContainerRef.current;
+		if (!el || !workspaceActive) return;
+		const delta = el.scrollHeight - anchor.prevHeight;
+		if (delta > 0) {
+			el.scrollTop = anchor.prevTop + delta;
+			savedScrollTopRef.current = el.scrollTop;
+		}
+	}, [hiddenEarlierCount, timelineEntries.length, workspaceActive]);
 
 	useEffect(() => {
-		if (!pendingJumpTarget) return;
+		if (!workspaceActive || !pendingJumpTarget) return;
 		const findJumpEl = (): HTMLElement | null => {
 			const root = scrollContainerRef.current;
 			if (!root || visibleMessages.length === 0) return null;
@@ -1117,25 +1688,16 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			}, 60);
 			return () => clearTimeout(timer);
 		}
-	}, [pendingJumpTarget, messagesLoaded, visibleMessages.length, unreadDividerMessageId]);
+	}, [workspaceActive, pendingJumpTarget, messagesLoaded, visibleMessages.length, unreadDividerMessageId]);
 
 	useEffect(() => {
-		if (!highlightedRunId && !highlightedMessageId) return;
+		if (!workspaceActive || (!highlightedRunId && !highlightedMessageId)) return;
 		const timer = setTimeout(() => {
 			setHighlightedRunId(null);
 			setHighlightedMessageId(null);
 		}, 2400);
 		return () => clearTimeout(timer);
-	}, [highlightedRunId, highlightedMessageId]);
-	const timeLabels = useMemo(
-		() => ({
-			today: t("bots.today"),
-			yesterday: t("bots.yesterday"),
-			justNow: t("bots.justNow"),
-			minutesAgo: (count: number) => t("bots.minutesAgo", { count }),
-		}),
-		[t],
-	);
+	}, [workspaceActive, highlightedRunId, highlightedMessageId]);
 
 	const lastTailVisibleIdRef = useRef<string | null>(
 		visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : null,
@@ -1147,12 +1709,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const scrolledUnreadIdRef = useRef<string | null>(null);
 	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const scrollToBottom = useCallback(() => {
+		if (!workspaceActiveRef.current) return;
 		jumpSuppressAutoPinUntilRef.current = 0;
 		const run = () => {
 			scrollRafRef.current = 0;
+			if (!workspaceActiveRef.current) return;
 			const el = scrollContainerRef.current;
 			if (!el) return;
 			el.scrollTop = el.scrollHeight;
+			savedScrollTopRef.current = el.scrollTop;
 			pinnedToBottomRef.current = true;
 			setShowJumpToLatest(false);
 			setUnseenBelowCount(0);
@@ -1184,9 +1749,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		setActionError(null);
 		setShowJumpToLatest(false);
 		setUnseenBelowCount(0);
+		setRenderedWindowCount(INITIAL_TIMELINE_WINDOW);
+		pendingWindowScrollAnchorRef.current = null;
+		savedScrollTopRef.current = null;
 		setTranscriptFilter("all");
-		setConnectorsOpen(false);
-		setSlashDismissed(false);
 		setConfirmResetOpen(false);
 		setFindOpen(false);
 		setFindQuery("");
@@ -1231,9 +1797,34 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		}
 	};
 
+	const expandEarlierWindow = useCallback(() => {
+		const el = scrollContainerRef.current;
+		if (el && el.clientHeight > 0) {
+			pendingWindowScrollAnchorRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+		}
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 350;
+		if (scrollRafRef.current) {
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
+		setRenderedWindowCount(prev =>
+			Math.min(timelineEntries.length, Math.max(prev, effectiveWindowCount) + TIMELINE_WINDOW_STEP),
+		);
+	}, [timelineEntries.length, effectiveWindowCount]);
+
 	const handleScroll = () => {
 		const el = scrollContainerRef.current;
-		if (!el) return;
+		if (!el || !workspaceActive || el.clientHeight <= 0) return;
+		savedScrollTopRef.current = el.scrollTop;
+		if (
+			hiddenEarlierCount > 0 &&
+			el.scrollTop <= TOP_EXPAND_SCROLL_THRESHOLD &&
+			!pendingWindowScrollAnchorRef.current
+		) {
+			expandEarlierWindow();
+			return;
+		}
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
 		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
@@ -1255,6 +1846,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	};
 
 	useEffect(() => {
+		if (!workspaceActive) return;
 		let newTailCount = 0;
 		const tail = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]! : null;
 		const prevTailId = lastTailVisibleIdRef.current;
@@ -1296,7 +1888,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				}
 				dividerEl.scrollIntoView?.({ block: "start" });
 				const el = scrollContainerRef.current;
-				if (el) {
+				if (el && el.clientHeight > 0) {
 					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 					pinnedToBottomRef.current = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
 					setShowJumpToLatest(distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD);
@@ -1314,6 +1906,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			if (newTailCount > 0) setUnseenBelowCount(prev => prev + newTailCount);
 		}
 	}, [
+		workspaceActive,
 		visibleMessages,
 		showLiveTurn,
 		hasStreamingText,
@@ -1343,15 +1936,17 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 
 	const hasTranscript = messages.length > 0 || showLiveTurn || botDelegations.length > 0;
 	useEffect(() => {
-		if (!hasTranscript || typeof ResizeObserver === "undefined") return;
+		if (!workspaceActive || !hasTranscript || typeof ResizeObserver === "undefined") return;
 		const contentEl = transcriptContentRef.current;
 		if (!contentEl) return;
 		const observer = new ResizeObserver(() => {
+			const scroller = scrollContainerRef.current;
+			if (!scroller || scroller.clientHeight <= 0) return;
 			if (pinnedToBottomRef.current) scrollToBottom();
 		});
 		observer.observe(contentEl);
 		return () => observer.disconnect();
-	}, [hasTranscript, scrollToBottom]);
+	}, [workspaceActive, hasTranscript, scrollToBottom]);
 
 	const attachFiles = useCallback(
 		async (fileList: FileList | File[]) => {
@@ -1386,12 +1981,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		[hostMode, setPendingAttachments, t],
 	);
 
-	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-		const files = extractClipboardFiles(event.clipboardData);
-		if (files.length === 0) return;
-		event.preventDefault();
-		void attachFiles(files);
-	};
+	const handlePaste = useCallback(
+		(event: ClipboardEvent<HTMLTextAreaElement>) => {
+			const files = extractClipboardFiles(event.clipboardData);
+			if (files.length === 0) return;
+			event.preventDefault();
+			void attachFiles(files);
+		},
+		[attachFiles],
+	);
 
 	const handleDragEnter = (event: DragEvent<HTMLElement>) => {
 		if (!hasDraggedFiles(event.dataTransfer)) return;
@@ -1427,7 +2025,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 
 	const handleQuoteInsert = useCallback(
 		(quoteMarkdown: string) => {
-			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
+			const current =
+				composerHandleRef.current?.flushDraft() ?? useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
 			const el = textareaRef.current;
 			const caret = el && el.value === current ? (el.selectionStart ?? current.length) : current.length;
 			const next = insertQuote(current, caret, quoteMarkdown);
@@ -1490,6 +2089,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			if (fromComposer) {
 				if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
 				useInputHistoryStore.getState().resetNav();
+				composerHandleRef.current?.setDraftImmediate("");
 				clearTargetDraft(targetKey, { preserveBlobUrls: true });
 			}
 			setTranscriptFilter(prev => (prev === "routines" ? "all" : prev));
@@ -1500,6 +2100,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				else await sendMessage(bot.id, trimmed);
 				if (mountedRef.current) scrollToBottom();
 			} catch (err) {
+				if (fromComposer) composerHandleRef.current?.flushDraft();
 				const currentState = useBotHostStore.getState();
 				const hostChanged =
 					currentState.hostMode !== startHostMode || (currentState.connection?.baseUrl ?? null) !== startHostUrl;
@@ -1513,7 +2114,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							existing?.attachments && existing.attachments.length > 0
 								? [...list, ...existing.attachments]
 								: list;
-						setTargetDraft(targetKey, { text: mergedText, attachments: mergedAttachments });
+						setDraft(mergedText);
+						if (mergedAttachments.length > 0) {
+							setTargetDraft(targetKey, { attachments: mergedAttachments });
+						}
 					}
 					if (mountedRef.current) setActionError(botErrorMessage(err));
 				}
@@ -1523,7 +2127,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				if (mountedRef.current) setSending(false);
 			}
 		},
-		[bot.id, clearTargetDraft, clearUnreadDivider, scrollToBottom, sendMessage, setTargetDraft, targetKey],
+		[bot.id, clearTargetDraft, clearUnreadDivider, scrollToBottom, sendMessage, setDraft, setTargetDraft, targetKey],
 	);
 
 	const handleCancelRun = useCallback(
@@ -1601,11 +2205,31 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		[answerViewCard, bot.id, handleSendText, t],
 	);
 
+	const handleAnswerDelegation = useCallback(
+		async (workRef: string, answer: string) => {
+			const res = await answerDelegation(workRef, answer);
+			if (!res.ok && res.error && mountedRef.current) setActionError(res.error);
+			return res;
+		},
+		[answerDelegation],
+	);
+	const handleSelectDelegationBot = useCallback(
+		(id: string) => {
+			if (onSelectBot) onSelectBot(id);
+			else setActiveBotId(id);
+		},
+		[onSelectBot, setActiveBotId],
+	);
+
 	const handleOpenRoutines = useCallback(() => onOpenDrawer?.("routines"), [onOpenDrawer]);
 	const handleToggleHandoff = useCallback((messageId: string) => {
 		setExpandedHandoffs(prev => ({ ...prev, [messageId]: !prev[messageId] }));
 	}, []);
 	const handleLoadOlder = useCallback(async () => {
+		if (hiddenEarlierCount > 0) {
+			expandEarlierWindow();
+			return;
+		}
 		const el = scrollContainerRef.current;
 		const prevHeight = el?.scrollHeight ?? 0;
 		const prevTop = el?.scrollTop ?? 0;
@@ -1615,6 +2239,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
 			scrollRafRef.current = 0;
 		}
+		setRenderedWindowCount(prev => Math.max(prev, effectiveWindowCount) + FETCH_OLDER_WINDOW_EXPAND);
 		try {
 			await loadOlderMessages(bot.id);
 		} catch (err) {
@@ -1627,7 +2252,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			const delta = nextEl.scrollHeight - prevHeight;
 			if (delta > 0) nextEl.scrollTop = prevTop + delta;
 		});
-	}, [bot.id, loadOlderMessages]);
+	}, [bot.id, effectiveWindowCount, expandEarlierWindow, hiddenEarlierCount, loadOlderMessages]);
 
 	const handleRetryRun = async (runToRetry: BotRun | null) => {
 		if (!runToRetry || sendingRef.current) return;
@@ -1699,59 +2324,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		visibleQueuedUserMessages.length === 0 &&
 		transcriptFilter === "all";
 
-	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
 	const showTakeoverBanner = Boolean(computer?.controlState === "waiting_human" || computer?.takeover);
-
-	const { dictation, canDictate } = useBotDictation({
-		rpc,
-		tabId: activeTabId,
-		textareaRef,
-		send: text => {
-			void handleSendText(text).catch(() => undefined);
-		},
-		getDraft: () => useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "",
-		setDraft,
-	});
-
-	const slashOpen =
-		!connectorsOpen && !slashDismissed && draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ");
-	const slashQuery = slashOpen ? draft.slice(1) : "";
-	useEffect(() => {
-		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
-	}, [slashItems.length]);
-	useEffect(() => {
-		if (!draft.startsWith("/")) {
-			setSlashDismissed(false);
-		} else if (!slashDismissed && !draft.includes("\n") && !draft.includes(" ")) {
-			setConnectorsOpen(false);
-		}
-	}, [draft, slashDismissed]);
-
-	const handleSelectSlash = (item: BotSlashItem) => {
-		setSlashDismissed(false);
-		if (item.kind === "skill" && item.insertText) {
-			const inserted = item.insertText;
-			setDraft(inserted);
-			requestAnimationFrame(() => {
-				if (!textareaRef.current) return;
-				textareaRef.current.focus();
-				textareaRef.current.setSelectionRange?.(inserted.length, inserted.length);
-			});
-			return;
-		}
-		setDraft("");
-		if (item.id === "reset") {
-			setConfirmResetOpen(true);
-		} else if (item.id === "memory") {
-			onOpenDrawer?.("settings", "memory");
-		} else if (item.id === "routine") {
-			onOpenDrawer?.("routines");
-		} else if (item.id === "logs") {
-			onOpenDrawer?.("activity", "logs");
-		} else if (item.id === "compact") {
-			void handleSendText(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
-		}
-	};
+	const handleOpenConfirmReset = useCallback(() => setConfirmResetOpen(true), []);
 
 	const handleConfirmReset = async () => {
 		if (resettingSessionRef.current) return;
@@ -1777,7 +2351,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			onDragOver={handleDragOver}
 			onDragLeave={handleDragLeave}
 			onDrop={handleDrop}
-			className="omp-surface-enter relative flex h-full min-w-0 flex-1 flex-col"
+			className="relative flex h-full min-w-0 flex-1 flex-col"
 		>
 			{dragActive && (
 				<div className="omp-drop-overlay pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-(--omp-accent) bg-(--omp-accent-dim) backdrop-blur-xs">
@@ -1866,51 +2440,57 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					!showLiveTurn &&
 					botDelegations.length === 0 &&
 					visibleQueuedUserMessages.length === 0 ? (
-						<div className="omp-msg-enter @container mx-auto my-auto flex w-full max-w-lg flex-col items-center text-center">
-							<div
-								onMouseEnter={() => setEmptyAvatarHovered(true)}
-								onMouseLeave={() => setEmptyAvatarHovered(false)}
-							>
-								<BotAvatar
-									botId={bot.id}
-									color={bot.avatarColor}
-									interactive
-									shape={bot.avatarShape}
-									size={72}
-									state="done"
-									still={!emptyAvatarHovered}
-								/>
+						awaitingInitialMessages ? (
+							<div className="m-auto flex items-center justify-center py-10">
+								<Spinner size="sm" />
 							</div>
-							<h3 className="mt-4 text-omp-xl font-semibold text-(--omp-text)">
-								{t("bots.chatEmptyTitle", { name: bot.name })}
-							</h3>
-							<p className="mt-1.5 text-omp-sm leading-relaxed text-(--omp-muted)">
-								{t("bots.greeting", { name: bot.name })}
-							</p>
-							<div className="mt-6 grid w-full grid-cols-1 gap-2.5 @[460px]:grid-cols-2">
-								{starters.map((item, idx) => {
-									const StarterIcon = item.icon;
-									return (
-										<button
-											key={item.label}
-											type="button"
-											disabled={sending}
-											onClick={() => {
-												setDraft(item.prompt);
-												requestAnimationFrame(() => textareaRef.current?.focus());
-											}}
-											className={`omp-bot-card omp-card-interactive omp-stagger-${Math.min(idx + 1, 4)} flex items-center gap-2.5 p-3.5 text-left text-omp-xs text-(--omp-text) hover:border-(--omp-accent)/45 disabled:opacity-50`}
-										>
-											<StarterIcon size={14} className="shrink-0 text-(--omp-accent)" />
-											<span className="min-w-0 break-words font-medium leading-snug">{item.label}</span>
-										</button>
-									);
-								})}
+						) : (
+							<div className="omp-msg-enter @container mx-auto my-auto flex w-full max-w-lg flex-col items-center text-center">
+								<div
+									onMouseEnter={() => setEmptyAvatarHovered(true)}
+									onMouseLeave={() => setEmptyAvatarHovered(false)}
+								>
+									<BotAvatar
+										botId={bot.id}
+										color={bot.avatarColor}
+										interactive
+										shape={bot.avatarShape}
+										size={72}
+										state="done"
+										still={!emptyAvatarHovered}
+									/>
+								</div>
+								<h3 className="mt-4 text-omp-xl font-semibold text-(--omp-text)">
+									{t("bots.chatEmptyTitle", { name: bot.name })}
+								</h3>
+								<p className="mt-1.5 text-omp-sm leading-relaxed text-(--omp-muted)">
+									{t("bots.greeting", { name: bot.name })}
+								</p>
+								<div className="mt-6 grid w-full grid-cols-1 gap-2.5 @[460px]:grid-cols-2">
+									{starters.map((item, idx) => {
+										const StarterIcon = item.icon;
+										return (
+											<button
+												key={item.label}
+												type="button"
+												disabled={sending}
+												onClick={() => {
+													setDraft(item.prompt);
+													requestAnimationFrame(() => textareaRef.current?.focus());
+												}}
+												className={`omp-bot-card omp-card-interactive omp-stagger-${Math.min(idx + 1, 4)} flex items-center gap-2.5 p-3.5 text-left text-omp-xs text-(--omp-text) hover:border-(--omp-accent)/45 disabled:opacity-50`}
+											>
+												<StarterIcon size={14} className="shrink-0 text-(--omp-accent)" />
+												<span className="min-w-0 break-words font-medium leading-snug">{item.label}</span>
+											</button>
+										);
+									})}
+								</div>
 							</div>
-						</div>
+						)
 					) : (
 						<div ref={transcriptContentRef} className={`mx-auto flex w-full ${colWidthClass} flex-col gap-4`}>
-							{hasMoreMessages && (
+							{(hiddenEarlierCount > 0 || hasMoreMessages) && (
 								<div className="flex justify-center">
 									<Button
 										size="sm"
@@ -1928,7 +2508,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 										role="tablist"
 										aria-label={t("bots.filterAll")}
 										onKeyDown={event =>
-											handleTablistArrowKey(event, FILTER_KEYS, transcriptFilter, setTranscriptFilter)
+											handleTablistArrowKey(event, FILTER_KEYS, transcriptFilter, next => {
+												setRenderedWindowCount(INITIAL_TIMELINE_WINDOW);
+												setTranscriptFilter(next);
+											})
 										}
 										className="omp-segmented relative inline-flex items-center gap-0.5 p-0.5 text-omp-xxs"
 									>
@@ -1945,7 +2528,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 												type="button"
 												role="tab"
 												aria-selected={transcriptFilter === key}
-												onClick={() => setTranscriptFilter(key)}
+												onClick={() => {
+													setRenderedWindowCount(INITIAL_TIMELINE_WINDOW);
+													setTranscriptFilter(key);
+												}}
 												className={`relative z-1 px-3 py-1 font-medium transition-colors duration-150 ease-out ${
 													transcriptFilter === key
 														? "text-(--omp-text)"
@@ -1961,167 +2547,160 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							{timelineEntries.length === 0 && !showLiveTurn && visibleQueuedUserMessages.length === 0 && (
 								<div className="py-10 text-center text-omp-xs text-(--omp-muted)">{t("bots.filterEmpty")}</div>
 							)}
-							{timelineEntries.map(({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }) => {
-								const isFresh = shouldAnimateNew && !seenTimelineIdsRef.current.has(item.id);
-								const timeSeparator = showDateDivider ? (
-									<div
-										data-bot-date-divider=""
-										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
-									>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-										<span title={formatBotExactDateTime(itemTs)} className="px-2.5 py-0.5 tabular-nums">
-											{formatBotDateDivider(itemTs, timeNow, lang, timeLabels)}
-										</span>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-									</div>
-								) : showTimeGap ? (
-									<div data-bot-time-gap="" className="-my-1 flex justify-center">
-										<span
-											title={formatBotExactDateTime(itemTs)}
-											className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
+							{windowedTimelineEntries.map(
+								({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }, windowIdx) => {
+									const effectiveShowDateDivider = showDateDivider || windowIdx === 0;
+									const effectiveShowTimeGap = !effectiveShowDateDivider && showTimeGap;
+									const isFresh = shouldAnimateNew && !seenTimelineIdsRef.current.has(item.id);
+									const timeSeparator = effectiveShowDateDivider ? (
+										<div
+											data-bot-date-divider=""
+											className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
 										>
-											{formatClockTime(itemTs)}
-										</span>
-									</div>
-								) : null;
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+											<BotDateDividerText ts={itemTs} className="px-2.5 py-0.5 tabular-nums" />
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+										</div>
+									) : effectiveShowTimeGap ? (
+										<div data-bot-time-gap="" className="-my-1 flex justify-center">
+											<span
+												title={formatBotExactDateTime(itemTs)}
+												className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
+											>
+												{formatClockTime(itemTs)}
+											</span>
+										</div>
+									) : null;
 
-								if (item.kind === "delegation-chain") {
+									if (item.kind === "delegation-chain") {
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<div
+													className={
+														isFresh
+															? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
+															: "pl-[var(--omp-bot-gutter)]"
+													}
+												>
+													<DelegationChainCard
+														delegations={item.delegations}
+														botsById={botsById}
+														mode={displayPrefs.delegationDisplay}
+														approvals={approvals}
+														onResolveApproval={handleResolveApproval}
+														onAnswerDelegation={handleAnswerDelegation}
+														onSelectBot={handleSelectDelegationBot}
+													/>
+												</div>
+											</Fragment>
+										);
+									}
+									if (item.kind === "delegation") {
+										const delegation = item.delegation;
+										const pendingSubApproval =
+											delegation.state === "running" || delegation.state === "waiting"
+												? approvals.find(a => a.botId === delegation.toBotId)
+												: undefined;
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<div
+													className={
+														isFresh
+															? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
+															: "pl-[var(--omp-bot-gutter)]"
+													}
+												>
+													<DelegationCard
+														delegation={delegation}
+														fromBot={botsById.get(delegation.fromBotId)}
+														toBot={botsById.get(delegation.toBotId)}
+														mode={displayPrefs.delegationDisplay}
+														livePhrase={workingPhrases[delegation.toBotId]}
+														pendingApproval={pendingSubApproval}
+														onResolveApproval={handleResolveApproval}
+														onAnswerDelegation={handleAnswerDelegation}
+														onSelectBot={handleSelectDelegationBot}
+													/>
+												</div>
+											</Fragment>
+										);
+									}
+									const msg = item.message;
+									const isUnreadMarker = unreadDividerMessageId === msg.id;
+									const unreadSeparator = isUnreadMarker ? (
+										<div
+											data-bot-unread-divider=""
+											className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-accent)"
+										>
+											<span className="h-px flex-1 bg-(--omp-accent)/40" />
+											<span className="rounded-full bg-(--omp-accent-dim) px-2.5 py-0.5">
+												{t("bots.unreadDivider")}
+											</span>
+											<span className="h-px flex-1 bg-(--omp-accent)/40" />
+										</div>
+									) : null;
+									const isHighlighted =
+										activeFindMsgId === msg.id ||
+										(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
+										(highlightedRunId !== null && msg.runId === highlightedRunId);
+									const isUser = msg.role === "user";
+									const settledFromLive =
+										!isUser && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
+									const animateItem = isFresh && !settledFromLive;
+									const runSteps = msg.runId ? (toolSteps[msg.runId] ?? EMPTY_STEPS) : EMPTY_STEPS;
+									const isPrimaryForRun = !msg.runId || firstAssistantMsgIdByRun.get(msg.runId) === msg.id;
+									const showStepsAbove =
+										displayPrefs.showToolSteps &&
+										!isUser &&
+										isPrimaryForRun &&
+										runSteps.length > 0 &&
+										msg.runId !== activeRun?.id;
+									const isGroupedContinuation =
+										windowIdx > 0 &&
+										!isUser &&
+										!(msg.role === "system" && msg.source === "handoff") &&
+										!effectiveShowDateDivider &&
+										!effectiveShowTimeGap &&
+										!isUnreadMarker &&
+										!showStepsAbove &&
+										prevItem?.kind === "message" &&
+										prevItem.message.role === msg.role &&
+										prevItem.message.source === msg.source &&
+										prevItem.message.routineName === msg.routineName &&
+										(!msg.runId || !prevItem.message.runId || prevItem.message.runId === msg.runId) &&
+										!msg.workRef &&
+										!shouldBreakMessageGroup(prevItem.message.createdAt, msg.createdAt);
+
 									return (
 										<Fragment key={item.id}>
 											{timeSeparator}
-											<div
-												className={
-													isFresh
-														? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
-														: "pl-[var(--omp-bot-gutter)]"
-												}
-											>
-												<DelegationChainCard
-													delegations={item.delegations}
-													botsById={botsById}
-													mode={displayPrefs.delegationDisplay}
-													approvals={approvals}
-													onResolveApproval={handleResolveApproval}
-													onAnswerDelegation={async (workRef, answer) => {
-														const res = await answerDelegation(workRef, answer);
-														if (!res.ok && res.error) setActionError(res.error);
-														return res;
-													}}
-													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
-												/>
-											</div>
+											{unreadSeparator}
+											<BotMessageRow
+												msg={msg}
+												bot={bot}
+												fromBot={msg.senderBotId ? botsById.get(msg.senderBotId) : undefined}
+												showTimeGap={effectiveShowTimeGap}
+												isGroupedContinuation={isGroupedContinuation}
+												animateItem={animateItem}
+												isHighlighted={isHighlighted}
+												showStepsAbove={showStepsAbove}
+												runSteps={runSteps}
+												regeneratePrompt={promptByMessageId.get(msg.id) ?? null}
+												handoffExpanded={Boolean(expandedHandoffs[msg.id]) || activeFindMsgId === msg.id}
+												sending={sending}
+												onQuote={handleQuoteInsert}
+												onEdit={handleEditResend}
+												onRetryPrompt={handleRetryPromptMessage}
+												onViewCardAction={handleViewCardAction}
+												onOpenRoutines={handleOpenRoutines}
+												onToggleHandoff={handleToggleHandoff}
+											/>
 										</Fragment>
 									);
-								}
-								if (item.kind === "delegation") {
-									const delegation = item.delegation;
-									const pendingSubApproval =
-										delegation.state === "running" || delegation.state === "waiting"
-											? approvals.find(a => a.botId === delegation.toBotId)
-											: undefined;
-									return (
-										<Fragment key={item.id}>
-											{timeSeparator}
-											<div
-												className={
-													isFresh
-														? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
-														: "pl-[var(--omp-bot-gutter)]"
-												}
-											>
-												<DelegationCard
-													delegation={delegation}
-													fromBot={botsById.get(delegation.fromBotId)}
-													toBot={botsById.get(delegation.toBotId)}
-													mode={displayPrefs.delegationDisplay}
-													livePhrase={workingPhrases[delegation.toBotId]}
-													pendingApproval={pendingSubApproval}
-													onResolveApproval={handleResolveApproval}
-													onAnswerDelegation={async (workRef, answer) => {
-														const res = await answerDelegation(workRef, answer);
-														if (!res.ok && res.error) setActionError(res.error);
-														return res;
-													}}
-													onSelectBot={id => (onSelectBot ? onSelectBot(id) : setActiveBotId(id))}
-												/>
-											</div>
-										</Fragment>
-									);
-								}
-								const msg = item.message;
-								const isUnreadMarker = unreadDividerMessageId === msg.id;
-								const unreadSeparator = isUnreadMarker ? (
-									<div
-										data-bot-unread-divider=""
-										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-accent)"
-									>
-										<span className="h-px flex-1 bg-(--omp-accent)/40" />
-										<span className="rounded-full bg-(--omp-accent-dim) px-2.5 py-0.5">
-											{t("bots.unreadDivider")}
-										</span>
-										<span className="h-px flex-1 bg-(--omp-accent)/40" />
-									</div>
-								) : null;
-								const isHighlighted =
-									activeFindMsgId === msg.id ||
-									(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
-									(highlightedRunId !== null && msg.runId === highlightedRunId);
-								const isUser = msg.role === "user";
-								const settledFromLive =
-									!isUser && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
-								const animateItem = isFresh && !settledFromLive;
-								const runSteps = msg.runId ? (toolSteps[msg.runId] ?? EMPTY_STEPS) : EMPTY_STEPS;
-								const isPrimaryForRun = !msg.runId || firstAssistantMsgIdByRun.get(msg.runId) === msg.id;
-								const showStepsAbove =
-									displayPrefs.showToolSteps &&
-									!isUser &&
-									isPrimaryForRun &&
-									runSteps.length > 0 &&
-									msg.runId !== activeRun?.id;
-								const isGroupedContinuation =
-									!isUser &&
-									!(msg.role === "system" && msg.source === "handoff") &&
-									!showDateDivider &&
-									!showTimeGap &&
-									!isUnreadMarker &&
-									!showStepsAbove &&
-									prevItem?.kind === "message" &&
-									prevItem.message.role === msg.role &&
-									prevItem.message.source === msg.source &&
-									prevItem.message.routineName === msg.routineName &&
-									(!msg.runId || !prevItem.message.runId || prevItem.message.runId === msg.runId) &&
-									!msg.workRef &&
-									!shouldBreakMessageGroup(prevItem.message.createdAt, msg.createdAt);
-
-								return (
-									<Fragment key={item.id}>
-										{timeSeparator}
-										{unreadSeparator}
-										<BotMessageRow
-											msg={msg}
-											bot={bot}
-											fromBot={msg.senderBotId ? botsById.get(msg.senderBotId) : undefined}
-											showTimeGap={showTimeGap}
-											isGroupedContinuation={isGroupedContinuation}
-											animateItem={animateItem}
-											isHighlighted={isHighlighted}
-											showStepsAbove={showStepsAbove}
-											runSteps={runSteps}
-											regeneratePrompt={promptByMessageId.get(msg.id) ?? null}
-											handoffExpanded={Boolean(expandedHandoffs[msg.id]) || activeFindMsgId === msg.id}
-											sending={sending}
-											timeNow={timeNow}
-											timeLabels={timeLabels}
-											onQuote={handleQuoteInsert}
-											onEdit={handleEditResend}
-											onRetryPrompt={handleRetryPromptMessage}
-											onViewCardAction={handleViewCardAction}
-											onOpenRoutines={handleOpenRoutines}
-											onToggleHandoff={handleToggleHandoff}
-										/>
-									</Fragment>
-								);
-							})}
+								},
+							)}
 
 							{showInlineOnboardingStarters && (
 								<div data-bot-inline-starters="" className="@container pl-[var(--omp-bot-gutter)]">
@@ -2208,16 +2787,10 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							<AlertTriangle size={14} className="shrink-0 text-(--omp-error)" />
 							<div className="min-w-0 flex-1 break-words">
 								<span>{visibleFailedRun.error}</span>
-								<span
-									title={formatBotExactDateTime(visibleFailedRun.endedAt ?? visibleFailedRun.createdAt)}
+								<BotRelativeTime
+									ts={visibleFailedRun.endedAt ?? visibleFailedRun.createdAt}
 									className="ml-2 text-omp-xxs tabular-nums text-(--omp-muted)"
-								>
-									{formatBotMessageTimestamp(
-										visibleFailedRun.endedAt ?? visibleFailedRun.createdAt,
-										timeNow,
-										timeLabels,
-									)}
-								</span>
+								/>
 							</div>
 							{canRetryFailedRun && (
 								<Button
@@ -2419,250 +2992,28 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 						);
 					})}
 
-					{matchingPendingOAuth && !connectorsOpen && (
-						<div className="mb-2">
-							<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
-						</div>
-					)}
-
-					<div className="relative">
-						<BotSlashPopover
-							id="bot-slash-listbox"
-							open={slashOpen}
-							query={slashQuery}
-							selectedIndex={slashSelectedIdx}
-							scope="bot"
-							botId={bot.id}
-							onSelect={handleSelectSlash}
-							onItemsChange={setSlashItems}
-							onDismiss={() => setSlashDismissed(true)}
-							onHoverIndex={setSlashSelectedIdx}
-						/>
-						<BotConnectorPopover open={connectorsOpen} botId={bot.id} onClose={() => setConnectorsOpen(false)} />
-						<div className="omp-bot-composer flex flex-col">
-							{dictation.view && (
-								<div className="px-2 pt-2">
-									<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
-								</div>
-							)}
-							<BotAttachmentTray
-								attachments={pendingAttachments}
-								onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
-							/>
-							<div className="flex items-end gap-1.5 py-2 pr-2 pl-2">
-								<input
-									ref={fileInputRef}
-									type="file"
-									multiple
-									accept="image/*,video/*,*/*"
-									className="hidden"
-									onChange={event => {
-										if (event.target.files) void attachFiles(event.target.files);
-										event.target.value = "";
-									}}
-								/>
-								<button
-									type="button"
-									aria-label={t("bots.attachFiles")}
-									title={t("bots.attachFiles")}
-									onClick={() => fileInputRef.current?.click()}
-									className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
-								>
-									<Paperclip size={16} />
-								</button>
-								<button
-									type="button"
-									data-bot-connector-trigger=""
-									aria-label={t("bots.connectors.popoverTitle")}
-									aria-expanded={connectorsOpen}
-									title={t("bots.connectors.popoverTitle")}
-									onClick={() => {
-										setConnectorsOpen(prev => {
-											const next = !prev;
-											if (next) setSlashDismissed(true);
-											return next;
-										});
-									}}
-									className={`omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full ${
-										connectorsOpen
-											? "omp-bot-row-active text-(--omp-accent)"
-											: "text-(--omp-muted) hover:text-(--omp-text)"
-									}`}
-								>
-									<Plug size={15} />
-									{activeConnectorCount !== null && activeConnectorCount > 0 && (
-										<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
-									)}
-								</button>
-								<textarea
-									ref={textareaRef}
-									rows={1}
-									value={draft}
-									placeholder={t("bots.messagePlaceholder", { name: bot.name })}
-									aria-label={t("bots.messagePlaceholder", { name: bot.name })}
-									aria-expanded={slashOpen && slashItems.length > 0 ? true : undefined}
-									aria-controls={slashOpen && slashItems.length > 0 ? "bot-slash-listbox" : undefined}
-									aria-activedescendant={
-										slashOpen && slashItems.length > 0
-											? `bot-slash-listbox-option-${slashSelectedIdx}`
-											: undefined
-									}
-									onPaste={handlePaste}
-									onChange={event => {
-										useInputHistoryStore.getState().resetNav();
-										if (slashDismissed) setSlashDismissed(false);
-										setDraft(event.target.value);
-									}}
-									onKeyDown={event => {
-										if (isImeKeyEvent(event.nativeEvent)) return;
-										if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
-											event.preventDefault();
-											if (dictation.view.phase === "recording") dictation.stop();
-											return;
-										}
-										if (slashOpen && slashItems.length > 0) {
-											if (event.key === "ArrowDown") {
-												event.preventDefault();
-												setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
-												return;
-											}
-											if (event.key === "ArrowUp") {
-												event.preventDefault();
-												setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
-												return;
-											}
-											if (event.key === "Tab" || event.key === "Enter") {
-												event.preventDefault();
-												const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
-												if (picked) handleSelectSlash(picked);
-												return;
-											}
-											if (event.key === "Escape") {
-												event.preventDefault();
-												event.stopPropagation();
-												setSlashDismissed(true);
-												return;
-											}
-										}
-										if (
-											event.key === "ArrowUp" &&
-											!event.shiftKey &&
-											!event.metaKey &&
-											!event.ctrlKey &&
-											!event.altKey
-										) {
-											const el = event.currentTarget;
-											const beforeCaret = el.value.slice(0, el.selectionStart ?? 0);
-											if (!beforeCaret.includes("\n")) {
-												const recalled = useInputHistoryStore
-													.getState()
-													.prev(draft, { cwd: targetKey, owner: targetKey });
-												if (recalled !== undefined) {
-													event.preventDefault();
-													setDraft(recalled);
-												}
-												return;
-											}
-										}
-										if (
-											event.key === "ArrowDown" &&
-											!event.shiftKey &&
-											!event.metaKey &&
-											!event.ctrlKey &&
-											!event.altKey
-										) {
-											const el = event.currentTarget;
-											const afterCaret = el.value.slice(el.selectionEnd ?? el.value.length);
-											if (!afterCaret.includes("\n")) {
-												const recalled = useInputHistoryStore
-													.getState()
-													.next({ cwd: targetKey, owner: targetKey });
-												if (recalled !== undefined) {
-													event.preventDefault();
-													setDraft(recalled);
-												}
-												return;
-											}
-										}
-										const hasModifier = event.metaKey || event.ctrlKey || event.altKey;
-										const sendPressed =
-											!hasModifier &&
-											(shiftEnterToSend
-												? event.key === "Enter" && event.shiftKey
-												: event.key === "Enter" && !event.shiftKey);
-										if (sendPressed) {
-											event.preventDefault();
-											if (!event.repeat && !sendingRef.current) {
-												void handleSendText(draft).catch(() => undefined);
-											}
-										}
-									}}
-									className="max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
-								/>
-								{canDictate && (
-									<button
-										type="button"
-										aria-label={t("voice.dictation.region")}
-										title={t("voice.dictation.region")}
-										aria-pressed={dictation.view !== null}
-										onClick={dictation.toggle}
-										className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
-											dictation.view !== null
-												? "bg-(--omp-error-dim) text-(--omp-error)"
-												: "text-(--omp-muted) hover:text-(--omp-text)"
-										}`}
-									>
-										<Mic size={15} />
-									</button>
-								)}
-								{activeRun && !hasDraftOrFiles ? (
-									<button
-										type="button"
-										disabled={Boolean(cancellingRunIds[activeRun.id])}
-										aria-label={t("bots.stopRun")}
-										title={t("bots.stopRun")}
-										onClick={() => void handleCancelRun(activeRun.id)}
-										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
-									>
-										<Square size={12} className="fill-current" />
-									</button>
-								) : (
-									<>
-										{activeRun && (
-											<button
-												type="button"
-												disabled={Boolean(cancellingRunIds[activeRun.id])}
-												aria-label={t("bots.stopRun")}
-												title={t("bots.stopRun")}
-												onClick={() => void handleCancelRun(activeRun.id)}
-												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:opacity-50"
-											>
-												<Square size={11} className="fill-current" />
-											</button>
-										)}
-										<button
-											type="button"
-											aria-label={t("bots.send")}
-											disabled={!hasDraftOrFiles || sending}
-											onClick={() => void handleSendText(draft).catch(() => undefined)}
-											className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
-												hasDraftOrFiles && !sending
-													? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
-													: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
-											}`}
-										>
-											<ArrowUp size={16} strokeWidth={2.25} />
-										</button>
-									</>
-								)}
-							</div>
-							<BotComposerQuickControls bot={bot} onError={setActionError} />
-						</div>
-					</div>
+					<BotComposerInput
+						bot={bot}
+						targetKey={targetKey}
+						textareaRef={textareaRef}
+						composerHandleRef={composerHandleRef}
+						activeRun={activeRun}
+						cancellingActiveRun={Boolean(activeRun && cancellingRunIds[activeRun.id])}
+						sending={sending}
+						sendingRef={sendingRef}
+						shiftEnterToSend={shiftEnterToSend}
+						onAttachFiles={attachFiles}
+						onPaste={handlePaste}
+						onSendText={handleSendText}
+						onCancelRun={handleCancelRun}
+						onOpenDrawer={onOpenDrawer}
+						onConfirmReset={handleOpenConfirmReset}
+						onActionError={setActionError}
+					/>
 				</div>
 			</div>
 			<ConfirmDialog
-				open={confirmResetOpen}
+				open={workspaceActive && confirmResetOpen}
 				title={t("bots.resetConversation")}
 				message={t("bots.resetConversationHint")}
 				confirmLabel={t("bots.resetConfirm")}

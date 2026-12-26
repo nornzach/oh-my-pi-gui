@@ -771,4 +771,374 @@ describe("SessionIndex content snippets", () => {
 		expect(await index.extractContentSnippet(file, "protocol")).toBe("bash: bun run check:\u0001protocol\u0002");
 		expect(await index.extractContentSnippet(file, "webpack")).toBe("Inspect \u0001webpack\u0002 bundle");
 	});
+
+	it("caps backward tail scanning on multi-MB single-line toolResult payloads and handles 80+ concurrent session files", async () => {
+		const { index, dir } = await makeIndex();
+		const projectDir = path.join(dir, "project-scale");
+		await fs.mkdir(projectDir, { recursive: true });
+
+		// 1) Session with a valid message followed by a 1.5 MiB single-line toolResult (> MAX_TAIL_LINE_PARSE_CHARS)
+		//    and a 5 MiB single-line toolResult (> MAX_OLDER_TAIL_SCAN_BYTES).
+		const moderateFile = path.join(projectDir, "oversized-line.jsonl");
+		const expectedModTime = "2026-06-15T10:30:00.000Z";
+		await fs.writeFile(
+			moderateFile,
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "oversized-line",
+					timestamp: "2026-06-01T00:00:00.000Z",
+					cwd: dir,
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: expectedModTime,
+					message: { role: "user", content: "inspect large output" },
+				}),
+				JSON.stringify({
+					type: "custom",
+					customType: "big-blob",
+					payload: "A".repeat(1_500_000),
+				}),
+			].join("\n")}\n`,
+		);
+
+		const ceilingFile = path.join(projectDir, "ceiling-blob.jsonl");
+		const headerCreated = "2026-05-01T00:00:00.000Z";
+		await fs.writeFile(
+			ceilingFile,
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "ceiling-blob",
+					timestamp: headerCreated,
+					cwd: dir,
+				}),
+				JSON.stringify({
+					type: "custom",
+					customType: "huge-blob",
+					payload: "B".repeat(5 * 1024 * 1024),
+				}),
+			].join("\n")}\n`,
+		);
+
+		// 2) 80 additional session files to exercise bounded FS_SCAN_CONCURRENCY pool.
+		await Promise.all(
+			Array.from({ length: 80 }, (_, idx) =>
+				fs.writeFile(
+					path.join(projectDir, `bulk-${idx}.jsonl`),
+					`${[
+						JSON.stringify({
+							type: "session",
+							version: 3,
+							id: `bulk-${idx}`,
+							timestamp: "2026-06-10T00:00:00.000Z",
+							cwd: dir,
+						}),
+						JSON.stringify({
+							type: "message",
+							timestamp: `2026-06-10T00:01:${String(idx % 60).padStart(2, "0")}.000Z`,
+							message: { role: "user", content: `Prompt ${idx}` },
+						}),
+					].join("\n")}\n`,
+				),
+			),
+		);
+
+		const listed = await index.list("global");
+		expect(listed.length).toBe(82);
+
+		const moderate = listed.find(s => s.id === "oversized-line");
+		expect(moderate?.modified).toBe(expectedModTime);
+
+		// Ceiling file stops at MAX_OLDER_TAIL_SCAN_BYTES (4 MiB) without reading 5+ MiB into RAM and falls back to header timestamp.
+		const ceiling = listed.find(s => s.id === "ceiling-blob");
+		expect(ceiling?.modified).toBe(headerCreated);
+	});
+
+	it("incrementally refreshes only dirty watched sessions and subagent transcripts without re-parsing untouched files", async () => {
+		const { index, dir } = await makeIndex();
+		const active = await writeSession(dir, "active-stream");
+		await writeSession(dir, "untouched-session");
+
+		let changeCount = 0;
+		index.onChange = () => changeCount++;
+		index.start();
+		try {
+			// Initial full scan populates known entries + parsed cache.
+			const initial = await index.list("global");
+			const untouchedBefore = initial.find(s => s.id === "untouched-session");
+			expect(untouchedBefore).toBeDefined();
+			expect(initial.find(s => s.id === "active-stream")?.messageCount).toBe(1);
+
+			await new Promise(resolve => setTimeout(resolve, 150));
+
+			// Append to the active session and spawn a subagent transcript beside it.
+			await fs.appendFile(
+				active,
+				`${JSON.stringify({ type: "message", message: { role: "assistant", content: "streaming reply" } })}\n`,
+			);
+			const subDir = active.slice(0, -".jsonl".length);
+			await fs.mkdir(subDir, { recursive: true });
+			const subFile = path.join(subDir, "worker-1.jsonl");
+			await fs.writeFile(
+				subFile,
+				`${[
+					JSON.stringify({ type: "title", title: "" }),
+					JSON.stringify({
+						type: "session",
+						version: 3,
+						id: "worker-1",
+						timestamp: new Date().toISOString(),
+						cwd: dir,
+					}),
+					JSON.stringify({ type: "message", message: { role: "user", content: "subtask" } }),
+				].join("\n")}\n`,
+			);
+
+			await expect.poll(() => changeCount, { timeout: 4000 }).toBeGreaterThan(0);
+
+			const updated = await index.list("global");
+			expect(updated.find(s => s.id === "active-stream")?.messageCount).toBe(2);
+			expect(updated.find(s => s.id === "worker-1")?.parentSessionPath).toBe(active);
+			// Untouched session keeps the exact same cached SessionInfo object reference.
+			expect(updated.find(s => s.id === "untouched-session")).toBe(untouchedBefore);
+
+			// Deleting a session immediately removes it from incremental listings.
+			await index.deleteSession(active);
+			const afterDelete = await index.list("global");
+			expect(afterDelete.find(s => s.id === "active-stream")).toBeUndefined();
+			expect(afterDelete.find(s => s.id === "untouched-session")).toBe(untouchedBefore);
+		} finally {
+			index.stop();
+		}
+	});
+
+	it("notifies on newly created project directories and prunes ghost subagents when an artifact dir is removed", async () => {
+		const { index, dir } = await makeIndex();
+		const parent = await writeSession(dir, "parent-with-artifacts");
+		const subDir = parent.slice(0, -".jsonl".length);
+		await fs.mkdir(subDir, { recursive: true });
+		await fs.writeFile(
+			path.join(subDir, "ghost-worker.jsonl"),
+			`${[
+				JSON.stringify({ type: "title", title: "" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "ghost-worker",
+					timestamp: new Date().toISOString(),
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "message", message: { role: "user", content: "subtask" } }),
+			].join("\n")}\n`,
+		);
+
+		let changeCount = 0;
+		index.onChange = () => changeCount++;
+		index.start();
+		try {
+			const before = await index.list("global");
+			expect(before.some(s => s.id === "ghost-worker")).toBe(true);
+
+			await new Promise(resolve => setTimeout(resolve, 150));
+			const changesBeforeRm = changeCount;
+
+			// Delete only the artifact directory while keeping the parent `.jsonl` untouched.
+			await fs.rm(subDir, { recursive: true, force: true });
+			await expect.poll(() => changeCount, { timeout: 4000 }).toBeGreaterThan(changesBeforeRm);
+
+			const afterRm = await index.list("global");
+			expect(afterRm.some(s => s.id === "ghost-worker")).toBe(false);
+			expect(afterRm.some(s => s.id === "parent-with-artifacts")).toBe(true);
+
+			// Create a brand new project directory and move/create a session inside it.
+			const changesBeforeNewProj = changeCount;
+			const newProjDir = path.join(dir, "project-brand-new");
+			await fs.mkdir(newProjDir, { recursive: true });
+			await expect.poll(() => changeCount, { timeout: 4000 }).toBeGreaterThan(changesBeforeNewProj);
+
+			await fs.writeFile(
+				path.join(newProjDir, "new-proj-session.jsonl"),
+				`${[
+					JSON.stringify({ type: "title", title: "New Project" }),
+					JSON.stringify({
+						type: "session",
+						version: 3,
+						id: "new-proj-session",
+						timestamp: new Date().toISOString(),
+						cwd: dir,
+					}),
+					JSON.stringify({ type: "message", message: { role: "user", content: "hello new project" } }),
+				].join("\n")}\n`,
+			);
+			await expect
+				.poll(async () => (await index.list("global")).some(s => s.id === "new-proj-session"), { timeout: 4000 })
+				.toBe(true);
+		} finally {
+			index.stop();
+		}
+	});
+
+	it("serializes concurrent list() calls so waiters never observe cleared dirty sets with stale data", async () => {
+		const { index, dir } = await makeIndex();
+		const target = await writeSession(dir, "concurrent-target");
+		for (let i = 0; i < 12; i++) {
+			await writeSession(dir, `peer-${i}`);
+		}
+
+		let changes = 0;
+		index.onChange = () => changes++;
+		index.start();
+		try {
+			const initial = await index.list("global");
+			expect(initial.find(s => s.id === "concurrent-target")?.messageCount).toBe(1);
+
+			await new Promise(resolve => setTimeout(resolve, 150));
+			const beforeChange = changes;
+			await fs.appendFile(
+				target,
+				`${JSON.stringify({ type: "message", message: { role: "assistant", content: "fresh reply" } })}\n`,
+			);
+			await expect.poll(() => changes, { timeout: 4000 }).toBeGreaterThan(beforeChange);
+
+			// Issue multiple concurrent list() calls while dirty paths are pending; every caller
+			// must wait for the in-flight refresh and observe the updated messageCount (2).
+			const [a, b, c] = await Promise.all([index.list("global"), index.list("global"), index.list("global")]);
+			expect(a.find(s => s.id === "concurrent-target")?.messageCount).toBe(2);
+			expect(b.find(s => s.id === "concurrent-target")?.messageCount).toBe(2);
+			expect(c.find(s => s.id === "concurrent-target")?.messageCount).toBe(2);
+		} finally {
+			index.stop();
+		}
+	});
+
+	it("refreshes modified subagents of dirty parents when running with chokidar depth: 1 fallback", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-session-index-chokidar-"));
+		tempDirs.push(dir);
+		const index = new SessionIndex(dir, dir, { preferNativeWatcher: false });
+		const parent = await writeSession(dir, "chokidar-parent");
+		const subDir = parent.slice(0, -".jsonl".length);
+		await fs.mkdir(subDir, { recursive: true });
+		const subFile = path.join(subDir, "worker-sub.jsonl");
+		await fs.writeFile(
+			subFile,
+			`${[
+				JSON.stringify({ type: "title", title: "" }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "worker-sub",
+					timestamp: new Date().toISOString(),
+					cwd: dir,
+				}),
+				JSON.stringify({ type: "message", message: { role: "user", content: "step 1" } }),
+			].join("\n")}\n`,
+		);
+
+		let changes = 0;
+		index.onChange = () => changes++;
+		index.start();
+		try {
+			const initial = await index.list("global");
+			expect(initial.find(s => s.id === "worker-sub")?.messageCount).toBe(1);
+
+			await new Promise(resolve => setTimeout(resolve, 250));
+			const before = changes;
+			// Modify subagent (unwatched by depth: 1 chokidar) AND parent session.
+			await fs.appendFile(
+				subFile,
+				`${JSON.stringify({ type: "message", message: { role: "assistant", content: "step 2 done" } })}\n`,
+			);
+			await fs.appendFile(
+				parent,
+				`${JSON.stringify({ type: "message", message: { role: "assistant", content: "parent update" } })}\n`,
+			);
+			await expect.poll(() => changes, { timeout: 4000 }).toBeGreaterThan(before);
+
+			const updated = await index.list("global");
+			expect(updated.find(s => s.id === "chokidar-parent")?.messageCount).toBe(2);
+			expect(updated.find(s => s.id === "worker-sub")?.messageCount).toBe(2);
+		} finally {
+			index.stop();
+		}
+	});
+
+	it("scans older tail chunks with raw Buffer carry so multi-byte UTF-8 straddling chunk boundaries never corrupts", async () => {
+		const { index, dir } = await makeIndex();
+		const projectDir = path.join(dir, "project-utf8");
+		await fs.mkdir(projectDir, { recursive: true });
+		const file = path.join(projectDir, "utf8-boundary.jsonl");
+		const expectedModTime = "2026-07-01T12:34:56.000Z";
+
+		const headerLine = `${JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "utf8-boundary",
+			timestamp: "2026-07-01T00:00:00.000Z",
+			cwd: dir,
+		})}\n`;
+		const messageLine = `${JSON.stringify({
+			type: "message",
+			timestamp: expectedModTime,
+			message: { role: "assistant", content: `${"中文🚀".repeat(80)} done` },
+		})}\n`;
+		const msgBuf = Buffer.from(messageLine, "utf-8");
+		// Pick an offset strictly on a UTF-8 continuation byte (0b10xxxxxx) inside messageLine.
+		let splitByte = -1;
+		for (let i = 0; i < msgBuf.length; i++) {
+			if ((msgBuf[i]! & 0xc0) === 0x80) {
+				splitByte = i;
+				break;
+			}
+		}
+		expect(splitByte).toBeGreaterThan(0);
+
+		// Pad trailing bookkeeping entries so `size - 32768` (`TAIL_BYTES`) lands directly on `splitByte`.
+		const bytesAfterSplitInMsg = msgBuf.length - splitByte;
+		const trailingTargetBytes = 32 * 1024 - bytesAfterSplitInMsg;
+		const fillerLines: string[] = [];
+		let fillerBytes = 0;
+		const unitLine = `${JSON.stringify({
+			type: "custom",
+			customType: "session_activation",
+			timestamp: "2026-07-02T00:00:00.000Z",
+			data: { p: "x".repeat(900) },
+		})}\n`;
+		const unitBytes = Buffer.byteLength(unitLine, "utf-8");
+		while (fillerBytes + unitBytes + 200 < trailingTargetBytes) {
+			fillerLines.push(unitLine);
+			fillerBytes += unitBytes;
+		}
+		const baseFinal = `${JSON.stringify({
+			type: "custom",
+			customType: "session_exit",
+			timestamp: "2026-07-02T01:00:00.000Z",
+			data: { p: "" },
+		})}\n`;
+		const padLen = trailingTargetBytes - fillerBytes - Buffer.byteLength(baseFinal, "utf-8");
+		expect(padLen).toBeGreaterThanOrEqual(0);
+		fillerLines.push(
+			`${JSON.stringify({
+				type: "custom",
+				customType: "session_exit",
+				timestamp: "2026-07-02T01:00:00.000Z",
+				data: { p: "y".repeat(padLen) },
+			})}\n`,
+		);
+
+		const fullContent = headerLine + messageLine + fillerLines.join("");
+		const totalBytes = Buffer.byteLength(fullContent, "utf-8");
+		const headerBytes = Buffer.byteLength(headerLine, "utf-8");
+		// Verify `totalBytes - 32768` lands exactly on the continuation byte inside `messageLine`.
+		expect(totalBytes - 32 * 1024).toBe(headerBytes + splitByte);
+
+		await fs.writeFile(file, fullContent, "utf-8");
+		const [info] = await index.list("global");
+		expect(info?.id).toBe("utf8-boundary");
+		expect(info?.modified).toBe(expectedModTime);
+		expect(info?.status).toBe("complete");
+	});
 });

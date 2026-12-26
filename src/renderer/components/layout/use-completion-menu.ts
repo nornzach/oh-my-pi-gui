@@ -16,6 +16,8 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { useModelStore } from "../../stores/model";
 import {
 	fuzzyScore,
+	fuzzyScoreLower,
+	lowercasedMentionFiles,
 	MAX_MENTION_FILE_ITEMS,
 	MAX_MENU_ITEMS,
 	MENTION_SCHEMES,
@@ -159,7 +161,8 @@ export function useCompletionMenu({
 	const rpc = useTabRpc();
 	const models = useModelStore(state => state.availableModels);
 	const isChat = tabKind === "chat";
-	const [selection, setSelection] = useState("");
+	const [selectionRev, setSelectionRev] = useState(0);
+	const lastObservedSelectionRef = useRef("");
 	const dismissed = useRef<{ text: string; cursor: number; sessionId: typeof sessionId } | null>(null);
 	function dismissMenu() {
 		const el = textareaRef.current;
@@ -172,7 +175,13 @@ export function useCompletionMenu({
 	useEffect(() => {
 		const el = textareaRef.current;
 		if (!el) return;
-		const update = () => setSelection(`${el.selectionStart}:${el.selectionEnd}`);
+		const update = () => {
+			const next = `${el.selectionStart}:${el.selectionEnd}`;
+			// Skip redundant state updates when keyup reports the same caret already observed during onChange.
+			if (next === lastObservedSelectionRef.current) return;
+			lastObservedSelectionRef.current = next;
+			setSelectionRev(rev => rev + 1);
+		};
 		el.addEventListener("select", update);
 		el.addEventListener("keyup", update);
 		el.addEventListener("click", update);
@@ -186,13 +195,14 @@ export function useCompletionMenu({
 	// chain (TUI getSuggestions order): slash-arg → github-ref → slash names →
 	// @mention → emoji. First provider with items wins; async providers (emoji
 	// buckets, dynamic arg RPC) resolve through a cancel token + debounce.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: `selection` is the caret mirror; the effect reads `el.selectionStart` directly and re-runs on that state change.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `selectionRev` is the caret-change signal; the effect reads `el.selectionStart` directly and records the observed range.
 	useEffect(() => {
 		const el = textareaRef.current;
 		if (!el) {
 			setMenu(null);
 			return;
 		}
+		lastObservedSelectionRef.current = `${el.selectionStart}:${el.selectionEnd}`;
 		let cancelled = false;
 		let timer: number | undefined;
 		const cursor = el.selectionStart ?? text.length;
@@ -337,21 +347,23 @@ export function useCompletionMenu({
 		const token = mentionToken(before);
 		if (token) {
 			const q = token.slice(token.startsWith('@"') ? 2 : 1);
+			const lowerQuery = q.toLowerCase();
 			const rangeStart = cursor - token.length;
 			const items: CompletionItem[] = [];
+			const loweredPaths = lowercasedMentionFiles(filePaths);
 			const scored: { path: string; score: number }[] = [];
-			for (const path of filePaths) {
-				const score = fuzzyScore(q, path);
+			for (let index = 0; index < filePaths.length; index++) {
+				const path = filePaths[index]!;
+				const score = fuzzyScoreLower(lowerQuery, loweredPaths[index]!);
 				if (score !== null) scored.push({ path, score });
 			}
-			scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+			scored.sort((a, b) => b.score - a.score || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 			for (const { path } of scored.slice(0, MAX_MENTION_FILE_ITEMS)) {
 				items.push({
 					value: token.startsWith('@"') || /\s/u.test(path) ? `@"${path}" ` : `@${path} `,
 					label: path,
 				});
 			}
-			const lowerQuery = q.toLowerCase();
 			for (const scheme of MENTION_SCHEMES) {
 				if (scheme.toLowerCase().includes(lowerQuery)) items.push({ value: scheme, label: scheme });
 			}
@@ -486,7 +498,7 @@ export function useCompletionMenu({
 	}, [
 		text,
 		sessionId,
-		selection,
+		selectionRev,
 		models,
 		filePaths,
 		commands,

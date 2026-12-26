@@ -68,4 +68,31 @@ describe("ConversationNavigator", () => {
 
 		expect(container.querySelector("[role='tooltip']")?.textContent ?? "").toContain("First question");
 	});
+
+	it("keeps the bookmark filter interactive and marks bookmarked slots via data-bookmarked", async () => {
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ConversationNavigator
+						activeIndex={0}
+						anchors={[
+							{ key: "one", rowIndex: 1, preview: "Normal turn", timestamp: 100 },
+							{ key: "two", rowIndex: 5, preview: "Key decision", timestamp: 200, label: "Decision" },
+							{ key: "three", rowIndex: 9, preview: "Follow-up", timestamp: 300 },
+						]}
+						onNavigate={() => {}}
+					/>
+				</I18nProvider>,
+			);
+		});
+
+		const filterBtn = container.querySelector("[data-bookmark-filter]");
+		expect(filterBtn?.getAttribute("class") ?? "").toContain("pointer-events-auto");
+		const bookmarkedMarker = container.querySelector('.omp-conversation-nav-marker[data-bookmarked="true"]');
+		expect(bookmarkedMarker).not.toBeNull();
+		expect(bookmarkedMarker?.getAttribute("class") ?? "").not.toContain("!bg-[var(--omp-warning)]");
+	});
 });

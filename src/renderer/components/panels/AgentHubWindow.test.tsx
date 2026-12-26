@@ -13,6 +13,7 @@ import type { AgentProgress, SubagentSnapshot } from "../../../shared/rpc-types"
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useSubagentsStore } from "../../stores/subagents";
+import { useUiStore } from "../../stores/ui";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
 const globals = globalThis as Record<string, unknown>;
@@ -133,6 +134,7 @@ afterEach(async () => {
 	container?.remove();
 	useSubagentsStore.getState().reset();
 	useSessionStore.getState().reset();
+	useUiStore.setState({ botsOpen: false });
 });
 
 interface TestElement {
@@ -251,7 +253,10 @@ describe("AgentHubWindow hub tab", () => {
 		expect(viewButtons.length).toBe(3);
 		await click(viewButtons[2]!);
 
-		expect(omp.getSubagentMessages).toHaveBeenCalledWith("a1", undefined, 0);
+		expect(omp.getSubagentMessages).toHaveBeenCalledWith("a1", undefined, 0, {
+			includeEntries: false,
+			maxBytes: 512 * 1024,
+		});
 		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(1);
 
 		await click(queryAll('button[aria-label="Back to instances"]')[0]!);
@@ -400,5 +405,97 @@ describe("AgentHubWindow hub tab", () => {
 		expect(plain.defaultPrevented).toBe(true);
 		expect(queryAll('button[aria-label="Back to instances"]').length).toBe(0);
 		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it("uses ModelValueSelect in Definitions tab for selecting and clearing per-agent model overrides (#141)", async () => {
+		const omp = installOmpMock({
+			getSettings: vi.fn(async () => ok({ values: { "task.disabledAgents": [], "task.agentModelOverrides": {} } })),
+			getAgentDefinitions: vi.fn(async () =>
+				ok({
+					agents: [{ name: "scout", description: "Fast explorer", source: "bundled" }],
+				}),
+			),
+		});
+		(window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc.command = vi.fn(async () =>
+			ok({
+				models: [{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 1,
+			}),
+		);
+		useSessionStore.getState().setStatus("ready", "/repo");
+		await mount(<AgentHubWindow initialTab="definitions" onClose={() => {}} open />);
+
+		const modelTrigger = queryAll('button[aria-haspopup="listbox"]')[0];
+		expect(modelTrigger).toBeDefined();
+		await click(modelTrigger!);
+		await flush();
+
+		const option = queryAll('button[role="option"]').find(btn =>
+			btn.textContent?.includes("anthropic/claude-sonnet-4-5"),
+		);
+		expect(option).toBeDefined();
+		await click(option!);
+		await flush();
+
+		expect(omp.setSetting).toHaveBeenCalledWith("task.agentModelOverrides", {
+			scout: "anthropic/claude-sonnet-4-5",
+		});
+	});
+
+	it("shows a loading spinner instead of a red error card on frame 0 while Definitions RPC is pending", async () => {
+		const pendingSettings = Promise.withResolvers<RpcResult>();
+		const pendingDefs = Promise.withResolvers<RpcResult>();
+		installOmpMock({
+			getSettings: vi.fn(() => pendingSettings.promise),
+			getAgentDefinitions: vi.fn(() => pendingDefs.promise),
+		});
+		useSessionStore.getState().setStatus("ready", "/repo");
+
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<AgentHubWindow initialTab="definitions" onClose={() => {}} open />
+				</I18nProvider>,
+			);
+		});
+
+		expect(document.querySelector('[role="alert"]')).toBeNull();
+		expect(bodyText()).not.toContain("Retry");
+
+		pendingSettings.resolve(ok({ values: { "task.disabledAgents": [], "task.agentModelOverrides": {} } }));
+		pendingDefs.resolve(ok({ agents: [] }));
+		await flush();
+	});
+
+	it("pauses definition RPC fetches and elapsed-time interval ticks while covered by botsOpen", async () => {
+		const omp = installOmpMock();
+		seedHub();
+		useSessionStore.getState().setStatus("ready", "/repo");
+		useUiStore.setState({ botsOpen: true });
+		const setIntervalSpy = vi.spyOn(window, "setInterval");
+
+		await mount(<AgentHubWindow initialTab="definitions" onClose={() => {}} open />);
+		expect(omp.getAgentDefinitions).not.toHaveBeenCalled();
+
+		// Switch to Hub tab while covered by botsOpen: 1-second elapsed timer must NOT start
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<AgentHubWindow initialTab="hub" onClose={() => {}} open />
+				</I18nProvider>,
+			);
+		});
+		expect(setIntervalSpy.mock.calls.some(([, ms]) => ms === 1000)).toBe(false);
+
+		// Closing Bots overlay resumes elapsed timer for live subagents
+		await act(async () => {
+			useUiStore.setState({ botsOpen: false });
+		});
+		expect(setIntervalSpy.mock.calls.some(([, ms]) => ms === 1000)).toBe(true);
 	});
 });

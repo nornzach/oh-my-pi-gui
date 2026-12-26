@@ -72,12 +72,23 @@ export function timeoutForCommand(cmd: RpcCommand): number | undefined {
 }
 
 const TRANSCRIPT_PAGE_LIMIT = 256;
+const TRANSCRIPT_TAIL_PAGE_LIMIT = 128;
 const MAX_STALE_CURSOR_RETRIES = 2;
+
+export interface TranscriptPartialPage {
+	messages: MessagesPage["messages"];
+	totalMessages: number;
+	startOffset?: number;
+	sessionId?: string;
+	bodyRevision?: number;
+}
 
 export interface TranscriptFetchOptions {
 	afterEntryId?: string;
 	expectedSessionId?: string;
 	expectedBodyRevision?: number;
+	tailLimit?: number;
+	onPartialPage?: (page: TranscriptPartialPage) => void;
 }
 
 function transcriptPageData(response: RpcResponse): MessagesPage | undefined {
@@ -85,6 +96,8 @@ function transcriptPageData(response: RpcResponse): MessagesPage | undefined {
 	const data = response.data as {
 		messages?: unknown;
 		nextCursor?: unknown;
+		prevCursor?: unknown;
+		startOffset?: unknown;
 		totalMessages?: unknown;
 		sessionId?: unknown;
 		bodyRevision?: unknown;
@@ -96,6 +109,9 @@ function transcriptPageData(response: RpcResponse): MessagesPage | undefined {
 		!Number.isSafeInteger(data.totalMessages) ||
 		(data.totalMessages as number) < 0 ||
 		(data.nextCursor !== undefined && typeof data.nextCursor !== "string") ||
+		(data.prevCursor !== undefined && typeof data.prevCursor !== "string") ||
+		(data.startOffset !== undefined &&
+			(typeof data.startOffset !== "number" || !Number.isSafeInteger(data.startOffset) || data.startOffset < 0)) ||
 		(data.sessionId !== undefined && typeof data.sessionId !== "string") ||
 		(data.bodyRevision !== undefined &&
 			(typeof data.bodyRevision !== "number" ||
@@ -132,11 +148,13 @@ async function fetchTranscript(
 	const legacy = () => transport({ type: "get_transcript" });
 	const fallbackFull = () => (allowFullFallback ? fetchTranscript(transport, undefined, false) : legacy());
 	const requestedAnchor = options?.afterEntryId && options.afterEntryId.length > 0 ? options.afterEntryId : undefined;
+	const useTailFirst = !requestedAnchor && typeof options?.onPartialPage === "function";
 	let staleRetries = 0;
 
 	let page = await transport({
 		type: "get_transcript_page",
-		limit: TRANSCRIPT_PAGE_LIMIT,
+		limit: useTailFirst ? (options?.tailLimit ?? TRANSCRIPT_TAIL_PAGE_LIMIT) : TRANSCRIPT_PAGE_LIMIT,
+		...(useTailFirst ? { tail: true } : {}),
 		...(requestedAnchor
 			? {
 					afterEntryId: requestedAnchor,
@@ -155,6 +173,62 @@ async function fetchTranscript(
 
 	const firstData = transcriptPageData(page);
 	if (!firstData) return legacy();
+
+	// Fast-tail path: if the sidecar honored `tail: true` and returned earlier pages via
+	// `prevCursor`, paint the tail page immediately and backfill earlier pages backward.
+	// Older sidecars that ignore `tail: true` return `nextCursor` without `prevCursor`
+	// and fall seamlessly into the standard forward loop below.
+	if (useTailFirst && firstData.prevCursor && (firstData.startOffset ?? 1) > 0) {
+		options?.onPartialPage?.({
+			messages: firstData.messages,
+			totalMessages: firstData.totalMessages,
+			startOffset: firstData.startOffset,
+			sessionId: firstData.sessionId,
+			bodyRevision: firstData.bodyRevision,
+		});
+		const totalMessages = firstData.totalMessages;
+		const snapshotSessionId = firstData.sessionId;
+		const snapshotBodyRevision = firstData.bodyRevision;
+		const chunks: MessagesPage["messages"][] = [firstData.messages];
+		const seenCursors = new Set<string>();
+		let prevCursor: string | undefined = firstData.prevCursor;
+		while (prevCursor) {
+			if (seenCursors.has(prevCursor)) return fallbackFull();
+			seenCursors.add(prevCursor);
+			page = await transport({ type: "get_transcript_page", cursor: prevCursor, limit: TRANSCRIPT_PAGE_LIMIT });
+			if (!page.success) {
+				if (page.code === "session_busy") return page;
+				return fallbackFull();
+			}
+			const data = transcriptPageData(page);
+			if (
+				!data ||
+				data.totalMessages !== totalMessages ||
+				data.sessionId !== snapshotSessionId ||
+				data.bodyRevision !== snapshotBodyRevision
+			) {
+				return fallbackFull();
+			}
+			chunks.push(data.messages);
+			prevCursor = data.prevCursor;
+		}
+		const messages: MessagesPage["messages"] = [];
+		for (let i = chunks.length - 1; i >= 0; i -= 1) {
+			messages.push(...chunks[i]!);
+		}
+		if (messages.length !== totalMessages) return fallbackFull();
+		return {
+			id: page.id,
+			type: "response",
+			command: "get_transcript",
+			success: true,
+			data: {
+				messages,
+				...(snapshotSessionId !== undefined ? { sessionId: snapshotSessionId } : {}),
+				...(snapshotBodyRevision !== undefined ? { bodyRevision: snapshotBodyRevision } : {}),
+			},
+		};
+	}
 
 	const isIncremental = Boolean(requestedAnchor && firstData.incremental === true && firstData.anchorFound === true);
 	const messages: MessagesPage["messages"] = [];
@@ -242,6 +316,26 @@ async function fetchTranscript(
 		}
 		currentData = transcriptPageData(page);
 	}
+}
+
+/** Fetch a transcript starting from the newest tail page (1 RTT first paint), backfilling older pages backward. */
+export function getTranscriptTail(
+	transport: RpcTransport,
+	options?: {
+		limit?: number;
+		afterEntryId?: string;
+		expectedSessionId?: string;
+		expectedBodyRevision?: number;
+		onPartialPage?: (page: TranscriptPartialPage) => void;
+	},
+): Promise<RpcResponse> {
+	return fetchTranscript(transport, {
+		afterEntryId: options?.afterEntryId,
+		expectedSessionId: options?.expectedSessionId,
+		expectedBodyRevision: options?.expectedBodyRevision,
+		tailLimit: options?.limit,
+		onPartialPage: options?.onPartialPage ?? (() => {}),
+	});
 }
 
 /** One wire adapter shared by preload and task-bound renderer clients. */
@@ -441,7 +535,8 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		handoff: (customInstructions?: string, local?: boolean) =>
 			rpcCommand({ type: "handoff", customInstructions, ...(local !== undefined ? { local } : {}) }),
 		getMessages: () => rpcCommand({ type: "get_messages" }),
-		getMessagesPage: (cursor?: string, limit?: number) => rpcCommand({ type: "get_messages_page", cursor, limit }),
+		getMessagesPage: (cursor?: string, limit?: number, tail?: boolean) =>
+			rpcCommand({ type: "get_messages_page", cursor, limit, ...(tail !== undefined ? { tail } : {}) }),
 		getLoginProviders: () => rpcCommand({ type: "get_login_providers" }),
 		login: (providerId: string) => rpcCommand({ type: "login", providerId }),
 		setApiKey: (providerId: string, apiKey: string) => rpcCommand({ type: "set_api_key", providerId, apiKey }),
@@ -478,7 +573,24 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		cancelPendingColdCompaction: () => rpcCommand({ type: "cancel_pending_cold_compaction" }),
 		searchSelectQuery: (requestId: string, query: string, cursor?: string) =>
 			rpcCommand({ type: "search_select_query", requestId, query, ...(cursor ? { cursor } : {}) }),
-		getModelRoles: () => rpcCommand({ type: "get_model_roles" }),
+		getModelRoles: async () => {
+			const res = await rpcCommand({ type: "get_model_roles", deduplicatePools: true });
+			if (res.success && res.data && typeof res.data === "object") {
+				const data = res.data as {
+					roles?: Array<{ candidates?: unknown[]; candidatePool?: string }>;
+					candidatePools?: Record<string, unknown[]>;
+				};
+				if (data.candidatePools && Array.isArray(data.roles)) {
+					const pools = data.candidatePools;
+					data.roles = data.roles.map(role =>
+						(!role.candidates || role.candidates.length === 0) && role.candidatePool && pools[role.candidatePool]
+							? { ...role, candidates: pools[role.candidatePool]! }
+							: role,
+					);
+				}
+			}
+			return res;
+		},
 		setModelRole: (role: string, modelId: string | null, thinkingLevel?: ThinkingLevel | "auto") =>
 			rpcCommand({ type: "set_model_role", role, modelId, thinkingLevel }),
 		getModelPresets: () => rpcCommand({ type: "get_model_presets" }),
@@ -582,8 +694,20 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		setSubagentSubscription: (level: "off" | "progress" | "events") =>
 			rpcCommand({ type: "set_subagent_subscription", level }),
 		getSubagents: () => rpcCommand({ type: "get_subagents" }),
-		getSubagentMessages: (subagentId?: string, sessionFile?: string, fromByte?: number) =>
-			rpcCommand({ type: "get_subagent_messages", subagentId, sessionFile, fromByte }),
+		getSubagentMessages: (
+			subagentId?: string,
+			sessionFile?: string,
+			fromByte?: number,
+			options?: { includeEntries?: boolean; maxBytes?: number },
+		) =>
+			rpcCommand({
+				type: "get_subagent_messages",
+				subagentId,
+				sessionFile,
+				fromByte,
+				...(options?.includeEntries !== undefined ? { includeEntries: options.includeEntries } : {}),
+				...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+			}),
 		setHostTools: (tools: unknown[]) => rpcCommand({ type: "set_host_tools", tools: tools as never }),
 		setHostUriSchemes: (schemes: unknown[]) =>
 			rpcCommand({ type: "set_host_uri_schemes", schemes: schemes as never }),

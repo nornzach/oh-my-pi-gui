@@ -223,7 +223,12 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function fixture(options?: { maxRunRetries?: number; retryBaseDelayMs?: number }): Promise<Fixture> {
+async function fixture(options?: {
+	maxRunRetries?: number;
+	retryBaseDelayMs?: number;
+	maxCachedSessions?: number;
+	maxConcurrentBoots?: number;
+}): Promise<Fixture> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bot-runtime-"));
 	const store = new SqliteBotStore(path.join(dir, "bot.db"));
 	const supervisor = new FakeSupervisor();
@@ -2878,5 +2883,170 @@ describe("BotRuntime", () => {
 			else process.env.UPG_INJECT = origInject;
 			await fs.rm(tmpRoot, { recursive: true, force: true });
 		}
+	});
+
+	test("LRU session eviction skips bots with pending RPC waiters or active OAuth flows", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxCachedSessions: 1 });
+		const botA = store.createBot({ name: "BotA" });
+		const botB = store.createBot({ name: "BotB" });
+		const botC = store.createBot({ name: "BotC" });
+
+		// Intercept get_skills on BotA so its RPC waiter stays in flight until manually answered.
+		const origConnect = supervisor.connectExec.bind(supervisor);
+		let pendingRpcId: string | null = null;
+		let sessionA: FakeExecSession | null = null;
+		supervisor.connectExec = async (bot, routineToken, onMessage, onClose) => {
+			const sess = (await origConnect(bot, routineToken, onMessage, onClose)) as FakeExecSession;
+			if (bot.id === botA.id) {
+				sessionA = sess;
+				const baseSend = sess.send.bind(sess);
+				sess.send = (frame: object) => {
+					const rec = frame as PromptFrame;
+					if (rec.type === "get_skills" && rec.id) {
+						pendingRpcId = rec.id;
+						sess.sent.push(rec);
+						return;
+					}
+					baseSend(frame);
+				};
+			}
+			return sess;
+		};
+
+		// Warm BotA.
+		const runA = await runtime.sendMessage(botA.id, "warm A");
+		await waitFor(() => store.getRun(runA.id)?.state === "succeeded");
+		const openedA = sessionA as FakeExecSession | null;
+		expect(openedA?.closed).toBe(false);
+
+		// 1) Active OAuth on BotA protects it when BotB boots.
+		openedA!.emit({
+			type: "extension_ui_request",
+			id: "oauth-open-a",
+			method: "open_url",
+			url: "https://auth.example.com/remote-a",
+		});
+		openedA!.emit({
+			type: "extension_ui_request",
+			id: "oauth-input-a",
+			method: "input",
+			title: "OAuth code",
+			authCodeFor: "oauth-open-a",
+		});
+		const runB = await runtime.sendMessage(botB.id, "warm B");
+		await waitFor(() => store.getRun(runB.id)?.state === "succeeded");
+		const sessionB = supervisor.sessions.find(s => s.botId === botB.id)!;
+		expect(openedA!.closed).toBe(false);
+		expect(sessionB.closed).toBe(true);
+
+		// 2) Clear OAuth on BotA, then hold a pending RPC waiter on BotA while BotC runs.
+		expect(runtime.submitConnectorOAuth(botA.id, "oauth-input-a", "code-a")).toEqual({ ok: true });
+		const skillsPromise = runtime.listSkills(botA.id);
+		await waitFor(() => pendingRpcId !== null);
+
+		const runC = await runtime.sendMessage(botC.id, "warm C");
+		await waitFor(() => store.getRun(runC.id)?.state === "succeeded");
+		const sessionC = supervisor.sessions.find(s => s.botId === botC.id)!;
+		expect(openedA!.closed).toBe(false);
+		expect(sessionC.closed).toBe(true);
+
+		// 3) Finish the RPC waiter on BotA; now truly idle BotA is evicted when BotB runs again.
+		openedA!.emit({
+			type: "response",
+			id: pendingRpcId,
+			command: "get_skills",
+			success: true,
+			data: { skills: [] },
+		});
+		await skillsPromise;
+		const runB2 = await runtime.sendMessage(botB.id, "evict idle A");
+		await waitFor(() => store.getRun(runB2.id)?.state === "succeeded");
+		expect(openedA!.closed).toBe(true);
+	});
+
+	test("BotStore.listTargetSummaries falls back past LIMIT 5 on trailing hidden stubs including NBSP/ideographic space", async () => {
+		const { store } = await fixture();
+		const bot = store.createBot({ name: "StubBot" });
+		const group = store.createGroup({
+			name: "StubGroup",
+			memberIds: [bot.id],
+			adminBotId: bot.id,
+			mode: "admin",
+		});
+		const run = store.createRun(bot.id, "message");
+		const realDm = store.addMessage(bot.id, "assistant", "Earlier real remote DM", run.id);
+		const realGroup = store.addGroupMessage(
+			group.id,
+			"bot",
+			bot.id,
+			"Earlier real remote group",
+			[],
+			"visible",
+			run.id,
+		);
+		store.markTargetRead(`bot:${bot.id}`, realDm.createdAt);
+		store.markTargetRead(`group:${group.id}`, realGroup.createdAt);
+		await Bun.sleep(5);
+
+		for (const stub of ["...", "  ", "\u00A0", "\u3000", "—", "\u00A0!\u3000", "…"]) {
+			store.addMessage(bot.id, "assistant", stub, run.id);
+			store.addGroupMessage(group.id, "bot", bot.id, stub, [], "visible", run.id);
+		}
+
+		const summaries = store.listTargetSummaries();
+		expect(summaries[`bot:${bot.id}`]?.lastPreview).toBe("Earlier real remote DM");
+		expect(summaries[`bot:${bot.id}`]?.lastMessageAt).toBe(realDm.createdAt);
+		expect(summaries[`bot:${bot.id}`]?.unreadCount).toBe(0);
+
+		expect(summaries[`group:${group.id}`]?.lastPreview).toBe("Earlier real remote group");
+		expect(summaries[`group:${group.id}`]?.lastMessageAt).toBe(realGroup.createdAt);
+		expect(summaries[`group:${group.id}`]?.unreadCount).toBe(0);
+	});
+
+	test("sendGroupMessage refreshes group history per wave in 5+ bot groups so later waves see earlier replies", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxCachedSessions: 6, maxConcurrentBoots: 4 });
+		const bots = [1, 2, 3, 4, 5].map(i => store.createBot({ name: `RemoteMember${i}` }));
+		const bot5 = bots[4]!;
+		const group = store.createGroup({
+			name: "Remote Five",
+			memberIds: bots.map(b => b.id),
+			adminBotId: bots[0]!.id,
+			mode: "everyone",
+		});
+
+		const promptsByBotId = new Map<string, string>();
+		const origConnect = supervisor.connectExec.bind(supervisor);
+		supervisor.connectExec = async (bot, routineToken, onMessage, onClose) => {
+			const sess = await origConnect(bot, routineToken, onMessage, onClose);
+			const baseSend = sess.send.bind(sess);
+			sess.send = (frame: object) => {
+				const rec = frame as PromptFrame;
+				if (rec.type === "prompt" && rec.message) {
+					promptsByBotId.set(bot.id, rec.message);
+					const text = bot.id === bot5.id && rec.message.includes("RemoteWave1") ? "[PASS]" : "RemoteWave1";
+					queueMicrotask(() => {
+						onMessage({
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text }] },
+						});
+						onMessage({ type: "prompt_result", id: rec.id, status: "completed" });
+					});
+					return;
+				}
+				baseSend(frame);
+			};
+			return sess;
+		};
+
+		await runtime.sendGroupMessage(group.id, "Status across 5 bots?");
+		await waitFor(() => {
+			const runs = store.listRuns().filter(r => r.groupId === group.id);
+			return runs.length === 5 && runs.every(r => r.state === "succeeded");
+		});
+
+		expect(promptsByBotId.get(bot5.id)).toContain("RemoteWave1");
+		const replies = store.listGroupMessages(group.id).filter(m => m.senderKind === "bot");
+		expect(replies.some(m => m.senderBotId === bot5.id)).toBe(false);
+		expect(replies).toHaveLength(4);
 	});
 });

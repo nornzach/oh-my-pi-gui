@@ -199,10 +199,14 @@ export function TerminalPanel() {
 		};
 	}, [tabId, sidecarUp, startShell]);
 
+	const viewReady = useTerminalsStore(state =>
+		Boolean(state.viewVersion >= 0 && tabId && activeId && terminalView(tabId, activeId)),
+	);
+
 	// Show the active terminal's xterm and keep it sized to the drawer.
 	useLayoutEffect(() => {
 		const container = containerRef.current;
-		if (!tabId || !activeId || !container) return;
+		if (!tabId || !activeId || !container || !viewReady) return;
 		const view = terminalView(tabId, activeId);
 		if (!view) return;
 		container.appendChild(view.host);
@@ -226,7 +230,7 @@ export function TerminalPanel() {
 			observer.disconnect();
 			view.host.remove();
 		};
-	}, [tabId, activeId]);
+	}, [tabId, activeId, viewReady]);
 
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [searchQuery, setSearchQuery] = useState("");

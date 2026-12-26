@@ -70,7 +70,7 @@ export function usageTokPerSec(output: number, durationMs: number): number | nul
  * Accepts a full AgentMessage or the narrower usage slice carried by a read
  * group card (read-group.ts ReadGroupUsage).
  */
-export function UsageRow({ message }: { message: UsageSource }) {
+export function UsageRow({ message, hideTimestamp = false }: { message: UsageSource; hideTimestamp?: boolean }) {
 	const t = useT();
 	// Honor explicit GUI local override first; otherwise follow Core 19.6 `display.usage.enabled` + `display.usage.items`.
 	const showTokenUsage = useDisplayPreference("showTokenUsage");
@@ -115,7 +115,7 @@ export function UsageRow({ message }: { message: UsageSource }) {
 	const showDuration = showItem("request.duration") && durationMs > 0;
 	const showTtft = showItem("request.ttft") && ttftMs > 0;
 	const showRate = showItem("request.rate") && tokPerSec > 0;
-	const showStamp = showItem("request.stamp") && Boolean(timeText);
+	const showStamp = !hideTimestamp && showItem("request.stamp") && Boolean(timeText);
 	const hasAnyMetric =
 		showInput || showOutput || showCache || showCost || showDuration || showTtft || showRate || showStamp;
 	if (useGranularItems && !hasAnyMetric) return null;

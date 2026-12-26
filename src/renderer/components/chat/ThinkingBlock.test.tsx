@@ -245,4 +245,62 @@ describe("ThinkingBlock", () => {
 		expect(titleItems[0]).toContain("Inspecting layout");
 		expect(titleItems[1]).toContain("Checking theme tokens");
 	});
+
+	it("never flashes to pulse or unmounts when expanding a live collapsed block or finishing while collapsed", async () => {
+		useUiStore.setState({ transcriptDetail: "full", thinkingExpanded: false, autoCollapseProcess: false });
+		useMessagesStore.setState({
+			streamingThinking: "",
+			streamingThinkingActive: true,
+			streamingText: "",
+		});
+		await mount(<ThinkingBlock live />);
+
+		// Stream reasoning while collapsed (throttleEnabled === false).
+		await act(async () => {
+			useMessagesStore.setState({
+				streamingThinking: "Analyzing the module graph carefully.",
+				streamingThinkingActive: true,
+			});
+		});
+		const toggle = container.querySelector(".omp-thinking-header") as unknown as HTMLButtonElement | null;
+		expect(toggle).not.toBeNull();
+		expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+
+		// Expanding a live collapsed block must immediately show the body without flashing to pulse.
+		await act(async () => {
+			toggle?.click();
+		});
+		expect(container.querySelector(".omp-thinking-block--pulse")).toBeNull();
+		expect(container.querySelector(".omp-thinking-body")?.textContent).toContain("Analyzing the module graph");
+
+		// Collapse again, accumulate more text, then finish thinking while collapsed -> must never vanish (null).
+		await act(async () => {
+			(container.querySelector(".omp-thinking-header") as unknown as HTMLButtonElement | null)?.click();
+		});
+		await act(async () => {
+			useMessagesStore.setState({
+				streamingThinking: "Analyzing the module graph carefully. Done.",
+				streamingThinkingActive: true,
+			});
+		});
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ThinkingBlock live durationMs={1200} />
+				</I18nProvider>,
+			);
+		});
+		expect(container.querySelector(".omp-thinking-block")).not.toBeNull();
+		expect(container.querySelector(".omp-thinking-block--pulse")).toBeNull();
+	});
+
+	it("keeps collapsed headers crisp without word/line telemetry clutter in full detail mode", async () => {
+		useUiStore.setState({ transcriptDetail: "full", thinkingExpanded: false, autoCollapseProcess: false });
+		await mount(<ThinkingBlock text={"Inspecting layout\nChecking tokens"} titles durationMs={3200} />);
+
+		expect(document.querySelector(".omp-thinking-header")?.getAttribute("aria-expanded")).toBe("false");
+		expect(container.querySelector(".omp-thinking-title")?.textContent).toContain("Checking tokens");
+		expect(container.querySelector(".omp-thinking-duration")?.textContent).toBe("3.2s");
+		expect(container.querySelector(".omp-thinking-count")).toBeNull();
+	});
 });

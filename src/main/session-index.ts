@@ -9,10 +9,10 @@
  * whatever its cache does not already hold, so a missed event self-heals on the
  * next refresh instead of needing a background poll.
  */
-import { mkdirSync } from "node:fs";
+import { watch as fsWatch, mkdirSync, type FSWatcher as NodeFSWatcher } from "node:fs";
 import { type FileHandle, open, readdir, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { type FSWatcher, watch } from "chokidar";
+import { type FSWatcher as ChokidarWatcher, watch as chokidarWatch } from "chokidar";
 import type { SessionForkTrigger, SessionInfo, SessionKind } from "../shared/ipc-types";
 import { agentDir } from "./agent-paths";
 import { buildSnippet, searchTerms } from "./conversation-index";
@@ -52,6 +52,42 @@ const SNIPPET_READ_BYTES = 2 * 1024 * 1024;
 const SEARCH_CACHE_BYTES = 64 * 1024 * 1024;
 /** Files read concurrently during a content search (bounds FD pressure). */
 const SEARCH_BATCH = 16;
+/** Maximum concurrent filesystem operations during directory scans and metadata parsing. */
+const FS_SCAN_CONCURRENCY = 20;
+/** Periodic safety full-rescan interval when incremental watcher tracking is active. */
+const FULL_RESCAN_INTERVAL_MS = 60_000;
+/** Max path depth under sessionsDir considered for subagent transcripts (project/session + 8 nested levels). */
+const MAX_WATCH_PATH_PARTS = 10;
+/** Hard ceiling on backward tail scanning so oversized toolResult entries never read hundreds of MB into RAM. */
+const MAX_OLDER_TAIL_SCAN_BYTES = 4 * 1024 * 1024;
+/** Backward chunk size read per step in `#scanOlderTail` (avoids re-reading already-scanned bytes). */
+const OLDER_TAIL_CHUNK_BYTES = 512 * 1024;
+/** Maximum JSONL line length parsed for status/timestamp metadata; skips multi-MB tool payloads safely. */
+const MAX_TAIL_LINE_PARSE_CHARS = 512 * 1024;
+
+async function mapConcurrent<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let cursor = 0;
+	const laneCount = Math.min(Math.max(1, concurrency), items.length);
+	const lanes: Promise<void>[] = [];
+	for (let lane = 0; lane < laneCount; lane++) {
+		lanes.push(
+			(async () => {
+				while (cursor < items.length) {
+					const index = cursor++;
+					results[index] = await worker(items[index]!, index);
+				}
+			})(),
+		);
+	}
+	await Promise.all(lanes);
+	return results;
+}
 
 /**
  * Custom messages Core adds on its own account, so they leave a session where it
@@ -175,19 +211,36 @@ interface TailParseResult {
 	lastActivityMs: number | null;
 }
 
+interface SessionEntry {
+	path: string;
+	parentFile?: string;
+}
+
 export class SessionIndex {
-	#watcher: FSWatcher | null = null;
+	#chokidarWatcher: ChokidarWatcher | null = null;
+	#nativeWatcher: NodeFSWatcher | null = null;
+	#watcherActive = false;
+	#needsFullRescan = true;
+	#lastFullScanAt = 0;
+	#dirtyPaths = new Set<string>();
+	#dirtyDirs = new Set<string>();
+	#knownEntries = new Map<string, SessionEntry>();
+	#knownParsed = new Map<string, CachedSessionParse>();
+	#refreshPromise: Promise<void> | null = null;
+	#generation = 0;
 	#notifyTimer: NodeJS.Timeout | null = null;
 	#parseCache = new StampedLru<CachedSessionParse>(MAX_PARSE_CACHE_ENTRIES);
 	#textCache = new StampedLru<string>(SEARCH_CACHE_BYTES, text => text.length);
 	#sessionsDir: string;
 	#cwd: string;
+	#preferNativeWatcher: boolean;
 
 	onChange: (() => void) | null = null;
 
-	constructor(sessionsDir: string | undefined, cwd: string) {
+	constructor(sessionsDir: string | undefined, cwd: string, options?: { preferNativeWatcher?: boolean }) {
 		this.#sessionsDir = sessionsDir ?? join(agentDir(), "sessions");
 		this.#cwd = resolve(cwd);
+		this.#preferNativeWatcher = options?.preferNativeWatcher ?? true;
 	}
 
 	/** Sessions root watched by this index (plan files live in per-session artifact dirs beneath it). */
@@ -196,39 +249,75 @@ export class SessionIndex {
 	}
 
 	start(): void {
+		if (this.#watcherActive) return;
 		// Session files sit one level down (<project>/<session>.jsonl). Each session
 		// also owns an artifact folder beside its file that subagents and tools fill
 		// with thousands of files; watching those kept a file handle open per file
 		// (7k+ on a long-lived install) and woke the list on every artifact write.
 		const root = resolve(this.#sessionsDir);
 		// A fresh install has no sessions folder until the first agent writes one.
-		// chokidar then watches the parent and counts `depth` from there, so the
-		// session files two levels down would never be seen until a restart.
+		// Without creating it first, native fs.watch throws ENOENT and chokidar
+		// watches the parent, shifting depth counts.
 		try {
 			mkdirSync(root, { recursive: true });
 		} catch {
 			// Unwritable home: watch what exists; `list()` still scans on every read.
 		}
-		this.#watcher = watch(this.#sessionsDir, {
+		this.#generation++;
+		this.#needsFullRescan = true;
+		this.#dirtyPaths.clear();
+		this.#dirtyDirs.clear();
+
+		// Prefer a single native recursive handle on macOS (FSEvents) and Windows
+		// (ReadDirectoryChangesW), filtering paths in JS so even thousands of
+		// sessions + artifact files consume exactly 1 OS watch handle.
+		if (this.#preferNativeWatcher && (process.platform === "darwin" || process.platform === "win32")) {
+			try {
+				const nativeWatcher = fsWatch(root, { persistent: true, recursive: true }, (_eventType, filename) => {
+					if (this.#nativeWatcher !== nativeWatcher) return;
+					this.#handleNativeWatchEvent(root, filename);
+				});
+				nativeWatcher.on("error", err => {
+					if (this.#nativeWatcher !== nativeWatcher) return;
+					this.#needsFullRescan = true;
+					console.warn(
+						`[session-index] native watcher error: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				});
+				this.#nativeWatcher = nativeWatcher;
+				this.#watcherActive = true;
+				return;
+			} catch (err) {
+				console.warn(
+					`[session-index] recursive fs.watch unavailable, falling back to chokidar: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+		}
+
+		const watcher = chokidarWatch(this.#sessionsDir, {
 			persistent: true,
 			ignoreInitial: true,
 			depth: 1,
-			ignored: (path, stats) => {
-				const parts = relative(root, path).split(sep);
+			ignored: (targetPath, stats) => {
+				const parts = relative(root, targetPath).split(sep);
 				if (parts.length < 2) return false;
-				return parts.length > 2 || !path.endsWith(".jsonl") || stats?.isDirectory() === true;
+				return parts.length > 2 || !targetPath.endsWith(".jsonl") || stats?.isDirectory() === true;
 			},
 		});
 
 		// add/change/unlink all mean the same thing here: this one file's cached
 		// view is dead. The event carries the path, so nothing else is touched.
-		this.#watcher.on("add", path => this.#invalidate(path));
-		this.#watcher.on("change", path => this.#invalidate(path));
-		this.#watcher.on("unlink", path => this.#invalidate(path));
+		watcher.on("add", targetPath => this.#invalidate(targetPath));
+		watcher.on("change", targetPath => this.#invalidate(targetPath));
+		watcher.on("unlink", targetPath => this.#invalidate(targetPath));
 		// Guard against ENOSPC/EMFILE/EACCES watcher errors crashing the Electron main process.
-		this.#watcher.on("error", err => {
+		watcher.on("error", err => {
+			if (this.#chokidarWatcher !== watcher) return;
+			this.#needsFullRescan = true;
 			console.warn(`[session-index] watcher error: ${err instanceof Error ? err.message : String(err)}`);
 		});
+		this.#chokidarWatcher = watcher;
+		this.#watcherActive = true;
 	}
 
 	stop(): void {
@@ -236,10 +325,133 @@ export class SessionIndex {
 			clearTimeout(this.#notifyTimer);
 			this.#notifyTimer = null;
 		}
-		this.#watcher?.close();
-		this.#watcher = null;
+		this.#watcherActive = false;
+		this.#generation++;
+		this.#refreshPromise = null;
+		this.#needsFullRescan = true;
+		this.#lastFullScanAt = 0;
+		const nativeWatcher = this.#nativeWatcher;
+		this.#nativeWatcher = null;
+		nativeWatcher?.close();
+		const chokidarWatcher = this.#chokidarWatcher;
+		this.#chokidarWatcher = null;
+		void chokidarWatcher?.close().catch(() => {});
+		this.#dirtyPaths.clear();
+		this.#dirtyDirs.clear();
+		this.#knownEntries.clear();
+		this.#knownParsed.clear();
 		this.#parseCache.clear();
 		this.#textCache.clear();
+	}
+
+	#handleNativeWatchEvent(root: string, filename: string | null): void {
+		if (!filename) {
+			this.#needsFullRescan = true;
+			this.#notifyChange();
+			return;
+		}
+		const parts = filename.split(/[\\/]/).filter(Boolean);
+		if (parts.length === 0 || parts.length > MAX_WATCH_PATH_PARTS) return;
+		if (parts.length === 1) {
+			// A project directory was created, renamed, or deleted. Record only this
+			// project folder in `#dirtyDirs` instead of triggering a full 1,500+ session rescan,
+			// and always notify so newly created or renamed-in project dirs surface immediately.
+			const dirPath = join(this.#sessionsDir, parts[0]!);
+			this.#dirtyDirs.add(dirPath);
+			this.#notifyChange();
+			return;
+		}
+		const base = parts[parts.length - 1]!;
+		if (!base.endsWith(".jsonl")) {
+			// An artifact directory (`<project>/<session-stem>`) may have been deleted or renamed.
+			// Mark `<session-stem>.jsonl` dirty if tracked or if any subagent lives beneath it so
+			// deleted artifact directories never leave ghost subagents in `#knownEntries`.
+			if (parts.length === 2) {
+				const fullPath = resolve(join(root, ...parts));
+				const parentSessionPath = `${fullPath}.jsonl`;
+				const artifactPrefix = `${fullPath}${sep}`;
+				let tracked = this.#knownEntries.has(parentSessionPath);
+				if (!tracked) {
+					for (const knownKey of this.#knownEntries.keys()) {
+						if (knownKey.startsWith(artifactPrefix)) {
+							tracked = true;
+							break;
+						}
+					}
+				}
+				if (tracked) {
+					this.#dirtyPaths.add(parentSessionPath);
+					this.#notifyChange();
+				}
+			}
+			return;
+		}
+		if (parts.length >= 3 && (base.startsWith("__advisor") || base.includes(".bak"))) return;
+		this.#invalidate(join(root, ...parts));
+	}
+
+	#needsFullScanNow(): boolean {
+		return (
+			!this.#watcherActive || this.#needsFullRescan || Date.now() - this.#lastFullScanAt >= FULL_RESCAN_INTERVAL_MS
+		);
+	}
+
+	#hasPendingDirtyWork(): boolean {
+		return this.#needsFullRescan || this.#dirtyPaths.size > 0 || this.#dirtyDirs.size > 0;
+	}
+
+	/**
+	 * Deduplicate and serialize in-flight index refreshes so concurrent `list()`
+	 * calls never observe empty cleared dirty sets and return stale `#knownParsed`.
+	 */
+	async #syncIndex(): Promise<void> {
+		if (this.#refreshPromise) {
+			await this.#refreshPromise;
+			if (!this.#hasPendingDirtyWork()) return;
+		}
+		let passes = 0;
+		do {
+			if (this.#refreshPromise) {
+				await this.#refreshPromise;
+			} else if (this.#needsFullScanNow() || this.#hasPendingDirtyWork()) {
+				const run = this.#performSync().finally(() => {
+					if (this.#refreshPromise === run) this.#refreshPromise = null;
+				});
+				this.#refreshPromise = run;
+				await run;
+			} else {
+				break;
+			}
+			passes++;
+		} while (this.#watcherActive && this.#hasPendingDirtyWork() && passes < 4);
+	}
+
+	async #performSync(): Promise<void> {
+		const gen = this.#generation;
+		if (this.#needsFullScanNow()) {
+			// Clear flags BEFORE awaiting I/O so any watcher event/error arriving
+			// during `#scanDir()` is preserved for a follow-up pass.
+			this.#needsFullRescan = false;
+			this.#dirtyPaths.clear();
+			this.#dirtyDirs.clear();
+			const entries = await this.#scanDir();
+			const parsed = await mapConcurrent(entries, FS_SCAN_CONCURRENCY, entry => this.#parseEntry(entry));
+			if (this.#generation !== gen) return;
+			this.#lastFullScanAt = Date.now();
+			const nextEntries = new Map<string, SessionEntry>();
+			const nextParsed = new Map<string, CachedSessionParse>();
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i]!;
+				const key = resolve(entry.path);
+				nextEntries.set(key, entry);
+				const record = parsed[i];
+				if (record) nextParsed.set(key, record);
+			}
+			this.#knownEntries = nextEntries;
+			this.#knownParsed = nextParsed;
+		} else {
+			await this.#refreshDirtyPaths(gen);
+		}
 	}
 
 	/**
@@ -249,28 +461,9 @@ export class SessionIndex {
 	 *   own so each window sees only its project's sessions.
 	 */
 	async list(scope: "local" | "global", cwd?: string): Promise<SessionInfo[]> {
-		const entries = await this.#scanDir();
-		const parsed = await Promise.all(
-			entries.map(async entry => {
-				const record = await this.#parseSessionFile(entry.path);
-				// A transcript inside a session's artifact directory belongs to that
-				// session even when its header omitted parentSession or named it by
-				// an id. The on-disk parent is what the sidebar nests under, and it
-				// is still there after a restart.
-				if (!record || !entry.parentFile) return record;
-				const subagentHandle = extractSubagentHandle(entry.path);
-				return {
-					info: {
-						...record.info,
-						parentSessionPath: entry.parentFile,
-						subagent: true,
-						...(subagentHandle ? { subagentHandle } : {}),
-					},
-					modifiedMs: record.modifiedMs,
-					mtimeMs: record.mtimeMs,
-				};
-			}),
-		);
+		await this.#syncIndex();
+		const entries = [...this.#knownEntries.values()];
+		const parsed = [...this.#knownParsed.values()];
 		const localCwd = cwd !== undefined ? resolve(cwd) : this.#cwd;
 		const records = parsed.filter((record): record is CachedSessionParse => {
 			if (!record) return false;
@@ -366,8 +559,14 @@ export class SessionIndex {
 			throw new Error("Invalid session path");
 		}
 		await rm(target, { force: true });
+		const key = resolve(target);
 		this.#parseCache.delete(target);
+		this.#parseCache.delete(key);
 		this.#textCache.delete(target);
+		this.#textCache.delete(key);
+		this.#knownEntries.delete(key);
+		this.#knownParsed.delete(key);
+		this.#dirtyPaths.add(key);
 		this.#notifyChange();
 	}
 
@@ -474,15 +673,17 @@ export class SessionIndex {
 			const projectDirs = (await readdir(this.#sessionsDir, { withFileTypes: true })).filter(entry =>
 				entry.isDirectory(),
 			);
-			const projectFiles = await Promise.all(
-				projectDirs.map(async projectDir => {
-					const projectPath = join(this.#sessionsDir, projectDir.name);
+			const projectFiles = await mapConcurrent(projectDirs, FS_SCAN_CONCURRENCY, async projectDir => {
+				const projectPath = join(this.#sessionsDir, projectDir.name);
+				try {
 					const entries = await readdir(projectPath, { withFileTypes: true });
 					return entries
 						.filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
 						.map(entry => ({ path: join(projectPath, entry.name) }));
-				}),
-			);
+				} catch {
+					return [];
+				}
+			});
 			const sessions = projectFiles.flat();
 			// Subagent transcripts sit beside the session file (`<name>.jsonl` →
 			// `<name>/<agentId>.jsonl`, and the same again for a nested spawn).
@@ -490,7 +691,9 @@ export class SessionIndex {
 			// flat listing showed them as peers of the main session. Read them
 			// here; the watcher still ignores the artifact tree (thousands of
 			// tool files) and a parent append refreshes the list.
-			const children = await Promise.all(sessions.map(session => this.#subagentFiles(session.path)));
+			const children = await mapConcurrent(sessions, FS_SCAN_CONCURRENCY, session =>
+				this.#subagentFiles(session.path),
+			);
 			return [...sessions, ...children.flat()];
 		} catch {
 			return [];
@@ -521,16 +724,182 @@ export class SessionIndex {
 		return found;
 	}
 
+	async #parseEntry(entry: SessionEntry): Promise<CachedSessionParse | null> {
+		const record = await this.#parseSessionFile(entry.path);
+		// A transcript inside a session's artifact directory belongs to that
+		// session even when its header omitted parentSession or named it by
+		// an id. The on-disk parent is what the sidebar nests under, and it
+		// is still there after a restart.
+		if (!record || !entry.parentFile) return record;
+		const subagentHandle = extractSubagentHandle(entry.path);
+		return {
+			info: {
+				...record.info,
+				parentSessionPath: entry.parentFile,
+				subagent: true,
+				...(subagentHandle ? { subagentHandle } : {}),
+			},
+			modifiedMs: record.modifiedMs,
+			mtimeMs: record.mtimeMs,
+		};
+	}
+
 	/**
-	 * One session file changed, appeared, or vanished: forget exactly that file's
-	 * cached view and notify. Nothing else is stat'ed — the previous handler
-	 * re-fingerprinted every session in the tree on each event, so an agent
-	 * streaming into one file walked the whole directory repeatedly.
+	 * Incrementally refresh only the session files recorded in `#dirtyPaths`
+	 * (and probe subagent directories only for dirty parent sessions, plus any
+	 * single project folder in `#dirtyDirs`), leaving all untouched entries in
+	 * `#knownParsed` without any `readdir` or `stat`.
 	 */
-	#invalidate(path: string): void {
-		if (!path.endsWith(".jsonl")) return;
-		this.#parseCache.delete(path);
-		this.#textCache.delete(path);
+	async #refreshDirtyPaths(gen: number): Promise<void> {
+		if (this.#dirtyPaths.size === 0 && this.#dirtyDirs.size === 0) return;
+		const dirty = [...this.#dirtyPaths];
+		this.#dirtyPaths.clear();
+		const dirtyDirs = [...this.#dirtyDirs];
+		this.#dirtyDirs.clear();
+
+		const root = resolve(this.#sessionsDir);
+		const dirtySet = new Set(dirty.map(p => resolve(p)));
+		const toRefresh = new Map<string, SessionEntry>();
+		const dirtyTopParents = new Set<string>();
+
+		// Reconcile any dirty project directories (e.g. project dir created or removed)
+		// without re-statting already-known untouched files inside them.
+		if (dirtyDirs.length > 0) {
+			await mapConcurrent(dirtyDirs, FS_SCAN_CONCURRENCY, async projectPath => {
+				const dirPrefix = `${resolve(projectPath)}${sep}`;
+				let dirents: { name: string; isFile: () => boolean }[];
+				try {
+					dirents = await readdir(projectPath, { withFileTypes: true });
+				} catch {
+					if (this.#generation !== gen) return;
+					// Directory disappeared: drop all entries previously indexed under it.
+					for (const knownKey of [...this.#knownEntries.keys()]) {
+						if (knownKey.startsWith(dirPrefix)) {
+							this.#knownEntries.delete(knownKey);
+							this.#knownParsed.delete(knownKey);
+							this.#parseCache.delete(knownKey);
+							this.#textCache.delete(knownKey);
+						}
+					}
+					return;
+				}
+				if (this.#generation !== gen) return;
+				const liveTopKeys = new Set<string>();
+				for (const entry of dirents) {
+					if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+					const sessionPath = join(projectPath, entry.name);
+					const key = resolve(sessionPath);
+					liveTopKeys.add(key);
+					if (!this.#knownEntries.has(key)) {
+						toRefresh.set(key, { path: sessionPath });
+						dirtyTopParents.add(sessionPath);
+					}
+				}
+				// Prune top-level sessions (and their subagents) that vanished from this project dir.
+				for (const [knownKey, entry] of [...this.#knownEntries.entries()]) {
+					if (!entry.parentFile && knownKey.startsWith(dirPrefix) && !liveTopKeys.has(knownKey)) {
+						this.#knownEntries.delete(knownKey);
+						this.#knownParsed.delete(knownKey);
+						this.#parseCache.delete(knownKey);
+						this.#textCache.delete(knownKey);
+						const subPrefix = `${knownKey.slice(0, -".jsonl".length)}${sep}`;
+						for (const subKey of [...this.#knownEntries.keys()]) {
+							if (subKey.startsWith(subPrefix)) {
+								this.#knownEntries.delete(subKey);
+								this.#knownParsed.delete(subKey);
+								this.#parseCache.delete(subKey);
+								this.#textCache.delete(subKey);
+							}
+						}
+					}
+				}
+			});
+			if (this.#generation !== gen) return;
+		}
+
+		for (const dirtyPath of dirtySet) {
+			const rel = relative(root, dirtyPath);
+			if (!rel || rel.startsWith("..") || rel === ".") continue;
+			const parts = rel.split(sep).filter(Boolean);
+			if (parts.length === 2 && parts[1]!.endsWith(".jsonl")) {
+				const topSession = join(this.#sessionsDir, parts[0]!, parts[1]!);
+				const key = resolve(topSession);
+				toRefresh.set(key, { path: topSession });
+				dirtyTopParents.add(topSession);
+			} else if (parts.length >= 3 && parts[parts.length - 1]!.endsWith(".jsonl")) {
+				// Probe only the owning top-level parent's artifact dir so unrelated
+				// tool `.jsonl` files never masquerade as subagent transcripts.
+				const topSession = join(this.#sessionsDir, parts[0]!, `${parts[1]!}.jsonl`);
+				dirtyTopParents.add(topSession);
+			}
+		}
+
+		// Probe subagent dirs ONLY for dirty top-level sessions.
+		if (dirtyTopParents.size > 0) {
+			const parentList = [...dirtyTopParents];
+			const subLists = await mapConcurrent(parentList, FS_SCAN_CONCURRENCY, parentPath =>
+				this.#subagentFiles(parentPath),
+			);
+			if (this.#generation !== gen) return;
+			for (let i = 0; i < parentList.length; i++) {
+				const parentPath = parentList[i]!;
+				const subs = subLists[i] ?? [];
+				const artifactPrefix = `${resolve(parentPath).slice(0, -".jsonl".length)}${sep}`;
+				const liveSubKeys = new Set<string>();
+				for (const sub of subs) {
+					const subKey = resolve(sub.path);
+					liveSubKeys.add(subKey);
+					// With chokidar (depth: 1), subagent file changes never emit watcher events,
+					// so always check discovered subs of a dirty parent (`#parseCache` mtime:size
+					// ensures unchanged subagents cost only a single stat).
+					if (!this.#nativeWatcher || !this.#knownEntries.has(subKey) || dirtySet.has(subKey)) {
+						toRefresh.set(subKey, sub);
+					}
+					this.#knownEntries.set(subKey, sub);
+				}
+				// Prune any previously tracked subagents under this parent that vanished.
+				for (const knownKey of [...this.#knownEntries.keys()]) {
+					if (knownKey.startsWith(artifactPrefix) && !liveSubKeys.has(knownKey)) {
+						this.#knownEntries.delete(knownKey);
+						this.#knownParsed.delete(knownKey);
+						this.#parseCache.delete(knownKey);
+						this.#textCache.delete(knownKey);
+					}
+				}
+			}
+		}
+
+		if (toRefresh.size === 0) return;
+		const refreshList = [...toRefresh.entries()];
+		const results = await mapConcurrent(refreshList, FS_SCAN_CONCURRENCY, ([, entry]) => this.#parseEntry(entry));
+		if (this.#generation !== gen) return;
+		for (let i = 0; i < refreshList.length; i++) {
+			const [key, entry] = refreshList[i]!;
+			const record = results[i];
+			if (record) {
+				this.#knownEntries.set(key, entry);
+				this.#knownParsed.set(key, record);
+			} else {
+				this.#knownEntries.delete(key);
+				this.#knownParsed.delete(key);
+				this.#parseCache.delete(key);
+				this.#textCache.delete(key);
+			}
+		}
+	}
+
+	/**
+	 * One session file changed, appeared, or vanished: record it in `#dirtyPaths`
+	 * and notify. `#parseCache` stays keyed by `mtimeMs:size` so delayed OS
+	 * FSEvents replays of an already-parsed unchanged file avoid redundant parses
+	 * while any real modification (or removal) updates immediately.
+	 */
+	#invalidate(targetPath: string): void {
+		if (!targetPath.endsWith(".jsonl")) return;
+		const key = resolve(targetPath);
+		this.#textCache.delete(targetPath);
+		this.#textCache.delete(key);
+		this.#dirtyPaths.add(key);
 		this.#notifyChange();
 	}
 
@@ -546,6 +915,8 @@ export class SessionIndex {
 			this.#parseCache.set(filePath, signature, parsed);
 			return parsed;
 		} catch {
+			this.#parseCache.delete(filePath);
+			this.#textCache.delete(filePath);
 			return null;
 		}
 	}
@@ -888,9 +1259,11 @@ export class SessionIndex {
 	}
 
 	/**
-	 * Progressively widens the tail window (4x per step up to the full file) to
-	 * locate the latest conversation-moving timestamp (and optionally status when
-	 * the initial 32KB tail held only bookkeeping or a single oversized entry).
+	 * Scans backward from `size - initialWindow` in bounded chunks up to a hard
+	 * `MAX_OLDER_TAIL_SCAN_BYTES` ceiling to locate the latest conversation-moving
+	 * timestamp (and optionally status when the initial 32KB tail held only
+	 * bookkeeping or an oversized toolResult entry). Never re-reads already-scanned
+	 * tail bytes and skips oversized single lines without allocating huge buffers.
 	 */
 	async #scanOlderTail(
 		fh: FileHandle,
@@ -898,22 +1271,116 @@ export class SessionIndex {
 		initialWindow: number,
 		needStatus: boolean,
 	): Promise<{ lastActivityMs: number | null; status: SessionStatus | null }> {
-		for (let window = initialWindow * 4; ; window *= 4) {
-			const readStart = Math.max(0, size - window);
-			const buf = Buffer.alloc(size - readStart);
-			await fh.read(buf, 0, buf.length, readStart);
-			const lines = buf.toString("utf-8").split("\n");
-			let lastActivityMs: number | null = null;
-			let status: SessionStatus | null = null;
+		const minOffset = Math.max(0, size - MAX_OLDER_TAIL_SCAN_BYTES);
+		let lastActivityMs: number | null = null;
+		let status: SessionStatus | null = null;
+
+		// Seed carrySuffix with the raw partial leading bytes of the initial tail window
+		// (kept as a Buffer so multi-byte UTF-8 characters straddling chunk boundaries
+		// are concatenated before decoding and never corrupt into U+FFFD).
+		let cursor = Math.max(0, size - initialWindow);
+		let carrySuffix: Buffer = Buffer.alloc(0);
+		let carryOversized = false;
+		if (cursor > 0 && initialWindow > 0) {
+			const seedLen = Math.min(initialWindow, size - cursor);
+			const seedBuf = Buffer.alloc(seedLen);
+			const { bytesRead } = await fh.read(seedBuf, 0, seedLen, cursor);
+			const firstNl = seedBuf.subarray(0, bytesRead).indexOf(0x0a);
+			const leadingLen = firstNl === -1 ? bytesRead : firstNl;
+			if (leadingLen > MAX_TAIL_LINE_PARSE_CHARS) {
+				carryOversized = true;
+			} else if (leadingLen > 0) {
+				carrySuffix = Buffer.from(seedBuf.subarray(0, leadingLen));
+			}
+		}
+
+		let stepBytes = Math.min(OLDER_TAIL_CHUNK_BYTES, initialWindow * 4);
+		while (cursor > minOffset) {
+			const readStart = Math.max(minOffset, cursor - stepBytes);
+			const readLen = cursor - readStart;
+			const buf = Buffer.alloc(readLen);
+			const { bytesRead } = await fh.read(buf, 0, readLen, readStart);
+			cursor = readStart;
+			stepBytes = OLDER_TAIL_CHUNK_BYTES;
+			if (bytesRead === 0) break;
+
+			const slice = buf.subarray(0, bytesRead);
+			const firstNl = slice.indexOf(0x0a);
+			const lastNl = slice.lastIndexOf(0x0a);
+
+			// If this entire chunk contains zero newlines, accumulate raw bytes only while
+			// under the line-size cap; otherwise mark oversized and skip without allocating strings.
+			if (firstNl === -1) {
+				if (!carryOversized && bytesRead + carrySuffix.length <= MAX_TAIL_LINE_PARSE_CHARS) {
+					if (readStart === 0) {
+						const combined = carrySuffix.length > 0 ? Buffer.concat([slice, carrySuffix]) : slice;
+						const singleLine = combined.toString("utf-8").trim();
+						if (singleLine.charCodeAt(0) === 123) {
+							try {
+								const entry = JSON.parse(singleLine) as Record<string, unknown>;
+								if (needStatus && status === null && isStatusBearingEntry(entry)) {
+									status = this.#statusFromEntry(entry);
+								}
+								if (lastActivityMs === null && movesConversation(entry)) {
+									lastActivityMs = extractEntryTimestampMs(entry);
+								}
+							} catch {
+								// Ignore malformed/partial line.
+							}
+						}
+						carrySuffix = Buffer.alloc(0);
+					} else {
+						carrySuffix = carrySuffix.length > 0 ? Buffer.concat([slice, carrySuffix]) : Buffer.from(slice);
+					}
+				} else {
+					carrySuffix = Buffer.alloc(0);
+					carryOversized = true;
+				}
+				if (cursor <= minOffset) break;
+				continue;
+			}
+
+			// Assemble complete lines in `(firstNl, bytesRead) + carrySuffix` (or `[0, bytesRead)` at BOF).
+			const tailPartBytes = bytesRead - (lastNl + 1);
+			let joinedTailLine = "";
+			if (!carryOversized && tailPartBytes + carrySuffix.length <= MAX_TAIL_LINE_PARSE_CHARS) {
+				const tailPart = slice.subarray(lastNl + 1, bytesRead);
+				const combined =
+					carrySuffix.length > 0
+						? tailPart.length > 0
+							? Buffer.concat([tailPart, carrySuffix])
+							: carrySuffix
+						: tailPart;
+				joinedTailLine = combined.toString("utf-8");
+			}
+
+			const bodyStart = readStart === 0 ? 0 : firstNl + 1;
+			const middleText = lastNl > bodyStart ? slice.toString("utf-8", bodyStart, lastNl) : "";
+
+			// Update raw byte carry for the next older chunk from `[0, firstNl)`.
+			if (readStart > 0) {
+				if (firstNl > MAX_TAIL_LINE_PARSE_CHARS) {
+					carrySuffix = Buffer.alloc(0);
+					carryOversized = true;
+				} else {
+					carrySuffix = firstNl > 0 ? Buffer.from(slice.subarray(0, firstNl)) : Buffer.alloc(0);
+					carryOversized = false;
+				}
+			} else {
+				carrySuffix = Buffer.alloc(0);
+				carryOversized = false;
+			}
+
 			let reachedHeader = false;
-			for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
-				const line = lines[i]?.trim();
-				if (line?.charCodeAt(0) !== 123) continue;
+			const inspectLine = (rawLine: string): boolean => {
+				if (!rawLine || rawLine.length > MAX_TAIL_LINE_PARSE_CHARS) return false;
+				const line = rawLine.trim();
+				if (line.charCodeAt(0) !== 123) return false;
 				let entry: Record<string, unknown>;
 				try {
 					entry = JSON.parse(line) as Record<string, unknown>;
 				} catch {
-					continue;
+					return false;
 				}
 				if (entry.type === "session") {
 					reachedHeader = true;
@@ -924,14 +1391,25 @@ export class SessionIndex {
 				if (lastActivityMs === null && movesConversation(entry)) {
 					lastActivityMs = extractEntryTimestampMs(entry);
 				}
-				if (lastActivityMs !== null && (!needStatus || status !== null)) {
-					return { lastActivityMs, status };
+				return lastActivityMs !== null && (!needStatus || status !== null);
+			};
+
+			if (joinedTailLine && inspectLine(joinedTailLine)) {
+				return { lastActivityMs, status };
+			}
+			if (!reachedHeader && middleText) {
+				const lines = middleText.split("\n");
+				for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
+					if (inspectLine(lines[i]!)) {
+						return { lastActivityMs, status };
+					}
 				}
 			}
-			if (reachedHeader || readStart === 0) {
+			if (reachedHeader || cursor <= minOffset) {
 				return { lastActivityMs, status };
 			}
 		}
+		return { lastActivityMs, status };
 	}
 
 	#notifyChange(): void {

@@ -1,10 +1,10 @@
 import { File, X } from "lucide-react";
 import { useRef } from "react";
+import { useFileDrafts } from "../../lib/file-drafts";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll";
 import type { WorkspaceFileTab } from "./file-tabs";
-import { useFileDrafts } from "./WorkspaceFileEditor";
 
 function FileTab({
 	tab,

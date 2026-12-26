@@ -54,12 +54,43 @@ interface ModelRestorePrompt {
 	originSessionId: string | null;
 }
 
-function workspacePagePatch(page: WorkspacePageId | null): Partial<UiStore> {
+function workspacePagePatch(page: WorkspacePageId | null, state?: UiStore): Partial<UiStore> {
+	if (!page) {
+		return {
+			...CLOSED_WORKSPACE_PAGES,
+			workspacePage: null,
+			workspaceReturnSettingsTab: null,
+			workspaceReturnBots: false,
+		};
+	}
+	const returnPatch: Partial<UiStore> = state
+		? state.settingsOpen
+			? {
+					workspaceReturnSettingsTab: state.settingsTab,
+					workspaceReturnBots: state.botsOpen,
+				}
+			: state.botsOpen
+				? {
+						workspaceReturnSettingsTab: null,
+						workspaceReturnBots: true,
+					}
+				: activeWorkspacePage(state)
+					? {}
+					: {
+							workspaceReturnSettingsTab: null,
+							workspaceReturnBots: false,
+						}
+		: {
+				workspaceReturnSettingsTab: null,
+				workspaceReturnBots: false,
+			};
 	return {
 		...CLOSED_WORKSPACE_PAGES,
-		...(page && page !== "tasks" ? { [page]: true } : {}),
-		...(page ? { settingsOpen: false } : {}),
+		...(page !== "tasks" ? { [page]: true } : {}),
+		settingsOpen: false,
+		botsOpen: false,
 		workspacePage: page,
+		...returnPatch,
 	};
 }
 
@@ -111,6 +142,8 @@ interface UiStore {
 	panelVisible: boolean;
 	panelTab: PanelTab;
 	workspacePage: WorkspacePageId | null;
+	workspaceReturnSettingsTab: string | null;
+	workspaceReturnBots: boolean;
 	toolsOpen: boolean;
 	openTools: () => void;
 	closeTools: () => void;
@@ -119,6 +152,7 @@ interface UiStore {
 	closeBots: () => void;
 	openTasksPage: () => void;
 	closeTasksPage: () => void;
+	returnFromWorkspacePage: () => void;
 	returnToConversation: () => void;
 	diffScope: DiffScope;
 	/** Application log viewer (moved out of the drawer: logs are diagnostics, not workspace). */
@@ -447,15 +481,37 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	panelVisible: false,
 	panelTab: "overview",
 	workspacePage: null,
+	workspaceReturnSettingsTab: null,
+	workspaceReturnBots: false,
 	toolsOpen: false,
-	openTools: () => set(workspacePagePatch("toolsOpen")),
+	openTools: () => set(state => workspacePagePatch("toolsOpen", state)),
 	closeTools: () => set({ toolsOpen: false }),
 	botsOpen: false,
-	openBots: () => set({ ...workspacePagePatch(null), botsOpen: true }),
+	openBots: () => set({ ...workspacePagePatch(null), settingsOpen: false, botsOpen: true }),
 	closeBots: () => set({ botsOpen: false }),
-	openTasksPage: () => set(workspacePagePatch("tasks")),
+	openTasksPage: () => set(state => workspacePagePatch("tasks", state)),
 	closeTasksPage: () => {
 		if (get().workspacePage === "tasks") set({ workspacePage: null });
+	},
+	returnFromWorkspacePage: () => {
+		const state = get();
+		if (state.workspaceReturnSettingsTab) {
+			set({
+				...workspacePagePatch(null),
+				settingsOpen: true,
+				settingsTab: state.workspaceReturnSettingsTab,
+				botsOpen: state.workspaceReturnBots,
+			});
+			return;
+		}
+		if (state.workspaceReturnBots) {
+			set({
+				...workspacePagePatch(null),
+				botsOpen: true,
+			});
+			return;
+		}
+		set({ ...workspacePagePatch(null), botsOpen: false });
 	},
 	returnToConversation: () => set({ ...workspacePagePatch(null), botsOpen: false }),
 	diffScope: "repository",
@@ -467,7 +523,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	commandPaletteOpen: false,
 	modelPickerOpen: false,
 	settingsOpen: false,
-	settingsTab: "capabilities",
+	settingsTab: "gui",
 	theme: readPrepaintThemeMode(),
 	fontSize: readPrepaintFontSize(),
 	composerRows: composerSizes.composerRows.initial,
@@ -500,16 +556,17 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	shiftEnterToSend: false,
 	externalTextFiles: false,
 	toggleSidebar: () => set({ sidebarVisible: !get().sidebarVisible }),
-	// The bare toggle (title bar, shortcut) opens on Overview; links that open the
-	// drawer for a reason (Review, a file, /btw) go through setPanelTab instead.
+	// Preserve the user's last active drawer tab (and defaultPanelTab preference)
+	// when reopening the inspector, clamping to chat-compatible tabs on chat tabs.
 	togglePanel: () => {
 		const state = get();
+		const activeKind = useTabsStore.getState().tabs.find(t2 => t2.id === useTabsStore.getState().activeTabId)?.kind;
+		const nextTab = activeKind === "chat" && !CHAT_PANEL_TABS.has(state.panelTab) ? "files" : state.panelTab;
+		const closing = state.panelVisible && !activeWorkspacePage(state);
 		set({
 			dockFocus: null,
 			...workspacePagePatch(null),
-			...(state.panelVisible || activeWorkspacePage(state)
-				? { panelVisible: false }
-				: { panelVisible: true, panelTab: "overview" }),
+			...(closing ? { panelVisible: false } : { panelVisible: true, panelTab: nextTab }),
 		});
 	},
 	toolsExpandAll: { expanded: false, seq: 0 },
@@ -529,7 +586,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 		get().setPanelTab("diff");
 		if (get().panelTab === "diff") set({ diffScope: scope });
 	},
-	openLogs: () => set(workspacePagePatch("logsOpen")),
+	openLogs: () => set(state => workspacePagePatch("logsOpen", state)),
 	closeLogs: () => set({ logsOpen: false }),
 	openFilePreview: (path, line) =>
 		set({
@@ -582,15 +639,15 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	closeSettings: () => set({ settingsOpen: false }),
 	usageOpen: false,
 	providersOpen: false,
-	openUsage: () => set(workspacePagePatch("usageOpen")),
+	openUsage: () => set(state => workspacePagePatch("usageOpen", state)),
 	closeUsage: () => set({ usageOpen: false }),
-	openProviders: () => set(workspacePagePatch("providersOpen")),
+	openProviders: () => set(state => workspacePagePatch("providersOpen", state)),
 	closeProviders: () => set({ providersOpen: false }),
 	modelRolesOpen: false,
-	openModelRoles: () => set(workspacePagePatch("modelRolesOpen")),
+	openModelRoles: () => set(state => workspacePagePatch("modelRolesOpen", state)),
 	closeModelRoles: () => set({ modelRolesOpen: false }),
 	statsDashboardOpen: false,
-	openStatsDashboard: () => set(workspacePagePatch("statsDashboardOpen")),
+	openStatsDashboard: () => set(state => workspacePagePatch("statsDashboardOpen", state)),
 	closeStatsDashboard: () =>
 		set(state => ({
 			statsDashboardOpen: false,
@@ -601,7 +658,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	openFeedback: prefill => set({ feedbackOpen: true, feedbackPrefill: prefill ?? null }),
 	closeFeedback: () => set({ feedbackOpen: false, feedbackPrefill: null }),
 	modelCompareOpen: false,
-	openModelCompare: () => set(workspacePagePatch("modelCompareOpen")),
+	openModelCompare: () => set(state => workspacePagePatch("modelCompareOpen", state)),
 	closeModelCompare: () => set({ modelCompareOpen: false }),
 	benchmarkOpen: false,
 	openBenchmark: () => set({ benchmarkOpen: true }),
@@ -610,9 +667,11 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	extensionsTab: "hooks" as const,
 	inventoryOpen: false,
 	inventoryTab: "plugins" as const,
-	openExtensions: tab => set({ ...workspacePagePatch("extensionsOpen"), extensionsTab: tab ?? "hooks" }),
+	openExtensions: tab =>
+		set(state => ({ ...workspacePagePatch("extensionsOpen", state), extensionsTab: tab ?? "hooks" })),
 	closeExtensions: () => set({ extensionsOpen: false }),
-	openInventory: tab => set({ ...workspacePagePatch("inventoryOpen"), inventoryTab: tab ?? "plugins" }),
+	openInventory: tab =>
+		set(state => ({ ...workspacePagePatch("inventoryOpen", state), inventoryTab: tab ?? "plugins" })),
 	closeInventory: () => set({ inventoryOpen: false }),
 	themePickerOpen: false,
 	openThemePicker: () => set({ themePickerOpen: true }),
@@ -622,18 +681,19 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	closeThemeEditor: backToPicker => set({ themeEditor: null, themePickerOpen: backToPicker === true }),
 	modesOpen: false,
 	modesTab: "vibe" as const,
-	openModes: tab => set({ ...workspacePagePatch("modesOpen"), modesTab: tab ?? "vibe" }),
+	openModes: tab => set(state => ({ ...workspacePagePatch("modesOpen", state), modesTab: tab ?? "vibe" })),
 	closeModes: () => set({ modesOpen: false }),
 	agentHubOpen: false,
 	agentHubTab: "definitions" as const,
-	openAgentHub: tab => set({ ...workspacePagePatch("agentHubOpen"), agentHubTab: tab ?? "definitions" }),
+	openAgentHub: tab =>
+		set(state => ({ ...workspacePagePatch("agentHubOpen", state), agentHubTab: tab ?? "definitions" })),
 	closeAgentHub: () => set({ agentHubOpen: false }),
 	memoryOpen: false,
 	memoryTab: "knowledge" as MemoryTabId,
-	openMemory: tab => set(state => ({ ...workspacePagePatch("memoryOpen"), memoryTab: tab ?? state.memoryTab })),
+	openMemory: tab => set(state => ({ ...workspacePagePatch("memoryOpen", state), memoryTab: tab ?? state.memoryTab })),
 	closeMemory: () => set({ memoryOpen: false }),
 	hotkeysOpen: false,
-	openHotkeys: () => set(workspacePagePatch("hotkeysOpen")),
+	openHotkeys: () => set(state => workspacePagePatch("hotkeysOpen", state)),
 	closeHotkeys: () => set({ hotkeysOpen: false }),
 	importDialogOpen: false,
 	openImportDialog: () => set({ importDialogOpen: true }),
@@ -642,13 +702,13 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	openCopySelector: () => set({ copySelectorOpen: true }),
 	closeCopySelector: () => set({ copySelectorOpen: false }),
 	changelogOpen: false,
-	openChangelog: () => set(workspacePagePatch("changelogOpen")),
+	openChangelog: () => set(state => workspacePagePatch("changelogOpen", state)),
 	closeChangelog: () => set({ changelogOpen: false }),
 	contextReportOpen: false,
-	openContextReport: () => set(workspacePagePatch("contextReportOpen")),
+	openContextReport: () => set(state => workspacePagePatch("contextReportOpen", state)),
 	closeContextReport: () => set({ contextReportOpen: false }),
 	activeToolsOpen: false,
-	openActiveTools: () => set(workspacePagePatch("activeToolsOpen")),
+	openActiveTools: () => set(state => workspacePagePatch("activeToolsOpen", state)),
 	closeActiveTools: () => set({ activeToolsOpen: false }),
 	shareSessionOpen: false,
 	openShareSession: () => set({ shareSessionOpen: true }),
@@ -657,10 +717,10 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	openExportSession: () => set({ exportSessionOpen: true }),
 	closeExportSession: () => set({ exportSessionOpen: false }),
 	jobsOpen: false,
-	openJobs: () => set(workspacePagePatch("jobsOpen")),
+	openJobs: () => set(state => workspacePagePatch("jobsOpen", state)),
 	closeJobs: () => set({ jobsOpen: false }),
 	workspaceDirsOpen: false,
-	openWorkspaceDirs: () => set(workspacePagePatch("workspaceDirsOpen")),
+	openWorkspaceDirs: () => set(state => workspacePagePatch("workspaceDirsOpen", state)),
 	closeWorkspaceDirs: () => set({ workspaceDirsOpen: false }),
 	forceToolOpen: false,
 	openForceTool: () => set({ forceToolOpen: true }),
@@ -676,7 +736,7 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	openCollab: joinLink => set({ collabOpen: true, collabJoinLink: joinLink ?? null }),
 	closeCollab: () => set({ collabOpen: false, collabJoinLink: null }),
 	debugOpen: false,
-	openDebug: () => set(workspacePagePatch("debugOpen")),
+	openDebug: () => set(state => workspacePagePatch("debugOpen", state)),
 	closeDebug: () => set({ debugOpen: false }),
 	liveOpen: false,
 	openLive: () => set({ liveOpen: true }),
@@ -702,10 +762,10 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	armCloseTab: tabId => set({ armedCloseTab: { tabId } }),
 	cancelCloseTab: () => set({ armedCloseTab: null }),
 	prCenterOpen: false,
-	openPrCenter: () => set(workspacePagePatch("prCenterOpen")),
+	openPrCenter: () => set(state => workspacePagePatch("prCenterOpen", state)),
 	closePrCenter: () => set({ prCenterOpen: false }),
 	pluginsOpen: false,
-	openPlugins: () => set(workspacePagePatch("pluginsOpen")),
+	openPlugins: () => set(state => workspacePagePatch("pluginsOpen", state)),
 	closePlugins: () => set({ pluginsOpen: false }),
 	conversationSearchOpen: false,
 	openConversationSearch: () => set({ conversationSearchOpen: true }),
@@ -723,10 +783,10 @@ export const useUiStore = create<UiStore>()((set, get) => ({
 	openBranchPicker: () => set({ branchPickerOpen: true }),
 	closeBranchPicker: () => set({ branchPickerOpen: false }),
 	sessionTreeOpen: false,
-	openSessionTree: () => set(workspacePagePatch("sessionTreeOpen")),
+	openSessionTree: () => set(state => workspacePagePatch("sessionTreeOpen", state)),
 	closeSessionTree: () => set({ sessionTreeOpen: false }),
 	sessionInfoOpen: false,
-	openSessionInfo: () => set(workspacePagePatch("sessionInfoOpen")),
+	openSessionInfo: () => set(state => workspacePagePatch("sessionInfoOpen", state)),
 	closeSessionInfo: () => set({ sessionInfoOpen: false }),
 	sessionSwitchPrompt: null as SessionInfo | null,
 	requestSessionSwitch: session => set({ sessionSwitchPrompt: session }),

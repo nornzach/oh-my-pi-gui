@@ -122,12 +122,10 @@ function ensureQuickLauncherWindow(): BrowserWindow {
 
 	const devUrl = process.env.ELECTRON_RENDERER_URL;
 	if (devUrl) {
-		const separator = devUrl.includes("?") ? "&" : "?";
-		void win.loadURL(`${devUrl}${separator}quickLauncher=1`).catch(() => {});
+		const normalizedBase = devUrl.endsWith("/") ? devUrl : `${devUrl}/`;
+		void win.loadURL(new URL("quick-launcher.html", normalizedBase).toString()).catch(() => {});
 	} else {
-		void win
-			.loadFile(path.join(__dirname, "../renderer/index.html"), { query: { quickLauncher: "1" } })
-			.catch(() => {});
+		void win.loadFile(path.join(__dirname, "../renderer/quick-launcher.html")).catch(() => {});
 	}
 
 	launcherWin = win;

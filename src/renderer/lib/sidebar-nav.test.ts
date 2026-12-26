@@ -23,7 +23,18 @@ describe("sidebar-nav", () => {
 	it("uses the built-in primary/secondary split when no custom pin list is saved", () => {
 		const { primary, secondary } = resolveSidebarNavigation(ALL_ITEMS, null);
 		expect(primary.map(i => i.id)).toEqual([...DEFAULT_PINNED_NAV_IDS]);
-		expect(secondary.map(i => i.id)).toEqual(["plugins", "providers", "usage", "stats", "hotkeys", "feedback"]);
+		expect(secondary.map(i => i.id)).toEqual([
+			"agents",
+			"memory",
+			"plugins",
+			"pull-requests",
+			"capabilities",
+			"providers",
+			"usage",
+			"stats",
+			"hotkeys",
+			"feedback",
+		]);
 	});
 
 	it("pins an item from More into the primary list at the end or before a target item (#67)", () => {

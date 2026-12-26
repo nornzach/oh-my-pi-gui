@@ -12,9 +12,10 @@ import { setFileDraft, useFileDrafts } from "../components/panels/WorkspaceFileE
 import { useComposerStore } from "../stores/composer";
 import { useMessagesStore } from "../stores/messages";
 import { useSessionStore } from "../stores/session";
+import { DEFAULT_FOLDER, useSessionFolders } from "../stores/session-folders";
 import { type SessionTab, useTabsStore } from "../stores/tabs";
 import { useUiStore } from "../stores/ui";
-import { closeActiveTab, performTabClose, tabNeedsCloseConfirm } from "./tab-close";
+import { closeActiveTab, isTabShownInOtherFolder, performTabClose, tabNeedsCloseConfirm } from "./tab-close";
 
 interface MockOmp {
 	tabs: {
@@ -97,6 +98,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	delete (globalThis as Record<string, unknown>).window;
 	useTabsStore.getState().reset();
+	useSessionFolders.setState({ active: DEFAULT_FOLDER, folders: [], views: {}, hidden: [] });
 	useSessionStore.getState().reset();
 	useMessagesStore.getState().reset();
 	useComposerStore.getState().reset();
@@ -266,5 +268,88 @@ describe("performTabClose", () => {
 		expect(performTabClose(tab("b"))).toBe("closed");
 		expect(useUiStore.getState().armedCloseTab).toBeNull();
 		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("b"));
+	});
+});
+
+describe("session folder tab-close safety", () => {
+	it("arms a running tab closed from its only folder and kills the sidecar on confirm instead of leaving a zombie", async () => {
+		useSessionFolders.setState({
+			active: "work",
+			folders: [{ id: "work", name: "Work", parentId: DEFAULT_FOLDER, sessions: ["tab:a"] }],
+			views: { work: { order: ["tab:a"], focused: "tab:a" } },
+			hidden: [],
+		});
+		useTabsStore.setState({ tabs: [tab("a", { status: "running" })], activeTabId: "a" });
+
+		expect(isTabShownInOtherFolder(tab("a", { status: "running" }))).toBe(false);
+		expect(closeActiveTab()).toBe("armed");
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "a" });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs).toHaveLength(1);
+
+		expect(closeActiveTab()).toBe("closed");
+		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("a"));
+		expect(useTabsStore.getState().tabs).toEqual([]);
+	});
+
+	it("opens the worktree cleanup prompt when closing a worktree tab from its only folder", () => {
+		const wtTab = tab("wt", { worktree: { name: "fix", branch: "omp/gui/fix", baseCwd: "/work/base" } });
+		useSessionFolders.setState({
+			active: "work",
+			folders: [{ id: "work", name: "Work", parentId: DEFAULT_FOLDER, sessions: ["tab:wt"] }],
+			views: { work: { order: ["tab:wt"], focused: "tab:wt" } },
+			hidden: [],
+		});
+		useTabsStore.setState({ tabs: [wtTab], activeTabId: "wt" });
+
+		expect(closeActiveTab()).toBe("worktree-prompt");
+		expect(useUiStore.getState().worktreeClosePrompt).toEqual({ tabId: "wt" });
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+	});
+
+	it("arms a tab with an unsent composer draft when closed from its only folder and closes cleanly on confirm", async () => {
+		useSessionFolders.setState({
+			active: "work",
+			folders: [{ id: "work", name: "Work", parentId: DEFAULT_FOLDER, sessions: ["tab:draft"] }],
+			views: { work: { order: ["tab:draft"], focused: "tab:draft" } },
+			hidden: [],
+		});
+		useTabsStore.setState({ tabs: [tab("draft")], activeTabId: "draft" });
+		useComposerStore.setState({ draft: "important unsent prompt" });
+
+		expect(closeActiveTab()).toBe("armed");
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+
+		expect(closeActiveTab()).toBe("closed");
+		await vi.waitFor(() => expect(omp.tabs.close).toHaveBeenCalledWith("draft"));
+		expect(useTabsStore.getState().tabs).toEqual([]);
+	});
+
+	it("hides a running worktree tab without prompting or killing it when another folder still displays it", async () => {
+		const sharedTab = tab("shared", {
+			status: "running",
+			worktree: { name: "fix", branch: "omp/gui/fix", baseCwd: "/work/base" },
+		});
+		useSessionFolders.setState({
+			active: "work",
+			folders: [
+				{ id: "work", name: "Work", parentId: DEFAULT_FOLDER, sessions: ["tab:shared"] },
+				{ id: "review", name: "Review", parentId: DEFAULT_FOLDER, sessions: ["tab:shared"] },
+			],
+			views: {
+				work: { order: ["tab:shared"], focused: "tab:shared" },
+				review: { order: ["tab:shared"], focused: "tab:shared" },
+			},
+			hidden: [],
+		});
+		useTabsStore.setState({ tabs: [sharedTab], activeTabId: "shared" });
+
+		expect(isTabShownInOtherFolder(sharedTab)).toBe(true);
+		expect(closeActiveTab()).toBe("closed");
+		expect(useUiStore.getState().armedCloseTab).toBeNull();
+		expect(useUiStore.getState().worktreeClosePrompt).toBeNull();
+		await vi.waitFor(() => expect(useSessionFolders.getState().views.work?.order).toEqual([]));
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useTabsStore.getState().tabs.map(entry => entry.id)).toEqual(["shared"]);
 	});
 });

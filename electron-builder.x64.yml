@@ -21,7 +21,7 @@ protocols:
     schemes:
       - omp
 asar: true
-compression: maximum
+compression: normal
 
 mac:
   category: public.app-category.developer-tools

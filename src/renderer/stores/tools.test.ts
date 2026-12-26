@@ -290,4 +290,118 @@ describe("tools store delta-mode streaming", () => {
 		]);
 		expect(store.getState().activeTools.get("bad:1")?.args).toEqual({});
 	});
+
+	it("tracks O(1) liveToolCount, clears transient buffers on settle, and appends hydrated messages without rebuilding settled entries", () => {
+		const store = createToolsStore();
+		expect(store.getState().liveToolCount).toBe(0);
+
+		store.getState().applyEvents([
+			messageStart,
+			argsDelta('{"path":"a.ts"}'),
+			callEnd("c1"),
+			start("c1"),
+			{
+				type: "tool_execution_update",
+				toolCallId: "c1",
+				toolName: "read",
+				args: {},
+				partialResult: { content: [{ type: "text", text: "streaming chunk" }] },
+			},
+		]);
+		expect(store.getState().liveToolCount).toBe(1);
+		expect(store.getState().activeTools.get("c1")?.partialResult).not.toBeNull();
+
+		// tool_execution_end releases partialResult + streamingArgs and decrements liveToolCount.
+		store.getState().applyEvents([finish("c1")]);
+		expect(store.getState().liveToolCount).toBe(0);
+		expect(store.getState().activeTools.get("c1")).toMatchObject({
+			status: "done",
+			partialResult: null,
+			streamingArgs: "",
+		});
+
+		// agent_end preserves partialResult on aborted tools while clearing streamingArgs.
+		store.getState().applyEvents([
+			start("c2"),
+			{
+				type: "tool_execution_update",
+				toolCallId: "c2",
+				toolName: "read",
+				args: {},
+				partialResult: { content: [{ type: "text", text: "partial before abort" }] },
+			},
+			{ type: "agent_end", messages: [] },
+		]);
+		expect(store.getState().liveToolCount).toBe(0);
+		expect(store.getState().activeTools.get("c2")).toMatchObject({
+			status: "aborted",
+			streamingArgs: "",
+			partialResult: { content: [{ type: "text", text: "partial before abort" }] },
+		});
+
+		// appendHydratedMessages preserves settled entry object identity while pairing new slices.
+		store.getState().hydrateMessages([call("h1"), result("h1")], { turnIsLive: true });
+		const settledRef = store.getState().activeTools.get("h1");
+		expect(store.getState().liveToolCount).toBe(0);
+
+		store.getState().appendHydratedMessages([call("h2")], { turnIsLive: true });
+		expect(store.getState().activeTools.get("h1")).toBe(settledRef);
+		expect(store.getState().activeTools.get("h2")?.status).toBe("running");
+		expect(store.getState().liveToolCount).toBe(1);
+
+		store.getState().appendHydratedMessages([result("h2")], { turnIsLive: false });
+		expect(store.getState().activeTools.get("h1")).toBe(settledRef);
+		expect(store.getState().activeTools.get("h2")?.status).toBe("done");
+		expect(store.getState().liveToolCount).toBe(0);
+	});
+
+	it("mergeHistoricalMessages inserts only missing historical entries without clobbering live tools or liveToolCount", () => {
+		const store = createToolsStore();
+		const oldCall = call("old-1");
+		const oldRes = result("old-1");
+		const oldUnanswered = call("old-aborted");
+		const tailCall = call("tail-1");
+		const tailRes = result("tail-1");
+		const liveCall = call("live-1");
+
+		// Fast-tail paints the tail page first.
+		store.getState().hydrateMessages([tailCall, tailRes], { turnIsLive: false });
+		const tailRef = store.getState().activeTools.get("tail-1");
+		// A live tool starts executing while earlier pages are still backfilling.
+		store.getState().applyEvents([{ type: "message_end", message: liveCall }, start("live-1")]);
+		const liveRef = store.getState().activeTools.get("live-1");
+		expect(store.getState().liveToolCount).toBe(1);
+		expect(liveRef?.status).toBe("running");
+
+		// Backfill completes with older messages prepended; live events arrived so
+		// mergeHistoricalMessages runs instead of full hydrateMessages.
+		store.getState().mergeHistoricalMessages([oldCall, oldRes, oldUnanswered, tailCall, tailRes, liveCall]);
+
+		expect(store.getState().liveToolCount).toBe(1);
+		expect(store.getState().activeTools.get("tail-1")).toBe(tailRef);
+		expect(store.getState().activeTools.get("live-1")).toBe(liveRef);
+		expect(store.getState().activeTools.get("live-1")?.status).toBe("running");
+		expect(store.getState().activeTools.get("old-1")?.status).toBe("done");
+		expect(store.getState().activeTools.get("old-aborted")?.status).toBe("aborted");
+
+		// Reused raw provider call IDs across prepended history and already-bound tail/live calls
+		// get distinct non-colliding keys without clobbering latestToolEntry.
+		const reusedOld = call("read:0");
+		const reusedOldRes = result("read:0");
+		const reusedTail = call("read:0");
+		const reusedTailRes = result("read:0");
+		const reusedStore = createToolsStore();
+		reusedStore.getState().hydrateMessages([reusedTail, reusedTailRes], { turnIsLive: false });
+		reusedStore.getState().applyEvents([start("read:0")]);
+		expect(reusedStore.getState().liveToolCount).toBe(1);
+
+		reusedStore.getState().mergeHistoricalMessages([reusedOld, reusedOldRes, reusedTail, reusedTailRes]);
+		const oldBlock = (reusedOld.content as Array<{ type: string; id: string }>)[0]!;
+		const tailBlock = (reusedTail.content as Array<{ type: string; id: string }>)[0]!;
+		expect(toolEntryKey(oldBlock)).not.toBe(toolEntryKey(tailBlock));
+		expect(reusedStore.getState().activeTools.get(toolEntryKey(oldBlock))?.status).toBe("done");
+		expect(reusedStore.getState().activeTools.get(toolEntryKey(tailBlock))?.status).toBe("done");
+		expect(reusedStore.getState().latestToolEntry("read:0")?.status).toBe("running");
+		expect(reusedStore.getState().liveToolCount).toBe(1);
+	});
 });

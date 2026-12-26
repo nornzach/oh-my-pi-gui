@@ -1,5 +1,5 @@
 import { createStore } from "zustand/vanilla";
-import type { SubagentFrame, SubagentSnapshot, SubagentSubscriptionLevel } from "../../shared/rpc-types";
+import type { AgentProgress, SubagentFrame, SubagentSnapshot, SubagentSubscriptionLevel } from "../../shared/rpc-types";
 import { describeError } from "../lib/errors";
 import { activeTabCommand, createScopedStoreHook, type TabCommand } from "./session-runtime-context";
 
@@ -29,7 +29,7 @@ export interface SubagentsStore {
 	 * finished agents vanish from the UI on every poll. Best-effort — a
 	 * failed fetch leaves frame-driven state untouched.
 	 */
-	refresh: (options?: { expect?: () => boolean }) => Promise<void>;
+	refresh: (options?: { expect?: () => boolean; force?: boolean }) => Promise<void>;
 	reset: () => void;
 }
 
@@ -73,8 +73,110 @@ function mergeFetchedSnapshot(fresh: SubagentNode, prev: SubagentNode): Subagent
 	};
 }
 
+function recentToolEqual(
+	a: AgentProgress["recentTools"][number] | undefined,
+	b: AgentProgress["recentTools"][number] | undefined,
+): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.tool === b.tool && a.args === b.args && a.endMs === b.endMs;
+}
+
+function modelOverrideEqual(a: AgentProgress["modelOverride"], b: AgentProgress["modelOverride"]): boolean {
+	if (a === b) return true;
+	if (!Array.isArray(a) || !Array.isArray(b)) return false;
+	return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function extractedToolDataEqual(a: AgentProgress["extractedToolData"], b: AgentProgress["extractedToolData"]): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	const keysA = Object.keys(a);
+	const keysB = Object.keys(b);
+	if (keysA.length !== keysB.length) return false;
+	for (const key of keysA) {
+		if (!Object.hasOwn(b, key)) return false;
+		const arrA = a[key];
+		const arrB = b[key];
+		if (arrA === arrB) continue;
+		if (!Array.isArray(arrA) || !Array.isArray(arrB) || arrA.length !== arrB.length) return false;
+		if (arrA.length > 0 && JSON.stringify(arrA) !== JSON.stringify(arrB)) return false;
+	}
+	return true;
+}
+
+function progressShallowEqual(a: AgentProgress | undefined, b: AgentProgress | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	const aTools = a.recentTools ?? [];
+	const bTools = b.recentTools ?? [];
+	const aOutput = a.recentOutput ?? [];
+	const bOutput = b.recentOutput ?? [];
+	return (
+		a.index === b.index &&
+		a.id === b.id &&
+		a.agent === b.agent &&
+		a.agentSource === b.agentSource &&
+		a.status === b.status &&
+		a.task === b.task &&
+		a.assignment === b.assignment &&
+		a.description === b.description &&
+		a.lastIntent === b.lastIntent &&
+		a.currentTool === b.currentTool &&
+		a.currentToolArgs === b.currentToolArgs &&
+		a.currentToolIntent === b.currentToolIntent &&
+		a.currentToolStartMs === b.currentToolStartMs &&
+		a.toolCount === b.toolCount &&
+		a.requests === b.requests &&
+		a.tokens === b.tokens &&
+		a.contextTokens === b.contextTokens &&
+		a.contextWindow === b.contextWindow &&
+		a.cost === b.cost &&
+		a.durationMs === b.durationMs &&
+		modelOverrideEqual(a.modelOverride, b.modelOverride) &&
+		a.modelRole === b.modelRole &&
+		a.resolvedModel === b.resolvedModel &&
+		a.resolvedModelIsFallback === b.resolvedModelIsFallback &&
+		extractedToolDataEqual(a.extractedToolData, b.extractedToolData) &&
+		aTools.length === bTools.length &&
+		(aTools.length === 0 ||
+			(recentToolEqual(aTools[0], bTools[0]) &&
+				recentToolEqual(aTools[aTools.length - 1], bTools[bTools.length - 1]))) &&
+		aOutput.length === bOutput.length &&
+		(aOutput.length === 0 ||
+			(aOutput[0] === bOutput[0] && aOutput[aOutput.length - 1] === bOutput[bOutput.length - 1])) &&
+		a.retryState?.attempt === b.retryState?.attempt &&
+		a.retryState?.errorMessage === b.retryState?.errorMessage &&
+		a.retryFailure?.attempt === b.retryFailure?.attempt &&
+		a.retryFailure?.errorMessage === b.retryFailure?.errorMessage
+	);
+}
+
+function snapshotShallowEqual(a: SubagentNode, b: SubagentNode): boolean {
+	if (a === b) return true;
+	return (
+		a.id === b.id &&
+		a.index === b.index &&
+		a.agent === b.agent &&
+		a.agentSource === b.agentSource &&
+		a.description === b.description &&
+		a.status === b.status &&
+		a.live === b.live &&
+		a.task === b.task &&
+		a.assignment === b.assignment &&
+		a.sessionFile === b.sessionFile &&
+		a.lastUpdate === b.lastUpdate &&
+		a.spawnedAt === b.spawnedAt &&
+		a.parentToolCallId === b.parentToolCallId &&
+		a.parentSubagentId === b.parentSubagentId &&
+		a.kind === b.kind &&
+		progressShallowEqual(a.progress, b.progress)
+	);
+}
+
 export const createSubagentsStore = (command: TabCommand = activeTabCommand) => {
 	let refreshVersion = 0;
+	let inFlightRefresh: Promise<void> | null = null;
 	return createStore<SubagentsStore>()((set, get) => ({
 		subagents: new Map(),
 		error: null,
@@ -141,6 +243,7 @@ export const createSubagentsStore = (command: TabCommand = activeTabCommand) => 
 		},
 		setSnapshots: snapshots => {
 			refreshVersion++;
+			inFlightRefresh = null;
 			const subagents = new Map<string, SubagentNode>();
 			for (const snap of snapshots) {
 				const normalized = normalizeSnapshot(snap);
@@ -149,51 +252,93 @@ export const createSubagentsStore = (command: TabCommand = activeTabCommand) => 
 			set({ subagents });
 		},
 		refresh: async options => {
+			if (!options?.force && !options?.expect && inFlightRefresh !== null) {
+				return inFlightRefresh;
+			}
 			const version = ++refreshVersion;
+			if (options?.expect) {
+				inFlightRefresh = null;
+			}
 			const before = get().subagents;
+			const run = (async () => {
+				try {
+					const res = await command({ type: "get_subagents" });
+					// Post-await guard: the poll may have been sent for a tab/session
+					// that is no longer foreground — its snapshots must not merge into
+					// the new session's store.
+					if (version !== refreshVersion || (options?.expect && !options.expect())) return;
+					if (!res.success) {
+						set({ error: describeError(res.error) });
+						return;
+					}
+					const data = res.data as { subagents?: SubagentNode[] } | undefined;
+					if (!data?.subagents) {
+						if (get().error !== null) set({ error: null });
+						return;
+					}
+					const current = get().subagents;
+					const fetched = new Map<string, SubagentNode>();
+					for (const snap of data.subagents) {
+						const normalized = normalizeSnapshot(snap);
+						fetched.set(normalized.id, normalized);
+					}
+					// Known rows keep their place: the roster reads this map's order as
+					// spawn order, and a poll must not reshuffle it. New rows follow in
+					// the server's order, which is spawn order too.
+					let changed = false;
+					const subagents = new Map<string, SubagentNode>();
+					for (const [id, node] of current) {
+						const fresh = fetched.get(id);
+						if (fresh) {
+							if (node !== before.get(id)) {
+								subagents.set(id, node);
+							} else {
+								const merged = mergeFetchedSnapshot(fresh, node);
+								if (snapshotShallowEqual(node, merged)) {
+									subagents.set(id, node);
+								} else {
+									subagents.set(id, merged);
+									changed = true;
+								}
+							}
+						} else if (!LIVE_STATUSES[node.status] || node !== before.get(id)) {
+							// Terminal rows the server has forgotten survive the merge — see the
+							// refresh docstring (RPC registry deletes completed/failed agents).
+							subagents.set(id, node);
+						} else {
+							changed = true;
+						}
+					}
+					for (const [id, fresh] of fetched) {
+						if (!subagents.has(id)) {
+							subagents.set(id, fresh);
+							changed = true;
+						}
+					}
+					if (!changed && subagents.size === current.size) {
+						if (get().error !== null) set({ error: null });
+						return;
+					}
+					set({ subagents, error: null });
+				} catch (cause) {
+					// Best-effort poll: frames + hydration remain authoritative. The
+					// failure is still recorded so the empty roster can name it.
+					if (version !== refreshVersion || (options?.expect && !options.expect())) return;
+					set({ error: describeError(cause) });
+				}
+			})();
+			if (!options?.expect) {
+				inFlightRefresh = run;
+			}
 			try {
-				const res = await command({ type: "get_subagents" });
-				// Post-await guard: the poll may have been sent for a tab/session
-				// that is no longer foreground — its snapshots must not merge into
-				// the new session's store.
-				if (version !== refreshVersion || (options?.expect && !options.expect())) return;
-				if (!res.success) {
-					set({ error: describeError(res.error) });
-					return;
-				}
-				const data = res.data as { subagents?: SubagentNode[] } | undefined;
-				if (!data?.subagents) {
-					set({ error: null });
-					return;
-				}
-				const current = get().subagents;
-				const fetched = new Map<string, SubagentNode>();
-				for (const snap of data.subagents) {
-					const normalized = normalizeSnapshot(snap);
-					fetched.set(normalized.id, normalized);
-				}
-				// Known rows keep their place: the roster reads this map's order as
-				// spawn order, and a poll must not reshuffle it. New rows follow in
-				// the server's order, which is spawn order too.
-				const subagents = new Map<string, SubagentNode>();
-				for (const [id, node] of current) {
-					const fresh = fetched.get(id);
-					if (fresh) subagents.set(id, node !== before.get(id) ? node : mergeFetchedSnapshot(fresh, node));
-					// Terminal rows the server has forgotten survive the merge — see the
-					// refresh docstring (RPC registry deletes completed/failed agents).
-					else if (!LIVE_STATUSES[node.status] || node !== before.get(id)) subagents.set(id, node);
-				}
-				for (const [id, fresh] of fetched) if (!subagents.has(id)) subagents.set(id, fresh);
-				set({ subagents, error: null });
-			} catch (cause) {
-				// Best-effort poll: frames + hydration remain authoritative. The
-				// failure is still recorded so the empty roster can name it.
-				if (version !== refreshVersion || (options?.expect && !options.expect())) return;
-				set({ error: describeError(cause) });
+				await run;
+			} finally {
+				if (inFlightRefresh === run) inFlightRefresh = null;
 			}
 		},
 		reset: () => {
 			refreshVersion++;
+			inFlightRefresh = null;
 			set({ subagents: new Map(), error: null });
 		},
 	}));

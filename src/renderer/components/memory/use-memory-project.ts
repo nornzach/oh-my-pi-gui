@@ -55,6 +55,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	const [overview, setOverview] = useState<RpcMemoryOverview | null>(null);
 	const overviewRootRef = useRef<string | null>(null);
 	overviewRootRef.current = overview?.root ?? null;
+	const loadedCwdRef = useRef<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const request = useRef(0);
@@ -72,6 +73,7 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 	/** Accept an overview only for the project still on screen. */
 	const accept = useCallback((next: RpcMemoryOverview | undefined, forCwd: string) => {
 		if (!mountedRef.current || !next || cwdRef.current !== forCwd) return;
+		loadedCwdRef.current = forCwd;
 		setOverview(next);
 		setError(null);
 	}, []);
@@ -92,16 +94,28 @@ export function useMemoryProject(open: boolean, cwd: string | null): MemoryProje
 		}
 	}, [accept, connected, cwd, rpc]);
 
-	// A new project starts from a blank page rather than the previous one's data.
+	// A new project starts from a blank page rather than the previous one's data,
+	// whereas reopening the same project renders its cached overview immediately (SWR)
+	// while revalidating in the background.
 	useEffect(() => {
 		request.current += 1;
-		setOverview(null);
 		setError(null);
 		if (!open || !cwd) {
+			if (!cwd || loadedCwdRef.current !== cwd) {
+				loadedCwdRef.current = null;
+				setOverview(null);
+			}
 			setLoading(false);
 			return;
 		}
-		setLoading(true);
+		const sameProjectCached = loadedCwdRef.current === cwd && overviewRootRef.current !== null;
+		if (!sameProjectCached) {
+			loadedCwdRef.current = null;
+			setOverview(null);
+			setLoading(true);
+		} else {
+			setLoading(false);
+		}
 		void reload();
 		return () => {
 			request.current += 1;

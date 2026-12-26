@@ -241,7 +241,7 @@ kbd,
 }
 
 :root[data-platform="darwin"]:not([data-fullscreen]) {
-	--omp-caption-left: 78px;
+	--omp-caption-left: 74px;
 }
 
 :root:is([data-platform="win32"], [data-platform="linux"]):not([data-fullscreen]) {
@@ -252,11 +252,17 @@ kbd,
 .omp-window-caption {
 	display: none;
 	flex-shrink: 0;
-	height: 46px; /* The rows under it line up with the header's second row. */
+	height: 36px; /* Matches the compact TitleBar height. */
 }
 
 :root[data-platform="darwin"]:not([data-fullscreen]) .omp-window-caption {
 	display: block;
+}
+
+/* Sidebar top caption bar: clears macOS traffic lights on the left and hosts the sidebar collapse button. */
+.omp-sidebar-caption {
+	height: 36px;
+	padding-left: var(--omp-caption-left);
 }
 
 /* Whichever pane reaches a top corner leaves room for the controls there. */
@@ -291,14 +297,6 @@ kbd,
 
 .omp-workspace-page {
 	container: omp-workspace-page / inline-size;
-}
-
-.omp-workspace-page-header {
-	padding-right: max(1rem, var(--omp-caption-right));
-}
-
-[data-sidebar="closed"] .omp-workspace-page-header {
-	padding-left: calc(var(--omp-caption-left) + 0.75rem);
 }
 
 @container omp-workspace-page (max-width: 570px) {
@@ -956,18 +954,10 @@ kbd,
 	-webkit-app-region: no-drag;
 }
 
-/* Seven views share the header: only the selected one prints its name, and
-   a narrow drawer keeps icons only. */
-.omp-inspector-tab-label {
-	display: none;
-}
-
-[aria-pressed="true"] > .omp-inspector-tab-label {
-	display: inline;
-}
-
-@container omp-inspector (max-width: 400px) {
-	[aria-pressed="true"] > .omp-inspector-tab-label {
+/* Inspector view switcher: icon buttons stay fixed-width so clicking never shifts
+   sibling tabs; the active view's title sits beside the strip when width permits. */
+@container omp-inspector (max-width: 380px) {
+	.omp-inspector-active-label {
 		display: none;
 	}
 }
@@ -983,8 +973,6 @@ kbd,
 	overflow-x: auto;
 }
 
-/* Before that track has to scroll, the tabs give up their label and padding,
-   so every one of them still fits at the panel's narrowest. */
 @container omp-inspector (max-width: 520px) {
 	:root:is([data-platform="win32"], [data-platform="linux"]):not([data-fullscreen])
 		.omp-inspector-header
@@ -996,15 +984,13 @@ kbd,
 		.omp-inspector-header
 		> .omp-segmented
 		> button {
-		flex: 0 1 34px;
+		flex: 0 1 28px;
 		min-width: 22px;
 		padding-inline: 0;
 	}
 
 	:root:is([data-platform="win32"], [data-platform="linux"]):not([data-fullscreen])
-		.omp-inspector-header
-		[aria-pressed="true"]
-		> .omp-inspector-tab-label {
+		.omp-inspector-active-label {
 		display: none;
 	}
 }
@@ -1326,11 +1312,14 @@ kbd,
 }
 
 /* Pause all CSS animations (including Tailwind .animate-spin / .animate-pulse)
-   while the window is hidden, minimized, or in the tray so background windows
-   burn zero compositor/CPU frames (#120). */
+   while the window is hidden, minimized, in the tray, or inside an occluded
+   [inert] shell so hidden surfaces burn zero compositor/CPU frames (#120, #140). */
 :root[data-window-hidden="true"] *,
 :root[data-window-hidden="true"] *::before,
-:root[data-window-hidden="true"] *::after {
+:root[data-window-hidden="true"] *::after,
+[inert] *,
+[inert] *::before,
+[inert] *::after {
 	animation-play-state: paused !important;
 }
 

@@ -26,6 +26,7 @@ import type {
 	TabStatus,
 } from "../../shared/ipc-types";
 import type { ExtensionUIRequest, RpcResponse, RpcSessionState } from "../../shared/rpc-types";
+import { tabAwaitsTranscript } from "../components/chat/chat-stream-utils";
 import { hydrateTabSession, notifyBackgroundSettle } from "../hooks/use-rpc-events";
 import { basename } from "../lib/format";
 import { translate } from "../lib/i18n";
@@ -42,6 +43,8 @@ import {
 } from "./composer";
 import type { ExtensionUiStore } from "./extension-ui";
 import { useForkHandoffStore } from "./fork-handoff";
+import type { MessagesStore } from "./messages";
+import type { ModelStore } from "./model";
 import {
 	type PendingPlanProposal,
 	type PlanApprovalStore,
@@ -141,6 +144,7 @@ let ratioFlushTimer: NodeJS.Timeout | null = null;
  */
 const closedTabIds = new Set<string>();
 const closingTabIds = new Set<string>();
+const pendingSessionBindTabs = new Set<string>();
 let pendingRouteTabId: string | null = null;
 
 export function isTabClosed(tabId: string): boolean {
@@ -226,6 +230,72 @@ export function visibleTabIds(state: Pick<TabsStore, "activeTabId" | "split">): 
 	return state.activeTabId ? [state.activeTabId] : [];
 }
 
+/**
+ * Switch a ready/running tab onto its `pendingSessionPath` (if needed), clear
+ * `pendingSessionPath` ONLY once the target session is bound, and hydrate its
+ * persisted transcript without ever flashing the pre-switch blank session.
+ */
+async function bindPendingTabSession(tabId: string): Promise<void> {
+	if (isTabClosed(tabId) || isTabClosing(tabId) || pendingSessionBindTabs.has(tabId)) return;
+	const initialTab = useTabsStore.getState().tabs.find(entry => entry.id === tabId);
+	const sessionPath = initialTab?.pendingSessionPath;
+	if (!initialTab || !sessionPath) return;
+	pendingSessionBindTabs.add(tabId);
+	try {
+		// A sidecar spawned WITH --session is already on the pending session by the
+		// time it reports ready: switching again would abort the in-flight resume.
+		// Gate on get_state and only switch when the sidecar's sessionFile differs.
+		const runtime = ensureTabRuntime(tabId);
+		const currentState = await runtime.command({ type: "get_state" });
+		if (isTabClosed(tabId) || isTabClosing(tabId)) return;
+		const liveBeforeSwitch = useTabsStore.getState().tabs.find(entry => entry.id === tabId);
+		if (!liveBeforeSwitch) return;
+		if (liveBeforeSwitch.pendingSessionPath && liveBeforeSwitch.pendingSessionPath !== sessionPath) return;
+		const currentFile =
+			currentState.success && currentState.data != null
+				? (currentState.data as RpcSessionState).sessionFile
+				: undefined;
+		if (currentFile !== sessionPath) {
+			const response = await runtime.command({ type: "switch_session", sessionPath });
+			if (!response.success) {
+				useTabsStore.setState(current => ({
+					tabs: current.tabs.map(entry =>
+						entry.id === tabId && entry.pendingSessionPath === sessionPath
+							? { ...entry, pendingSessionPath: undefined }
+							: entry,
+					),
+				}));
+				sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState().markTranscriptHydrated();
+				toast({ variant: "error", title: translate("sidebar.openFailed"), message: response.error });
+				return;
+			}
+		}
+		useTabsStore.setState(current => ({
+			tabs: current.tabs.map(entry =>
+				entry.id === tabId && entry.pendingSessionPath === sessionPath
+					? { ...entry, sessionPath: entry.sessionPath ?? sessionPath, pendingSessionPath: undefined }
+					: entry,
+			),
+		}));
+		const settledTab = useTabsStore.getState().tabs.find(entry => entry.id === tabId);
+		if (settledTab) {
+			sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().setStatus("ready", settledTab.cwd);
+		}
+		await hydrateTabSession(tabId);
+	} catch (error) {
+		useTabsStore.setState(current => ({
+			tabs: current.tabs.map(entry =>
+				entry.id === tabId && entry.pendingSessionPath === sessionPath
+					? { ...entry, pendingSessionPath: undefined }
+					: entry,
+			),
+		}));
+		sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState().markTranscriptHydrated();
+		toast({ variant: "error", title: translate("sidebar.openFailed"), message: String(error) });
+	} finally {
+		pendingSessionBindTabs.delete(tabId);
+	}
+}
 /** The split pair holding `tabId`, if any. */
 export function groupOf(groups: readonly SplitLayout[], tabId: string | null | undefined): SplitLayout | null {
 	if (!tabId) return null;
@@ -383,7 +453,7 @@ export interface TabsStore {
 	}) => Promise<string | null>;
 	refreshFolderView: () => Promise<void>;
 	selectFolder: (id: string) => Promise<void>;
-	closeFolderTab: (id: string) => Promise<void>;
+	closeFolderTab: (id: string, options?: { forceRelease?: boolean }) => Promise<void>;
 	releaseUnreferencedTab: (id: string) => Promise<void>;
 	/** Set a tab's `browsing` mark: the sidebar switched it in place, or a turn started in it. */
 	setBrowsing: (id: string, browsing: boolean) => void;
@@ -516,7 +586,11 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			toast({ variant: "error", title: translate("tabs.switchFailed"), message: String(error) });
 			const converged = await reconcileTabsWith(routeRejected && id ? new Set([id]) : undefined);
 			if (version !== switchVersion) return;
-			if (id && converged && get().activeTabId === id) await hydrateTabSession(id);
+			if (id && converged && get().activeTabId === id) {
+				const activeTab = get().tabs.find(tab => tab.id === id);
+				if (activeTab?.pendingSessionPath) await bindPendingTabSession(id);
+				else await hydrateTabSession(id);
+			}
 			return;
 		}
 		if (version !== switchVersion) return;
@@ -536,8 +610,12 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			hydrate.map(async tabId => {
 				const routedTab = get().tabs.find(tab => tab.id === tabId);
 				if (routedTab?.status !== "ready" && routedTab?.status !== "running") return;
+				if (routedTab.pendingSessionPath) {
+					await bindPendingTabSession(tabId);
+					return;
+				}
 				sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().setStatus("ready", routedTab.cwd);
-				await hydrateTabSession(tabId);
+				await hydrateTabSession(tabId, undefined, undefined, { coalesce: true });
 			}),
 		);
 	};
@@ -557,18 +635,31 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		// Zustand so synchronous subscribers (e.g. active-tab banner/heartbeat sync) never
 		// observe a missing or stale runtime for any reconciled tab.
 		const prevById = new Map(get().tabs.map(tab => [tab.id, tab]));
+		const replacedTabIds = new Set<string>();
 		for (const info of list) {
 			if (closedTabIds.has(info.tabId) || closingTabIds.has(info.tabId)) continue;
 			const existing = prevById.get(info.tabId);
+			const awaitingPendingBind =
+				Boolean(existing?.pendingSessionPath) && info.sessionPath !== existing?.pendingSessionPath;
+			const runtimeSession = sessionRuntimeStore<SessionStore>(info.tabId, "session")?.getState();
+			const prevSessionId = existing?.sessionId ?? (runtimeSession?.sessionId || undefined);
+			const prevSessionPath = existing?.sessionPath ?? (runtimeSession?.sessionFile || undefined);
 			const sessionChanged =
-				(existing?.sessionId !== undefined &&
-					info.sessionId !== undefined &&
-					existing.sessionId !== info.sessionId) ||
-				(existing?.sessionPath !== undefined &&
-					info.sessionPath !== undefined &&
-					existing.sessionPath !== info.sessionPath);
-			if (sessionChanged) replaceTabRuntime(info.tabId);
-			else ensureTabRuntime(info.tabId);
+				!awaitingPendingBind &&
+				((prevSessionId !== undefined && info.sessionId !== undefined && prevSessionId !== info.sessionId) ||
+					(prevSessionPath !== undefined &&
+						info.sessionPath !== undefined &&
+						prevSessionPath !== info.sessionPath));
+			if (sessionChanged) {
+				replaceTabRuntime(info.tabId);
+				replacedTabIds.add(info.tabId);
+			} else {
+				ensureTabRuntime(info.tabId);
+			}
+			const tabCwd = info.cwd || existing?.cwd || "";
+			if (tabCwd) {
+				sessionRuntimeStore<ModelStore>(info.tabId, "model")?.getState().bindWorkspaceCwd(tabCwd);
+			}
 		}
 		set(state => {
 			const leftovers = new Map(state.tabs.map(tab => [tab.id, tab]));
@@ -580,14 +671,12 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				}
 				const existing = leftovers.get(info.tabId);
 				leftovers.delete(info.tabId);
-				const sessionChanged =
-					(existing?.sessionId !== undefined &&
-						info.sessionId !== undefined &&
-						existing.sessionId !== info.sessionId) ||
-					(existing?.sessionPath !== undefined &&
-						info.sessionPath !== undefined &&
-						existing.sessionPath !== info.sessionPath);
-				merged.push({
+				const awaitingPendingBind =
+					Boolean(existing?.pendingSessionPath) && info.sessionPath !== existing?.pendingSessionPath;
+				const pendingResolved =
+					Boolean(existing?.pendingSessionPath) && info.sessionPath === existing?.pendingSessionPath;
+				const sessionChanged = replacedTabIds.has(info.tabId);
+				const nextTab: SessionTab = {
 					id: info.tabId,
 					folderTabId: info.folderTabId,
 					cwd: info.cwd || existing?.cwd || "",
@@ -597,19 +686,34 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					kind: info.kind ?? existing?.kind ?? "agent",
 					placeholder: info.placeholder ?? existing?.placeholder,
 					worktree: info.worktree ?? existing?.worktree,
-					title:
-						info.title === undefined ? (sessionChanged ? undefined : existing?.title) : (info.title ?? undefined),
-					sessionPath: info.sessionPath === undefined ? existing?.sessionPath : (info.sessionPath ?? undefined),
-					sessionId: info.sessionId ?? existing?.sessionId,
+					title: awaitingPendingBind
+						? existing?.title
+						: info.title === undefined
+							? sessionChanged
+								? undefined
+								: existing?.title
+							: (info.title ?? undefined),
+					sessionPath: awaitingPendingBind
+						? (existing?.sessionPath ?? existing?.pendingSessionPath)
+						: info.sessionPath === undefined
+							? existing?.sessionPath
+							: (info.sessionPath ?? undefined),
+					sessionId: awaitingPendingBind
+						? existing?.sessionId
+						: (info.sessionId ?? (sessionChanged ? undefined : existing?.sessionId)),
 					unreadDone: sessionChanged ? false : (existing?.unreadDone ?? false),
 					attention: sessionChanged
 						? undefined
 						: info.attention === undefined
 							? existing?.attention
 							: (info.attention ?? undefined),
-					pendingSessionPath: existing?.pendingSessionPath,
+					pendingSessionPath: pendingResolved ? undefined : existing?.pendingSessionPath,
 					browsing: info.status === "running" ? undefined : existing?.browsing,
-				});
+				};
+				if (!tabAwaitsTranscript(nextTab)) {
+					sessionRuntimeStore<MessagesStore>(info.tabId, "messages")?.getState().markTranscriptHydrated();
+				}
+				merged.push(nextTab);
 			}
 			// Keep renderer-known tabs the reply missed (e.g. spawned mid-reply),
 			// except tabs explicitly closed/closing or rejected by main's router.
@@ -658,8 +762,20 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		setFocusedSessionRuntime(activeTabId);
 		if (activeTabId) {
 			try {
-				const routed = await routeTabView(activeTabId, visibleTabIds(get()), get().groups);
+				const visible = visibleTabIds(get());
+				const routed = await routeTabView(activeTabId, visible, get().groups);
 				reconcileTabRoute(activeTabId, routed);
+				if (routed && replacedTabIds.size > 0) {
+					const latestTabs = get().tabs;
+					for (const tabId of visible) {
+						if (!replacedTabIds.has(tabId)) continue;
+						const tab = latestTabs.find(entry => entry.id === tabId);
+						if (!tab || (tab.status !== "ready" && tab.status !== "running")) continue;
+						sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().setStatus("ready", tab.cwd);
+						if (tab.pendingSessionPath) void bindPendingTabSession(tabId);
+						else void hydrateTabSession(tabId);
+					}
+				}
 				return routed;
 			} catch {
 				reconcileTabRoute(activeTabId, false);
@@ -768,6 +884,24 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			const { tabId } = result;
 			ensureTabRuntime(tabId);
 			const resolvedCwd = result.cwd ?? cwd;
+			if (resolvedCwd) {
+				sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().bindWorkspaceCwd(resolvedCwd);
+			}
+			// A brand-new tab without a session file starts with no transcript to fetch.
+			// Marking it hydrated up front prevents an eagerly allocated sessionFile from
+			// flipping tabAwaitsTranscript false -> true and flashing a spinner over the start screen (#139).
+			if (!args?.sessionPath) {
+				sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState().markTranscriptHydrated();
+			} else {
+				const messages = sessionRuntimeStore<MessagesStore>(tabId, "messages");
+				if (
+					messages &&
+					messages.getState().messages.length === 0 &&
+					messages.getState().liveMessages.length === 0
+				) {
+					messages.setState({ transcriptHydrated: false });
+				}
+			}
 			// Upsert eagerly — the fresh sidecar's first TAB_STATUS can beat the reply.
 			set(state => {
 				const existing = state.tabs.find(tab => tab.id === tabId);
@@ -921,7 +1055,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			syncTabOrder(tabs);
 		},
 
-		closeFolderTab: async id => {
+		closeFolderTab: async (id, options) => {
 			const { tabs, activeTabId } = get();
 			const tab = tabs.find(entry => entry.id === id);
 			if (!tab) return;
@@ -936,6 +1070,10 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				const neighbor = shown[index + 1] ?? shown[index - 1];
 				await showView(neighbor?.id ?? null, get().groups);
 			} else await get().refreshFolderView();
+			if (options?.forceRelease) {
+				await get().closeTab(id);
+				return;
+			}
 			await get().releaseUnreferencedTab(id);
 		},
 
@@ -980,6 +1118,9 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			if (remaining.length <= 1 && folders.folders.length === 0) return;
 			const index = state.tabs.findIndex(tab => tab.id === id);
 			if (index === -1) return;
+			const closingTab = state.tabs[index]!;
+			const shownInActiveFolder =
+				folders.folders.length > 0 && folderTabs(state.tabs, folders).some(tab => tab.id === id);
 			closingTabIds.add(id);
 			try {
 				const liveBeforeSwitch = get();
@@ -1010,6 +1151,9 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				const latest = get();
 				const latestFolders = useSessionFolders.getState();
 				if (latest.tabs.length <= 1 && latestFolders.folders.length === 0) return;
+				if (shownInActiveFolder && latestFolders.folders.length > 0) {
+					latestFolders.hide(latestFolders.active, tabFolderKey(closingTab));
+				}
 				// A pair in the background loses this tab too; main drops it on release.
 				set(current => {
 					const nextTabs = current.tabs.filter(tab => tab.id !== id);
@@ -1026,6 +1170,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					};
 				});
 				closedTabIds.add(id);
+				pendingSessionBindTabs.delete(id);
 				clearPendingComposerFill(id);
 				releaseTabPastes(id);
 				useAtomRefsStore.getState().clearForTab(id);
@@ -1048,14 +1193,20 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			if (payload.status === "starting" || payload.status === "restarting") {
 				ensureTabRuntime(payload.tabId).recovering = true;
 			}
+			const awaitingPendingBind =
+				Boolean(previous?.pendingSessionPath) && payload.sessionPath !== previous?.pendingSessionPath;
+			const pendingResolved =
+				Boolean(previous?.pendingSessionPath) && payload.sessionPath === previous?.pendingSessionPath;
+			const runtimeSession = sessionRuntimeStore<SessionStore>(payload.tabId, "session")?.getState();
+			const prevSessionId = previous?.sessionId ?? (runtimeSession?.sessionId || undefined);
+			const prevSessionPath = previous?.sessionPath ?? (runtimeSession?.sessionFile || undefined);
 			const sessionChanged =
-				(previous?.sessionId !== undefined &&
-					payload.sessionId !== undefined &&
-					previous.sessionId !== payload.sessionId) ||
-				(previous?.sessionPath !== undefined &&
-					payload.sessionPath !== undefined &&
-					previous.sessionPath !== payload.sessionPath &&
-					previous.sessionPath !== payload.relocatedFrom);
+				!awaitingPendingBind &&
+				((prevSessionId !== undefined && payload.sessionId !== undefined && prevSessionId !== payload.sessionId) ||
+					(prevSessionPath !== undefined &&
+						payload.sessionPath !== undefined &&
+						prevSessionPath !== payload.sessionPath &&
+						prevSessionPath !== payload.relocatedFrom));
 			// Rebuild the runtime OUTSIDE the set() updater (deleteSessionRuntime
 			// synchronously fires focus listeners), and immediately re-point focus at
 			// the fresh runtime — otherwise static store access falls through to the
@@ -1063,6 +1214,10 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			if (sessionChanged) {
 				replaceTabRuntime(payload.tabId);
 				if (active) setFocusedSessionRuntime(payload.tabId);
+			}
+			const resolvedCwd = payload.cwd || previous?.cwd || "";
+			if (resolvedCwd) {
+				sessionRuntimeStore<ModelStore>(payload.tabId, "model")?.getState().bindWorkspaceCwd(resolvedCwd);
 			}
 			// A background tab's run settled → done badge until the user visits, and
 			// a notice: its full event stream (and so the usual end-of-run toast and
@@ -1072,37 +1227,45 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				previous?.status === "running" &&
 				payload.status === "ready" &&
 				!sessionChanged;
+			let nextTabSnapshot: SessionTab | undefined;
 			set(current => {
 				const index = current.tabs.findIndex(tab => tab.id === payload.tabId);
 				const next: SessionTab = {
 					id: payload.tabId,
 					folderTabId: payload.folderTabId,
-					cwd: payload.cwd || previous?.cwd || "",
+					cwd: resolvedCwd,
 					status: payload.status,
 					compacting: payload.compacting ?? previous?.compacting ?? false,
 					backgroundCompacting: payload.backgroundCompacting ?? previous?.backgroundCompacting ?? false,
 					kind: payload.kind ?? previous?.kind ?? "agent",
 					placeholder: payload.placeholder ?? previous?.placeholder,
 					worktree: payload.worktree ?? previous?.worktree,
-					title:
-						payload.title === undefined
+					title: awaitingPendingBind
+						? previous?.title
+						: payload.title === undefined
 							? sessionChanged
 								? undefined
 								: previous?.title
 							: (payload.title ?? undefined),
-					sessionPath:
-						payload.sessionPath === undefined ? previous?.sessionPath : (payload.sessionPath ?? undefined),
-					sessionId: payload.sessionId ?? previous?.sessionId,
+					sessionPath: awaitingPendingBind
+						? (previous?.sessionPath ?? previous?.pendingSessionPath)
+						: payload.sessionPath === undefined
+							? previous?.sessionPath
+							: (payload.sessionPath ?? undefined),
+					sessionId: awaitingPendingBind
+						? previous?.sessionId
+						: (payload.sessionId ?? (sessionChanged ? undefined : previous?.sessionId)),
 					unreadDone: sessionChanged ? false : completedInBackground ? true : (previous?.unreadDone ?? false),
 					attention: sessionChanged
 						? undefined
 						: payload.attention === undefined
 							? previous?.attention
 							: (payload.attention ?? undefined),
-					pendingSessionPath: previous?.pendingSessionPath,
+					pendingSessionPath: pendingResolved ? undefined : previous?.pendingSessionPath,
 					// A turn makes it a tab the user is working in.
 					browsing: payload.status === "running" ? undefined : previous?.browsing,
 				};
+				nextTabSnapshot = next;
 				const folders = useSessionFolders.getState();
 				if (previous && folders.folders.length > 0 && tabFolderKey(previous) !== tabFolderKey(next)) {
 					const sameSession = !previous.sessionPath || previous.sessionPath === payload.relocatedFrom;
@@ -1116,6 +1279,9 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				tabs[index] = next;
 				return { tabs };
 			});
+			if (sessionChanged && nextTabSnapshot && !tabAwaitsTranscript(nextTabSnapshot)) {
+				sessionRuntimeStore<MessagesStore>(payload.tabId, "messages")?.getState().markTranscriptHydrated();
+			}
 			if (completedInBackground) {
 				const tabs = get().tabs;
 				const settled = tabs.find(tab => tab.id === payload.tabId);
@@ -1129,9 +1295,6 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				}
 			}
 			const session = sessionRuntimeStore<SessionStore>(payload.tabId, "session");
-			if (sessionChanged && (payload.status === "ready" || payload.status === "running")) {
-				void hydrateTabSession(payload.tabId);
-			}
 			if (session) {
 				session.getState().setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd);
 				session.setState({
@@ -1144,6 +1307,14 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			} else if (active) {
 				useSessionStore.getState().setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd);
 				useSessionStore.setState({ isStreaming: payload.status === "running" });
+			}
+			if (
+				sessionChanged &&
+				!awaitingPendingBind &&
+				visibleTabIds(get()).includes(payload.tabId) &&
+				(payload.status === "ready" || payload.status === "running")
+			) {
+				void hydrateTabSession(payload.tabId);
 			}
 		},
 
@@ -1159,6 +1330,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			}
 			closedTabIds.clear();
 			closingTabIds.clear();
+			pendingSessionBindTabs.clear();
 			pendingRouteTabId = null;
 			routedGroupsKey = "[]";
 			routedFolder = undefined;
@@ -1234,6 +1406,37 @@ export function pushTabExtensionUiRequest(tabId: string, request: ExtensionUIReq
 	sessionRuntimeStore<ExtensionUiStore>(tabId, "extensionUi")?.getState().pushRequest(request);
 }
 
+function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
+	const ctor = Uint8Array as typeof Uint8Array & { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> };
+	if (typeof ctor.fromBase64 === "function") return ctor.fromBase64(base64);
+	const binary = atob(base64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
+/**
+ * Rehydrate any `blob:` preview URL that was revoked when the composer cleared
+ * before a failed send, creating a fresh object URL or falling back to a data URL.
+ */
+function rehydrateRestoredImage(image: ComposerImage): ComposerImage {
+	if (!image.preview.startsWith("blob:")) return image;
+	const mimeType = image.content.mimeType || "image/png";
+	const data = image.content.data;
+	if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof Blob !== "undefined") {
+		try {
+			const blob = new Blob([decodeBase64Bytes(data)], { type: mimeType });
+			const url = URL.createObjectURL(blob);
+			if (typeof url === "string" && url.startsWith("blob:")) {
+				return { ...image, preview: url };
+			}
+		} catch {
+			// Fall back to a data URL if base64 decoding or object URL allocation fails.
+		}
+	}
+	return { ...image, preview: `data:${mimeType};base64,${data}` };
+}
+
 /** Restore a failed submit to the tab that issued it, even when that tab is now
  * parked in the background. A response from one sidecar must never inject its
  * draft or attachments into whichever tab happens to be visible later. */
@@ -1247,21 +1450,27 @@ export function restoreTabComposer(
 	audios: ComposerAudio[] = [],
 ): void {
 	if (!tabId) return;
-	const restore = (current: ComposerStore) => ({
-		draft: draft && current.draft ? `${draft}\n${current.draft}` : draft || current.draft,
-		images: [...images, ...current.images],
-		audios: [...audios, ...current.audios],
-		files: mergeComposerFiles(files, current.files),
-	});
 	const session = sessionRuntimeStore<SessionStore>(tabId, "session");
 	const composer = sessionRuntimeStore<ComposerStore>(tabId, "composer");
 	if (!session || !composer) {
 		if (useTabsStore.getState().activeTabId !== tabId || useSessionStore.getState().sessionId !== sessionId) return;
-		useComposerStore.setState(restore);
+		const restoredImages = images.map(rehydrateRestoredImage);
+		useComposerStore.setState(current => ({
+			draft: draft && current.draft ? `${draft}\n${current.draft}` : draft || current.draft,
+			images: [...restoredImages, ...current.images],
+			audios: [...audios, ...current.audios],
+			files: mergeComposerFiles(files, current.files),
+		}));
 		return;
 	}
 	if (originComposer ? composer !== originComposer : session.getState().sessionId !== sessionId) return;
-	composer.setState(restore);
+	const restoredImages = images.map(rehydrateRestoredImage);
+	composer.setState(current => ({
+		draft: draft && current.draft ? `${draft}\n${current.draft}` : draft || current.draft,
+		images: [...restoredImages, ...current.images],
+		audios: [...audios, ...current.audios],
+		files: mergeComposerFiles(files, current.files),
+	}));
 }
 
 /** Finish a plan-approval request in the tab that issued it. The response may
@@ -1345,8 +1554,12 @@ export function useSessionTabs(): void {
 						const tab = state.tabs.find(entry => entry.id === tabId);
 						const session = sessionRuntimeStore<SessionStore>(tabId, "session");
 						if (!tab || !session || (tab.status !== "ready" && tab.status !== "running")) continue;
+						if (tab.pendingSessionPath) {
+							void bindPendingTabSession(tabId);
+							continue;
+						}
 						session.getState().setStatus("ready", tab.cwd);
-						void hydrateTabSession(tabId);
+						void hydrateTabSession(tabId, undefined, undefined, { coalesce: true });
 					}
 				});
 			})
@@ -1381,42 +1594,16 @@ export function useSessionTabs(): void {
 								// when metadata arrived first; idle metadata and run-end updates
 								// do not need another transcript fetch.
 								scheduleTimer(() => {
-									if (!visibleTabIds(useTabsStore.getState()).includes(payload.tabId)) return;
-									void hydrateTabSession(payload.tabId);
+									const latest = useTabsStore.getState();
+									if (!visibleTabIds(latest).includes(payload.tabId)) return;
+									const latestTab = latest.tabs.find(entry => entry.id === payload.tabId);
+									if (latestTab?.pendingSessionPath) return;
+									void hydrateTabSession(payload.tabId, undefined, undefined, { coalesce: true });
 								});
 							}
 						}
 						if (!tab?.pendingSessionPath || !visibleTabIds(state).includes(tab.id)) return;
-						// Clear before the RPC so a duplicate ready push can't re-enter.
-						const sessionPath = tab.pendingSessionPath;
-						useTabsStore.setState(current => ({
-							tabs: current.tabs.map(entry =>
-								entry.id === tab.id ? { ...entry, pendingSessionPath: undefined } : entry,
-							),
-						}));
-						void (async () => {
-							// A sidecar spawned WITH --session is already on the pending
-							// session by the time it reports ready: switching again would
-							// abort the in-flight resume. Gate on get_state and only switch
-							// when the sidecar's sessionFile differs (a failed read keeps
-							// the old behavior — switch unconditionally).
-							const runtime = ensureTabRuntime(tab.id);
-							const currentState = await runtime.command({ type: "get_state" });
-							const currentFile =
-								currentState.success && currentState.data != null
-									? (currentState.data as RpcSessionState).sessionFile
-									: undefined;
-							if (currentFile !== sessionPath) {
-								const response = await runtime.command({ type: "switch_session", sessionPath });
-								if (!response.success) {
-									toast({ variant: "error", title: translate("sidebar.openFailed"), message: response.error });
-									return;
-								}
-							}
-							await hydrateTabSession(tab.id);
-						})().catch(error => {
-							toast({ variant: "error", title: translate("sidebar.openFailed"), message: String(error) });
-						});
+						void bindPendingTabSession(tab.id);
 					})
 				: undefined;
 		return () => {

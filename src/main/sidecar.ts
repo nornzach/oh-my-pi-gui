@@ -8,7 +8,6 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import Store from "electron-store";
 import { type FlagDenylist, parseLaunchProfile, profileToFlags, stripDenylistedFlags } from "../shared/launch-profile";
 import { DEFAULT_ROLE_MODEL_SELECTOR, parseModelRestoreFailure } from "../shared/model-restore";
 import type {
@@ -39,6 +38,7 @@ import type {
 import { BTW_FRAME_TYPES, DICTATION_FRAME_TYPES, LIVE_FRAME_TYPES, TERMINAL_FRAME_TYPES } from "../shared/rpc-types";
 import { bundledOmpFilename, isUsableBundledOmp } from "./bundled-omp-path";
 import { EventBatcher } from "./event-batcher";
+import { getPrefsCache } from "./prefs-cache";
 import { dropUnsupportedProxies } from "./proxy-env";
 import { attachNdjsonParser, supportsRpcProtocolV2 } from "./rpc-bridge";
 import { RpcClient, RpcPreSendError } from "./rpc-client";
@@ -202,13 +202,7 @@ export interface SidecarFailureReport {
  */
 function loadLaunchProfileFlags(cwd: string): string[] {
 	try {
-		// projectName is only a fallback for electron-less environments (tests):
-		// with the app present, electron-store's own userData cwd wins and the
-		// store matches index.ts/ipc.ts exactly. A pre-typed variable sidesteps
-		// the excess-property check — electron-store's Options type hides
-		// projectName, but its constructor passes it through to conf.
-		const storeOptions = { name: "prefs", projectName: "omp-gui" };
-		const profiles = new Store<{ launchProfiles?: Record<string, unknown> }>(storeOptions).get("launchProfiles");
+		const profiles = getPrefsCache<{ launchProfiles?: Record<string, unknown> }>().get("launchProfiles");
 		if (typeof profiles !== "object" || profiles === null) return [];
 		return profileToFlags(parseLaunchProfile(profiles[cwd]));
 	} catch {
@@ -534,6 +528,7 @@ export class SidecarManager extends EventEmitter {
 	#routeFrame(frame: unknown): void {
 		if (typeof frame !== "object" || frame === null) return;
 		const obj = frame as Record<string, unknown>;
+		const hasFrameListeners = this.listenerCount("frame") > 0;
 
 		// Ready frame
 		if (obj.type === "ready") {
@@ -553,68 +548,71 @@ export class SidecarManager extends EventEmitter {
 				this.#parkedFrames.push({ event: "extensionUi", frame: obj as ExtensionUIRequest });
 				return;
 			}
+			this.#batcher?.flushNow();
 			this.emit("extensionUi", obj as ExtensionUIRequest);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Host tool/URI requests
 		if (obj.type === "host_tool_call") {
+			this.#batcher?.flushNow();
 			this.emit("hostToolCall", obj as unknown as HostToolCallRequest);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "host_uri_request") {
+			this.#batcher?.flushNow();
 			this.emit("hostUriRequest", obj as unknown as HostUriRequest);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Subagent frames
 		if (obj.type === "subagent_lifecycle" || obj.type === "subagent_progress" || obj.type === "subagent_event") {
 			this.emit("subagentFrame", obj as unknown as SubagentFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Available commands update
 		if (obj.type === "available_commands_update") {
 			this.emit("commandsUpdate", (obj as { commands: unknown[] }).commands);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "model_catalog_update") {
 			this.emit("modelCatalogUpdate", obj as unknown as ModelCatalogUpdateFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Config update (set_setting, slash-command config edits)
 		if (obj.type === "config_update") {
 			this.emit("configUpdate", obj as unknown as ConfigUpdateFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "prompt_result") {
 			this.#batcher?.flushNow();
 			this.emit("promptResult", obj as unknown as PromptResultFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "session_settled") {
 			this.#batcher?.flushNow();
 			this.emit("sessionSettled", obj as unknown as SessionSettledFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "command_output") {
 			this.emit("commandOutput", obj as unknown as CommandOutputFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "session_info_update") {
 			this.emit("sessionInfoUpdate", obj as unknown as SessionInfoUpdateFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (obj.type === "extension_error") {
@@ -623,12 +621,12 @@ export class SidecarManager extends EventEmitter {
 				return;
 			}
 			this.emit("extensionError", obj as unknown as ExtensionErrorFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (LIVE_FRAME_TYPES.has(obj.type as string)) {
 			this.emit("liveFrame", obj as unknown as RpcLiveFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 		if (DICTATION_FRAME_TYPES.has(obj.type as string)) {
@@ -641,19 +639,19 @@ export class SidecarManager extends EventEmitter {
 		}
 		if (BTW_FRAME_TYPES.has(obj.type as string)) {
 			this.emit("btwFrame", obj as unknown as RpcBtwFrame);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Agent session events → batcher
 		if (AGENT_EVENT_TYPES[obj.type as string] === true) {
 			this.#batcher?.push(obj as AgentSessionEvent);
-			this.emit("frame", obj);
+			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
 
 		// Other extension/host frames not consumed directly by the renderer.
-		this.emit("frame", obj);
+		if (hasFrameListeners) this.emit("frame", obj);
 	}
 
 	#handleReady(ready: RpcReadyFrame): void {

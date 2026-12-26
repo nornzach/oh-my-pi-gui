@@ -736,4 +736,52 @@ describe("skill:// optimistic reconciliation (#131)", () => {
 		useMessagesStore.getState().restoreSnapshot(dirtySnap);
 		expect(useMessagesStore.getState().needsTranscriptSync).toBe(true);
 	});
+
+	it("tracks transcriptHydrated across markTranscriptHydrated, empty reconcileFetched, snapshot, and reset", () => {
+		const store = createMessagesStore();
+		expect(store.getState().transcriptHydrated).toBe(false);
+
+		store.getState().markTranscriptHydrated();
+		expect(store.getState().transcriptHydrated).toBe(true);
+		const hydratedSnap = store.getState().snapshot();
+		expect(hydratedSnap.transcriptHydrated).toBe(true);
+
+		store.getState().reset();
+		expect(store.getState().transcriptHydrated).toBe(false);
+
+		// Empty fetched transcript still marks hydration complete.
+		store.getState().reconcileFetched([]);
+		expect(store.getState().transcriptHydrated).toBe(true);
+
+		store.getState().reset();
+		store.getState().restoreSnapshot(hydratedSnap);
+		expect(store.getState().transcriptHydrated).toBe(true);
+	});
+
+	it("tracks transcriptBackfilling and reverts transcriptHydrated cleanly", () => {
+		const store = createMessagesStore();
+		const tailMsg: AgentMessage = { role: "user", entryId: "e2", content: "tail", timestamp: 2 };
+		const oldMsg: AgentMessage = { role: "user", entryId: "e1", content: "old", timestamp: 1 };
+
+		expect(store.getState().transcriptBackfilling).toBe(false);
+		store.getState().reconcileFetched([tailMsg], { backfilling: true });
+		expect(store.getState().transcriptBackfilling).toBe(true);
+		expect(store.getState().transcriptHydrated).toBe(true);
+
+		// Failure after partial tail reverts both flags so partial data is never sealed.
+		store.getState().setTranscriptHydrated(false);
+		store.getState().setTranscriptBackfilling(false);
+		expect(store.getState().transcriptHydrated).toBe(false);
+		expect(store.getState().transcriptBackfilling).toBe(false);
+
+		// Full hydration commit clears transcriptBackfilling atomically.
+		store.getState().setTranscriptBackfilling(true);
+		store.getState().reconcileFetched([oldMsg, tailMsg]);
+		expect(store.getState().transcriptBackfilling).toBe(false);
+		expect(store.getState().transcriptHydrated).toBe(true);
+
+		store.getState().setTranscriptBackfilling(true);
+		store.getState().reset();
+		expect(store.getState().transcriptBackfilling).toBe(false);
+	});
 });

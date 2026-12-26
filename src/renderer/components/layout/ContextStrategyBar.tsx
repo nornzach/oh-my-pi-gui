@@ -29,6 +29,7 @@ import {
 	type StrategyId,
 	strategyPatch,
 } from "../../lib/context-strategy";
+import { contextUsageView } from "../../lib/context-usage";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { onEscape } from "../../lib/keymap";
@@ -169,6 +170,7 @@ export function ContextStrategyBar() {
 	const model = useModelStore(state => state.model);
 	const ready = useSessionStore(state => state.status) === "ready";
 	const sessionId = useSessionStore(state => state.sessionId);
+	const contextUsage = useSessionStore(state => state.contextUsage);
 	const openSettings = useUiStore(state => state.openSettings);
 	const { config, saving, overridden, write, resetOverrides } = useCompactionConfig();
 	const [open, setOpen] = useState(false);
@@ -270,6 +272,9 @@ export function ContextStrategyBar() {
 		}
 	};
 	const effectiveAutoCompaction = config.enabled && config.methodOrder.length > 0;
+	const usageView = contextUsageView(contextUsage);
+	const highContextUsage = usageView.capacityKnown && usageView.percent >= 50;
+	const quietDetail = effectiveAutoCompaction && !overridden && !suggest && !highContextUsage;
 	const triggerTitle = overridden
 		? `${t("contextStrategy.title")} (${t("contextStrategy.sessionOverridden")})`
 		: t("contextStrategy.title");
@@ -284,12 +289,18 @@ export function ContextStrategyBar() {
 				aria-label={t("contextStrategy.title")}
 				onClick={() => setOpen(value => !value)}
 				title={triggerTitle}
-				className="omp-pressable flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 text-omp-xs text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-muted)"
+				className="omp-pressable group/ctx flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 text-omp-xs text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-muted)"
 			>
 				<Layers aria-hidden size={12} className="shrink-0" />
 				<span className="shrink-0 font-medium text-(--omp-muted)">{t(`contextStrategy.strategy.${strategy}`)}</span>
 				{effectiveAutoCompaction ? (
-					<span className="omp-context-bar-detail flex min-w-0 items-center gap-1.5">
+					<span
+						data-quiet={quietDetail ? "true" : undefined}
+						className={cx(
+							"omp-context-bar-detail min-w-0 items-center gap-1.5",
+							quietDetail && !open ? "hidden group-hover/ctx:flex group-focus-visible/ctx:flex" : "flex",
+						)}
+					>
 						<span aria-hidden>·</span>
 						<span className="truncate">{methodName}</span>
 						{atText && <span className="shrink-0 tabular-nums">{atText}</span>}

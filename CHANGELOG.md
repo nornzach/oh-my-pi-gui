@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-26
+
+### Added
+
+- **20× Faster Thin-Shell Sidecar Startup & Full-Stack Performance Architecture**:
+  - Bundled updated OMP Core (`b8d3fb2c5ddf273a7c74bbbcf0e8f56cf9d8a4d6`) with thin-shell `--mode rpc-ui` lazy startup (cold sidecar boot cut from `3,771 ms` to `183 ms`), non-blocking background execution for 35+ read/cancel RPC commands, async non-blocking session lease queries (removing main-thread `Atomics.wait`), compact `get_state` payloads (omitting unused `systemPrompt` and `dumpTools` by default), lazy delta encoding in `RpcOutputWriter`, fixed `RpcFrameEncoder` terminal frame compaction, and shared in-flight provider/catalog refresh coalescing.
+  - Enabled renderer esbuild minification and heavy-module code-splitting (Mermaid, CodeMirror, xterm, Chart.js, non-active locale bundles, and schema translations), shrinking eager startup JS from `18.67 MB` to `2.83 MB` (`-85%`) and Quick Launcher to `876 KB`.
+  - Replaced uncached 36-language `hljs.highlightAuto` scanning in `CodeBlock` with explicit-language LRU caching, batched high-frequency `terminalFrame` / `btwFrame` / `subagentFrame` / `liveFrame` IPC streams, upgraded per-turn `checkpoints.ts` to reuse `.git/index` instead of re-hashing the whole repository, bounded `SessionIndex` directory concurrency and tail reads, moved tar/export `gzip` off the synchronous main thread, and enabled SQLite `PRAGMA synchronous = NORMAL` for local and remote bot stores.
+- **Refined Desktop Chrome, Quiet Canvas & Unified Navigation**:
+  - Merged `TabBar` directly into a single-row **36px `TitleBar`** with macOS traffic-light clearance, tucked the sidebar toggle into the top-left sidebar caption, compressed sidebar typography and row heights, pared the default primary nav to 4 core destinations (`Commands`, `Search messages`, `Bots`, `Scheduled Tasks`), streamlined the `···` session menu to 7 focused actions (including relocated `Change workspace folder…`), surfaced `NotificationBell` directly on the top-right bar, and split the right-drawer control into `[◫]` (preserving the user's last active drawer tab) + numeric uncommitted-file badge `[N]` (jumping directly to `Changes → Working tree`).
+  - Made `FloatingActivity` automatically hide when idle (reclaiming ~250px of horizontal reading space on quiet sessions while still appearing automatically for live Todos, Subagents, Plan, or Goal activity), fixed Inspector header tabs to uniform non-jumping icon widths with a dedicated active title label, surfaced `Working tree | Session edits` as a top-level segmented toggle in `DiffPanel`, and mounted docked secondary pages (`workspacePage`) **below** the 36px `TitleBar + TabBar` so running tabs, notifications, shortcuts, and window dragging always stay accessible.
+  - **Grouped Settings & Unified `Settings → Providers`**: Rendered semantic navigation groups in `SettingsWindow`, restored `General` as the default tab with a live 5-language selector (`English`, `中文`, `한국어`, `Русский`, `ไทย`), embedded full OAuth login / API key / custom provider management directly at the top of `Settings → Providers` (folding low-level protocol parameters into a collapsible disclosure underneath), added centered `max-w-5xl` layouts with sticky toolbars for Providers / Model Roles / Usage / ToolsHub, upgraded `ModelCompare` to a multi-role toggle menu, and added context-aware `Back to settings` / `Back to bots` return navigation.
+- **Refreshed v1.9.0 Showcase, Bots Documentation & Redesigned Bilingual Landing Page**:
+  - Added synthetic `showcase-bots.ts` fixtures (Chief Orchestrator Atlas, specialist sub-bots Nova/Scout/Pulse, `#W1/#W2` delegations, pending routine proposals, file watch triggers, multi-bot group room, and pinned persistent memory) and recaptured all 46 full-screen EN & ZH screenshots (`01`–`23`) plus 25 landing-page WebP assets.
+  - Redesigned the GitHub Pages site (`site/index.html`) with live EN/中文 switching, interactive Hero and Workspace preview switchers, full-screen lightbox zoom, and a dedicated Autonomous Bots showcase, and updated both languages of `README.md` for `v1.9.0`.
+
+### Fixed
+
+- Fixed `TitleBar` permanent 1 Hz re-render loop after aborting a tool call, closed-modal hot-path re-renders, `ConversationNavigator` left-edge rail clutter and orphaned `⌘F` find-bar offset, oversized `17px` user prompt bubbles (normalized to `15px`), `ThinkingBlock` duplicate count CSS override, `ReadGroupCard` completed accent-dot confusion, and duplicate `HH:MM` timestamps when `UsageRow` is enabled.
+- Fixed Session Folder visual collision with project directories (now using `Layers` icons), empty-folder `New session` losing the recent project `cwd`, and closing a tab from its last visible folder silently skipping close/worktree confirmation and stranding a hidden background sidecar.
+- Fixed Bots-to-Settings `z-index` black hole when launching workspace pages from Settings while Bots is active, native menu `open-hotkeys` opening an invalid `"hotkeys"` tab in Bots mode (now `"shortcuts"`), `BotConnectorPopover` `"Open MCP Settings"` routing to `"capabilities"` and closing Bots (now opens `"mcp"` cleanly over Bots), and double-list entry friction when adding a first custom provider.
+
 ## [1.8.0] - 2026-12-25
 
 ### Added

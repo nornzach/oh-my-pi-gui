@@ -18,7 +18,7 @@ import {
 } from "./agent-seed";
 import type { BotActMode, BotComputerTakeover, BotContainerProfile, BotContainerStats, BotFileEntry } from "./protocol";
 import {
-	buildSafeTarGz,
+	buildSafeTarGzAsync,
 	extractSafeTarEntries,
 	isAllowedAgentSeedPath,
 	parseSafeTarGz,
@@ -1334,7 +1334,7 @@ async function seedContainerAgentFilesFromSupervisor(
 		skillEntries.push(...entries);
 	}
 	if (skillEntries.length > 0) {
-		const skillTar = buildSafeTarGz(skillEntries);
+		const skillTar = await buildSafeTarGzAsync(skillEntries);
 		await runDockerBytes(
 			[
 				"exec",
@@ -1353,7 +1353,7 @@ async function seedContainerAgentFilesFromSupervisor(
 	const pluginSeedDir = path.join(seedDir, "omp-plugins");
 	const pluginCacheEntries = await collectTreeEntries(path.join(pluginSeedDir, "cache"), "cache");
 	if (pluginCacheEntries.length > 0) {
-		const pluginTar = buildSafeTarGz(pluginCacheEntries);
+		const pluginTar = await buildSafeTarGzAsync(pluginCacheEntries);
 		await runDockerBytes(
 			[
 				"exec",
@@ -1972,7 +1972,7 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 							}
 							if (fileEntries.length > 0) {
 								// Repack exclusively from validated SafeTarEntry objects so untrusted raw tar headers never reach tar.
-								const safeArchive = buildSafeTarGz(entries);
+								const safeArchive = await buildSafeTarGzAsync(entries);
 								const extractResult = await runDockerBytes(
 									[
 										"exec",
@@ -2396,11 +2396,22 @@ async function startExec(
 	}
 	const stdoutDone = readLines(child.stdout, line => {
 		if (socket.data.closed) return;
-		try {
-			socket.send(JSON.stringify(JSON.parse(line)));
-		} catch {
-			socket.send(JSON.stringify({ type: "log", level: "info", message: line }));
+		const trimmed = line.trim();
+		if (trimmed.length > 0) {
+			const first = trimmed.charCodeAt(0);
+			const last = trimmed.charCodeAt(trimmed.length - 1);
+			if ((first === 0x7b && last === 0x7d) || (first === 0x5b && last === 0x5d)) {
+				// Validate JSON once and forward `trimmed` directly without redundant JSON.stringify re-serialization.
+				try {
+					JSON.parse(trimmed);
+					socket.send(trimmed);
+					return;
+				} catch {
+					// Not valid JSON; wrap as info log below.
+				}
+			}
 		}
+		socket.send(JSON.stringify({ type: "log", level: "info", message: line }));
 	}).catch(() => undefined);
 	const stderrDone = readLines(child.stderr, line => {
 		if (socket.data.closed) return;

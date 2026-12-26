@@ -3454,6 +3454,7 @@ export const ko: Locale = {
 	"chat.exec.noOutput": "(출력 없음)",
 	"chat.exec.truncated": "… 출력이 잘렸습니다 …",
 	"ansi.outputClipped": "… 앞의 {count}자 생략됨 …",
+	"ansi.showFullOutput": "전체 출력 보기",
 	"chat.transcript.label": "대화 기록",
 	"chat.context.compacted": "컨텍스트 압축됨",
 	"chat.context.compactedBy": "{method}",
@@ -3988,6 +3989,7 @@ export const ko: Locale = {
 	"subagent.loadingTranscript": "대화 기록 불러오는 중…",
 	"subagent.noEntries": "아직 대화 기록 항목이 없습니다.",
 	"subagent.loadMore": "더 불러오기",
+	"subagent.loadEarlier": "이전 메시지 더 보기 ({count})",
 	"subagentPanel.viewAria": "서브에이전트 보기",
 	"subagentPanel.list": "목록",
 	"subagentPanel.graph": "그래프",
@@ -5319,7 +5321,7 @@ export const ko: Locale = {
 	"chat.commandOutput": "명령 출력",
 	"context.compactions": "{count}회 압축됨",
 	"context.compactionsBadge": "×{count}",
-	"schedule.button": "프롬프트 예약",
+	"schedule.button": "나중에 전송",
 	"schedule.title": "나중에 전송",
 	"schedule.whenPlaceholder": "예: 15m, 2h30m, 14:30 또는 reset",
 	"schedule.preset5m": "5분 후",
@@ -6110,4 +6112,8 @@ export const ko: Locale = {
 	"bots.hostSwitcher.reconnecting": "다시 연결 중…",
 	"bots.hostUpgrade.timedOut":
 		"업그레이드를 시작했지만 시간 내에 호스트가 다시 응답하지 않았습니다. 서버를 확인하거나 SSH로 재배포하세요.",
+	"settings.backToSettings": "설정으로 돌아가기",
+	"settings.backToBots": "봇으로 돌아가기",
+	"settings.providers.advancedProtocol": "고급 프로토콜 및 전송 설정",
+	"titlebar.changeWorkspace": "작업 공간 폴더 변경…",
 };

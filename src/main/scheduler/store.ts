@@ -19,6 +19,9 @@ export const LIVE_RUN_STATES: readonly RunState[] = ["queued", "running"];
 
 export class SchedulerStore {
 	readonly #db: DatabaseSync;
+	#sessionPathByRunId: Map<string, string> | null = null;
+	#runSessionPathCounts = new Map<string, number>();
+	#runSessionPathsSet = new Set<string>();
 
 	constructor(dbPath: string) {
 		this.#db = new DatabaseSync(dbPath);
@@ -112,11 +115,24 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 
 	/** Remove a task with its revisions and runs. */
 	deleteTask(id: string): void {
+		const removedRunIds =
+			this.#sessionPathByRunId !== null
+				? (
+						this.#db.prepare("SELECT id FROM runs WHERE task_id = ?").all(id) as Array<{
+							id: string;
+						}>
+					).map(row => row.id)
+				: null;
 		this.#transaction(() => {
 			this.#db.prepare("DELETE FROM runs WHERE task_id = ?").run(id);
 			this.#db.prepare("DELETE FROM task_revisions WHERE task_id = ?").run(id);
 			this.#db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
 		});
+		if (removedRunIds) {
+			for (const runId of removedRunIds) {
+				this.#dropCachedRunSessionPath(runId);
+			}
+		}
 	}
 
 	#transaction(fn: () => void): void {
@@ -143,6 +159,9 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 				"INSERT OR REPLACE INTO runs (id, task_id, state, review_state, created_at, data) VALUES (?, ?, ?, ?, ?, ?)",
 			)
 			.run(run.id, run.taskId, run.state, run.review.state, run.createdAt, JSON.stringify(stored));
+		if (this.#sessionPathByRunId !== null) {
+			this.#setCachedRunSessionPath(run.id, run.sessionPath);
+		}
 	}
 
 	getRun(id: string): TaskRun | null {
@@ -152,6 +171,9 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 
 	deleteRun(id: string): void {
 		this.#db.prepare("DELETE FROM runs WHERE id = ?").run(id);
+		if (this.#sessionPathByRunId !== null) {
+			this.#dropCachedRunSessionPath(id);
+		}
 	}
 
 	/** Newest first. */
@@ -213,13 +235,52 @@ CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at DESC);`);
 
 	/** Every session file a run wrote, for keeping run sessions out of the sidebar. */
 	runSessionPaths(): Set<string> {
-		const paths = new Set<string>();
-		const rows = this.#db.prepare("SELECT data FROM runs").all() as { data: string }[];
-		for (const row of rows) {
-			const run = JSON.parse(row.data) as TaskRun;
-			if (run.sessionPath) paths.add(run.sessionPath);
+		if (this.#sessionPathByRunId === null) {
+			this.#sessionPathByRunId = new Map();
+			this.#runSessionPathCounts.clear();
+			this.#runSessionPathsSet.clear();
+			const rows = this.#db
+				.prepare(
+					"SELECT id, json_extract(data, '$.sessionPath') AS session_path FROM runs WHERE json_extract(data, '$.sessionPath') IS NOT NULL",
+				)
+				.all() as Array<{ id: string; session_path: string | null }>;
+			for (const row of rows) {
+				if (typeof row.session_path === "string" && row.session_path.length > 0) {
+					this.#setCachedRunSessionPath(row.id, row.session_path);
+				}
+			}
 		}
-		return paths;
+		return new Set(this.#runSessionPathsSet);
+	}
+
+	#setCachedRunSessionPath(runId: string, nextPath: string | undefined): void {
+		if (!this.#sessionPathByRunId) return;
+		const normalized = typeof nextPath === "string" && nextPath.length > 0 ? nextPath : undefined;
+		const prev = this.#sessionPathByRunId.get(runId);
+		if (prev === normalized) return;
+		if (prev !== undefined) {
+			this.#dropCachedRunSessionPath(runId);
+		}
+		if (normalized !== undefined) {
+			this.#sessionPathByRunId.set(runId, normalized);
+			const nextCount = (this.#runSessionPathCounts.get(normalized) ?? 0) + 1;
+			this.#runSessionPathCounts.set(normalized, nextCount);
+			this.#runSessionPathsSet.add(normalized);
+		}
+	}
+
+	#dropCachedRunSessionPath(runId: string): void {
+		if (!this.#sessionPathByRunId) return;
+		const prev = this.#sessionPathByRunId.get(runId);
+		if (prev === undefined) return;
+		this.#sessionPathByRunId.delete(runId);
+		const nextCount = (this.#runSessionPathCounts.get(prev) ?? 0) - 1;
+		if (nextCount <= 0) {
+			this.#runSessionPathCounts.delete(prev);
+			this.#runSessionPathsSet.delete(prev);
+		} else {
+			this.#runSessionPathCounts.set(prev, nextCount);
+		}
 	}
 }
 

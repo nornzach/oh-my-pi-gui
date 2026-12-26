@@ -618,7 +618,7 @@ export function UsageWindow() {
 	return (
 		<>
 			<Modal dockable open={open} onClose={close} title={t("usage.title")} size="lg">
-				<div className="flex max-h-[70vh] flex-col gap-4 overflow-y-auto">
+				<div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
 					<div className="flex items-center justify-between">
 						<span className="text-omp-sm font-semibold text-[var(--omp-muted)]">
 							{t("usage.providerQuotas")}

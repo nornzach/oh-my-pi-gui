@@ -57,6 +57,7 @@ import type { SessionModelOverride } from "./model-restore";
 import type { PluginEffects } from "./plugin-effects";
 import type { DroppedProxy } from "./proxy";
 import type {
+	AgentMessage,
 	AgentSessionEvent,
 	AudioContent,
 	AvailableCommand,
@@ -222,6 +223,7 @@ export const IPC_COMMANDS = {
 	LOG_SNAPSHOT: "log:snapshot",
 	/** Quit the app through the main-process guard, which confirms while sessions work. */
 	APP_QUIT: "app:quit",
+	/** Synchronous IPC acknowledging dirty-draft state before a native window close can run. */
 	APP_FILE_DRAFTS: "app:file-drafts",
 	/** Send an RPC command, get response */
 	RPC_COMMAND: "rpc:command",
@@ -1966,7 +1968,7 @@ export interface OmpApi {
 		setEntryLabel(entryId: string, label?: string): Promise<RpcResponse>;
 		handoff(customInstructions?: string, local?: boolean): Promise<RpcResponse>;
 		getMessages(): Promise<RpcResponse>;
-		getMessagesPage(cursor?: string, limit?: number): Promise<RpcResponse>;
+		getMessagesPage(cursor?: string, limit?: number, tail?: boolean): Promise<RpcResponse>;
 		getLoginProviders(): Promise<RpcResponse>;
 		login(providerId: string): Promise<RpcResponse>;
 		/** Sign a provider in with an API key the GUI collected itself; works where `login` cannot ask for a secret. */
@@ -2059,6 +2061,14 @@ export interface OmpApi {
 			afterEntryId?: string;
 			expectedSessionId?: string;
 			expectedBodyRevision?: number;
+			tailLimit?: number;
+			onPartialPage?: (page: {
+				messages: AgentMessage[];
+				totalMessages: number;
+				startOffset?: number;
+				sessionId?: string;
+				bodyRevision?: number;
+			}) => void;
 		}): Promise<RpcResponse>;
 		planApproval(
 			approved: boolean,
@@ -2105,7 +2115,12 @@ export interface OmpApi {
 		setTodos(phases: TodoPhase[]): Promise<RpcResponse>;
 		setSubagentSubscription(level: "off" | "progress" | "events"): Promise<RpcResponse>;
 		getSubagents(): Promise<RpcResponse>;
-		getSubagentMessages(subagentId?: string, sessionFile?: string, fromByte?: number): Promise<RpcResponse>;
+		getSubagentMessages(
+			subagentId?: string,
+			sessionFile?: string,
+			fromByte?: number,
+			options?: { includeEntries?: boolean; maxBytes?: number },
+		): Promise<RpcResponse>;
 		setHostTools(tools: unknown[]): Promise<RpcResponse>;
 		setHostUriSchemes(schemes: unknown[]): Promise<RpcResponse>;
 		// Voice (speech in/out): audio is canonical PCM16 mono 16 kHz WAV, base64.

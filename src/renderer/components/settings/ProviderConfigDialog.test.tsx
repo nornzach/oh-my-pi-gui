@@ -387,6 +387,19 @@ describe("ProviderConfigDialog", () => {
 		expect(text()).toContain(translate("providerCfg.delete.inUse", { model: "Mock One" }));
 	});
 
+	it("opens straight into the add form when opened without arguments and zero custom providers exist", async () => {
+		listProviders.mockResolvedValue([]);
+		useUiStore.getState().openProviderConfig();
+		await mountDialog();
+
+		expect(
+			document.body.querySelector(`input[placeholder="${translate("providerCfg.form.idPlaceholder")}"]`),
+		).not.toBeNull();
+
+		await click(translate("providerCfg.form.cancel"));
+		expect(useUiStore.getState().providerConfigOpen).toBe(false);
+	});
+
 	it("rejects non-object extraBody JSON and prevents saving invalid extraBody", async () => {
 		useUiStore.getState().openProviderConfig(mockProvider());
 		await mountDialog();

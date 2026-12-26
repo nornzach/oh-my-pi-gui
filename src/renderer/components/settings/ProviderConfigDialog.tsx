@@ -969,13 +969,21 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	);
 	const friendlyProviderLabel = (id: string): string => displayNameById.get(id) ?? id;
 	const [view, setView] = useState<View>(() => viewFor(editProvider));
+	const [autoOpenedNew, setAutoOpenedNew] = useState(false);
+	const autoRedirectCheckedRef = useRef(false);
+	const editProviderRef = useRef(editProvider);
+	editProviderRef.current = editProvider;
 	// Decided while rendering, not in an effect: a form mounted on the last request's
 	// view keeps that provider's fields under this one's title, and saves them over it.
 	const request = open ? editProvider : undefined;
 	const [lastRequest, setLastRequest] = useState(request);
 	if (request !== lastRequest) {
 		setLastRequest(request);
-		if (request !== undefined) setView(viewFor(request));
+		if (request !== undefined) {
+			setView(viewFor(request));
+			setAutoOpenedNew(false);
+			autoRedirectCheckedRef.current = false;
+		}
 	}
 	const [providers, setProviders] = useState<CustomProviderView[] | null>(null);
 	const [imageBudget, setImageBudget] = useState<number | "off" | null>(null);
@@ -1000,6 +1008,15 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 			if (loadSeqRef.current !== seq) return;
 			useCustomProvidersStore.getState().setConfigs(list);
 			setProviders(list);
+			// Opening without an explicit provider when zero custom providers exist skips
+			// the empty list so the user lands directly on the add-provider form.
+			if (!autoRedirectCheckedRef.current && editProviderRef.current === null) {
+				autoRedirectCheckedRef.current = true;
+				if (list.every(provider => provider.builtin)) {
+					setAutoOpenedNew(true);
+					setView({ kind: "form", editing: null });
+				}
+			}
 			setImageBudget(budget);
 			setBudgetMode(budget === null ? "default" : budget === "off" ? "off" : "custom");
 			setImageBudgetDraft(typeof budget === "number" ? String(budget) : "");
@@ -1034,7 +1051,11 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 	};
 
 	useEffect(() => {
-		if (!open) return;
+		if (!open) {
+			autoRedirectCheckedRef.current = false;
+			setAutoOpenedNew(false);
+			return;
+		}
 		void load();
 		if (sidecarReady && useModelStore.getState().providers.length === 0) {
 			void refreshProviders().catch(() => {});
@@ -1071,7 +1092,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 			setPendingDelete(null);
 			// Deleted from its own edit form: the form has nothing left to show.
 			if (view.kind === "form") {
-				if (editProvider !== null) onClose();
+				if (editProvider !== null || autoOpenedNew) onClose();
 				else setView({ kind: "list" });
 			}
 			await load();
@@ -1104,7 +1125,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 						key={view.editing?.id ?? "new"}
 						editing={view.editing}
 						existing={providers ?? []}
-						directEdit={editProvider !== null}
+						directEdit={editProvider !== null || autoOpenedNew}
 						onBack={() => setView({ kind: "list" })}
 						onSaved={() => {
 							void load();

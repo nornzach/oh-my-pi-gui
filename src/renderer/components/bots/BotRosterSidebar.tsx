@@ -18,11 +18,15 @@ import { type BotPreviewInput, summarizeBotMessagePreview } from "../../../share
 import type {
 	BotApproval,
 	BotComputer,
+	BotGroup,
+	BotGroupMessage,
 	BotHostMode,
+	BotMessage,
 	BotMessageSearchHit,
 	BotProfile,
 	BotRoutineProposal,
 	BotRun,
+	BotTargetSummary,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -32,6 +36,7 @@ import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { BotAvatar, type BotAvatarState, RoomAvatar } from "./avatar/BotAvatar";
 import { formatBotExactDateTime, formatBotRosterTime } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { WorkingDots } from "./ToolRunGroup";
 
 export interface BotRosterSidebarProps {
@@ -48,6 +53,19 @@ export interface BotRosterSidebarProps {
 }
 
 type AttentionTier = 1 | 2 | 3 | 4 | 5 | 6;
+
+const EMPTY_BOTS: BotProfile[] = [];
+const EMPTY_GROUPS: BotGroup[] = [];
+const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_APPROVALS: BotApproval[] = [];
+const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
+const EMPTY_NUMBER_MAP: Record<string, number> = {};
+const EMPTY_COMPUTERS: Record<string, BotComputer> = {};
+const EMPTY_MESSAGES_MAP: Record<string, BotMessage[]> = {};
+const EMPTY_GROUP_MESSAGES_MAP: Record<string, BotGroupMessage[]> = {};
+const EMPTY_STRING_MAP: Record<string, string> = {};
+const EMPTY_TRUE_MAP: Record<string, true> = {};
+const EMPTY_SUMMARIES_MAP: Record<string, BotTargetSummary> = {};
 
 function latestPreviewText(list: BotPreviewInput[] | undefined): string | null {
 	if (!list || list.length === 0) return null;
@@ -287,32 +305,34 @@ export function BotRosterSidebar({
 	onEditTarget,
 }: BotRosterSidebarProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
-	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
-	const connectionState = useBotHostStore(s => s.connectionState);
-	const connected = useBotHostStore(s => s.connected);
-	const connectionError = useBotHostStore(s => s.error);
-	const bots = useBotHostStore(s => s.bots);
-	const groups = useBotHostStore(s => s.groups);
-	const runs = useBotHostStore(s => s.runs);
-	const approvals = useBotHostStore(s => s.approvals);
-	const routineProposals = useBotHostStore(s => s.routineProposals);
-	const unreadLogErrorsByBot = useBotHostStore(s => s.unreadLogErrorsByBot);
-	const computers = useBotHostStore(s => s.computers);
-	const messagesByBot = useBotHostStore(s => s.messages);
-	const groupMessagesById = useBotHostStore(s => s.groupMessages);
-	const workingPhrases = useBotHostStore(s => s.workingPhrases);
+	const connectionBaseUrl = useBotHostStore(s => (workspaceActive ? (s.connection?.baseUrl ?? "") : ""));
+	const connectionState = useBotHostStore(s => (workspaceActive ? s.connectionState : "disconnected"));
+	const connected = useBotHostStore(s => (workspaceActive ? s.connected : false));
+	const connectionError = useBotHostStore(s => (workspaceActive ? s.error : null));
+	const bots = useBotHostStore(s => (workspaceActive ? s.bots : EMPTY_BOTS));
+	const groups = useBotHostStore(s => (workspaceActive ? s.groups : EMPTY_GROUPS));
+	const runs = useBotHostStore(s => (workspaceActive ? s.runs : EMPTY_RUNS));
+	const approvals = useBotHostStore(s => (workspaceActive ? s.approvals : EMPTY_APPROVALS));
+	const routineProposals = useBotHostStore(s => (workspaceActive ? s.routineProposals : EMPTY_PROPOSALS));
+	const unreadLogErrorsByBot = useBotHostStore(s => (workspaceActive ? s.unreadLogErrorsByBot : EMPTY_NUMBER_MAP));
+	const computers = useBotHostStore(s => (workspaceActive ? s.computers : EMPTY_COMPUTERS));
+	const messagesByBot = useBotHostStore(s => (workspaceActive ? s.messages : EMPTY_MESSAGES_MAP));
+	const groupMessagesById = useBotHostStore(s => (workspaceActive ? s.groupMessages : EMPTY_GROUP_MESSAGES_MAP));
+	const workingPhrases = useBotHostStore(s => (workspaceActive ? s.workingPhrases : EMPTY_STRING_MAP));
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
-	const unreadCounts = useBotHostStore(s => s.unreadCounts);
-	const failedAttention = useBotHostStore(s => s.failedAttention);
-	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
-	const targetSummaries = useBotHostStore(s => s.targetSummaries);
-	const activeBotId = useBotHostStore(s => s.activeBotId);
-	const activeTarget = useBotHostStore(s => s.activeTarget);
+	const unreadCounts = useBotHostStore(s => (workspaceActive ? s.unreadCounts : EMPTY_NUMBER_MAP));
+	const failedAttention = useBotHostStore(s => (workspaceActive ? s.failedAttention : EMPTY_STRING_MAP));
+	const dismissedFailedRunIds = useBotHostStore(s => (workspaceActive ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
+	const targetSummaries = useBotHostStore(s => (workspaceActive ? s.targetSummaries : EMPTY_SUMMARIES_MAP));
+	const activeBotId = useBotHostStore(s => (workspaceActive ? s.activeBotId : null));
+	const activeTarget = useBotHostStore(s => (workspaceActive ? s.activeTarget : null));
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
 	const searchMessages = useBotHostStore(s => s.searchMessages);
 
+	const connecting = useBotHostStore(s => (workspaceActive ? s.connecting : false));
 	const isHostReady = hostMode === "local" || connectionState === "connected" || connected;
 	const connectionDotClass =
 		connectionError && connectionState !== "reconnecting"
@@ -332,12 +352,13 @@ export function BotRosterSidebar({
 	const searchSeqRef = useRef(0);
 	const hostKey = `${hostMode}:${connectionBaseUrl}`;
 	const prevHostKeyRef = useRef(hostKey);
-	const now = useMinuteTick(true);
+	const now = useMinuteTick(workspaceActive);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const activeQuery = collapsed ? "" : query.trim();
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: invalidate & re-run message search when switching hosts or reconnecting
 	useEffect(() => {
+		if (!workspaceActive) return;
 		if (prevHostKeyRef.current !== hostKey) {
 			prevHostKeyRef.current = hostKey;
 			setMessageHits([]);
@@ -371,19 +392,21 @@ export function BotRosterSidebar({
 			searchSeqRef.current += 1;
 			window.clearTimeout(timer);
 		};
-	}, [activeQuery, searchMessages, hostKey, isHostReady]);
+	}, [workspaceActive, activeQuery, searchMessages, hostKey, isHostReady]);
 
 	useEffect(() => {
-		if (typeof window === "undefined") return;
+		if (!workspaceActive || typeof window === "undefined") return;
 		const onResize = () => {
 			if (userToggledCollapseRef.current) return;
 			setCollapsed(window.innerWidth < 900);
 		};
+		onResize();
 		window.addEventListener("resize", onResize);
 		return () => window.removeEventListener("resize", onResize);
-	}, []);
+	}, [workspaceActive]);
 
 	useEffect(() => {
+		if (!workspaceActive) return;
 		let rafId: number | null = null;
 		const onFocusSearch = () => {
 			userToggledCollapseRef.current = true;
@@ -400,7 +423,7 @@ export function BotRosterSidebar({
 			window.removeEventListener("omp:bots-focus-search", onFocusSearch);
 			if (rafId !== null) cancelAnimationFrame(rafId);
 		};
-	}, []);
+	}, [workspaceActive]);
 
 	const timeLabels = useMemo(
 		() => ({
@@ -495,7 +518,14 @@ export function BotRosterSidebar({
 			if (latest.state !== "failed" || dismissedFailedRunIds[latest.id]) continue;
 			const failedAt = latest.endedAt ?? latest.createdAt;
 			const msgs = messagesByBot[botId] ?? [];
-			const newerAssistant = [...msgs].reverse().find(m => m.role === "assistant" && m.runId !== latest.id);
+			let newerAssistant: BotMessage | undefined;
+			for (let i = msgs.length - 1; i >= 0; i -= 1) {
+				const m = msgs[i];
+				if (m && m.role === "assistant" && m.runId !== latest.id) {
+					newerAssistant = m;
+					break;
+				}
+			}
 			if (newerAssistant && newerAssistant.createdAt > failedAt) continue;
 			failed.set(botId, latest);
 		}
@@ -513,7 +543,13 @@ export function BotRosterSidebar({
 		const failed = new Map<string, BotRun>();
 		for (const [groupId, list] of runsByGroup) {
 			const gMsgs = groupMessagesById[groupId] ?? [];
-			const latestUser = [...gMsgs].reverse().find(m => m.senderKind === "user");
+			let latestUser: BotGroupMessage | undefined;
+			for (let i = gMsgs.length - 1; i >= 0; i -= 1) {
+				if (gMsgs[i]?.senderKind === "user") {
+					latestUser = gMsgs[i];
+					break;
+				}
+			}
 			const turnStart = latestUser?.createdAt ?? 0;
 			const latestByBot = new Map<string, BotRun>();
 			for (const run of list) {
@@ -527,9 +563,14 @@ export function BotRosterSidebar({
 			for (const run of latestByBot.values()) {
 				if (run.state !== "failed" || dismissedFailedRunIds[run.id]) continue;
 				const failedAt = run.endedAt ?? run.createdAt;
-				const newerReply = [...gMsgs]
-					.reverse()
-					.find(m => m.senderKind === "bot" && m.senderBotId === run.botId && m.runId !== run.id);
+				let newerReply: BotGroupMessage | undefined;
+				for (let i = gMsgs.length - 1; i >= 0; i -= 1) {
+					const m = gMsgs[i];
+					if (m && m.senderKind === "bot" && m.senderBotId === run.botId && m.runId !== run.id) {
+						newerReply = m;
+						break;
+					}
+				}
 				if (newerReply && newerReply.createdAt > failedAt) continue;
 				if (!latestFailed || failedAt > (latestFailed.endedAt ?? latestFailed.createdAt)) {
 					latestFailed = run;
@@ -900,7 +941,7 @@ export function BotRosterSidebar({
 						)}
 					>
 						{subBots.map(bot => renderBotRow(bot, "sub"))}
-						{bots.length === 0 && !collapsed && !hasSearchQuery && (
+						{bots.length === 0 && !collapsed && !hasSearchQuery && !connecting && (
 							<div className="rounded-xl border border-dashed border-(--omp-border) p-3.5 text-center text-omp-xs text-(--omp-muted)">
 								<p>{isHostReady ? t("bots.empty") : t("bots.connectBody")}</p>
 								{isHostReady ? (

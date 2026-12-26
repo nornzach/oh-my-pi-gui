@@ -51,6 +51,7 @@ import { effectiveOverrides, FOLLOW_UP_CHORD, isComposerShortcut, isFollowUpSend
 import { abortActiveTurn } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import {
+	draftContainsSubstring,
 	dropPaste,
 	dropReferencedPastes,
 	expandPasteMarker,
@@ -85,7 +86,7 @@ import { useQueueStore } from "../../stores/queue";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId, useSessionRuntime } from "../../stores/session-runtime-context";
 import { type SettingsStore, useSettingsStore } from "../../stores/settings";
-import { restoreTabComposer, useActiveTabKind, useTabsStore } from "../../stores/tabs";
+import { isTabClosed, restoreTabComposer, useActiveTabKind, useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AttachmentAnnotator } from "../common/AttachmentAnnotator";
@@ -100,7 +101,6 @@ import { ChatContextBar } from "./ChatContextBar";
 import { ComposerModes } from "./ComposerModes";
 import { ComposerPasteChips } from "./ComposerPasteChips";
 import { ContextStrategyBar } from "./ContextStrategyBar";
-import { CurrentWorkspaceControl } from "./CurrentWorkspaceControl";
 import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
 import {
@@ -211,7 +211,6 @@ export function InputArea() {
 	const tabKind = useActiveTabKind();
 	const isChat = tabKind === "chat";
 	const status = useSessionStore(s => s.status);
-	const isCompacting = useSessionStore(s => s.isCompacting);
 	const pendingColdCompaction = useSessionStore(s => s.pendingColdCompaction);
 	const [cancellingCompaction, setCancellingCompaction] = useState(false);
 	const sessionId = useSessionStore(s => s.sessionId);
@@ -312,7 +311,8 @@ export function InputArea() {
 	useEffect(() => {
 		menuListRef.current?.querySelector('[data-menu-active="true"]')?.scrollIntoView?.({ block: "nearest" });
 	}, [menu?.index, menu?.items]);
-	const [commands, setCommands] = useState<AvailableCommand[]>([]);
+	const commands = useSessionStore(s => s.availableCommands);
+	const commandsInflightRef = useRef<WeakSet<object>>(new WeakSet());
 	const sending = useComposerStore(state => state.sending);
 	const setSending = useComposerStore(state => state.setSending);
 	const submissionUncertain = useComposerStore(state => state.submissionUncertain);
@@ -401,16 +401,15 @@ export function InputArea() {
 			setPastedSecrets(null);
 			return;
 		}
-		const expanded = expandPasteMarkers(text);
 		const current = pastedSecrets.queue[0];
 		if (!current) {
 			setPastedSecrets(null);
 			return;
 		}
-		if (expanded.includes(current.value)) {
+		if (draftContainsSubstring(text, current.value)) {
 			if (!pastedSecrets.seen) setPastedSecrets(prev => (prev ? { ...prev, seen: true } : null));
 		} else if (pastedSecrets.seen) {
-			const remaining = pastedSecrets.queue.slice(1).filter(c => expanded.includes(c.value));
+			const remaining = pastedSecrets.queue.slice(1).filter(c => draftContainsSubstring(text, c.value));
 			setPastedSecrets(remaining.length > 0 ? { queue: remaining, seen: true, sessionId } : null);
 		}
 	}, [text, pastedSecrets, sessionId]);
@@ -924,32 +923,49 @@ export function InputArea() {
 	}, [text, menu, commands]);
 
 	// Keep slash commands current across sidecar startup and extension reloads.
+	// Pushed `available_commands_update` frames populate the per-tab SessionStore
+	// directly; only fall back to `getAvailableCommands()` when empty and not
+	// already in flight (avoiding duplicate 50 KB boot fetches on sessionId bind).
+	// biome-ignore lint/correctness/useExhaustiveDependencies: sessionId retries only when the initial boot fetch returned empty.
 	useEffect(() => {
 		let cancelled = false;
 		const applyCommands = (next: AvailableCommand[], tabId: string | null) => {
-			if (!cancelled && tabId === runtimeTabId) setCommands(next);
+			if (cancelled || tabId !== runtimeTabId) return;
+			const targetStore =
+				(runtimeTabId ? sessionRuntimeStore<SessionStore>(runtimeTabId, "session") : null) ?? useSessionStore;
+			targetStore.getState().setAvailableCommands(next);
 		};
 		const unsubscribe =
 			typeof window.omp.events.onTabCommandsUpdate === "function"
 				? window.omp.events.onTabCommandsUpdate(applyCommands)
 				: window.omp.events.onCommandsUpdate(next => applyCommands(next, runtimeTabId));
-		const load = () => {
-			if (status !== "ready" || !runtimeTabId) return;
-			void rpc
-				.getAvailableCommands()
-				.then(res => {
-					if (
-						cancelled ||
-						sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState().sessionId !== sessionId ||
-						!res.success
-					)
-						return;
-					const data = res.data as { commands?: AvailableCommand[] } | undefined;
-					setCommands(data?.commands ?? []);
-				})
-				.catch(() => {});
-		};
-		load();
+		if (status === "ready" && runtimeTabId) {
+			const originTabId = runtimeTabId;
+			const originStore = sessionRuntimeStore<SessionStore>(originTabId, "session") ?? useSessionStore;
+			if (originStore.getState().availableCommands.length === 0 && !commandsInflightRef.current.has(originStore)) {
+				commandsInflightRef.current.add(originStore);
+				void rpc
+					.getAvailableCommands()
+					.then(res => {
+						if (!res.success) return;
+						// Verify the originating tab still owns `originStore` instead of gating
+						// on effect-local `cancelled`, so binding `sessionId` mid-flight never
+						// drops the resolving command list.
+						const currentStore =
+							sessionRuntimeStore<SessionStore>(originTabId, "session") ??
+							(isTabClosed(originTabId) ? null : useSessionStore);
+						if (currentStore !== originStore) return;
+						// Keep a newer pushed list if `available_commands_update` arrived while in flight.
+						if (currentStore.getState().availableCommands.length > 0) return;
+						const data = res.data as { commands?: AvailableCommand[] } | undefined;
+						if (data?.commands) currentStore.getState().setAvailableCommands(data.commands);
+					})
+					.catch(() => {})
+					.finally(() => {
+						commandsInflightRef.current.delete(originStore);
+					});
+			}
+		}
 		return () => {
 			cancelled = true;
 			unsubscribe();
@@ -1904,8 +1920,14 @@ export function InputArea() {
 											<ZoomableImage
 												src={image.preview}
 												alt={t("input.attachmentAlt", { index: index + 1 })}
+												decoding="async"
 												onOpenInPanel={() =>
-													useUiStore.getState().openImagePreview(image.preview, t("chat.attachedImage"))
+													useUiStore
+														.getState()
+														.openImagePreview(
+															`data:${image.content.mimeType};base64,${image.content.data}`,
+															t("chat.attachedImage"),
+														)
 												}
 												className="h-[6.25rem] w-28 max-w-full rounded-lg border border-(--omp-border-muted) object-cover"
 											/>
@@ -2360,92 +2382,25 @@ export function InputArea() {
 									</button>
 								)}
 
-								{!isChat && (
-									<CurrentWorkspaceControl
-										tabId={runtimeTabId}
-										disabled={
-											collabReadOnly || !routeReady || status !== "ready" || isStreaming || isCompacting
-										}
-									/>
-								)}
-								<button
-									type="button"
-									onClick={() => {
-										const ui = useUiStore.getState();
-										if (modelPickerOpen) ui.closeModelPicker();
-										else ui.openModelPicker();
-									}}
-									disabled={collabReadOnly}
-									aria-controls={modelPickerOpen ? "omp-model-picker" : undefined}
-									aria-expanded={modelPickerOpen}
-									data-model-picker-trigger={runtimeTabId ?? ""}
-									aria-label={`${t("input.model")}: ${model?.id ?? t("input.chooseModel")}`}
-									title={`${t("input.model")}: ${model?.id ?? t("input.chooseModel")}`}
-									className="omp-composer-model omp-pressable flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
-								>
-									<Box aria-hidden="true" size={14} className="omp-composer-model-icon shrink-0" />
-									<span className="omp-composer-model-label min-w-0 truncate">
-										{model?.id ?? t("input.chooseModel")}
-									</span>
-									<ChevronDown aria-hidden="true" size={13} className="shrink-0 text-[var(--omp-dim)]" />
-								</button>
-								{!isChat && <AdvisorBadge />}
-								<DosesBadge disabled={collabReadOnly || !routeReady || status !== "ready" || isStreaming} />
-
-								{compactRunSettings ? (
-									<div className="relative shrink-0">
-										<button
-											ref={runSettingsTriggerRef}
-											type="button"
-											aria-expanded={runSettingsOpen}
-											aria-haspopup="menu"
-											data-run-settings-overflow-trigger
-											disabled={collabReadOnly}
-											title={t("input.moreModes")}
-											aria-label={t("input.moreModes")}
-											onClick={() => setRunSettingsOpen(open => !open)}
-											className="omp-pressable relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
-										>
-											<SlidersHorizontal size={15} />
-											{runSettingsActive && (
-												<span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--omp-accent)]" />
-											)}
-										</button>
-										{runSettingsMounted &&
-											runSettingsPos &&
-											createPortal(
-												<div
-													ref={runSettingsMenuRef}
-													data-yields-to-dialog=""
-													role={runSettingsClosing ? "presentation" : "menu"}
-													data-run-settings-menu
-													aria-hidden={runSettingsClosing || undefined}
-													inert={collabReadOnly || runSettingsClosing}
-													style={{ left: runSettingsPos.left, bottom: runSettingsPos.bottom }}
-													className={`fixed z-[100] flex min-w-56 flex-col gap-1 rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] p-1.5 shadow-[var(--omp-shadow-md)] ${
-														runSettingsClosing ? "omp-scale-out pointer-events-none" : "omp-pop-in"
-													}`}
-												>
-													<ThinkingControl />
-													<FastModeControl menuItem />
-													{!isChat && <ApprovalControl />}
-													{!isChat && <ComposerModes />}
-												</div>,
-												document.body,
-											)}
-									</div>
-								) : (
-									<div
-										data-run-settings-inline
-										inert={collabReadOnly}
-										className="flex shrink-0 items-center gap-0.5"
-									>
-										<ThinkingControl />
-										<FastModeControl />
-										{!isChat && <ApprovalControl />}
-										{!isChat && <ComposerModes />}
-									</div>
-								)}
+								<ComposerRunControls
+									collabReadOnly={collabReadOnly}
+									compactRunSettings={compactRunSettings}
+									isChat={isChat}
+									isStreaming={isStreaming}
+									modelId={model?.id ?? null}
+									modelPickerOpen={modelPickerOpen}
+									routeReady={routeReady}
+									runSettingsActive={runSettingsActive}
+									runSettingsClosing={runSettingsClosing}
+									runSettingsMenuRef={runSettingsMenuRef}
+									runSettingsMounted={runSettingsMounted}
+									runSettingsOpen={runSettingsOpen}
+									runSettingsPos={runSettingsPos}
+									runSettingsTriggerRef={runSettingsTriggerRef}
+									runtimeTabId={runtimeTabId}
+									setRunSettingsOpen={setRunSettingsOpen}
+									status={status}
+								/>
 							</div>
 
 							{/* Right: the send cluster. It never shrinks or wraps — at any
@@ -2737,11 +2692,133 @@ export function InputArea() {
 						</div>
 					</div>
 				</div>
-				{isChat ? <ChatContextBar /> : <ContextStrategyBar />}
+				<ComposerFooterBar isChat={isChat} />
 			</div>
 		</div>
 	);
 }
+
+const ComposerFooterBar = memo(function ComposerFooterBar({ isChat }: { isChat: boolean }) {
+	return isChat ? <ChatContextBar /> : <ContextStrategyBar />;
+});
+
+interface ComposerRunControlsProps {
+	collabReadOnly: boolean;
+	compactRunSettings: boolean;
+	isChat: boolean;
+	isStreaming: boolean;
+	modelId: string | null;
+	modelPickerOpen: boolean;
+	routeReady: boolean;
+	runSettingsActive: boolean;
+	runSettingsClosing: boolean;
+	runSettingsMenuRef: React.RefObject<HTMLDivElement | null>;
+	runSettingsMounted: boolean;
+	runSettingsOpen: boolean;
+	runSettingsPos: { left: number; bottom: number } | null;
+	runSettingsTriggerRef: React.RefObject<HTMLButtonElement | null>;
+	runtimeTabId: string | null;
+	setRunSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+	status: string;
+}
+
+const ComposerRunControls = memo(function ComposerRunControls({
+	collabReadOnly,
+	compactRunSettings,
+	isChat,
+	isStreaming,
+	modelId,
+	modelPickerOpen,
+	routeReady,
+	runSettingsActive,
+	runSettingsClosing,
+	runSettingsMenuRef,
+	runSettingsMounted,
+	runSettingsOpen,
+	runSettingsPos,
+	runSettingsTriggerRef,
+	runtimeTabId,
+	setRunSettingsOpen,
+	status,
+}: ComposerRunControlsProps) {
+	const t = useT();
+	return (
+		<>
+			<button
+				type="button"
+				onClick={() => {
+					const ui = useUiStore.getState();
+					if (modelPickerOpen) ui.closeModelPicker();
+					else ui.openModelPicker();
+				}}
+				disabled={collabReadOnly}
+				aria-controls={modelPickerOpen ? "omp-model-picker" : undefined}
+				aria-expanded={modelPickerOpen}
+				data-model-picker-trigger={runtimeTabId ?? ""}
+				aria-label={`${t("input.model")}: ${modelId ?? t("input.chooseModel")}`}
+				title={`${t("input.model")}: ${modelId ?? t("input.chooseModel")}`}
+				className="omp-composer-model omp-pressable flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+			>
+				<Box aria-hidden="true" size={14} className="omp-composer-model-icon shrink-0" />
+				<span className="omp-composer-model-label min-w-0 truncate">{modelId ?? t("input.chooseModel")}</span>
+				<ChevronDown aria-hidden="true" size={13} className="shrink-0 text-[var(--omp-dim)]" />
+			</button>
+			{!isChat && <AdvisorBadge />}
+			<DosesBadge disabled={collabReadOnly || !routeReady || status !== "ready" || isStreaming} />
+
+			{compactRunSettings ? (
+				<div className="relative shrink-0">
+					<button
+						ref={runSettingsTriggerRef}
+						type="button"
+						aria-expanded={runSettingsOpen}
+						aria-haspopup="menu"
+						data-run-settings-overflow-trigger
+						disabled={collabReadOnly}
+						title={t("input.moreModes")}
+						aria-label={t("input.moreModes")}
+						onClick={() => setRunSettingsOpen(open => !open)}
+						className="omp-pressable relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					>
+						<SlidersHorizontal size={15} />
+						{runSettingsActive && (
+							<span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--omp-accent)]" />
+						)}
+					</button>
+					{runSettingsMounted &&
+						runSettingsPos &&
+						createPortal(
+							<div
+								ref={runSettingsMenuRef}
+								data-yields-to-dialog=""
+								role={runSettingsClosing ? "presentation" : "menu"}
+								data-run-settings-menu
+								aria-hidden={runSettingsClosing || undefined}
+								inert={collabReadOnly || runSettingsClosing}
+								style={{ left: runSettingsPos.left, bottom: runSettingsPos.bottom }}
+								className={`fixed z-[100] flex min-w-56 flex-col gap-1 rounded-xl border border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] p-1.5 shadow-[var(--omp-shadow-md)] ${
+									runSettingsClosing ? "omp-scale-out pointer-events-none" : "omp-pop-in"
+								}`}
+							>
+								<ThinkingControl />
+								<FastModeControl menuItem />
+								{!isChat && <ApprovalControl />}
+								{!isChat && <ComposerModes />}
+							</div>,
+							document.body,
+						)}
+				</div>
+			) : (
+				<div data-run-settings-inline inert={collabReadOnly} className="flex shrink-0 items-center gap-0.5">
+					<ThinkingControl />
+					<FastModeControl />
+					{!isChat && <ApprovalControl />}
+					{!isChat && <ComposerModes />}
+				</div>
+			)}
+		</>
+	);
+});
 
 function DosesBadge({ disabled }: { disabled: boolean }) {
 	const t = useT();

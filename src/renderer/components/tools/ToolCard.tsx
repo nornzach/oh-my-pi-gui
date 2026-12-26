@@ -1,5 +1,5 @@
 import { Ban, Check, ChevronRight, Clock3, Loader2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { cx, durationBetween, formatDuration, resultDetails } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
@@ -36,12 +36,51 @@ export interface ToolCardProps {
 
 export type RunningIndicator = "spinner" | "dot";
 
+/** Isolated 1Hz elapsed-duration pill so live ticks never re-render ToolCard or its body Renderer. */
+const ToolDurationPill = memo(function ToolDurationPill({
+	startTime,
+	endTime,
+	isPartial,
+	earlierMs,
+}: {
+	startTime: number | undefined;
+	endTime: number | null | undefined;
+	isPartial: boolean;
+	earlierMs: number;
+}) {
+	const now = useNowTick(isPartial);
+	const duration = (() => {
+		if (startTime != null) {
+			const end = isPartial ? now : endTime;
+			if (end != null) {
+				const totalMs = Math.max(0, end - startTime) + earlierMs;
+				return totalMs > 0 ? formatDuration(totalMs) : durationBetween(startTime, end);
+			}
+		}
+		return earlierMs > 0 ? formatDuration(earlierMs) : null;
+	})();
+	if (!duration) return null;
+	return (
+		<span
+			className="omp-tool-duration shrink-0 rounded-md bg-[var(--omp-bg-tertiary)] px-1.5 py-0.5 font-mono text-omp-xxs tabular-nums text-[var(--omp-muted)]" // surface-ok: tiny duration pill
+		>
+			{duration}
+		</span>
+	);
+});
+
 /**
  * Chrome around every tool invocation: status rail, name, summary, duration,
  * expand/collapse. The body comes from the tool registry; the tool_result
  * arrives via the tools store keyed by toolCallId.
  */
-export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator = "spinner" }: ToolCardProps) {
+export const ToolCard = memo(function ToolCard({
+	toolCallId,
+	toolName,
+	intent,
+	args,
+	runningIndicator = "spinner",
+}: ToolCardProps) {
 	const t = useT();
 	const entry = useToolsStore(s => s.activeTools.get(toolCallId));
 	const waitRun = useWaitRun(toolName === "wait" ? toolCallId : undefined);
@@ -68,18 +107,7 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 	const isAborted = status === "aborted";
 	const isWaitExpired =
 		toolName === "wait" && !isPartial && !isError && !isAborted && resultDetails(entry?.result)?.expired === true;
-	const now = useNowTick(isPartial);
 	const earlierMs = waitRun?.earlierMs ?? 0;
-	const duration = (() => {
-		if (entry) {
-			const end = isPartial ? now : entry.endTime;
-			if (end != null) {
-				const totalMs = Math.max(0, end - entry.startTime) + earlierMs;
-				return totalMs > 0 ? formatDuration(totalMs) : durationBetween(entry.startTime, end);
-			}
-		}
-		return earlierMs > 0 ? formatDuration(earlierMs) : null;
-	})();
 	// While args stream in, `args` is still {} — surface the raw partial JSON
 	// (truncated) so a long bash/edit call doesn't sit as an empty card until
 	// message_end.
@@ -193,12 +221,13 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 					</span>
 				)}
 				{!summary && !streamingSummary && <span className="flex-1" />}
-				{duration && (
-					<span
-						className="omp-tool-duration shrink-0 rounded-md bg-[var(--omp-bg-tertiary)] px-1.5 py-0.5 font-mono text-omp-xxs tabular-nums text-[var(--omp-muted)]" // surface-ok: tiny duration pill
-					>
-						{duration}
-					</span>
+				{(entry != null || earlierMs > 0) && (
+					<ToolDurationPill
+						startTime={entry?.startTime}
+						endTime={entry?.endTime}
+						isPartial={isPartial}
+						earlierMs={earlierMs}
+					/>
 				)}
 				<ChevronRight
 					size={13}
@@ -240,4 +269,4 @@ export function ToolCard({ toolCallId, toolName, intent, args, runningIndicator 
 			</Collapse>
 		</div>
 	);
-}
+});

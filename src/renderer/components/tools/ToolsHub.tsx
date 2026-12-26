@@ -920,8 +920,15 @@ export function ToolsHub() {
 	const modelReady = useModelStore(state => state.model !== null);
 	const collabActive = useSessionStore(state => state.collab?.role != null);
 	const liveActive = useUiStore(state => state.liveOpen);
+	const workspaceReturnSettingsTab = useUiStore(state => state.workspaceReturnSettingsTab);
+	const workspaceReturnBots = useUiStore(state => state.workspaceReturnBots);
 	const agentsPaused = useSessionStore(state => state.agentsPaused);
 	const recording = useSyncExternalStore(subscribeRecording, isRecording);
+	const backLabel = workspaceReturnSettingsTab
+		? t("settings.backToSettings")
+		: workspaceReturnBots
+			? t("settings.backToBots")
+			: t("common.back");
 
 	useEffect(() => {
 		void hydrate();
@@ -932,7 +939,7 @@ export function ToolsHub() {
 			if (event.key !== "Escape" || event.defaultPrevented || isImeKeyEvent(event)) return;
 			if (document.querySelector('[role="dialog"]')) return;
 			event.preventDefault();
-			useUiStore.getState().returnToConversation();
+			useUiStore.getState().returnFromWorkspacePage();
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
@@ -985,162 +992,170 @@ export function ToolsHub() {
 	return (
 		<div className="omp-tools-hub flex h-full min-h-0 flex-col" data-tools-hub="">
 			<header className="omp-tools-hub-header shrink-0 border-b border-(--omp-border-muted) px-4 py-3 sm:px-6">
-				<div className="flex items-center gap-3">
-					<button
-						type="button"
-						onClick={() => useUiStore.getState().returnToConversation()}
-						aria-label={t("common.back")}
-						title={t("common.back")}
-						className="omp-pressable flex size-8 shrink-0 items-center justify-center rounded-lg text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-					>
-						<ArrowLeft size={17} />
-					</button>
-					<div className="min-w-0 flex-1">
-						<h1 className="truncate text-omp-xl font-semibold text-(--omp-text)">{t("toolsHub.title")}</h1>
-						<p className="truncate text-omp-sm text-(--omp-muted)">{t("toolsHub.subtitle")}</p>
+				<div className="mx-auto w-full max-w-5xl">
+					<div className="flex items-center gap-3">
+						<button
+							type="button"
+							onClick={() => useUiStore.getState().returnFromWorkspacePage()}
+							aria-label={backLabel}
+							title={backLabel}
+							className="omp-pressable flex size-8 shrink-0 items-center justify-center rounded-lg text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						>
+							<ArrowLeft size={17} />
+						</button>
+						<div className="min-w-0 flex-1">
+							<h1 className="truncate text-omp-xl font-semibold text-(--omp-text)">{t("toolsHub.title")}</h1>
+							<p className="truncate text-omp-sm text-(--omp-muted)">{t("toolsHub.subtitle")}</p>
+						</div>
 					</div>
-				</div>
-				<div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
-					<label className="relative min-w-0 flex-1">
-						<Search
-							aria-hidden="true"
-							className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-(--omp-dim)"
-						/>
-						<input
-							type="text"
-							value={query}
-							onChange={event => setQuery(event.target.value)}
-							placeholder={t("toolsHub.searchPlaceholder")}
-							aria-label={t("toolsHub.searchPlaceholder")}
-							className="h-9 w-full rounded-lg border border-(--omp-border) bg-(--omp-input-bg) pr-3 pl-9 text-omp-md text-(--omp-text) outline-none placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border)"
-						/>
-					</label>
-					<div className="omp-segmented shrink-0" role="tablist" aria-label={t("toolsHub.views")}>
-						<button
-							type="button"
-							role="tab"
-							aria-selected={view === "all"}
-							onClick={() => setView("all")}
-							className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
-						>
-							{t("toolsHub.all")}
-						</button>
-						<button
-							type="button"
-							role="tab"
-							aria-selected={view === "pinned"}
-							onClick={() => setView("pinned")}
-							className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
-						>
-							{t("toolsHub.pinned")} {pinnedCount}
-						</button>
-						<button
-							type="button"
-							role="tab"
-							aria-selected={view === "recent"}
-							onClick={() => setView("recent")}
-							className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
-						>
-							{t("toolsHub.recent")} {recentCount}
-						</button>
+					<div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+						<label className="relative min-w-0 flex-1">
+							<Search
+								aria-hidden="true"
+								className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-(--omp-dim)"
+							/>
+							<input
+								type="text"
+								value={query}
+								onChange={event => setQuery(event.target.value)}
+								placeholder={t("toolsHub.searchPlaceholder")}
+								aria-label={t("toolsHub.searchPlaceholder")}
+								className="h-9 w-full rounded-lg border border-(--omp-border) bg-(--omp-input-bg) pr-3 pl-9 text-omp-md text-(--omp-text) outline-none placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border)"
+							/>
+						</label>
+						<div className="omp-segmented shrink-0" role="tablist" aria-label={t("toolsHub.views")}>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={view === "all"}
+								onClick={() => setView("all")}
+								className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
+							>
+								{t("toolsHub.all")}
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={view === "pinned"}
+								onClick={() => setView("pinned")}
+								className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
+							>
+								{t("toolsHub.pinned")} {pinnedCount}
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={view === "recent"}
+								onClick={() => setView("recent")}
+								className="rounded px-2.5 py-1 text-omp-xs aria-selected:bg-(--omp-selected-bg)"
+							>
+								{t("toolsHub.recent")} {recentCount}
+							</button>
+						</div>
 					</div>
 				</div>
 			</header>
 			<div className="omp-tools-hub-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
-				{grouped.length === 0 ? (
-					<div className="flex h-full min-h-48 flex-col items-center justify-center gap-2 text-center">
-						<Search className="size-6 text-(--omp-dim)" />
-						<p className="text-omp-md font-medium text-(--omp-text)">{t("toolsHub.emptyTitle")}</p>
-						<p className="text-omp-sm text-(--omp-muted)">{t("toolsHub.emptyBody")}</p>
-					</div>
-				) : (
-					<div className="space-y-5">
-						{grouped.map(({ category, features: categoryFeatures }) => {
-							const CategoryIcon = category.icon;
-							return (
-								<section key={category.id} aria-labelledby={`tools-hub-${category.id}`} className="space-y-2">
-									<div className="flex items-center gap-2 px-1">
-										<CategoryIcon aria-hidden="true" size={15} className="text-(--omp-muted)" />
-										<h2
-											id={`tools-hub-${category.id}`}
-											className="text-omp-sm font-semibold text-(--omp-text)"
-										>
-											{t(category.titleKey)}
-										</h2>
-										<span className="text-omp-xs text-(--omp-dim)">{categoryFeatures.length}</span>
-									</div>
-									<div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
-										{categoryFeatures.map(feature => {
-											const Icon = feature.icon;
-											const pinned = pinnedIds.includes(feature.id);
-											return (
-												<div
-													key={feature.id}
-													data-tool-feature={feature.id}
-													className={cx(
-														"group relative flex min-w-0 items-stretch rounded-xl border border-(--omp-border-muted) bg-transparent transition-colors hover:border-(--omp-border-strong) hover:bg-(--omp-selected-bg)/40",
-														pinned && "border-(--omp-border-accent)",
-													)}
-												>
-													<button
-														type="button"
-														onClick={() => openFeature(feature)}
-														className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent)"
-													>
-														<span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-(--omp-selected-bg) text-(--omp-muted) group-hover:text-(--omp-text)">
-															<Icon aria-hidden="true" size={17} />
-														</span>
-														<span className="min-w-0 flex-1">
-															<span className="flex items-center gap-2">
-																<span className="truncate text-omp-md font-medium text-(--omp-text)">
-																	{t(feature.titleKey)}
-																</span>
-																{feature.status && (
-																	<span
-																		className={cx(
-																			"shrink-0 rounded-full border px-1.5 py-0.5 text-omp-xxs",
-																			feature.status === "active"
-																				? "border-(--omp-success)/40 text-(--omp-success)"
-																				: feature.status === "setup"
-																					? "border-(--omp-warning)/40 text-(--omp-warning)"
-																					: "border-(--omp-border-muted) text-(--omp-dim)",
-																		)}
-																	>
-																		{t(statusKey(feature.status))}
-																	</span>
-																)}
-															</span>
-															<span className="mt-0.5 line-clamp-2 text-omp-xs leading-relaxed text-(--omp-muted)">
-																{t(feature.descriptionKey)}
-															</span>
-														</span>
-														<ChevronRight
-															aria-hidden="true"
-															size={15}
-															className="shrink-0 text-(--omp-dim) group-hover:text-(--omp-text)"
-														/>
-													</button>
-													<button
-														type="button"
-														onClick={() => void togglePin(feature.id)}
-														aria-label={t(pinned ? "toolsHub.unpin" : "toolsHub.pin")}
-														title={t(pinned ? "toolsHub.unpin" : "toolsHub.pin")}
+				<div className="mx-auto h-full w-full max-w-5xl">
+					{grouped.length === 0 ? (
+						<div className="flex h-full min-h-48 flex-col items-center justify-center gap-2 text-center">
+							<Search className="size-6 text-(--omp-dim)" />
+							<p className="text-omp-md font-medium text-(--omp-text)">{t("toolsHub.emptyTitle")}</p>
+							<p className="text-omp-sm text-(--omp-muted)">{t("toolsHub.emptyBody")}</p>
+						</div>
+					) : (
+						<div className="space-y-5">
+							{grouped.map(({ category, features: categoryFeatures }) => {
+								const CategoryIcon = category.icon;
+								return (
+									<section
+										key={category.id}
+										aria-labelledby={`tools-hub-${category.id}`}
+										className="space-y-2"
+									>
+										<div className="flex items-center gap-2 px-1">
+											<CategoryIcon aria-hidden="true" size={15} className="text-(--omp-muted)" />
+											<h2
+												id={`tools-hub-${category.id}`}
+												className="text-omp-sm font-semibold text-(--omp-text)"
+											>
+												{t(category.titleKey)}
+											</h2>
+											<span className="text-omp-xs text-(--omp-dim)">{categoryFeatures.length}</span>
+										</div>
+										<div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+											{categoryFeatures.map(feature => {
+												const Icon = feature.icon;
+												const pinned = pinnedIds.includes(feature.id);
+												return (
+													<div
+														key={feature.id}
+														data-tool-feature={feature.id}
 														className={cx(
-															"mr-1 flex w-8 shrink-0 items-center justify-center rounded-lg text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)",
-															pinned && "text-(--omp-accent)",
+															"group relative flex min-w-0 items-stretch rounded-xl border border-(--omp-border-muted) bg-transparent transition-colors hover:border-(--omp-border-strong) hover:bg-(--omp-selected-bg)/40",
+															pinned && "border-(--omp-border-accent)",
 														)}
 													>
-														<Pin size={14} fill={pinned ? "currentColor" : "none"} />
-													</button>
-												</div>
-											);
-										})}
-									</div>
-								</section>
-							);
-						})}
-					</div>
-				)}
+														<button
+															type="button"
+															onClick={() => openFeature(feature)}
+															className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent)"
+														>
+															<span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-(--omp-selected-bg) text-(--omp-muted) group-hover:text-(--omp-text)">
+																<Icon aria-hidden="true" size={17} />
+															</span>
+															<span className="min-w-0 flex-1">
+																<span className="flex items-center gap-2">
+																	<span className="truncate text-omp-md font-medium text-(--omp-text)">
+																		{t(feature.titleKey)}
+																	</span>
+																	{feature.status && (
+																		<span
+																			className={cx(
+																				"shrink-0 rounded-full border px-1.5 py-0.5 text-omp-xxs",
+																				feature.status === "active"
+																					? "border-(--omp-success)/40 text-(--omp-success)"
+																					: feature.status === "setup"
+																						? "border-(--omp-warning)/40 text-(--omp-warning)"
+																						: "border-(--omp-border-muted) text-(--omp-dim)",
+																			)}
+																		>
+																			{t(statusKey(feature.status))}
+																		</span>
+																	)}
+																</span>
+																<span className="mt-0.5 line-clamp-2 text-omp-xs leading-relaxed text-(--omp-muted)">
+																	{t(feature.descriptionKey)}
+																</span>
+															</span>
+															<ChevronRight
+																aria-hidden="true"
+																size={15}
+																className="shrink-0 text-(--omp-dim) group-hover:text-(--omp-text)"
+															/>
+														</button>
+														<button
+															type="button"
+															onClick={() => void togglePin(feature.id)}
+															aria-label={t(pinned ? "toolsHub.unpin" : "toolsHub.pin")}
+															title={t(pinned ? "toolsHub.unpin" : "toolsHub.pin")}
+															className={cx(
+																"mr-1 flex w-8 shrink-0 items-center justify-center rounded-lg text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)",
+																pinned && "text-(--omp-accent)",
+															)}
+														>
+															<Pin size={14} fill={pinned ? "currentColor" : "none"} />
+														</button>
+													</div>
+												);
+											})}
+										</div>
+									</section>
+								);
+							})}
+						</div>
+					)}
+				</div>
 			</div>
 		</div>
 	);

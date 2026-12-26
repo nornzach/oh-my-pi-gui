@@ -246,15 +246,20 @@ const command = vi.fn(
 );
 
 const setModel = vi.fn(async (): Promise<RpcResponse> => ok("set_model"));
+const setModelRole = vi.fn(
+	async (_roleId: string, _modelId: string | null): Promise<RpcResponse> => ok("set_model_role"),
+);
+const getModelRoles = vi.fn(async (): Promise<RpcResponse> => ok("get_model_roles", { roles: [] }));
+const getModelRoleMetadata = vi.fn(async (): Promise<RpcResponse> => ok("get_model_role_metadata", { roles: [] }));
 
 Object.assign(window as unknown as Record<string, unknown>, {
 	omp: {
 		rpc: {
 			command,
 			setModel,
-			setModelRole: vi.fn(async (): Promise<RpcResponse> => ok("set_model_role")),
-			getModelRoles: vi.fn(async (): Promise<RpcResponse> => ok("get_model_roles", { roles: [] })),
-			getModelRoleMetadata: vi.fn(async (): Promise<RpcResponse> => ok("get_model_role_metadata", { roles: [] })),
+			setModelRole,
+			getModelRoles,
+			getModelRoleMetadata,
 			getUsage: vi.fn(async (): Promise<RpcResponse> => ok("get_usage", { reports: [] })),
 		},
 	},
@@ -300,6 +305,12 @@ afterEach(async () => {
 	useToastStore.setState({ toasts: [] });
 	command.mockClear();
 	setModel.mockClear();
+	setModelRole.mockReset();
+	setModelRole.mockResolvedValue(ok("set_model_role"));
+	getModelRoles.mockReset();
+	getModelRoles.mockResolvedValue(ok("get_model_roles", { roles: [] }));
+	getModelRoleMetadata.mockReset();
+	getModelRoleMetadata.mockResolvedValue(ok("get_model_role_metadata", { roles: [] }));
 });
 
 describe("ModelCompare row availability", () => {
@@ -385,5 +396,76 @@ describe("ModelCompare row availability", () => {
 		const mysteryRow = rowFor("mystery-zero");
 		expect(mysteryRow?.textContent).not.toContain("free");
 		expect(mysteryRow?.textContent).toContain("—");
+	});
+
+	it("assigns a second role alongside default, shows both checked, and toggles each independently", async () => {
+		let currentRoles: ModelRoleEntry[] = [
+			role({ id: "default", name: "Default", tag: "DEFAULT", model: "serving/serving-model" }),
+			role({ id: "smol", name: "Fast", tag: "SMOL", model: undefined }),
+			role({ id: "slow", name: "Deep", tag: "SLOW", model: undefined }),
+		];
+		getModelRoles.mockImplementation(async () => ok("get_model_roles", { roles: currentRoles }));
+		setModelRole.mockImplementation(async (roleId: string, modelId: string | null) => {
+			currentRoles = currentRoles.map(entry =>
+				entry.id === roleId ? { ...entry, model: modelId ?? undefined } : entry,
+			);
+			return ok("set_model_role");
+		});
+
+		await mountMatrix();
+		const row = rowFor("serving-model");
+		if (!row) throw new Error("no row for serving-model");
+
+		const roleTrigger = row.querySelector(
+			`button[aria-label="${translate("modelCompare.assignRole")}"]`,
+		) as HTMLButtonElement | null;
+		expect(roleTrigger).not.toBeNull();
+		expect(roleTrigger?.textContent?.trim()).toBe("Default");
+
+		await act(async () => {
+			roleTrigger?.click();
+		});
+
+		const findRoleOption = (label: string) =>
+			Array.from(document.body.querySelectorAll('[role="menuitemcheckbox"]')).find(item =>
+				(item.textContent ?? "").includes(label),
+			) as HTMLButtonElement | undefined;
+
+		expect(findRoleOption("Default")?.getAttribute("aria-checked")).toBe("true");
+		expect(findRoleOption("Fast")?.getAttribute("aria-checked")).toBe("false");
+
+		// Assign a second role ("smol") alongside "default".
+		await act(async () => {
+			findRoleOption("Fast")?.click();
+		});
+		expect(setModelRole).toHaveBeenCalledWith("smol", "serving/serving-model");
+		// Clicking inside the portaled role menu must not bubble into row session-model selection.
+		expect(setModel).not.toHaveBeenCalled();
+
+		// Both roles now show checked, and the trigger reflects multi-role assignment.
+		expect(findRoleOption("Default")?.getAttribute("aria-checked")).toBe("true");
+		expect(findRoleOption("Fast")?.getAttribute("aria-checked")).toBe("true");
+		expect(roleTrigger?.textContent?.trim()).toBe("Default +1");
+
+		// Toggle "default" off independently while keeping "smol" checked.
+		await act(async () => {
+			findRoleOption("Default")?.click();
+		});
+		expect(setModelRole).toHaveBeenCalledWith("default", null);
+		expect(findRoleOption("Default")?.getAttribute("aria-checked")).toBe("false");
+		expect(findRoleOption("Fast")?.getAttribute("aria-checked")).toBe("true");
+		expect(roleTrigger?.textContent?.trim()).toBe("Fast");
+
+		// Clear remaining roles from the menu footer.
+		const clearBtn = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+			item => (item.textContent ?? "").trim() === translate("common.clear"),
+		) as HTMLButtonElement | undefined;
+		expect(clearBtn).toBeDefined();
+		await act(async () => {
+			clearBtn?.click();
+		});
+		expect(setModelRole).toHaveBeenCalledWith("smol", null);
+		expect(roleTrigger?.textContent?.trim()).toBe(translate("modelCompare.noRole"));
+		expect(document.body.querySelector('[role="menu"]')).toBeNull();
 	});
 });

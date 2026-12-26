@@ -15,7 +15,7 @@ function snap(overrides: Partial<SubagentSnapshot>): SubagentSnapshot {
 	return { id: "a1", index: 1, agent: "scout", status: "running", lastUpdate: Date.now(), ...overrides };
 }
 
-function ok(subagents: SubagentSnapshot[]) {
+function ok(subagents: SubagentSnapshot[]): RpcResponse {
 	return { type: "response", command: "get_subagents", success: true, data: { subagents } };
 }
 
@@ -56,7 +56,7 @@ describe("subagents store refresh", () => {
 		const older = Promise.withResolvers<RpcResponse>();
 		getSubagents.mockReturnValueOnce(older.promise).mockResolvedValueOnce(ok([snap({ id: "a1", status: "parked" })]));
 		const first = useSubagentsStore.getState().refresh();
-		await useSubagentsStore.getState().refresh();
+		await useSubagentsStore.getState().refresh({ force: true });
 		older.resolve({
 			type: "response",
 			command: "get_subagents",
@@ -77,6 +77,28 @@ describe("subagents store refresh", () => {
 		});
 		await resetting;
 		expect([...useSubagentsStore.getState().subagents.values()]).toEqual([]);
+	});
+
+	it("deduplicates concurrent refreshes and skips state updates when snapshots are unchanged", async () => {
+		const pending = Promise.withResolvers<RpcResponse>();
+		const initial = snap({ id: "a1", status: "running", lastUpdate: 1000 });
+		useSubagentsStore.getState().setSnapshots([initial]);
+		const mapBefore = useSubagentsStore.getState().subagents;
+		getSubagents.mockReturnValueOnce(pending.promise);
+
+		const p1 = useSubagentsStore.getState().refresh();
+		const p2 = useSubagentsStore.getState().refresh();
+		expect(getSubagents).toHaveBeenCalledTimes(1);
+
+		pending.resolve({
+			type: "response",
+			command: "get_subagents",
+			success: true,
+			data: { subagents: [{ ...initial }] },
+		});
+		await Promise.all([p1, p2]);
+		expect(useSubagentsStore.getState().subagents).toBe(mapBefore);
+		expect(useSubagentsStore.getState().subagents.get("a1")).toBe(initial);
 	});
 
 	it("maps a claimed-running row without a live turn to a cancellable stale status", () => {
@@ -193,5 +215,136 @@ describe("subagents store refresh", () => {
 		getSubagents.mockRejectedValue(new Error("sidecar gone"));
 		await useSubagentsStore.getState().refresh();
 		expect(useSubagentsStore.getState().subagents.has("live")).toBe(true);
+	});
+
+	it("never coalesces onto inFlightRefresh when expect or force is provided, and never shares a conditional refresh", async () => {
+		const p1 = Promise.withResolvers<RpcResponse>();
+		const p2 = Promise.withResolvers<RpcResponse>();
+		getSubagents.mockReturnValueOnce(p1.promise).mockReturnValueOnce(p2.promise);
+
+		const unconditional = useSubagentsStore.getState().refresh();
+		const conditional = useSubagentsStore.getState().refresh({ expect: () => true });
+		expect(getSubagents).toHaveBeenCalledTimes(2);
+
+		p2.resolve(ok([snap({ id: "from-expect", status: "parked" })]));
+		p1.resolve(ok([snap({ id: "from-stale", status: "running" })]));
+		await Promise.all([unconditional, conditional]);
+		expect(useSubagentsStore.getState().subagents.has("from-expect")).toBe(true);
+		expect(useSubagentsStore.getState().subagents.has("from-stale")).toBe(false);
+
+		// A conditional refresh whose expect() later returns false must not swallow a concurrent unconditional refresh.
+		const p3 = Promise.withResolvers<RpcResponse>();
+		const p4 = Promise.withResolvers<RpcResponse>();
+		getSubagents.mockReturnValueOnce(p3.promise).mockReturnValueOnce(p4.promise);
+		const staleConditional = useSubagentsStore.getState().refresh({ expect: () => false });
+		const freshUnconditional = useSubagentsStore.getState().refresh();
+		expect(getSubagents).toHaveBeenCalledTimes(4);
+
+		p3.resolve(ok([snap({ id: "ignored", status: "running" })]));
+		p4.resolve(ok([snap({ id: "kept", status: "running" })]));
+		await Promise.all([staleConditional, freshUnconditional]);
+		expect(useSubagentsStore.getState().subagents.has("kept")).toBe(true);
+		expect(useSubagentsStore.getState().subagents.has("ignored")).toBe(false);
+	});
+
+	it("detects rolling-buffer changes and additional progress fields in progressShallowEqual", async () => {
+		const baseProgress = {
+			index: 1,
+			id: "live",
+			agent: "scout",
+			agentSource: "bundled" as const,
+			status: "running" as const,
+			task: "inspect",
+			recentTools: [
+				{ tool: "read", args: "a.ts", endMs: 10 },
+				{ tool: "grep", args: "foo", endMs: 20 },
+			],
+			recentOutput: ["line-1", "line-2"],
+			toolCount: 2,
+			requests: 1,
+			tokens: 100,
+			cost: 0.01,
+			durationMs: 500,
+			currentToolIntent: "Inspecting A",
+			modelOverride: ["openai/gpt-5.2"],
+			modelRole: "smol",
+			extractedToolData: { yield: [{ ok: true }] },
+		};
+		const initial = snap({ id: "live", status: "running", lastUpdate: 1000, progress: baseProgress });
+		useSubagentsStore.getState().setSnapshots([initial]);
+
+		// Identical deserialized payload keeps reference identity.
+		const beforeSame = useSubagentsStore.getState().subagents;
+		getSubagents.mockResolvedValueOnce(
+			ok([
+				snap({
+					id: "live",
+					status: "running",
+					lastUpdate: 1000,
+					progress: {
+						...baseProgress,
+						recentTools: baseProgress.recentTools.map(item => ({ ...item })),
+						recentOutput: [...baseProgress.recentOutput],
+						modelOverride: ["openai/gpt-5.2"],
+						extractedToolData: { yield: [{ ok: true }] },
+					},
+				}),
+			]),
+		);
+		await useSubagentsStore.getState().refresh();
+		expect(useSubagentsStore.getState().subagents).toBe(beforeSame);
+
+		// Rolling buffer shift (same length 2, new newest/oldest entries) triggers an update.
+		getSubagents.mockResolvedValueOnce(
+			ok([
+				snap({
+					id: "live",
+					status: "running",
+					lastUpdate: 1000,
+					progress: {
+						...baseProgress,
+						recentTools: [
+							{ tool: "grep", args: "foo", endMs: 20 },
+							{ tool: "edit", args: "b.ts", endMs: 30 },
+						],
+					},
+				}),
+			]),
+		);
+		await useSubagentsStore.getState().refresh();
+		expect(useSubagentsStore.getState().subagents.get("live")?.progress?.recentTools[1]?.tool).toBe("edit");
+
+		// Rolling output shift (same length 2) triggers an update.
+		getSubagents.mockResolvedValueOnce(
+			ok([
+				snap({
+					id: "live",
+					status: "running",
+					lastUpdate: 1000,
+					progress: {
+						...baseProgress,
+						recentOutput: ["line-2", "line-3"],
+					},
+				}),
+			]),
+		);
+		await useSubagentsStore.getState().refresh();
+		expect(useSubagentsStore.getState().subagents.get("live")?.progress?.recentOutput[1]).toBe("line-3");
+
+		// currentToolIntent, extractedToolData, modelOverride, and modelRole changes all trigger updates.
+		for (const patch of [
+			{ currentToolIntent: "Inspecting B" },
+			{ extractedToolData: { yield: [{ ok: false }] } },
+			{ modelOverride: ["anthropic/claude-sonnet"] },
+			{ modelRole: "slow" },
+		]) {
+			const mapBefore = useSubagentsStore.getState().subagents;
+			const curProgress = mapBefore.get("live")!.progress!;
+			getSubagents.mockResolvedValueOnce(
+				ok([snap({ id: "live", status: "running", lastUpdate: 1000, progress: { ...curProgress, ...patch } })]),
+			);
+			await useSubagentsStore.getState().refresh();
+			expect(useSubagentsStore.getState().subagents).not.toBe(mapBefore);
+		}
 	});
 });

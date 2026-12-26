@@ -5,8 +5,6 @@ import {
 	CircleDot,
 	CircleMinus,
 	Clock3,
-	Cpu,
-	Folder,
 	ListTodo,
 	PanelRightOpen,
 	Sprout,
@@ -14,10 +12,8 @@ import {
 } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { useSubagentStreamPoll } from "../../../hooks/use-subagent-stream-poll";
-import { basename } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
 import { useAgentPagesStore } from "../../../stores/agent-pages";
-import { useModelStore } from "../../../stores/model";
 import { useSessionStore } from "../../../stores/session";
 import { useRuntimeTabId } from "../../../stores/session-runtime-context";
 import { useSubagentsStore } from "../../../stores/subagents";
@@ -181,25 +177,19 @@ export function FloatingActivity({ pollMs }: { pollMs?: number }) {
 	const open = useUiStore(state => state.setPanelTab);
 	const isChat = useActiveTabKind() === "chat";
 	const phases = useTodoStore(state => state.phases);
-	const lastSavedTodo = useTodoStore(state => state.history.findLast(entry => entry.phases.length > 0));
 	const reminder = useTodoStore(state => state.reminderVisible);
 	const agentsVisible = useAgentsDockVisible();
 	const subagents = useSubagentsStore(state => state.subagents);
 	const tabId = useRuntimeTabId();
 	const sessionId = useSessionStore(state => state.sessionId);
 	const sessionName = useSessionStore(state => state.sessionName);
-	const cwd = useSessionStore(state => state.cwd);
-	const model = useModelStore(state => state.model);
 	const plan = useSessionStore(state => state.planModeEnabled);
 	const goal = useSessionStore(state => state.goal);
-	const hasSessionInfo = Boolean(cwd || model || sessionName);
-	const hasActivity = Boolean(phases.length || lastSavedTodo || reminder || agentsVisible || plan || goal);
-	if (panelVisible || (isChat && !extensions) || (!extensions && !hasSessionInfo && !hasActivity)) return null;
-	const activeTasks = phases.flatMap(phase => phase.tasks);
-	const tasks = phases.length ? activeTasks : (lastSavedTodo?.phases.flatMap(phase => phase.tasks) ?? []);
+	const hasActivity = Boolean(phases.length > 0 || reminder || agentsVisible || plan || goal);
+	if (panelVisible || (isChat && !extensions) || (!extensions && !hasActivity)) return null;
+	const tasks = phases.flatMap(phase => phase.tasks);
 	const done = tasks.filter(task => task.status === "completed").length;
-	const current =
-		activeTasks.find(task => task.status === "in_progress") ?? activeTasks.find(task => task.status === "pending");
+	const current = tasks.find(task => task.status === "in_progress") ?? tasks.find(task => task.status === "pending");
 	const agents = agentsVisible ? Array.from(subagents.values()) : [];
 	const workingAgent = agents.find(agent => subagentActivity(agent) === "working");
 	const detail =
@@ -231,23 +221,6 @@ export function FloatingActivity({ pollMs }: { pollMs?: number }) {
 				{!isChat && (
 					<section className="omp-rail-section">
 						<JobsEntry />
-					</section>
-				)}
-				{(cwd || model) && (
-					<section className="omp-rail-section">
-						<h3>{t("overview.workspace.title")}</h3>
-						{cwd && (
-							<div className="omp-rail-row" title={cwd}>
-								<Folder size={14} />
-								<span>{basename(cwd) || cwd}</span>
-							</div>
-						)}
-						{model && (
-							<div className="omp-rail-row" title={model.name || model.id}>
-								<Cpu size={14} />
-								<span>{model.name || model.id}</span>
-							</div>
-						)}
 					</section>
 				)}
 				{agents.length > 0 && (

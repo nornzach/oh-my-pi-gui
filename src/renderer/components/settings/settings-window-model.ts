@@ -28,6 +28,7 @@ export interface SettingsResponseData {
 }
 
 export const CAPABILITIES_TAB_ID = "capabilities";
+export const PROVIDERS_TAB_ID = "providers";
 export const SKILLS_TAB_ID = "skills";
 export const MCP_TAB_ID = "mcp";
 export const RESOURCES_TAB_ID = "resources";
@@ -65,8 +66,12 @@ export function isAgentSchemaTab(tab: string, schema: { tabs: { id: string }[] }
 	);
 }
 
+export type SettingsNavGroupId =
+	"experience" | "models" | "tasks" | "tools" | "extensions" | "security" | "memory" | "system";
+
 export interface SettingsNavGroup {
-	id: "experience" | "models" | "tasks" | "tools" | "extensions" | "security" | "memory" | "system";
+	id: SettingsNavGroupId;
+	labelKey: `settings.nav.${SettingsNavGroupId}`;
 	items: TabItem[];
 }
 
@@ -80,16 +85,18 @@ export function buildSettingsNavGroups(
 	const groups: SettingsNavGroup[] = [
 		{
 			id: "experience",
+			labelKey: "settings.nav.experience",
 			items: [
 				{ id: GUI_TAB_ID, label: "General" },
 				{ id: SHORTCUTS_TAB_ID, label: "Keyboard shortcuts" },
 			],
 		},
-		{ id: "models", items: [] },
-		{ id: "tasks", items: [] },
-		{ id: "tools", items: [] },
+		{ id: "models", labelKey: "settings.nav.models", items: [] },
+		{ id: "tasks", labelKey: "settings.nav.tasks", items: [] },
+		{ id: "tools", labelKey: "settings.nav.tools", items: [] },
 		{
 			id: "extensions",
+			labelKey: "settings.nav.extensions",
 			items: [
 				{ id: CAPABILITIES_TAB_ID, label: "Overview" },
 				{ id: SKILLS_TAB_ID, label: "Skills" },
@@ -99,10 +106,15 @@ export function buildSettingsNavGroups(
 				{ id: COMMANDS_TAB_ID, label: "Commands" },
 			],
 		},
-		{ id: "security", items: [{ id: SECURITY_TAB_ID, label: "Security Center" }] },
-		{ id: "memory", items: [] },
+		{
+			id: "security",
+			labelKey: "settings.nav.security",
+			items: [{ id: SECURITY_TAB_ID, label: "Security Center" }],
+		},
+		{ id: "memory", labelKey: "settings.nav.memory", items: [] },
 		{
 			id: "system",
+			labelKey: "settings.nav.system",
 			items: [
 				{ id: SSH_TAB_ID, label: "SSH Hosts" },
 				{ id: UPDATES_TAB_ID, label: "Updates" },
@@ -110,7 +122,7 @@ export function buildSettingsNavGroups(
 			],
 		},
 	];
-	const owners: Record<string, SettingsNavGroup["id"]> = {
+	const owners: Record<string, SettingsNavGroupId> = {
 		model: "models",
 		providers: "models",
 		context: "tasks",
@@ -124,6 +136,11 @@ export function buildSettingsNavGroups(
 		if (GENERAL_SCHEMA_TABS.has(tab.id)) continue;
 		if (!schema?.entries.some(entry => entry.tab === tab.id && isSettingSupportedInGui(entry))) continue;
 		groups.find(group => group.id === (owners[tab.id] ?? "system"))?.items.push(tab);
+	}
+	// Providers hosts live OAuth/API-key/models.yml setup even before or without protocol schema entries.
+	const modelsGroup = groups.find(group => group.id === "models");
+	if (modelsGroup && !modelsGroup.items.some(item => item.id === PROVIDERS_TAB_ID)) {
+		modelsGroup.items.push({ id: PROVIDERS_TAB_ID, label: "Providers" });
 	}
 	return groups.filter(group => group.items.length > 0);
 }
@@ -177,7 +194,12 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 		labelKey: "settings.gui.linkOpenMode",
 		aliases: "linkOpenMode link browser external panel 链接 浏览器 外链 打开方式 ссылки браузер",
 	},
-	{ id: "theme", labelKey: "settings.gui.theme", aliases: "theme dark light 主题 明暗" },
+	{
+		id: "language",
+		labelKey: "lang.switch",
+		aliases: "language locale english chinese russian thai korean 语言 界面语言 中文 英文 язык ภาษา 언어",
+	},
+	{ id: "theme", labelKey: "settings.gui.theme", aliases: "theme dark light 主题 明暗 配色" },
 	{ id: "followAgentTheme", labelKey: "settings.gui.followAgentTheme", aliases: "theme override 主题 覆盖" },
 	{
 		id: "readability",

@@ -9,8 +9,9 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { RpcResponse } from "../../../shared/rpc-types";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
+import { useSettingsStore } from "../../stores/settings";
 import { useUiStore } from "../../stores/ui";
 import { ComposerModes } from "./ComposerModes";
 
@@ -93,6 +94,7 @@ afterEach(async () => {
 	}
 	container?.remove();
 	useSessionStore.getState().reset();
+	useSettingsStore.getState().reset();
 	useUiStore.setState({ modesOpen: false, modesTab: "vibe" });
 });
 
@@ -175,5 +177,29 @@ describe("ComposerModes menu", () => {
 		});
 		expect(useUiStore.getState().modesOpen).toBe(true);
 		expect(useUiStore.getState().modesTab).toBe("loop");
+	});
+
+	it("omits duplicate Auto-compact and Aside rows from More while keeping non-duplicate runtime toggles", async () => {
+		installMockOmp();
+		useSettingsStore.setState({ steeringTarget: "aside" });
+		await mount(<ComposerModes />);
+
+		// Aside is controlled in the composer send cluster, not counted on the Modes trigger.
+		const trigger = buttonByTitle("Session modes and coding toggles");
+		expect(trigger).not.toBeNull();
+		expect(trigger?.textContent).toBe("Modes");
+
+		await act(async () => {
+			trigger?.click();
+		});
+		await flush();
+
+		const menuText = document.body.querySelector('[role="menu"]')?.textContent ?? "";
+		expect(menuText).not.toContain(translate("input.more.autoCompact"));
+		expect(menuText).not.toContain(translate("input.more.steeringAside"));
+		expect(menuText).toContain(translate("input.more.autoRetry"));
+		expect(menuText).toContain(translate("cmd.prewalk"));
+		expect(menuText).toContain(translate("input.more.steeringAll"));
+		expect(menuText).toContain(translate("input.more.interruptImmediate"));
 	});
 });

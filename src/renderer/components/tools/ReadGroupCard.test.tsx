@@ -82,5 +82,29 @@ describe("ReadGroupCard running indicators", () => {
 		await mount("dot");
 		expect(container.querySelectorAll(".animate-spin, .animate-pulse")).toHaveLength(0);
 		expect(container.querySelectorAll(".omp-tool-status-icon")).toHaveLength(2);
+		const dot = container.querySelector(".omp-read-group-header .rounded-full");
+		expect(dot?.getAttribute("class") ?? "").toContain("bg-(--omp-accent)");
+	});
+
+	it("uses a calm settled indicator rather than the running accent dot when completed", async () => {
+		useToolsStore.setState({
+			activeTools: new Map([
+				["read-1", { ...runningRead(), status: "done", endTime: 2 }],
+				["read-2", { ...runningRead(), status: "done", endTime: 3 }],
+			]),
+		});
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ReadGroupCard entries={entries} />
+				</I18nProvider>,
+			);
+		});
+		const dot = container.querySelector(".omp-read-group-header .rounded-full");
+		expect(dot?.getAttribute("class") ?? "").toContain("bg-(--omp-dim)/45");
+		expect(dot?.getAttribute("class") ?? "").not.toContain("bg-(--omp-accent)");
 	});
 });

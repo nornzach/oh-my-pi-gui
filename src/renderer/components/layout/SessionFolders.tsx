@@ -1,15 +1,4 @@
-import {
-	Check,
-	ChevronDown,
-	ChevronRight,
-	Folder,
-	FolderOpen,
-	FolderPlus,
-	MoreHorizontal,
-	Pencil,
-	Trash2,
-	X,
-} from "lucide-react";
+import { Check, ChevronDown, ChevronRight, FolderPlus, Layers, MoreHorizontal, Pencil, Trash2, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useSessionList } from "../../hooks/use-session-list";
 import { basename, cx } from "../../lib/format";
@@ -35,7 +24,7 @@ import { anchorFromEvent, ContextMenu, type ContextMenuAnchor } from "../common/
 import { InlineConfirm } from "../common/InlineConfirm";
 
 const iconButton =
-	"no-drag omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)";
+	"no-drag omp-pressable flex size-5 shrink-0 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)";
 
 export function SessionFolderTree() {
 	const t = useT();
@@ -113,7 +102,6 @@ export function SessionFolderTree() {
 
 	const row = (id: string, label: string, depth: number) => {
 		const current = active === id;
-		const Icon = current ? FolderOpen : Folder;
 		const working = runningFolders.has(id);
 		const status = working ? t("sidebar.signal.running") : undefined;
 		const expanded = !folded.has(id);
@@ -149,16 +137,16 @@ export function SessionFolderTree() {
 							});
 						}}
 					>
-						{expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+						{expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
 					</button>
 				) : (
-					<span className="w-6 shrink-0" />
+					<span className="w-5 shrink-0" />
 				)}
 				<button
 					type="button"
 					aria-current={current ? "page" : undefined}
 					className={cx(
-						"omp-pressable flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-start text-omp-sm hover:bg-(--omp-selected-bg)",
+						"omp-pressable flex h-[23px] min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-start text-omp-xs hover:bg-(--omp-selected-bg)",
 						current ? "bg-(--omp-selected-bg) text-(--omp-text)" : "text-(--omp-text-secondary)",
 						dragOver === id && "bg-(--omp-selected-bg) ring-1 ring-inset ring-(--omp-accent)",
 					)}
@@ -175,9 +163,9 @@ export function SessionFolderTree() {
 					}
 				>
 					<span className="relative shrink-0" aria-hidden="true">
-						<Icon
+						<Layers
 							aria-hidden="true"
-							size={14}
+							size={13}
 							className={current ? "shrink-0 text-(--omp-accent)" : "shrink-0 text-(--omp-dim)"}
 						/>
 						{working && (
@@ -202,10 +190,10 @@ export function SessionFolderTree() {
 							setMenu({ id, anchor: { x: rect.left, y: rect.bottom + 4 }, trigger: event.currentTarget });
 						}}
 					>
-						<MoreHorizontal size={13} />
+						<MoreHorizontal size={12} />
 					</button>
 				) : (
-					<span className="w-6 shrink-0" />
+					<span className="w-5 shrink-0" />
 				)}
 			</div>
 		);
@@ -226,8 +214,8 @@ export function SessionFolderTree() {
 	);
 	return (
 		<section aria-label={t("folders.label")} className="flex min-h-0 shrink-0 flex-col">
-			<div className="flex h-7 shrink-0 items-center ps-4 pe-2.5">
-				<span className="min-w-0 flex-1 truncate text-omp-xs font-medium text-(--omp-dim)">
+			<div className="flex h-6 shrink-0 items-center ps-3.5 pe-2">
+				<span className="min-w-0 flex-1 truncate text-omp-xxs font-medium text-(--omp-dim)">
 					{t("folders.label")}
 				</span>
 				<button
@@ -237,11 +225,11 @@ export function SessionFolderTree() {
 					title={t("folders.create")}
 					onClick={() => start("create", DEFAULT_FOLDER)}
 				>
-					<FolderPlus size={14} />
+					<FolderPlus size={12} />
 				</button>
 			</div>
 			{(folders.length > 0 || edit?.kind === "create") && (
-				<div className="max-h-[min(26vh,15rem)] overflow-y-auto px-2 pb-1">
+				<div className="max-h-[min(24vh,13rem)] overflow-y-auto px-2 pb-0.5">
 					{edit?.kind === "create" && edit.id === DEFAULT_FOLDER && nameEditor(0)}
 					{folders.length > 0 && row(DEFAULT_FOLDER, t("folders.default"), 0)}
 					{rows.map(({ folder, depth }) => (
@@ -333,7 +321,7 @@ function FolderNameField({
 				else if (onEscape(event, onCancel)) event.stopPropagation();
 			}}
 		>
-			<Folder size={14} className="shrink-0 text-(--omp-dim)" />
+			<Layers size={14} className="shrink-0 text-(--omp-dim)" />
 			<input
 				ref={input}
 				value={name}
@@ -406,11 +394,11 @@ export function SessionFolderSwitcher() {
 				onDragOver={event => {
 					if (allowFolderDrop(event) && !anchor) open();
 				}}
-				className="no-drag omp-pressable me-1 flex h-7 max-w-[32%] shrink-0 items-center gap-1.5 rounded-md px-2 text-omp-sm text-(--omp-text-secondary) hover:bg-(--omp-selected-bg)"
+				className="no-drag omp-pressable me-1 flex h-6 max-w-[32%] shrink-0 items-center gap-1 rounded-md px-1.5 text-omp-xs text-(--omp-text-secondary) hover:bg-(--omp-selected-bg)"
 			>
-				<FolderOpen size={14} className="shrink-0 text-(--omp-accent)" />
+				<Layers size={12} className="shrink-0 text-(--omp-accent)" />
 				<span className="min-w-0 truncate">{label}</span>
-				<ChevronDown size={12} className="shrink-0 text-(--omp-dim)" />
+				<ChevronDown size={11} className="shrink-0 text-(--omp-dim)" />
 			</button>
 			{anchor && (
 				<ContextMenu
@@ -424,7 +412,7 @@ export function SessionFolderSwitcher() {
 					].map(({ id, path }) => ({
 						id,
 						label: path,
-						icon: id === active ? FolderOpen : Folder,
+						icon: Layers,
 						current: id === active,
 						onSelect: () => pick(id),
 						onDragOver: id === DEFAULT_FOLDER ? undefined : allowFolderDrop,
@@ -464,6 +452,33 @@ export function EmptyFolderView() {
 			.sort((first, second) => Date.parse(second.modified) - Date.parse(first.modified))
 			.slice(0, 4);
 	}, [active, folders, archived, sessions]);
+	const startNewInFolder = () => {
+		const folderSessionCwd = recent.find(session => session.kind !== "chat" && session.cwd)?.cwd;
+		const existingTabs = useTabsStore.getState().tabs;
+		let tabCwd: string | undefined;
+		for (let index = existingTabs.length - 1; index >= 0; index--) {
+			const candidate = existingTabs[index];
+			const resolved = candidate?.kind !== "chat" ? candidate.worktree?.baseCwd || candidate.cwd : "";
+			if (resolved) {
+				tabCwd = resolved;
+				break;
+			}
+		}
+		const sidebarPrefs = useSidebarPrefs.getState();
+		const lastUsedCwd = Object.entries(sidebarPrefs.workspaceLastUsed)
+			.filter(([cwd]) => Boolean(cwd))
+			.sort((a, b) => b[1] - a[1])[0]?.[0];
+		const latestGlobalCwd = [...sessions]
+			.filter(session => session.kind !== "chat" && Boolean(session.cwd))
+			.sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified))[0]?.cwd;
+		const registeredCwd = sidebarPrefs.registeredWorkspaces.find(Boolean);
+		const resolvedCwd = folderSessionCwd ?? tabCwd ?? lastUsedCwd ?? latestGlobalCwd ?? registeredCwd;
+		if (resolvedCwd) {
+			void useTabsStore.getState().openTab({ cwd: resolvedCwd, folderId: active });
+		} else {
+			void useTabsStore.getState().openTab({ work: true, folderId: active });
+		}
+	};
 	return (
 		<section className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6" data-empty-folder="">
 			<p className="text-omp-md text-(--omp-muted)">{t(recent.length ? "folders.resume" : "folders.empty")}</p>
@@ -493,7 +508,7 @@ export function EmptyFolderView() {
 					))}
 				</div>
 			)}
-			<Button variant="secondary" onClick={() => void useTabsStore.getState().openTab({ work: true })}>
+			<Button variant="secondary" onClick={startNewInFolder}>
 				{t("folders.start")}
 			</Button>
 		</section>
@@ -552,7 +567,7 @@ export function AddToSessionFolders({ source, anchor, onClose }: FolderPicker & 
 					return {
 						id: folder.id,
 						label: path,
-						icon: checked ? Check : Folder,
+						icon: checked ? Check : Layers,
 						checked: multiple ? checked : undefined,
 						disabled: alreadyAdded,
 						onSelect: () => {

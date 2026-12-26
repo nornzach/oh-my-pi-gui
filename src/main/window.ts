@@ -16,7 +16,6 @@ import {
 	screen,
 	shell,
 } from "electron";
-import Store from "electron-store";
 import {
 	type CaptionColors,
 	type DeepLinkPayload,
@@ -38,6 +37,7 @@ import { editableContextMenuTemplate } from "./editable-context-menu";
 import { setWindowFileDrafts } from "./file-draft-guard";
 import { markGpuShutdownInProgress } from "./gpu-fallback";
 import { getMainLanguage, mainT } from "./i18n";
+import { getSharedStoreCache, type MainPrefsCache } from "./prefs-cache";
 import {
 	type ApplicationResourceIdentity,
 	applicationResourcesChanged,
@@ -68,7 +68,7 @@ const DEFAULT_HEIGHT = 900;
 const MIN_WIDTH = 800;
 const MIN_HEIGHT = 600;
 /** The header row the window controls sit in; the renderer lays out around them (`--omp-caption-*`). */
-const CAPTION_HEIGHT = 48;
+const CAPTION_HEIGHT = 36;
 
 /** Work areas with the primary display first — it is the recentering target. */
 /** The window's page address for logs; a window can close while its renderer's events still arrive. */
@@ -114,7 +114,7 @@ export interface WindowManagerOptions {
 
 export class WindowManager {
 	#records = new Map<number, WindowRecord>();
-	#store: Store<StoreSchema>;
+	#store: MainPrefsCache<StoreSchema>;
 	#shouldCloseToTray: () => boolean;
 	#onBeforeWindowClose: () => void;
 	#resourceArchivePath = app.isPackaged ? join(process.resourcesPath, "app.asar") : null;
@@ -132,7 +132,7 @@ export class WindowManager {
 	}
 
 	constructor(options?: WindowManagerOptions) {
-		this.#store = new Store<StoreSchema>({ name: "window-state" });
+		this.#store = getSharedStoreCache<StoreSchema>("window-state");
 		this.#shouldCloseToTray = options?.shouldCloseToTray ?? (() => false);
 		this.#onBeforeWindowClose = options?.onBeforeWindowClose ?? (() => {});
 	}
@@ -291,7 +291,7 @@ export class WindowManager {
 			return {
 				backgroundColor: colors.color,
 				titleBarStyle: "hidden",
-				trafficLightPosition: { x: 16, y: 17 },
+				trafficLightPosition: { x: 12, y: 12 },
 			};
 		}
 		return {

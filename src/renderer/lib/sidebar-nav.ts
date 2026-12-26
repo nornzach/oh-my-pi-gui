@@ -3,16 +3,7 @@
  * primary list and the "More" overflow menu (#67).
  */
 
-export const DEFAULT_PINNED_NAV_IDS: readonly string[] = [
-	"commands",
-	"search",
-	"agents",
-	"bots",
-	"memory",
-	"pull-requests",
-	"scheduled-tasks",
-	"capabilities",
-];
+export const DEFAULT_PINNED_NAV_IDS: readonly string[] = ["commands", "search", "bots", "scheduled-tasks"];
 
 function normalizedBase(current: readonly string[] | null, validIds: ReadonlySet<string>): string[] {
 	const source = current ?? DEFAULT_PINNED_NAV_IDS;

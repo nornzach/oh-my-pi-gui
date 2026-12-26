@@ -17,6 +17,7 @@ import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { useSubagentsStore } from "../../stores/subagents";
 import { toast } from "../../stores/toast";
+import { useUiStore } from "../../stores/ui";
 import { ContextMenu, type ContextMenuItem } from "../common/ContextMenu";
 import { SubagentDag } from "../panels/SubagentDag";
 import { formatElapsed, subagentElapsedMs, subagentFacts, subagentPrimaryLabel } from "../panels/subagent-graph";
@@ -58,8 +59,10 @@ export function useAgentsTabSignal(): { tone: "error" | "working" | null; workin
 	}, [seen, subagents]);
 }
 
-export function AgentRoster() {
+export function AgentRoster({ active = true }: { active?: boolean } = {}) {
 	const t = useT();
+	const botsOpen = useUiStore(state => state.botsOpen);
+	const isActive = active && !botsOpen;
 	const tabId = useRuntimeTabId();
 	const projection = useAgentProjection();
 	const isStreaming = useSessionStore(state => state.isStreaming);
@@ -74,28 +77,40 @@ export function AgentRoster() {
 	const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
 	const [scrolled, setScrolled] = useState(false);
 
+	const hasAgents = projection.allCount > 0;
+
 	useEffect(() => {
+		if (!isActive) return;
 		void refresh();
-		if (!isStreaming) return;
+	}, [isActive, refresh]);
+
+	// Once agents exist, `useSubagentStreamPoll` already polls at POLL_MS while streaming.
+	// Only run a local fallback interval while the drawer is open, streaming, and still empty.
+	useEffect(() => {
+		if (!isActive || !isStreaming || hasAgents) return;
 		const timer = window.setInterval(() => {
 			if (typeof document !== "undefined" && document.hidden) return;
 			void refresh();
 		}, POLL_MS);
 		return () => window.clearInterval(timer);
-	}, [isStreaming, refresh]);
+	}, [hasAgents, isActive, isStreaming, refresh]);
 
-	// Opening the monitor is seeing its failures.
+	// Opening the monitor is seeing its failures. Never mark unseen failures while hidden in the background.
 	const failedIds = useMemo(
 		() => projection.all.filter(row => row.activity === "failed").map(row => row.agent.id),
 		[projection.all],
 	);
-	useEffect(() => markFailuresSeen(failedIds), [failedIds]);
+	useEffect(() => {
+		if (!isActive) return;
+		markFailuresSeen(failedIds);
+	}, [isActive, failedIds]);
 
 	// One polite announcement per new failure; progress is never announced.
 	// Reset baseline on tab switch so pre-existing failures in another tab aren't re-announced.
 	const [announcement, setAnnouncement] = useState("");
 	const announced = useRef<{ tabKey: string; ids: Set<string> } | null>(null);
 	useEffect(() => {
+		if (!isActive) return;
 		if (announced.current === null || announced.current.tabKey !== key) {
 			announced.current = { tabKey: key, ids: new Set(failedIds) };
 			return;
@@ -104,7 +119,7 @@ export function AgentRoster() {
 		for (const id of fresh) announced.current.ids.add(id);
 		const agent = fresh.length > 0 ? projection.byId.get(fresh[0]!) : undefined;
 		if (agent) setAnnouncement(t("agents.roster.failedAnnounce", { title: subagentPrimaryLabel(agent) }));
-	}, [failedIds, key, projection.byId, t]);
+	}, [isActive, failedIds, key, projection.byId, t]);
 
 	const rows = scope === "turn" ? projection.turn : projection.all;
 	const turnIds = useMemo(() => new Set(projection.turn.map(row => row.agent.id)), [projection.turn]);
@@ -117,11 +132,17 @@ export function AgentRoster() {
 			return next;
 		});
 	}, []);
+	const handleOpenFromDag = useCallback(
+		(agentId: string, beside: boolean) => {
+			if (tabId) useAgentPagesStore.getState().open(tabId, agentId, { beside });
+		},
+		[tabId],
+	);
 
 	if (projection.allCount === 0) {
 		return error ? (
 			<RosterEmpty
-				action={{ label: t("common.retry"), onClick: () => void refresh() }}
+				action={{ label: t("common.retry"), onClick: () => void refresh({ force: true }) }}
 				body={t("agents.roster.loadFailedBody")}
 				title={t("agents.roster.loadFailed")}
 			/>
@@ -154,7 +175,7 @@ export function AgentRoster() {
 					</span>
 					<button
 						className="omp-pressable shrink-0 font-medium text-[var(--omp-link)] hover:underline"
-						onClick={() => void refresh()}
+						onClick={() => void refresh({ force: true })}
 						type="button"
 					>
 						{t("common.retry")}
@@ -166,12 +187,7 @@ export function AgentRoster() {
 			</div>
 			{view === "graph" ? (
 				<div className="min-h-0 flex-1">
-					<SubagentDag
-						include={scope === "turn" ? turnIds : undefined}
-						onOpen={(agentId, beside) => {
-							if (tabId) useAgentPagesStore.getState().open(tabId, agentId, { beside });
-						}}
-					/>
+					<SubagentDag include={scope === "turn" ? turnIds : undefined} onOpen={handleOpenFromDag} />
 				</div>
 			) : rows.length === 0 ? (
 				<RosterEmpty
@@ -184,7 +200,13 @@ export function AgentRoster() {
 					className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5"
 					onScroll={event => setScrolled(event.currentTarget.scrollTop > 0)}
 				>
-					<RosterTree collapsed={collapsed} onToggle={toggleCollapsed} rows={shownRows} tabId={key} />
+					<RosterTree
+						active={isActive}
+						collapsed={collapsed}
+						onToggle={toggleCollapsed}
+						rows={shownRows}
+						tabId={key}
+					/>
 				</div>
 			)}
 		</div>
@@ -445,11 +467,13 @@ function PausedBanner() {
 }
 
 function RosterTree({
+	active,
 	tabId,
 	rows,
 	collapsed,
 	onToggle,
 }: {
+	active: boolean;
 	tabId: string;
 	rows: readonly AgentTreeRow[];
 	collapsed: ReadonlySet<string>;
@@ -458,33 +482,49 @@ function RosterTree({
 	const shown = useAgentPagesStore(state => state.shown[tabId] ?? null);
 	const [focus, setFocus] = useState(0);
 	const refs = useRef<Array<HTMLDivElement | null>>([]);
-	const anyWorking = rows.some(row => row.activity === "working");
+	const rowsRef = useRef(rows);
+	rowsRef.current = rows;
+	const collapsedRef = useRef(collapsed);
+	collapsedRef.current = collapsed;
+	const anyWorking = active && rows.some(row => row.activity === "working");
 	const now = useNowTick(anyWorking);
-	const focusRow = (index: number) => {
-		const next = Math.max(0, Math.min(rows.length - 1, index));
+	const focusRow = useCallback((index: number) => {
+		const next = Math.max(0, Math.min(rowsRef.current.length - 1, index));
 		setFocus(next);
 		refs.current[next]?.focus();
-	};
-	const open = (row: AgentTreeRow, beside: boolean) => {
-		if (tabId) useAgentPagesStore.getState().open(tabId, row.agent.id, { beside });
-	};
-	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>, index: number) => {
-		const row = rows[index];
-		if (!row) return;
-		const expandable = row.childCount > 0;
-		if (event.key === "ArrowDown") focusRow(index + 1);
-		else if (event.key === "ArrowUp") focusRow(index - 1);
-		else if (event.key === "ArrowRight" && expandable && collapsed.has(row.agent.id)) onToggle(row.agent.id);
-		else if (event.key === "ArrowLeft") {
-			if (expandable && !collapsed.has(row.agent.id)) onToggle(row.agent.id);
-			else {
-				const parent = rows.findLastIndex((candidate, at) => at < index && candidate.depth < row.depth);
-				if (parent >= 0) focusRow(parent);
-			}
-		} else if (event.key === "Enter") open(row, event.altKey);
-		else return;
-		event.preventDefault();
-	};
+	}, []);
+	const openById = useCallback(
+		(agentId: string, beside: boolean) => {
+			if (tabId) useAgentPagesStore.getState().open(tabId, agentId, { beside });
+		},
+		[tabId],
+	);
+	const handleFocus = useCallback((index: number) => setFocus(index), []);
+	const handleRowRef = useCallback((index: number, element: HTMLDivElement | null) => {
+		refs.current[index] = element;
+	}, []);
+	const handleKeyDown = useCallback(
+		(event: KeyboardEvent<HTMLDivElement>, index: number) => {
+			const currentRows = rowsRef.current;
+			const row = currentRows[index];
+			if (!row) return;
+			const expandable = row.childCount > 0;
+			if (event.key === "ArrowDown") focusRow(index + 1);
+			else if (event.key === "ArrowUp") focusRow(index - 1);
+			else if (event.key === "ArrowRight" && expandable && collapsedRef.current.has(row.agent.id)) {
+				onToggle(row.agent.id);
+			} else if (event.key === "ArrowLeft") {
+				if (expandable && !collapsedRef.current.has(row.agent.id)) onToggle(row.agent.id);
+				else {
+					const parent = currentRows.findLastIndex((candidate, at) => at < index && candidate.depth < row.depth);
+					if (parent >= 0) focusRow(parent);
+				}
+			} else if (event.key === "Enter") openById(row.agent.id, event.altKey);
+			else return;
+			event.preventDefault();
+		},
+		[focusRow, onToggle, openById],
+	);
 	return (
 		<div role="tree">
 			{rows.map((row, index) => (
@@ -492,15 +532,14 @@ function RosterTree({
 					collapsed={collapsed.has(row.agent.id)}
 					focusable={index === Math.min(focus, rows.length - 1)}
 					hasNextSibling={nextSibling(rows, index)}
+					index={index}
 					key={row.agent.id}
-					now={now}
-					onFocus={() => setFocus(index)}
-					onKeyDown={event => onKeyDown(event, index)}
-					onOpen={beside => open(row, beside)}
-					onToggle={() => onToggle(row.agent.id)}
-					rowRef={element => {
-						refs.current[index] = element;
-					}}
+					now={row.activity === "working" ? now : 0}
+					onFocus={handleFocus}
+					onKeyDown={handleKeyDown}
+					onOpen={openById}
+					onToggle={onToggle}
+					rowRef={handleRowRef}
 					row={row}
 					selected={shown === row.agent.id}
 					tabId={tabId}
@@ -522,6 +561,7 @@ function nextSibling(rows: readonly AgentTreeRow[], index: number): boolean {
 
 const RosterRow = memo(function RosterRow({
 	tabId,
+	index,
 	row,
 	selected,
 	collapsed,
@@ -535,21 +575,23 @@ const RosterRow = memo(function RosterRow({
 	rowRef,
 }: {
 	tabId: string;
+	index: number;
 	row: AgentTreeRow;
 	selected: boolean;
 	collapsed: boolean;
 	focusable: boolean;
 	hasNextSibling: boolean;
 	now: number;
-	onToggle: () => void;
-	onOpen: (beside: boolean) => void;
-	onFocus: () => void;
-	onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
-	rowRef: (element: HTMLDivElement | null) => void;
+	onToggle: (id: string) => void;
+	onOpen: (id: string, beside: boolean) => void;
+	onFocus: (index: number) => void;
+	onKeyDown: (event: KeyboardEvent<HTMLDivElement>, index: number) => void;
+	rowRef: (index: number, element: HTMLDivElement | null) => void;
 }) {
 	const t = useT();
 	const activityLabel = useActivityLabel();
 	const hover = useAgentHoverCard(tabId, row.agent.id, "left");
+	const setElementRef = useCallback((el: HTMLDivElement | null) => rowRef(index, el), [index, rowRef]);
 	const { agent, activity } = row;
 	const title = subagentPrimaryLabel(agent);
 	const facts = subagentFacts(agent, t("sessionInfo.tokens"));
@@ -595,16 +637,16 @@ const RosterRow = memo(function RosterRow({
 				"omp-roster-row omp-color-fade relative flex cursor-pointer rounded-lg py-1.5 pr-2 outline-none focus-visible:ring-1 focus-visible:ring-[var(--omp-border-strong)]",
 				selected ? "bg-[var(--omp-selected-bg)]" : "hover:bg-[var(--omp-sidebar-item-hover)]",
 			)}
-			onClick={event => onOpen(event.altKey)}
+			onClick={event => onOpen(agent.id, event.altKey)}
 			onFocus={event => {
-				onFocus();
+				onFocus(index);
 				hover.onFocus(event);
 			}}
 			onKeyDown={event => {
 				hover.onKeyDown(event);
-				if (!event.defaultPrevented && !event.isPropagationStopped()) onKeyDown(event);
+				if (!event.defaultPrevented && !event.isPropagationStopped()) onKeyDown(event, index);
 			}}
-			ref={rowRef}
+			ref={setElementRef}
 			role="treeitem"
 			style={{ paddingLeft: level * INDENT }}
 			tabIndex={focusable ? 0 : -1}
@@ -630,7 +672,7 @@ const RosterRow = memo(function RosterRow({
 						className="flex h-3.5 w-3.5 items-center justify-center text-[var(--omp-dim)] hover:text-[var(--omp-text)]"
 						onClick={event => {
 							event.stopPropagation();
-							onToggle();
+							onToggle(agent.id);
 						}}
 						tabIndex={-1}
 						type="button"

@@ -6,6 +6,7 @@ import type { BotGroup, BotProfile, BotRoutineProposal, BotRun } from "../../../
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotRosterSidebar } from "./BotRosterSidebar";
+import { BotWorkspaceActiveContext } from "./bot-workspace-context";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 const globals = globalThis as Record<string, unknown>;
@@ -324,5 +325,59 @@ describe("BotRosterSidebar", () => {
 		});
 		expect(document.querySelector<HTMLButtonElement>('button[aria-label="New Bot"]')?.disabled).toBe(false);
 		expect(document.querySelector<HTMLButtonElement>('button[aria-label="New Group"]')?.disabled).toBe(true);
+	});
+
+	it("does not clear messageHits or fire a spurious remote search when Bots workspace hides", async () => {
+		vi.useFakeTimers();
+		const bot = makeBot({ id: "bot-1", name: "Chief" });
+		const searchMessages = vi.fn(async () => [
+			{
+				targetKind: "bot" as const,
+				targetId: "bot-1",
+				messageId: "m-1",
+				runId: "r-1",
+				senderName: "Chief",
+				senderBotId: "bot-1",
+				snippet: "Preserved remote hit",
+				createdAt: Date.now(),
+			},
+		]);
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "remote",
+			connection: { baseUrl: "https://host-a.example", token: "tok-a" },
+			connectionState: "connected",
+			connected: true,
+			bots: [bot],
+			searchMessages,
+		});
+
+		const renderWithActive = (active: boolean) => (
+			<BotWorkspaceActiveContext.Provider value={active}>
+				<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />
+			</BotWorkspaceActiveContext.Provider>
+		);
+
+		await mount(renderWithActive(true));
+		const searchInput = document.querySelector<HTMLInputElement>("input[data-bot-roster-search]");
+		await typeInto(searchInput, "preserved");
+		await act(async () => {
+			vi.advanceTimersByTime(200);
+			await Promise.resolve();
+		});
+		expect(searchMessages).toHaveBeenCalledTimes(1);
+		expect(document.body.textContent).toContain("Preserved remote hit");
+
+		// Hiding Bots flips workspaceActive to false: must not clear messageHits or trigger another searchMessages call.
+		await act(async () => {
+			root?.render(<I18nProvider>{renderWithActive(false)}</I18nProvider>);
+		});
+		await act(async () => {
+			vi.advanceTimersByTime(300);
+			await Promise.resolve();
+		});
+		expect(searchMessages).toHaveBeenCalledTimes(1);
+		expect(document.body.textContent).toContain("Preserved remote hit");
 	});
 });

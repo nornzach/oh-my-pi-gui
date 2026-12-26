@@ -4,6 +4,7 @@ import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotSlashItem {
 	id: string;
@@ -168,7 +169,8 @@ export function BotSlashPopover({
 			.slice(0, 14);
 	}, [query, scope, skills, t]);
 
-	const visible = open && items.length > 0;
+	const workspaceActive = useBotWorkspaceActive();
+	const visible = workspaceActive && open && items.length > 0;
 
 	useEffect(() => {
 		onItemsChange?.(open ? items : []);

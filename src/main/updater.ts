@@ -11,7 +11,7 @@
  * continues from that offset on the next attempt.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { app, BrowserWindow, ipcMain, net, shell } from "electron";
@@ -56,6 +56,7 @@ function failureStatus(error: unknown, showInBanner: boolean): UpdateStatus {
 }
 
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const CODESIGN_PROBE_TIMEOUT_MS = 4_000;
 const RELEASE_DOWNLOAD_BASE = "https://github.com/nornzach/oh-my-pi-gui/releases/download/";
 const PROGRESS_INTERVAL_MS = 100;
 
@@ -81,24 +82,46 @@ export function appVersion(): string {
 /** Current status, replayed to any window that asks (renderer boot/refresh). */
 let current: UpdateStatus = { state: "idle" };
 let installMode: UpdateInstallMode = "automatic";
+let installModePromise: Promise<UpdateInstallMode> | null = null;
 let activeUpdate: UpdateInfo | undefined;
 let manualInstaller: MacInstallerAsset | undefined;
 let downloadedInstallerPath: string | undefined;
 
-function detectInstallMode(): UpdateInstallMode {
-	if (process.platform !== "darwin") return "automatic";
+function resolveInstallMode(): Promise<UpdateInstallMode> {
+	if (installModePromise) return installModePromise;
+	if (process.platform !== "darwin") {
+		installMode = "automatic";
+		installModePromise = Promise.resolve("automatic");
+		return installModePromise;
+	}
 
 	// Test seam for unpackaged preview builds; never overrides a release bundle.
 	if (!app.isPackaged) {
 		const override = process.env.OMP_DEV_UPDATE_MODE;
-		if (override === "automatic" || override === "manual") return override;
+		if (override === "automatic" || override === "manual") {
+			installMode = override;
+			installModePromise = Promise.resolve(override);
+			return installModePromise;
+		}
 	}
 
-	const result = spawnSync("/usr/bin/codesign", ["-dv", "--verbose=4", process.execPath], {
-		encoding: "utf8",
-	});
-	if (result.status !== 0) return "manual";
-	return hasStableMacSigningIdentity(`${result.stdout}${result.stderr}`) ? "automatic" : "manual";
+	const { promise, resolve } = Promise.withResolvers<UpdateInstallMode>();
+	execFile(
+		"/usr/bin/codesign",
+		["-dv", "--verbose=4", process.execPath],
+		{ encoding: "utf8", timeout: CODESIGN_PROBE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+		(error, stdout, stderr) => {
+			const mode: UpdateInstallMode = error
+				? "manual"
+				: hasStableMacSigningIdentity(`${stdout}${stderr}`)
+					? "automatic"
+					: "manual";
+			installMode = mode;
+			resolve(mode);
+		},
+	);
+	installModePromise = promise;
+	return promise;
 }
 
 function availableDownloadPath(fileName: string): string {
@@ -229,13 +252,16 @@ function notesOf(info: { releaseNotes?: unknown }): string | undefined {
 }
 
 export function setupUpdater(): void {
-	installMode = detectInstallMode();
 	// Installs interrupted by older builds keyed the partial by process id, which
 	// nothing could ever continue — those orphans are the only debris a startup
 	// sweep can identify for sure.
 	if (process.platform === "darwin") void sweepInstallerPartials(app.getPath("downloads"));
 	autoUpdater.autoDownload = false;
-	autoUpdater.autoInstallOnAppQuit = installMode === "automatic";
+	autoUpdater.autoInstallOnAppQuit = false;
+	const modeReady = resolveInstallMode().then(mode => {
+		autoUpdater.autoInstallOnAppQuit = mode === "automatic";
+		return mode;
+	});
 	// Dev/preview verification gate: electron-updater skips unpackaged apps
 	// unless forced. Pair with OMP_DEV_UPDATE_MODE=manual to exercise the DMG path.
 	if (process.env.OMP_DEV_UPDATE_CHECK === "1") autoUpdater.forceDevUpdateConfig = true;
@@ -305,6 +331,7 @@ export function setupUpdater(): void {
 		if (isTransferActiveOrReady() || current.state === "checking") return current;
 		broadcast({ state: "checking" });
 		try {
+			await modeReady;
 			await autoUpdater.checkForUpdates();
 			const settled = settleIncompleteUpdateCheck(current, true, mainT("updates.noResult"));
 			if (settled !== current) broadcast(settled);
@@ -376,8 +403,11 @@ export function setupUpdater(): void {
 	// First check once the app settles; then every 4h (never clobbering active/downloaded updates).
 	const runPassiveCheck = (resetToIdleOnError: boolean) => {
 		if (isTransferActiveOrReady() || current.state === "checking") return;
-		autoUpdater
-			.checkForUpdates()
+		modeReady
+			.then(() => {
+				if (isTransferActiveOrReady() || current.state === "checking") return;
+				return autoUpdater.checkForUpdates();
+			})
 			.then(() => {
 				if (isTransferActiveOrReady()) return;
 				const settled = settleIncompleteUpdateCheck(current, false);

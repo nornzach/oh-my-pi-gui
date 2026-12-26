@@ -20,8 +20,10 @@ import {
 	type DragEvent,
 	Fragment,
 	memo,
+	type RefObject,
 	useCallback,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -32,6 +34,7 @@ import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
 	BotAttachment,
+	BotDelegation,
 	BotGroup,
 	BotGroupMessage,
 	BotProfile,
@@ -51,7 +54,7 @@ import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { TranscriptQuoteAction } from "../chat/TranscriptQuoteAction";
-import { Button } from "../common";
+import { Button, Spinner } from "../common";
 import { Collapse } from "../common/Collapse";
 import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
@@ -75,8 +78,10 @@ import {
 	ApprovalCountdown,
 	type BotDrawerFocus,
 	botChatWidthClass,
+	type LocalDraftComposerHandle,
 	UserMessageText,
 	useBotDictation,
+	useLocalDraftText,
 } from "./bot-chat-helpers";
 import {
 	formatBotDateDivider,
@@ -87,6 +92,7 @@ import {
 	shouldBreakMessageGroup,
 	shouldShowTimeGapDivider,
 } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { DelegationCard } from "./DelegationCard";
 import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-format";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
@@ -99,10 +105,82 @@ export interface GroupChatPanelProps {
 
 const SCROLL_BOTTOM_THRESHOLD = 24;
 const JUMP_TO_LATEST_SHOW_THRESHOLD = 160;
+const INITIAL_TIMELINE_WINDOW = 80;
+const TIMELINE_WINDOW_STEP = 60;
+const TOP_EXPAND_SCROLL_THRESHOLD = 160;
+const FETCH_OLDER_WINDOW_EXPAND = 260;
 const EMPTY_ATTACHMENTS: BotAttachment[] = [];
 const EMPTY_GROUP_MESSAGES: BotGroupMessage[] = [];
 const EMPTY_STREAMING_MAP: Record<string, string> = {};
 const EMPTY_STEPS: BotToolStep[] = [];
+const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_APPROVALS: BotApproval[] = [];
+const EMPTY_DELEGATIONS: BotDelegation[] = [];
+const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
+const EMPTY_PHRASES_MAP: Record<string, string> = {};
+
+/** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
+function collectGroupDelegations(allDelegations: readonly BotDelegation[], groupId: string): BotDelegation[] {
+	const roots: BotDelegation[] = [];
+	const childrenByParentRef = new Map<string, BotDelegation[]>();
+	for (const d of allDelegations) {
+		if (d.groupId === groupId && roots.length < 20) {
+			roots.push(d);
+		}
+		if (d.parentWorkRef) {
+			const list = childrenByParentRef.get(d.parentWorkRef);
+			if (list) list.push(d);
+			else childrenByParentRef.set(d.parentWorkRef, [d]);
+		}
+	}
+	if (roots.length === 0) return EMPTY_DELEGATIONS;
+	const byId = new Map<string, BotDelegation>();
+	const queue: string[] = [];
+	for (const root of roots) {
+		byId.set(root.id, root);
+		queue.push(root.workRef);
+	}
+	for (let q = 0; q < queue.length; q += 1) {
+		const children = childrenByParentRef.get(queue[q]!);
+		if (!children) continue;
+		for (const child of children) {
+			if (byId.has(child.id)) continue;
+			byId.set(child.id, child);
+			queue.push(child.workRef);
+		}
+	}
+	return [...byId.values()].sort((a, b) => {
+		if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+		if (b.parentWorkRef === a.workRef) return -1;
+		if (a.parentWorkRef === b.workRef) return 1;
+		return 0;
+	});
+}
+
+const GroupRelativeTime = memo(function GroupRelativeTime({ ts, className }: { ts: number; className?: string }) {
+	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive);
+	const labels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
+	return (
+		<span title={formatBotExactDateTime(ts)} className={className}>
+			{formatBotMessageTimestamp(ts, now, labels)}
+		</span>
+	);
+});
+
+const GroupDateDividerText = memo(function GroupDateDividerText({ ts, className }: { ts: number; className?: string }) {
+	const t = useT();
+	const { lang } = useLang();
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive);
+	const labels = useMemo(() => ({ today: t("bots.today"), yesterday: t("bots.yesterday") }), [t]);
+	return (
+		<span title={formatBotExactDateTime(ts)} className={className}>
+			{formatBotDateDivider(ts, now, lang, labels)}
+		</span>
+	);
+});
 
 function escapeAttrSelector(value: string): string {
 	if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -130,7 +208,6 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	memberBots,
 	botById,
 	activeRunByBotId,
-	groupStepsByRun,
 	showToolSteps,
 	cancellingRunIds,
 	onCancelRun,
@@ -139,13 +216,34 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	memberBots: BotProfile[];
 	botById: Map<string, BotProfile>;
 	activeRunByBotId: Map<string, BotRun>;
-	groupStepsByRun: Map<string, BotToolStep[]>;
 	showToolSteps: boolean;
 	cancellingRunIds: ReadonlySet<string>;
 	onCancelRun: (runId: string) => void;
 }) {
 	const t = useT();
-	const streamingMap = useBotHostStore(s => s.groupStreaming[groupId] ?? EMPTY_STREAMING_MAP);
+	const workspaceActive = useBotWorkspaceActive();
+	const streamingMap = useBotHostStore(s =>
+		workspaceActive ? (s.groupStreaming[groupId] ?? EMPTY_STREAMING_MAP) : EMPTY_STREAMING_MAP,
+	);
+	const activeToolStepsByRun = useBotHostStore(
+		useShallow(s => {
+			if (!workspaceActive || activeRunByBotId.size === 0) return EMPTY_TOOL_STEPS_MAP;
+			const picked: Record<string, BotToolStep[]> = {};
+			for (const run of activeRunByBotId.values()) {
+				const steps = s.toolSteps[run.id];
+				if (steps && steps.length > 0) picked[run.id] = steps;
+			}
+			return picked;
+		}),
+	);
+	const groupStepsByRun = useMemo(() => {
+		const map = new Map<string, BotToolStep[]>();
+		for (const [runId, steps] of Object.entries(activeToolStepsByRun)) {
+			const groupSteps = steps.filter(step => step.groupId === groupId);
+			if (groupSteps.length > 0) map.set(runId, groupSteps);
+		}
+		return map;
+	}, [activeToolStepsByRun, groupId]);
 	const streamingEntries = useMemo(
 		() => Object.entries(streamingMap).filter(([, text]) => text.length > 0),
 		[streamingMap],
@@ -300,13 +398,6 @@ interface GroupMessageRowProps {
 	msgSteps: BotToolStep[];
 	retryPrompt: BotGroupMessage | null;
 	sending: boolean;
-	timeNow: number;
-	timeLabels: {
-		today: string;
-		yesterday: string;
-		justNow: string;
-		minutesAgo: (count: number) => string;
-	};
 	onQuote: (quoteMarkdown: string, mentionName?: string) => void;
 	onEdit: (text: string) => void;
 	onRetryBotMessage: (prompt: BotGroupMessage, botName?: string) => void;
@@ -325,8 +416,6 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	msgSteps,
 	retryPrompt,
 	sending,
-	timeNow,
-	timeLabels,
 	onQuote,
 	onEdit,
 	onRetryBotMessage,
@@ -363,12 +452,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 				)}
 			>
 				<span className="min-w-0 flex-1 break-words">{msg.content}</span>
-				<span
-					title={formatBotExactDateTime(msg.createdAt)}
-					className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-				>
-					{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-				</span>
+				<GroupRelativeTime ts={msg.createdAt} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)" />
 			</div>
 		);
 	}
@@ -398,12 +482,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 						onEdit={handleEdit}
 					/>
 					{!showTimeGap && (
-						<span
-							title={formatBotExactDateTime(msg.createdAt)}
-							className="text-omp-xxs tabular-nums text-(--omp-dim)"
-						>
-							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-						</span>
+						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
 					)}
 				</div>
 			</div>
@@ -484,12 +563,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 						{senderBot?.name ?? msg.senderBotId ?? "Bot"}
 					</span>
 					{!showTimeGap && (
-						<span
-							title={formatBotExactDateTime(msg.createdAt)}
-							className="text-omp-xxs tabular-nums text-(--omp-dim)"
-						>
-							{formatBotMessageTimestamp(msg.createdAt, timeNow, timeLabels)}
-						</span>
+						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
 					)}
 				</div>
 				{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
@@ -519,52 +593,691 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	);
 });
 
-export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPanelProps) {
+interface GroupComposerHandle extends LocalDraftComposerHandle {
+	insertMention: (botName: string) => void;
+	clearMention: () => void;
+}
+
+interface GroupComposerInputProps {
+	group: BotGroup;
+	targetKey: string;
+	primaryGroupBotId?: string;
+	memberBots: BotProfile[];
+	textareaRef: RefObject<HTMLTextAreaElement | null>;
+	composerHandleRef: RefObject<GroupComposerHandle | null>;
+	hasActiveGroupRuns: boolean;
+	sending: boolean;
+	stopping: boolean;
+	shiftEnterToSend: boolean;
+	onAttachFiles: (files: FileList | File[]) => Promise<void>;
+	onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+	onSendGroupContent: (
+		text: string,
+		attachmentsToSend?: BotAttachment[],
+		options?: { fromComposer?: boolean },
+	) => Promise<void>;
+	onStopGroupRuns: () => Promise<void>;
+	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
+}
+
+const GroupComposerInput = memo(function GroupComposerInput({
+	group,
+	targetKey,
+	primaryGroupBotId,
+	memberBots,
+	textareaRef,
+	composerHandleRef,
+	hasActiveGroupRuns,
+	sending,
+	stopping,
+	shiftEnterToSend,
+	onAttachFiles,
+	onPaste,
+	onSendGroupContent,
+	onStopGroupRuns,
+	onOpenDrawer,
+}: GroupComposerInputProps) {
 	const t = useT();
-	const { lang } = useLang();
+	const workspaceActive = useBotWorkspaceActive();
 	const rpc = useTabRpc();
 	const activeTabId = useTabsStore(s => s.activeTabId);
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
+	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
+	const pendingAttachments = useBotHostStore(s => s.draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS);
+	const pendingOAuth = useBotHostStore(s => (workspaceActive ? s.pendingOAuth : null));
+	const matchingPendingOAuth =
+		pendingOAuth &&
+		(!pendingOAuth.botId || pendingOAuth.botId === group.adminBotId || group.memberIds.includes(pendingOAuth.botId))
+			? pendingOAuth
+			: null;
+	const activeConnectorCount = useBotHostStore(s =>
+		workspaceActive && s.connectorSnapshot && primaryGroupBotId && s.connectorSnapshotBotId === primaryGroupBotId
+			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
+			: null,
+	);
+	const { draft, setDraftDebounced, setDraftImmediate, flushDraft } = useLocalDraftText(targetKey);
+
+	const fileInputRef = useRef<HTMLInputElement>(null);
+	const mentionContainerRef = useRef<HTMLDivElement>(null);
+	const [mentionState, setMentionState] = useState<{ filter: string; start: number; end: number } | null>(null);
+	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
+	const [connectorsOpen, setConnectorsOpen] = useState(false);
+	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
+	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
+	const [slashDismissed, setSlashDismissed] = useState(false);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear composer popovers when switching group or host mode
+	useEffect(() => {
+		setMentionState(null);
+		setConnectorsOpen(false);
+		setSlashDismissed(false);
+	}, [group.id, hostMode]);
+
+	useEffect(() => {
+		if (!workspaceActive) {
+			setConnectorsOpen(false);
+			setMentionState(null);
+			setSlashDismissed(true);
+		}
+	}, [workspaceActive]);
+
+	const setPendingAttachments = useCallback(
+		(updater: BotAttachment[] | ((prev: BotAttachment[]) => BotAttachment[])) => {
+			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS;
+			const next = typeof updater === "function" ? updater(current) : updater;
+			setTargetDraft(targetKey, { attachments: next });
+		},
+		[setTargetDraft, targetKey],
+	);
+
+	const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+		if (!mentionState) return [];
+		const needle = mentionState.filter.toLowerCase();
+		const list: MentionCandidate[] = [];
+		if (memberBots.length > 1 && ("everyone".includes(needle) || "all".includes(needle))) {
+			list.push({
+				kind: "everyone",
+				id: "__everyone__",
+				name: "everyone",
+				role: t("bots.groupMemberCount", { count: memberBots.length }),
+			});
+		}
+		for (const bot of memberBots) {
+			if (!needle || bot.name.toLowerCase().includes(needle)) {
+				list.push({ kind: "bot", id: bot.id, name: bot.name, role: bot.role, bot });
+			}
+		}
+		return list;
+	}, [memberBots, mentionState, t]);
+
+	useEffect(() => {
+		setMentionSelectedIdx(prev =>
+			mentionCandidates.length === 0 ? 0 : Math.min(prev, mentionCandidates.length - 1),
+		);
+	}, [mentionCandidates.length]);
+
+	const mentionPopoverOpen = workspaceActive && Boolean(mentionState);
+	useEffect(() => {
+		if (!mentionPopoverOpen) return;
+		const onPointerDown = (event: PointerEvent) => {
+			if (mentionContainerRef.current && !mentionContainerRef.current.contains(event.target as Node)) {
+				setMentionState(null);
+			}
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key !== "Escape") return;
+			if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
+			event.preventDefault();
+			event.stopPropagation();
+			setMentionState(null);
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		document.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			document.removeEventListener("pointerdown", onPointerDown);
+			document.removeEventListener("keydown", onKeyDown, true);
+		};
+	}, [mentionPopoverOpen]);
+
+	const updateMentionAtCaret = useCallback((value: string, caret: number, selectionEnd?: number) => {
+		if (selectionEnd !== undefined && selectionEnd !== caret) {
+			setMentionState(null);
+			return;
+		}
+		const before = value.slice(0, caret);
+		const match = before.match(/(?:^|\s)@([^\s@]*)$/);
+		if (!match) {
+			setMentionState(null);
+			return;
+		}
+		const token = match[1] ?? "";
+		const start = caret - token.length - 1;
+		setMentionState(prev => {
+			if (prev && prev.filter === token && prev.start === start && prev.end === caret) {
+				return prev;
+			}
+			setMentionSelectedIdx(0);
+			return { filter: token, start, end: caret };
+		});
+	}, []);
+
+	const handleDraftChange = (value: string, caret?: number, selectionEnd?: number) => {
+		useInputHistoryStore.getState().resetNav();
+		if (slashDismissed) setSlashDismissed(false);
+		setDraftDebounced(value);
+		updateMentionAtCaret(value, caret ?? value.length, selectionEnd);
+	};
+
+	const insertMention = useCallback(
+		(botName: string) => {
+			const current = flushDraft();
+			const active = mentionState;
+			let next: string;
+			let nextCaret: number;
+			if (active && active.start >= 0 && active.end <= current.length && current[active.start] === "@") {
+				const suffix = current.slice(active.end);
+				const hasLeadingSpace = /^[ \t]/.test(suffix);
+				const inserted = hasLeadingSpace ? `@${botName}` : `@${botName} `;
+				next = `${current.slice(0, active.start)}${inserted}${suffix}`;
+				nextCaret = active.start + inserted.length + (hasLeadingSpace ? 1 : 0);
+			} else {
+				const inserted = `@${botName} `;
+				const spacer = current && !/\s$/.test(current) ? " " : "";
+				next = `${current}${spacer}${inserted}`;
+				nextCaret = next.length;
+			}
+			setDraftImmediate(next);
+			setMentionState(null);
+			requestAnimationFrame(() => {
+				textareaRef.current?.focus();
+				textareaRef.current?.setSelectionRange?.(nextCaret, nextCaret);
+			});
+		},
+		[flushDraft, mentionState, setDraftImmediate, textareaRef],
+	);
+
+	composerHandleRef.current = {
+		flushDraft,
+		setDraftImmediate,
+		insertMention,
+		clearMention: () => setMentionState(null),
+	};
+
+	const handleSend = useCallback(() => {
+		const liveDraft = flushDraft();
+		setMentionState(null);
+		return onSendGroupContent(liveDraft, undefined, { fromComposer: true }).catch(() => undefined);
+	}, [flushDraft, onSendGroupContent]);
+
+	const { dictation, canDictate } = useBotDictation({
+		rpc,
+		tabId: activeTabId,
+		textareaRef,
+		send: text => {
+			const live = flushDraft();
+			setMentionState(null);
+			void onSendGroupContent(text || live).catch(() => undefined);
+		},
+		getDraft: () => flushDraft(),
+		setDraft: setDraftImmediate,
+	});
+
+	const slashOpen =
+		!connectorsOpen &&
+		!mentionState &&
+		!slashDismissed &&
+		draft.startsWith("/") &&
+		!draft.includes("\n") &&
+		!draft.includes(" ");
+	const slashQuery = slashOpen ? draft.slice(1) : "";
+	useEffect(() => {
+		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
+	}, [slashItems.length]);
+	useEffect(() => {
+		if (!draft.startsWith("/")) {
+			setSlashDismissed(false);
+		} else if (!slashDismissed && !mentionState && !draft.includes("\n") && !draft.includes(" ")) {
+			setConnectorsOpen(false);
+		}
+	}, [draft, slashDismissed, mentionState]);
+	useEffect(() => {
+		if (mentionState) setConnectorsOpen(false);
+	}, [mentionState]);
+
+	const handleSelectSlash = (item: BotSlashItem) => {
+		setSlashDismissed(false);
+		if (item.kind === "skill" && item.insertText) {
+			const nextText = item.insertText;
+			setDraftImmediate(nextText);
+			requestAnimationFrame(() => {
+				textareaRef.current?.focus();
+				textareaRef.current?.setSelectionRange?.(nextText.length, nextText.length);
+			});
+			return;
+		}
+		setDraftImmediate("");
+		if (item.id === "memory") {
+			onOpenDrawer?.("settings", "memory");
+		} else if (item.id === "logs") {
+			onOpenDrawer?.("activity", "logs");
+		} else if (item.id === "compact") {
+			void onSendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
+		}
+	};
+
+	const cycleDelegationDisplay = () => {
+		const order: Array<"compact" | "detailed" | "hidden"> = ["compact", "detailed", "hidden"];
+		const idx = order.indexOf(displayPrefs.delegationDisplay);
+		setDisplayPrefs({ delegationDisplay: order[(idx + 1) % order.length]! });
+	};
+
+	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
+
+	return (
+		<div ref={mentionContainerRef} className="relative">
+			{mentionCandidates.length > 0 && (
+				<div
+					id="bot-group-mention-listbox"
+					role="listbox"
+					data-yields-to-dialog=""
+					aria-label={t("bots.mentionPopover")}
+					data-bot-mention-popover=""
+					className="omp-bot-card absolute bottom-full left-0 z-20 mb-2 flex max-h-56 w-64 max-w-full flex-col gap-0.5 overflow-y-auto p-1.5 shadow-(--omp-shadow-lg)"
+				>
+					{mentionCandidates.map((candidate, index) => {
+						const active = index === mentionSelectedIdx;
+						return (
+							<button
+								key={candidate.id}
+								type="button"
+								role="option"
+								aria-selected={active}
+								onMouseDown={event => {
+									if (event.button === 0) event.preventDefault();
+								}}
+								onClick={() => insertMention(candidate.name)}
+								onMouseEnter={() => setMentionSelectedIdx(index)}
+								className={cx(
+									"omp-bot-row flex items-center gap-2 px-2.5 py-1.5 text-left text-omp-xs text-(--omp-text)",
+									active && "omp-bot-row-active",
+								)}
+							>
+								{candidate.kind === "bot" ? (
+									<BotAvatar
+										botId={candidate.bot.id}
+										color={candidate.bot.avatarColor}
+										interactive={false}
+										shape={candidate.bot.avatarShape}
+										size={20}
+										still
+									/>
+								) : (
+									<span className="flex size-5 items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
+										<Users size={11} />
+									</span>
+								)}
+								<span className="truncate font-medium">@{candidate.name}</span>
+								{candidate.role && (
+									<span className="truncate text-omp-xxs text-(--omp-muted)">{candidate.role}</span>
+								)}
+							</button>
+						);
+					})}
+				</div>
+			)}
+
+			{matchingPendingOAuth && !connectorsOpen && (
+				<div className="mb-2">
+					<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
+				</div>
+			)}
+
+			<BotSlashPopover
+				id="bot-group-slash-listbox"
+				open={slashOpen}
+				query={slashQuery}
+				selectedIndex={slashSelectedIdx}
+				scope="group"
+				botId={primaryGroupBotId}
+				onSelect={handleSelectSlash}
+				onItemsChange={setSlashItems}
+				onDismiss={() => setSlashDismissed(true)}
+				onHoverIndex={setSlashSelectedIdx}
+			/>
+			{primaryGroupBotId && (
+				<BotConnectorPopover
+					open={connectorsOpen}
+					botId={primaryGroupBotId}
+					onClose={() => setConnectorsOpen(false)}
+				/>
+			)}
+
+			<div className="omp-bot-composer flex flex-col">
+				{dictation.view && (
+					<div className="px-2 pt-2">
+						<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
+					</div>
+				)}
+				<BotAttachmentTray
+					attachments={pendingAttachments}
+					onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
+				/>
+				<div className="flex items-end gap-1.5 py-2 pr-2 pl-2">
+					<input
+						ref={fileInputRef}
+						type="file"
+						multiple
+						accept="image/*,video/*,*/*"
+						className="hidden"
+						onChange={event => {
+							if (event.target.files) void onAttachFiles(event.target.files);
+							event.target.value = "";
+						}}
+					/>
+					<button
+						type="button"
+						aria-label={t("bots.attachFiles")}
+						title={t("bots.attachFiles")}
+						onClick={() => fileInputRef.current?.click()}
+						className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						<Paperclip size={16} />
+					</button>
+					{primaryGroupBotId && (
+						<button
+							type="button"
+							data-bot-connector-trigger=""
+							aria-label={t("bots.connectors.popoverTitle")}
+							aria-expanded={connectorsOpen}
+							title={t("bots.connectors.popoverTitle")}
+							onClick={() => {
+								setConnectorsOpen(prev => {
+									const next = !prev;
+									if (next) {
+										setSlashDismissed(true);
+										setMentionState(null);
+									}
+									return next;
+								});
+							}}
+							className={cx(
+								"omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full",
+								connectorsOpen
+									? "omp-bot-row-active text-(--omp-accent)"
+									: "text-(--omp-muted) hover:text-(--omp-text)",
+							)}
+						>
+							<Plug size={15} />
+							{activeConnectorCount !== null && activeConnectorCount > 0 && (
+								<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
+							)}
+						</button>
+					)}
+					<textarea
+						ref={textareaRef}
+						rows={1}
+						value={draft}
+						placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
+						aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
+						aria-expanded={
+							(slashOpen && slashItems.length > 0) || mentionCandidates.length > 0 ? true : undefined
+						}
+						aria-controls={
+							slashOpen && slashItems.length > 0
+								? "bot-group-slash-listbox"
+								: mentionCandidates.length > 0
+									? "bot-group-mention-listbox"
+									: undefined
+						}
+						onPaste={onPaste}
+						onBlur={() => flushDraft()}
+						onChange={event =>
+							handleDraftChange(
+								event.target.value,
+								event.target.selectionStart ?? undefined,
+								event.target.selectionEnd ?? undefined,
+							)
+						}
+						onSelect={event =>
+							updateMentionAtCaret(
+								event.currentTarget.value,
+								event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+								event.currentTarget.selectionEnd ?? undefined,
+							)
+						}
+						onKeyDown={event => {
+							if (isImeKeyEvent(event.nativeEvent)) return;
+							if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
+								event.preventDefault();
+								if (dictation.view.phase === "recording") dictation.stop();
+								return;
+							}
+							if (slashOpen && slashItems.length > 0) {
+								if (event.key === "ArrowDown") {
+									event.preventDefault();
+									setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
+									return;
+								}
+								if (event.key === "ArrowUp") {
+									event.preventDefault();
+									setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
+									return;
+								}
+								if (event.key === "Tab" || event.key === "Enter") {
+									event.preventDefault();
+									const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
+									if (picked) handleSelectSlash(picked);
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									event.stopPropagation();
+									setSlashDismissed(true);
+									return;
+								}
+							}
+							if (mentionCandidates.length > 0) {
+								if (event.key === "ArrowDown") {
+									event.preventDefault();
+									setMentionSelectedIdx(prev => (prev + 1) % mentionCandidates.length);
+									return;
+								}
+								if (event.key === "ArrowUp") {
+									event.preventDefault();
+									setMentionSelectedIdx(
+										prev => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
+									);
+									return;
+								}
+								if (event.key === "Tab" || event.key === "Enter") {
+									event.preventDefault();
+									const picked = mentionCandidates[mentionSelectedIdx] ?? mentionCandidates[0];
+									if (picked) insertMention(picked.name);
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									event.stopPropagation();
+									setMentionState(null);
+									return;
+								}
+							}
+							if (
+								event.key === "ArrowUp" &&
+								!event.shiftKey &&
+								!event.metaKey &&
+								!event.ctrlKey &&
+								!event.altKey
+							) {
+								const el = event.currentTarget;
+								if (!el.value.slice(0, el.selectionStart ?? 0).includes("\n")) {
+									const recalled = useInputHistoryStore
+										.getState()
+										.prev(draft, { cwd: targetKey, owner: targetKey });
+									if (recalled !== undefined) {
+										event.preventDefault();
+										setDraftImmediate(recalled);
+									}
+									return;
+								}
+							}
+							if (
+								event.key === "ArrowDown" &&
+								!event.shiftKey &&
+								!event.metaKey &&
+								!event.ctrlKey &&
+								!event.altKey
+							) {
+								const el = event.currentTarget;
+								if (!el.value.slice(el.selectionEnd ?? el.value.length).includes("\n")) {
+									const recalled = useInputHistoryStore.getState().next({ cwd: targetKey, owner: targetKey });
+									if (recalled !== undefined) {
+										event.preventDefault();
+										setDraftImmediate(recalled);
+									}
+									return;
+								}
+							}
+							const sendPressed = shiftEnterToSend
+								? event.key === "Enter" && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey
+								: event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey;
+							if (sendPressed) {
+								event.preventDefault();
+								void handleSend();
+							}
+						}}
+						className={cx(
+							"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none",
+						)}
+					/>
+					{canDictate && (
+						<button
+							type="button"
+							aria-label={t("voice.dictation.region")}
+							title={t("voice.dictation.region")}
+							aria-pressed={dictation.view !== null}
+							onClick={dictation.toggle}
+							className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
+								dictation.view !== null
+									? "bg-(--omp-error-dim) text-(--omp-error)"
+									: "text-(--omp-muted) hover:text-(--omp-text)"
+							}`}
+						>
+							<Mic size={15} />
+						</button>
+					)}
+					{hasActiveGroupRuns && !hasDraftOrFiles ? (
+						<button
+							type="button"
+							disabled={stopping}
+							aria-label={t("bots.stopRun")}
+							title={t("bots.stopRun")}
+							onClick={() => void onStopGroupRuns()}
+							className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<Square size={12} className="fill-current" />
+						</button>
+					) : (
+						<>
+							{hasActiveGroupRuns && (
+								<button
+									type="button"
+									disabled={stopping}
+									aria-label={t("bots.stopRun")}
+									title={t("bots.stopRun")}
+									onClick={() => void onStopGroupRuns()}
+									className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+								>
+									<Square size={11} className="fill-current" />
+								</button>
+							)}
+							<button
+								type="button"
+								aria-label={t("bots.send")}
+								disabled={!hasDraftOrFiles || sending}
+								onClick={() => void handleSend()}
+								className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
+									hasDraftOrFiles && !sending
+										? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
+										: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
+								}`}
+							>
+								<ArrowUp size={16} strokeWidth={2.25} />
+							</button>
+						</>
+					)}
+				</div>
+				<div className="flex flex-wrap items-center justify-between gap-1 border-t border-(--omp-border-muted)/55 px-2.5 py-1.5 text-omp-xxs">
+					<button
+						type="button"
+						onClick={cycleDelegationDisplay}
+						title={t("bots.settings.delegationDisplay")}
+						data-bot-group-delegation-toggle=""
+						className="omp-bot-row inline-flex items-center gap-1 px-2 py-0.5 text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						<GitBranch size={11} className="shrink-0 text-(--omp-accent)" />
+						<span>
+							{t(`bots.settings.delegationDisplay.${displayPrefs.delegationDisplay}` as Parameters<typeof t>[0])}
+						</span>
+					</button>
+					<button
+						type="button"
+						aria-pressed={displayPrefs.showToolSteps}
+						onClick={() => setDisplayPrefs({ showToolSteps: !displayPrefs.showToolSteps })}
+						title={t("bots.settings.showToolSteps")}
+						className={cx(
+							"omp-bot-row inline-flex items-center gap-1 px-2 py-0.5",
+							displayPrefs.showToolSteps ? "text-(--omp-accent)" : "text-(--omp-dim) hover:text-(--omp-text)",
+						)}
+					>
+						<span>{t("bots.display.stepsShort")}</span>
+					</button>
+				</div>
+			</div>
+		</div>
+	);
+});
+
+export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPanelProps) {
+	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const workspaceActiveRef = useRef(workspaceActive);
+	workspaceActiveRef.current = workspaceActive;
 	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
 	const chatWidth = useUiStore(s => s.chatWidth);
 	const colWidthClass = botChatWidthClass(chatWidth);
 	const targetKey = `group:${group.id}`;
 	const bots = useBotHostStore(s => s.bots);
-	const workingPhrases = useBotHostStore(s => s.workingPhrases);
-	const groupRuns = useBotHostStore(useShallow(s => s.runs.filter(r => r.groupId === group.id)));
-	const delegations = useBotHostStore(
+	const groupRuns = useBotHostStore(
+		useShallow(s => (workspaceActive ? s.runs.filter(r => r.groupId === group.id) : EMPTY_RUNS)),
+	);
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const rawDelegations = useBotHostStore(s =>
+		workspaceActive && s.displayPrefs.delegationDisplay !== "hidden" ? s.delegations : EMPTY_DELEGATIONS,
+	);
+	const delegations = useMemo(() => collectGroupDelegations(rawDelegations, group.id), [rawDelegations, group.id]);
+	const runningDelegationBotIds = useMemo(
+		() => [...new Set(delegations.filter(d => d.state === "running").map(d => d.toBotId))],
+		[delegations],
+	);
+	const workingPhrases = useBotHostStore(
 		useShallow(s => {
-			const roots = s.delegations.filter(d => d.groupId === group.id).slice(0, 20);
-			if (roots.length === 0) return [] as typeof s.delegations;
-			const byId = new Map<string, (typeof s.delegations)[number]>();
-			const knownRefs = new Set<string>();
-			for (const d of roots) {
-				byId.set(d.id, d);
-				knownRefs.add(d.workRef);
+			if (!workspaceActive || runningDelegationBotIds.length === 0) return EMPTY_PHRASES_MAP;
+			const picked: Record<string, string> = {};
+			for (const id of runningDelegationBotIds) {
+				const phrase = s.workingPhrases[id];
+				if (phrase) picked[id] = phrase;
 			}
-			let grew = true;
-			while (grew) {
-				grew = false;
-				for (const d of s.delegations) {
-					if (byId.has(d.id)) continue;
-					if (d.parentWorkRef && knownRefs.has(d.parentWorkRef)) {
-						byId.set(d.id, d);
-						knownRefs.add(d.workRef);
-						grew = true;
-					}
-				}
-			}
-			return [...byId.values()].sort((a, b) => {
-				if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
-				if (b.parentWorkRef === a.workRef) return -1;
-				if (a.parentWorkRef === b.workRef) return 1;
-				return 0;
-			});
+			return picked;
 		}),
 	);
-	const toolSteps = useBotHostStore(s => s.toolSteps);
-	const displayPrefs = useBotHostStore(s => s.displayPrefs);
-	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
-	const approvals = useBotHostStore(useShallow(s => s.approvals.filter(a => a.state === "pending")));
+	const approvals = useBotHostStore(
+		useShallow(s => (workspaceActive ? s.approvals.filter(a => a.state === "pending") : EMPTY_APPROVALS)),
+	);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const answerDelegation = useBotHostStore(s => s.answerDelegation);
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
@@ -574,6 +1287,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const loadingOlder = useBotHostStore(s => Boolean(s.loadingOlderByTarget[targetKey]));
 	const messages = rawMessages ?? EMPTY_GROUP_MESSAGES;
 	const hasGroupStreaming = useBotHostStore(s => {
+		if (!workspaceActive) return false;
 		const map = s.groupStreaming[group.id];
 		if (!map) return false;
 		for (const val of Object.values(map)) {
@@ -582,8 +1296,23 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return false;
 	});
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connected = useBotHostStore(s => s.connected);
+	const connecting = useBotHostStore(s => s.connecting);
+	const connectionState = useBotHostStore(s => s.connectionState);
+	const restoreAttempted = useBotHostStore(s => s.restoreAttempted);
+	const hostError = useBotHostStore(s => s.error);
+	const canAwaitInitialMessages =
+		connected ||
+		connectionState === "connected" ||
+		connecting ||
+		connectionState === "connecting" ||
+		(hostMode === "local" &&
+			!restoreAttempted &&
+			hostError === null &&
+			typeof window !== "undefined" &&
+			Boolean(window.omp?.bots));
+	const awaitingInitialMessages = !groupMessagesLoaded && canAwaitInitialMessages;
 	const dismissedFailedRunIds = useBotHostStore(s => s.dismissedFailedRunIds);
-	const storedDraft = useBotHostStore(s => s.draftsByTarget[targetKey]);
 	const unreadDividerMessageId = useBotHostStore(s => s.unreadDividerMessageIdByTarget[targetKey]);
 	const jumpToRunRequest = useBotHostStore(s => s.jumpToRunRequest);
 	const sendGroupMessage = useBotHostStore(s => s.sendGroupMessage);
@@ -596,10 +1325,15 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
 
-	const draft = storedDraft?.text ?? "";
-	const pendingAttachments = storedDraft?.attachments ?? EMPTY_ATTACHMENTS;
+	const composerHandleRef = useRef<GroupComposerHandle | null>(null);
 	const setDraft = useCallback(
-		(next: string) => setTargetDraft(targetKey, { text: next }),
+		(next: string) => {
+			if (composerHandleRef.current) {
+				composerHandleRef.current.setDraftImmediate(next);
+			} else {
+				setTargetDraft(targetKey, { text: next });
+			}
+		},
 		[setTargetDraft, targetKey],
 	);
 	const setPendingAttachments = useCallback(
@@ -620,12 +1354,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const stoppingRef = useRef(false);
 	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
-	const fileInputRef = useRef<HTMLInputElement>(null);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
-	const [mentionState, setMentionState] = useState<{ filter: string; start: number; end: number } | null>(null);
-	const [mentionSelectedIdx, setMentionSelectedIdx] = useState(0);
-	const [connectorsOpen, setConnectorsOpen] = useState(false);
 	const botById = useMemo(() => {
 		const map = new Map<string, BotProfile>();
 		for (const bot of bots) map.set(bot.id, bot);
@@ -634,23 +1364,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const primaryGroupBotId =
 		(group.adminBotId && botById.has(group.adminBotId) ? group.adminBotId : undefined) ??
 		bots.find(b => group.memberIds.includes(b.id))?.id;
-	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
-	const matchingPendingOAuth =
-		pendingOAuth &&
-		(!pendingOAuth.botId || pendingOAuth.botId === group.adminBotId || group.memberIds.includes(pendingOAuth.botId))
-			? pendingOAuth
-			: null;
-	const activeConnectorCount = useBotHostStore(s =>
-		s.connectorSnapshot && primaryGroupBotId && s.connectorSnapshotBotId === primaryGroupBotId
-			? s.connectorSnapshot.connectedCount + s.connectorSnapshot.installedPluginCount
-			: null,
-	);
-	const [slashItems, setSlashItems] = useState<BotSlashItem[]>([]);
-	const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
-	const [slashDismissed, setSlashDismissed] = useState(false);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
-	const timeNow = useMinuteTick(true);
+	const [renderedWindowCount, setRenderedWindowCount] = useState(INITIAL_TIMELINE_WINDOW);
+	const pendingWindowScrollAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 	const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
 	const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, boolean>>({});
 	const resolvingApprovalsRef = useRef<Set<string>>(new Set());
@@ -665,7 +1382,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	} | null>(null);
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
-	const mentionContainerRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
 		mountedRef.current = true;
@@ -677,15 +1393,15 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	// biome-ignore lint/correctness/useExhaustiveDependencies: clear transient UI state when group or host mode changes without remount
 	useEffect(() => {
 		setActionError(null);
-		setMentionState(null);
-		setConnectorsOpen(false);
-		setSlashDismissed(false);
 		setFindOpen(false);
 		setFindQuery("");
 		setExpandedApprovals({});
 		setPendingJumpTarget(null);
 		setHighlightedRunId(null);
 		setHighlightedMessageId(null);
+		setRenderedWindowCount(INITIAL_TIMELINE_WINDOW);
+		pendingWindowScrollAnchorRef.current = null;
+		savedScrollTopRef.current = null;
 		dragDepthRef.current = 0;
 		setDragActive(false);
 	}, [group.id, hostMode]);
@@ -714,6 +1430,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	}, [targetKey]);
 
 	const scrollContainerRef = useRef<HTMLDivElement>(null);
+	const savedScrollTopRef = useRef<number | null>(null);
+	const prevWorkspaceActiveRef = useRef(workspaceActive);
 	const transcriptContentRef = useRef<HTMLDivElement>(null);
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -725,40 +1443,40 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
 
-	const mentionCandidates = useMemo<MentionCandidate[]>(() => {
-		if (!mentionState) return [];
-		const needle = mentionState.filter.toLowerCase();
-		const list: MentionCandidate[] = [];
-		if (memberBots.length > 1 && ("everyone".includes(needle) || "all".includes(needle))) {
-			list.push({
-				kind: "everyone",
-				id: "__everyone__",
-				name: "everyone",
-				role: t("bots.groupMemberCount", { count: memberBots.length }),
-			});
-		}
-		for (const bot of memberBots) {
-			if (!needle || bot.name.toLowerCase().includes(needle)) {
-				list.push({ kind: "bot", id: bot.id, name: bot.name, role: bot.role, bot });
+	const activeRunByBotId = useMemo(() => {
+		const map = new Map<string, BotRun>();
+		for (const run of groupRuns) {
+			if (run.state === "running" && !map.has(run.botId)) {
+				map.set(run.botId, run);
 			}
 		}
-		return list;
-	}, [memberBots, mentionState, t]);
-
-	useEffect(() => {
-		setMentionSelectedIdx(prev =>
-			mentionCandidates.length === 0 ? 0 : Math.min(prev, mentionCandidates.length - 1),
-		);
-	}, [mentionCandidates.length]);
-
+		return map;
+	}, [groupRuns]);
+	const activeRunIds = useMemo(() => new Set([...activeRunByBotId.values()].map(r => r.id)), [activeRunByBotId]);
+	const settledGroupToolSteps = useBotHostStore(
+		useShallow(s => {
+			if (!workspaceActive || !s.displayPrefs.showToolSteps) return EMPTY_TOOL_STEPS_MAP;
+			const picked: Record<string, BotToolStep[]> = {};
+			for (const [runId, steps] of Object.entries(s.toolSteps)) {
+				if (steps.length === 0 || activeRunIds.has(runId)) continue;
+				if (steps[0]?.groupId === group.id || steps.some(step => step.groupId === group.id)) {
+					picked[runId] = steps;
+				}
+			}
+			return picked;
+		}),
+	);
 	const groupStepsByRun = useMemo(() => {
 		const map = new Map<string, BotToolStep[]>();
-		for (const [runId, steps] of Object.entries(toolSteps)) {
-			const groupSteps = steps.filter(step => step.groupId === group.id);
+		for (const [runId, steps] of Object.entries(settledGroupToolSteps)) {
+			const groupSteps =
+				steps[0]?.groupId === group.id && steps.every(step => step.groupId === group.id)
+					? steps
+					: steps.filter(step => step.groupId === group.id);
 			if (groupSteps.length > 0) map.set(runId, groupSteps);
 		}
 		return map;
-	}, [toolSteps, group.id]);
+	}, [settledGroupToolSteps, group.id]);
 
 	const firstBotMsgIdByRun = useMemo(() => {
 		const map = new Map<string, string>();
@@ -769,16 +1487,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 		return map;
 	}, [messages]);
-
-	const activeRunByBotId = useMemo(() => {
-		const map = new Map<string, BotRun>();
-		for (const run of groupRuns) {
-			if (run.state === "running" && !map.has(run.botId)) {
-				map.set(run.botId, run);
-			}
-		}
-		return map;
-	}, [groupRuns]);
 
 	const queuedGroupRuns = useMemo(
 		() => groupRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
@@ -922,7 +1630,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const failedGroupRuns = useMemo(() => {
 		const nonSkipped = groupRuns.filter(run => run.state !== "skipped_overlap");
 		if (nonSkipped.length === 0) return [];
-		const latestUser = [...messages].reverse().find(m => m.senderKind === "user");
+		let latestUser: BotGroupMessage | undefined;
+		for (let i = messages.length - 1; i >= 0; i -= 1) {
+			if (messages[i]?.senderKind === "user") {
+				latestUser = messages[i];
+				break;
+			}
+		}
 		const turnStart = latestUser?.createdAt ?? 0;
 		const latestByBot = new Map<string, BotRun>();
 		for (const run of nonSkipped) {
@@ -936,9 +1650,14 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		for (const run of latestByBot.values()) {
 			if (run.state !== "failed" || !run.error || dismissedFailedRunIds[run.id]) continue;
 			const failedAt = run.endedAt ?? run.createdAt;
-			const newerBotReply = [...messages]
-				.reverse()
-				.find(m => m.senderKind === "bot" && m.senderBotId === run.botId && m.runId !== run.id);
+			let newerBotReply: BotGroupMessage | undefined;
+			for (let i = messages.length - 1; i >= 0; i -= 1) {
+				const m = messages[i];
+				if (m && m.senderKind === "bot" && m.senderBotId === run.botId && m.runId !== run.id) {
+					newerBotReply = m;
+					break;
+				}
+			}
 			if (newerBotReply && newerBotReply.createdAt > failedAt) continue;
 			failed.push(run);
 		}
@@ -967,16 +1686,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 		return null;
 	}, [messages]);
-
-	const timeLabels = useMemo(
-		() => ({
-			today: t("bots.today"),
-			yesterday: t("bots.yesterday"),
-			justNow: t("bots.justNow"),
-			minutesAgo: (count: number) => t("bots.minutesAgo", { count }),
-		}),
-		[t],
-	);
 
 	const unattachedGroupRuns = useMemo(() => {
 		const attachedRunIds = new Set<string>();
@@ -1017,11 +1726,14 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const scrollRafRef = useRef(0);
 	const scrolledUnreadIdRef = useRef<string | null>(null);
 	const scrollToBottom = useCallback(() => {
+		if (!workspaceActiveRef.current) return;
 		const run = () => {
 			scrollRafRef.current = 0;
+			if (!workspaceActiveRef.current) return;
 			const el = scrollContainerRef.current;
 			if (!el) return;
 			el.scrollTop = el.scrollHeight;
+			savedScrollTopRef.current = el.scrollTop;
 			pinnedToBottomRef.current = true;
 			setShowJumpToLatest(false);
 			setUnseenBelowCount(0);
@@ -1052,10 +1764,105 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 	};
 
+	const findMatches = useMemo(() => {
+		const needle = findQuery.trim().toLowerCase();
+		if (!findOpen || !needle) return [] as string[];
+		return visibleGroupMsgs.filter(m => m.content.toLowerCase().includes(needle)).map(m => m.id);
+	}, [findOpen, findQuery, visibleGroupMsgs]);
+
+	useEffect(() => {
+		setActiveFindIdx(prev => (findMatches.length === 0 ? 0 : Math.min(prev, findMatches.length - 1)));
+	}, [findMatches.length]);
+
+	const activeFindMsgId = findMatches.length > 0 ? (findMatches[activeFindIdx] ?? null) : null;
+
+	const effectiveWindowCount = useMemo(() => {
+		let needed = renderedWindowCount;
+		const ensureIndexVisible = (idx: number) => {
+			if (idx >= 0) needed = Math.max(needed, mergedGroupTimeline.length - idx + 4);
+		};
+		if (unreadDividerMessageId) {
+			ensureIndexVisible(
+				mergedGroupTimeline.findIndex(
+					e => e.item.kind === "message" && e.item.message.id === unreadDividerMessageId,
+				),
+			);
+		}
+		if (activeFindMsgId) {
+			ensureIndexVisible(
+				mergedGroupTimeline.findIndex(e => e.item.kind === "message" && e.item.message.id === activeFindMsgId),
+			);
+		}
+		if (pendingJumpTarget) {
+			if (pendingJumpTarget.messageId) {
+				ensureIndexVisible(
+					mergedGroupTimeline.findIndex(
+						e => e.item.kind === "message" && e.item.message.id === pendingJumpTarget.messageId,
+					),
+				);
+			}
+			if (pendingJumpTarget.runId) {
+				ensureIndexVisible(
+					mergedGroupTimeline.findIndex(
+						e => e.item.kind === "message" && e.item.message.runId === pendingJumpTarget.runId,
+					),
+				);
+			}
+		}
+		return Math.min(mergedGroupTimeline.length, needed);
+	}, [renderedWindowCount, mergedGroupTimeline, unreadDividerMessageId, activeFindMsgId, pendingJumpTarget]);
+	const hiddenEarlierCount = Math.max(0, mergedGroupTimeline.length - effectiveWindowCount);
+	if (effectiveWindowCount > renderedWindowCount) {
+		setRenderedWindowCount(effectiveWindowCount);
+	}
+	const windowedGroupTimeline = useMemo(
+		() => (hiddenEarlierCount > 0 ? mergedGroupTimeline.slice(hiddenEarlierCount) : mergedGroupTimeline),
+		[mergedGroupTimeline, hiddenEarlierCount],
+	);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: preserve scroll anchor immediately after progressive tail window expansion
+	useLayoutEffect(() => {
+		const anchor = pendingWindowScrollAnchorRef.current;
+		if (!anchor) return;
+		pendingWindowScrollAnchorRef.current = null;
+		const el = scrollContainerRef.current;
+		if (!el || !workspaceActive) return;
+		const delta = el.scrollHeight - anchor.prevHeight;
+		if (delta > 0) {
+			el.scrollTop = anchor.prevTop + delta;
+			savedScrollTopRef.current = el.scrollTop;
+		}
+	}, [hiddenEarlierCount, mergedGroupTimeline.length, workspaceActive]);
+
+	const expandEarlierWindow = useCallback(() => {
+		const el = scrollContainerRef.current;
+		if (el && el.clientHeight > 0) {
+			pendingWindowScrollAnchorRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
+		}
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 350;
+		if (scrollRafRef.current) {
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
+		setRenderedWindowCount(prev =>
+			Math.min(mergedGroupTimeline.length, Math.max(prev, effectiveWindowCount) + TIMELINE_WINDOW_STEP),
+		);
+	}, [mergedGroupTimeline.length, effectiveWindowCount]);
+
 	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const handleScroll = () => {
 		const el = scrollContainerRef.current;
-		if (!el) return;
+		if (!el || !workspaceActive || el.clientHeight <= 0) return;
+		savedScrollTopRef.current = el.scrollTop;
+		if (
+			hiddenEarlierCount > 0 &&
+			el.scrollTop <= TOP_EXPAND_SCROLL_THRESHOLD &&
+			!pendingWindowScrollAnchorRef.current
+		) {
+			expandEarlierWindow();
+			return;
+		}
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
 		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
@@ -1077,6 +1884,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	};
 
 	useEffect(() => {
+		if (!workspaceActive) return;
 		let newTailCount = 0;
 		const tail = visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]! : null;
 		const prevTailId = lastTailVisibleIdRef.current;
@@ -1119,7 +1927,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				}
 				dividerEl.scrollIntoView({ block: "start" });
 				const el = scrollContainerRef.current;
-				if (el) {
+				if (el && el.clientHeight > 0) {
 					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 					pinnedToBottomRef.current = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
 					setShowJumpToLatest(distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD);
@@ -1137,6 +1945,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			if (newTailCount > 0) setUnseenBelowCount(prev => prev + newTailCount);
 		}
 	}, [
+		workspaceActive,
 		visibleGroupMsgs,
 		hasGroupStreaming,
 		hasActiveMemberRun,
@@ -1148,25 +1957,20 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		scrollToBottom,
 	]);
 
-	const findMatches = useMemo(() => {
-		const needle = findQuery.trim().toLowerCase();
-		if (!findOpen || !needle) return [] as string[];
-		return visibleGroupMsgs.filter(m => m.content.toLowerCase().includes(needle)).map(m => m.id);
-	}, [findOpen, findQuery, visibleGroupMsgs]);
-
-	useEffect(() => {
-		setActiveFindIdx(prev => (findMatches.length === 0 ? 0 : Math.min(prev, findMatches.length - 1)));
-	}, [findMatches.length]);
-
-	const activeFindMsgId = findMatches.length > 0 ? (findMatches[activeFindIdx] ?? null) : null;
-
 	useEffect(() => {
 		if (!activeFindMsgId) return;
 		void findScrollNonce;
 		const node = scrollContainerRef.current?.querySelector<HTMLElement>(
 			`[data-bot-message-id="${escapeAttrSelector(activeFindMsgId)}"]`,
 		);
-		node?.scrollIntoView({ block: "center", behavior: "smooth" });
+		if (!node) return;
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+		if (scrollRafRef.current) {
+			cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
+		node.scrollIntoView({ block: "center", behavior: "smooth" });
 	}, [activeFindMsgId, findScrollNonce]);
 
 	const stepFind = useCallback(
@@ -1179,6 +1983,34 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	);
 
 	useEffect(() => {
+		if (!workspaceActive) {
+			setFindOpen(false);
+		}
+	}, [workspaceActive]);
+
+	// Restore scrollTop when returning to a warm-mounted BotWindow hidden via display:none (#140).
+	useLayoutEffect(() => {
+		const wasActive = prevWorkspaceActiveRef.current;
+		prevWorkspaceActiveRef.current = workspaceActive;
+		if (!workspaceActive || wasActive) return;
+		const el = scrollContainerRef.current;
+		if (!el) return;
+		const hasPendingJump =
+			Boolean(pendingJumpTarget) ||
+			(jumpToRunRequest?.target.kind === "group" && jumpToRunRequest.target.id === group.id);
+		const hasPendingUnread = Boolean(
+			unreadDividerMessageId && scrolledUnreadIdRef.current !== unreadDividerMessageId,
+		);
+		if (hasPendingJump || hasPendingUnread) return;
+		if (pinnedToBottomRef.current) {
+			el.scrollTop = el.scrollHeight;
+		} else if (savedScrollTopRef.current !== null) {
+			el.scrollTop = savedScrollTopRef.current;
+		}
+	}, [workspaceActive, pendingJumpTarget, jumpToRunRequest, group.id, unreadDividerMessageId]);
+
+	useEffect(() => {
+		if (!workspaceActive) return;
 		const onBotsFind = (event: Event) => {
 			if (document.querySelector('[role="dialog"]')) return;
 			const cmd = (event as CustomEvent<"find" | "next" | "previous">).detail;
@@ -1195,9 +2027,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		};
 		window.addEventListener("omp:bots-find", onBotsFind);
 		return () => window.removeEventListener("omp:bots-find", onBotsFind);
-	}, [stepFind]);
+	}, [stepFind, workspaceActive]);
 
 	useEffect(() => {
+		if (!workspaceActive) return;
 		if (jumpToRunRequest?.target.kind !== "group" || jumpToRunRequest.target.id !== group.id) {
 			return;
 		}
@@ -1216,10 +2049,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			setHighlightedMessageId(targetMessageId);
 		}
 		clearJumpToRun();
-	}, [jumpToRunRequest, group.id, unreadDividerMessageId, clearJumpToRun]);
+	}, [workspaceActive, jumpToRunRequest, group.id, unreadDividerMessageId, clearJumpToRun]);
 
 	useEffect(() => {
-		if (!pendingJumpTarget) return;
+		if (!workspaceActive || !pendingJumpTarget) return;
 		const findJumpEl = (): HTMLElement | null => {
 			const root = scrollContainerRef.current;
 			if (!root || visibleGroupMsgs.length === 0) return null;
@@ -1256,105 +2089,27 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			}, 60);
 			return () => clearTimeout(timer);
 		}
-	}, [pendingJumpTarget, groupMessagesLoaded, visibleGroupMsgs.length, unreadDividerMessageId]);
+	}, [workspaceActive, pendingJumpTarget, groupMessagesLoaded, visibleGroupMsgs.length, unreadDividerMessageId]);
 
 	useEffect(() => {
-		if (!highlightedRunId && !highlightedMessageId) return;
+		if (!workspaceActive || (!highlightedRunId && !highlightedMessageId)) return;
 		const timer = setTimeout(() => {
 			setHighlightedRunId(null);
 			setHighlightedMessageId(null);
 		}, 2400);
 		return () => clearTimeout(timer);
-	}, [highlightedRunId, highlightedMessageId]);
-
-	const mentionPopoverOpen = Boolean(mentionState);
-	useEffect(() => {
-		if (!mentionPopoverOpen) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (mentionContainerRef.current && !mentionContainerRef.current.contains(event.target as Node)) {
-				setMentionState(null);
-			}
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.defaultPrevented || isImeKeyEvent(event)) return;
-			if (event.key !== "Escape") return;
-			if (document.querySelector('[role="dialog"], [role="menu"]')) return;
-			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
-			event.preventDefault();
-			event.stopPropagation();
-			setMentionState(null);
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown, true);
-		return () => {
-			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown, true);
-		};
-	}, [mentionPopoverOpen]);
-
-	const updateMentionAtCaret = useCallback((value: string, caret: number, selectionEnd?: number) => {
-		if (selectionEnd !== undefined && selectionEnd !== caret) {
-			setMentionState(null);
-			return;
-		}
-		const before = value.slice(0, caret);
-		const match = before.match(/(?:^|\s)@([^\s@]*)$/);
-		if (!match) {
-			setMentionState(null);
-			return;
-		}
-		const token = match[1] ?? "";
-		const start = caret - token.length - 1;
-		setMentionState(prev => {
-			if (prev && prev.filter === token && prev.start === start && prev.end === caret) {
-				return prev;
-			}
-			setMentionSelectedIdx(0);
-			return { filter: token, start, end: caret };
-		});
-	}, []);
-
-	const handleDraftChange = (value: string, caret?: number, selectionEnd?: number) => {
-		useInputHistoryStore.getState().resetNav();
-		if (slashDismissed) setSlashDismissed(false);
-		setDraft(value);
-		updateMentionAtCaret(value, caret ?? value.length, selectionEnd);
-	};
-
-	const insertMention = (botName: string) => {
-		const current = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
-		const active = mentionState;
-		let next: string;
-		let nextCaret: number;
-		if (active && active.start >= 0 && active.end <= current.length && current[active.start] === "@") {
-			const suffix = current.slice(active.end);
-			const hasLeadingSpace = /^[ \t]/.test(suffix);
-			const inserted = hasLeadingSpace ? `@${botName}` : `@${botName} `;
-			next = `${current.slice(0, active.start)}${inserted}${suffix}`;
-			nextCaret = active.start + inserted.length + (hasLeadingSpace ? 1 : 0);
-		} else {
-			const inserted = `@${botName} `;
-			const spacer = current && !/\s$/.test(current) ? " " : "";
-			next = `${current}${spacer}${inserted}`;
-			nextCaret = next.length;
-		}
-		setDraft(next);
-		setMentionState(null);
-		requestAnimationFrame(() => {
-			textareaRef.current?.focus();
-			textareaRef.current?.setSelectionRange?.(nextCaret, nextCaret);
-		});
-	};
+	}, [workspaceActive, highlightedRunId, highlightedMessageId]);
 
 	const handleQuoteInsert = useCallback(
 		(quoteMarkdown: string, mentionName?: string) => {
-			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
+			const current =
+				composerHandleRef.current?.flushDraft() ?? useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
 			const el = textareaRef.current;
 			const caret = el ? (el.selectionStart ?? current.length) : current.length;
 			const prefixed = mentionName ? `@${mentionName}\n${quoteMarkdown}` : quoteMarkdown;
 			const next = insertQuote(current, caret, prefixed);
 			setDraft(next.text);
-			setMentionState(null);
+			composerHandleRef.current?.clearMention();
 			requestAnimationFrame(() => {
 				textareaRef.current?.focus();
 				textareaRef.current?.setSelectionRange?.(next.caret, next.caret);
@@ -1366,13 +2121,32 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const handleEditResend = useCallback(
 		(text: string) => {
 			setDraft(text);
-			setMentionState(null);
+			composerHandleRef.current?.clearMention();
 			requestAnimationFrame(() => {
 				textareaRef.current?.focus();
 				textareaRef.current?.setSelectionRange?.(text.length, text.length);
 			});
 		},
 		[setDraft],
+	);
+
+	const insertMention = useCallback(
+		(botName: string) => {
+			if (composerHandleRef.current) {
+				composerHandleRef.current.insertMention(botName);
+				return;
+			}
+			const current = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "";
+			const inserted = `@${botName} `;
+			const spacer = current && !/\s$/.test(current) ? " " : "";
+			const next = `${current}${spacer}${inserted}`;
+			setDraft(next);
+			requestAnimationFrame(() => {
+				textareaRef.current?.focus();
+				textareaRef.current?.setSelectionRange?.(next.length, next.length);
+			});
+		},
+		[setDraft, targetKey],
 	);
 
 	const attachFiles = useCallback(
@@ -1406,12 +2180,15 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		[hostMode, setPendingAttachments, t],
 	);
 
-	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-		const files = event.clipboardData?.files;
-		if (!files || files.length === 0) return;
-		event.preventDefault();
-		void attachFiles(files);
-	};
+	const handlePaste = useCallback(
+		(event: ClipboardEvent<HTMLTextAreaElement>) => {
+			const files = event.clipboardData?.files;
+			if (!files || files.length === 0) return;
+			event.preventDefault();
+			void attachFiles(files);
+		},
+		[attachFiles],
+	);
 
 	const handleDragEnter = (event: DragEvent<HTMLElement>) => {
 		if (!event.dataTransfer?.types?.includes("Files")) return;
@@ -1461,8 +2238,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			if (fromComposer) {
 				if (trimmed) useInputHistoryStore.getState().record(trimmed, targetKey);
 				useInputHistoryStore.getState().resetNav();
+				composerHandleRef.current?.setDraftImmediate("");
 				clearTargetDraft(targetKey, { preserveBlobUrls: true });
-				setMentionState(null);
+				composerHandleRef.current?.clearMention();
 			}
 			pinnedToBottomRef.current = true;
 			try {
@@ -1470,6 +2248,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				else await sendGroupMessage(group.id, trimmed);
 				scrollToBottom();
 			} catch (err) {
+				if (fromComposer) composerHandleRef.current?.flushDraft();
 				const currentState = useBotHostStore.getState();
 				const hostChanged =
 					currentState.hostMode !== startHostMode || (currentState.connection?.baseUrl ?? null) !== startHostUrl;
@@ -1478,7 +2257,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 						const liveDraft = currentState.draftsByTarget[targetKey];
 						const nextText = liveDraft?.text?.trim() ? liveDraft.text : trimmed;
 						const nextAttachments = liveDraft?.attachments?.length ? liveDraft.attachments : list;
-						setTargetDraft(targetKey, { text: nextText, attachments: nextAttachments });
+						setDraft(nextText);
+						if (nextAttachments.length > 0) {
+							setTargetDraft(targetKey, { attachments: nextAttachments });
+						}
 					}
 					if (mountedRef.current) setActionError(botErrorMessage(err));
 				}
@@ -1489,7 +2271,16 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				if (mountedRef.current && sendingCountRef.current === 0) setSending(false);
 			}
 		},
-		[clearTargetDraft, clearUnreadDivider, group.id, scrollToBottom, sendGroupMessage, setTargetDraft, targetKey],
+		[
+			clearTargetDraft,
+			clearUnreadDivider,
+			group.id,
+			scrollToBottom,
+			sendGroupMessage,
+			setDraft,
+			setTargetDraft,
+			targetKey,
+		],
 	);
 
 	const handleResolveApproval = useCallback(
@@ -1532,11 +2323,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		},
 		[onSelectBot, setActiveBotId],
 	);
-
-	const handleSend = () => {
-		const liveDraft = useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? draft;
-		return sendGroupContent(liveDraft, undefined, { fromComposer: true }).catch(() => undefined);
-	};
 
 	const handleRetryBotMessage = useCallback(
 		(prompt: BotGroupMessage, botName?: string) => {
@@ -1586,9 +2372,20 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	);
 
 	const handleLoadOlder = useCallback(async () => {
+		if (hiddenEarlierCount > 0) {
+			expandEarlierWindow();
+			return;
+		}
 		const el = scrollContainerRef.current;
 		const prevHeight = el?.scrollHeight ?? 0;
 		const prevTop = el?.scrollTop ?? 0;
+		pinnedToBottomRef.current = false;
+		jumpSuppressAutoPinUntilRef.current = Date.now() + 500;
+		if (scrollRafRef.current) {
+			if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+			scrollRafRef.current = 0;
+		}
+		setRenderedWindowCount(prev => Math.max(prev, effectiveWindowCount) + FETCH_OLDER_WINDOW_EXPAND);
 		try {
 			await loadOlderGroupMessages(group.id);
 		} catch (err) {
@@ -1601,7 +2398,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			const delta = nextEl.scrollHeight - prevHeight;
 			if (delta > 0) nextEl.scrollTop = prevTop + delta;
 		});
-	}, [group.id, loadOlderGroupMessages]);
+	}, [effectiveWindowCount, expandEarlierWindow, group.id, hiddenEarlierCount, loadOlderGroupMessages]);
 
 	const handleRetryFailedGroupRuns = () => {
 		if (!retryableGroupUserMessage || failedGroupRuns.length === 0 || sending) return;
@@ -1624,7 +2421,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		);
 	};
 
-	const handleStopGroupRuns = async () => {
+	const handleStopGroupRuns = useCallback(async () => {
 		if (activeGroupRuns.length === 0 || stoppingRef.current) return;
 		stoppingRef.current = true;
 		setStopping(true);
@@ -1636,13 +2433,22 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			stoppingRef.current = false;
 			if (mountedRef.current) setStopping(false);
 		}
-	};
+	}, [activeGroupRuns, cancelRun]);
 
+	const hasActiveGroupSteps = useBotHostStore(s => {
+		if (!workspaceActive || activeRunByBotId.size === 0) return false;
+		for (const run of activeRunByBotId.values()) {
+			const steps = s.toolSteps[run.id];
+			if (steps?.some(st => st.groupId === group.id)) return true;
+		}
+		return false;
+	});
 	const hasTranscript =
 		messages.length > 0 ||
 		groupDelegations.length > 0 ||
 		hasGroupStreaming ||
 		hasActiveMemberRun ||
+		hasActiveGroupSteps ||
 		queuedGroupRuns.length > 0 ||
 		unattachedGroupRuns.length > 0;
 
@@ -1660,77 +2466,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	}, [messages, groupMessagesLoaded]);
 
 	useEffect(() => {
-		if (!hasTranscript || typeof ResizeObserver === "undefined") return;
+		if (!workspaceActive || !hasTranscript || typeof ResizeObserver === "undefined") return;
 		const contentEl = transcriptContentRef.current;
 		if (!contentEl) return;
 		const observer = new ResizeObserver(() => {
+			const scroller = scrollContainerRef.current;
+			if (!scroller || scroller.clientHeight <= 0) return;
 			if (pinnedToBottomRef.current) scrollToBottom();
 		});
 		observer.observe(contentEl);
 		return () => observer.disconnect();
-	}, [hasTranscript, scrollToBottom]);
-
-	const hasDraftOrFiles = Boolean(draft.trim() || pendingAttachments.length > 0);
-
-	const { dictation, canDictate } = useBotDictation({
-		rpc,
-		tabId: activeTabId,
-		textareaRef,
-		send: text => {
-			void sendGroupContent(text).catch(() => undefined);
-		},
-		getDraft: () => useBotHostStore.getState().draftsByTarget[targetKey]?.text ?? "",
-		setDraft,
-	});
-
-	const slashOpen =
-		!connectorsOpen &&
-		!mentionState &&
-		!slashDismissed &&
-		draft.startsWith("/") &&
-		!draft.includes("\n") &&
-		!draft.includes(" ");
-	const slashQuery = slashOpen ? draft.slice(1) : "";
-	useEffect(() => {
-		setSlashSelectedIdx(prev => (slashItems.length === 0 ? 0 : Math.min(prev, slashItems.length - 1)));
-	}, [slashItems.length]);
-	useEffect(() => {
-		if (!draft.startsWith("/")) {
-			setSlashDismissed(false);
-		} else if (!slashDismissed && !mentionState && !draft.includes("\n") && !draft.includes(" ")) {
-			setConnectorsOpen(false);
-		}
-	}, [draft, slashDismissed, mentionState]);
-	useEffect(() => {
-		if (mentionState) setConnectorsOpen(false);
-	}, [mentionState]);
-
-	const handleSelectSlash = (item: BotSlashItem) => {
-		setSlashDismissed(false);
-		if (item.kind === "skill" && item.insertText) {
-			const nextText = item.insertText;
-			setDraft(nextText);
-			requestAnimationFrame(() => {
-				textareaRef.current?.focus();
-				textareaRef.current?.setSelectionRange?.(nextText.length, nextText.length);
-			});
-			return;
-		}
-		setDraft("");
-		if (item.id === "memory") {
-			onOpenDrawer?.("settings", "memory");
-		} else if (item.id === "logs") {
-			onOpenDrawer?.("activity", "logs");
-		} else if (item.id === "compact") {
-			void sendGroupContent(t("bots.slash.compactPrompt"), [], { fromComposer: false }).catch(() => undefined);
-		}
-	};
-
-	const cycleDelegationDisplay = () => {
-		const order: Array<"compact" | "detailed" | "hidden"> = ["compact", "detailed", "hidden"];
-		const idx = order.indexOf(displayPrefs.delegationDisplay);
-		setDisplayPrefs({ delegationDisplay: order[(idx + 1) % order.length]! });
-	};
+	}, [workspaceActive, hasTranscript, scrollToBottom]);
 
 	return (
 		<section
@@ -1738,7 +2484,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			onDragOver={handleDragOver}
 			onDragLeave={handleDragLeave}
 			onDrop={handleDrop}
-			className="omp-surface-enter relative flex h-full min-w-0 flex-1 flex-col"
+			className="relative flex h-full min-w-0 flex-1 flex-col"
 		>
 			{dragActive && (
 				<div className="omp-drop-overlay pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-(--omp-accent) bg-(--omp-accent-dim) backdrop-blur-xs">
@@ -1777,38 +2523,44 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 					className="omp-bot-transcript-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-5"
 				>
 					{!hasTranscript ? (
-						<div className="mx-auto my-auto flex max-w-md flex-col items-center text-center">
-							<RoomAvatar members={memberBots} size={64} />
-							<h3 className="mt-3 text-omp-xl font-semibold text-(--omp-text)">{group.name}</h3>
-							<p className="mt-1.5 text-omp-sm leading-relaxed text-(--omp-muted)">
-								{group.notice || t("bots.groupEmptyHint")}
-							</p>
-							{memberBots.length > 0 && (
-								<div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
-									{memberBots.map(member => (
-										<button
-											key={member.id}
-											type="button"
-											onClick={() => insertMention(member.name)}
-											className="omp-bot-surface-subtle omp-card-interactive inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-omp-xs font-medium text-(--omp-text-secondary) hover:border-(--omp-border) hover:text-(--omp-text)"
-										>
-											<BotAvatar
-												botId={member.id}
-												color={member.avatarColor}
-												interactive={false}
-												shape={member.avatarShape}
-												size={16}
-												still
-											/>
-											<span>@{member.name}</span>
-										</button>
-									))}
-								</div>
-							)}
-						</div>
+						awaitingInitialMessages ? (
+							<div className="m-auto flex items-center justify-center py-10">
+								<Spinner size="sm" />
+							</div>
+						) : (
+							<div className="mx-auto my-auto flex max-w-md flex-col items-center text-center">
+								<RoomAvatar members={memberBots} size={64} />
+								<h3 className="mt-3 text-omp-xl font-semibold text-(--omp-text)">{group.name}</h3>
+								<p className="mt-1.5 text-omp-sm leading-relaxed text-(--omp-muted)">
+									{group.notice || t("bots.groupEmptyHint")}
+								</p>
+								{memberBots.length > 0 && (
+									<div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
+										{memberBots.map(member => (
+											<button
+												key={member.id}
+												type="button"
+												onClick={() => insertMention(member.name)}
+												className="omp-bot-surface-subtle omp-card-interactive inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-omp-xs font-medium text-(--omp-text-secondary) hover:border-(--omp-border) hover:text-(--omp-text)"
+											>
+												<BotAvatar
+													botId={member.id}
+													color={member.avatarColor}
+													interactive={false}
+													shape={member.avatarShape}
+													size={16}
+													still
+												/>
+												<span>@{member.name}</span>
+											</button>
+										))}
+									</div>
+								)}
+							</div>
+						)
 					) : (
 						<div ref={transcriptContentRef} className={`mx-auto flex w-full ${colWidthClass} flex-col gap-4`}>
-							{hasMoreGroupMessages && (
+							{(hiddenEarlierCount > 0 || hasMoreGroupMessages) && (
 								<div className="flex justify-center">
 									<Button
 										size="sm"
@@ -1820,151 +2572,155 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 									</Button>
 								</div>
 							)}
-							{mergedGroupTimeline.map(({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }) => {
-								const timeSeparator = showDateDivider ? (
-									<div
-										data-bot-date-divider=""
-										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
-									>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-										<span title={formatBotExactDateTime(itemTs)} className="px-2.5 py-0.5 tabular-nums">
-											{formatBotDateDivider(itemTs, timeNow, lang, timeLabels)}
-										</span>
-										<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
-									</div>
-								) : showTimeGap ? (
-									<div data-bot-time-gap="" className="-my-1 flex justify-center">
-										<span
-											title={formatBotExactDateTime(itemTs)}
-											className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
+							{windowedGroupTimeline.map(
+								({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }, windowIdx) => {
+									const effectiveShowDateDivider = showDateDivider || windowIdx === 0;
+									const effectiveShowTimeGap = !effectiveShowDateDivider && showTimeGap;
+									const timeSeparator = effectiveShowDateDivider ? (
+										<div
+											data-bot-date-divider=""
+											className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-dim)"
 										>
-											{formatClockTime(itemTs)}
-										</span>
-									</div>
-								) : null;
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+											<GroupDateDividerText ts={itemTs} className="px-2.5 py-0.5 tabular-nums" />
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+										</div>
+									) : effectiveShowTimeGap ? (
+										<div data-bot-time-gap="" className="-my-1 flex justify-center">
+											<span
+												title={formatBotExactDateTime(itemTs)}
+												className="rounded-full bg-(--omp-selected-bg) px-2.5 py-0.5 text-omp-xxs tabular-nums text-(--omp-dim)"
+											>
+												{formatClockTime(itemTs)}
+											</span>
+										</div>
+									) : null;
 
-								if (item.kind === "delegation-chain") {
+									if (item.kind === "delegation-chain") {
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<div className="pl-[var(--omp-bot-gutter)]">
+													<DelegationChainCard
+														delegations={item.delegations}
+														botsById={botById}
+														mode={displayPrefs.delegationDisplay}
+														approvals={subApprovals}
+														onResolveApproval={handleResolveApproval}
+														onAnswerDelegation={handleAnswerDelegation}
+														onSelectBot={handleSelectBot}
+													/>
+												</div>
+											</Fragment>
+										);
+									}
+									if (item.kind === "delegation") {
+										const delegation = item.delegation;
+										const pendingSubApproval =
+											delegation.state === "running" || delegation.state === "waiting"
+												? subApprovals.find(a => a.botId === delegation.toBotId)
+												: undefined;
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<div className="pl-[var(--omp-bot-gutter)]">
+													<DelegationCard
+														delegation={delegation}
+														fromBot={botById.get(delegation.fromBotId)}
+														toBot={botById.get(delegation.toBotId)}
+														mode={displayPrefs.delegationDisplay}
+														livePhrase={workingPhrases[delegation.toBotId]}
+														pendingApproval={pendingSubApproval}
+														onResolveApproval={handleResolveApproval}
+														onAnswerDelegation={handleAnswerDelegation}
+														onSelectBot={handleSelectBot}
+													/>
+												</div>
+											</Fragment>
+										);
+									}
+									const msg = item.message;
+									const prevMsg = prevItem?.kind === "message" ? prevItem.message : null;
+									const senderBot = msg.senderBotId ? botById.get(msg.senderBotId) : undefined;
+									const isFresh = shouldAnimateNew && !seenMessageIdsRef.current.has(msg.id);
+									const settledFromLive =
+										msg.senderKind === "bot" &&
+										Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
+									const animateItem = isFresh && !settledFromLive;
+									const isUnreadMarker = unreadDividerMessageId === msg.id;
+									const isHighlighted =
+										activeFindMsgId === msg.id ||
+										(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
+										(highlightedRunId !== null && msg.runId === highlightedRunId);
+									const unreadSeparator = isUnreadMarker ? (
+										<div
+											data-bot-unread-divider=""
+											className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-accent)"
+										>
+											<span className="h-px flex-1 bg-(--omp-accent)/40" />
+											<span className="rounded-full bg-(--omp-accent-dim) px-2.5 py-0.5">
+												{t("bots.unreadDivider")}
+											</span>
+											<span className="h-px flex-1 bg-(--omp-accent)/40" />
+										</div>
+									) : null;
+									const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+									const activeBotRunId = msg.senderBotId
+										? activeRunByBotId.get(msg.senderBotId)?.id
+										: undefined;
+									const isPrimaryForRun = !msg.runId || firstBotMsgIdByRun.get(msg.runId) === msg.id;
+									const showMsgSteps =
+										msg.senderKind === "bot" &&
+										displayPrefs.showToolSteps &&
+										isPrimaryForRun &&
+										msgSteps.length > 0 &&
+										msg.runId !== activeBotRunId;
+									const isGroupedContinuation =
+										windowIdx > 0 &&
+										msg.senderKind === "bot" &&
+										!effectiveShowDateDivider &&
+										!effectiveShowTimeGap &&
+										!isUnreadMarker &&
+										!showMsgSteps &&
+										prevMsg?.senderKind === "bot" &&
+										prevMsg.senderBotId === msg.senderBotId &&
+										(!msg.runId || !prevMsg.runId || prevMsg.runId === msg.runId) &&
+										!shouldBreakMessageGroup(prevMsg.createdAt, msg.createdAt);
+
+									const attachmentBotId =
+										(msg.senderBotId && (botById.size === 0 || botById.has(msg.senderBotId))
+											? msg.senderBotId
+											: undefined) ??
+										msg.mentions?.find(id => botById.has(id)) ??
+										primaryGroupBotId ??
+										msg.senderBotId ??
+										msg.mentions?.[0];
+
 									return (
-										<Fragment key={item.id}>
+										<Fragment key={msg.id}>
 											{timeSeparator}
-											<div className="pl-[var(--omp-bot-gutter)]">
-												<DelegationChainCard
-													delegations={item.delegations}
-													botsById={botById}
-													mode={displayPrefs.delegationDisplay}
-													approvals={subApprovals}
-													onResolveApproval={handleResolveApproval}
-													onAnswerDelegation={handleAnswerDelegation}
-													onSelectBot={handleSelectBot}
-												/>
-											</div>
+											{unreadSeparator}
+											<GroupMessageRow
+												msg={msg}
+												senderBot={senderBot}
+												attachmentBotId={attachmentBotId}
+												showTimeGap={effectiveShowTimeGap}
+												isGroupedContinuation={isGroupedContinuation}
+												animateItem={animateItem}
+												isHighlighted={isHighlighted}
+												showMsgSteps={showMsgSteps}
+												msgSteps={msgSteps}
+												retryPrompt={promptByGroupMsgId.get(msg.id) ?? null}
+												sending={sending}
+												onQuote={handleQuoteInsert}
+												onEdit={handleEditResend}
+												onRetryBotMessage={handleRetryBotMessage}
+												onViewCardAction={handleViewCardAction}
+											/>
 										</Fragment>
 									);
-								}
-								if (item.kind === "delegation") {
-									const delegation = item.delegation;
-									const pendingSubApproval =
-										delegation.state === "running" || delegation.state === "waiting"
-											? subApprovals.find(a => a.botId === delegation.toBotId)
-											: undefined;
-									return (
-										<Fragment key={item.id}>
-											{timeSeparator}
-											<div className="pl-[var(--omp-bot-gutter)]">
-												<DelegationCard
-													delegation={delegation}
-													fromBot={botById.get(delegation.fromBotId)}
-													toBot={botById.get(delegation.toBotId)}
-													mode={displayPrefs.delegationDisplay}
-													livePhrase={workingPhrases[delegation.toBotId]}
-													pendingApproval={pendingSubApproval}
-													onResolveApproval={handleResolveApproval}
-													onAnswerDelegation={handleAnswerDelegation}
-													onSelectBot={handleSelectBot}
-												/>
-											</div>
-										</Fragment>
-									);
-								}
-								const msg = item.message;
-								const prevMsg = prevItem?.kind === "message" ? prevItem.message : null;
-								const senderBot = msg.senderBotId ? botById.get(msg.senderBotId) : undefined;
-								const isFresh = shouldAnimateNew && !seenMessageIdsRef.current.has(msg.id);
-								const settledFromLive =
-									msg.senderKind === "bot" && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
-								const animateItem = isFresh && !settledFromLive;
-								const isUnreadMarker = unreadDividerMessageId === msg.id;
-								const isHighlighted =
-									activeFindMsgId === msg.id ||
-									(highlightedMessageId !== null && msg.id === highlightedMessageId) ||
-									(highlightedRunId !== null && msg.runId === highlightedRunId);
-								const unreadSeparator = isUnreadMarker ? (
-									<div
-										data-bot-unread-divider=""
-										className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-accent)"
-									>
-										<span className="h-px flex-1 bg-(--omp-accent)/40" />
-										<span className="rounded-full bg-(--omp-accent-dim) px-2.5 py-0.5">
-											{t("bots.unreadDivider")}
-										</span>
-										<span className="h-px flex-1 bg-(--omp-accent)/40" />
-									</div>
-								) : null;
-								const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? EMPTY_STEPS) : EMPTY_STEPS;
-								const activeBotRunId = msg.senderBotId ? activeRunByBotId.get(msg.senderBotId)?.id : undefined;
-								const isPrimaryForRun = !msg.runId || firstBotMsgIdByRun.get(msg.runId) === msg.id;
-								const showMsgSteps =
-									msg.senderKind === "bot" &&
-									displayPrefs.showToolSteps &&
-									isPrimaryForRun &&
-									msgSteps.length > 0 &&
-									msg.runId !== activeBotRunId;
-								const isGroupedContinuation =
-									msg.senderKind === "bot" &&
-									!showDateDivider &&
-									!showTimeGap &&
-									!isUnreadMarker &&
-									!showMsgSteps &&
-									prevMsg?.senderKind === "bot" &&
-									prevMsg.senderBotId === msg.senderBotId &&
-									(!msg.runId || !prevMsg.runId || prevMsg.runId === msg.runId) &&
-									!shouldBreakMessageGroup(prevMsg.createdAt, msg.createdAt);
-
-								const attachmentBotId =
-									(msg.senderBotId && (botById.size === 0 || botById.has(msg.senderBotId))
-										? msg.senderBotId
-										: undefined) ??
-									msg.mentions?.find(id => botById.has(id)) ??
-									primaryGroupBotId ??
-									msg.senderBotId ??
-									msg.mentions?.[0];
-
-								return (
-									<Fragment key={msg.id}>
-										{timeSeparator}
-										{unreadSeparator}
-										<GroupMessageRow
-											msg={msg}
-											senderBot={senderBot}
-											attachmentBotId={attachmentBotId}
-											showTimeGap={showTimeGap}
-											isGroupedContinuation={isGroupedContinuation}
-											animateItem={animateItem}
-											isHighlighted={isHighlighted}
-											showMsgSteps={showMsgSteps}
-											msgSteps={msgSteps}
-											retryPrompt={promptByGroupMsgId.get(msg.id) ?? null}
-											sending={sending}
-											timeNow={timeNow}
-											timeLabels={timeLabels}
-											onQuote={handleQuoteInsert}
-											onEdit={handleEditResend}
-											onRetryBotMessage={handleRetryBotMessage}
-											onViewCardAction={handleViewCardAction}
-										/>
-									</Fragment>
-								);
-							})}
+								},
+							)}
 
 							{displayPrefs.showToolSteps &&
 								unattachedGroupRuns.map(entry => {
@@ -1994,16 +2750,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 															</span>
 														)}
 														{entry.steps[0]?.startedAt && (
-															<span
-																title={formatBotExactDateTime(entry.steps[0].startedAt)}
+															<GroupRelativeTime
+																ts={entry.steps[0].startedAt}
 																className="text-omp-xxs tabular-nums text-(--omp-dim)"
-															>
-																{formatBotMessageTimestamp(
-																	entry.steps[0].startedAt,
-																	timeNow,
-																	timeLabels,
-																)}
-															</span>
+															/>
 														)}
 													</div>
 												)}
@@ -2018,7 +2768,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								memberBots={memberBots}
 								botById={botById}
 								activeRunByBotId={activeRunByBotId}
-								groupStepsByRun={groupStepsByRun}
 								showToolSteps={displayPrefs.showToolSteps}
 								cancellingRunIds={cancellingRunIds}
 								onCancelRun={handleCancelMemberRun}
@@ -2079,12 +2828,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										<div key={run.id}>
 											{failedBotName && <span className="mr-1.5 font-semibold">{failedBotName}:</span>}
 											<span>{run.error}</span>
-											<span
-												title={formatBotExactDateTime(failedAt)}
+											<GroupRelativeTime
+												ts={failedAt}
 												className="ml-2 text-omp-xxs tabular-nums text-(--omp-muted)"
-											>
-												{formatBotMessageTimestamp(failedAt, timeNow, timeLabels)}
-											</span>
+											/>
 										</div>
 									);
 								})}
@@ -2251,382 +2998,23 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 							</div>
 						);
 					})}
-					<div ref={mentionContainerRef} className="relative">
-						{mentionCandidates.length > 0 && (
-							<div
-								id="bot-group-mention-listbox"
-								role="listbox"
-								data-yields-to-dialog=""
-								aria-label={t("bots.mentionPopover")}
-								data-bot-mention-popover=""
-								className="omp-bot-card absolute bottom-full left-0 z-20 mb-2 flex max-h-56 w-64 max-w-full flex-col gap-0.5 overflow-y-auto p-1.5 shadow-(--omp-shadow-lg)"
-							>
-								{mentionCandidates.map((candidate, index) => {
-									const active = index === mentionSelectedIdx;
-									return (
-										<button
-											key={candidate.id}
-											type="button"
-											role="option"
-											aria-selected={active}
-											onMouseDown={event => {
-												if (event.button === 0) event.preventDefault();
-											}}
-											onClick={() => insertMention(candidate.name)}
-											onMouseEnter={() => setMentionSelectedIdx(index)}
-											className={cx(
-												"omp-bot-row flex items-center gap-2 px-2.5 py-1.5 text-left text-omp-xs text-(--omp-text)",
-												active && "omp-bot-row-active",
-											)}
-										>
-											{candidate.kind === "bot" ? (
-												<BotAvatar
-													botId={candidate.bot.id}
-													color={candidate.bot.avatarColor}
-													interactive={false}
-													shape={candidate.bot.avatarShape}
-													size={20}
-													still
-												/>
-											) : (
-												<span className="flex size-5 items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
-													<Users size={11} />
-												</span>
-											)}
-											<span className="truncate font-medium">@{candidate.name}</span>
-											{candidate.role && (
-												<span className="truncate text-omp-xxs text-(--omp-muted)">{candidate.role}</span>
-											)}
-										</button>
-									);
-								})}
-							</div>
-						)}
-
-						{matchingPendingOAuth && !connectorsOpen && (
-							<div className="mb-2">
-								<BotConnectorOAuthBar prompt={matchingPendingOAuth} compact />
-							</div>
-						)}
-
-						<BotSlashPopover
-							id="bot-group-slash-listbox"
-							open={slashOpen}
-							query={slashQuery}
-							selectedIndex={slashSelectedIdx}
-							scope="group"
-							botId={primaryGroupBotId}
-							onSelect={handleSelectSlash}
-							onItemsChange={setSlashItems}
-							onDismiss={() => setSlashDismissed(true)}
-							onHoverIndex={setSlashSelectedIdx}
-						/>
-						{primaryGroupBotId && (
-							<BotConnectorPopover
-								open={connectorsOpen}
-								botId={primaryGroupBotId}
-								onClose={() => setConnectorsOpen(false)}
-							/>
-						)}
-
-						<div className="omp-bot-composer flex flex-col">
-							{dictation.view && (
-								<div className="px-2 pt-2">
-									<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
-								</div>
-							)}
-							<BotAttachmentTray
-								attachments={pendingAttachments}
-								onRemove={id => setPendingAttachments(prev => prev.filter(item => item.id !== id))}
-							/>
-							<div className="flex items-end gap-1.5 py-2 pr-2 pl-2">
-								<input
-									ref={fileInputRef}
-									type="file"
-									multiple
-									accept="image/*,video/*,*/*"
-									className="hidden"
-									onChange={event => {
-										if (event.target.files) void attachFiles(event.target.files);
-										event.target.value = "";
-									}}
-								/>
-								<button
-									type="button"
-									aria-label={t("bots.attachFiles")}
-									title={t("bots.attachFiles")}
-									onClick={() => fileInputRef.current?.click()}
-									className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
-								>
-									<Paperclip size={16} />
-								</button>
-								{primaryGroupBotId && (
-									<button
-										type="button"
-										data-bot-connector-trigger=""
-										aria-label={t("bots.connectors.popoverTitle")}
-										aria-expanded={connectorsOpen}
-										title={t("bots.connectors.popoverTitle")}
-										onClick={() => {
-											setConnectorsOpen(prev => {
-												const next = !prev;
-												if (next) {
-													setSlashDismissed(true);
-													setMentionState(null);
-												}
-												return next;
-											});
-										}}
-										className={cx(
-											"omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full",
-											connectorsOpen
-												? "omp-bot-row-active text-(--omp-accent)"
-												: "text-(--omp-muted) hover:text-(--omp-text)",
-										)}
-									>
-										<Plug size={15} />
-										{activeConnectorCount !== null && activeConnectorCount > 0 && (
-											<span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-(--omp-success)" />
-										)}
-									</button>
-								)}
-								<textarea
-									ref={textareaRef}
-									rows={1}
-									value={draft}
-									placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
-									aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
-									aria-expanded={
-										(slashOpen && slashItems.length > 0) || mentionCandidates.length > 0 ? true : undefined
-									}
-									aria-controls={
-										slashOpen && slashItems.length > 0
-											? "bot-group-slash-listbox"
-											: mentionCandidates.length > 0
-												? "bot-group-mention-listbox"
-												: undefined
-									}
-									onPaste={handlePaste}
-									onChange={event =>
-										handleDraftChange(
-											event.target.value,
-											event.target.selectionStart ?? undefined,
-											event.target.selectionEnd ?? undefined,
-										)
-									}
-									onSelect={event =>
-										updateMentionAtCaret(
-											event.currentTarget.value,
-											event.currentTarget.selectionStart ?? event.currentTarget.value.length,
-											event.currentTarget.selectionEnd ?? undefined,
-										)
-									}
-									onKeyDown={event => {
-										if (isImeKeyEvent(event.nativeEvent)) return;
-										if (dictation.view !== null && event.key === "Enter" && !event.shiftKey) {
-											event.preventDefault();
-											if (dictation.view.phase === "recording") dictation.stop();
-											return;
-										}
-										if (slashOpen && slashItems.length > 0) {
-											if (event.key === "ArrowDown") {
-												event.preventDefault();
-												setSlashSelectedIdx(prev => (prev + 1) % slashItems.length);
-												return;
-											}
-											if (event.key === "ArrowUp") {
-												event.preventDefault();
-												setSlashSelectedIdx(prev => (prev - 1 + slashItems.length) % slashItems.length);
-												return;
-											}
-											if (event.key === "Tab" || event.key === "Enter") {
-												event.preventDefault();
-												const picked = slashItems[slashSelectedIdx] ?? slashItems[0];
-												if (picked) handleSelectSlash(picked);
-												return;
-											}
-											if (event.key === "Escape") {
-												event.preventDefault();
-												event.stopPropagation();
-												setSlashDismissed(true);
-												return;
-											}
-										}
-										if (mentionCandidates.length > 0) {
-											if (event.key === "ArrowDown") {
-												event.preventDefault();
-												setMentionSelectedIdx(prev => (prev + 1) % mentionCandidates.length);
-												return;
-											}
-											if (event.key === "ArrowUp") {
-												event.preventDefault();
-												setMentionSelectedIdx(
-													prev => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
-												);
-												return;
-											}
-											if (event.key === "Tab" || event.key === "Enter") {
-												event.preventDefault();
-												const picked = mentionCandidates[mentionSelectedIdx] ?? mentionCandidates[0];
-												if (picked) insertMention(picked.name);
-												return;
-											}
-											if (event.key === "Escape") {
-												event.preventDefault();
-												event.stopPropagation();
-												setMentionState(null);
-												return;
-											}
-										}
-										if (
-											event.key === "ArrowUp" &&
-											!event.shiftKey &&
-											!event.metaKey &&
-											!event.ctrlKey &&
-											!event.altKey
-										) {
-											const el = event.currentTarget;
-											if (!el.value.slice(0, el.selectionStart ?? 0).includes("\n")) {
-												const recalled = useInputHistoryStore
-													.getState()
-													.prev(draft, { cwd: targetKey, owner: targetKey });
-												if (recalled !== undefined) {
-													event.preventDefault();
-													setDraft(recalled);
-												}
-												return;
-											}
-										}
-										if (
-											event.key === "ArrowDown" &&
-											!event.shiftKey &&
-											!event.metaKey &&
-											!event.ctrlKey &&
-											!event.altKey
-										) {
-											const el = event.currentTarget;
-											if (!el.value.slice(el.selectionEnd ?? el.value.length).includes("\n")) {
-												const recalled = useInputHistoryStore
-													.getState()
-													.next({ cwd: targetKey, owner: targetKey });
-												if (recalled !== undefined) {
-													event.preventDefault();
-													setDraft(recalled);
-												}
-												return;
-											}
-										}
-										const sendPressed = shiftEnterToSend
-											? event.key === "Enter" &&
-												event.shiftKey &&
-												!event.metaKey &&
-												!event.ctrlKey &&
-												!event.altKey
-											: event.key === "Enter" &&
-												!event.shiftKey &&
-												!event.metaKey &&
-												!event.ctrlKey &&
-												!event.altKey;
-										if (sendPressed) {
-											event.preventDefault();
-											void handleSend();
-										}
-									}}
-									className={cx(
-										"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none",
-									)}
-								/>
-								{canDictate && (
-									<button
-										type="button"
-										aria-label={t("voice.dictation.region")}
-										title={t("voice.dictation.region")}
-										aria-pressed={dictation.view !== null}
-										onClick={dictation.toggle}
-										className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
-											dictation.view !== null
-												? "bg-(--omp-error-dim) text-(--omp-error)"
-												: "text-(--omp-muted) hover:text-(--omp-text)"
-										}`}
-									>
-										<Mic size={15} />
-									</button>
-								)}
-								{activeGroupRuns.length > 0 && !hasDraftOrFiles ? (
-									<button
-										type="button"
-										disabled={stopping}
-										aria-label={t("bots.stopRun")}
-										title={t("bots.stopRun")}
-										onClick={() => void handleStopGroupRuns()}
-										className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text) shadow-(--omp-shadow-sm) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-									>
-										<Square size={12} className="fill-current" />
-									</button>
-								) : (
-									<>
-										{activeGroupRuns.length > 0 && (
-											<button
-												type="button"
-												disabled={stopping}
-												aria-label={t("bots.stopRun")}
-												title={t("bots.stopRun")}
-												onClick={() => void handleStopGroupRuns()}
-												className="omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim) text-(--omp-error) transition-[filter,transform] duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-											>
-												<Square size={11} className="fill-current" />
-											</button>
-										)}
-										<button
-											type="button"
-											aria-label={t("bots.send")}
-											disabled={!hasDraftOrFiles || sending}
-											onClick={() => void handleSend()}
-											className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
-												hasDraftOrFiles && !sending
-													? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
-													: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
-											}`}
-										>
-											<ArrowUp size={16} strokeWidth={2.25} />
-										</button>
-									</>
-								)}
-							</div>
-							<div className="flex flex-wrap items-center justify-between gap-1 border-t border-(--omp-border-muted)/55 px-2.5 py-1.5 text-omp-xxs">
-								<button
-									type="button"
-									onClick={cycleDelegationDisplay}
-									title={t("bots.settings.delegationDisplay")}
-									data-bot-group-delegation-toggle=""
-									className="omp-bot-row inline-flex items-center gap-1 px-2 py-0.5 text-(--omp-muted) hover:text-(--omp-text)"
-								>
-									<GitBranch size={11} className="shrink-0 text-(--omp-accent)" />
-									<span>
-										{t(
-											`bots.settings.delegationDisplay.${displayPrefs.delegationDisplay}` as Parameters<
-												typeof t
-											>[0],
-										)}
-									</span>
-								</button>
-								<button
-									type="button"
-									aria-pressed={displayPrefs.showToolSteps}
-									onClick={() => setDisplayPrefs({ showToolSteps: !displayPrefs.showToolSteps })}
-									title={t("bots.settings.showToolSteps")}
-									className={cx(
-										"omp-bot-row inline-flex items-center gap-1 px-2 py-0.5",
-										displayPrefs.showToolSteps
-											? "text-(--omp-accent)"
-											: "text-(--omp-dim) hover:text-(--omp-text)",
-									)}
-								>
-									<span>{t("bots.display.stepsShort")}</span>
-								</button>
-							</div>
-						</div>
-					</div>
+					<GroupComposerInput
+						group={group}
+						targetKey={targetKey}
+						primaryGroupBotId={primaryGroupBotId}
+						memberBots={memberBots}
+						textareaRef={textareaRef}
+						composerHandleRef={composerHandleRef}
+						hasActiveGroupRuns={activeGroupRuns.length > 0}
+						sending={sending}
+						stopping={stopping}
+						shiftEnterToSend={shiftEnterToSend}
+						onAttachFiles={attachFiles}
+						onPaste={handlePaste}
+						onSendGroupContent={sendGroupContent}
+						onStopGroupRuns={handleStopGroupRuns}
+						onOpenDrawer={onOpenDrawer}
+					/>
 				</div>
 			</div>
 		</section>

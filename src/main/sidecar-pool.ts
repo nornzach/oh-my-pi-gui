@@ -63,6 +63,7 @@ import {
 	type SubagentFrame,
 } from "../shared/rpc-types";
 import { clearWorkspaceCheckpoints } from "./checkpoints";
+import { SidecarFrameCoalescer } from "./event-batcher";
 import type { WindowTabFact } from "./quit-guard";
 import type { SidecarManager } from "./sidecar";
 import { nextSnowflake } from "./snowflake";
@@ -71,8 +72,26 @@ import { type PersistedTabDescriptor, type PersistedTabLayout, TAB_LAYOUT_VERSIO
 export type SidecarFactory = (cwd: string, kind: "agent" | "chat", fresh: boolean, preset?: string) => SidecarManager;
 
 function forwardToWindow(win: BrowserWindow, channel: string, data: unknown): void {
-	if (!win.isDestroyed()) win.webContents.send(channel, data);
+	if (!win.isDestroyed() && win.webContents?.isDestroyed?.() !== true) {
+		win.webContents.send(channel, data);
+	}
 }
+
+function isWindowBackgrounded(win: BrowserWindow): boolean {
+	if (win.isDestroyed()) return true;
+	const maybeWin = win as BrowserWindow & {
+		isMinimized?: () => boolean;
+		isVisible?: () => boolean;
+	};
+	if (typeof maybeWin.isMinimized === "function" && maybeWin.isMinimized()) return true;
+	if (typeof maybeWin.isVisible === "function" && !maybeWin.isVisible()) return true;
+	return false;
+}
+
+/** Up to two warm spares across the most recently active `agent` workspace `cwd`s. */
+const MAX_WARM_SPARES = 2;
+/** Faster warm-spare replenishment delay once an existing spare is adopted. */
+const WARM_SPARE_REPLENISH_DELAY_MS = 400;
 
 interface PoolEntry {
 	sidecar: SidecarManager;
@@ -135,6 +154,8 @@ interface PoolEntry {
 	 * listeners without duplicating them.
 	 */
 	detachFull: (() => void) | null;
+	/** Coalesces high-frequency terminal/btw/subagent/live delta frames per tab. */
+	coalescer: SidecarFrameCoalescer;
 }
 
 function entryHasWork(entry: PoolEntry): boolean {
@@ -174,17 +195,17 @@ export class SidecarPool {
 	readonly #factory: SidecarFactory;
 	/** Suppress partial snapshots while a saved layout is being reconstructed. */
 	#restoringWindows = new Set<number>();
+	/** Per-window restore/show listener cleanup hooks so restoring a window flushes throttled frames immediately. */
+	#windowRevealUnsub = new Map<number, () => void>();
 	/**
-	 * Warm spare (gui#29). Opening a session used to cold-start an omp process
-	 * for its tab — seconds on a fast Mac, tens of seconds on slow Windows
-	 * hosts — while switching a running process onto a session takes well
-	 * under a second. So once an agent tab is up, one idle process is booted in
-	 * its workspace, and the next agent tab started there adopts it instead of
-	 * spawning (`#ensureStarted`). Never a tab: it holds no slot in the tab
-	 * maps, the layout, or the quit guard's inventory.
+	 * Warm spares (gui#29), keyed by `cwd` in LRU → MRU insertion order (up to `MAX_WARM_SPARES`).
+	 * Strictly matched by exact `cwd` (never cross-cwd adopted). Never tabs: they hold no slot in
+	 * the tab maps, the layout, or the quit guard's inventory.
 	 */
-	#spare: WarmSpare | null = null;
-	#spareTimer: NodeJS.Timeout | null = null;
+	#spares = new Map<string, WarmSpare>();
+	#spareTimers = new Map<string, NodeJS.Timeout>();
+	/** Workspaces whose warm spare was just adopted replenish on a responsive 400ms delay. */
+	#replenishFastCwds = new Set<string>();
 	/**
 	 * How long after an agent tab comes up its workspace's spare boots, so the
 	 * spare does not compete with that tab's own startup and hydrate. Null (the
@@ -275,8 +296,29 @@ export class SidecarPool {
 				running: false,
 				awaitingSessionSettled: false,
 				detachFull: null,
+				coalescer: null as unknown as SidecarFrameCoalescer,
 			};
+			entry.coalescer = new SidecarFrameCoalescer({
+				isBackgrounded: () => entry.detachFull === null || isWindowBackgrounded(win),
+				onTerminalFrame: frame => {
+					forwardToWindow(win, IPC_EVENTS.TERMINAL_FRAME, { tabId: entry.tabId, frame });
+				},
+				onBtwFrame: frame => {
+					forwardToWindow(win, IPC_EVENTS.BTW_FRAME, { tabId: entry.tabId, payload: frame });
+				},
+				onSubagentFrame: frame => {
+					if (entry.detachFull !== null) {
+						forwardToWindow(win, IPC_EVENTS.SUBAGENT_FRAME, { tabId: entry.tabId, payload: frame });
+					}
+				},
+				onLiveFrame: frame => {
+					if (entry.detachFull !== null) {
+						forwardToWindow(win, IPC_EVENTS.LIVE_FRAME, { tabId: entry.tabId, payload: frame });
+					}
+				},
+			});
 			if (title) entry.title = title;
+			this.#ensureWindowRevealHook(win, entry.winId);
 			this.#wireLight(entry);
 			this.#entries.add(entry);
 			this.#byTabId.set(tabId, entry);
@@ -289,8 +331,10 @@ export class SidecarPool {
 				if (existingOwner && existingOwner.tabId !== tabId) {
 					this.#entries.delete(entry);
 					this.#byTabId.delete(tabId);
+					entry.coalescer.dispose();
 					sidecar.removeAllListeners();
 					sidecar.dispose();
+					this.#cleanupWindowRevealHookIfEmpty(entry.winId);
 					return null;
 				}
 				this.#registerSessionFile(entry, sessionPath);
@@ -345,33 +389,105 @@ export class SidecarPool {
 		else entry.sidecar.start();
 	}
 
-	/** The spare `entry` can adopt, removed from the pool; null when there is none. */
+	#ensureWindowRevealHook(win: BrowserWindow, winId: number): void {
+		if (this.#windowRevealUnsub.has(winId)) return;
+		const maybeEvents = win as BrowserWindow & {
+			on?: (event: string, listener: () => void) => unknown;
+			off?: (event: string, listener: () => void) => unknown;
+		};
+		if (typeof maybeEvents.on !== "function") return;
+		const flushVisibleWindow = (): void => {
+			if (isWindowBackgrounded(win)) return;
+			for (const entry of this.#entries) {
+				if (entry.winId === winId) entry.coalescer.flushNow();
+			}
+		};
+		maybeEvents.on("restore", flushVisibleWindow);
+		maybeEvents.on("show", flushVisibleWindow);
+		this.#windowRevealUnsub.set(winId, () => {
+			if (!win.isDestroyed()) {
+				maybeEvents.off?.("restore", flushVisibleWindow);
+				maybeEvents.off?.("show", flushVisibleWindow);
+			}
+		});
+	}
+
+	#cleanupWindowRevealHookIfEmpty(winId: number): void {
+		for (const entry of this.#entries) {
+			if (entry.winId === winId) return;
+		}
+		const unsub = this.#windowRevealUnsub.get(winId);
+		if (unsub) {
+			this.#windowRevealUnsub.delete(winId);
+			unsub();
+		}
+	}
+
+	/** The spare `entry` can adopt (strict exact `cwd` match), removed from the pool; null when none. */
 	#takeSpare(entry: PoolEntry): SidecarManager | null {
-		const spare = this.#spare;
 		// Chat tabs run a different argv; a worktree tab's checkout is not the spare's.
-		if (!spare || entry.kind !== "agent" || entry.worktree || entry.preset) return null;
+		if (entry.kind !== "agent" || entry.worktree || entry.preset) return null;
+		const cwd = entry.sidecar.cwd;
+		const spare = this.#spares.get(cwd);
+		if (!spare) return null;
 		// A spare still booting is worth taking: the part of its boot already
 		// done is time the tab does not wait again.
 		const status = spare.sidecar.status;
-		if (spare.cwd !== entry.sidecar.cwd || (status !== "starting" && status !== "ready")) return null;
-		this.#spare = null;
+		if (status !== "starting" && status !== "ready") {
+			this.#dropSpareForCwd(cwd);
+			return null;
+		}
+		this.#spares.delete(cwd);
 		spare.detach();
+		this.#replenishFastCwds.add(cwd);
 		return spare.sidecar;
 	}
 
-	/** Boot a spare for `cwd` after `warmSpareDelayMs`, unless one is already warm there. */
+	#touchSpareRecency(cwd: string): void {
+		const existing = this.#spares.get(cwd);
+		if (!existing) return;
+		this.#spares.delete(cwd);
+		this.#spares.set(cwd, existing);
+	}
+
+	/** Boot a spare for `cwd` after `warmSpareDelayMs` (or 400ms after adoption), keeping up to 2 recent workspaces warm. */
 	#scheduleSpare(cwd: string): void {
-		const delay = this.warmSpareDelayMs;
-		if (delay === null || this.#spare?.cwd === cwd) return;
-		if (this.#spareTimer) clearTimeout(this.#spareTimer);
-		this.#spareTimer = setTimeout(() => {
-			this.#spareTimer = null;
+		const baseDelay = this.warmSpareDelayMs;
+		if (baseDelay === null || !cwd) return;
+		if (this.#spares.has(cwd)) {
+			this.#touchSpareRecency(cwd);
+			return;
+		}
+		const fast = this.#replenishFastCwds.delete(cwd);
+		const effectiveDelay = fast ? Math.min(baseDelay, WARM_SPARE_REPLENISH_DELAY_MS) : baseDelay;
+		const prevTimer = this.#spareTimers.get(cwd);
+		if (prevTimer) {
+			clearTimeout(prevTimer);
+			this.#spareTimers.delete(cwd);
+		}
+		while (this.#spareTimers.size >= MAX_WARM_SPARES) {
+			const oldestPendingCwd = this.#spareTimers.keys().next().value;
+			if (oldestPendingCwd === undefined) break;
+			const oldTimer = this.#spareTimers.get(oldestPendingCwd);
+			if (oldTimer) clearTimeout(oldTimer);
+			this.#spareTimers.delete(oldestPendingCwd);
+		}
+		const timer = setTimeout(() => {
+			this.#spareTimers.delete(cwd);
 			this.#bootSpare(cwd);
-		}, delay);
+		}, effectiveDelay);
+		timer.unref?.();
+		this.#spareTimers.set(cwd, timer);
 	}
 
 	#bootSpare(cwd: string): void {
-		this.#dropSpare();
+		if (this.#entries.size === 0) return;
+		this.#dropSpareForCwd(cwd);
+		while (this.#spares.size >= MAX_WARM_SPARES) {
+			const oldestCwd = this.#spares.keys().next().value;
+			if (oldestCwd === undefined) break;
+			this.#dropSpareForCwd(oldestCwd);
+		}
 		let sidecar: SidecarManager;
 		try {
 			sidecar = this.#factory(cwd, "agent", true);
@@ -381,38 +497,54 @@ export class SidecarPool {
 		// Booting or idle are the only useful states. A spare that crashed or
 		// failed its health check is dropped, never crash-looped in the background.
 		const onStatus = ({ status }: SidecarStatusPayload): void => {
-			if (status !== "starting" && status !== "ready" && this.#spare?.sidecar === sidecar) this.#dropSpare();
+			if (status !== "starting" && status !== "ready" && this.#spares.get(cwd)?.sidecar === sidecar) {
+				this.#dropSpareForCwd(cwd);
+			}
 		};
 		sidecar.on("status", onStatus);
-		this.#spare = { cwd, sidecar, detach: () => sidecar.off("status", onStatus) };
+		this.#spares.set(cwd, { cwd, sidecar, detach: () => sidecar.off("status", onStatus) });
 		sidecar.prewarm();
 	}
 
-	/** Cancel a pending spare boot and drop the spare. */
-	#discardSpare(): void {
-		if (this.#spareTimer) clearTimeout(this.#spareTimer);
-		this.#spareTimer = null;
-		this.#dropSpare();
-	}
-
-	#dropSpare(): void {
-		const spare = this.#spare;
+	#dropSpareForCwd(cwd: string): void {
+		const spare = this.#spares.get(cwd);
 		if (!spare) return;
-		this.#spare = null;
+		this.#spares.delete(cwd);
+		spare.detach();
 		spare.sidecar.removeAllListeners();
 		spare.sidecar.dispose();
 	}
 
+	/** Cancel all pending spare boots and drop all warm spares. */
+	#discardSpare(): void {
+		for (const timer of this.#spareTimers.values()) clearTimeout(timer);
+		this.#spareTimers.clear();
+		this.#replenishFastCwds.clear();
+		for (const cwd of [...this.#spares.keys()]) {
+			this.#dropSpareForCwd(cwd);
+		}
+	}
+
 	/**
-	 * Replace the spare with one booted under current settings. A spare booted
+	 * Replace warm spares with fresh ones booted under current settings. A spare booted
 	 * before a settings, proxy, or launch-profile change would hand the next tab
 	 * the old ones (a stale default model, above all), which a cold start never
 	 * does.
 	 */
 	refreshSpare(): void {
-		const cwd = this.#spare?.cwd;
-		this.#dropSpare();
-		if (cwd) this.#scheduleSpare(cwd);
+		const activeAgentCwds = new Set<string>();
+		for (const entry of this.#entries) {
+			if (entry.kind === "agent" && !entry.worktree) {
+				activeAgentCwds.add(entry.sidecar.cwd);
+			}
+		}
+		const trackedCwds = [...new Set([...this.#spares.keys(), ...this.#spareTimers.keys()])]
+			.filter(cwd => activeAgentCwds.has(cwd))
+			.slice(-MAX_WARM_SPARES);
+		this.#discardSpare();
+		for (const cwd of trackedCwds) {
+			this.#scheduleSpare(cwd);
+		}
 	}
 
 	/** Per-tab light wiring, attached for the entry's whole life: TAB_STATUS pushes. */
@@ -429,6 +561,7 @@ export class SidecarPool {
 			}
 			// A restart/exit kills any in-flight run along with the process.
 			if (payload.status !== "ready") {
+				entry.coalescer.flushNow();
 				entry.running = false;
 				entry.awaitingSessionSettled = false;
 				entry.compacting = undefined;
@@ -446,9 +579,10 @@ export class SidecarPool {
 			forwardToWindow(win, IPC_EVENTS.TAB_STATUS, tabStatusPayload(entry));
 		});
 		// Terminal output must reach the renderer for background tabs too: a
-		// panel shown later continues from the frames, not a gap.
+		// panel shown later continues from the frames, not a gap. Streaming
+		// `terminal_output` deltas coalesce on a 16ms foreground / 200ms background cadence.
 		sidecar.on("terminalFrame", (frame: RpcTerminalFrame) => {
-			forwardToWindow(win, IPC_EVENTS.TERMINAL_FRAME, { tabId: entry.tabId, frame });
+			entry.coalescer.pushTerminal(frame);
 		});
 		// Settings are read at boot; the spare must not keep global settings a tab just changed.
 		// Runtime-only (per-session) overrides do not touch config.yml, so the spare stays valid.
@@ -479,11 +613,13 @@ export class SidecarPool {
 			if (busy !== wasBusy) forwardToWindow(win, IPC_EVENTS.TAB_STATUS, tabStatusPayload(entry));
 		};
 		sidecar.on("promptResult", (frame: PromptResultFrame) => {
+			entry.coalescer.flushNow();
 			if (typeof frame.sessionSettled !== "boolean") return;
 			entry.awaitingSessionSettled = !frame.sessionSettled;
 			setRunning(!frame.sessionSettled);
 		});
 		sidecar.on("sessionSettled", (_frame: SessionSettledFrame) => {
+			entry.coalescer.flushNow();
 			entry.awaitingSessionSettled = false;
 			setRunning(false);
 		});
@@ -579,8 +715,9 @@ export class SidecarPool {
 		});
 		// Side-question / aside frames stay on the light wiring so background tabs
 		// never drop terminal btw_aside updates or btw_aside_restore drafts.
+		// Streaming `btw_delta` / `btw_aside_delta` tokens coalesce per record/aside.
 		sidecar.on("btwFrame", (frame: RpcBtwFrame) => {
-			forwardToWindow(win, IPC_EVENTS.BTW_FRAME, { tabId: entry.tabId, payload: frame });
+			entry.coalescer.pushBtw(frame);
 		});
 	}
 
@@ -613,10 +750,10 @@ export class SidecarPool {
 			forwardActive(IPC_EVENTS.SIDECAR_STATUS, { ...payload, cwd: sidecar.cwd });
 		});
 		wire("subagentFrame", (frame: SubagentFrame) => {
-			forwardActive(IPC_EVENTS.SUBAGENT_FRAME, frame);
+			entry.coalescer.pushSubagent(frame);
 		});
 		wire("liveFrame", (frame: RpcLiveFrame) => {
-			forwardActive(IPC_EVENTS.LIVE_FRAME, frame);
+			entry.coalescer.pushLive(frame);
 		});
 		wire("dictationFrame", (frame: RpcDictationFrame) => {
 			forwardActive(IPC_EVENTS.DICTATION_FRAME, frame);
@@ -643,9 +780,15 @@ export class SidecarPool {
 			forwardActive(IPC_EVENTS.EXTENSION_ERROR, frame);
 		});
 		entry.detachFull = () => {
+			entry.coalescer.flushFull();
 			entry.detachFull = null;
 			for (const remove of removers) remove();
 		};
+		// Flush any background-throttled terminal / btw deltas as soon as the tab becomes visible.
+		entry.coalescer.flushNow();
+		if (entry.status === "ready" && entry.kind === "agent" && !entry.worktree) {
+			this.#touchSpareRecency(sidecar.cwd);
+		}
 	}
 
 	#syncFullWiring(winId: number): void {
@@ -677,10 +820,12 @@ export class SidecarPool {
 		for (const [id, owner] of this.#requestOwners) {
 			if (owner === entry) this.#requestOwners.delete(id);
 		}
+		entry.coalescer.dispose();
 		entry.sidecar.removeAllListeners();
 		clearWorkspaceCheckpoints(entry.tabId);
 		this.sidecarLifecycle?.released(entry.tabId);
 		entry.sidecar.dispose();
+		this.#cleanupWindowRevealHookIfEmpty(entry.winId);
 		const visible = this.#visibleByWindow.get(entry.winId);
 		visible?.delete(entry.tabId);
 		// A closed tab dissolves its pair; the partner stays as a single tab.
@@ -1131,7 +1276,10 @@ export class SidecarPool {
 
 	disposeAll(): void {
 		this.#discardSpare();
+		for (const unsub of this.#windowRevealUnsub.values()) unsub();
+		this.#windowRevealUnsub.clear();
 		for (const entry of this.#entries) {
+			entry.coalescer.dispose();
 			entry.sidecar.removeAllListeners();
 			this.sidecarLifecycle?.released(entry.tabId);
 			entry.sidecar.dispose();

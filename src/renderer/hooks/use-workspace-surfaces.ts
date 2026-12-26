@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { purgeFileDraftsForCwd } from "../components/panels/WorkspaceFileEditor";
+import { purgeFileDraftsForCwd } from "../lib/file-drafts";
 import { applyBrowserState, forgetTabBrowser, useBrowserStore } from "../stores/browser";
 import { connectSessionInspector } from "../stores/session-inspector";
 import { useTabsStore } from "../stores/tabs";

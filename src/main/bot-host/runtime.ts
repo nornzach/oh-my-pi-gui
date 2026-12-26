@@ -149,6 +149,8 @@ type SequencedListener = (entry: SequencedBotEvent) => void;
 const MAX_EVENT_RING = 2_000;
 const DELTA_COALESCE_MS = 32;
 const DEFAULT_IDLE_SESSION_MS = 10 * 60_000;
+const DEFAULT_MAX_CACHED_SESSIONS = 4;
+const DEFAULT_MAX_CONCURRENT_BOOTS = 2;
 const DEFAULT_SESSION_READY_TIMEOUT_MS = 90_000;
 const CONTAINER_READY_CACHE_TTL_MS = 60_000;
 const MAX_PARALLEL_GROUP_BOTS = 4;
@@ -242,7 +244,9 @@ function resolveBotPath(input: string): string {
 export class BotEventBus {
 	readonly #listeners = new Set<Listener>();
 	readonly #seqListeners = new Set<SequencedListener>();
-	readonly #ring: SequencedBotEvent[] = [];
+	readonly #ring: Array<SequencedBotEvent | undefined> = new Array(MAX_EVENT_RING);
+	#ringHead = 0;
+	#ringCount = 0;
 	#seq = 0;
 
 	get latestSeq(): number {
@@ -266,19 +270,29 @@ export class BotEventBus {
 		if (afterSeq === this.#seq) {
 			return { events: [], truncated: false, latestSeq: this.#seq };
 		}
-		const oldest = this.#ring[0]?.seq ?? this.#seq + 1;
+		const oldest = this.#ringCount > 0 ? this.#ring[this.#ringHead]!.seq : this.#seq + 1;
 		if (afterSeq + 1 < oldest) {
 			return { events: [], truncated: true, latestSeq: this.#seq };
 		}
-		const events = this.#ring.filter(entry => entry.seq > afterSeq);
+		const events: SequencedBotEvent[] = [];
+		for (let i = 0; i < this.#ringCount; i += 1) {
+			const entry = this.#ring[(this.#ringHead + i) % MAX_EVENT_RING]!;
+			if (entry.seq > afterSeq) events.push(entry);
+		}
 		return { events, truncated: false, latestSeq: this.#seq };
 	}
 
 	emit(event: BotEvent): SequencedBotEvent {
-		const entry: SequencedBotEvent = { seq: ++this.#seq, event };
-		this.#ring.push(entry);
-		if (this.#ring.length > MAX_EVENT_RING) {
-			this.#ring.splice(0, this.#ring.length - MAX_EVENT_RING);
+		const isEphemeral = event.type === "message.delta" || event.type === "group.delta";
+		const entry: SequencedBotEvent = isEphemeral ? { seq: 0, event } : { seq: ++this.#seq, event };
+		if (!isEphemeral) {
+			const writeIdx = (this.#ringHead + this.#ringCount) % MAX_EVENT_RING;
+			this.#ring[writeIdx] = entry;
+			if (this.#ringCount < MAX_EVENT_RING) {
+				this.#ringCount += 1;
+			} else {
+				this.#ringHead = (this.#ringHead + 1) % MAX_EVENT_RING;
+			}
 		}
 		for (const listener of this.#listeners) {
 			try {
@@ -528,7 +542,11 @@ export class BotRuntime {
 	readonly #maxRunRetries: number;
 	readonly #retryBaseDelayMs: number;
 	readonly #idleSessionTimeoutMs: number;
+	readonly #maxCachedSessions: number;
+	readonly #maxConcurrentBoots: number;
 	readonly #sessionReadyTimeoutMs: number;
+	#activeBoots = 0;
+	readonly #bootWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 	#deltaFlushTimer: NodeJS.Timeout | null = null;
 	#idleSweepTimer: NodeJS.Timeout | null = null;
 	#upgradeInProgress = false;
@@ -546,6 +564,8 @@ export class BotRuntime {
 			maxRunRetries?: number;
 			retryBaseDelayMs?: number;
 			idleSessionTimeoutMs?: number;
+			maxCachedSessions?: number;
+			maxConcurrentBoots?: number;
 			sessionReadyTimeoutMs?: number;
 			hostBackend?: RemoteHostBackend;
 			hostPlatform?: string;
@@ -566,6 +586,18 @@ export class BotRuntime {
 		this.#idleSessionTimeoutMs = Math.max(
 			5_000,
 			options?.idleSessionTimeoutMs ?? (Number.isFinite(envIdle) && envIdle > 0 ? envIdle : DEFAULT_IDLE_SESSION_MS),
+		);
+		const envMaxCached = Number(process.env.OMP_BOT_MAX_CACHED_SESSIONS ?? "");
+		this.#maxCachedSessions = Math.max(
+			1,
+			options?.maxCachedSessions ??
+				(Number.isFinite(envMaxCached) && envMaxCached > 0 ? envMaxCached : DEFAULT_MAX_CACHED_SESSIONS),
+		);
+		const envMaxBoots = Number(process.env.OMP_BOT_MAX_CONCURRENT_BOOTS ?? "");
+		this.#maxConcurrentBoots = Math.max(
+			1,
+			options?.maxConcurrentBoots ??
+				(Number.isFinite(envMaxBoots) && envMaxBoots > 0 ? envMaxBoots : DEFAULT_MAX_CONCURRENT_BOOTS),
 		);
 		this.#sessionReadyTimeoutMs = Math.max(10, options?.sessionReadyTimeoutMs ?? DEFAULT_SESSION_READY_TIMEOUT_MS);
 		const computerHostMode: ComputerHostMode =
@@ -609,15 +641,79 @@ export class BotRuntime {
 		}
 	}
 
+	#hasInFlightRpc(botId: string): boolean {
+		for (const waiter of this.#rpcWaiters.values()) {
+			if (waiter.botId === botId) return true;
+		}
+		return false;
+	}
+
 	#sweepIdleSessions(): void {
 		if (this.#disposed) return;
 		const now = Date.now();
 		for (const [botId, session] of [...this.#sessions.entries()]) {
-			if (this.#running.has(botId) || this.#activeRuns.has(botId)) continue;
+			if (
+				this.#running.has(botId) ||
+				this.#activeRuns.has(botId) ||
+				(this.#queues.get(botId)?.length ?? 0) > 0 ||
+				this.#hasInFlightRpc(botId) ||
+				this.#oauth.hasActiveForBot(botId)
+			) {
+				continue;
+			}
 			if (now - session.lastUsedAt >= this.#idleSessionTimeoutMs) {
 				this.#closeSession(botId);
 			}
 		}
+	}
+
+	#evictLruSessions(excludeBotId?: string): void {
+		if (this.#sessions.size <= this.#maxCachedSessions) return;
+		const idleCandidates = [...this.#sessions.entries()]
+			.filter(
+				([botId]) =>
+					botId !== excludeBotId &&
+					!this.#running.has(botId) &&
+					!this.#activeRuns.has(botId) &&
+					(this.#queues.get(botId)?.length ?? 0) === 0 &&
+					!this.#hasInFlightRpc(botId) &&
+					!this.#oauth.hasActiveForBot(botId),
+			)
+			.sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+		while (this.#sessions.size > this.#maxCachedSessions && idleCandidates.length > 0) {
+			const [victimBotId] = idleCandidates.shift()!;
+			this.#closeSession(victimBotId);
+		}
+	}
+
+	#acquireBootSlot(isCancelled?: () => boolean): { promise: Promise<void> | null; cancel: () => void } {
+		if (isCancelled?.()) {
+			return { promise: Promise.reject(new Error("Bot session invalidated.")), cancel: () => {} };
+		}
+		if (this.#activeBoots < this.#maxConcurrentBoots) {
+			this.#activeBoots += 1;
+			return { promise: null, cancel: () => {} };
+		}
+		const deferred = Promise.withResolvers<void>();
+		const entry = { resolve: deferred.resolve, reject: deferred.reject };
+		this.#bootWaiters.push(entry);
+		const cancel = () => {
+			const idx = this.#bootWaiters.indexOf(entry);
+			if (idx >= 0) {
+				this.#bootWaiters.splice(idx, 1);
+				deferred.reject(new Error("Bot session invalidated."));
+			}
+		};
+		return { promise: deferred.promise, cancel };
+	}
+
+	#releaseBootSlot(): void {
+		const next = this.#bootWaiters.shift();
+		if (next) {
+			next.resolve();
+			return;
+		}
+		this.#activeBoots = Math.max(0, this.#activeBoots - 1);
 	}
 
 	#queueDelta(botId: string, runId: string, groupId: string | null, delta: string): void {
@@ -780,6 +876,12 @@ export class BotRuntime {
 	dispose(): void {
 		this.#disposed = true;
 		this.#flushDeltas();
+		this.#flushCoalescedLogEvents();
+		try {
+			this.#store.flushLogs();
+		} catch {
+			// store may already be closed in tests
+		}
 		if (this.#idleSweepTimer) {
 			clearInterval(this.#idleSweepTimer);
 			this.#idleSweepTimer = null;
@@ -823,6 +925,9 @@ export class BotRuntime {
 		}
 		for (const botId of [...this.#sessions.keys()]) {
 			this.#closeSession(botId);
+		}
+		while (this.#bootWaiters.length > 0) {
+			this.#bootWaiters.shift()?.reject(new Error("Bot host shutting down."));
 		}
 		this.#rejectAllRpcWaiters(new Error("Bot host shutting down."));
 		this.#pendingSessions.clear();
@@ -878,6 +983,58 @@ export class BotRuntime {
 		this.#recordAudit(botId, "bot.reset_session", "info", null);
 	}
 
+	#pendingLogEvents = new Map<
+		string,
+		{ botId: string; level: BotLogEntry["level"]; runId: string | null; lines: string[]; createdAt: number }
+	>();
+	#logEventsTimer: NodeJS.Timeout | null = null;
+
+	#flushCoalescedLogEvents(): void {
+		if (this.#logEventsTimer !== null) {
+			clearTimeout(this.#logEventsTimer);
+			this.#logEventsTimer = null;
+		}
+		if (this.#pendingLogEvents.size === 0) return;
+		const items = [...this.#pendingLogEvents.values()];
+		this.#pendingLogEvents.clear();
+		for (const item of items) {
+			this.#events.emit({
+				type: "log",
+				botId: item.botId,
+				level: item.level,
+				message: item.lines.join("\n").slice(0, 4_000),
+				runId: item.runId,
+				createdAt: item.createdAt,
+			});
+		}
+	}
+
+	#queueBufferedLog(botId: string, level: BotLogEntry["level"], message: string, runId: string | null = null): void {
+		const trimmed = message.trim();
+		if (!trimmed) return;
+		this.#store.queueLog(botId, level, trimmed, runId, entry => {
+			if (this.#disposed) return;
+			const key = `${entry.botId}\u0000${entry.level}\u0000${entry.runId ?? ""}`;
+			const existing = this.#pendingLogEvents.get(key);
+			if (existing) {
+				existing.lines.push(entry.message);
+				existing.createdAt = entry.createdAt;
+			} else {
+				this.#pendingLogEvents.set(key, {
+					botId: entry.botId,
+					level: entry.level,
+					runId: entry.runId,
+					lines: [entry.message],
+					createdAt: entry.createdAt,
+				});
+			}
+			if (this.#logEventsTimer === null) {
+				this.#logEventsTimer = setTimeout(() => this.#flushCoalescedLogEvents(), 16);
+				this.#logEventsTimer.unref?.();
+			}
+		});
+	}
+
 	#recordLog(botId: string, level: BotLogEntry["level"], message: string, runId: string | null = null): void {
 		const trimmed = message.trim();
 		if (!trimmed) return;
@@ -893,7 +1050,9 @@ export class BotRuntime {
 	}
 
 	listLogs(botId?: string, limit = 200): BotLogEntry[] {
-		return this.#store.listLogs(botId, limit);
+		const logs = this.#store.listLogs(botId, limit);
+		this.#flushCoalescedLogEvents();
+		return logs;
 	}
 
 	/** Synchronous DB/queue recovery on boot so HTTP `/health` can bind immediately without waiting on container boots. */
@@ -2099,14 +2258,12 @@ export class BotRuntime {
 			{ clientMessageId: clientMessageId ?? null },
 		);
 		this.#events.emit({ type: "group.message.created", message: userMsg });
-		const buildPrompt = () => {
-			const latestBots = this.#store.listBots();
+		const botNameById = new Map(allBots.map(b => [b.id, b.name]));
+		const buildGroupPrompt = (): string => {
 			const history = this.#store
-				.listGroupMessages(groupId)
-				.slice(-12)
+				.listGroupMessages(groupId, 16)
 				.map(m => {
-					const name =
-						m.senderKind === "user" ? "User" : (latestBots.find(b => b.id === m.senderBotId)?.name ?? "Bot");
+					const name = m.senderKind === "user" ? "User" : (botNameById.get(m.senderBotId ?? "") ?? "Bot");
 					const attSummary = m.attachments?.length
 						? ` [Attachments: ${m.attachments
 								.map(a => {
@@ -2135,6 +2292,7 @@ export class BotRuntime {
 				.filter(Boolean)
 				.join("\n");
 		};
+		const hoistedPrompt = targets.length <= MAX_PARALLEL_GROUP_BOTS ? buildGroupPrompt() : null;
 		const turnId = randomUUID();
 		let groupTurns = this.#activeGroupTurnsByGroup.get(groupId);
 		if (!groupTurns) {
@@ -2142,61 +2300,63 @@ export class BotRuntime {
 			this.#activeGroupTurnsByGroup.set(groupId, groupTurns);
 		}
 		groupTurns.add(turnId);
+		const runTarget = async (target: BotProfile, groupPrompt: string): Promise<void> => {
+			if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+			try {
+				const replyWaiter = Promise.withResolvers<string>();
+				const run = await this.#enqueue(
+					target.id,
+					groupPrompt,
+					"message",
+					null,
+					"queue",
+					"chat",
+					null,
+					groupId,
+					replyWaiter.resolve,
+					replyWaiter.reject,
+					undefined,
+					{ images: staged.images },
+				);
+				const reply = await replyWaiter.promise;
+				if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
+				if (reply.trim() && !isPassReply(reply)) {
+					const msg = this.#store.addGroupMessage(groupId, "bot", target.id, reply.trim(), [], "visible", run.id);
+					this.#events.emit({ type: "group.message.created", message: msg });
+				}
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (
+					this.#disposed ||
+					this.#cancelledGroupTurns.has(turnId) ||
+					!this.#store.getGroup(groupId) ||
+					/\brun cancelled\b/i.test(message)
+				) {
+					return;
+				}
+				const msg = this.#store.addGroupMessage(
+					groupId,
+					"system",
+					target.id,
+					`${target.name}: ${message}`,
+					[],
+					"visible",
+				);
+				this.#events.emit({ type: "group.message.created", message: msg });
+			}
+		};
 		void (async () => {
 			try {
-				await runWithConcurrency(targets, MAX_PARALLEL_GROUP_BOTS, async target => {
-					if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
-					try {
-						const replyWaiter = Promise.withResolvers<string>();
-						const run = await this.#enqueue(
-							target.id,
-							buildPrompt(),
-							"message",
-							null,
-							"queue",
-							"chat",
-							null,
-							groupId,
-							replyWaiter.resolve,
-							replyWaiter.reject,
-							undefined,
-							{ images: staged.images },
-						);
-						const reply = await replyWaiter.promise;
-						if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) return;
-						if (reply.trim() && !isPassReply(reply)) {
-							const msg = this.#store.addGroupMessage(
-								groupId,
-								"bot",
-								target.id,
-								reply.trim(),
-								[],
-								"visible",
-								run.id,
-							);
-							this.#events.emit({ type: "group.message.created", message: msg });
-						}
-					} catch (err) {
-						const message = err instanceof Error ? err.message : String(err);
-						if (
-							this.#disposed ||
-							this.#cancelledGroupTurns.has(turnId) ||
-							!this.#store.getGroup(groupId) ||
-							/\brun cancelled\b/i.test(message)
-						) {
-							return;
-						}
-						const msg = this.#store.addGroupMessage(
-							groupId,
-							"system",
-							target.id,
-							`${target.name}: ${message}`,
-							[],
-							"visible",
-						);
-						this.#events.emit({ type: "group.message.created", message: msg });
+				if (hoistedPrompt !== null) {
+					await runWithConcurrency(targets, MAX_PARALLEL_GROUP_BOTS, target => runTarget(target, hoistedPrompt));
+				} else {
+					for (let offset = 0; offset < targets.length; offset += MAX_PARALLEL_GROUP_BOTS) {
+						if (this.#disposed || this.#cancelledGroupTurns.has(turnId) || !this.#store.getGroup(groupId)) break;
+						const wave = targets.slice(offset, offset + MAX_PARALLEL_GROUP_BOTS);
+						const wavePrompt = buildGroupPrompt();
+						await runWithConcurrency(wave, MAX_PARALLEL_GROUP_BOTS, target => runTarget(target, wavePrompt));
 					}
-				});
+				}
 			} finally {
 				this.#cancelledGroupTurns.delete(turnId);
 				const activeSet = this.#activeGroupTurnsByGroup.get(groupId);
@@ -2442,7 +2602,7 @@ export class BotRuntime {
 				} catch (error) {
 					const err = error instanceof Error ? error : new Error(String(error));
 					if (this.#disposed) throw err;
-					const hadApproval = this.#store.listApprovals(botId).some(approval => approval.runId === next.run.id);
+					const hadApproval = this.#store.hasApprovalForRun(next.run.id);
 					const hadToolSteps = this.#store.listToolStepsForRun(next.run.id).length > 0;
 					const hadAssistantMessage = !next.groupId && this.#store.hasAssistantMessageForRun(next.run.id);
 					const hadDelegation = this.#delegatedRuns.has(next.run.id);
@@ -2664,7 +2824,11 @@ export class BotRuntime {
 				if (this.#staleSessions.delete(botId)) {
 					this.#closeSession(botId);
 				}
-				if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
+				if ((this.#queues.get(botId)?.length ?? 0) > 0) {
+					void this.#drain(botId);
+				} else {
+					this.#evictLruSessions();
+				}
 			}
 		}
 	}
@@ -3363,148 +3527,162 @@ export class BotRuntime {
 			this.#disposed || (this.#sessionGenerations.get(bot.id) ?? 0) !== sessionGen || !this.#store.getBot(bot.id);
 		const createPromise = (async (): Promise<BotSession> => {
 			if (isSessionStale()) throw new Error("Bot session invalidated.");
-			const ready = Promise.withResolvers<void>();
-			ready.promise.catch(() => {});
-			const clearReadyTimer = () => {
-				if (readyTimer) clearTimeout(readyTimer);
-				readyTimer = null;
-			};
-			let opened: ExecSession | null = null;
-			let failedBeforeStore = false;
-			let session: ExecSession;
-			const routineToken = randomBytes(32).toString("base64url");
-			this.#routineTokens.set(routineToken, bot.id);
-			this.#botRoutineTokens.set(bot.id, routineToken);
-			const clearRoutineToken = () => {
-				if (this.#botRoutineTokens.get(bot.id) !== routineToken) return;
-				this.#botRoutineTokens.delete(bot.id);
-				this.#routineTokens.delete(routineToken);
-			};
-			const cleanupFailedSession = (target: ExecSession | null) => {
-				clearReadyTimer();
-				if (target) {
-					if (this.#sessions.get(bot.id)?.session === target) {
-						this.#sessions.delete(bot.id);
+			let slotHeld = false;
+			const slot = this.#acquireBootSlot(isSessionStale);
+			if (slot.promise) {
+				await slot.promise;
+			}
+			slotHeld = true;
+			try {
+				if (isSessionStale()) throw new Error("Bot session invalidated.");
+				const ready = Promise.withResolvers<void>();
+				ready.promise.catch(() => {});
+				const clearReadyTimer = () => {
+					if (readyTimer) clearTimeout(readyTimer);
+					readyTimer = null;
+				};
+				let opened: ExecSession | null = null;
+				let failedBeforeStore = false;
+				let session: ExecSession;
+				const routineToken = randomBytes(32).toString("base64url");
+				this.#routineTokens.set(routineToken, bot.id);
+				this.#botRoutineTokens.set(bot.id, routineToken);
+				const clearRoutineToken = () => {
+					if (this.#botRoutineTokens.get(bot.id) !== routineToken) return;
+					this.#botRoutineTokens.delete(bot.id);
+					this.#routineTokens.delete(routineToken);
+				};
+				const cleanupFailedSession = (target: ExecSession | null) => {
+					clearReadyTimer();
+					if (target) {
+						if (this.#sessions.get(bot.id)?.session === target) {
+							this.#sessions.delete(bot.id);
+							clearRoutineToken();
+						}
+						try {
+							target.close();
+						} catch {
+							// ignore
+						}
+					} else if (!this.#sessions.has(bot.id)) {
 						clearRoutineToken();
 					}
-					try {
-						target.close();
-					} catch {
-						// ignore
+				};
+				let readyTimer: NodeJS.Timeout | null = setTimeout(() => {
+					failedBeforeStore = true;
+					ready.reject(new Error("Bot did not start in time."));
+					cleanupFailedSession(opened);
+				}, this.#sessionReadyTimeoutMs);
+				readyTimer.unref?.();
+				const bootStartedAt = Date.now();
+				const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, null), 3_000);
+				const effectivePolicy = resolveEffectiveApprovalMode(
+					bot.approvalMode,
+					this.#store.getWorkspaceSettings().defaultApprovalMode,
+				);
+				const sessionBot: BotProfile = {
+					...bot,
+					approvalMode: effectivePolicy,
+					instructions: buildBotIdentityPrompt(bot, memorySummary),
+				};
+				let lastErrorLog: string | null = null;
+				try {
+					if (this.#ompReadyGate) {
+						await this.#ompReadyGate.catch(() => undefined);
 					}
-				} else if (!this.#sessions.has(bot.id)) {
-					clearRoutineToken();
-				}
-			};
-			let readyTimer: NodeJS.Timeout | null = setTimeout(() => {
-				failedBeforeStore = true;
-				ready.reject(new Error("Bot did not start in time."));
-				cleanupFailedSession(opened);
-			}, this.#sessionReadyTimeoutMs);
-			readyTimer.unref?.();
-			const bootStartedAt = Date.now();
-			const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, null), 3_000);
-			const effectivePolicy = resolveEffectiveApprovalMode(
-				bot.approvalMode,
-				this.#store.getWorkspaceSettings().defaultApprovalMode,
-			);
-			const sessionBot: BotProfile = {
-				...bot,
-				approvalMode: effectivePolicy,
-				instructions: buildBotIdentityPrompt(bot, memorySummary),
-			};
-			let lastErrorLog: string | null = null;
-			try {
-				if (this.#ompReadyGate) {
-					await this.#ompReadyGate.catch(() => undefined);
-				}
-				session = await this.#supervisor.connectExec(
-					sessionBot,
-					routineToken,
-					frame => {
-						if (!isRecord(frame)) return;
-						if (opened && this.#sessions.get(bot.id)?.session !== opened) return;
-						if (frame.type === "log" && frame.level === "error" && typeof frame.message === "string") {
-							const trimmed = frame.message.trim();
-							if (trimmed && !/^Bot process exited \(0\)\.$/.test(trimmed)) {
-								const isGenericExit = /^Bot process exited \(\d+\)\.$/.test(trimmed);
-								if (!isGenericExit || !lastErrorLog) {
-									lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+					session = await this.#supervisor.connectExec(
+						sessionBot,
+						routineToken,
+						frame => {
+							if (!isRecord(frame)) return;
+							if (opened && this.#sessions.get(bot.id)?.session !== opened) return;
+							if (frame.type === "log" && frame.level === "error" && typeof frame.message === "string") {
+								const trimmed = frame.message.trim();
+								if (trimmed && !/^Bot process exited \(0\)\.$/.test(trimmed)) {
+									const isGenericExit = /^Bot process exited \(\d+\)\.$/.test(trimmed);
+									if (!isGenericExit || !lastErrorLog) {
+										lastErrorLog = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+									}
 								}
 							}
-						}
-						if (frame.type === "ready") {
+							if (frame.type === "ready") {
+								clearReadyTimer();
+								ready.resolve();
+								return;
+							}
+							this.#handleFrame(this.#store.getBot(bot.id) ?? bot, frame);
+						},
+						() => {
+							failedBeforeStore = true;
 							clearReadyTimer();
-							ready.resolve();
-							return;
+							const disconnectMsg = lastErrorLog ? `Bot disconnected: ${lastErrorLog}` : "Bot disconnected.";
+							ready.reject(new Error(disconnectMsg));
+							const current = opened
+								? this.#sessions.get(bot.id)?.session === opened
+								: !this.#sessions.has(bot.id);
+							if (!current) return;
+							clearRoutineToken();
+							if (opened) this.#sessions.delete(bot.id);
+							this.#oauth.clearForBot(bot.id, true);
+							this.#rejectRpcWaitersForBot(bot.id, new Error(disconnectMsg));
+							const active = this.#activeRuns.get(bot.id);
+							if (active) {
+								this.#denyPendingApprovals(active.runId);
+								active.pending.reject(new Error(disconnectMsg));
+							}
+						},
+					);
+				} catch (error) {
+					clearReadyTimer();
+					clearRoutineToken();
+					throw error;
+				}
+				if (isSessionStale()) {
+					clearReadyTimer();
+					clearRoutineToken();
+					session.close();
+					throw new Error("Bot session invalidated.");
+				}
+				opened = session;
+				const readyWithTools = ready.promise
+					.then(() => {
+						if (isSessionStale() || this.#sessions.get(bot.id)?.session !== session) {
+							cleanupFailedSession(session);
+							throw new Error("Bot session invalidated.");
 						}
-						this.#handleFrame(this.#store.getBot(bot.id) ?? bot, frame);
-					},
-					() => {
-						failedBeforeStore = true;
-						clearReadyTimer();
-						const disconnectMsg = lastErrorLog ? `Bot disconnected: ${lastErrorLog}` : "Bot disconnected.";
-						ready.reject(new Error(disconnectMsg));
-						const current = opened ? this.#sessions.get(bot.id)?.session === opened : !this.#sessions.has(bot.id);
-						if (!current) return;
-						clearRoutineToken();
-						if (opened) this.#sessions.delete(bot.id);
-						this.#oauth.clearForBot(bot.id, true);
-						this.#rejectRpcWaitersForBot(bot.id, new Error(disconnectMsg));
-						const active = this.#activeRuns.get(bot.id);
-						if (active) {
-							this.#denyPendingApprovals(active.runId);
-							active.pending.reject(new Error(disconnectMsg));
+						const tools = this.#hostToolDefinitions(bot);
+						if (tools.length > 0) {
+							session.send({ type: "set_host_tools", tools });
 						}
-					},
-				);
-			} catch (error) {
-				clearReadyTimer();
-				clearRoutineToken();
-				throw error;
-			}
-			if (isSessionStale()) {
-				clearReadyTimer();
-				clearRoutineToken();
-				session.close();
-				throw new Error("Bot session invalidated.");
-			}
-			opened = session;
-			const readyWithTools = ready.promise
-				.then(() => {
-					if (isSessionStale() || this.#sessions.get(bot.id)?.session !== session) {
+					})
+					.catch(err => {
 						cleanupFailedSession(session);
-						throw new Error("Bot session invalidated.");
-					}
-					const tools = this.#hostToolDefinitions(bot);
-					if (tools.length > 0) {
-						session.send({ type: "set_host_tools", tools });
-					}
-				})
-				.catch(err => {
+						throw err;
+					});
+				readyWithTools.catch(() => {});
+				const state: BotSession = {
+					session,
+					ready: readyWithTools,
+					lastUsedAt: Date.now(),
+					lastInjectedMemoryAt: bootStartedAt,
+					injectedScopes: new Set(["bot"]),
+					currentScope: "chat",
+					scopeSessions: new Map(),
+				};
+				if (failedBeforeStore) {
 					cleanupFailedSession(session);
-					throw err;
-				});
-			readyWithTools.catch(() => {});
-			const state: BotSession = {
-				session,
-				ready: readyWithTools,
-				lastUsedAt: Date.now(),
-				lastInjectedMemoryAt: bootStartedAt,
-				injectedScopes: new Set(["bot"]),
-				currentScope: "chat",
-				scopeSessions: new Map(),
-			};
-			if (failedBeforeStore) {
-				cleanupFailedSession(session);
+					return state;
+				}
+				const displaced = this.#sessions.get(bot.id);
+				if (displaced && displaced.session !== session) {
+					displaced.session.close();
+				}
+				this.#sessions.set(bot.id, state);
+				this.#evictLruSessions(bot.id);
 				return state;
+			} finally {
+				if (slotHeld) this.#releaseBootSlot();
 			}
-			const displaced = this.#sessions.get(bot.id);
-			if (displaced && displaced.session !== session) {
-				displaced.session.close();
-			}
-			this.#sessions.set(bot.id, state);
-			return state;
 		})();
 		this.#pendingSessions.set(bot.id, createPromise);
 		try {
@@ -3763,11 +3941,11 @@ export class BotRuntime {
 	}
 
 	#handleFrame(bot: BotProfile, frame: Record<string, unknown>): void {
-		// Capture diagnostic stderr/log frames even when no run is currently active (OBS-2).
+		// Capture diagnostic stderr/log frames via batched WAL persistence + coalesced broadcast (OBS-2).
 		if (frame.type === "log" && typeof frame.message === "string") {
 			const level: BotLogEntry["level"] = frame.level === "error" || frame.level === "warn" ? frame.level : "info";
 			const activeRunId = this.#activeRuns.get(bot.id)?.runId ?? this.#currentRunIdByBot.get(bot.id) ?? null;
-			this.#recordLog(bot.id, level, frame.message, activeRunId);
+			this.#queueBufferedLog(bot.id, level, frame.message, activeRunId);
 			return;
 		}
 		// Resolve out-of-band RPC commands (e.g. GET /api/models, connectors, omp_* tools).
@@ -4019,7 +4197,7 @@ export class BotRuntime {
 
 	recycleSessions(options?: { emitConnectorsUpdated?: boolean }): void {
 		for (const botId of [...this.#sessions.keys()]) {
-			const hasInFlightRpc = [...this.#rpcWaiters.values()].some(w => w.botId === botId);
+			const hasInFlightRpc = this.#hasInFlightRpc(botId);
 			if (this.#running.has(botId) || this.#activeRuns.has(botId) || hasInFlightRpc) {
 				this.#staleSessions.add(botId);
 			} else {
@@ -4036,6 +4214,12 @@ export class BotRuntime {
 		this.#bumpSessionGeneration(botId);
 		const state = this.#sessions.get(botId);
 		this.#sessions.delete(botId);
+		try {
+			this.#store.flushLogs();
+		} catch {
+			// store may already be closed in tests
+		}
+		this.#flushCoalescedLogEvents();
 		const routineToken = this.#botRoutineTokens.get(botId);
 		if (routineToken) {
 			this.#botRoutineTokens.delete(botId);

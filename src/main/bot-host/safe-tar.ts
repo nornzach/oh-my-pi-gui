@@ -1,7 +1,10 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { createGunzip, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { createGunzip, gzip, gzipSync } from "node:zlib";
+
+const gzipAsync = promisify(gzip);
 
 export const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
@@ -416,11 +419,7 @@ function buildPaxPathRecord(entryPath: string): Uint8Array {
 	}
 }
 
-/**
- * Repack validated `SafeTarEntry` items into a clean POSIX ustar/PAX `.tar.gz` archive
- * containing only regular files and directories (never forwarding untrusted raw tar headers).
- */
-export function buildSafeTarGz(entries: readonly SafeTarEntry[]): Uint8Array {
+function buildSafeTarBytes(entries: readonly SafeTarEntry[]): Uint8Array {
 	const encoder = new TextEncoder();
 	const chunks: Uint8Array[] = [];
 	const padTo512 = (bytes: Uint8Array) => {
@@ -459,7 +458,24 @@ export function buildSafeTarGz(entries: readonly SafeTarEntry[]): Uint8Array {
 		tar.set(chunk, offset);
 		offset += chunk.byteLength;
 	}
-	const gz = gzipSync(tar);
+	return tar;
+}
+
+/**
+ * Repack validated `SafeTarEntry` items into a clean POSIX ustar/PAX `.tar.gz` archive
+ * containing only regular files and directories (never forwarding untrusted raw tar headers).
+ */
+export function buildSafeTarGz(entries: readonly SafeTarEntry[]): Uint8Array {
+	const gz = gzipSync(buildSafeTarBytes(entries), { level: 6 });
+	return new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength);
+}
+
+/**
+ * Async libuv-threadpool variant of `buildSafeTarGz` so large workspace/seed
+ * repacks never block the main event loop.
+ */
+export async function buildSafeTarGzAsync(entries: readonly SafeTarEntry[]): Promise<Uint8Array> {
+	const gz = await gzipAsync(buildSafeTarBytes(entries), { level: 6 });
 	return new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength);
 }
 

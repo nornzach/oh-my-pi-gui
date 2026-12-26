@@ -48,13 +48,29 @@ describe("ChunkReassembler", () => {
 		expect(decoder.pending).toBe(false);
 	});
 
-	it("rejects malformed or interleaved chunks and releases pending state", () => {
+	it("rejects malformed, non-canonical base64 padding, or interleaved chunks and releases pending state", () => {
 		const payload = Buffer.alloc(FRAME_BYTES, 0x62);
 		const frames = chunkFrames(payload);
 		const decoder = new ChunkReassembler();
 
 		expect(() => decoder.feed({ ...frames[0], data: "not-base64" })).toThrow("Invalid RPC chunk data");
 		expect(decoder.pending).toBe(false);
+
+		// Non-canonical trailing bits before `=` (2 unused bits) and `==` (4 unused bits) must be rejected.
+		expect(() => decoder.feed({ ...frames[0], data: "YWJ=" })).toThrow("Invalid RPC chunk data");
+		expect(() => decoder.feed({ ...frames[0], data: "YR==" })).toThrow("Invalid RPC chunk data");
+		expect(decoder.pending).toBe(false);
+
+		// Canonical 1-byte (`==`) and 2-byte (`=`) padded chunks decode cleanly.
+		const padded = Buffer.alloc(FRAME_BYTES + 1, 0x61); // last chunk has 1 byte -> `==`
+		let reassembled: Buffer | null = null;
+		for (const frame of chunkFrames(padded, "pad-1")) reassembled = decoder.feed(frame);
+		expect(reassembled?.equals(padded)).toBe(true);
+
+		const padded2 = Buffer.alloc(FRAME_BYTES + 2, 0x62); // last chunk has 2 bytes -> `=`
+		reassembled = null;
+		for (const frame of chunkFrames(padded2, "pad-2")) reassembled = decoder.feed(frame);
+		expect(reassembled?.equals(padded2)).toBe(true);
 
 		expect(decoder.feed(frames[0])).toBeNull();
 		expect(() => decoder.feed({ ...frames[1], chunkId: "other-frame" })).toThrow("RPC chunk sequence mismatch");

@@ -3,377 +3,489 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>omp GUI — One window. Every session in parallel.</title>
-<meta name="description" content="A responsive desktop GUI for the omp coding agent: parallel sessions, scheduled tasks, and native Skills, MCP, security, SSH host, and update management. macOS arm64 / x64, Windows x64 and Linux x64." />
+<title>omp GUI — Parallel coding agents &amp; autonomous bot teams on desktop</title>
+<meta name="description" content="A fast desktop home for parallel coding agents and autonomous multi-bot teams. 20× faster thin-shell sidecar startup, local/Docker/remote Native bots, grouped settings, Git worktrees, and 5 languages across macOS, Windows, and Linux." />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
   :root {
-    --bg: #060a09;
-    --bg-2: #0a100f;
-    --line: rgba(255, 255, 255, 0.07);
-    --line-strong: rgba(255, 255, 255, 0.12);
-    --text: #ecf3f1;
-    --muted: #96a8a3;
-    --faint: #5f706b;
-    --accent: #34d3be;
-    --accent-soft: rgba(52, 211, 190, 0.12);
-    --radius: 22px;
-    --container: 1180px;
+    --bg: #07090b;
+    --bg-2: #0c1014;
+    --bg-3: #11161c;
+    --surface: rgba(255, 255, 255, 0.028);
+    --surface-hover: rgba(255, 255, 255, 0.052);
+    --line: rgba(255, 255, 255, 0.075);
+    --line-strong: rgba(255, 255, 255, 0.14);
+    --text: #f0f4f8;
+    --muted: #98a4b3;
+    --faint: #647182;
+    --accent: #2dd4bf;
+    --accent-2: #818cf8;
+    --accent-3: #f59e0b;
+    --accent-soft: rgba(45, 212, 191, 0.11);
+    --radius: 20px;
+    --radius-sm: 13px;
+    --container: 1220px;
     --ease: cubic-bezier(0.22, 0.68, 0.26, 1);
   }
 
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
+  html { scroll-behavior: smooth; color-scheme: dark; }
   body {
     background: var(--bg);
     color: var(--text);
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
     font-size: 16px;
-    line-height: 1.6;
+    line-height: 1.62;
     -webkit-font-smoothing: antialiased;
     overflow-x: hidden;
   }
-  ::selection { background: rgba(52, 211, 190, 0.28); }
+  ::selection { background: rgba(45, 212, 191, 0.28); color: #fff; }
   a { color: inherit; text-decoration: none; }
+  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
   img { display: block; max-width: 100%; }
-  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
 
-  .container { max-width: var(--container); margin: 0 auto; padding: 0 32px; }
+  .container { max-width: var(--container); margin: 0 auto; padding: 0 28px; }
 
-  /* ---------- background stage ---------- */
-  .stage { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+  /* ---------- ambient backdrop ---------- */
+  .stage { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
   .stage .grid {
     position: absolute; inset: 0;
     background-image:
-      linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
-    background-size: 72px 72px;
-    mask-image: radial-gradient(ellipse 90% 60% at 50% 0%, #000 20%, transparent 75%);
-    -webkit-mask-image: radial-gradient(ellipse 90% 60% at 50% 0%, #000 20%, transparent 75%);
+      linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+    background-size: 64px 64px;
+    mask-image: radial-gradient(ellipse 85% 58% at 50% 0%, #000 18%, transparent 78%);
+    -webkit-mask-image: radial-gradient(ellipse 85% 58% at 50% 0%, #000 18%, transparent 78%);
   }
-  .orb { position: absolute; border-radius: 50%; filter: blur(90px); opacity: 0.5; }
+  .orb { position: absolute; border-radius: 50%; filter: blur(110px); opacity: 0.45; }
   .orb-a {
-    width: 560px; height: 560px; left: 8%; top: -180px;
-    background: radial-gradient(circle, rgba(52, 211, 190, 0.22), transparent 65%);
-    animation: drift-a 26s ease-in-out infinite;
+    width: 680px; height: 520px; left: 10%; top: -220px;
+    background: radial-gradient(circle, rgba(45, 212, 191, 0.22), transparent 65%);
+    animation: drift-a 28s ease-in-out infinite;
   }
   .orb-b {
-    width: 480px; height: 480px; right: 4%; top: 12%;
-    background: radial-gradient(circle, rgba(94, 164, 255, 0.13), transparent 65%);
-    animation: drift-b 32s ease-in-out infinite;
+    width: 580px; height: 520px; right: 4%; top: 8%;
+    background: radial-gradient(circle, rgba(129, 140, 248, 0.16), transparent 65%);
+    animation: drift-b 34s ease-in-out infinite;
   }
-  @keyframes drift-a { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(70px, 46px); } }
-  @keyframes drift-b { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(-56px, 64px); } }
+  .orb-c {
+    width: 520px; height: 420px; left: 32%; top: 44%;
+    background: radial-gradient(circle, rgba(45, 212, 191, 0.08), transparent 70%);
+  }
+  @keyframes drift-a { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(56px, 38px); } }
+  @keyframes drift-b { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(-48px, 54px); } }
 
-  /* ---------- nav ---------- */
+  /* ---------- navigation ---------- */
   nav {
-    position: fixed; top: 0; left: 0; right: 0; z-index: 50;
-    transition: background 0.35s var(--ease), border-color 0.35s var(--ease), backdrop-filter 0.35s var(--ease);
+    position: fixed; top: 0; left: 0; right: 0; z-index: 60;
+    transition: background 0.3s var(--ease), border-color 0.3s var(--ease), backdrop-filter 0.3s var(--ease);
     border-bottom: 1px solid transparent;
   }
   nav.scrolled {
-    background: rgba(6, 10, 9, 0.72);
-    backdrop-filter: blur(18px) saturate(1.4);
-    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    background: rgba(7, 9, 11, 0.78);
+    backdrop-filter: blur(20px) saturate(1.45);
+    -webkit-backdrop-filter: blur(20px) saturate(1.45);
     border-bottom-color: var(--line);
   }
-  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
-  .brand { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 16px; letter-spacing: -0.01em; white-space: nowrap; }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 68px; gap: 20px; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15.5px; letter-spacing: -0.02em; white-space: nowrap; }
   .brand-mark {
-    width: 32px; height: 32px; border-radius: 9px;
-    background: linear-gradient(135deg, #123f39, #1a6b60);
-    border: 1px solid rgba(52, 211, 190, 0.35);
+    width: 30px; height: 30px; border-radius: 8px;
+    background: linear-gradient(135deg, rgba(45, 212, 191, 0.24), rgba(129, 140, 248, 0.24));
+    border: 1px solid rgba(45, 212, 191, 0.38);
     display: grid; place-items: center; color: var(--accent);
-    box-shadow: 0 0 24px rgba(52, 211, 190, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    box-shadow: 0 0 22px rgba(45, 212, 191, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   }
-  .nav-links { display: flex; gap: 28px; align-items: center; white-space: nowrap; }
-  .nav-links a { color: var(--muted); font-size: 14px; font-weight: 500; transition: color 0.25s; position: relative; }
+  .nav-links { display: flex; gap: 26px; align-items: center; white-space: nowrap; }
+  .nav-links a { color: var(--muted); font-size: 13.5px; font-weight: 500; transition: color 0.2s; }
   .nav-links a:hover { color: var(--text); }
-  .nav-links a::after {
-    content: ""; position: absolute; left: 0; bottom: -4px; width: 0; height: 1.5px;
-    background: var(--accent); transition: width 0.3s var(--ease);
+  .nav-actions { display: flex; align-items: center; gap: 10px; }
+
+  .lang-switch {
+    display: inline-flex; align-items: center; padding: 3px; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: rgba(255, 255, 255, 0.03);
   }
-  .nav-links a:hover::after { width: 100%; }
+  .lang-switch button {
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    color: var(--muted); transition: color 0.2s, background 0.2s;
+  }
+  .lang-switch button[aria-pressed="true"] {
+    background: rgba(255, 255, 255, 0.12); color: var(--text);
+  }
 
   .btn {
-    display: inline-flex; align-items: center; gap: 9px;
-    padding: 13px 26px; border-radius: 999px;
-    font-weight: 600; font-size: 15px; letter-spacing: -0.01em;
-    transition: transform 0.3s var(--ease), box-shadow 0.3s var(--ease), background 0.3s, border-color 0.3s;
-    cursor: pointer; border: 1px solid transparent;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 12px 22px; border-radius: 999px;
+    font-weight: 600; font-size: 14.5px; letter-spacing: -0.01em;
+    transition: transform 0.25s var(--ease), box-shadow 0.25s var(--ease), background 0.25s, border-color 0.25s;
+    border: 1px solid transparent; white-space: nowrap;
   }
   .btn-primary {
-    background: var(--accent); color: #052019;
-    box-shadow: 0 0 0 rgba(52, 211, 190, 0);
+    background: linear-gradient(135deg, #34e0ca, #1cb8a8);
+    color: #041916;
+    box-shadow: 0 6px 26px rgba(45, 212, 191, 0.22);
   }
-  .btn-primary:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 14px 40px rgba(52, 211, 190, 0.28);
+  .btn-primary:hover { transform: translateY(-1.5px); box-shadow: 0 12px 38px rgba(45, 212, 191, 0.34); }
+  .btn-ghost {
+    border-color: var(--line-strong); color: var(--text);
+    background: rgba(255, 255, 255, 0.03);
   }
-  .btn-ghost { border-color: var(--line-strong); color: var(--text); background: rgba(255, 255, 255, 0.02); }
-  .btn-ghost:hover { transform: translateY(-2px); border-color: rgba(52, 211, 190, 0.45); background: var(--accent-soft); }
-  .btn .btn-sub { font-weight: 500; font-size: 12px; opacity: 0.72; }
-  .btn-sm { padding: 9px 18px; font-size: 13.5px; }
+  .btn-ghost:hover {
+    transform: translateY(-1.5px);
+    border-color: rgba(45, 212, 191, 0.45);
+    background: var(--accent-soft);
+  }
+  .btn-sm { padding: 8px 16px; font-size: 13px; }
+  .btn-sub { font-weight: 500; font-size: 12px; opacity: 0.72; }
 
   /* ---------- hero ---------- */
-  .hero { padding: 112px 0 0; text-align: center; position: relative; }
+  .hero { padding: 112px 0 32px; text-align: center; }
   .hero-badge {
     display: inline-flex; align-items: center; gap: 9px;
-    padding: 7px 16px; border-radius: 999px;
-    border: 1px solid rgba(52, 211, 190, 0.3);
-    background: rgba(52, 211, 190, 0.07);
-    color: #9fe8dd; font-size: 13px; font-weight: 500;
+    padding: 6px 15px; border-radius: 999px;
+    border: 1px solid rgba(45, 212, 191, 0.3);
+    background: rgba(45, 212, 191, 0.08);
+    color: #a7f3e8; font-size: 12.5px; font-weight: 500;
   }
-  .hero-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: pulse 2.4s ease-in-out infinite; }
+  .hero-badge .dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 10px var(--accent); animation: pulse 2.4s ease-in-out infinite;
+  }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
   .hero h1 {
-    margin: 34px auto 0; max-width: 900px;
-    font-size: 68px;
-    font-weight: 800; letter-spacing: 0; line-height: 1.04;
+    margin: 26px auto 0; max-width: 960px;
+    font-size: clamp(38px, 5.6vw, 68px);
+    font-weight: 800; letter-spacing: -0.036em; line-height: 1.06;
   }
   .hero h1 .grad {
-    background: linear-gradient(92deg, #eafffa 0%, var(--accent) 55%, #5ea4ff 115%);
+    background: linear-gradient(96deg, #ffffff 0%, #7ceee0 48%, #9aa8ff 100%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
   }
   .hero .sub {
-    margin: 28px auto 0; max-width: 620px;
-    color: var(--muted); font-size: 18px; line-height: 1.65;
+    margin: 22px auto 0; max-width: 680px;
+    color: var(--muted); font-size: 17.5px; line-height: 1.66;
   }
-  .hero-cta { display: flex; gap: 16px; justify-content: center; margin-top: 44px; flex-wrap: wrap; }
-  .hero-cta .mobile-download { display: none; }
-  .hero-fine { margin-top: 26px; font-size: 13.5px; color: var(--faint); }
-  .hero-fine a { color: var(--accent); border-bottom: 1px solid transparent; transition: border-color 0.25s; }
-  .hero-fine a:hover { border-bottom-color: var(--accent); }
+  .hero-cta { display: flex; gap: 12px; justify-content: center; margin-top: 34px; flex-wrap: wrap; }
+  .hero-fine { margin-top: 18px; font-size: 13px; color: var(--faint); }
+  .hero-fine a { color: var(--accent); }
+  .hero-fine a:hover { text-decoration: underline; }
 
-  .hero-shot-wrap { margin: 44px auto 0; max-width: 1120px; padding: 0 8px; perspective: 1400px; }
-  .hero-shot {
-    position: relative; border-radius: var(--radius);
-    transition: transform 0.5s var(--ease);
-    transform-style: preserve-3d; will-change: transform;
+  /* ---------- interactive hero stage ---------- */
+  .stage-switcher {
+    display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 6px;
+    margin: 42px auto 18px; padding: 5px; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: rgba(12, 16, 20, 0.85);
+    backdrop-filter: blur(12px);
   }
-  .hero-shot::before {
-    content: ""; position: absolute; inset: -1px; border-radius: inherit; z-index: -1;
-    background: linear-gradient(180deg, rgba(52, 211, 190, 0.35), rgba(255, 255, 255, 0.06) 30%, transparent 70%);
-    padding: 1px;
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor; mask-composite: exclude;
+  .stage-switcher button {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 8px 16px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; color: var(--muted);
+    transition: background 0.22s var(--ease), color 0.22s var(--ease);
   }
-  .hero-shot::after {
-    content: ""; position: absolute; left: 8%; right: 8%; bottom: -60px; height: 120px; z-index: -2;
-    background: radial-gradient(ellipse, rgba(52, 211, 190, 0.22), transparent 70%);
-    filter: blur(40px);
+  .stage-switcher button:hover { color: var(--text); }
+  .stage-switcher button[aria-selected="true"] {
+    background: linear-gradient(135deg, rgba(45, 212, 191, 0.2), rgba(129, 140, 248, 0.18));
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.36);
   }
-  .hero-shot img { border-radius: var(--radius); box-shadow: 0 60px 140px rgba(0, 0, 0, 0.65); }
 
-  /* entrance */
-  .rise { opacity: 0; animation: rise 1s var(--ease) forwards; }
-  @keyframes rise { from { opacity: 0; transform: translateY(30px); } to { opacity: 1; transform: none; } }
-  .d1 { animation-delay: 0.08s; } .d2 { animation-delay: 0.18s; } .d3 { animation-delay: 0.3s; }
-  .d4 { animation-delay: 0.42s; } .d5 { animation-delay: 0.56s; }
+  .hero-frame-wrap { margin: 0 auto; max-width: 1180px; }
+  .window-frame {
+    position: relative; border-radius: 18px; overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    background: var(--bg-2);
+    box-shadow:
+      0 42px 120px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(45, 212, 191, 0.08),
+      0 0 90px rgba(45, 212, 191, 0.09);
+    cursor: zoom-in;
+    transition: transform 0.35s var(--ease), border-color 0.35s var(--ease), box-shadow 0.35s var(--ease);
+  }
+  .window-frame:hover {
+    border-color: rgba(45, 212, 191, 0.38);
+    box-shadow: 0 54px 135px rgba(0, 0, 0, 0.8), 0 0 100px rgba(45, 212, 191, 0.14);
+  }
+  .window-frame img { width: 100%; height: auto; display: block; }
+  .frame-caption {
+    margin-top: 14px; font-size: 13px; color: var(--faint);
+    display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap;
+  }
+  .zoom-pill {
+    position: absolute; right: 14px; bottom: 14px;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 12px; border-radius: 999px;
+    background: rgba(7, 9, 11, 0.78); border: 1px solid var(--line-strong);
+    color: var(--text); font-size: 12px; font-weight: 500;
+    backdrop-filter: blur(10px);
+    opacity: 0; transform: translateY(4px); transition: opacity 0.25s, transform 0.25s;
+    pointer-events: none;
+  }
+  .window-frame:hover .zoom-pill { opacity: 1; transform: none; }
 
-  /* ---------- marquee ---------- */
-  .marquee {
-    margin-top: 110px; padding: 26px 0;
-    border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-    overflow: hidden; position: relative;
-    mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  /* ---------- metrics strip ---------- */
+  .metrics { padding: 72px 0 24px; }
+  .metrics-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .metric {
+    padding: 28px 24px; border-radius: var(--radius);
+    border: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.032), rgba(255, 255, 255, 0.008));
+    transition: transform 0.3s var(--ease), border-color 0.3s;
   }
-  .marquee-track { display: flex; gap: 14px; width: max-content; animation: marquee 36s linear infinite; }
-  .marquee:hover .marquee-track { animation-play-state: paused; }
-  @keyframes marquee { to { transform: translateX(-50%); } }
-  .chip {
-    display: inline-flex; align-items: center; gap: 8px; white-space: nowrap;
-    padding: 9px 18px; border-radius: 999px;
-    border: 1px solid var(--line); background: rgba(255, 255, 255, 0.02);
-    color: var(--muted); font-size: 13.5px; font-weight: 500;
+  .metric:hover { transform: translateY(-3px); border-color: rgba(45, 212, 191, 0.32); }
+  .metric-val {
+    font-size: 38px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.05;
+    font-variant-numeric: tabular-nums;
   }
-  .chip svg { color: var(--accent); flex: none; }
-
-  /* ---------- stats ---------- */
-  .stats { padding: 130px 0 10px; }
-  .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; }
-  .stat {
-    padding: 36px 30px; border-radius: var(--radius);
-    border: 1px solid var(--line); background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent);
-    transition: transform 0.35s var(--ease), border-color 0.35s;
-  }
-  .stat:hover { transform: translateY(-4px); border-color: rgba(52, 211, 190, 0.3); }
-  .stat .num { font-size: 44px; font-weight: 800; letter-spacing: -0.03em; color: var(--text); line-height: 1; font-variant-numeric: tabular-nums; }
-  .stat .num em { font-style: normal; color: var(--accent); }
-  .stat .lbl { margin-top: 12px; color: var(--muted); font-size: 14px; }
+  .metric-val em { font-style: normal; color: var(--accent); }
+  .metric-title { margin-top: 10px; font-size: 14px; font-weight: 600; color: var(--text); }
+  .metric-sub { margin-top: 4px; font-size: 13px; color: var(--muted); }
 
   /* ---------- sections ---------- */
-  section { padding: 150px 0; position: relative; }
+  section { padding: 104px 0; position: relative; }
   .eyebrow {
     display: inline-flex; align-items: center; gap: 8px;
-    color: var(--accent); font-size: 12.5px; font-weight: 600;
-    letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--accent); font-size: 12px; font-weight: 700;
+    letter-spacing: 0.14em; text-transform: uppercase;
   }
-  .eyebrow::before { content: ""; width: 22px; height: 1.5px; background: var(--accent); }
-  h2 { margin-top: 20px; font-size: clamp(34px, 4.4vw, 54px); font-weight: 800; letter-spacing: -0.038em; line-height: 1.08; }
-  .lead { margin-top: 22px; color: var(--muted); font-size: 17.5px; max-width: 540px; }
+  .eyebrow.purple { color: var(--accent-2); }
+  .eyebrow::before { content: ""; width: 18px; height: 1.5px; background: currentColor; }
   .center { text-align: center; }
-  .center .lead { margin-left: auto; margin-right: auto; }
   .center .eyebrow::before { display: none; }
+  h2 {
+    margin-top: 14px;
+    font-size: clamp(30px, 4vw, 48px);
+    font-weight: 800; letter-spacing: -0.034em; line-height: 1.1;
+  }
+  .lead { margin-top: 16px; color: var(--muted); font-size: 16.5px; max-width: 660px; }
+  .center .lead { margin-left: auto; margin-right: auto; }
 
-  .split { display: grid; grid-template-columns: 5fr 7fr; gap: 88px; align-items: center; }
+  /* ---------- Bots centerpiece ---------- */
+  .bots-band {
+    background:
+      radial-gradient(ellipse 75% 55% at 20% 10%, rgba(45, 212, 191, 0.08), transparent 65%),
+      radial-gradient(ellipse 70% 55% at 85% 30%, rgba(129, 140, 248, 0.09), transparent 65%);
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .bots-showcase {
+    margin-top: 46px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 22px;
+  }
+  .shot-card {
+    display: flex; flex-direction: column;
+    border-radius: var(--radius); overflow: hidden;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-2);
+    transition: transform 0.35s var(--ease), border-color 0.35s, box-shadow 0.35s;
+  }
+  .shot-card:hover {
+    transform: translateY(-4px);
+    border-color: rgba(45, 212, 191, 0.38);
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
+  }
+  .shot-media { position: relative; cursor: zoom-in; overflow: hidden; background: #0b0e12; }
+  .shot-media img { width: 100%; height: auto; transition: transform 0.5s var(--ease); }
+  .shot-card:hover .shot-media img { transform: scale(1.015); }
+  .shot-body { padding: 22px 24px 24px; }
+  .shot-tag {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600;
+    background: rgba(45, 212, 191, 0.12); color: #8bf0e1;
+    border: 1px solid rgba(45, 212, 191, 0.25);
+    margin-bottom: 10px;
+  }
+  .shot-tag.indigo {
+    background: rgba(129, 140, 248, 0.13); color: #c4cbff;
+    border-color: rgba(129, 140, 248, 0.28);
+  }
+  .shot-body h3 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .shot-body p { margin-top: 8px; color: var(--muted); font-size: 14px; line-height: 1.6; }
+
+  .bento-6 {
+    margin-top: 26px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
+  }
+  .bento-item {
+    padding: 24px 24px 26px; border-radius: var(--radius-sm);
+    border: 1px solid var(--line); background: rgba(12, 16, 20, 0.72);
+    transition: border-color 0.25s, transform 0.25s var(--ease);
+  }
+  .bento-item:hover { border-color: rgba(45, 212, 191, 0.32); transform: translateY(-2px); }
+  .bento-ico {
+    width: 36px; height: 36px; border-radius: 10px;
+    display: grid; place-items: center; margin-bottom: 14px;
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid rgba(45, 212, 191, 0.24);
+  }
+  .bento-ico.indigo {
+    background: rgba(129, 140, 248, 0.12); color: var(--accent-2);
+    border-color: rgba(129, 140, 248, 0.26);
+  }
+  .bento-item h4 { font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; }
+  .bento-item p { margin-top: 7px; font-size: 13.8px; color: var(--muted); line-height: 1.58; }
+
+  /* ---------- split feature blocks ---------- */
+  .split { display: grid; grid-template-columns: 5fr 7fr; gap: 60px; align-items: center; }
   .split.flip { grid-template-columns: 7fr 5fr; }
   .split.flip .split-text { order: 2; }
-
-  .points { margin-top: 34px; display: flex; flex-direction: column; gap: 0; }
-  .point { display: flex; gap: 16px; padding: 18px 0; border-top: 1px solid var(--line); }
+  .points { margin-top: 28px; display: flex; flex-direction: column; }
+  .point { display: flex; gap: 14px; padding: 15px 0; border-top: 1px solid var(--line); }
   .point:last-child { border-bottom: 1px solid var(--line); }
   .point .ico {
-    flex: none; width: 38px; height: 38px; border-radius: 11px;
+    flex: none; width: 34px; height: 34px; border-radius: 10px;
     display: grid; place-items: center; color: var(--accent);
-    background: var(--accent-soft); border: 1px solid rgba(52, 211, 190, 0.22);
+    background: var(--accent-soft); border: 1px solid rgba(45, 212, 191, 0.22);
   }
-  .point strong { display: block; font-size: 15.5px; font-weight: 600; letter-spacing: -0.01em; }
-  .point p { color: var(--muted); font-size: 14.5px; margin-top: 3px; }
+  .point strong { display: block; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+  .point p { color: var(--muted); font-size: 14px; margin-top: 3px; }
 
-  .shot {
-    position: relative; border-radius: var(--radius);
-    border: 1px solid var(--line-strong);
-    overflow: hidden;
-    box-shadow: 0 40px 110px rgba(0, 0, 0, 0.55);
-    transition: transform 0.5s var(--ease), box-shadow 0.5s var(--ease), border-color 0.5s;
-  }
-  .shot:hover { transform: translateY(-6px); border-color: rgba(52, 211, 190, 0.35); box-shadow: 0 56px 130px rgba(0, 0, 0, 0.65), 0 0 80px rgba(52, 211, 190, 0.08); }
-  .shot img { width: 100%; }
-  .shot figcaption {
-    position: absolute; left: 0; right: 0; bottom: 0;
-    padding: 40px 24px 16px;
-    background: linear-gradient(transparent, rgba(4, 8, 7, 0.92));
-    font-size: 13.5px; color: var(--muted);
-    opacity: 0; transform: translateY(8px);
-    transition: opacity 0.4s var(--ease), transform 0.4s var(--ease);
-  }
-  .shot:hover figcaption { opacity: 1; transform: none; }
-
-  .duo { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
-  .duo .shot:nth-child(2) { transform: translateY(28px); }
-  .duo .shot:nth-child(2):hover { transform: translateY(22px); }
-
-  /* ---------- native cards ---------- */
-  .cards { margin-top: 70px; display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
-  .card {
-    position: relative; border-radius: var(--radius); overflow: hidden;
+  .tab-bar {
+    display: inline-flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px;
+    padding: 4px; border-radius: 12px;
     border: 1px solid var(--line); background: var(--bg-2);
-    transition: transform 0.4s var(--ease), border-color 0.4s, box-shadow 0.4s;
   }
-  .card:hover { transform: translateY(-6px); border-color: rgba(52, 211, 190, 0.3); box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); }
-  .card img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top; opacity: 0.92; transition: opacity 0.4s, transform 0.6s var(--ease); }
-  .card:hover img { opacity: 1; transform: scale(1.02); }
-  .card-body { padding: 28px 30px 32px; }
-  .card-body h3 { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
-  .card-body h3 svg { color: var(--accent); }
-  .card-body p { margin-top: 10px; color: var(--muted); font-size: 14.5px; }
+  .tab-bar button {
+    padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    color: var(--muted); transition: background 0.2s, color 0.2s;
+  }
+  .tab-bar button[aria-selected="true"] { background: rgba(255, 255, 255, 0.1); color: var(--text); }
 
-  /* ---------- steps ---------- */
-  .steps { margin-top: 80px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; counter-reset: step; }
-  .step {
-    position: relative; padding: 40px 32px; border-radius: var(--radius);
-    border: 1px solid var(--line); background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent);
-    transition: transform 0.35s var(--ease), border-color 0.35s;
-    overflow: hidden;
+  /* ---------- gallery bento ---------- */
+  .gallery-grid {
+    margin-top: 48px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px;
   }
-  .step:hover { transform: translateY(-4px); border-color: rgba(52, 211, 190, 0.3); }
-  .step .n {
-    font-size: 64px; font-weight: 800; letter-spacing: -0.04em; line-height: 1;
-    background: linear-gradient(180deg, rgba(52, 211, 190, 0.85), rgba(52, 211, 190, 0.12));
-    -webkit-background-clip: text; background-clip: text; color: transparent;
-  }
-  .step h3 { margin-top: 20px; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
-  .step p { margin-top: 10px; color: var(--muted); font-size: 14.5px; }
+  .gallery-grid .shot-card.wide { grid-column: span 2; }
 
   /* ---------- install ---------- */
   .install-panel {
-    margin-top: 70px; border-radius: 28px; padding: 72px 64px;
-    border: 1px solid rgba(52, 211, 190, 0.22);
+    border-radius: 26px; padding: 58px 48px;
+    border: 1px solid rgba(45, 212, 191, 0.24);
     background:
-      radial-gradient(ellipse 70% 120% at 15% 0%, rgba(52, 211, 190, 0.09), transparent 60%),
-      radial-gradient(ellipse 60% 120% at 90% 100%, rgba(94, 164, 255, 0.06), transparent 60%),
+      radial-gradient(ellipse 70% 110% at 15% 0%, rgba(45, 212, 191, 0.1), transparent 60%),
+      radial-gradient(ellipse 65% 110% at 90% 100%, rgba(129, 140, 248, 0.08), transparent 60%),
       var(--bg-2);
     text-align: center;
   }
-  .install-panel .cta-row { display: flex; gap: 16px; justify-content: center; margin-top: 40px; flex-wrap: wrap; }
+  .platform-grid {
+    margin-top: 36px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; text-align: left;
+  }
+  .plat-card {
+    padding: 20px; border-radius: 16px;
+    border: 1px solid var(--line-strong); background: rgba(7, 9, 11, 0.56);
+    display: flex; flex-direction: column; gap: 10px;
+    transition: border-color 0.25s, transform 0.25s var(--ease);
+  }
+  .plat-card:hover { border-color: rgba(45, 212, 191, 0.45); transform: translateY(-2px); }
+  .plat-card strong { font-size: 15px; font-weight: 700; }
+  .plat-card span { font-size: 12.5px; color: var(--muted); }
+  .plat-links { margin-top: auto; padding-top: 6px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .plat-links a {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    background: rgba(45, 212, 191, 0.14); color: #9df6e8;
+    border: 1px solid rgba(45, 212, 191, 0.26);
+    transition: background 0.2s;
+  }
+  .plat-links a:hover { background: rgba(45, 212, 191, 0.24); }
+  .plat-links a.sec {
+    background: rgba(255, 255, 255, 0.05); color: var(--text);
+    border-color: var(--line-strong);
+  }
+  .plat-links a.sec:hover { background: rgba(255, 255, 255, 0.1); }
+
   .install-note {
-    margin: 34px auto 0; max-width: 640px;
-    padding: 18px 22px; border-radius: 14px; text-align: left;
-    border: 1px solid rgba(255, 200, 100, 0.25); background: rgba(255, 200, 100, 0.05);
-    color: #d8c9a8; font-size: 14px; display: flex; gap: 14px;
+    margin: 28px auto 0; max-width: 780px;
+    padding: 16px 20px; border-radius: 13px; text-align: left;
+    border: 1px solid rgba(245, 158, 11, 0.28); background: rgba(245, 158, 11, 0.06);
+    color: #e2cfa4; font-size: 13.5px; display: flex; gap: 12px; align-items: flex-start;
   }
-  .install-note svg { flex: none; color: #e8c47a; margin-top: 2px; }
-  .install-note code, .src code {
-    font-family: "JetBrains Mono", monospace; font-size: 12.5px;
-    background: rgba(0, 0, 0, 0.45); padding: 3px 8px; border-radius: 7px;
-    border: 1px solid var(--line); color: #bfe9e2; white-space: nowrap;
-  }
-  .src { margin-top: 44px; text-align: left; border-top: 1px solid var(--line); padding-top: 36px; }
-  .src h3 { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 16px; color: var(--text); }
+  .install-note svg { flex: none; color: #f59e0b; margin-top: 2px; }
+
+  .src { margin-top: 34px; text-align: left; border-top: 1px solid var(--line); padding-top: 28px; }
+  .src h3 { font-size: 14.5px; font-weight: 700; margin-bottom: 12px; color: var(--text); }
   .src pre {
-    font-family: "JetBrains Mono", monospace; font-size: 13px; line-height: 1.85;
-    background: rgba(0, 0, 0, 0.4); border: 1px solid var(--line);
-    border-radius: 16px; padding: 24px 28px; overflow-x: auto; color: #b7c6c2;
+    font-family: "JetBrains Mono", monospace; font-size: 12.5px; line-height: 1.8;
+    background: rgba(0, 0, 0, 0.45); border: 1px solid var(--line);
+    border-radius: 14px; padding: 18px 22px; overflow-x: auto; color: #c1d0cd;
   }
   .src pre .c { color: var(--faint); }
 
   /* ---------- footer ---------- */
-  footer { border-top: 1px solid var(--line); padding: 56px 0 64px; }
-  .foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 40px; flex-wrap: wrap; }
-  .foot .brand { font-size: 15px; }
-  .foot-links { display: flex; gap: 56px; flex-wrap: wrap; }
-  .foot-col strong { display: block; font-size: 13px; font-weight: 600; margin-bottom: 14px; color: var(--text); }
-  .foot-col a { display: block; color: var(--muted); font-size: 13.5px; padding: 4px 0; transition: color 0.2s; }
+  footer { border-top: 1px solid var(--line); padding: 48px 0 56px; }
+  .foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 36px; flex-wrap: wrap; }
+  .foot-links { display: flex; gap: 48px; flex-wrap: wrap; }
+  .foot-col strong { display: block; font-size: 12.5px; font-weight: 700; margin-bottom: 12px; color: var(--text); }
+  .foot-col a { display: block; color: var(--muted); font-size: 13.5px; padding: 3px 0; transition: color 0.2s; }
   .foot-col a:hover { color: var(--accent); }
-  .foot-base { margin-top: 48px; color: var(--faint); font-size: 13px; display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+  .foot-base {
+    margin-top: 40px; padding-top: 22px; border-top: 1px solid var(--line);
+    color: var(--faint); font-size: 12.5px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
 
-  /* ---------- reveal on scroll ---------- */
-  .reveal { opacity: 0; transform: translateY(28px); transition: opacity 0.9s var(--ease), transform 0.9s var(--ease); }
+  /* ---------- lightbox ---------- */
+  .lightbox {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(3, 5, 7, 0.9); backdrop-filter: blur(14px);
+    display: none; align-items: center; justify-content: center; flex-direction: column;
+    padding: 28px; gap: 14px;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img {
+    max-width: min(94vw, 1520px); max-height: 84vh;
+    border-radius: 14px; border: 1px solid var(--line-strong);
+    box-shadow: 0 40px 120px rgba(0, 0, 0, 0.85);
+  }
+  .lightbox-cap { color: var(--muted); font-size: 13.5px; text-align: center; max-width: 780px; }
+  .lightbox-close {
+    position: fixed; top: 18px; right: 22px;
+    width: 38px; height: 38px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid var(--line-strong);
+    display: grid; place-items: center; color: var(--text); font-size: 18px;
+  }
+  .lightbox-close:hover { background: rgba(255, 255, 255, 0.16); }
+
+  /* ---------- scroll reveal ---------- */
+  .reveal { opacity: 0; transform: translateY(22px); transition: opacity 0.75s var(--ease), transform 0.75s var(--ease); }
   .reveal.visible { opacity: 1; transform: none; }
-  .reveal-late { transition-delay: 0.12s; }
-  .reveal-later { transition-delay: 0.24s; }
 
-  @media (max-width: 1000px) {
+  @media (max-width: 1080px) {
     .nav-links { display: none; }
+    .metrics-grid, .platform-grid { grid-template-columns: repeat(2, 1fr); }
+    .bento-6, .gallery-grid { grid-template-columns: repeat(2, 1fr); }
+    .gallery-grid .shot-card.wide { grid-column: span 2; }
   }
-  @media (max-width: 940px) {
-    .hero { padding-top: 90px; }
-    .hero h1 { font-size: 44px; }
-    .split, .split.flip { grid-template-columns: 1fr; gap: 48px; }
+  @media (max-width: 880px) {
+    .split, .split.flip, .bots-showcase { grid-template-columns: 1fr; gap: 36px; }
     .split.flip .split-text { order: 0; }
-    .cards { grid-template-columns: 1fr; }
-    .steps { grid-template-columns: 1fr; }
-    .stats-grid { grid-template-columns: repeat(2, 1fr); }
-    .duo { grid-template-columns: 1fr; }
-    .duo .shot:nth-child(2) { transform: none; }
-    section { padding: 100px 0; }
-    .install-panel { padding: 48px 28px; }
+    section { padding: 72px 0; }
+    .install-panel { padding: 38px 22px; }
   }
-
-  @media (max-width: 600px) {
-    .hero-cta { margin-top: 22px; }
-    .hero-cta a:not(.mobile-download) { display: none; }
-    .hero-cta .mobile-download { display: inline-flex; }
-    .hero-shot-wrap { margin-top: 28px; }
+  @media (max-width: 620px) {
+    .container { padding: 0 18px; }
+    .metrics-grid, .bento-6, .gallery-grid, .platform-grid { grid-template-columns: 1fr; }
+    .gallery-grid .shot-card.wide { grid-column: span 1; }
+    .nav-actions .btn-primary { display: none; }
   }
-
   @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-    html { scroll-behavior: auto; }
-    .reveal, .rise { opacity: 1 !important; transform: none !important; }
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    .reveal { opacity: 1 !important; transform: none !important; }
   }
 </style>
 </head>
 <body>
 
-<div class="stage">
+<div class="stage" aria-hidden="true">
   <div class="grid"></div>
   <div class="orb orb-a"></div>
   <div class="orb orb-b"></div>
+  <div class="orb orb-c"></div>
 </div>
 
 <nav id="nav">
@@ -385,331 +497,370 @@
       omp GUI
     </a>
     <div class="nav-links">
-      <a href="#tabs">Sessions</a>
-      <a href="#dock">Dock</a>
-      <a href="#tasks">Tasks</a>
-      <a href="#themes">Themes</a>
-      <a href="#management">Management</a>
-      <a href="#native">Native</a>
-      <a href="#updates">Updates</a>
-      <a href="#install">Install</a>
-      <a href="https://github.com/nornzach/oh-my-pi-gui">GitHub</a>
+      <a href="#bots" data-i18n="nav.bots">Bots</a>
+      <a href="#workspace" data-i18n="nav.workspace">Workspace</a>
+      <a href="#tasks" data-i18n="nav.tasks">Tasks</a>
+      <a href="#ecosystem" data-i18n="nav.ecosystem">Ecosystem</a>
+      <a href="#install" data-i18n="nav.install">Download</a>
+      <a href="https://github.com/nornzach/oh-my-pi-gui" target="_blank" rel="noreferrer">GitHub</a>
     </div>
-    <a class="btn btn-primary btn-sm" href="#install">Choose a build <span data-omp-version>v1.1.0</span></a>
+    <div class="nav-actions">
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" data-lang-btn="en" aria-pressed="true">EN</button>
+        <button type="button" data-lang-btn="zh" aria-pressed="false">中文</button>
+      </div>
+      <a class="btn btn-primary btn-sm" href="#install"><span data-i18n="nav.download">Download</span> <span data-omp-version>v1.9.0</span></a>
+    </div>
   </div>
 </nav>
 
 <header class="hero" id="top">
   <div class="container">
-    <div class="hero-badge rise d1"><span class="dot"></span><span data-omp-version>v1.1.0</span> · <span data-omp-release-date>Nov 2026</span></div>
-    <h1 class="rise d2">omp for desktop</h1>
-    <p class="sub rise d3">Bring conversations from different workspaces into one folder. Switch projects while agents keep running, then pick up the review with their changes and task progress beside the conversation.</p>
-    <div class="hero-cta rise d4">
-      <a class="btn btn-primary mobile-download" href="#install">Choose a desktop build</a>
-      <a class="btn btn-primary" data-omp-dmg="arm64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-arm64.dmg">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        Download for macOS <span class="btn-sub">Apple Silicon</span>
-      </a>
-      <a class="btn btn-ghost" data-omp-dmg="x64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.dmg">Intel build <span class="btn-sub">macOS x64</span></a>
-      <a class="btn btn-ghost" data-omp-win href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-setup.exe">Windows build <span class="btn-sub">x64 installer</span></a>
+    <div class="hero-badge">
+      <span class="dot"></span>
+      <span data-omp-version>v1.9.0</span>
+      <span>·</span>
+      <span data-i18n="hero.badge">OMP Core 19.8.14 · 20× Faster Thin-Shell Startup</span>
     </div>
-    <p class="hero-fine rise d5">Bundled sidecar — no agent, bun, or Node to install · <a href="https://github.com/nornzach/oh-my-pi-gui/releases">All releases</a> · <a href="#install">Build from source</a></p>
-    <div class="hero-shot-wrap rise d5">
-      <div class="hero-shot" id="tilt">
-        <img src="assets/dock-agents.webp" alt="An accessibility review in omp: nested session folders on the left, keyboard and label checks in the conversation, and three delegated agents on the right" loading="eager" />
+    <h1><span data-i18n="hero.h1a">Parallel coding agents &amp;</span><br><span class="grad" data-i18n="hero.h1b">autonomous bot teams.</span></h1>
+    <p class="sub" data-i18n="hero.sub">One fast desktop home for real omp coding sessions, Git worktrees, diff review, and persistent multi-bot teams that delegate work, run quiet routines, and collaborate in group rooms — locally, in Docker, or on remote VPS hosts.</p>
+    <div class="hero-cta">
+      <a class="btn btn-primary" data-omp-dmg="arm64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0-arm64.dmg">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span data-i18n="cta.macArm">macOS Apple Silicon</span> <span class="btn-sub">arm64</span>
+      </a>
+      <a class="btn btn-ghost" data-omp-win href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0-setup.exe"><span data-i18n="cta.win">Windows</span> <span class="btn-sub">x64</span></a>
+      <a class="btn btn-ghost" data-omp-linux href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0.AppImage"><span data-i18n="cta.linux">Linux</span> <span class="btn-sub">AppImage</span></a>
+      <a class="btn btn-ghost" href="#install" data-i18n="cta.all">All platforms</a>
+    </div>
+    <p class="hero-fine">
+      <span data-i18n="hero.fine">Bundled omp sidecar — zero Bun, Node, or CLI install required</span> ·
+      <a href="https://github.com/nornzach/oh-my-pi-gui/releases" target="_blank" rel="noreferrer" data-i18n="hero.releases">Release notes</a> ·
+      <a href="https://github.com/nornzach/oh-my-pi-gui#readme" target="_blank" rel="noreferrer">README</a>
+    </p>
+
+    <div class="stage-switcher" role="tablist" aria-label="Workspace previews">
+      <button type="button" role="tab" data-hero-tab="bots" aria-selected="true" data-i18n="hero.tab.bots">Autonomous Bots</button>
+      <button type="button" role="tab" data-hero-tab="group" aria-selected="false" data-i18n="hero.tab.group">Multi-Bot Group</button>
+      <button type="button" role="tab" data-hero-tab="coding" aria-selected="false" data-i18n="hero.tab.coding">Coding Workspace</button>
+      <button type="button" role="tab" data-hero-tab="diff" aria-selected="false" data-i18n="hero.tab.diff">Diff &amp; Git Review</button>
+    </div>
+
+    <div class="hero-frame-wrap">
+      <div class="window-frame" data-lightbox-trigger>
+        <img id="hero-img" src="assets/bots-workspace.webp" alt="omp GUI Autonomous Bots workspace with Chief Orchestrator Atlas, specialist delegations, routine proposals, and file watch triggers" loading="eager" />
+        <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
       </div>
-      <p class="hero-fine">Aurora Web · accessibility release review. Captured in omp 1.1.0 with a fictional project, accounts and usage data.</p>
+      <div class="frame-caption">
+        <span id="hero-caption" data-i18n="hero.cap.bots">Synthetic Aurora Web demo · Chief Orchestrator Atlas delegating #W1/#W2 audits to Nova &amp; Scout with pending Routine Proposal &amp; File Watch Triggers.</span>
+      </div>
     </div>
   </div>
 </header>
 
-<div class="marquee" aria-hidden="true">
-  <div class="marquee-track" id="marquee">
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="3" width="18" height="18" rx="4"/></svg>Parallel session tabs</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9"/></svg>Independent agent processes</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Background execution</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Structured job coordination</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="4" width="18" height="17" rx="3"/><line x1="3" y1="9" x2="21" y2="9"/><path d="M12 13v3l2 1"/></svg>Scheduled tasks</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="15" y1="4" x2="15" y2="20"/></svg>Overview drawer</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>Find in conversation</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/></svg>Live voice mode</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>Real-time collaboration</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>Debugger console</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>Command palette</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>Three-step auto-update</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>Crash recovery &amp; diagnostics</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>Session stats</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Provider &amp; login management</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M3 12h18"/><path d="m15 6 6 6-6 6"/></svg>Fetch provider models</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1"/><circle cx="16" cy="10" r="1"/></svg>Theme editor</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>Security Center</span>
-    <span class="chip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="9"/></svg>Skills &amp; MCP management</span>
-  </div>
-</div>
-
-<section class="stats">
+<section class="metrics">
   <div class="container">
-    <div class="stats-grid">
-      <div class="stat reveal"><div class="num"><em>0</em></div><div class="lbl">Runtimes to install — the sidecar ships inside the app</div></div>
-      <div class="stat reveal reveal-late"><div class="num"><span class="count" data-to="14">0</span><em>+</em></div><div class="lbl">Native RPC dialogs, from providers to process control</div></div>
-      <div class="stat reveal reveal-late"><div class="num"><span class="count" data-to="2">0</span><em>×</em></div><div class="lbl">Parallel agents observed live in one window</div></div>
-      <div class="stat reveal reveal-later"><div class="num"><span class="count" data-to="3">0</span></div><div class="lbl">Steps from update banner to restarted app</div></div>
+    <div class="metrics-grid">
+      <div class="metric reveal">
+        <div class="metric-val mono">183<em>ms</em></div>
+        <div class="metric-title" data-i18n="m1.title">20.6× faster cold sidecar boot</div>
+        <div class="metric-sub" data-i18n="m1.sub">Thin-shell rpc-ui startup down from 3.77s with lazy hydration &amp; non-blocking background commands.</div>
+      </div>
+      <div class="metric reveal">
+        <div class="metric-val mono"><em>−</em>85%</div>
+        <div class="metric-title" data-i18n="m2.title">Lighter eager renderer bundle</div>
+        <div class="metric-sub" data-i18n="m2.sub">Minified &amp; code-split from 18.67 MB to 2.83 MB — instant launch, zero UI stutter on long transcripts.</div>
+      </div>
+      <div class="metric reveal">
+        <div class="metric-val mono"><em>0</em></div>
+        <div class="metric-title" data-i18n="m3.title">External runtimes to install</div>
+        <div class="metric-sub" data-i18n="m3.sub">Official omp Core sidecar ships inside every macOS, Windows, and Linux package.</div>
+      </div>
+      <div class="metric reveal">
+        <div class="metric-val mono"><em>5</em></div>
+        <div class="metric-title" data-i18n="m4.title">Full UI &amp; schema languages</div>
+        <div class="metric-sub" data-i18n="m4.sub">English, 中文, 한국어, Русский, and ไทย — switchable live from the footer or Settings.</div>
+      </div>
     </div>
   </div>
 </section>
 
-<section id="tabs">
+<section class="bots-band" id="bots">
+  <div class="container">
+    <div class="center reveal">
+      <span class="eyebrow purple" data-i18n="bots.eyebrow">Autonomous Bots OS</span>
+      <h2 data-i18n="bots.h2">Your own team of specialist AI bots</h2>
+      <p class="lead" data-i18n="bots.lead">Go beyond single-shot chat. Spin up a persistent Chief Orchestrator and specialist sub-bots with distinct models, expressive vector avatars, shared memory, MCP connectors, file watches, and scheduled routines — running locally with zero Docker or deployed to a remote server.</p>
+    </div>
+
+    <div class="bots-showcase">
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img data-locale-img="bots-workspace" src="assets/bots-workspace.webp" alt="Autonomous Bots workspace showing Chief Orchestrator Atlas, Nova and Scout delegations, Routine Proposal, and File Watch Triggers" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <span class="shot-tag" data-i18n="bots.card1.tag">Delegation &amp; Routines</span>
+          <h3 data-i18n="bots.card1.title">Chief Orchestrator + Structured Specialist Delegation</h3>
+          <p data-i18n="bots.card1.desc">Ask Atlas once. It dispatches traceable #W1/#W2 audits to Nova (UI &amp; Accessibility) and Scout (Security &amp; QA), synthesizes their verified reports, and proposes a quiet weekday routine you confirm with one click.</p>
+        </div>
+      </article>
+
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img data-locale-img="bots-group" src="assets/bots-group.webp" alt="Multi-bot Group Room Release Desk with Atlas, Nova, Scout, and Pulse collaborating alongside pinned Group Persistent Memory" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <span class="shot-tag indigo" data-i18n="bots.card2.tag">Group Rooms &amp; Shared Memory</span>
+          <h3 data-i18n="bots.card2.title">Multi-Bot War Rooms with Persistent Memory</h3>
+          <p data-i18n="bots.card2.desc">Put specialists in one channel, @mention anyone in the thread, and pin release gates or preferences into Group, Team, and User memory scopes so every bot shares context automatically.</p>
+        </div>
+      </article>
+    </div>
+
+    <div class="bento-6">
+      <div class="bento-item reveal">
+        <div class="bento-ico">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        </div>
+        <h4 data-i18n="bots.b1.t">Local, Docker &amp; Remote Native Hosts</h4>
+        <p data-i18n="bots.b1.d">Start instantly on your desktop (zero Docker), isolate bots inside local Docker containers, or deploy to a remote macOS/Linux VPS in Native or Docker mode over SSH.</p>
+      </div>
+      <div class="bento-item reveal">
+        <div class="bento-ico indigo">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </div>
+        <h4 data-i18n="bots.b2.t">One-Click Local → Remote Migration</h4>
+        <p data-i18n="bots.b2.d">Promote local bots to an always-on server in one flow: migrates bots, workspaces with path rewriting, auth, MCP headers, plugins, nested skills, and routines.</p>
+      </div>
+      <div class="bento-item reveal">
+        <div class="bento-ico">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </div>
+        <h4 data-i18n="bots.b3.t">Quiet Routines, File Watches &amp; Webhooks</h4>
+        <p data-i18n="bots.b3.d">Describe schedules in plain language, suppress noise when all checks are green, react to local file globs (src/**/*.css), or trigger remote bots via rate-limited webhooks.</p>
+      </div>
+      <div class="bento-item reveal">
+        <div class="bento-ico indigo">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/></svg>
+        </div>
+        <h4 data-i18n="bots.b4.t">Live MCP &amp; Marketplace Connectors</h4>
+        <p data-i18n="bots.b4.d">Bind MCP tools and omp plugins per bot or group, test connections inline with latency badges, and complete OAuth flows without leaving the Bot workspace.</p>
+      </div>
+      <div class="bento-item reveal">
+        <div class="bento-ico">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        </div>
+        <h4 data-i18n="bots.b5.t">Smart Risk Guard &amp; Spend Budgets</h4>
+        <p data-i18n="bots.b5.d">Configure Smart Auto, Workspace Auto, Full Auto, or Ask per bot, set daily &amp; per-run USD caps, and audit every escalation in the Activity drawer.</p>
+      </div>
+      <div class="bento-item reveal">
+        <div class="bento-ico indigo">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+        </div>
+        <h4 data-i18n="bots.b6.t">Expressive Vector Avatars &amp; Self-Config</h4>
+        <p data-i18n="bots.b6.d">Give every specialist a distinct animated shape and palette (Brain, Star, Shield, Rocket, Cat, and more) plus guarded self-configuration and sub-bot creation.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="workspace">
   <div class="container split">
     <div class="split-text reveal">
-      <span class="eyebrow">Session Tabs</span>
-      <h2>Sessions that never block each other</h2>
-      <p class="lead">Every tab owns a full agent process. Kick off a long task, switch to another tab, and let it finish on its own — the titlebar keeps a live heartbeat so you always know what's running.</p>
+      <span class="eyebrow" data-i18n="ws.eyebrow">Refined Coding Workspace</span>
+      <h2 data-i18n="ws.h2">Maximum canvas. Zero chrome clutter.</h2>
+      <p class="lead" data-i18n="ws.lead">v1.9.0 merges tabs and controls into a single 36px top bar, hides the activity rail automatically when idle, and keeps secondary pages below the tab strip so running sessions never disappear.</p>
       <div class="points">
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="3" y1="9" x2="21" y2="9"/></svg></span>
-          <div><strong>Independent processes</strong><p>A crash or hang in one tab never touches the others.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="12" y1="4" x2="12" y2="20"/></svg></span>
+          <div><strong data-i18n="ws.p1.t">Parallel sidecars, Worktrees &amp; Split View</strong><p data-i18n="ws.p1.d">Run isolated agent processes per tab, spin up fresh Git worktrees with ⌥T, or compare two live sessions side by side.</p></div>
         </div>
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="12" y1="4" x2="12" y2="20"/></svg></span>
-          <div><strong>Two-session split view</strong><p>Drag a tab into the workspace to run two isolated sessions side by side or stacked.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></span>
+          <div><strong data-i18n="ws.p2.t">Session Folders (Spaces)</strong><p data-i18n="ws.p2.d">Organize active tabs across dedicated workspaces — each folder remembers its own tab order without duplicating processes.</p></div>
         </div>
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
-          <div><strong>Folder-specific tabs</strong><p>Keep a session in several folders without starting a second process. Each folder remembers its own tab order.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>
+          <div><strong data-i18n="ws.p3.t">Segmented Git Diff, Editor, Terminal &amp; Browser</strong><p data-i18n="ws.p3.d">Jump straight to uncommitted changes from the header badge, toggle Working Tree vs Session Edits, edit files with CodeMirror, and share live PTY terminals &amp; DevTools browser tabs with the agent.</p></div>
         </div>
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-          <div><strong>Ownership guard</strong><p>Live sessions are locked against accidental takeover.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></span>
+          <div><strong data-i18n="ws.p4.t">Per-Turn Checkpoints &amp; Quick Launcher</strong><p data-i18n="ws.p4.d">Fast index-reusing workspace checkpoints let you rewind code with a branch, while ⇧⌘Space fires prompts from any desktop app.</p></div>
         </div>
       </div>
     </div>
-    <figure class="shot reveal reveal-late">
-      <img src="assets/split-view.webp" alt="Two sessions side by side in a split view" loading="lazy" />
-      <figcaption>Two tabs side by side — each one runs its own agent process.</figcaption>
-    </figure>
+
+    <div class="reveal">
+      <div class="tab-bar" role="tablist" aria-label="Coding workspace views">
+        <button type="button" role="tab" data-ws-tab="diff" aria-selected="true" data-i18n="ws.t1">Diff &amp; Git</button>
+        <button type="button" role="tab" data-ws-tab="split" aria-selected="false" data-i18n="ws.t2">Split View</button>
+        <button type="button" role="tab" data-ws-tab="activity" aria-selected="false" data-i18n="ws.t3">Live Subagents</button>
+        <button type="button" role="tab" data-ws-tab="context" aria-selected="false" data-i18n="ws.t4">Context Audit</button>
+      </div>
+      <div class="window-frame" data-lightbox-trigger>
+        <img id="ws-img" src="assets/workspace-diff.webp" alt="Diff review panel beside coding conversation" loading="lazy" />
+        <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+      </div>
+    </div>
   </div>
 </section>
 
-<section id="dock" style="padding-top: 40px;">
+<section id="tasks" style="padding-top: 24px;">
   <div class="container split flip">
     <div class="split-text reveal">
-      <span class="eyebrow">Session activity</span>
-      <h2>Keep the review beside the work</h2>
-      <p class="lead">Leave the transcript free for the answer. The right-hand rail shows task progress and child agents. Open it for details, or switch sessions to restore that conversation’s own panel.</p>
+      <span class="eyebrow" data-i18n="tasks.eyebrow">Scheduled Tasks &amp; Insights</span>
+      <h2 data-i18n="tasks.h2">Background engineering on autopilot</h2>
+      <p class="lead" data-i18n="tasks.lead">Turn recurring checks or dependency updates into scheduled tasks with isolated Git worktrees, automatic test verification, a review queue, and 30-day cost &amp; reliability analytics.</p>
       <div class="points">
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>
-          <div><strong>Live todo &amp; plan cards</strong><p>Edit tasks, review plans, approve steps, and preserve todo changes in the transcript.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
+          <div><strong data-i18n="tasks.p1.t">Isolated Worktrees &amp; Verify Commands</strong><p data-i18n="tasks.p1.d">Run read-only audits or let tasks edit in a dedicated Git worktree, run bun test, and wait in the Review queue before touching main.</p></div>
         </div>
         <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg></span>
-          <div><strong>Focused large-list views</strong><p>Summarize busy Todo and Agents cards, then expand one card to inspect every row while the composer stays visible.</p></div>
+          <span class="ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span>
+          <div><strong data-i18n="tasks.p2.t">30-Day Insights &amp; Cost Breakdown</strong><p data-i18n="tasks.p2.d">Track runs per day, success rates, per-task USD spend, and transient failures at a glance.</p></div>
         </div>
       </div>
     </div>
-    <div class="duo reveal reveal-late">
-      <figure class="shot">
-        <img src="assets/overview.webp" alt="Session overview with a context breakdown, changed files and agents alongside the review" loading="lazy" />
-        <figcaption>In the demo project, two changed files and their reviewers share one overview.</figcaption>
-      </figure>
-      <figure class="shot">
-        <img src="assets/agent-hub.webp" alt="Agent Hub listing completed, running and parked subagents with pause and abort controls" loading="lazy" />
-        <figcaption>Agent Hub lists every subagent with pause, abort and revive controls.</figcaption>
-      </figure>
+    <div class="bots-showcase" style="margin-top: 0;">
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/scheduled-tasks.webp" alt="Scheduled tasks list and run history" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+      </article>
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/task-insights.webp" alt="Scheduled tasks insights dashboard" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+      </article>
     </div>
   </div>
 </section>
 
-<section id="tasks" style="padding-top: 40px;">
-  <div class="container split">
-    <div class="split-text reveal">
-      <span class="eyebrow">Scheduled Tasks</span>
-      <h2>Recurring work that runs in the background</h2>
-      <p class="lead">Ask the agent to do something on a schedule ("check the dashboard every weekday at 9") and it sets the task up right away, or create one from the sidebar. Every run ends with a short report.</p>
-      <div class="points">
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-          <div><strong>Read-only or its own worktree</strong><p>Read-only runs only look. Workspace runs edit in a separate Git worktree, can run a shell check, and wait in a review queue before anything reaches your branch.</p></div>
-        </div>
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span>
-          <div><strong>Insights</strong><p>Runs per day, success rate, cost by task and recent failures over 7, 30 or 90 days.</p></div>
-        </div>
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
-          <div><strong>No surprise catch-up</strong><p>Tasks run while omp is open. Slots the computer slept through are recorded as missed, never replayed.</p></div>
-        </div>
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg></span>
-          <div><strong>A bell for finished runs</strong><p>The header lists runs that finished, with a count of the ones you have not opened. Set a task's depth to one pass, keep working to a goal, or research over several rounds.</p></div>
-        </div>
-      </div>
-    </div>
-    <div class="duo reveal reveal-late">
-      <figure class="shot">
-        <img src="assets/scheduled-tasks.webp" alt="Scheduled tasks window with a weekday dashboard check and its run history" loading="lazy" />
-        <figcaption>Each task keeps its schedule, access level and run history.</figcaption>
-      </figure>
-      <figure class="shot">
-        <img src="assets/task-insights.webp" alt="Scheduled task insights with runs per day, success rate and cost by task" loading="lazy" />
-        <figcaption>Insights sums up the last 30 days across every task.</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
-
-<section id="themes" style="padding-top: 40px;">
+<section id="ecosystem" style="padding-top: 32px;">
   <div class="container">
     <div class="center reveal">
-      <span class="eyebrow">Themes &amp; Providers</span>
-      <h2>Your colors, your endpoints</h2>
-      <p class="lead" style="max-width: 600px;">Make a theme by picking a few colors and watching a live preview. Add a provider by pointing at its URL and choosing from the models it reports. Neither one asks you to edit a file by hand.</p>
+      <span class="eyebrow" data-i18n="eco.eyebrow">Native Desktop Ecosystem</span>
+      <h2 data-i18n="eco.h2">Built natively for every workflow</h2>
+      <p class="lead" data-i18n="eco.lead">Grouped Settings with integrated Provider OAuth &amp; API keys, live custom Theme Editor, Agent Hub, Live Voice, Real-Time Collaboration, and Debugger Console — all in one unified shell.</p>
     </div>
-    <div class="cards">
-      <div class="card reveal">
-        <img src="assets/theme-editor.webp" alt="Theme editor with color pickers on the left and a live preview on the right" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="16" cy="10" r="1"/><path d="M12 21c-1.5 0-2-1-2-2s1-2 2-2h2a3 3 0 0 0 3-3"/></svg>Theme editor</h3>
-          <p>Pick colors for the background, text, accent and more, or generate matching surfaces from one accent. Every other color follows.</p>
+
+    <div class="gallery-grid">
+      <article class="shot-card wide reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/settings.webp" alt="Grouped Settings window with 5-language switcher and semantic navigation sections" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
         </div>
-      </div>
-      <div class="card reveal">
-        <img src="assets/fetch-models.webp" alt="Add provider form listing models fetched from an endpoint, each with a checkbox" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Fetch models</h3>
-          <p>Pull the list from your endpoint, pick the models you want, and edit any row before saving.</p>
+        <div class="shot-body">
+          <h3 data-i18n="eco.c1.t">Grouped Settings &amp; Unified Provider Setup</h3>
+          <p data-i18n="eco.c1.d">Semantic sidebar groups, live 5-language switching, visual Bash auto-approval rules, and direct OAuth/API-key/custom-endpoint setup right inside Settings → Providers.</p>
         </div>
-      </div>
+      </article>
+
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/theme-editor.webp" alt="Custom Theme Editor with live preview" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <h3 data-i18n="eco.c2.t">Visual Theme Editor</h3>
+          <p data-i18n="eco.c2.d">12 built-in themes plus a live color builder that derives harmonious contrast-checked surfaces from a single accent.</p>
+        </div>
+      </article>
+
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/fetch-models.webp" alt="Custom provider endpoint with auto-fetched models" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <h3 data-i18n="eco.c3.t">Auto-Fetch Custom Models</h3>
+          <p data-i18n="eco.c3.d">Point at any OpenAI or Anthropic compatible endpoint, fetch available models, and assign roles without hand-editing YAML.</p>
+        </div>
+      </article>
+
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/agent-hub.webp" alt="Agent Hub monitoring active and parked subagents" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <h3 data-i18n="eco.c4.t">Agent Hub &amp; Model Roles</h3>
+          <p data-i18n="eco.c4.d">Inspect subagent DAGs, pause/revive parked agents, and compare models with multi-role assignments.</p>
+        </div>
+      </article>
+
+      <article class="shot-card reveal">
+        <div class="shot-media" data-lightbox-trigger>
+          <img src="assets/04-voice.webp" alt="Live voice mode dialog" loading="lazy" />
+          <span class="zoom-pill" data-i18n="ui.zoom">Click to inspect full screen</span>
+        </div>
+        <div class="shot-body">
+          <h3 data-i18n="eco.c5.t">Live Voice, Collab &amp; Debugger</h3>
+          <p data-i18n="eco.c5.d">Real-time speech dictation &amp; voice sessions, relay team sharing, and native stack-frame debugging.</p>
+        </div>
+      </article>
     </div>
   </div>
 </section>
 
-<section id="management" style="padding-top: 40px;">
-  <div class="container">
-    <div class="center reveal">
-      <span class="eyebrow">Native Management</span>
-      <h2>The command line is no longer the settings screen</h2>
-      <p class="lead" style="max-width: 680px;">Configure the agent from dedicated, responsive surfaces. Selection and status carry the color; the rest stays clean, readable, and sized to your window.</p>
-    </div>
-    <div class="steps">
-      <div class="step reveal"><div class="n">01</div><h3>Skills &amp; MCP</h3><p>Inspect complete skill instructions, control scopes, add servers, test connections, and reauthorize without editing config files by hand.</p></div>
-      <div class="step reveal reveal-late"><div class="n">02</div><h3>Security &amp; SSH</h3><p>Audit the current repository, review findings with evidence, and maintain reusable remote hosts from one operations area.</p></div>
-      <div class="step reveal reveal-later"><div class="n">03</div><h3>One update surface</h3><p>See GUI and omp versions together, resolve update errors clearly, and install a verified package with its published metadata.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="native" style="padding-top: 40px;">
-  <div class="container">
-    <div class="center reveal">
-      <span class="eyebrow">Native, Not a Wrapper</span>
-      <h2>Real interfaces for real workflows</h2>
-      <p class="lead" style="max-width: 600px;">Voice, collaboration, debugging and commands get first-class native surfaces — not a terminal crammed into a webview.</p>
-    </div>
-    <div class="cards">
-      <div class="card reveal">
-        <img src="assets/04-voice.webp" alt="Live voice dialog with microphone levels and a transcript" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>Live voice mode</h3>
-          <p>Real-time speech sessions with live transcripts — talk to the agent while your hands stay on the keyboard.</p>
-        </div>
-      </div>
-      <div class="card reveal reveal-late">
-        <img src="assets/05-collab.webp" alt="Live collaboration dialog with share links and participants" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>Collaboration</h3>
-          <p>Bring teammates into a session and watch the agent work together, live.</p>
-        </div>
-      </div>
-      <div class="card reveal">
-        <img src="assets/06-debug.webp" alt="Debugger console with a stopped session and its stack" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>Debugger console</h3>
-          <p>See the agent's debug sessions, inspect threads and stack frames, and continue, step or stop them.</p>
-        </div>
-      </div>
-      <div class="card reveal reveal-late">
-        <img src="assets/command-palette-zh.webp" alt="Command palette in Chinese" loading="lazy" />
-        <div class="card-body">
-          <h3><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>Command palette</h3>
-          <p>Every command, dialog and setting one keystroke away — fully localized, English and Chinese included.</p>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="context" style="padding-top: 40px;">
-  <div class="container split">
-    <div class="split-text reveal">
-      <span class="eyebrow">Context &amp; Usage</span>
-      <h2>Context you can actually audit</h2>
-      <p class="lead">Context use by category — messages, tool schemas, system prompt, skills and free space — plus per-file breakdowns and live cost, the numbers behind every session.</p>
-      <div class="points">
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span>
-          <div><strong>Session statistics</strong><p>Requests, tokens, cost and cache-hit rate at a glance.</p></div>
-        </div>
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>
-          <div><strong>Context report</strong><p>Exactly which files and tools are eating your window.</p></div>
-        </div>
-        <div class="point">
-          <span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="15" y1="4" x2="15" y2="20"/></svg></span>
-          <div><strong>Overview tab</strong><p>Context by category, the workspace, changed files, running subagents and MCP servers beside the conversation.</p></div>
-        </div>
-      </div>
-    </div>
-    <figure class="shot reveal reveal-late">
-      <img src="assets/context-breakdown.webp" alt="Context popover with token use by category" loading="lazy" />
-      <figcaption>Context by category from the status bar, with the full report one click away.</figcaption>
-    </figure>
-  </div>
-</section>
-
-<section id="updates" style="padding-top: 40px;">
-  <div class="container">
-    <div class="center reveal">
-      <span class="eyebrow">Updates</span>
-      <h2>Know when a new build lands</h2>
-      <p class="lead" style="max-width: 560px;">The app checks GitHub and keeps release progress visible. macOS builds are ad-hoc signed and Windows builds are unsigned, so either platform may require a manual confirmation on first launch.</p>
-    </div>
-    <div class="steps">
-      <div class="step reveal"><div class="n">01</div><h3>Banner appears</h3><p>A new release on GitHub shows up as a quiet banner — no modal, no interruption.</p></div>
-      <div class="step reveal reveal-late"><div class="n">02</div><h3>Get the matching build</h3><p>Choose the Apple Silicon, Intel, Windows x64, or Linux x64 build from the latest GitHub Release.</p></div>
-      <div class="step reveal reveal-later"><div class="n">03</div><h3>Install and reopen</h3><p>Install the matching package for your platform, then reopen omp with your existing sessions and settings.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="install" style="padding-top: 40px;">
+<section id="install" style="padding-top: 24px;">
   <div class="container">
     <div class="install-panel reveal">
-      <span class="eyebrow" style="justify-content: center; display: inline-flex;">Install</span>
-      <h2>Up and running in a minute</h2>
-      <p class="lead" style="margin-left: auto; margin-right: auto;">Grab the build for your platform. The agent, its runtime and everything else are already inside.</p>
-      <div class="cta-row">
-        <a class="btn btn-primary" data-omp-dmg="arm64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-arm64.dmg">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          Apple Silicon <span class="btn-sub">arm64</span>
-        </a>
-        <a class="btn btn-ghost" data-omp-dmg="x64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.dmg">Intel <span class="btn-sub">x64</span></a>
-        <a class="btn btn-ghost" data-omp-win href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0-setup.exe">Windows <span class="btn-sub">x64 installer</span></a>
-        <a class="btn btn-ghost" data-omp-linux href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.1.0/omp-1.1.0.AppImage">Linux <span class="btn-sub">x64 AppImage</span></a>
-        <a class="btn btn-ghost" href="https://github.com/nornzach/oh-my-pi-gui/releases">All releases</a>
+      <span class="eyebrow" style="justify-content: center; display: inline-flex;" data-i18n="inst.eyebrow">Install</span>
+      <h2><span data-i18n="inst.h2">Download omp GUI</span> <span data-omp-version>v1.9.0</span></h2>
+      <p class="lead" style="margin-left: auto; margin-right: auto;" data-i18n="inst.lead">Everything is bundled inside the installer — shares your ~/.omp config and sessions seamlessly with the TUI.</p>
+
+      <div class="platform-grid">
+        <div class="plat-card">
+          <strong>macOS Apple Silicon</strong>
+          <span data-i18n="inst.macArm">M1 / M2 / M3 / M4 (arm64)</span>
+          <div class="plat-links">
+            <a data-omp-dmg="arm64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0-arm64.dmg">DMG</a>
+          </div>
+        </div>
+        <div class="plat-card">
+          <strong>macOS Intel</strong>
+          <span data-i18n="inst.macX64">x86_64 Macs</span>
+          <div class="plat-links">
+            <a class="sec" data-omp-dmg="x64" href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0.dmg">DMG</a>
+          </div>
+        </div>
+        <div class="plat-card">
+          <strong>Windows x64</strong>
+          <span data-i18n="inst.win">NSIS installer &amp; portable</span>
+          <div class="plat-links">
+            <a data-omp-win href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0-setup.exe">Setup.exe</a>
+            <a class="sec" data-omp-win-portable href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0-portable.exe">Portable</a>
+          </div>
+        </div>
+        <div class="plat-card">
+          <strong>Linux x64</strong>
+          <span data-i18n="inst.linux">AppImage, Debian/Ubuntu &amp; RPM</span>
+          <div class="plat-links">
+            <a data-omp-linux href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp-1.9.0.AppImage">AppImage</a>
+            <a class="sec" data-omp-deb href="https://github.com/nornzach/oh-my-pi-gui/releases/download/v1.9.0/omp_1.9.0_amd64.deb">.deb</a>
+          </div>
+        </div>
       </div>
+
       <div class="install-note">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-        <span>macOS builds are ad-hoc signed but not notarized; Windows builds are unsigned. On first launch, macOS may require right-click → <b>Open</b> or System Settings → Privacy &amp; Security → Open Anyway, and Windows may require More info → <b>Run anyway</b>.</span>
+        <span data-i18n="inst.note">macOS builds are ad-hoc signed (not notarized) and Windows builds are unsigned. On first launch, macOS may ask for right-click → Open (or Privacy &amp; Security → Open Anyway), and Windows SmartScreen may ask for More info → Run anyway.</span>
       </div>
+
       <div class="src">
-        <h3>Prefer building it yourself?</h3>
-        <pre><span class="c"># clone the fork, with the GUI nested inside</span>
+        <h3 data-i18n="inst.src">Build from source</h3>
+        <pre><span class="c"># clone the fork with the GUI repo nested at packages/gui</span>
 git clone https://github.com/nornzach/oh-my-pi.git
 cd oh-my-pi &amp;&amp; git clone https://github.com/nornzach/oh-my-pi-gui.git packages/gui
 bun install
-bun --cwd packages/gui run build:omp   <span class="c"># build the sidecar from the monorepo</span>
-bun --cwd packages/gui run package:mac:arm64 -- --publish never <span class="c"># → packages/gui/dist/*.dmg</span></pre>
+bun --cwd packages/gui run build:omp
+bun --cwd packages/gui run package:mac:arm64 -- --publish never</pre>
       </div>
     </div>
   </div>
@@ -721,118 +872,394 @@ bun --cwd packages/gui run package:mac:arm64 -- --publish never <span class="c">
       <div>
         <a class="brand" href="#top">
           <span class="brand-mark">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           </span>
           omp GUI
         </a>
-        <p style="margin-top: 14px; color: var(--faint); font-size: 13.5px; max-width: 280px;">The desktop GUI for the omp coding agent. Built on the real agent, not a reimplementation.</p>
+        <p style="margin-top: 12px; color: var(--faint); font-size: 13px; max-width: 340px;" data-i18n="foot.desc">The desktop GUI for the omp coding agent and autonomous bot teams. Screenshots are real Electron renders using synthetic Aurora Web &amp; fictional bot showcase data.</p>
       </div>
       <div class="foot-links">
         <div class="foot-col">
-          <strong>Product</strong>
-          <a href="https://github.com/nornzach/oh-my-pi-gui/releases">Releases</a>
-          <a href="https://github.com/nornzach/oh-my-pi-gui#readme">README</a>
-          <a href="#install">Install</a>
+          <strong data-i18n="foot.product">Product</strong>
+          <a href="https://github.com/nornzach/oh-my-pi-gui/releases" target="_blank" rel="noreferrer" data-i18n="foot.releases">Releases</a>
+          <a href="https://github.com/nornzach/oh-my-pi-gui#readme" target="_blank" rel="noreferrer">README</a>
+          <a href="#install" data-i18n="foot.install">Install</a>
         </div>
         <div class="foot-col">
-          <strong>Code</strong>
-          <a href="https://github.com/nornzach/oh-my-pi-gui">GUI repo</a>
-          <a href="https://github.com/nornzach/oh-my-pi">Monorepo fork</a>
-          <a href="https://github.com/can1357/oh-my-pi">Upstream omp</a>
+          <strong data-i18n="foot.code">Repositories</strong>
+          <a href="https://github.com/nornzach/oh-my-pi-gui" target="_blank" rel="noreferrer">GUI Repo</a>
+          <a href="https://github.com/nornzach/oh-my-pi" target="_blank" rel="noreferrer">Monorepo Fork</a>
+          <a href="https://github.com/can1357/oh-my-pi" target="_blank" rel="noreferrer">Upstream omp</a>
         </div>
       </div>
     </div>
     <div class="foot-base">
-      <span>© 2026 omp GUI contributors · MIT</span>
-      <span>Not affiliated with Anthropic, OpenAI, or any model provider.</span>
+      <span>© 2026 omp GUI contributors · MIT License</span>
+      <span data-i18n="foot.affil">Independent open-source desktop client; not affiliated with Anthropic, OpenAI, or Google.</span>
     </div>
   </div>
 </footer>
 
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Full-screen screenshot preview">
+  <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close">×</button>
+  <img id="lightbox-img" src="" alt="" />
+  <div class="lightbox-cap" id="lightbox-cap"></div>
+</div>
+
 <script>
-  // nav backdrop on scroll
+  const I18N = {
+    en: {
+      "nav.bots": "Bots",
+      "nav.workspace": "Workspace",
+      "nav.tasks": "Tasks",
+      "nav.ecosystem": "Ecosystem",
+      "nav.install": "Download",
+      "nav.download": "Download",
+      "hero.badge": "OMP Core 19.8.14 · 20× Faster Thin-Shell Startup",
+      "hero.h1a": "Parallel coding agents &",
+      "hero.h1b": "autonomous bot teams.",
+      "hero.sub": "One fast desktop home for real omp coding sessions, Git worktrees, diff review, and persistent multi-bot teams that delegate work, run quiet routines, and collaborate in group rooms — locally, in Docker, or on remote VPS hosts.",
+      "cta.macArm": "macOS Apple Silicon",
+      "cta.win": "Windows",
+      "cta.linux": "Linux",
+      "cta.all": "All platforms",
+      "hero.fine": "Bundled omp sidecar — zero Bun, Node, or CLI install required",
+      "hero.releases": "Release notes",
+      "hero.tab.bots": "Autonomous Bots",
+      "hero.tab.group": "Multi-Bot Group",
+      "hero.tab.coding": "Coding Workspace",
+      "hero.tab.diff": "Diff & Git Review",
+      "hero.cap.bots": "Synthetic Aurora Web demo · Chief Orchestrator Atlas delegating #W1/#W2 audits to Nova & Scout with pending Routine Proposal & File Watch Triggers.",
+      "hero.cap.group": "Synthetic Release Desk group room · Atlas, Nova, Scout & Pulse collaborating via @mentions beside pinned Group Persistent Memory.",
+      "hero.cap.coding": "Synthetic Aurora Web workspace · Refined single-row 36px top bar, Session Folders, quiet centered transcript, and live subagents rail.",
+      "hero.cap.diff": "Synthetic Aurora Web review · Non-jumping inspector tabs, segmented Working Tree | Session Edits switch, and syntax-highlighted diffs.",
+      "ui.zoom": "Click to inspect full screen",
+      "m1.title": "20.6× faster cold sidecar boot",
+      "m1.sub": "Thin-shell rpc-ui startup down from 3.77s with lazy hydration & non-blocking background commands.",
+      "m2.title": "Lighter eager renderer bundle",
+      "m2.sub": "Minified & code-split from 18.67 MB to 2.83 MB — instant launch, zero UI stutter on long transcripts.",
+      "m3.title": "External runtimes to install",
+      "m3.sub": "Official omp Core sidecar ships inside every macOS, Windows, and Linux package.",
+      "m4.title": "Full UI & schema languages",
+      "m4.sub": "English, 中文, 한국어, Русский, and ไทย — switchable live from the footer or Settings.",
+      "bots.eyebrow": "Autonomous Bots OS",
+      "bots.h2": "Your own team of specialist AI bots",
+      "bots.lead": "Go beyond single-shot chat. Spin up a persistent Chief Orchestrator and specialist sub-bots with distinct models, expressive vector avatars, shared memory, MCP connectors, file watches, and scheduled routines — running locally with zero Docker or deployed to a remote server.",
+      "bots.card1.tag": "Delegation & Routines",
+      "bots.card1.title": "Chief Orchestrator + Structured Specialist Delegation",
+      "bots.card1.desc": "Ask Atlas once. It dispatches traceable #W1/#W2 audits to Nova (UI & Accessibility) and Scout (Security & QA), synthesizes their verified reports, and proposes a quiet weekday routine you confirm with one click.",
+      "bots.card2.tag": "Group Rooms & Shared Memory",
+      "bots.card2.title": "Multi-Bot War Rooms with Persistent Memory",
+      "bots.card2.desc": "Put specialists in one channel, @mention anyone in the thread, and pin release gates or preferences into Group, Team, and User memory scopes so every bot shares context automatically.",
+      "bots.b1.t": "Local, Docker & Remote Native Hosts",
+      "bots.b1.d": "Start instantly on your desktop (zero Docker), isolate bots inside local Docker containers, or deploy to a remote macOS/Linux VPS in Native or Docker mode over SSH.",
+      "bots.b2.t": "One-Click Local → Remote Migration",
+      "bots.b2.d": "Promote local bots to an always-on server in one flow: migrates bots, workspaces with path rewriting, auth, MCP headers, plugins, nested skills, and routines.",
+      "bots.b3.t": "Quiet Routines, File Watches & Webhooks",
+      "bots.b3.d": "Describe schedules in plain language, suppress noise when all checks are green, react to local file globs (src/**/*.css), or trigger remote bots via rate-limited webhooks.",
+      "bots.b4.t": "Live MCP & Marketplace Connectors",
+      "bots.b4.d": "Bind MCP tools and omp plugins per bot or group, test connections inline with latency badges, and complete OAuth flows without leaving the Bot workspace.",
+      "bots.b5.t": "Smart Risk Guard & Spend Budgets",
+      "bots.b5.d": "Configure Smart Auto, Workspace Auto, Full Auto, or Ask per bot, set daily & per-run USD caps, and audit every escalation in the Activity drawer.",
+      "bots.b6.t": "Expressive Vector Avatars & Self-Config",
+      "bots.b6.d": "Give every specialist a distinct animated shape and palette (Brain, Star, Shield, Rocket, Cat, and more) plus guarded self-configuration and sub-bot creation.",
+      "ws.eyebrow": "Refined Coding Workspace",
+      "ws.h2": "Maximum canvas. Zero chrome clutter.",
+      "ws.lead": "v1.9.0 merges tabs and controls into a single 36px top bar, hides the activity rail automatically when idle, and keeps secondary pages below the tab strip so running sessions never disappear.",
+      "ws.p1.t": "Parallel sidecars, Worktrees & Split View",
+      "ws.p1.d": "Run isolated agent processes per tab, spin up fresh Git worktrees with ⌥T, or compare two live sessions side by side.",
+      "ws.p2.t": "Session Folders (Spaces)",
+      "ws.p2.d": "Organize active tabs across dedicated workspaces — each folder remembers its own tab order without duplicating processes.",
+      "ws.p3.t": "Segmented Git Diff, Editor, Terminal & Browser",
+      "ws.p3.d": "Jump straight to uncommitted changes from the header badge, toggle Working Tree vs Session Edits, edit files with CodeMirror, and share live PTY terminals & DevTools browser tabs with the agent.",
+      "ws.p4.t": "Per-Turn Checkpoints & Quick Launcher",
+      "ws.p4.d": "Fast index-reusing workspace checkpoints let you rewind code with a branch, while ⇧⌘Space fires prompts from any desktop app.",
+      "ws.t1": "Diff & Git",
+      "ws.t2": "Split View",
+      "ws.t3": "Live Subagents",
+      "ws.t4": "Context Audit",
+      "tasks.eyebrow": "Scheduled Tasks & Insights",
+      "tasks.h2": "Background engineering on autopilot",
+      "tasks.lead": "Turn recurring checks or dependency updates into scheduled tasks with isolated Git worktrees, automatic test verification, a review queue, and 30-day cost & reliability analytics.",
+      "tasks.p1.t": "Isolated Worktrees & Verify Commands",
+      "tasks.p1.d": "Run read-only audits or let tasks edit in a dedicated Git worktree, run bun test, and wait in the Review queue before touching main.",
+      "tasks.p2.t": "30-Day Insights & Cost Breakdown",
+      "tasks.p2.d": "Track runs per day, success rates, per-task USD spend, and transient failures at a glance.",
+      "eco.eyebrow": "Native Desktop Ecosystem",
+      "eco.h2": "Built natively for every workflow",
+      "eco.lead": "Grouped Settings with integrated Provider OAuth & API keys, live custom Theme Editor, Agent Hub, Live Voice, Real-Time Collaboration, and Debugger Console — all in one unified shell.",
+      "eco.c1.t": "Grouped Settings & Unified Provider Setup",
+      "eco.c1.d": "Semantic sidebar groups, live 5-language switching, visual Bash auto-approval rules, and direct OAuth/API-key/custom-endpoint setup right inside Settings → Providers.",
+      "eco.c2.t": "Visual Theme Editor",
+      "eco.c2.d": "12 built-in themes plus a live color builder that derives harmonious contrast-checked surfaces from a single accent.",
+      "eco.c3.t": "Auto-Fetch Custom Models",
+      "eco.c3.d": "Point at any OpenAI or Anthropic compatible endpoint, fetch available models, and assign roles without hand-editing YAML.",
+      "eco.c4.t": "Agent Hub & Model Roles",
+      "eco.c4.d": "Inspect subagent DAGs, pause/revive parked agents, and compare models with multi-role assignments.",
+      "eco.c5.t": "Live Voice, Collab & Debugger",
+      "eco.c5.d": "Real-time speech dictation & voice sessions, relay team sharing, and native stack-frame debugging.",
+      "inst.eyebrow": "Install",
+      "inst.h2": "Download omp GUI",
+      "inst.lead": "Everything is bundled inside the installer — shares your ~/.omp config and sessions seamlessly with the TUI.",
+      "inst.macArm": "M1 / M2 / M3 / M4 (arm64)",
+      "inst.macX64": "x86_64 Macs",
+      "inst.win": "NSIS installer & portable",
+      "inst.linux": "AppImage, Debian/Ubuntu & RPM",
+      "inst.note": "macOS builds are ad-hoc signed (not notarized) and Windows builds are unsigned. On first launch, macOS may ask for right-click → Open (or Privacy & Security → Open Anyway), and Windows SmartScreen may ask for More info → Run anyway.",
+      "inst.src": "Build from source",
+      "foot.desc": "The desktop GUI for the omp coding agent and autonomous bot teams. Screenshots are real Electron renders using synthetic Aurora Web & fictional bot showcase data.",
+      "foot.product": "Product",
+      "foot.releases": "Releases",
+      "foot.install": "Install",
+      "foot.code": "Repositories",
+      "foot.affil": "Independent open-source desktop client; not affiliated with Anthropic, OpenAI, or Google."
+    },
+    zh: {
+      "nav.bots": "机器人团队",
+      "nav.workspace": "编码工作区",
+      "nav.tasks": "定时任务",
+      "nav.ecosystem": "原生生态",
+      "nav.install": "下载安装",
+      "nav.download": "下载",
+      "hero.badge": "内置 OMP Core 19.8.14 · 启动提速 20×",
+      "hero.h1a": "并行编码 Agent 与",
+      "hero.h1b": "自主机器人团队。",
+      "hero.sub": "在一个极速桌面端内完成多标签并行编码、Git Worktree 隔离开发与 Diff 审查；同时组建拥有独立人格、委派协作、持久记忆与例行巡检的自主机器人团队——支持本地零 Docker、容器沙箱与远程服务器一键迁移。",
+      "cta.macArm": "macOS Apple Silicon",
+      "cta.win": "Windows",
+      "cta.linux": "Linux",
+      "cta.all": "全部平台",
+      "hero.fine": "内置完整 omp Core 二进制——无需另装 Bun、Node 或命令行工具",
+      "hero.releases": "更新日志",
+      "hero.tab.bots": "自主机器人",
+      "hero.tab.group": "多机器人群聊",
+      "hero.tab.coding": "编码工作区",
+      "hero.tab.diff": "Diff 与 Git 审查",
+      "hero.cap.bots": "Aurora Web 合成演示 · 主控总管 Atlas 向 Nova 与 Scout 派发 #W1/#W2 专项审计，并生成待确认的定时巡检提案与文件监听触发器。",
+      "hero.cap.group": "发版协同室合成演示 · Atlas、Nova、Scout、Pulse 四位机器人通过 @ 提及协同签核，右侧共享群级置顶持久记忆。",
+      "hero.cap.coding": "Aurora Web 编码演示 · 全新 36px 单层顶栏、分层会话空间、清爽居中排版与实时子 Agent 进度栏。",
+      "hero.cap.diff": "Aurora Web 变更审查 · 固定不乱跳抽屉图标、工作区/本次会话两段式切换与语法高亮统一 Diff。",
+      "ui.zoom": "点击全屏查看大图",
+      "m1.title": "冷启动提速 20.6 倍",
+      "m1.sub": "薄壳 rpc-ui 将 sidecar 冷启从 3.77s 压到 183ms，后台只读命令全异步不卡队列。",
+      "m2.title": "首屏 JS 体积瘦身 85%",
+      "m2.sub": "渲染包从 18.67 MB 压缩拆包至 2.83 MB，切页秒开、长对话流畅不掉帧。",
+      "m3.title": "外部运行时零依赖",
+      "m3.sub": "macOS、Windows、Linux 安装包全部内置对应架构的 omp Core sidecar。",
+      "m4.title": "完整 5 语言界面与设置项",
+      "m4.sub": "原生覆盖中文、English、한국어、Русский 与 ไทย，左下角或设置内实时切换。",
+      "bots.eyebrow": "自主机器人系统",
+      "bots.h2": "组建 24 小时待命的专属 AI 机器人团队",
+      "bots.lead": "不止单轮问答。你可以创建主控总管与多位专职子机器人，各自绑定不同模型、灵动矢量头像、MCP 插件、持久记忆、文件监听与静默定时巡检——本地开箱即用，也可一键部署迁移到远程服务器。",
+      "bots.card1.tag": "任务委派与定时提案",
+      "bots.card1.title": "主控总管 + 可追踪专家任务委派",
+      "bots.card1.desc": "一句话交代 Atlas，它自动把无障碍审查与安全扫描派发给 Nova（#W1）与 Scout（#W2），汇总验证结论，并在对话里直接生成“发版前守卫”定时任务提案供你一键确认。",
+      "bots.card2.tag": "多机器人群聊与持久记忆",
+      "bots.card2.title": "多专家协同群聊 + 跨层持久记忆",
+      "bots.card2.desc": "把研发、测试、安全与运维机器人拉进同一个频道，随时 @ 任意成员接力；把发版门禁与个人偏好置顶到“当前群组 / 团队共享 / 用户偏好”记忆层，全员自动对齐。",
+      "bots.b1.t": "本地零 Docker / 容器 / 远程原生主机",
+      "bots.b1.d": "桌面端本地免 Docker 即刻开跑；需要强隔离时切本机 Docker；也可通过 SSH 一键部署到远程 macOS/Linux 服务器（支持 Native 原生与 Docker 双模式）。",
+      "bots.b2.t": "本地机器人一键迁移上云",
+      "bots.b2.d": "一条向导把本地机器人完整搬上远程主机：自动同步配置、重写工作区路径、迁移模型鉴权、MCP 认证头、市场插件、嵌套 Skills 与全部定时任务。",
+      "bots.b3.t": "静默例行巡检、文件监听与 Webhook",
+      "bots.b3.d": "用大白话创建 Cron/间隔巡检，全绿时自动静默免打扰；本地支持监听目录文件变更（如 src/**/*.css），远程支持限流 Webhook 外部触发。",
+      "bots.b4.t": "按机器人绑定 MCP 与插件连接器",
+      "bots.b4.d": "在机器人对话中直接绑定 MCP 工具与 omp 市场插件，支持就地测试耗时与 OAuth 授权，无需跳出工作区。",
+      "bots.b5.t": "智能风控策略与每日费用预算",
+      "bots.b5.d": "每个机器人可独立设定智能风控、工作区自动、全自动或逐次询问，并配置单次与每日美元预算上限，全部越权操作留痕可查。",
+      "bots.b6.t": "动态矢量头像与受控自配置",
+      "bots.b6.d": "内置大脑、星辰、盾牌、火箭、猫咪等可定制动态矢量头像；主控总管可在权限护栏内自动调优提示词或孵化新专家子机器人。",
+      "ws.eyebrow": "焕新编码工作区",
+      "ws.h2": "极致视野，拒绝界面噪音",
+      "ws.lead": "v1.9.0 将标题栏与标签栏合二为一压缩至 36px，空闲时自动隐藏右侧活动栏释放大屏宽度，并将所有二级页面收纳到顶栏下方——后台任务与通知永远触手可及。",
+      "ws.p1.t": "独立多进程标签、Worktree 与双栏分屏",
+      "ws.p1.d": "每个标签拥有独立 Agent 进程互不阻塞；⌥T 一键拉起干净 Git Worktree，拖入标签即可并排双会话对比。",
+      "ws.p2.t": "分层会话文件夹（空间编组）",
+      "ws.p2.d": "按专案把会话归入独立空间，每个空间记忆各自的标签顺序与焦点，关闭最后引用自动清理进程零残留。",
+      "ws.p3.t": "工作区/会话分段 Diff、编辑器、终端与浏览器",
+      "ws.p3.d": "点击顶栏未提交文件数直达 Git Diff，内置 CodeMirror 代码编辑、共享交互 PTY 终端与带 DevTools 的内嵌浏览器。",
+      "ws.p4.t": "每轮自动代码检查点与全局快捷浮窗",
+      "ws.p4.d": "复用 Git 索引极速拍下每轮工作区快照，随时随分支一键回滚；任意应用下按 ⇧⌘Space 随时呼出浮窗发指令。",
+      "ws.t1": "Diff 与 Git",
+      "ws.t2": "双会话分屏",
+      "ws.t3": "实时子 Agent",
+      "ws.t4": "上下文剖析",
+      "tasks.eyebrow": "后台定时任务与洞察",
+      "tasks.h2": "把重复工程检查交给后台自动跑",
+      "tasks.lead": "将每日回归巡检或依赖升级设为定时任务，支持独立 Git Worktree 修改、自动跑测试校验、审查队列把关以及 30 天成本与成功率分析。",
+      "tasks.p1.t": "独立 Worktree 隔离修改 + Shell 校验",
+      "tasks.p1.d": "只读任务安全巡检；改代码任务自动在独立工作树执行并跑完 bun test，等你审阅通过后再合入主分支。",
+      "tasks.p2.t": "30 天运行趋势与单任务花费洞察",
+      "tasks.p2.d": "直观掌握每日执行次数、成功率、各任务美元成本与偶发失败原因。",
+      "eco.eyebrow": "原生桌面生态",
+      "eco.h2": "为真实研发动线打造的原生界面",
+      "eco.lead": "分组式设置与一站式供应商配置、实时自定义主题编辑器、Agent Hub、实时语音、多人协作与调试器控制台全部原生整合。",
+      "eco.c1.t": "分组设置导航 + 一站式供应商配 Key",
+      "eco.c1.d": "清晰的语义分组、实时 5 语言切换、可视化 Bash 自动放行规则，在“设置 → 供应商”即可直接完成 OAuth 登录与 API Key 配置。",
+      "eco.c2.t": "可视化主题编辑器",
+      "eco.c2.d": "内置 12 套精选主题，也支持任选主色调一键推算对比度达标的专属主题并实时预览。",
+      "eco.c3.t": "自定义渠道一键拉取模型",
+      "eco.c3.d": "填入任意 OpenAI / Anthropic 兼容端点即可拉取模型列表、勾选并微调参数，无需手改 YAML。",
+      "eco.c4.t": "Agent Hub 与多角色模型对比",
+      "eco.c4.d": "可视化追踪子 Agent 依赖图、暂停或唤醒停驻代理，并直观对比模型上下文、价格与多角色分配。",
+      "eco.c5.t": "实时语音、协作与调试控制台",
+      "eco.c5.d": "支持本地/云端实时听写与语音对话、中继实时共享会话，以及原生查看线程与调用栈。",
+      "inst.eyebrow": "下载安装",
+      "inst.h2": "立即体验 omp GUI",
+      "inst.lead": "全平台开箱即用，自动共享本地 ~/.omp 配置与历史会话，与 TUI 无缝互补。",
+      "inst.macArm": "Apple 芯片 M1 / M2 / M3 / M4",
+      "inst.macX64": "Intel 芯片 Mac",
+      "inst.win": "安装版与绿色便携版",
+      "inst.linux": "AppImage、Debian/Ubuntu 与 RPM",
+      "inst.note": "macOS 安装包使用 ad-hoc 签名（未经公证），Windows 包当前未签名。首次启动时，macOS 请右键 → 打开（或隐私与安全性 → 仍要打开），Windows SmartScreen 请点击“更多信息 → 仍要运行”。",
+      "inst.src": "从源码自行构建",
+      "foot.desc": "面向并行编码 Agent 与自主机器人团队的开源桌面客户端。页面截图均由真实 Electron 渲染，采用合成 Aurora Web 项目与虚拟机器人数据。",
+      "foot.product": "产品",
+      "foot.releases": "版本发布",
+      "foot.install": "下载安装",
+      "foot.code": "开源仓库",
+      "foot.affil": "独立开源桌面客户端，与 Anthropic、OpenAI 或 Google 无隶属关系。"
+    }
+  };
+
+  const HERO_MEDIA = {
+    bots: { en: "assets/bots-workspace.webp", zh: "assets/bots-workspace-zh.webp", cap: "hero.cap.bots" },
+    group: { en: "assets/bots-group.webp", zh: "assets/bots-group-zh.webp", cap: "hero.cap.group" },
+    coding: { en: "assets/conversation-en.webp", zh: "assets/conversation-zh.webp", cap: "hero.cap.coding" },
+    diff: { en: "assets/workspace-diff.webp", zh: "assets/workspace-diff-zh.webp", cap: "hero.cap.diff" }
+  };
+
+  const WS_MEDIA = {
+    diff: { en: "assets/workspace-diff.webp", zh: "assets/workspace-diff-zh.webp" },
+    split: { en: "assets/split-view.webp", zh: "assets/split-view.webp" },
+    activity: { en: "assets/dock-agents.webp", zh: "assets/dock-agents-zh.webp" },
+    context: { en: "assets/context-breakdown.webp", zh: "assets/context-breakdown.webp" }
+  };
+
+  const LOCALE_IMAGES = {
+    "bots-workspace": { en: "assets/bots-workspace.webp", zh: "assets/bots-workspace-zh.webp" },
+    "bots-group": { en: "assets/bots-group.webp", zh: "assets/bots-group-zh.webp" }
+  };
+
+  let currentLang = (() => {
+    try {
+      const saved = localStorage.getItem("omp.site.lang");
+      if (saved === "en" || saved === "zh") return saved;
+    } catch {}
+    return navigator.language && navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+  })();
+  let currentHero = "bots";
+  let currentWs = "diff";
+
+  function applyLang(lang) {
+    currentLang = lang;
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("omp.site.lang", lang); } catch {}
+    const dict = I18N[lang];
+    document.querySelectorAll("[data-i18n]").forEach(el => {
+      const key = el.getAttribute("data-i18n");
+      if (dict[key]) el.textContent = dict[key];
+    });
+    document.querySelectorAll("[data-lang-btn]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-lang-btn") === lang));
+    });
+    document.querySelectorAll("[data-locale-img]").forEach(img => {
+      const key = img.getAttribute("data-locale-img");
+      if (LOCALE_IMAGES[key]) img.src = LOCALE_IMAGES[key][lang];
+    });
+    updateHero(currentHero);
+    updateWs(currentWs);
+  }
+
+  function updateHero(key) {
+    currentHero = key;
+    const item = HERO_MEDIA[key];
+    document.getElementById("hero-img").src = item[currentLang];
+    document.getElementById("hero-caption").textContent = I18N[currentLang][item.cap];
+    document.querySelectorAll("[data-hero-tab]").forEach(btn => {
+      btn.setAttribute("aria-selected", String(btn.getAttribute("data-hero-tab") === key));
+    });
+  }
+
+  function updateWs(key) {
+    currentWs = key;
+    document.getElementById("ws-img").src = WS_MEDIA[key][currentLang];
+    document.querySelectorAll("[data-ws-tab]").forEach(btn => {
+      btn.setAttribute("aria-selected", String(btn.getAttribute("data-ws-tab") === key));
+    });
+  }
+
+  document.querySelectorAll("[data-lang-btn]").forEach(btn => {
+    btn.addEventListener("click", () => applyLang(btn.getAttribute("data-lang-btn")));
+  });
+  document.querySelectorAll("[data-hero-tab]").forEach(btn => {
+    btn.addEventListener("click", () => updateHero(btn.getAttribute("data-hero-tab")));
+  });
+  document.querySelectorAll("[data-ws-tab]").forEach(btn => {
+    btn.addEventListener("click", () => updateWs(btn.getAttribute("data-ws-tab")));
+  });
+
+  // Lightbox full-screen screenshot viewer
+  const lightbox = document.getElementById("lightbox");
+  const lightboxImg = document.getElementById("lightbox-img");
+  const lightboxCap = document.getElementById("lightbox-cap");
+  const closeLightbox = () => lightbox.classList.remove("open");
+  document.querySelectorAll("[data-lightbox-trigger]").forEach(frame => {
+    frame.addEventListener("click", () => {
+      const img = frame.querySelector("img");
+      if (!img) return;
+      lightboxImg.src = img.currentSrc || img.src;
+      lightboxImg.alt = img.alt;
+      lightboxCap.textContent = img.id === "hero-img"
+        ? document.getElementById("hero-caption").textContent
+        : (frame.closest(".shot-card")?.querySelector("h3")?.textContent || img.alt);
+      lightbox.classList.add("open");
+    });
+  });
+  document.getElementById("lightbox-close").addEventListener("click", closeLightbox);
+  lightbox.addEventListener("click", ev => { if (ev.target === lightbox) closeLightbox(); });
+  window.addEventListener("keydown", ev => { if (ev.key === "Escape") closeLightbox(); });
+
+  // Sticky nav + scroll reveal
   const nav = document.getElementById("nav");
-  const onScroll = () => nav.classList.toggle("scrolled", window.scrollY > 24);
+  const onScroll = () => nav.classList.toggle("scrolled", window.scrollY > 20);
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
 
-  // scroll reveal
-  const io = new IntersectionObserver((entries) => {
+  const io = new IntersectionObserver(entries => {
     for (const e of entries) {
       if (e.isIntersecting) { e.target.classList.add("visible"); io.unobserve(e.target); }
     }
-  }, { threshold: 0.16 });
-  document.querySelectorAll(".reveal").forEach((el) => io.observe(el));
+  }, { threshold: 0.12 });
+  document.querySelectorAll(".reveal").forEach(el => io.observe(el));
 
-  // count-up stats
-  const counters = document.querySelectorAll(".count");
-  const cio = new IntersectionObserver((entries) => {
-    for (const e of entries) {
-      if (!e.isIntersecting) continue;
-      cio.unobserve(e.target);
-      const to = Number(e.target.dataset.to);
-      const t0 = performance.now();
-      const dur = 1100;
-      const tick = (t) => {
-        const p = Math.min(1, (t - t0) / dur);
-        e.target.textContent = String(Math.round(to * (1 - Math.pow(1 - p, 3))));
-        if (p < 1) requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
-    }
-  }, { threshold: 0.6 });
-  counters.forEach((c) => cio.observe(c));
+  applyLang(currentLang);
 
-  // hero shot tilt (fine pointers only)
-  const tilt = document.getElementById("tilt");
-  if (tilt && window.matchMedia("(pointer: fine)").matches) {
-    const wrap = tilt.parentElement;
-    wrap.addEventListener("mousemove", (ev) => {
-      const r = wrap.getBoundingClientRect();
-      const x = (ev.clientX - r.left) / r.width - 0.5;
-      const y = (ev.clientY - r.top) / r.height - 0.5;
-      tilt.style.transform = `rotateX(${(-y * 3.5).toFixed(2)}deg) rotateY(${(x * 4.5).toFixed(2)}deg)`;
-    });
-    wrap.addEventListener("mouseleave", () => { tilt.style.transform = ""; });
-  }
-
-  // duplicate marquee content for a seamless loop
-  const track = document.getElementById("marquee");
-  track.innerHTML += track.innerHTML;
-</script>
-
-<script>
-  // The release is the source of truth for the version string and platform installer links, so the
-  // page cannot advertise a stale build between releases. The markup ships the current
-  // release as the no-JS / rate-limited fallback; any failure simply leaves it in place.
-  const installerUrl = (assets, tag, architecture) => {
-    const version = tag.replace(/^v/, "");
-    const name = `omp-${version}${architecture === "arm64" ? "-arm64" : ""}.dmg`;
-    return assets.find((asset) => asset.name === name)?.browser_download_url;
-  };
-  const windowsInstallerUrl = (assets) => assets.find((asset) => asset.name.endsWith("-setup.exe"))?.browser_download_url;
-  const linuxAppImageUrl = (assets) => assets.find((asset) => asset.name.endsWith(".AppImage"))?.browser_download_url;
-
+  // Sync latest release version & direct installer links from GitHub Releases
   fetch("https://api.github.com/repos/nornzach/oh-my-pi-gui/releases/latest", {
-    headers: { accept: "application/vnd.github+json" },
+    headers: { accept: "application/vnd.github+json" }
   })
-    .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
-    .then((release) => {
-      document.querySelectorAll("[data-omp-version]").forEach((element) => { element.textContent = release.tag_name; });
-      const date = new Date(release.published_at).toLocaleDateString("en-US", { month: "short", year: "numeric" });
-      document.querySelectorAll("[data-omp-release-date]").forEach((element) => { element.textContent = date; });
-      for (const architecture of ["arm64", "x64"]) {
-        const url = installerUrl(release.assets, release.tag_name, architecture);
-        if (!url) continue;
-        document.querySelectorAll(`[data-omp-dmg="${architecture}"]`).forEach((element) => { element.href = url; });
+    .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    .then(release => {
+      const tag = release.tag_name;
+      const ver = tag.replace(/^v/, "");
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+      document.querySelectorAll("[data-omp-version]").forEach(el => { el.textContent = tag; });
+      const find = name => assets.find(a => a.name === name)?.browser_download_url;
+      const findEnd = suffix => assets.find(a => a.name.endsWith(suffix))?.browser_download_url;
+      const map = [
+        ['[data-omp-dmg="arm64"]', find(`omp-${ver}-arm64.dmg`)],
+        ['[data-omp-dmg="x64"]', find(`omp-${ver}.dmg`)],
+        ["[data-omp-win]", findEnd("-setup.exe")],
+        ["[data-omp-win-portable]", findEnd("-portable.exe")],
+        ["[data-omp-linux]", findEnd(".AppImage")],
+        ["[data-omp-deb]", findEnd("_amd64.deb")]
+      ];
+      for (const [selector, url] of map) {
+        if (url) document.querySelectorAll(selector).forEach(el => { el.href = url; });
       }
-      const windowsUrl = windowsInstallerUrl(release.assets);
-      if (windowsUrl) document.querySelectorAll("[data-omp-win]").forEach((element) => { element.href = windowsUrl; });
-      const linuxUrl = linuxAppImageUrl(release.assets);
-      if (linuxUrl) document.querySelectorAll("[data-omp-linux]").forEach((element) => { element.href = linuxUrl; });
     })
     .catch(() => {});
 </script>
-
 </body>
 </html>
